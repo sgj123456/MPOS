@@ -1477,8 +1477,50 @@ as what it does: `std::thread::join` and musl's `pthread_join` both passed on a
 kernel carrying the defect (static glibc's is the one that hangs), so the pin
 claims the narrower fact - each thread names its own word and reads it back, and
 three threads answer three different addresses - which reddens on the pre-fix
-kernel (`disk-prefix.img`: two claims red) and passes on the fixed one. Whether
-this is why the browser still produces no DOM is a **hypothesis**, named as one.
+kernel (`disk-prefix.img`: two claims red) and passes on the fixed one.
+
+**And the browser then produced a DOM, once in three runs** (§4ad): the
+clear-tid-fixed kernel answered `--dump-dom about:blank` with `vo=40` and
+`rc=0`, where 40 bytes is the whole serialized empty document (39 + the newline
+`--dump-dom` appends) - the first non-zero answer in this investigation, and the
+first run in which the process **ended** instead of hanging. Two further runs on
+the same kernel and command line produced nothing, one hanging until its budget
+and one dying at 195 s, so the honest reading is **the path works and is
+reachable, but one run's outcome is not yet predictable**, and a single green run
+is not "Chromium works". What all three runs agree on: the zygotes no longer
+crash, the browser survives far past the old 45 s wall, `CHECK`/`FATAL` is 0, and
+the two `error 14` faults (`libdbus-1.so.3` at 15 s, `libnss3.so` at 45 s) are
+**recorded and survived** rather than fatal - §4ab's corrected reading of them (an
+instruction fetch of a not-present text page, i.e. a demand-paging miss) is
+therefore the open question, not a Chromium bug. Next instrument: five
+`--dump-dom` cases in one boot, to turn "sometimes" into a rate.
+
+**The five-run instrument found a machine-killing panic instead of a rate**
+(2026-11-18, §4ae): three of the five cases launched, none produced a DOM, and after
+run 3 the kernel entered an **unbounded panic loop** - one site
+(`src/mm/heap.rs`'s `borrow_mut`), 762709 repeats, 188436 lines of nothing else, and
+not one line of the panic handler's own context (`panic_context()` never printed a
+byte). Two facts multiplied: `Slab::alloc_large`'s **two refusal diagnostics were
+`println!` calls made from inside the heap's own borrow**, and `println!` gathers
+its line into a `Vec` *before* writing any of it - so the print re-entered the
+allocator it was reporting a refusal for and panicked having emitted nothing (which
+is also why those lines had never appeared in any log: absence was the mechanism's
+own fingerprint, not evidence the path was cold). Then `panic = "abort"` kept that
+borrow for ever, so every line the panic handler printed panicked again, and
+`exit_qemu` was never reached. Fixed in both halves: a refusal is now **data**
+(`Slab::Refusal` carried out to `KernelHeap::alloc`, which formats through the new
+allocation-free `mm::Line` and writes with `console::write_bytes` after the guard
+drops), and the panic path is **allocation-free** (`console::note_panicking()` sets
+`PANICKING` as the handler's first instruction, routing `print_args` to the
+streaming half it already had for the pre-ring boot). Counterfactual, measured:
+with the print back inside the borrow the machine panics **once** per boot instead
+of 762709 and now says why (`kernel stack: sp … not a task stack`, the last eight
+syscalls, the kernel-text stack words); with the fix `mm-late.refusal_speaks` is
+green in all six lanes. The case had to move to `Phase::ConsoleTx` to pin anything -
+at `Phase::Heap` the console is still polled and allocates nothing, and the case
+passed with the defect restored. Its first version then failed on a correct kernel
+with "112 frames leaked", which was **the instrument measuring itself**: the
+refusal line grows the console's log ring, so the check is the slot, not the frames.
 
 Not a gap, recorded so it is not chased again: crashpad's `sched_getscheduler: ENOSYS (38)` is
 **musl's stub** (the image is Alpine), answered before any syscall, not a kernel refusal and not

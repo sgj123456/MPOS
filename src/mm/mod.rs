@@ -258,51 +258,140 @@ pub unsafe fn init(info: &BootInfo) -> FrameStats {
     stats
 }
 
+/// Builds an allocator diagnostic into a buffer the caller owns.
+///
+/// The allocator's own failure lines cannot use `println!`, and the reason is
+/// sharper than "the heap is out": [`crate::console::print_args`] gathers a line
+/// into a `Vec` before writing any of it, so a print reached *while the heap's
+/// `RefCell` is borrowed* allocates, re-enters `KernelHeap::alloc`, and panics on
+/// the borrow - **before the first byte of the message exists**. That is how a
+/// boot came to loop 762709 times on `RefCell already borrowed` and never say
+/// why (`docs/notes/` §4ae). Everything printed from inside the allocator
+/// therefore goes through this type into a stack buffer, and this type never
+/// allocates: it writes text, decimal and hex by hand.
+///
+/// A line longer than the caller's buffer is truncated on a byte boundary and
+/// [`Line::finish`] reports it, so a caller can say "there was more" rather than
+/// pretend the line ended.
+pub struct Line<'a> {
+    into: &'a mut [u8],
+    n: usize,
+    overflowed: bool,
+}
+
+impl<'a> Line<'a> {
+    pub fn new(into: &'a mut [u8]) -> Self {
+        Self {
+            into,
+            n: 0,
+            overflowed: false,
+        }
+    }
+
+    fn byte(&mut self, b: u8) {
+        if self.n < self.into.len() {
+            self.into[self.n] = b;
+            self.n += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    /// Appends, handing the line on so a diagnostic reads as one expression.
+    pub fn text(mut self, bytes: &[u8]) -> Self {
+        for &b in bytes {
+            self.byte(b);
+        }
+        self
+    }
+
+    /// Decimal, the way a size is worth reading.
+    pub fn dec(mut self, value: usize) -> Self {
+        let mut digits = [0u8; 20];
+        let mut count = 0;
+        let mut left = value;
+        if left == 0 {
+            digits[0] = b'0';
+            count = 1;
+        }
+        while left > 0 {
+            digits[count] = b'0' + (left % 10) as u8;
+            count += 1;
+            left /= 10;
+        }
+        for i in (0..count).rev() {
+            self.byte(digits[i]);
+        }
+        self
+    }
+
+    /// Hex with a `0x` prefix - an order, an alignment, an address.
+    pub fn hex(mut self, value: usize) -> Self {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        self = self.text(b"0x");
+        let mut started = false;
+        for shift in (0..core::mem::size_of::<usize>() * 8).step_by(4).rev() {
+            let nibble = (value >> shift) & 0xf;
+            if nibble != 0 || started || shift == 0 {
+                started = true;
+                let digit = DIGITS[nibble];
+                self.byte(digit);
+            }
+        }
+        self
+    }
+
+    /// The line's length, and whether the buffer cut it short.
+    pub fn finish(self) -> (usize, bool) {
+        (self.n, self.overflowed)
+    }
+}
+
 /// The line the machine prints when the kernel heap cannot serve a request,
 /// before the caller's own panic ends it. **Not allocating itself**, on purpose:
 /// this runs when the allocator has nothing, so a `format!` here would ask the
 /// failed allocator again. Pure text, so it lives on the host side and is tested
 /// there (`docs/notes/` §8.0.2 says why the answer is a line and not a kill).
 pub fn exhaustion_line(size: usize, into: &mut [u8]) -> usize {
-    const PREFIX: &[u8] = b"mpos: heap exhausted: ";
-    const SUFFIX: &[u8] = b" bytes (the machine stops here; docs/notes/ 8.0.2)\n";
-    let mut n = 0;
-    for &b in PREFIX {
-        if n < into.len() {
-            into[n] = b;
-            n += 1;
-        }
-    }
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-    let mut value = size;
-    if value == 0 {
-        digits[0] = b'0';
-        count = 1;
-    }
-    while value > 0 {
-        digits[count] = b'0' + (value % 10) as u8;
-        count += 1;
-        value /= 10;
-    }
-    for i in (0..count).rev() {
-        if n < into.len() {
-            into[n] = digits[i];
-            n += 1;
-        }
-    }
-    for &b in SUFFIX {
-        if n < into.len() {
-            into[n] = b;
-            n += 1;
-        }
-    }
+    let (n, _) = Line::new(into)
+        .text(b"mpos: heap exhausted: ")
+        .dec(size)
+        .text(b" bytes (the machine stops here; docs/notes/ 8.0.2)\n")
+        .finish();
+    n
+}
+
+/// The line for a request that was refused because the over-sized table is
+/// full. `docs/notes/` §4ae: it may only be printed **after** the heap borrow
+/// that refused it has been released.
+pub fn large_table_full_line(size: usize, align: usize, cap: usize, into: &mut [u8]) -> usize {
+    let (n, _) = Line::new(into)
+        .text(b"heap: large table full (")
+        .dec(cap)
+        .text(b" entries), ")
+        .dec(size)
+        .text(b" bytes aligned ")
+        .dec(align)
+        .text(b"\n")
+        .finish();
+    n
+}
+
+/// The line for a request the frame allocator could not back.
+pub fn no_frames_line(order: usize, size: usize, into: &mut [u8]) -> usize {
+    let (n, _) = Line::new(into)
+        .text(b"heap: no frames left for order ")
+        .dec(order)
+        .text(b" (")
+        .dec(size)
+        .text(b" bytes requested)\n")
+        .finish();
     n
 }
 
 #[cfg(test)]
 mod exhaustion_tests {
-    use super::exhaustion_line;
+    use super::{exhaustion_line, large_table_full_line, no_frames_line};
 
     /// The death line names the request and never allocates: a heap that has
     /// nothing left may not grow a string to say so.
@@ -339,5 +428,54 @@ mod exhaustion_tests {
             }
             assert_eq!(&buf[..n], &want[..k], "size {size}");
         }
+    }
+
+    /// The two allocator diagnostics the heap used to print *through the
+    /// console* - which cost it a `Vec`, and with it a re-entry into the borrow
+    /// that was already held. They are text now, and they land in the caller's
+    /// buffer with no allocator in the way (`docs/notes/` §4ae).
+    #[test]
+    fn the_allocators_refusals_are_text_not_prints() {
+        let mut buf = [0u8; 96];
+        let n = large_table_full_line(8192, 64 * 1024, 128, &mut buf);
+        assert_eq!(
+            &buf[..n],
+            b"heap: large table full (128 entries), 8192 bytes aligned 65536\n"
+        );
+        let n = no_frames_line(3, 32768, &mut buf);
+        assert_eq!(
+            &buf[..n],
+            b"heap: no frames left for order 3 (32768 bytes requested)\n"
+        );
+    }
+
+    /// A line that does not fit says so rather than silently ending: a truncated
+    /// diagnostic that reads as complete is how a wrong number gets believed.
+    #[test]
+    fn a_line_that_does_not_fit_reports_it() {
+        let mut small = [0u8; 8];
+        let (n, cut) = super::Line::new(&mut small)
+            .text(b"heap: large table full")
+            .finish();
+        assert_eq!(n, 8);
+        assert!(cut, "a truncated line must report that it was cut");
+
+        let mut roomy = [0u8; 96];
+        let (n, cut) = super::Line::new(&mut roomy).dec(12345).finish();
+        assert_eq!(&roomy[..n], b"12345");
+        assert!(!cut);
+    }
+
+    /// Hex is the form the allocator's own numbers are read in, and `0x0` must
+    /// be one digit rather than sixteen.
+    #[test]
+    fn hex_leads_with_0x_and_drops_leading_zeros() {
+        let mut buf = [0u8; 32];
+        let (n, _) = super::Line::new(&mut buf).hex(0).finish();
+        assert_eq!(&buf[..n], b"0x0");
+        let (n, _) = super::Line::new(&mut buf).hex(0x1234_abcd).finish();
+        assert_eq!(&buf[..n], b"0x1234abcd");
+        let (n, _) = super::Line::new(&mut buf).hex(0xf).finish();
+        assert_eq!(&buf[..n], b"0xf");
     }
 }
