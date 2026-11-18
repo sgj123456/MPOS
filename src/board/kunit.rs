@@ -36,6 +36,10 @@ use super::report;
 /// assembled at link time would not give them.
 pub(crate) const SUITES: &[Suite] = &[
     mpos::mm::kunit::SUITE,
+    // The allocator's refusal path again, one phase later: it is the first step
+    // whose console gathers a line into a `Vec`, so it is the first step where a
+    // print under the heap borrow can re-enter the allocator. `docs/notes/` §4ae.
+    mpos::mm::kunit::LATE_SUITE,
     mpos::sched::kunit::SUITE,
     mpos::vfs::kunit::SUITE,
     mpos::syscall::kunit::SUITE,

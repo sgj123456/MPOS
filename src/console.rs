@@ -27,6 +27,15 @@ const BACKEND_SERIAL: u8 = 0;
 const BACKEND_GPU: u8 = 1;
 static BACKEND: AtomicU8 = AtomicU8::new(BACKEND_SERIAL);
 
+/// Whether the machine has begun to die: set by the panic handler's first
+/// instruction, read by [`print_args`] to stop allocating.
+///
+/// `panic = "abort"` never unwinds, so a borrow held at the panic is held for
+/// ever; the console's gathering sink needs the heap, and the heap's `RefCell` is
+/// the one such borrow that turns every following line into a fresh panic. See
+/// [`print_args`] and `docs/notes/` §4ae.
+static PANICKING: AtomicBool = AtomicBool::new(false);
+
 /// The consoles this boot writes its log to, from `console=` on the command
 /// line (see [`crate::boot::console_list`]).
 ///
@@ -572,7 +581,18 @@ pub fn print_args(args: fmt::Arguments<'_>) {
     // the memory map and the frame allocator's own tally, and a `Vec` here
     // would ask for a heap that does not exist yet. So that half of the boot
     // keeps the old shape, streaming the line under the critical section.
-    if !crate::hal::console_interrupt_driven() {
+    //
+    // **The panic path takes the same half**, and that is a correctness
+    // requirement rather than a preference: `panic = "abort"` means no unwinding,
+    // so whatever borrow the panicking code held is never released. A panic
+    // reached with the kernel heap's `RefCell` live (the allocator's own failure
+    // path is exactly that - `docs/notes/` §4ae) would make every gathering
+    // `println!` allocate, re-enter the allocator, and panic again on the same
+    // borrow *before writing a byte*. The machine then loops on the panic
+    // instead of saying why: measured, 762709 times in one boot, with
+    // `exit_qemu` never reached. Streaming allocates nothing, so the panic path
+    // still speaks.
+    if PANICKING.load(Ordering::Relaxed) || !crate::hal::console_interrupt_driven() {
         critical_section::with(|_| {
             let _ = Console.write_fmt(args);
         });
@@ -584,4 +604,13 @@ pub fn print_args(args: fmt::Arguments<'_>) {
     let mut sink = Sink(Vec::new());
     let _ = sink.write_fmt(args);
     write_bytes(&sink.0);
+}
+
+/// Set once, by the panic handler, before it prints anything.
+///
+/// It is the switch that takes [`print_args`] off the allocating path for the
+/// rest of the machine's life. Set it *first*: a panic that announces itself and
+/// then cannot print its context is a machine that stopped silently.
+pub fn note_panicking() {
+    PANICKING.store(true, Ordering::Relaxed);
 }

@@ -2949,6 +2949,204 @@ nothing. A hang with no output and no stack is exactly what a two-thread
 the first candidate for the silence - but that is a hypothesis, not a measurement,
 and it is stated as one.
 
+## 4ad. Re-measured again after §4ac: `--dump-dom` produced a DOM, once
+
+One run of three on the clear-tid-fixed kernel produced the DOM:
+
+```
+=== DOM3 START ===
+  t=15s alive=A dom_bytes=0 procs=19
+inotify_reader[737]: segfault at 7e5a4a3d4ea4 ... error 14 in /usr/lib/libdbus-1.so.3 ...
+  t=30s alive=A dom_bytes=0 procs=22
+  ...
+  t=105s alive=A dom_bytes=0 procs=28
+  t=120s alive=X dom_bytes=40 procs=20      <- the process EXITED, having written 40 bytes
+=== ve=9993 vo=40 ===
+--- CHECK/FATAL ---  0
+```
+
+**40 bytes is the whole answer for `about:blank`**, not a truncation: the
+serialized empty document is `<html><head></head><body></body></html>` (39 bytes)
+plus the newline `--dump-dom` writes. So the browser reached its own exit having
+written a complete DOM - the first non-zero `--dump-dom` in this entire
+investigation, and the first run in which the process **ended** rather than
+hanging.
+
+**It is not yet reproducible, and that is the honest reading.** Two other runs on
+the same kernel, the same image and the same command line produced `dom_bytes=0`
+for their whole budget: one hung until the harness's `timeout` (`qemu exit=124`,
+`rc=143` at 255 s in the version that waited), the other sampled `alive=A
+dom_bytes=0` at every 15 s step through 180 s and then died at 195 s with
+`ve=2423 vo=0`. The runs differ in wall-clock behaviour and in nothing else I
+controlled - no argument changed. So the right statement is: **the path works and
+is reachable; whether one run takes it is not yet a property I can predict**, and
+a single green run must not be reported as "Chromium works".
+
+What the three runs together do establish:
+- The zygotes no longer crash (§4aa), the browser survives well past the old
+  45 s wall, and `CHECK`/`FATAL` is 0 in all three.
+- The clear-tid fix (§4ac) did not remove the two `error 14` faults that still
+  appear at 15 s and 45 s on two different libraries (`libdbus-1.so.3`,
+  `libnss3.so`) - so those are §4ab's corrected reading (an instruction fetch of
+  a not-present text page), a demand-paging miss, and **still the open question**.
+  It is worth noting they are *recorded and survived* in the run that finished.
+- A `mpos: poll spin slot=17 exe=/usr/lib/chromium/chromium ... ready=10` line
+  appears once at 90 s in the run that finished (`src/syscall/linux/fs/file.rs`
+  prints it when a `poll` comes back ready without progress). One sample is not a
+  finding; it is named here so the next run can count them.
+
+The next instrument, stated so the next range does not re-derive it: run the
+`--dump-dom` case **five times on one boot** and count how many produce 40 bytes,
+rather than one run per boot. That turns "sometimes" into a rate, which is what
+the two `error 14` faults need before either can be blamed or cleared.
+
+## 4ae. FIXED: the allocator's own refusal looped the machine to death
+
+The five-run instrument §4ad asked for was tried, and it found a machine-killing
+defect instead of a rate.
+
+### What the boot did
+
+`build/imgcmd/dom6.sh` ran `--dump-dom about:blank` five times in one boot. Three
+runs launched and none produced a DOM (`rc=0 ve=8840 vo=0`, `rc=143 ve=2434 vo=0`,
+`rc=0 ve=6526 vo=0`); runs 4 and 5 never started, because after run 3 the kernel
+entered a panic loop and stayed in it until the harness powered the machine off:
+
+```
+line 334691:   run 3: rc=0   elapsed=351s vo=0 ve=6526
+line 334693:   KERNEL PANIC: panicked at src/mm/heap.rs:340:65:
+               RefCell already borrowed                       (x 762709, to the end)
+```
+
+One panic site in 106 MB of serial output, repeated 762709 times, with 188436
+lines of nothing else after the first one. `grep -c "kernel stack: sp\|stack from\|last .* syscalls"`
+was **0**: not one line of the panic handler's own context ever reached the wire.
+
+### The mechanism, which is two facts multiplying
+
+**Fact one: the allocator printed from inside its own borrow.** `Slab::alloc_large`
+(`src/mm/heap.rs`) has two refusal diagnostics - the over-sized bookkeeping table
+full, and the frame allocator out of memory. Both were `crate::println!` calls, and
+both ran while `&mut Slab` was live from `KernelHeap::alloc`'s
+`critical_section::with(|cs| self.0.borrow(cs).borrow_mut().alloc(layout))`. So the
+print that reported the refusal **re-entered the allocator it was refusing for**.
+
+`println!` reaches `console::print_args`, and once the console is interrupt-driven
+that function gathers the line before writing any of it:
+
+```rust
+let mut sink = Sink(Vec::new());     // allocates HERE
+let _ = sink.write_fmt(args);        // formats here
+write_bytes(&sink.0);                // writes here
+```
+
+The allocation is the **first** thing it does, so the refusal print panicked on the
+heap's own live borrow having emitted **no bytes at all**. That is why the refusal
+lines had never appeared in any log, and - this is the reading that cost the most
+time - it is also why "the line is absent, so this path never ran" was the wrong
+inference: absence is exactly what the mechanism predicts.
+
+**Fact two: `panic = "abort"` never releases the borrow.** With no unwinding, the
+`RefMut` live at the first panic stays live for the rest of the machine's life.
+Every line the panic handler then tries to print allocates, finds the same borrow,
+and panics again - and `board::panic_context()` prints only through `println!`. So
+the handler could not say anything and could not reach `exit_qemu`: 762709 panics,
+each one inheriting the borrow of the one before.
+
+### The fix, and it is two changes because the two facts are two bugs
+
+1. **A refusal is data, not a print.** `Slab::alloc_large` now takes
+   `refused: &mut Option<Refusal>` (`Refusal::{LargeTableFull, NoFrames}`) and
+   `KernelHeap::alloc` speaks **after** the guard has been dropped, formatting into
+   a 96-byte stack buffer through `crate::mm::{large_table_full_line, no_frames_line}`
+   and writing with `crate::console::write_bytes` - the same allocation-free path
+   `note_exhausted` already used. A new `mm::Line` builder (`text`/`dec`/`hex`, no
+   `alloc`) is what those two formatters are made of; it is host-compiled, so the
+   formatting itself is pinned by host tests (`the_allocators_refusals_are_text_not_prints`,
+   `a_line_that_does_not_fit_reports_it`, `hex_leads_with_0x_and_drops_leading_zeros`).
+2. **The panic path stops allocating.** `console::print_args` gained a
+   `static PANICKING: AtomicBool`, set by the panic handler's **first** instruction
+   via `mpos::console::note_panicking()`, and that flag routes `print_args` to the
+   non-allocating streaming half it already had for the pre-ring boot. So from the
+   first panic onward every line streams through the console sink and none of them
+   asks the heap for anything. The handler now prints its context and reaches
+   `exit_qemu`.
+
+Measured on the counterfactual that keeps fact one (the print back inside the
+borrow) and fixes only fact two: **one** panic per boot instead of 762709, and this
+time it said why and where from -
+
+```
+KERNEL PANIC: panicked at src/mm/heap.rs:385:59:
+RefCell already borrowed
+  kernel stack: sp 0xffff80007d53bc30, not a task stack
+  last 8 syscalls, oldest first (number, arg0, arg1):
+    nr   0 0x3 0x0
+    nr   1 0x7 0x0
+    ...
+  stack from 0xffff80007d53bc30, kernel-text words only:
+```
+
+That is the amplifier half proved on its own: a panic that used to be inaudible now
+names itself, dumps the trail, and shuts the machine down.
+
+### The pin, and the two instrument errors it took
+
+A heap pin cannot be a host test (`src/mm/heap.rs` is `#[cfg(target_os = "none")]`
+and has no `mod tests`), so it is a boot self-test case:
+`mm-late.refusal_speaks` in `src/mm/kunit.rs`, registered in `src/board/kunit.rs`
+as `mpos::mm::kunit::LATE_SUITE`. It allocates over-aligned pages until the large
+table fills, checks that the refusal happens, that no more blocks came back than the
+table holds, and that a freed slot is offered again.
+
+It has to run at `Phase::ConsoleTx`, and finding that out cost two gate runs:
+
+- **At `Phase::Heap` it passed with the defect restored.** That phase runs before
+  the console's transmit ring is armed, so `print_args` takes the non-allocating
+  half and the print under the borrow cannot re-enter. The suite that owns the
+  allocator is the wrong suite for a case about the console's allocation.
+- **Then it failed on a correct kernel** with `frames leaked through the refusal
+  path: 321249 free before, 321137 after` - by 112 frames, a different number in
+  each of the three affected lanes. The case was measuring its own instrument: the
+  refusal line goes through `write_bytes` into the console's log ring, whose
+  `VecDeque` grows on demand, so the refusals it exists to see take heap frames
+  between any two `frame_stats()` readings. The frame comparison was removed; what
+  the case checks is the **slot** (offered back after `dealloc`), which is the
+  resource the refusal path actually owes.
+
+The counterfactual, measured: with the print moved back inside the borrow, all six
+lanes panic at `src/mm/heap.rs:385:59` and the gate fails on x86_64; with the fix,
+`mm-late.refusal_speaks OK` in all six lanes and the arm is green.
+
+### The same misreading, in miniature, twice in one evening
+
+Both facts above were "obvious from the code" and both were read wrongly first:
+
+- The two `println!` calls were read as **latent** ("they never fired, the log has
+  no such line"), when the absent line was the mechanism's own fingerprint.
+- The panic's 762709 repeats were read as 762709 independent events, when they were
+  one event and an amplifier. `panic = "abort"` plus a `RefCell` is a trap that
+  turns one diagnostic into an unbounded log, and the tell is a single panic site
+  with **no** handler context after it.
+
+### And the `error 7` measurement this boot brought
+
+The 776 lines immediately before the first panic are the clearest reading of §3a's
+`r-x` self-write yet obtained:
+
+```
+CacheThread_Blo[889]: segfault at 7e91e606876d ip 00007e91e6068701
+  sp 00007e90db602ae8 error 7 in /usr/lib/libdbus-1.so.3[1e701,7e91e604a000+25000]
+```
+
+`error 7` is `0x7` = `P=1, W=1, U=1` - a **write to a present, read-only user page**,
+which is the protection violation §3a describes, and it is *not* §4ab's `0x14`
+(`P=0, I/D=1`, a fetch of a not-present page). Both are real and they are different
+faults; §4ab's correction stands, and this is the second code the investigation
+needed. The same task re-faulted the same ip 776 times with the kernel reporting
+each one, which is its own question: `fault_repeats` (limit 3) should have ended
+that task, and did not - named here as unmeasured.
+
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
 Not reached in this run because the process died before the browser proper started,

@@ -66,6 +66,12 @@ pub unsafe extern "C" fn _start(handoff: *const Handoff) -> ! {
 /// the worst version of the gap: the machine stops with no word about why.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // First, before anything prints: `panic = "abort"` means whatever borrow the
+    // panicking code held stays held, so the console must stop gathering its
+    // lines through the heap or every line below re-panics on that borrow
+    // (`docs/notes/` §4ae). The line announcing the panic goes through the
+    // machine's own writer and needs nothing.
+    mpos::console::note_panicking();
     mpos::arch::print_args(format_args!("\nKERNEL PANIC: {info}\n"));
     board::panic_context();
     mpos::hal::exit_qemu(mpos::hal::TEST_EXIT_PANIC)

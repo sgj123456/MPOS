@@ -51,7 +51,7 @@ const MIN_RUN_SLOTS: usize = 32;
 /// full" fails at a moment a workload can choose. It was 128 for every
 /// allocation once, and `apk add` found the ceiling - a kernel panic reading
 /// `memory allocation of 8192 bytes failed` on a machine with 900 MB free.
-const MAX_LARGE: usize = 128;
+pub(crate) const MAX_LARGE: usize = 128;
 
 /// The block an over-sized allocation was carved from, and its order.
 ///
@@ -96,6 +96,26 @@ struct Large {
     /// Address the frame allocator actually gave us, and gets back on free.
     block: usize,
     order: usize,
+}
+
+/// Why an allocation was refused, carried out of [`Slab`] so the caller can say
+/// it **after** the borrow is released.
+///
+/// This exists because the first version of these two diagnostics printed from
+/// inside `alloc_large`, where `&mut Slab` is live from `KernelHeap::alloc`'s
+/// `borrow_mut` - and `println!` gathers its line into a `Vec` *before* writing
+/// anything, so the print allocated, re-entered `KernelHeap::alloc`, and panicked
+/// on its own live borrow having emitted no bytes at all. The machine then looped
+/// on that panic 762709 times (`docs/notes/` §4ae). A refusal is data; only the
+/// caller that has dropped the guard may speak.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// The over-sized bookkeeping table had no free entry. Only an over-aligned
+    /// request can fill it, because every other block is recoverable from the
+    /// pointer alone.
+    LargeTableFull { size: usize, align: usize },
+    /// The frame allocator could not back the request.
+    NoFrames { order: usize, size: usize },
 }
 
 impl Large {
@@ -148,10 +168,10 @@ impl Slab {
         }
     }
 
-    fn alloc(&mut self, layout: Layout) -> *mut u8 {
+    fn alloc(&mut self, layout: Layout, refused: &mut Option<Refusal>) -> *mut u8 {
         match class_of(layout) {
             Some(class) => self.alloc_slot(class),
-            None => self.alloc_large(layout),
+            None => self.alloc_large(layout, refused),
         }
     }
 
@@ -197,7 +217,7 @@ impl Slab {
         true
     }
 
-    fn alloc_large(&mut self, layout: Layout) -> *mut u8 {
+    fn alloc_large(&mut self, layout: Layout, refused: &mut Option<Refusal>) -> *mut u8 {
         let order = large_order(layout);
         if order > MAX_ORDER {
             return ptr::null_mut();
@@ -208,25 +228,21 @@ impl Slab {
         // second bug.
         let over_aligned = layout.align() > PAGE_SIZE;
         if over_aligned && self.large_count == MAX_LARGE {
-            // The heap is the same on both machines, but its *voice* is not:
-            // `println!` goes through the console mux, which is x86_64's until
-            // aarch64 grows one (stage 4). A machine with nowhere to print says
-            // nothing here rather than saying it into a stub.
-            #[cfg(target_arch = "x86_64")]
-            crate::println!(
-                "heap: large table full ({} entries), {} bytes aligned {}",
-                MAX_LARGE,
-                layout.size(),
-                layout.align()
-            );
+            // Recorded, not printed: `&mut self` is live here from the caller's
+            // `borrow_mut`, and a `println!` under that borrow allocates and
+            // panics (`docs/notes/` §4ae). `KernelHeap::alloc` speaks after the
+            // guard is gone.
+            *refused = Some(Refusal::LargeTableFull {
+                size: layout.size(),
+                align: layout.align(),
+            });
             return ptr::null_mut();
         }
         let Some(block) = alloc_pages(order) else {
-            #[cfg(target_arch = "x86_64")]
-            crate::println!(
-                "heap: no frames left for order {order} ({} bytes requested)",
-                layout.size()
-            );
+            *refused = Some(Refusal::NoFrames {
+                order,
+                size: layout.size(),
+            });
             return ptr::null_mut();
         };
 
@@ -335,9 +351,44 @@ fn note_exhausted(size: usize) {
     crate::console::write_bytes(&line[..n]);
 }
 
+/// Says why an allocation was refused, **after** the heap borrow that refused it
+/// has been released - the half of the fix `docs/notes/` §4ae is about.
+///
+/// The line is built by [`super::large_table_full_line`] /
+/// [`super::no_frames_line`] into a stack buffer and written through
+/// `console::write_bytes`, which allocates nothing: this runs on the allocator's
+/// own failure path, where one allocation is the difference between a message
+/// and a second, silent panic on an already-held borrow.
+///
+/// Unlike [`note_exhausted`] this is **not** one-shot. The old prints fired every
+/// time they were reached, and a boot that hits the table limit repeatedly (as a
+/// program with many over-aligned requests does) would lose the count if the
+/// second and later refusals went unspoken.
+#[cfg(target_os = "none")]
+fn say_refused(reason: Refusal) {
+    let mut line = [0u8; 96];
+    let n = match reason {
+        Refusal::LargeTableFull { size, align } => {
+            super::large_table_full_line(size, align, MAX_LARGE, &mut line)
+        }
+        Refusal::NoFrames { order, size } => super::no_frames_line(order, size, &mut line),
+    };
+    crate::console::write_bytes(&line[..n]);
+}
+
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = critical_section::with(|cs| self.0.borrow(cs).borrow_mut().alloc(layout));
+        let mut refused = None;
+        let ptr =
+            critical_section::with(|cs| self.0.borrow(cs).borrow_mut().alloc(layout, &mut refused));
+        // **Outside** the borrow: the line is gathered by hand and written
+        // through the byte door, because a `println!` here would allocate and
+        // re-enter this very function while the `RefCell` is still borrowed
+        // (`docs/notes/` §4ae - the loop that finding came from).
+        if let Some(reason) = refused {
+            #[cfg(target_os = "none")]
+            say_refused(reason);
+        }
         if ptr.is_null() {
             #[cfg(target_os = "none")]
             note_exhausted(layout.size());
