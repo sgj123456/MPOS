@@ -1469,8 +1469,15 @@ path to completion. A **populated page with JavaScript** dumps too: a local
 `file://` page's inline script replaced its `<h1>` text, and the serialized DOM
 came back with the script's marker (not the static one) — file I/O, HTML parsing,
 `document.getElementById` and script execution all completed, zero faults,
-`rc=0` (§4ai). A network page, a real GPU/compositor path and a full desktop
-session remain unmeasured (§5).
+`rc=0` (§4ai). **The DOM path is repeatable, and its two scares were harness
+defects** (§4aj): a bounded four-round run produced the DOM in all three rounds
+that completed with **0/3 hangs** (the original 540 s hang was `timeout`'s
+TERM-only `wait`, and the `poll spin` line it came with is benign); a run-4
+`heap exhausted` panic was four rounds of orphaned zygote/renderer/`crashpad`
+processes the harness left alive by killing only the launcher — a broad cleanup
+that matched `chrome_crashpad` returned `MemFree` to 99.5% of boot every round
+with zero panics, closing the kernel-frame-leak reading. A network page, a real
+GPU/compositor path and a full desktop session remain unmeasured (§5).
 
 **A second instance of the same defect, found by the pin - and FIXED** (§4aa):
 the pin's own first control failed, because **tmpfs directories answered
