@@ -18933,6 +18933,41 @@ Guest pin: the same `t.c` shape, run against the installed image's own ext4 root
 printed `FAIL: untouched page faulted with signal 11` and `PROBE_RC=1`; after it,
 `ok: untouched page still readable (0x5a)` and `PROBE_RC=0`.
 
+### The user's own scenario, re-run on the fixed kernel
+
+The report that started this section was not a probe: it was `apk upgrade` interrupted with `^C`,
+which segfaulted in `libcrypto.so.3` (the transcript above). That exact shape, re-run on the kernel
+carrying this fix and §6.202:
+
+```
+=== APKINT START ===
+--- apk is at: ( 4/67) Upgrading breeze-cursors (6.8.2-r0 -> 6.8.3-r0) ---
+--- sending SIGINT to apk (pid 712) ---
+--- after 1 s: apk alive=no ---
+--- log tail ---
+( 2/67) Upgrading libssl3 (3.5.9-r0 -> 3.5.9-r1)
+( 3/67) Upgrading zlib (1.3.2-r1 -> 1.4-r0)
+( 4/67) Upgrading breeze-cursors (6.8.2-r0 -> 6.8.3-r0)
+--- using the system now ---
+-rwxr-xr-x    1 root     root       4993808 Nov 19 15:04 /usr/lib/libcrypto.so.3
+busybox still fine
+--- and doing real file work on the same volume ---
+file churn on / done
+=== APKINT DONE ===
+```
+
+No `segfault`, no `PFDIAG`, no `KERNEL PANIC`, and the machine kept working on the same volume
+afterwards: `busybox` ran, and five create/remove cycles on `/` completed. The interrupted upgrade had
+already replaced `libssl3` and `zlib` and was in the middle of `breeze-cursors`, so a mapping of a
+replaced library was live exactly when the signal arrived — the condition the fix addresses.
+
+Two harness facts this re-run cost, both worth keeping: a `local.d` hook's output goes to `/dev/null`
+under `rc_verbose=no`, so the script must `exec >/dev/console 2>&1` itself; and busybox `sh` has no
+job control, so a backgrounded child shares the script's process group and `kill -INT -$APK` kills the
+script too (the first attempt printed nothing past the signal). `kill -INT $APK` with the positive pid
+is the shape that measures the daemon. `wait` on an interrupted `apk` can also outlive the harness
+budget, so the wait is bounded by a poll loop and what is reported is the machine's state after it.
+
 ### What is left named rather than built
 
 The orphan's **blocks** are freed by `free_blocks_of` when `drain_ready` runs, and `drain_ready` runs
