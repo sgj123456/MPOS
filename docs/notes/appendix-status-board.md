@@ -536,8 +536,16 @@ are not restated in the phase sections above.
         **Named, not fixed:** the virtual consoles (`tty1`..`tty4`) cannot reach the wire because this machine
         has no console multiplexer, so exact parity there needs the `vcmux` port - **closed by §13.16**;
         `hwclock`/`modules` are x86-only services the shared runlevel table still enables here (no
-        `/dev/rtc`, no `/lib/modules`) - **closed by §13.15**; and the install writes no
-        `/etc/hostname`, so the prompt says `localhost`, which still stands. (Its third named gap -
+        `/dev/rtc`, no `/lib/modules`) - **closed by §13.15**; and the install's `/etc/hostname` -
+        **closed by `94eecd9`** (2026-09-22) and corrected here (2026-11-19). That clause read "the
+        install writes no `/etc/hostname`, so the prompt says `localhost`, which still stands", which
+        had already stopped being true when it was written: `xtask/src/rootfs.rs:552`'s
+        `write_shared_config` writes `etc/hostname` and `etc/hosts` from `system.hostname`, is called
+        by `write_system_config` (`xtask/src/rootfs.rs:349`) on both machines and both build paths, and
+        is pinned twice - `xtask/src/rootfs.rs:2880` (`"mpos\n"`, "so is the name - without it the
+        prompt says localhost") and `:2901` (a configured `probe\n`). The reading offered here is the
+        measured one: `assets/configs/rootfs.toml:198` is `system.hostname = "mpos"`, and the guest's
+        own prompt reads `mpos:~#`. (Its third named gap -
         `syslog` unable to start - was **not** a filesystem fact at all and is fixed by 13.13: the kernel's
         `open(2)` flag numbers were x86_64's, so arm64's `O_LARGEFILE` was read as `O_NOFOLLOW`.)
   - [x] 13.13 `open(2)`'s flag **numbers** are the machine's: arm64's `asm/fcntl.h`
@@ -1036,11 +1044,31 @@ are not restated in the phase sections above.
         `grids_live()` still decides whether the kernel's log goes to the screen, so a boot whose
         console list names the wire alone is unaffected (which is why the verdict and Alpine boots
         read identically before and after).
-        **Named, not fixed.** The second machine has no `/dev/dri/card0` and no `/sys/class/drm`: both
-        hang off a *PCI function*, which only the first machine has, and `sysfs`'s `build_drm` finds
-        its card through that mark. The card itself is the same device - `t-drm`'s subject - so this
-        is a statement about the bus and the sysfs tree, not about the display. The DRM device node
-        is the next class's problem if it is one at all.
+        **This entry's own "named, not fixed" was stale, and is corrected here (2026-11-19).** It
+        read: "The second machine has no `/dev/dri/card0` and no `/sys/class/drm`: both hang off a
+        *PCI function*, which only the first machine has, and `sysfs`'s `build_drm` finds its card
+        through that mark." Both halves had stopped being true twice over. The node pair was ungated
+        in `fa46174` (2026-10-09) - `src/drivers/devices.rs` says so in its own comment: "The gate
+        this block used to carry was `target_arch = "x86_64"`, written when the second machine had no
+        GPU at all; the port brought its card up (and `render::spawn` has published it since) without
+        the node following" - and `build_drm` grew the `virtual/virtio-gpu` stand-in for a machine
+        whose bus names no display function in `d17dcac` (2026-10-13), one day after this paragraph
+        was last touched.
+        **Measured on both machines, `t-sysfs-drm`** (new: this claim had no pin at all, which is how
+        it stayed wrong). The aarch64 arm is green (`pass=338 fail=0`, the lane carrying it ending
+        `=== SUMMARY pass=70 fail=0`), and the x86_64 guest was measured by running the same binary
+        from `/` in a boot of its own (`PROBE_RC=0`, `PASS`). What both answer:
+        `/sys/class/drm` is a readable directory holding `card0`; `card0/dev` is `226:0`; `card0/uevent`
+        is the four lines a DRM minor has (`MAJOR`/`MINOR`/`DEVNAME=dri/card0`/`DEVTYPE=drm_minor`) with
+        none of the three netlink-only words; the class entry is a symlink into `/sys/devices`; and
+        `/dev/dri/card0`'s `st_rdev` is the same `226:0` the class entry named - so the two doors a
+        compositor consults agree. The one real difference is where the card **hangs**, and it is
+        noted rather than claimed because each is honest: the first machine's runs through a PCI
+        function (`../../devices/pci0000:00/0000:00:0N.0/drm/card0` - the function number is the QEMU
+        wiring's, measured `05.0` in the sweep and `03.0` in a standalone `img-command-boot-2d.sh`
+        boot, which is exactly why it is not asserted) and the second's through the
+        `virtual/virtio-gpu` stand-in (its bus names no display function, and inventing one "would be
+        a claim about a bus nothing found").
         Measured after: `boot-aarch64` exit 0 with `virtio-gpu: 1280x800, 4000 KiB at /dev/fb0` (the
         host's own preferred mode, followed rather than assumed) and `M8_GPU_OK`, no `EXCEPTION`;
         aarch64 sweep `pass=27 fail=0` exit 0; `alpine-aarch64` exit 0 at `mpos login:` carrying the
@@ -1445,10 +1473,18 @@ are not restated in the phase sections above.
         `abi::reboot_reads_its_words_as_linux_narrows_them` pins the narrowing itself, with the
         extension asserted to be *real* for the two words that have it, so the test cannot pass
         against a kernel that narrows nothing.
-        **Named, not fixed:** the handler does not ask who is calling. Linux requires `CAP_SYS_BOOT`
-        and answers `EPERM` to an unprivileged caller; this kernel answers `0` to anyone, on both
-        machines. That is a capability check this kernel does not model, it is older than this entry,
-        and the pin says so in its own header rather than asserting the divergence.
+        **This entry's own "named, not fixed" was stale, and is corrected here (2026-11-19).** It
+        read: "the handler does not ask who is calling. Linux requires `CAP_SYS_BOOT` and answers
+        `EPERM` to an unprivileged caller; this kernel answers `0` to anyone, on both machines." The
+        gate landed in `91839f7` (2026-10-17, *a capability is held in a namespace, so four gates ask
+        the initial one*) - `src/syscall/linux/proc.rs:3759` is
+        `if !crate::sched::current_credentials().capable(crate::cred::CAP_SYS_BOOT) { return err::EPERM; }`,
+        with the namespace rule and Linux's argument order written beside it. This paragraph was last
+        touched in `42329a1` (2026-10-12), **five days before** the fix, so it described a kernel that
+        no longer existed; the trap AGENTS.md §5 names as "a recorded measurement is about the machine
+        that made it". `t-reboot-libc`'s own header had already been corrected at the time ("this
+        header used to say the kernel asked nobody, which stopped being true when the gate landed"),
+        and its namespace claim - `CAD_OFF inside a user namespace is EPERM` - is the pin.
         Measured after: aarch64 sweep `pass=27 fail=0` exit 0 (`t-reboot-libc` staged and passing, was
         26); x86 gate `pass=157 fail=0 (157 built)` exit 33; host 512; depgraph 8/8 mutual pairs
         within the ratchet; fmt clean; clippy 0 errors on `x86_64-unknown-none` and
