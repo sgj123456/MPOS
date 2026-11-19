@@ -4096,3 +4096,24 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   from any other nonzero word (Linux's own shape); and the `.cstat_size` argument
   a served implementation would have to honour is part of the prerequisite.
   (§6.199, item 320)
+- **A live mapping keeps its inode number, so a lazily-read page survives `unlink`** (item 321,
+  §6.200). The user's report: `apk upgrade` in the guest, `Ctrl+C` while `libcrypto3` was being
+  replaced, and `apk` died with `error 14` — an instruction fetch from a page of
+  `/usr/lib/libcrypto.so.3` that had **never been brought in**, with both its neighbours mapped.
+  §6.72 had closed the descriptor half of §6.71a (a handle names an incarnation, a recycled number
+  answers `ESTALE`); the mapping half was never closed, because a mapping also outlives its name and
+  asks for its pages long after `mmap` returned. Three probes
+  (`build/scratch/stalemap/{t,touch,norecycle}.c`) pinned the two conditions exactly: the page must
+  be **not yet resident** *and* the number **recycled** — either alone is fine. The fix is a pin the
+  mapping holds: `Inode::pin_mapping`/`unpin_mapping` (defaulted to nothing, taken by `FilePages::new`
+  and released in its `Drop`, so a `fork` shares one claim), and `Core` gained `pinned`/`orphaned`/
+  `ready` — `unlink` at zero links marks a pinned number orphaned instead of freeing it, and
+  `unpin_mapping` only queues it (`Drop` runs inside the task table's critical section, where parking
+  is a stopped machine, §6.181); `drain_ready` frees the queue from task context only
+  (`alloc_inode`, `unlink`). Pins: `a_mapping_keeps_its_number_out_of_the_allocator_until_it_goes`
+  (counterfactual reddens exactly it, 831 of 832) plus the cost claim
+  `an_unmapped_file_still_frees_its_number_at_unlink`, and the guest probe that failed before
+  (`FAIL: untouched page faulted with signal 11`, `PROBE_RC=1`) now passes
+  (`ok: untouched page still readable (0x5a)`, `PROBE_RC=0`). **Named**: an orphan's blocks are freed
+  only when something next allocates or unlinks, so a mapping that lives to the end of the mount keeps
+  them — Linux's orphan list behaves the same, minus its periodic `ext4_orphan_cleanup` at mount.

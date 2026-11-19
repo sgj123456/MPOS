@@ -18847,3 +18847,97 @@ rule as the trio beside it: a gap gets a name **and** a pin.
 3. **The `.cstat_size` argument** the kernel takes on newer versions (so fields can
    be added) is not something this refusal has to handle; a served implementation
    would have to, and that is part of the prerequisite.
+
+## §6.200 a live mapping keeps its inode number, so a lazily-read page survives `unlink` (item 321, LANDED 2026-11-19)
+
+§6.71a named the hole and §6.72 closed the half that a **descriptor** needs: a handle names an
+incarnation, and a recycled number makes the old handle answer `ESTALE`. The other half was never
+closed, because nothing in a host test could reach it: a **mapping** also outlives its name, and it
+asks the file for pages one at a time, long after `mmap` returned.
+
+### The reported failure
+
+The user ran `apk upgrade` in the guest and pressed `Ctrl+C` while it was replacing `libcrypto3`:
+
+```
+apk[732]: segfault at 7ebdc30229b2 ip 00007ebdc30229b2 sp 000000003fd271d8 error 14 in /usr/lib/libcrypto.so.3[8c9b2,7ebdc2f96000+2d0000]
+PFDIAG page=0x7ebdc3022000 NOT MAPPED task=12 rip=0x7ebdc30229b2 mapped=[0x7ebdc3021000..0x7ebdc3023000) bytes=[] (empty: the page holding rip is the absent one)
+PFDIAG vma=0xd (r-x) kind=object(private) - the page is inside a mapping, so nothing brought it in
+PFDIAG fault_in=vma[/usr/lib/libcrypto.so.3] 0x7ebdc2f96000..0x7ebdc3266000 r-xu kind=object(private)
+```
+
+`error 14` is `0x14`: not-present, instruction fetch. The faulting page had **never been brought in**
+— `mapped=[…218000..…21a000)` says both its neighbours were — and the file it would have been read
+from was the package `apk` was in the middle of replacing.
+
+### The mechanism, measured in three probes
+
+`build/scratch/stalemap/` holds the three programs, each built twice (`gcc -static` for the Linux
+reference, `musl-gcc -static` for the guest):
+
+| probe | what it does | Linux `/tmp` | MPOS tmpfs | MPOS ext4 |
+|---|---|---|---|---|
+| `t.c` | mmap 8 pages, touch page 0, `unlink`, 400 files to recycle the number | PASS | PASS | **FAIL (SIGSEGV)** |
+| `touch.c` | the same, but all 8 pages touched before the `unlink` | PASS | — | PASS |
+| `norecycle.c` | `t.c` without the 400 files | PASS | — | PASS |
+
+So the two conditions are exact, and neither alone is enough: the page must be **not yet resident**
+and the number must be **recycled**. Unlink alone leaves the bytes readable (that is §6.71a's
+measured behaviour); a resident page survives the recycle (nothing asks the filesystem for it again).
+The failing sequence is the intersection, which is precisely what a lazily-populated private mapping
+of an ext4 file is.
+
+The error path: `FilePages::frame_at` (`src/sched/runtime/child_mm.rs`) reads the page from the inode
+and turns **every** error into `None`; `claim_object_page` and `populate_in` turn `None` into
+`FaultAnswer::Refused`, which the page-fault path answers with the fault's own signal. `Ext4Ino::data`
+answers `ESTALE` because `alloc_inode` bumped the generation (`src/vfs/ext4/alloc.rs:258`), exactly as
+§6.72 designed it to. Every piece was doing its documented job; the design simply never said that a
+mapping is a reference.
+
+### The fix: a pin the mapping holds, and an orphan list underneath it
+
+Linux answers this with the orphan list: the number and the blocks stay allocated while anything still
+refers to the inode. Two halves are needed here, and the split is forced by where the release runs.
+
+- **`Inode::pin_mapping` / `Inode::unpin_mapping`** (`src/vfs/mod.rs`, defaulted to nothing) is the
+  claim. `FilePages::new` takes it and `Drop for FilePages` gives it back. `fork` copies the VMA table
+  and shares the `Arc<dyn MappedObject>`, so five processes mapping one file pin it once and release
+  it once — which is why the counter lives on the object and not on the VMA.
+- **`Core` gained `pinned: BTreeMap<u32, u32>`, `orphaned: BTreeSet<u32>` and `ready: BTreeSet<u32>`**
+  (`src/vfs/ext4/mod.rs`). `unlink` at zero links now asks `is_pinned`: a pinned number is
+  `mark_orphaned` (header written, blocks kept, bitmap bit untouched — an orphan) instead of
+  `free_inode`.
+- **`unpin_mapping` must not block.** It runs in `Drop`, on a process exit, inside the task table's
+  critical section, where parking is a stopped machine (§6.181). So it does no I/O: it decrements, and
+  when the count reaches zero on an orphaned number it moves the number to `ready`. `drain_ready`
+  frees those numbers and is called from **task context only** — `alloc_inode` and `unlink`, both of
+  which already do block I/O. Both are needed: a program that unmaps and unlinks and never creates
+  anything would otherwise leave the number allocated for the life of the mount.
+
+`FilePages` keeps the blocks alive for the pages it may still be asked for, and the generation never
+moves while it does, so a not-yet-resident page reads the bytes it always would have.
+
+### Pins
+
+Host tests in `vfs::ext4::tests`:
+
+- `a_mapping_keeps_its_number_out_of_the_allocator_until_it_goes` — pin a file, unlink it, read it
+  (the bytes are still there), create 8 fillers and assert **none** gets the held number, then unpin
+  and assert the next create **does**. Counterfactual: replacing the `is_pinned` arm with
+  `free_inode(child)` reddens this one claim only (`left: 11, right: 11`) and leaves the neighbours
+  green — 831 of 832.
+- `an_unmapped_file_still_frees_its_number_at_unlink` — the cost the fix must not have: an ordinary
+  unlink with no mapping still returns its number to the allocator.
+
+Guest pin: the same `t.c` shape, run against the installed image's own ext4 root. Before the fix it
+printed `FAIL: untouched page faulted with signal 11` and `PROBE_RC=1`; after it,
+`ok: untouched page still readable (0x5a)` and `PROBE_RC=0`.
+
+### What is left named rather than built
+
+The orphan's **blocks** are freed by `free_blocks_of` when `drain_ready` runs, and `drain_ready` runs
+only from `alloc_inode`/`unlink`. A mapping that lives to the end of the mount (an `exec`'d `.so`
+kept open for the whole boot) therefore keeps its number and blocks allocated for that long — which is
+what Linux's orphan list does too, minus Linux's periodic `ext4_orphan_cleanup` at mount. A volume
+unmounted while an orphan is still on it is refused by the existing checksum path rather than repaired;
+there is no `e2fsck` in the guest to care.

@@ -1075,6 +1075,43 @@ pub trait Inode: Send + Sync + core::any::Any {
         false
     }
 
+    /// Keep this inode's number and blocks allocated while a mapping of it is
+    /// alive, which is Linux's orphan list seen from the mapping's side.
+    ///
+    /// The pairing is [`Self::pin_mapping`] / [`Self::unpin_mapping`], and the
+    /// object that keeps them equal is the mapping itself: `FilePages` calls
+    /// this when it is built and the counterpart when it is dropped, and
+    /// because a `fork` clones the *projection* and not the object, one
+    /// mapping shared by five processes still pins once and unpins once.
+    ///
+    /// What it buys is the second half of `mmap`'s promise. A private mapping
+    /// is filled a page at a time, so it may ask its file for a page long
+    /// after `mmap` returned - and if the file was unlinked in the meantime
+    /// and its number handed to somebody else, that request must still be
+    /// answered from *the bytes that were mapped*, not refused and not
+    /// answered about the new tenant. Measured: a page never touched before
+    /// its file was unlinked and its number recycled faults with `SIGSEGV` on
+    /// this kernel and reads its original byte on Linux
+    /// (`docs/notes/06-process-management.md`, §6.200).
+    ///
+    /// Default: nothing to hold. Every node whose bytes this kernel reads by
+    /// number already keeps them (a `memfd`, a tmpfs file, a device buffer),
+    /// so the filesystem that recycles numbers is the one that overrides this.
+    fn pin_mapping(&self) {}
+
+    /// Release the claim [`Self::pin_mapping`] took. Called once per pin, from
+    /// the mapping's `Drop`.
+    ///
+    /// # This must not block
+    ///
+    /// It runs in `Drop`, and one of the paths that drops a mapping is a
+    /// process exit, inside the task table's critical section - where a park
+    /// is the machine stopped (`schedule` asserts no closure is live when a
+    /// switch is asked for, §6.181). So an implementation may only do memory
+    /// work here: record that the number is free, and let the next operation
+    /// that runs in task context do the I/O.
+    fn unpin_mapping(&self) {}
+
     /// Whether a mapping of this node is **anonymous memory** rather than
     /// bytes read out of it - the one character device whose `mmap` Linux
     /// serves, `/dev/zero`.

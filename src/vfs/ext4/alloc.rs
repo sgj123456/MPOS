@@ -226,6 +226,11 @@ impl Core {
     }
 
     pub(crate) fn alloc_inode(&self) -> VfsResult<u32> {
+        // Orphaned numbers whose last mapping has gone are freed here, because
+        // this is task context and releasing them needs block I/O: the path
+        // that *notices* a mapping went is `Drop`, which may run inside a
+        // process exit under the task table's lock (`Core::pinned`).
+        self.drain_ready();
         let per_group = self.sb.inodes_per_group as u64;
         for g in 0..self.groups {
             let group = self.group(g);

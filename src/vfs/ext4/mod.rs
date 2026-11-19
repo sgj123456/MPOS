@@ -304,6 +304,30 @@ struct Core {
     /// handle that outlived its name is refused instead of answering about its
     /// replacement.
     generations: Mutex<RefCell<BTreeMap<u32, u32>>>,
+    /// How many live mappings of each number exist, and which of those
+    /// numbers have lost their last name while still being mapped.
+    ///
+    /// This is the orphan list, reduced to what a mapping needs. Linux keeps
+    /// an unlinked-but-open inode's table entry and blocks until the last
+    /// reference goes; this driver reads a mapping the same way a descriptor
+    /// does, so it has to keep the same promise, and `unlink` alone cannot
+    /// know whether it may: a private file mapping is filled a page at a time,
+    /// so it asks for pages long after `mmap` returned. Freeing the number at
+    /// `unlink` let the next `create` take it, and a page the mapping had
+    /// never touched then answered `ESTALE` from the incarnation check -
+    /// `SIGSEGV` where Linux serves the mapped bytes
+    /// (`docs/notes/06-process-management.md` §6.200).
+    ///
+    /// `pinned` counts the mappings; `orphaned` is the subset whose link count
+    /// reached zero while that count was not. `ready` is the hand-off between
+    /// the two contexts that cannot be one: releasing a mapping happens in
+    /// `Drop`, which may run inside a process exit under the task table's own
+    /// critical section and therefore must not do block I/O, so it only
+    /// records. The next allocator call - which is in task context by
+    /// construction - drains `ready` and does the freeing.
+    pinned: Mutex<RefCell<BTreeMap<u32, u32>>>,
+    orphaned: Mutex<RefCell<alloc::collections::BTreeSet<u32>>>,
+    ready: Mutex<RefCell<alloc::collections::BTreeSet<u32>>>,
     /// Whether this filesystem was mounted read-only. It lives here, on the
     /// one piece of state every inode of the mount shares, because "read-only"
     /// is a property of the mount and not of a file - and because it has to be
@@ -351,6 +375,87 @@ impl Core {
     fn generation_of_locked(&self, cs: critical_section::CriticalSection, ino: u32) -> u32 {
         let mut gens = self.generations.borrow(cs).borrow_mut();
         *gens.entry(ino).or_insert(0)
+    }
+
+    /// One more mapping of `ino` is alive; from now on `unlink` may not free
+    /// the number.
+    fn pin_number(&self, ino: u32) {
+        critical_section::with(|cs| {
+            let mut pinned = self.pinned.borrow(cs).borrow_mut();
+            *pinned.entry(ino).or_insert(0) += 1;
+        });
+    }
+
+    /// One mapping of `ino` went away. If no name was left and this was the
+    /// last mapping, the number joins the ready set and the next allocator
+    /// call frees it.
+    ///
+    /// Memory only, for the reason [`crate::vfs::Inode::unpin_mapping`] gives.
+    fn unpin_number(&self, ino: u32) {
+        critical_section::with(|cs| {
+            let last = {
+                let mut pinned = self.pinned.borrow(cs).borrow_mut();
+                match pinned.get_mut(&ino) {
+                    Some(count) => {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            pinned.remove(&ino);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    // An unpin without a pin is a defect in the caller, not a
+                    // reason to free a number that somebody may still be
+                    // reading: the conservative answer is to do nothing.
+                    None => false,
+                }
+            };
+            if !last {
+                return;
+            }
+            let orphaned = self.orphaned.borrow(cs).borrow_mut();
+            let was_orphaned = orphaned.contains(&ino);
+            drop(orphaned);
+            if was_orphaned {
+                self.orphaned.borrow(cs).borrow_mut().remove(&ino);
+                self.ready.borrow(cs).borrow_mut().insert(ino);
+            }
+        });
+    }
+
+    /// Free every number whose last mapping went while its last name was
+    /// already gone.
+    ///
+    /// Called from the allocator, which is task context, so the block I/O this
+    /// needs is legal here in a way it never was in `Drop`. Returns nothing:
+    /// a caller that is about to allocate has no use for the list, and one
+    /// that is not will simply try again next time.
+    pub(crate) fn drain_ready(&self) {
+        let pending: Vec<u32> = critical_section::with(|cs| {
+            let mut ready = self.ready.borrow(cs).borrow_mut();
+            if ready.is_empty() {
+                return Vec::new();
+            }
+            core::mem::take(&mut *ready).into_iter().collect()
+        });
+        for ino in pending {
+            self.free_inode(ino);
+        }
+    }
+
+    /// Whether a mapping of `ino` still exists, which `unlink` asks before it
+    /// frees.
+    fn is_pinned(&self, ino: u32) -> bool {
+        critical_section::with(|cs| self.pinned.borrow(cs).borrow().contains_key(&ino))
+    }
+
+    /// Note that `ino` has lost its last name while it is still pinned, so the
+    /// free waits for the mapping.
+    fn mark_orphaned(&self, ino: u32) {
+        critical_section::with(|cs| {
+            self.orphaned.borrow(cs).borrow_mut().insert(ino);
+        });
     }
 
     /// Start a new incarnation of `ino`: called where an inode number is
@@ -452,6 +557,9 @@ impl Core {
             cache: Mutex::new(RefCell::new(Cache::new())),
             inodes: Mutex::new(RefCell::new(BTreeMap::new())),
             generations: Mutex::new(RefCell::new(BTreeMap::new())),
+            pinned: Mutex::new(RefCell::new(BTreeMap::new())),
+            orphaned: Mutex::new(RefCell::new(alloc::collections::BTreeSet::new())),
+            ready: Mutex::new(RefCell::new(alloc::collections::BTreeSet::new())),
         };
         // Checksummed volumes are verified at mount, the way the kernel's
         // initial-group-descriptor check is: a descriptor table whose own
@@ -1323,6 +1431,27 @@ impl Inode for Ext4Ino {
         self.ino as u64
     }
 
+    /// Keep this number's table entry and blocks until the mapping goes.
+    ///
+    /// See [`crate::vfs::Inode::pin_mapping`] for the promise and
+    /// [`Core::pinned`] for the bookkeeping. Its whole job here is the count:
+    /// `unlink` asks whether anything is still mapping the file, and this is
+    /// the answer it gets.
+    fn pin_mapping(&self) {
+        self.fs.pin_number(self.ino);
+    }
+
+    /// Release the count [`Self::pin_mapping`] took, and - if the last name
+    /// went while it was held - mark the number ready to be freed.
+    ///
+    /// This runs in `Drop`, which may be a process exit inside the task
+    /// table's critical section, so it only touches memory: the bits and the
+    /// block pointers stay on disk until [`Core::drain_ready`] frees them from
+    /// a task-context allocator call.
+    fn unpin_mapping(&self) {
+        self.fs.unpin_number(self.ino);
+    }
+
     fn mode(&self) -> u32 {
         (self.data_or_empty().mode as u32) & 0o7777
     }
@@ -1558,6 +1687,11 @@ impl Inode for Ext4Ino {
     fn unlink(&self, name: &str) -> VfsResult<()> {
         self.fs.writable()?;
         self.require_dir()?;
+        // Numbers whose last mapping went since the last call are freed here as
+        // well as in the allocator: this is task context too, and a program
+        // that unmaps and unlinks without ever creating anything would
+        // otherwise leave a number allocated for no reason.
+        self.fs.drain_ready();
         let mut dir = self.data()?;
         // Looked up before anything is touched, so a refusal leaves the
         // directory exactly as it was.
@@ -1596,7 +1730,19 @@ impl Inode for Ext4Ino {
             // section's subject (`alloc_inode` bumps the generation, and a
             // handle from before then answers `ESTALE`).
             self.fs.write_inode(child, &data);
-            self.fs.free_inode(child);
+            // A number a live mapping still reads through may not be handed
+            // to the next `create`: the mapping is filled a page at a time, so
+            // it will ask this file for pages long after this returns, and a
+            // recycled number answers `ESTALE` from the incarnation check -
+            // `SIGSEGV` on a page Linux serves (see `Core::pinned`). The
+            // blocks stay where they are for the same reason, and the number
+            // leaves the bitmap when the last mapping goes and the allocator
+            // drains the list.
+            if self.fs.is_pinned(child) {
+                self.fs.mark_orphaned(child);
+            } else {
+                self.fs.free_inode(child);
+            }
         } else {
             self.fs.write_inode(child, &data);
         }
@@ -2428,6 +2574,93 @@ mod tests {
     #[test]
     fn mount_rejects_bytes_that_are_not_ext2() {
         assert!(Ext4Fs::mount(Arc::new(MemDev::new(128))).is_err());
+    }
+
+    /// A file that is still being mapped may not have its number handed to
+    /// the next `create`, because a private mapping reads its pages one at a
+    /// time and will ask for pages after `mmap` returned.
+    ///
+    /// This is the host half of §6.200. The measured failure it prevents, in
+    /// the guest: a mapping of an ext4 file whose untouched page is read after
+    /// its last name went and its number was recycled answers `ESTALE` from
+    /// the incarnation check, which `FilePages` can only turn into a refused
+    /// fault - `SIGSEGV` where Linux serves the mapped bytes. That is how
+    /// `apk upgrade` died in the middle of a package, on a `libcrypto` page it
+    /// had never touched, when `Ctrl+C` made it read one more.
+    ///
+    /// Two claims, and the second is the one that would go wrong if the pin
+    /// merely *delayed* the recycle instead of suppressing it: the mapping
+    /// either keeps the number or it does not, and a number that is still
+    /// allocated must not come back to a different name.
+    #[test]
+    fn a_mapping_keeps_its_number_out_of_the_allocator_until_it_goes() {
+        let fs = Arc::new(mounted(Arc::new(format())));
+        let root = fs.root();
+        let file = root.create("mapped", NodeKind::File, None).expect("create");
+        file.write_at(0, b"original bytes").expect("write");
+        let held = file.number();
+
+        // What `mmap` of this file does: a claim on the number that outlives
+        // any one page read.
+        file.pin_mapping();
+        root.unlink("mapped").expect("unlink");
+        assert!(
+            file.name_is_gone(),
+            "the name is gone while the mapping is not"
+        );
+
+        // The mapping still answers, and the allocator may not reuse the
+        // number: every `create` has to find another one.
+        let mut buf = [0u8; 14];
+        assert_eq!(file.read_at(0, &mut buf).expect("read"), 14);
+        assert_eq!(&buf, b"original bytes");
+
+        let mut others = Vec::new();
+        for i in 0..8 {
+            let name = alloc::format!("filler-{i}");
+            let made = root.create(&name, NodeKind::File, None).expect("create");
+            assert_ne!(
+                made.number(),
+                held,
+                "the allocator handed out a number a live mapping still reads"
+            );
+            others.push(made);
+        }
+
+        // The mapping going is what puts the number back: the next create
+        // after it may take it, and until then nothing else changed.
+        file.unpin_mapping();
+        let after = root.create("after", NodeKind::File, None).expect("create");
+        assert_eq!(
+            after.number(),
+            held,
+            "the number came back once the mapping went"
+        );
+    }
+
+    /// A number that was never mapped is still freed at `unlink`, which is the
+    /// behaviour the pin must not have cost.
+    #[test]
+    fn an_unmapped_file_still_frees_its_number_at_unlink() {
+        let fs = Arc::new(mounted(Arc::new(format())));
+        let root = fs.root();
+        let first = root.create("one", NodeKind::File, None).expect("create");
+        let number = first.number();
+        root.unlink("one").expect("unlink");
+
+        let mut reused = false;
+        for i in 0..8 {
+            let name = alloc::format!("probe-{i}");
+            let made = root.create(&name, NodeKind::File, None).expect("create");
+            if made.number() == number {
+                reused = true;
+                break;
+            }
+        }
+        assert!(
+            reused,
+            "an unmapped number was not returned to the allocator"
+        );
     }
 
     /// Two superblock words say where the format's own bookkeeping starts, and
