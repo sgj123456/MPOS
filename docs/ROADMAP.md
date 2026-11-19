@@ -1448,7 +1448,21 @@ failure is now a *hang* rather than a crash.
 decimal 14). The `PFDIAG` line saying `P=1` is taken *after* `resolve_anon_fault`
 has already resolved the frame (§3l). So the fault is a demand-paging miss on an
 executable's text page - this kernel's own path, not a library misbehaving and
-not a syscall gap - which is item 3's question restated, and still open.
+not a syscall gap - which is item 3's question restated.
+
+**And that demand-paging miss is now FIXED** (§4ai): it was a cooperative race,
+not a single faulty reader. `claim_object_page` calls `frame_at`, which parks on
+block I/O (§10.5), *outside* the table borrow; a second task faulting the same
+page mapped it first, and the loser's `adopt_claimed` treated `try_map`'s
+`PageTaken` as `FaultAnswer::Refused` and killed it. A diagnostic counter
+measured it live — `ADOPT-RACE page=0x7eb918c66000 frame=0x3fa79000 task=TaskId(17)`
+followed by `inotify_reader[714]: segfault … error 14 in /usr/lib/libdbus-1.so.3`
+with `PFDIAG` showing the page present at a *different* frame. `finish_adopt`
+now frees the redundant claimed frame and answers `Resolved` (Linux's
+`VM_FAULT_NOPAGE`), pinned by `taken_page_returns_claimed_frame` in the sched
+suite, whose counterfactual reddens exactly that case. The verbose DOM
+measurement has not been re-run since — whether the browser now completes
+`--dump-dom` remains unmeasured.
 
 **A second instance of the same defect, found by the pin - and FIXED** (§4aa):
 the pin's own first control failed, because **tmpfs directories answered

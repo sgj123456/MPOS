@@ -68,8 +68,25 @@ pub const SUITE: Suite = Suite {
             name: "refused_load_returns_frames",
             run: refused_load_returns_frames_case,
         },
+        Case {
+            name: "taken_page_returns_claimed_frame",
+            run: taken_page_returns_claimed_frame_case,
+        },
     ],
 };
+
+/// A fault whose page another task installed is resolved, and its redundant
+/// frame returned.
+///
+/// The decision lives in `child_mm`, so this case only reports the verdict the
+/// module's own test door reaches (`adopt_claimed`'s `PageTaken` half). The
+/// counterfactual is answering `Refused` there: the case's first claim goes red
+/// while its neighbours stay green (`docs/notes/` §4ai).
+fn taken_page_returns_claimed_frame_case(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    super::runtime::taken_page_returns_claimed_frame()?;
+    println!("a page taken by another task resolved the fault and returned the frame");
+    Ok(())
+}
 
 /// A load refused part-way gives back every frame it took.
 ///

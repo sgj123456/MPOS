@@ -3339,6 +3339,79 @@ loader / `TEXTREL` question rather than an ABI gap, and the browser hangs withou
 ever writing a DOM. **Whether a DOM would ever be produced remains unmeasured**,
 now on a machine with three times the frame headroom and no kernel panic at all.
 
+## 4ai. FIXED: two tasks faulting one file page killed the loser
+
+§4ab corrected §3a's `error 14` to `0x14` = `P=0, I/D=1` — an instruction fetch
+from a not-present page — but left the mechanism open. This section closes it.
+The instrument is `build/imgcmd/domverbose.sh`: one `--dump-dom about:blank` with
+`--enable-logging=stderr --v=1`, sampled at t=120 s and t=300 s, on the current
+kernel (rebuilt into `build/imgcmd/disk-chromium.img`; the installed image had
+been stale by several commits). The browser was **alive** — six processes at
+both samples — with `dom=0` bytes and `stderr=13493` bytes frozen after t=120,
+no `CHECK` and no `FATAL`. So this is a hang of the browser proper, not the
+main-process crash §3j/§3k saw, and not the heap panic §4ag named.
+
+The one fault carries the whole story:
+
+```
+VideoCaptureThr[716]: segfault at 7e45985e00e5 ip 00007e45985e00e5 ... error 14 in /usr/lib/libfontconfig.so.1[180e5,...]
+```
+
+The eight bytes at the faulting ip are `ff 25 7d 7d 02 00` — a PLT stub's
+`jmp *GOT`. `PFDIAG` then read the page as `pte=0x40272025 P=1 W=0 U=1 B9=0
+phys=0x40272000`, `vma=0xd (r-xu) kind=object(private)`: the fault was `P=0`,
+yet the page was **present by the time the diagnostic ran**, mapped to a
+*different* physical frame. That contradiction is the symptom of a cooperative
+race, not a bad PTE:
+
+1. Task A faults the page. `claim_object_page` (`src/sched/runtime/child_mm.rs:467`)
+   allocates a frame and calls `MappedObject::frame_at` **outside** the table
+   borrow, because reading the file page can park on block I/O (§10.5).
+2. A parks on the cache miss. Task B faults the *same* page, claims its own
+   frame, and wins `space.try_map`.
+3. A resumes. Its `adopt_claimed` (`child_mm.rs:499`) calls `try_map` again,
+   gets `Err(PageTaken)` (`arch/src/arch/x86_64/paging.rs:347`), freed its frame
+   and — the defect — answered `FaultAnswer::Refused`. The tracee died of a
+   `SIGSEGV` on a page that was, at that instant, correctly mapped.
+
+Linux's second caller gets `VM_FAULT_NOPAGE` and returns to the faulting
+instruction. A diagnostic counter in `adopt_claimed`'s `Err(_)` arm, booted into
+`build/imgcmd/disk-race.img` with `build/imgcmd/raceprobe.sh`, measured it
+directly:
+
+```
+ADOPT-RACE page=0x7eb918c66000 frame=0x3fa79000 task=TaskId(17)
+inotify_reader[714]: segfault at 7eb918c6619b ... error 14 in /usr/lib/libdbus-1.so.3[1119b,7eb918c55000+25000]
+PFDIAG page=0x7eb918c66000 pte=0x3fa78025 P=1 W=0 U=1 ... phys=0x3fa78000
+```
+
+Task 17 claimed frame `0x3fa79000` and parked; another task mapped the page with
+frame `0x3fa78000` (the one `PFDIAG` saw); the loser's `try_map` returned
+`PageTaken`, and it died. This is not CPU concurrency — `machine.toml` has
+`cpus = 1` — it is the park in `frame_at` handing the core to a second task.
+
+**FIX.** `adopt_claimed` now funnels the post-`try_map` decision through
+`finish_adopt(mm, mapped, frame)`: on `mapped = false` (the `PageTaken` arm) it
+frees the redundant claimed frame and answers `FaultAnswer::Resolved` — the
+winner's frame is in the tables and its owner called `mm.own`, so there is no
+second owner and the fault is already satisfied. `claim_object_page` requires
+`vma.permits(write)` (the `USER` bit) before a page can be claimed, so a
+`PROT_NONE` mapping never reaches `adopt_claimed`: treating "taken" as
+"resolved" cannot hide a genuine refusal.
+
+**PIN.** `taken_page_returns_claimed_frame` (`src/sched/runtime/child_mm.rs`,
+a `#[cfg(feature = "selftest")]` door called from `src/sched/kunit.rs`) drives
+`finish_adopt(&mm, false, frame)` directly — the uniprocessor race cannot be
+scheduled deterministically, but its decision can. It asserts both that the
+answer is `Resolved` and that the claimed frame went back to the allocator
+(baseline read after fixture construction, so heap growth cannot confound the
+count). Counterfactual: restoring the old `Refused` answer reddens exactly
+`mpos-kunit: sched.taken_page_returns_claimed_frame FAILED: a page another task
+installed was reported as a refused fault: Refused` while its neighbours stay
+green. The verbose DOM measurement has **not** been re-run since the fix, so
+whether the browser now produces a DOM remains unmeasured; what is measured is
+that the fault that killed `inotify_reader` was this race and it is closed.
+
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
 Not reached in this run because the process died before the browser proper started,
