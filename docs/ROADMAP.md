@@ -1465,7 +1465,12 @@ completes `--dump-dom`**: the same verbose instrument that gave `dom=0` and a
 frozen stderr before the fix now reports `rc=0`, **zero segfaults**, and a
 40-byte DOM (the empty serialized document), with 907560 bytes of ordinary
 Chromium histogram output through `WebUI.ShownUrl` — a browser that ran the UI
-path to completion. A *populated* page is still unmeasured.
+path to completion. A **populated page with JavaScript** dumps too: a local
+`file://` page's inline script replaced its `<h1>` text, and the serialized DOM
+came back with the script's marker (not the static one) — file I/O, HTML parsing,
+`document.getElementById` and script execution all completed, zero faults,
+`rc=0` (§4ai). A network page, a real GPU/compositor path and a full desktop
+session remain unmeasured (§5).
 
 **A second instance of the same defect, found by the pin - and FIXED** (§4aa):
 the pin's own first control failed, because **tmpfs directories answered

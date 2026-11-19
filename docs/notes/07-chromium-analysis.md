@@ -3441,6 +3441,40 @@ page is still unmeasured; what is measured is that the browser completes
 `--dump-dom about:blank` with a zero exit on this kernel, and the fault that used
 to kill `inotify_reader` is gone.
 
+**A POPULATED PAGE, WITH JAVASCRIPT, NOW DUMPS TOO.** The empty document left
+open whether the *content* path works, so `domcontent2.sh` dumped a local
+`file://` page whose `<h1>` held a static marker `MPOS_DOM_CONTENT_7f3a9c` and
+whose inline script replaced that text with `MPOS_DOM_SCRIPT_2b8e1d`. First run
+(`domcontent.sh`, no sampling) hung to the outer timeout — the same probabilistic
+flake §4ad recorded, not a stable failure — so it was re-run with sampling:
+
+```
+--- sample t=90  elapsed=182s ---  chrome procs: 12  dom: 0    content=0 script=0
+--- sample t=180 elapsed=183s ---  chrome procs: 12  dom: 0    content=0 script=0
+--- sample t=300 elapsed=301s ---  chrome procs: 4   dom: 240  content=0 script=2
+--- sample t=420 elapsed=420s ---  chrome procs: 4   dom: 240  content=0 script=2
+=== rc=0 elapsed=420s dom=240 stderr=4918 ===
+```
+
+The serialized DOM is the whole page:
+
+```html
+<!DOCTYPE html>
+<html><head><title>MPOS DOM Probe</title></head>
+<body><h1 id="probe">MPOS_DOM_SCRIPT_2b8e1d</h1><p>hello from mpos</p>
+<script>document.getElementById('probe').textContent='MPOS_DOM_SCRIPT_2b8e1d';</script>
+</body></html>
+```
+
+The static marker is **absent** and the script marker appears **twice** (the `<h1>`
+plus the literal inside the `<script>` source): the DOM was serialized **after
+the inline JavaScript ran and mutated the tree**. Zero segfaults, zero `error
+14`/`error 7`, `rc=0`. This is not an empty shell — file I/O, HTML parsing,
+`document.getElementById`, and script execution all completed, and the mutated
+DOM was serialized back out. What remains unmeasured is a page that needs the
+network, a real compositor/GPU path, or a full desktop session (§5); the DOM
+content-and-script path itself is now measured working.
+
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
 Not reached in this run because the process died before the browser proper started,
