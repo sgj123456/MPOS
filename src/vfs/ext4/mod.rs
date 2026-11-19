@@ -348,6 +348,38 @@ impl Core {
             if let Some(cached) = inodes.get(&(ino, generation)) {
                 return cached.clone();
             }
+            // A superseded incarnation can never be handed out again: every
+            // read through it is already refused by `data()`'s generation
+            // gate, so the only thing keeping it alive is this map. Dropping
+            // it here is what makes this a **cache** - one live incarnation
+            // per number, bounded by the inode count of the volume - rather
+            // than a log of every incarnation the mount has lived through,
+            // bounded by nothing at all.
+            //
+            // The bound matters on the shape that made it visible: `apk
+            // upgrade` creates, renames and unlinks thousands of files
+            // through one mount, and every reuse of a number is a new
+            // incarnation, so a mount that never forgot one grew by an entry
+            // per file for the machine's whole life (`docs/notes/` §6.202).
+            //
+            // Dropping the entry only drops *the cache's* reference. A caller
+            // still holding the old handle keeps it, and what that caller
+            // reads is the refusal the gate above already answers - which is
+            // exactly the contract `a_recycled_inode_number_refuses_the_old_
+            // handle` pins.
+            // Only this one number's entries are examined, not the whole
+            // map: a mount with fifty thousand inodes would otherwise pay a
+            // scan of all of them on every handle it mints, and the entries
+            // that need forgetting are by construction the keys that share
+            // this `ino`.
+            let stale: alloc::vec::Vec<(u32, u32)> = inodes
+                .range((ino, 0)..=(ino, u32::MAX))
+                .map(|(&key, _)| key)
+                .filter(|&(_, cached_generation)| cached_generation != generation)
+                .collect();
+            for key in stale {
+                inodes.remove(&key);
+            }
             let inode = Arc::new(Ext4Ino {
                 fs: self.clone(),
                 ino,
@@ -375,6 +407,22 @@ impl Core {
     fn generation_of_locked(&self, cs: critical_section::CriticalSection, ino: u32) -> u32 {
         let mut gens = self.generations.borrow(cs).borrow_mut();
         *gens.entry(ino).or_insert(0)
+    }
+
+    /// How many inode handles the mount is caching right now.
+    ///
+    /// Not used by the driver: it exists so a test can ask whether the cache
+    /// is bounded, which is a question about what the mount holds rather than
+    /// about any one read.
+    #[cfg(test)]
+    fn cached_handles(&self) -> usize {
+        critical_section::with(|cs| self.inodes.borrow(cs).borrow().len())
+    }
+
+    /// How many inode numbers the mount is remembering the incarnation of.
+    #[cfg(test)]
+    fn generation_entries(&self) -> usize {
+        critical_section::with(|cs| self.generations.borrow(cs).borrow().len())
     }
 
     /// One more mapping of `ino` is alive; from now on `unlink` may not free
@@ -2635,6 +2683,68 @@ mod tests {
             after.number(),
             held,
             "the number came back once the mapping went"
+        );
+    }
+
+    /// The handle cache holds one live incarnation per inode number, not one
+    /// entry per incarnation the volume has ever lived through.
+    ///
+    /// It used to hold the latter: `Core::handle` keyed on
+    /// `(number, incarnation)`, inserted, and never removed, so a mount that
+    /// had seen many incarnations of many numbers grew by an entry per reuse
+    /// for as long as it was mounted. A package upgrade is the shape that
+    /// makes it matter - `apk` create/write/rename/unlinks thousands of files
+    /// through one mount, and the allocator bumps a number's generation every
+    /// time it hands that number out again - and the growth was monotonic, so
+    /// it was a leak the machine eventually paid for rather than a high-water
+    /// mark it recovered from. Compare the block cache, which is a fixed
+    /// `CACHE_SLOTS` array.
+    ///
+    /// The counterfactual is this test with the eviction removed: `1 -> 21`
+    /// entries over the twenty cycles below.
+    #[test]
+    fn the_handle_cache_does_not_grow_without_a_bound() {
+        let fs = Arc::new(mounted(Arc::new(format())));
+        let root = fs.root();
+
+        // The root's own handle, plus whatever `root()` needed, is the floor.
+        let floor = fs.core.cached_handles();
+        assert!(
+            floor >= 1,
+            "the mount handed out no handle for its own root"
+        );
+
+        // Twenty create/unlink cycles: every `create` mints a fresh
+        // incarnation of a number (the allocator bumps the generation on
+        // reuse), so each cycle adds at least one entry that can never be
+        // answered again - the handle it belongs to is already refused.
+        let mut peak = floor;
+        for i in 0..20 {
+            let name = alloc::format!("churn-{i}");
+            let made = root.create(&name, NodeKind::File, None).expect("create");
+            made.write_at(0, b"x").expect("write");
+            drop(made);
+            root.unlink(&name).expect("unlink");
+            peak = peak.max(fs.core.cached_handles());
+        }
+
+        // A handle cache is a cache, not a log of everything the mount has
+        // ever seen: the entries it keeps must be bounded by something other
+        // than the number of incarnations the volume has lived through.
+        assert!(
+            fs.core.cached_handles() <= 8,
+            "the handle cache grew to {} entries over 20 create/unlink cycles \
+             (started at {floor}, peaked at {peak}): every incarnation is \
+             retained for the mount's life, so a package upgrade leaks until \
+             the machine runs out (`docs/notes/` \u{a7}6.202)",
+            fs.core.cached_handles()
+        );
+        // The generation table has the same shape and the same bound: an
+        // entry per number is enough, not an entry per incarnation.
+        assert!(
+            fs.core.generation_entries() <= 8,
+            "the generation table grew to {} entries over 20 cycles",
+            fs.core.generation_entries()
         );
     }
 
