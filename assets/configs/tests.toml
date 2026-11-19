@@ -52,7 +52,10 @@ default = []
 # harness writes these values to the host share) and `cargo xtask test-host`, so
 # the two paths cannot drift.
 timeout = 120
-timeouts = ["t-fill-ramfs=600"]
+# `t-oom-kill` waits for the machine's memory to run out under a leader sleep
+# sized to beat the slowest host this runs on (its group fixture's window, and
+# why it is not a short one: `docs/notes/` §8.0.3).
+timeouts = ["t-fill-ramfs=600", "t-oom-kill=400"]
 
 # Needs something outside the machine: the host's network, through QEMU's
 # user-mode stack, or a program listening on the host. A red one of these is a

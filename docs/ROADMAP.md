@@ -1526,6 +1526,29 @@ Not a gap, recorded so it is not chased again: crashpad's `sched_getscheduler: E
 **musl's stub** (the image is Alpine), answered before any syscall, not a kernel refusal and not
 a probe; a raw-syscall reader gets `SCHED_OTHER` (§3o, §3q).
 
+**Then the panic was gone and the log volume took its place - fixed** (2026-11-19, §4af): the same
+five-run boot on that kernel wrote **439980 fault reports** from three sites and never reached run 3,
+so the loop was always two defects. A program whose handler cannot repair its page re-faults for
+ever - Linux lets it, and so does this kernel, because the loop is the program's own bug - but a
+report here is an **allocating** line, and its volume was steerable by a userspace loop, which is the
+one thing the worst-case rule forbids. `sched::signal::FaultRepeats` bounds it per (task, instruction):
+the first three are reported, the rest are counted, and the count is said once when the site moves, so
+nothing is lost but the repetition (measured: the same boot after the cap wrote 9 lines and the one
+summary `went unreported 1210946 more time(s)`). The pin is a host test of the state machine;
+`t-fault-report` still claims the first report of a site and is untouched.
+
+**And the boot still ends - in the frame allocator, which is §8.0's named gap arriving in public**
+(2026-11-19, §4ag): after two runs the machine had **zero free frames**, so the heap could not grow a
+3 KiB slab, so a kernel allocation panicked and the machine ended. Three probes say what it is *not*:
+a repeating fault does not eat frames (150 s of the same loop, heartbeat green throughout, no refusal),
+a fault loop does not stall the machine (that was a shell waiting on a foreground child, read as death
+a second time), and an exited child does return its frames (4.8 GiB touched through the reaper, twelve
+rounds, not one refusal). It is **simultaneous** pressure: `USER_FRAME_RESERVE` (4 MiB, `src/mm/pframe.rs:59`)
+is held back from user demand paging only, while the page tables of a 2.5 GiB address space are kernel
+frames that spend it, and the heap is the first kernel allocation to need a *new* one afterwards. The
+fix is not a bigger constant - a reserve with three claimants and one number is a promise to two of
+them - it is the fallible heap §8.0 has always asked for.
+
 ---
 
 ## Remaining ABI support (gaps + services)

@@ -20,6 +20,7 @@ This library used to be one file, `docs/NOTES.md`. It is now split per phase; th
 | §5 | Memory management | [05-memory-management.md](05-memory-management.md) |
 | §6 | Process management | [06-process-management.md](06-process-management.md) |
 | §7 | Device drivers (display, input, AHCI, compositor analysis) | [07-device-drivers.md](07-device-drivers.md) |
+| §7c | Chromium bring-up: the one program that uses the whole ABI at once | [07-chromium-analysis.md](07-chromium-analysis.md) |
 | §8 | Security hardening | [08-security-hardening.md](08-security-hardening.md) |
 | §9 | Architecture expansion (aarch64 boot, RISC-V) | [09-architecture-expansion.md](09-architecture-expansion.md) |
 | §10 | Performance | [10-performance.md](10-performance.md) |
@@ -45,6 +46,11 @@ A bare `§N` (no `.M`) means the whole phase — file N's top section. A `(§N)`
 - **§12.4a** appears twice by history (the step-1 diagnosis, and the two-reds closure); keep both.
   The gate's latest measured summary line lives in [12-abi-truthfulness.md](12-abi-truthfulness.md)'s
   §12.4a entries — `AGENTS.md`'s "reporting the gate" rule points here.
+- **§3a–§3z and §4a–§4ag** are [07-chromium-analysis.md](07-chromium-analysis.md)'s own findings, not
+  phase 3/4: that file numbers its steps with a **single** number and a letter, so a letter directly
+  after `§3`/`§4` (and `§5a`-style neighbours) routes there. A `§N.M` - two numbers - is the phase
+  files' numbering, and a letter may follow it (`§12.4a` does). The distinction matters because
+  `§4af`/`§4ag` are cited from `ROADMAP.md`, `t-oom-kill`'s own comment and `08-security-hardening.md`.
 - **R.\<n\>** headings at the end of a file are evidence moved out of `ROADMAP.md`'s status board when
   it was compressed; they keep the roadmap item's subject but carry an `R.` prefix so they cannot
   collide with a real `§N.M`.

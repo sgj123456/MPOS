@@ -3143,9 +3143,167 @@ CacheThread_Blo[889]: segfault at 7e91e606876d ip 00007e91e6068701
 which is the protection violation §3a describes, and it is *not* §4ab's `0x14`
 (`P=0, I/D=1`, a fetch of a not-present page). Both are real and they are different
 faults; §4ab's correction stands, and this is the second code the investigation
-needed. The same task re-faulted the same ip 776 times with the kernel reporting
-each one, which is its own question: `fault_repeats` (limit 3) should have ended
-that task, and did not - named here as unmeasured.
+needed. The same tid re-faulted the same ip 776 times with the kernel reporting
+each one - and that is **not** the `fault_repeats` backstop failing. Read the
+order in `rust_page_fault`: `deliver_at_trap` hands the signal to the program's
+own handler and returns, so the backstop (limit 3, keyed on the same task and ip)
+is never consulted. The handler here returned without repairing the page, so the
+instruction re-executed and faulted again - which is exactly what Linux does with
+a `SIGSEGV` handler that cannot fix its page (§4z's `build/scratch/fsp2` shape A
+measured the same loop, 4 stops and counting). The `comm` changing halfway
+(`CacheThread_Blo` -> `Shutdown watchd`) is the same thread renaming itself, not
+a second task. So the repeats are the program's own loop, not a kernel gap; what
+they cost is log volume.
+
+## 4af. FIXED: one fault site could write the boot's whole budget
+
+§4ae's fix made the machine survive the five-run instrument, and the next run of
+it showed what had been *behind* the panic: not a browser problem but a report
+problem.
+
+### What the bounded-panic kernel did instead
+
+Same image, same script, same budget as §4ae's five-run attempt, on the kernel
+with the allocator refusal moved out of the borrow and the panic path made
+allocation-free:
+
+```
+run 1: rc=0 elapsed=201s vo=0 ve=4020
+run 2: rc=0 elapsed=284s vo=0 ve=142
+   ... 439980 segfault lines ...
+(no `run 3:` line, no `produced=` line; the boot used its whole 1300 s)
+```
+
+The panic is gone - `grep -c "RefCell already borrowed"` is **0** - and the log is
+now dominated by the other half of the same storm: 439980 identical fault reports,
+three distinct sites, and the machine never reached run 3's end. So the loop was
+always two defects; the panic was the loud one and the report volume is the quiet
+one.
+
+### Why this kernel's report cannot be unbounded
+
+Linux allows the loop: a `SIGSEGV` handler that cannot repair its page returns, the
+instruction re-executes, and it faults again, for ever. That part is the program's
+own bug and this kernel does not try to stop it (§4ae records the same reading for
+the 776 repeats). But Linux does **not** file an allocating kernel-log line per
+occurrence with no ceiling, and this kernel did: `report_user_fault` builds two
+`String`s per fault and writes them to the console and the log ring. So the volume
+of a **kernel allocation** was steerable by a userspace loop, which is precisely
+what `AGENTS.md` §4's worst-case rule forbids.
+
+### The cap
+
+`crate::sched::signal::FaultRepeats` - a small pure state machine, host-tested,
+because the policy is "how much is this worth saying" and not "what does the
+machine's fault word mean":
+
+- per **(task, instruction)** site, the first **3** faults are reported
+  (`FaultRepeats::CAP`, the same three the arch backstop uses for "stuck");
+- after that the faults are only counted, and **the count is not lost**: the next
+  report at a different site is preceded by one line saying how many were held
+  back. So a reader still learns "it kept doing it, 439977 more times";
+- the state is one site at a time, deliberately. A table of every site would
+  itself be unbounded, so a program that faults at a *different* instruction every
+  time is not bounded by this - named here rather than hidden, and it is a
+  different problem: that program is executing new code rather than stuck on one.
+
+The pin is the host test `a_fault_site_is_reported_a_few_times_and_then_counted`
+in `src/sched/signal.rs`: three `Report`s, a thousand `Suppress`es, then
+`ReportAfter(1000)` when the site moves, and the count is spent once said rather
+than carried twice.
+
+`t-fault-report` is the other half and it stays green: it claims that a fault is
+filed under the program's own name in Linux's shape, which is about the *first*
+report of a site and so is untouched by the cap.
+
+## 4ag. NAMED GAP: with userspace holding the machine, the kernel heap can still panic
+
+§4af's cap made the report bounded and the machine survived the fault storm. The
+boot still died, on the run *after* the storm, and the way it died is a defect of
+its own:
+
+```
+heap: no frames left for order 0 (3072 bytes requested)
+mpos: heap exhausted: 3072 bytes (the machine stops here; docs/notes/ 8.0.2)
+KERNEL PANIC: panicked at library/alloc/src/alloc.rs:699:9:
+memory allocation of 3072 bytes failed
+```
+
+That is `AGENTS.md` §8.0's named gap - the global allocator panics on failure -
+arriving from a new direction: the frame allocator had **no free frames at all**,
+so the heap could not grow a 3 KiB slab, so a *kernel* allocation failed, so the
+machine ended. `docs/notes/` §8.0 has always said this is a gap; what is new is
+that it is reachable by an ordinary program doing ordinary things on a machine
+whose RAM it has claimed.
+
+### What the measurements rule out, and what they point at
+
+Three probes, each its own boot on the same image
+(`build/imgcmd/disk-flood.img`):
+
+1. **A repeating fault does not eat frames.** `build/scratch/flood/flood2.c` - a
+   `SIGSEGV` handler that returns without repairing the page, so the faulting
+   store re-executes - ran for 150 s under a heartbeat script
+   (`build/imgcmd/flood3.sh`): `hb 1..30 alive=yes` every 5 s, the machine healthy
+   throughout, no panic, no frame refusal. So the 1 210 946-fault storm in §4af's
+   boot was **not** what used the machine up; the loop is merely where the
+   pressure was noticed. (It is also slow: fewer than 250 000 faults in 150 s,
+   i.e. under ~1 700 a second, which is why the storm's own count took minutes to
+   accumulate.)
+2. **A fault loop does not stall the machine.** Same run: the guest's shell
+   answered `kill -0` and `date` every 5 s while the loop spun. An earlier reading
+   of "the serial goes silent" was the shell waiting on a foreground child, not a
+   dead machine - a reading worth recording because it is the second time in this
+   file that silence was read as death.
+3. **An exited child does return its frames.** `build/scratch/flood/leak.c` forks
+   a child that touches N MiB, waits for it, then touches the same N MiB itself,
+   and repeats - so a frame the reaper fails to return shows up as a round that
+   cannot allocate rather than as a silent drift. Measured in the guest
+   (`/tmp/leak 200 12`, i.e. twelve children of 200 MiB with the same 200 MiB
+   touched again in the parent between them):
+```
+leak: 200 MB per round, 12 rounds
+round 1: child touched parent touched
+   ... every round the same ...
+round 12: child touched parent touched
+=== leak probe survived ===
+```
+   4.8 GiB touched through the reaper and the machine never refused a frame. So the
+   reaper is not leaking, and the exhaustion in the Chromium boot is not a leak at
+   all: it is **simultaneous** pressure - the browser's own live memory plus the
+   kernel allocations that scale with it.
+
+### Why the reserve did not hold
+
+`src/mm/pframe.rs:59 pub const USER_FRAME_RESERVE: usize = 1024` (4 MiB) is held
+back from **user demand paging only**: `Pmm::alloc_for_user` refuses at
+`free_frames() <= USER_FRAME_RESERVE` (`src/mm/pframe.rs:513`), and that is the
+whole of the kernel's protection. Its own doc comment states what the 4 MiB is
+for: the process's frame list doubling on its last growth (512 frames) plus the
+console line and the heap's bookkeeping for the OOM death.
+
+But a machine whose userspace holds ~2.5 GiB needs kernel allocations that
+**scale with that userspace**: the page tables of a large address space are
+kernel frames (5 MiB of tables for 2.5 GiB of mappings, at three levels), and
+`mm::alloc_frames` (`src/mm/mod.rs:83`, the kernel door) does not check the
+reserve - only `alloc_for_user` does. So the tables spend the reserve, and the
+first kernel allocation after that which needs a *new* frame is the heap's next
+slab, which is where the panic lands.
+
+The honest reading is not "raise the constant". A reserve that has to cover page
+tables, the heap, and the death path is a budget with three claimants and one
+number, and any size chosen for the busiest claimant is silently a promise to the
+other two. The shape the gap actually wants is the one `AGENTS.md` §8.0 asks for:
+**a heap that answers `ENOMEM` instead of ending the machine**, so a kernel
+allocation that cannot be served becomes an error its caller handles - and, for
+the fault path, a process that dies of its own OOM rather than taking the kernel
+with it.
+
+Named here rather than fixed: it is the global-allocator design change §8.0 has
+been carrying since before this thread, and the measurement above is the first
+that shows a program reaching it in ordinary use - `docs/notes/08-security-hardening.md`
+§8.0.3 corrects that section's own closing claim ("the panic is currently
+unreachable by a program") and carries the three probes and the reserve analysis.
 
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
