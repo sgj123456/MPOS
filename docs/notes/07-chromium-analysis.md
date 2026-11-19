@@ -3408,9 +3408,38 @@ answer is `Resolved` and that the claimed frame went back to the allocator
 count). Counterfactual: restoring the old `Refused` answer reddens exactly
 `mpos-kunit: sched.taken_page_returns_claimed_frame FAILED: a page another task
 installed was reported as a refused fault: Refused` while its neighbours stay
-green. The verbose DOM measurement has **not** been re-run since the fix, so
-whether the browser now produces a DOM remains unmeasured; what is measured is
-that the fault that killed `inotify_reader` was this race and it is closed.
+green.
+
+**AND THE DOM NOW COMES OUT.** The same verbose instrument (`domverbose.sh`,
+rebuilt kernel and loader into `disk-chromium.img`, `--enable-logging=stderr
+--v=1`) was re-run on the fixed kernel:
+
+```
+--- sample t=120 elapsed=177s ---
+chrome procs: 12
+dom bytes so far: 0
+stderr bytes so far: 56834
+segfault lines so far: 0
+--- sample t=300 elapsed=300s ---
+chrome procs: 4
+dom bytes so far: 40
+stderr bytes so far: 907560
+segfault lines so far: 0
+=== rc=0 elapsed=301s dom=40 stderr=907560 ===
+```
+
+Before the fix this exact instrument gave `dom=0`, stderr frozen at 13493 bytes
+after t=120, and a `VideoCaptureThr` `error 14` fault. Now: **zero segfaults**
+(the two `segfault lines so far: 0` lines are the only "segfault" strings in the
+serial log), `rc=0`, and a **40-byte DOM** — the empty serialized document that
+§4ad once saw in one of three runs, now reproducible. Stderr grew to 907560 bytes
+of ordinary Chromium `Histogram:` output through `WebUI.ShownUrl`,
+`Webapp.NavigationCapturing.Result` and the rest — a browser that ran the UI
+path to completion, not one that died halfway. The 40 bytes are the empty
+document (`<html><head></head><body></body></html>`-shaped), so a *populated*
+page is still unmeasured; what is measured is that the browser completes
+`--dump-dom about:blank` with a zero exit on this kernel, and the fault that used
+to kill `inotify_reader` is gone.
 
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
