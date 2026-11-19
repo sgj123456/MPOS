@@ -1460,9 +1460,12 @@ followed by `inotify_reader[714]: segfault … error 14 in /usr/lib/libdbus-1.so
 with `PFDIAG` showing the page present at a *different* frame. `finish_adopt`
 now frees the redundant claimed frame and answers `Resolved` (Linux's
 `VM_FAULT_NOPAGE`), pinned by `taken_page_returns_claimed_frame` in the sched
-suite, whose counterfactual reddens exactly that case. The verbose DOM
-measurement has not been re-run since — whether the browser now completes
-`--dump-dom` remains unmeasured.
+suite, whose counterfactual reddens exactly that case. **And the browser now
+completes `--dump-dom`**: the same verbose instrument that gave `dom=0` and a
+frozen stderr before the fix now reports `rc=0`, **zero segfaults**, and a
+40-byte DOM (the empty serialized document), with 907560 bytes of ordinary
+Chromium histogram output through `WebUI.ShownUrl` — a browser that ran the UI
+path to completion. A *populated* page is still unmeasured.
 
 **A second instance of the same defect, found by the pin - and FIXED** (§4aa):
 the pin's own first control failed, because **tmpfs directories answered
