@@ -19063,3 +19063,57 @@ and fail identically without this change — that is the sandbox's page cache, n
   different bug in the other direction. `MappedInode::page_at` keeps the default until then.
 - **An I/O error on a mapped page** still ends as `SIGSEGV`; Linux's `SIGBUS`/`BUS_OBJERR` needs a row of
   its own (the `FilePages` comment names it).
+
+## §6.202 the handle cache keeps one incarnation per number, not one per lifetime (item 323, LANDED 2026-11-19)
+
+`Core::handle` mints the `Arc<Ext4Ino>` a fresh handle names, and it caches them keyed on
+`(ino, generation)` so that two descriptors naming one incarnation get the same `Arc` (which is what
+makes `Arc::ptr_eq` on two resolved inodes mean "the same node"). The key is right. The **removal**
+was missing: nothing was ever taken back out, so the map held one entry per `(number, incarnation)`
+the mount had *ever* been asked for, for as long as the mount lived.
+
+**Measured, not reasoned.** A host test over the standard fixture — twenty `create`/`write`/`unlink`
+cycles on one mount:
+
+```
+started at 1, peaked at 21   (one new entry per cycle, monotonic)
+```
+
+Every cycle is one new entry because the allocator bumps an inode number's generation when it hands
+that number out again (`alloc_inode`, `docs/notes/` §6.72), so each reuse is a *new* key. The growth
+is therefore proportional to the number of incarnations the volume has lived through, which no
+constant bounds. `apk upgrade` is exactly that shape — thousands of create/rename/unlink operations
+through one mount — and this was found while fixing the mapping half of the same inode-number story
+(§6.200), so the two share a cause: the mount's memory is keyed on incarnations, and incarnations
+are cheap to create.
+
+The `generations` table had the same shape for the same reason (one entry per number *seen*, never
+removed). That one is bounded in practice by the inode count of the volume — a number can only be
+seen if it exists — so it is a high-water mark rather than a leak; it is recorded here because a
+reader comparing the two should know which is which.
+
+**The fix** is in `Core::handle`, at the point where a lookup has already missed: before inserting
+the new incarnation, drop every cached entry for **that one number** whose generation is not the
+current one. A superseded entry can never be served again — `data()`'s generation gate refuses every
+read through it — so the cache's reference is the only thing keeping the old `Arc<Ext4Ino>` alive,
+and a caller that still holds a handle keeps its own reference and still gets the refusal
+`a_recycled_inode_number_refuses_the_old_handle` pins. What the eviction removes is not the caller's
+handle but the mount's *record of it*.
+
+Only the one number's keys are examined (`range((ino, 0)..=(ino, u32::MAX))` on the `BTreeMap`), not
+the whole map: a volume with fifty thousand inodes would otherwise pay a full scan every time any
+handle was minted. The work is proportional to how many generations of *this* number are still
+cached, which is one in the steady state.
+
+**Pins.** `the_handle_cache_does_not_grow_without_a_bound` asserts `cached_handles() <= 8` and
+`generation_entries() <= 8` after twenty cycles on a mount that starts at 1. Counterfactual: removing
+the eviction reddens exactly that claim with
+`the handle cache grew to 21 entries over 20 create/unlink cycles (started at 1, peaked at 21)`, and
+833 host tests otherwise pass. The two accessors the claim reads (`cached_handles`,
+`generation_entries`) are `#[cfg(test)]` on `Core` — a test asking how much a cache holds is a
+question about the mount, and it should not cost the driver an accessor it never calls.
+
+**Not changed, and worth naming:** the map still grows with the number of *distinct inode numbers*
+the mount has been asked for, up to the volume's inode count. That is a cache bounded by the thing it
+caches, which is the same bound the block cache has and is the intended shape; what it must not be is
+bounded by the number of incarnations, which is what a lifetime's worth of reuse makes unbounded.

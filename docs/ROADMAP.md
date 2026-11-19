@@ -4140,3 +4140,18 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   too and is deliberately not moved yet (`Memfd::ensure_page` grows on any fault, so wiring it in would
   replace "grows when Linux would not" with "cannot grow at all"); an I/O error on a mapped page still
   ends as `SIGSEGV`, since Linux's `SIGBUS`/`BUS_OBJERR` needs its own `si_code` row.
+
+**Item 323 — the ext4 handle cache keeps one incarnation per number, not one per lifetime
+(§6.202, LANDED 2026-11-19).** `Core::handle` cached every `(ino, generation)` it had ever minted and
+never removed one: measured over twenty `create`/`unlink` cycles on the standard fixture the map grew
+`1 -> 21`, one monotonic entry per cycle, because the allocator bumps a number's generation on every
+reuse (§6.72). `apk upgrade` is that shape at thousands of files through one mount, so the growth was
+unbounded in a way no constant could cap. The fix drops every cached entry for **that one number**
+whose generation is not the current one, at the point where a lookup has already missed — a superseded
+entry can never be served again (`data()`'s gate refuses it), and a caller still holding the old
+handle keeps its own `Arc` and still gets the refusal `a_recycled_inode_number_refuses_the_old_handle`
+pins. Only the one number's keys are scanned (`range((ino, 0)..=(ino, u32::MAX))`), so the work does
+not scale with the volume's inode count. Pin: `the_handle_cache_does_not_grow_without_a_bound`
+(`<= 8` entries after twenty cycles, counterfactual `1 -> 21`). **Named**: the map still grows with
+the number of *distinct* numbers asked for, up to the volume's inode count — a cache bounded by the
+thing it caches, which is the intended shape.
