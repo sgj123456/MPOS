@@ -64,8 +64,26 @@ pub const SUITE: Suite = Suite {
             name: "stacks_returned",
             run: stacks_returned,
         },
+        Case {
+            name: "refused_load_returns_frames",
+            run: refused_load_returns_frames_case,
+        },
     ],
 };
+
+/// A load refused part-way gives back every frame it took.
+///
+/// `load_user` is private to `runtime::load`, so the probe itself lives there
+/// and this case only reports its verdict - the same shape the frame allocator
+/// uses for a check that must read a module's private state. The counterfactual
+/// is dropping `give_back_frames` from the refusal path: the frame taken for
+/// the first segment stays taken, and the "leaked frames" claim goes red
+/// (`docs/notes/` §8.0.3).
+fn refused_load_returns_frames_case(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    super::runtime::refused_load_returns_frames()?;
+    println!("a refused load returned every frame it took");
+    Ok(())
+}
 
 /// Which task ran, in the order they ran.
 static RECORD: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];

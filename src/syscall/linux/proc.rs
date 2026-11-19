@@ -2367,6 +2367,10 @@ fn exec_inode(
                 // found", not as a malformed executable: the script itself was
                 // fine, and it is the path it names that could not be followed.
                 Err(crate::sched::SpawnError::NoInterpreter) => return err::ENOENT,
+                // A `#!` chain is resolved before an image is placed, so this
+                // arm is the machine's refusal reaching a door that has not
+                // built an address space yet: `ENOMEM`, not `ENOEXEC`.
+                Err(crate::sched::SpawnError::OutOfMemory) => return err::ENOMEM,
                 Err(_) => return err::ENOEXEC,
             };
         (alloc::boxed::Box::new(bytes), argv)
@@ -2440,6 +2444,9 @@ fn exec_inode(
         // fine, and it is the path it names that could not be followed.
         Err(crate::sched::SpawnError::NoInterpreter) => err::ENOENT,
         Err(crate::sched::SpawnError::Loop) => err::ELOOP,
+        // The image was fine and the machine could not place it: Linux answers
+        // an `execve` that cannot allocate with `ENOMEM` (`docs/notes/` §8.0.3).
+        Err(crate::sched::SpawnError::OutOfMemory) => err::ENOMEM,
     }
 }
 

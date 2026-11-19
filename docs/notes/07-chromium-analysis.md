@@ -3305,6 +3305,40 @@ that shows a program reaching it in ordinary use - `docs/notes/08-security-harde
 §8.0.3 corrects that section's own closing claim ("the panic is currently
 unreachable by a program") and carries the three probes and the reserve analysis.
 
+## 4ah. The DOM rate measured with 6 GiB: memory pressure was not the blocker
+
+§4ag named a real gap — a program that fills the machine can still panic its
+kernel heap — and it was reasonable to ask whether that gap was what kept
+`--dump-dom` from producing output. It is not. The same five-run instrument
+(§4ad) was booted on the **same image** with the guest given 6144 MiB instead of
+3072 (`.workbuddy/img-command-boot-2d.sh` takes `MEM`, so no rebuild was
+involved) and 1500 s of budget:
+
+```
+run 1: rc=0   elapsed=204s vo=0 ve=4020
+run 2: rc=143 elapsed=201s vo=0 ve=2434
+run 3: rc=0   elapsed=229s vo=0 ve=142
+run 4: rc=0   elapsed=389s vo=0 ve=9175
+```
+
+Run 5 was still going when the 1500 s budget ended, so the script's own
+`=== produced=N of 5 ===` line never printed; four runs launched and none
+produced a DOM, read off the four `vo=0` lines above. The boot ended by **timeout**, not
+by panic: `grep -c "KERNEL PANIC"` is 0, and the machine's own memory report at
+the end reads `pmm: 10 zones, 1542491 frames (6025 MiB)`, `page tables: 14
+frames (56 KiB)`, `heap: 147216 B live` — the frame pool was never close to
+empty. So §8.0.3's defect is real but **not on this path**: giving Chromium twice
+the memory did not move the DOM rate at all.
+
+The only fault in the 6 GiB boot is §3a's shape: `inotify_reader[1059]: segfault
+… error 14 in /usr/lib/libdbus-1.so.3` (an instruction fetch from a not-present
+page) followed by `ThreadPoolForeg[1059]: segfault … error 7 in
+/usr/lib/libdbus-1.so.3[1e701,…]` — `0x7` = present+write+user, a write to the
+library's own read-only text. Linux refuses that write too, so it is an upstream
+loader / `TEXTREL` question rather than an ABI gap, and the browser hangs without
+ever writing a DOM. **Whether a DOM would ever be produced remains unmeasured**,
+now on a machine with three times the frame headroom and no kernel panic at all.
+
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
 Not reached in this run because the process died before the browser proper started,

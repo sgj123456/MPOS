@@ -666,6 +666,14 @@ pub enum SpawnError {
     /// answered again (`.build/scratch/forklimit/p.c`), because the limit is a
     /// live count rather than a permanent exhaustion.
     NoSlot,
+    /// The machine has no frame left to place a page of the image in.
+    ///
+    /// `ENOMEM`, which is Linux's answer when an `execve` cannot allocate - and
+    /// the *only* refusal here that is about the machine rather than about the
+    /// image, which is why it is a variant of its own: merging it into
+    /// [`Self::NotExecutable`] would tell a perfectly good program `ENOEXEC`
+    /// because another one had used the memory up (`docs/notes/` §8.0.3).
+    OutOfMemory,
 }
 
 /// Where a descriptor taken from the starter's table goes in the child's:
