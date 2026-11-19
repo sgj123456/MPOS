@@ -81,7 +81,18 @@ fn exhaust() -> ! {
 /// group, which is Linux's answer and this kernel's, reaps the parent at once.
 fn group_fixture() -> ! {
     std::thread::spawn(exhaust);
-    std::thread::sleep(Duration::from_secs(22));
+    // **The window is machine speed's, so it has to beat the slowest machine
+    // this runs on, not the fastest.** The claim is that the *thread's* death
+    // takes the group with it, and the leader exiting first is what makes the
+    // answer read as an ordinary exit 0 - so a leader that sleeps too briefly
+    // does not test the kernel, it tests how fast the host emulates memory.
+    // Measured on 2026-11-19: the same program took 46.894 s on a host at load
+    // average 3.5 against 21.820 s on an idle one, and with the old 22 s sleep
+    // the leader won that race on the second machine and the pin went red on a
+    // kernel that had not changed (`docs/notes/` §8.0.3). 150 s is more than
+    // three times the slowest measured exhaust, and the program's own budget is
+    // raised for it in `assets/configs/tests.toml`.
+    std::thread::sleep(Duration::from_secs(150));
     std::process::exit(0);
 }
 
@@ -182,7 +193,7 @@ fn main() -> ! {
     // which is the answer the `group` fixture is built to make distinguishable.
     let signal = reap(
         "group",
-        Duration::from_secs(30),
+        Duration::from_secs(180),
         &mut report,
         "a process whose thread runs the machine out of memory is ended too",
     );

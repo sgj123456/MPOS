@@ -998,6 +998,87 @@ pub fn fault_record(kind: FaultKind, addr: usize, rip: usize, mapped: bool) -> (
     (sig, SigInfo::fault(sig, code, fault_addr))
 }
 
+/// How much a repeated fault is worth saying, and the answer is *not* "all of
+/// it".
+///
+/// A program whose handler cannot repair the page re-executes the faulting
+/// instruction and faults again - for ever, and Linux lets it, because the loop
+/// is the program's own bug rather than the kernel's. What is this kernel's own
+/// is the **report**: every fault prints a line and files one in the log ring,
+/// and both allocate. Measured, one such loop produced 439980 lines and consumed
+/// a boot's entire budget (`docs/notes/07-chromium-analysis.md` §4ae), which is
+/// exactly the shape `AGENTS.md` §4's worst-case rule forbids: the volume of a
+/// kernel allocation a user can steer is unbounded.
+///
+/// So the noise is capped per **(task, instruction)**. The first few faults at
+/// one site are news - they name the program, the address and the resolved
+/// module - and the rest of them are the same fault again. When the site
+/// changes, the count of what was held back is said once, so nothing is lost
+/// that a reader needed: the number is what says "it kept doing it".
+///
+/// The state is one site at a time, deliberately: this is a report, not an
+/// accounting system, and a table of every site would itself be the unbounded
+/// resource. A program that faults at a *different* instruction each time is
+/// therefore not bounded by this - named rather than hidden, and it is a
+/// different problem (that program is executing new code, not stuck).
+#[derive(Default)]
+pub struct FaultRepeats {
+    /// The site last reported, and how many of its reports have gone out.
+    site: Option<(usize, usize)>,
+    said: u32,
+    /// Faults at that site the cap held back, still owed a line.
+    held: u32,
+}
+
+/// What the fault reporter should do about one fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    /// Report it: either the first of a site, or one of the first [`FaultRepeats::CAP`].
+    Report,
+    /// Say how many were held back about the previous site, then report this one.
+    ReportAfter(u32),
+    /// Say nothing; this fault is the same news again.
+    Suppress,
+}
+
+impl FaultRepeats {
+    /// How many reports one (task, instruction) site gets before the rest are
+    /// only counted.
+    ///
+    /// Three, which is the same number [`crate::arch`]'s fault backstop uses for
+    /// "this instruction is stuck": enough to see the fault, its repetition and
+    /// that it is not a one-off, and few enough that a loop cannot flood.
+    pub const CAP: u32 = 3;
+
+    /// Empty, in a `const` so the reporter's static can hold it.
+    pub const fn new() -> Self {
+        Self {
+            site: None,
+            said: 0,
+            held: 0,
+        }
+    }
+
+    pub fn note(&mut self, task: usize, ip: usize) -> Repeat {
+        if self.site == Some((task, ip)) {
+            if self.said < Self::CAP {
+                self.said += 1;
+                return Repeat::Report;
+            }
+            self.held = self.held.saturating_add(1);
+            return Repeat::Suppress;
+        }
+        let owed = core::mem::take(&mut self.held);
+        self.site = Some((task, ip));
+        self.said = 1;
+        if owed > 0 {
+            Repeat::ReportAfter(owed)
+        } else {
+            Repeat::Report
+        }
+    }
+}
+
 /// The `(signal, record)` the trap a *vector* names must queue: the x86_64
 /// spelling of [`fault_record`].
 ///
@@ -1266,6 +1347,33 @@ pub fn take(set: &mut Pending) -> Option<u8> {
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
+
+    /// The fault reporter's cap: a stuck instruction is reported a few times and
+    /// then only counted, and the moment the site changes the count is said.
+    ///
+    /// This is the counterfactual for the 439980-line flood measured in
+    /// `docs/notes/07-chromium-analysis.md` §4ae: with the cap, one site answers
+    /// `Report` three times and `Suppress` from then on, so the loop's cost is
+    /// three lines rather than a line per fault - and the number it was holding
+    /// back is not lost, because the next site's report carries it.
+    #[test]
+    fn a_fault_site_is_reported_a_few_times_and_then_counted() {
+        let mut repeats = FaultRepeats::default();
+        for _ in 0..FaultRepeats::CAP {
+            assert_eq!(repeats.note(7, 0x4000_1234), Repeat::Report);
+        }
+        for _ in 0..1000 {
+            assert_eq!(repeats.note(7, 0x4000_1234), Repeat::Suppress);
+        }
+        // A different instruction, or a different task, is a different fault.
+        assert_eq!(repeats.note(7, 0x4000_9999), Repeat::ReportAfter(1000));
+        assert_eq!(repeats.note(8, 0x4000_9999), Repeat::Report);
+        // And the count is spent once said, not carried twice.
+        assert_eq!(repeats.note(8, 0x4000_9999), Repeat::Report);
+        assert_eq!(repeats.note(8, 0x4000_9999), Repeat::Report);
+        assert_eq!(repeats.note(8, 0x4000_9999), Repeat::Suppress);
+        assert_eq!(repeats.note(9, 0x1), Repeat::ReportAfter(1));
+    }
 
     #[test]
     fn numbers_are_pinned() {

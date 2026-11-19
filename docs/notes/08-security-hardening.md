@@ -562,3 +562,72 @@ not a patch. The doors that could reach it from user space were closed instead �
 VMA table (item 136), tmpfs `size=`/`nr_inodes=` (item 139), attributes (§3.20),
 names (§3.21) — which is why the panic is currently unreachable by a program
 rather than merely unexplored.
+
+#### 8.0.3 That last sentence was wrong: a program reached it, and the reserve is why — **named** (2026-11-19)
+
+§8.0.2 closed with "the panic is currently unreachable by a program rather than
+merely unexplored". It is reachable, and a browser reached it in ordinary use:
+`docs/notes/07-chromium-analysis.md` §4ag's five-run boot ended with
+
+```
+heap: no frames left for order 0 (3072 bytes requested)
+mpos: heap exhausted: 3072 bytes (the machine stops here; docs/notes/ 8.0.2)
+KERNEL PANIC: panicked at library/alloc/src/alloc.rs:699:9:
+memory allocation of 3072 bytes failed
+```
+
+The doors §8.0.2 closed were the ones where a *single* userspace request is
+itself the allocation. This is a different door: every kernel allocation that
+grows `KernelHeap` needs a frame from the same pool userspace pages come out of,
+so **a program does not have to ask for the allocation — it only has to hold the
+memory**. Nothing in the closed list bounds that.
+
+Three probes say what it is not, each its own boot (`build/imgcmd/disk-flood.img`):
+
+- **a repeating fault does not eat frames** - `build/scratch/flood/flood2.c` ran a
+  `SIGSEGV` handler that returns without repairing the page for 150 s, under a
+  heartbeat: `hb 1..30 alive=yes`, no refusal, no panic. The 1 210 946-fault storm
+  in §4af's boot is where the pressure was *noticed*, not where it came from. The
+  loop is also slow - under 250 000 faults in 150 s, i.e. under ~1 700 a second.
+- **a fault loop does not stall the machine** - same run. (The serial had gone
+  silent because the shell was waiting on a foreground child. That is the second
+  time in these notes silence was read as death; the heartbeat is the instrument
+  that settles it.)
+- **an exited process returns its frames** - `build/scratch/flood/leak.c` forks a
+  child that touches 200 MiB, waits for it, touches 200 MiB itself, and repeats:
+  twelve rounds, 4.8 GiB through the reaper, not one refusal. So it is not a leak;
+  it is **simultaneous** pressure.
+
+So the budget is the defect. `src/mm/pframe.rs:59 USER_FRAME_RESERVE = 1024`
+(4 MiB) is held back from **user demand paging alone** - `Pmm::alloc_for_user`
+refuses at `free_frames() <= USER_FRAME_RESERVE` (`src/mm/pframe.rs:513`) - and it
+has three claimants: the process's frame list doubling on its last growth (512
+frames, what the comment sizes it for), the page tables of the address space, and
+the heap's own growth plus the OOM death path. Page tables **scale with the
+userspace that caused the pressure**: ~5 MiB of tables for 2.5 GiB of mappings.
+They come through `mm::alloc_frames` (`src/mm/mod.rs:83`), the kernel door, which
+does not check the reserve - so the tables spend it, and the next kernel
+allocation that needs a *new* frame is a heap slab, which is where the panic
+lands.
+
+A bigger constant is not the fix and would read as one: a reserve with three
+claimants and one number is a promise to two of them. The shape R.8 has asked for
+since §8.0.2 is still the shape it wants - **a heap that answers `ENOMEM`
+instead of ending the machine**, so a kernel allocation that cannot be served
+becomes an error its caller handles; on the fault path that is already the OOM
+kill, so the two would meet.
+
+**And one pin, changed here with its measurement.** `t-oom-kill`'s `group`
+fixture keeps a leader alive while a thread touches the machine out of memory:
+the leader slept a fixed 22 s, and the touching thread had to reach the OOM
+kill inside that window. Under host load that window is machine speed's, not the
+kernel's: the same program cost **46.894 s** on a host at load average 3.5
+against **21.820 s** on an idle one, and on the loaded run the leader's sleep won
+- the group exited 0 and the pin read `FAIL: and its death is SIGKILL, not an
+ordinary exit after the leader's sleep` on a kernel that had not changed. A
+counterfactual confirmed it: stashing the session's kernel changes and re-running
+the arm reproduced the red exactly. The leader now sleeps **150 s** (more than
+three times the slowest measured exhaust), its reap window is 180 s, and
+`assets/configs/tests.toml` raises the program's budget to 400 s. After the
+change the arm is green and `t-oom-kill` costs 22.3 s on an idle host - the same
+work, a window that cannot decide the answer.

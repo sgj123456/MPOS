@@ -60,6 +60,39 @@ impl Kernel for Services {
     }
 
     fn report_user_fault(&self, addr: usize, ip: usize, sp: usize, error: usize) {
+        // **A report is bounded per site**, because its volume is steerable by a
+        // userspace loop and nothing here may be. A handler that cannot repair its
+        // page re-executes the faulting instruction, faulting for ever - Linux lets
+        // that happen (the loop is the program's bug) and so does this kernel, but
+        // Linux does not file an allocating log line per fault and this kernel did:
+        // measured, one such loop wrote 439980 lines and used a boot's whole budget
+        // (`docs/notes/07-chromium-analysis.md` §4ae). The cap and its reasoning are
+        // in [`crate::sched::signal::FaultRepeats`]; the state is one site at a
+        // time, under the usual lock-free-of-a-spin shape.
+        static REPEATS: critical_section::Mutex<
+            core::cell::RefCell<crate::sched::signal::FaultRepeats>,
+        > = critical_section::Mutex::new(core::cell::RefCell::new(
+            crate::sched::signal::FaultRepeats::new(),
+        ));
+        let (comm, tid) = fault_identity();
+        let repeat =
+            critical_section::with(|cs| REPEATS.borrow(cs).borrow_mut().note(tid as usize, ip));
+        match repeat {
+            crate::sched::signal::Repeat::Report => {}
+            crate::sched::signal::Repeat::Suppress => return,
+            crate::sched::signal::Repeat::ReportAfter(held) => {
+                // Said before the report that follows it, so a reader sees the count
+                // and the change of site together. Filed as well as printed: the log
+                // ring is where a program's faults are read from, and a suppression
+                // count that only reached the wire would leave `/dev/kmsg` readers
+                // believing the site faulted once.
+                let counted = alloc::format!(
+                    "{comm}[{tid}]: the same fault at {ip:016x} went unreported {held} more time(s)\n"
+                );
+                self.log_line(format_args!("{counted}"));
+                console::print_args(format_args!("{counted}"));
+            }
+        }
         // Linux's `show_signal_msg`, in its measured shape
         // (`docs/notes/` §6.73): the program first, the thread in brackets,
         // then `at`/`ip`/`sp` in hex and `error` as the machine's fault word.
@@ -71,7 +104,6 @@ impl Kernel for Services {
         // is a wild pointer, no mapping at all. A fault whose ip sits in an
         // anonymous executable page gets no clause on Linux either, so an
         // unmapped ip is the same absence rather than a second format.
-        let (comm, tid) = fault_identity();
         let line = match sched::mapping_span_at(ip) {
             Some((name, start, end)) => alloc::format!(
                 "{comm}[{tid}]: segfault at {addr:x} ip {ip:016x} sp {sp:016x} error {error:x} \
