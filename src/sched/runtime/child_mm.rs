@@ -811,8 +811,22 @@ pub struct FilePages {
 
 impl FilePages {
     /// Wrap the inode a private mapping reads from.
+    ///
+    /// The pin the constructor takes is what makes the laziness above safe: a
+    /// page this object has not read yet may be asked for after the file was
+    /// unlinked, and the filesystem may only keep the number and the blocks
+    /// for it if it knows a mapping exists. `Drop` gives the claim back, and
+    /// that is the only place it is given back - a `fork` shares this whole
+    /// `Arc`, so five processes mapping one file still pin once.
     pub fn new(inode: Arc<dyn crate::vfs::Inode>) -> Arc<dyn crate::mm::vma::MappedObject> {
+        inode.pin_mapping();
         Arc::new(FilePages { inode })
+    }
+}
+
+impl Drop for FilePages {
+    fn drop(&mut self) {
+        self.inode.unpin_mapping();
     }
 }
 
