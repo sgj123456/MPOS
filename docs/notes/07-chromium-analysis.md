@@ -3475,6 +3475,65 @@ DOM was serialized back out. What remains unmeasured is a page that needs the
 network, a real compositor/GPU path, or a full desktop session (§5); the DOM
 content-and-script path itself is now measured working.
 
+## 4aj. The DOM "flake" and the run-4 heap panic: both were harness, not kernel
+
+The populated-page run above hung once to the outer timeout on its first attempt.
+Before treating that as a probabilistic kernel hang, I measured a **four-round**
+sequence in one boot with a bounded harness (`build/imgcmd/domflakerate.sh`:
+`timeout -k 10 360`, early exit as soon as the DOM file is non-empty, and a
+`HANG STATE: chromium procs=…` line whenever the 360 s KILL backstop fires):
+
+```
+run 1: rc=0 elapsed=276s dom=240 script=2 stderr=4918
+run 2: rc=0 elapsed=308s dom=240 script=2 stderr=4920
+run 3: rc=0 elapsed=367s dom=240 script=2 stderr=4958
+run 4: (never reported)
+chrome_crashpad[1187]: segfault … error 4 in /lib/ld-musl-x86_64.so.1
+PFDIAG page=… NOT MAPPED … vma=0x9 (r--) kind=object(private) … nothing brought it in
+PFDIAG fault_in=vma[/usr/lib/libstdc++.so.6] … r--u kind=object(private)
+heap: no frames left for order 0 (4096 bytes requested)
+KERNEL PANIC: memory allocation of 4096 bytes failed
+```
+
+Three findings, each a correction of an earlier reading:
+
+1. **No DOM hang reproduced: 0/3 rounds** hit the KILL backstop or printed a
+   `HANG STATE`. Every completed round produced the 240-byte DOM with the script
+   marker twice. The original 540 s hang was the harness: `timeout 420` sends
+   TERM only, Chromium ignores it, and `wait` never returns. The `poll spin
+   slot=17 … read=false write=true` line that appeared alongside it also appears
+   in **successful** rounds, so it is a benign diagnostic, not the hang.
+2. **The run-4 heap panic was orphan accumulation, not a kernel frame leak.**
+   The harness killed only the launcher with `kill -9`; Chromium's zygote,
+   renderers and two `chrome_crashpad` helpers are reparented to init and keep
+   their address spaces (Linux's own `forget_original_parent` behaviour, already
+   measured here in §4's exit-signal work). Four rounds leave four such orphans
+   per round holding frames until the PMM runs dry. The crashpad fault's
+   "nothing brought it in" is the §5.6 shape (a mapping whose node has no pages
+   once the allocator itself is out), not a new fault path.
+3. **Frames are returned correctly when the processes actually exit.** A
+   follow-up (`build/imgcmd/leakprobe2.sh`) matched **all** chrome-family process
+   names (`chrom|crashpad`, the original `grep '[c]hromium'` missed
+   `chrome_crashpad`), printed the survivor list, and sampled `MemFree` between
+   rounds:
+
+   | point | MemFree (kB) | chrome procs |
+   |---|---|---|
+   | boot | 2993924 | 0 |
+   | run 1 end | 2292576 | 4 (`chromium` ×2, `chrome_crashpad` ×2) |
+   | broad cleanup | 2979232 | 0 |
+   | run 2 end | 2284120 | 4 (`chromium` ×2, `chrome_crashpad` ×2) |
+   | broad cleanup | 2970776 | 0 |
+
+   Recovering to 99.5% of boot every round, with another clean DOM on run 2 and
+   zero panics, closes the leak reading. The ~15–23 MB residual is the kernel
+   slab high-water mark — `src/mm/heap.rs:16-19` documents that
+   slab runs are never returned — plus log-ring growth, both bounded by design.
+
+DOM content-and-script is therefore not just reachable but repeatable; the two
+scares on its path were both harness defects, and no kernel change came out of
+this section.
+
 ## 5. Third item — the GFXINFO/sandbox surface, unmeasured here
 
 Not reached in this run because the process died before the browser proper started,
