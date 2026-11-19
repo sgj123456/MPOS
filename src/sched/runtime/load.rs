@@ -432,18 +432,31 @@ pub(crate) struct Loaded {
 /// position-independent program's is the address its layout drew. A fixed one
 /// keeps zero, because the addresses in its own instructions are the ones it
 /// expects to run at.
+///
+/// Two refusals, and they are different answers: a page the image's own header
+/// cannot supply is [`SpawnError::NotExecutable`] (`ENOEXEC`), while the machine
+/// having no frame to place it in is [`SpawnError::OutOfMemory`] (`ENOMEM`) -
+/// Linux's answer when an `execve` cannot allocate, and the reason this returns
+/// a `Result` rather than a `bool`: a caller that merged the two would tell a
+/// perfectly good image `ENOEXEC` because the machine was busy.
 fn map_image(
     space: &mut AddressSpace,
     image: &Image<'_>,
     base: usize,
     frames: &mut Vec<usize>,
-) -> bool {
+) -> Result<(), SpawnError> {
     for segment in &image.segments {
         let vaddr = base + segment.vaddr;
         let first = pframe::align_down(vaddr, PAGE_SIZE);
         let limit = pframe::align_up(vaddr + segment.memsz, PAGE_SIZE);
         for page in (first..limit).step_by(PAGE_SIZE) {
-            let frame = mm::alloc_frames(0).expect("out of frames for a user page");
+            // The **user** door, not the kernel one: these are a program's own
+            // pages, so a machine with nothing left to give a program answers
+            // `ENOMEM` instead of spending the frames the kernel keeps to end
+            // the program that used the machine up (`docs/notes/` §8.0.3).
+            let Some(frame) = mm::alloc_user_frame() else {
+                return Err(SpawnError::OutOfMemory);
+            };
             frames.push(frame);
             // Fill through the direct map, not through the mapping: the space
             // being loaded is not the active one, and the direct map is part
@@ -466,7 +479,7 @@ fn map_image(
                 let want = to - from;
                 let got = image.source.read_at(at, &mut dest[from - page..to - page]);
                 if got != Some(want) {
-                    return false;
+                    return Err(SpawnError::NotExecutable);
                 }
             }
             let mut flags = MapFlags::READ | MapFlags::USER;
@@ -479,7 +492,29 @@ fn map_image(
             });
         }
     }
-    true
+    Ok(())
+}
+
+/// Give back the frames a half-built image took, before its refusal is
+/// returned.
+///
+/// A `Vec<usize>` of frame numbers frees nothing when it is dropped - a frame
+/// leaves the allocator through [`mm::free_frames`] and nowhere else - so a load
+/// that refused part-way used to keep every page it had already placed. Linux
+/// has no such leak on this path, and it is not visible in the common case: an
+/// `execve` that fails is rare, and the leak is only as large as the image that
+/// failed. It is visible to the machine, though, because an `ENOMEM` `execve`
+/// retried in a loop is exactly the shape that turns "no frames" into "no frames
+/// for ever" (`docs/notes/` §8.0.3).
+///
+/// The pages were mapped into `space` but never handed to an `Mm`, so nothing
+/// else owns them: freeing them here is the whole teardown. Order does not
+/// matter - order-0 frames are independent - but the vector is cleared so a
+/// caller that kept using it could not free one twice.
+fn give_back_frames(frames: &mut Vec<usize>) {
+    for frame in frames.drain(..) {
+        mm::free_frames(frame, 0);
+    }
 }
 
 /// Apply `image`'s R_X86_64_RELATIVE relocations for a load address of `base`.
@@ -580,8 +615,9 @@ pub(crate) fn load_user(
 
     let base = match interp {
         Some(interp) => {
-            if !map_image(space, interp, layout.interp_bias, &mut frames) {
-                return Err(SpawnError::NotExecutable);
+            if let Err(refused) = map_image(space, interp, layout.interp_bias, &mut frames) {
+                give_back_frames(&mut frames);
+                return Err(refused);
             }
             segment_ranges(interp, layout.interp_bias, interp_name, &mut ranges);
             layout.interp_bias
@@ -589,8 +625,9 @@ pub(crate) fn load_user(
         None => 0,
     };
 
-    if !map_image(space, image, layout.bias, &mut frames) {
-        return Err(SpawnError::NotExecutable);
+    if let Err(refused) = map_image(space, image, layout.bias, &mut frames) {
+        give_back_frames(&mut frames);
+        return Err(refused);
     }
     segment_ranges(image, layout.bias, Some(program_name), &mut ranges);
     if interp.is_none() {
@@ -598,7 +635,12 @@ pub(crate) fn load_user(
     }
 
     for index in 0..USER_STACK_PAGES {
-        let frame = mm::alloc_frames(0).expect("out of frames for the user stack");
+        // The stack is the program's memory too, so it comes out of the same
+        // door and is refused the same way.
+        let Some(frame) = mm::alloc_user_frame() else {
+            give_back_frames(&mut frames);
+            return Err(SpawnError::OutOfMemory);
+        };
         frames.push(frame);
         let dest = unsafe {
             core::slice::from_raw_parts_mut(mm::phys_to_virt(frame) as *mut u8, PAGE_SIZE)
@@ -1333,4 +1375,140 @@ pub fn spawn(body: impl FnOnce() + 'static, priority: Priority) -> TaskId {
 pub fn spawn_user(bytes: &[u8], priority: Priority) -> TaskId {
     try_spawn_user(bytes, priority, current(), &[], &[], &[], "")
         .expect("spawn_user: not an ELF64 executable mpos can load")
+}
+
+/// Test-only door onto the frame-return path of a refused load.
+///
+/// `load_user` is private to this module, and a `sched::kunit` case is a sibling
+/// rather than a child of it, so the case cannot call the real function. This
+/// door runs the same call for it and returns what the case needs to see: the
+/// refusal and the frame count across it. The image is built below rather than
+/// read from a file, because the refusal being pinned is a *short read* - a file
+/// on disk that claims more bytes than it holds is refused by `elf::parse`
+/// before a frame is taken (`src/mm/elf.rs`'s own check), so no real file can
+/// reach the path this checks.
+///
+/// A `Source` whose `read_at` answers `None` for one page lets the loader place
+/// an earlier segment's page, then fail on the second one: the frames taken for
+/// the first are the ones a refusal must give back. This is the deterministic
+/// half of the fix; the `OutOfMemory` half panics on the kernel before the fix
+/// and cannot be named as a case there (`docs/notes/` §8.0.3).
+#[cfg(feature = "selftest")]
+pub fn refused_load_returns_frames() -> Result<(), String> {
+    use crate::mm::elf::Source;
+    use crate::mm::{frame_stats, heap_stats};
+
+    // The ELF identity constants are private imports in `elf.rs`, so a caller
+    // names their numbers here the way that module's own tests do
+    // (`src/mm/elf.rs`'s `const EM_AARCH64: u16 = 183`).
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+    const ET_EXEC: u16 = 2;
+
+    /// A file of two page-sized segments whose second page cannot be read.
+    /// The bytes hold a valid ELF64 header and two phdrs; what `read_at`
+    /// actually answers is decided by `FailingSource`, not by the array.
+    struct FailingSource {
+        bytes: Vec<u8>,
+        /// File offset of the page whose read must fail, after the first page
+        /// has already been placed and its frame taken.
+        fail_at: usize,
+    }
+
+    impl Source for FailingSource {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn read_at(&self, offset: usize, buf: &mut [u8]) -> Option<usize> {
+            if offset <= self.fail_at && self.fail_at < offset + buf.len() {
+                return None;
+            }
+            let end = offset.checked_add(buf.len())?;
+            let src = self.bytes.get(offset..end)?;
+            buf.copy_from_slice(src);
+            Some(buf.len())
+        }
+    }
+
+    const PHDR_SIZE: usize = 56;
+    const PH_LOAD: u32 = 1;
+    let image_base = 0x40_0000usize;
+    // Two segments, each one page of file bytes at a distinct virtual page.
+    // The second's file bytes sit at PAGE_SIZE, which FailingSource refuses.
+    let mut bytes = alloc::vec![0u8; 2 * PAGE_SIZE];
+    bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    bytes[4] = 2; // ELFCLASS64
+    bytes[5] = 1; // ELFDATA2LSB
+    bytes[6] = 1; // EV_CURRENT
+    bytes[16..18].copy_from_slice(&(ET_EXEC as u16).to_le_bytes());
+    let machine = if cfg!(target_arch = "x86_64") {
+        EM_X86_64
+    } else {
+        EM_AARCH64
+    };
+    bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+    bytes[24..32].copy_from_slice(&(image_base as u64).to_le_bytes()); // e_entry
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    bytes[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+    bytes[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+    for (index, (vaddr, offset)) in [(image_base, 0usize), (image_base + PAGE_SIZE, PAGE_SIZE)]
+        .into_iter()
+        .enumerate()
+    {
+        let ph = 64 + index * PHDR_SIZE;
+        bytes[ph..ph + 4].copy_from_slice(&PH_LOAD.to_le_bytes());
+        bytes[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        bytes[ph + 8..ph + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+        bytes[ph + 16..ph + 24].copy_from_slice(&(vaddr as u64).to_le_bytes());
+        bytes[ph + 32..ph + 40].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes()); // filesz
+        bytes[ph + 40..ph + 48].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes()); // memsz
+    }
+    let source = FailingSource {
+        bytes,
+        fail_at: PAGE_SIZE,
+    };
+    let image =
+        elf::parse(&source).ok_or_else(|| String::from("the synthetic image did not parse"))?;
+
+    let before = (frame_stats().free, heap_stats().mapped);
+    let outcome = {
+        let mut space = AddressSpace::new();
+        let layout = Layout {
+            bias: 0,
+            interp_bias: 0,
+            stack_top: super::USER_STACK_TOP,
+            mmap_top: crate::mm::elf::MMAP_BASE,
+        };
+        load_user(
+            &mut space,
+            &image,
+            None,
+            &layout,
+            "refused-load-probe",
+            None,
+            0,
+        )
+        .map(|_| ())
+    };
+    let after = (frame_stats().free, heap_stats().mapped);
+
+    // Print nothing between the two readings: console output grows the log
+    // ring's VecDeque, which moves the allocator's free count under us. The
+    // parse and the image's own vectors grow the heap, so the frames the heap
+    // took for them are not a leak from the load; subtract that growth the way
+    // `sched::kunit`'s `stacks_returned` does.
+    use crate::case_check;
+    case_check!(
+        outcome == Err(SpawnError::NotExecutable),
+        "a short source read was not refused as ENOEXEC: {outcome:?}"
+    );
+    let heap_growth = (after.1 - before.1) / PAGE_SIZE;
+    let frames_lost = before.0 - after.0;
+    case_check!(
+        frames_lost == heap_growth,
+        "a refused load leaked frames: {frames_lost} frames consumed, \
+         {heap_growth} of them the heap's own growth"
+    );
+    Ok(())
 }
