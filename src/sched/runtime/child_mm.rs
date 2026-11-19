@@ -521,20 +521,46 @@ fn adopt_claimed(
         crate::mm::free_frames(frame, 0);
         return FaultAnswer::Refused;
     };
-    if space
+    let mapped = space
         .try_map(Mapping {
             virt: page,
             phys: frame,
             length: PAGE_SIZE,
             flags: vma.prot,
         })
-        .is_err()
-    {
+        .is_ok();
+    finish_adopt(&mm, mapped, frame)
+}
+
+/// The decision after trying to map a frame a fault claimed: charge it to this
+/// group if the map landed, and decide what a fault whose page is already there
+/// means. `mapped` is `try_map`'s answer, named as a bool so the decision is a
+/// door a test can drive without building a whole task and address space
+/// ([`taken_page_returns_claimed_frame`] does exactly that).
+///
+/// A `false` here is the cooperative race measured in `docs/notes/` §4ai:
+/// `frame_at` reads from a block device, and a cache miss parks the calling
+/// task (§10.5). On a uniprocessor that is still a window, because a second
+/// task faulting the same file page can run while the first is asleep and map
+/// it. When this task resumes the page is already present - with the same
+/// file's bytes and the same VMA permissions, because both faults named the
+/// same page of the same object - so the fault has been serviced as surely as
+/// if this task had mapped the frame itself. Linux's second caller gets
+/// `VM_FAULT_NOPAGE` on a PTE another thread installed and returns to the
+/// instruction; a `Refused` here killed Chromium's `inotify_reader` on a PLT
+/// fetch from `libdbus` whose page the `VideoCaptureThr` had just mapped, with
+/// `PFDIAG` showing the page present under the *other* task's frame.
+///
+/// The claimed frame is now redundant (the winner's is the one in the tables,
+/// and its owner is the one that called `mm.own`), so it goes back - freeing it
+/// here cannot free the winner's, and leaves no second owner of the page.
+fn finish_adopt(mm: &Mm, mapped: bool, frame: usize) -> crate::hal::kernel::FaultAnswer {
+    if mapped {
+        mm.own(frame);
+    } else {
         crate::mm::free_frames(frame, 0);
-        return FaultAnswer::Refused;
     }
-    mm.own(frame);
-    FaultAnswer::Resolved
+    crate::hal::kernel::FaultAnswer::Resolved
 }
 
 /// [`resolve_anon_fault`] for an address space named by its root rather than by
@@ -3294,4 +3320,45 @@ impl Mm {
     pub(crate) fn leader(&self) -> TaskId {
         self.leader
     }
+}
+
+/// Test-only door onto the decision a page-taken fault makes.
+///
+/// [`adopt_claimed`] reaches [`finish_adopt`] with `mapped = false` only after a
+/// cooperative race: this task claimed a file page, parked reading it from the
+/// device, and another task mapped the same page while it slept. Driving that
+/// race on a uniprocessor needs block I/O and two tasks timed just so, so the
+/// case calls the decision directly with `mapped = false` instead - the same
+/// shape `PFDIAG` measured on Chromium's `inotify_reader` (`docs/notes/` §4ai).
+///
+/// Two facts are pinned: the fault is **Resolved** (Linux's `VM_FAULT_NOPAGE`;
+/// the old code answered `Refused` and killed the task), and the redundant
+/// claimed frame goes back to the allocator rather than being charged to this
+/// group, whose page is the winner's frame.
+#[cfg(feature = "selftest")]
+pub fn taken_page_returns_claimed_frame() -> Result<(), alloc::string::String> {
+    use crate::case_check;
+    use crate::hal::kernel::FaultAnswer;
+
+    // Build the fixture first: constructing the `Mm` grows the heap, which can
+    // take frames of its own. The baseline is read only after that, so the two
+    // readings bracket just the claim and its return.
+    let mm = Mm::new(TaskId(0), 0, Vec::new());
+    let before = mm::frame_stats().free;
+    let Some(frame) = mm::alloc_user_frame() else {
+        return Err("no frame available to run the page-taken race probe".into());
+    };
+    // `mapped = false` is the PageTaken answer `try_map` returns when another
+    // task installed the page while this one was parked.
+    let answer = finish_adopt(&mm, false, frame);
+    let after = mm::frame_stats().free;
+    case_check!(
+        answer == FaultAnswer::Resolved,
+        "a page another task installed was reported as a refused fault: {answer:?}"
+    );
+    case_check!(
+        after == before,
+        "the redundant claimed frame was not returned: {before} free before, {after} after"
+    );
+    Ok(())
 }
