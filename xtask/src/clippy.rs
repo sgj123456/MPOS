@@ -252,7 +252,7 @@ pub const ARMS: &[Arm] = &[
             ("clippy::redundant_closure", 1),
             ("clippy::redundant_pattern_matching", 2),
             ("clippy::single_match", 1),
-            ("clippy::unnecessary_cast", 61),
+            ("clippy::unnecessary_cast", 60),
             ("clippy::unnecessary_lazy_evaluations", 1),
             ("clippy::unnecessary_map_or", 7),
             ("clippy::unnecessary_mut_passed", 3),

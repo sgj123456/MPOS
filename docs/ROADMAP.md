@@ -4117,3 +4117,26 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   (`ok: untouched page still readable (0x5a)`, `PROBE_RC=0`). **Named**: an orphan's blocks are freed
   only when something next allocates or unlinks, so a mapping that lives to the end of the mount keeps
   them — Linux's orphan list behaves the same, minus its periodic `ext4_orphan_cleanup` at mount.
+- **A page wholly past the end of a mapped file is `SIGBUS`, not zeros** (item 322, §6.201). Linux's
+  rule, measured on 7.2.11 (`build/scratch/bus/{p,scope,g}.c`) and per object kind: a page **wholly**
+  past EOF of an ordinary file — private *or* shared, read *or* write — and of a `memfd` raises
+  `SIGBUS` with `si_code` **`BUS_ADRERR`** (2); a byte **inside** the file's last partial page past its
+  data reads zero with no fault; a **System V segment's** past-end page is zeros on read and `SIGSEGV`
+  on write, so the rule is the file-backed objects' and not the fault path's. This kernel answered the
+  first case with **zeros and no fault at all**: ext4's `read_at` returns `Ok(0)` at or past the size
+  (`src/vfs/ext4/mod.rs:2064`) and `FilePages::frame_at`'s loop read that as the short read the tail is,
+  so the zero frame was mapped. (A previous note and my own inventory called this "`SIGSEGV` where
+  Linux has `SIGBUS`" — the measurement corrected that, and the difference is the point: zeros look
+  like data.) An `Option<usize>` cannot say it, so both ends of the seam grew an answer: `MappedObject
+  `::page_at` answers `PageFetch::{Frame,Absent,BeyondEnd}` (defaulted from `frame_at`, so every other
+  object keeps today's shape) and `FilePages` overrides it, asking `metadata().size` **before** spending
+  a frame; `FaultAnswer` gained `ObjectEnd` beside `Resolved`/`Refused`/`OutOfMemory`, carried out of
+  `claim_object_page` by a `Claim` enum (that call runs outside the table borrow, §10.5) and turned into
+  `FaultKind::ObjectEnd` — the one row no vector and no `ESR_EL1` class produces — which `signal_for_kind`
+  maps to `SIGBUS` and `fault_record` to `BUS_ADRERR`. Both machines carry it to the tail they already
+  had, changing only the kind. Pins in `t-mmap-file-lazy`: the forked child's status must be signal 7,
+  a second child reports `si_code == 2`, and the positive control still reads a zero past the data in
+  the last page without faulting. **Named**: a `memfd`'s page past its length is measured as `SIGBUS`
+  too and is deliberately not moved yet (`Memfd::ensure_page` grows on any fault, so wiring it in would
+  replace "grows when Linux would not" with "cannot grow at all"); an I/O error on a mapped page still
+  ends as `SIGSEGV`, since Linux's `SIGBUS`/`BUS_OBJERR` needs its own `si_code` row.

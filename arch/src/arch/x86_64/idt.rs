@@ -767,6 +767,14 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     // written is exactly what demand paging is for; the VMA's permissions still
     // refuse a `PROT_NONE` read here. Linux's measured OOM answer is the OOM
     // killer, not a `SIGSEGV` (`docs/notes/` §8.0).
+    // The fourth answer is a fact about the *object* rather than about the
+    // access, and it is Linux's `SIGBUS`/`BUS_ADRERR` rather than the
+    // `SIGSEGV` the refusal below becomes: a page wholly past the end of a
+    // mapped file (`docs/notes/` §6.201, measured on 7.2.11). It is carried to
+    // the delivery tail in this flag because everything between here and there
+    // - the stack growth, the report, the tracer's stop - is the same work for
+    // both, and only the signal differs.
+    let mut object_end = false;
     if user_address {
         match crate::hal::kernel::resolve_anon_fault(
             addr,
@@ -774,6 +782,7 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         ) {
             crate::hal::kernel::FaultAnswer::Resolved => return,
             crate::hal::kernel::FaultAnswer::Refused => {}
+            crate::hal::kernel::FaultAnswer::ObjectEnd => object_end = true,
             crate::hal::kernel::FaultAnswer::OutOfMemory => crate::hal::kernel::out_of_memory(),
         }
     }
@@ -786,7 +795,12 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     // out of the signal path and in the panic below.
     if rip < (1 << 47) {
         crate::hal::kernel::report_user_fault(addr, rip, rsp, code.bits() as usize);
-        pf_diag(addr, rip, rsp);
+        // Not for an object end: the page is legitimately absent, the process is
+        // about to be handed the signal that says so, and the table dump would
+        // be noise about a page nobody expected to be there.
+        if !object_end {
+            pf_diag(addr, rip, rsp);
+        }
         // A push past the mapped end is still an ordinary stack growth, moved
         // here so its answer prints with the rest of what the tables say.
         if crate::hal::kernel::resolve_stack_growth(addr) {
@@ -799,8 +813,12 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         // the most common self-repair case, a `PROT_NONE` page
         // (`docs/notes/` §6.162). `send_signal` would put a pid in those eight
         // bytes instead (`docs/notes/` §6.160).
-        let sig =
-            crate::hal::kernel::send_fault_signal(crate::hal::kernel::FaultKind::Page, addr, rip);
+        let kind = if object_end {
+            crate::hal::kernel::FaultKind::ObjectEnd
+        } else {
+            crate::hal::kernel::FaultKind::Page
+        };
+        let sig = crate::hal::kernel::send_fault_signal(kind, addr, rip);
         // The same offer the exception vectors make, on this path too: a traced
         // process's fault is its tracer's signal-delivery-stop before it is the
         // program's death (`docs/notes/07-chromium-analysis.md` §4u). Two

@@ -18941,3 +18941,125 @@ kept open for the whole boot) therefore keeps its number and blocks allocated fo
 what Linux's orphan list does too, minus Linux's periodic `ext4_orphan_cleanup` at mount. A volume
 unmounted while an orphan is still on it is refused by the existing checksum path rather than repaired;
 there is no `e2fsck` in the guest to care.
+
+---
+
+## §6.201 a page wholly past the end of a mapped file is `SIGBUS`, not zeros (item 322, LANDED 2026-11-19)
+
+### The measurement that started it
+
+`docs/notes/06-process-management.md` §6.71b's own follow-up note (`:5004`, `build/scratch/frk/tail.c`,
+Linux 7.2.11) had recorded half of this and named the rest as "its own item": a page lying **wholly**
+past the end of a mapped file kills its reader with `SIGBUS`, while a byte **inside** the file's last
+partial page but past its data reads zero with no fault. Nothing had ever built the first half.
+
+Re-measured on 7.2.11 before designing (`build/scratch/bus/p.c`), the pair is exact:
+
+| access | Linux 7.2.11 |
+|---|---|
+| page 0, all bytes | file data |
+| byte 4096..4105 of a 4106-byte file | file data |
+| page 1 byte 0 (inside the last partial page, past its data) | `0x00`, **no fault** |
+| page 3 byte 0 (a page wholly past EOF) | signal **7** (`SIGBUS`), `si_code` **2** (`BUS_ADRERR`) |
+| a private *write* to that page | signal 7, `si_code` 2 |
+| a shared read of that page | signal 7, `si_code` 2 |
+
+**The scope question is per object kind**, and it was measured too (`build/scratch/bus/scope.c`):
+
+| object | page wholly past its end |
+|---|---|
+| ordinary file, private `r--` | read: `SIGBUS`/`BUS_ADRERR`; write: `SIGSEGV` |
+| ordinary file, private `rw-` | read and write: `SIGBUS`/`BUS_ADRERR` |
+| ordinary file, shared `rw-` | read and write: `SIGBUS`/`BUS_ADRERR` |
+| `memfd`, shared `rw-` | read and write: `SIGBUS`/`BUS_ADRERR` |
+| `memfd`, private `r--` | read: `SIGBUS`; write: `SIGSEGV` |
+| System V segment, one page mapped over three | read: `0x00`, **no fault**; write: `SIGSEGV` |
+
+So the rule belongs to **file-backed objects** and not to the fault path: a segment's past-end page is
+Linux's zeros, and answering it `SIGBUS` would be a new wrong answer in place of the old one.
+
+### What this kernel answered
+
+`build/scratch/bus/g.c`, statically linked with `musl-gcc` and run against the installed image's ext4
+root:
+
+```
+ok:    page 0 byte 0 = 0x5a (want 0x5a)
+ok:    last file byte (page 1 byte 9) = 0x5a (want 0x5a)
+ok:   byte just past EOF (page 1 byte 10) = 0x00, no fault
+FAIL:  page wholly past EOF read 0x00 with NO fault (Linux: SIGBUS)
+FAIL:  private write wholly past EOF: no fault
+```
+
+**Not "SIGSEGV instead of SIGBUS" - zeros served with no fault at all.** The mechanism: ext4's
+`read_at` answers `Ok(0)` for any offset at or past the inode's size (`src/vfs/ext4/mod.rs:2064`,
+`let end = data.size.min(offset + buf.len() as u64); if offset >= end { return Ok(0); }`), and
+`FilePages::frame_at`'s read loop treats `Ok(0)` as a short read and breaks - so the zero-filled frame
+is returned and mapped. A short read is the right shape for the *tail of the last partial page* and the
+wrong one for a page that starts past the end.
+
+The old note and an earlier inventory of mine both described this as "`SIGSEGV` where Linux has
+`SIGBUS`". The measurement corrected that, and the correction matters: a `SIGSEGV` at least kills the
+program, while zeros are an answer that looks like data — the failure mode §10.15's whole program is
+written against.
+
+### The fix, in two halves
+
+An `Option<usize>` cannot carry the distinction, so both ends of the seam grew a third answer.
+
+**The object side** (`src/mm/vma.rs`): `pub enum PageFetch { Frame(usize), Absent, BeyondEnd }`, and
+`MappedObject::page_at` defaults to `frame_at` folded into `Frame`/`Absent` — so every existing
+implementation keeps today's answer without being touched. `FilePages` (`src/sched/runtime/child_mm.rs`)
+overrides it: it reads `self.inode.metadata().size` **first**, before spending a frame, and answers
+`PageFetch::BeyondEnd` when `start >= len`; a short read inside the last page still fills zeros, which
+is Linux's second rule. A failed `read_at` still answers `Absent`, with the reason written down: Linux's
+answer to an I/O error on a mapped page is `SIGBUS` too, but its `si_code` is `BUS_OBJERR`, so moving it
+onto this row would report the wrong code — a named residual rather than a second wrong answer.
+
+**The fault side** (`arch/src/hal/kernel.rs`): `FaultAnswer` gained `ObjectEnd` beside `Resolved`,
+`Refused` and `OutOfMemory`, and `Claim` (`src/sched/runtime/child_mm.rs`) is what carries the object's
+answer out of `claim_object_page` — which must run outside the table borrow because `page_at` may park
+(`§10.5`, `§6.181`). `resolve_anon_fault` turns `Claim::BeyondEnd` into `FaultAnswer::ObjectEnd`, and
+`populate_in`'s `Frames` arm answers the same for its own non-parking caller. The two **cross-process**
+doors (`populate_user_page_at`, `populate_forced_page_at`) fold `ObjectEnd` into their refusal on purpose:
+a kernel copy has no process to deliver `SIGBUS` to, and Linux answers `EFAULT` there.
+
+**The signal** (`crates/vm/src/lib.rs`, `src/sched/signal.rs`): `FaultKind` gained `ObjectEnd` — the one
+row no trap vector and no `ESR_EL1` class produces, because the fact is about the object rather than
+about the machine. `signal_for_kind` maps it to `SIGBUS`, `fault_record` to `si_code = BUS_ADRERR` (a new
+`pub const BUS_ADRERR: i32 = 2` beside `BUS_ADRALN`), and `si_addr` is the faulting address. Keeping it
+off the `Alignment` row matters: that row is `BUS_ADRALN` (1), a different fact about a different cause.
+
+**Delivery** is one flag on each machine: x86_64's `rust_page_fault` and aarch64's EL0 abort path both
+carry the fourth answer to the same tail the refusal already uses (report, `send_fault_signal`,
+`fault_stop`, disposition, `deliver_at_trap`), changing only the `kind`. Everything between — stack
+growth, the tracer's stop, the repeated-fault backstop — is identical work for both. At EL1 on aarch64
+there is no process to signal, so the answer falls into the kernel-fault report instead, which is what a
+kernel fault gets on that machine.
+
+### The pins
+
+`user/tests/src/bin/t-mmap-file-lazy.rs`, replacing the block whose comment used to say the `SIGBUS`
+shape "is its own item":
+
+- "a page wholly past the end of the file is SIGBUS" — a forked child reads the first byte of the page
+  after the file's last whole page; the status word must be signal 7. Exit codes `30`/`31` mean "the read
+  did not fault", so a kernel serving zeros fails the claim rather than dying silently.
+- "and its si_code is BUS_ADRERR (2), not BUS_ADRALN" — a second child catches the fault only to report
+  `si_info.si_code`, which distinguishes this answer from an unaligned-access `SIGBUS`.
+- "a byte past the data in the last page reads zero" — the positive control for the other half: the child
+  grows the file by 200 bytes and must read `0x00` and **not** fault (exit 10).
+
+Host reference (`MPOS_ON_HOST=1`): both `SIGBUS` claims and the zero claim are green, with the observed
+`status 0x87` and `code 2`. The three `mincore` residency claims in the same program fail on this host
+and fail identically without this change — that is the sandbox's page cache, not this work.
+
+### What is left named rather than built
+
+- **A `memfd`'s page past its length** is measured as `SIGBUS` too, and is not moved yet:
+  `Memfd::ensure_page` (`src/vfs/memfd.rs:138`) grows the frame vector on *any* fault, so a shared
+  mapping of one is writable past its length where Linux refuses. Wiring `BeyondEnd` in without also
+  deciding that growth question would replace "grows when Linux would not" with "cannot grow at all" — a
+  different bug in the other direction. `MappedInode::page_at` keeps the default until then.
+- **An I/O error on a mapped page** still ends as `SIGSEGV`; Linux's `SIGBUS`/`BUS_OBJERR` needs a row of
+  its own (the `FilePages` comment names it).

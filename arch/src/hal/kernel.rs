@@ -31,14 +31,25 @@
 
 /// What a resolver did with a demand-paged fault's address.
 ///
-/// Three answers, not two, because a refusal and a machine with no memory to
-/// give are different facts about the same address. A refusal is the process's
-/// own fault to bear (`SIGSEGV`); no memory is the machine's, and Linux's
-/// measured answer to that is the OOM killer - `SIGKILL` to the process that
-/// asked, with the machine and every other process running on (`docs/notes/`
-/// §8.0). Collapsing the two would make a process that used up the machine's
-/// memory indistinguishable from one that dereferenced a wild pointer, which is
-/// the shape this kernel's fault path had before the OOM path was measured.
+/// Four answers, and each of the three that are not a resolution is a different
+/// fact about the same address. A refusal is the process's own fault to bear
+/// (`SIGSEGV`); no memory is the machine's, and Linux's measured answer to that
+/// is the OOM killer - `SIGKILL` to the process that asked, with the machine
+/// and every other process running on (`docs/notes/` §8.0). Collapsing those two
+/// would make a process that used up the machine's memory indistinguishable from
+/// one that dereferenced a wild pointer, which is the shape this kernel's fault
+/// path had before the OOM path was measured.
+///
+/// The fourth is [`FaultAnswer::ObjectEnd`] and it is not the process's error
+/// either: the mapping was made and covers the address, the access was one the
+/// mapping permits, and the **object it was made of** simply has no such page -
+/// a mapping longer than the file. Linux answers that with `SIGBUS`
+/// `BUS_ADRERR`, not `SIGSEGV`, and the split is measured per object kind
+/// (`build/scratch/bus/scope.c`): a regular file and a `memfd` answer `SIGBUS`,
+/// while a System V segment's past-end page reads zeros and refuses a write
+/// with `SIGSEGV`. Only the object knows which it is, so only the object can
+/// ask for this answer - which is why the row exists rather than the fault path
+/// guessing from the address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultAnswer {
     /// The page is there now; the faulting instruction can be re-executed.
@@ -48,6 +59,9 @@ pub enum FaultAnswer {
     Refused,
     /// The address *is* the process's and the machine has no frame for it.
     OutOfMemory,
+    /// The address is inside a mapping, the access was permitted, and the
+    /// object mapped there has no page at this index: `SIGBUS`/`BUS_ADRERR`.
+    ObjectEnd,
 }
 
 pub use mpos_vm::FaultKind;

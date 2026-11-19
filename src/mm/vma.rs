@@ -49,6 +49,40 @@ use crate::mm::vm::{MapFlags, PAGE_SIZE};
 /// answers this trait for its inodes through `crate::vfs::MappedInode`, which
 /// is where the three answers come from - and a host test of *this* file can
 /// supply a stand-in that knows nothing about files at all.
+/// What asking an object for one of its pages produced.
+///
+/// Three answers, and the middle two are the reason this exists rather than a
+/// plain `Option<usize>`. `Absent` is "something went wrong, or the object does
+/// not describe this index" and stays the process's `SIGSEGV`; `BeyondEnd` is
+/// "the object is shorter than this page" and is Linux's `SIGBUS`/`BUS_ADRERR`.
+/// An `Option` collapsed them, and the measured consequence was a page wholly
+/// past the end of a mapped file reading **zeros with no fault at all** on this
+/// kernel where Linux raises `SIGBUS` (`build/scratch/bus/g.c` against
+/// `g-host`).
+///
+/// Which of the two an object answers is the object's own business and it is
+/// per kind: a regular file knows its length and answers `BeyondEnd`; a System V
+/// segment, an `io_uring` ring and the framebuffer keep today's answers because
+/// Linux's for those kinds is different - a segment's past-end page reads zeros
+/// and a write to it is `SIGSEGV` (`build/scratch/bus/scope.c`).
+///
+/// A `memfd` is measured as `SIGBUS` too, and is deliberately **not** moved yet:
+/// this kernel's `Memfd::ensure_page` grows the buffer on any fault, so a shared
+/// mapping of one is writable past its length where Linux refuses. Wiring the
+/// row in without also deciding the growth question would replace "grows when
+/// Linux would not" with "cannot grow at all", which is a different bug in the
+/// other direction. Named in `docs/notes/` §6.201 rather than half-changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFetch {
+    /// The frame holding the page; the fault path can map it.
+    Frame(usize),
+    /// The object has no page here and no opinion to give: the fault is the
+    /// process's, and it ends as `SIGSEGV`.
+    Absent,
+    /// The page lies wholly past the end of the object: `SIGBUS`, `BUS_ADRERR`.
+    BeyondEnd,
+}
+
 pub trait MappedObject {
     /// The frame holding the object's `index`-th page, or `None` if it has no
     /// such page - which is what makes a mapping of it grow lazily rather than
@@ -78,6 +112,35 @@ pub trait MappedObject {
     /// an object that later grows a device behind it must not be able to change
     /// its callers' contract silently.
     fn frame_at(&self, index: u64) -> Option<usize>;
+
+    /// The object's `index`-th page, or *why* it has none.
+    ///
+    /// [`frame_at`](Self::frame_at) answers `None` for two facts that a fault
+    /// path must not confuse: "this object has no such page" - a mapping longer
+    /// than the file, which Linux answers with `SIGBUS`/`BUS_ADRERR` - and
+    /// "something went wrong", which is the process's own `SIGSEGV`. An
+    /// `Option` cannot carry the difference, so an object that knows its own
+    /// length overrides this method and says [`PageFetch::BeyondEnd`] for the
+    /// first; everything else keeps the default and therefore keeps today's
+    /// answer.
+    ///
+    /// The split is Linux's and it is per object kind, measured
+    /// (`build/scratch/bus/scope.c`, Linux 7.2.11): a page wholly past EOF of a
+    /// regular file - private or shared - and of a `memfd` raises `SIGBUS`
+    /// `BUS_ADRERR`; a System V segment's past-end page reads zeros and refuses
+    /// a write with `SIGSEGV`; an `io_uring` ring's pages outside its three
+    /// regions are simply unmapped as far as the object is concerned. So the
+    /// *object* answers, and this method is where it does.
+    ///
+    /// # This may **park**
+    ///
+    /// Same contract as [`frame_at`](Self::frame_at): the default calls it.
+    fn page_at(&self, index: u64) -> PageFetch {
+        match self.frame_at(index) {
+            Some(frame) => PageFetch::Frame(frame),
+            None => PageFetch::Absent,
+        }
+    }
 
     /// The `(device, inode)` pair a mapping of this object reports. A device
     /// node answers the device it *is*; anything else answers `(0, 0)`, which is

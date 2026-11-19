@@ -44,6 +44,123 @@ fn out_path() -> std::ffi::CString {
     }
 }
 const FILL: u8 = 0x5a;
+/// The signal a page wholly past the end of a mapped file raises.
+const SIGBUS: i32 = 7;
+
+/// Fork, and have the child read the byte at `offset` of the mapping `base`.
+///
+/// A child rather than a handler because the claim is a *death*: the status word
+/// says which signal ended it, and a `siglongjmp` out of a handler would say
+/// only that this program survived. Nothing here is shared with the parent, so
+/// the mapping is read from a fresh address space of its own.
+fn reap_a_child_at(base: *mut libc::c_void, offset: usize) -> (i32, i32) {
+    // SAFETY: `fork` in a single-threaded test program, and the child's only
+    // work is a read of an address its parent mapped.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {pid}");
+    if pid == 0 {
+        let byte = unsafe { core::ptr::read_volatile((base as usize + offset) as *const u8) };
+        // Reaching here means the read did not fault, which is the answer this
+        // claim exists to rule out - and a distinct exit code says so rather
+        // than letting the child die silently.
+        unsafe { libc::_exit(30 + (byte & 1) as i32) };
+    }
+    let mut status = 0i32;
+    // SAFETY: `wait4` on the pid just forked, with a status word this call owns.
+    let reaped = unsafe { libc::wait4(pid, &mut status, 0, core::ptr::null_mut()) };
+    assert_eq!(reaped, pid, "wait4 reaped {reaped}, wanted {pid}");
+    (pid, status)
+}
+
+/// Fork, and have the child catch the fault at `offset` only to report the
+/// record's `si_code`.
+///
+/// A handler rather than a bare death because `si_code` is only readable from
+/// one, and the child must `_exit` from it: returning would re-run the faulting
+/// instruction for ever. The code arrives in the exit status, which the parent
+/// reads back - `-1` when the fault never came at all.
+fn reap_a_child_siginfo(base: *mut libc::c_void, offset: usize) -> (i32, i32) {
+    // SAFETY: `fork` in a single-threaded test program.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {pid}");
+    if pid == 0 {
+        unsafe {
+            let mut act: libc::sigaction = core::mem::zeroed();
+            act.sa_flags = libc::SA_SIGINFO;
+            // `sa_sigaction` is a `usize` in libc's `sigaction`, whatever the
+            // handler's type, so the cast is the only way to store it - and
+            // `sa_flags`'s `SA_SIGINFO` is what tells the kernel to call the
+            // three-argument form.
+            #[allow(function_casts_as_integer)]
+            {
+                act.sa_sigaction = record_bus_code as usize;
+            }
+            libc::sigaction(SIGBUS, &act, core::ptr::null_mut());
+        }
+        let byte = unsafe { core::ptr::read_volatile((base as usize + offset) as *const u8) };
+        unsafe { libc::_exit(40 + (byte & 1) as i32) };
+    }
+    let mut status = 0i32;
+    // SAFETY: `wait4` on the pid just forked, with a status word this call owns.
+    let reaped = unsafe { libc::wait4(pid, &mut status, 0, core::ptr::null_mut()) };
+    assert_eq!(reaped, pid, "wait4 reaped {reaped}, wanted {pid}");
+    let code = if libc::WIFEXITED(status) {
+        // 64 + the observed `si_code`, so "no fault at all" cannot read as a
+        // code: `_exit` above uses 40 and 41.
+        let raw = libc::WEXITSTATUS(status);
+        if raw >= 64 { raw - 64 } else { -1 }
+    } else {
+        -1
+    };
+    (pid, code)
+}
+
+/// The `SIGBUS` handler behind [`reap_a_child_siginfo`]: exit with the
+/// `si_code`, offset so a code of `0` is still distinguishable from "never
+/// ran".
+extern "C" fn record_bus_code(_sig: i32, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+    // SAFETY: the kernel hands a valid `siginfo_t` to a `SA_SIGINFO` handler,
+    // and this process is about to die, so nothing here outlives the call.
+    let code = unsafe { (*info).si_code };
+    unsafe { libc::_exit(64 + code) };
+}
+
+/// Fork, grow `fd`'s last page by 200 bytes, and read the first byte past the
+/// file's data in the child.
+///
+/// The child does the `ftruncate` as well as the read so the parent's mapping
+/// and the file's length stay one story: an exit of `10` is "read zero, no
+/// fault", which is Linux's answer for a byte inside the last partial page.
+fn reap_a_child_at_grown(fd: i32) -> (i32, i32) {
+    // SAFETY: `fork` in a single-threaded test program.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {pid}");
+    if pid == 0 {
+        let base = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                BYTES + 2 * PAGE,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            unsafe { libc::_exit(31) };
+        }
+        if unsafe { libc::ftruncate(fd, (BYTES + 200) as i64) } != 0 {
+            unsafe { libc::_exit(32) };
+        }
+        let past = unsafe { core::ptr::read_volatile((base as usize + BYTES + 200) as *const u8) };
+        unsafe { libc::_exit(if past == 0 { 10 } else { 33 }) };
+    }
+    let mut status = 0i32;
+    // SAFETY: `wait4` on the pid just forked, with a status word this call owns.
+    let reaped = unsafe { libc::wait4(pid, &mut status, 0, core::ptr::null_mut()) };
+    assert_eq!(reaped, pid, "wait4 reaped {reaped}, wanted {pid}");
+    (pid, status)
+}
 
 /// A page's bytes say which page they are, so a wrong page is visible.
 fn page_byte(i: usize) -> u8 {
@@ -192,7 +309,7 @@ fn main() {
             n == 4,
         );
         let mut vec4 = vec![0u8; PAGES];
-        let mc = unsafe { libc::mincore(base as *mut _, BYTES, vec4.as_mut_ptr() as *mut u8) };
+        let mc = unsafe { libc::mincore(base as *mut _, BYTES, vec4.as_mut_ptr()) };
         r.check(
             "and the kernel faulted that page in to do it",
             mc == 0 && vec4[last] & 1 != 0,
@@ -201,7 +318,22 @@ fn main() {
         unsafe { libc::unlink(out_path().as_ptr()) };
     }
 
-    // --- past the end of the file: zeros, as a short read leaves them ---
+    // --- past the end of the file: two different answers, both Linux's ---
+    //
+    // Measured on 7.2.11 (`build/scratch/bus/{p,g,scope}.c`), and the pair is
+    // what the kernel has to keep apart:
+    //
+    //  * a page lying **wholly** past the end of the file raises `SIGBUS` with
+    //    `si_code` `BUS_ADRERR`, for a private and a shared mapping alike, on a
+    //    read and on a write;
+    //  * a byte **inside** the file's last partial page, past its data, reads
+    //    zero with no fault at all.
+    //
+    // This kernel used to answer the first one with zeros as well, because
+    // `FilePages::frame_at` folded every non-page into "no such page" and a
+    // short read is how the tail looks. So a program that walked a mapping's
+    // tail read plausible garbage instead of dying, which is the failure mode
+    // the whole program is about: an answer that looks like data.
     let tail = unsafe {
         libc::mmap(
             core::ptr::null_mut(),
@@ -217,24 +349,42 @@ fn main() {
         tail != libc::MAP_FAILED,
     );
     if tail != libc::MAP_FAILED {
-        // A page lying *wholly* past the end of the file is `SIGBUS` on Linux,
-        // not zeros - measured on 7.2.11 (`build/scratch/frk/tail.c`): a read
-        // of a page wholly beyond EOF kills the reader with `Bus error`, while
-        // a byte inside the file's last partial page past its data reads zero.
-        // The claim is the second one, because it is a value this kernel can
-        // answer; a `SIGBUS` claim would belong to a fault the machine has to
-        // raise, and that is its own item.
-        let grown = unsafe { libc::ftruncate(fd, (BYTES + 200) as i64) };
-        r.check("the file can grow into the mapping's last page", grown == 0);
-        if grown == 0 {
-            let past = unsafe { ((tail as usize + BYTES + 200) as *const u8).read() };
-            r.check(
-                "a byte past the file's data in its last page reads zero",
-                past == 0,
-            );
-        }
+        // The child reads the page after the file's last whole page. Two pages
+        // past `BYTES` are mapped and neither has file data in it, so the page
+        // at `BYTES` is wholly beyond EOF while the mapping itself is valid.
+        // The `si_code` is the other half of the claim: `SIGBUS` alone would
+        // also be an unaligned access this machine was asked to check
+        // (`BUS_ADRALN`), and the two are different facts. Linux answers
+        // `BUS_ADRERR` (2) for this one.
+        let (code_pid, code) = reap_a_child_siginfo(tail, BYTES);
+        r.check(
+            &format!(
+                "and its si_code is BUS_ADRERR (2), not BUS_ADRALN (child {code_pid}, code {code})"
+            ),
+            code == 2,
+        );
+        let (pid, status) = reap_a_child_at(tail, BYTES);
+        r.check(
+            &format!("a page wholly past the end of the file is SIGBUS (child status {status:#x})"),
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == SIGBUS,
+        );
+        r.check(
+            &format!("and the fault was the child's, not the mapping's (pid {pid})"),
+            pid > 0,
+        );
         unsafe { libc::munmap(tail, BYTES + 2 * PAGE) };
     }
+    // The zero half needs its own file: growing *this* one would move the end
+    // the claim above just measured, and the two answers have to be measured
+    // against one length each.
+    let (zero_pid, zero_status) = reap_a_child_at_grown(fd);
+    r.check(
+        &format!(
+            "a byte past the data in the last page reads zero (child status {zero_status:#x})"
+        ),
+        libc::WIFEXITED(zero_status) && libc::WEXITSTATUS(zero_status) == 10,
+    );
+    r.check("and that child ran to its own exit", zero_pid > 0);
 
     // --- a private mapping is private across a fork ---
     //

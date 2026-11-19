@@ -367,10 +367,17 @@ pub(crate) fn populate_in(
             // that skipped `claim_object_page`, and `schedule`'s assertion is
             // what catches *that* - a second `frame_at` here would park inside
             // the borrow and the switch would halt with the rule in its message.
+            //
+            // It asks `page_at` rather than `frame_at` so the same three
+            // answers reach this arm as reach the fault path: an object that
+            // knows its own length says `BeyondEnd` here too, and the answer is
+            // Linux's `SIGBUS` rather than the refusal this arm used to give
+            // every non-page alike.
             let index = ((offset + (page - vma.start)) / PAGE_SIZE) as u64;
-            match object.frame_at(index) {
-                Some(frame) => frame,
-                None => return FaultAnswer::Refused,
+            match object.page_at(index) {
+                crate::mm::vma::PageFetch::Frame(frame) => frame,
+                crate::mm::vma::PageFetch::BeyondEnd => return FaultAnswer::ObjectEnd,
+                crate::mm::vma::PageFetch::Absent => return FaultAnswer::Refused,
             }
         }
     };
@@ -449,24 +456,44 @@ pub fn resolve_anon_fault(virt: usize, write: bool) -> crate::hal::kernel::Fault
     // The frame is claimed here, and adopted inside the borrow below. A frame
     // claimed but not adopted is freed by `populate_claimed`, so the two arms
     // stay one owner.
-    let claimed = claim_object_page(root, virt, write, false);
-    with_table(|t| match claimed {
-        Some((page, frame)) => adopt_claimed(t, root, page, frame),
-        None => populate_in(t, root, virt, write, false),
-    })
+    match claim_object_page(root, virt, write, false) {
+        Claim::Frame { page, frame } => with_table(|t| adopt_claimed(t, root, page, frame)),
+        // The object answered a fact about itself, and it is one the fault path
+        // has to report rather than resolve: Linux raises `SIGBUS` here.
+        Claim::BeyondEnd => crate::hal::kernel::FaultAnswer::ObjectEnd,
+        Claim::Populate => with_table(|t| populate_in(t, root, virt, write, false)),
+    }
+}
+
+/// What asking the mapped object for this page produced.
+///
+/// Three answers because [`claim_object_page`] runs **outside** the table
+/// borrow (the object's `page_at` may park, §10.5/§6.181) and therefore cannot
+/// itself do anything about the third: it hands it back for the caller to turn
+/// into a fault answer.
+enum Claim {
+    /// The object produced the frame for this page; adopt it under the borrow.
+    Frame { page: usize, frame: usize },
+    /// The page lies wholly past the end of the object: Linux's `SIGBUS`.
+    BeyondEnd,
+    /// Nothing was claimed and the object gave no opinion - an `Anon` page, no
+    /// VMA, a permission refusal, a failed read. Answer through
+    /// [`populate_in`] as before.
+    Populate,
 }
 
 /// The object-backed half of a fault, resolved **without** the task table.
 ///
-/// `Some((page, frame))` when the fault names a page of a `Frames` mapping and
-/// the object produced one - the caller adopts it under the table borrow.
-/// `None` covers every other case (an `Anon` page, no VMA, a permission
-/// refusal, an object that refused), which the caller then answers through
+/// [`Claim::Frame`] when the fault names a page of a `Frames` mapping and the
+/// object produced one - the caller adopts it under the table borrow.
+/// [`Claim::BeyondEnd`] when the object says the page is past its own end, and
+/// [`Claim::Populate`] for every other case (an `Anon` page, no VMA, a
+/// permission refusal, a failed read), which the caller then answers through
 /// [`populate_in`] as before. The table is read here only long enough to learn
 /// *which* object and index to ask, which cannot park.
-fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Option<(usize, usize)> {
+fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Claim {
     let page = pframe::align_down(virt, PAGE_SIZE);
-    let (object, index, _prot) = with_table(|t| {
+    let Some((object, index, _prot)) = with_table(|t| {
         let owner = owner_of_root(t, root)?;
         let owner = t.space_owner(owner);
         let task = t.tasks[owner.0].as_ref()?;
@@ -488,10 +515,15 @@ fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Opti
             }
             crate::mm::vma::VmaKind::Anon => None,
         }
-    })?;
+    }) else {
+        return Claim::Populate;
+    };
     // **Outside** the borrow: this is the call that may park.
-    let frame = object.frame_at(index)?;
-    Some((page, frame))
+    match object.page_at(index) {
+        crate::mm::vma::PageFetch::Frame(frame) => Claim::Frame { page, frame },
+        crate::mm::vma::PageFetch::BeyondEnd => Claim::BeyondEnd,
+        crate::mm::vma::PageFetch::Absent => Claim::Populate,
+    }
 }
 
 /// Adopt a frame [`claim_object_page`] already brought in: map it, charge it,
@@ -578,11 +610,20 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
     // `process_vm_readv`, `PTRACE_POKEDATA` and `/proc/<pid>/mem`, so the page it
     // brings in is as likely to be a file cache miss as a fault's is - and a
     // miss **parks** (§10.5), which `with_table`'s closure must not do.
-    let claimed = claim_object_page(root, virt, write, false);
-    with_table(|t| match claimed {
-        Some((page, frame)) => adopt_claimed(t, root, page, frame),
-        None => populate_in(t, root, virt, write, false),
-    }) == crate::hal::kernel::FaultAnswer::Resolved
+    match claim_object_page(root, virt, write, false) {
+        Claim::Frame { page, frame } => {
+            with_table(|t| adopt_claimed(t, root, page, frame))
+                == crate::hal::kernel::FaultAnswer::Resolved
+        }
+        // `ObjectEnd` is folded into the refusal here, and it is the honest
+        // fold: a kernel copy has no process to deliver a `SIGBUS` to, and
+        // Linux's `process_vm_readv`/`/proc/<pid>/mem` answer `EFAULT` for a
+        // page they cannot get - which is what `false` becomes at this door.
+        Claim::BeyondEnd | Claim::Populate => {
+            with_table(|t| populate_in(t, root, virt, write, false))
+                == crate::hal::kernel::FaultAnswer::Resolved
+        }
+    }
 }
 
 /// [`populate_user_page_at`] with Linux's `FOLL_FORCE`: bring the page in even
@@ -596,11 +637,16 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
 /// ring-3 store into a read-only page is still `SIGSEGV`.
 pub fn populate_forced_page_at(root: usize, virt: usize, write: bool) -> bool {
     // Same split, with `force` keeping Linux's `FOLL_FORCE` permission answer.
-    let claimed = claim_object_page(root, virt, write, true);
-    with_table(|t| match claimed {
-        Some((page, frame)) => adopt_claimed(t, root, page, frame),
-        None => populate_in(t, root, virt, write, true),
-    }) == crate::hal::kernel::FaultAnswer::Resolved
+    match claim_object_page(root, virt, write, true) {
+        Claim::Frame { page, frame } => {
+            with_table(|t| adopt_claimed(t, root, page, frame))
+                == crate::hal::kernel::FaultAnswer::Resolved
+        }
+        Claim::BeyondEnd | Claim::Populate => {
+            with_table(|t| populate_in(t, root, virt, write, true))
+                == crate::hal::kernel::FaultAnswer::Resolved
+        }
+    }
 }
 
 /// Break the copy-on-write page `virt` names in the address space `root` names,
@@ -832,7 +878,38 @@ impl Drop for FilePages {
 
 impl crate::mm::vma::MappedObject for FilePages {
     fn frame_at(&self, index: u64) -> Option<usize> {
-        let frame = mm::alloc_user_frame()?;
+        match self.page_at(index) {
+            crate::mm::vma::PageFetch::Frame(frame) => Some(frame),
+            // Both non-answers are an absence as far as this method is
+            // concerned; `page_at` is where the difference between them is
+            // kept, and the fault path asks that one.
+            crate::mm::vma::PageFetch::Absent | crate::mm::vma::PageFetch::BeyondEnd => None,
+        }
+    }
+
+    /// A file knows its own length, so it is one of the objects that can tell a
+    /// page past its end (`SIGBUS`) from a read that failed (`SIGSEGV`).
+    ///
+    /// Measured on Linux 7.2.11 (`build/scratch/bus/{p,scope}.c`), and the two
+    /// halves are both needed: a page **wholly** past EOF raises `SIGBUS` with
+    /// `si_code` `BUS_ADRERR`, for a private *and* a shared mapping, read or
+    /// write; a byte **inside** the file's last partial page but past its data
+    /// reads zero with no fault at all. The second half is why a short read is
+    /// not an error here - only starting the page at or past the length is.
+    fn page_at(&self, index: u64) -> crate::mm::vma::PageFetch {
+        // The length is asked for once and before any frame is spent: a page
+        // past the end costs nothing this way, which matters because refusing
+        // is the common case for a program that walks a mapping's tail.
+        let len = self.inode.metadata().size;
+        let Some(start) = (index as usize).checked_mul(PAGE_SIZE) else {
+            return crate::mm::vma::PageFetch::BeyondEnd;
+        };
+        if start as u64 >= len {
+            return crate::mm::vma::PageFetch::BeyondEnd;
+        }
+        let Some(frame) = mm::alloc_user_frame() else {
+            return crate::mm::vma::PageFetch::Absent;
+        };
         // A page past the end of the file keeps the zeros a short read leaves,
         // which is POSIX's promise for the tail of a mapping.
         let dest = unsafe {
@@ -842,21 +919,25 @@ impl crate::mm::vma::MappedObject for FilePages {
             )
         };
         dest.fill(0);
-        let start = (index as usize).checked_mul(PAGE_SIZE)?;
         let mut done = 0;
         while done < dest.len() {
             match self.inode.read_at((start + done) as u64, &mut dest[done..]) {
                 Ok(0) => break,
                 Ok(n) => done += n,
-                // A read that fails is Linux's `SIGBUS`, not a zero page: the
-                // fault refuses, and the refusal is the honest answer.
+                // A read that fails is an I/O error, and Linux's answer to one
+                // on a mapped page is indeed `SIGBUS` - but it is *not* this
+                // method's `BeyondEnd` row: that one says the object is
+                // shorter, and its `si_code` is `BUS_ADRERR` rather than the
+                // `BUS_OBJERR` an `EIO` carries. Until a kind exists for the
+                // I/O case it keeps the refusal, which ends as `SIGSEGV` - a
+                // named gap rather than a second, wrong signal.
                 Err(_) => {
                     crate::mm::free_frames(frame, 0);
-                    return None;
+                    return crate::mm::vma::PageFetch::Absent;
                 }
             }
         }
-        Some(frame)
+        crate::mm::vma::PageFetch::Frame(frame)
     }
 
     /// The filesystem device and inode number, which is what `/proc/<pid>/maps`
