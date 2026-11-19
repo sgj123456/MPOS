@@ -71,6 +71,26 @@ pub enum FaultKind {
     Page,
     /// An unaligned access the machine was asked to check: `SIGBUS`.
     Alignment,
+    /// A page **wholly past the end of the object** that was mapped: `SIGBUS`
+    /// with `si_code` `BUS_ADRERR`, and `si_addr` the faulting address.
+    ///
+    /// This is the one row here that is not the machine's word for a trap - no
+    /// vector and no `ESR_EL1` class produces it. It exists because the answer
+    /// is a fact about the **object** the faulting page belongs to, which the
+    /// fault path learns from `mm::vma::MappedObject` and nowhere else; giving
+    /// it a row in this same table is what lets one delivery path serve it on
+    /// both machines without either port growing a second copy of the signal
+    /// decision.
+    ///
+    /// Measured on Linux 7.2.11 (`build/scratch/bus/{p,scope}.c`), and the row
+    /// is *not* "a SIGBUS for a bad page" in general: a page wholly past EOF of
+    /// a private **or** shared mapping of a regular file is `SIGBUS`
+    /// `BUS_ADRERR` (2), and so is one of a `memfd`; a byte inside the file's
+    /// last partial page but past its data reads zero with no fault at all; and
+    /// a System V segment's past-end page reads zeros and refuses a write with
+    /// `SIGSEGV`, which is the row `Page` already carries. The split is the
+    /// object's, which is why the object answers it.
+    ObjectEnd,
     /// A synchronous exception with no ABI signal of its own: `SIGSEGV`, code
     /// `SI_KERNEL`. This is the bucket a `#GP`/`#NP`/`#SS` and every class a
     /// port does not recognise land in, because a fault path that could fail to

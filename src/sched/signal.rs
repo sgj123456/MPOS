@@ -493,6 +493,12 @@ pub fn signal_for_kind(kind: FaultKind) -> u8 {
         FaultKind::Breakpoint => SIGTRAP,
         FaultKind::InvalidOpcode => SIGILL,
         FaultKind::Alignment => SIGBUS,
+        // The object's own answer, and Linux's measured one: a page past the
+        // end of what was mapped is a bus error, not a segmentation fault
+        // (`build/scratch/bus/scope.c`). `BUS_ADRERR` rather than a `SEGV_*`
+        // code, because the mapping covered the address and the access was
+        // legal - the *object* has no such page.
+        FaultKind::ObjectEnd => SIGBUS,
         FaultKind::Page | FaultKind::Other => SIGSEGV,
     }
 }
@@ -602,6 +608,10 @@ pub const SI_TKILL: i32 = -6;
 /// * `FPE_INTDIV` 1 - integer divide by zero (`#DE`), `si_addr` is `rip`.
 /// * `BUS_ADRALN` 1 - an unaligned load with EFLAGS.AC set (`#AC`); Linux's
 ///   `si_addr` is nil here and the detail sits in `si_addr_lsb` instead.
+/// * `BUS_ADRERR` 2 - a page **wholly past the end of the object** a mapping
+///   was made of, `si_addr` the faulting address. Not a machine trap at all:
+///   the machine raised an ordinary `#PF`/abort, and what makes it a `SIGBUS`
+///   is the object's own answer (`FaultKind::ObjectEnd`).
 /// * `SI_KERNEL` 0x80 - `int3` (`#BP`) and `hlt` (`#GP`): the kernel raised
 ///   the signal with no fault address, so `si_addr` is nil.
 ///
@@ -615,6 +625,7 @@ pub const SEGV_ACCERR: i32 = 2;
 pub const ILL_ILLOPN: i32 = 2;
 pub const FPE_INTDIV: i32 = 1;
 pub const BUS_ADRALN: i32 = 1;
+pub const BUS_ADRERR: i32 = 2;
 
 /// The part of a `siginfo_t` this kernel can honour for the signals it names:
 /// the number, where it came from, and - for `sigqueue` - the one word of the
@@ -992,6 +1003,9 @@ pub fn fault_record(kind: FaultKind, addr: usize, rip: usize, mapped: bool) -> (
             (code, addr)
         }
         FaultKind::Alignment => (BUS_ADRALN, 0),
+        // A page wholly past the object's end: `si_addr` is the faulting
+        // address, as Linux's `do_sigbus` fills it in for the same case.
+        FaultKind::ObjectEnd => (BUS_ADRERR, addr),
         FaultKind::Other => (SI_KERNEL, 0),
     };
     let sig = signal_for_kind(kind);

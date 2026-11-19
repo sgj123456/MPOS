@@ -885,6 +885,12 @@ extern "C" fn sync() {
                 match answer {
                     crate::hal::kernel::FaultAnswer::Resolved => return,
                     crate::hal::kernel::FaultAnswer::Refused => {}
+                    // A fact about the mapped object, not about the access: the
+                    // page lies wholly past its end. At EL1 there is no process
+                    // to hand a `SIGBUS` to - the kernel touching a user address
+                    // is a copy loop or a bug - so this falls into the report
+                    // below, which is what a kernel fault gets on this machine.
+                    crate::hal::kernel::FaultAnswer::ObjectEnd => {}
                     crate::hal::kernel::FaultAnswer::OutOfMemory => {
                         crate::hal::kernel::out_of_memory()
                     }
@@ -1332,6 +1338,14 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
                 EC_INSTR_ABORT_EL0 => false,
                 _ => false,
             };
+            // The fourth answer is a fact about the *object* rather than about
+            // the access, and Linux's answer to it is `SIGBUS`/`BUS_ADRERR`
+            // rather than the `SIGSEGV` a refusal becomes: a page wholly past
+            // the end of a mapped file (`docs/notes/` §6.201, measured on
+            // 7.2.11). It is carried to the delivery below in this flag because
+            // everything between - the stack growth, the report, the tracer's
+            // stop - is the same work for both and only the signal differs.
+            let mut object_end = false;
             if class == EC_DATA_ABORT_EL0 || class == EC_INSTR_ABORT_EL0 {
                 if is_write && crate::hal::kernel::resolve_cow_fault(addr) {
                     return 0; // The COW page split; the instruction retries.
@@ -1340,6 +1354,7 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
                     // A demand-paged anon page now backs the address.
                     crate::hal::kernel::FaultAnswer::Resolved => return 0,
                     crate::hal::kernel::FaultAnswer::Refused => {}
+                    crate::hal::kernel::FaultAnswer::ObjectEnd => object_end = true,
                     // The machine, not the address: no frame for this process's
                     // own page. Linux's measured answer is the OOM kill
                     // (`docs/notes/` §8.0); the `EXCEPTION: synchronous` halt
@@ -1381,9 +1396,13 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             // breakpoint) has no ABI signal of its own and lands in `Other`,
             // which is `SIGSEGV`/`SI_KERNEL` - the honest bucket for a trap
             // whose meaning this port does not claim to know.
-            let kind = match class {
-                EC_DATA_ABORT_EL0 | EC_INSTR_ABORT_EL0 => crate::hal::kernel::FaultKind::Page,
-                _ => crate::hal::kernel::FaultKind::Other,
+            let kind = if object_end {
+                crate::hal::kernel::FaultKind::ObjectEnd
+            } else {
+                match class {
+                    EC_DATA_ABORT_EL0 | EC_INSTR_ABORT_EL0 => crate::hal::kernel::FaultKind::Page,
+                    _ => crate::hal::kernel::FaultKind::Other,
+                }
             };
             let sig = crate::hal::kernel::send_fault_signal(kind, addr, frame.pc as usize);
             deliver_or_die(frame, sig);
