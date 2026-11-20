@@ -310,6 +310,17 @@ pub trait Kernel: Sync {
     /// named stop (`docs/notes/` §8.0.5).
     fn allocation_failed(&self, size: usize, align: usize) -> !;
 
+    /// Report a process that a **queued** fatal signal ended, naming its thread,
+    /// its group and the signal.
+    ///
+    /// A page fault and a trap each report at their own door; a queued fatal
+    /// signal has none, so without this the only trace of the death is the
+    /// shell's `Segmentation fault (core dumped)` - measured in a guest, where a
+    /// desktop terminal died of `SIGSEGV` under Ctrl+C and nothing said which
+    /// thread took it. Must not allocate: it may run on the path the allocator
+    /// could not serve.
+    fn signal_death(&self, comm: &[u8], tid: usize, tgid: usize, sig: u8);
+
     /// Let the scheduler take the CPU at the end of an interrupt.
     fn preempt(&self);
 
@@ -646,6 +657,11 @@ pub fn out_of_memory() -> ! {
 #[inline]
 pub fn allocation_failed(size: usize, align: usize) -> ! {
     registered().allocation_failed(size, align)
+}
+
+/// Report a process a queued fatal signal ended. See [`Kernel::signal_death`].
+pub fn signal_death(comm: &[u8], tid: usize, tgid: usize, sig: u8) {
+    registered().signal_death(comm, tid, tgid, sig);
 }
 
 /// Let the scheduler take the CPU. See [`Kernel::preempt`].

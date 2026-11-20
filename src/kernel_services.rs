@@ -305,6 +305,12 @@ impl Kernel for Services {
         crate::hal::halt()
     }
 
+    fn signal_death(&self, comm: &[u8], tid: usize, tgid: usize, sig: u8) {
+        let mut buffer = [0u8; 128];
+        let len = crate::sched::signal::died_of_signal_line(comm, tid, tgid, sig, &mut buffer);
+        crate::console::write_bytes(&buffer[..len]);
+    }
+
     fn preempt(&self) {
         sched::preempt()
     }

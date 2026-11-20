@@ -1422,3 +1422,37 @@ program-steerable collection in the kernel should get the same treatment where a
 program can reach it, and `brk`, `vma_lift_range`'s split-and-reinsert and
 `map_frames` still insert VMA descriptions after admission. §5's GPU/compositor
 surface remains unmeasured.
+
+### 8.0.8 A queued fatal signal's death names itself — diagnostic, LANDED (2026-11-20, item 328)
+
+A page fault reports at its own door (`segfault at <addr> ip <rip> ... error <N>`), and a
+trap reports its vector; a **queued** fatal signal has no such door. It is delivered where
+the task next enters the kernel, and its default action ends the whole group through
+`die_of_fatal_signal`, which until this landed printed nothing at all. Measured in a guest:
+a desktop terminal died of `SIGSEGV` under Ctrl+C, and the only trace anywhere was the
+shell's `Segmentation fault (core dumped)` — no line, no thread, no signal, so the report
+could not be read back.
+
+The line is one stack-buffered sentence, `mpos: <comm>[<tid>] died of signal <N>`, with
+`, ending group <tgid>` when the dying thread is not the group leader (the whole group
+dies, so a reader looking for the process needs the leader's number). The name is the
+`PR_SET_NAME` bytes when set, and the image's basename otherwise — the same fallback
+`/proc/<pid>/status` takes. It must not allocate, so it is `mm::Line` over a 128-byte
+buffer, printed through the `hal::kernel` seam (`Kernel::signal_death`) because `sched`
+does not name `console` (the module graph says so, and the first draft tripped exactly
+that rule).
+
+Measured on the fixed kernel (`/t-death`, a static probe that calls `kill(getpid(),
+SIGSEGV)` and then writes "survived"):
+
+```
+=== DEATHLINE START ===
+probe start
+mpos: t-death[17] died of signal 11
+DEATH_RC=139
+```
+
+`DEATH_RC=139` is the parent's `WTERMSIG` reading back `SIGSEGV`, i.e. the process really
+died of the signal it took. Pinned by the host test
+`a_signal_death_line_names_the_thread_and_the_group` on `sched::signal::died_of_signal_line`
+(exact bytes for a leader and for a thread of a group).

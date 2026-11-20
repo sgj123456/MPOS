@@ -4269,3 +4269,8 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   guest (`bbox`: `maps made: 65000`, machine alive, no allocation-failed line). `map_frames` and
   `vma_insert` still insert after admission into a `BTreeMap` that has no fallible growth, but the
   count ceiling bounds the bytes: the rewrite is a project, not a defect (`docs/notes/` §8.0.7).
+
+- [x] **a queued fatal signal's death names itself** — `mpos: <comm>[<tid>] died of signal
+  <N>` (`, ending group <tgid>` for a non-leader), stack-buffered and printed through
+  `hal::kernel::signal_death` so `sched` does not name `console`. Where a page fault and a
+  trap each report at their own door, a queued signal had none (`docs/notes/` §8.0.8).
