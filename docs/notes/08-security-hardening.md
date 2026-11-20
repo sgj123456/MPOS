@@ -1006,3 +1006,18 @@ times. So the whole chain a `maps` read used to walk - the body's `String`, the
 `Arc` conversion, the table clone, the per-line name - is now either fallible or
 absent, and what remains of §8.0 is the general one: a `Vec`/`BTreeMap` anywhere
 else in the tree is still plain and still ends the machine.
+
+**Where §8.0's general half starts, and why it is not a `try_reserve` either.** The
+next plain collection a program can push at is the VMA table itself
+(`src/mm/vma.rs:775`, `BTreeMap<usize, Vma>`). Its *count* is bounded already -
+`/proc/sys/vm/max_map_count`, 65 530 by default, and `mmap` refuses past it - but the
+*bytes* that bound costs are not: every `mmap` inserts a node, and a `BTreeMap` has
+neither `try_reserve` nor fallible growth, so a program that reaches the ceiling
+asks the allocator for the ceiling's worth of nodes and the answer to a full heap is
+the same machine stop. There is no "reserve the map" shape here; what the syscall
+can do is refuse **earlier** and with `ENOMEM` rather than `ENOMEM`-that-is really a
+panic - i.e. the table's own admission point has to know the machine's remaining
+frames and answer, which is a policy question (`docs/notes/` §8.0.2's accounted-limit
+table) rather than a collection change. That is the next decision, and it is the
+user's to make: a lower ceiling that programs cannot reach, or an admission test
+against the frame count.
