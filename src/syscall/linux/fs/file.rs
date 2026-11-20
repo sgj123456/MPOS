@@ -4120,15 +4120,19 @@ pub fn handle_signalfd(args: [usize; ARG_COUNT], flags: usize, from_user: bool) 
 }
 
 /// A number for a descriptor that has no name to be numbered by.
+///
+/// One counter for the kernel's unnamed nodes, and it lives in the vfs layer
+/// because a pipe needs one too: `readlink /proc/self/fd/<n>` has to answer
+/// `pipe:[N]`, and every pipe used to report inode 0 - so two plumbers in one
+/// process were indistinguishable to a tool that pairs a pipe's ends by inode.
+///
 /// The next inode number for a node with no filesystem behind it: an eventfd, a
 /// memfd, and the unnamed object a `MAP_SHARED|MAP_ANONYMOUS` mapping is. One
 /// counter for all three, because the number's only job is to be distinct from
 /// every other anonymous node's - `fstat` reports it and the DRM identity table
 /// keys on it.
 pub fn next_anon_ino() -> crate::vfs::Ino {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    crate::vfs::next_anon_ino()
 }
 
 /// `chroot(path)` - make `path` the calling task's root, not the machine's.
