@@ -2911,6 +2911,19 @@ pub(crate) fn require_directory(dir: &Arc<dyn Inode>) -> VfsResult<()> {
     Ok(())
 }
 
+/// The next inode number for a node with no filesystem behind it.
+///
+/// One counter for every unnamed node the kernel makes - an eventfd, a memfd,
+/// the object behind a `MAP_SHARED|MAP_ANONYMOUS` mapping, and a pipe - because
+/// the number's only job is to be distinct from every other anonymous node's:
+/// `fstat` reports it, the DRM identity table keys on it, and
+/// `/proc/<pid>/fd` names the descriptor by it.
+pub fn next_anon_ino() -> Ino {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;

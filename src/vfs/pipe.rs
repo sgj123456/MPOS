@@ -326,6 +326,8 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
         waiting_writers: Vec::new(),
         waiting_open: Vec::new(),
     })));
+    // One number for the pipe, not one per end: both ends are the same node.
+    let ino = crate::vfs::next_anon_ino();
     let end = |role: Role| {
         Arc::new(PipeEnd {
             state: state.clone(),
@@ -335,7 +337,7 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
             nonblocking: AtomicBool::new(false),
             partial_break_signals,
             kind: NodeKind::File,
-            ino: 0,
+            ino,
         })
     };
     (end(Role::Read), end(Role::Write))
@@ -953,6 +955,14 @@ impl Inode for PipeEnd {
         Some(self)
     }
 
+    /// A pipe's descriptor is named after its inode, which is what makes
+    /// `readlink /proc/self/fd/<n>` answer `pipe:[N]` and lets a tool pair a
+    /// pipe's two ends. The default name is found by searching the tree, and a
+    /// pipe is in no tree, so it has to say so itself.
+    fn fd_name(&self) -> Option<alloc::string::String> {
+        Some(alloc::format!("pipe:[{}]", self.ino))
+    }
+
     /// `FIONREAD` on a pipe reports its queued bytes, and it is the *same*
     /// buffer both ends count: a write end answers what its peer could read,
     /// measured on the host (`.workbuddy/probe_fionread.c`, Linux 7.2.9).
@@ -1367,6 +1377,41 @@ mod tests {
     use mpos_cred::UCred;
 
     use crate::vfs::{File, Inode, NodeKind, VfsError};
+
+    /// Every pipe is a node of its own: a distinct inode number, and a
+    /// descriptor name built from it.
+    ///
+    /// The counterfactual is what the guest measured before this: `pipe:[0]`
+    /// for every pipe and `anon:[0]` for a half whose role is not a duplex, so
+    /// two pipes in one process could not be told apart and no tool could pair
+    /// a pipe's ends.
+    #[test]
+    fn every_pipe_is_numbered_and_names_itself() {
+        let (read, write) = pair();
+        let (read2, _write2) = pair();
+
+        let ino = read.metadata().ino;
+        assert_ne!(ino, 0, "a pipe reported inode zero");
+        assert_ne!(
+            ino,
+            read2.metadata().ino,
+            "two pipes reported one inode number"
+        );
+        // Both ends of one pipe are the *same* node: that is what lets a tool
+        // pair them, and it is why the number is the pipe's rather than the
+        // descriptor's (`docs/notes/` §6.200 measures the same rule for fds).
+        assert_eq!(
+            read.metadata().ino,
+            write.metadata().ino,
+            "the two ends of one pipe reported different inode numbers"
+        );
+        assert_eq!(
+            read.fd_name(),
+            Some(alloc::format!("pipe:[{ino}]")),
+            "a pipe did not name itself"
+        );
+        assert_eq!(write.fd_name(), read.fd_name());
+    }
 
     #[test]
     fn a_socketpair_carries_bytes_both_ways() {
