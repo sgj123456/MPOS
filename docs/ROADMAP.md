@@ -4258,3 +4258,9 @@ gone: `take_all` answers a `FileBatch` of at most 1024 descriptions a block, eac
 the probe now reads the 1.7 MB `maps` body eight times, holds 60 000 descriptors and
 60 000 pipes, exits, and the machine is alive with no `allocation failed` line - the
 end of the §8.0.6 thread that began at `allocation failed: 1245184`.
+
+- [~] **`/proc/<pid>/stack`** — absent, and `ENOENT` is Linux's own answer for a kernel without
+  `CONFIG_STACKTRACE`. A debugger's next-best readers are served and were what identified the wait
+  in a guest report: `wchan` (the park site) and `/proc/<pid>/syscall` (the parked call and its
+  arguments). The backtrace itself is a named gap: it needs a frame-pointer walk this kernel does
+  not keep (`docs/notes/` appendix-status-board, R.Remaining).
