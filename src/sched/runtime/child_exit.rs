@@ -2463,7 +2463,13 @@ pub fn die_of_fatal_signal(sig: u8) -> ! {
         out[..named].copy_from_slice(&src[..named]);
         (out, named)
     });
-    crate::hal::kernel::signal_death(&comm[..named], me.0, tgid.0, sig);
+    // The number a reader can look up, not the table slot this task happens to
+    // hold: the task table's index is an implementation detail, while the pid is
+    // what `/proc/<pid>` and the fault line beside this one name. That line
+    // prints the pid, so this one has to as well or the two cannot be matched up.
+    let tid = crate::sched::pid_number_of(me).map_or(me.0, |n| n as usize);
+    let leader = crate::sched::pid_number_of(tgid).map_or(tgid.0, |n| n as usize);
+    crate::hal::kernel::signal_death(&comm[..named], tid, leader, sig);
     with_table(|t| end_group_siblings(t, me, tgid));
     exit(-(sig as isize))
 }
