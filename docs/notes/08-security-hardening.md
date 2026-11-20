@@ -1229,3 +1229,25 @@ order-9 ask entirely; (b) give the heap a kernel virtual range it can map arbitr
 frames into (a vmalloc), which is the general answer but a new VA allocator, not a
 heap tweak. The named item is therefore "no large kernel allocation may require more
 than order-3 contiguity", with the callers listed as they are found.
+
+**Named at last: the descriptor table's `Vec` (2026-11-20).** Bisected with a
+`maps_only` probe shape that keeps the 20 000 mappings and skips the files, the pipes
+and the maps read: `=== MAPSONLY START === / maps made: 20000 / === MAPSONLY DONE ===`,
+machine alive. So the 1.2 MB order-9 ask is **not** on the mapping path at all - it is
+in the descriptor phase the previous shape still ran (60 000 `open`s), and the
+arithmetic names it exactly: `FdTable`
+(`src/vfs/file.rs:767`) holds `slots: Mutex<RefCell<Vec<Option<Arc<File>>>>>` and a
+parallel `Vec<u32>` of flags. `Option<Arc<File>>` is 8 bytes, so a `Vec` at capacity
+155 648 is 155 648 x 8 = **1 245 184** - the measured size, to the byte. A `Vec`
+that large must be one contiguous block, so the heap asks for order 9 (2 MiB) and a
+fragmented machine refuses.
+
+Linux never asks that: its descriptor table is a multi-level (radix) tree, so
+growing it allocates small nodes and never needs contiguity. That is the fix this
+item earns - `FdTable` grows in chunks (a `Vec` of fixed-size blocks, or the
+radix shape) instead of one flat `Vec` - and it is the second caller found this way
+after the maps body, both of them "a `Vec` sized by something a program steers".
+
+The rule to carry: **a kernel collection whose length a program steers must not be a
+single flat `Vec`**, because its growth asks for contiguous frames and the answer to
+a fragmented machine is a stop; chunk it, or index it like Linux does.
