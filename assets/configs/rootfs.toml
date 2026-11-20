@@ -67,7 +67,7 @@ rootfs.serial_port = "ttyS0"
 # (`mpos-uefi-x86_64.img`, `aarch64-disk.img`) created at this size, and the
 # second machine's is a GPT of the same shape rather than the bare filesystems
 # it used to carry.
-rootfs.image_size = "2G"
+rootfs.image_size = "4G"
 # EFI System Partition size. It holds the loader, the kernel and the initramfs
 # and nothing else, so it only has to grow if those do. Read for both machines
 # for the same reason `image_size` is.
