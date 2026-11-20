@@ -858,6 +858,27 @@ that wants a wide `maps` body has to leave a page between the mappings so they
 cannot merge; that probe has not been written, and the machine-level `ENOMEM`
 answer below is consequently **not** measured end to end — only the decision is.
 
+**Measured the round after (2026-11-20), with the mappings kept apart.** The same
+probe with alternating protections (`(i & 1) ? PROT_READ : PROT_READ|PROT_WRITE`,
+so `merge_at` cannot join neighbours) reaches `maps made: 20000` and then stops
+the machine inside the first `maps` read:
+
+```
+maps made: 20000
+mpos: heap exhausted: 2490368 bytes (the machine stops here; docs/notes/ 8.0.2)
+mpos: allocation failed: 2490368 bytes aligned 8 (the machine stops here; docs/notes/ 8.0.5)
+```
+
+`2490368 = 4 x 622592`: the doubling chain `608 KiB -> 1.2 MB -> 2.4 MB`, where
+20 000 kept-apart mappings make a body of about 1.4 MB that no longer fits the
+1.2 MB step. **So the allocation is now named**: it is the `Vec`/`String` a
+twenty-thousand-entry mapping table is collected into - `vma_snapshot()` and
+`mapping_lines()` in `src/sched/runtime/procfs.rs` / `src/vfs/procfs.rs` - not the
+body's own text, which `Body::push` now `try_reserve`s (517a860). The handler
+(479af34) fires as designed: no `KERNEL PANIC`, one named line, then a deliberate
+stop. The next fallible step is that collection, not the render.
+
+
 **What changed** (all in `src/vfs/procfs.rs`):
 
 - a `Body` under construction: `push` checks the room **before** it grows
