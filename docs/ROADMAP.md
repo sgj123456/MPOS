@@ -4231,3 +4231,14 @@ method and the measured reason it has - is the checklist at the end of
 `docs/notes/08-security-hardening.md` §8.0.6; a chunked table of 1024 slots per block
 (8 KiB, order 1) is the shape to build, with a host test that opens and closes more
 descriptors than one block holds and still reuses numbers lowest-first.
+
+**Item 327 (LANDED 2026-11-20): the descriptor table describes its slots in blocks.**
+`FdTable` holds fixed 1024-slot blocks (8 KiB of descriptions, 4 KiB of flags - order
+1 and order 0), so no descriptor growth asks for a contiguous run that grows with the
+table; the flat `Vec`'s order-9 ask (1 245 184 bytes at the 155 648th slot, §8.0.6) is
+gone. Every promise in the checklist is unchanged and pinned by
+`a_descriptor_table_crosses_its_blocks_without_losing_a_number`, whose counterfactual
+reddens exactly it (836/1 with block 0 read for every block, 837/0 restored). Measured
+on the machine: the pipe phase that stopped at `ENOMEM` after 8 910 pipes now makes
+60 000. The next flat collection the same probe finds is a 2 MiB ask (262 144
+eight-byte entries) - named as the next item, not this one.

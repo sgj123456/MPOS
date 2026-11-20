@@ -1323,3 +1323,22 @@ measured reason, so a refactor has to satisfy all of them:
 
 Until that lands, `want_room` answers `NoMemory` at the growth site, which is why
 the 60 000-descriptor boot keeps running instead of stopping.
+
+**The chunked table, measured (2026-11-20).** `FdTable` now describes its slots in
+fixed blocks of 1024 (`FD_CHUNK`, `src/vfs/file.rs`): a block is 8 KiB of
+`Option<Arc<File>>` and 4 KiB of flags - order 1 and order 0 - so no descriptor
+growth ever asks for a contiguous run that grows with the table. The contract in the
+checklist above still holds; the new pin is
+`a_descriptor_table_crosses_its_blocks_without_losing_a_number` (2500 descriptors,
+flags set and read past the first block, a `close_range` span crossing a boundary,
+the high-water mark counting every block, lowest-first reuse after a `close`), and
+the counterfactual reddens exactly it: with every block read from block 0 the test
+fails `836 passed; 1 failed`, restored it is `837 passed; 0 failed`.
+
+On the machine (1 GiB, same probe): where the fallible-but-flat table stopped the
+pipe phase at `PIPE ERRNO: 12` after 8910 pipes, the chunked one makes **60 000
+pipes** - `maps made: 20000 / files opened: 60000 / pipes made: 60000 /
+=== squeeze done, machine still alive ===`. The next stop in that boot is a
+different collection: `allocation failed: 2097152 bytes aligned 8` - a 2 MiB
+contiguous ask, i.e. a flat `Vec` of 262 144 eight-byte entries, which is the next
+item and not the descriptor table.
