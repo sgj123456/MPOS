@@ -3236,7 +3236,7 @@ pub struct MapLine {
     pub dev: (u32, u32),
     pub inode: u64,
     /// What goes in the last column, or `None` for a blank one.
-    pub name: Option<String>,
+    pub name: Option<alloc::sync::Arc<str>>,
 }
 
 /// Render `/proc/<pid>/maps`: one line per mapping, in address order.
@@ -3257,7 +3257,7 @@ pub struct MapLine {
 ///     offset: 0x1000,
 ///     dev: (0x08, 0x01),
 ///     inode: 12345,
-///     name: Some(String::from("/bin/sh")),
+///     name: Some("/bin/sh".into()),
 /// };
 /// let text = format_maps(&[line]).expect("the machine can afford one record");
 /// assert!(text.starts_with("5555554000-5555558000 r-xp 00001000 08:01 12345 "));
@@ -3720,7 +3720,7 @@ fn vma_flags(line: &MapLine) -> alloc::vec::Vec<&'static str> {
 ///         offset: 0,
 ///         dev: (0, 0),
 ///         inode: 7,
-///         name: Some(String::from("/bin/sh")),
+///         name: Some("/bin/sh".into()),
 ///     },
 ///     rss_pages: 0,
 ///     anonymous: false,
@@ -3856,7 +3856,7 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> VfsResult<String> {
             offset: 0,
             dev: (0, 0),
             inode: 0,
-            name: Some(String::from("[rollup]")),
+            name: Some(alloc::sync::Arc::from("[rollup]")),
         };
         write_map_line(&header, &mut out)?;
     }
@@ -3937,9 +3937,10 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // `[heap]` is a reporting convention rather than a mapping's own name, so
     // it is applied here, by range: Linux prints it for the break's VMA, and
     // the break's VMA here is an ordinary anonymous one (see `sched::brk`).
-    let heap_name = |vma: &Vma| -> Option<String> {
+    let heap_name = |vma: &Vma| -> Option<alloc::sync::Arc<str>> {
         let (start, end) = meta.heap?;
-        (vma.start >= start && vma.end <= end && vma.name.is_none()).then(|| String::from("[heap]"))
+        (vma.start >= start && vma.end <= end && vma.name.is_none())
+            .then(|| alloc::sync::Arc::from("[heap]"))
     };
 
     let mut lines: Vec<SmapsLine> = Vec::new();
@@ -3981,9 +3982,9 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
                 let gone =
                     matches!(&vma.kind, VmaKind::Frames { object, .. } if object.name_is_gone());
                 Some(if gone {
-                    alloc::format!("{name} (deleted)")
+                    alloc::sync::Arc::from(alloc::format!("{name} (deleted)"))
                 } else {
-                    String::from(&**name)
+                    alloc::sync::Arc::clone(name)
                 })
             }
             None => heap_name(vma),
@@ -4023,7 +4024,7 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
                 offset: range.file.map_or(0, |file| file.offset),
                 dev: range.file.map_or((0, 0), |file| file.dev),
                 inode: range.file.map_or(0, |file| file.inode),
-                name: range.name.as_deref().map(String::from),
+                name: range.name.as_deref().map(alloc::sync::Arc::from),
             },
             rss_pages: 0,
             // An eager range is a file's bytes read into this process's own
@@ -8755,7 +8756,7 @@ mod tests {
             offset: 0,
             dev: (0x103, 0x03),
             inode: 15_656_790,
-            name: Some(String::from("/usr/lib/locale/locale-archive")),
+            name: Some(alloc::sync::Arc::from("/usr/lib/locale/locale-archive")),
         }];
         let exact = format_map_lines(lines.iter()).expect("one record fits a machine");
         assert_eq!(
@@ -8826,7 +8827,7 @@ mod tests {
             offset: 0,
             dev: (0x103, 0x03),
             inode: 15_656_790,
-            name: Some(String::from("/usr/lib/locale/locale-archive")),
+            name: Some(alloc::sync::Arc::from("/usr/lib/locale/locale-archive")),
         }]);
         assert!(
             text.starts_with("7f7986e00000-7f79873f4000 r--p 00000000 103:03 15656790"),
@@ -9244,10 +9245,30 @@ mod tests {
         };
         let text = format_numa_maps(&[
             line(0x7f90_92bd_f000, 1, true, None),
-            line(0x7f90_92bb_5000, 1, false, Some(String::from("/bin/sh"))),
-            line(0x7f90_92ba_9000, 0, false, Some(String::from("/bin/sh"))),
-            line(0x55_5555_4000, 3, true, Some(String::from("[heap]"))),
-            line(0x7f90_92b0_0000, 2, true, Some(String::from("[vdso]"))),
+            line(
+                0x7f90_92bb_5000,
+                1,
+                false,
+                Some(alloc::sync::Arc::from("/bin/sh")),
+            ),
+            line(
+                0x7f90_92ba_9000,
+                0,
+                false,
+                Some(alloc::sync::Arc::from("/bin/sh")),
+            ),
+            line(
+                0x55_5555_4000,
+                3,
+                true,
+                Some(alloc::sync::Arc::from("[heap]")),
+            ),
+            line(
+                0x7f90_92b0_0000,
+                2,
+                true,
+                Some(alloc::sync::Arc::from("[vdso]")),
+            ),
         ]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
@@ -9288,7 +9309,7 @@ mod tests {
                 offset: 0,
                 dev: (0, 0),
                 inode: 0,
-                name: Some(String::from("/tmp/a b\tc.bin")),
+                name: Some(alloc::sync::Arc::from("/tmp/a b\tc.bin")),
             },
             rss_pages: 1,
             anonymous: false,

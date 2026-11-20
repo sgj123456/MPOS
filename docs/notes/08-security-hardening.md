@@ -987,3 +987,22 @@ second one. The named probe that used to stop the machine at `2490368` bytes now
 stops at **`1245184`** - one doubling step lower, which is the table clone's step
 gone. It still stops, so the next cost remains: the per-line name `String`, which
 is the piece named above and still not built.
+
+**The last measured cost, paid (2026-11-20).** `MapLine.name` was
+`Option<String>`, so a table named on every line made twenty thousand small
+allocations - and with the table clone gone that was the step the probe died on
+(`allocation failed: 1245184`). It is `Option<alloc::sync::Arc<str>>` now: the line
+takes a reference to the VMA's own name (the `(deleted)` suffix is the one case
+that still makes a new string, because it is new text - and it is shared by every
+line that names the same lost file). Same probe, same machine:
+
+```
+maps round bytes: 1700626      (x7 rounds, identical)
+=== squeeze done, machine still alive ===
+```
+
+Where the previous kernel stopped at `1245184`, this one serves a 1.7 MB body seven
+times. So the whole chain a `maps` read used to walk - the body's `String`, the
+`Arc` conversion, the table clone, the per-line name - is now either fallible or
+absent, and what remains of §8.0 is the general one: a `Vec`/`BTreeMap` anywhere
+else in the tree is still plain and still ends the machine.
