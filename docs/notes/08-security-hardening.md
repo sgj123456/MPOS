@@ -887,6 +887,25 @@ the `Vec` double until the allocator ends the machine, and both it and
 counterfactual - the same `squeeze.c` reading `ENOMEM` where it used to stop the
 machine - is the next measurement, not this paragraph's claim.
 
+**The guest counterfactual, measured (2026-11-20).** Same probe, same `MEM=1024`,
+same script - only the kernel differs. Before `2a2d168` the first `maps` read
+stopped the machine at `heap exhausted: 2490368 bytes`; after it the read is
+served whole and the machine finishes:
+
+```
+maps made: 20000
+maps round bytes: 980626      (x8 rounds, identical)
+=== squeeze done, machine still alive ===
+```
+
+No `heap exhausted`, no `allocation failed`, no `KERNEL PANIC`, and (because the
+body fitted) no `ENOMEM` either - the refusal path is exercised by the host pin
+`a_body_the_machine_cannot_afford_is_refused_not_truncated`, not by this boot. What
+this boot establishes is the part that mattered: an address space whose `maps`
+body is nearly a megabyte no longer ends the machine. Still named rather than
+built: each line still carries its own `Option<String>` name, so a mapping table
+with a name on every line is a per-line allocation the reserve does not cover.
+
 
 
 **What changed** (all in `src/vfs/procfs.rs`):
