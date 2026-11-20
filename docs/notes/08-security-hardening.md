@@ -1113,3 +1113,20 @@ kernel-side line that proves which build it is, before any number from it is
 written down. The door's `-ENOMEM` therefore still has no machine-level reading;
 the probe and the image recipe are ready for the next attempt, and the numbers
 above are not a measurement of the current kernel.
+
+**The same probe, the named loader, and a stop that did not repeat (2026-11-20).**
+Re-run with the loader named explicitly (`esp-refresh.sh $IMG $L`,
+`target/x86_64-unknown-uefi/release/mpos-boot.efi`, 1 397 760 bytes, 17:59): the
+image carried the current kernel, and the probe stopped again -
+`maps made: 20000` then `allocation failed: 1245184 bytes aligned 8`. That is the
+*kernel that survived the same probe eight rounds earlier* in this same session, so
+the difference is not the build. Two readings follow, and neither is yet a
+conclusion: the 1.2 MB refusal happens **before the first `maps round bytes:` line**,
+i.e. on the way to the first read rather than inside the render (whose `Body` is
+fallible and would answer `ENOMEM`), and it does not reproduce every boot - the
+earlier run served 8 x 1.7 MB and finished with `machine still alive`.
+
+The next probe is a bisection, not a bigger squeeze: run with the mapping loop only
+(no maps read) to see whether the 1.2 MB site belongs to the read at all, then with
+the read but no names, then with names. The `MMAP ERRNO` line the door should print
+never appeared, so the door's `-ENOMEM` still has no machine-level reading either.
