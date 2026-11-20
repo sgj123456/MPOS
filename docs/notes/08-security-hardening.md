@@ -878,6 +878,16 @@ body's own text, which `Body::push` now `try_reserve`s (517a860). The handler
 (479af34) fires as designed: no `KERNEL PANIC`, one named line, then a deliberate
 stop. The next fallible step is that collection, not the render.
 
+**That step, taken the same day.** The collection is fallible now: `mapping_lines`
+asks for the whole count up front (`lines.try_reserve(facts.vmas.len() +
+facts.eager.len())`, answering `VfsError::NoMemory` -> `ENOMEM`) instead of letting
+the `Vec` double until the allocator ends the machine, and both it and
+`resident_lines` carry that refusal instead of the bare `None` that used to become
+`ENOENT`. Pinned by the procfs host tests (`vfs::procfs`, 63 green); the guest
+counterfactual - the same `squeeze.c` reading `ENOMEM` where it used to stop the
+machine - is the next measurement, not this paragraph's claim.
+
+
 
 **What changed** (all in `src/vfs/procfs.rs`):
 
