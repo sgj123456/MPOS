@@ -340,6 +340,33 @@ impl KernelHeap {
 /// ever did, this would be a recursion into the allocator that just failed -
 /// so a second entry answers nothing and lets the panic come.
 #[cfg(target_os = "none")]
+/// Name the ask the machine just refused, with the figures that say which way the
+/// heap was arranged when it refused (`docs/notes/` §8.0.6).
+///
+/// [`note_exhausted`] says the heap is out; this says *what* was being asked for
+/// when it was, and how much room the machine still thought it had. A refusal that
+/// does not reproduce from one boot to the next can only be named by these numbers:
+/// the size says which class (a slab run, a `MAX_LARGE` entry, or a caller's own
+/// `Vec`), and the frames say whether the page allocator had already given up.
+#[cfg(target_os = "none")]
+fn note_ask(size: usize) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let stats = crate::mm::frame_stats();
+    let mut buffer = [0u8; 96];
+    let (len, _) = crate::mm::Line::new(&mut buffer)
+        .text(b"mpos: allocation asked for ")
+        .dec(size)
+        .text(b" bytes, frames free ")
+        .dec(stats.free)
+        .text(b"\n")
+        .finish();
+    crate::console::write_bytes(&buffer[..len]);
+}
+
 fn note_exhausted(size: usize) {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTING: AtomicBool = AtomicBool::new(false);
@@ -391,6 +418,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         }
         if ptr.is_null() {
             #[cfg(target_os = "none")]
+            note_ask(layout.size());
             note_exhausted(layout.size());
             return ptr;
         }
