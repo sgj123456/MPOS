@@ -1201,3 +1201,31 @@ a `kmalloc` over the slab size goes straight to the page allocator, and its fail
 mode is `ENOMEM`, not exhaustion. The fix is therefore in the heap's own shape
 (chain more large entries, or take whole pages for them the way `kmalloc_large`
 does), not in the mapping path; the `description_room` door stays as it is.
+
+**Corrected the same round: the table is not the cause - order-9 contiguity is
+(2026-11-20).** Re-reading `alloc_large` (`src/mm/heap.rs:220`) against the printed
+line: the `MAX_LARGE` side table is consulted only for an **over-aligned** request
+(`layout.align() > PAGE_SIZE`), and a plain 4 KiB or 1.2 MiB ask is served as its own
+block with the order derived from the layout on free. So the `4096 bytes` line with
+234 047 frames free is the *kunit* case's own `align 8192` refusal at boot (the one
+that fills the table on purpose to test the refusal path, §8.0.3) - noise, not the
+stop. The stop is the other line: `1245184` bytes is `order 9` (512 contiguous
+pages, 2 MiB), and the earlier transcript already named it - `heap: no frames left
+for order 9 (1245184 bytes requested)` - with 234 047 frames free. **The machine had
+plenty of memory and no 2 MiB *contiguous* run left**: external fragmentation, not a
+count and not a table.
+
+Linux does not need order-9 contiguity to serve userspace bytes: a program's buffer
+is a user page, and `kmalloc_large`'s order-9 ask only happens for the kernel's own
+large objects, which Linux either avoids (`kvcalloc`, `vmalloc`) or serves through
+high-order fallbacks with compaction. Our kernel's heap is built on the *direct map*,
+so a 1.2 MiB block must be contiguous frames - which is exactly what a fragmented
+machine cannot give.
+
+Two honest directions, and the first is the one to try: (a) **stop asking the heap
+for 1.2 MiB at all** - the failing asks in this session are all one caller's
+`String`/`Vec` growth (a body read into memory), and chunking that caller removes the
+order-9 ask entirely; (b) give the heap a kernel virtual range it can map arbitrary
+frames into (a vmalloc), which is the general answer but a new VA allocator, not a
+heap tweak. The named item is therefore "no large kernel allocation may require more
+than order-3 contiguity", with the callers listed as they are found.
