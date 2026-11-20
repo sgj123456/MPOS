@@ -588,7 +588,7 @@ drivers, net, pci, rand, uevent        →  may use: hal, mm, sched, sync
 ```
 
 `hal ↔ mm` is a deliberate cycle, not a leak: the paging trait says *what a
-mapping is* in `mm`'s words (`Mapping`/`MapFlags`/`PageTaken`/`KernelSections`,
+mapping is* in `mm`'s words (`Mapping`/`MapFlags`/`MapError`/`KernelSections`,
 which `mm` owns because it owns the mapping plan), and `mm` names the HAL for the
 one call that programs a device window it handed out. Stage 3 swapped it for the
 old `arch ↔ mm` pair rather than adding to the count (`docs/notes/` §11.4).

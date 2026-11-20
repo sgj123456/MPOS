@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr3Flags};
 use x86_64::registers::model_specific::{Efer, EferFlags};
+use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageSize, PageTable, PageTableFlags, PhysFrame,
     Size1GiB, Size2MiB, Size4KiB,
@@ -311,7 +312,7 @@ impl AddressSpace {
     /// do - musl's mallocng claims the guard page of its heap that way - so a
     /// syscall handler has to be able to *answer* such a request, not take the
     /// machine down with it.
-    pub fn try_map(&mut self, mapping: Mapping) -> Result<(), PageTaken> {
+    pub fn try_map(&mut self, mapping: Mapping) -> Result<(), MapError> {
         assert!(
             mapping.length == PAGE_SIZE
                 && mapping.virt.is_multiple_of(PAGE_SIZE)
@@ -344,7 +345,14 @@ impl AddressSpace {
             )
         } {
             Ok(flush) => flush.ignore(),
-            Err(_) => return Err(PageTaken),
+            // Two different facts, and the caller has to be able to tell them
+            // apart: a page that is already spoken for is about the address the
+            // process named, while a frame the walker could not get is about the
+            // machine. They were one answer once, and `mmap` therefore told a
+            // process `EEXIST` for an address that was free on a machine with no
+            // memory left (`docs/notes/` §8.0).
+            Err(MapToError::FrameAllocationFailed) => return Err(MapError::NoFrame),
+            Err(_) => return Err(MapError::PageTaken),
         }
 
         if self.root == active_root() {
@@ -886,10 +894,11 @@ pub fn translate(virt: usize) -> Option<(usize, MapFlags)> {
     unreachable!("a four-level walk ends in a leaf or in an absent entry")
 }
 
-/// A page a syscall asked to map was already spoken for. Its home is
+/// Why a page a syscall asked to map was not placed - about the address when the
+/// page was taken, about the machine when a table had no frame. Its home is
 /// [`crate::mm::vm`], beside the mapping vocabulary it belongs to; re-exported
 /// here so the arch module keeps answering to its own name.
-pub use mpos_vm::PageTaken;
+pub use mpos_vm::MapError;
 
 /// The pages that cover `virt..virt + len`, lowest first and rounded
 /// outwards: a range that starts mid-page takes that whole page with it, which
@@ -1236,7 +1245,7 @@ impl crate::hal::AddressSpaceOps for AddressSpace {
     }
 
     #[inline]
-    fn try_map(&mut self, mapping: Mapping) -> Result<(), PageTaken> {
+    fn try_map(&mut self, mapping: Mapping) -> Result<(), MapError> {
         AddressSpace::try_map(self, mapping)
     }
 

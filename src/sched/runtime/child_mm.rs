@@ -46,7 +46,12 @@ pub fn current_map_user(virt: usize, frame: usize, flags: crate::mm::vm::MapFlag
                 task.mm.own(frame);
                 virt as isize
             }
-            Err(crate::hal::PageTaken) => -crate::err::EEXIST,
+            Err(crate::hal::MapError::PageTaken) => -crate::err::EEXIST,
+            // Not the same fact at all: the address was free and the machine had
+            // no frame for the page table that would describe it. A caller that
+            // cannot tell these apart retries an address it thinks is busy while
+            // the real answer is that there is no memory (`docs/notes/` §8.0).
+            Err(crate::hal::MapError::NoFrame) => -crate::err::ENOMEM,
         }
     })
 }
@@ -381,24 +386,28 @@ pub(crate) fn populate_in(
             }
         }
     };
-    let mapped = space
-        .try_map(Mapping {
-            virt: page,
-            phys: frame,
-            length: PAGE_SIZE,
-            flags: vma.prot,
-        })
-        .is_ok();
+    let mapped = space.try_map(Mapping {
+        virt: page,
+        phys: frame,
+        length: PAGE_SIZE,
+        flags: vma.prot,
+    });
+    if mapped == Err(crate::hal::MapError::NoFrame) {
+        // The page is fine and the machine has no frame for the table that would
+        // describe it: memory, not the address (`docs/notes/` §8.0).
+        crate::mm::free_frames(frame, 0);
+        return FaultAnswer::OutOfMemory;
+    }
+    let mapped = mapped.is_ok();
     if !mapped {
-        // Somebody is already there. On one core that cannot happen between the
-        // miss and here, but a `PROT_NONE` reserve that was never populated can
-        // still be met, and the frame must go back rather than leak.
-        //
-        // The one other way to land here is the page tables' own frame
-        // allocation, which comes out of [`mm::alloc_user_frame`]'s reserve and
-        // so cannot have failed: the check and the map are one fault wide, and
-        // nothing else in it allocates a frame (`docs/notes/` §8.0's named
-        // residual keeps the interrupt-context window).
+        // Somebody is already there, and that is now the **only** way to land
+        // here: the page tables' own frame allocation used to arrive at this
+        // same branch, and it answers `OutOfMemory` above instead, because a
+        // machine with no frame is not a process with a bad address
+        // (`docs/notes/` §8.0.4). On one core a page cannot be installed between
+        // the claim and this line, but a `PROT_NONE` reserve that was never
+        // populated can still be met, and the frame must go back rather than
+        // leak.
         crate::mm::free_frames(frame, 0);
         return FaultAnswer::Refused;
     }
@@ -553,24 +562,23 @@ fn adopt_claimed(
         crate::mm::free_frames(frame, 0);
         return FaultAnswer::Refused;
     };
-    let mapped = space
-        .try_map(Mapping {
-            virt: page,
-            phys: frame,
-            length: PAGE_SIZE,
-            flags: vma.prot,
-        })
-        .is_ok();
+    let mapped = space.try_map(Mapping {
+        virt: page,
+        phys: frame,
+        length: PAGE_SIZE,
+        flags: vma.prot,
+    });
     finish_adopt(&mm, mapped, frame)
 }
 
 /// The decision after trying to map a frame a fault claimed: charge it to this
 /// group if the map landed, and decide what a fault whose page is already there
-/// means. `mapped` is `try_map`'s answer, named as a bool so the decision is a
-/// door a test can drive without building a whole task and address space
-/// ([`taken_page_returns_claimed_frame`] does exactly that).
+/// means. `mapped` is `try_map`'s own answer, so the decision is a door a test
+/// can drive without building a whole task and address space
+/// ([`taken_page_returns_claimed_frame`] and its sibling drive two of the three
+/// arms).
 ///
-/// A `false` here is the cooperative race measured in `docs/notes/` §4ai:
+/// `Err(PageTaken)` here is the cooperative race measured in `docs/notes/` §4ai:
 /// `frame_at` reads from a block device, and a cache miss parks the calling
 /// task (§10.5). On a uniprocessor that is still a window, because a second
 /// task faulting the same file page can run while the first is asleep and map
@@ -586,13 +594,34 @@ fn adopt_claimed(
 /// The claimed frame is now redundant (the winner's is the one in the tables,
 /// and its owner is the one that called `mm.own`), so it goes back - freeing it
 /// here cannot free the winner's, and leaves no second owner of the page.
-fn finish_adopt(mm: &Mm, mapped: bool, frame: usize) -> crate::hal::kernel::FaultAnswer {
-    if mapped {
-        mm.own(frame);
-    } else {
-        crate::mm::free_frames(frame, 0);
+fn finish_adopt(
+    mm: &Mm,
+    mapped: Result<(), crate::hal::MapError>,
+    frame: usize,
+) -> crate::hal::kernel::FaultAnswer {
+    match mapped {
+        Ok(()) => {
+            mm.own(frame);
+            crate::hal::kernel::FaultAnswer::Resolved
+        }
+        // The machine had no frame for a page table this mapping needed. That is
+        // the machine running out of memory, which the fault path answers the way
+        // Linux's OOM killer does (`docs/notes/` §8.0.1) - and not `SIGSEGV`,
+        // which would tell the process it had named a bad address. Before
+        // `MapError` existed the two answers were one value, so a process on a
+        // machine with no memory was killed for a fault it did not commit
+        // (`docs/notes/` §8.0).
+        Err(crate::hal::MapError::NoFrame) => {
+            crate::mm::free_frames(frame, 0);
+            crate::hal::kernel::FaultAnswer::OutOfMemory
+        }
+        // A page somebody else installed while this task was parked: the fault
+        // has been serviced, so the answer is `Resolved` (see above).
+        Err(crate::hal::MapError::PageTaken) => {
+            crate::mm::free_frames(frame, 0);
+            crate::hal::kernel::FaultAnswer::Resolved
+        }
     }
-    crate::hal::kernel::FaultAnswer::Resolved
 }
 
 /// [`resolve_anon_fault`] for an address space named by its root rather than by
@@ -1737,18 +1766,21 @@ pub fn brk(addr: usize) -> isize {
                 let ptr = crate::mm::phys_to_virt(frame) as *mut u8;
                 core::ptr::write_bytes(ptr, 0, PAGE_SIZE);
             }
-            let mapped = match task.space.as_mut() {
-                Some(space) => space
-                    .try_map(crate::mm::vm::Mapping {
-                        virt: vaddr,
-                        phys: frame,
-                        length: PAGE_SIZE,
-                        flags: MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
-                    })
-                    .is_ok(),
-                None => false,
+            let Some(space) = task.space.as_mut() else {
+                crate::mm::free_frames(frame, 0);
+                return crate::err::ENOMEM;
             };
-            if !mapped {
+            let mapped = space.try_map(crate::mm::vm::Mapping {
+                virt: vaddr,
+                phys: frame,
+                length: PAGE_SIZE,
+                flags: MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
+            });
+            // Both refusals answer `ENOMEM` here, and that is the right answer
+            // for both: `brk` has no word for "that address is taken" - Linux
+            // answers `ENOMEM` to a `brk` it cannot extend for either reason -
+            // and the frame goes back so a retry is not charged twice.
+            if mapped.is_err() {
                 crate::mm::free_frames(frame, 0);
                 return crate::err::ENOMEM;
             }
@@ -3443,9 +3475,9 @@ pub fn taken_page_returns_claimed_frame() -> Result<(), alloc::string::String> {
     let Some(frame) = mm::alloc_user_frame() else {
         return Err("no frame available to run the page-taken race probe".into());
     };
-    // `mapped = false` is the PageTaken answer `try_map` returns when another
-    // task installed the page while this one was parked.
-    let answer = finish_adopt(&mm, false, frame);
+    // `Err(PageTaken)` is what `try_map` answers when another task installed the
+    // page while this one was parked.
+    let answer = finish_adopt(&mm, Err(crate::hal::MapError::PageTaken), frame);
     let after = mm::frame_stats().free;
     case_check!(
         answer == FaultAnswer::Resolved,
@@ -3454,6 +3486,38 @@ pub fn taken_page_returns_claimed_frame() -> Result<(), alloc::string::String> {
     case_check!(
         after == before,
         "the redundant claimed frame was not returned: {before} free before, {after} after"
+    );
+    Ok(())
+}
+
+/// The other half of the same decision: a page table that could not grow is the
+/// machine out of memory, so the fault path must answer `OutOfMemory` - the
+/// answer the OOM killer acts on (`docs/notes/` §8.0.1) - and not `SIGSEGV`,
+/// which tells the process it named a bad address.
+///
+/// This is the claim `MapError` exists for. Before it, `try_map` answered one
+/// value for "the address is busy" and "the machine has no frame", so this arm
+/// did not exist and a process faulting on its own memory was killed for a
+/// fault the machine caused (`docs/notes/` §8.0).
+#[cfg(feature = "selftest")]
+pub fn a_missing_page_table_frame_ends_the_process() -> Result<(), alloc::string::String> {
+    use crate::case_check;
+    use crate::hal::kernel::FaultAnswer;
+
+    let mm = Mm::new(TaskId(0), 0, Vec::new());
+    let before = mm::frame_stats().free;
+    let Some(frame) = mm::alloc_user_frame() else {
+        return Err("no frame available to run the missing-table-frame probe".into());
+    };
+    let answer = finish_adopt(&mm, Err(crate::hal::MapError::NoFrame), frame);
+    let after = mm::frame_stats().free;
+    case_check!(
+        answer == FaultAnswer::OutOfMemory,
+        "a page table the machine had no frame for was not reported as memory: {answer:?}"
+    );
+    case_check!(
+        after == before,
+        "the frame claimed for a failed table was not returned: {before} free before, {after} after"
     );
     Ok(())
 }

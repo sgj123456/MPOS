@@ -631,3 +631,102 @@ three times the slowest measured exhaust), its reap window is 180 s, and
 `assets/configs/tests.toml` raises the program's budget to 400 s. After the
 change the arm is green and `t-oom-kill` costs 22.3 s on an idle host - the same
 work, a window that cannot decide the answer.
+
+### 8.0.4 A page table's missing frame was answered as "your address is busy" — **FIXED** (2026-11-20, item 324)
+
+§8.0 named two remaining ways a process's own request could end the machine,
+and this was the quieter one. Nothing panicked: `mmap` simply answered the wrong
+refusal, and the path that would have said `ENOMEM` never ran.
+
+**The measurement is in the type.** `AddressSpace::try_map` answered
+`Result<(), PageTaken>` — one error value — and both machines built it from a
+match that had more than one interesting arm:
+
+```rust
+// arch/src/arch/x86_64/paging.rs, before
+match table.map_to(page, frame, flags, &mut FramePool { frames: 0 }) {
+    Ok(flush) => flush.ignore(),
+    Err(_) => return Err(PageTaken),          // <- two different facts, one answer
+}
+```
+
+`x86_64` 0.15.5's `MapToError` is three-armed
+(`.cargo/registry/.../x86_64-0.15.5/src/structures/paging/mapper/mod.rs:453`):
+`FrameAllocationFailed`, `ParentEntryHugePage`, `PageAlreadyMapped`. The first
+means the page-table walk asked `FramePool::allocate_frame` and got `None` —
+`FramePool` already answered `Option`, and `crate::hal::kernel::alloc_frames(0)`
+had already returned nothing — so the refusal was *representable* and was then
+thrown away by the `Err(_)` arm. aarch64 was worse than wrong: `Tables::map_page`
+→ `walk_to` → `next_table` → `frame()` reads
+`crate::hal::kernel::alloc_frames(0).expect("out of frames for the kernel's page tables, which cannot be recovered from")`,
+so a `MAP_FIXED` that needed one new table **panicked the machine** where the
+first machine merely lied.
+
+The kernel's own plan is allowed to assert (`map` and `map_one`'s `panic!` are
+unchanged): a kernel that cannot build its boot tables has nothing to answer
+with. A *process's* request is answerable, so it is answered.
+
+**The fix is a name for the second fact.** `PageTaken` became
+
+```rust
+pub enum MapError {
+    /// A page at that address was already spoken for.
+    PageTaken,
+    /// Mapping the page needed an intermediate page-table frame and the machine
+    /// had none.
+    NoFrame,
+}
+```
+
+(`crates/vm/src/lib.rs`), `AddressSpaceOps::try_map` answers `Result<(), MapError>`,
+x86_64 maps `Err(MapToError::FrameAllocationFailed) => Err(MapError::NoFrame)` and
+aarch64 gained a fallible table walker (`try_map_page`/`try_walk_to`/`try_next_table`,
+leaving `map_page`/`walk_to`/`next_table` and their asserts for the kernel's plan).
+Then every caller that had been treating one value as the other was corrected:
+
+| door | `PageTaken` | `NoFrame` |
+|---|---|---|
+| `mmap`/`MAP_FIXED` (`child_mm::current_map_user`) | `EEXIST` | `ENOMEM` |
+| a fault claiming a page (`adopt_claimed`/`finish_adopt`) | `Resolved` — §4ai's race | `OutOfMemory` → §8.0.1's OOM kill |
+| `populate_in` | `Refused` | `OutOfMemory` |
+| `brk` growth | `ENOMEM` (both: `brk` has no word for a taken address) | `ENOMEM` |
+| `execve`'s image (`map_image`) | `ENOEXEC` (segments overlapping is a bad image) | `ENOMEM` |
+| `execve`'s stack layout | `ENOEXEC` | `ENOMEM` |
+
+The fault-path rows are the ones that matter for a program: before this, a
+process touching a mapping whose page table could not grow was sent `SIGSEGV`
+for a fault the machine caused. It now takes §8.0.1's answer — the Linux OOM
+kill.
+
+**The pins.** A host test cannot reach `try_map` (both bodies are machine-only),
+so the decision was made a door: `finish_adopt` takes `try_map`'s own
+`Result<(), MapError>` and answers a `FaultAnswer`, and two `#[cfg(feature =
+"selftest")]` functions in `child_mm` drive the two arms a counterfactual can
+distinguish —
+`sched.taken_page_returns_claimed_frame` (§4ai, `Err(PageTaken)` → `Resolved`)
+and `sched.a_missing_page_table_frame_ends_the_process`
+(`Err(NoFrame)` → `OutOfMemory`, and the frame goes back). Wiring the second one
+red as expected the first time it ran: the case was added to `sched::kunit`'s
+suite in the same edit as the door.
+
+**The counterfactual** is folding `NoFrame` back into the old answer — answering
+`Resolved` from that arm, which is what the code did when the two errors were
+one value:
+
+```
+mpos-kunit: sched.a_missing_page_table_frame_ends_the_process FAILED: a page table
+the machine had no frame for was not reported as memory: Resolved
+```
+
+exactly that one case, neighbours green, every lane (`build/test-lane-x86_64-{1..5}/serial.log`).
+
+**Still open, and it is the rest of §8.0:** the global allocator's failure path.
+`KernelHeap` already returns a null pointer rather than panicking
+(`src/mm/heap.rs`), but Rust's default `handle_alloc_error` panics under
+`panic = "abort"`, and there is no `#[alloc_error_handler]` anywhere in the
+tree. So an allocation that fails inside a `Vec` growth — the VMA table's
+`BTreeMap` at `src/mm/vma.rs:775` is the obvious user-steerable one, bounded at
+`/proc/sys/vm/max_map_count`'s 65 530 — still ends the machine. Closing it needs
+a decision the code cannot make for itself (the handler has no caller identity)
+and fallible collections through the user-facing paths, so it is its own round
+rather than half of this one.
