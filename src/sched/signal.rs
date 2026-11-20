@@ -1358,6 +1358,42 @@ pub fn take(set: &mut Pending) -> Option<u8> {
     Some(sig)
 }
 
+/// One line naming a process that a fatal signal ended, rendered into a stack
+/// buffer.
+///
+/// The kernel already reports a fault at the door it came through: a page fault
+/// prints `segfault at <addr> ip <rip> ... error <N>`, and a trap prints its
+/// vector. A **queued** fatal signal has no such door - it is delivered where the
+/// task next enters the kernel, and its default action ends the whole group
+/// through `die_of_fatal_signal`, which until now said nothing at all. Measured
+/// in a guest: a desktop terminal died of `SIGSEGV` under Ctrl+C and the only
+/// trace was the shell's `Segmentation fault (core dumped)` - no kernel line, so
+/// neither the signal nor which thread took it could be read back.
+///
+/// It must not allocate: it runs on a path that may be the one the allocator
+/// could not serve, which is why it is a stack buffer with [`crate::mm::Line`]
+/// and not a `format!`.
+pub fn died_of_signal_line(
+    comm: &[u8],
+    tid: usize,
+    tgid: usize,
+    sig: u8,
+    into: &mut [u8],
+) -> usize {
+    let mut line = crate::mm::Line::new(into)
+        .text(b"mpos: ")
+        .text(comm)
+        .text(b"[")
+        .dec(tid)
+        .text(b"] died of signal ")
+        .dec(sig as usize);
+    if tid != tgid {
+        line = line.text(b", ending group ").dec(tgid);
+    }
+    let (len, _) = line.text(b"\n").finish();
+    len
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
@@ -1873,5 +1909,21 @@ mod tests {
         assert!(!q.mark_freed(SIGRTMIN + 5, 99));
         assert!(!q.holds_freed(SIGRTMIN + 5));
         assert!(!q.holds_freed(SIGRTMIN + 6), "a number with nothing queued");
+    }
+
+    #[test]
+    fn a_signal_death_line_names_the_thread_and_the_group() {
+        let mut buffer = [0u8; 96];
+        let len = super::died_of_signal_line(b"alacritty", 770, 770, 11, &mut buffer);
+        assert_eq!(&buffer[..len], b"mpos: alacritty[770] died of signal 11\n");
+
+        // A thread that is not the group leader says which group it ended: the
+        // whole group dies, and a reader looking for the process needs the
+        // leader's number, not the thread's.
+        let len = super::died_of_signal_line(b"alacritty", 780, 770, 7, &mut buffer);
+        assert_eq!(
+            &buffer[..len],
+            b"mpos: alacritty[780] died of signal 7, ending group 770\n"
+        );
     }
 }

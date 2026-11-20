@@ -2439,6 +2439,31 @@ pub fn exit_group(code: isize) -> ! {
 pub fn die_of_fatal_signal(sig: u8) -> ! {
     let me = current();
     let tgid = current_tgid();
+    // Name the death before ending it. A page fault and a trap both report at
+    // their own door; a **queued** fatal signal has no door, so without this line
+    // the only trace of the death is the shell's `Segmentation fault (core
+    // dumped)` - measured in a guest: a desktop terminal died of SIGSEGV under
+    // Ctrl+C and nothing in the log said which thread took the signal.
+    let (comm, named) = with_table(|t| {
+        let task = t.task(me);
+        let mut out = [0u8; 16];
+        let stored = task.mm.comm_name_bytes();
+        let end = stored.iter().position(|&b| b == 0).unwrap_or(stored.len());
+        if end > 0 {
+            out[..end].copy_from_slice(&stored[..end]);
+            return (out, end);
+        }
+        // No `PR_SET_NAME`: the name Linux shows is the image's basename, cut at
+        // its last separator, which is the same fallback `/proc/<pid>/status`
+        // takes (`comm_of`).
+        let exe = task.exe.as_bytes();
+        let start = exe.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+        let src = &exe[start..];
+        let named = src.len().min(out.len());
+        out[..named].copy_from_slice(&src[..named]);
+        (out, named)
+    });
+    crate::hal::kernel::signal_death(&comm[..named], me.0, tgid.0, sig);
     with_table(|t| end_group_siblings(t, me, tgid));
     exit(-(sig as isize))
 }
