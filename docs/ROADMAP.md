@@ -4274,3 +4274,8 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   <N>` (`, ending group <tgid>` for a non-leader), stack-buffered and printed through
   `hal::kernel::signal_death` so `sched` does not name `console`. Where a page fault and a
   trap each report at their own door, a queued signal had none (`docs/notes/` §8.0.8).
+
+- [x] **an overflowed stack reaches the program's `SA_ONSTACK` handler** — pinned by
+  `t-stack-overflow`: a child recurses past 8 MiB, the handler on its `sigaltstack` buffer
+  sees `SIGSEGV`/`SEGV_MAPERR` and the parent reads what it recorded. Linux 7.2.11 and the
+  guest agree; a thread with no alternate stack gets `SIGSEGV` on both (`docs/notes/` §8.0.9).
