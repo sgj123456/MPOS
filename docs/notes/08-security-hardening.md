@@ -1098,3 +1098,18 @@ caller reaped a null and carried on. So this run does not yet exercise the door'
 the heap is still tight enough that a small allocation fails, and that site's
 caller already handles it. Making the door's answer measurable needs pressure that
 lands on the `mmap` call itself rather than on the maps read - the next probe.
+
+**A run that measured the wrong kernel, recorded so it is not mistaken for a
+reading (2026-11-20).** The errno-reporting probe (`MMAP ERRNO:` on the first
+refused mapping) was booted from an image built with `esp-refresh.sh` and *no*
+loader argument, and it stopped exactly as the pre-`274bdc6` kernel does -
+`maps made: 20000`, then `allocation failed: 1245184`. That signature is the one
+measured on the kernel *before* the `Arc<str>` name change, so the image carried an
+older loader payload: §7.9v's trap ("a booted measurement was taken with a kernel
+the loader does not carry") in its usual shape. The rule this run earns: every
+image built by hand must name the loader
+(`bash build/imgcmd/esp-refresh.sh $IMG <loader>`) and the boot must show the
+kernel-side line that proves which build it is, before any number from it is
+written down. The door's `-ENOMEM` therefore still has no machine-level reading;
+the probe and the image recipe are ready for the next attempt, and the numbers
+above are not a measurement of the current kernel.
