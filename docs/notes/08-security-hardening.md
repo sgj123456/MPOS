@@ -1379,3 +1379,34 @@ with **no** `allocation failed` line at all. Twenty thousand mappings, sixty tho
 descriptors, sixty thousand pipes, eight reads of a 1.7 MB `maps` body, and then a
 clean exit holding all of it - where the same probe four commits ago stopped at
 `allocation failed: 1245184` immediately after the mapping loop.
+
+### 8.0.7 The rule this section kept re-learning: a program-steered length must not be one flat buffer
+
+Four times in one thread the machine stopped in the same shape, and each time the
+caller was a collection whose length a program steers:
+
+| where | the ask | why it was flat |
+|---|---|---|
+| `/proc/<pid>/maps` body | 608 KiB → 2.4 MB doubling | one `String` for the whole body |
+| the mapping table it is built from | 2 490 368 | `Vec`/`BTreeMap` collected per read |
+| the descriptor table's slots | 1 245 184 (order 9) | one `Vec` for every fd |
+| `take_all` at exit | 2 097 152 | the whole process's descriptors in one `Vec` |
+
+A flat buffer asks for one contiguous run, and the run grows with the program's
+ambition - so on a fragmented machine the *contiguity* fails while gigabytes are
+free. The answer every time was the same: make the growth fallible **and** stop
+asking for one run - blocks (1024 slots, 8 KiB), walks instead of clones, shared
+`Arc<str>` names, and fallible `try_reserve` at the door so the answer is `ENOMEM`
+rather than a stop.
+
+Two ways to find the next one, both cheap: the allocator now prints its own refusal
+size and the frames that were left (`mpos: allocation asked for N bytes, frames free
+M`, item 325), which names the doubling step exactly; and the size itself is an
+arithmetic identity - `capacity × element size` - so `2097152` speaks: 262 144
+pointers, or 2 MiB of something.
+
+What is left of §8.0's original item is the general refactor: every other
+program-steerable collection in the kernel should get the same treatment where a
+program can reach it, and `brk`, `vma_lift_range`'s split-and-reinsert and
+`map_frames` still insert VMA descriptions after admission. §5's GPU/compositor
+surface remains unmeasured.
