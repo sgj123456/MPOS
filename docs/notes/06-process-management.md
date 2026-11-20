@@ -18968,6 +18968,85 @@ script too (the first attempt printed nothing past the signal). `kill -INT $APK`
 is the shape that measures the daemon. `wait` on an interrupted `apk` can also outlive the harness
 budget, so the wait is bounded by a poll loop and what is reported is the machine's state after it.
 
+### The counterfactual the first re-run could not be
+
+The re-run above was honest but incomplete: it showed the fixed kernel surviving, not that the same
+script kills the kernel before the fix. Two things had to be fixed before that comparison could be
+made.
+
+**The image had already been upgraded by the user's own session.** `build/mpos-uefi-x86_64.img` — the
+image `cargo xtask run` boots read-write — now holds `libcrypto3 3.5.9-r1`, while the pre-session backup
+`build/imgcmd/mpos-uefi-x86_64.img.polluted-bak` holds `3.5.9-r0` (`debugfs -R "dump /lib/apk/db/installed"`
+over the ext4 partition at `offset=$((264192*512))`, then `P:`/`V:` lines). So `apk upgrade` on the
+current image answers `OK: 1344.5 MiB in 480 packages` in **5 s** and replaces nothing — the very
+condition under test is gone from it. The comparison therefore runs on a copy of the backup, which is
+the state the report came from.
+
+**The measurement pair, one script, one interruption point, both kernels.**
+
+The script (`build/imgcmd/apkint2.sh`) starts `apk upgrade --no-progress` in the background, waits
+until `/tmp/up.log` says `Upgrading`, sleeps a further 6 s, sends `SIGINT` to that pid, waits for it to
+go, exercises the machine (`ls`, `busybox echo`, a create/read/remove cycle on `/`), then **resumes the
+upgrade to the end** and re-reads the database.
+
+Pre-fix kernel (`eb6bb1c`, built in a throwaway git worktree so both loaders could exist at once;
+`CARGO_TARGET_DIR=build/cf-target`):
+
+```
+=== APKINT2 START (original image state) ===
+V:3.5.9-r0
+--- apk is at: ( 1/68) Upgrading libcrypto3 (3.5.9-r0 -> 3.5.9-r1) ---
+--- sending SIGINT to apk (pid 716) ---
+--- after 1s: apk alive=no ---
+busybox still fine
+file work on / ok
+dbus-daemon[549]: segfault at 7ef9503bb407 ip 00007ef9503bb407 sp 000000003fc708c8 error 14 in /usr/lib/libdbus-1.so.3[19407,7ef9503a2000+25000]
+PFDIAG page=0x7ef9503bb000 NOT MAPPED task=13 rip=0x7ef9503bb407 mapped=[0x7ef9503ba000..0x7ef9503cb000) bytes=[] (empty: the page holding rip is the absent one)
+PFDIAG vma=0xd (r-x) kind=object(private) - the page is inside a mapping, so nothing brought it in
+PFDIAG fault_in=vma[/usr/lib/libdbus-1.so.3] 0x7ef9503a2000..0x7ef9503c7000 r-xu kind=object(private)
+apk[761]: segfault at 7ed3288287c0 ip 00007ed3288287c0 sp 000000003fd2f4e8 error 14 in /usr/lib/libz.so.1[47c0,7ed328824000+10000]
+PFDIAG page=0x7ed328828000 NOT MAPPED task=17 rip=0x7ed3288287c0 mapped=none around the page bytes=[] (empty: the page holding rip is the absent one)
+PFDIAG vma=0xd (r-x) kind=object(private) - the page is inside a mapping, so nothing brought it in
+PFDIAG fault_in=vma[/usr/lib/libz.so.1] 0x7ed328824000..0x7ed328834000 r-xu kind=object(private)
+V:3.5.9-r0
+=== APKINT2 DONE ===
+```
+
+Fixed kernel (`479af34`, two runs):
+
+```
+=== APKINT2 START (original image state) ===
+V:3.5.9-r0
+--- apk is at: ( 1/68) Upgrading libcrypto3 (3.5.9-r0 -> 3.5.9-r1) ---
+--- sending SIGINT to apk (pid 716) ---
+--- after 1s: apk alive=no ---
+busybox still fine
+file work on / ok
+V:3.5.9-r1
+=== APKINT2 DONE ===
+```
+
+| | pre-fix (`eb6bb1c`) | fixed (`479af34`) |
+|---|---|---|
+| interruption point | `( 1/68) Upgrading libcrypto3` | the same line |
+| `segfault` / `PFDIAG` lines | **2 faults** (`libdbus-1.so.3`, `libz.so.1`) | **0** (of 0, in two runs) |
+| database after resuming the upgrade | **`3.5.9-r0`** — the resumed `apk` died before finishing | `3.5.9-r1` — finished |
+
+Both faults are the same shape as the report and as §6.200's probe: `error 14` = `0x14` = `P=0,
+I/D=1`, an **instruction fetch from an absent page inside an `r-xu` private mapping**, with
+`mapped=[…]` showing neighbours present (a one-page hole) — and one of them on `apk` itself while it
+was re-executing over libraries it had just replaced.
+
+**Harness facts this pair cost.** The counterfactual kernel must be built in a **separate
+`CARGO_TARGET_DIR`** and a **separate worktree**: building it in the worktree's own `target/` fails at
+link with `rust-lld: error: unable to place section .text at file offset [0x270, 0x2595CA]; check your
+linker script for overflows`, because the `-pie`/`linker.ld` combination needs the workspace's normal
+target-dir layout, not the worktree's. `cargo build --manifest-path <worktree>/Cargo.toml` with
+`CARGO_TARGET_DIR` pointing at the main checkout's `build/` is the shape that works, and the loader
+then has to be built with `MPOS_KERNEL_ELF` naming **that** kernel. `rc_verbose=yes` had to be switched
+back to `no` on the backup copy before booting it (the pre-session image still carried the debugging
+value), and the boot hook had to be deleted from the copy again.
+
 ### What is left named rather than built
 
 The orphan's **blocks** are freed by `free_blocks_of` when `drain_ready` runs, and `drain_ready` runs
