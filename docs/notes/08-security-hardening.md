@@ -1456,3 +1456,31 @@ DEATH_RC=139
 died of the signal it took. Pinned by the host test
 `a_signal_death_line_names_the_thread_and_the_group` on `sched::signal::died_of_signal_line`
 (exact bytes for a leader and for a thread of a group).
+
+### 8.0.9 An overflowed stack is a fault the program's own handler receives — pin, LANDED (2026-11-20, item 329)
+
+A guest report ended in `error 6` at `sp - 8` with `sp` on a page boundary, 8.24 MiB below
+`0x4000_0000`: a `push` past the stack's ceiling. `USER_STACK_MAX` and the default
+`RLIMIT_STACK` are both 8 MiB, so refusing growth there is Linux's own rule
+(`resolve_stack_growth`, `src/sched/runtime/child_mm.rs:2038`, refuses past
+`stack_top - stack_max`). What was *not* known is the half that matters to a Rust program:
+once the stack is gone, does the fault reach the `SA_ONSTACK` handler the program installed
+on a `sigaltstack` buffer?
+
+Measured on Linux 7.2.11 (`build/scratch/overflow/o.c`, `ulimit -s 8192`):
+`HANDLER sig=11 code=1 addr=0x7ffda16229ec depth=2021`, exit word 42 — the handler runs on
+the alternate stack, `si_code` 1 (`SEGV_MAPERR`). The same probe in a guest reproduced it
+(`HANDLER sig=11 code=1 addr=0x3f3dcf5c depth=2022`, `OVERFLOW_RC=42`), so the delivery
+path — `sigaltstack` (the per-thread record), `SA_ONSTACK` (`on_alt` in
+`src/syscall/linux/proc.rs:128`), `deliver_at_trap` — is right for the shape a crash handler
+depends on.
+
+Pinned by `user/tests/src/bin/t-stack-overflow.rs`: the child recurses 4 KiB frames past
+1900 deep (8 MiB), the handler encodes `si_code`/address/depth in its exit word, and the
+parent asserts every part. Green on the host and on both arms (`=== RUN t-stack-overflow` →
+`=== PASS t-stack-overflow`, x86_64 345 user tests, aarch64 340).
+
+**What this does not explain, on purpose:** a thread that never called `sigaltstack` gets the
+other answer on both kernels — the handler cannot run on an exhausted stack, the second
+fault kills it, and the parent reads `SIGSEGV`. That is the shape a `disk$0`-named worker
+thread showed in the guest, and matching Linux there is the honest outcome.
