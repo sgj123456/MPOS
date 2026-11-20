@@ -3923,14 +3923,14 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> VfsResult<String> {
 fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     use crate::mm::vma::{Vma, VmaKind};
 
-    let facts = crate::sched::map_facts(pid).ok_or(VfsError::NoEntry)?;
+    let meta = crate::sched::map_facts_meta(pid).ok_or(VfsError::NoEntry)?;
     // A zombie's address space is gone, and every file that describes it reads
     // nothing rather than describing a memory the process no longer has:
     // measured, Linux's `maps` and `smaps` open a zombie successfully and read
     // 0 bytes (`build/scratch/zombiemm/z.c`, Linux 7.2.14 - 512 while the child
     // lived, 0 once it exited), and `cmdline` the same. `maps` is not `ENOENT`
     // there: the process still exists, it is the memory that does not.
-    if facts.exited {
+    if meta.exited {
         return Ok(Vec::new());
     }
 
@@ -3938,7 +3938,7 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // it is applied here, by range: Linux prints it for the break's VMA, and
     // the break's VMA here is an ordinary anonymous one (see `sched::brk`).
     let heap_name = |vma: &Vma| -> Option<String> {
-        let (start, end) = facts.heap?;
+        let (start, end) = meta.heap?;
         (vma.start >= start && vma.end <= end && vma.name.is_none()).then(|| String::from("[heap]"))
     };
 
@@ -3949,10 +3949,11 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // `docs/notes/` §8.0.6, `build/scratch/allocfail2/squeeze.c`). Asking for
     // the whole count up front turns that into one refusal the reader can act
     // on, instead of a `Vec` that doubles until the allocator ends the machine.
+    let count = crate::sched::each_vma(pid, &mut |_vma| {}).ok_or(VfsError::NoEntry)?;
     lines
-        .try_reserve(facts.vmas.len() + facts.eager.len())
+        .try_reserve(count + meta.eager.len())
         .map_err(|_| VfsError::NoMemory)?;
-    for vma in facts.vmas.iter() {
+    crate::sched::each_vma(pid, &mut |vma| {
         let (offset, dev, inode, shared) = match &vma.kind {
             VmaKind::Anon => (0, (0, 0), 0, false),
             VmaKind::Frames {
@@ -4002,8 +4003,9 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
             anonymous: matches!(&vma.kind, VmaKind::Anon),
             locked: vma.locked,
         });
-    }
-    for range in &facts.eager {
+    })
+    .ok_or(VfsError::NoEntry)?;
+    for range in &meta.eager {
         lines.push(SmapsLine {
             map: MapLine {
                 start: range.start,

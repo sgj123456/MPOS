@@ -2492,6 +2492,31 @@ impl Mm {
         critical_section::with(|cs| self.vmas.borrow(cs).borrow().clone())
     }
 
+    /// Call `f` for every VMA of this address space in address order, and
+    /// answer how many there were.
+    ///
+    /// This exists so a reader that only formats lines does not have to take a
+    /// copy of the table first. That copy is a `BTreeMap` clone, whose growth is
+    /// the allocator's and cannot fail gracefully - a process that maps enough
+    /// to make the table big can end the machine that way (`docs/notes/`
+    /// §8.0.6, measured: `allocation failed: 2490368 bytes aligned 8` for
+    /// 20 000 named mappings). A clone for the child about to be given a table
+    /// of its own is still `vma_snapshot`'s job; this one is for reading.
+    ///
+    /// The callback runs **under the address space's own lock**, so it must not
+    /// block, map, or take the task table: it does what a reader does.
+    pub(crate) fn vma_for_each(&self, f: &mut dyn FnMut(&Vma)) -> usize {
+        critical_section::with(|cs| {
+            let table = self.vmas.borrow(cs).borrow();
+            let mut count = 0;
+            for vma in table.iter() {
+                f(vma);
+                count += 1;
+            }
+            count
+        })
+    }
+
     /// The eagerly-mapped ranges of this address space, folded into the runs a
     /// maps line describes. The folding happens here rather than on the way in
     /// because a mapping can be recorded in pieces (a segment list, a page loop)
