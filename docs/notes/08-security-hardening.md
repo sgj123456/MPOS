@@ -1087,3 +1087,14 @@ table through those doors reaches the same insert. The measurement that closes i
 is the named-mapping probe already built (`build/scratch/allocfail2/squeeze.c`):
 today it stops the kernel at the insert, and the item is done when the same probe
 gets `ENOMEM` from `mmap` and the machine stays up.
+
+**What the probe measured against the door (2026-11-20).** Same named-mapping probe,
+same 1 GiB machine: `maps made: 20000`, `maps round bytes: 1700626` in all eight
+rounds, `=== squeeze done, machine still alive ===`. One allocation did fail and
+was *survived* - `mpos: heap exhausted: 4096 bytes (the machine stops here;
+docs/notes/ 8.0.2)` - with no `allocation failed` line and no panic, i.e. the
+caller reaped a null and carried on. So this run does not yet exercise the door's
+`-ENOMEM` (the mappings fitted), and the 4096-byte refusal is a *different* site:
+the heap is still tight enough that a small allocation fails, and that site's
+caller already handles it. Making the door's answer measurable needs pressure that
+lands on the `mmap` call itself rather than on the maps read - the next probe.
