@@ -906,6 +906,22 @@ body is nearly a megabyte no longer ends the machine. Still named rather than
 built: each line still carries its own `Option<String>` name, so a mapping table
 with a name on every line is a per-line allocation the reserve does not cover.
 
+**And it is measured, not assumed (2026-11-20).** The same probe mapping
+`/etc/passwd` page 0 twenty thousand times (a repeated offset is not a continuing
+one, so `merge_at` cannot join them) makes every line carry a name - and the
+machine still stops:
+
+```
+maps made: 20000
+mpos: allocation failed: 2490368 bytes aligned 8 (the machine stops here; docs/notes/ 8.0.5)
+```
+
+The same `2490368` doubling step, now upstream of `2a2d168`: the up-front reserve
+covers the `SmapsLine` table, not the two plain-`push` allocations still under it -
+`sched::map_facts`'s `vma_snapshot()` `Vec<Vma>` and the `String` each named line
+holds. So the next fallible step is those, and this paragraph is the measurement
+that says so rather than a guess about which one costs the most.
+
 
 
 **What changed** (all in `src/vfs/procfs.rs`):
