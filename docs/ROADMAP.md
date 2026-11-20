@@ -4249,3 +4249,12 @@ with 180 000 descriptors open - `open_entries()`' `Vec<(usize, Arc<File>)>` and 
 `Vec<Arc<File>>` collected from it, doubling to 262 144 × 8. Same rule as item 327,
 one level out: the path that *empties* the table must not build one flat buffer;
 `exit_files`' shape - walk the table, close each, defer the wakes - is what to build.
+
+**Item 328 (LANDED 2026-11-20): `take_all` hands descriptors over in blocks.** The
+flat collector that asked for 2 MiB at 180 000 descriptors (`2097152 = 262144 x 8`) is
+gone: `take_all` answers a `FileBatch` of at most 1024 descriptions a block, each
+`try_reserve`d, and the release queue parks that. Pin:
+`take_all_hands_descriptors_over_in_blocks` (`[1024, 1024, 455]` for 2500). Machine:
+the probe now reads the 1.7 MB `maps` body eight times, holds 60 000 descriptors and
+60 000 pipes, exits, and the machine is alive with no `allocation failed` line - the
+end of the §8.0.6 thread that began at `allocation failed: 1245184`.

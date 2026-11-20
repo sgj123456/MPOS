@@ -373,7 +373,7 @@ use crate::mm::{self, PAGE_SIZE, pframe};
 use crate::sched::policy::{Priority, Scheduler, TaskId};
 use crate::sched::signal;
 use crate::vfs::RawFd;
-use crate::vfs::file::{FdTable, File};
+use crate::vfs::file::FdTable;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -830,10 +830,15 @@ pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 /// the files are parked here and dropped by the scheduler, which is the one
 /// place that holds no borrow while still running often enough that a released
 /// pipe reaches its reader promptly.
-static RELEASE: Mutex<RefCell<Vec<alloc::vec::Vec<Arc<File>>>>> =
+static RELEASE: Mutex<RefCell<Vec<crate::vfs::file::FileBatch>>> =
     Mutex::new(RefCell::new(Vec::new()));
 
-fn queue_release(files: alloc::vec::Vec<Arc<File>>) {
+/// Park a process's descriptors for dropping outside the table's borrow.
+///
+/// The batch is what `FdTable::take_all` answered - blocks, not one vector - so
+/// parking it costs a pointer per block and nothing that grows with how many
+/// descriptors the process had open (`docs/notes/` §8.0.6).
+fn queue_release(files: crate::vfs::file::FileBatch) {
     critical_section::with(|cs| RELEASE.borrow(cs).borrow_mut().push(files));
 }
 
@@ -3123,7 +3128,7 @@ impl Table {
             // that happened to exit first.
             if Arc::strong_count(&task.fds) == 1 {
                 let files = task.fds.take_all();
-                if !files.is_empty() {
+                if files.iter().any(|block| !block.is_empty()) {
                     // Every per-open-file resource the process was holding is
                     // released here, by the subsystems that own those resources
                     // rather than by this one: each registers a hook at boot and
@@ -3140,7 +3145,9 @@ impl Table {
                     // without the VFS, the network and the drivers
                     // (`NOTES.md` §11.1.3, V-3, and `sched::exit` for the rule
                     // that the order is the registration order).
-                    crate::sched::exit::run(&files, task.tgid.0 as u32);
+                    for block in &files {
+                        crate::sched::exit::run(block, task.tgid.0 as u32);
+                    }
                     queue_release(files);
                 }
             }
