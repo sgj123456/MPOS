@@ -1251,3 +1251,14 @@ after the maps body, both of them "a `Vec` sized by something a program steers".
 The rule to carry: **a kernel collection whose length a program steers must not be a
 single flat `Vec`**, because its growth asks for contiguous frames and the answer to
 a fragmented machine is a stop; chunk it, or index it like Linux does.
+
+**The descriptor table asks before it grows (2026-11-20).** `FdTable` is still one
+flat `Vec` - the radix refactor is the real fix - but its growth is now fallible:
+`want_room` (`src/vfs/file.rs`) asks `try_reserve` for the next slot in both vectors
+and answers `VfsError::NoMemory` when the machine says no, so a 60 000-descriptor
+table that cannot get its next 1.2 MB block fails `open(2)` instead of stopping the
+kernel through `handle_alloc_error` in the middle of a doubling. That is Linux's
+honesty rule with our shape: the allocation is attempted and its failure is
+answered; only the *contiguity* the flat table demands is still ours, and it is the
+next item (a chunked or radix table removes it). Host suite 836/0, both bare-metal
+targets clean, clippy/depgraph/fmt within the ratchet, full dual-arm gate exit 0.

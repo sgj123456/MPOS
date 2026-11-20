@@ -780,6 +780,24 @@ pub struct FdTable {
 /// `RLIMIT_NOFILE` the scheduler seeds each task with.
 const DEFAULT_NOFILE: usize = 1024;
 
+/// Make room for one more descriptor slot, or answer the machine's refusal.
+///
+/// A flat `Vec` grows by doubling, and a table of 60 000 descriptors asks for a
+/// 1.2 MB contiguous block - order 9, which a fragmented machine cannot give
+/// even with a gigabyte free (`docs/notes/` §8.0.6). Linux's descriptor table is
+/// a radix tree and never needs that; this kernel's is still one `Vec`, so the
+/// honest thing it can do meanwhile is ask the allocator *first* and answer
+/// `ENOMEM` when it says no, instead of letting the growth panic through
+/// `handle_alloc_error` and stop the machine.
+fn want_room(
+    slots: &mut alloc::vec::Vec<Option<Arc<File>>>,
+    flags: &mut alloc::vec::Vec<u32>,
+) -> VfsResult<()> {
+    slots.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+    flags.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+    Ok(())
+}
+
 impl FdTable {
     pub fn new() -> FdTable {
         FdTable {
@@ -909,6 +927,7 @@ impl FdTable {
                 return Err(VfsError::TooManyDescriptors);
             }
             if slot == slots.len() {
+                want_room(&mut slots, &mut flags)?;
                 slots.push(Some(file));
                 flags.push(0);
             } else {
@@ -936,6 +955,7 @@ impl FdTable {
                 return Err(VfsError::TooManyDescriptors);
             }
             if slot == slots.len() {
+                want_room(&mut slots, &mut flags)?;
                 slots.push(Some(file));
                 flags.push(0);
             } else {
@@ -991,17 +1011,18 @@ impl FdTable {
     /// starting it.
     pub fn install_at(&self, file: Arc<File>, new: RawFd) -> VfsResult<()> {
         let slot = usize::try_from(new).map_err(|_| VfsError::BadFd)?;
-        critical_section::with(|cs| {
+        critical_section::with(|cs| -> VfsResult<()> {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let mut flags = self.fd_flags.borrow(cs).borrow_mut();
             while slots.len() <= slot {
+                want_room(&mut slots, &mut flags)?;
                 slots.push(None);
                 flags.push(0);
             }
             slots[slot] = Some(file);
             flags[slot] = 0;
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// How many slots the table has ever grown to - the bound a
