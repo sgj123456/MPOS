@@ -15,6 +15,7 @@ mod gates;
 mod hosttest;
 mod initramfs;
 mod paths;
+mod prune;
 mod qemu;
 mod rootfs;
 mod selftest;
@@ -137,6 +138,10 @@ enum Commands {
     /// hold them to the recorded counts, so the next lint cannot arrive
     /// unnoticed (and the count can only fall)
     Clippy,
+    /// Remove the disposable half of the build tree - probe copies of the
+    /// machine image, hand-built probe trees, and logs or scratch directories
+    /// older than a week - and leave the canonical images alone
+    Prune,
     /// Remove the build and target directories
     Clean,
 }
@@ -154,6 +159,7 @@ impl Commands {
             Commands::TestHost => "test-host",
             Commands::Depgraph => "depgraph",
             Commands::Clippy => "clippy",
+            Commands::Prune => "prune",
             Commands::Clean => "clean",
         }
     }
@@ -280,6 +286,7 @@ fn main() -> Result<()> {
         | Commands::TestHost
         | Commands::Depgraph
         | Commands::Clippy => false,
+        Commands::Prune => false,
         Commands::Clean => utils::clean_needs_root(&build_dir),
         // Root only where the pipeline needs to *exec* the tree it just laid:
         // the first machine's applet farm is `chroot <staging> /bin/busybox
@@ -478,6 +485,7 @@ fn dispatch(command: Commands, invocation: Invocation<'_>, tests: sweep::Selecti
         Commands::TestHost => hosttest::run(build_dir),
         Commands::Depgraph => depgraph::run(&utils::project_root()?),
         Commands::Clippy => clippy::run(&utils::project_root()?),
+        Commands::Prune => prune::run(build_dir),
         Commands::Clean => utils::clean(build_dir),
     }
 }
