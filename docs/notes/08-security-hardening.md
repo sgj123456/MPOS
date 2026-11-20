@@ -730,3 +730,97 @@ tree. So an allocation that fails inside a `Vec` growth — the VMA table's
 a decision the code cannot make for itself (the handler has no caller identity)
 and fallible collections through the user-facing paths, so it is its own round
 rather than half of this one.
+
+### 8.0.5 An allocation that could not be served now says so, and stops — **the honesty half FIXED** (2026-11-20, item 325)
+
+`KernelHeap::alloc` has never panicked: it returns a null pointer, speaks its own
+refusal line (`mpos: heap exhausted: N bytes …`, §8.0.2) and lets Rust decide what
+a null means. What Rust decides, with no `#[alloc_error_handler]` in the tree, is
+`handle_alloc_error` — and under `panic = "abort"` that is a panic:
+
+```
+mpos: heap exhausted: 1245184 bytes (the machine stops here; docs/notes/ 8.0.2)
+KERNEL PANIC: memory allocation of 1245184 bytes failed
+```
+
+The panic is not wrong about the fact. It is wrong about two other things: it
+names no context (which request, what alignment, what the machine had been doing),
+and it spends the last of the machine's memory formatting a panic payload.
+
+**What was built.** `#[alloc_error_handler]` in `src/mm/mod.rs` (the crate that
+owns the allocator), reached through a new `Kernel::allocation_failed(size, align)
+-> !` door so the `mm` module keeps its architecture-only edges
+(`docs/ARCHITECTURE.md` §3 — no new `mm → sched` edge, and `cargo xtask depgraph`
+confirms it). The handler builds one line with the existing non-allocating `Line`
+builder (`mm::allocation_failed_line`) and writes it straight to the console
+(`console::write_bytes`, which records, paints and wires bytes and never grows a
+collection), then stops the machine with `hal::halt()`.
+
+**Why it does not try to end the process**, which is the first thing an OOM
+handler is asked to do, and the reason this is a design decision rather than an
+omission: the handler runs at whatever depth the failing allocation was made —
+inside a `with_table` borrow, inside a filesystem's own borrow, inside the
+scheduler, inside an interrupt that took a lock a preempted task holds. Ending a
+task needs the task table, and `schedule` refuses to switch inside a live
+`&mut Table` **by design** (§6.181), so a kill shape here would turn one death
+into a second, different panic on an already-borrowed table. The shape that does
+kill a process already exists and is reached from somewhere the context *is*
+known: a fault that cannot get a frame goes to `sched::out_of_memory` and takes
+Linux's OOM answer (§8.0.1, pinned). This handler cannot know that context, so it
+does the one thing that is always safe.
+
+**The measurement that shows it firing** (`build/imgcmd/squeeze5.sh`, 1 GiB
+machine, `MEM=1024`, probe `build/scratch/allocfail2/squeeze.c`: four children
+holding 225 MiB resident each, then 20 000 small mappings, 60 000 descriptors
+with `RLIMIT_NOFILE` raised — the default stops it at 1021 — and eight passes of
+reading `/proc/self/maps` into a growing megabyte buffer):
+
+```
+=== SQUEEZE5 START ===
+Mem:         951308       43708      907600           0           0      907584
+child touched MiB: 225
+mpos: out of memory: a fault could not get a page, ending the process (SIGKILL, tid 21 group 21; Linux's OOM answer, docs/notes/ §8.0)
+child touched MiB: 225
+child touched MiB: 225
+maps made: 20000
+files opened: 60000
+heap: no frames left for order 9 (1245184 bytes requested)
+mpos: heap exhausted: 1245184 bytes (the machine stops here; docs/notes/ 8.0.2)
+mpos: allocation failed: 1245184 bytes aligned 8 (the machine stops here; docs/notes/ 8.0.5)
+```
+
+Three lines, three different facts, and **no `KERNEL PANIC`** where the third used
+to be. The heap's own refusal (order 9, the slab run that would not fit) is
+followed by the allocator's end-of-road line naming the size and the alignment.
+
+**What reaching it took, and why the earlier attempts did not.** Six boots before
+this one measured `no failure at all`, and the reason is worth recording because
+it is a fact about this kernel rather than about the probe: memory pressure alone
+does not exhaust the heap. 6 × 512 MiB resident on a 3 GiB machine left
+`MemFree: 234508 kB` and every allocation still served; `free` showing 82 MB left
+is not the heap being out of frames. What reaches it is **holding frames so the
+heap cannot grow a slab run** (frames and heap are one pool, §8.0.3) *while*
+asking the kernel for many small objects: descriptors, inode handles, pipes, and a
+megabyte-scale `/proc/self/maps` read per round. Four of those six boots instead
+measured the *fault* path's answer — `mpos: out of memory: a fault could not get
+a page` (§8.0.1) — which is the sibling shape and not this one: it kills one
+process and the machine survives, which is correct and was already pinned.
+
+**Pins.** A host test cannot call the handler (it is `#[cfg(target_os = "none")]`),
+so the decision was made a door the same way §8.0.4's was:
+`mm::allocation_failed_line` is pure text, and
+`the_alloc_error_handlers_line_names_the_request` asserts its exact bytes on the
+host, beside the three other death lines. The handler's own existence is asserted
+by construction — remove it and Rust's default panics again, which the guest
+transcript above is the counterfactual for (the pre-fix line is §8.0.2's measured
+`KERNEL PANIC: memory allocation of N bytes failed`).
+
+**Still open, and it is the rest of this item.** This is the honesty half: an
+allocation that fails is now named and deliberate, but it still ends the machine.
+Making it *survivable* is not a handler's job — it is making the user-facing
+growth paths **fallible end to end**: a `Vec`/`BTreeMap` growth that the caller
+can be told `ENOMEM` about, which means `try_reserve`-shaped collections through
+the syscall paths that a process can steer. The VMA table
+(`src/mm/vma.rs:775`, bounded at `/proc/sys/vm/max_map_count`'s 65 530) is the
+obvious first one. That refactor is its own round; §8.0 still says so, and this
+section narrows what "open" means rather than claiming it closed.

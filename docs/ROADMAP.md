@@ -4178,3 +4178,27 @@ the old answer, which reddens exactly the second case with `…not reported as m
 **Named**: the allocator's own failure path is untouched — Rust's default `handle_alloc_error` still
 panics under `panic = "abort"` and there is no `#[alloc_error_handler]`, so a `Vec`/`BTreeMap` growth
 that fails (the VMA table, bounded at `/proc/sys/vm/max_map_count`'s 65 530) still ends the machine.
+
+**Item 325 — an allocation the machine cannot serve now names itself and stops deliberately instead of
+panicking (§8.0.5, LANDED 2026-11-20).** `KernelHeap` never panicked — it answered null and printed its
+own refusal — but with no `#[alloc_error_handler]` in the tree, Rust's default `handle_alloc_error`
+panicked under `panic = "abort"`, so the machine's last words were
+`KERNEL PANIC: memory allocation of 1245184 bytes failed`: no context, and a panic payload formatted
+out of the memory it had just run out of. The crate now carries `#![feature(alloc_error_handler)]` and a
+handler in `src/mm/mod.rs` (the crate that owns the allocator) that reaches the kernel through a new
+`Kernel::allocation_failed(size, align) -> !` door, so `mm` still names only `arch` and `boot` —
+`cargo xtask depgraph` confirms no edge appeared. The impl builds one line with the existing
+non-allocating `Line` builder (`mm::allocation_failed_line`) and writes it with
+`console::write_bytes`, then `hal::halt()`. **It deliberately does not end the process**: the handler
+runs at whatever depth the failing allocation was made — inside a `with_table` borrow, a filesystem
+borrow, an interrupt holding a lock a preempted task owns — and `schedule` refuses to switch inside a
+live `&mut Table` by design (§6.181), so a kill here would turn one death into a second panic on an
+already-borrowed table. The shape that does kill a process is §8.0.1's, reached from the fault path
+where the context is known. Measured firing on a 1 GiB machine with 4 × 225 MiB held plus 20 000
+mappings and 60 000 descriptors (`build/imgcmd/squeeze5.sh`): `heap: no frames left for order 9
+(1245184 bytes requested)` → `mpos: heap exhausted: …` → `mpos: allocation failed: 1245184 bytes aligned
+8 (the machine stops here; docs/notes/ 8.0.5)`, with no `KERNEL PANIC` where the third line used to be.
+Pin: `the_alloc_error_handlers_line_names_the_request` (host, exact bytes). **Still open**: making
+exhaustion survivable is fallible collections end to end — `try_reserve`-shaped growth on the paths a
+process can steer, starting with the VMA table (`src/mm/vma.rs:775`, bounded at 65 530). This item is the
+honesty half, not the fix.
