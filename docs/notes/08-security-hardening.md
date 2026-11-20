@@ -1021,3 +1021,28 @@ frames and answer, which is a policy question (`docs/notes/` §8.0.2's accounted
 table) rather than a collection change. That is the next decision, and it is the
 user's to make: a lower ceiling that programs cannot reach, or an admission test
 against the frame count.
+
+**The decision, recorded (2026-11-20, user: "完全按照linux行为").** Linux does not
+consult the machine's free memory at `mmap`; it *tries* to allocate the description
+(`kmem_cache_alloc(vm_area_cachep, GFP_KERNEL)`) and answers `-ENOMEM` when the
+allocation fails. The ceiling (`max_map_count`) is `-ENOMEM` too. What it never does
+is end the machine for a mapping. So the shape here is not a frame count and not a
+lower ceiling: it is **make the attempt, and answer the attempt's failure** - and the
+one place this kernel can do that exactly is the admission point, because a
+`BTreeMap` insert cannot hand back the node it failed to get.
+
+The way to keep it honest on a uniprocessor is to make the attempt a reservation:
+disable interrupts (`critical_section::with`), allocate one node's worth from the
+global allocator with a raw `alloc::alloc::alloc` (never `alloc_zeroed`, never
+anything that can abort - a null is the answer, not a panic), keep that block until
+the insert has happened, then free it. With interrupts off nothing else can consume
+the room between the probe and the insert, so the probe is not advisory. Two
+numbers have to be measured before the code is written: what one `Vma` plus its
+`BTreeMap` node actually costs (today's `size_of::<Vma>()` and the map's
+`node` layout are both reachable from a host test), and whether the mmap door is the
+only insertion point that matters (`VmaTable` also splits and grows at faults -
+`brk`, stack growth and `MAP_FIXED` all insert descriptions after admission).
+
+Until that lands, the measured state stands as above: the *body* chain is fallible,
+the *table* is not, and a program that pushes the table into a full heap still stops
+the machine at the door's insert rather than receiving `-ENOMEM`.
