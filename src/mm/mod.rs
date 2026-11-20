@@ -553,3 +553,10 @@ mod exhaustion_tests {
         assert_eq!(&buf[..n], b"0xf");
     }
 }
+
+/// Take room for one VMA description, or `None` when the machine cannot serve
+/// one more of them right now (`docs/notes/` §8.0.6).
+#[cfg(target_os = "none")]
+pub(crate) fn description_room() -> Option<heap::DescriptionRoom> {
+    heap::description_room()
+}
