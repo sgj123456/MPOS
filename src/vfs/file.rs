@@ -765,44 +765,154 @@ impl File {
 /// reused lowest-first, which is what the fd contract promises callers may
 /// assume.
 pub struct FdTable {
-    slots: Mutex<RefCell<Vec<Option<Arc<File>>>>>,
-    /// Per-descriptor flags - the `FD_CLOEXEC` word `fcntl(F_SETFD)` stores.
-    /// Indexed in lockstep with `slots`; a fresh description always starts
-    /// with no flags, including one that lands on a reused or duplicated fd.
-    fd_flags: Mutex<RefCell<Vec<u32>>>,
+    slots: Mutex<RefCell<Slots>>,
     /// The `RLIMIT_NOFILE` soft ceiling: no descriptor may be allocated at a
     /// number at or above it. Seeded from the default and lifted by
     /// `setrlimit`; inherited whole across `fork`.
     nofile: Mutex<RefCell<usize>>,
 }
 
+/// How many descriptors one block of the table describes.
+///
+/// A block costs `1024 * 8` bytes for the descriptions and `1024 * 4` for the
+/// flags - 8 KiB and 4 KiB, an order-1 and an order-0 allocation. Linux's
+/// descriptor table is a radix tree of such small nodes and never asks for one
+/// contiguous run; this table used to be a single `Vec`, whose growth asked for
+/// `capacity * 8` in one piece - 1 245 184 bytes at the 155 648th slot, order 9,
+/// which a fragmented machine refuses even with a gigabyte free (`docs/notes/`
+/// §8.0.6). Splitting it into blocks removes that demand: the largest ask is
+/// fixed at one block, however many descriptors a process opens.
+const FD_CHUNK: usize = 1024;
+
+/// The descriptor slots, in fixed blocks.
+///
+/// Indexing is `fd / FD_CHUNK` for the block and `fd % FD_CHUNK` inside it, so
+/// nothing about the shape leaks to callers - the fd contract is the numbers,
+/// which are unchanged. `len` is the high-water mark: how many slots have ever
+/// been described, which `close_range(2)` needs as a bound and `select(2)` as
+/// the table's capacity.
+struct Slots {
+    blocks: alloc::vec::Vec<alloc::vec::Vec<Option<Arc<File>>>>,
+    flags: alloc::vec::Vec<alloc::vec::Vec<u32>>,
+    len: usize,
+}
+
+impl Slots {
+    fn new() -> Slots {
+        Slots {
+            blocks: alloc::vec::Vec::new(),
+            flags: alloc::vec::Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Open one more block, or answer the machine's refusal.
+    ///
+    /// Both halves ask for their room before they take it, so a machine that
+    /// cannot serve an 8 KiB block refuses the descriptor instead of ending
+    /// through `handle_alloc_error`.
+    fn open_block(&mut self) -> VfsResult<()> {
+        let mut block: alloc::vec::Vec<Option<Arc<File>>> = alloc::vec::Vec::new();
+        block
+            .try_reserve_exact(FD_CHUNK)
+            .map_err(|_| VfsError::NoMemory)?;
+        block.resize_with(FD_CHUNK, || None);
+        let mut flag_block: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        flag_block
+            .try_reserve_exact(FD_CHUNK)
+            .map_err(|_| VfsError::NoMemory)?;
+        flag_block.resize(FD_CHUNK, 0);
+        self.blocks.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+        self.flags.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+        self.blocks.push(block);
+        self.flags.push(flag_block);
+        Ok(())
+    }
+
+    /// Describe slots up to and including `fd`, opening blocks as they are
+    /// needed. A hole between the high-water mark and `fd` reads as free.
+    fn describe_up_to(&mut self, fd: usize) -> VfsResult<()> {
+        while self.len <= fd {
+            if self.len.is_multiple_of(FD_CHUNK) {
+                self.open_block()?;
+            }
+            self.len += 1;
+        }
+        Ok(())
+    }
+
+    fn slot(&self, fd: usize) -> Option<&Option<Arc<File>>> {
+        if fd >= self.len {
+            return None;
+        }
+        self.blocks.get(fd / FD_CHUNK)?.get(fd % FD_CHUNK)
+    }
+
+    fn slot_mut(&mut self, fd: usize) -> Option<&mut Option<Arc<File>>> {
+        if fd >= self.len {
+            return None;
+        }
+        self.blocks.get_mut(fd / FD_CHUNK)?.get_mut(fd % FD_CHUNK)
+    }
+
+    fn flag(&self, fd: usize) -> Option<u32> {
+        if fd >= self.len {
+            return None;
+        }
+        self.flags.get(fd / FD_CHUNK)?.get(fd % FD_CHUNK).copied()
+    }
+
+    fn flag_mut(&mut self, fd: usize) -> Option<&mut u32> {
+        if fd >= self.len {
+            return None;
+        }
+        self.flags.get_mut(fd / FD_CHUNK)?.get_mut(fd % FD_CHUNK)
+    }
+
+    /// The lowest free slot at or above `from`, or the high-water mark when
+    /// every slot from there up is taken.
+    fn first_free_from(&self, from: usize) -> usize {
+        for fd in from..self.len {
+            if matches!(self.slot(fd), Some(None)) {
+                return fd;
+            }
+        }
+        self.len
+    }
+
+    /// Every open descriptor with its number, in number order.
+    fn open_entries(&self) -> alloc::vec::Vec<(usize, Arc<File>)> {
+        let mut open = alloc::vec::Vec::new();
+        for fd in 0..self.len {
+            if let Some(Some(file)) = self.slot(fd) {
+                open.push((fd, file.clone()));
+            }
+        }
+        open
+    }
+
+    /// Empty the table, returning the descriptions it held.
+    fn take_all(&mut self) -> alloc::vec::Vec<Arc<File>> {
+        let entries = self.open_entries();
+        self.blocks.clear();
+        self.flags.clear();
+        self.len = 0;
+        entries.into_iter().map(|(_, file)| file).collect()
+    }
+}
+
 /// The descriptor allowance a process starts with, matching the default
 /// `RLIMIT_NOFILE` the scheduler seeds each task with.
 const DEFAULT_NOFILE: usize = 1024;
 
-/// Make room for one more descriptor slot, or answer the machine's refusal.
-///
-/// A flat `Vec` grows by doubling, and a table of 60 000 descriptors asks for a
-/// 1.2 MB contiguous block - order 9, which a fragmented machine cannot give
-/// even with a gigabyte free (`docs/notes/` §8.0.6). Linux's descriptor table is
-/// a radix tree and never needs that; this kernel's is still one `Vec`, so the
-/// honest thing it can do meanwhile is ask the allocator *first* and answer
-/// `ENOMEM` when it says no, instead of letting the growth panic through
-/// `handle_alloc_error` and stop the machine.
-fn want_room(
-    slots: &mut alloc::vec::Vec<Option<Arc<File>>>,
-    flags: &mut alloc::vec::Vec<u32>,
-) -> VfsResult<()> {
-    slots.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
-    flags.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
-    Ok(())
-}
-
 impl FdTable {
     pub fn new() -> FdTable {
         FdTable {
-            slots: Mutex::new(RefCell::new(Vec::new())),
-            fd_flags: Mutex::new(RefCell::new(Vec::new())),
+            slots: Mutex::new(RefCell::new(Slots::new())),
             nofile: Mutex::new(RefCell::new(DEFAULT_NOFILE)),
         }
     }
@@ -828,17 +938,7 @@ impl FdTable {
     /// whoever was blocked on it, and the caller may be holding locks that wake
     /// would need; the returned vector is dropped by whoever is safe to do it.
     pub fn take_all(&self) -> alloc::vec::Vec<Arc<File>> {
-        critical_section::with(|cs| {
-            let files: alloc::vec::Vec<Arc<File>> = self
-                .slots
-                .borrow(cs)
-                .borrow_mut()
-                .drain(..)
-                .flatten()
-                .collect();
-            self.fd_flags.borrow(cs).borrow_mut().clear();
-            files
-        })
+        critical_section::with(|cs| self.slots.borrow(cs).borrow_mut().take_all())
     }
 
     /// Every open descriptor with its number, in number order: what
@@ -854,9 +954,9 @@ impl FdTable {
             self.slots
                 .borrow(cs)
                 .borrow()
-                .iter()
-                .enumerate()
-                .filter_map(|(fd, slot)| slot.as_ref().map(|file| (fd as RawFd, file.clone())))
+                .open_entries()
+                .into_iter()
+                .map(|(fd, file)| (fd as RawFd, file))
                 .collect()
         })
     }
@@ -888,10 +988,12 @@ impl FdTable {
         let copy = FdTable::new();
         critical_section::with(|cs| {
             let slots = self.slots.borrow(cs).borrow();
-            let flags = self.fd_flags.borrow(cs).borrow();
             let nofile = *self.nofile.borrow(cs).borrow();
-            *copy.slots.borrow(cs).borrow_mut() = slots.clone();
-            *copy.fd_flags.borrow(cs).borrow_mut() = flags.clone();
+            let mut fresh = Slots::new();
+            fresh.blocks = slots.blocks.clone();
+            fresh.flags = slots.flags.clone();
+            fresh.len = slots.len;
+            *copy.slots.borrow(cs).borrow_mut() = fresh;
             *copy.nofile.borrow(cs).borrow_mut() = nofile;
         });
         copy
@@ -914,25 +1016,20 @@ impl FdTable {
     pub fn install(&self, file: Arc<File>) -> VfsResult<RawFd> {
         critical_section::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
-            let mut flags = self.fd_flags.borrow(cs).borrow_mut();
             let cap = *self.nofile.borrow(cs).borrow();
-            let slot = match slots.iter().position(Option::is_none) {
-                Some(slot) => slot,
-                None => slots.len(),
-            };
+            let slot = slots.first_free_from(0);
             // A new descriptor at or past the ceiling is EMFILE, not growth -
             // this is the line `RLIMIT_NOFILE` draws, and the reason the table
             // no longer grows without bound.
             if slot >= cap {
                 return Err(VfsError::TooManyDescriptors);
             }
-            if slot == slots.len() {
-                want_room(&mut slots, &mut flags)?;
-                slots.push(Some(file));
-                flags.push(0);
-            } else {
-                slots[slot] = Some(file);
-                flags[slot] = 0;
+            slots.describe_up_to(slot)?;
+            if let Some(entry) = slots.slot_mut(slot) {
+                *entry = Some(file);
+            }
+            if let Some(word) = slots.flag_mut(slot) {
+                *word = 0;
             }
             Ok(slot as RawFd)
         })
@@ -945,22 +1042,18 @@ impl FdTable {
     pub fn install_at_least(&self, file: Arc<File>, at: RawFd) -> VfsResult<RawFd> {
         critical_section::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
-            let mut flags = self.fd_flags.borrow(cs).borrow_mut();
             let cap = *self.nofile.borrow(cs).borrow();
             let at = (at.max(0)) as usize;
-            let slot = (at..slots.len())
-                .find(|&slot| slots[slot].is_none())
-                .unwrap_or(slots.len());
+            let slot = slots.first_free_from(at);
             if slot >= cap {
                 return Err(VfsError::TooManyDescriptors);
             }
-            if slot == slots.len() {
-                want_room(&mut slots, &mut flags)?;
-                slots.push(Some(file));
-                flags.push(0);
-            } else {
-                slots[slot] = Some(file);
-                flags[slot] = 0;
+            slots.describe_up_to(slot)?;
+            if let Some(entry) = slots.slot_mut(slot) {
+                *entry = Some(file);
+            }
+            if let Some(word) = slots.flag_mut(slot) {
+                *word = 0;
             }
             Ok(slot as RawFd)
         })
@@ -970,10 +1063,9 @@ impl FdTable {
     /// block for a line, and no lock may be held while it does.
     fn get(&self, fd: RawFd) -> VfsResult<Arc<File>> {
         critical_section::with(|cs| {
-            self.slots
-                .borrow(cs)
-                .borrow()
-                .get(usize::try_from(fd).unwrap_or(usize::MAX))
+            let slots = self.slots.borrow(cs).borrow();
+            slots
+                .slot(usize::try_from(fd).unwrap_or(usize::MAX))
                 .cloned()
                 .flatten()
                 .ok_or(VfsError::BadFd)
@@ -986,7 +1078,7 @@ impl FdTable {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let slot = usize::try_from(fd).map_err(|_| VfsError::BadFd)?;
             slots
-                .get_mut(slot)
+                .slot_mut(slot)
                 .filter(|entry| entry.is_some())
                 .ok_or(VfsError::BadFd)?
                 .take();
@@ -1013,14 +1105,13 @@ impl FdTable {
         let slot = usize::try_from(new).map_err(|_| VfsError::BadFd)?;
         critical_section::with(|cs| -> VfsResult<()> {
             let mut slots = self.slots.borrow(cs).borrow_mut();
-            let mut flags = self.fd_flags.borrow(cs).borrow_mut();
-            while slots.len() <= slot {
-                want_room(&mut slots, &mut flags)?;
-                slots.push(None);
-                flags.push(0);
+            slots.describe_up_to(slot)?;
+            if let Some(entry) = slots.slot_mut(slot) {
+                *entry = Some(file);
             }
-            slots[slot] = Some(file);
-            flags[slot] = 0;
+            if let Some(word) = slots.flag_mut(slot) {
+                *word = 0;
+            }
             Ok(())
         })
     }
@@ -1072,17 +1163,18 @@ impl FdTable {
     pub fn close_span(&self, first: usize, last: usize) -> alloc::vec::Vec<Arc<File>> {
         critical_section::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
-            let mut flags = self.fd_flags.borrow(cs).borrow_mut();
             let end = last.min(slots.len().saturating_sub(1));
             if first > end {
                 return alloc::vec::Vec::new();
             }
             let mut files = alloc::vec::Vec::new();
             for slot in first..=end {
-                if let Some(file) = slots[slot].take() {
+                if let Some(Some(file)) = slots.slot_mut(slot).map(|entry| entry.take()) {
                     files.push(file);
                 }
-                flags[slot] = 0;
+                if let Some(word) = slots.flag_mut(slot) {
+                    *word = 0;
+                }
             }
             files
         })
@@ -1097,15 +1189,15 @@ impl FdTable {
     /// descriptor, which is why this does not go through `fd_flags_set`.
     pub fn cloexec_span(&self, first: usize, last: usize, flags_word: u32) {
         critical_section::with(|cs| {
-            let slots = self.slots.borrow(cs).borrow();
-            let mut flags = self.fd_flags.borrow(cs).borrow_mut();
+            let mut slots = self.slots.borrow(cs).borrow_mut();
             let end = last.min(slots.len().saturating_sub(1));
             if first > end {
                 return;
             }
             for slot in first..=end {
-                if slots[slot].is_some() {
-                    flags[slot] = flags_word;
+                let open = matches!(slots.slot(slot), Some(Some(_)));
+                if let (true, Some(word)) = (open, slots.flag_mut(slot)) {
+                    *word = flags_word;
                 }
             }
         });
@@ -1120,11 +1212,10 @@ impl FdTable {
     pub fn fd_flags_get(&self, fd: RawFd) -> VfsResult<u32> {
         self.get(fd)?;
         Ok(critical_section::with(|cs| {
-            self.fd_flags
+            self.slots
                 .borrow(cs)
                 .borrow()
-                .get(usize::try_from(fd).unwrap_or(usize::MAX))
-                .copied()
+                .flag(usize::try_from(fd).unwrap_or(usize::MAX))
                 .unwrap_or(0)
         }))
     }
@@ -1134,11 +1225,11 @@ impl FdTable {
         self.get(fd)?;
         critical_section::with(|cs| {
             let slot = usize::try_from(fd).map_err(|_| VfsError::BadFd)?;
-            let mut flag_words = self.fd_flags.borrow(cs).borrow_mut();
-            while flag_words.len() <= slot {
-                flag_words.push(0);
+            let mut slots = self.slots.borrow(cs).borrow_mut();
+            slots.describe_up_to(slot)?;
+            if let Some(word) = slots.flag_mut(slot) {
+                *word = flags;
             }
-            flag_words[slot] = flags;
             Ok(())
         })
     }
@@ -1921,5 +2012,51 @@ mod tests {
         let lifted = table.close_span(0, u32::MAX as usize);
         assert_eq!(lifted.len(), 4);
         assert_eq!(table.slot_count(), 4);
+    }
+    /// The table describes fds in fixed blocks, so the arithmetic that crosses
+    /// a block boundary is the new thing a refactor of it can get wrong. This
+    /// opens more descriptors than one block holds and checks every promise the
+    /// fd contract makes about them: the numbers are lowest-first and
+    /// consecutive, flags land on the number they were set for, a span close
+    /// takes exactly the span, and the high-water mark - which `select(2)` and
+    /// `close_range(2)` both read - counts the whole table, not one block.
+    #[test]
+    fn a_descriptor_table_crosses_its_blocks_without_losing_a_number() {
+        let fs = RamFs::new();
+        let inode = fs.root();
+        let sink = || Arc::new(File::new(inode.clone()));
+        let table = FdTable::with_standard(inode.clone());
+        table.set_nofile(1 << 20);
+        let held = 2_500;
+        let mut numbers = alloc::vec::Vec::new();
+        for _ in 0..held {
+            numbers.push(
+                table
+                    .install(sink())
+                    .expect("the ceiling is far above this"),
+            );
+        }
+        assert_eq!(numbers.first().copied(), Some(3));
+        assert_eq!(numbers.last().copied(), Some(2 + held as i32));
+        for pair in numbers.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "numbers stay consecutive");
+        }
+        let beyond = 1_500;
+        table.fd_flags_set(beyond, 1).unwrap();
+        assert_eq!(table.fd_flags_get(beyond).unwrap(), 1);
+        assert_eq!(table.fd_flags_get(beyond + 1).unwrap(), 0);
+        let taken = table.close_span(1_000, 1_600);
+        assert_eq!(taken.len(), 601, "the span is taken whole");
+        assert_eq!(table.fd_flags_get(1_600).unwrap_or(0), 0);
+        assert!(table.clone_at(1_600).is_err(), "the span is closed");
+        assert!(table.clone_at(999).is_ok(), "below the span is untouched");
+        assert_eq!(table.slot_count(), 3 + held, "the mark counts every block");
+        assert_eq!(table.select_clamp(), 4_096, "past 2048 rounds to 4096");
+        table.close(numbers[0]).unwrap();
+        assert_eq!(
+            table.install(sink()).unwrap(),
+            numbers[0],
+            "lowest-first reuse still holds across blocks"
+        );
     }
 }
