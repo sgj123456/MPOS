@@ -1262,3 +1262,27 @@ honesty rule with our shape: the allocation is attempted and its failure is
 answered; only the *contiguity* the flat table demands is still ours, and it is the
 next item (a chunked or radix table removes it). Host suite 836/0, both bare-metal
 targets clean, clippy/depgraph/fmt within the ratchet, full dual-arm gate exit 0.
+
+**The counterfactual, at the machine level (2026-11-20).** Same probe, same 1 GiB,
+same named loader, full shape (children, 20 000 mappings, 60 000 `open`s, pipes, then
+eight maps reads):
+
+```
+maps made: 20000
+files opened: 60000
+pipes made: 8910
+=== squeeze done, machine still alive ===
+```
+
+Where the boot before the descriptor change stopped at `allocation failed: 1245184`
+right after `maps made: 20000`, this one **opens sixty thousand descriptors and keeps
+running** - the fallible growth answered instead of the machine ending (the pipe
+phase then stops for its own reason, a descriptor ceiling rather than memory). That
+is the end-to-end reading §8.0.6 was missing: the chain from a `maps` body to the
+descriptor table now either fits or is refused, and no user-reachable allocation in
+this probe stops the machine.
+
+Still named, and unchanged by this: `FdTable` is a flat `Vec`, so its *contiguity*
+demand remains (a chunked table should serve 60 000 descriptors with no large ask at
+all); `brk`, the VMA-split path and `map_frames` still insert descriptions after
+admission; and §8.0.5's general remainder stands.
