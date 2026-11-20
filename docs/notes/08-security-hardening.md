@@ -1046,3 +1046,27 @@ only insertion point that matters (`VmaTable` also splits and grows at faults -
 Until that lands, the measured state stands as above: the *body* chain is fallible,
 the *table* is not, and a program that pushes the table into a full heap still stops
 the machine at the door's insert rather than receiving `-ENOMEM`.
+
+**The two numbers, measured (2026-11-20).** `size_of::<Vma>()` is **72** bytes
+(`VmaKind` 32 - one `Arc` plus an index and a flag - `MapFlags` 1, `RangeFile` 24),
+measured from a host test and then removed, since it printed rather than asserted.
+A `BTreeMap` node holds at most 11 entries at B = 6, so the worst single insertion
+step asks for 11 x (8-byte key + 72-byte value) + four child pointers + a length =
+**920 bytes**; a probe of **1024** covers it with room for the allocator's own
+metadata, and that arithmetic - rather than a guessed constant - is what the probe
+should ask for.
+
+The insertion points, enumerated: `src/sched/runtime/child_mm.rs:855`
+(`map_anon`, an anonymous `mmap`), `:1024` (the file/object `mmap` arm), `:1652`
+and `:1662` (`map_frames`, the eager exec/stack placement), and `:1806` (the fork
+copy, which cannot exceed what the parent already held). `vma_lift_range` at
+`:1544` is the odd one: it *removes* descriptions and answers a `Vec<Vma>` the
+caller then re-inserts, so a split allocates too. Admission therefore has to be
+checked at the two syscall doors (`mmap` and `brk`) plus the split path, not at
+`vma_insert` alone - which is exactly why the probe belongs in the door whose
+failure the caller can see, and not in the map.
+
+Not yet written: the probe itself (`critical_section::with`, a raw
+`alloc::alloc::alloc` of 1024 bytes, kept across the insert, then freed) and its
+pin. The counterfactual is already built: the named-mapping probe
+(`build/scratch/allocfail2/squeeze.c`) stops today's kernel at the door's insert.
