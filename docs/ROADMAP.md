@@ -4202,3 +4202,17 @@ Pin: `the_alloc_error_handlers_line_names_the_request` (host, exact bytes). **St
 exhaustion survivable is fallible collections end to end — `try_reserve`-shaped growth on the paths a
 process can steer, starting with the VMA table (`src/mm/vma.rs:775`, bounded at 65 530). This item is the
 honesty half, not the fix.
+
+- **326. `/proc/<pid>/maps` and its three siblings answer `ENOMEM` instead of ending the machine** —
+  the first user-facing growth path made fallible end to end (2026-11-20,
+  `docs/notes/08-security-hardening.md` §8.0.6). The body is rendered into a `Body` that `try_reserve`s
+  before every append and refuses a byte short as `VfsError::NoMemory` (`ENOMEM` at the syscall);
+  each line's numeric prefix is laid out in a 96-byte stack buffer instead of a `format!` per line; the
+  snapshot is `Arc<Vec<u8>>` (no second full copy); and `ProcFile` gained
+  `large: Option<LargeGenerator>` so a body whose length the reading program decides can refuse. `maps`,
+  `smaps`, `numa_maps`, `smaps_rollup` were wired to it and their old `Option<String>` constructors
+  deleted. Pins: `a_body_the_machine_cannot_afford_is_refused_not_truncated`,
+  `a_generated_file_carries_its_body_generators_refusal_to_the_reader` — removing the budget check and
+  the `large` arm reddens exactly those two (834 pass / 2 fail). The arithmetic that found it: 1245184 =
+  622592 × 2 = a `String` doubling from 608 KiB ≈ 20 000 `maps` lines × 70 bytes. **Still open**: the heap
+  is not survivable in general — the rest of §8.0.5's remainder stands.

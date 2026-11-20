@@ -48,6 +48,21 @@ use crate::mm::vm::MapFlags;
 /// the difference (`docs/notes/` §6.136).
 type Generator = Box<dyn Fn() -> Option<alloc::vec::Vec<u8>> + Send + Sync>;
 
+/// The generator of a node whose body is **as large as something a program
+/// steers**: `/proc/<pid>/maps`, `smaps`, `numa_maps` - one line per mapping of
+/// the process being described, so a program that maps twenty thousand ranges
+/// and reads its own file asks the kernel to build a megabyte of text.
+///
+/// These are the generators that answer the machine's refusal instead of
+/// letting the heap end it. Measured (`docs/notes/` §8.0.5): a program holding
+/// ~20 000 mappings read its own `maps`, the renderer grew one `String` past
+/// 600 KiB, the doubling asked for 1 245 184 bytes with no frames left, and the
+/// machine stopped on `mpos: allocation failed: 1245184 bytes aligned 8`. Linux
+/// never builds the file at all - `seq_file` renders one record at a time into a
+/// `PAGE_SIZE` buffer - so the honest answer here is the one its own `seq_read`
+/// gives when even that fails: `ENOMEM`.
+type LargeGenerator = Box<dyn Fn() -> VfsResult<alloc::vec::Vec<u8>> + Send + Sync>;
+
 /// What a generated file's own **open** answers, for the files Linux's
 /// `proc_reg_open` gives a `proc_open` that does real work: `/proc/<pid>/auxv`
 /// and `/proc/<pid>/environ` grab the task's address space there (`mm_access`),
@@ -60,7 +75,7 @@ type Generator = Box<dyn Fn() -> Option<alloc::vec::Vec<u8>> + Send + Sync>;
 /// address space it grabbed, so the descriptor keeps serving after the task
 /// dies (`build/scratch/zombiemm/q.c`: 16 bytes while live, 352 more after the
 /// child was killed and reaped).
-type Capture = Box<dyn Fn() -> VfsResult<alloc::sync::Arc<[u8]>> + Send + Sync>;
+type Capture = Box<dyn Fn() -> VfsResult<alloc::sync::Arc<alloc::vec::Vec<u8>>> + Send + Sync>;
 
 /// The generator of a node whose body is text and always was: `/proc/sys`'s
 /// knobs and the links, neither of which has a binary member.
@@ -116,6 +131,10 @@ struct ProcFile {
     /// open is a real step rather than a formality ([`Capture`]). `None` for
     /// every ordinary generated file, whose body is rendered on each read.
     capture: Option<Capture>,
+    /// See [`LargeGenerator`]: `Some` for the files whose length is the number
+    /// of the calling process's mappings, `None` for the ones whose body is
+    /// fixed. A node is one or the other, never both.
+    large: Option<LargeGenerator>,
     /// The permission bits Linux gives *this* file, when they are not the
     /// read-only default every generated file here carries. Zero means that
     /// default, which is what every file but `/proc/<pid>/environ` reports.
@@ -130,8 +149,11 @@ struct ProcFile {
     /// refuse another user with `EACCES`, because Linux runs
     /// `ptrace_may_access` on them (`build/scratch/ptraceacc/p.c`, measured).
     describes: Option<usize>,
-    /// The text this instance last rendered, kept so a read that arrives in
-    /// several chunks cannot splice two snapshots together.
+    /// The body this instance last rendered, kept so a read that arrives in
+    /// several chunks cannot splice two snapshots together. Held as the `Vec`
+    /// the renderer produced rather than as an `Arc<[u8]>`: converting between
+    /// the two copies the whole body, and for `maps` that copy is the difference
+    /// between one megabyte and two on a machine that has run out.
     ///
     /// A generated file's content is not fixed: `/proc/<pid>/maps` is a
     /// different file once the process maps another page, and a reader that
@@ -143,7 +165,7 @@ struct ProcFile {
     /// (`docs/notes/` §6.68). Linux materialises a seq_file once per open for
     /// exactly this reason; here the snapshot is refreshed when a read starts at
     /// offset zero (a fresh open) and reused by the chunks that follow.
-    rendered: Mutex<RefCell<Option<Arc<[u8]>>>>,
+    rendered: Mutex<RefCell<Option<Arc<alloc::vec::Vec<u8>>>>>,
 }
 
 impl Inode for ProcFile {
@@ -261,14 +283,18 @@ impl Inode for ProcFile {
         let content = match content.take() {
             Some(text) => text,
             None => {
-                let fresh: Arc<[u8]> = (self.generate)().ok_or(VfsError::NoEntry)?.into();
+                let body = match &self.large {
+                    Some(generate) => generate()?,
+                    None => (self.generate)().ok_or(VfsError::NoEntry)?,
+                };
+                let fresh: Arc<alloc::vec::Vec<u8>> = Arc::new(body);
                 critical_section::with(|cs| {
                     *self.rendered.borrow(cs).borrow_mut() = Some(Arc::clone(&fresh));
                 });
                 fresh
             }
         };
-        let bytes: &[u8] = &content;
+        let bytes: &[u8] = content.as_slice();
         let start = offset.min(bytes.len() as u64) as usize;
         let end = (start + buf.len()).min(bytes.len());
         buf[..end - start].copy_from_slice(&bytes[start..end]);
@@ -1412,6 +1438,7 @@ fn file(generate: impl Fn() -> String + Send + Sync + 'static) -> Arc<dyn Inode>
         mode: 0,
         size: 0,
         describes: None,
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -1493,21 +1520,43 @@ fn cpuinfo_text() -> String {
     )
 }
 
-/// A file that reports something which can go away.
-/// A file whose access is the **ptrace** question about `slot`, and whose
-/// contents are generated on the read.
-fn task_file(
+/// A file whose access is the **ptrace** question about `slot`, and whose body
+/// is proportional to that process's mappings ([`LargeGenerator`]).
+///
+/// The body is rendered on each read from offset zero, as every generated file
+/// here is; what differs is that a render the machine cannot afford answers
+/// `ENOMEM` to the reader instead of ending the machine.
+fn task_body_file(
     slot: usize,
-    generate: impl Fn() -> Option<String> + Send + Sync + 'static,
+    generate: impl Fn() -> VfsResult<alloc::vec::Vec<u8>> + Send + Sync + 'static,
 ) -> Arc<dyn Inode> {
     Arc::new(ProcFile {
         ino: next_ino(),
         owner: Inherited::new(),
-        generate: Box::new(move || generate().map(alloc::string::String::into_bytes)),
+        generate: Box::new(|| None),
+        large: Some(Box::new(generate)),
         capture: None,
         mode: 0,
         size: 0,
         describes: Some(slot),
+        rendered: Mutex::new(RefCell::new(None)),
+    })
+}
+
+/// [`task_body_file`] for a file whose access is the word's own rather than the
+/// ptrace question (`numa_maps`).
+fn maybe_body_file(
+    generate: impl Fn() -> VfsResult<alloc::vec::Vec<u8>> + Send + Sync + 'static,
+) -> Arc<dyn Inode> {
+    Arc::new(ProcFile {
+        ino: next_ino(),
+        owner: Inherited::new(),
+        generate: Box::new(|| None),
+        large: Some(Box::new(generate)),
+        capture: None,
+        mode: 0,
+        size: 0,
+        describes: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -1521,6 +1570,7 @@ fn maybe_file(generate: impl Fn() -> Option<String> + Send + Sync + 'static) -> 
         mode: 0,
         size: 0,
         describes: None,
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -1543,6 +1593,7 @@ fn owner_file(generate: impl Fn() -> Option<String> + Send + Sync + 'static) -> 
         mode: 0o400,
         size: 0,
         describes: None,
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -1581,51 +1632,53 @@ fn memory_file(
             _ => None,
         }),
         capture: Some(Box::new(move || match capture() {
-            crate::sched::TaskMemory::Bytes(bytes) => Ok(Arc::from(bytes)),
+            crate::sched::TaskMemory::Bytes(bytes) => Ok(Arc::new(bytes)),
             crate::sched::TaskMemory::NoMemory => Err(VfsError::NoProcess),
             crate::sched::TaskMemory::NoTask => Err(VfsError::NoEntry),
         })),
         mode: 0o400,
         size: 0,
         describes: None,
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
 
-/// [`memory_file`] for a body this side renders: the file's `open` asks the
-/// address space the same way, and the bytes it renders are the descriptor's -
-/// but the text is procfs's own to write.
+/// A file gated on the process's address space, whose body is a
+/// [`LargeGenerator`] so a render the machine cannot afford reaches the reader
+/// as `ENOMEM`.
 ///
-/// `/proc/<pid>/smaps_rollup` is the one node of that shape, and the gate is the
-/// measured half: Linux refuses its open with `ESRCH` for a task whose address
-/// space is gone and with `ENOENT` for a number that names nothing
-/// (`build/scratch/zombiemm/t.c`, Linux 7.2.14), while its neighbour `numa_maps`
-/// opens and reads nothing. The rollup is a *sum* of the mappings, so a zombie's
-/// header (`Rss: 0 kB`, and so on) would tell a reader the process still exists
-/// with no memory instead of that it has died.
-fn memory_text_file(
+/// The gate is the measured half: Linux refuses `/proc/<pid>/smaps_rollup`'s
+/// open with `ESRCH` for a task whose address space is gone and with `ENOENT`
+/// for a number that names nothing (`build/scratch/zombiemm/t.c`, Linux
+/// 7.2.14), while its neighbour `numa_maps` opens and reads nothing. The rollup
+/// is a *sum* of the mappings, so a zombie's header (`Rss: 0 kB`, and so on)
+/// would tell a reader the process still exists with no memory instead of that
+/// it has died. The body is captured at open, so a chunked reader still sees one
+/// snapshot (`docs/notes/` §6.68).
+fn memory_body_file(
     pid: usize,
-    generate: impl Fn() -> Option<alloc::string::String> + Send + Sync + 'static,
+    generate: impl Fn() -> VfsResult<alloc::vec::Vec<u8>> + Send + Sync + 'static,
 ) -> Arc<dyn Inode> {
     let render = Arc::new(generate);
     let text = Arc::clone(&render);
-    let gate = Arc::new(move || -> VfsResult<alloc::sync::Arc<[u8]>> {
-        match crate::sched::address_space_of(crate::sched::TaskId(pid)) {
-            crate::sched::TaskMemory::Bytes(_) => text()
-                .map(|body| alloc::sync::Arc::from(body.into_bytes()))
-                .ok_or(VfsError::NoEntry),
-            crate::sched::TaskMemory::NoMemory => Err(VfsError::NoProcess),
-            crate::sched::TaskMemory::NoTask => Err(VfsError::NoEntry),
-        }
-    });
+    let gate = Arc::new(
+        move || -> VfsResult<alloc::sync::Arc<alloc::vec::Vec<u8>>> {
+            match crate::sched::address_space_of(crate::sched::TaskId(pid)) {
+                crate::sched::TaskMemory::Bytes(_) => text().map(alloc::sync::Arc::new),
+                crate::sched::TaskMemory::NoMemory => Err(VfsError::NoProcess),
+                crate::sched::TaskMemory::NoTask => Err(VfsError::NoEntry),
+            }
+        },
+    );
     let read_gate = Arc::clone(&gate);
     Arc::new(ProcFile {
         ino: next_ino(),
         owner: Inherited::new(),
-        generate: Box::new(move || match read_gate() {
-            Ok(bytes) => Some(bytes.to_vec()),
-            Err(_) => None,
-        }),
+        generate: Box::new(|| None),
+        large: Some(Box::new(move || {
+            read_gate().map(alloc::sync::Arc::unwrap_or_clone)
+        })),
         capture: Some(Box::new(move || gate())),
         mode: 0,
         size: 0,
@@ -1655,6 +1708,7 @@ fn file_of_size(
         mode: 0,
         size,
         describes: None,
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -3205,13 +3259,13 @@ pub struct MapLine {
 ///     inode: 12345,
 ///     name: Some(String::from("/bin/sh")),
 /// };
-/// let text = format_maps(&[line]);
+/// let text = format_maps(&[line]).expect("the machine can afford one record");
 /// assert!(text.starts_with("5555554000-5555558000 r-xp 00001000 08:01 12345 "));
 /// // The name column starts at a fixed offset, which is what a parser indexes.
 /// assert_eq!(text.find("/bin/sh"), Some(73));
 /// assert!(text.ends_with('\n'));
 /// ```
-pub fn format_maps(lines: &[MapLine]) -> String {
+pub fn format_maps(lines: &[MapLine]) -> VfsResult<String> {
     format_map_lines(lines.iter())
 }
 
@@ -3220,53 +3274,166 @@ pub fn format_maps(lines: &[MapLine]) -> String {
 /// An iterator of borrows rather than a slice, so the file that *owns* its
 /// records (`smaps`, whose field lines are rendered from the same records) does
 /// not clone them to print their headers.
-fn format_map_lines<'a>(lines: impl Iterator<Item = &'a MapLine>) -> String {
-    let mut out = String::new();
-    for line in lines {
-        let perms = [
-            if line.prot.contains(MapFlags::READ) {
-                'r'
-            } else {
-                '-'
-            },
-            if line.prot.contains(MapFlags::WRITE) {
-                'w'
-            } else {
-                '-'
-            },
-            if line.prot.contains(MapFlags::EXEC) {
-                'x'
-            } else {
-                '-'
-            },
-            if line.shared { 's' } else { 'p' },
-        ];
-        // `%08lx` with a 64-bit value: eight digits at least, and every digit a
-        // full-width address needs - which is why a line's address field is
-        // 12 or 16 characters long rather than fixed.
-        let mut rendered = alloc::format!(
-            "{:08x}-{:08x} {} {:08x} {:02x}:{:02x} {} ",
-            line.start,
-            line.end,
-            perms.iter().collect::<String>(),
-            line.offset,
-            line.dev.0,
-            line.dev.1,
-            line.inode,
-        );
-        // An unnamed mapping is the prefix and the space that would have
-        // preceded a name - not a padded line with an empty column, which is
-        // what a reader that counts spaces would trip over.
-        if let Some(name) = &line.name {
-            while rendered.len() < MAPS_NAME_COLUMN {
-                rendered.push(' ');
-            }
-            rendered.push_str(name);
+/// A procfs body under construction that asks the machine for room before it
+/// grows.
+///
+/// This is the one appender for the files whose length is the number of the
+/// calling process's mappings. Before each append it asks the machine for that
+/// many bytes - `String::try_reserve`, which reports the frame allocator's
+/// refusal rather than aborting - and a file whose body cannot be built answers
+/// `ENOMEM` to its reader.
+///
+/// The `room` is the machine in production (`usize::MAX`: `try_reserve` is the
+/// judge) and a budget in a host test, because a host test cannot make the
+/// allocator refuse on purpose. Both say the same thing to this type - *this
+/// much cannot be had* - which is what makes the refusal testable without
+/// running a machine out of memory.
+struct Body {
+    text: String,
+    room: usize,
+}
+
+impl Body {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            room: usize::MAX,
         }
-        out.push_str(&rendered);
-        out.push('\n');
     }
-    out
+
+    /// The shape a host test builds with a budget it can exceed.
+    fn within(room: usize) -> Self {
+        Self {
+            text: String::new(),
+            room,
+        }
+    }
+
+    fn push(&mut self, more: &str) -> VfsResult<()> {
+        if self.text.len().saturating_add(more.len()) > self.room {
+            return Err(VfsError::NoMemory);
+        }
+        self.text
+            .try_reserve(more.len())
+            .map_err(|_| VfsError::NoMemory)?;
+        self.text.push_str(more);
+        Ok(())
+    }
+
+    fn finish(self) -> String {
+        self.text
+    }
+}
+
+/// The widest numeric prefix a `maps` record can carry, in bytes.
+///
+/// Two 16-digit addresses, four permission characters, a 16-digit offset, a
+/// five-character device, a 20-digit inode and the spaces between them: 83.
+/// The buffer is a little larger so a change in one column cannot silently
+/// overflow into a wrong line.
+const PREFIX_MAX: usize = 96;
+
+/// The numeric columns of one `maps` record, laid out into a stack buffer.
+///
+/// No allocation, so a line costs the body's growth and nothing else. The
+/// previous shape built this in a `format!` with a `collect::<String>()` for the
+/// permission word beside it: two temporaries per line, which on a
+/// twenty-thousand-mapping file is forty thousand allocations that can each end
+/// the machine (`docs/notes/` §8.0.5).
+struct Prefix {
+    bytes: [u8; PREFIX_MAX],
+    len: usize,
+}
+
+impl core::fmt::Write for Prefix {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.len + text.len();
+        if end > self.bytes.len() {
+            return Err(core::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// One record's numeric columns, padded to the name column when it has a name.
+///
+/// An unnamed mapping is the prefix and the space that would have preceded a
+/// name - *not* a line padded out to the name column with nothing in it, which
+/// is what Linux prints and what a reader splitting on whitespace can tell apart
+/// from a name of spaces.
+fn write_map_prefix(line: &MapLine, prefix: &mut Prefix) {
+    let perms = [
+        if line.prot.contains(MapFlags::READ) {
+            b'r'
+        } else {
+            b'-'
+        },
+        if line.prot.contains(MapFlags::WRITE) {
+            b'w'
+        } else {
+            b'-'
+        },
+        if line.prot.contains(MapFlags::EXEC) {
+            b'x'
+        } else {
+            b'-'
+        },
+        if line.shared { b's' } else { b'p' },
+    ];
+    let word = core::str::from_utf8(&perms).expect("the permission word is ascii");
+    prefix.len = 0;
+    // `%08lx` with a 64-bit value: eight digits at least, and every digit a
+    // full-width address needs - which is why a line's address field is 12 or 16
+    // characters long rather than fixed.
+    core::fmt::write(
+        prefix,
+        format_args!(
+            "{:08x}-{:08x} {} {:08x} {:02x}:{:02x} {} ",
+            line.start, line.end, word, line.offset, line.dev.0, line.dev.1, line.inode
+        ),
+    )
+    .expect("the numeric columns of a maps record fit in the stack buffer");
+    if line.name.is_some() {
+        while prefix.len < MAPS_NAME_COLUMN {
+            prefix.bytes[prefix.len] = b' ';
+            prefix.len += 1;
+        }
+    }
+}
+
+/// Render one `maps` record into `out`, asking for room first.
+fn write_map_line(line: &MapLine, out: &mut Body) -> VfsResult<()> {
+    let mut prefix = Prefix {
+        bytes: [0; PREFIX_MAX],
+        len: 0,
+    };
+    write_map_prefix(line, &mut prefix);
+    let columns = core::str::from_utf8(&prefix.bytes[..prefix.len]).expect("ascii columns");
+    out.push(columns)?;
+    if let Some(name) = &line.name {
+        out.push(name)?;
+    }
+    out.push("\n")
+}
+
+/// The body of [`format_maps`]: one line per mapping, in address order.
+fn format_map_lines<'a>(lines: impl Iterator<Item = &'a MapLine>) -> VfsResult<String> {
+    format_map_lines_within(lines, usize::MAX)
+}
+
+/// [`format_map_lines`] with the body's room named, so a host test can hand it a
+/// budget the machine would have refused.
+fn format_map_lines_within<'a>(
+    lines: impl Iterator<Item = &'a MapLine>,
+    room: usize,
+) -> VfsResult<String> {
+    let mut out = Body::within(room);
+    for line in lines {
+        write_map_line(line, &mut out)?;
+    }
+    Ok(out.finish())
 }
 
 /// One record of `/proc/<pid>/smaps`: the [`MapLine`] both files' headers are,
@@ -3348,7 +3515,7 @@ pub struct SmapsLine {
 ///     anonymous: true,
 ///     locked: false,
 /// };
-/// let text = format_smaps(&[line]);
+/// let text = format_smaps(&[line]).expect("the machine can afford one record");
 /// assert!(text.starts_with("7f00000000-7f00004000 rw-p 00000000 00:00 0 \nSize:"));
 /// assert!(text.contains("\nSize:                 16 kB\n"));
 /// assert!(text.contains("\nRss:                   4 kB\n"));
@@ -3356,31 +3523,31 @@ pub struct SmapsLine {
 /// assert!(text.contains("\nAnonymous:             4 kB\n"));
 /// assert!(text.ends_with("VmFlags: rd wr mr mw me \n"));
 /// ```
-pub fn format_smaps(lines: &[SmapsLine]) -> String {
-    let mut out = String::new();
+pub fn format_smaps(lines: &[SmapsLine]) -> VfsResult<String> {
+    let mut out = Body::new();
     for line in lines {
-        out.push_str(&format_map_lines(core::iter::once(&line.map)));
+        write_map_line(&line.map, &mut out)?;
         let rss_kb = line.rss_pages as u64 * PAGE_KB;
         // The range's length in kilobytes, the way Linux's `show_smap` computes
         // it - `(vm_end - vm_start) / 1024`, not a page count times the frame
         // size, because a range need not be a whole number of frames.
         let size_kb = (line.map.end - line.map.start) as u64 / 1024;
-        smaps_kb(&mut out, "Size:", size_kb);
-        smaps_kb(&mut out, "KernelPageSize:", PAGE_KB);
-        smaps_kb(&mut out, "MMUPageSize:", PAGE_KB);
-        smaps_kb(&mut out, "Rss:", rss_kb);
-        smaps_kb(&mut out, "Pss:", rss_kb);
-        smaps_kb(&mut out, "Pss_Dirty:", rss_kb);
-        smaps_kb(&mut out, "Shared_Clean:", 0);
-        smaps_kb(&mut out, "Shared_Dirty:", 0);
-        smaps_kb(&mut out, "Private_Clean:", 0);
-        smaps_kb(&mut out, "Private_Dirty:", rss_kb);
-        smaps_kb(&mut out, "Referenced:", rss_kb);
+        smaps_kb(&mut out, "Size:", size_kb)?;
+        smaps_kb(&mut out, "KernelPageSize:", PAGE_KB)?;
+        smaps_kb(&mut out, "MMUPageSize:", PAGE_KB)?;
+        smaps_kb(&mut out, "Rss:", rss_kb)?;
+        smaps_kb(&mut out, "Pss:", rss_kb)?;
+        smaps_kb(&mut out, "Pss_Dirty:", rss_kb)?;
+        smaps_kb(&mut out, "Shared_Clean:", 0)?;
+        smaps_kb(&mut out, "Shared_Dirty:", 0)?;
+        smaps_kb(&mut out, "Private_Clean:", 0)?;
+        smaps_kb(&mut out, "Private_Dirty:", rss_kb)?;
+        smaps_kb(&mut out, "Referenced:", rss_kb)?;
         smaps_kb(
             &mut out,
             "Anonymous:",
             if line.anonymous { rss_kb } else { 0 },
-        );
+        )?;
         for absent in [
             "KSM:",
             "LazyFree:",
@@ -3392,26 +3559,26 @@ pub fn format_smaps(lines: &[SmapsLine]) -> String {
             "Swap:",
             "SwapPss:",
         ] {
-            smaps_kb(&mut out, absent, 0);
+            smaps_kb(&mut out, absent, 0)?;
         }
         // `Locked:` is the range's size, not its resident set: `mlock` pins the
         // whole mapping whether or not a page of it has been faulted in.
-        smaps_kb(&mut out, "Locked:", if line.locked { size_kb } else { 0 });
+        smaps_kb(&mut out, "Locked:", if line.locked { size_kb } else { 0 })?;
         // These two are numbers rather than "kB" counts - `THPeligible` a flag
         // and `ProtectionKey` a pkey - and Linux prints them without a unit.
-        smaps_number(&mut out, "THPeligible:", 0);
-        smaps_number(&mut out, "ProtectionKey:", 0);
+        smaps_number(&mut out, "THPeligible:", 0)?;
+        smaps_number(&mut out, "ProtectionKey:", 0)?;
         // Linux writes the label, a space, and then every word *followed* by a
         // space - so the line ends in one ("VmFlags: rd mr mw me \n"), which is
         // the shape a reader splitting on spaces sees.
-        out.push_str("VmFlags: ");
+        out.push("VmFlags: ")?;
         for word in vma_flags(&line.map) {
-            out.push_str(word);
-            out.push(' ');
+            out.push(word)?;
+            out.push(" ")?;
         }
-        out.push('\n');
+        out.push("\n")?;
     }
-    out
+    Ok(out.finish())
 }
 
 /// The frame size in kilobytes, for the three lines that report it.
@@ -3428,13 +3595,13 @@ const PAGE_KB: u64 = (crate::mm::pframe::PAGE_SIZE / 1024) as u64;
 /// Measured rather than assumed (`probe_smaps.c`): `Size:` prints `8` and
 /// `136` with both ending in the same column, which is what makes the file
 /// readable by a fixed-column reader.
-fn smaps_kb(out: &mut String, label: &str, kb: u64) {
-    out.push_str(&alloc::format!("{label:<16}{kb:>8} kB\n"));
+fn smaps_kb(out: &mut Body, label: &str, kb: u64) -> VfsResult<()> {
+    out.push(&alloc::format!("{label:<16}{kb:>8} kB\n"))
 }
 
 /// The same layout for the two lines Linux prints a bare number on.
-fn smaps_number(out: &mut String, label: &str, value: u64) {
-    out.push_str(&alloc::format!("{label:<16}{value:>8}\n"));
+fn smaps_number(out: &mut Body, label: &str, value: u64) -> VfsResult<()> {
+    out.push(&alloc::format!("{label:<16}{value:>8}\n"))
 }
 
 /// The `VmFlags` words this kernel can stand behind, in Linux's order.
@@ -3559,23 +3726,24 @@ fn vma_flags(line: &MapLine) -> alloc::vec::Vec<&'static str> {
 ///     anonymous: false,
 ///     locked: false,
 /// };
-/// let text = format_numa_maps(&[anon, untouched]);
+/// let text = format_numa_maps(&[anon, untouched])
+///     .expect("the machine can afford two records");
 /// assert_eq!(text.lines().next().unwrap(),
 ///            "7f00000000 default anon=2 dirty=2 active=0 N0=2 kernelpagesize_kB=4");
 /// // A range with no resident page says the name and the policy, and no number.
 /// assert_eq!(text.lines().nth(1).unwrap(), "5555554000 default file=/bin/sh");
 /// ```
-pub fn format_numa_maps(lines: &[SmapsLine]) -> String {
-    let mut out = String::new();
+pub fn format_numa_maps(lines: &[SmapsLine]) -> VfsResult<String> {
+    let mut out = Body::new();
     for line in lines {
         // `%08lx`: eight digits at least, and every digit the address needs.
-        out.push_str(&alloc::format!("{:08x} default", line.map.start));
+        out.push(&alloc::format!("{:08x} default", line.map.start))?;
         match line.map.name.as_deref() {
             // The heap's spelling is a word of its own, not a path - measured.
-            Some("[heap]") => out.push_str(" heap"),
+            Some("[heap]") => out.push(" heap")?,
             Some(path) if path.starts_with('/') => {
-                out.push_str(" file=");
-                push_escaped_path(&mut out, path);
+                out.push(" file=")?;
+                push_escaped_path(&mut out, path)?;
             }
             // A name that is not a path (`[vdso]`, `[vvar]`) is not printed at
             // all, which is what Linux prints for those too.
@@ -3584,31 +3752,35 @@ pub fn format_numa_maps(lines: &[SmapsLine]) -> String {
         let pages = line.rss_pages;
         if pages > 0 {
             if line.anonymous {
-                out.push_str(&alloc::format!(" anon={pages}"));
+                out.push(&alloc::format!(" anon={pages}"))?;
             }
-            out.push_str(&alloc::format!(" dirty={pages}"));
-            out.push_str(" active=0");
-            out.push_str(&alloc::format!(" N0={pages}"));
-            out.push_str(" kernelpagesize_kB=4");
+            out.push(&alloc::format!(" dirty={pages}"))?;
+            out.push(" active=0")?;
+            out.push(&alloc::format!(" N0={pages}"))?;
+            out.push(" kernelpagesize_kB=4")?;
         }
-        out.push('\n');
+        out.push("\n")?;
     }
-    out
+    Ok(out.finish())
 }
 
 /// A path with the four characters `seq_file_path` escapes written as `\NNN`.
 ///
 /// Measured rather than taken from the header: a path carrying a space comes
 /// back `a\040b`, one carrying a tab `a\011b`, and a backslash is left alone.
-fn push_escaped_path(out: &mut String, path: &str) {
+fn push_escaped_path(out: &mut Body, path: &str) -> VfsResult<()> {
     for ch in path.chars() {
         match ch {
-            ' ' => out.push_str("\\040"),
-            '\t' => out.push_str("\\011"),
-            '\n' => out.push_str("\\012"),
-            other => out.push(other),
+            ' ' => out.push("\\040")?,
+            '\t' => out.push("\\011")?,
+            '\n' => out.push("\\012")?,
+            other => {
+                let mut one = [0u8; 4];
+                out.push(other.encode_utf8(&mut one))?;
+            }
         }
     }
+    Ok(())
 }
 
 /// Render `/proc/<pid>/smaps_rollup`: one record for the whole address space.
@@ -3656,7 +3828,8 @@ fn push_escaped_path(out: &mut String, path: &str) {
 /// let text = format_smaps_rollup(&[
 ///     line(0x1000, 0x2000, 1, true),
 ///     line(0x2000, 0x3000, 2, false),
-/// ]);
+/// ])
+/// .expect("the machine can afford one record");
 /// // The header is the bounds of the whole space, not one mapping's.
 /// assert!(text.starts_with("00001000-00003000 ---p 00000000 00:00 0 "));
 /// assert_eq!(text.find("[rollup]"), Some(73));
@@ -3668,8 +3841,8 @@ fn push_escaped_path(out: &mut String, path: &str) {
 /// assert!(!text.contains("THPeligible:"));
 /// assert!(!text.contains("VmFlags:"));
 /// ```
-pub fn format_smaps_rollup(lines: &[SmapsLine]) -> String {
-    let mut out = String::new();
+pub fn format_smaps_rollup(lines: &[SmapsLine]) -> VfsResult<String> {
+    let mut out = Body::new();
     // The header is the space's bounds: the first range's start and the last
     // one's end, which is what Linux prints (measured against `maps`' own first
     // and last line). An address space with no mapping at all has no bounds,
@@ -3685,7 +3858,7 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> String {
             inode: 0,
             name: Some(String::from("[rollup]")),
         };
-        out.push_str(&format_map_lines(core::iter::once(&header)));
+        write_map_line(&header, &mut out)?;
     }
 
     let mut rss_kb = 0u64;
@@ -3700,18 +3873,18 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> String {
             file_kb += kb;
         }
     }
-    smaps_kb(&mut out, "Rss:", rss_kb);
-    smaps_kb(&mut out, "Pss:", rss_kb);
-    smaps_kb(&mut out, "Pss_Dirty:", rss_kb);
-    smaps_kb(&mut out, "Pss_Anon:", anon_kb);
-    smaps_kb(&mut out, "Pss_File:", file_kb);
-    smaps_kb(&mut out, "Pss_Shmem:", 0);
-    smaps_kb(&mut out, "Shared_Clean:", 0);
-    smaps_kb(&mut out, "Shared_Dirty:", 0);
-    smaps_kb(&mut out, "Private_Clean:", 0);
-    smaps_kb(&mut out, "Private_Dirty:", rss_kb);
-    smaps_kb(&mut out, "Referenced:", rss_kb);
-    smaps_kb(&mut out, "Anonymous:", anon_kb);
+    smaps_kb(&mut out, "Rss:", rss_kb)?;
+    smaps_kb(&mut out, "Pss:", rss_kb)?;
+    smaps_kb(&mut out, "Pss_Dirty:", rss_kb)?;
+    smaps_kb(&mut out, "Pss_Anon:", anon_kb)?;
+    smaps_kb(&mut out, "Pss_File:", file_kb)?;
+    smaps_kb(&mut out, "Pss_Shmem:", 0)?;
+    smaps_kb(&mut out, "Shared_Clean:", 0)?;
+    smaps_kb(&mut out, "Shared_Dirty:", 0)?;
+    smaps_kb(&mut out, "Private_Clean:", 0)?;
+    smaps_kb(&mut out, "Private_Dirty:", rss_kb)?;
+    smaps_kb(&mut out, "Referenced:", rss_kb)?;
+    smaps_kb(&mut out, "Anonymous:", anon_kb)?;
     for absent in [
         "KSM:",
         "LazyFree:",
@@ -3724,9 +3897,9 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> String {
         "SwapPss:",
         "Locked:",
     ] {
-        smaps_kb(&mut out, absent, 0);
+        smaps_kb(&mut out, absent, 0)?;
     }
-    out
+    Ok(out.finish())
 }
 
 /// Every range of `pid`'s address space, as both `maps` and `smaps` report it.
@@ -3856,10 +4029,9 @@ fn mapping_lines(pid: usize) -> Option<Vec<SmapsLine>> {
 
 /// `/proc/<pid>/maps`: every range of the address space, one line each.
 #[cfg(target_os = "none")]
-fn maps_of(pid: usize) -> Option<String> {
-    Some(format_map_lines(
-        mapping_lines(pid)?.iter().map(|line| &line.map),
-    ))
+fn maps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    let lines = mapping_lines(pid).ok_or(VfsError::NoEntry)?;
+    Ok(format_map_lines(lines.iter().map(|line| &line.map))?.into_bytes())
 }
 
 /// `/proc/<pid>/smaps`: the same records with per-mapping accounting.
@@ -3889,43 +4061,46 @@ fn resident_lines(pid: usize) -> Option<Vec<SmapsLine>> {
 }
 
 #[cfg(target_os = "none")]
-fn smaps_of(pid: usize) -> Option<String> {
-    Some(format_smaps(&resident_lines(pid)?))
+fn smaps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    let lines = resident_lines(pid).ok_or(VfsError::NoEntry)?;
+    Ok(format_smaps(&lines)?.into_bytes())
 }
 
 /// `/proc/<pid>/numa_maps`: the policy and the per-node counts, one line per
 /// mapping. The counts are the same residency `smaps` reports; see
 /// [`format_numa_maps`] for what is and is not Linux's.
 #[cfg(target_os = "none")]
-fn numa_maps_of(pid: usize) -> Option<String> {
-    Some(format_numa_maps(&resident_lines(pid)?))
+fn numa_maps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    let lines = resident_lines(pid).ok_or(VfsError::NoEntry)?;
+    Ok(format_numa_maps(&lines)?.into_bytes())
 }
 
 /// `/proc/<pid>/smaps_rollup`: one record for the whole address space, for the
 /// reader that wants the total and not the walk. See [`format_smaps_rollup`].
 #[cfg(target_os = "none")]
-fn smaps_rollup_of(pid: usize) -> Option<String> {
-    Some(format_smaps_rollup(&resident_lines(pid)?))
+fn smaps_rollup_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    let lines = resident_lines(pid).ok_or(VfsError::NoEntry)?;
+    Ok(format_smaps_rollup(&lines)?.into_bytes())
 }
 
 #[cfg(not(target_os = "none"))]
-fn maps_of(_pid: usize) -> Option<String> {
-    None
+fn maps_of(_pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    Err(VfsError::NoEntry)
 }
 
 #[cfg(not(target_os = "none"))]
-fn smaps_of(_pid: usize) -> Option<String> {
-    None
+fn smaps_of(_pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    Err(VfsError::NoEntry)
 }
 
 #[cfg(not(target_os = "none"))]
-fn numa_maps_of(_pid: usize) -> Option<String> {
-    None
+fn numa_maps_of(_pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    Err(VfsError::NoEntry)
 }
 
 #[cfg(not(target_os = "none"))]
-fn smaps_rollup_of(_pid: usize) -> Option<String> {
-    None
+fn smaps_rollup_of(_pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
+    Err(VfsError::NoEntry)
 }
 
 /// `/proc/<pid>/cmdline`: the argument vector, NUL-separated, with a NUL
@@ -4931,6 +5106,7 @@ fn syscall_file(pid: usize, slot: usize) -> Arc<dyn Inode> {
         mode: 0o400,
         size: 0,
         describes: Some(pid),
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -4965,6 +5141,7 @@ fn personality_file(pid: usize) -> Arc<dyn Inode> {
         mode: 0o400,
         size: 0,
         describes: None,
+        large: None,
         rendered: Mutex::new(RefCell::new(None)),
     })
 }
@@ -5288,7 +5465,7 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
     node.add(
         "maps",
         NodeKind::File,
-        task_file(slot, move || maps_of(slot)),
+        task_body_file(slot, move || maps_of(slot)),
     );
     // `smaps` is `maps` with a field block under each line, and its records'
     // headers *are* the `maps` lines - which is what lets a reader compare the
@@ -5296,7 +5473,7 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
     node.add(
         "smaps",
         NodeKind::File,
-        task_file(slot, move || smaps_of(slot)),
+        task_body_file(slot, move || smaps_of(slot)),
     );
     // The other two spellings of the same accounting, so that a reader asking
     // for one of them by name finds it: `numa_maps` (one line per mapping) and
@@ -5305,12 +5482,12 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
     node.add(
         "numa_maps",
         NodeKind::File,
-        maybe_file(move || numa_maps_of(slot)),
+        maybe_body_file(move || numa_maps_of(slot)),
     );
     node.add(
         "smaps_rollup",
         NodeKind::File,
-        memory_text_file(slot, move || smaps_rollup_of(slot)),
+        memory_body_file(slot, move || smaps_rollup_of(slot)),
     );
     // The mount table, in both spellings, under *every* process rather than
     // once at the top of `/proc`.
@@ -7261,6 +7438,27 @@ mod tests {
 
     use super::*;
 
+    /// The renderers answer `VfsResult`, because a body whose size a program
+    /// steers has to be able to carry the machine's refusal. The fixtures below
+    /// are a handful of lines, so a test that is about the *text* unwraps that
+    /// answer once here instead of at every call site.
+    fn format_maps(lines: &[MapLine]) -> String {
+        crate::vfs::procfs::format_maps(lines).expect("a fixture's body fits in the machine")
+    }
+
+    fn format_smaps(lines: &[SmapsLine]) -> String {
+        crate::vfs::procfs::format_smaps(lines).expect("a fixture's body fits in the machine")
+    }
+
+    fn format_numa_maps(lines: &[SmapsLine]) -> String {
+        crate::vfs::procfs::format_numa_maps(lines).expect("a fixture's body fits in the machine")
+    }
+
+    fn format_smaps_rollup(lines: &[SmapsLine]) -> String {
+        crate::vfs::procfs::format_smaps_rollup(lines)
+            .expect("a fixture's body fits in the machine")
+    }
+
     /// `/proc/<pid>/fd/<N>`'s own permission bits come from the direction its
     /// descriptor was opened in, and the three directions are the three words
     /// measured on a current host (`.workbuddy/probe_proclink_mode.c`).
@@ -8524,6 +8722,84 @@ mod tests {
             text.starts_with("major minor  #blocks  name\n\n"),
             "{text:?}"
         );
+    }
+
+    /// What a render the machine cannot afford does: it answers `ENOMEM`, and it
+    /// answers it *before* the body grows, so a reader is told "not now" rather
+    /// than handed a truncated file.
+    ///
+    /// The room is the machine's frame allocator in production. A host test
+    /// cannot make `try_reserve` fail on purpose, so the same judgement is
+    /// reachable through `format_map_lines_within`'s budget: both say "this much
+    /// cannot be had", which is the only thing the renderer asks about the
+    /// machine. The counterfactual is the missing budget check - without it the
+    /// short-room call below would answer a body one byte shorter and pass.
+    #[test]
+    fn a_body_the_machine_cannot_afford_is_refused_not_truncated() {
+        let lines = [MapLine {
+            start: 0x7f7986_e00000,
+            end: 0x7f7987_3f4000,
+            prot: MapFlags::READ | MapFlags::USER,
+            shared: false,
+            offset: 0,
+            dev: (0x103, 0x03),
+            inode: 15_656_790,
+            name: Some(String::from("/usr/lib/locale/locale-archive")),
+        }];
+        let exact = format_map_lines(lines.iter()).expect("one record fits a machine");
+        assert_eq!(
+            format_map_lines_within(lines.iter(), exact.len()),
+            Ok(exact.clone())
+        );
+        assert_eq!(
+            format_map_lines_within(lines.iter(), exact.len() - 1),
+            Err(VfsError::NoMemory),
+            "a body one byte short of its room is ENOMEM, not a shorter file"
+        );
+    }
+
+    /// The node whose body is a program's mapping table renders through its
+    /// [`LargeGenerator`], and that generator's refusal is the reader's: this is
+    /// the half that makes the body fallible at all, so `maps` can answer
+    /// `ENOMEM` instead of letting the heap end the machine.
+    ///
+    /// Without the `large` field the same node answers `NoEntry` (its `generate`
+    /// is the empty one), which is what the first assertion quotes.
+    #[test]
+    fn a_generated_file_carries_its_body_generators_refusal_to_the_reader() {
+        let file = ProcFile {
+            ino: next_ino(),
+            owner: Inherited::new(),
+            generate: Box::new(|| None),
+            large: Some(Box::new(|| Err(VfsError::NoMemory))),
+            capture: None,
+            mode: 0,
+            size: 0,
+            describes: None,
+            rendered: Mutex::new(RefCell::new(None)),
+        };
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            file.read_at(0, &mut buf),
+            Err(VfsError::NoMemory),
+            "the generator's refusal is the reader's errno"
+        );
+
+        let served = ProcFile {
+            ino: next_ino(),
+            owner: Inherited::new(),
+            generate: Box::new(|| None),
+            large: Some(Box::new(|| Ok(String::from("large\n").into_bytes()))),
+            capture: None,
+            mode: 0,
+            size: 0,
+            describes: None,
+            rendered: Mutex::new(RefCell::new(None)),
+        };
+        assert_eq!(served.read_at(0, &mut buf), Ok(6));
+        assert_eq!(&buf[..6], b"large\n");
+        // The snapshot is held, so a second read serves the same body.
+        assert_eq!(served.read_at(0, &mut buf), Ok(6));
     }
 
     /// The named-line shape, pinned against a line Linux actually printed: the

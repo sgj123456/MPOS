@@ -824,3 +824,70 @@ the syscall paths that a process can steer. The VMA table
 (`src/mm/vma.rs:775`, bounded at `/proc/sys/vm/max_map_count`'s 65 530) is the
 obvious first one. That refactor is its own round; §8.0 still says so, and this
 section narrows what "open" means rather than claiming it closed.
+
+### 8.0.6 The first user-facing body that could be told "not now" — **FIXED for the mapping files** (2026-11-20, item 326)
+
+§8.0.5's remainder named fallible collections as the way to make exhaustion
+survivable: a growth a caller can be told `ENOMEM` about, instead of a growth
+that ends the machine. This is the first one, and it was chosen by arithmetic
+rather than by taste.
+
+**The measurement that pointed at it.** The guest transcript in §8.0.5 ends
+`heap: no frames left for order 9 (1245184 bytes requested)`. That number is
+`622592 × 2`: a `String` doubling its capacity from 608 KiB. And 608 KiB is
+about `20 000 × 70`, i.e. twenty thousand lines of `/proc/<pid>/maps` — a file
+whose length the *reading program* decides, by mapping as much as it likes
+(`build/scratch/allocfail2/squeeze.c` maps 20 000 ranges and then reads the
+file). Three allocations stood between that program and the machine:
+
+1. the renderer built the whole body into one `String`, growing by doubling;
+2. then converted that `String` into `Arc<[u8]>` — `convert::from`, which copies
+   into a **second** contiguous buffer of the same length (peak 2× the body);
+3. and built each line with `alloc::format!` plus `perms.iter().collect::<String>()`,
+   which is two more allocations per line — 40 000 of them at twenty thousand
+   mappings, none of which the caller can be told anything about.
+
+**What changed** (all in `src/vfs/procfs.rs`):
+
+- a `Body` under construction: `push` checks the room **before** it grows
+  (`try_reserve`, mapped to `VfsError::NoMemory`, which the syscall door already
+  answers as `ENOMEM`, item 272) — a body one byte short of its room is refused
+  rather than truncated;
+- the per-line prefix is rendered into a 96-byte **stack** buffer walked by a
+  `core::fmt::Write` implementation, so a line costs the body's growth and
+  nothing else; the permission word became four bytes instead of a `collect`;
+- the snapshot is `Arc<Vec<u8>>`, so the second copy is gone;
+- `ProcFile` carries `large: Option<LargeGenerator>`, a generator that answers
+  `VfsResult<Vec<u8>>`. A node is one shape or the other, never both, and
+  `read_at` takes the fallible one first — so a refusal reaches the reader as
+  the errno instead of becoming `NoEntry`;
+- `maps`, `smaps`, `numa_maps` and `smaps_rollup` are wired to it, and the two
+  constructors they were using (`task_file`, `memory_text_file`, whose bodies
+  were `Option<String>`) are **deleted**; their measured gate rationale (Linux's
+  `ESRCH`/`ENOENT` split for a zombie's `smaps_rollup`, `build/scratch/zombiemm/t.c`)
+  moved into the fallible twins' docs rather than being lost with them.
+
+**Pins** (host, in `vfs::procfs::tests`):
+
+- `a_body_the_machine_cannot_afford_is_refused_not_truncated`: the same body
+  rendered at its exact length fits, and at one byte less answers
+  `Err(VfsError::NoMemory)` — the counterfactual is the missing budget check,
+  without which the short-room call would answer a body one byte shorter;
+- `a_generated_file_carries_its_body_generators_refusal_to_the_reader`: a
+  `ProcFile` whose `large` answers `Err(NoMemory)` gives that to the reader (its
+  `generate` is the empty one, so without the field the answer would be
+  `NoEntry`), and one that answers bytes serves them, twice — the snapshot is
+  held, not re-rendered.
+
+Both redden together and nothing else does when the budget check and the
+`large` arm are removed (`834 passed, 2 failed`); restored, `836 passed, 0 failed`.
+
+**Named rather than claimed.** The four files whose body is proportional to a
+program's *mapping count* are the ones this section moved. The family's other
+members are still on the infallible path (`status`, `mounts`, the descriptor
+tables), which is not the same defect because the kernels bound them: a
+descriptor table by `RLIMIT_NOFILE`, the VMA table by `max_map_count`. What the
+change does **not** do is make the heap survivable in general — §8.0.5's handler
+is still what a `Vec` growth that fails leads to. The rule this section adds is
+the one a future file of this shape must follow: a body whose length a program
+steers joins `LargeGenerator`, it does not grow a `String` and hope.
