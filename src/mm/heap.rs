@@ -401,3 +401,40 @@ unsafe impl GlobalAlloc for KernelHeap {
         critical_section::with(|cs| self.0.borrow(cs).borrow_mut().dealloc(ptr as usize, layout))
     }
 }
+
+/// One `BTreeMap` node's worth of room, which is what a new VMA description
+/// actually asks the allocator for: at B = 6 a node holds at most 11 entries, so
+/// 11 x (8-byte key + 72-byte `Vma`) + four child pointers + a length is 920
+/// bytes, and this asks for 1024 so the allocator's own metadata fits
+/// (`docs/notes/` §8.0.6).
+pub(crate) const DESCRIPTION_NODE_BYTES: usize = 1024;
+
+/// A block of heap taken so a caller can be sure the room it is about to need
+/// is really there, released when the reservation is dropped.
+///
+/// This exists because a `BTreeMap` insert cannot hand back the node it failed
+/// to get: the only place this kernel can make Linux's "try the description
+/// allocation" an honest promise is *before* the insert, where a refusal can
+/// still become `-ENOMEM` (`docs/notes/` §8.0.6).
+pub(crate) struct DescriptionRoom(*mut u8);
+
+impl Drop for DescriptionRoom {
+    fn drop(&mut self) {
+        let layout = core::alloc::Layout::from_size_align(DESCRIPTION_NODE_BYTES, 8)
+            .expect("the description's layout is not zero-sized");
+        // SAFETY: the pointer came from `alloc::alloc::alloc` with this exact
+        // layout in `description_room`, and this is the only place it is freed.
+        unsafe { alloc::alloc::dealloc(self.0, layout) };
+    }
+}
+
+/// Take a node's worth of room, or answer `None` when the machine cannot serve
+/// one more description right now.
+pub(crate) fn description_room() -> Option<DescriptionRoom> {
+    let layout = core::alloc::Layout::from_size_align(DESCRIPTION_NODE_BYTES, 8)
+        .expect("the description's layout is not zero-sized");
+    // SAFETY: `alloc` answers a null pointer instead of aborting on failure -
+    // that null IS the answer this function reports.
+    let block = unsafe { alloc::alloc::alloc(layout) };
+    (!block.is_null()).then_some(DescriptionRoom(block))
+}

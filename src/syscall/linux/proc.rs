@@ -4426,6 +4426,16 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
     if !fixed && crate::sched::vma_count_reached() {
         return err::ENOMEM;
     }
+    // The description itself is a heap node, and a `BTreeMap` insert cannot
+    // hand back the node it failed to get - so the room is taken here, before
+    // the insert, where a refusal is still `-ENOMEM`. Linux does the same thing
+    // by the same means: it *attempts* the description's allocation and answers
+    // its failure (`docs/notes/` §8.0.6). Held until this call returns, so the
+    // block is not handed to anything else in between.
+    let _description_room = match crate::mm::description_room() {
+        Some(room) => room,
+        None => return err::ENOMEM,
+    };
 
     match &backing {
         // A shared anonymous mapping is an *object*: an unnamed `Memfd`, which

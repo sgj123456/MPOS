@@ -1070,3 +1070,20 @@ Not yet written: the probe itself (`critical_section::with`, a raw
 `alloc::alloc::alloc` of 1024 bytes, kept across the insert, then freed) and its
 pin. The counterfactual is already built: the named-mapping probe
 (`build/scratch/allocfail2/squeeze.c`) stops today's kernel at the door's insert.
+
+**The room is taken before the insert (2026-11-20).** `mm::description_room()`
+(`src/mm/heap.rs`) takes 1024 bytes with a raw `alloc::alloc::alloc` and answers
+`None` when the machine cannot serve one more description; the block is held by an
+`mm::DescriptionRoom` whose `Drop` frees it. The `mmap` door takes it immediately
+after the `max_map_count` question (`src/syscall/linux/proc.rs:4426`) and holds it
+until the call returns, so a refusal on that path is `-ENOMEM` - the answer Linux
+gives when `kmem_cache_alloc(vm_area_cachep)` fails - instead of the heap ending the
+machine. Both bare-metal targets build clean and the host suite is 836/0.
+
+What this does **not** yet cover, and must before the item closes: `brk`,
+`vma_lift_range`'s split-and-reinsert, and `map_frames` (the eager exec/stack
+placement) still insert descriptions after admission, so a program that grows the
+table through those doors reaches the same insert. The measurement that closes it
+is the named-mapping probe already built (`build/scratch/allocfail2/squeeze.c`):
+today it stops the kernel at the insert, and the item is done when the same probe
+gets `ENOMEM` from `mmap` and the machine stays up.
