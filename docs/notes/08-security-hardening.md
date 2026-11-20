@@ -1342,3 +1342,18 @@ pipes** - `maps made: 20000 / files opened: 60000 / pipes made: 60000 /
 different collection: `allocation failed: 2097152 bytes aligned 8` - a 2 MiB
 contiguous ask, i.e. a flat `Vec` of 262 144 eight-byte entries, which is the next
 item and not the descriptor table.
+
+**The 2 MiB ask named: `take_all` collects a whole process's descriptors into one flat
+`Vec` (2026-11-20, item 328).** The chunked table made 60 000 pipes, and the next stop
+in the same boot was `allocation failed: 2097152 bytes aligned 8`. The arithmetic
+names it: this probe's parent holds 60 000 files plus 120 000 pipe ends = 180 000
+descriptors when it exits, and `FdTable::take_all` (`src/vfs/file.rs:940`) builds them
+into one flat vector twice over - `open_entries()` returns
+`Vec<(usize, Arc<File>)>` (16 bytes an entry) and then `take_all` collects those into
+`Vec<Arc<File>>` (8 bytes an entry), whose doubling lands exactly on
+`180 000 → 262 144 × 8 = 2 097 152`. So the rule the descriptor table just learned
+applies to the *path that empties it*: a collector whose length a program steers must
+not be one flat vector. The shape to build is Linux's: `exit_files` walks the table
+and closes each descriptor, deferring the wake rather than gathering every `Arc` into
+one buffer - `take_all`'s own doc already gives the reason it returns instead of
+dropping, so the deferred-wake list is the part to redesign, not the policy.

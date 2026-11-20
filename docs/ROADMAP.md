@@ -4242,3 +4242,10 @@ reddens exactly it (836/1 with block 0 read for every block, 837/0 restored). Me
 on the machine: the pipe phase that stopped at `ENOMEM` after 8 910 pipes now makes
 60 000. The next flat collection the same probe finds is a 2 MiB ask (262 144
 eight-byte entries) - named as the next item, not this one.
+
+**Item 328 (named, not built): `take_all` gathers a whole process's descriptors into
+one flat `Vec`.** The measured stop is `allocation failed: 2097152 bytes aligned 8`
+with 180 000 descriptors open - `open_entries()`' `Vec<(usize, Arc<File>)>` and the
+`Vec<Arc<File>>` collected from it, doubling to 262 144 × 8. Same rule as item 327,
+one level out: the path that *empties* the table must not build one flat buffer;
+`exit_files`' shape - walk the table, close each, defer the wakes - is what to build.
