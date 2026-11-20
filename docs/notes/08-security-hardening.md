@@ -1293,3 +1293,33 @@ sixty thousand descriptors and twenty thousand mappings, the machine's answer to
 next pipe is **Linux's answer**, and the machine keeps running. Nothing in this
 probe stops it any more: every resource it can steer either fits or is refused with
 the number Linux uses.
+
+**What a chunked table has to keep (2026-11-20, the checklist for the refactor).**
+`FdTable` (`src/vfs/file.rs`) is one flat `Vec<Option<Arc<File>>>` plus a parallel
+`Vec<u32>` of flags; its growth is fallible now, but the *contiguity* demand remains
+- sixty thousand descriptors wants a 1.2 MB block (order 9). A chunked or radix
+table removes that demand. The methods below are the whole contract, and each has a
+measured reason, so a refactor has to satisfy all of them:
+
+- `install` - lowest free slot first (`slots.iter().position(Option::is_none)`), and
+  a number at or past `nofile` is `EMFILE` (`VfsError::TooManyDescriptors`), not
+  growth;
+- `install_at_least` - the lowest free slot at or above `at`, leaving free slots
+  below the floor alone (`fcntl(F_DUPFD)`);
+- `install_at` - grow the described span up to `new` with `None` holes (`dup2`);
+- `get` - a closed or absent number is `EBADF`, cloned out because a read may block;
+- `close` - the slot becomes free, the description dies when the last fd naming it
+  does;
+- `take_all` - **returns** the descriptions (dropping one can wake a task inside a
+  critical section) and clears the flags; a zombie keeps the table, not the files;
+- `close_span(first, last)` - clamped to the table's high-water mark, returns rather
+  than drops, and stops at the first free span's end;
+- `slot_count` - the high-water mark, which `close_range(2)` needs as a bound;
+- `select_clamp` - `slot_count().next_power_of_two().max(64)`, **never shrinking**,
+  because Linux measured it not shrinking as descriptors close
+  (`build/scratch/sel/`);
+- `duplicate` - same numbering, same shared descriptions, same flags, copied whole;
+- `open_files` - open entries only, in number order (`/proc/<pid>/fd`).
+
+Until that lands, `want_room` answers `NoMemory` at the growth site, which is why
+the 60 000-descriptor boot keeps running instead of stopping.

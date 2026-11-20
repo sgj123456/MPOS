@@ -4219,3 +4219,15 @@ honesty half, not the fix.
   `maps`, because adjacent ranges merge, so §8.0.5's 1 245 184-byte request is still unnamed. The fallible
   body is real work on a real shape; the machine-level `ENOMEM` answer is not yet measured end to end.
   **Still open**: the heap is not survivable in general — the rest of §8.0.5's remainder stands.
+
+**Item 327 (named, not built): the descriptor table is still one flat `Vec`.**
+Its growth is fallible as of 2026-11-20 - `want_room` (`src/vfs/file.rs`) asks
+`try_reserve` and answers `ENOMEM`, so the order-9 stop the squeeze probe found
+(`allocation failed: 1245184`, §8.0.6) is now a refusal and 60 000 descriptors open
+on a fragmented 1 GiB machine. What is *not* done is the shape: a flat `Vec` asks for
+one contiguous block, so its largest ask grows with the table, where Linux's radix
+tree asks for small nodes and never needs contiguity. The refactor's contract - every
+method and the measured reason it has - is the checklist at the end of
+`docs/notes/08-security-hardening.md` §8.0.6; a chunked table of 1024 slots per block
+(8 KiB, order 1) is the shape to build, with a host test that opens and closes more
+descriptors than one block holds and still reuses numbers lowest-first.
