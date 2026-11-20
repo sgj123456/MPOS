@@ -1173,3 +1173,31 @@ allocation for a new size class or a `MAX_LARGE` entry, and those two are
 distinguishable from those numbers. Until that prints, this item's machine-level
 answer is `ENOMEM`-or-nothing at the door and an unexplained stop on the mapping
 path that does not reproduce.
+
+**The refused ask, named (2026-11-20) - and it is not frames.** With the diagnostic
+kernel, the same `noread` probe printed:
+
+```
+mpos: allocation asked for 4096 bytes, frames free 234047
+MAP INDEX: 20000
+maps made: 20000
+mpos: allocation failed: 1245184 bytes aligned 8 (the machine stops here; docs/notes/ 8.0.5)
+```
+
+Two facts, and the first is the finding: the heap refused a **4096-byte** allocation
+while the machine had **234 047 free frames** (914 MiB). So the stop was never the
+frame allocator - `4 KiB` and `1.2 MiB` are both above the slab's largest class
+(`MAX_CLASS = 11` = 2 KiB), which means both are **large** allocations, and the
+`MAX_LARGE = 128` side table (`src/mm/heap.rs`) is what ran out. `note_ask` is
+one-shot, so only the first refusal printed; the second ask - a `Vec`/`String`
+doubling to 1 245 184 - aborted through `handle_alloc_error` instead of being refused,
+which is why the machine stopped.
+
+So the item this round was chasing is not a page shortage at all: it is a **fixed
+128-entry table for every allocation over 2 KiB**, and a program that makes 129
+simultaneous large allocations (a `maps` body, a large `Vec`, a screenshot buffer)
+gets `large table full` with the machine's memory untouched. Linux has no such cap -
+a `kmalloc` over the slab size goes straight to the page allocator, and its failure
+mode is `ENOMEM`, not exhaustion. The fix is therefore in the heap's own shape
+(chain more large entries, or take whole pages for them the way `kmalloc_large`
+does), not in the mapping path; the `description_room` door stays as it is.
