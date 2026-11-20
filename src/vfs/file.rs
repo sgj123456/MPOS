@@ -784,6 +784,10 @@ pub struct FdTable {
 /// fixed at one block, however many descriptors a process opens.
 const FD_CHUNK: usize = 1024;
 
+/// One process's descriptions, handed over in blocks - what
+/// [`FdTable::take_all`](FdTable::take_all) answers and the scheduler parks.
+pub type FileBatch = alloc::vec::Vec<alloc::vec::Vec<Arc<File>>>;
+
 /// The descriptor slots, in fixed blocks.
 ///
 /// Indexing is `fd / FD_CHUNK` for the block and `fd % FD_CHUNK` inside it, so
@@ -895,13 +899,37 @@ impl Slots {
         open
     }
 
-    /// Empty the table, returning the descriptions it held.
-    fn take_all(&mut self) -> alloc::vec::Vec<Arc<File>> {
-        let entries = self.open_entries();
+    /// Empty the table, returning the descriptions it held in blocks.
+    ///
+    /// In blocks, not in one vector: a process can exit holding as many
+    /// descriptors as it opened - 180 000 in the probe that found this - and a
+    /// single flat collector asked for 2 MiB in one piece once its length
+    /// doubled (`allocation failed: 2097152 bytes aligned 8`, `docs/notes/`
+    /// §8.0.6). A block is 1024 eight-byte entries, order 1, whatever the
+    /// process was holding.
+    fn take_all(&mut self) -> FileBatch {
+        let mut blocks: FileBatch = alloc::vec::Vec::new();
+        for fd in 0..self.len {
+            let Some(Some(file)) = self.slot_mut(fd).map(|entry| entry.take()) else {
+                continue;
+            };
+            let needs_block = match blocks.last() {
+                Some(block) => block.len() == FD_CHUNK,
+                None => true,
+            };
+            if needs_block {
+                let mut block: alloc::vec::Vec<Arc<File>> = alloc::vec::Vec::new();
+                let _ = block.try_reserve_exact(FD_CHUNK);
+                blocks.push(block);
+            }
+            if let Some(block) = blocks.last_mut() {
+                block.push(file);
+            }
+        }
         self.blocks.clear();
         self.flags.clear();
         self.len = 0;
-        entries.into_iter().map(|(_, file)| file).collect()
+        blocks
     }
 }
 
@@ -937,7 +965,7 @@ impl FdTable {
     /// The descriptions are *returned*, not dropped. Dropping one can wake
     /// whoever was blocked on it, and the caller may be holding locks that wake
     /// would need; the returned vector is dropped by whoever is safe to do it.
-    pub fn take_all(&self) -> alloc::vec::Vec<Arc<File>> {
+    pub fn take_all(&self) -> FileBatch {
         critical_section::with(|cs| self.slots.borrow(cs).borrow_mut().take_all())
     }
 
@@ -2058,5 +2086,35 @@ mod tests {
             numbers[0],
             "lowest-first reuse still holds across blocks"
         );
+    }
+    /// Exiting hands the descriptors over in blocks, not in one vector: a
+    /// process can hold as many as it opened, and one flat collector asked for
+    /// 2 MiB in one piece at 180 000 of them (`docs/notes/` §8.0.6). This pins
+    /// the block boundary on the exit path - every description comes back
+    /// exactly once, in blocks no larger than the table's own - which is where
+    /// a refactor of it can silently drop or duplicate one.
+    #[test]
+    fn take_all_hands_descriptors_over_in_blocks() {
+        let fs = RamFs::new();
+        let inode = fs.root();
+        let table = FdTable::with_standard(inode.clone());
+        table.set_nofile(1 << 20);
+        let held = 2_500;
+        for _ in 0..held {
+            table.install(Arc::new(File::new(inode.clone()))).unwrap();
+        }
+        let blocks = table.take_all();
+        let sizes: alloc::vec::Vec<usize> = blocks.iter().map(|block| block.len()).collect();
+        assert_eq!(
+            sizes,
+            alloc::vec![1024, 1024, 455],
+            "blocks of at most one chunk"
+        );
+        assert_eq!(
+            blocks.iter().map(|block| block.len()).sum::<usize>(),
+            3 + held
+        );
+        assert_eq!(table.slot_count(), 0, "the table is emptied");
+        assert!(table.clone_at(3).is_err(), "and holds nothing after");
     }
 }

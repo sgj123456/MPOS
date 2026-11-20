@@ -1357,3 +1357,25 @@ not be one flat vector. The shape to build is Linux's: `exit_files` walks the ta
 and closes each descriptor, deferring the wake rather than gathering every `Arc` into
 one buffer - `take_all`'s own doc already gives the reason it returns instead of
 dropping, so the deferred-wake list is the part to redesign, not the policy.
+
+**`take_all` hands the descriptors over in blocks - and the probe walks the whole way
+through (2026-11-20).** `FdTable::take_all` answers a `FileBatch`
+(`src/vfs/file.rs`: `Vec<Vec<Arc<File>>>`, at most 1024 descriptions a block, each
+block `try_reserve`d), and the scheduler's release queue parks that batch, so a
+process exiting with 180 000 descriptors asks for 8 KiB at a time instead of 2 MiB in
+one piece. The pin is `take_all_hands_descriptors_over_in_blocks`: 2500 descriptors
+come back as `[1024, 1024, 455]`, the count is exact, and the table is empty
+afterwards.
+
+The machine reading is the end of this thread: same 1 GiB, same probe
+(`/t-squeeze 225 4 20000 60000`), the boot now walks the whole shape and prints
+
+```
+maps round bytes: 1700626   (x8)
+=== squeeze done, machine still alive ===
+```
+
+with **no** `allocation failed` line at all. Twenty thousand mappings, sixty thousand
+descriptors, sixty thousand pipes, eight reads of a 1.7 MB `maps` body, and then a
+clean exit holding all of it - where the same probe four commits ago stopped at
+`allocation failed: 1245184` immediately after the mapping loop.
