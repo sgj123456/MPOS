@@ -4155,3 +4155,26 @@ not scale with the volume's inode count. Pin: `the_handle_cache_does_not_grow_wi
 (`<= 8` entries after twenty cycles, counterfactual `1 -> 21`). **Named**: the map still grows with
 the number of *distinct* numbers asked for, up to the volume's inode count — a cache bounded by the
 thing it caches, which is the intended shape.
+
+**Item 324 — a page table's missing frame was answered as "your address is busy" (§8.0.4, LANDED
+2026-11-20).** `AddressSpace::try_map` answered one error value, `PageTaken`, and both machines built
+it from a match with more than one interesting arm: x86_64's `Err(_) => return Err(PageTaken)` swallowed
+`MapToError::FrameAllocationFailed` (the walk asked `FramePool::allocate_frame` and got `None` — a
+refusal `FramePool` already represented), and aarch64's `Tables::map_page` →
+`next_table` → `frame()` did `alloc_frames(0).expect("out of frames for the kernel's page tables, which
+cannot be recovered from")`, so a `MAP_FIXED` that needed one new table **panicked the machine**. The
+wrong-refusal half was quieter and just as wrong: `mmap` told a process `EEXIST` for an address that
+was free on a machine with no memory, and the `ENOMEM` path never ran. `PageTaken` became
+`pub enum MapError { PageTaken, NoFrame }` (`crates/vm/src/lib.rs`), the HAL's `try_map` answers it,
+x86_64 maps `FrameAllocationFailed` to `NoFrame`, aarch64 gained a fallible walker
+(`try_map_page`/`try_walk_to`/`try_next_table`, leaving the asserting path for the kernel's own plan),
+and six doors were corrected: `mmap` `ENOMEM`, a fault `OutOfMemory` (→ §8.0.1's OOM kill rather than
+the `SIGSEGV` a process used to take for a fault the machine caused), `populate_in` `OutOfMemory`,
+`brk` `ENOMEM` for both, `execve`'s image and stack `ENOMEM` vs `ENOEXEC`. The kernel's own plan still
+asserts — a kernel that cannot build its boot tables has nothing left to answer with. Pins:
+`sched.taken_page_returns_claimed_frame` (§4ai's arm) and
+`sched.a_missing_page_table_frame_ends_the_process`; the counterfactual is folding `NoFrame` back into
+the old answer, which reddens exactly the second case with `…not reported as memory: Resolved`.
+**Named**: the allocator's own failure path is untouched — Rust's default `handle_alloc_error` still
+panics under `panic = "abort"` and there is no `#[alloc_error_handler]`, so a `Vec`/`BTreeMap` growth
+that fails (the VMA table, bounded at `/proc/sys/vm/max_map_count`'s 65 530) still ends the machine.

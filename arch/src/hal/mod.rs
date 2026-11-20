@@ -50,12 +50,12 @@
 //! share a word and nothing else.
 
 /// The paging error the address-space contract answers with. Re-exported
-/// because it belongs to the vocabulary a caller matches on (`Err(PageTaken)`)
+/// because it belongs to the vocabulary a caller matches on (`Err(MapError)`)
 /// and its home is `mpos-vm`, beside [`Mapping`] - a leaf both this module and
 /// the kernel depend on, named directly because this module travels into
 /// `mpos-arch` with the machine code and may not reach up into the kernel for
 /// it (`NOTES.md` §14.2).
-pub use mpos_vm::PageTaken;
+pub use mpos_vm::MapError;
 use mpos_vm::{KernelSections, MapFlags, Mapping};
 
 /// The seam's other face: what the machine layer asks of the *kernel*.
@@ -257,7 +257,7 @@ pub trait Interrupts {
 /// The type implementing this is the machine's, reached above the seam only as
 /// [`AddressSpace`]; the methods are the whole of what the kernel does with it,
 /// so a port implements these and nothing else. The vocabulary they speak -
-/// [`Mapping`], [`MapFlags`], [`PageTaken`], [`KernelSections`] - belongs to
+/// [`Mapping`], [`MapFlags`], [`MapError`], [`KernelSections`] - belongs to
 /// `mm`, which owns what a mapping *is*; the machine owns how one is made.
 pub trait AddressSpaceOps {
     /// An address space with nothing in it but the shared kernel half. Asserts
@@ -272,9 +272,14 @@ pub trait AddressSpaceOps {
     /// from a process uses [`try_map`](Self::try_map).
     fn map(&mut self, mapping: Mapping);
 
-    /// Add one mapping, answering [`PageTaken`] where [`map`](Self::map) would
+    /// Add one mapping, answering [`MapError`] where [`map`](Self::map) would
     /// assert - the shape a process's `MAP_FIXED` needs.
-    fn try_map(&mut self, mapping: Mapping) -> Result<(), PageTaken>;
+    ///
+    /// Two refusals, and they are different facts: `PageTaken` is about the
+    /// address the caller named, `NoFrame` about the machine. A caller that
+    /// cannot tell them apart answers a busy address to a process that is
+    /// really out of memory (`docs/notes/` §8.0).
+    fn try_map(&mut self, mapping: Mapping) -> Result<(), MapError>;
 
     /// Remove every mapping that covers `virt..virt + len`, answering the
     /// frames that were mapped there (the caller frees them).

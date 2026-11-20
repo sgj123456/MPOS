@@ -72,8 +72,28 @@ pub const SUITE: Suite = Suite {
             name: "taken_page_returns_claimed_frame",
             run: taken_page_returns_claimed_frame_case,
         },
+        Case {
+            name: "a_missing_page_table_frame_ends_the_process",
+            run: a_missing_page_table_frame_ends_the_process_case,
+        },
     ],
 };
+
+/// A page table the machine cannot grow is memory, not a bad address, so the
+/// fault path ends the process the way Linux's OOM killer does instead of
+/// telling it `SIGSEGV` (`docs/notes/` §8.0 / §8.0.1).
+///
+/// The decision lives in `child_mm`; this case reports the verdict its own test
+/// door reaches. The counterfactual is folding `NoFrame` back into `PageTaken`
+/// (which is what the code did before `MapError` existed): the first claim goes
+/// red while its neighbours stay green.
+fn a_missing_page_table_frame_ends_the_process_case(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    super::runtime::a_missing_page_table_frame_ends_the_process()?;
+    println!("a page table with no frame left is answered as memory, and the frame goes back");
+    Ok(())
+}
 
 /// A fault whose page another task installed is resolved, and its redundant
 /// frame returned.

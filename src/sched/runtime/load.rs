@@ -16,7 +16,7 @@ use crate::abi::default_rlimits;
 use crate::hal;
 use crate::hal::AddressSpace;
 use crate::mm::elf::{self, Image};
-use crate::mm::vm::{MapFlags, Mapping};
+use crate::mm::vm::{MapError, MapFlags, Mapping};
 use crate::mm::vma::{ArgBounds, ImageBounds, MappedRange, RangeFile, merge_ranges};
 use crate::mm::{self, PAGE_SIZE, pframe};
 use crate::sched::policy::{ARGS_BYTES_MAX, ARGV_MAX};
@@ -484,12 +484,25 @@ fn map_image(
             }
             let mut flags = MapFlags::READ | MapFlags::USER;
             flags.insert(segment.flags & (MapFlags::WRITE | MapFlags::EXEC));
-            space.map(Mapping {
+            // The page tables this mapping may need have to grow, and growing one
+            // is a frame of the *kernel's* that a process's request must not take
+            // the machine down for: `docs/notes/` §8.0 names exactly this as the
+            // remaining way a program kills the machine, and Linux answers
+            // `ENOMEM` out of `execve` when its tables cannot be extended.
+            match space.try_map(Mapping {
                 virt: page,
                 phys: frame,
                 length: PAGE_SIZE,
                 flags,
-            });
+            }) {
+                Ok(()) => {}
+                // A collision here is a bug in the image's own segments, not a
+                // request from a process: `execve` refuses an image whose
+                // segments overlap rather than answering the caller's address
+                // question, so it is the image that is refused.
+                Err(MapError::PageTaken) => return Err(SpawnError::NotExecutable),
+                Err(MapError::NoFrame) => return Err(SpawnError::OutOfMemory),
+            }
         }
     }
     Ok(())
@@ -646,7 +659,7 @@ pub(crate) fn load_user(
             core::slice::from_raw_parts_mut(mm::phys_to_virt(frame) as *mut u8, PAGE_SIZE)
         };
         dest.fill(0);
-        space.map(Mapping {
+        let layout_error = space.try_map(Mapping {
             // Index 0 is the highest page, the one `rsp` starts in and the
             // one the argument block is written into from the top down. The
             // block may reach past it, so the pages below are mapped here
@@ -656,6 +669,13 @@ pub(crate) fn load_user(
             length: PAGE_SIZE,
             flags: MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
         });
+        if let Err(refused) = layout_error {
+            give_back_frames(&mut frames);
+            return Err(match refused {
+                MapError::PageTaken => SpawnError::NotExecutable,
+                MapError::NoFrame => SpawnError::OutOfMemory,
+            });
+        }
     }
     // The stack is one line in `/proc/<pid>/maps`, and Linux brackets its name
     // because it is not a file: `[stack]`. What is reported is the range the

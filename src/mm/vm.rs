@@ -13,6 +13,6 @@
 //! staying here to test a re-export.
 
 pub use mpos_vm::{
-    FaultKind, KernelSections, MapFlags, Mapping, PAGE_SHIFT, PAGE_SIZE, PageTaken, align_down,
+    FaultKind, KernelSections, MapError, MapFlags, Mapping, PAGE_SHIFT, PAGE_SIZE, align_down,
     align_up, kernel_mappings,
 };

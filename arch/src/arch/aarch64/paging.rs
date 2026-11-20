@@ -55,7 +55,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use mpos_bootinfo::BootInfo;
-use mpos_vm::{self as vm, KernelSections, MapFlags, Mapping, PageTaken};
+use mpos_vm::{self as vm, KernelSections, MapError, MapFlags, Mapping};
 
 /// 4 KiB granule, matching the loader's and `mm`'s.
 const PAGE_SIZE: usize = 4096;
@@ -842,6 +842,49 @@ impl Tables {
         table
     }
 
+    /// [`map_page`](Self::map_page) for a caller that has to answer rather than
+    /// assert - a process's request, where a missing table frame is `ENOMEM`
+    /// and the machine must go on.
+    fn try_map_page(&mut self, virt: usize, phys: usize, attrs: u64) -> Result<(), MapError> {
+        let table = self.try_walk_to(virt, 3)?;
+        write_entry(
+            table,
+            index_of(virt, 3),
+            (phys as u64 & ADDR_PAGE) | VALID | TABLE | attrs,
+        );
+        Ok(())
+    }
+
+    /// [`walk_to`](Self::walk_to) with the frame allocation fallible.
+    fn try_walk_to(&mut self, virt: usize, level: usize) -> Result<usize, MapError> {
+        let mut table = self.root;
+        for current in 0..level {
+            table = self.try_next_table(table, index_of(virt, current))?;
+        }
+        Ok(table)
+    }
+
+    /// [`next_table`](Self::next_table) with the frame allocation fallible.
+    fn try_next_table(&mut self, table: usize, index: usize) -> Result<usize, MapError> {
+        let entry = read_entry(table, index);
+        if entry & VALID != 0 {
+            assert!(
+                entry & TABLE != 0,
+                "a block descriptor at {table:#x}[{index}] is in the way of a table"
+            );
+            return Ok((entry & ADDR_PAGE) as usize);
+        }
+        let Some(frame) = crate::hal::kernel::alloc_frames(0) else {
+            return Err(MapError::NoFrame);
+        };
+        self.frames += 1;
+        // SAFETY: as in `frame` - the allocator handed over `PAGE_SIZE` bytes
+        // nothing else holds, and the direct map reaches them.
+        unsafe { core::ptr::write_bytes(crate::hal::phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE) };
+        write_entry(table, index, frame as u64 | VALID | TABLE);
+        Ok(frame)
+    }
+
     fn next_table(&mut self, table: usize, index: usize) -> usize {
         let entry = read_entry(table, index);
         if entry & VALID != 0 {
@@ -1260,7 +1303,7 @@ impl UserSpace {
     /// holds something is an ordinary thing for a libc to do, so a syscall
     /// handler has to be able to *answer* such a request instead of taking the
     /// machine down with it.
-    pub fn try_map(&mut self, mapping: Mapping) -> Result<(), PageTaken> {
+    pub fn try_map(&mut self, mapping: Mapping) -> Result<(), MapError> {
         assert!(
             mapping.length == PAGE_SIZE
                 && mapping.virt.is_multiple_of(PAGE_SIZE)
@@ -1272,10 +1315,15 @@ impl UserSpace {
             "{mapping:?} reaches the kernel half, which TTBR0_EL1 cannot name"
         );
         if leaf_of(self.root, mapping.virt).is_some() {
-            return Err(PageTaken);
+            return Err(MapError::PageTaken);
         }
         let mut tables = Tables::rooted(self.root);
-        tables.map_page(mapping.virt, mapping.phys, attributes(mapping.flags));
+        // The tables this needs may have to grow, and growing one is a frame the
+        // machine may not have. That is a different fact from "the page is
+        // already spoken for", and the caller has to be able to answer it
+        // differently: `mmap` answers `ENOMEM` to a machine with no memory and
+        // `EEXIST` to an address that is busy (`docs/notes/` §8.0).
+        tables.try_map_page(mapping.virt, mapping.phys, attributes(mapping.flags))?;
         self.flush_if_active();
         Ok(())
     }
@@ -1595,7 +1643,7 @@ impl crate::hal::AddressSpaceOps for UserSpace {
         self.map(mapping)
     }
 
-    fn try_map(&mut self, mapping: Mapping) -> Result<(), PageTaken> {
+    fn try_map(&mut self, mapping: Mapping) -> Result<(), MapError> {
         self.try_map(mapping)
     }
 

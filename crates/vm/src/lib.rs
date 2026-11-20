@@ -6,7 +6,7 @@
 //! consumes a list of [`Mapping`]s and does not get to invent policy.
 //!
 //! A leaf crate, and the reason is the seam: [`Mapping`], [`MapFlags`],
-//! [`PageTaken`] and [`KernelSections`] are the vocabulary `hal::Paging` and
+//! [`MapError`] and [`KernelSections`] are the vocabulary `hal::Paging` and
 //! `hal::AddressSpaceOps` are written in. The kernel owns what a mapping *is*
 //! and the machine owns how one is made, so once the machine layer is a crate of
 //! its own this vocabulary has to be below both of them (`NOTES.md` §14 S2b).
@@ -223,15 +223,33 @@ impl fmt::Debug for Mapping {
     }
 }
 
-/// A page a syscall asked to map was already spoken for. The kernel's own plan
-/// asserts on that instead (see `AddressSpace::map`): a collision there is a bug
-/// in the plan, while one here is an ordinary request from a process.
+/// Why a request to map one page was not carried out.
+///
+/// The two answers are different facts about different things, and a caller has
+/// to be able to tell them apart: **`PageTaken`** is about the *address* (the
+/// caller asked for one something else already answers to), while **`NoFrame`**
+/// is about the *machine* (the page tables grew a level and the frame allocator
+/// had nothing to give). Collapsing them was a real defect, not a tidiness
+/// question: `mmap` answered `EEXIST` for a machine that was out of frames
+/// (`docs/notes/` §8.0), so the caller retried an address that was free on a
+/// machine that had no memory, and the path that would have answered `ENOMEM`
+/// never ran.
 ///
 /// It lives beside [`Mapping`]/[`MapFlags`] rather than in the machine layer
 /// because it is part of what a mapping operation *is*, so the HAL's paging
 /// trait can name the error without speaking x86.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageTaken;
+pub enum MapError {
+    /// A page at that address was already spoken for. The kernel's own plan
+    /// asserts on that instead (see `AddressSpace::map`): a collision there is a
+    /// bug in the plan, while one here is an ordinary request from a process.
+    PageTaken,
+    /// Mapping the page needed an intermediate page-table frame and the machine
+    /// had none. The kernel's own plan panics on that instead, because a kernel
+    /// that cannot build its tables has nothing left to answer with; a
+    /// process's request is answerable, so it is answered.
+    NoFrame,
+}
 
 /// Where the linker put the kernel image, as virtual addresses. The architecture
 /// port fills this in from its linker symbols.
