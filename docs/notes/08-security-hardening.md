@@ -832,20 +832,31 @@ survivable: a growth a caller can be told `ENOMEM` about, instead of a growth
 that ends the machine. This is the first one, and it was chosen by arithmetic
 rather than by taste.
 
-**The measurement that pointed at it.** The guest transcript in §8.0.5 ends
-`heap: no frames left for order 9 (1245184 bytes requested)`. That number is
-`622592 × 2`: a `String` doubling its capacity from 608 KiB. And 608 KiB is
-about `20 000 × 70`, i.e. twenty thousand lines of `/proc/<pid>/maps` — a file
-whose length the *reading program* decides, by mapping as much as it likes
-(`build/scratch/allocfail2/squeeze.c` maps 20 000 ranges and then reads the
-file). Three allocations stood between that program and the machine:
+**The arithmetic that pointed at it — and the measurement that refuted it.**
+The guest transcript in §8.0.5 ends `heap: no frames left for order 9 (1245184
+bytes requested)`. That number is `622592 × 2`: a `String` doubling from 608 KiB,
+and 608 KiB is about `20 000 × 70` — which reads like twenty thousand lines of
+`/proc/<pid>/maps`. Three allocations *would* stand between such a program and
+the machine if the body really were that big:
 
 1. the renderer built the whole body into one `String`, growing by doubling;
 2. then converted that `String` into `Arc<[u8]>` — `convert::from`, which copies
    into a **second** contiguous buffer of the same length (peak 2× the body);
 3. and built each line with `alloc::format!` plus `perms.iter().collect::<String>()`,
-   which is two more allocations per line — 40 000 of them at twenty thousand
-   mappings, none of which the caller can be told anything about.
+   which is two more allocations per line.
+
+The last round's boot says the identity was a coincidence, and this section keeps
+the correction rather than the story. `build/scratch/allocfail2/squeeze.c` makes
+**20 000 `mmap` calls** and then reads `/proc/self/maps`: the read answered **626
+bytes** in every round ("maps round bytes: 626", then 675). Twenty thousand
+single-page `MAP_ANONYMOUS` calls merge, because `VmaTable::merge_at`
+(`src/mm/vma.rs`, and `map_anon_named`'s plain `vma_insert`) joins adjacent
+ranges of the same kind — so the process really had about nine mappings, not
+twenty thousand, and the maps body was never the 608 KiB `String`. **Where
+§8.0.5's 1245184-byte allocation came from is therefore still unnamed.** A probe
+that wants a wide `maps` body has to leave a page between the mappings so they
+cannot merge; that probe has not been written, and the machine-level `ENOMEM`
+answer below is consequently **not** measured end to end — only the decision is.
 
 **What changed** (all in `src/vfs/procfs.rs`):
 
