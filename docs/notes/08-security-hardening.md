@@ -1155,3 +1155,21 @@ version that prints each loop iteration's count so the failing index is known. A
 1.2 MB single allocation at that point is a `Vec` whose capacity doubled - the
 suspect is whatever collects descriptions for `fork`/`take_vmas`, not the table's
 `BTreeMap` (which grows in 920-byte nodes).
+
+**The index bisection did not reproduce it, so the instrument is wrong
+(2026-11-20).** The probe grew a `MAP INDEX:` line every thousand mappings and ran
+the same `noread` shape on the same image recipe: every index printed, `maps made:
+20000`, and **no** `allocation failed` at all - the 1.2 MB ask that stopped two
+previous boots did not happen this time. So the failure is state-dependent rather
+than index-dependent: it appears only when the heap happens to be arranged one way
+when the 20000th description is added (the resident children's timing and the slab's
+run layout both move that arrangement), and a count bisection cannot name it.
+
+The instrument that can is the allocator's own failure path: `KernelHeap::alloc`
+already knows the requested size when it answers null, so print - beside the size -
+the live heap figures (`heap_stats()`: live, cached, mapped) and the frames-free
+counter at that moment. A 1.2 MB ask under a 282 KB heap can only be a slab-run
+allocation for a new size class or a `MAX_LARGE` entry, and those two are
+distinguishable from those numbers. Until that prints, this item's machine-level
+answer is `ENOMEM`-or-nothing at the door and an unexplained stop on the mapping
+path that does not reproduce.
