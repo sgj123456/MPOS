@@ -1286,3 +1286,10 @@ Still named, and unchanged by this: `FdTable` is a flat `Vec`, so its *contiguit
 demand remains (a chunked table should serve 60 000 descriptors with no large ask at
 all); `brk`, the VMA-split path and `map_frames` still insert descriptions after
 admission; and §8.0.5's general remainder stands.
+
+**And the phase after it refuses truthfully (2026-11-20).** The same boot, with the
+probe taught to print why `pipe(2)` stopped: `PIPE ERRNO: 12` - `ENOMEM`. So after
+sixty thousand descriptors and twenty thousand mappings, the machine's answer to the
+next pipe is **Linux's answer**, and the machine keeps running. Nothing in this
+probe stops it any more: every resource it can steer either fits or is refused with
+the number Linux uses.
