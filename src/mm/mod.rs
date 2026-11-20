@@ -51,6 +51,38 @@ pub static PMM: Mutex<RefCell<Pmm>> = Mutex::new(RefCell::new(Pmm::empty()));
 #[global_allocator]
 static ALLOCATOR: heap::KernelHeap = heap::KernelHeap::empty();
 
+/// The end of the road for an allocation request that could not be served.
+///
+/// Rust calls this when a `GlobalAlloc::alloc` answered null and the caller had
+/// no way to be told - `handle_alloc_error`, whose default body panics and
+/// therefore ends the machine with `KERNEL PANIC: memory allocation of N bytes
+/// failed` (`docs/notes/` §8.0.2 is where that line was measured). The panic is
+/// not wrong about the *fact*; it is wrong about who should pay. This handler
+/// says the same thing in one line, through a door that does not allocate, and
+/// then stops the machine deliberately instead of unwinding a panic nobody can
+/// catch (`panic = "abort"`).
+///
+/// It does **not** try to end the process that asked, and
+/// [`crate::kernel_services`]'s impl is where that decision and its reasons
+/// live: the handler runs at whatever depth the failing allocation was made, and
+/// the task-exit paths need a task table that may be borrowed right where the
+/// failure happened.
+///
+/// This is the honesty half of the gap, not the fix. Making a request the
+/// *kernel* can refuse is what makes it survivable, and §8.0.5 names the rest:
+/// the user-facing growth paths answer `ENOMEM` where they can, and the ones
+/// that cannot still end the machine - but they now say why in one named line
+/// instead of a panic's.
+///
+/// `#[alloc_error_handler]` is a nightly-only library feature (hence
+/// `#![feature(alloc_error_handler)]` in `src/lib.rs`), and the host build has
+/// std's own handler and must not define a second one — hence the gate.
+#[cfg(target_os = "none")]
+#[alloc_error_handler]
+fn allocation_failed(layout: core::alloc::Layout) -> ! {
+    crate::hal::kernel::allocation_failed(layout.size(), layout.align())
+}
+
 // The per-BAR MMIO window allocator used to live here. It is the *machine's*
 // answer to `hal::Paging::map_mmio_window` - "a PCIe BAR has no fixed address,
 // so give it a fresh kernel-half mapping and remember where the next one goes"
@@ -377,6 +409,30 @@ pub fn large_table_full_line(size: usize, align: usize, cap: usize, into: &mut [
     n
 }
 
+/// The line the machine prints when an allocation request could not be served at
+/// all - the last words of `#[alloc_error_handler]`.
+///
+/// **Not allocating itself**: the handler runs *because* the allocator has
+/// nothing left, so a `format!` here would ask the failed allocator again. The
+/// shape is [`exhaustion_line`]'s, and it exists separately because the two say
+/// different things: `exhaustion_line` is the heap's own report that a request
+/// came back null, while this one is the end of the road - Rust's allocator
+/// contract gives the caller no channel to hear "no", so the machine is saying
+/// what the running task cannot be told (`docs/notes/` §8.0.5).
+///
+/// Pure text, so it lives on the host side and is tested there beside the other
+/// three.
+pub fn allocation_failed_line(size: usize, align: usize, into: &mut [u8]) -> usize {
+    let (n, _) = Line::new(into)
+        .text(b"mpos: allocation failed: ")
+        .dec(size)
+        .text(b" bytes aligned ")
+        .dec(align)
+        .text(b" (the machine stops here; docs/notes/ 8.0.5)\n")
+        .finish();
+    n
+}
+
 /// The line for a request the frame allocator could not back.
 pub fn no_frames_line(order: usize, size: usize, into: &mut [u8]) -> usize {
     let (n, _) = Line::new(into)
@@ -391,7 +447,7 @@ pub fn no_frames_line(order: usize, size: usize, into: &mut [u8]) -> usize {
 
 #[cfg(test)]
 mod exhaustion_tests {
-    use super::{exhaustion_line, large_table_full_line, no_frames_line};
+    use super::{allocation_failed_line, exhaustion_line, large_table_full_line, no_frames_line};
 
     /// The death line names the request and never allocates: a heap that has
     /// nothing left may not grow a string to say so.
@@ -446,6 +502,24 @@ mod exhaustion_tests {
         assert_eq!(
             &buf[..n],
             b"heap: no frames left for order 3 (32768 bytes requested)\n"
+        );
+    }
+
+    /// The allocator's last words name the request that could not be served, in
+    /// the same buffer-and-no-allocator shape as the heap's own refusals.
+    ///
+    /// This line is the end of the road rather than a refusal: Rust's allocator
+    /// contract gives a caller no channel to hear "no", so the handler that
+    /// reaches this line has to end something. What it must *not* do is ask the
+    /// failed allocator for a string to say so.
+    #[test]
+    fn the_alloc_error_handlers_line_names_the_request() {
+        let mut buf = [0u8; 128];
+        let n = allocation_failed_line(3072, 8, &mut buf);
+        assert_eq!(
+            &buf[..n],
+            b"mpos: allocation failed: 3072 bytes aligned 8 (the machine stops here; \
+              docs/notes/ 8.0.5)\n"
         );
     }
 

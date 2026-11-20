@@ -72,6 +72,16 @@
 //! build does not compile *yet*, not one it compiles differently.
 
 #![no_std]
+// The one nightly library feature this crate needs: the door a `no_std` program
+// gets to answer an allocation that could not be served (`docs/notes/` §8.0.5).
+// Without it Rust's default `handle_alloc_error` ends the machine with
+// `KERNEL PANIC: memory allocation of N bytes failed`, which names the fact and
+// says nothing about what the machine was doing when it hit it.
+//
+// Gated on the machine target because the handler it enables is: the host build
+// links std, which brings its own, and a feature no arm uses is `unused_features`
+// - a lint the tree has never carried, so the ratchet would (rightly) open on it.
+#![cfg_attr(target_os = "none", feature(alloc_error_handler))]
 // The one crate-level nightly feature this kernel used to need,
 // `feature(abi_x86_interrupt)`, went with the code that needed it: every
 // `extern "x86-interrupt"` handler is an IDT entry, and the IDT is

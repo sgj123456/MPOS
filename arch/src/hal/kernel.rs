@@ -295,6 +295,21 @@ pub trait Kernel: Sync {
     /// task over.
     fn out_of_memory(&self) -> !;
 
+    /// A request could not be served by the machine's own global allocator, and
+    /// Rust's allocator contract gives the caller no channel to be told so:
+    /// this never returns.
+    ///
+    /// Its own door rather than [`out_of_memory`](Self::out_of_memory)'s because
+    /// the two are reached from different places and can afford different work.
+    /// `out_of_memory` runs on a fault the machine refused, in a plain task
+    /// context, and may allocate the line it prints; this one runs **inside the
+    /// allocator's failure path**, so nothing here may allocate, and the answer
+    /// depends on state only the kernel can read: with a task running and the
+    /// task table not borrowed, end that thread group the way Linux's OOM killer
+    /// does; otherwise there is no process to lose and the honest answer is a
+    /// named stop (`docs/notes/` §8.0.5).
+    fn allocation_failed(&self, size: usize, align: usize) -> !;
+
     /// Let the scheduler take the CPU at the end of an interrupt.
     fn preempt(&self);
 
@@ -624,6 +639,13 @@ pub fn die_of_fatal_signal(sig: u8) -> ! {
 #[inline]
 pub fn out_of_memory() -> ! {
     registered().out_of_memory()
+}
+
+/// A request the global allocator could not serve. See
+/// [`Kernel::allocation_failed`].
+#[inline]
+pub fn allocation_failed(size: usize, align: usize) -> ! {
+    registered().allocation_failed(size, align)
 }
 
 /// Let the scheduler take the CPU. See [`Kernel::preempt`].

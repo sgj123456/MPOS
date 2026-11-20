@@ -268,6 +268,43 @@ impl Kernel for Services {
         sched::out_of_memory()
     }
 
+    fn allocation_failed(&self, size: usize, align: usize) -> ! {
+        // **One** line, built without the allocator, because the allocator is
+        // what just failed (`docs/notes/` §8.0.5). `note_exhausted` in
+        // `mm::heap` may already have spoken about the heap's own refusal; this
+        // says the thing the caller cannot be told - Rust's allocator contract
+        // has no channel for "no", so the machine has to do something, and what
+        // it does is stop and say so.
+        let mut line = [0u8; 128];
+        let n = mm::allocation_failed_line(size, align, &mut line);
+        console::write_bytes(&line[..n]);
+
+        // **Why this does not try to end a process**, which is the first thing
+        // anyone asks of an out-of-memory handler here:
+        //
+        // The handler runs at whatever depth the failing allocation was made -
+        // inside a `with_table` borrow, inside a filesystem's own borrow, inside
+        // the scheduler, inside an interrupt that took a lock a preempted task
+        // holds. Ending a task needs the task table, and `schedule` refuses to
+        // switch inside a live `&mut Table` *by design* (`docs/notes/` §6.181,
+        // the fault that resolved its own page inside a borrow) - so the kill
+        // shape would turn this death into a second, different panic on a table
+        // that is already borrowed, or into a deadline the machine cannot meet.
+        //
+        // The shape that *does* kill a process is right next door and is not
+        // this one: a fault the machine cannot get a frame for reaches
+        // `out_of_memory` from the fault path, where the context is known and
+        // the address space about to be released is what pays for the exit
+        // (§8.0.1). This handler cannot know that context, so it does the one
+        // thing that is always safe: say what failed, and stop.
+        //
+        // The real fix for the gap this leaves is not in this function. It is
+        // making the user-facing growth paths answer `ENOMEM` instead of asking
+        // the infallible allocator - fallible collections end to end, which
+        // §8.0.5 names as the remainder.
+        crate::hal::halt()
+    }
+
     fn preempt(&self) {
         sched::preempt()
     }
