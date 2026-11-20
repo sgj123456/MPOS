@@ -4264,3 +4264,8 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   in a guest report: `wchan` (the park site) and `/proc/<pid>/syscall` (the parked call and its
   arguments). The backtrace itself is a named gap: it needs a frame-pointer walk this kernel does
   not keep (`docs/notes/` appendix-status-board, R.Remaining).
+
+- [x] **the VMA table's ceiling is survivable, measured** — 65 000 kept-apart mappings on a 1 GiB
+  guest (`bbox`: `maps made: 65000`, machine alive, no allocation-failed line). `map_frames` and
+  `vma_insert` still insert after admission into a `BTreeMap` that has no fallible growth, but the
+  count ceiling bounds the bytes: the rewrite is a project, not a defect (`docs/notes/` §8.0.7).

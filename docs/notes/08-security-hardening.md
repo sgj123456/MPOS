@@ -1405,6 +1405,18 @@ M`, item 325), which names the doubling step exactly; and the size itself is an
 arithmetic identity - `capacity × element size` - so `2097152` speaks: 262 144
 pointers, or 2 MiB of something.
 
+**Measured after this rule was written: the VMA table's ceiling is survivable.**
+The next candidate was the mapping table's own descriptions - `map_frames` and
+`Mm::vma_insert` insert a `Vma` into a `BTreeMap` inside the critical section,
+after admission, and a `BTreeMap` has no fallible growth. A 1 GiB guest that mapped
+up to the ceiling - 65 000 mappings, kept apart by alternating protections so the
+table cannot merge them, the ceiling itself `/proc/sys/vm/max_map_count` = 65 530 -
+answered `maps made: 65000` and `=== squeeze done, machine still alive ===` with no
+allocation-failed line. So the count ceiling bounds the bytes well enough at this
+size, and the VMA-side rewrite is a project rather than a defect to repair: what the
+measurement removes is the reason to do it *now*. The rule still stands for a
+collection whose length has no ceiling behind it.
+
 What is left of §8.0's original item is the general refactor: every other
 program-steerable collection in the kernel should get the same treatment where a
 program can reach it, and `brk`, `vma_lift_range`'s split-and-reinsert and
