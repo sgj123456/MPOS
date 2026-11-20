@@ -1102,6 +1102,48 @@ pub fn move_eager_ranges(start: usize, len: usize, delta: isize) {
 
 /// The address space of the process `pid`, for `/proc/<pid>/maps`. `None` when
 /// nothing answers to the pid, which is `ENOENT` from the read.
+/// What `/proc/<pid>/maps` needs to know besides the table itself, and the
+/// table walked rather than copied.
+pub struct MapFactsMeta {
+    pub eager: alloc::vec::Vec<crate::mm::vma::MappedRange>,
+    pub heap: Option<(usize, usize)>,
+    pub exited: bool,
+}
+
+/// The parts of [`map_facts`] that are not the VMA table, with the table left
+/// where it is. A reader that only formats lines calls this and then
+/// [`each_vma`]: the table is never copied, so a process with twenty thousand
+/// mappings cannot make the machine clone a `BTreeMap` it cannot serve
+/// (`docs/notes/` §8.0.6).
+pub fn map_facts_meta(pid: usize) -> Option<MapFactsMeta> {
+    with_table(|t| {
+        let task = t.tasks.get(pid)?.as_ref()?;
+        if !task.user {
+            return None;
+        }
+        let heap = (task.brk_pages > 0).then(|| {
+            let start = task.brk_base;
+            (start, start + task.brk_pages * pframe::PAGE_SIZE)
+        });
+        Some(MapFactsMeta {
+            eager: task.mm.eager_ranges(),
+            heap,
+            exited: task.exited,
+        })
+    })
+}
+
+/// Walk `pid`'s address space, and answer how many VMAs there are.
+pub fn each_vma(pid: usize, f: &mut dyn FnMut(&crate::mm::vma::Vma)) -> Option<usize> {
+    with_table(|t| {
+        let task = t.tasks.get(pid)?.as_ref()?;
+        if !task.user {
+            return None;
+        }
+        Some(task.mm.vma_for_each(f))
+    })
+}
+
 pub fn map_facts(pid: usize) -> Option<MapFacts> {
     with_table(|t| {
         let task = t.tasks.get(pid)?.as_ref()?;

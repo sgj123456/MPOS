@@ -978,3 +978,12 @@ change does **not** do is make the heap survivable in general — §8.0.5's hand
 is still what a `Vec` growth that fails leads to. The rule this section adds is
 the one a future file of this shape must follow: a body whose length a program
 steers joins `LargeGenerator`, it does not grow a `String` and hope.
+
+**The clone is gone, and the step it cost (2026-11-20).** `Mm::vma_for_each`
+(`src/sched/runtime/child_mm.rs`) walks the table under its own lock and hands the
+reader each VMA; `sched::map_facts_meta` answers `eager`/`heap`/`exited` without a
+table copy; `mapping_lines` reserves from a counting walk and then fills from a
+second one. The named probe that used to stop the machine at `2490368` bytes now
+stops at **`1245184`** - one doubling step lower, which is the table clone's step
+gone. It still stops, so the next cost remains: the per-line name `String`, which
+is the piece named above and still not built.
