@@ -1433,9 +1433,11 @@ a desktop terminal died of `SIGSEGV` under Ctrl+C, and the only trace anywhere w
 shell's `Segmentation fault (core dumped)` — no line, no thread, no signal, so the report
 could not be read back.
 
-The line is one stack-buffered sentence, `mpos: <comm>[<tid>] died of signal <N>`, with
-`, ending group <tgid>` when the dying thread is not the group leader (the whole group
-dies, so a reader looking for the process needs the leader's number). The name is the
+The line is one stack-buffered sentence, `mpos: <comm>[<pid>] died of signal <N>`, with
+`, ending group <leader pid>` when the dying thread is not the group leader (the whole group
+dies, so a reader looking for the process needs the leader's number). The number is the pid,
+not the task-table slot: the fault line beside it names the pid, and two numbers for one death
+cannot be matched up (`sched::pid_number_of`).. The name is the
 `PR_SET_NAME` bytes when set, and the image's basename otherwise — the same fallback
 `/proc/<pid>/status` takes. It must not allocate, so it is `mm::Line` over a 128-byte
 buffer, printed through the `hal::kernel` seam (`Kernel::signal_death`) because `sched`
