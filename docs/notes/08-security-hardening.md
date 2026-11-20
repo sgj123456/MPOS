@@ -1130,3 +1130,28 @@ The next probe is a bisection, not a bigger squeeze: run with the mapping loop o
 (no maps read) to see whether the 1.2 MB site belongs to the read at all, then with
 the read but no names, then with names. The `MMAP ERRNO` line the door should print
 never appeared, so the door's `-ENOMEM` still has no machine-level reading either.
+
+**Bisected: the stop is on the mapping path, not on the read (2026-11-20).** The
+probe grew a `noread` switch that keeps the 20 000 mappings and the resident
+children but never opens `maps`. Same named loader, same 1 GiB:
+
+```
+=== NOREAD START ===
+maps made: 20000
+mpos: allocation failed: 1245184 bytes aligned 8 (the machine stops here; docs/notes/ 8.0.5)
+```
+
+So the read path is exonerated - the `Body` render is fallible and this failure
+happens with no read at all - and the 1.2 MB allocation belongs to the **mapping**
+path, after the 20 000th description and before the probe's next line. That is the
+VMA-table side, which is exactly where the door's reservation and the table's own
+growth live; `MMAP ERRNO` was not printed, so the door's `-ENOMEM` still has no
+reading and the failing site is not the door's probe either (the probe is 1024
+bytes, and it would have answered `ENOMEM` before any 1.2 MB ask).
+
+The next bisection is therefore on the mapping loop itself: fewer descriptors
+(1 000 / 5 000 / 10 000) to find the step where the 1.2 MB ask appears, and a
+version that prints each loop iteration's count so the failing index is known. A
+1.2 MB single allocation at that point is a `Vec` whose capacity doubled - the
+suspect is whatever collects descriptions for `fork`/`take_vmas`, not the table's
+`BTreeMap` (which grows in 920-byte nodes).
