@@ -922,6 +922,16 @@ covers the `SmapsLine` table, not the two plain-`push` allocations still under i
 holds. So the next fallible step is those, and this paragraph is the measurement
 that says so rather than a guess about which one costs the most.
 
+**Why the next step is not a `try_reserve`.** The obvious fix - reserve the
+snapshot too - does not apply: `Mm::vma_snapshot()` (`src/sched/runtime/child_mm.rs:2491`)
+answers a **`VmaTable`**, a `BTreeMap<usize, Vma>` clone (`src/mm/vma.rs:775`), and a
+`BTreeMap` has no `try_reserve` and no fallible growth - every node it allocates
+goes through the same `#[global_allocator]`. So the shape that works is not "clone
+then reserve" but "do not clone": render the lines while walking the table under
+the lock it is already read through, into a `Body` whose every append is fallible.
+That changes what a reader holds (no whole-table copy at all), which is why it is
+its own piece of work rather than a line.
+
 
 
 **What changed** (all in `src/vfs/procfs.rs`):
