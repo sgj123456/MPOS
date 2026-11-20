@@ -4213,6 +4213,9 @@ honesty half, not the fix.
   `smaps`, `numa_maps`, `smaps_rollup` were wired to it and their old `Option<String>` constructors
   deleted. Pins: `a_body_the_machine_cannot_afford_is_refused_not_truncated`,
   `a_generated_file_carries_its_body_generators_refusal_to_the_reader` — removing the budget check and
-  the `large` arm reddens exactly those two (834 pass / 2 fail). The arithmetic that found it: 1245184 =
-  622592 × 2 = a `String` doubling from 608 KiB ≈ 20 000 `maps` lines × 70 bytes. **Still open**: the heap
-  is not survivable in general — the rest of §8.0.5's remainder stands.
+  the `large` arm reddens exactly those two (834 pass / 2 fail). **Corrected the same round**: the
+  arithmetic that pointed here (1245184 = 622592 × 2 = a `String` from 608 KiB ≈ 20 000 `maps` lines) does
+  **not** identify the allocation — a probe making 20 000 adjacent `MAP_ANONYMOUS` calls reads a **626-byte**
+  `maps`, because adjacent ranges merge, so §8.0.5's 1 245 184-byte request is still unnamed. The fallible
+  body is real work on a real shape; the machine-level `ENOMEM` answer is not yet measured end to end.
+  **Still open**: the heap is not survivable in general — the rest of §8.0.5's remainder stands.
