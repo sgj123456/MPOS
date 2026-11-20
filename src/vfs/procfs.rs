@@ -3920,10 +3920,10 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> VfsResult<String> {
 /// no object left to name - the mapping gets the file's name and zeroes for the
 /// two columns, and `docs/notes/` §7.4 records the gap.
 #[cfg(target_os = "none")]
-fn mapping_lines(pid: usize) -> Option<Vec<SmapsLine>> {
+fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     use crate::mm::vma::{Vma, VmaKind};
 
-    let facts = crate::sched::map_facts(pid)?;
+    let facts = crate::sched::map_facts(pid).ok_or(VfsError::NoEntry)?;
     // A zombie's address space is gone, and every file that describes it reads
     // nothing rather than describing a memory the process no longer has:
     // measured, Linux's `maps` and `smaps` open a zombie successfully and read
@@ -3931,7 +3931,7 @@ fn mapping_lines(pid: usize) -> Option<Vec<SmapsLine>> {
     // lived, 0 once it exited), and `cmdline` the same. `maps` is not `ENOENT`
     // there: the process still exists, it is the memory that does not.
     if facts.exited {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
 
     // `[heap]` is a reporting convention rather than a mapping's own name, so
@@ -3943,6 +3943,15 @@ fn mapping_lines(pid: usize) -> Option<Vec<SmapsLine>> {
     };
 
     let mut lines: Vec<SmapsLine> = Vec::new();
+    // The table's length is the process's mapping count, which the process
+    // steers: 20 000 kept-apart mappings make a body near 1.4 MB, and a heap
+    // whose next doubling step is 2.4 MB cannot serve it (measured,
+    // `docs/notes/` §8.0.6, `build/scratch/allocfail2/squeeze.c`). Asking for
+    // the whole count up front turns that into one refusal the reader can act
+    // on, instead of a `Vec` that doubles until the allocator ends the machine.
+    lines
+        .try_reserve(facts.vmas.len() + facts.eager.len())
+        .map_err(|_| VfsError::NoMemory)?;
     for vma in facts.vmas.iter() {
         let (offset, dev, inode, shared) = match &vma.kind {
             VmaKind::Anon => (0, (0, 0), 0, false),
@@ -4024,13 +4033,13 @@ fn mapping_lines(pid: usize) -> Option<Vec<SmapsLine>> {
     }
 
     lines.sort_by_key(|line| (line.map.start, line.map.end));
-    Some(lines)
+    Ok(lines)
 }
 
 /// `/proc/<pid>/maps`: every range of the address space, one line each.
 #[cfg(target_os = "none")]
 fn maps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
-    let lines = mapping_lines(pid).ok_or(VfsError::NoEntry)?;
+    let lines = mapping_lines(pid)?;
     Ok(format_map_lines(lines.iter().map(|line| &line.map))?.into_bytes())
 }
 
@@ -4052,17 +4061,17 @@ fn maps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
 /// Counting is one page-table walk per mapped page, which is why `maps` does not
 /// do it: `numa_maps` and the two `smaps` spellings are the only callers.
 #[cfg(target_os = "none")]
-fn resident_lines(pid: usize) -> Option<Vec<SmapsLine>> {
+fn resident_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     let mut lines = mapping_lines(pid)?;
     for line in lines.iter_mut() {
         line.rss_pages = crate::sched::resident_pages(pid, line.map.start, line.map.end);
     }
-    Some(lines)
+    Ok(lines)
 }
 
 #[cfg(target_os = "none")]
 fn smaps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
-    let lines = resident_lines(pid).ok_or(VfsError::NoEntry)?;
+    let lines = resident_lines(pid)?;
     Ok(format_smaps(&lines)?.into_bytes())
 }
 
@@ -4071,7 +4080,7 @@ fn smaps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
 /// [`format_numa_maps`] for what is and is not Linux's.
 #[cfg(target_os = "none")]
 fn numa_maps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
-    let lines = resident_lines(pid).ok_or(VfsError::NoEntry)?;
+    let lines = resident_lines(pid)?;
     Ok(format_numa_maps(&lines)?.into_bytes())
 }
 
@@ -4079,7 +4088,7 @@ fn numa_maps_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
 /// reader that wants the total and not the walk. See [`format_smaps_rollup`].
 #[cfg(target_os = "none")]
 fn smaps_rollup_of(pid: usize) -> VfsResult<alloc::vec::Vec<u8>> {
-    let lines = resident_lines(pid).ok_or(VfsError::NoEntry)?;
+    let lines = resident_lines(pid)?;
     Ok(format_smaps_rollup(&lines)?.into_bytes())
 }
 
