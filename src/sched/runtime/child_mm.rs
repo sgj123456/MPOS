@@ -2062,6 +2062,7 @@ fn note_stack_refusal(
         "mpos: stack fault refused addr={addr:#x} page={page:#x} pid={pid} tgid={tgid} comm={comm} leader={} top={top:#x} floor={floor:#x} limit={limit:#x} why={why}\n",
         pid == tgid
     ));
+    crate::sched::trail_print();
 }
 
 pub fn resolve_stack_growth(addr: usize) -> bool {
