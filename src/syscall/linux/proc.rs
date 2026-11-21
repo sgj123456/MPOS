@@ -283,6 +283,22 @@ pub(super) fn deliver_signal(regs_ptr: *mut (), nr: u64, ret: isize) -> bool {
         return false;
     };
     let action = crate::sched::current_disposition(sig);
+    // What the program was doing when the signal found it, and what the kernel
+    // will hand back for that call. A crash that reproduces on this kernel and
+    // not on Linux is a difference in *this* answer: the interrupted call's
+    // number and return value decide which of the program's paths the handler
+    // returns into. Bounded and only for a handler, so a healthy boot is silent.
+    #[cfg(target_os = "none")]
+    {
+        static TOLD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        if action.is_handler() && TOLD.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: interrupted sig={sig} nr={nr} ret={ret} flags={:#x} restart={}\n",
+                action.flags,
+                abi::restartable(nr) && action.flags & crate::sched::signal::SA_RESTART != 0
+            ));
+        }
+    }
     if action.is_ignore() {
         return false;
     }
