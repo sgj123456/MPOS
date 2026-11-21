@@ -257,6 +257,38 @@ with **one** `syscall(SYS_write)`, so a short write on the serial console turned
 it is an address — the words read at the true `sp` were valid, which is why the
 dump looked right while the number printed wrong.
 
+**The crash needs no signal at all, and the recursion is unbounded.** Two
+measurements taken after the sections above shrank the question further:
+
+* Run the *plain exit path*: `timeout 20 alacritty -e /bin/true` on the guest's
+  own compositor. The child exits by itself, nothing sends a signal, and the
+  app still dies — `EXIT-TEST1 rc=139`, `segfault at 3f5d7ff0 ip …[1e0079]
+  error 6`, `died of signal 11`. So `SIGINT` was never the cause; it only made
+  the moment repeatable. What recurses is the **teardown after the child
+  exits**.
+* Raise the stack ceiling and ask again. With the kernel's cap lifted and
+  `ulimit -s 262144` (256 MiB), the same run still dies — `segfault at
+  2f972ff8 ip …[1e004b]`, `sp 2f973000` — i.e. it descended the **whole 256
+  MiB** and then faulted below it. A finite-but-deep structure would have
+  finished somewhere; this one follows whatever stack it is given, so the drop
+  chain is a cycle (the 2/8/32 MiB readings said the same at smaller sizes).
+
+**What the last calls say.** The kernel trail filters by tid and printed the
+dying thread's final six returns for that run: `poll` → `1`, `read` → `23`,
+`read` → `-11` (`EAGAIN`), `poll` → `-4` (`EINTR`), `rt_sigaction` → `0`,
+`rt_sigreturn` → the app's text. On real Linux the same program's teardown is a
+long `munmap` storm (65536-byte blocks down to 4096) ending in `exit_group(0)`,
+and an `int3` at the drop glue's own `.eh_frame` entry never fired there — the
+Linux run does not execute that destructor at all. The guest enters it, and the
+first thing it does is re-enter itself.
+
+**Recycled memory is not the leak it looks like.** The obvious corruption
+source — a frame handed back to a program without being scrubbed, so a fresh
+object starts life holding the previous owner's pointers — was measured and is
+absent: a probe maps 8 MiB, fills it with `0xaa`, unmaps, and repeats four
+times (and three more after a forked child fills and exits); every mapping
+reads `first=0 dirty=0`. A fresh anonymous page is zero here as it is on Linux.
+
 **State of the tree after this section:** the syscall `trail` (256 entries,
 run-length folded, printed once per crash to `die_of_fatal_signal`) is **kept**
 as a bounded, allocation-free instrument because the next reading needs it;
