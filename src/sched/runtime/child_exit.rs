@@ -2177,7 +2177,16 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
         // The main stack belongs to the process, and so does where it ends: a
         // thread that grew one of its own pages past that bound would be growth
         // the leader's layout never reserved room for.
-        let stack_top = parent.stack_top;
+        // A thread's stack is the one the caller handed `clone`, not the one
+        // this task's parent is running on. Inheriting the parent's top made
+        // the books describe somebody else's stack: `resolve_stack_growth`
+        // reads `stack_top` per task, so a worker thread's fault on its own
+        // stack (`0x7e…`) compared against the group's main-stack top (`0x3f…`)
+        // and took the `addr >= stack_top` exit every time - a refusal decided
+        // on numbers that were never about the faulting stack. Linux does not
+        // grow a thread's stack either, so the answer stays SIGSEGV; what
+        // changes is that the answer is now reasoned from the right map.
+        let stack_top = request.child_stack;
         let exe = parent.exe.clone();
         let argv = alloc::sync::Arc::clone(&parent.argv);
         let env = alloc::sync::Arc::clone(&parent.env);
