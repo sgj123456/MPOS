@@ -222,17 +222,40 @@ last calls are a `munmap` storm (`65536 ×12, 32768 ×4, 16384 ×6, 12288 ×2,
 and recurses without a single syscall, so the object it keeps dropping is
 already destroyed or cyclic before the shutdown walks its structure.
 
-**The one measurement that still separates the two runs is the settled shape.**
-The same binary, from the image's own library closure: on the host it idles with
-**38 threads and 420 mappings**, its CPU frozen (`36` ticks, unchanged over 5 s),
-and exits 0 on SIGINT; in the guest it idles with **3 threads and 238 mappings**
-at ≈0.6 % CPU and dies in the recursion. Same libraries, same signal, same 8 MiB
-`RLIMIT_STACK` — so the app settles into a different shape here, which is not by
-itself a defect but is the measurement the next reading has to explain. The next
-instrument pokes an `int3` at `base + 0x1e0047` and counts the hits on both
-machines (the guest tracer can write it; a host run needs `setarch -R` and an
-absolute breakpoint, because Yama's `ptrace_scope` blocks a sibling `gdb`
-attach), which names the recursion's depth and the object under it.
+**The settled shape is the CPU count, not a missing initialisation.** The same
+binary, from the image's own library closure, idles on the host with **38 threads
+and 420 mappings** (`36` ticks, unchanged over 5 s, `SIGINT` → exit 0) and in the
+guest with **3 threads and 238 mappings** at ≈0.6 % CPU before it dies. The host
+has **16** CPUs and `assets/configs/machine.toml:45` gives the guest **1**; the
+extra thirty-odd host threads are mesa/LLVM worker pools that scale with the CPU
+count, while the guest's own trace shows the app creating exactly the threads it
+asks for (two `clone` successes, `PTRACE_SYSCALL`-visible, `ret=0`). So the
+thread count is a consequence of the machine's size and not the divergence.
+
+**The stack-consuming code keeps re-entering one function.** A deep-frame dump at
+the `SIGSEGV` stop — 256 words read through `PTRACE_PEEKDATA` by the tracer, which
+is the only process that can read the tracee's stack without the kernel changing —
+shows the stack floor filled with a **0x50-byte record repeated every 80 bytes**,
+26 times in 2 KiB and byte-identical: four pointers (`0x7e56fc6d7250`,
+`0x7d8a97e9d300`, `0x7e56fc7efe90`, `0x7e56fc81b750`), the constant `2`, a code
+pointer `base + 0x1e01a9` **inside the same drop-glue FDE** (`0x1df331..
+0x1e0a69`) and two stack pointers. The control is the same instrument's first
+dump, at the `SIGINT` stop (`sp=0x3fa7e140`, the event loop): no repeated record —
+the most common value there appears five times — so the repetition is the
+recursion's own shape, not the dump's. Two readings fit it, and the next
+instrument separates them: if `base + 0x1e01a9` is executed once per level, the
+recursion's frame is 80 bytes and the difference from Linux is in the data; if it
+is never executed, the stack is being filled with identical 80-byte records and
+the destructor is a symptom, not the cause. An `int3` at that address counted with
+each hit's `rsp` decides it — `rsp`s 0x50 apart are frames, a `rsp` that does not
+move is data — and the tracer can write it in the guest and on the host alike,
+which is what makes this an A/B rather than another hypothesis.
+
+An instrument lesson from the same run: `puthex` in the tracer writes its line
+with **one** `syscall(SYS_write)`, so a short write on the serial console turned
+`0x3f288000` into `0x3f2880`. A digit-count mismatch is an instrument bug before
+it is an address — the words read at the true `sp` were valid, which is why the
+dump looked right while the number printed wrong.
 
 **State of the tree after this section:** the syscall `trail` (256 entries,
 run-length folded, printed once per crash to `die_of_fatal_signal`) is **kept**
