@@ -434,9 +434,10 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
         static TTRAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
         if TTRAP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
             crate::hal::kernel::print_line(format_args!(
-                "mpos: trap sig={sig} task={} handler={} sp={:#x}\n",
+                "mpos: trap sig={sig} task={} handler={} rip={:#x} sp={:#x}\n",
                 crate::sched::current().0,
                 crate::sched::current_disposition(sig).is_handler(),
+                unsafe { crate::hal::user_ip(frame as *mut ()) } as usize,
                 unsafe { crate::hal::trap_sp(frame as *mut ()) }
             ));
         }
