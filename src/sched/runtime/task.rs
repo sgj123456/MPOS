@@ -4983,3 +4983,35 @@ pub(crate) fn scheduler_loop() {
         }
     }
 }
+
+/// The last syscalls recorded, newest last: a diagnostic ring, one static.
+#[cfg(target_os = "none")]
+static TRAIL_RING: critical_section::Mutex<core::cell::RefCell<([u64; 16], usize)>> =
+    critical_section::Mutex::new(core::cell::RefCell::new(([0; 16], 0)));
+
+/// Record one syscall's number and answer.
+#[cfg(target_os = "none")]
+pub fn trail_record(nr: u64, ret: isize) {
+    critical_section::with(|cs| {
+        let mut ring = TRAIL_RING.borrow(cs).borrow_mut();
+        let at = ring.1 % 16;
+        ring.0[at] = (nr << 32) | (ret as u32 as u64);
+        ring.1 = ring.1.wrapping_add(1);
+    });
+}
+
+/// Print the ring, oldest first.
+#[cfg(target_os = "none")]
+pub fn trail_print() {
+    let entries = critical_section::with(|cs| *TRAIL_RING.borrow(cs).borrow());
+    for word in entries.0 {
+        if word == 0 {
+            continue;
+        }
+        crate::hal::kernel::print_line(format_args!(
+            "mpos: trail nr={} ret={}\n",
+            word >> 32,
+            (word as u32 as i32)
+        ));
+    }
+}
