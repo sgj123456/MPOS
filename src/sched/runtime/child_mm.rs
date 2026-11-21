@@ -2037,34 +2037,6 @@ pub(crate) fn charge_thread_minor_fault(t: &Table, id: TaskId) {
 /// stack has grown so far, which every program draws afresh at `exec`. A growth
 /// check against the old constant would hand a process pages above the stack it
 /// was given, in a region its own page tables say nothing about.
-/// Say, once per refusal and bounded, what a refused stack-growth fault was
-/// decided on. A growing stack legitimately faults here many times, so the
-/// lines are printed only where the answer is **no** - and only a few, because
-/// a program that decides to die repeats the same refusal for ever.
-#[cfg(target_os = "none")]
-#[allow(clippy::too_many_arguments)] // one argument per fact the refusal was decided on: pid, tgid, comm, addr, page, top, floor, limit, why
-fn note_stack_refusal(
-    pid: usize,
-    tgid: usize,
-    comm: &str,
-    addr: usize,
-    page: usize,
-    top: usize,
-    floor: usize,
-    limit: usize,
-    why: &str,
-) {
-    static SPOKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    if SPOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
-        return;
-    }
-    crate::hal::kernel::print_line(format_args!(
-        "mpos: stack fault refused addr={addr:#x} page={page:#x} pid={pid} tgid={tgid} comm={comm} leader={} top={top:#x} floor={floor:#x} limit={limit:#x} why={why}\n",
-        pid == tgid
-    ));
-    crate::sched::trail_print();
-}
-
 pub fn resolve_stack_growth(addr: usize) -> bool {
     let page = addr & !(PAGE_SIZE - 1);
     with_table(|t| {
@@ -2081,20 +2053,7 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             .mm
             .stack_floor()
             .unwrap_or(stack_top.saturating_sub(USER_STACK_PAGES * PAGE_SIZE));
-        // The line's subject has to be the process a reader can name, and the
-        // numbers a slot happens to have are not it: `pid_number_of` takes the
-        // table again, so the namespace is asked directly, here, under the
-        // borrow we are already inside.
-        let namespace = t.task(t.current).pid_ns.clone();
-        let pid = namespace.number_of(id.0).unwrap_or(id.0 as u32) as usize;
         let tgid_id = t.task(id).tgid;
-        let tgid = namespace.number_of(tgid_id.0).unwrap_or(tgid_id.0 as u32) as usize;
-        // The name lives in the shared `mm`, so this is the **group's** name - a
-        // worker thread answers its process's, because that is the only one this
-        // kernel keeps (a per-task `PR_SET_NAME` is a named gap, §8.0.11).
-        let name = t.task(id).mm.comm_name_bytes();
-        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let comm = core::str::from_utf8(&name[..end]).unwrap_or("?");
         // A thread's stack is a fixed mapping, and Linux does not grow it: a
         // fault below one is the thread's own SIGSEGV. Growing it here would be
         // worse than wrong - `stack_floor` is the *group's* book, so a grown
@@ -2102,31 +2061,9 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // growth is judged against, and the next ordinary main-stack push would
         // be refused because a thread's address had become the floor.
         if tgid_id != id {
-            note_stack_refusal(
-                pid,
-                tgid,
-                comm,
-                addr,
-                page,
-                stack_top,
-                floor,
-                stack_max,
-                "thread-stack",
-            );
             return false;
         }
         if addr >= stack_top {
-            note_stack_refusal(
-                pid,
-                tgid,
-                comm,
-                addr,
-                page,
-                stack_top,
-                floor,
-                stack_max,
-                "addr-above-top",
-            );
             return false;
         }
         // The books say the stack has descended to its limit. Whether that is
@@ -2134,23 +2071,6 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // stack that really grew 8 MiB down has a VMA of that size, and one
         // whose VMA ends far above `floor` has a `top` that never described it.
         if page < stack_top - stack_max {
-            let (ranges, count) = t.task(id).mm.stack_ranges();
-            crate::hal::kernel::print_line(format_args!(
-                "mpos: stack eager pid={pid} top={stack_top:#x} floor={floor:#x} n={count} \
-                 first={:#x}..{:#x} second={:#x}..{:#x}\n",
-                ranges[0].0, ranges[0].1, ranges[1].0, ranges[1].1
-            ));
-            note_stack_refusal(
-                pid,
-                tgid,
-                comm,
-                addr,
-                page,
-                stack_top,
-                floor,
-                stack_max,
-                "below-limit",
-            );
             return false;
         }
         // The stack's own low-water mark: where growth has reached so far,
@@ -2158,17 +2078,6 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // fault within SLACK below it is another push; one further down is a
         // wild pointer and stays the process's own fault to bear.
         if page < floor.saturating_sub(STACK_GROWTH_SLACK) {
-            note_stack_refusal(
-                pid,
-                tgid,
-                comm,
-                addr,
-                page,
-                stack_top,
-                floor,
-                stack_max,
-                "below-slack",
-            );
             return false;
         }
         // A sealed stack does not grow: `mseal` promises the range cannot be
@@ -2176,9 +2085,6 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // fault with `SIGSEGV`. (`false` here is the same answer - the fault
         // has no resolver and the program is killed.)
         if t.task(id).mm.eager_sealed_within(page, stack_top) {
-            note_stack_refusal(
-                pid, tgid, comm, addr, page, stack_top, floor, stack_max, "sealed",
-            );
             return false;
         }
         // The group's space, for the same reason a copy-on-write fault looks
@@ -2198,9 +2104,6 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             };
             let Some(frame) = mm::alloc_frames(0) else {
                 #[cfg(target_os = "none")]
-                note_stack_refusal(
-                    pid, tgid, comm, addr, page, stack_top, floor, stack_max, "no-frame",
-                );
                 return false;
             };
             // A stack page nobody has written reads as zeros. It is a hole in the
@@ -2236,32 +2139,7 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             true
         };
         if charged {
-            // A *granted* growth that lands more than one page below the floor is
-            // the only way the range's start can jump: every other fault there is
-            // refused. Printed without a budget, because it should never happen -
-            // the one exception the guards allow is the page exactly at
-            // `top - RLIMIT_STACK`, which passes `page < top - stack_max` by one
-            // because that test is strict.
-            #[cfg(target_os = "none")]
-            if floor.saturating_sub(page) > PAGE_SIZE {
-                crate::hal::kernel::print_line(format_args!(
-                    "mpos: stack jump pid={pid} page={page:#x} floor={floor:#x} top={stack_top:#x}\n"
-                ));
-            }
             charge_thread_minor_fault(t, id);
-            // The sequence, not the verdict: twelve lines say whether the stack
-            // walked down a page at a time (a program that really is 8 MiB deep)
-            // or jumped there in one fault (books that never described the map).
-            #[cfg(target_os = "none")]
-            {
-                static GROWN: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if GROWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
-                    crate::hal::kernel::print_line(format_args!(
-                        "mpos: stack grow page={page:#x} was_floor={floor:#x} top={stack_top:#x}\n"
-                    ));
-                }
-            }
         }
         charged
     })
@@ -3082,36 +2960,6 @@ impl Mm {
     /// mapping made from now on is locked as it is made.
     pub(crate) fn set_lock_future(&self, on: bool) {
         self.lock_future.store(on, Ordering::Relaxed);
-    }
-
-    /// The lowest page the stack currently covers: where growth has reached,
-    /// which is the start of the `[stack]` line `/proc/<pid>/maps` prints and
-    /// the bound [`resolve_stack_growth`] measures a fault against - Linux's
-    /// `vma->vm_start` for the stack, rather than the faulting `sp`. `None`
-    /// before a stack has been laid out, which the caller answers with the
-    /// region the loader reserved.
-    /// Every eagerly-mapped range naming itself `[stack]`, up to four, and how
-    /// many there were. `stack_floor` answers the **first** one, which is only
-    /// the right answer while exactly one exists - a second range with that name
-    /// (a clone stack registered under it, say) would make the floor somebody
-    /// else's address, and a fault would then be judged against a mapping the
-    /// program is not standing on. This exists so a refusal can say which case
-    /// it is without allocating on the fault path.
-    #[cfg(target_os = "none")]
-    pub(crate) fn stack_ranges(&self) -> ([(usize, usize); 4], usize) {
-        let mut found = [(0usize, 0usize); 4];
-        let mut count = 0;
-        critical_section::with(|cs| {
-            for range in self.eager.borrow(cs).borrow().iter() {
-                if range.name.as_deref() == Some("[stack]") {
-                    if count < found.len() {
-                        found[count] = (range.start, range.end);
-                    }
-                    count += 1;
-                }
-            }
-        });
-        (found, count)
     }
 
     pub(crate) fn stack_floor(&self) -> Option<usize> {
