@@ -269,6 +269,19 @@ extern "C" fn rust_timer(frame: *mut TrapRegs, in_user: bool) {
     #[cfg(mpos_signal_frame)]
     {
         if in_user && !frame.is_null() {
+            // WHICH DOOR (temporary): a delivery here names the user instruction
+            // the tick interrupted, so a `sig=2` line can be told from the fault
+            // path's own, which prints its `rip` itself.
+            static TDOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if TDOOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                // SAFETY: the stub built this block on the task's own kernel
+                // stack and has not returned, so it is live for this call.
+                crate::hal::kernel::kprintln!(
+                    "mpos: timer door rip={:#x} sp={:#x}",
+                    unsafe { (*frame).rip },
+                    unsafe { (*frame).rsp }
+                );
+            }
             crate::hal::kernel::deliver_at_trap(frame as *mut ());
         }
     }
