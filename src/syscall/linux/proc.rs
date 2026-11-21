@@ -299,6 +299,20 @@ pub(super) fn deliver_signal(regs_ptr: *mut (), nr: u64, ret: isize) -> bool {
         }
     }
     let action = crate::sched::current_disposition(sig);
+    // Which handler is about to run, and where the program was when the signal
+    // found it: the trail showed a worker whose only calls before its stack was
+    // walked were `rt_sigaction` and `rt_sigreturn`, so the recursion begins
+    // *inside* a handler and the function that runs it is the next fact needed.
+    #[cfg(target_os = "none")]
+    {
+        static SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        if action.is_handler() && SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: deliver sig={sig} handler={:#x} sp={:#x}\n",
+                action.handler, ret as usize
+            ));
+        }
+    }
     if action.is_ignore() {
         return false;
     }
