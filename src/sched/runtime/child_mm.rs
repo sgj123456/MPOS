@@ -2037,58 +2037,88 @@ pub(crate) fn charge_thread_minor_fault(t: &Table, id: TaskId) {
 /// stack has grown so far, which every program draws afresh at `exec`. A growth
 /// check against the old constant would hand a process pages above the stack it
 /// was given, in a region its own page tables say nothing about.
+/// Say, once per refusal and bounded, what a refused stack-growth fault was
+/// decided on. A growing stack legitimately faults here many times, so the
+/// lines are printed only where the answer is **no** - and only a few, because
+/// a program that decides to die repeats the same refusal for ever.
+#[cfg(target_os = "none")]
+fn note_stack_refusal(
+    tid: usize,
+    tgid: usize,
+    addr: usize,
+    page: usize,
+    top: usize,
+    floor: usize,
+    limit: usize,
+    why: &str,
+) {
+    static SPOKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if SPOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    crate::hal::kernel::print_line(format_args!(
+        "mpos: stack fault refused addr={addr:#x} page={page:#x} tid={tid} tgid={tgid} leader={} top={top:#x} floor={floor:#x} limit={limit:#x} why={why}\n",
+        tid == tgid
+    ));
+}
+
 pub fn resolve_stack_growth(addr: usize) -> bool {
     let page = addr & !(PAGE_SIZE - 1);
     with_table(|t| {
         let id = t.current;
         let stack_top = t.task(id).stack_top;
-        #[cfg(target_os = "none")]
-        {
-            // Every call, bounded: the entry of the resolver is the one place
-            // that answers whether the *resolver* was reached at all, and the
-            // earlier gates (one a boot, then threads only) both failed to
-            // print where the reading was needed. A growing stack returns true
-            // and prints nothing further down, so the lines are cheap.
-            static SPOKEN: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if SPOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-                let floor = t.task(id).mm.stack_floor().unwrap_or(0);
-                let leader = t.task(id).tgid;
-                crate::hal::kernel::print_line(format_args!(
-                    "mpos: stack fault addr={addr:#x} page={page:#x} tid={} tgid={} leader={} top={stack_top:#x} floor={floor:#x} limit={:?}\n",
-                    id.0,
-                    leader.0,
-                    id == leader,
-                    t.task(id).rlimits.get(3).map(|r| r.cur)
-                ));
-            }
-        }
-        if addr >= stack_top {
-            return false;
-        }
-        // RLIMIT_STACK is the floor, read from the faulting task rather than a
-        // compile-time constant: a soft limit below the reserved region stops
-        // growth early (SIGSEGV beyond it), and a raised or infinite one is
-        // capped at the region actually reserved for the stack.
         let stack_max = t
             .task(id)
             .rlimits
             .get(3)
             .map_or(USER_STACK_MAX as u64, |r| r.cur)
             .min(USER_STACK_MAX as u64) as usize;
+        let floor = t
+            .task(id)
+            .mm
+            .stack_floor()
+            .unwrap_or(stack_top.saturating_sub(USER_STACK_PAGES * PAGE_SIZE));
+        if addr >= stack_top {
+            note_stack_refusal(
+                id.0,
+                t.task(id).tgid.0,
+                addr,
+                page,
+                stack_top,
+                floor,
+                stack_max,
+                "addr-above-top",
+            );
+            return false;
+        }
         if page < stack_top - stack_max {
+            note_stack_refusal(
+                id.0,
+                t.task(id).tgid.0,
+                addr,
+                page,
+                stack_top,
+                floor,
+                stack_max,
+                "below-limit",
+            );
             return false;
         }
         // The stack's own low-water mark: where growth has reached so far,
         // which `/proc/<pid>/maps` reports as the `[stack]` line's start. A
         // fault within SLACK below it is another push; one further down is a
         // wild pointer and stays the process's own fault to bear.
-        let floor = t
-            .task(id)
-            .mm
-            .stack_floor()
-            .unwrap_or(stack_top - USER_STACK_PAGES * PAGE_SIZE);
         if page < floor.saturating_sub(STACK_GROWTH_SLACK) {
+            note_stack_refusal(
+                id.0,
+                t.task(id).tgid.0,
+                addr,
+                page,
+                stack_top,
+                floor,
+                stack_max,
+                "below-slack",
+            );
             return false;
         }
         // A sealed stack does not grow: `mseal` promises the range cannot be
@@ -2096,6 +2126,16 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // fault with `SIGSEGV`. (`false` here is the same answer - the fault
         // has no resolver and the program is killed.)
         if t.task(id).mm.eager_sealed_within(page, stack_top) {
+            note_stack_refusal(
+                id.0,
+                t.task(id).tgid.0,
+                addr,
+                page,
+                stack_top,
+                floor,
+                stack_max,
+                "sealed",
+            );
             return false;
         }
         // The group's space, for the same reason a copy-on-write fault looks
@@ -2114,6 +2154,17 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
                 return false;
             };
             let Some(frame) = mm::alloc_frames(0) else {
+                #[cfg(target_os = "none")]
+                note_stack_refusal(
+                    id.0,
+                    t.task(id).tgid.0,
+                    addr,
+                    page,
+                    stack_top,
+                    floor,
+                    stack_max,
+                    "no-frame",
+                );
                 return false;
             };
             // A stack page nobody has written reads as zeros. It is a hole in the
