@@ -425,6 +425,22 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
         return false;
     };
     let action = crate::sched::current_disposition(sig);
+    // Which signal arrived here, on which task, and where the program was: a
+    // trap-door delivery is the door a *fault* takes, and the answer this kernel
+    // hands back for the interrupted instruction is where a difference from
+    // Linux would show.
+    #[cfg(target_os = "none")]
+    {
+        static TTRAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        if TTRAP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: trap sig={sig} task={} handler={} sp={:#x}\n",
+                crate::sched::current().0,
+                crate::sched::current_disposition(sig).is_handler(),
+                unsafe { crate::hal::trap_sp(frame as *mut ()) }
+            ));
+        }
+    }
     if action.is_ignore() {
         return false;
     }
