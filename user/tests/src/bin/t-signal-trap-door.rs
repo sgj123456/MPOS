@@ -26,15 +26,40 @@
 use mpos_user_tests::Report;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Where the register file begins inside `ucontext_t`: `uc_flags` (8),
-/// `uc_link` (8) and `uc_stack` (24) come first, on both C libraries.
-const RAW_MCONTEXT_WORDS: usize = 40;
+/// Where the register file begins inside this machine's `ucontext_t`, in bytes.
+///
+/// The two machines' frames are different objects and the offsets are each
+/// machine's ABI, not a style choice. x86_64 puts `uc_mcontext` right after
+/// `uc_flags`/`uc_link`/`uc_stack` (8 + 8 + 24 = 40); AArch64 puts the 128-byte
+/// signal mask between them and aligns the `sigcontext` to 16, which lands it at
+/// 176 (40 + 8 + 120, rounded up), with `sp` 256 bytes in and `pc` 264 -
+/// Linux's own `struct sigcontext` (`arch/arm64/include/uapi/asm/sigcontext.h`:
+/// `fault_address`, `regs[31]`, `sp`, `pc`, `pstate`).
+#[cfg(target_arch = "x86_64")]
+const MCONTEXT_BYTES: usize = 40;
+#[cfg(target_arch = "aarch64")]
+const MCONTEXT_BYTES: usize = 176;
+
+/// The words holding the interrupted `pc`/`sp` inside that register file. On
+/// x86_64 the file is `gregs[N]` (`rip` 16, `rsp` 15); on AArch64 it is
+/// `fault_address`, `regs[31]`, `sp`, `pc` (`sp` word 32, `pc` word 33).
+#[cfg(target_arch = "x86_64")]
+const PC_WORD: usize = 16;
+#[cfg(target_arch = "x86_64")]
+const SP_WORD: usize = 15;
+#[cfg(target_arch = "aarch64")]
+const PC_WORD: usize = 33;
+#[cfg(target_arch = "aarch64")]
+const SP_WORD: usize = 32;
+
+/// How many words of the register file the diagnostic prints.
+const RAW_WORDS_PRINTED: usize = 18;
 
 static REC_RIP: AtomicUsize = AtomicUsize::new(0);
 /// The register file as the kernel wrote it, captured from the handler so the
 /// claim can say *where* the values are when they are not where the ABI puts
 /// them.
-static WORDS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static WORDS: [AtomicUsize; RAW_WORDS_PRINTED] = [const { AtomicUsize::new(0) }; RAW_WORDS_PRINTED];
 static STEP_HINT: AtomicUsize = AtomicUsize::new(0);
 
 /// The address of [`step`], recorded from `main` before any signal arrives -
@@ -59,16 +84,16 @@ extern "C" fn on_signal(sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c
     // `uc_mcontext.rsp`/`.rip`, so one source that uses either spelling is
     // reading one library's struct definition and the other's memory - and a
     // field the two disagree about answers zero, which reads exactly like a
-    // kernel that filled nothing. The byte order below is the ABI's own: the
-    // register file starts 40 bytes into `ucontext_t` and is eighteen words,
-    // `rsp` at word 15 and `rip` at 16.
+    // kernel that filled nothing. The offsets below are the machine's ABI (see
+    // [`MCONTEXT_BYTES`]); a reading of zero here means the frame was not
+    // filled, because at a trap the interrupted context is never all-zero.
     let (rip, rsp) = unsafe {
-        let words = (ctx as *const u64).add(RAW_MCONTEXT_WORDS / 8);
-        (*words.add(16) as usize, *words.add(15) as usize)
+        let words = (ctx as *const u64).add(MCONTEXT_BYTES / 8);
+        (*words.add(PC_WORD) as usize, *words.add(SP_WORD) as usize)
     };
     for (slot, word) in WORDS.iter().enumerate() {
         word.store(
-            unsafe { *((ctx as *const u64).add(RAW_MCONTEXT_WORDS / 8 + slot)) } as usize,
+            unsafe { *((ctx as *const u64).add(MCONTEXT_BYTES / 8 + slot)) } as usize,
             Ordering::SeqCst,
         );
     }

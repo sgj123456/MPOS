@@ -963,6 +963,37 @@ extern "C" fn resume_halt(_code: u64) -> ! {
     super::halt()
 }
 
+/// Set the debug unit's own single-step enable (`MDSCR_EL1.SS`, bit 0).
+///
+/// The other half of a single step is the tracee's `SPSR_EL1.SS`, carried in the
+/// frame's `pstate`; this machine needs both (see [`crate::hal::Contexts::STEP_BIT`]
+/// and [`UserFrame::resume`], which calls this). Written on every resume rather
+/// than only when arming, because a frame that does not ask for a step must not
+/// inherit the enable from a frame that did.
+fn set_software_step(on: bool) {
+    let mut mdscr: u64;
+    // SAFETY: `MDSCR_EL1` is this exception level's own debug control register,
+    // writable at EL1, and the core is single. The read/write pair changes one bit
+    // and preserves the rest of the register's value.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, mdscr_el1",
+            out(reg) mdscr,
+            options(nomem, nostack, preserves_flags)
+        );
+        if on {
+            mdscr |= 1;
+        } else {
+            mdscr &= !1;
+        }
+        core::arch::asm!(
+            "msr mdscr_el1, {}",
+            in(reg) mdscr,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
 /// The floating-point half a switch moves, and where to find it. [`Context`]'s
 /// `fpu` field is exactly [`crate::hal::ContextOps`]'s `Fpu`, so `fpu`/`fpu_mut`
 /// are field access and `empty` is the boot context.
@@ -1072,6 +1103,22 @@ impl crate::hal::UserFrameOps for UserFrame {
     }
 
     unsafe fn resume(&self) -> ! {
+        // AArch64's single step is **two** bits and both have to be set: the
+        // tracee's `SPSR_EL1.SS`, which `PTRACE_SINGLESTEP` arms in this frame's
+        // `pstate` ([`crate::hal::Contexts::STEP_BIT`]), and `MDSCR_EL1.SS`, the
+        // debug unit's own enable, which is this door's job because nothing in
+        // the register file can carry it. With only the first set the machine
+        // steps nothing at all - measured by `t-single-step` on 2026-11-21: one
+        // stop (the `SIGSTOP` that armed the walk), then the tracee ran to
+        // `exit` - and the trap the second produces is `EC_SOFTWARE_STEP` in
+        // `vectors::sync`. It is *cleared* on every frame that did not ask for
+        // it, so a `PTRACE_CONT` after a step cannot leave the unit armed.
+        // The fresh-child door: a `fork` child that has never run is resumed
+        // through `enter_frame`, not through the EL0 trap return that arms the
+        // machine's own step bit, so its step flag has to be applied here too.
+        // A stopped tracee that has run leaves by the trap path, where
+        // `arch/src/arch/aarch64/vectors.rs` does the writing.
+        set_software_step(self.pstate & (1 << 21) != 0);
         // SAFETY: the caller (the scheduler) built this frame from a task's own
         // record; `enter_frame`'s contract is that `pc`/`sp` are mapped in the
         // active space and `SPSel` selects the kernel stack - both stage 6a's boot

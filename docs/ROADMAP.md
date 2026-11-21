@@ -1,4 +1,25 @@
 
+**item 334** (2026-11-21). **`PTRACE_SINGLESTEP` across a syscall ended the
+machine: `MSR_FMASK` masked IF but not TF — FIXED, pinned.** `arch/src/arch/x86_64/syscall.rs:66`
+wrote `MSR_FMASK (0xC000_0084)` as `(1u32 << 9)` (IF) only, so a single-stepped
+`syscall` raised its `#DB` after the instruction had switched to kernel ring: the
+trap arrived as a kernel-mode exception and the kernel answered `KERNEL PANIC:
+debug (vector 1)` with `cs = 0x8`, `rflags 0x102` (TF set). Linux masks TF on
+syscall entry for exactly this reason — the tracee's flags return through `R11`
+and `sysret`, so the stop still arrives, in user ring. Now `(1 << 9) | (1 << 8)`.
+No test exercised `PTRACE_SINGLESTEP` at all, which is how a request the kernel
+advertises could ship a machine-killer; `t-single-step` pins it (a traced child
+making real `getpid` calls under a walk: host 2729 stops, guest 2730, and the
+pre-fix kernel prints one claim then panics). **The aarch64 half landed in the
+same round**: its step is `SPSR_EL1.SS` *and* `MDSCR_EL1.SS`, armed on the EL0
+return path rather than in `UserFrame::resume`, and its exception class is
+`0x32`, not the `0x36` guessed first (the wrong number read the stale `FAR_EL1`
+and killed the program one instruction at a time). The lane now walks too (19
+stops, where x86_64 counts 2729 for the same child - the emulator raises a
+guest-armed step only for blocks it translates while the step is armed, so the
+pin's bar is per machine). `t-signal-trap-door` was reading aarch64's handler
+register file at x86_64's offsets and now carries both layouts.
+`docs/notes/08-security-hardening.md` §8.0.14.
 
 **item 331** (2026-11-21). **A thread's recorded stack top was its parent's
 — FIXED (bookkeeping).** `spawn_thread` (`src/sched/runtime/child_exit.rs`) wrote
