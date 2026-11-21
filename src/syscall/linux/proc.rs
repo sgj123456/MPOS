@@ -457,10 +457,11 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
         static T_SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
         if T_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
             crate::hal::kernel::print_line(format_args!(
-                "mpos: deliver trap sig={sig} handler={:#x} sp={:#x} default={}\n",
+                "mpos: deliver trap sig={sig} handler={:#x} sp={:#x} default={} flags={:#x}\n",
                 action.handler,
                 unsafe { crate::hal::trap_sp(frame as *mut ()) },
-                action.is_default()
+                action.is_default(),
+                action.flags
             ));
         }
     }
