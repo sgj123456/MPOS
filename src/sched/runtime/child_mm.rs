@@ -2128,7 +2128,15 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             );
             return false;
         }
+        // The books say the stack has descended to its limit. Whether that is
+        // true is a question about the mapping, not about the arithmetic: a
+        // stack that really grew 8 MiB down has a VMA of that size, and one
+        // whose VMA ends far above `floor` has a `top` that never described it.
         if page < stack_top - stack_max {
+            let extent = t.task(id).mm.vma_at(floor).map(|vma| (vma.start, vma.end));
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: stack extent pid={pid} top={stack_top:#x} floor={floor:#x} vma={extent:x?}\n"
+            ));
             note_stack_refusal(
                 pid,
                 tgid,
