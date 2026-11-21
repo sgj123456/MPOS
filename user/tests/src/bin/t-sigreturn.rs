@@ -26,6 +26,12 @@ static RAN: AtomicI32 = AtomicI32::new(0);
 static HANDLER_SP: AtomicUsize = AtomicUsize::new(0);
 static MAIN_SP: AtomicUsize = AtomicUsize::new(0);
 
+/// What the handler saw: Linux blocks the delivered signal *for the handler's
+/// duration* unless `SA_NODEFER` says otherwise, and that rule is what stops a
+/// handler which raises its own signal from re-entering itself - the shape that
+/// walks a stack to its limit one frame per delivery.
+static MASKED_IN_HANDLER: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+
 /// A local whose address is the stack the handler is running on.
 fn sp_here() -> usize {
     let here = 0u8;
@@ -35,11 +41,24 @@ fn sp_here() -> usize {
 extern "C" fn on_signal(_sig: i32, _info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
     let count = RAN.fetch_add(1, Ordering::SeqCst) + 1;
     HANDLER_SP.store(sp_here(), Ordering::SeqCst);
+    MASKED_IN_HANDLER.store(
+        match blocked_sigint_in_handler() {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        },
+        Ordering::SeqCst,
+    );
     // A re-entering delivery would keep counting; stop before it costs the run
     // its whole timeout, so the failure reads as a number rather than a hang.
     if count > 100 {
         unsafe { libc::_exit(99) };
     }
+}
+
+/// Whether SIGINT is blocked in the handler, asked from inside the handler.
+fn blocked_sigint_in_handler() -> Option<bool> {
+    blocked(libc::SIGINT)
 }
 
 fn install() -> bool {
@@ -92,6 +111,13 @@ fn main() {
     report.check(
         "and this thread continued past the call that was interrupted",
         continued != 0 && MAIN_SP.load(Ordering::SeqCst) != 0,
+    );
+    // The other half of the mask rule, and the one that stops re-entry: while
+    // the handler runs, the signal that delivered it is blocked.
+    let during = MASKED_IN_HANDLER.load(Ordering::SeqCst);
+    report.check(
+        &format!("and SIGINT was blocked while the handler ran ({during})"),
+        during == 1,
     );
     report.check(
         "and SIGINT is not left blocked after the handler",
