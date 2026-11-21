@@ -36,31 +36,37 @@ binary exits 0 on real Linux — OPEN.** §8.0.12's "no kernel defect" rested on
 each link of the chain being legal on its own; the guest image's own
 `/usr/bin/alacritty` plus its library closure, run on this host under a headless
 compositor (`build/scratch/alac/host-run.sh`), exits **0** on the same `SIGINT`.
-Reproduced without a human: the crash follows whatever stack it is given (2, 8
-and 32 MiB all die at the limit), needs a live Wayland connection, and lands in
-one Rust drop-glue FDE (`0x1df331..0x1e0a69`) whose frames repeat the same heap
-pointer — a cyclic structure dropped forever. The `LD_PRELOAD` free detector
-reports a "double free" on the host too (address reuse), so it is void. **The
-"never blocks / 23 % of a core" lead was measured and is refuted**: 16 ticks in
-25 s at 35 s of uptime (≈0.6 %), `state=S`, and the crash also comes at 30 s and
-60 s of uptime, so it is not a startup window; `CLOCK_MONOTONIC` is monotone in
-the guest (20 s of reads: `max_step=1 153 680 ns`, `jumps=0`; 48 ms under
-startup load), so the compositor's `large timestamp jump` is starvation, not a
-clock defect, and the absent vDSO (§6.136) stays a named divergence rather than
-evidence. What the two traces now show: a syscall tracer **inside the guest**
-(`PTRACE_SYSCALL` + `PTRACE_GET_SYSCALL_INFO`, first real use of that ABI:
-`/bin/true` → 20 calls, the guest's alacritty → 1 350) places the end exactly —
-SIGINT, one fault, `rt_sigaction(SIGSEGV)`, `rt_sigreturn` into
-`base + 0x1e0046`, second fault, death — and where the host's same thread ends
-with a `munmap` storm (`65536×12, 32768×4, 16384×6, …`) then `exit_group(0)`,
-the guest's shutdown makes **no syscall at all**. The kernel's own trail agrees
-and closes §8.0.12's question: `poll` returns `EINTR(-4)` for a pending signal.
-The one measurement that still separates the two runs is the settled shape —
-guest **3 threads / 238 mappings** at ~0.6 % CPU against host **38 / 420** at 0 —
-so the next reading is an `int3` at `base + 0x1e0047` counted on both machines
-(the guest tracer can poke it; on the host a `setarch -R` absolute breakpoint is
-the fallback, because Yama's `ptrace_scope` blocks a sibling `gdb` attach), which
-names the recursion's depth and the object it keeps dropping.
+Reproduced without a human, and since then narrowed to three facts that each
+rule a hypothesis out:
+
+* **No signal is needed at all.** `alacritty -e /bin/true` on the image's own
+  compositor — the child exits by itself, nothing is sent — still dies
+  (`rc=139`, `[1e0079]`, `died of signal 11`). So the recursion is in the
+  **teardown after the child exits**; `SIGINT` only made the moment repeatable.
+* **The drop chain is a cycle, not a deep structure.** With the kernel's stack
+  ceiling lifted and `ulimit -s 262144`, the run descends the whole **256 MiB**
+  and faults below it (2, 8 and 32 MiB died at their limits the same way).
+* **Recycled memory is not the corruption.** A probe that fills 8 MiB with
+  `0xaa`, unmaps, and maps again (four times, plus three after a forked child
+  fills and exits) reads `first=0 dirty=0` every time: a fresh anonymous page is
+  zero here as on Linux.
+* Correction to the `int3` half already tried: the guest tracer's breakpoints at
+  the FDE entry (`0x1df331`), the free-call arm (`0x1e004f`) and the slice-free
+  loop (`0x1e009e`) fired **zero** times on both machines while the crash lands
+  inside that FDE, so `.eh_frame` covers more than the function that runs and
+  the stored code pointer is data — not a call site to break at.
+
+The dying thread's final six returns are `poll`→1, `read`→23, `read`→−11
+(`EAGAIN`), `poll`→−4 (`EINTR`), `rt_sigaction`→0, `rt_sigreturn`; the host's
+same thread ends in a `munmap` storm then `exit_group(0)` and never executes
+that destructor at all. Closed along the way: the "never blocks / 23 % of a
+core" lead (0.6 % at 35 s of uptime; crash also at 30 s and 60 s, so not a
+startup window), `CLOCK_MONOTONIC` monotonicity (`jumps=0`), the `LD_PRELOAD`
+free detector (void: it reports "double free" on the host too), and the absent
+vDSO (§6.136) which stays a named divergence rather than evidence. Next reading
+proposed: a frame-aliasing check — one physical frame mapped at two addresses
+(or into two tasks) is the shape that silently corrupts a Rust object graph, and
+it is checkable as a kernel invariant plus a user-space probe.
 `docs/notes/08-security-hardening.md` §8.0.13.
 
 **item 332** (2026-11-21). **The reproducible `disk$0` crash is Linux's chain,
