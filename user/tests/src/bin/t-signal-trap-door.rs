@@ -26,6 +26,10 @@
 use mpos_user_tests::Report;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Where the register file begins inside `ucontext_t`: `uc_flags` (8),
+/// `uc_link` (8) and `uc_stack` (24) come first, on both C libraries.
+const RAW_MCONTEXT_WORDS: usize = 40;
+
 static REC_RIP: AtomicUsize = AtomicUsize::new(0);
 static STEP_HINT: AtomicUsize = AtomicUsize::new(0);
 
@@ -45,12 +49,19 @@ fn sp_here() -> usize {
 }
 
 extern "C" fn on_signal(sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
-    // SAFETY: `SA_SIGINFO` is what makes the third argument a `ucontext_t`, and
-    // the kernel built it before entering here.
-    let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
-    let gregs = &uc.uc_mcontext.gregs;
-    let rip = gregs[libc::REG_RIP as usize] as usize;
-    let rsp = gregs[libc::REG_RSP as usize] as usize;
+    // The third argument is the kernel's `ucontext_t`. Read it through the
+    // **kernel's** layout rather than the C library's struct: glibc names the
+    // register file `uc_mcontext.gregs[N]` and musl names the same bytes
+    // `uc_mcontext.rsp`/`.rip`, so one source that uses either spelling is
+    // reading one library's struct definition and the other's memory - and a
+    // field the two disagree about answers zero, which reads exactly like a
+    // kernel that filled nothing. The byte order below is the ABI's own: the
+    // register file starts 40 bytes into `ucontext_t` and is eighteen words,
+    // `rsp` at word 15 and `rip` at 16.
+    let (rip, rsp) = unsafe {
+        let words = (ctx as *const u64).add(RAW_MCONTEXT_WORDS / 8);
+        (*words.add(16) as usize, *words.add(15) as usize)
+    };
     // Keep the one that interrupted the arithmetic below, which is where the
     // subject spends almost every instruction; the first deliveries may land
     // in the libc call `spin` makes on the way in.
