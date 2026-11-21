@@ -1221,7 +1221,7 @@ fn recvmsg_netlink(
         // did not fit. A peek reports it too - the copy was still short even
         // though the event stays queued.
         let flags = if n < event.len() { MSG_TRUNC } else { 0 };
-        ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(flags as i32);
+        ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(flags);
     }
     (if truncate { event.len() } else { n }) as isize
 }
