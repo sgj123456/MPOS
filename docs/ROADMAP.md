@@ -4279,3 +4279,13 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   `t-stack-overflow`: a child recurses past 8 MiB, the handler on its `sigaltstack` buffer
   sees `SIGSEGV`/`SEGV_MAPERR` and the parent reads what it recorded. Linux 7.2.11 and the
   guest agree; a thread with no alternate stack gets `SIGSEGV` on both (`docs/notes/` §8.0.9).
+
+**item 330** (2026-11-21). **A `maps` reader parked under the address space's lock and
+stopped the machine — FIXED.** A plain `grep … /proc/<pid>/maps` panicked with "a task
+switch was asked for inside a `with_table` closure" (`docs/notes/08-security-hardening.md`
+§8.0.10): `5c53758` had the reader format each line inside the VMA walk's callback, and
+formatting one line asks the mapping's object whether its name is gone, which reaches the
+block layer and parks (`docs/notes/` §10.5, §6.181). The walk is now `sched::vma_copy`,
+which copies each VMA's fields out from under the lock and hands back records, so the
+filesystem questions happen where parking is legal. Pinned by `t-maps-self`, which maps a
+file and reads its own `maps` twice in one boot.
