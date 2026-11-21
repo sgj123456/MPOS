@@ -10,6 +10,22 @@ Linux's; the books now name the right map, which is what the next reading of the
 reproducible `disk$0` crash needs (`docs/notes/08-security-hardening.md`
 §8.0.11). No behaviour change to pin, stated there rather than pretended.
 
+**item 333** (2026-11-21). **The `disk$0` crash is NOT settled: the same
+binary exits 0 on real Linux — OPEN.** §8.0.12's "no kernel defect" rested on
+each link of the chain being legal on its own; the guest image's own
+`/usr/bin/alacritty` plus its library closure, run on this host under a headless
+compositor (`build/scratch/alac/host-run.sh`), exits **0** on the same `SIGINT`.
+Reproduced without a human: the crash follows whatever stack it is given (2, 8
+and 32 MiB all die at the limit), needs a live Wayland connection, and lands in
+one Rust drop-glue FDE (`0x1df331..0x1e0a69`) whose frames repeat the same heap
+pointer — a cyclic structure dropped forever. The `LD_PRELOAD` free detector
+reports a "double free" on the host too (address reuse), so it is void. Sharpest
+open lead: the app burns **23 % of a core while idle here against 0 on the
+host**, and its 4 KiB `mmap`/`munmap` loop suggests its event loop never blocks —
+this kernel serves **no vDSO** (`AT_SYSINFO_EHDR` absent, §6.136's named gap).
+Next reading: a syscall histogram of one idle window. `docs/notes/08-security-hardening.md`
+§8.0.13.
+
 **item 332** (2026-11-21). **The reproducible `disk$0` crash is Linux's chain,
 end to end — and the program's own `SIGSEGV` handler has no stack — CLOSED, no
 kernel change.** Measured: the stack walks down one page per fault to

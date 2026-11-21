@@ -113,3 +113,94 @@ watches the kernel file's mtime, so `cargo build --target x86_64-unknown-none
 --release` must be followed by `rm -rf
 target/x86_64-unknown-uefi/release/build/mpos-boot` and the `mpos-boot` rebuild,
 then `cargo xtask rootfs --arch x86_64`.
+
+### 8.0.13 The same binary exits 0 on Linux: §8.0.12's "no kernel defect" was premature (2026-11-21, item 333)
+
+§8.0.12 ended with "no kernel defect is demonstrated". A demonstration was
+still owed, and it is cheap: run **the guest image's own binary** on real Linux.
+It runs there, because the image's whole library closure comes out of the image
+with one `debugfs -R "rdump /usr/lib …"` (the image's `/lib -> usr/lib` symlink
+resolves, so no per-library chasing) and the host has a musl loader at
+`/lib/ld-musl-x86_64.so.1`. Same binary, same musl, same `RLIMIT_STACK`:
+
+    $ build/scratch/alac/host-run.sh          # headless weston + the guest's alacritty
+    app running (pid …), sending SIGINT
+    exit status 0
+
+**It exits 0.** Linux hands the same program the same signal and it shuts
+down cleanly; this kernel's guest gets a `SIGSEGV` at image offset `0x1e00xx`.
+So something here does make a difference, and §8.0.12's chain — "the program
+recurses, and Linux would recurse too" — is not enough.
+
+Reproduced without a human at the keyboard, which is what makes it measurable
+at all: the probe starts the image's own compositor (`/root/start-weston.sh`,
+DRM+GL; the headless backend is not shipped in the image), starts alacritty on
+it, and sends the signal itself.
+
+    XDG_RUNTIME_DIR=/run/user/0 … /root/start-weston.sh --socket=alac &
+    WAYLAND_DISPLAY=alac alacritty &   ; sleep 6 ; kill -INT $AP
+
+**What the readings then exclude:**
+
+* **It is not the `SIGINT` handler.** `kill -TERM` crashes identically
+  (`[1e0047]`), so this is the **shutdown path**, whatever signal starts it.
+* **It is not the compositor's GL path.** `LIBGL_ALWAYS_SOFTWARE=1` changes
+  nothing.
+* **It is not a list grown over the app's life.** `/proc/<pid>/status` sampled
+  14 times over 28 s: `rss` 9580 → 31536 kB flat, `VmStk` 76 kB — nothing
+  accumulates and the stack is untouched until the signal arrives.
+* **It is not a short stack.** The recursion follows whatever stack it is
+  given: `ulimit -s 2048` dies at 2 MiB, the default dies at 8 MiB, and with
+  `USER_STACK_MAX` raised to 32 MiB and `ulimit -s 32768` it dies at 32 MiB.
+  Unbounded, not a finite deep structure.
+* **It needs a live Wayland connection.** With `WAYLAND_DISPLAY=nonexistent`
+  the same binary exits **cleanly** (`exit=1`, winit's
+  `WaylandError(Connection(NoCompositor))`); with a compositor it runs and then
+  crashes. An app that never connected never recurses.
+* **The crashing code is Rust drop glue, not the event loop.** Disassembling the
+  FDE that covers the fault (`0x1df331..0x1e0a69`, 5 944 bytes) gives a 7-arm
+  jump-table dispatch whose arms free the enum's fields through
+  `mov 0x58(%rsp),%rdi; test %rdi,%rdi; je …; add $-8,%rdi; call *%r13` with
+  `%r13 = free` (`1df3da: mov 0x2c1ad7(%rip),%r13  # free@Base`); one arm walks
+  a slice freeing two pointers per 0x10-byte element. Stack samples across the
+  whole descent repeat **the same** heap pointer, the `free` pointer and a
+  return address inside that FDE in every frame — a frame chain re-entering the
+  destructor of the same live object, i.e. a cyclic structure, dropped forever.
+* **A "double free" was chased and the instrument lied.** An `LD_PRELOAD` free
+  interposer that keeps a table of freed pointers reports `DUP-FREE` on this
+  kernel — and **the same detector reports `DUP-FREE` on real Linux too**, with
+  *different* call sites, because musl reuses addresses between frees. A
+  duplicate with the *same* call site is the interesting shape; a detector that
+  also tracks allocations (the way to tell them apart) breaks this program
+  (`memory allocation of 512 bytes failed`, `SIGABRT`), so that instrument is
+  out until its own breakage is understood. An instrument that stops calling
+  the real `free` changes the program it measures; two earlier versions only
+  stopped it and their readings are void.
+
+**What the readings leave open, and the sharpest lead: this kernel hand it a
+program that spins.** The app's idle CPU over 4 s is **92 ticks of 100 Hz ≈ 23 %
+of a core** here against **0 ticks** on the host, and a syscall trail of its
+last 256 machine-wide calls shows it allocating and freeing 4 KiB blocks with
+`mmap`/`munmap` in a loop rather than blocking. A desktop program that cannot
+block is a program whose event loop never reaches the state Linux's shutdown
+walks through, and the missing block is a contract question with a name: this
+kernel serves **no vDSO** (`AT_SYSINFO_EHDR` is not in the vector —
+`docs/notes/06-process-management.md` §6.136's named gap), so every clock read
+is a syscall and one of the standard ways a Wayland client waits for a
+deadline is a userspace loop it can only shorten by sleeping. That is a
+hypothesis, not a finding; the next reading is a syscall histogram of one idle
+window (`epoll_pwait`/`ppoll`/`read` counts), which says whether the loop is
+ours or the program's.
+
+**State of the tree after this section:** the syscall `trail` (256 entries,
+run-length folded, printed once per crash to `die_of_fatal_signal`) is **kept**
+as a bounded, allocation-free instrument because the next reading needs it;
+every other ad-hoc print from §8.0.12's round is gone. What is pinned today is
+the two-kernel equivalence §8.0.12 already pinned (`t-signal-no-altstack`,
+`t-signal-trap-door`, `t-sigreturn`); nothing here pins the recursion, because
+its cause is still a hypothesis.
+
+The standing lesson is the one this file keeps re-learning: **a chain of
+individually-legal steps is not a measurement of the outcome.** §8.0.12's every
+link was correct and the conclusion was still wrong, because the way to test
+"Linux would do the same" is to run Linux.
