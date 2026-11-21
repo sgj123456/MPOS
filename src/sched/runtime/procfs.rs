@@ -1133,15 +1133,18 @@ pub fn map_facts_meta(pid: usize) -> Option<MapFactsMeta> {
     })
 }
 
-/// Walk `pid`'s address space, and answer how many VMAs there are.
-pub fn each_vma(pid: usize, f: &mut dyn FnMut(&crate::mm::vma::Vma)) -> Option<usize> {
-    with_table(|t| {
+/// A copy of `pid`'s VMA descriptions, for a reader that formats `maps`.
+///
+/// The task table is only asked for the address space; the walk itself and the
+/// `Vec` it fills happen after that lock is released, because a `Vec` growth is
+/// the allocator's and a filesystem question asked under the table is the
+/// §6.181 panic.
+pub fn vma_copy(pid: usize) -> Option<alloc::vec::Vec<super::child_mm::VmaCopy>> {
+    let mm = with_table(|t| {
         let task = t.tasks.get(pid)?.as_ref()?;
-        if !task.user {
-            return None;
-        }
-        Some(task.mm.vma_for_each(f))
-    })
+        task.user.then(|| task.mm.clone())
+    })?;
+    Some(mm.vma_copy())
 }
 
 pub fn map_facts(pid: usize) -> Option<MapFacts> {

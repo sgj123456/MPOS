@@ -5,7 +5,9 @@ use super::PERMANENT_TASKS;
 use super::load::spawn;
 use super::task::with_table;
 use super::{USER_STACK_MAX, USER_STACK_PAGES};
-use crate::mm::vma::{ImageBounds, MappedRange, Vma, VmaKind, VmaTable, merge_ranges};
+use crate::mm::vma::{
+    ImageBounds, MappedObject, MappedRange, Vma, VmaKind, VmaTable, merge_ranges,
+};
 use core::cell::RefCell;
 use critical_section::Mutex;
 
@@ -2346,6 +2348,26 @@ pub struct Mm {
 /// happened to allocate them. Linux calls this the `mm`; the page tables
 /// themselves stay on the task that owns them, because threading is the only
 /// case where two tasks reach the same ones.
+/// One VMA's description, copied out from under the address space's lock.
+///
+/// The object behind a file mapping travels as an `Arc` so the reader can
+/// ask it its two questions - `identity` and `name_is_gone` - after the
+/// lock is gone, where parking on a block read is legal (`docs/notes/`
+/// §10.5). Asking them under the lock ended the machine: a `grep` of
+/// `/proc/<pid>/maps` panicked with "a task switch was asked for inside a
+/// `with_table` closure" (§6.181).
+#[derive(Clone)]
+pub struct VmaCopy {
+    pub start: usize,
+    pub end: usize,
+    pub prot: MapFlags,
+    pub locked: bool,
+    pub name: Option<Arc<str>>,
+    pub object: Option<Arc<dyn MappedObject>>,
+    pub offset: u64,
+    pub shared: bool,
+}
+
 impl Mm {
     /// Charge one completed I/O call to this group: the bytes the call returned
     /// and one call, in the pair `reading` selects.
@@ -2492,28 +2514,47 @@ impl Mm {
         critical_section::with(|cs| self.vmas.borrow(cs).borrow().clone())
     }
 
-    /// Call `f` for every VMA of this address space in address order, and
-    /// answer how many there were.
+    /// A copy of the table's *descriptions*, taken under the lock and answered
+    /// after it has been released.
     ///
-    /// This exists so a reader that only formats lines does not have to take a
-    /// copy of the table first. That copy is a `BTreeMap` clone, whose growth is
-    /// the allocator's and cannot fail gracefully - a process that maps enough
-    /// to make the table big can end the machine that way (`docs/notes/`
-    /// §8.0.6, measured: `allocation failed: 2490368 bytes aligned 8` for
-    /// 20 000 named mappings). A clone for the child about to be given a table
-    /// of its own is still `vma_snapshot`'s job; this one is for reading.
+    /// A reader that formats `/proc/<pid>/maps` needs each VMA's fields and,
+    /// for a file mapping, the object behind it. It must ask that object its
+    /// two questions (`identity`, `name_is_gone`) **outside** this lock: those
+    /// reach the filesystem, and a filesystem read parks on a block transfer
+    /// (`docs/notes/` §10.5). Asking them inside a critical section is the
+    /// `with_table` panic of §6.181 — measured, `grep /proc/<pid>/maps` ended
+    /// the machine with "a task switch was asked for inside a `with_table`
+    /// closure".
     ///
-    /// The callback runs **under the address space's own lock**, so it must not
-    /// block, map, or take the task table: it does what a reader does.
-    pub(crate) fn vma_for_each(&self, f: &mut dyn FnMut(&Vma)) -> usize {
+    /// The table itself is never cloned: a `BTreeMap` clone cannot fail
+    /// gracefully, and a process that maps enough can end the machine that way
+    /// (`docs/notes/` §8.0.6). The `Vec` here is the reader's own record set,
+    /// which its caller reserves fallibly first.
+    pub(crate) fn vma_copy(&self) -> Vec<VmaCopy> {
         critical_section::with(|cs| {
             let table = self.vmas.borrow(cs).borrow();
-            let mut count = 0;
+            let mut copied = Vec::with_capacity(table.len());
             for vma in table.iter() {
-                f(vma);
-                count += 1;
+                let (object, offset, shared) = match &vma.kind {
+                    VmaKind::Anon => (None, 0, false),
+                    VmaKind::Frames {
+                        object,
+                        offset,
+                        shared,
+                    } => (Some(Arc::clone(object)), *offset as u64, *shared),
+                };
+                copied.push(VmaCopy {
+                    start: vma.start,
+                    end: vma.end,
+                    prot: vma.prot,
+                    locked: vma.locked,
+                    name: vma.name.clone(),
+                    object,
+                    offset,
+                    shared,
+                });
             }
-            count
+            copied
         })
     }
 

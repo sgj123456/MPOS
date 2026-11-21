@@ -1486,3 +1486,47 @@ parent asserts every part. Green on the host and on both arms (`=== RUN t-stack-
 other answer on both kernels — the handler cannot run on an exhausted stack, the second
 fault kills it, and the parent reads `SIGSEGV`. That is the shape a `disk$0`-named worker
 thread showed in the guest, and matching Linux there is the honest outcome.
+
+### 8.0.10 A `maps` reader that parked under the address space's lock ended the machine (2026-11-21, item 330)
+
+**Measured, by a shell command in the guest:** `grep … /proc/613/maps` printed one
+`poll spin` line and then, before any output, the machine stopped:
+
+```
+KERNEL PANIC: panicked at src/sched/runtime/task.rs:4650:5:
+a task switch was asked for inside a `with_table` closure: that closure must not park,
+sleep or yield (see `with_table`'s doc, and `docs/notes/` 6.181 for the fault that did)
+```
+
+That is the worst shape this kernel can have: **a user program could end the machine by
+reading a file**, and the file is one a monitor reads constantly.
+
+**The cause was the fix three commits earlier.** `5c53758` stopped cloning the VMA table
+for `maps` by walking it in place (`Mm::vma_for_each`) and letting the reader format each
+line in the callback. But the callback asks the mapping's object two questions, and one
+of them — `MappedObject::name_is_gone`, the ` (deleted)` test — reaches the filesystem,
+and a filesystem read **parks on a block transfer** when the answer is not cached
+(`docs/notes/` §10.5). The callback therefore ran a park inside `with_table` **and** inside
+the address space's own `critical_section`, which is exactly the fault §6.181 exists for.
+It did not fail deterministically: a warm inode cache answers without parking, which is
+why the full dual-arm gate passed `5c53758` and a `grep` afterwards did not. That is also
+why the earlier `t-maps-*` programs never caught it — their mappings' pages and metadata
+were already in the cache from the same boot.
+
+**The fix is a boundary, not a bigger lock:** `sched::vma_copy(pid)` takes the task table
+only long enough to clone the address space's `Arc`, releases it, and then copies each
+VMA's fields (`VmaCopy`: `start`, `end`, `prot`, `locked`, `name`, `object`, `offset`,
+`shared`) out from under the space's lock with no caller code involved. `mapping_lines`
+formats those records afterwards, where asking the object `identity` and `name_is_gone`
+is legal and may park. No callback is handed to the walk any more, so the class of bug —
+"the reader does its work under the lock" — is gone by construction rather than by care.
+
+**The pin** is `t-maps-self`: it maps a file, reads its own `/proc/self/maps` twice, and
+claims the machine survived and that the mapping has a line naming the file. The
+counterfactual is the transcript above, taken from the shipped kernel of `5c53758`; the
+program is not a deterministic red there because the murder needs a cache miss, and that
+is recorded here rather than pretended away. What the program does pin is the whole path
+a `maps` read takes — table walk, object identity, name formatting — twice in one boot.
+
+**What it cost:** four boots of the guest and one panic reading that named the exact
+`assert!` line, `src/sched/runtime/task.rs:4650`.

@@ -3921,8 +3921,6 @@ pub fn format_smaps_rollup(lines: &[SmapsLine]) -> VfsResult<String> {
 /// two columns, and `docs/notes/` §7.4 records the gap.
 #[cfg(target_os = "none")]
 fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
-    use crate::mm::vma::{Vma, VmaKind};
-
     let meta = crate::sched::map_facts_meta(pid).ok_or(VfsError::NoEntry)?;
     // A zombie's address space is gone, and every file that describes it reads
     // nothing rather than describing a memory the process no longer has:
@@ -3937,11 +3935,17 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // `[heap]` is a reporting convention rather than a mapping's own name, so
     // it is applied here, by range: Linux prints it for the break's VMA, and
     // the break's VMA here is an ordinary anonymous one (see `sched::brk`).
-    let heap_name = |vma: &Vma| -> Option<alloc::sync::Arc<str>> {
-        let (start, end) = meta.heap?;
-        (vma.start >= start && vma.end <= end && vma.name.is_none())
-            .then(|| alloc::sync::Arc::from("[heap]"))
-    };
+    /// `[heap]` is a reporting convention rather than a mapping's own name, so
+    /// it is applied here, by range: Linux prints it for the break's VMA, and
+    /// the break's VMA here is an ordinary anonymous one (see `sched::brk`).
+    fn heap_name_range(
+        start: usize,
+        end: usize,
+        heap: Option<(usize, usize)>,
+    ) -> Option<alloc::sync::Arc<str>> {
+        let (low, high) = heap?;
+        (start >= low && end <= high).then(|| alloc::sync::Arc::from("[heap]"))
+    }
 
     let mut lines: Vec<SmapsLine> = Vec::new();
     // The table's length is the process's mapping count, which the process
@@ -3950,44 +3954,38 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // `docs/notes/` §8.0.6, `build/scratch/allocfail2/squeeze.c`). Asking for
     // the whole count up front turns that into one refusal the reader can act
     // on, instead of a `Vec` that doubles until the allocator ends the machine.
-    let count = crate::sched::each_vma(pid, &mut |_vma| {}).ok_or(VfsError::NoEntry)?;
+    // The table is copied field by field under its own lock and formatted
+    // here, after that lock is gone: the questions a file mapping's object has
+    // to answer (`identity`, `name_is_gone`) reach the filesystem, and a
+    // filesystem read parks on a block transfer (`docs/notes/` §10.5). Asking
+    // them under the lock was a machine panic: "a task switch was asked for
+    // inside a `with_table` closure" (§6.181), measured with a plain
+    // `grep /proc/<pid>/maps`.
+    let copied = crate::sched::vma_copy(pid).ok_or(VfsError::NoEntry)?;
     lines
-        .try_reserve(count + meta.eager.len())
+        .try_reserve(copied.len() + meta.eager.len())
         .map_err(|_| VfsError::NoMemory)?;
-    crate::sched::each_vma(pid, &mut |vma| {
-        let (offset, dev, inode, shared) = match &vma.kind {
-            VmaKind::Anon => (0, (0, 0), 0, false),
-            VmaKind::Frames {
-                object,
-                offset,
-                shared,
-            } => {
-                // A device node reports the device it is; a file reports the
-                // filesystem it is on, and this kernel's `stat` says zero for
-                // every filesystem, so the two files that read the same fact do
-                // not disagree about it. Both halves come from the object's own
-                // answer (`mm::vma::MappedObject::identity`), which is the same
-                // pair the object compares itself by.
+    for vma in &copied {
+        let (offset, dev, inode, shared) = match &vma.object {
+            None => (0, (0, 0), 0, false),
+            Some(object) => {
                 let (dev, inode) = object.identity();
-                (*offset as u64, dev, inode, *shared)
+                (vma.offset, dev, inode, vma.shared)
             }
         };
         let name = match &vma.name {
-            // A mapping outlives the name it was made by, and Linux says so
-            // in the line: ` (deleted)` once every name that reached the file
-            // is gone. The question is asked of the object, because only it
-            // knows whether its filesystem keeps a link count at all
-            // (`Inode::name_is_gone`, `docs/notes/` §6.70).
             Some(name) => {
-                let gone =
-                    matches!(&vma.kind, VmaKind::Frames { object, .. } if object.name_is_gone());
+                let gone = vma
+                    .object
+                    .as_ref()
+                    .is_some_and(|object| object.name_is_gone());
                 Some(if gone {
                     alloc::sync::Arc::from(alloc::format!("{name} (deleted)"))
                 } else {
                     alloc::sync::Arc::clone(name)
                 })
             }
-            None => heap_name(vma),
+            None => heap_name_range(vma.start, vma.end, meta.heap),
         };
         lines.push(SmapsLine {
             map: MapLine {
@@ -4001,11 +3999,10 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
                 name,
             },
             rss_pages: 0,
-            anonymous: matches!(&vma.kind, VmaKind::Anon),
+            anonymous: vma.object.is_none(),
             locked: vma.locked,
         });
-    })
-    .ok_or(VfsError::NoEntry)?;
+    }
     for range in &meta.eager {
         lines.push(SmapsLine {
             map: MapLine {

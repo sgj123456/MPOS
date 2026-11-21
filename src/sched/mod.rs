@@ -82,8 +82,8 @@ pub use runtime::{
     ChildKind, CloneRequest, FilePages, GroupSend, INIT_PID, ITIMER_PROF, ITIMER_REAL,
     ITIMER_VIRTUAL, Identity, ItimerSnapshot, ItimerState, MAX_TASKS, MapFacts, Named, Redirect,
     SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID, STACK_ORDER, Sent, SpawnError, Stop, TIMER_ABSTIME,
-    TaskSnapshot, TimerArm, TimerClock, TimerNotify, WaitEnd, WaitEvent, WaitFor, WaitPark,
-    acquire_controlling_tty, address_space_of, adopt_pid, arm_diskstat_boot_namespace,
+    TaskSnapshot, TimerArm, TimerClock, TimerNotify, VmaCopy, WaitEnd, WaitEvent, WaitFor,
+    WaitPark, acquire_controlling_tty, address_space_of, adopt_pid, arm_diskstat_boot_namespace,
     become_session_leader, block_until, block_until_child_event, block_until_code,
     block_until_interruptible, block_until_interruptible_rolling_back, block_until_nanos,
     block_until_uninterruptible, block_until_uninterruptible_armed, block_until_uninterruptible_at,
@@ -102,7 +102,7 @@ pub use runtime::{
     current_tls, current_umask, current_user_ns, current_uts, deliver_pending_signal,
     deliverable_signal, descriptor_access, descriptor_file_of, descriptor_flags_of,
     descriptor_inode_of, descriptor_numbers, descriptors_of, destructive_advice_refused,
-    detach_traced, die_of_fatal_signal, discard_exit_code, each_vma, enter_syscall, environment_of,
+    detach_traced, die_of_fatal_signal, discard_exit_code, enter_syscall, environment_of,
     exec_replace, exit, exit_code, exit_group, fds_of, fill_owner, fork, frames_range_free,
     get_mmap_cursor, group_identity, group_members, has_children, has_deliverable_signal,
     has_live_child, has_matching_children, has_seccomp_filter, has_tracer, identity_of, in_task,
@@ -146,9 +146,9 @@ pub use runtime::{
     tls_of, trace_options, trace_syscall, tracer_of, try_spawn_user, uid_members, unlock_all,
     unmap_user, unshare_cgroup, unshare_files, unshare_fs, unshare_ipc, unshare_mnt, unshare_pid,
     unshare_time, unshare_user, unshare_uts, user_frame_at, user_mapped, user_range_sealed, vfork,
-    vma_count_reached, vma_gaps, vma_kind_at, vma_prot_at, vma_range_free, wait_any_child_event,
-    wait_child_event, wait_for_interrupt, wake, with_current_credentials, write_user,
-    write_user_forced_of, write_user_of, yield_now,
+    vma_copy, vma_count_reached, vma_gaps, vma_kind_at, vma_prot_at, vma_range_free,
+    wait_any_child_event, wait_child_event, wait_for_interrupt, wake, with_current_credentials,
+    write_user, write_user_forced_of, write_user_of, yield_now,
 };
 
 /// The permissions the VMA covering a page grants - `UFFDIO_COPY` installs the
