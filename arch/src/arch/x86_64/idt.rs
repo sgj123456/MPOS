@@ -787,6 +787,24 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         }
     }
     if user_address && crate::hal::kernel::resolve_stack_growth(addr) {
+        // A descent is silent by default; every 64th grown page says where it
+        // came from, so a program that walks its stack to the limit in one go
+        // (the reproducible `alacritty` Ctrl+C crash) names the call sites
+        // instead of only the last frame. Two megabytes of stack produce
+        // thirty-two lines; a healthy boot produces none.
+        #[cfg(target_os = "none")]
+        {
+            static DEEP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            let depth = DEEP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            if depth % 64 == 0 {
+                crate::hal::kernel::print_line(format_args!(
+                    "mpos: stack deep n={depth} addr={:#x} rip={:#x} sp={:#x}\n",
+                    addr,
+                    rip,
+                    unsafe { crate::hal::trap_sp(frame as *mut ()) } as usize
+                ));
+            }
+        }
         return; // The page is there now; the instruction retries.
     }
 
