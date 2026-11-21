@@ -276,3 +276,128 @@ The standing lesson is the one this file keeps re-learning: **a chain of
 individually-legal steps is not a measurement of the outcome.** §8.0.12's every
 link was correct and the conclusion was still wrong, because the way to test
 "Linux would do the same" is to run Linux.
+
+### 8.0.14 `PTRACE_SINGLESTEP` across a syscall ended the machine: `MSR_FMASK` did not mask `TF` (2026-11-21, item 334)
+
+Chasing item 333 the tracer was taught to single-step the tracee
+(`GT_STEP=<n>`), and the guest answered with a machine-killer instead of a
+trace:
+
+    ST i=143  rip=0x6e370ba30  sp=0x3ff85bd0
+    KERNEL PANIC: debug (vector 1)
+    err 0x0  rip 0xffffffff8023d620  cs 0x8  rflags 0x102
+    rip is kernel (not page-aligned), cs.rpl = 0
+
+`rflags 0x102` is the smoking gun: **TF (bit 8) set with `cs = 0x8`**, i.e. the
+debug trap was taken in kernel ring. `PTRACE_SINGLESTEP` arms `RFLAGS.TF` in the
+tracee's saved flags (`STEP_BIT = (18, 1 << 8)`,
+`arch/src/arch/x86_64/mod.rs:563`), and a `#DB` raised *by* the `syscall`
+instruction is delivered **after** the instruction has switched to kernel ring —
+so it is a kernel-mode exception, and the kernel-mode path
+(`rust_trap_kernel`) panics: `KERNEL PANIC: debug (vector 1)`
+(`src/kernel_services.rs:502` maps vector 1 to `"debug"`).
+
+The defect was one constant in `arch/src/arch/x86_64/syscall.rs:66`: the
+`wrmsr` of `MSR_FMASK (0xC000_0084)` wrote `(1u32 << 9)` — IF only — under a
+comment that said exactly "mask interrupts on syscall entry (IF=0)". Linux's
+syscall mask clears **TF** as well, and for precisely this reason: the mask is
+applied to `RFLAGS` on entry, while the tracee's original flags go into `R11`
+and come back through `sysret`, so masking TF on entry does not lose the step —
+it moves the trap to user ring, where the tracee's own `#DB` is supposed to be
+delivered. The fix writes `(1u32 << 9) | (1u32 << 8)`.
+
+**The machine-killer is user-reachable and nothing pinned it.** `grep -rln
+"PTRACE_SINGLESTEP" user/tests/src/bin` matched no file, while the kernel
+advertised the request (`src/syscall/linux/proc.rs:1812`, the
+`PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP` arm that arms `STEP_BIT`) —
+a request it claims to serve, whose ordinary use kills the machine. `t-single-step`
+now pins it: a parent forks, the child asks for `PTRACE_TRACEME`, stops, then
+makes `CHILD_ITERATIONS = 24` real `getpid` calls, and the parent walks it with
+`PTRACE_SINGLESTEP` counting stops. The child calls a syscall **on purpose**: a
+pure-arithmetic loop never executes `syscall`, so a test built from arithmetic
+passes on the broken kernel too. Claims: the first stop arrives; the child
+exits on its own status 0; the walk ends before its 200 000-step ceiling; every
+instruction produces a stop (`steps > CHILD_ITERATIONS`).
+
+**Measured, both directions.**
+
+    host Linux      2729 stops for 24 syscalls   PASS
+    guest, fixed   2730 stops for 24 syscalls   PASS   (TSS_RC=0)
+    guest, pre-fix  ok: the tracee's first stop arrives (713 = 713, stopped=true)
+                    KERNEL PANIC: debug (vector 1)      ← the counterfactual
+
+The counterfactual run used the same image and the same program, with only the
+`MSR_FMASK` value reverted. After the fix the `GT_STEP` probe that had panicked
+at `ST i=143` ran **101 steps with no panic**; it then goes quiet inside a
+blocking wait, which is a limitation of the stepping instrument (a tracee parked
+on purpose produces no instruction stops), not a second defect.
+
+**The aarch64 half: one bit is not a step, and the exception class was wrong.**
+The dual-arm gate - which the first commit's single-arm runs had not asked -
+turned both aarch64 lanes red: `t-signal-trap-door` (a latent failure: the test
+read the handler's register file at x86_64's offsets) and `t-single-step`.
+
+*t-signal-trap-door*: aarch64 inserts the 128-byte signal mask between
+`uc_stack` and `sigcontext` and 16-aligns it, so the register file starts at word
+176 with `sc::PC` at word 33 and `sc::SP` at word 32
+(`arch/src/arch/aarch64/signal.rs`, which is Linux's own `struct sigcontext`),
+where x86_64's layout is word 40, 16 and 15. The test now carries both layouts
+under `#[cfg(target_arch)]`.
+
+*t-single-step*: aarch64's step is **two** bits - the tracee's `SPSR_EL1.SS`
+(bit 21 of its saved `pstate`, `STEP_BIT`) *and* `MDSCR_EL1.SS`, the debug unit's
+own enable. With only `SPSR` set the walk produced exactly **one** stop (the
+`SIGSTOP` that armed it) and the child ran to `exit`. Where the arming lives
+mattered as much: a stopped tracee is resumed through the **EL0 trap return**
+(the restore block in `arch/src/arch/aarch64/vectors.rs` that writes `SPSR_EL1`
+and `eret`s), **not** through `UserFrame::resume` - a diagnostic placed there
+printed nothing at all, which is how the omission was found (twelve earlier
+`on=false` prints had been consumed entirely by boot-time resumes).
+
+The exception class was the other half: `0x36`, which the first cut guessed, is
+not ARM's software step, so the exception fell into the EL0 fault classifier,
+which read the **stale** `FAR_EL1` (no abort had happened) and killed the program
+one instruction at a time -
+
+    t-single-step[543]: segfault at feb962297000 ip 0x260ce8 … error 0
+    user fault at 0xfeb962297000 (ESR 0xcb000022, pc 0x260ce8, sp 0x3f8f7b30)
+
+`0xcb000022 >> 26 = 0x32`: ARM's **software step at EL0**, beside `0x33` at EL1,
+`0x34`/`0x35` watchpoints and `0x3C` `BRK`.
+
+**What is measured, and what is the emulator's.** For the same child on the same
+program, x86_64 counts 2729 stops and aarch64 19 (twice: 19 and 19), while the
+kernel's own counter records 18 step exceptions at **consecutive** `pc`s
+(`0x260ce8, 0x260cec, 0x260cf0, …`) - real per-instruction stepping, but only for
+the blocks the emulator translates *while the step is armed*: an already-translated
+block runs un-stepped, so a loop stops stepping once its blocks are cached. That
+is TCG's granularity rather than the kernel's, and this machine cannot distinguish
+it from hardware's behaviour; the pin's bar is therefore per machine - more stops
+than the loop's iteration count on x86_64, more than a handful on aarch64 (a
+kernel that lost the arming stops exactly once). The claims that hold on both
+machines are the ones the kernel owns: the request is accepted, stops arrive, the
+tracee completes, and the machine is still running to print it.
+
+Instrument lessons this round re-taught, all of them in the tracer
+(`.workbuddy/gtrace.c`): a hex printer that "skips leading zeros" skips **every**
+zero nibble, so `0x3f288000` printed as `0x3f2880` — every earlier `sp`/`rip`
+reading was suspect; the ELF base is the mapping whose **file offset is 0**, not
+the `r-xp` mapping (which starts `0x5000` in); and a `0xcc` written at the exec
+stop is erased when the loader maps the program, so arming must be retried on
+every stop until a hit arrives. The breakpoint then answered `hits=0` at
+`base + 0x1df331`, `0x1e004f` and `0x1e01a9` **on both machines**, including a
+run whose patched byte was read back as `0xcc` at the fault — so the FDE covers
+more than the function that runs, and the repeated code pointer in the stack
+record is data, not a call site. That leaves item 333's recursion unexplained
+and its next instrument unchanged.
+
+Rebuild note for a hand-built boot (the loader carries the kernel as a payload,
+and `esp-refresh` is what puts it in an image):
+
+    cargo build --target x86_64-unknown-none --release
+    CARGO_TARGET_DIR=$PWD/build/uefi-target \
+      MPOS_KERNEL_ELF=$PWD/target/x86_64-unknown-none/release/mpos \
+      cargo build -p mpos-boot --release --target x86_64-unknown-uefi
+    cp build/mpos-uefi-x86_64.img <img>
+    bash build/imgcmd/esp-refresh.sh <img> \
+      build/uefi-target/x86_64-unknown-uefi/release/mpos-boot.efi

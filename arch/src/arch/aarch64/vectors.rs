@@ -95,6 +95,23 @@ const EC_SVC_FROM_AARCH64: u64 = 0x15;
 /// `ESR 0x9200004f` - `DFSC` `0xF`, a level-3 *permission* fault on a page the
 /// tables call `r--u` and `is_cow_page` calls copy-on-write, so the access can
 /// only have been a write, and bit 6 is set while bit 7 is clear.)
+/// `ESR_EL1.EC` for a **software step** exception taken from EL0 - what
+/// `PTRACE_SINGLESTEP` asks the debug unit for. AArch64's single step is two
+/// bits and both must be set: the tracee's `SPSR_EL1.SS` (armed in its saved
+/// `pstate`, [`crate::hal::Contexts::STEP_BIT`]) *and* `MDSCR_EL1.SS`, the debug
+/// unit's own enable, which the EL0 return path in this file arms from that
+/// same flag. With only the first set nothing happens at all - measured by
+/// `t-single-step` on 2026-11-21: one stop (the `SIGSTOP` that armed the walk)
+/// and then the tracee ran to `exit`.
+///
+/// The number is `0x32`, not the `0x36` this file first guessed: the step
+/// exception then fell through the EL0 fault classifier, which reported the
+/// stale `far` as the fault address (`user fault at 0xfeb962297000 (ESR
+/// 0xcb000022, …)` - a read/write abort never wrote FAR because no abort
+/// happened) and killed the program with a `SIGSEGV` per instruction instead of
+/// pausing it for the tracer. ARM's encoding is `0x32` = software step at
+/// EL0, `0x33` = at EL1, beside `0x34`/`0x35` watchpoints and `0x3C` `BRK`.
+const EC_SOFTWARE_STEP: u64 = 0x32;
 const EC_DATA_ABORT_EL0: u64 = 0x24;
 const EC_INSTR_ABORT_EL0: u64 = 0x20;
 /// `ESR_EL1.EC` for a Data Abort taken *without* a change of exception level -
@@ -489,6 +506,24 @@ __vec_el0_irq:
     msr elr_el1, x9
     ldr x9, [sp, #264]
     msr spsr_el1, x9
+    /* Software step is **two** bits, and this machine's door only carries one
+       of them: `SPSR_EL1.SS` asks the CPU to step, but `MDSCR_EL1.SS` decides
+       whether the resulting `EC_SOFTWARE_STEP` exception is raised at all. A
+       kernel that writes only `SPSR` steps once and then never again - the
+       measured shape of `t-single-step` before this block existed: one stop (the
+       initial `SIGSTOP`) and then the tracee ran to `exit`. The write sits here,
+       in the one window where the status words are the program's own and `x10`
+       is still the kernel's (`ldp x10, x11, [sp, #80]` is about to restore it). */
+    tbz x9, #21, 8f
+    mrs x10, mdscr_el1
+    orr x10, x10, #1
+    msr mdscr_el1, x10
+    b 9f
+8:
+    mrs x10, mdscr_el1
+    and x10, x10, #0xfffffffffffffffe
+    msr mdscr_el1, x10
+9:
     /* The floating-point half, through `x9`/`x10`, which has to come *before*
        the register restore below for the reason the sync stub records: that
        restore gives `x9` and `x10` back to the program. */
@@ -620,6 +655,24 @@ __vec_el0_sync:
     msr elr_el1, x9
     ldr x9, [sp, #264]
     msr spsr_el1, x9
+    /* Software step is **two** bits, and this machine's door only carries one
+       of them: `SPSR_EL1.SS` asks the CPU to step, but `MDSCR_EL1.SS` decides
+       whether the resulting `EC_SOFTWARE_STEP` exception is raised at all. A
+       kernel that writes only `SPSR` steps once and then never again - the
+       measured shape of `t-single-step` before this block existed: one stop (the
+       initial `SIGSTOP`) and then the tracee ran to `exit`. The write sits here,
+       in the one window where the status words are the program's own and `x10`
+       is still the kernel's (`ldp x10, x11, [sp, #80]` is about to restore it). */
+    tbz x9, #21, 8f
+    mrs x10, mdscr_el1
+    orr x10, x10, #1
+    msr mdscr_el1, x10
+    b 9f
+8:
+    mrs x10, mdscr_el1
+    and x10, x10, #0xfffffffffffffffe
+    msr mdscr_el1, x10
+9:
 
     /* The floating-point half, through `x9`/`x10` - which has to come *before*
        the register restore below, because that restore gives `x9` and `x10`
@@ -1257,6 +1310,24 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
     // (the bring-up EL0 probe) there is no task or VMA to resolve against, so those
     // traps stay fatal.
     if class != EC_SVC_FROM_AARCH64 {
+        // A software step is a stop for the tracer, not a fault for the program.
+        // The debug unit raises it *after* the stepped instruction, with `ELR_EL1`
+        // holding the next one to execute - which is the same "the tracee is about
+        // to run this" the x86_64 twin's `#DB` reports, so the frame parks as it is.
+        // The frame's `SS` is cleared because `SPSR_EL1` keeps the bit the trap
+        // took: a resume that did not want another step (`PTRACE_CONT`) must not
+        // make one. An untraced program has no `stop` to park at, and the honest
+        // answer there is to carry on - the step is the kernel's own arming, and
+        // with `SS` cleared below it cannot arrive again.
+        if class == EC_SOFTWARE_STEP {
+            frame.pstate &= !(1 << 21);
+            if crate::hal::kernel::started()
+                && crate::hal::kernel::step_trap(frame as *mut UserFrame as *mut ())
+            {
+                return 0;
+            }
+            return 0;
+        }
         // The machine's own answers come first, and they need no task: a trapped
         // system instruction is decoded, answered and skipped, and the scheduler
         // has nothing to do with either half.

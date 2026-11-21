@@ -63,13 +63,21 @@ pub fn init() {
             in("eax") entry as u32,
         );
 
-        // MSR_FMASK (0xC0000084): mask interrupts on syscall entry (IF=0).
-        // Bit 9 = IF.
+        // MSR_FMASK (0xC0000084): the flags `syscall` clears on entry - IF
+        // (bit 9) so the gate runs with interrupts off, and **TF (bit 8)**
+        // because a `ptrace` single step that lands on a `syscall` raises its
+        // `#DB` *after* the instruction has switched to kernel ring: with TF
+        // unmasked that debug trap arrives as a kernel-mode exception, which
+        // this kernel answers with `KERNEL PANIC: debug (vector 1)` - measured
+        // in the guest with `PTRACE_SINGLESTEP` (`docs/notes/` §8.0.14), a
+        // machine-killer reachable from any program that traces its own child.
+        // Masking TF leaves the tracee's flag intact in the trap frame, so the
+        // `sysret` back to user space still raises the stop the tracer expects.
         core::arch::asm!(
             "wrmsr",
             in("ecx") 0xC000_0084u32,
             in("edx") 0u32,
-            in("eax") (1u32 << 9),
+            in("eax") (1u32 << 9) | (1u32 << 8),
         );
 
         // MSR_KERNEL_GS_BASE (0xC0000102): what `swapgs` installs as GS.base on
