@@ -2852,6 +2852,20 @@ impl Mm {
         critical_section::with(|cs| {
             for range in self.eager.borrow(cs).borrow_mut().iter_mut() {
                 if range.start >= start && range.end <= end {
+                    // A moved `[stack]` is the one description whose start is
+                    // also a promise about how far the program may descend, so a
+                    // jump here is worth a line: it is one of only two writers
+                    // that can move that start at all (the other is growth, and
+                    // growth cannot reach a page more than `STACK_GROWTH_SLACK`
+                    // below the floor).
+                    #[cfg(target_os = "none")]
+                    if range.name.as_deref() == Some("[stack]") && delta.unsigned_abs() > PAGE_SIZE
+                    {
+                        crate::hal::kernel::print_line(format_args!(
+                            "mpos: stack moved by mremap start={:#x} end={:#x} delta={delta:#x}\n",
+                            range.start, range.end
+                        ));
+                    }
                     range.start = range.start.wrapping_add_signed(delta);
                     range.end = range.end.wrapping_add_signed(delta);
                 }
