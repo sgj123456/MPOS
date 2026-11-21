@@ -2044,9 +2044,15 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         let stack_top = t.task(id).stack_top;
         #[cfg(target_os = "none")]
         {
-            static SPOKEN: core::sync::atomic::AtomicBool =
-                core::sync::atomic::AtomicBool::new(false);
-            if !SPOKEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            // Only a thread's fault is printed, and only the first few: a
+            // leader's stack faults are the ordinary growing case, and the one
+            // one-shot flag this first carried was spent by an earlier boot
+            // program, so the reading never appeared where it was needed.
+            static SPOKEN: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if id != t.task(id).tgid
+                && SPOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+            {
                 let floor = t.task(id).mm.stack_floor().unwrap_or(0);
                 let leader = t.task(id).tgid;
                 crate::hal::kernel::print_line(format_args!(
