@@ -2234,6 +2234,19 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         };
         if charged {
             charge_thread_minor_fault(t, id);
+            // The sequence, not the verdict: twelve lines say whether the stack
+            // walked down a page at a time (a program that really is 8 MiB deep)
+            // or jumped there in one fault (books that never described the map).
+            #[cfg(target_os = "none")]
+            {
+                static GROWN: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if GROWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+                    crate::hal::kernel::print_line(format_args!(
+                        "mpos: stack grow page={page:#x} was_floor={floor:#x} top={stack_top:#x}\n"
+                    ));
+                }
+            }
         }
         charged
     })
