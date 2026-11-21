@@ -52,7 +52,7 @@ use super::task::current;
 /// calls before a shutdown/abort fit comfortably, and the fixed array's cost
 /// stays small on the death path. It is a bound, not a budget - when a task has
 /// made more calls the oldest are overwritten, which is the right half to lose.
-const TRAIL: usize = 64;
+const TRAIL: usize = 256;
 
 /// How many trail listings this boot may print.
 ///
@@ -145,33 +145,56 @@ pub fn trail_print() {
         return;
     }
     let tid = current().0;
-    let (kept, count) = critical_section::with(|cs| {
+    // Consecutive identical returns are folded into one entry with a repeat
+    // count: a five-second shutdown is a few calls repeated thousands of times,
+    // and the *shape* of that repetition is the reading. A ring of 256 entries
+    // also exceeds what a stack on the death path should copy, so only the
+    // folded groups leave the critical section.
+    const GROUPS: usize = 64;
+    let (groups, group_count, total, folded) = critical_section::with(|cs| {
         let ring = TRAIL_RING.borrow(cs);
         let ring = ring.borrow();
         let (entries, next) = &*ring;
-        let mut kept: [TrailEntry; TRAIL] = [TrailEntry::ZERO; TRAIL];
-        let mut count = 0;
-        // Oldest first: the next write lands on the oldest entry, so ring order
-        // from `next` is chronological whether or not the ring has wrapped.
+        let mut groups: [(u64, isize, usize); GROUPS] = [(0, 0, 0); GROUPS];
+        let mut group_count = 0;
+        let mut total = 0;
+        let mut folded = false;
         for step in 0..TRAIL {
             let entry = entries[(next + step) % TRAIL];
-            if entry.tid == tid {
-                kept[count] = entry;
-                count += 1;
+            if entry.tid != tid {
+                continue;
+            }
+            total += 1;
+            if group_count > 0
+                && groups[group_count - 1].0 == entry.nr
+                && groups[group_count - 1].1 == entry.ret
+            {
+                groups[group_count - 1].2 += 1;
+            } else if group_count < GROUPS {
+                groups[group_count] = (entry.nr, entry.ret, 1);
+                group_count += 1;
+            } else {
+                // The newest runs are the reading, so an overflowing list drops
+                // its OLDEST group rather than its newest. Sixty-four 24-byte
+                // moves on the death path are bounded and allocation-free.
+                groups.copy_within(1..GROUPS, 0);
+                groups[GROUPS - 1] = (entry.nr, entry.ret, 1);
+                folded = true;
             }
         }
-        (kept, count)
+        (groups, group_count, total, folded)
     });
     crate::hal::kernel::print_line(format_args!(
-        "mpos: trail for tid={} (last {} syscalls)\n",
-        tid, count
+        "mpos: trail for tid={} (last {} syscalls, {} runs{})\n",
+        tid,
+        total,
+        group_count,
+        if folded { ", head dropped" } else { "" }
     ));
-    // Print the caller's own entries only; the unfiltered ring mixed four
-    // threads' calls once and poisoned every reading taken from it.
-    for entry in kept.iter().take(count) {
+    for group in groups.iter().take(group_count) {
         crate::hal::kernel::print_line(format_args!(
-            "mpos: trail tid={} nr={} ret={}\n",
-            entry.tid, entry.nr, entry.ret
+            "mpos: trail tid={} nr={} ret={} x{}\n",
+            tid, group.0, group.1, group.2
         ));
     }
 }
