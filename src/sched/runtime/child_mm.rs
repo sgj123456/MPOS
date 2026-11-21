@@ -2235,6 +2235,18 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             true
         };
         if charged {
+            // A *granted* growth that lands more than one page below the floor is
+            // the only way the range's start can jump: every other fault there is
+            // refused. Printed without a budget, because it should never happen -
+            // the one exception the guards allow is the page exactly at
+            // `top - RLIMIT_STACK`, which passes `page < top - stack_max` by one
+            // because that test is strict.
+            #[cfg(target_os = "none")]
+            if floor.saturating_sub(page) > PAGE_SIZE {
+                crate::hal::kernel::print_line(format_args!(
+                    "mpos: stack jump pid={pid} page={page:#x} floor={floor:#x} top={stack_top:#x}\n"
+                ));
+            }
             charge_thread_minor_fault(t, id);
             // The sequence, not the verdict: twelve lines say whether the stack
             // walked down a page at a time (a program that really is 8 MiB deep)
