@@ -795,6 +795,18 @@ pub unsafe fn dispatch(
             note_eopnotsupp(nr, args);
         }
     }
+    // The trail's one store on the return path: the call's number and the
+    // answer, so the death path can list the last calls of the task that dies
+    // of a fault signal and a reader can diff them against a `strace` of the
+    // same program on real Linux. It goes *after* the two notes above and on
+    // every return the table reached, because the ENOSYS/EOPNOTSUPP arms are
+    // answers too - a shutdown that dies of an `ENOSYS` probe should show the
+    // probe. The number is the one the table actually dispatched (a seccomp
+    // `TRACE` may have redirected it), and the tid is the current slot, which
+    // the print filters by; the ring itself lives in the scheduler, so this is
+    // a downward call (AGENTS.md §3).
+    #[cfg(target_os = "none")]
+    crate::sched::trail_record(crate::sched::current().0, nr, ret);
     ret
 }
 

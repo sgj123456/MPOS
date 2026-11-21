@@ -167,6 +167,13 @@ pub(crate) use runtime::take_retired_current;
 /// borrow of the table).
 #[cfg(target_os = "none")]
 pub(crate) use runtime::with_table;
+/// The syscall trail: the last returns of the task that dies of a fault
+/// signal, so the guest's sequence can be diffed against a `strace` of the same
+/// program on real Linux. Machine-only, because both the recording path and the
+/// print belong to the death path; the record call lives in the syscall layer
+/// and the ring here, so the dependency stays downward.
+#[cfg(target_os = "none")]
+pub use runtime::{trail_print, trail_record};
 
 /// The stop accessors and the register-file snapshot are the machine's to build
 /// (`NOTES.md` §13): their `runtime` definitions carry a register file sized by
