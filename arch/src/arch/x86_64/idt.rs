@@ -839,6 +839,15 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         // that ends a task stuck re-faulting at one instruction.
         #[cfg(mpos_signal_frame)]
         {
+            // WHICH DOOR (temporary): the fault path's own, with the fault's own
+            // rip and sp - the pair the delivery line cannot print, because the
+            // generic layer is handed an opaque frame from a *trap*, not a gate.
+            static DOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if DOOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::hal::kernel::kprintln!(
+                    "mpos: fault door sig={sig} rip={rip:#x} sp={rsp:#x} addr={addr:#x}"
+                );
+            }
             if crate::hal::kernel::deliver_at_trap(frame as *mut ()) {
                 return;
             }
