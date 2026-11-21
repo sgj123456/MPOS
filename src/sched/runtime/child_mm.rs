@@ -2133,9 +2133,11 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // stack that really grew 8 MiB down has a VMA of that size, and one
         // whose VMA ends far above `floor` has a `top` that never described it.
         if page < stack_top - stack_max {
-            let extent = t.task(id).mm.vma_at(floor).map(|vma| (vma.start, vma.end));
+            let (ranges, count) = t.task(id).mm.stack_ranges();
             crate::hal::kernel::print_line(format_args!(
-                "mpos: stack extent pid={pid} top={stack_top:#x} floor={floor:#x} vma={extent:x?}\n"
+                "mpos: stack eager pid={pid} top={stack_top:#x} floor={floor:#x} n={count} \
+                 first={:#x}..{:#x} second={:#x}..{:#x}\n",
+                ranges[0].0, ranges[0].1, ranges[1].0, ranges[1].1
             ));
             note_stack_refusal(
                 pid,
@@ -3075,6 +3077,30 @@ impl Mm {
     /// `vma->vm_start` for the stack, rather than the faulting `sp`. `None`
     /// before a stack has been laid out, which the caller answers with the
     /// region the loader reserved.
+    /// Every eagerly-mapped range naming itself `[stack]`, up to four, and how
+    /// many there were. `stack_floor` answers the **first** one, which is only
+    /// the right answer while exactly one exists - a second range with that name
+    /// (a clone stack registered under it, say) would make the floor somebody
+    /// else's address, and a fault would then be judged against a mapping the
+    /// program is not standing on. This exists so a refusal can say which case
+    /// it is without allocating on the fault path.
+    #[cfg(target_os = "none")]
+    pub(crate) fn stack_ranges(&self) -> ([(usize, usize); 4], usize) {
+        let mut found = [(0usize, 0usize); 4];
+        let mut count = 0;
+        critical_section::with(|cs| {
+            for range in self.eager.borrow(cs).borrow().iter() {
+                if range.name.as_deref() == Some("[stack]") {
+                    if count < found.len() {
+                        found[count] = (range.start, range.end);
+                    }
+                    count += 1;
+                }
+            }
+        });
+        (found, count)
+    }
+
     pub(crate) fn stack_floor(&self) -> Option<usize> {
         critical_section::with(|cs| {
             self.eager
