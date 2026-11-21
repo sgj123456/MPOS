@@ -282,37 +282,7 @@ pub(super) fn deliver_signal(regs_ptr: *mut (), nr: u64, ret: isize) -> bool {
     let Some((sig, info)) = crate::sched::take_deliverable_siginfo() else {
         return false;
     };
-    // Every signal handed to a program passes here. One handler entry per signal
-    // is Linux's shape; a handler that re-enters without bound is the one shape
-    // that can walk a program's stack to its limit while it is simply idle - and
-    // the only way to tell that apart from a program that really is deep is to
-    // count deliveries. Printed on powers of two from 64, so a healthy boot says
-    // nothing and a storm says everything.
-    #[cfg(target_os = "none")]
-    {
-        static DELIVERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        let count = DELIVERED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        if count >= 64 && count & (count - 1) == 0 {
-            crate::hal::kernel::print_line(format_args!(
-                "mpos: signal delivered count={count} sig={sig}\n"
-            ));
-        }
-    }
     let action = crate::sched::current_disposition(sig);
-    // Which handler is about to run, and where the program was when the signal
-    // found it: the trail showed a worker whose only calls before its stack was
-    // walked were `rt_sigaction` and `rt_sigreturn`, so the recursion begins
-    // *inside* a handler and the function that runs it is the next fact needed.
-    #[cfg(target_os = "none")]
-    {
-        static SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        if action.is_handler() && SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            crate::hal::kernel::print_line(format_args!(
-                "mpos: deliver sig={sig} handler={:#x} sp={:#x}\n",
-                action.handler, ret as usize
-            ));
-        }
-    }
     if action.is_ignore() {
         return false;
     }
@@ -438,33 +408,7 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     let Some((sig, info)) = crate::sched::take_deliverable_siginfo() else {
         return false;
     };
-    // Same counter as the syscall-exit door, on the trap door: a signal taken
-    // here is the one a parked syscall is interrupted by, and if the delivery
-    // is what loops, this door is where it loops.
-    #[cfg(target_os = "none")]
-    {
-        static DELIVERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        let count = DELIVERED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        if count >= 64 && count & (count - 1) == 0 {
-            crate::hal::kernel::print_line(format_args!(
-                "mpos: trap delivery count={count} sig={sig}\n"
-            ));
-        }
-    }
     let action = crate::sched::current_disposition(sig);
-    #[cfg(target_os = "none")]
-    {
-        static T_SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        if T_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            crate::hal::kernel::print_line(format_args!(
-                "mpos: deliver trap sig={sig} handler={:#x} sp={:#x} default={} flags={:#x}\n",
-                action.handler,
-                unsafe { crate::hal::trap_sp(frame as *mut ()) },
-                action.is_default(),
-                action.flags
-            ));
-        }
-    }
     if action.is_ignore() {
         return false;
     }

@@ -61,8 +61,6 @@ pub struct SyscallFrame {
 /// test, and the wiring layer's harness lists this `const` with the others
 /// (`docs/NOTES.md` §15.21). Nothing in a shipping kernel compiles it.
 #[cfg(target_os = "none")]
-pub use runtime::{trail_print, trail_record};
-
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub mod kunit;
 

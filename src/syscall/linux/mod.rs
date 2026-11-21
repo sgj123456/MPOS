@@ -795,7 +795,6 @@ pub unsafe fn dispatch(
             note_eopnotsupp(nr, args);
         }
     }
-    crate::sched::trail_record(crate::sched::current().0, nr, ret);
     ret
 }
 
