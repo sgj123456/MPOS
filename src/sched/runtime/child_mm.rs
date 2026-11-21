@@ -2042,6 +2042,7 @@ pub(crate) fn charge_thread_minor_fault(t: &Table, id: TaskId) {
 /// lines are printed only where the answer is **no** - and only a few, because
 /// a program that decides to die repeats the same refusal for ever.
 #[cfg(target_os = "none")]
+#[allow(clippy::too_many_arguments)] // one argument per fact the refusal was decided on: tid, tgid, addr, page, top, floor, limit, why
 fn note_stack_refusal(
     tid: usize,
     tgid: usize,
