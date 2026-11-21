@@ -177,28 +177,77 @@ it, and sends the signal itself.
   the real `free` changes the program it measures; two earlier versions only
   stopped it and their readings are void.
 
-**What the readings leave open, and the sharpest lead: this kernel hand it a
-program that spins.** The app's idle CPU over 4 s is **92 ticks of 100 Hz ≈ 23 %
-of a core** here against **0 ticks** on the host, and a syscall trail of its
-last 256 machine-wide calls shows it allocating and freeing 4 KiB blocks with
-`mmap`/`munmap` in a loop rather than blocking. A desktop program that cannot
-block is a program whose event loop never reaches the state Linux's shutdown
-walks through, and the missing block is a contract question with a name: this
-kernel serves **no vDSO** (`AT_SYSINFO_EHDR` is not in the vector —
-`docs/notes/06-process-management.md` §6.136's named gap), so every clock read
-is a syscall and one of the standard ways a Wayland client waits for a
-deadline is a userspace loop it can only shorten by sleeping. That is a
-hypothesis, not a finding; the next reading is a syscall histogram of one idle
-window (`epoll_pwait`/`ppoll`/`read` counts), which says whether the loop is
-ours or the program's.
+**The "never blocks" lead was measured and is refuted, and the two machines'
+shutdowns can now be diffed call by call.** The 23 % figure was startup load:
+sampled again, the app reads `ticks=101` at 10 s and `ticks=117` at 35 s — 16
+ticks over 25 s, ≈0.6 % of one core, `state=S` — so it *does* reach a settled
+idle state, and the crash also comes when the signal is sent at **30 s** and
+**60 s** of uptime (`[1e0047]`, same death), so it is not a startup window and
+the "the loop is ours" question it raised is not the question. The clock was
+measured rather than argued too: 20 s of back-to-back `clock_gettime
+(CLOCK_MONOTONIC)` in the guest gives `samples=4 780 817 max_step=1 153 680 ns
+big_step=1 153 680 ns jumps=0`, and under startup load `max_step=48 390 825 ns
+jumps=0`, against the host's `samples=420 253 668 max_step=117 422 ns jumps=0` —
+no backwards step and no discontinuity, so the compositor log's `unexpectedly
+large timestamp jump (from 25363 to 31517)` is starvation while the app started,
+not a clock defect. The missing **vDSO** (`AT_SYSINFO_EHDR` absent,
+`docs/notes/06-process-management.md` §6.136) is still a real, named divergence —
+it changes which door a signal is taken at and the syscall shape of every clock
+read — but it is not evidence for this crash.
+
+Both halves of that claim come from an instrument this kernel can now use *in
+the guest*: `PTRACE_SYSCALL` and `PTRACE_GET_SYSCALL_INFO` are served
+(`src/syscall/linux/proc.rs:1812`, `:1639`), so a static musl tracer was written
+and run inside the guest — the same per-call record the host `strace` gives,
+which is the only way to diff the machines. It validates end to end:
+`/opt/gtrace /bin/true` → `calls=20` with entries and exits in order
+(`rt_sigprocmask`, `execve`, `mmap`, `mprotect`, … `exit_group`), and the same
+tracer on the host's alacritty → `calls=4096`. On the guest's own alacritty
+(SIGINT after 8 s) it counts **1 350** calls for the whole life of the traced
+leader, and its in-sequence markers place the end exactly:
+
+    --- signal 2       (call 1343 of 1350)
+    --- signal 11      (1344)
+    rt_sigaction a0=11 (1345, the app installs its SIGSEGV disposition)
+    rt_sigreturn       (1347, returning to image base + 0x1e0046)
+    --- signal 11      (1349)  → died of signal 11
+
+and the kernel's own trail of that death is `poll ret=-4`, `rt_sigaction`,
+`rt_sigreturn` — which also closes §8.0.12's open question: `poll` **does**
+answer `EINTR` for a pending signal. What separates the two machines is not the
+event loop and not the clock but the shutdown: on the host the same thread's
+last calls are a `munmap` storm (`65536 ×12, 32768 ×4, 16384 ×6, 12288 ×2,
+4096, 8192 ×2, 4096 ×3`) ending in `exit_group(0)`, while in the guest there is
+**no `munmap` after the signal at all** — the thread returns into the drop glue
+and recurses without a single syscall, so the object it keeps dropping is
+already destroyed or cyclic before the shutdown walks its structure.
+
+**The one measurement that still separates the two runs is the settled shape.**
+The same binary, from the image's own library closure: on the host it idles with
+**38 threads and 420 mappings**, its CPU frozen (`36` ticks, unchanged over 5 s),
+and exits 0 on SIGINT; in the guest it idles with **3 threads and 238 mappings**
+at ≈0.6 % CPU and dies in the recursion. Same libraries, same signal, same 8 MiB
+`RLIMIT_STACK` — so the app settles into a different shape here, which is not by
+itself a defect but is the measurement the next reading has to explain. The next
+instrument pokes an `int3` at `base + 0x1e0047` and counts the hits on both
+machines (the guest tracer can write it; a host run needs `setarch -R` and an
+absolute breakpoint, because Yama's `ptrace_scope` blocks a sibling `gdb`
+attach), which names the recursion's depth and the object under it.
 
 **State of the tree after this section:** the syscall `trail` (256 entries,
 run-length folded, printed once per crash to `die_of_fatal_signal`) is **kept**
 as a bounded, allocation-free instrument because the next reading needs it;
-every other ad-hoc print from §8.0.12's round is gone. What is pinned today is
-the two-kernel equivalence §8.0.12 already pinned (`t-signal-no-altstack`,
-`t-signal-trap-door`, `t-sigreturn`); nothing here pins the recursion, because
-its cause is still a hypothesis.
+every other ad-hoc print from §8.0.12's round is gone. The in-guest tracer is a
+probe, not shipped code, so it lives beside the claim it measured as
+`.workbuddy/gtrace.c` with `.workbuddy/gtrace-guest-alacritty.sh` and
+`.workbuddy/gtrace-host-alacritty.sh` (rebuild: `musl-gcc -static -O1 -o gtrace
+gtrace.c`), and the clock probes as `.workbuddy/clockjump.c` with
+`.workbuddy/alac-steady.sh` and `.workbuddy/alac-delay.sh`. Exercising
+`PTRACE_SYSCALL`/`PTRACE_GET_SYSCALL_INFO` with a real tracer is itself the
+first proof that those calls are served — §8.0.12 could only read the dispatch
+arms. What is pinned today is the two-kernel equivalence §8.0.12 already pinned
+(`t-signal-no-altstack`, `t-signal-trap-door`, `t-sigreturn`); nothing here pins
+the recursion, because its cause is still open.
 
 The standing lesson is the one this file keeps re-learning: **a chain of
 individually-legal steps is not a measurement of the outcome.** §8.0.12's every
