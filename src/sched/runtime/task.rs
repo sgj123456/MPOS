@@ -4985,33 +4985,51 @@ pub(crate) fn scheduler_loop() {
 }
 
 /// The last syscalls recorded, newest last: a diagnostic ring, one static.
+///
+/// Each entry carries the **task** that made the call, because the ring is
+/// shared: a reading that ignored the owner mixed four threads' calls and read
+/// as one sequence that never happened.
 #[cfg(target_os = "none")]
-static TRAIL_RING: critical_section::Mutex<core::cell::RefCell<([u64; 16], usize)>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(([0; 16], 0)));
+#[derive(Clone, Copy)]
+pub struct TrailEntry {
+    pub tid: usize,
+    pub nr: u64,
+    pub ret: isize,
+}
 
-/// Record one syscall's number and answer.
 #[cfg(target_os = "none")]
-pub fn trail_record(nr: u64, ret: isize) {
+static TRAIL_RING: critical_section::Mutex<core::cell::RefCell<([TrailEntry; 16], usize)>> =
+    critical_section::Mutex::new(core::cell::RefCell::new((
+        [TrailEntry {
+            tid: usize::MAX,
+            nr: 0,
+            ret: 0,
+        }; 16],
+        0,
+    )));
+
+/// Record one syscall's number and answer for the calling task.
+#[cfg(target_os = "none")]
+pub fn trail_record(tid: usize, nr: u64, ret: isize) {
     critical_section::with(|cs| {
         let mut ring = TRAIL_RING.borrow(cs).borrow_mut();
         let at = ring.1 % 16;
-        ring.0[at] = (nr << 32) | (ret as u32 as u64);
+        ring.0[at] = TrailEntry { tid, nr, ret };
         ring.1 = ring.1.wrapping_add(1);
     });
 }
 
-/// Print the ring, oldest first.
+/// Print the ring, oldest first, naming the task behind each call.
 #[cfg(target_os = "none")]
 pub fn trail_print() {
     let entries = critical_section::with(|cs| *TRAIL_RING.borrow(cs).borrow());
-    for word in entries.0 {
-        if word == 0 {
+    for entry in entries.0 {
+        if entry.tid == usize::MAX {
             continue;
         }
         crate::hal::kernel::print_line(format_args!(
-            "mpos: trail nr={} ret={}\n",
-            word >> 32,
-            (word as u32 as i32)
+            "mpos: trail tid={} nr={} ret={}\n",
+            entry.tid, entry.nr, entry.ret
         ));
     }
 }
