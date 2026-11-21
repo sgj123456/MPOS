@@ -2042,6 +2042,22 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
     with_table(|t| {
         let id = t.current;
         let stack_top = t.task(id).stack_top;
+        #[cfg(target_os = "none")]
+        {
+            static SPOKEN: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !SPOKEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                let floor = t.task(id).mm.stack_floor().unwrap_or(0);
+                let leader = t.task(id).tgid;
+                crate::hal::kernel::print_line(format_args!(
+                    "mpos: stack fault addr={addr:#x} page={page:#x} tid={} tgid={} leader={} top={stack_top:#x} floor={floor:#x} limit={:?}\n",
+                    id.0,
+                    leader.0,
+                    id == leader,
+                    t.task(id).rlimits.get(3).map(|r| r.cur)
+                ));
+            }
+        }
         if addr >= stack_top {
             return false;
         }
