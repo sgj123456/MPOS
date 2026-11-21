@@ -2042,10 +2042,11 @@ pub(crate) fn charge_thread_minor_fault(t: &Table, id: TaskId) {
 /// lines are printed only where the answer is **no** - and only a few, because
 /// a program that decides to die repeats the same refusal for ever.
 #[cfg(target_os = "none")]
-#[allow(clippy::too_many_arguments)] // one argument per fact the refusal was decided on: tid, tgid, addr, page, top, floor, limit, why
+#[allow(clippy::too_many_arguments)] // one argument per fact the refusal was decided on: pid, tgid, comm, addr, page, top, floor, limit, why
 fn note_stack_refusal(
-    tid: usize,
+    pid: usize,
     tgid: usize,
+    comm: &str,
     addr: usize,
     page: usize,
     top: usize,
@@ -2058,8 +2059,8 @@ fn note_stack_refusal(
         return;
     }
     crate::hal::kernel::print_line(format_args!(
-        "mpos: stack fault refused addr={addr:#x} page={page:#x} tid={tid} tgid={tgid} leader={} top={top:#x} floor={floor:#x} limit={limit:#x} why={why}\n",
-        tid == tgid
+        "mpos: stack fault refused addr={addr:#x} page={page:#x} pid={pid} tgid={tgid} comm={comm} leader={} top={top:#x} floor={floor:#x} limit={limit:#x} why={why}\n",
+        pid == tgid
     ));
 }
 
@@ -2079,10 +2080,45 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             .mm
             .stack_floor()
             .unwrap_or(stack_top.saturating_sub(USER_STACK_PAGES * PAGE_SIZE));
+        // The line's subject has to be the process a reader can name, and the
+        // numbers a slot happens to have are not it: `pid_number_of` takes the
+        // table again, so the namespace is asked directly, here, under the
+        // borrow we are already inside.
+        let namespace = t.task(t.current).pid_ns.clone();
+        let pid = namespace.number_of(id.0).unwrap_or(id.0 as u32) as usize;
+        let tgid_id = t.task(id).tgid;
+        let tgid = namespace.number_of(tgid_id.0).unwrap_or(tgid_id.0 as u32) as usize;
+        // The name lives in the shared `mm`, so this is the **group's** name - a
+        // worker thread answers its process's, because that is the only one this
+        // kernel keeps (a per-task `PR_SET_NAME` is a named gap, §8.0.11).
+        let name = t.task(id).mm.comm_name_bytes();
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let comm = core::str::from_utf8(&name[..end]).unwrap_or("?");
+        // A thread's stack is a fixed mapping, and Linux does not grow it: a
+        // fault below one is the thread's own SIGSEGV. Growing it here would be
+        // worse than wrong - `stack_floor` is the *group's* book, so a grown
+        // worker stack would move the low-water mark the main stack's own
+        // growth is judged against, and the next ordinary main-stack push would
+        // be refused because a thread's address had become the floor.
+        if tgid_id != id {
+            note_stack_refusal(
+                pid,
+                tgid,
+                comm,
+                addr,
+                page,
+                stack_top,
+                floor,
+                stack_max,
+                "thread-stack",
+            );
+            return false;
+        }
         if addr >= stack_top {
             note_stack_refusal(
-                id.0,
-                t.task(id).tgid.0,
+                pid,
+                tgid,
+                comm,
                 addr,
                 page,
                 stack_top,
@@ -2094,8 +2130,9 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         }
         if page < stack_top - stack_max {
             note_stack_refusal(
-                id.0,
-                t.task(id).tgid.0,
+                pid,
+                tgid,
+                comm,
                 addr,
                 page,
                 stack_top,
@@ -2111,8 +2148,9 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // wild pointer and stays the process's own fault to bear.
         if page < floor.saturating_sub(STACK_GROWTH_SLACK) {
             note_stack_refusal(
-                id.0,
-                t.task(id).tgid.0,
+                pid,
+                tgid,
+                comm,
                 addr,
                 page,
                 stack_top,
@@ -2128,14 +2166,7 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
         // has no resolver and the program is killed.)
         if t.task(id).mm.eager_sealed_within(page, stack_top) {
             note_stack_refusal(
-                id.0,
-                t.task(id).tgid.0,
-                addr,
-                page,
-                stack_top,
-                floor,
-                stack_max,
-                "sealed",
+                pid, tgid, comm, addr, page, stack_top, floor, stack_max, "sealed",
             );
             return false;
         }
@@ -2157,14 +2188,7 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             let Some(frame) = mm::alloc_frames(0) else {
                 #[cfg(target_os = "none")]
                 note_stack_refusal(
-                    id.0,
-                    t.task(id).tgid.0,
-                    addr,
-                    page,
-                    stack_top,
-                    floor,
-                    stack_max,
-                    "no-frame",
+                    pid, tgid, comm, addr, page, stack_top, floor, stack_max, "no-frame",
                 );
                 return false;
             };

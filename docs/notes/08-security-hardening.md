@@ -27,3 +27,22 @@ the next diagnosis' (a refused thread fault now prints its own `top`/`floor`
 rather than the group's), and the crash itself remains unexplained in §8.0.9's
 terms - the faulting `sp` sits in the group's main-stack region, which no thread
 should be using.
+
+**The line's subject was a slot, and a thread's stack is not growable.** Two
+corrections to §8.0.11, both found from the user's own reproduction:
+
+- The refusal line printed `tid`/`tgid` as **task-table slots**, so `tid == tgid`
+  was always true and `leader=true` carried no information; it also printed the
+  group's `comm`, because that is the only name this kernel keeps. The line now
+  asks the calling task's **pid namespace** directly (under the borrow it is
+  already inside - `pid_number_of` takes the table again and would trip §6.181)
+  and labels the name `comm=` with the honest note that a worker answers its
+  group's.
+- Growing a **thread's** stack is not Linux's behaviour, and here it was worse
+  than wrong: `stack_floor` is the *group's* book, so a grown worker stack moved
+  the low-water mark that the main stack's own growth is judged against - the
+  next ordinary main-stack push was refused because a thread's address had
+  become the floor. It showed up as `t-futex-requeue` dying with `exit=139` in
+  one lane and nothing else. A fault below a thread's stack is now refused with
+  `why=thread-stack`, which is the thread's own `SIGSEGV` and leaves the group's
+  floor alone.
