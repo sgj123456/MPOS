@@ -31,6 +31,7 @@ mod pid;
 mod procfs;
 mod task;
 mod trace;
+mod trail;
 
 /// The whole retired record, for the `wait4`/`waitid` doors that read both a
 /// code and its core-dump classification. `pub(crate)` because it names the
@@ -54,6 +55,7 @@ pub use pid::*;
 pub use procfs::*;
 pub use task::*;
 pub use trace::*;
+pub use trail::*;
 
 use crate::sched::policy::TaskId;
 use core::sync::atomic::{AtomicBool, AtomicUsize};

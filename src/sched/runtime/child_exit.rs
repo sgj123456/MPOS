@@ -2479,6 +2479,21 @@ pub fn die_of_fatal_signal(sig: u8) -> ! {
     let tid = crate::sched::pid_number_of(me).map_or(me.0, |n| n as usize);
     let leader = crate::sched::pid_number_of(tgid).map_or(tgid.0, |n| n as usize);
     crate::hal::kernel::signal_death(&comm[..named], tid, leader, sig);
+    // The four fault signals also get one bounded listing of the dying task's
+    // last syscall returns: a guest crash that does not happen on real Linux is
+    // diffed by comparing the two sequences, and the death line above names the
+    // subject but not the calls. `SIGKILL`/`SIGTERM` are deliberately absent -
+    // the test sweep kills children constantly, and a listing per killed child
+    // would bury the boot log the one time a fault trail is wanted. The bound
+    // (`PRINT_LIMIT`) and the fault-only filter are what keep this silent on a
+    // healthy boot; the print itself happens here, before the group is reaped
+    // and before `exit`, because after either there is no task to print from.
+    if matches!(
+        sig,
+        signal::SIGSEGV | signal::SIGBUS | signal::SIGILL | signal::SIGFPE
+    ) {
+        crate::sched::trail_print();
+    }
     with_table(|t| end_group_siblings(t, me, tgid));
     exit(-(sig as isize))
 }
