@@ -424,6 +424,19 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     let Some((sig, info)) = crate::sched::take_deliverable_siginfo() else {
         return false;
     };
+    // Same counter as the syscall-exit door, on the trap door: a signal taken
+    // here is the one a parked syscall is interrupted by, and if the delivery
+    // is what loops, this door is where it loops.
+    #[cfg(target_os = "none")]
+    {
+        static DELIVERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let count = DELIVERED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if count >= 64 && count & (count - 1) == 0 {
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: trap delivery count={count} sig={sig}\n"
+            ));
+        }
+    }
     let action = crate::sched::current_disposition(sig);
     if action.is_ignore() {
         return false;
