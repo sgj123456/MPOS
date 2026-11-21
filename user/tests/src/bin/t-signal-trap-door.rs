@@ -31,6 +31,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const RAW_MCONTEXT_WORDS: usize = 40;
 
 static REC_RIP: AtomicUsize = AtomicUsize::new(0);
+/// The register file as the kernel wrote it, captured from the handler so the
+/// claim can say *where* the values are when they are not where the ABI puts
+/// them.
+static WORDS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
 static STEP_HINT: AtomicUsize = AtomicUsize::new(0);
 
 /// The address of [`step`], recorded from `main` before any signal arrives -
@@ -62,6 +66,12 @@ extern "C" fn on_signal(sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c
         let words = (ctx as *const u64).add(RAW_MCONTEXT_WORDS / 8);
         (*words.add(16) as usize, *words.add(15) as usize)
     };
+    for (slot, word) in WORDS.iter().enumerate() {
+        word.store(
+            unsafe { *((ctx as *const u64).add(RAW_MCONTEXT_WORDS / 8 + slot)) } as usize,
+            Ordering::SeqCst,
+        );
+    }
     // Keep the one that interrupted the arithmetic below, which is where the
     // subject spends almost every instruction; the first deliveries may land
     // in the libc call `spin` makes on the way in.
@@ -114,12 +124,19 @@ fn step(seed: u64) -> u64 {
 }
 
 /// The loop the subject is inside when the signal lands.
+///
+/// It reads **no clock**, and that is the whole point. `Instant::now()` is one
+/// `clock_gettime` on a machine with no vDSO - this kernel serves no
+/// `AT_SYSINFO_EHDR`, so every call is a syscall - and a signal pending while a
+/// thread keeps calling is delivered at the *next syscall return*, which is the
+/// other door. The subject here does only arithmetic for a bounded count, so the
+/// only way a signal reaches it is the trap the machine takes on its own.
 #[inline(never)]
-fn spin(deadline: std::time::Instant, ticks: &AtomicUsize) -> (usize, usize) {
+fn spin(ticks: &AtomicUsize) -> (usize, usize) {
     let low = sp_here();
     let mut spins = 0usize;
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
-    while std::time::Instant::now() < deadline {
+    while spins < 200_000 {
         x = x.wrapping_add(step(x));
         spins += 1;
         std::hint::black_box(&x);
@@ -133,7 +150,6 @@ fn main() {
     STEP_HINT.store(step as *const () as usize, Ordering::SeqCst);
     report.check("the signal handler is installed", install());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     let ticks = AtomicUsize::new(0);
     let me = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     let sender = std::thread::spawn(move || {
@@ -153,9 +169,15 @@ fn main() {
     });
 
     let low_sp = sp_here();
-    let (loop_low, spins) = spin(deadline, &ticks);
+    let (loop_low, spins) = spin(&ticks);
     let sent = sender.join().unwrap_or(false);
 
+    let words: Vec<String> = WORDS
+        .iter()
+        .enumerate()
+        .map(|(slot, word)| format!("{slot}={:#x}", word.load(Ordering::SeqCst)))
+        .collect();
+    println!("note:  ucontext register file: {}", words.join(" "));
     report.check("the signal was sent to this thread", sent);
     report.check(
         &format!("and the handler ran ({spins} spins in the loop)"),
