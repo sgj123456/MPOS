@@ -1469,6 +1469,50 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
         // member (`user_regs_struct` here, `user_pt_regs` there), so an offset
         // inside the register file is the only one that names anything.
         abi::PTRACE_PEEKUSER | abi::PTRACE_POKEUSER => {
+            // `struct user` is not only the register file: the debug-register
+            // area sits at byte 848, past the 216-byte file, and it is what a
+            // debugger arms a hardware breakpoint or a data watchpoint with.
+            // Linux's offsets and refusals are measured (`build/scratch/dr/dr2.c`):
+            // `DR0..DR3` at 848/856/864/872, `DR4`/`DR5` at 880/888 answering a
+            // zero read and `EIO` on a write, `DR6` at 896, `DR7` at 904, and
+            // anything at or past `sizeof(struct user)` (912) `EIO`.
+            if addr >= abi::debugregs::OFFSET {
+                if !abi::debugregs::SUPPORTED {
+                    return err::EIO;
+                }
+                if addr % 8 != 0 || addr >= abi::debugregs::BYTES {
+                    return err::EIO;
+                }
+                let slot = (addr - abi::debugregs::OFFSET) / 8;
+                if addr == abi::debugregs::DR4 || addr == abi::debugregs::DR5 {
+                    if request == abi::PTRACE_POKEUSER {
+                        return err::EIO;
+                    }
+                    if !buffer_ok(data, 8, true, from_user) {
+                        return err::EFAULT;
+                    }
+                    unsafe { (data as *mut u64).write_unaligned(0) };
+                    return 0;
+                }
+                let Some(mut regs) = crate::sched::trace_debug_regs(id) else {
+                    return err::ESRCH;
+                };
+                if request == abi::PTRACE_PEEKUSER {
+                    if !buffer_ok(data, 8, true, from_user) {
+                        return err::EFAULT;
+                    }
+                    unsafe { (data as *mut u64).write_unaligned(abi::debugreg_words(&regs)[slot]) };
+                    return 0;
+                }
+                if !abi::debugreg_set(&mut regs, slot, data as u64) {
+                    return err::EIO;
+                }
+                return if crate::sched::set_trace_debug_regs(id, &regs) {
+                    0
+                } else {
+                    err::ESRCH
+                };
+            }
             // `addr` is a caller-supplied byte offset; adding the 8-byte word
             // length must not wrap, or a huge offset slips past the bound here
             // and `regs[addr / 8]` indexes out of the register file. Overflow

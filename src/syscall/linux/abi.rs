@@ -4513,6 +4513,84 @@ pub(crate) fn itimer_which_verdict(word: usize) -> Result<usize, isize> {
 /// rather than translated back to `2`, because a caller that reads the file is
 /// reading the kernel's own record of the timer, and a tidied-up number would be
 /// a different promise from the one Linux makes.
+/// `struct user`'s debug-register area, and the two slots the CPU cannot serve.
+///
+/// Linux's `PTRACE_PEEKUSER`/`POKEUSER` offsets are byte offsets into `struct
+/// user`, and this is the part of that structure past the register file:
+/// `offsetof(struct user, u_debugreg)` is **848** and `sizeof(struct user)` is
+/// **912**, with `DR0..DR3` at 848/856/864/872, `DR4`/`DR5` at 880/888 (a CPU
+/// does not decode that pair - Linux refuses a write and answers a zero read),
+/// `DR6` at 896 and `DR7` at 904. Every number is measured on 7.3.4
+/// (`build/scratch/dr/dr2.c`).
+#[cfg(not(target_arch = "aarch64"))]
+// The door that reads these is reachable only from the machine build, so a host
+// lib counts them as unused - the same shape every other ABI constant here has.
+#[allow(dead_code)]
+pub(crate) mod debugregs {
+    /// Byte offset of `DR0` inside `struct user`.
+    pub const OFFSET: usize = 848;
+    /// How many 8-byte slots the area holds: `DR0..DR7`.
+    pub const COUNT: usize = 8;
+    /// One past the last byte, i.e. `sizeof(struct user)`; anything at or past
+    /// it is not an offset into the structure at all.
+    pub const BYTES: usize = OFFSET + COUNT * 8;
+    /// The first slot the CPU does not decode.
+    pub const DR4: usize = 880;
+    /// The second slot the CPU does not decode.
+    pub const DR5: usize = 888;
+    /// This machine has the area.
+    pub const SUPPORTED: bool = true;
+}
+
+/// AArch64's debug state is `u_hwdebug_state` (per-slot `dbgbvr`/`dbgbcr`/…),
+/// not this table, and its `PTRACE_PEEKUSER` half would be a different set of
+/// offsets altogether - so the area is a named gap here and the door answers
+/// `EIO` exactly as it did before (`docs/ROADMAP.md` item 338).
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod debugregs {
+    /// The same x86_64 offsets, named only so the shared door's shape compiles:
+    /// this machine never reaches them, because [`SUPPORTED`] is false and the
+    /// door answers `EIO` before it reads one.
+    pub const OFFSET: usize = 848;
+    pub const COUNT: usize = 8;
+    pub const BYTES: usize = OFFSET + COUNT * 8;
+    pub const DR4: usize = 880;
+    pub const DR5: usize = 888;
+    /// This machine has no debug-register area.
+    pub const SUPPORTED: bool = false;
+}
+
+/// The debug registers as the eight words the offsets above index.
+///
+/// `DR4`/`DR5` are reported as zero: they are not registers the kernel carries,
+/// and Linux's response to a read of them is a zero, not an error.
+#[cfg(target_os = "none")]
+pub(crate) fn debugreg_words(regs: &crate::hal::DebugRegs) -> [u64; 8] {
+    [
+        regs.address[0],
+        regs.address[1],
+        regs.address[2],
+        regs.address[3],
+        0,
+        0,
+        regs.status,
+        regs.control,
+    ]
+}
+
+/// The other direction: store one word by slot. `false` for a slot the kernel
+/// does not carry (`DR4`/`DR5`), which the caller turns into Linux's `EIO`.
+#[cfg(target_os = "none")]
+pub(crate) fn debugreg_set(regs: &mut crate::hal::DebugRegs, slot: usize, value: u64) -> bool {
+    match slot {
+        0..=3 => regs.address[slot] = value,
+        6 => regs.status = value,
+        7 => regs.control = value,
+        _ => return false,
+    }
+    true
+}
+
 pub(crate) fn timer_clock_word(clock_id: i32) -> i32 {
     /// `CLOCK_PROCESS_CPUTIME_ID`, the one CPU clock a timer can be built on here.
     const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;

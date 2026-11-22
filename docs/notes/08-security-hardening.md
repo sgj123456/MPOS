@@ -731,3 +731,79 @@ address (`vaddr 0x1e5048`, item 333's prologue) report hits immediately - 24 in
 the first window after the `SIGINT`, all one past the patched byte - so the
 prologue is a function the teardown calls over and over, which is the recursion
 item 333 is still naming.
+
+### 8.0.18 The debug-register ABI: a watchpoint that does not change the program (2026-11-22, item 338)
+
+Item 333's last read-only instrument was a **data watchpoint**: a breakpoint
+planted with `PTRACE_POKETEXT` changes the program under test (the traces above
+show it changes Linux's own teardown outcome), while a watchpoint on the object
+that is wrong does not touch a byte of code. That instrument had nothing to
+stand on: `PTRACE_PEEKUSER`/`PTRACE_POKEUSER` accepted only the register file,
+so every debug-register offset answered `EIO`.
+`docs/ROADMAP.md` item 338 named the gap; this section is the measurement that
+closes the x86_64 half.
+
+**Linux's contract, measured on 7.3.4** (`build/scratch/dr/dr2.c`, and the shape
+in `dr3.c` for the stop): `offsetof(struct user, u_debugreg) = 848`,
+`sizeof(struct user) = 912`. DR0-DR3 are at 848/856/864/872, DR6 at 896, DR7 at
+904. **DR4 and DR5 (880/888) do not exist**: a `POKEUSER` there answers `-1`
+with `EIO`, and a `PEEKUSER` answers 0. Anything at or past 912 answers `EIO`.
+`DR7` is not validated (`0xffffffff` reads back unmasked). A write watchpoint
+armed as `DR7 = L0 | RW0=01 | LEN0=11` over an eight-byte-aligned word stops the
+tracee at the store with **`SIGTRAP`, `si_code = 4` (`TRAP_HWBKPT`)**,
+`si_addr` = the address of the **storing instruction**, and `rip` = the
+instruction **after** the store - so a resume must not re-run it, which is the
+one semantic a naive implementation gets wrong (the pin counts the store).
+
+**What landed.** The per-task state is `crate::hal::DebugRegs { address: [u64;
+4], status: u64, control: u64 }` carried in `Tracing::debug` beside the saved
+register file, because the registers are part of *the stop*: a machine that
+resumed without them would run the task with the previous tenant's watchpoints
+armed. The door is the `PTRACE_PEEKUSER | PTRACE_POKEUSER` arm's debug area,
+with the offsets and refusals above. Loading happens on the way back to code a
+task will run - all three x86_64 trap stubs call a new
+`rust_enter_user` after their Rust handler, and `rust_syscall` calls it after
+the dispatcher returns, before `sysret` - so both doors carry the same state.
+The cache is one word: `sync_debug_regs` compares the current task's slot and
+skips the six `mov dr` writes when the owner has not changed; a slot is
+**reusable**, so `alloc_slot` forgets it (`forget_debug_regs`), the same rule
+that §6.90 paid for in exit records. AArch64 has the honest no-op
+implementation (`u_hwdebug_state` is a different shape, still a named gap).
+
+The `#DB` arm reads `DR6` and clears it (`take_debug_status`), clears `TF` in
+the frame, and parks the task with a queued `SIGTRAP`/`TRAP_HWBKPT` record whose
+`si_addr` is the instruction pointer. **One trap was measured on the way**:
+`TRAP_HWBKPT` is 4, and 4 is also a `CLD_*` code, so a record without the
+origin bit falls into the `_sigchld` union layout and renders `si_addr` as a
+sender's `si_pid` - the guest answered `signo 5 code 4 addr 0x0` while the
+kernel had queued `0x40808f`. Set `fault = true`
+(`crate::hal::SignalInfo`'s one-bit origin, §6.102's rule) and the same stop
+renders `addr=0x40808f`.
+
+**The pin** is `t-hwbreakpoint`: a child traces itself, the parent pokes DR0 and
+DR7 through `POKEUSER`, and the child's single `fetch_add` produces a stop whose
+`GETSIGINFO` names `SIGTRAP`/`4` with a non-zero instruction address; then the
+parent disarms, resumes **without** injecting the stop's signal, and the child's
+exit status (1) proves the store ran once. The refusals are claims too: DR4/DR5
+`EIO` on write and 0 on read, offset 912 `EIO`. Measured:
+
+| claim | real Linux 7.3.4 | this kernel before | after |
+|---|---|---|---|
+| `POKEUSER` DR0 at 848 | served | `EIO` | served |
+| `PEEKUSER` reads back | the word | `EIO` | the word |
+| `POKEUSER` DR4/DR5 | `-1`/`EIO` | `EIO` (all offsets) | `-1`/`EIO` |
+| `PEEKUSER` DR4 | 0 | `EIO` | 0 |
+| offset 912 | `-1`/`EIO` | `EIO` | `-1`/`EIO` |
+| the watched store | `SIGTRAP`, `si_code 4`, `si_addr` = instruction | never arrived | `SIGTRAP`, `si_code 4`, `addr 0x40808f` |
+| after disarm + resume (signal suppressed) | store ran once | - | store ran once |
+
+The pre-fix column is the pin's own counterfactual, measured in the guest on an
+image built from the tree before the change (`build/imgcmd/disk-hwold.img`:
+`FAIL: POKEUSER writes DR0 (Err(5))` … `FAILED`, exit 1). AArch64 leaves the
+program out by name - `t-hwbreakpoint` is in that machine's `gaps` group, because
+the machine has no debug-register area to give it.
+
+**Cost.** One atomic compare per return to user mode; the six `mov dr` writes
+happen only when the owning task changes. That is the price of a debugger's
+instrument, paid by every program, so it is a load and a branch and not a
+table climb.

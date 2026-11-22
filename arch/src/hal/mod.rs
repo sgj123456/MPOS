@@ -939,6 +939,23 @@ pub trait Gate {
     /// As [`Gate::user_ip`].
     unsafe fn user_sp(frame: *mut ()) -> u64;
 
+    /// The **instruction pointer** of the trap that reached the kernel: the
+    /// instruction the program was about to run (a fault or debug trap leaves
+    /// it at the trapping instruction, or at the one after it, and the machine
+    /// says which).
+    ///
+    /// A sibling of [`Gate::trap_sp`], and separate from [`Gate::user_ip`] for
+    /// the same reason: `user_ip` reads the *gate* frame, whose result register
+    /// sits where a trap frame keeps an ordinary one. A debug-watchpoint stop
+    /// has to name the instruction that stored, so its report needs this word -
+    /// and the kernel may not spell a register index itself
+    /// (`cargo xtask depgraph`).
+    ///
+    /// # Safety
+    /// As [`Gate::user_ip`]: `frame` must be the block the machine's trap stub
+    /// built, which is this task's while the trap is being handled.
+    unsafe fn trap_ip(frame: *mut ()) -> u64;
+
     /// Send the frame back to userland at `entry` on `sp` - how `execve` makes a
     /// call that never returns.
     ///
@@ -1146,6 +1163,35 @@ pub trait Gate {
     /// # Safety
     /// As [`Gate::user_ip`]; `frame` must be a non-null trap frame.
     unsafe fn trap_sp(frame: *mut ()) -> u64;
+}
+
+/// The machine's debug registers.
+///
+/// One trait for the two halves the kernel needs and the machine owns: writing a
+/// task's [`DebugRegs`] into the CPU before it returns to ring 3, and reading (and
+/// clearing) the reason word after a debug exception. It is a trait rather than
+/// two functions because a machine with no such registers has to be able to say
+/// so - aarch64's shape is `u_hwdebug_state`, a named gap (`docs/ROADMAP.md` item
+/// 338), so its implementation is a no-op that keeps the kernel's code compiling
+/// and the gap honest.
+pub trait DebugAccess {
+    /// Write `regs` into the CPU's debug registers.
+    ///
+    /// # Safety
+    /// Ring 0 only, and the caller must own the CPU's debug state for the task
+    /// about to run - this overwrites all of it.
+    unsafe fn load_debug_regs(regs: &DebugRegs);
+
+    /// Read the debug status word and clear it.
+    ///
+    /// The clear is half the contract: a status word is sticky in hardware, so a
+    /// second debug exception would otherwise report the first one's reason and
+    /// a `SIGTRAP` could name a breakpoint that no longer exists. Answers 0 on a
+    /// machine with no debug registers.
+    ///
+    /// # Safety
+    /// Ring 0 only.
+    unsafe fn take_debug_status() -> u64;
 }
 
 /// A machine this kernel can run on. `Current` names the one being built.
@@ -1793,6 +1839,39 @@ pub const EPOLL_EVENT_DATA: usize = <Current as Contexts>::EPOLL_EVENT_DATA;
 /// machine's business - see [`UserFrameOps::to_user_regs`].
 pub type AbiRegs = [u64; ABI_REG_COUNT];
 
+/// The machine's four address registers, its status word and its control word -
+/// x86_64's debug registers, which `struct user` carries as `u_debugreg`.
+///
+/// Defined here rather than in the machine's own table because the kernel has to
+/// *carry* a task's value: `PTRACE_POKEUSER` writes the block from the syscall
+/// layer, the scheduler stores it with the stop, and the machine writes it into
+/// the CPU on the way back to ring 3. Only the two ends name the machine.
+///
+/// Linux's `u_debugreg` is at byte offset 848 of `struct user` with
+/// `sizeof(struct user)` 912, and its slots are `DR0..DR3`, two slots the CPU
+/// does not decode (`DR4`/`DR5` at 880/888), then `DR6` and `DR7` at 896/904 -
+/// all measured (`build/scratch/dr/dr2.c`). AArch64 has no such table
+/// (`u_hwdebug_state` is its shape, a named gap), so on that machine the type
+/// exists to be carried and ignored.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct DebugRegs {
+    /// `DR0..DR3`: a linear address each.
+    pub address: [u64; 4],
+    /// `DR6`: the reason word the CPU writes when a debug condition fires.
+    pub status: u64,
+    /// `DR7`: which of the four are armed, watching what, over how many bytes.
+    pub control: u64,
+}
+
+impl DebugRegs {
+    /// Whether the control word arms anything: `L0..L3` are bits 0, 2, 4 and 6,
+    /// so a word with none of them set describes no breakpoint and does not have
+    /// to be loaded into the CPU at all.
+    pub fn armed(&self) -> bool {
+        self.control & 0b0101_0101 != 0
+    }
+}
+
 /// Whether the FPU's state is live in the registers right now.
 #[cfg(mpos_fpu_trap)]
 #[inline]
@@ -1943,6 +2022,33 @@ pub unsafe fn restore_trap_regs(frame: *mut (), regs: &[u64]) {
 #[inline]
 pub unsafe fn trap_sp(frame: *mut ()) -> u64 {
     unsafe { <Current as Gate>::trap_sp(frame) }
+}
+
+/// The trapped instruction's own address. See [`Gate::trap_ip`].
+///
+/// # Safety
+/// As [`trap_sp`].
+pub unsafe fn trap_ip(frame: *mut ()) -> u64 {
+    unsafe { <Current as Gate>::trap_ip(frame) }
+}
+
+/// Write a task's debug registers into the CPU. See [`DebugAccess`].
+///
+/// # Safety
+/// As [`DebugAccess::load_debug_regs`].
+#[inline]
+pub unsafe fn load_debug_regs(regs: &DebugRegs) {
+    // SAFETY: the caller's contract, passed through unchanged.
+    unsafe { <Current as DebugAccess>::load_debug_regs(regs) }
+}
+
+/// Read and clear the CPU's debug status word. See [`DebugAccess`].
+///
+/// # Safety
+/// As [`DebugAccess::take_debug_status`].
+#[inline]
+pub unsafe fn take_debug_status() -> u64 {
+    unsafe { <Current as DebugAccess>::take_debug_status() }
 }
 
 /// Write the ABI's register file back into the gate frame. See

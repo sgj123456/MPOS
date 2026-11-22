@@ -1,22 +1,28 @@
-**item 338** (2026-11-22). **The debug-register ABI is absent - NAMED GAP.** No
-request reaches `DR0`-`DR3`, `DR6` or `DR7`: `PTRACE_PEEKUSER`/`POKEUSER` accept
-only the register file (`addr + 8 > abi::uregs::BYTES` answers `EIO`), so a
-debugger cannot arm a hardware breakpoint or a data watchpoint, and item 333's
-last read-only instrument is unavailable on this machine. Linux's half of the
-contract is measured on 7.3.4 (`build/scratch/dr/dr2.c`): `offsetof(struct user,
-u_debugreg) = 848` with `sizeof(struct user) = 912`; offsets 848-904 serve DR0-3,
-DR6 and DR7, **880 and 888 (DR4/DR5) refuse `-1`/`EIO`, and anything at or past
-912 refuses `EIO`** (`PEEKUSER` answers 0 for DR4/DR5), and a DR7 written as
-`0xffffffff` reads back unmasked. A write watchpoint (`DR7 = L0 | RW0=01 |
-LEN0=11`) reports **`SIGTRAP` with `si_code = 4` (`TRAP_HWBKPT`)**, `si_addr` =
-the instruction's address and `rip` = the instruction after the store
-(`build/scratch/dr/dr.c`; the execution-breakpoint `rip` half is still
-unmeasured - the probe's sequencing was wrong). The aarch64 half is a different
-shape (`u_hwdebug_state`, and `SIGTRAP` for a watchpoint comes from
-`ESR_EL1.WnR`), so it is a second gap rather than a table entry. Closing this
-means: per-task DRs in the trace state, loaded on the way into user mode with a
-"loaded for which task" guard, and the `#DB` arm reporting Linux's siginfo.
-`docs/notes/08-security-hardening.md` §8.0.13 (the reading that needs it).
+**item 338** (2026-11-22, x86_64 half closed; aarch64 open). **The
+debug-register ABI was absent - FIXED on x86_64, pinned; aarch64 still a named
+gap.** No request reached `DR0`-`DR3`, `DR6` or `DR7`: `PTRACE_PEEKUSER`/
+`POKEUSER` accepted only the register file, so a debugger could not arm a
+hardware breakpoint or a data watchpoint (and item 333's one read-only
+instrument was unavailable). Linux 7.3.4 measured the contract
+(`build/scratch/dr/dr2.c`, `dr3.c`): `u_debugreg` at 848, `sizeof(struct user)`
+912, DR0-3/DR6/DR7 at 848/856/864/872/896/904, **DR4/DR5 (880/888) `EIO` on
+write and 0 on read, at/past 912 `EIO`**, and a write watchpoint reporting
+`SIGTRAP` with `si_code = 4` (`TRAP_HWBKPT`), `si_addr` = the storing
+instruction's address, `rip` after the store. Now: per-task `DebugRegs` in the
+trace state, loaded on every return to user code on both doors (three trap stubs
++ `rust_syscall`) behind a one-word "loaded for which slot" cache that `alloc_slot`
+forgets (a slot is reusable), the `PEEKUSER`/`POKEUSER` area with Linux's
+refusals, and a `#DB` arm that parks with a queued `SIGTRAP`/`TRAP_HWBKPT` record.
+Pinned by the new `t-hwbreakpoint` (parent arms DR0/DR7, the child's store stops
+it, `GETSIGINFO` names the address, disarm + resume without injecting the signal
+lets the child exit having run the store once; DR4/DR5 and offset 912 refusals
+are claims). Counterfactual: the same program on the pre-change kernel answers
+`EIO` and fails. **The trap the fix found**: `TRAP_HWBKPT` is 4, which is also a
+`CLD_*` code, so without `SignalInfo::fault` the record rendered `si_addr = 0`
+while the kernel had queued the right address. **AArch64 remains a named gap**:
+its shape is `u_hwdebug_state` and a watchpoint's `SIGTRAP` comes from
+`ESR_EL1.WnR`; that machine's `gaps` list leaves `t-hwbreakpoint` out by name.
+`docs/notes/08-security-hardening.md` §8.0.18.
 
 **item 337** (2026-11-22). **A tracer's breakpoint was reported one instruction
 early, and AArch64's `brk` was not a breakpoint at all - FIXED, pinned.** Item

@@ -185,9 +185,10 @@ pub use runtime::{trail_print, trail_record};
 ///
 #[cfg(target_os = "none")]
 pub use runtime::{
-    clear_released_fault, exec_trap, fault_stop, fork_trap, group_stop, released_fault,
-    request_interrupt, seccomp_trace_armed, seccomp_trap, set_trace_fpu, set_trace_regs, step_trap,
-    stop_at_syscall, take_interrupt_request, trace_fpu, trace_regs, trace_signal_stop,
+    clear_released_fault, exec_trap, fault_stop, fork_trap, group_stop, hw_breakpoint_trap,
+    released_fault, request_interrupt, seccomp_trace_armed, seccomp_trap, set_trace_debug_regs,
+    set_trace_fpu, set_trace_regs, step_trap, stop_at_syscall, sync_debug_regs,
+    take_interrupt_request, trace_debug_regs, trace_fpu, trace_regs, trace_signal_stop,
 };
 
 /// The `#NM` vector's entry, named only where the machine traps a lazy FPU.

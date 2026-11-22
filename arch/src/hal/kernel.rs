@@ -372,6 +372,13 @@ pub trait Kernel: Sync {
     /// stop (the tracee parks and the tracer is woken), and `#DB` without one is
     /// the program's own `SIGTRAP`. The machine cannot tell which it is.
     fn step_trap(&self, regs: *mut ()) -> bool;
+    /// Load the current task's debug registers into the CPU, on the way back to
+    /// ring 3. See [`crate::hal::DebugAccess`].
+    fn sync_debug_regs(&self);
+
+    /// A debug exception fired with the tracee's own debug registers: report
+    /// Linux's `SIGTRAP` stop and answer whether the stop was taken.
+    fn debug_trap(&self, regs: *mut ()) -> bool;
 
     /// Whether the running task has a tracer - the question that decides
     /// whether a `#BP` is a planted breakpoint or the program's own `int3`.
@@ -687,6 +694,17 @@ pub fn charge_cpu(in_user: bool) {
 #[inline]
 pub fn step_trap(regs: *mut ()) -> bool {
     registered().step_trap(regs)
+}
+
+/// Load the current task's debug registers into the CPU. See
+/// [`Kernel::sync_debug_regs`].
+pub fn sync_debug_regs() {
+    registered().sync_debug_regs()
+}
+
+/// Report a debug exception as Linux's `SIGTRAP`. See [`Kernel::debug_trap`].
+pub fn debug_trap(regs: *mut ()) -> bool {
+    registered().debug_trap(regs)
 }
 
 /// Whether the running task is traced. See [`Kernel::tracing_self`].

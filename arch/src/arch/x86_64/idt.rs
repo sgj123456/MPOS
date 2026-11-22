@@ -349,6 +349,13 @@ core::arch::global_asm!(
     "    and  rsp, -16",
     "    call {rust_timer}",
     "    mov  rsp, rbp",
+    // The debug registers are reloaded here, on the way back to ring 3, and
+    // only when the task they belong to changed: a task that armed a
+    // watchpoint must not run without it, and a task that armed nothing
+    // must not inherit the previous tenant's.
+    "    and  rsp, -16",
+    "    call {enter_user}",
+    "    mov  rsp, rbp",
     // Pop the block back. `rbp` is restored fifth, which is the last moment the
     // base is needed - after it the stack pointer walks up through the rest on
     // its own.
@@ -372,6 +379,7 @@ core::arch::global_asm!(
     // ring-0 returns are the same instruction here, and neither needs a branch.
     "    iretq",
     rust_timer = sym rust_timer,
+    enter_user = sym rust_enter_user,
 );
 
 unsafe extern "C" {
@@ -500,6 +508,17 @@ extern "x86-interrupt" fn virtio_net(_frame: InterruptStackFrame) {
 /// (measured in a guest: `docs/notes/` §6.164). What is left of the old shape is
 /// the repeat guard, which still ends a task whose handler returns to the same
 /// instruction for ever.
+/// The tail of every trap return: put this task's debug registers back in the
+/// CPU before the frame's `iretq` enters ring 3.
+///
+/// Called from the stubs themselves rather than from `rust_trap`, because a trap
+/// that rewrites the frame (a signal delivery) still returns through the same
+/// pops, and because a task resumed from a `ptrace` stop continues inside the
+/// Rust handler - the stub's tail is the one place both paths pass through.
+extern "C" fn rust_enter_user() {
+    crate::hal::kernel::sync_debug_regs();
+}
+
 extern "C" fn rust_trap(frame: *mut TrapRegs, vector: u64, code: u64) {
     if frame.is_null() {
         return;
@@ -523,7 +542,21 @@ extern "C" fn rust_trap(frame: *mut TrapRegs, vector: u64, code: u64) {
     // again immediately - `PTRACE_SINGLESTEP` sets it afresh each time.
     if vector == 1 {
         let (_slot, bit) = crate::hal::STEP_BIT;
+        // `DR6` says *why* the debug exception fired, and the kernel must read
+        // and clear it: a status word is sticky, so a second exception would
+        // otherwise report the first one's breakpoint. `BS` alone is the
+        // single-step case; the four address slots are a hardware breakpoint or
+        // watchpoint the tracee's tracer armed with `PTRACE_POKEUSER`, and those
+        // are a `ptrace` stop with Linux's `TRAP_HWBKPT` record - not a step.
+        let status = unsafe { crate::hal::take_debug_status() };
         unsafe { (*frame).rflags &= !(bit as usize) };
+        if status & 0b1111 != 0 && crate::hal::kernel::tracing_self() {
+            // SAFETY: the stub pushed the general registers at the block's
+            // start, which is the register file the service converts.
+            if crate::hal::kernel::debug_trap(frame as *mut ()) {
+                return;
+            }
+        }
         // SAFETY: the stub pushed the general registers at the block's start,
         // which is the `AbiRegs` the scheduler parks with.
         if crate::hal::kernel::step_trap(frame as *mut ()) {
@@ -944,6 +977,9 @@ core::arch::global_asm!(
     "    and  rsp, -16",
     "    call {rust_page_fault}",
     "    mov  rsp, rbp",
+    "    and  rsp, -16",
+    "    call {enter_user}",
+    "    mov  rsp, rbp",
     "    pop  r15",
     "    pop  r14",
     "    pop  r13",
@@ -969,6 +1005,7 @@ core::arch::global_asm!(
     // fragments that name no section do not inherit ours.
     ".section .text, \"ax\"",
     rust_page_fault = sym rust_page_fault,
+    enter_user = sym rust_enter_user,
 );
 
 unsafe extern "C" {
@@ -1050,6 +1087,9 @@ core::arch::global_asm!(
     "    mov  rsi, r15",
     "    and  rsp, -16",
     "    call {rust_trap}",
+    "    mov  rsp, rbp",
+    "    and  rsp, -16",
+    "    call {enter_user}",
     "    mov  rsp, rbp",
     // Both halves rejoin here: a ring-0 `#BP` counts its breakpoint and returns
     // to the instruction after it (the boot's own check runs `int3` in ring 0
@@ -1161,6 +1201,7 @@ core::arch::global_asm!(
     // section do not inherit ours.
     ".section .text, \"ax\"",
     rust_trap = sym rust_trap,
+    enter_user = sym rust_enter_user,
     rust_trap_kernel = sym rust_trap_kernel,
     rust_breakpoint_kernel = sym rust_breakpoint_kernel,
 );

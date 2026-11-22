@@ -183,6 +183,93 @@ pub fn set_trace_regs(id: TaskId, regs: &AbiRegs) -> bool {
     })
 }
 
+/// The debug registers `id` is stopped with, for `PTRACE_PEEKUSER`.
+///
+/// Gated on the same fact the register file is: a tracee that is running has no
+/// stop to report these from, and Linux answers `ESRCH` for a request that
+/// names one. Unlike the register file there is no "never ran" fallback - the
+/// CPU's debug registers start empty, and `DebugRegs::default` is exactly that.
+pub fn trace_debug_regs(id: TaskId) -> Option<crate::hal::DebugRegs> {
+    with_table(|t| {
+        let task = t.tasks.get(id.0)?.as_ref()?;
+        task.trace.stop.map(|_| task.trace.debug)
+    })
+}
+
+/// The other direction: store what a tracer wrote, and make sure the CPU is
+/// reloaded before the task runs with it.
+///
+/// `false` when the task is not stopped (Linux's `ESRCH`), which is the same
+/// rule [`set_trace_regs`] applies - a running task's debug registers are not
+/// its tracer's to change.
+pub fn set_trace_debug_regs(id: TaskId, regs: &crate::hal::DebugRegs) -> bool {
+    let stored = with_table(|t| match t.tasks.get_mut(id.0).and_then(Option::as_mut) {
+        Some(task) if !task.exited && task.trace.stop.is_some() => {
+            task.trace.debug = *regs;
+            true
+        }
+        _ => false,
+    });
+    if stored {
+        // The CPU may still hold the old word, and the "already loaded for this
+        // task" guard would then skip the reload - the one write a tracer makes
+        // that the tracee would not see.
+        DEBUG_LOADED.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+    }
+    stored
+}
+
+/// Which task's debug registers the CPU currently holds, or `usize::MAX` for
+/// "nobody's".
+///
+/// A guard, not bookkeeping: `DR7` is written on every return to ring 3 only
+/// when the answer changes, because the overwhelmingly common case is one task
+/// looping through its own syscalls, where five `mov dr` writes per call would
+/// be paid for nothing.
+static DEBUG_LOADED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Load the current task's debug registers into the CPU if it is not the task
+/// they already belong to.
+///
+/// Called on the way back to ring 3 from every door - the trap returns, the
+/// syscall return - because that is the last moment the kernel runs and the
+/// first moment the CPU's registers matter to the program.
+/// Forget which tenant the debug registers were last loaded for.
+///
+/// A slot is reusable and `TaskId` is the slot, so a new tenant in an old slot
+/// would otherwise be skipped by [`sync_debug_regs`]'s cache and would run with
+/// the dead tenant's watchpoints armed - the same "an id that can be recycled
+/// must not be the whole answer" rule that bit the exit records
+/// (`docs/notes/` §6.90). Called where a slot is handed to a new tenant.
+pub(crate) fn forget_debug_regs() {
+    DEBUG_LOADED.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sync_debug_regs() {
+    let id = current();
+    if DEBUG_LOADED.load(core::sync::atomic::Ordering::Relaxed) == id.0 {
+        return;
+    }
+    // Every return to code a task will run passes through here, including the
+    // kernel-ring return of a preempted task - which still has its own watchpoints
+    // and must get them back. The one identity that is not a task is the boot's
+    // own (`SCHED_ID`, slot 255): a tick delivered before the first task exists
+    // must not be a panic, and it has no debug state to load.
+    let Some(regs) = with_table(|t| {
+        t.tasks
+            .get(id.0)
+            .and_then(|slot| slot.as_ref())
+            .map(|task| task.trace.debug)
+    }) else {
+        return;
+    };
+    // SAFETY: the machine's own write of its debug registers; nothing else
+    // touches them, and this runs with the task's state already installed.
+    unsafe { crate::hal::load_debug_regs(&regs) };
+    DEBUG_LOADED.store(id.0, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The floating-point registers `id` is stopped with, as the 512-byte image
 /// `PTRACE_GETFPREGS` and `PTRACE_SETFPREGS` move.
 ///
@@ -1127,6 +1214,58 @@ pub fn clear_released_fault() {
 /// plain signal-delivery stop whose signal is 5, which is the same word a
 /// tracer distinguishes from a breakpoint by asking `PTRACE_GETREGS` for `rip`
 /// (a breakpoint's `rip` is one past the `int3`).
+/// A debug exception from the tracee's own debug registers.
+///
+/// Linux reports it as a `SIGTRAP` stop whose record names the reason and the
+/// instruction: `si_code` is `TRAP_HWBKPT` (4) and `si_addr` is the instruction
+/// that touched the watched data, with `rip` on the instruction *after* the
+/// store (`build/scratch/dr/dr2.c`; an execution breakpoint fires before its
+/// instruction instead, which is the one half still unmeasured and so not
+/// claimed here).
+///
+/// The record is queued rather than invented at the door, because
+/// `PTRACE_GETSIGINFO` answers the record the tracee is handed and a stop with
+/// no record would answer zeros (item 336). `delivering` is set for the same
+/// reason [`step_trap`] sets it: a stop whose delivery the resume cannot name
+/// leaves `SIGTRAP` pending and the tracee dies where the tracer meant to
+/// resume it.
+pub fn hw_breakpoint_trap(regs: &mut AbiRegs, ip: u64) -> bool {
+    let id = current();
+    let traced = with_table(|t| t.task(id).trace.tracer.is_some());
+    if !traced {
+        return false;
+    }
+    // `fault` is the origin bit that keeps this record in the `_sigfault`
+    // layout: `si_addr` sits at wire offset 16, where a sender's
+    // `si_pid`/`si_uid` sit, and `code = 4` (`TRAP_HWBKPT`) is also a `CLD_*`
+    // number - so without it the renderer takes the `_sigchld` shape and a
+    // tracer reads `si_addr = 0` while the kernel queued the instruction.
+    let info = signal::SigInfo {
+        signo: i32::from(signal::SIGTRAP),
+        // TRAP_HWBKPT, measured on Linux 7.3.4.
+        code: 4,
+        addr: ip,
+        fault: true,
+        ..signal::SigInfo::default()
+    };
+    super::child_signal::send_signal_info(id, signal::SIGTRAP, info);
+    park(
+        regs,
+        Stop {
+            signal: signal::SIGTRAP,
+            event: PTRACE_EVENT_NONE,
+            traced: true,
+            reported: false,
+            message: 0,
+            delivering: Some(signal::SIGTRAP),
+            syscall: None,
+            group: false,
+            listening: false,
+        },
+    );
+    true
+}
+
 pub fn step_trap(regs: &mut AbiRegs) -> bool {
     let id = current();
     let traced = with_table(|t| t.task(id).trace.tracer.is_some());

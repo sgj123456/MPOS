@@ -504,6 +504,14 @@ impl crate::hal::Gate for crate::hal::Current {
         let trap = unsafe { &*(frame as *const super::idt::TrapRegs) };
         trap.rsp as u64
     }
+
+    unsafe fn trap_ip(frame: *mut ()) -> u64 {
+        // The CPU's own `rip` in the frame: for a `#DB` it is the instruction
+        // after the storing one (the same shape Linux's watchpoint stop
+        // reports), which is also the address the stop's `si_addr` names.
+        let trap = unsafe { &*(frame as *const super::idt::TrapRegs) };
+        trap.rip as u64
+    }
 }
 
 extern "C" fn rust_syscall(regs: *mut Regs) -> usize {
@@ -514,7 +522,14 @@ extern "C" fn rust_syscall(regs: *mut Regs) -> usize {
     // and fault), so every call here is from user.
     let regs_ptr = regs as *mut Regs as *mut ();
     // SAFETY: `regs_ptr` is this gate's own frame, just built by the stub.
-    unsafe { crate::hal::kernel::dispatch_syscall(regs.rax as u64, args, true, regs_ptr) as usize }
+    let answer = unsafe {
+        crate::hal::kernel::dispatch_syscall(regs.rax as u64, args, true, regs_ptr) as usize
+    };
+    // `sysret` is the other way back to ring 3, so the debug registers have to
+    // be put back here too: a tracee armed with a watchpoint and resumed at a
+    // syscall stop leaves through this door, not through a trap's `iretq`.
+    crate::hal::kernel::sync_debug_regs();
+    answer
 }
 
 global_asm!(
