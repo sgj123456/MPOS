@@ -1154,6 +1154,20 @@ impl RtQueue {
         self.q[..self.len].iter().any(|e| e.signo == sig as i32)
     }
 
+    /// The **oldest** queued record for `sig`, without taking it.
+    ///
+    /// This is the read a tracer needs: at a signal-delivery stop
+    /// `PTRACE_GETSIGINFO` answers the record the tracee is about to be handed,
+    /// and for a real-time signal that record lives here rather than in the
+    /// task's one-slot table. A read that dequeued would answer a `siginfo_t`
+    /// the tracee never gets, so this is a peek by design.
+    pub fn first_of(&self, sig: u8) -> Option<SigInfo> {
+        self.q[..self.len]
+            .iter()
+            .find(|entry| entry.signo == sig as i32)
+            .copied()
+    }
+
     /// Does the oldest record for `sig` sit there **freed** - a deleted timer's
     /// `sigqueue`, whose pending bit outlived it?
     ///
