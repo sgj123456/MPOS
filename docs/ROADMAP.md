@@ -1,4 +1,20 @@
 
+**item 337** (2026-11-22). **A tracer's breakpoint was reported one instruction
+early, and AArch64's `brk` was not a breakpoint at all - FIXED, pinned.** Item
+333's tracer counted zero hits at an address its own crash dump proves executed.
+Two defects, one per machine: x86_64 rewound the tracer's `rip` by one (a comment
+claimed Linux's tracer did that; Linux 7.3.4 reports `addr + 1` and the debugger
+subtracts), and AArch64 had no `ESR_EL1.EC` `0x3c` (`BRK`) arm, so a planted
+`brk #0` fell into the EL0 fault classifier and killed the program with a
+`SIGSEGV` read off the stale `FAR_EL1`. Fixed by deleting the rewind and adding
+the arm (traced `BRK` = breakpoint stop, a program's own = `SIGTRAP`). Pinned by
+the new `t-ptrace-poketext` (patch a live function, resume until the child calls
+it, assert the stop's `ip` and that the restored instruction still runs); its
+guest arms are the counterfactuals. With the fix the same tracer and the same
+address now report hits at once - 24 in the first window after `SIGINT` - which
+is the measurement item 333 continues from.
+`docs/notes/08-security-hardening.md` §8.0.17.
+
 **item 336** (2026-11-22). **`PTRACE_GETSIGINFO` answered a record nobody queued
 - FIXED, pinned.** Found while chasing item 333: the in-guest tracer's byte dump
 printed `addr=0x0` beside the kernel's own fault line `addr=0x3f033ff8`. The

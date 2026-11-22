@@ -593,24 +593,25 @@ extern "C" fn rust_trap(frame: *mut TrapRegs, vector: u64, code: u64) {
     // breakpoint and then watch its subject die on the resume, which is the
     // shape every probe in §4g hit.
     //
-    // Two things separate it from a step trap: the saved `rip` points *after*
-    // the `int3` (the CPU pushes the following instruction), and Linux's tracer
-    // rewinds it by one before reporting, so `PTRACE_GETREGS` answers the
-    // address of the byte the tracer wrote. Doing that rewind here is what lets
-    // a tracer restore the original instruction and resume.
-    if vector == 3 {
-        // The rewind is **the tracer's**, not the program's: Linux reports a
-        // planted breakpoint with `rip` on the byte the tracer wrote, and
-        // reports a program's own `int3` with the saved `rip` (one past it).
-        // Rewinding unconditionally put a signal-handling program back on its
-        // own `int3` for ever - measured as `t-trap-at-trap` hanging at
-        // `traps: … breakpoint ip:43abc4` repeated until its budget ran out.
-        if crate::hal::kernel::tracing_self() {
-            unsafe { (*frame).rip -= 1 };
-            if crate::hal::kernel::step_trap(frame as *mut ()) {
-                return;
-            }
-        }
+    // One thing separates it from a step trap: the saved `rip` points *after*
+    // the `int3`, because the CPU pushes the following instruction's address.
+    //
+    // **This door does not rewind it, and an earlier version here did.** The
+    // comment that version carried said "Linux's tracer rewinds it by one
+    // before reporting" - false, and measured false on Linux 7.3.4
+    // (`build/scratch/pk/pk.c`): a tracer that `POKETEXT`s `0xcc` over a live
+    // function's first byte and resumes reads `PTRACE_GETREGS` `rip = addr + 1`
+    // at the stop. The *debugger* subtracts the one, because only the debugger
+    // knows it wrote a one-byte `int3` there; a kernel that subtracts on the
+    // tracer's behalf makes every debugger subtract twice and resume one byte
+    // into the previous instruction. Pinned by `t-ptrace-poketext`, whose
+    // guest arm is the counterfactual: with the rewind it read `ip` at the
+    // patched address where Linux reads one past it.
+    if vector == 3
+        && crate::hal::kernel::tracing_self()
+        && crate::hal::kernel::step_trap(frame as *mut ())
+    {
+        return;
     }
     crate::hal::kernel::report_user_trap(vector, rip, rsp, code as usize);
     // **A traced program's fault is its tracer's stop before it is the program's

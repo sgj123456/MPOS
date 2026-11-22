@@ -590,3 +590,53 @@ The middle row is the counterfactual, measured on a pre-fix kernel image; the
 claim is `t-ptrace-fault-stop`'s "and GETSIGINFO names the fault", which cannot
 pass on the old answer because the fixture's address is non-zero on purpose.
 
+
+### 8.0.17 A tracer's breakpoint was reported one instruction early, and AArch64's `brk` was not a breakpoint at all (2026-11-22, item 337)
+
+Item 333's in-guest tracer had armed `PTRACE_POKETEXT` breakpoints at addresses
+that the crash itself proved were executing and counted **zero** hits, while
+`PTRACE_PEEKTEXT` read the patched byte back as `0xcc` the whole time. Two
+defects held that shape, one per machine, and both are about the *stop* rather
+than the *write*:
+
+- **x86_64 rewound the tracer's `rip` by one.** The `#BP` door carried a comment
+  saying "Linux's tracer rewinds it by one before reporting", and did it. It does
+  not. Measured on Linux 7.3.4 (`build/scratch/pk/pk.c`): a tracer that writes
+  `0xcc` over a live function's first byte and resumes reads `PTRACE_GETREGS`
+  `rip = addr + 1` at the stop - the CPU pushes the *following* instruction, and
+  the **debugger** subtracts the one because only the debugger knows what it
+  wrote there. A kernel that subtracts on the tracer's behalf makes every
+  debugger subtract twice and resume one byte into the previous instruction, so
+  the tracer's own restore-and-continue landed on garbage: no hit was ever
+  counted (and worse, the subject was pointed off the instruction it stopped on).
+- **AArch64 had no arm for `ESR_EL1.EC` `0x3C` (`BRK`).** A planted `brk #0`
+  fell through to the EL0 fault classifier, which read the **stale** `FAR_EL1`
+  (no abort had happened) and killed the program with a `SIGSEGV`:
+
+      t-ptrace-pokete[384]: segfault at fec9df9cd000 ip 0x254d64 … ESR 0xf2000000
+
+  ARM's preferred return address for `BRK` is the trapping instruction itself,
+  so the frame parks as it is; the new arm makes a traced one a breakpoint stop
+  (`step_trap`) and a program's own `brk #0` a `SIGTRAP`
+  (`FaultKind::Breakpoint`).
+
+Both are pinned by `t-ptrace-poketext`, which patches a live Rust function's
+first instruction, resumes its child until the child *calls* that function, and
+claims the stop lands on the patched address (x86_64 one byte past the `int3`,
+AArch64 on the `brk` - the one machine-shaped difference between the twins),
+that restoring the instruction lets the child reach its own `_exit(0)`, and that
+`PEEKTEXT` reads the write back. Measured:
+
+| | real Linux 7.3.4 | this kernel before | after |
+|---|---|---|---|
+| x86_64 `rip` at a planted breakpoint | `addr + 1` | `addr` (rewound) | `addr + 1` |
+| x86_64, restored instruction then resumed | child exits 0 | child never got the stop it was owed | child exits 0 |
+| AArch64 `pc` at a planted `brk` | at the `brk` | `SIGSEGV` before any stop | at the `brk` |
+
+The instrument lesson is the same one this file keeps paying for: the tracer was
+not broken, the **kernel's report** was, and the zero it produced looked like
+"the code never ran". With the rewind removed, the same tracer and the same
+address (`vaddr 0x1e5048`, item 333's prologue) report hits immediately - 24 in
+the first window after the `SIGINT`, all one past the patched byte - so the
+prologue is a function the teardown calls over and over, which is the recursion
+item 333 is still naming.
