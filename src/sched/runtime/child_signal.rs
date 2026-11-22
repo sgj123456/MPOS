@@ -2713,6 +2713,34 @@ pub fn take_deliverable_siginfo() -> Option<(u8, crate::sched::signal::SigInfo)>
 /// `SIGKILL`, whose whole point is that it cannot be caught anywhere else. A
 /// blocked signal in `mask` is exactly the one that can be waited for, which
 /// is what makes `sigwait` work.
+/// The record a pending signal was queued with, **without taking it**.
+///
+/// A tracer that has been woken at a signal-delivery stop asks
+/// `PTRACE_GETSIGINFO` what its tracee is about to be handed, and Linux answers
+/// the *record itself* - the fault's own `si_code`/`si_addr` for a CPU fault,
+/// the sender's `si_pid`/`si_uid`/`si_value` for a `kill`/`sigqueue`/timer.
+/// This kernel answered a zero-filled struct with the signal number and a code
+/// derived from the stop's kind, so `si_addr` read `0` for every `SIGSEGV`: the
+/// one field a crash tracer reads first was missing, while the record the fault
+/// path had queued held it all along.
+///
+/// A free order matters here: the peek takes the table, reads, and releases it
+/// before the caller renders anything (rendering formats numbers, and a
+/// formatting path must not run under the table).
+pub fn pending_record_of(id: TaskId, sig: u8) -> Option<crate::sched::signal::SigInfo> {
+    with_table(|t| {
+        let task = t.task(id);
+        if crate::sched::signal::is_rt(sig) {
+            return task.rtq.first_of(sig);
+        }
+        let slot = (sig as usize).min(crate::sched::signal::SIGINFO_SLOTS - 1);
+        let record = task.siginfo[slot];
+        // A freed record outlived its pending bit: there is nothing to hand
+        // over, and answering it would describe a signal that will never run.
+        (!record.freed).then_some(record)
+    })
+}
+
 pub fn take_signal_in_set(
     mask: crate::sched::signal::Pending,
 ) -> Option<(u8, crate::sched::signal::SigInfo)> {

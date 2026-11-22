@@ -53,6 +53,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use mpos_user_tests::Report;
 
 const PTRACE_GETREGS: u32 = 12;
+/// `PTRACE_GETSIGINFO` is 0x4202 on **both** machines - it is one of the
+/// requests whose number the ABI fixed rather than the architecture
+/// (`arch/src/arch/{x86_64,aarch64}`'s table agrees), so this constant is
+/// shared here rather than per-machine.
+const PTRACE_GETSIGINFO: u32 = 0x4202;
 const PTRACE_CONT: u32 = 7;
 const PAGE: usize = 4096;
 
@@ -118,6 +123,36 @@ fn faulting_ip(child: libc::pid_t) -> Option<u64> {
             None
         }
     }
+}
+
+/// The `siginfo_t` a tracer reads at a delivery stop, decoded as far as the
+/// claims here need it: `si_signo`, `si_code` and `si_addr`.
+///
+/// The wire layout is the ABI's, not a C library's: `int si_signo`, `int
+/// si_errno`, `int si_code`, then the union - whose `_sigfault._addr` sits at
+/// offset 16 on both machines. A tracer that asks "where did it fault" reads
+/// exactly that word, which is why this kernel's zero-filled answer
+/// (`si_addr = 0`) is worth a claim of its own.
+#[derive(Debug)]
+struct FaultInfo {
+    signo: i32,
+    code: i32,
+    addr: u64,
+}
+
+fn fault_siginfo(child: libc::pid_t) -> Option<FaultInfo> {
+    let mut buf = [0u8; 128];
+    // The `ptrace` helper above is the safe wrapper; the buffer it fills is this
+    // function's own local, handed over for exactly the length its `siginfo_t`
+    // has.
+    if ptrace(PTRACE_GETSIGINFO, child, 0, buf.as_mut_ptr() as usize) != 0 {
+        return None;
+    }
+    Some(FaultInfo {
+        signo: i32::from_ne_bytes(buf[0..4].try_into().ok()?),
+        code: i32::from_ne_bytes(buf[8..12].try_into().ok()?),
+        addr: u64::from_ne_bytes(buf[16..24].try_into().ok()?),
+    })
 }
 
 fn main() {
@@ -188,6 +223,26 @@ fn main() {
                 .unwrap_or_else(|| "None".into())
         ),
         ip.is_some_and(|i| i != 0),
+    );
+
+    // **The record itself, not a synthesised one.** Linux answers the queued
+    // `siginfo_t`: the fault's own `si_code` and the address it faulted on. The
+    // address is the fixture's (`0x5_0000_0000`, chosen well outside any mapping
+    // so it cannot be confused with a zero-filled buffer), and `si_code` is the
+    // mapping's answer rather than the CPU's `P` bit (docs/notes/ 6.162): the
+    // child saved `SIG_DFL`, so this is a plain fault on nothing.
+    let info = fault_siginfo(child);
+    let shown = info
+        .as_ref()
+        .map(|i| format!("signo {} code {} addr {:#x}", i.signo, i.code, i.addr))
+        .unwrap_or_else(|| "None".into());
+    r.check(
+        &format!("and GETSIGINFO names the fault ({shown})"),
+        info.as_ref().is_some_and(|i| {
+            i.signo == libc::SIGSEGV
+                && (i.code == 1 /* SEGV_MAPERR */ || i.code == 2/* SEGV_ACCERR */)
+                && i.addr == 0x5_0000_0000
+        }),
     );
 
     // === the tracer decides: dropping the signal keeps the child alive =====

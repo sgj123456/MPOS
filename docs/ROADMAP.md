@@ -1,4 +1,21 @@
 
+**item 336** (2026-11-22). **`PTRACE_GETSIGINFO` answered a record nobody queued
+- FIXED, pinned.** Found while chasing item 333: the in-guest tracer's byte dump
+printed `addr=0x0` beside the kernel's own fault line `addr=0x3f033ff8`. The
+door zero-filled the `siginfo_t` and wrote only `si_signo` plus a code guessed
+from the stop's kind, while the record the tracee is about to be handed - the
+fault's `si_code`/`si_addr`, a sender's `si_pid`/`si_uid`, a timer's handle - was
+queued all along by `send_fault_signal`/`send_signal_info`. Fixed by peeking the
+queued record (`sched::pending_record_of`, `RtQueue::first_of` for a real-time
+signal) and rendering it through the one `SignalInfo::to_wire` that a handler's
+frame and `sigtimedwait` already use; a stop whose reason is not a signal
+(`event != 0`, or `SIGTRAP | 0x80` from `TRACESYSGOOD`) does not consult the
+table. Measured: real Linux `signo 11 code 1 addr 0x500000000`; this kernel
+before `signo 11 code 0 addr 0x0`; after, Linux's own answer. Pinned by
+`t-ptrace-fault-stop`'s "and GETSIGINFO names the fault" (the fixture faults at
+a non-zero address on purpose, so a zero-filled answer cannot pass).
+`docs/notes/08-security-hardening.md` 8.0.16.
+
 **item 335** (2026-11-22). **A private mapping of a frame-backed object was a
 second name for it - FIXED, pinned.** Found by the aliasing probe item 333
 proposed (two live anonymous mappings, fork copy-on-write both ways, eight

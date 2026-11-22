@@ -309,6 +309,35 @@ individually-legal steps is not a measurement of the outcome.** §8.0.12's every
 link was correct and the conclusion was still wrong, because the way to test
 "Linux would do the same" is to run Linux.
 
+**Correction (2026-11-22, item 336): the crash site was named 0x5000 away.**
+This section's crash ip came from the kernel's own `segfault ... in
+/usr/bin/alacritty[1e004f, ...]` line, and that bracket is a **file offset**,
+not a virtual address - Linux's shape, `ip - vm_start + (vm_pgoff << PAGE_SHIFT)`.
+The disassembly this file's earlier paragraphs quote is by **vaddr**, and this
+binary's text `PT_LOAD` sits `0x5000` into its mapping, so the crashing
+instruction is at vaddr `0x1e504f`, not `0x1e004f`. The runtime byte dump at the
+fault stop says it outright:
+
+    BYTES rip=0x7dae6c01d04f
+      off=0x1e504f
+      addr=0x0
+      w=0x3d8b4c18ec834853   ->  53 48 83 ec 18 4c 8b 3d
+      w=0xfff854d002c0c9d
+      w=0x4f8b490000026484
+      ...
+
+`53 48 83 ec 18 4c 8b 3d` is `push %rbx; sub $0x18,%rsp; mov ...(%rip),%r15`:
+the faulting instruction is the **fifth push of a function's prologue**, with
+`sp` exactly at the stack floor (`addr = sp - 8`, `error 6`). That frame is five
+pushes (40) + `0x18` (24) + the return address (8) = **`0x50` bytes** - the exact
+stride of the repeating `0x50`-byte stack record §8.0.13 counted 26 times in
+2 KiB. So those records are **the frames of this recursion**, not a data-filled
+array, and the "either/or" this file left open was settled by the byte dump.
+
+Everything armed before this correction was armed `0x5000` away (the "drop-glue
+FDE `0x1df331..0x1e0a69`" attribution included), which is why every breakpoint
+on it answered zero hits while the crash kept landing "inside" it.
+
 ### 8.0.14 `PTRACE_SINGLESTEP` across a syscall ended the machine: `MSR_FMASK` did not mask `TF` (2026-11-21, item 334)
 
 Chasing item 333 the tracer was taught to single-step the tracee
@@ -518,4 +547,46 @@ binary.
 kernel the alacritty exit probe still dies (`EXIT-TEST1 rc=139`, `[1e0079]`;
 `EXIT-TEST2 rc=139`, `[1e004f]`). A real aliasing defect was found and closed by
 the route item 333 proposed; the teardown recursion is still open.
+
+### 8.0.16 `PTRACE_GETSIGINFO` answered a record nobody queued (2026-11-22, item 336)
+
+Chasing item 333 with the in-guest tracer, the byte dump above printed
+`addr=0x0` **beside the kernel's own** `mpos: fault door ... addr=0x3f033ff8`:
+the kernel knew the faulting address, and the door a tracer asks was not
+answering it.
+
+The mechanism was one line's shape: `PTRACE_GETSIGINFO` zero-filled the
+`siginfo_t` and wrote only `si_signo` plus a code *derived from the stop's kind*
+(`SI_USER` for a delivery stop, `SIGTRAP` for a boundary, the event number for
+an event stop). But the record the tracee is about to be handed already existed
+- `send_fault_signal` queues it through `send_signal_info`, which is where the
+fault's `si_code` (`SEGV_MAPERR`/`SEGV_ACCERR`) and `si_addr` live, and the
+tracer's stop is *the same signal*. So `si_addr` read `0` for every `SIGSEGV`
+and `si_code` read `0` (`SI_USER`) for a fault no user sent - the two fields a
+crash tracer reads first.
+
+**The fix is a peek, not a synthesis.** `sched::pending_record_of(id, sig)` reads
+the queued record without taking it (the standard-signal slot in
+`task.siginfo`, or `RtQueue::first_of` for a real-time signal, and `None` when
+the record was freed while its bit stayed), and the door renders it through
+`SignalInfo::to_wire` - the same renderer a handler's frame and `sigtimedwait`
+use, because three writers spelling one union is how they come to disagree.
+The guard matters: a **syscall** stop carries `SIGTRAP | 0x80` when the tracer
+asked for `TRACESYSGOOD`, which is not a signal number, so only a stop whose
+reason is a signal (`event == 0 && signal <= 64`) consults the table at all -
+asking the one-slot table with `0x85` would clamp onto `SIGRTMAX`'s record.
+When nothing is queued (a boundary, an exec trap) the old minimal answer stands.
+
+Measured on the fixture `t-ptrace-fault-stop` already had (a child storing to
+`0x5_0000_0000`, `SIG_DFL`):
+
+| where | `PTRACE_GETSIGINFO` at the fault stop |
+|---|---|
+| real Linux 7.3.4 | `signo 11 code 1 addr 0x500000000` |
+| this kernel before | `signo 11 code 0 addr 0x0` |
+| this kernel after | `signo 11 code 1 addr 0x500000000` |
+
+The middle row is the counterfactual, measured on a pre-fix kernel image; the
+claim is `t-ptrace-fault-stop`'s "and GETSIGINFO names the fault", which cannot
+pass on the old answer because the fixture's address is non-zero on purpose.
 

@@ -1770,6 +1770,62 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
                 // ask for the event: a trap, not a signal anybody sent.
                 crate::sched::signal::SIGTRAP as i32
             };
+            // **The record, not a synthesised one.** Linux answers the
+            // `siginfo_t` the tracee is about to be handed: a CPU fault's
+            // `si_code`/`si_addr`, a sender's `si_pid`/`si_uid`/`si_value`, a
+            // timer's handle. This door used to zero the struct and write only
+            // `si_signo` and a code guessed from the stop's kind, so
+            // `si_addr` read `0` for every `SIGSEGV` - measured in the guest
+            // by the tracer this investigation built (`BYTES ... addr=0x0`
+            // beside the kernel's own `addr=0x3f033ff8`), and the field a crash
+            // tracer reads first. The record is rendered through the same
+            // `SignalInfo::to_wire` the handler's frame and `sigtimedwait` use,
+            // because three writers spelling one union is how they come to
+            // disagree.
+            //
+            // Only a stop whose reason **is** a signal carries one: a syscall
+            // boundary's `stop.signal` is `SIGTRAP | 0x80` when the tracer asked
+            // for `TRACESYSGOOD`, which is not a signal number at all - asking
+            // the one-slot table with `0x85` would clamp onto `SIGRTMAX`'s record
+            // and describe a signal nobody sent.
+            let record = if stop.event == 0 && stop.signal <= 64 {
+                crate::sched::pending_record_of(id, stop.signal)
+            } else {
+                None
+            };
+            if let Some(record) = record {
+                let wire = crate::hal::SignalInfo {
+                    signo: record.signo,
+                    errno: record.errno,
+                    code: record.code,
+                    pid: record.pid,
+                    uid: record.uid,
+                    value: record.value,
+                    status: record.status,
+                    utime: record.utime,
+                    stime: record.stime,
+                    addr: record.addr,
+                    fault: record.fault,
+                    tid: record.tid,
+                    overrun: record.overrun,
+                };
+                let bytes = wire.to_wire();
+                // SAFETY: `buffer_ok(data, abi::SIGINFO_BYTES, true, from_user)`
+                // checked the whole user buffer above, and `to_wire` answers
+                // exactly that many bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        data as *mut u8,
+                        abi::SIGINFO_BYTES,
+                    );
+                }
+                return 0;
+            }
+            // No record behind the stop: a syscall boundary, an exec trap, or a
+            // signal whose record has been freed. Nothing but the signal number
+            // and the stop's kind is known then, and saying so is better than
+            // inventing a union.
             unsafe { core::ptr::write_bytes(data as *mut u8, 0, abi::SIGINFO_BYTES) };
             unsafe {
                 (data as *mut i32).write_unaligned(stop.signal as i32);
