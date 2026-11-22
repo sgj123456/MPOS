@@ -338,6 +338,35 @@ Everything armed before this correction was armed `0x5000` away (the "drop-glue
 FDE `0x1df331..0x1e0a69`" attribution included), which is why every breakpoint
 on it answered zero hits while the crash kept landing "inside" it.
 
+**The armed A/B cannot be the discriminator (measured 2026-11-22).** With
+`PTRACE_POKETEXT` repaired (§8.0.17) the tracer finally counts the trap it
+plants, and what it reads is this: the recursion's prologue is vaddr `0x1e5048`
+(`0x1e504f` is the push that faults), the frames march down `0x48` at a time,
+and every level's saved return address is the same value - offset `0x1e51a9`,
+the instruction after `call *%rax` at `0x1e51a7`, *inside the same function*. So
+the function dispatches, through a pointer it reads out of the structure
+(`mov -0xb8(%r12),%rax; cmp $0x2,%rax; ... call *%rax`), to itself: a cyclic
+callback chain, which is what 256 MiB of stack and "no syscall before it dies"
+had already implied.
+
+What the breakpoint cannot be used for is the comparison. Real Linux, the guest
+image's own binary under the tracer, five runs of the **no-signal** teardown
+(`alacritty -e /bin/true`, whose child exits by itself): **unarmed**, 2 of 2 end
+in `munmap` … `exit_group` with **zero** `SIGSEGV` stops; **armed at
+`0x1e5048`**, 2 of 2 take **two** `SIGSEGV` stops (each handled - `epoll_pwait`,
+`rt_sigaction(SIGSEGV)`, `rt_sigreturn`), never reach `exit_group`, and one
+faulted with `BYTES rip=0x7` - a jump through a pointer whose value is not one.
+Planting the trap changes Linux's own outcome, so a breakpoint cannot decide
+whether the guest's data is cyclic. On the guest the same probe takes **no** hit
+in its 25 s window (`BP armed at 0x7d35acb53048`, `BP byte read back 0xcc`):
+tracing this teardown slows the app past the window's end. The one comparable
+shape - Linux's single hit at `sp=0x7ffd03ea5730`, near the stack top, with its
+caller in a different module (`base + 0x55888b`) - is recorded as suggestive,
+not decisive. The next reading must be **read-only**: a write watchpoint on the
+callback slot (`DR0`/`DR7`, whose own ABI has to be measured before it is
+believed), or a kernel-side record of the teardown's VMA operations set against
+the host `strace`.
+
 ### 8.0.14 `PTRACE_SINGLESTEP` across a syscall ended the machine: `MSR_FMASK` did not mask `TF` (2026-11-21, item 334)
 
 Chasing item 333 the tracer was taught to single-step the tracee

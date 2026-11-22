@@ -104,11 +104,25 @@ rule a hypothesis out:
   `0xaa`, unmaps, and maps again (four times, plus three after a forked child
   fills and exits) reads `first=0 dirty=0` every time: a fresh anonymous page is
   zero here as on Linux.
-* Correction to the `int3` half already tried: the guest tracer's breakpoints at
-  the FDE entry (`0x1df331`), the free-call arm (`0x1e004f`) and the slice-free
-  loop (`0x1e009e`) fired **zero** times on both machines while the crash lands
-  inside that FDE, so `.eh_frame` covers more than the function that runs and
-  the stored code pointer is data — not a call site to break at.
+* **The crash site, and how the recursion calls itself.** The crash ip's bracket
+  is a file offset, not a vaddr: the text `PT_LOAD` sits `0x5000` in, so the
+  faulting push is at vaddr `0x1e504f` and the function's prologue at
+  `0x1e5048` (§8.0.13's correction; every earlier breakpoint, including the
+  `0x1df331` one, was armed `0x5000` away). With `PTRACE_POKETEXT` repaired
+  (item 337) the tracer counts its traps: the frames descend `0x48` each, every
+  level's return address is offset `0x1e51a9` - the instruction after
+  `call *%rax` inside the same function - and the pointer it calls is read out of
+  the structure (`mov -0xb8(%r12),%rax; cmp $0x2,%rax; ...; call *%rax`). It is
+  self-recursion through one call site, i.e. a cyclic callback chain.
+* **The breakpoint cannot be the discriminator.** Arm it in the no-signal
+  teardown on real Linux under the tracer (five runs): unarmed, 2 of 2 end in
+  `munmap` … `exit_group` with zero `SIGSEGV` stops; armed at `0x1e5048`, 2 of 2
+  take two `SIGSEGV` stops, never reach `exit_group`, and one faults at
+  `rip=0x7`. Planting the trap changes Linux's own outcome; on the guest the same
+  probe takes no hit in its window because tracing the teardown slows it past
+  the window. The next reading must be read-only: a write watchpoint on the
+  callback slot (`DR0`/`DR7`, its ABI measured first), or a kernel record of the
+  teardown's VMA operations against the host `strace`.
 
 The dying thread's final six returns are `poll`→1, `read`→23, `read`→−11
 (`EAGAIN`), `poll`→−4 (`EINTR`), `rt_sigaction`→0, `rt_sigreturn`; the host's
