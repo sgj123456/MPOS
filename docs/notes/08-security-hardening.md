@@ -433,3 +433,89 @@ and `esp-refresh` is what puts it in an image):
     cp build/mpos-uefi-x86_64.img <img>
     bash build/imgcmd/esp-refresh.sh <img> \
       build/uefi-target/x86_64-unknown-uefi/release/mpos-boot.efi
+
+### 8.0.15 A private mapping of a frame-backed object was a second name for it (2026-11-22, item 335)
+
+Item 333's remaining reading was "the app's object graph is silently corrupted
+into a cycle", and the sharpest way a kernel corrupts one is **aliasing**: two
+mappings that should be independent sharing physical memory. The probe written
+for it (`build/scratch/alias/a.c`, `ALIAS` lines) makes four claims, each a form
+of "two things that are not the same must not behave as one":
+
+1. two live 16 MiB anonymous mappings filled `0x11` / `0x22` and read back page
+   by page;
+2. `fork` copy-on-write in **both** directions - the child sees the parent's
+   bytes, writes its own, and the parent still reads its own;
+3. eight threads × twelve rounds, each mapping 4 MiB, filling a per-thread
+   pattern and checking it - concurrency must not cross-contaminate;
+4. a `memfd` mapped once `MAP_SHARED` twice and once `MAP_PRIVATE`: the two
+   shared views are one memory, a private **write** must not reach the object,
+   and a later shared write must not reach the private page after it was
+   written.
+
+On real Linux (the host, same static binary) all four are clean, and on the
+guest the first three were clean too. The fourth failed, twice:
+
+    FAIL: a private write does not reach the object (object 0x66)
+    FAIL: a shared write does not reach the private copy (private 0x77)
+
+The private view had written `0x66`; reading the object **through the
+descriptor** (`pread`, no mapping involved) answered `0x66`. So the write went
+into the object. Then a shared write of `0x77` changed what the private view
+read. The private mapping was not a copy of the object; it was a second **name**
+for it.
+
+### The mechanism
+
+`mmap` records a frame-backed mapping as `VmaKind::Frames { object, offset,
+shared }` (`src/syscall/linux/proc.rs`'s `frame_backed` arm) and the field's own
+doc says what `shared: false` means: "a `memfd` mapped `MAP_PRIVATE` aliases the
+same frames but is *not* a shared mapping - Linux prints it `p`, and a write
+through it is a private fault that never reaches the object"
+(`src/mm/vma.rs`). The fault path then installed the object's frame with the
+VMA's own permissions: `claim_object_page` fetched the page from the object,
+`adopt_claimed` mapped it, and `space.try_map(Mapping { .. flags: vma.prot })`
+made it **writable** - so no write fault was ever raised, and nothing had a
+chance to copy. The comment was a promise the code did not keep.
+
+### The fix
+
+Three places, one rule: a private `Frames` page is copied before it is adopted.
+
+* `Claim::Frame` gained `private` (taken from the VMA's `shared` bit in
+  `claim_object_page`), so the claim's caller **outside** the table borrow knows
+  whether a copy is owed.
+* `adopt_claim` (`src/sched/runtime/child_mm.rs`) makes it: `private_copy`
+  allocates a user frame, copies the object's page into it, and hands the
+  object's frame reference back - `page_at` frames are owned by whoever asked
+  for them, and the copy has to be the only owner of the new page.
+* `populate_in`'s `Frames` arm does the same, so the fault door and the
+  non-faulting door (`process_vm_readv`, `PTRACE_POKEDATA`, `/proc/<pid>/mem`)
+  cannot answer differently.
+
+The copy is per page on first touch, the same shape a private mapping of an
+ordinary file already has (`FilePages`), so a private mapping of a large
+dma-buf or framebuffer costs one frame and one copy per page touched - what
+Linux's own `MAP_PRIVATE` costs on the write.
+
+### The pins
+
+`user/tests/src/bin/t-mmap-memfd-private.rs` asserts the fourth probe's claims
+through the descriptor (`pread`) as well as through the two mappings, so the
+object's own bytes are read by a door no mapping shares. It is in the default
+sweep on both machines.
+
+The counterfactual is measured, not argued: the same test binary on the
+**pre-fix** kernel (`build/imgcmd/disk-privold.img`) printed
+
+    ok:    a private write does not reach the object ...  ->  FAIL: (object 0x66)
+    ok:    a shared write does not reach the private copy ->  FAIL: (private 0x77)
+
+and on the fixed one it prints `PASS`; real Linux prints `PASS` for the same
+binary.
+
+**This is not item 333's cause, and that is measured too**: with the fix in the
+kernel the alacritty exit probe still dies (`EXIT-TEST1 rc=139`, `[1e0079]`;
+`EXIT-TEST2 rc=139`, `[1e004f]`). A real aliasing defect was found and closed by
+the route item 333 proposed; the teardown recursion is still open.
+
