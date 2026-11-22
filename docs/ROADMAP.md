@@ -1,3 +1,22 @@
+**item 338** (2026-11-22). **The debug-register ABI is absent - NAMED GAP.** No
+request reaches `DR0`-`DR3`, `DR6` or `DR7`: `PTRACE_PEEKUSER`/`POKEUSER` accept
+only the register file (`addr + 8 > abi::uregs::BYTES` answers `EIO`), so a
+debugger cannot arm a hardware breakpoint or a data watchpoint, and item 333's
+last read-only instrument is unavailable on this machine. Linux's half of the
+contract is measured on 7.3.4 (`build/scratch/dr/dr2.c`): `offsetof(struct user,
+u_debugreg) = 848` with `sizeof(struct user) = 912`; offsets 848-904 serve DR0-3,
+DR6 and DR7, **880 and 888 (DR4/DR5) refuse `-1`/`EIO`, and anything at or past
+912 refuses `EIO`** (`PEEKUSER` answers 0 for DR4/DR5), and a DR7 written as
+`0xffffffff` reads back unmasked. A write watchpoint (`DR7 = L0 | RW0=01 |
+LEN0=11`) reports **`SIGTRAP` with `si_code = 4` (`TRAP_HWBKPT`)**, `si_addr` =
+the instruction's address and `rip` = the instruction after the store
+(`build/scratch/dr/dr.c`; the execution-breakpoint `rip` half is still
+unmeasured - the probe's sequencing was wrong). The aarch64 half is a different
+shape (`u_hwdebug_state`, and `SIGTRAP` for a watchpoint comes from
+`ESR_EL1.WnR`), so it is a second gap rather than a table entry. Closing this
+means: per-task DRs in the trace state, loaded on the way into user mode with a
+"loaded for which task" guard, and the `#DB` arm reporting Linux's siginfo.
+`docs/notes/08-security-hardening.md` §8.0.13 (the reading that needs it).
 
 **item 337** (2026-11-22). **A tracer's breakpoint was reported one instruction
 early, and AArch64's `brk` was not a breakpoint at all - FIXED, pinned.** Item
@@ -95,8 +114,9 @@ rule a hypothesis out:
 
 * **No signal is needed at all.** `alacritty -e /bin/true` on the image's own
   compositor — the child exits by itself, nothing is sent — still dies
-  (`rc=139`, `[1e0079]`, `died of signal 11`). So the recursion is in the
-  **teardown after the child exits**; `SIGINT` only made the moment repeatable.
+  (`rc=139`, `[1e0079]`, `died of signal 11`). So the recursion needs no signal
+  at all; `SIGINT` only made the moment repeatable. The protocol stream below
+  corrects where in the app's life it happens: **window setup**, not teardown.
 * **The drop chain is a cycle, not a deep structure.** With the kernel's stack
   ceiling lifted and `ulimit -s 262144`, the run descends the whole **256 MiB**
   and faults below it (2, 8 and 32 MiB died at their limits the same way).
@@ -104,6 +124,28 @@ rule a hypothesis out:
   `0xaa`, unmaps, and maps again (four times, plus three after a forked child
   fills and exits) reads `first=0 dirty=0` every time: a fresh anonymous page is
   zero here as on Linux.
+* **The guest never gets to its first frame.** `WAYLAND_DEBUG=1` on the app's
+  own stderr, same binary, same `-e /bin/true`, real Linux under headless weston
+  against the guest's own compositor: the two streams are not comparable line by
+  line (weston 16 in the image advertises `wp_alpha_modifier_v1`,
+  `wp_commit_timing_manager_v1` and `wp_fifo_manager_v1` on top of the host's 15,
+  so they diverge at line 13, 125 `global` events against 105), but the landmark
+  counts are: the guest creates the five cursor subsurfaces (`get_subsurface` 5,
+  `set_sync` 5) and then **zero** `create_region`, **zero** `create_buffer`,
+  **zero** `attach`, against the host's 5/6/6 after the same five. So the
+  recursion starts between the cursor subsurfaces and the first buffer.
+* **The dispatch is jumped into, and its first caller leaves no return
+  address.** Dumped maps plus a resolved caller chain at the first hit
+  (`GT_MAPS=1`; one `write(2)` per line, because per-word writes interleaved and
+  split lines): `rsp+0 = 0x13`, `rsp+8 = ld-musl +0x4b88b` - which `objdump`
+  shows inside `exp`, where no caller can return, so that word is stale and the
+  first entry is a **jump**. Every deeper hit has `rsp+8 = alacritty +
+  0x1e51a9` (after the `call *%rax` at `+0x1e51a7` in the same function) and
+  `rsp+0 = 0x2`, the key; the first entry's argument is `0x13`. On real Linux
+  the same function is entered **once** (key `0x11`) and returns. Instrument
+  lesson: a breakpoint on a prologue's first byte is taken before the pushes, so
+  the word above `rsp` is not the return address - resolve it against the maps
+  before believing it names a caller.
 * **The crash site, and how the recursion calls itself.** The crash ip's bracket
   is a file offset, not a vaddr: the text `PT_LOAD` sits `0x5000` in, so the
   faulting push is at vaddr `0x1e504f` and the function's prologue at
@@ -121,8 +163,13 @@ rule a hypothesis out:
   `rip=0x7`. Planting the trap changes Linux's own outcome; on the guest the same
   probe takes no hit in its window because tracing the teardown slows it past
   the window. The next reading must be read-only: a write watchpoint on the
-  callback slot (`DR0`/`DR7`, its ABI measured first), or a kernel record of the
-  teardown's VMA operations against the host `strace`.
+  callback slot (`DR0`/`DR7`). Linux's own half of that ABI is now measured
+  (`u_debugreg` at offset 848, DR4/DR5 refusing `EIO`, a write watchpoint
+  reporting `SIGTRAP` with `si_code 4` and `si_addr` the instruction address),
+  which makes **this kernel's missing debug-register ABI a named gap of its
+  own** - `PTRACE_POKEUSER` refuses every offset past the register file - with
+  aarch64's `u_hwdebug_state` shape as its second half. That gap has to close
+  before the watchpoint reading can be taken.
 
 The dying thread's final six returns are `poll`→1, `read`→23, `read`→−11
 (`EAGAIN`), `poll`→−4 (`EINTR`), `rt_sigaction`→0, `rt_sigreturn`; the host's
