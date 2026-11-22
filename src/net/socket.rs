@@ -871,6 +871,22 @@ impl Inode for SocketInode {
         super::socket_ready(self.handle)
     }
 
+    /// A socket with no connection is hung up - Linux's `EPOLLHUP`, which it
+    /// reports to every waiter that registered the descriptor whether or not
+    /// the mask asked for it. The measured shape is in
+    /// [`super::socket_hup`]: a never-connected socket is
+    /// `EPOLLOUT|EPOLLHUP`, an ended one is readable and hung up.
+    /// The socket's arrival count: a stream's readiness rises when data
+    /// lands, the handshake completes or a FIN arrives, and each of those is
+    /// one edge an `EPOLLET` caller is owed (`super::socket_arrivals`).
+    fn poll_generation(&self) -> u64 {
+        super::socket_arrivals(self.handle)
+    }
+
+    fn poll_hup(&self) -> bool {
+        super::socket_hup(self.handle)
+    }
+
     /// A wait on this socket ends when the stack next polls - the wait's
     /// own wakeup call, not the next clock tick. Registering is what lets
     /// `poll(2)`, `select(2)` and `epoll_wait` on a network socket return
@@ -2486,6 +2502,19 @@ fn tcp_send(handle: usize, data: &[u8], nonblock: bool) -> isize {
                 .sockets_mut(*home)
                 .get_mut::<tcp::Socket>(*sock_handle);
             if !sock.may_send() {
+                // A handshake still in flight is not a break: Linux answers
+                // `EAGAIN` to a non-blocking send on a socket in SYN-SENT
+                // (measured on a current host, Linux 7.3.4, against
+                // TEST-NET-2: `connect` says `EINPROGRESS`, `send` says
+                // `EAGAIN`/`EWOULDBLOCK`, and no `SIGPIPE` is raised), and
+                // blocks a blocking one until the connection is up. Reporting
+                // `EPIPE` here named a finished connection for one nothing had
+                // been sent on, which is what a TLS client saw as "the peer is
+                // gone" (`docs/notes/` §8.0.19): thread the wait instead, and
+                // let the park or the `EWOULDBLOCK` below be the answer.
+                if matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                    return Ok(SendStep::Wait);
+                }
                 // The connection is over - reset, timed out or shut down.
                 // Writing into it reports the break, as EPIPE.
                 return Err(err::EPIPE);
@@ -5022,6 +5051,8 @@ fn install_accepted(
             handle: sock_handle,
             local: None,
             connected: true,
+            seen: core::cell::Cell::new(u64::MAX),
+            arrived: core::cell::Cell::new(0),
         },
         SOCK_STREAM,
         super::SockOpts {

@@ -173,6 +173,11 @@ struct Entry {
     /// bit 1 the write condition. An edge is a bit that was clear and is
     /// now set; see [`Epoll::collect`] for when the record is taken.
     et_last: u8,
+    /// The node's arrival count at the last report, for a node that counts
+    /// its arrivals ([`crate::vfs::Inode::poll_generation`]). An edge is a
+    /// count that moved, which a scan of the level cannot see when the caller
+    /// drained the node in between (`docs/notes/` §8.0.19, item 339).
+    et_gen: u64,
     /// `EPOLLONESHOT`: reported once, then dark until a MOD re-arms it. The
     /// man page's words - "the user must call epoll_ctl() with
     /// EPOLL_CTL_MOD to rearm" - are what makes this a flag the *entry*
@@ -194,6 +199,18 @@ pub struct Reported {
 pub struct Epoll {
     ino: Ino,
     state: Mutex<RefCell<Vec<Entry>>>,
+    /// The tasks parked in a wait on this instance right now.
+    ///
+    /// Linux's epoll wakes its waiters when a descriptor **joins** the
+    /// interest list as well as when one already watched becomes ready: an
+    /// `EPOLL_CTL_ADD` from another thread joins every parked wait to the
+    /// new descriptor at once, and if that descriptor can be served
+    /// immediately the park ends there rather than at its timeout. Without
+    /// the list, a wait that began before the `ADD` never hears about the
+    /// descriptor at all - measured as `rustup`'s download stalling for its
+    /// whole timeout with the socket connected the entire time
+    /// (`docs/notes/` §8.0.19, `t-connect-ready`).
+    waiters: Mutex<RefCell<Vec<crate::sched::policy::TaskId>>>,
 }
 
 impl Epoll {
@@ -202,6 +219,7 @@ impl Epoll {
         Arc::new(Epoll {
             ino,
             state: Mutex::new(RefCell::new(Vec::new())),
+            waiters: Mutex::new(RefCell::new(Vec::new())),
         })
     }
 
@@ -239,7 +257,7 @@ impl Epoll {
         // first, so every question below - EEXIST, ENOENT, EPERM - is asked
         // about a list that holds only what the caller still has open,
         // which is the list Linux keeps.
-        critical_section::with(|cs| {
+        let answer = critical_section::with(|cs| {
             let mut entries = self.state.borrow(cs).borrow_mut();
             entries.retain(|entry| alive(caller, entry));
 
@@ -341,6 +359,7 @@ impl Epoll {
                         // which is epoll(7)'s answer to "is ADD of a ready
                         // fd an event?".
                         et_last: 0,
+                        et_gen: 0,
                         dead: false,
                     });
                     Ok(())
@@ -375,7 +394,51 @@ impl Epoll {
                 }
                 _ => Err(err::EINVAL),
             }
-        })
+        });
+        // A descriptor that joins an instance somebody is already parked on
+        // is that waiter's business now: it has to hear about it, on an
+        // instance whose `ADD` arrived after the park began. Linux does this
+        // in `ep_insert`: the watched file's wait queue takes the epoll's own
+        // callback and an already-ready file wakes `ep->wq` at once. This is
+        // the same rule in the shape this kernel keeps - the parked wait is
+        // subscribed to the new descriptor, and an event that is true this
+        // instant ends the park instead of waiting out its clock. It is what
+        // made a `tokio` client's download stall for its whole timeout after
+        // `epoll_ctl(ADD)` of a socket a thread was already waiting on
+        // (`docs/notes/` §8.0.19).
+        answer?;
+        if op == EPOLL_CTL_ADD {
+            self.join_parked_waiters(caller, fd);
+        }
+        Ok(())
+    }
+
+    /// Tell the tasks already parked on this instance about a descriptor that
+    /// has just joined it, and wake them when it is ready this instant.
+    ///
+    /// The `EPOLL_CTL_ADD` half of the wake rule, split out only because the
+    /// lock discipline differs: the caller holds the instance's state and this
+    /// takes the waiter list, then the descriptor table, in that order. It runs
+    /// after the entry exists, so a `poll_ready_client` here sees the new
+    /// descriptor through the same door a scan does.
+    fn join_parked_waiters(&self, caller: &FdTable, fd: i32) {
+        let waiters = critical_section::with(|cs| self.waiters.borrow(cs).borrow().clone());
+        let Ok(file) = caller.clone_at(fd) else {
+            return;
+        };
+        if waiters.is_empty() {
+            return;
+        }
+        let ofd = file.ofd();
+        let inode = file.inode();
+        let ready = inode.poll_ready_client(ofd);
+        let hot = ready.read || ready.write || inode.poll_hup() || inode.poll_err();
+        for id in waiters {
+            inode.poll_subscribe_client(ofd, id);
+            if hot {
+                wake_parked(id);
+            }
+        }
     }
 
     /// One scan of the interest list: report every entry whose descriptor
@@ -407,19 +470,24 @@ impl Epoll {
                 // descriptor that is being waited on.
                 let inode = entry.file.inode();
                 let ready = inode.poll_ready_client(entry.file.ofd());
-                let bits = report(entry, ready, inode.poll_hup(), inode.poll_err());
+                let generation = inode.poll_generation();
+                let bits = report(entry, ready, inode.poll_hup(), inode.poll_err(), generation);
                 if bits != 0 && out.len() < capacity {
                     out.push(Reported {
                         events: bits,
                         data: entry.data,
                     });
                     if entry.events & EPOLLET != 0 {
-                        entry.et_last = ready_bits(ready);
+                        if generation != 0 {
+                            entry.et_gen = generation;
+                        } else {
+                            entry.et_last = ready_bits(ready);
+                        }
                     }
                     if entry.events & EPOLLONESHOT != 0 {
                         entry.dead = true;
                     }
-                } else if entry.events & EPOLLET != 0 && bits == 0 {
+                } else if entry.events & EPOLLET != 0 && bits == 0 && generation == 0 {
                     // No edge *now*, but the condition may have dipped
                     // since the last scan and a dip is what re-arms the
                     // detector: record what is true this instant.
@@ -435,6 +503,12 @@ impl Epoll {
     /// registration back when the wait is over, whatever it answered.
     pub fn subscribe_waits(&self, id: crate::sched::policy::TaskId) {
         critical_section::with(|cs| {
+            {
+                let mut waiters = self.waiters.borrow(cs).borrow_mut();
+                if !waiters.contains(&id) {
+                    waiters.push(id);
+                }
+            }
             for entry in self.state.borrow(cs).borrow().iter() {
                 entry
                     .file
@@ -449,6 +523,7 @@ impl Epoll {
     /// hear from the nodes it was watching.
     pub fn unsubscribe_waits(&self, id: crate::sched::policy::TaskId) {
         critical_section::with(|cs| {
+            self.waiters.borrow(cs).borrow_mut().retain(|w| *w != id);
             for entry in self.state.borrow(cs).borrow().iter() {
                 entry.file.inode().poll_unsubscribe(id);
             }
@@ -490,10 +565,27 @@ impl Epoll {
                     inode.poll_ready_client(entry.file.ofd()),
                     inode.poll_hup(),
                     inode.poll_err(),
+                    inode.poll_generation(),
                 ) != 0
             })
         })
     }
+}
+
+/// Wake a task parked on this instance.
+///
+/// The scheduler's own `wake` exists only in the machine build; the host build
+/// compiles this state machine to test its bookkeeping, where there is no task
+/// to wake. The `EPOLL_CTL_ADD` join is still exercised there for the
+/// subscription it makes, which is the part the state machine owns.
+#[cfg(target_os = "none")]
+fn wake_parked(id: crate::sched::policy::TaskId) {
+    crate::sched::wake(id);
+}
+
+#[cfg(not(target_os = "none"))]
+fn wake_parked(id: crate::sched::policy::TaskId) {
+    let _ = id;
 }
 
 /// Whether `entry` is still the description its number names. A number
@@ -526,7 +618,7 @@ fn ready_bits(ready: Ready) -> u8 {
 /// often the only report there will ever be again - and one waiter reads only
 /// them: udev's `spawn_wait` ends on `EPOLLHUP`, so a pipe whose writer has
 /// exited has to say so in this word rather than by staying readable.
-fn report(entry: &Entry, ready: Ready, hup: bool, err: bool) -> u32 {
+fn report(entry: &Entry, ready: Ready, hup: bool, err: bool, generation: u64) -> u32 {
     if entry.dead {
         return 0;
     }
@@ -538,12 +630,25 @@ fn report(entry: &Entry, ready: Ready, hup: bool, err: bool) -> u32 {
     let wants_write = entry.events & (EPOLLOUT | EPOLLWRNORM) != 0;
 
     let (read, write) = if entry.events & EPOLLET != 0 {
-        // An edge is a condition that was absent at the last scan and is
-        // present at this one - not a condition that merely persists.
-        (
-            wants_read && ready.read && entry.et_last & 1 == 0,
-            wants_write && ready.write && entry.et_last & 2 == 0,
-        )
+        // An edge is an **arrival**, not a condition that was absent at the
+        // last scan and is present at this one: a caller that drains the node
+        // between two scans never shows a scan the absent state, and a scan
+        // comparison then suppresses the next arrival for ever (measured on a
+        // TLS download, `docs/notes/` §8.0.19, item 339). A node that counts
+        // its arrivals is therefore read through that count; one that does
+        // not keeps the scan comparison it can afford.
+        if generation != 0 {
+            let moved = generation != entry.et_gen;
+            (
+                wants_read && ready.read && moved,
+                wants_write && ready.write && moved,
+            )
+        } else {
+            (
+                wants_read && ready.read && entry.et_last & 1 == 0,
+                wants_write && ready.write && entry.et_last & 2 == 0,
+            )
+        }
     } else {
         (wants_read && ready.read, wants_write && ready.write)
     };

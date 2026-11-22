@@ -807,3 +807,113 @@ the machine has no debug-register area to give it.
 happen only when the owning task changes. That is the price of a debugger's
 instrument, paid by every program, so it is a load and a branch and not a
 table climb.
+
+### 8.0.19 A connecting socket reported itself readable, and a send on it said `EPIPE` (2026-11-22, item 339)
+
+The report was a guest `rustup toolchain install stable`, which failed with
+`client error (Connect) … tls handshake eof` while `curl` to the same URL, in the
+same boot, answered `200`. The mirror, the DNS answer and TLS 1.3 were all fine
+for `curl`, so the difference had to be in the caller.
+
+**The wire.** A packet capture (`-object filter-dump` on the harness's user-mode
+netdev) shows the two clients side by side: `curl`'s connection sends
+`1603010614…` — a 1556-byte `ClientHello`, 1942 bytes over the life of the
+connection — and completes; the failing client's connection completes the TCP
+handshake (`SYN → SYN+ACK → ACK`) and then **sends nothing at all**, for the
+whole 40 seconds until its own timeout killed it, after which the server's idle
+close is what `rustup` reported as `tls handshake eof`.
+
+**The smallest form.** A non-blocking `connect` to `198.51.100.1:443` (TEST-NET-2:
+routed nowhere, so the socket stays in SYN-SENT) separates the three answers
+that have to agree - `poll(2)`, `epoll_wait(2)` and `send(2)`:
+
+| claim | Linux 7.3.4 | this kernel before | after |
+|---|---|---|---|
+| `connect` to a peer that never answers | `EINPROGRESS` | `EINPROGRESS` | `EINPROGRESS` |
+| `poll(POLLIN \| POLLOUT)` on it | 0, `revents = 0` | `POLLIN` | 0, `revents = 0` |
+| `send` on it, non-blocking | `EAGAIN`, no `SIGPIPE` | `EPIPE`, `SIGPIPE` raised | `EAGAIN`, no `SIGPIPE` |
+| `epoll_wait(EPOLLIN \| EPOLLOUT)` on it | 0 events | 1 event, `EPOLLIN` | 0 events |
+| a loopback connect that completes: `epoll_wait` | `EPOLLOUT` | `EPOLLIN` (never `EPOLLOUT`) | `EPOLLOUT` |
+| `send` after it completed | copies the bytes | `EPIPE` | copies the bytes |
+| the peer reads them back | yes | never sent | yes |
+
+**The two defects, both predicates.** `socket_ready`'s TCP arm answered
+`read: can_recv() || closing || !sock.may_recv()`, and smoltcp's `may_recv()` is
+**false in SYN-SENT** — so a socket whose handshake is still in flight reported
+itself readable. `tcp_send` answered `EPIPE` whenever `!sock.may_send()`, and
+`may_send()` is false for the same states — so a send on that socket named a
+*finished* connection for one nothing had been sent on, and raised `SIGPIPE`
+with it. A `tokio`/`epoll` client (this one is `reqwest`/`aws-lc-rs`) registers
+writability on the connecting socket, is handed `EPOLLIN` instead, and never
+writes its first byte; a `poll`/`select` client (`curl`) asks for both
+conditions at once and gets the right answer the moment the handshake lands,
+which is why the same wire carried one and not the other. The end-of-stream case
+the removed clause was standing in for is the `closing` set beside it: a received
+FIN moves the connection to CLOSE-WAIT, which is in that set.
+
+**Fixed.** `socket_ready` answers `read: sock.can_recv() || closing` and
+`tcp_send` threads the wait for the two handshake states (`SynSent`,
+`SynReceived`) instead of reporting a break. **Pinned by the new
+`t-connect-ready`** (default sweep, both machines): the seven rows above are its
+claims, and its guest arm on the pre-change kernel is the counterfactual -
+`FAIL: poll on a connecting socket reports nothing ready (n=Ok(1), revents=0x1)`,
+`FAIL: a non-blocking send … is EAGAIN (… BrokenPipe)`,
+`FAIL: … and it raises no SIGPIPE (ran 1)`, `FAIL: epoll_wait … reports nothing
+(n=1)`, `FAIL: epoll_wait publishes EPOLLOUT once the connection is up (n=1,
+events=0x1)`, `FAIL: a send on the completed connection copies the bytes (…
+BrokenPipe)`. On real Linux and on the fixed kernel the same binary prints all
+thirteen `ok:` lines and `PASS`. The pin has since grown to twenty-two claims -
+the two shapes above and the parked-waiter join are three runs' findings, each
+added with its counterfactual instead of being folded into a neighbour.
+
+A note on the environment: the 4 GiB image rebuild removed `build/imgcmd/`, so
+this round's harness copies and probe images were rebuilt from scratch
+(`.workbuddy/img-command-boot-2d.sh`, `.workbuddy/esp-replace.py` for the loader)
+rather than reused.
+
+**The second and third defects: a never-connected socket is not readable, and
+`EPOLLET`'s edge is an arrival, not a difference between two scans.** Once the
+connect was served the download still stalled - `0: error decoding response body`
+/ `2: operation timed out` - with the server's last byte retransmitted against
+our zero window. Three readings closed it:
+
+1. A socket that has **never connected** is in `tcp::State::Closed`, which was in
+   `closing`, so it reported `read: true` and `epoll` published `EPOLLIN` for a
+   socket nobody could read yet. Linux answers that state
+   `EPOLLOUT|EPOLLHUP` (`0x14`), measured with `build/scratch/ep/ep7.c`:
+   `fresh: epoll n=1 ev=0x14 | poll=1 rev=0x14`, `synsent: ev=0x4`,
+   `connected: ev=0x4`. Fixed by separating the two meanings of `Closed` (the
+   `connected` bit already recorded which one it is), answering a never-connected
+   socket writable, and giving `SocketInode` a `poll_hup` whose source is the
+   socket's own state (`net::socket_hup`).
+2. A descriptor added to an epoll set **while another thread was already parked**
+   never joined that wait: `epoll_ctl(ADD)` did not subscribe the parked waiter to
+   the new descriptor, so the connect's completion could not wake it. Measured
+   with `mpos: eadd ep=5 fd=7 t=17071` against a wait that returned at
+   `t=196777` - 180 seconds of one `epoll_wait` call. Fixed in `Epoll`: the
+   instance keeps its parked waiters, and a successful `EPOLL_CTL_ADD` subscribes
+   each of them to the new descriptor and wakes them when it is ready now.
+3. **`EPOLLET` compared scans, and a draining caller never shows a scan the empty
+   state.** `report()` reported a ready bit only when the previous scan had
+   recorded it clear, and `collect` recorded the answer afterwards; a caller that
+   reads to `EAGAIN` between two scans leaves the level set at every scan, so
+   every later arrival was suppressed. The parked set said it plainly: `fd=4
+   ev=0x80002001 et=3 r=1 w=1 bits=0x0` - the socket was readable, both bits had
+   been recorded, and the answer was nothing. Fixed by making the edge an
+   **arrival count**: each stream socket records
+   `(state, recv_queue length, can_send)` after every stack poll, and the count of
+   changes is what an `EPOLLET` entry compares instead of a scan difference
+   (`Inode::poll_generation`, `Entry::et_gen`; nodes that cannot count keep the
+   old comparison, generation `0`).
+
+The acceptance moved in steps, each measured on the guest's own command
+(`rustup -v toolchain install stable --profile minimal`): `client error
+(Connect) … tls handshake eof` (defect 1) -> `error decoding response body`,
+`operation timed out` (defects 2 and 3) -> rustup's own
+`debug: downloading file url=https://rsproxy.cn/dist/2026-11-12/cargo-1.100.0-x86_64-unknown-linux-musl.tar.xz`
+and `…/rust-std-1.100.0-…tar.xz`, both `debug: downloading with reqwest`, with
+many parallel 16 KB stream reads (`mpos: rv h=23/h=36 … n=16464`). The next
+failure in the same boot is a different bug: `tokio-rt-worker[714]: segfault at 0
+ip 0000000000000000 … error 10` (instruction fetch from a not-present page), so
+the toolchain install still fails - with `SIGSEGV` instead of a dead transfer.
+
