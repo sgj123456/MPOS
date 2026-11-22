@@ -1,3 +1,31 @@
+**item 339** (2026-11-22). **A connecting socket reported itself readable, and a
+send on it said `EPIPE` - FIXED, pinned.** A guest `rustup toolchain install`
+failed `client error (Connect) … tls handshake eof` while `curl` to the same URL
+in the same boot answered `200`; a packet capture shows the failing client's
+connection established at the TCP level with **no ClientHello ever sent**. Two
+predicates disagreed with Linux: `socket_ready`'s TCP arm said `read: can_recv()
+|| closing || !may_recv()`, and smoltcp's `may_recv()` is false in SYN-SENT, so a
+handshake in flight reported itself readable (`epoll_wait` answered `EPOLLIN` at
+once); `tcp_send` said `EPIPE` whenever `!may_send()`, which is also false for
+those states, so a send on a connecting socket named a break and raised
+`SIGPIPE`. Measured on Linux 7.3.4 (`build/scratch/connt/c2.c`): `poll` on a
+SYN-SENT socket answers 0, `send` answers `EAGAIN` with no signal, and an
+`epoll_wait` on a socket whose connection completes answers `EPOLLOUT`. Fixed by
+`read: can_recv() || closing` and by threading the wait for `SynSent`/
+`SynReceived`; the end-of-stream case the removed clause covered is the
+`closing` set (a received FIN is CLOSE-WAIT). Pinned by the new `t-connect-ready`
+(thirteen claims, both machines; its guest arm on the pre-change kernel is the
+counterfactual). **Two more defects fell out of the same acceptance**: a
+never-connected socket answered `EPOLLIN` (Linux answers `EPOLLOUT|EPOLLHUP`,
+`0x14`) and `EPOLLET`'s edge was a scan difference rather than an arrival, so a
+caller that drained a socket between scans was never told about the next
+arrival; and an `EPOLL_CTL_ADD` made while another thread was parked never joined
+that wait. All three fixed (`SocketInode::poll_hup`,
+`Epoll`'s parked-waiter join, `Inode::poll_generation`/`Entry::et_gen`), pinned by
+`t-connect-ready`'s twenty-two claims. The acceptance now reaches the component
+downloads and stops at a `tokio-rt-worker … segfault at 0 ip 0` to chase.
+`docs/notes/08-security-hardening.md` §8.0.19.
+
 **item 338** (2026-11-22, x86_64 half closed; aarch64 open). **The
 debug-register ABI was absent - FIXED on x86_64, pinned; aarch64 still a named
 gap.** No request reached `DR0`-`DR3`, `DR6` or `DR7`: `PTRACE_PEEKUSER`/

@@ -1332,6 +1332,23 @@ pub trait Inode: Send + Sync + core::any::Any {
         false
     }
 
+    /// How many times this node's readiness for *anything* it was not ready
+    /// for has arrived, counted since it was made.
+    ///
+    /// `epoll`'s `EPOLLET` reports an edge, and an edge is an arrival, not a
+    /// difference between two scans: a level-triggered caller that drains the
+    /// node between two scans never shows a scan the empty state, so a scan
+    /// comparison loses the next arrival entirely. The measured shape is a
+    /// TLS client's download stopping dead while its socket held unread bytes
+    /// (`docs/notes/` §8.0.19, item 339). A node that can count its arrivals
+    /// answers this; the default `0` means "no count", and the edge detector
+    /// then falls back to comparing scans, which is what a node whose
+    /// readiness only ever appears once - or whose caller cannot drain it -
+    /// can afford.
+    fn poll_generation(&self) -> u64 {
+        0
+    }
+
     /// Ask to be woken when this node may have become ready, and stop asking.
     ///
     /// `poll` calls this before it sleeps and the matching `unsubscribe` after,

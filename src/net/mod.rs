@@ -250,6 +250,30 @@ pub(crate) enum Channel {
         /// where it is set: a completed `connect`, an `accept`, and any
         /// operation that observes the socket open.
         connected: bool,
+        /// What the socket last looked like as a number - its state, the
+        /// bytes sitting in its receive queue and whether it can send - plus
+        /// how many times that number has *changed* since the socket was
+        /// made.
+        ///
+        /// The count exists because an edge must be an **arrival**, not a
+        /// difference between two scans. `epoll`'s `EPOLLET` used to be the
+        /// latter: an entry reported its condition, recorded it, and reported
+        /// again only when a later scan saw the condition *clear*. A caller
+        /// that drains its socket between two scans - which is exactly what a
+        /// reader written for `EPOLLET` must do - never shows a scan the clear,
+        /// so the next arrival is invisible. Measured on the guest's own
+        /// `rustup` download: `epoll_wait` was woken, the parked set was
+        /// scanned, and `fd=4 ev=0x80002001 et=3 r=1 w=1 bits=0x0` was the
+        /// whole answer for the rest of the transfer (`docs/notes/` §8.0.19,
+        /// item 339).
+        ///
+        /// The number is taken after each stack poll, so a **change** is what
+        /// the network did - one more arrival, one more transition - and a
+        /// caller that read part of a buffer still gets told about the rest
+        /// arriving, which a level comparison cannot say.
+        seen: core::cell::Cell<u64>,
+        /// One more than the number of changes `seen` has recorded.
+        arrived: core::cell::Cell<u64>,
     },
     Udp {
         home: Home,
@@ -1739,6 +1763,8 @@ pub(crate) fn alloc_socket(family: u16, typ: u16, protocol: u32) -> Result<usize
                 handle: stack.add_tcp(Home::Eth),
                 local: None,
                 connected: false,
+                seen: core::cell::Cell::new(u64::MAX),
+                arrived: core::cell::Cell::new(0),
             },
             (socket::AF_INET, socket::SOCK_DGRAM) => {
                 let rx_bytes = udp_rx_bytes(SockOpts::new(typ).rcvbuf);
@@ -2081,13 +2107,17 @@ pub(crate) fn free_entry(handle: usize) {
 pub fn service() {
     // The machine's stack first: it is the one with the wire, and the one
     // whose poll a device interrupt would have driven anyway.
-    with_machine_stack(|stack| stack.poll_once());
+    with_machine_stack(|stack| {
+        stack.poll_once();
+        record_arrivals(stack);
+    });
     // Then each namespace's, under the one lock that names them. A namespace
     // with no wire has no interrupt to acknowledge and no frame to receive;
     // its loopback still has to progress, which is the whole point.
     critical_section::with(|cs| {
         for (_, stack) in NAMESPACES.borrow(cs).borrow_mut().iter_mut() {
             stack.poll_once();
+            record_arrivals(stack);
         }
     });
     // One machine-wide waiter list, woken after the polls and outside every
@@ -2651,20 +2681,54 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
         stack.poll_once();
         match &entry.channel {
             Channel::Tcp {
-                home, handle: h, ..
+                home,
+                handle: h,
+                connected,
+                ..
             } => {
                 let sock = stack.sockets_mut(*home).get_mut::<tcp::Socket>(*h);
+                let state = sock.state();
+                // A connection that has received its FIN is readable, and this
+                // set is exactly the states that follow one.
                 let closing = matches!(
-                    sock.state(),
+                    state,
                     tcp::State::CloseWait
                         | tcp::State::LastAck
                         | tcp::State::Closing
                         | tcp::State::TimeWait
-                        | tcp::State::Closed
                 );
+                // `Closed` is two different sockets. One never carried a
+                // connection - a client that has registered its interest and
+                // has not called `connect` yet - and Linux answers that one
+                // writable-and-hung-up, `EPOLLOUT|EPOLLHUP` (measured:
+                // `build/scratch/ep/ep7.c`, `fresh: epoll n=1 ev=0x14`). The
+                // other had a connection that ended (a peer reset, or a
+                // completed close), and that one is readable at its end.
+                //
+                // Folding both into `closing` is what made a never-connected
+                // socket report `EPOLLIN`, which is not a plausible interest
+                // for a socket nobody can read from yet: the guest's own
+                // `rustup` registered writability on its connecting socket,
+                // was handed `EPOLLIN`, and never wrote the ClientHello that
+                // starts the TLS handshake (`docs/notes/` §8.0.19,
+                // `t-connect-ready`).
+                let never_connected = state == tcp::State::Closed && !*connected;
+                let ended = state == tcp::State::Closed && *connected;
+                // A socket whose handshake is still in flight is ready for
+                // nothing. `!sock.may_recv()` used to stand in for the
+                // end-of-stream case here, and it is also true in SYN-SENT - so
+                // a connecting socket reported itself readable, an
+                // `epoll_wait` on a client that had registered writability
+                // returned `EPOLLIN` at once, and the caller that believed it
+                // never wrote its first byte (measured on the guest's own
+                // `rustup`: the TLS connection was established and **no
+                // ClientHello was ever sent**, `docs/notes/` §8.0.19; the same
+                // shape pinned by `t-connect-ready`). The end-of-stream case is
+                // the `closing` set above: a received FIN moves the connection
+                // to CLOSE-WAIT, which is in it.
                 crate::vfs::Ready {
-                    read: sock.can_recv() || closing || !sock.may_recv(),
-                    write: sock.can_send(),
+                    read: sock.can_recv() || closing || ended,
+                    write: sock.can_send() || never_connected,
                 }
             }
             Channel::Udp {
@@ -2711,6 +2775,93 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
         }
     });
     polled.unwrap_or(crate::vfs::Ready::NONE)
+}
+
+/// Whether the network socket `handle` reports hang-up - Linux's `EPOLLHUP` /
+/// `POLLHUP`, which `epoll` reports to every waiter whatever mask it registered.
+///
+/// A TCP socket is hung up in one state: `Closed`. That state is two different
+/// sockets, and Linux answers both with `EPOLLHUP`, so this answers `true` for
+/// both: one that **never carried a connection** (Linux: `EPOLLOUT|EPOLLHUP`,
+/// measured - `build/scratch/ep/ep7.c`, `fresh: epoll n=1 ev=0x14`) and one
+/// whose connection has **ended** (a peer reset, or a completed close). The
+/// first is why this exists at all rather than being folded into the readiness
+/// answer: a client registers writability on the socket it is about to
+/// `connect` and Linux tells it the socket is writable-and-hung-up, while this
+/// stack said only "readable", which is an interest a socket with no connection
+/// cannot serve (`docs/notes/` §8.0.19, `t-connect-ready`).
+///
+/// Every other channel answers `false`: a `listen`ing socket, a UDP one, a raw
+/// one and the IPv6 stub have no connection to lose.
+/// How many times [`socket_ready`] has watched this socket become ready for
+/// something it was not ready for: the count an edge-triggered wait compares.
+///
+/// The scan is made here (not merely read back) so a rise that happened while
+/// nobody was looking is still one arrival, which is what Linux's edge means:
+/// the file's own wait queue was signalled.
+/// What a socket looks like as one number: enough to tell "the network did
+/// something" from "it looks the same as last time" after a poll.
+///
+/// The receive queue's length is the load-bearing part - an arrival while a
+/// caller is halfway through a record leaves the connection in the same state
+/// with the same flags, so a state-only number would miss it - and the state
+/// and the send-side bit cover the handshake, a FIN and a reset.
+fn arrival_number(sock: &tcp::Socket) -> u64 {
+    ((sock.recv_queue() as u64) << 16) | ((sock.state() as u64) << 4) | (sock.can_send() as u64)
+}
+
+/// Take every stream socket's new number after a poll, bumping the count of
+/// changes an edge-triggered wait compares (`socket_arrivals`).
+fn record_arrivals(stack: &mut Stack) {
+    // The entry is lifted out of its slot for the same reason [`with`] lifts
+    // it: the socket set and the entry table are two mutable parts of one
+    // stack, and taking the entry out gives the loop genuinely disjoint
+    // access to both.
+    for index in 0..stack.entries.len() {
+        let Some(mut entry) = stack.entries[index].take() else {
+            continue;
+        };
+        if let Channel::Tcp {
+            home,
+            handle,
+            seen,
+            arrived,
+            ..
+        } = &mut entry.channel
+        {
+            let sock = stack.sockets_mut(*home).get_mut::<tcp::Socket>(*handle);
+            let number = arrival_number(sock);
+            if number != seen.get() {
+                seen.set(number);
+                arrived.set(arrived.get() + 1);
+            }
+        }
+        stack.entries[index] = Some(entry);
+    }
+}
+
+pub(crate) fn socket_arrivals(handle: usize) -> u64 {
+    with(handle, |_stack, entry| match &entry.channel {
+        Channel::Tcp { arrived, .. } => arrived.get(),
+        _ => 0,
+    })
+    .unwrap_or(0)
+}
+
+pub(crate) fn socket_hup(handle: usize) -> bool {
+    if crate::uevent::exists(handle) {
+        return false;
+    }
+    with(handle, |stack, entry| match &entry.channel {
+        Channel::Tcp {
+            home, handle: h, ..
+        } => {
+            let sock = stack.sockets_mut(*home).get_mut::<tcp::Socket>(*h);
+            sock.state() == tcp::State::Closed
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
 }
 
 /// `FIONREAD`'s byte count for the network socket `handle`.
