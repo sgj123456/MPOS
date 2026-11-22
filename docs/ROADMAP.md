@@ -1,4 +1,25 @@
 
+**item 335** (2026-11-22). **A private mapping of a frame-backed object was a
+second name for it - FIXED, pinned.** Found by the aliasing probe item 333
+proposed (two live anonymous mappings, fork copy-on-write both ways, eight
+threads, and a `memfd` mapped shared twice and private once - all clean on
+Linux and on the guest except the last). The private view wrote `0x66`, and
+reading the object through the descriptor answered `0x66`; a shared write of
+`0x77` then changed what the private view read. `mmap` recorded the range as
+`VmaKind::Frames { shared: false }` - whose own doc promises "a write through
+it is a private fault that never reaches the object" - but the fault path
+mapped the object's frame with the VMA's permissions, so it was writable from
+the start and no copy was ever made. Fixed by carrying the private bit in
+`Claim::Frame`, copying in `adopt_claim` (`private_copy`, which also hands the
+object's frame reference back) and the same in `populate_in`'s non-faulting
+arm, so the two doors cannot drift. Measured counterfactual: the new
+`t-mmap-memfd-private` FAILs "a private write does not reach the object
+(object 0x66)" and "a shared write does not reach the private copy (private
+0x77)" on the pre-fix kernel and PASSes on the fixed one and on real Linux.
+**It is not item 333's cause**: with the fix installed the alacritty exit probe
+still dies (`rc=139`, `[1e0079]` and `[1e004f]`).
+`docs/notes/08-security-hardening.md` §8.0.15.
+
 **item 334** (2026-11-21). **`PTRACE_SINGLESTEP` across a syscall ended the
 machine: `MSR_FMASK` masked IF but not TF — FIXED, pinned.** `arch/src/arch/x86_64/syscall.rs:66`
 wrote `MSR_FMASK (0xC000_0084)` as `(1u32 << 9)` (IF) only, so a single-stepped

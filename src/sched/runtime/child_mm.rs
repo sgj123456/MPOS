@@ -351,7 +351,11 @@ pub(crate) fn populate_in(
             unsafe { core::ptr::write_bytes(mm::phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE) };
             frame
         }
-        VmaKind::Frames { object, offset, .. } => {
+        VmaKind::Frames {
+            object,
+            offset,
+            shared,
+        } => {
             // **Unreachable from a fault**, and kept only as the shape a
             // non-parking caller may still take. Every `VmaKind::Frames` range
             // is claimed *before* the table is borrowed (`claim_object_page`),
@@ -381,10 +385,23 @@ pub(crate) fn populate_in(
             // Linux's `SIGBUS` rather than the refusal this arm used to give
             // every non-page alike.
             let index = ((offset + (page - vma.start)) / PAGE_SIZE) as u64;
-            match object.page_at(index) {
+            let frame = match object.page_at(index) {
                 crate::mm::vma::PageFetch::Frame(frame) => frame,
                 crate::mm::vma::PageFetch::BeyondEnd => return FaultAnswer::ObjectEnd,
                 crate::mm::vma::PageFetch::Absent => return FaultAnswer::Refused,
+            };
+            // A *private* mapping of a frame-backed object is one copy per page,
+            // not a second name for the object's page. The fault path's claim
+            // (`claim_object_page`) carries the same bit; this arm serves the
+            // host build and any non-parking caller, and the two doors must
+            // answer the same thing.
+            if !*shared {
+                match private_copy(frame) {
+                    Some(copy) => copy,
+                    None => return FaultAnswer::OutOfMemory,
+                }
+            } else {
+                frame
             }
         }
     };
@@ -468,12 +485,74 @@ pub fn resolve_anon_fault(virt: usize, write: bool) -> crate::hal::kernel::Fault
     // claimed but not adopted is freed by `populate_claimed`, so the two arms
     // stay one owner.
     match claim_object_page(root, virt, write, false) {
-        Claim::Frame { page, frame } => with_table(|t| adopt_claimed(t, root, page, frame)),
+        Claim::Frame {
+            page,
+            frame,
+            private,
+        } => adopt_claim(root, page, frame, private),
         // The object answered a fact about itself, and it is one the fault path
         // has to report rather than resolve: Linux raises `SIGBUS` here.
         Claim::BeyondEnd => crate::hal::kernel::FaultAnswer::ObjectEnd,
         Claim::Populate => with_table(|t| populate_in(t, root, virt, write, false)),
     }
+}
+
+/// One page of a **private** mapping of a frame-backed object, made the
+/// caller's own.
+///
+/// `MAP_PRIVATE`'s promise is that a write never reaches the object it was
+/// mapped from, and a frame-backed object - a `memfd`, a dma-buf, the
+/// framebuffer - is exactly where that promise is easiest to break by
+/// aliasing: its pages already exist, so a fault can install the object's own
+/// frame and call the mapping done. That is what this kernel did, and it made
+/// a private mapping a second *name* for the object rather than a copy of it.
+/// Measured in the guest by `user/tests/src/bin/t-mmap-memfd-private`: a write
+/// of `0x66` through the private view, then `0x77` through a shared view, and
+/// the private view read `0x77` - the object's page, not the private copy.
+///
+/// The object's reference is handed back here when the copy is made (a
+/// `page_at` frame is owned by whoever asked for it), and when the machine has
+/// no frame for the copy: no page is installed then, so the caller answers the
+/// fault with Linux's OOM answer rather than leaving the reference behind.
+fn private_copy(frame: usize) -> Option<usize> {
+    let Some(copy) = crate::mm::alloc_user_frame() else {
+        crate::mm::free_frames(frame, 0);
+        return None;
+    };
+    // The object's page is how much was mapped, not how much may be read: its
+    // bytes are exactly one page, and the copy is the mapping's own from here
+    // on.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            crate::mm::phys_to_virt(frame) as *const u8,
+            crate::mm::phys_to_virt(copy) as *mut u8,
+            crate::mm::pframe::PAGE_SIZE,
+        );
+    }
+    crate::mm::free_frames(frame, 0);
+    Some(copy)
+}
+
+/// Adopt a frame a fault claimed, copying it first when the range is private.
+///
+/// Two callers' own decisions live here so that `resolve_anon_fault`,
+/// `populate_user_page_at` and `populate_forced_page_at` cannot drift apart on
+/// the private case: the copy is the mapping's semantics, not one door's.
+fn adopt_claim(
+    root: usize,
+    page: usize,
+    frame: usize,
+    private: bool,
+) -> crate::hal::kernel::FaultAnswer {
+    let frame = if private {
+        match private_copy(frame) {
+            Some(copy) => copy,
+            None => return crate::hal::kernel::FaultAnswer::OutOfMemory,
+        }
+    } else {
+        frame
+    };
+    with_table(|t| adopt_claimed(t, root, page, frame))
 }
 
 /// What asking the mapped object for this page produced.
@@ -483,8 +562,14 @@ pub fn resolve_anon_fault(virt: usize, write: bool) -> crate::hal::kernel::Fault
 /// itself do anything about the third: it hands it back for the caller to turn
 /// into a fault answer.
 enum Claim {
-    /// The object produced the frame for this page; adopt it under the borrow.
-    Frame { page: usize, frame: usize },
+    /// The object produced the frame for this page; adopt it under the borrow -
+    /// or, when `private` says the range is a `MAP_PRIVATE` mapping of a
+    /// frame-backed object, copy it first and adopt the copy.
+    Frame {
+        page: usize,
+        frame: usize,
+        private: bool,
+    },
     /// The page lies wholly past the end of the object: Linux's `SIGBUS`.
     BeyondEnd,
     /// Nothing was claimed and the object gave no opinion - an `Anon` page, no
@@ -504,7 +589,7 @@ enum Claim {
 /// *which* object and index to ask, which cannot park.
 fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Claim {
     let page = pframe::align_down(virt, PAGE_SIZE);
-    let Some((object, index, _prot)) = with_table(|t| {
+    let Some((object, index, _prot, private)) = with_table(|t| {
         let owner = owner_of_root(t, root)?;
         let owner = t.space_owner(owner);
         let task = t.tasks[owner.0].as_ref()?;
@@ -520,9 +605,13 @@ fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Clai
             return None;
         }
         match &vma.kind {
-            crate::mm::vma::VmaKind::Frames { object, offset, .. } => {
+            crate::mm::vma::VmaKind::Frames {
+                object,
+                offset,
+                shared,
+            } => {
                 let index = ((offset + (page - vma.start)) / PAGE_SIZE) as u64;
-                Some((Arc::clone(object), index, vma.prot))
+                Some((Arc::clone(object), index, vma.prot, !*shared))
             }
             crate::mm::vma::VmaKind::Anon => None,
         }
@@ -531,7 +620,11 @@ fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Clai
     };
     // **Outside** the borrow: this is the call that may park.
     match object.page_at(index) {
-        crate::mm::vma::PageFetch::Frame(frame) => Claim::Frame { page, frame },
+        crate::mm::vma::PageFetch::Frame(frame) => Claim::Frame {
+            page,
+            frame,
+            private,
+        },
         crate::mm::vma::PageFetch::BeyondEnd => Claim::BeyondEnd,
         crate::mm::vma::PageFetch::Absent => Claim::Populate,
     }
@@ -642,10 +735,11 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
     // brings in is as likely to be a file cache miss as a fault's is - and a
     // miss **parks** (§10.5), which `with_table`'s closure must not do.
     match claim_object_page(root, virt, write, false) {
-        Claim::Frame { page, frame } => {
-            with_table(|t| adopt_claimed(t, root, page, frame))
-                == crate::hal::kernel::FaultAnswer::Resolved
-        }
+        Claim::Frame {
+            page,
+            frame,
+            private,
+        } => adopt_claim(root, page, frame, private) == crate::hal::kernel::FaultAnswer::Resolved,
         // `ObjectEnd` is folded into the refusal here, and it is the honest
         // fold: a kernel copy has no process to deliver a `SIGBUS` to, and
         // Linux's `process_vm_readv`/`/proc/<pid>/mem` answer `EFAULT` for a
@@ -669,10 +763,11 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
 pub fn populate_forced_page_at(root: usize, virt: usize, write: bool) -> bool {
     // Same split, with `force` keeping Linux's `FOLL_FORCE` permission answer.
     match claim_object_page(root, virt, write, true) {
-        Claim::Frame { page, frame } => {
-            with_table(|t| adopt_claimed(t, root, page, frame))
-                == crate::hal::kernel::FaultAnswer::Resolved
-        }
+        Claim::Frame {
+            page,
+            frame,
+            private,
+        } => adopt_claim(root, page, frame, private) == crate::hal::kernel::FaultAnswer::Resolved,
         Claim::BeyondEnd | Claim::Populate => {
             with_table(|t| populate_in(t, root, virt, write, true))
                 == crate::hal::kernel::FaultAnswer::Resolved
