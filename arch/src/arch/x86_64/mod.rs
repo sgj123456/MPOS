@@ -703,4 +703,53 @@ impl crate::hal::Entropy for crate::hal::Current {
     }
 }
 
+/// The debug registers: four address registers, the reason word and the control
+/// word, written straight into the CPU.
+///
+/// No virtualisation of `DR6` or `DR7`: a value the tracer wrote is the value
+/// this machine loads, and the status word is read and cleared rather than kept
+/// in a shadow copy, because the kernel's `DebugRegs` holds the tracer's last
+/// write and the hardware is what decides when a breakpoint fires. Linux masks
+/// `DR6`'s reserved bits and keeps a virtual `DR7` for kernel breakpoints; this
+/// kernel has no kernel breakpoints, so the plain registers are the honest
+/// subset and the one a debugger's own arithmetic expects
+/// (`build/scratch/dr/dr2.c`).
+impl crate::hal::DebugAccess for crate::hal::Current {
+    unsafe fn load_debug_regs(regs: &crate::hal::DebugRegs) {
+        let crate::hal::DebugRegs {
+            address,
+            status,
+            control,
+        } = *regs;
+        // SAFETY: ring 0, and `mov dr` is an ordinary instruction at this level.
+        unsafe {
+            core::arch::asm!(
+                "mov dr0, {d0}",
+                "mov dr1, {d1}",
+                "mov dr2, {d2}",
+                "mov dr3, {d3}",
+                "mov dr6, {d6}",
+                "mov dr7, {d7}",
+                d0 = in(reg) address[0],
+                d1 = in(reg) address[1],
+                d2 = in(reg) address[2],
+                d3 = in(reg) address[3],
+                d6 = in(reg) status,
+                d7 = in(reg) control,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    unsafe fn take_debug_status() -> u64 {
+        let mut status: u64;
+        // SAFETY: ring 0; `dr6` is written zero so the next debug exception
+        // reports its own reason instead of this one.
+        unsafe {
+            core::arch::asm!("mov {out}, dr6", "mov dr6, {zero}", out = out(reg) status, zero = in(reg) 0u64, options(nostack, preserves_flags));
+        }
+        status
+    }
+}
+
 impl crate::hal::Platform for crate::hal::Current {}

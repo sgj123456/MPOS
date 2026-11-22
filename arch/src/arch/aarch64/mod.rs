@@ -1134,6 +1134,26 @@ impl crate::hal::Gate for crate::hal::Current {
         // the answer is the gate's answer, read from the frame it was given.
         unsafe { <Self as crate::hal::Gate>::user_sp(frame) }
     }
+
+    unsafe fn trap_ip(frame: *mut ()) -> u64 {
+        // This machine's trap frame *is* the user frame (`ELR_EL1` is restored
+        // from it on the way out), so the interrupted `pc` is the frame's own.
+        let frame = unsafe { &*(frame as *const context::UserFrame) };
+        crate::hal::UserFrameOps::ip(frame) as u64
+    }
+}
+
+/// AArch64's debug state is a different object - `u_hwdebug_state`, with
+/// `dbgbvr`/`dbgbcr`/`dbgwvr`/`dbgwcr` per slot - so this machine has no
+/// `u_debugreg` to load and no `DR6` word to read. The gap is named in
+/// `docs/ROADMAP.md` item 338; this implementation is the honest "there are no
+/// such registers here" that keeps the kernel's code one shape.
+impl crate::hal::DebugAccess for crate::hal::Current {
+    unsafe fn load_debug_regs(_regs: &crate::hal::DebugRegs) {}
+
+    unsafe fn take_debug_status() -> u64 {
+        0
+    }
 }
 
 impl crate::hal::Platform for crate::hal::Current {}

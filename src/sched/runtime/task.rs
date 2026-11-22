@@ -1801,6 +1801,16 @@ pub(crate) struct Tracing {
     /// any one architecture's ABI table, so the field exists - empty and unused
     /// - on a machine with no ptrace handler yet, and needs no gate.
     pub(crate) regs: Option<AbiRegs>,
+    /// The debug registers the tracer wrote with `PTRACE_POKEUSER`, waiting to
+    /// be loaded into the CPU when this task next returns to ring 3.
+    ///
+    /// Part of the stop's state rather than of the register file: the four
+    /// address registers and the control word are not in any saved frame, so a
+    /// machine that resumed without loading them would run the task with the
+    /// previous tenant's watchpoints armed - the one shape a debug feature must
+    /// not have. `None` for a task no tracer has touched is the same "no" as
+    /// the rest of this structure.
+    pub(crate) debug: crate::hal::DebugRegs,
     /// The syscall the tracee stopped in the middle of. Written at the entry
     /// stop and kept for the exit stop, because `PTRACE_GET_SYSCALL_INFO`
     /// describes both ends of one call and the exit half has no arguments of
@@ -2847,6 +2857,9 @@ impl Table {
         // a freed slot keeps the dead tenant's number until somebody takes it,
         // so a pidfd that outlives the task reads "gone" either way - the slot
         // is empty, or its number is not the one the descriptor recorded.
+        // The debug registers are loaded per tenant and the cache is keyed on
+        // the slot; a new tenant must not inherit the previous one's watchpoints.
+        super::trace::forget_debug_regs();
         self.generations[slot] = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
         // A slot taken is a task made: `/proc/stat`'s `processes`, which Linux

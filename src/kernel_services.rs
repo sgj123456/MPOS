@@ -366,6 +366,32 @@ impl Kernel for Services {
         false
     }
 
+    fn sync_debug_regs(&self) {
+        sched::sync_debug_regs();
+    }
+
+    fn debug_trap(&self, regs: *mut ()) -> bool {
+        // The machine's trap block is not the ABI register file, so the same
+        // conversion `step_trap` uses carries the instruction pointer into the
+        // stop - and that pointer is this stop's `si_addr`, the measured shape
+        // of Linux's `TRAP_HWBKPT` record (`build/scratch/dr/dr2.c`).
+        // The machine names the instruction the trap came from: the ABI's
+        // register file has the same word, but asking the machine keeps this
+        // layer from spelling a register index (which the module graph forbids
+        // the scheduler, and which is the machine's to know anyway).
+        let ip = unsafe { crate::hal::trap_ip(regs) };
+        let mut file = [0u64; crate::hal::ABI_REG_COUNT];
+        // SAFETY: `regs` is the block the stub pushed, and `file` is the
+        // `ABI_REG_COUNT`-word register file the door writes.
+        if !unsafe { crate::hal::capture_trap_regs(regs, 0, &mut file) } {
+            return false;
+        }
+        let answered = sched::hw_breakpoint_trap(&mut file, ip);
+        // SAFETY: as above, in the other direction and with the same block.
+        unsafe { crate::hal::restore_trap_regs(regs, &file) };
+        answered
+    }
+
     #[cfg(mpos_signal_frame)]
     fn deliver_at_trap(&self, frame: *mut ()) -> bool {
         // Through the syscall layer rather than straight to the scheduler: what
