@@ -367,6 +367,68 @@ callback slot (`DR0`/`DR7`, whose own ABI has to be measured before it is
 believed), or a kernel-side record of the teardown's VMA operations set against
 the host `strace`.
 
+**The protocol stream says the crash is before the first frame, and the caller
+reading says the dispatch is jumped into (measured 2026-11-22).** Two readings
+narrowed item 333 further, neither a diagnosis.
+
+*The protocol stream.* `WAYLAND_DEBUG=1` on the app's own stderr, the same
+binary and the same `-e /bin/true`, real Linux under a headless weston and the
+guest under its own compositor (`build/imgcmd/alac-wd2.sh`, log
+`build/scratch/alac/wd-host.log` for the host side). A line-for-line diff is
+**not available**: the two compositors advertise different global sets and the
+streams diverge at line 13 - the guest receives 125 `global` events against the
+host's 105, because weston 16 in the image also advertises
+`wp_alpha_modifier_v1`, `wp_commit_timing_manager_v1` and
+`wp_fifo_manager_v1`. So "the same protocol conversation" is not what the two
+machines have, and any conclusion that needs it needs the same compositor
+version on both, which the image's weston (no headless backend) cannot give this
+host. What the landmark counts do say is *where* the guest stops:
+
+| landmark | guest | host |
+|---|---|---|
+| `get_subsurface` / `set_sync` | 5 / 5 | 5 / 10 |
+| `create_region` | **0** | 5 |
+| `create_pool` | 2 | 3 |
+| `create_buffer` | **0** | 6 |
+| `attach` | **0** | 6 |
+| `delete_id` | 14 | 35 |
+
+The guest creates its five cursor subsurfaces and then recurses **before the
+first `create_region` and the first `create_buffer`** - inside window setup, not
+after a signal and not (as the earlier runs suggested) inside the teardown that
+follows one. The no-signal reading (`alacritty -e /bin/true` also dies) and this
+one agree: what the app never reaches is the frame, and what it reaches and
+never leaves is the setup that follows the cursor subsurfaces.
+
+*The caller reading.* The tracer's breakpoint reports the word at `rsp` and the
+word above it, resolved against `/proc/<pid>/maps` dumped in the same boot
+(`GT_MAPS=1`; the reports are one `write(2)` per line, because per-word writes
+interleaved with the console and split `MM a-b` from its path). At the first
+hit: `rsp+0 = 0x13`, `rsp+8 = 0x7e9215a8588b`, resolved to
+`/lib/ld-musl-x86_64.so.1 +0x4b88b` - which `objdump -d` shows inside musl's
+`exp`, a register-save gap no caller can return to. So there is **no return
+address** at the first hit: the first entry into the function is by a **jump**,
+not a `call`. Every deeper hit has `rsp+8 = alacritty + 0x1e51a9` - the return
+address of the `call *%rax` at `+0x1e51a7`, inside the same function - and
+`rsp+0 = 0x2`, the key. The first entry's argument is `0x13`; the recursion's
+is `0x2` at every level. On real Linux the same function is entered **once**
+(key `0x11`, one hit) and returns.
+
+*Instrument lesson.* A breakpoint on the first byte of a prologue is taken
+**before the pushes**, so the word at `rsp+8` is not the return address and a
+stale stack word looks like a caller in another module. The way to tell the two
+apart is the resolution the tracer now prints: a return address is inside a
+mapping with an offset that `objdump` knows; `so +0x4b88b` inside `exp` is not.
+The reading that matters is the one at the level **below** the first, where the
+`call` has happened.
+
+Still open, and the next instrument is the write watchpoint on the callback slot
+(`DR0`/`DR7`; Linux's own debug-register ABI is measured - `u_debugreg` at
+offset 848, DR4/DR5 refusing `EIO`, a write watchpoint reporting `SIGTRAP` with
+`si_code 4` and `si_addr` the instruction address - so the kernel half of it is
+a named gap, not a guess), plus the aarch64 half of that ABI, whose shape is
+`u_hwdebug_state` rather than this table.
+
 ### 8.0.14 `PTRACE_SINGLESTEP` across a syscall ended the machine: `MSR_FMASK` did not mask `TF` (2026-11-21, item 334)
 
 Chasing item 333 the tracer was taught to single-step the tracee
