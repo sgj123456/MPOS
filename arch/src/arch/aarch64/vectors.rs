@@ -112,6 +112,15 @@ const EC_SVC_FROM_AARCH64: u64 = 0x15;
 /// pausing it for the tracer. ARM's encoding is `0x32` = software step at
 /// EL0, `0x33` = at EL1, beside `0x34`/`0x35` watchpoints and `0x3C` `BRK`.
 const EC_SOFTWARE_STEP: u64 = 0x32;
+/// `ESR_EL1.EC` for a `BRK` executed at EL0 - AArch64's twin of x86_64's
+/// `int3`, and the instruction every debugger plants. Linux's answer to it is
+/// `SIGTRAP`: the tracer's stop when one planted it, the program's own signal
+/// otherwise. This port had no arm for the class at all, so a planted `BRK`
+/// fell into the EL0 fault classifier, which reported the *stale* `FAR_EL1`
+/// (`segfault at fec9df9cd000 … ESR 0xf2000000`) and killed the program with a
+/// `SIGSEGV` - measured by `t-ptrace-poketext`'s first aarch64 arm, where the
+/// child died on the byte its tracer had just written.
+const EC_BREAKPOINT: u64 = 0x3c;
 const EC_DATA_ABORT_EL0: u64 = 0x24;
 const EC_INSTR_ABORT_EL0: u64 = 0x20;
 /// `ESR_EL1.EC` for a Data Abort taken *without* a change of exception level -
@@ -1328,6 +1337,33 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             }
             return 0;
         }
+        // A `BRK` is the twin of x86_64's `int3`. A tracer-planted one is the
+        // tracer's breakpoint stop, and the frame parks as it is: `ELR_EL1`
+        // names the `brk` **itself** (the arm's preferred return address is the
+        // instruction that trapped, so a handler can step over it), which is
+        // what the measured frame showed - `pc` on the patched address, not
+        // past it - and what a debugger expects: restore the instruction and
+        // continue, and it re-executes. x86_64's `int3` saves the *following*
+        // address instead, which is the one machine-shaped difference between
+        // the two twins. A program's own `brk #0` is `SIGTRAP` to the program,
+        // which is the row `FaultKind::Breakpoint` maps to.
+        if class == EC_BREAKPOINT && crate::hal::kernel::started() {
+            if crate::hal::kernel::tracing_self()
+                && crate::hal::kernel::step_trap(frame as *mut UserFrame as *mut ())
+            {
+                return 0;
+            }
+            let sig = crate::hal::kernel::send_fault_signal(
+                crate::hal::kernel::FaultKind::Breakpoint,
+                0,
+                frame.pc as usize,
+            );
+            deliver_or_die(frame, sig);
+            return 0;
+        }
+        // Before the scheduler the bring-up EL0 probe is the only EL0 code there
+        // is, and the halt at the end of this branch says more about a trap than
+        // a signal nobody could receive.
         // The machine's own answers come first, and they need no task: a trapped
         // system instruction is decoded, answered and skipped, and the scheduler
         // has nothing to do with either half.
