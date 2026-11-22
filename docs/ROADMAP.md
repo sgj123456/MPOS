@@ -23,7 +23,11 @@ arrival; and an `EPOLL_CTL_ADD` made while another thread was parked never joine
 that wait. All three fixed (`SocketInode::poll_hup`,
 `Epoll`'s parked-waiter join, `Inode::poll_generation`/`Entry::et_gen`), pinned by
 `t-connect-ready`'s twenty-two claims. The acceptance now reaches the component
-downloads and stops at a `tokio-rt-worker … segfault at 0 ip 0` to chase.
+downloads and stops at a `tokio-rt-worker … segfault at 0 ip 0`, whose reading
+is a **broken syscall-gate resume**: a guard at the door fired with
+`rip=0x0 rsp=0xffff8000…` (a kernel stack as the program's stack), so the frame
+was written without a user context - to chase next (`docs/notes/`
+§8.0.19).
 `docs/notes/08-security-hardening.md` §8.0.19.
 
 **item 338** (2026-11-22, x86_64 half closed; aarch64 open). **The

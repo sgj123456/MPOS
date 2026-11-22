@@ -917,3 +917,18 @@ failure in the same boot is a different bug: `tokio-rt-worker[714]: segfault at 
 ip 0000000000000000 … error 10` (instruction fetch from a not-present page), so
 the toolchain install still fails - with `SIGSEGV` instead of a dead transfer.
 
+That next bug's reading, recorded here so it is not re-derived: the crash is a
+**broken resume through the syscall gate**, not an application pointer. A guard
+at each door that returns to ring 3 (added temporarily, then removed) fired on
+the gate door and printed `mpos: badreturn door=4 rip=0x0
+rsp=0xffff8000781cacc0 task=18` - the frame the gate is about to `sysret` into
+names the zero page as the next instruction and a **kernel stack** as the
+program's stack, and `error 10` (`PFE_INSTRUCTION`, a fetch from a not-present
+page) is what the CPU does next. `rsp` there is a kernel-stack address
+(`ffff8000…`), so the value was never a user stack: the frame was written by
+something that did not have a user context, or read from a block that was not
+this task's. It does not reproduce on every boot (one run hung instead of
+crashing), so the next instrument is a guard on the frame that *writes* it -
+`deliver_at_trap`'s gate arm and `set_exec_return` - rather than on the door
+that consumes it.
+
