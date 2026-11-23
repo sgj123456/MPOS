@@ -932,3 +932,25 @@ crashing), so the next instrument is a guard on the frame that *writes* it -
 `deliver_at_trap`'s gate arm and `set_exec_return` - rather than on the door
 that consumes it.
 
+**That writer-side reading, and the two variants of the failure (measured
+2026-11-23).** With `#[track_caller]` on the frame writer and a print when the
+file it is handed names `rip == 0` or a non-user stack, the crash names its own
+site: `mpos: badapply ip=0x0 sp=0xffff8000781cacf0 task=18 t=17795
+at=src/syscall/linux/proc.rs:534`, and line 534 is `handle_rt_sigreturn`'s
+**`apply_frame`** - so the gate is not what corrupts the frame; a handler
+returned through a `rt_sigreturn` whose **frame bytes** carried `RIP = 0` and a
+kernel-stack `RSP`, and the frame the delivery built was measured good at build
+time (the matching print in `build_frame_at`, `mpos: badbuild …`, never fired).
+The same command also fails a second way on other boots, and that one is **not a
+kernel defect**: `mpos: rustc[716] died of signal 9` is preceded by
+`mpos: kill9 sender=17 comm=tokio-rt-worker target=21 code=0` - rustup's own
+tokio worker `SIGKILL`ed the `rustc` proxy child it had spawned, which had stopped
+answering. So the kernel obeyed a user's kill; what remains is why that child
+stops answering, and the leading candidate is the same frame shape (a handler
+loop or a resume that never completes). The next instrument is therefore a
+**round-trip pin** on the frame itself - `SignalFrame::enter` writes, `exit`
+reads, byte for byte, with a counterfactual that fails today - which the kernel
+does not have: the two operations are only ever exercised through a live
+handler, so a `sigcontext` offset that drifted between them has nothing to fail
+on.
+
