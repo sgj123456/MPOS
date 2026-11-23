@@ -1005,3 +1005,19 @@ paged reads of the image, one park each - and a bigger toolchain binary under
 rustup's parallel load crosses the timeout, which is how the proxy child comes
 to be killed. That is the next thing to measure: the I/O per `exec` (reads,
 their sizes, their parks), not the signal path.
+**The `execve` cost measured against size, and against the host (2026-11-23).** A
+probe (`build/scratch/exechang/e.c`) times `execv` of a binary and its own exit,
+one child per round, three sizes in one boot: `/bin/true` (busybox, ~1 MB)
+**32 ms / 21 ms**, `/bin/sh` (same busybox) **36 ms / 29 ms**, and the guest's
+21 753 664-byte static `rustup` **11 623 ms / 11 777 ms**. The same `rustup`
+binary extracted from the image and run on the host, three times, starts and
+answers `--version` in **6 ms / 6 ms / 5 ms**. So the cost is the image's size,
+not the program's work, and it is ~2 000x the host's for a file that is every
+byte a mapped executable: the guest pays it in demand-paged faults on the
+executable mapping, and the `killvictim` line above shows each of those parks is
+`block_until_uninterruptible` on the disk. That is why a toolchain binary under
+rustup's parallel load can sit in `execve` for longer than rustup waits and get
+killed: the arithmetic is a per-page disk round-trip. The next instrument is the
+I/O itself - how many requests `execve` makes, of what size, and where they
+park - and the honest fix shape is read-ahead on an executable mapping rather
+than one 4 KiB request per fault.
