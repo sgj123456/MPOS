@@ -972,3 +972,36 @@ rewrote (a handler returning with a stack it clobbered) or a delivery whose
 reading has to separate. The case is worth keeping while it passes: it is the
 counterfactual for any future offset edit, the same role `t-mmap-*` plays for
 the mapping surface.
+**The frame is not rewritten, and the other variant is a `execve` parked on the
+disk (measured 2026-11-23).** Two readings closed the first candidate and opened
+the second.
+
+The frame carries a fingerprint at both ends now: `build_frame_at` logs
+`mpos: fpw n=… frame=… task=… sig=… handler=… restorer=… rip=… rsp=…` when it
+lays a frame down, and `handle_rt_sigreturn` logs the same words as
+`mpos: fpr n=… frame=… sp=… task=… restorer=… rip=… rsp=… eflags=…` when it reads
+one back. Over 40 frames in an acceptance boot the two lines agree word for word
+(same `frame`, same `restorer`, same `rip`, same `rsp` — e.g.
+`fpw n=33 frame=0x3fa7cde8 … rip=0x7e1b325878ce rsp=0x3fa7d1a8` beside
+`fpr n=33 frame=0x3fa7cde8 … rip=0x7e1b325878ce rsp=0x3fa7d1a8`), so the program
+does not rewrite its frame between the write and the read: the `RIP = 0` /
+kernel-`RSP` frame the crash applies was written that way. That leaves the
+delivery's *interrupted context* as the candidate - and the round-trip pin
+(`88e93d3`) already showed the layout itself is consistent, so the question is
+now which caller hands `build_frame_at` a bad context, not what the layout is.
+
+The other variant's victim says where it was: a bounded print in
+`send_signal_info` for `SIGKILL` named `mpos: killvictim target=21
+comm=tokio-rt-worker site=4 lastnr=59 sender=17`, i.e. the child rustup killed
+was parked in **`block_until_uninterruptible`** (park-site 4) after **`execve`
+(59)** - blocked on block-device I/O inside `execve`, uninterruptibly, for
+longer than rustup's own patience (the SIGKILL then lands at a trap, which is
+why the kill succeeded at all). A probe that measures that cost without rustup
+(`build/scratch/exechang/e.c`: four concurrent `execv`s of the guest's 21 753 664
+-byte static `rustup` per round, three rounds) shows each round completing but
+taking **15.5 s, 16.6 s and 16.4 s** against sub-second `exec` of the same file
+on the host. So the remaining gap is what `execve` costs on this disk - demand-
+paged reads of the image, one park each - and a bigger toolchain binary under
+rustup's parallel load crosses the timeout, which is how the proxy child comes
+to be killed. That is the next thing to measure: the I/O per `exec` (reads,
+their sizes, their parks), not the signal path.
