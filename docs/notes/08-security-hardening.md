@@ -1005,6 +1005,28 @@ paged reads of the image, one park each - and a bigger toolchain binary under
 rustup's parallel load crosses the timeout, which is how the proxy child comes
 to be killed. That is the next thing to measure: the I/O per `exec` (reads,
 their sizes, their parks), not the signal path.
+**Correction (measured 2026-11-23, same day): the 11 s is not `execve`.**
+The probe above times a child from `fork` to its own exit, so it measured the
+*program's whole life*, not the kernel's exec. Timed separately in the kernel:
+`mpos: execdone n=… ok=true ms=…` around `crate::sched::exec_replace` answers
+**722, 795, 797, 801, 817, 859, 881 ms** for that 21 753 664-byte image, of
+which `map_image` is `pages=4096 ms=507…629` (about 0.14 ms per mapped page,
+and the same probe's 64 MiB anonymous touch and 64 KiB file read are 21 µs per
+fault and ~35 MB/s). What the rest of the second is, is the program's own
+startup - and rustup's startup is where the ten seconds are: in one boot
+`/root/.cargo/bin/rustup --help` answers in **0 s**, `RUSTUP_TOOLCHAIN=none
+/root/.cargo/bin/rustup --version` in **1 s**, while plain `rustup --version`
+takes **12 s** and spawns a `rustc` child it later `SIGKILL`s, and
+`/root/.cargo/bin/cargo --version` takes **19 s** and fails. The 12-19 s runs
+are the ones that consult the (here incomplete: `lib/rustlib` present, `bin`
+absent) default toolchain, and the process sits in
+`poll(nfds=2, timeout=10000)` for its own ten-second timeout while its child is
+still inside `execve`. So the cost that must not be laid at `execve`'s door is
+the toolchain-resolution wait; the kernel's exec is under a second for the
+whole image, and the size-scaling table above is age, not measurement. What
+still stands from it is the shape of the failure: the proxy child is killed
+because the parent waits with its own timeout, and the item that keeps the
+acceptance red is the **broken resume** the next paragraph measures, not I/O.
 **The `execve` cost measured against size, and against the host (2026-11-23).** A
 probe (`build/scratch/exechang/e.c`) times `execv` of a binary and its own exit,
 one child per round, three sizes in one boot: `/bin/true` (busybox, ~1 MB)
