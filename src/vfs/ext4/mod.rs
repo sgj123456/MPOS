@@ -41,6 +41,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::Ordering;
 
 use critical_section::Mutex;
 
@@ -384,6 +385,7 @@ impl Core {
                 fs: self.clone(),
                 ino,
                 generation,
+                read_end: core::sync::atomic::AtomicU64::new(0),
             });
             inodes.insert((ino, generation), inode.clone());
             inode
@@ -1414,6 +1416,18 @@ pub struct Ext4Ino {
     fs: Arc<Core>,
     ino: u32,
     generation: u32,
+    /// Where the last read through this handle ended, in bytes.
+    ///
+    /// One purpose only: telling a **sequential** stream from a random one, so
+    /// that a whole-block demand that continues the previous read may ask for a
+    /// full device run while a random one still asks for exactly its block.
+    /// Measured on the loader's own stream (`docs/notes/` §10.7a): an `execve`
+    /// of the 21 753 664-byte image read **4 641 times, one block each**, and
+    /// paid `read=617…698 ms` for it; asking a run per block brought the same
+    /// reads to `383…443 ms` and the whole `execve` from ~650 ms to ~395 ms.
+    /// The hint is a race between two readers of one handle at worst - it
+    /// decides whether a run is *fetched*, never which bytes a read answers.
+    read_end: core::sync::atomic::AtomicU64,
 }
 
 impl Ext4Ino {
@@ -2148,10 +2162,25 @@ impl Inode for Ext4Ino {
                     // and how far they are contiguous on the device. A read of
                     // one block asks for one block and gains nothing, which is
                     // the point - the width is the caller's, not a prefetch's.
-                    let want = ((end - pos) as usize)
-                        .div_ceil(block_size as usize)
-                        .max(1)
-                        .min(width);
+                    // A whole block at a block boundary that **continues** a
+                    // read through this handle is a sequential stream (the
+                    // loader's page-at-a-time image read is exactly this), so
+                    // it asks the device for a run: one 4 KiB request per page
+                    // is what made `execve` pay `read=617…698 ms`, and the run
+                    // fetch is what brought it to `383…443 ms`. A read that
+                    // does not continue the previous one keeps asking for
+                    // exactly its own blocks, so a random reader's device
+                    // traffic is unchanged.
+                    let sequential = offset == self.read_end.load(Ordering::Relaxed);
+                    let prefetch = sequential && in_block == 0 && n == block_size as usize;
+                    let want = if prefetch {
+                        width
+                    } else {
+                        ((end - pos) as usize)
+                            .div_ceil(block_size as usize)
+                            .max(1)
+                            .min(width)
+                    };
                     let run = self.fs.contiguous_run(&data, logical, want);
                     let take = (run * block_size as usize - in_block).min((end - pos) as usize);
                     self.fs
@@ -2166,6 +2195,8 @@ impl Inode for Ext4Ino {
                 }
             }
         }
+        // Where this stream stopped, for the next read's sequential test.
+        self.read_end.store(offset + done as u64, Ordering::Relaxed);
         // The access clock moved out of here: `O_NOATIME` is a fact about the
         // description, not the file, so the vfs's read door applies
         // [`Inode::touch_atime`] after a successful read. See that method for
