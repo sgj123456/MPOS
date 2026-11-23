@@ -954,3 +954,21 @@ does not have: the two operations are only ever exercised through a live
 handler, so a `sigcontext` offset that drifted between them has nothing to fail
 on.
 
+**The round-trip pin landed the same day, and it passes - so the drift is not a
+plain offset (measured 2026-11-23).** The two frame operations had no test of
+their own: both were only ever exercised through a live handler, so a
+`sigcontext` offset that moved between the write and the read had nothing to fail
+on. The new `ipc` self-test case `signal_frame` (`src/syscall/kunit.rs`) lays a
+frame out from a synthetic interrupted context - every register slot distinct,
+`IP`/`STACK`/`EFLAGS` set to user-shaped values, a handler, a restorer - then
+reads it back and requires every slot it names to come back unchanged, that the
+handler is what the frame resumes on, that the frame is where a function entry
+puts its stack (`sp % 16 == 8`), and that the frame's first word is the
+restorer. It passes on both machines (`mpos-kunit 47 passed, 0 failed`), so the
+writer and the reader agree on the layout for a *kernel-built* frame; what the
+guest's `rustup` crash does is therefore either a frame the program itself
+rewrote (a handler returning with a stack it clobbered) or a delivery whose
+*interrupted context* was already wrong - the two live candidates the next
+reading has to separate. The case is worth keeping while it passes: it is the
+counterfactual for any future offset edit, the same role `t-mmap-*` plays for
+the mapping surface.

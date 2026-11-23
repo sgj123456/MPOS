@@ -74,6 +74,15 @@ pub const IPC_SUITE: Suite = Suite {
             name: "signals",
             run: signals,
         },
+        // The frame's layout, writer against reader: x86_64 only, because the
+        // machine's `enter` reads this task's own trap frame for the FPU image
+        // and the `orig_x0` slot, and a case cannot hand it one without a live
+        // trap. `docs/notes/08-security-hardening.md` §8.0.19 records why.
+        #[cfg(target_arch = "x86_64")]
+        Case {
+            name: "signal_frame",
+            run: signal_frame,
+        },
     ],
 };
 
@@ -395,6 +404,128 @@ fn tty(_info: &crate::boot::BootInfo) -> Result<(), String> {
     );
     drain();
     println!("tty: line editing, echo, Ctrl-D, and a blocking fd 0 read");
+    Ok(())
+}
+
+/// The handler frame round-trips through the machine's writer and reader.
+///
+/// The two halves - `hal::enter_signal_frame` and `hal::exit_signal_frame` - are
+/// only ever exercised through a *live* handler, so until this case nothing
+/// failed if a `sigcontext` offset drifted between the write and the read: the
+/// guest's `rustup` failure of 2026-11-23 was a `rt_sigreturn` whose frame
+/// carried `RIP = 0` and a **kernel-stack** `RSP` while the frame was measured
+/// good at build time (`docs/notes/08-security-hardening.md` §8.0.19), which is
+/// exactly the shape a drifting offset makes. The case lays a frame out from a
+/// synthetic interrupted context, reads it back, and requires every slot it
+/// names to come back unchanged - so a writer and a reader that disagree fail
+/// here rather than in a user program.
+#[cfg(target_arch = "x86_64")]
+fn signal_frame(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    use crate::syscall::linux::abi::uregs;
+    // Every slot distinct, so a reader that reads the neighbour's word still
+    // fails the check instead of passing by coincidence.
+    let mut before = [0u64; crate::hal::ABI_REG_COUNT];
+    for (slot, word) in before.iter_mut().enumerate() {
+        *word = 0x1000_0000_0000_0000u64.wrapping_add((slot as u64) * 0x0101_0101);
+    }
+    // The three slots that are not free-form: the interrupted instruction, the
+    // program's stack, and its flags.
+    before[uregs::IP] = 0x0000_7fff_1234_5678;
+    before[uregs::STACK] = 0x0000_7fff_9abc_def0;
+    before[uregs::EFLAGS] = 0x202;
+    let mut regs = before;
+
+    // A disposition's shape: a handler, the restorer the ABI makes mandatory on
+    // this machine, no restart, nothing blocked, no alternate stack.
+    let info = crate::hal::SignalInfo {
+        signo: crate::sched::signal::SIGUSR1 as i32,
+        pid: 7,
+        ..Default::default()
+    };
+    let delivery = crate::hal::SignalDelivery {
+        handler: 0x0000_7fff_dead_beef,
+        restorer: Some(0x0000_7fff_cafe_f00d),
+        restart: None,
+        blocked_wire: 0,
+        info,
+        alt: None,
+        on_alt: false,
+        fpu: None,
+    };
+    let mut bytes = [0u8; crate::hal::SIGNAL_FRAME_BYTES];
+    let Some(entry) = (unsafe {
+        crate::hal::enter_signal_frame(&mut regs, &mut bytes, &delivery, core::ptr::null_mut())
+    }) else {
+        return Err("the frame was not laid out".into());
+    };
+
+    case_check!(
+        regs[uregs::IP] == delivery.handler as u64,
+        "the handler is not what the frame resumes on: {:#x}",
+        regs[uregs::IP]
+    );
+    case_check!(
+        regs[uregs::STACK] == entry.sp as u64,
+        "the handler's stack pointer is not the frame: {:#x} against {:#x}",
+        regs[uregs::STACK],
+        entry.sp
+    );
+    // A handler is entered the way a function is: the return address at
+    // `rsp % 16 == 8`.
+    case_check!(
+        entry.sp % 16 == 8,
+        "the frame is not where a function entry puts its stack: {:#x}",
+        entry.sp
+    );
+    // The restorer is the first word: that is what the handler's `ret` pops.
+    let restorer_word = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    case_check!(
+        restorer_word == 0x0000_7fff_cafe_f00d,
+        "the frame does not begin with the restorer: {restorer_word:#x}"
+    );
+
+    let mut back = before;
+    let _out = unsafe { crate::hal::exit_signal_frame(&bytes, &mut back, core::ptr::null_mut()) };
+    case_check!(
+        back[uregs::IP] == before[uregs::IP],
+        "the interrupted instruction did not come back: {:#x} against {:#x}",
+        back[uregs::IP],
+        before[uregs::IP]
+    );
+    case_check!(
+        back[uregs::STACK] == before[uregs::STACK],
+        "the interrupted stack did not come back: {:#x} against {:#x}",
+        back[uregs::STACK],
+        before[uregs::STACK]
+    );
+    case_check!(
+        back[uregs::EFLAGS] & 0x200 == 0x200,
+        "the resumed flags do not have interrupts on: {:#x}",
+        back[uregs::EFLAGS]
+    );
+    // The general registers the frame names, in one sweep: a table that drifted
+    // by one word fails at the first slot it moved.
+    for slot in [
+        uregs::RDI,
+        uregs::RSI,
+        uregs::RDX,
+        uregs::R8,
+        uregs::R9,
+        uregs::R10,
+    ] {
+        case_check!(
+            back[slot] == before[slot],
+            "slot {slot} did not round-trip: {:#x} against {:#x}",
+            back[slot],
+            before[slot]
+        );
+    }
+    case_check!(
+        back[uregs::RAX] == before[uregs::RAX],
+        "the answer register did not round-trip: {:#x}",
+        back[uregs::RAX]
+    );
+    println!("signal frame: the writer and the reader agree on every slot");
     Ok(())
 }
 
