@@ -23,7 +23,12 @@ arrival; and an `EPOLL_CTL_ADD` made while another thread was parked never joine
 that wait. All three fixed (`SocketInode::poll_hup`,
 `Epoll`'s parked-waiter join, `Inode::poll_generation`/`Entry::et_gen`), pinned by
 `t-connect-ready`'s twenty-two claims. The acceptance now reaches the component
-downloads and stops at a `tokio-rt-worker … segfault at 0 ip 0`, whose reading
+downloads and stops at a `tokio-rt-worker … segfault at 0 ip 0` - measured
+2026-11-23 as a `rt_sigreturn` whose frame bytes carried `RIP = 0` and a
+kernel-stack `RSP` (`mpos: badapply … at=src/syscall/linux/proc.rs:534`, the
+frame measured good at build time), with a second, non-kernel variant where
+rustup's own tokio worker `SIGKILL`s its stuck `rustc` proxy
+(`mpos: kill9 sender=17 comm=tokio-rt-worker target=21 code=0`) - whose reading
 is a **broken syscall-gate resume**: a guard at the door fired with
 `rip=0x0 rsp=0xffff8000…` (a kernel stack as the program's stack), so the frame
 was written without a user context - to chase next (`docs/notes/`
