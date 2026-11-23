@@ -1850,3 +1850,37 @@ fault: it reads the VMA under one `with_table`, drops that borrow, and for a pag
 `lazy_populatable` calls `populate_user_page_at` — `populate_in` with the table taken again — before
 the caller's copy starts. Anonymous pages are left to the copy's own fault (a frame, no filesystem),
 which is the state they were in before this item and costs the fast path nothing.
+
+### 10.7a The loader's image read asked the device for one block per page
+
+`execve` of the guest image's 21 753 664-byte static `rustup` spent almost all of
+its kernel time in `map_image`'s per-page read: 4 641 pages, one `read_at` of
+4 KiB each, and `read_at`'s own request width is the caller's
+(`want = div_ceil(len, block) = 1`). Measured with a four-phase timer inside
+`map_image` (`build/scratch/diag-mk/load.rs`; the instrument was reverted):
+
+| phase, 4 641 pages | before | after |
+|---|---|---|
+| alloc frames | 12 ms | 3 ms |
+| zero the frame | 16 ms | 7 ms |
+| **read the page's bytes** | **617–698 ms** | **383–443 ms** |
+| map (read + page tables) | 624–705 ms | 385–445 ms |
+| whole `execve` (`execdone`) | 641–715 ms | 395–456 ms |
+
+The change: a whole-block demand at a block boundary that **continues the last
+read through the same handle** now asks for a device run (16 blocks, 64 KiB,
+`RUN_BLOCKS`), while a read that does not continue the previous one still asks
+for exactly its own blocks - so a random reader's device traffic is unchanged
+(the sequential test is `Ext4Ino::read_end`, an `AtomicU64` the read updates).
+The counterfactual for the exec number is the same timer on the pre-change
+kernel, quoted above; the regression check is the 64 KiB-chunk sequential read
+that the same probe measures, **584 ms vs 616 ms before**, i.e. unchanged within
+the run-to-run spread.
+
+One refused variant is worth keeping: raising `RUN_BLOCKS` 16 → 32 (128 KiB
+requests - the device's own `BLK_MAX_TRANSFER`) made the same exec **slower**
+(`read=560 ms map=562 ms`), so the width is left where the read-measurement put
+it. This is also why the remaining cost is not a cache tuning question: with
+~290 requests for 21 MB the walls are per-request latency (~1.3 ms), and the
+next step would be a block-layer bulk read (one park per transfer, more than
+128 KiB), not a wider run.
