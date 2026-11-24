@@ -17,6 +17,14 @@
 //! `SIGRTMAX` (64) are queryable and installable, which is what makes the
 //! real-time tests beside this one possible.
 //!
+//! **And `oldact` is the disposition being replaced, not the one being
+//! installed.** A handler that chains to "the previous one" - readline's
+//! `SIGWINCH` handler does - saves it here and calls it; answering with the new
+//! action closes the chain on itself and the handler calls itself for ever,
+//! which is a live Python spinning in ring 3 (`docs/notes/` §6.121). The
+//! out-record is also validated before the install, so an unreadable `oldact`
+//! is `EFAULT` with the previous disposition intact.
+//!
 //! # Why the whole program is the raw door
 //!
 //! The subject *is* the four-word record and the refusals at the kernel's
@@ -172,6 +180,83 @@ fn main() {
         "and it reports SIG_DFL with clear flags and mask",
         old.handler == libc::SIG_DFL && old.flags == 0 && old.mask == 0,
     );
+
+    // --- the record a *replacing* install writes ----------------------------
+    //
+    // `oldact` is the disposition being **replaced**, not the one being
+    // installed. A handler that chains to "the previous one" - readline's
+    // SIGWINCH handler does exactly that - saves it here and calls it; handing
+    // back the new action makes the chain its own successor, and the handler
+    // tail-calls itself for ever. Measured on the machine as a live Python
+    // spinning inside `on_sigwinch` at the same few addresses (`docs/notes/`
+    // §6.121).
+    let a = KernelSigaction {
+        handler: handler_addr,
+        flags: (libc::SA_SIGINFO as usize) | SA_RESTORER,
+        restorer: restorer_addr,
+        mask: 0x200,
+    };
+    let b = KernelSigaction {
+        handler: libc::SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    r.check(
+        "installing handler A on SIGUSR1 succeeds",
+        rt_sigaction(libc::SIGUSR1, &a, core::ptr::null_mut()) == 0,
+    );
+    let mut replaced = seeded();
+    r.check(
+        "replacing it reports A in oldact - the previous action, not the new one",
+        rt_sigaction(libc::SIGUSR1, &b, &mut replaced) == 0
+            && replaced.handler == a.handler
+            && replaced.flags == a.flags
+            && replaced.restorer == a.restorer
+            && replaced.mask == a.mask,
+    );
+    let mut now = seeded();
+    r.check(
+        "and a query reports the action just installed (B)",
+        rt_sigaction(libc::SIGUSR1, core::ptr::null(), &mut now) == 0
+            && now.handler == b.handler
+            && now.flags == b.flags
+            && now.mask == b.mask,
+    );
+
+    // The out-record is validated before anything is installed, so a caller
+    // whose `oldact` cannot be written hears `EFAULT` with its disposition
+    // intact - a libc that probes and falls back reads that bit.
+    let len = 4096usize;
+    match unsafe {
+        mmap_anonymous(
+            core::ptr::null_mut(),
+            len,
+            ProtFlags::empty(),
+            MapFlags::PRIVATE,
+        )
+    } {
+        Ok(addr) => {
+            r.check(
+                "an unreadable oldact is EFAULT",
+                refused(
+                    rt_sigaction(libc::SIGUSR1, &a, addr as *mut KernelSigaction),
+                    libc::EFAULT,
+                ),
+            );
+            let mut after = seeded();
+            r.check(
+                "and the refused install left the disposition alone (still B)",
+                rt_sigaction(libc::SIGUSR1, core::ptr::null(), &mut after) == 0
+                    && after.handler == b.handler,
+            );
+            let _ = unsafe { munmap(addr, len) };
+        }
+        Err(_) => r.check("an unreadable oldact is EFAULT", false),
+    }
+    let mut dfl = seeded();
+    let _ = rt_sigaction(libc::SIGUSR1, core::ptr::null(), &mut dfl);
+    let _ = rt_sigaction(libc::SIGUSR1, &dfl, core::ptr::null_mut());
 
     // --- the runtime's own installs, re-made -------------------------------
     let act = KernelSigaction {

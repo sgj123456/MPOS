@@ -19354,3 +19354,49 @@ legacy stop 5..: the new image's own syscalls
 trap is pinned where it used to be a named divergence. Gate: stage 1 **1373
 host tests, 0 failed**; x86_64 `pass=356 fail=0` (kunit 47), aarch64
 `pass=350 fail=0` (kunit 46); exit **0**.
+
+#### The same day, found through Python: `rt_sigaction`'s out-record was the *new* action (item 345)
+
+A guest `python3` printed its banner, then never reached the prompt after a
+window-size change, and a `Ctrl+Z` that aborted it let the next run work. The
+task was **running**, not parked (`/proc/<pid>/syscall: running`, state `R`), so
+it was spinning in ring 3; sampling the ring-3 tick (`arch`'s timer-door print,
+raised to 20 000) gave the same five addresses in the readline module's
+`on_sigwinch` over and over. Disassembled, that handler is a chain:
+
+```
+34e9: mov 0x5f98(%rip),%rax   # the "previous handler" saved at 0x9488
+34f0: movl $1,0x5f7e(%rip)    # _rl_caught_sigwinch = 1
+34fa: cmp $1,%rax
+34fe: jbe 3502                # none -> ret
+3500: jmp *%rax               # call the previous handler
+```
+
+and the sampled `rip`s were exactly 34e9/34f0/34fa/34fe/3500 with a constant
+`rsp`: the saved "previous handler" was the handler itself, so `jmp *%rax` jumped
+back to the entry for ever.
+
+**The kernel defect: `rt_sigaction` wrote `oldact` from the table *after*
+installing the new action**, so it reported the action just installed instead of
+the one it replaced. The guest's own trace showed it plainly - the new and old
+records are byte-identical:
+
+```
+rt_sigaction(SIGWINCH, {sa_handler=0x…b94e9, sa_flags=SA_RESTORER|SA_ONSTACK, …},
+                       {sa_handler=0x…b94e9, sa_flags=SA_RESTORER|SA_ONSTACK, …}, 8) = 0
+```
+
+Linux's `oldact` is the **replaced** disposition; readline saves it to call after
+its own handler, so on this kernel the chain closed on itself. Fixed by reading
+the replaced action before the install, and by validating **both** user buffers
+first: an unreadable `oldact` is `EFAULT` and no longer leaves the new action
+installed. Pinned by four new claims in `t-rt-sigaction` (A reported when B
+replaces it, the post-install query, the `EFAULT`, and the disposition still B
+after the refused install); the pre-fix kernel reddens the first and the last,
+and the same pre-fix kernel is the one the live Python spins on. After the fix
+the same pty/mux reproduction - a resize 30 ms into Python's startup - prints
+`>>> ` and blocks in its read, which is the REPL waiting for input.
+
+Gate for the fix: stage 1 **1373 host tests, 0 failed**; x86_64 `pass=356
+fail=0` (kunit 47), aarch64 `pass=350 fail=0` (kunit 46); exit **0**;
+`t-rt-sigaction` PASS on both.
