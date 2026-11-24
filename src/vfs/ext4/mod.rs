@@ -2590,6 +2590,35 @@ mod tests {
         Ext4Fs::mount(dev).expect("the test image mounts")
     }
 
+    /// How many **device writes** one `create` costs - seven, measured by this
+    /// test against a counting device - which is the number item 342 has to lower
+    /// (`docs/notes/` §10.7b: those writes at 0.5-1 ms each are the measured
+    /// 1 324 µs, and a dirty-block cache's whole claim is that it drops this).
+    ///
+    /// Seven rather than the six a walk of the code predicted, which is why the
+    /// instrument exists: the code walk counts `alloc_inode`'s four, the directory
+    /// block and the parent's inode, and the device sees one more - finding which
+    /// is part of what the cache change is for.
+    ///
+    /// The bound is a ratchet, not a wish: it is what the filesystem costs today,
+    /// so a change that raises the write amplification fails here, and the cache
+    /// that lowers it lowers this constant in the same commit (the same shape as
+    /// `xtask/src/clippy.rs`'s baselines).
+    #[test]
+    fn a_create_costs_this_many_device_writes() {
+        let dev = mpos_blk::Counted::new("ext4-writes", Arc::new(format()), || 0);
+        let fs = mounted(dev.clone());
+        let root = fs.root();
+        let before = dev.writes();
+        root.create("counted", NodeKind::File, None)
+            .expect("create answers");
+        let cost = dev.writes() - before;
+        assert!(
+            cost <= 7,
+            "one create cost {cost} device writes, above the recorded 7"
+        );
+    }
+
     fn read_all(inode: &dyn Inode, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         let n = inode.read_at(0, &mut buf).expect("read_at works");
