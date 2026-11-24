@@ -280,14 +280,14 @@ impl Core {
                 // promised-virgin tail is the error e2fsck names.
                 self.push_itable_high_water(g, ((ino - 1) % per_group) as u32);
                 self.bump_free(g, 0, -1);
-                let Some((block, off)) = self.inode_pos(ino as u32) else {
+                // The number must name a record: a bitmap bit that does not
+                // map into the table is the same inconsistency the count above
+                // refuses. The record itself is zeroed and written by
+                // `new_inode`'s single fresh-inode edit, not here - writing it
+                // twice is the seventh block write item 342 removed.
+                if self.inode_pos(ino as u32).is_none() {
                     return Err(VfsError::Corrupt);
-                };
-                let size = self.sb.inode_size as usize;
-                self.update_block(block, |page| {
-                    page[off..off + size].fill(0);
-                    true
-                });
+                }
                 return Ok(ino as u32);
             }
         }
