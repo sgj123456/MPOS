@@ -1,3 +1,16 @@
+**item 342** (2026-11-24). **An ext4 write costs a millisecond, and that is the
+acceptance's remaining gap - measured, not fixed.** The install completes but its
+command does not return inside 2 300 s, so a probe wrote the same bytes to tmpfs
+and to the ext4 root: 32 MB in 4 KiB writes costs **8 573 ms** on ext4 against
+242 ms on tmpfs (host ~17 ms), 64 KiB writes **6 278 ms** against 26 ms, and 500
+small files **1 195 ms** against 35 ms (host ~1 ms). So ext4 writes run at
+3.7-5.1 MB/s and a small file costs 2.4 ms - the bytes dominate, not the request
+count (widening 4 KiB to 64 KiB buys 1.4x), and tmpfs is fast in both shapes, so
+it is the block layer and ext4's write path. The next change is named: make a
+sequential *write* ask the device for a run, as `1002f7f` did for reads, with the
+same table as its before/after - and measure the per-file cost's split before
+designing anything. `docs/notes/10-performance.md` §10.7b.
+
 **item 341** (2026-11-24). **The standard cgroup2 mount point was missing, and
 that is what ended `rustup`'s install - FIXED, pinned, guest-verified.** A clean
 `rustup toolchain install` ran 2 404 s, downloaded and unpacked components, and
