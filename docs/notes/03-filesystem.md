@@ -2076,3 +2076,57 @@ reddens **12** claims (every CPU claim) and ends `FAILED` - then the crashpad li
 `uevent` per CPU), no `isolated`/`nohz_full`/`smt` lists, and no hotplug: this kernel cannot online
 or offline anything, so the lists are the machine's and never change. A program that walks
 `cpu0..cpuN` for per-CPU attributes will find only the lists.
+
+### 3.32 The write contract before any write-back: what a crash may lose, and what it may not
+
+Item 342's measurement is that one `create` costs six block writes and therefore
+1.3 ms, and that the fix has to be a dirty-block cache (or a journal) rather than a
+wider request (`docs/notes/10-performance.md` §10.7b). A cache defers writes across
+syscall boundaries, which is a *crash*-semantics change, so this section records the
+contract first - it is the design note the change must be written against, not a
+description of code that exists.
+
+**What this filesystem does today** is write-through: each of the six blocks reaches
+the device inside the syscall that dirtied it (`update_block` -> the block layer ->
+the device, one transfer each). The consequence is what the notes already record: a
+process killed mid-write leaves whatever *prefix* of those writes landed, and the
+tree can then answer `EIO` to an `unlink` whose blocks are half-freed or name a
+directory entry whose inode header never arrived (§8.0.20, measured and
+non-reproducible across boots - the state, not the calls).
+
+**The order that must survive any deferral.** Linux's ext4 without a journal (ext2's
+rule) is: *allocate, then link, then account*; and the free side is the mirror -
+*unlink, then free, then account*. Stated as what a crash may leave:
+
+1. **A block or inode marked used but referenced by nothing is a leak, not damage.**
+   Free counts and bitmaps can therefore be deferred and **corrected at mount** (a
+   bitmap walk with the counts deriving from it, which Linux's `ext4_check_blockref`
+   does). Deferring (2)/(3) of the six is safe *provided* mount recomputes them.
+2. **A referenced block marked free is damage** - the next allocation hands it out
+   twice. So a free (`unlink`'s `free_blocks_of`, `free_inode`) must reach the
+   bitmap *before* the reference that names it can go away in the same order
+   reversed: the name is removed first, then the blocks are freed. Today's
+   `unlink` does exactly that.
+3. **A directory entry naming an inode whose header never arrived is damage**; an
+   inode written with no entry naming it is a leak. So the entry is written **last**
+   on create, first on remove - which the six-write order already follows (4 and 5
+   before 6's parent stamp is not needed for this; 5 is the link).
+
+**What is therefore in scope for the cache, and what is not.** In scope: the inode
+table, the block bitmap, the inode bitmap, the group descriptor and the superblock -
+the blocks whose loss is a *leak* by (1). Not in scope: the directory data block
+(the link), which stays write-through until there is a journal, and the data blocks
+themselves, which are already ordinary writes. And a named gap remains either way:
+without a journal, a crash between a data write and its directory entry loses the
+data and leaks its blocks (Linux without a journal loses the same and repairs it at
+`fsck`, which this machine has no equivalent of) - so the honest promise is
+**"no referenced block is ever marked free, and free counts are correct again after
+the next mount"**, not "no space is ever lost".
+
+**What a pin has to say, when the code lands.** Not "it is faster": the host suite
+can count the block writes a `create` issues against its RAM device (the same
+instrument the measurement used), and the count going from six to one or two is the
+claim; on the machine the two tables of §10.7b are the before/after. A crash test is
+the harder half and is named rather than promised here: a host test can simulate it
+by dropping the cache unflushed and remounting the image, and asserting (a) every
+referenced block is still marked used and (b) the free counts equal a bitmap walk.
