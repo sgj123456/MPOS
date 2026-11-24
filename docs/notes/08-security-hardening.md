@@ -1487,3 +1487,84 @@ could not make because it did not fault: whether the faulting `rsp` lies in
 where to look) or in `[regs, end)` (then it is the buffer and
 `capture_trap_regs`' failure path). That comparison, with the full address rather
 than the depth, is the next boot's single question.
+
+### 8.0.22 `/proc/meminfo` was three keys, and its consumer requires eight (2026-11-24, item 344)
+
+§8.0.21 fixed the cgroup read that ended `rustup`'s install, and left one
+question open: whether the memory-limit query then *falls back* to
+`/proc/meminfo`. Reading the crates that query is made of answers what the
+fallback would meet. `rustup` 1.29.1's `diskio::unpack_ram` sizes its two-chunk
+budget from `effective_limits::memory_limit()` (`src/diskio/mod.rs:487`);
+`effective-limits` 0.5.5 calls `sys_info::mem_info()` (`src/lib.rs:170`) and wraps
+its error as `SysInfo`, whose `Display` is the literal **`sysinfo failure`**
+(`src/lib.rs:20-21`); and `sys-info` 0.9.0's `mem_info()` (`lib.rs:693-717`)
+opens `/proc/meminfo`, parses it into a map by key, and then requires:
+
+```
+MemTotal, MemFree, Buffers, Cached,
+MemAvailable  (or SReclaimable + Shmem),
+SwapTotal, SwapFree
+```
+
+A missing key is `Error::Unknown`. This kernel printed three lines -
+`MemTotal`, `MemFree`, `MemAvailable` - so the parse failed at `Buffers`, and
+every read before it had succeeded: not an I/O error, a *shape* error, which is
+why the failure read as "sysinfo" in general and not as a missing file.
+
+**The fix is the served shape, not a number.** `meminfo_text` writes the eight
+keys in Linux's order and columns. The keys that name memory this machine does
+not have read zero rather than a plausible figure: `Buffers`, `SwapTotal`,
+`SwapFree`, `SwapCached` (no block-device buffer cache, no swap) and `Cached`
+(ext4's block cache is bounded, driver-owned and not reclaimable, so counting it
+would make `free` subtract memory the machine cannot give back). `MemAvailable`
+is `MemFree` for the same reason - there is no reclaimable cache to add. The
+counters no one here keeps (`Active`, `Inactive`, `Slab`, `PageTables`, ...) are
+**omitted** rather than printed as zero, which is Linux's own answer for a
+feature out of the build.
+
+**Measured on the host** (the same program, `MPOS_ON_HOST=1`), against a real
+Linux `/proc/meminfo`:
+
+```
+ok:  every key the memory query requires is there once (missing [], duplicated [])
+ok:  and the available figure is a key, not something a reader derives
+ok:  the required keys are in Linux's order (8 of 8)
+ok:  MemTotal is a page-granular figure (32117472 kB, 8029368 pages)
+ok:  MemFree is within the total (1968032 <= 32117472)
+ok:  MemAvailable is between free and total (1968032 <= 25044104 <= 32117472)
+PASS
+```
+
+The host run also corrected the pin's first draft: real Linux omits the unit on
+the bare counters (`HugePages_Total: 0`), so a reader that insists on
+`<key> <value> kB` on every line cannot parse the host's own file. The unit
+claim is therefore guest-only - this machine writes `kB` on all eight lines -
+while the key, order and relation claims run on both.
+
+**Measured in both guests, through a real open and read** (`cargo xtask test`,
+2026-11-24; the same claims on both machines, the figures differ):
+
+```
+x86_64   MemTotal 1520928 kB   MemFree 1188880 kB   MemAvailable 1188880 kB
+aarch64  MemTotal 2016232 kB   MemFree 1964036 kB   MemAvailable 1964036 kB
+both:  every key there once (8 of 8), in order, all `kB`, and
+       Buffers/Cached/SwapCached/SwapTotal/SwapFree = 0
+```
+
+The gate run that measured them: stage 1 **1372 host tests, 0 failed**; x86_64
+`pass=355 fail=0`, `mpos-kunit 47 passed, 0 failed`; aarch64 `pass=349 fail=0`,
+`mpos-kunit 46 passed, 0 failed`; exit **0**. `t-meminfo` appears in both
+sweeps' logs as `=== RUN t-meminfo` / `=== PASS t-meminfo`.
+
+**Pinned twice**, as the split requires: a host unit test
+(`meminfo_carries_the_keys_linux_consumers_require`) on the text itself, and
+`t-meminfo` on the machine, ungrouped so both sweeps run it. The counterfactual
+is the file this kernel printed before: the unit test's key list fails at
+`Buffers`, and `t-meminfo` reports the same missing key through a real open and
+read of `/proc/meminfo`.
+
+**What is not measured.** Whether the query now gets all the way through:
+§8.0.21's remaining `sysinfo failure` is a *different* reader asking for
+`memory.max`, which this machine honestly does not have, so a successful
+meminfo parse has not been observed end to end. What is measured is the file's
+shape, against the source of the parser that reads it.

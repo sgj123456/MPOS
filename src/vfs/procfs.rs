@@ -6127,6 +6127,62 @@ fn meminfo_kb() -> (u64, u64) {
     (0, 0)
 }
 
+/// `/proc/meminfo`'s text: the keys its Linux readers require, each in Linux's
+/// own line and column.
+///
+/// The consumers parse by **key**, not by line number, and one of them decides
+/// an install here. `sys-info` 0.9.0 (`lib.rs`'s `mem_info`) - which
+/// `effective-limits` 0.5.5 calls for its memory limit, and therefore what
+/// `rustup` asks before it unpacks a toolchain - opens this file and *requires*
+/// `MemTotal`, `MemFree`, `Buffers`, `Cached`, `MemAvailable` (or
+/// `SReclaimable` + `Shmem`), `SwapTotal` and `SwapFree`; a missing key is its
+/// `Error::Unknown`, which `effective-limits` reports as `sysinfo failure` and
+/// `rustup` logs as `can't determine memory limit: sysinfo failure` before
+/// falling back to a two-chunk unpack budget (§8.0.22). The three-line file this
+/// kernel printed until 2026-11-24 answered `MemTotal`/`MemFree`/`MemAvailable`
+/// and therefore failed that parse at `Buffers`, not at any read: the open and
+/// the read both succeeded.
+///
+/// Four of the added keys name memory this kernel does not have: there is no
+/// block-device buffer cache and no swap, so `Buffers`, `SwapTotal`, `SwapFree`
+/// and `SwapCached` are zero rather than a plausible number. `Cached` is zero
+/// for the subtler reason. The ext4 driver's block cache does hold file data,
+/// but it is bounded, driver-owned and **not reclaimable**, while Linux's
+/// `Cached` is the page cache the VM can take back under pressure - counting it
+/// here would make `free` subtract memory the machine cannot actually give up.
+/// `MemAvailable` is `MemFree` for the same reason: there is no reclaimable
+/// cache to add to it.
+///
+/// The lines this machine keeps no counter for are **omitted**, not printed as
+/// zero - `Active`/`Inactive`/`Slab`/`PageTables` and the rest say nothing
+/// about a kernel with no page-cache LRU, no slab walker and no page-table
+/// accounting, and a zero there would be a number no one counted. Linux itself
+/// answers a feature that is out of the build by its absence.
+///
+/// Columns: a label padded to 16 and the number right-aligned in 8, then `kB`.
+/// Parsers split on whitespace, but Linux's own columns are what a reader
+/// (`free` prints them side by side) lines up against, and the widths cost
+/// nothing to keep.
+fn meminfo_text(total_kb: u64, free_kb: u64) -> String {
+    use core::fmt::Write as _;
+
+    let mut out = String::new();
+    for (label, kb) in [
+        ("MemTotal:", total_kb),
+        ("MemFree:", free_kb),
+        ("MemAvailable:", free_kb),
+        ("Buffers:", 0),
+        ("Cached:", 0),
+        ("SwapCached:", 0),
+        ("SwapTotal:", 0),
+        ("SwapFree:", 0),
+    ] {
+        // The write cannot fail: `String` is the only target.
+        let _ = writeln!(out, "{label:<16}{kb:>8} kB");
+    }
+    out
+}
+
 /// One `/proc/partitions` row, in Linux's column widths.
 ///
 /// `#blocks` counts 1024-byte blocks - half the 512-byte sectors the block
@@ -6559,12 +6615,7 @@ impl ProcFs {
             NodeKind::File,
             file(|| {
                 let (total, free) = meminfo_kb();
-                alloc::format!(
-                    "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\n",
-                    total,
-                    free,
-                    free
-                )
+                meminfo_text(total, free)
             }),
         );
         self.root.add("cpuinfo", NodeKind::File, file(cpuinfo_text));
@@ -9688,5 +9739,70 @@ mod tests {
             PAGEMAP_PRESENT | PAGEMAP_EXCLUSIVE | PAGEMAP_FILE_OR_SHARED_ANON | PAGEMAP_SOFT_DIRTY,
             0xa180_0000_0000_0000
         );
+    }
+
+    /// `/proc/meminfo` carries the keys its Linux consumers require, in
+    /// Linux's order, and the fields that name memory this machine does not
+    /// have read zero.
+    ///
+    /// The counterfactual is the failure that produced this test: `sys-info`
+    /// 0.9.0's `mem_info()` reads `/proc/meminfo`, parses it into a map and
+    /// then *requires* `MemTotal`, `MemFree`, `Buffers`, `Cached`,
+    /// `MemAvailable` (or `SReclaimable` + `Shmem`), `SwapTotal` and
+    /// `SwapFree`; a missing key is `Error::Unknown`. `effective-limits`
+    /// 0.5.5/0.7.0 wraps every `sys_info::Error` as its `SysInfo` variant,
+    /// whose `Display` is `sysinfo failure`, and `rustup`'s
+    /// `diskio::unpack_ram` logs that as `can't determine memory limit: …`
+    /// (`docs/notes/` §8.0.22, item 344). The file this kernel printed until
+    /// 2026-11-24 had three keys and failed that parse at `Buffers`; this test
+    /// fails the same way if any required key disappears, and it also pins the
+    /// zeros so a future "plausible" number cannot quietly replace one.
+    #[test]
+    fn meminfo_carries_the_keys_linux_consumers_require() {
+        use super::meminfo_text;
+
+        let total = 523_776u64;
+        let free = 261_120u64;
+        let text = meminfo_text(total, free);
+
+        let mut keys = alloc::vec::Vec::new();
+        let mut kb = alloc::vec::Vec::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            keys.push(fields.next().expect("every line has a label"));
+            kb.push(
+                fields
+                    .next()
+                    .expect("every line has a number")
+                    .parse::<u64>()
+                    .expect("the number is a decimal"),
+            );
+            assert_eq!(fields.next(), Some("kB"), "{line:?}");
+            assert_eq!(fields.next(), None, "{line:?}: nothing past the unit");
+        }
+
+        // Linux's order, with the lines this machine cannot answer left out
+        // rather than printed as zeros. `SwapCached` sits between `Cached` and
+        // the swap totals, as it does on Linux.
+        assert_eq!(
+            keys,
+            [
+                "MemTotal:",
+                "MemFree:",
+                "MemAvailable:",
+                "Buffers:",
+                "Cached:",
+                "SwapCached:",
+                "SwapTotal:",
+                "SwapFree:",
+            ]
+        );
+        assert_eq!(kb[0], total);
+        assert_eq!(kb[1], free);
+        // No reclaimable page cache exists here, so the available figure is the
+        // free-frames figure itself.
+        assert_eq!(kb[2], free);
+        // No buffer cache, no swap, and no swap cache.
+        assert_eq!(&kb[3..], &[0, 0, 0, 0, 0]);
     }
 }
