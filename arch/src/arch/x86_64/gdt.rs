@@ -184,6 +184,20 @@ pub fn set_kernel_stack(top: usize) {
     }
 }
 
+/// The kernel stack top a trap from ring 3 would land on: `RSP0`, read back.
+///
+/// A fault report uses this to say how far down its stack the core had come -
+/// the one number that tells a stack that ran off its bottom (an empty frame
+/// area, and a return address read as zero) from a wild write that needs an
+/// unrelated investigation, and the number that made a ring-0 `#PF` at address
+/// zero legible (`docs/notes/` §8.0.20).
+pub fn kernel_stack_top() -> usize {
+    unsafe {
+        let slot = (TSS.0.get() as *const u8).add(RSP0_OFFSET) as *const u64;
+        core::ptr::read_unaligned(slot) as usize
+    }
+}
+
 /// Point hardware `IST<index + 1>` at `top`, so a vector installed with that
 /// index runs on a stack the CPU loads regardless of what the faulting stack
 /// pointer holds.

@@ -1,3 +1,36 @@
+**item 340** (2026-11-24). **A ring-0 page fault was delivered as a userspace
+signal, and it hid itself - FIXED.** Chasing item 339's
+`tokio-rt-worker … segfault at 0 ip 0`, the fault's error word decodes as `0x10`
+- `P=0, W=0, U=0, I/D=1` - a **supervisor** instruction fetch at address zero,
+i.e. a kernel jump to nothing. `rust_page_fault` decided "user fault" from the
+faulting *address* (`addr < 1 << 47`) and from `rip < 1 << 47` instead of from
+the ring the trap came from, so that ring-0 fault took the user tail: it reported
+a user fault, queued `SIGSEGV`, and `deliver_at_trap` built a handler frame **out
+of a kernel trap frame** - writing `RIP = 0` and a direct-map `RSP` into the
+program's context (`mpos: badinput … at_trap=true ip=0x0 sp=0xffff800078362cf0`).
+That is the "bad resume" item 339 recorded: a kernel bug arriving as a userspace
+`SIGSEGV` two steps from its cause, with a kernel stack pointer in a register
+file a program then restored. Fixed by gating the signal tail on
+`cs & 3 == 3` - the test `trap_common` already makes - while the address-based
+COW, demand and stack resolution stays, so the kernel's own writes into user
+memory still resolve. Counterfactual, same image and same boot script: before,
+`segfault at 0 ip 0 … error 10` + `PFDIAG` + `trap sig=11`; after,
+`KERNEL PANIC: #PF at 0x0 (INSTRUCTION_FETCH) rip 0x0 cs 0x8 rsp …`. The
+kernel-`#PF` report now prints the fault's register file, the stack depth read
+back from `TSS.RSP0` (`gdt::kernel_stack_top()`) and 64 raw stack words.
+**The jump to zero itself is still unexplained**: 784 bytes into a 32 KiB stack,
+a `ret` that popped a zero out of a 216-byte zeroed area, with the switch-resume
+contract (written, tried, not kept - it published `base..top` per dispatch and
+did not fire) excluded; next instruments are a frame-pointer diagnostic build and
+an audit of `rseq::tick`'s `read_user` in interrupt context. Two further readings
+came out of the same acceptance run: `rm -rf` answering `I/O error` for an
+`unlink` is the **honest** refusal of a directory entry naming a zero-link inode
+(`VfsError::Corrupt` -> `EIO`), which a killed install leaves behind because this
+filesystem has no journal - a journal, or an install path that orders its writes,
+is the missing piece; and a `stat` answering `Bad address` (`EFAULT`) for a path
+on the caller's own stack is **unexplained and named**.
+`docs/notes/08-security-hardening.md` §8.0.20.
+
 **item 339** (2026-11-22). **A connecting socket reported itself readable, and a
 send on it said `EPIPE` - FIXED, pinned.** A guest `rustup toolchain install`
 failed `client error (Connect) … tls handshake eof` while `curl` to the same URL
