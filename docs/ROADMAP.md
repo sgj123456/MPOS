@@ -1,3 +1,22 @@
+**item 344** (2026-11-24). **`/proc/meminfo` was three keys, and the parser behind
+`rustup`'s memory query requires eight - FIXED, pinned.** §8.0.21 left open
+whether the memory-limit query falls back to `/proc/meminfo`; reading the crates
+says what it would meet. `rustup` 1.29.1 `diskio::unpack_ram` asks
+`effective_limits::memory_limit()`, `effective-limits` 0.5.5 calls
+`sys_info::mem_info()`, and `sys-info` 0.9.0's `mem_info()` opens this file and
+*requires* `MemTotal`, `MemFree`, `Buffers`, `Cached`, `MemAvailable` (or
+`SReclaimable` + `Shmem`), `SwapTotal` and `SwapFree` - a missing key is its
+`Error::Unknown` (the `sysinfo failure` string). This kernel printed three, so
+the parse failed at `Buffers` after the open and the read had both succeeded.
+Fixed: `meminfo_text` writes all eight keys in Linux's order, the memory this
+machine does not have (buffer cache, swap) reads **zero** rather than a
+plausible number, and the counters it does not keep are omitted rather than
+zeroed. `MemAvailable` is `MemFree` because ext4's block cache is bounded and
+not reclaimable. Pinned by a host unit test on the text and `t-meminfo` on both
+machines (ungrouped); the host run also caught that real Linux omits the unit on
+bare counters, so the `kB`-on-every-line claim is guest-only.
+`docs/notes/` §8.0.22.
+
 **item 343** (2026-11-24). **The `rm -rf` pair, measured: one explained, one
 narrowed.** `rm -rf .rustup/` answered `can't stat '…/bk/': Bad address` and
 `can't remove '…/clippy/LICENSE-MIT': I/O error`. Re-run as a probe on the image's
