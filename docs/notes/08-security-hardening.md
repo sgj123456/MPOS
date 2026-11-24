@@ -1371,3 +1371,32 @@ from changed bytes, the caller builds a path out of a malformed name, and the
 cheap test: after a failed `unlink` in a directory, `readdir` it again and check
 every record's `d_reclen`/name against what was there before (`build/scratch/rmerr`
 is the harness). It is not assumed here.
+
+**That hypothesis is now measured and excluded** (`build/scratch/rmerr/d.c`: raw
+`getdents64` before and after the refused `unlink`, hashed byte for byte):
+
+```
+before bytes=80 hash=0x97d83674a8c6b845
+  .  ..  LICENSE-MIT        (reclen 24/24/32, our synthetic d_ino 1/2/3)
+unlink = -1 errno=5 (I/O error)
+after  bytes=80 hash=0x97d83674a8c6b845     ← the same bytes, to the bit
+lstat(file) after = 0 nlink=1               ← the file is untouched too
+```
+
+So `ext4::unlink`'s refusal is **clean**: it returns `EIO` before touching a
+single byte, which is the promise its own comment makes, and a later `readdir`
+therefore cannot be framing a record the refusal changed. The `Bad address`
+comes from somewhere else, and the leading candidate is now the caller's own
+shape - the report's path was *relative* (`.rustup/tmp/…/bk/`) from `~`, which is
+the one shape not yet tried (every probe used an absolute path or a dirfd) - or
+the exact sequence busybox's `rm -rf` runs (it keeps iterating and recursing after
+a failed `remove`).
+
+The instrument that would settle it without guessing is the in-guest tracer this
+session already has: `gtrace` records every call with its arguments **and the path
+string**, so `gtrace /bin/busybox rm -rf <a copy of that tree>` shows the failing
+`fstatat`'s own `path` pointer and contents, which distinguishes "a malformed name
+the caller built" from "a path shape this kernel mishandles". It is not run here -
+one boot of a traced `rm` is the whole cost - and the refusal itself stays as
+measured above: honest, and the damage it reports belongs to item 342's missing
+write ordering.

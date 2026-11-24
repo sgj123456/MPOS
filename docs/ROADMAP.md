@@ -10,10 +10,15 @@ this case: what `unlink` refuses is that inode's **blocks** (`free_blocks_of`),
 and Linux's ext4 answers `EIO` for an inconsistent bitmap too - i.e. the honest
 answer to a tree a killed install left half-written, which is the missing
 journal/write-ordering of item 342 rather than a wrong refusal. The `EFAULT`'s
-leading hypothesis is ordering inside one `rm -rf` (a failed `remove` leaves a
-record that a later `readdir` frames from changed bytes, and the caller stats a
-path built from a malformed name); the cheap test is named.
-`docs/notes/08-security-hardening.md` §8.0.20.
+leading hypothesis (a failed `remove` leaving a record a later `readdir` frames
+from changed bytes) is **measured and excluded**: the raw directory bytes are
+byte-identical before and after the refusal (`bytes=80`, same hash, same three
+records) and the file is untouched, so the refusal is clean. The remaining
+candidate is the caller's own shape - the report's path was *relative*
+(`.rustup/tmp/…/bk/` from `~`), the one shape no probe has tried - and the
+instrument that settles it is the in-guest tracer (`gtrace`), which records a
+call's arguments *and* path string, so a traced `busybox rm -rf` shows the failing
+`fstatat`'s actual path. `docs/notes/08-security-hardening.md` §8.0.20.
 
 **item 342** (2026-11-24). **An ext4 write costs a millisecond, and that is the
 acceptance's remaining gap - measured, not fixed.** The install completes but its
