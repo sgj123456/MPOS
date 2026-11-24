@@ -1927,3 +1927,40 @@ dominates, batching *that* is the change and not the file's data.
 Nothing here is changed yet: the numbers are the record, and the acceptance's
 remaining gap (`the command does not return in 2300 s`) is a throughput item
 rather than a correctness one.
+
+#### §10.7b's second reading: it is the metadata, not the data
+
+The same question asked per operation (`build/scratch/wcost/c.c`: 300 of each on the
+ext4 root and on tmpfs, host numbers from the same probe):
+
+| operation | **ext4 `/`** | tmpfs `/tmp` | host ext4 |
+|---|---|---|---|
+| `mkdir` | **1 917 µs** | 41 µs | 6 µs |
+| `create` + `close` | **1 324 µs** | 139 µs | 8 µs |
+| `rmdir` | **1 135 µs** | 54 µs | 2 µs |
+| `unlink` | **875 µs** | 58 µs | 2 µs |
+| `write(2 KiB)` into an open fd | **601 µs** | 61 µs | — |
+| `open` + `read` + `close` (2 KiB) | 274 µs | 52 µs | 2 µs |
+| `stat` of an existing file | 55 µs | 32 µs | 1 µs |
+| `fsync` (one, after 300 writes) | 36 µs | 200 µs | — |
+
+So the cost of an unpack is **its metadata traffic**: a `mkdir` is 1.9 ms and a
+`create` 1.3 ms, each of which is several 4 KiB block writes at the ~0.5-1 ms per
+write §10.7b measured (the new inode's table block, the directory's block, the
+inode bitmap, the group descriptor, and the superblock's free counts), while
+`stat` - no write - is 55 µs. `fsync` costing 36 µs *after* 300 writes is the
+tell that the writes were not held: everything reached the device one call at a
+time.
+
+Two consequences for the next change, and one thing it must not be:
+
+* batching a **sequential data write** into a run (the change §10.7b named) buys
+  at most the `write(2 KiB)` line's 601 µs of the ~2.4 ms a file costs;
+* the bulk is **metadata**: the change with the room is to stop writing each of
+  those blocks synchronously per call - cache the inode table / bitmap / group
+  descriptor blocks and flush them on a boundary (a `sync`, an `fsync`, or a
+  count), which is what a journal or Linux's write-back does and what this
+  filesystem has neither of;
+* and it is *not* a request-width question: widening 4 KiB to 64 KiB moved the
+  data path 1.4x (§10.7b), so a wider run cannot touch a 1.9 ms `mkdir` that is
+  four separate blocks.
