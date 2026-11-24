@@ -9,7 +9,15 @@ count (widening 4 KiB to 64 KiB buys 1.4x), and tmpfs is fast in both shapes, so
 it is the block layer and ext4's write path. The next change is named: make a
 sequential *write* ask the device for a run, as `1002f7f` did for reads, with the
 same table as its before/after - and measure the per-file cost's split before
-designing anything. `docs/notes/10-performance.md` §10.7b.
+designing anything. **That split is now measured** (`build/scratch/wcost/c.c`):
+`mkdir` **1 917 µs**, `create` **1 324 µs**, `rmdir` 1 135 µs, `unlink` 875 µs,
+`write(2 KiB)` 601 µs, `open+read+close` 274 µs, `stat` 55 µs (tmpfs 32-139 µs
+throughout; host 1-8 µs), and `fsync` only 36 µs *after* 300 writes - i.e. every
+metadata block reached the device synchronously, one call at a time. So the room
+is in **metadata write-back** (cache the inode table / bitmap / group descriptor
+and flush on a boundary), not in the data path: batching a write into a run can
+address at most the 601 µs `write` line, and widening 4 KiB to 64 KiB already
+moved the data path only 1.4x. `docs/notes/10-performance.md` §10.7b.
 
 **item 341** (2026-11-24). **The standard cgroup2 mount point was missing, and
 that is what ended `rustup`'s install - FIXED, pinned, guest-verified.** A clean
