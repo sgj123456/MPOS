@@ -1,3 +1,22 @@
+**item 341** (2026-11-24). **The standard cgroup2 mount point was missing, and
+that is what ended `rustup`'s install - FIXED, pinned, guest-verified.** A clean
+`rustup toolchain install` ran 2 404 s, downloaded and unpacked components, and
+then failed the same way three times: `error: can't determine memory limit:
+sysinfo failure` (the `sysinfo` crate's I/O error). A bounded print in
+`open`/`openat`/`newfstatat` names the reads: `/proc/self/cgroup` (fd 3) then
+`/sys/fs/cgroup/cgroup.controllers` (stat), three times, and **`/proc/meminfo` is
+never opened** - the crate decides cgroup v2 from `0::/` and requires that file.
+This machine's sysfs had no `/sys/fs` at all, so the standard mount point did not
+exist and the (already honest, controller-less) cgroup2 view was never mounted
+where a program looks. Fixed: sysfs carries `/sys/fs` + `/sys/fs/cgroup` as
+directories, the initramfs `init` mounts the view there, and `t-cgroupfs` pins
+both halves at the standard path. Guest-measured: `cgroup.controllers` is **0
+bytes**, `cgroup.procs` lists the machine's pids, `/proc/self/cgroup` reads
+`0::/`. Not yet measured: whether `sysinfo` then falls back to `/proc/meminfo` and
+lets the install finish - the run that would have answered it hit item 340's jump
+to zero first (which reproduced under the ring fix, its register file placing it
+inside `with_table` from the timer path). `docs/notes/` §8.0.21.
+
 **item 340** (2026-11-24). **A ring-0 page fault was delivered as a userspace
 signal, and it hid itself - FIXED.** Chasing item 339's
 `tokio-rt-worker … segfault at 0 ip 0`, the fault's error word decodes as `0x10`

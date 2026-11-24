@@ -935,6 +935,21 @@ impl SysFs {
         // "this machine has no /sys" rather than "that module is not loaded".
         fs.root.add_dir("module", next);
         next += 1;
+        // `/sys/fs`: the mount points of the filesystems that are *registered*
+        // with the kernel, one directory per filesystem - Linux's shape, where
+        // the directory exists whether or not anything is mounted on it, which
+        // is what makes it usable as a mount point in the first place.
+        //
+        // `/sys/fs/cgroup` is the one this machine needs today: it is where
+        // userspace mounts the cgroup2 view (our init does), and a program that
+        // asks the *standard* cgroup questions stats that path. `rustup` via
+        // the `sysinfo` crate does exactly that, and its absence cost the
+        // acceptance three `can't determine memory limit: sysinfo failure`s and
+        // the install itself (`docs/notes/` §8.0.21).
+        let sys_fs = fs.root.add_dir("fs", next);
+        next += 1;
+        sys_fs.add_dir("cgroup", next);
+        next += 1;
         next = build_net(&class, &virtual_root, links, next);
         next = build_dev_index(&fs, devnodes, next);
         // The PCI bus was built above, before the DRM class: the card hangs
