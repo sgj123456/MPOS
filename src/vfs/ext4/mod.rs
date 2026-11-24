@@ -1045,6 +1045,25 @@ impl Core {
     }
 
     fn write_inode(&self, ino: u32, data: &InodeData) {
+        self.write_inode_record(ino, data, false);
+    }
+
+    /// Store a brand-new inode in one block edit: the whole record is zeroed
+    /// first (a recycled number's previous incarnation must leave no bytes in
+    /// it), then the header and its checksum are stored.
+    ///
+    /// This is the zero [`Core::alloc_inode`] used to write on its own and
+    /// the header [`Core::new_inode`] writes, folded into the one device
+    /// write of that block - which lowers one `create` from seven block writes
+    /// to six (`docs/notes/` §10.7b, item 342).
+    fn write_new_inode(&self, ino: u32, data: &InodeData) {
+        self.write_inode_record(ino, data, true);
+    }
+
+    /// The one update both inode writes make. `fresh` zeroes the whole on-disk
+    /// record before the header lands in it; a rewrite preserves whatever the
+    /// tail (xattrs, the preserved area) already holds.
+    fn write_inode_record(&self, ino: u32, data: &InodeData, fresh: bool) {
         let Some((block, off)) = self.inode_pos(ino) else {
             return;
         };
@@ -1059,6 +1078,9 @@ impl Core {
         let seed = self.sb.csum_seed;
         let isize_ = self.sb.inode_size as usize;
         self.update_block(block, |page| {
+            if fresh && off + isize_ <= page.len() {
+                page[off..off + isize_].fill(0);
+            }
             page[off..off + INODE_PARSED].copy_from_slice(&bytes);
             if meta && isize_ > INODE_PARSED && off + isize_ <= page.len() {
                 let rec = &mut page[off..off + isize_];
@@ -2590,15 +2612,18 @@ mod tests {
         Ext4Fs::mount(dev).expect("the test image mounts")
     }
 
-    /// How many **device writes** one `create` costs - seven, measured by this
-    /// test against a counting device - which is the number item 342 has to lower
-    /// (`docs/notes/` §10.7b: those writes at 0.5-1 ms each are the measured
-    /// 1 324 µs, and a dirty-block cache's whole claim is that it drops this).
+    /// How many **device writes** one `create` costs - six, measured by this
+    /// test against a counting device - which is the number item 342 has to
+    /// lower (`docs/notes/` §10.7b: those writes at 0.5-1 ms each are the
+    /// measured 1 324 µs, and a dirty-block cache's whole claim is that it drops
+    /// this).
     ///
-    /// Seven rather than the six a walk of the code predicted, which is why the
-    /// instrument exists: the code walk counts `alloc_inode`'s four, the directory
-    /// block and the parent's inode, and the device sees one more - finding which
-    /// is part of what the cache change is for.
+    /// It measured **seven** when the instrument was first written, one more
+    /// than the walk of the code predicted: the walk counted `alloc_inode`'s
+    /// four, the directory block and the parent's inode, and the device saw the
+    /// new inode's record written twice - once zeroed by `alloc_inode`, then
+    /// again as the child's header. `new_inode` now makes that one edit
+    /// (`write_new_inode`), so the bound is six.
     ///
     /// The bound is a ratchet, not a wish: it is what the filesystem costs today,
     /// so a change that raises the write amplification fails here, and the cache
@@ -2614,8 +2639,57 @@ mod tests {
             .expect("create answers");
         let cost = dev.writes() - before;
         assert!(
-            cost <= 7,
-            "one create cost {cost} device writes, above the recorded 7"
+            cost <= 6,
+            "one create cost {cost} device writes, above the recorded 6"
+        );
+    }
+
+    /// A recycled inode's whole record is zeroed in the same edit that stores
+    /// its header, so no byte of the previous incarnation's extra area (xattrs,
+    /// the preserved tail) survives into the new file.
+    ///
+    /// This is the pin for the edit that lowered one `create` from seven device
+    /// writes to six (`write_new_inode`): folding the zero into the header write
+    /// would be wrong if it zeroed only the 112 parsed bytes. The tail is
+    /// dirtied through the cache first, then the number is recycled, so the
+    /// assertion fails if the fresh edit stops covering the whole record.
+    #[test]
+    fn a_recycled_inode_record_is_zeroed_before_its_header_lands() {
+        let fs = mounted(Arc::new(format()));
+        let root = fs.root();
+
+        let first = root
+            .create("tail-dirty", NodeKind::File, None)
+            .expect("create");
+        let ino = first.number() as u32;
+        let (block, off) = fs.core.inode_pos(ino).expect("the inode has a record");
+        let size = fs.core.sb.inode_size as usize;
+        assert!(
+            size > INODE_PARSED,
+            "the fixture has an extra area to dirty"
+        );
+        fs.core.update_block(block, |page| {
+            page[off + INODE_PARSED..off + size].fill(0xAB);
+            true
+        });
+        drop(first);
+        root.unlink("tail-dirty").expect("unlink");
+
+        let second = root
+            .create("tail-fresh", NodeKind::File, None)
+            .expect("create");
+        assert_eq!(
+            second.number() as u32,
+            ino,
+            "the allocator reuses the number"
+        );
+
+        let mut record = vec![0u8; size];
+        fs.core.read_bytes(block, off, &mut record);
+        assert!(
+            record[INODE_PARSED..].iter().all(|&b| b == 0),
+            "the new incarnation inherited the old tail: {:02x?}",
+            &record[INODE_PARSED..]
         );
     }
 

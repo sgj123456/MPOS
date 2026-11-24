@@ -1993,13 +1993,37 @@ before any code moves), and the two tables above are their before/after.
 
 **The instrument that pins it** now exists in the host suite:
 `vfs::ext4::tests::a_create_costs_this_many_device_writes` mounts the fixture on a
-`blk::Counted` device and asserts the count one `create` costs. It measures
+`blk::Counted` device and asserts the count one `create` costs. It first measured
 **seven**, not the six the walk of the code predicted above - which is the
 argument for an instrument over a reading: the walk counted `alloc_inode`'s four,
-the directory block and the parent's inode, and the device sees one more, whose
-identity the cache change will have to find. It is now read out of the code: the
-walk above omitted **`create`'s own stamp of the new inode's header**
-(`write_inode(child)` right after `alloc_inode`), and four plus the directory block
-plus the parent plus the child is exactly seven. The bound is a ratchet (today's
-seven), so a change that raises the amplification fails there and the cache that
-lowers it lowers the constant in the same commit.
+the directory block and the parent's inode, and the device saw one more. That one
+is **`create`'s own stamp of the new inode's header** (`write_inode(child)` right
+after `alloc_inode`), so four plus the directory block plus the parent plus the
+child is seven.
+
+**The seventh write is gone (measured 2026-11-24).** The seven included the same
+inode-table block twice: `alloc_inode` zeroed the new record as one device write,
+and `new_inode` then stored the child's header as another. Neither was wrong on
+its own - the zeroing is what keeps a recycled number's extra area (xattrs, the
+preserved tail) from surviving into the new incarnation - but they were one block
+edit split in two. `new_inode` now calls `write_new_inode`, which zeroes the whole
+on-disk record and stores the header and its checksum under one `update_block`,
+and the instrument measures **six**:
+
+```
+MEASURED create cost 6
+```
+
+Nothing else changed: the write-through design and the on-disk result *after* the
+call are the same, and the extra area is still zeroed (the fresh edit does it, in
+the block that carries the header). The window inside the call is one device
+write shorter, and a crash inside it would leave the new slot's previous
+incarnation where the old path had already zeroed it - both are the
+bitmap-set-but-header-unwritten state, and neither is a state a `create` returns
+in. The bound is a ratchet, now six, so a
+change that raises the amplification fails there and the cache that lowers it
+lowers the constant in the same commit. What remains of item 342 is the other six
+blocks - the bitmap, the two count blocks, the directory block, the parent's
+inode and the child's - still reaching the device one call at a time. The
+dirty-block cache is that change, and `docs/notes/03-filesystem.md` is where its
+crash semantics are recorded before it moves.

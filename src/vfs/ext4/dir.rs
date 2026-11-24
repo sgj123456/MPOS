@@ -261,7 +261,7 @@ impl Core {
                 dir_init(page, self.leaf_limit(page.len()), ino, parent)
             });
         }
-        self.write_inode(ino, &data);
+        self.write_new_inode(ino, &data);
         Ok(ino)
     }
 }

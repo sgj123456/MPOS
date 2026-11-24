@@ -86,11 +86,14 @@ twelve bits (same frame depth), and the 208 painted-then-zeroed bytes end 0x40
 buffer, and the fault is a stack-pointer shape inside `preempt_at`'s inlined body.
 The next boot answers one comparison - is the faulting `rsp` in
 `[regs-0x110, regs)` or in `[regs, end)` - and picks which of the two to fix.
-**The create-count is now pinned by an instrument**: `a_create_costs_this_many_device_writes`
-mounts the host fixture on a counting device - it measures **seven**, one more than
-the walk of the code predicted, so the cache change's first task is to find that
-seventh write and its claim is to lower this number.
-`docs/notes/10-performance.md` §10.7b.
+**The create-count is pinned by an instrument, and the seventh write is gone**:
+`a_create_costs_this_many_device_writes` mounts the host fixture on a counting
+device. It first measured **seven**, one more than the walk of the code predicted;
+the extra was the new inode's own record written twice - zeroed by `alloc_inode`
+and then stamped as the child's header - so `new_inode` now makes that one edit
+(`write_new_inode`) and the instrument measures **six** (2026-11-24). The
+remaining six still reach the device one call at a time: the write-back cache is
+the rest of item 342's claim. `docs/notes/10-performance.md` §10.7b.
 
 **item 341** (2026-11-24). **The standard cgroup2 mount point was missing, and
 that is what ended `rustup`'s install - FIXED, pinned, guest-verified.** A clean

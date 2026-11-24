@@ -2084,7 +2084,10 @@ Item 342's measurement is that one `create` costs six block writes and therefore
 wider request (`docs/notes/10-performance.md` §10.7b). A cache defers writes across
 syscall boundaries, which is a *crash*-semantics change, so this section records the
 contract first - it is the design note the change must be written against, not a
-description of code that exists.
+description of code that exists. (The counting instrument later measured **seven**,
+the new inode's record written twice; that extra write was folded into one
+`write_new_inode` edit on 2026-11-24, so six is again both the walk's prediction and
+the measured count - `docs/notes/10-performance.md` §10.7b.)
 
 **What this filesystem does today** is write-through: each of the six blocks reaches
 the device inside the syscall that dirtied it (`update_block` -> the block layer ->
