@@ -19231,3 +19231,126 @@ question about the mount, and it should not cost the driver an accessor it never
 the mount has been asked for, up to the volume's inode count. That is a cache bounded by the thing it
 caches, which is the same bound the block cache has and is the intended shape; what it must not be is
 bounded by the number of incarnations, which is what a lifetime's worth of reuse makes unbounded.
+
+### 6.121 `strace pwd` printed one line: three ptrace stop-shape defects, measured and fixed (2026-11-24, item 345)
+
+A guest `strace pwd` printed
+
+```
+strace: Stray PTRACE_EVENT_EXEC from pid 840, trying to recover...
+execve(0x3fc49a08, 0x3fc4ad00, 0)       = 0
+/root
++++ exited with 0 +++
+```
+
+- the program ran and exited correctly, but the trace contained **no syscall
+after the execve**, and the execve's arguments were raw pointers rather than
+decoded strings. The same command on Linux prints the exec and then every call
+`pwd` makes.
+
+**Linux measured first**, with three probes in `build/scratch/ptrace-exec/`
+(`probe.c`, `probe_seize.c`, `probe_legacy.c`). A traced
+single-threaded exec with `TRACEEXEC | TRACESYSGOOD` is:
+
+```
+0: sig=133 (0x85) event=0   psi=ENTRY nr=59   (execve entry)
+1: sig=  5        event=4   psi=NONE msg=<pid, the former tid>
+2: sig=133 (0x85) event=0   psi=EXIT           (execve exit)
+3: ... the new image's own syscalls ...
+```
+
+and `strace`'s own startup shape - child raises `SIGSTOP`, parent SEIZEs with
+`TRACEEXEC|TRACESYSGOOD|TRACEEXIT`, `INTERRUPT`s, `SIGCONT`s - adds two facts
+the trace's state machine depends on: the `INTERRUPT` is a stop **at once**
+(while the tracee is already stopped), and a syscall entered while the tracee
+was not armed (`strace` arms `PTRACE_SYSCALL` only after processing those
+startup stops) produces **no** lone exit stop. `probe_legacy.c` measures the
+shape without `TRACEEXEC` too: there the order is entry, exit, then a plain
+`SIGTRAP` whose `PTRACE_GET_SYSCALL_INFO` is `NONE`.
+
+**The guest reading, before the fix** (`t-ptrace-exec` in a one-shot boot;
+same shape as `strace`, so the startup race is included):
+
+```
+0: SIGCONT (0x12) event=0  psi=NONE
+1: sig=133 event=0  psi=ENTRY nr=59
+2: sig=5   event=4  psi=ENTRY nr=59   msg=6      <-- slot, not pid; ENTRY, not NONE
+3: sig=133 event=0  psi=EXIT
+4..: the new image's syscalls
+```
+
+The kernel delivered the sequence at all, but with three defects, and the real
+`strace` 7.2 (extracted from the cached Alpine apk beside a matching `libdw`)
+showed what they add up to: after the event it printed
+`pid N: entering, ptrace_syscall_info.op == 2` at every following stop and no
+syscall lines at all.
+
+**The three defects, and why each is a desynchronisation.**
+
+1. **`PTRACE_INTERRUPT` on an already-stopped tracee was deferred to the next
+   syscall boundary.** `request_interrupt` only set a flag, and
+   `take_interrupt_request` is read at a syscall stop. `strace`'s startup then
+   sends `SIGCONT`, which ends the group stop and runs the tracee - sometimes
+   into `execve` before the tracer's `PTRACE_SYSCALL` - so the entry stop was
+   sometimes never delivered at all (the same kernel passed and failed on
+   consecutive boots; the `-d` tracer was slower and won the race). Fixed:
+   `request_interrupt` converts an existing stop into the
+   `SIGTRAP | PTRACE_EVENT_STOP` stop immediately; a running tracee still gets
+   the request for its next boundary.
+2. **A syscall-exit stop was delivered whenever `armed` was true at the exit,
+   even if that call's entry stop was never reported.** The tracee could
+   therefore be handed a lone exit (measured as
+   `pid N: entering, ptrace_syscall_info.op == 2`). Linux generates the exit
+   report once, at syscall-exit work, and a call that entered before the arm
+   produced none. Fixed by pairing: `Tracing::entry_reported` is set by an
+   entry stop and required by the exit stop; a non-arming resume
+   (`PTRACE_CONT`) and a detach clear it. The exit stop now belongs to a pair.
+3. **The exec event answered the wrong two fields.** `PTRACE_GETEVENTMSG`
+   returned `TaskId.0`, a task-table **slot** (`msg=6` for pid 11), instead of
+   the former tid; and `PTRACE_GET_SYSCALL_INFO` returned the in-flight
+   `ENTRY` record where Linux answers `NONE` (measured, both probes above).
+   `strace`'s recovery path - taken when it finds itself entering at an exec
+   event - then decoded the **old** address space's argv (raw pointers) and
+   re-armed `TCB_CHECK_EXEC_SYSCALL`; the execve exit stop then re-set
+   `TCB_HIDE_LOG` ("the check failed"), and every later syscall was filtered
+   silently. That is the one-line trace exactly. Fixed: the message is
+   `pid_number_of(id)` and both the event stop and the legacy trap answer no
+   syscall.
+
+**Pinned by `t-ptrace-exec`** (new, ungrouped, so both machines run it): it
+reproduces `strace`'s `SEIZE` + `INTERRUPT` + `SIGCONT` startup, prints the
+whole stop sequence, and asserts the interrupt stop comes first, the execve
+entry precedes the event, the event is `SIGTRAP` + event 4 with
+`psi=NONE` and `msg=pid`, the exit stop follows, and the new image's syscalls
+are traced afterwards. **The real instrument, before and after**, was
+`strace /bin/pwd` in a one-shot guest built from the test initramfs plus the
+cached `strace-7.2-r0` apk and its libraries: before, the stray line and one
+execve; after, four consecutive runs each printed the full trace
+(`arch_prctl`, `set_tid_addr`, `brk`, `mmap`, `mprotect`, `getuid`, `getcwd`,
+`ioctl`, `writev`, `exit_group`) with no stray and no `op ==` mismatch.
+
+The gate that landed it: stage 1 **1373 host tests, 0 failed**; x86_64
+`pass=356 fail=0`, `mpos-kunit 47 passed, 0 failed`; aarch64 `pass=350 fail=0`,
+`mpos-kunit 46 passed, 0 failed`; exit **0**. `t-ptrace-exec` appears in both
+serial logs as `=== RUN` / `=== PASS`.
+
+**The legacy order is Linux's too** (same day). Without `PTRACE_O_TRACEEXEC`
+the first pass left this kernel delivering the trap *instead of* the exit stop;
+Linux's measured order is entry, exit, then a plain `SIGTRAP`
+(`probe_legacy.c`). `exec_trap` now records the debt
+(`Tracing::exec_trap_after_exit`) and the syscall-exit path delivers the trap
+once the call's own stop is done with, whether or not that stop was reported (a
+`PTRACE_CONT` resume suppresses the exit stop and not the trap). The guest
+reading after the change:
+
+```
+legacy stop 2: sig=133 event=0 psi=ENTRY nr=59   (execve entry)
+legacy stop 3: sig=133 event=0 psi=EXIT           (execve exit)
+legacy stop 4: sig=  5 event=0 psi=NONE           (the plain SIGTRAP)
+legacy stop 5..: the new image's own syscalls
+```
+
+`t-ptrace-exec` now runs both shapes and asserts this one too, so the legacy
+trap is pinned where it used to be a named divergence. Gate: stage 1 **1373
+host tests, 0 failed**; x86_64 `pass=356 fail=0` (kunit 47), aarch64
+`pass=350 fail=0` (kunit 46); exit **0**.

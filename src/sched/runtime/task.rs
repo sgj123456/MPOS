@@ -1816,17 +1816,32 @@ pub(crate) struct Tracing {
     /// describes both ends of one call and the exit half has no arguments of
     /// its own.
     pub(crate) syscall: Option<SyscallStop>,
-    /// Set by an exec trap: the syscall-exit stop that would otherwise follow
-    /// it has already been reported, and must not be reported twice.
+    /// Whether the stop just delivered was this call's **entry**, so the exit
+    /// stop is the other half of a pair the tracer has already seen.
     ///
-    /// The trap *is* the `execve`'s completion notice - that is what Linux's
-    /// exec trap is for - so an exit stop after it would tell a tracer the same
-    /// call had returned a second time. Cleared by the next entry stop, which is
-    /// the only thing that can follow a disarmed resume.
+    /// The exit stop is only meaningful paired with its entry. A tracer that
+    /// arms `PTRACE_SYSCALL` while the tracee is already inside a syscall (the
+    /// `PTRACE_SEIZE` + `SIGCONT` shape `strace` uses) must not be handed that
+    /// call's exit alone: Linux's exit report is generated once, at the
+    /// syscall-exit work, and a call that entered before the arm produced none.
+    /// A lone exit is one phase of desynchronisation the tracer cannot recover
+    /// from - `strace` decodes the entry as an exit and every later call one
+    /// stop behind, which is how a trace came to contain an `execve` and
+    /// nothing else (`docs/notes/` §6.121's ptrace thread).
+    pub(crate) entry_reported: bool,
+    /// A legacy exec trap is owed **after** this `execve`'s exit stop.
     ///
-    /// Set and read only by the exec-trap and syscall-stop path, and starts
-    /// false on a machine whose syscall handler does not raise those stops.
-    pub(crate) at_exec_exit: bool,
+    /// With `PTRACE_O_TRACEEXEC` clear, Linux's measured order is entry, exit,
+    /// then a plain `SIGTRAP` (`build/scratch/ptrace-exec/probe_legacy.c`), so
+    /// the trap cannot be taken where the exec happens - the exit stop has to
+    /// go first. The exec path records the debt here and
+    /// [`super::trace::legacy_exec_trap`] takes it when the syscall-exit
+    /// handling is done with the call, whether or not that call's exit stop was
+    /// reported (a `PTRACE_CONT` resume still owes the trap).
+    ///
+    /// Set only on a successful traced `execve` with the option clear, and
+    /// starts false everywhere else.
+    pub(crate) exec_trap_after_exit: bool,
     /// A `SIGCONT` ended a stop of this task and no `wait` has reported it yet.
     ///
     /// It outlives the stop itself, and has to: by the time a parent looks, the
