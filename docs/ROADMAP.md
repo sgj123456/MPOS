@@ -1,3 +1,20 @@
+**item 343** (2026-11-24). **The `rm -rf` pair, measured: one explained, one
+narrowed.** `rm -rf .rustup/` answered `can't stat '…/bk/': Bad address` and
+`can't remove '…/clippy/LICENSE-MIT': I/O error`. Re-run as a probe on the image's
+own copy: the `EFAULT` does **not** reproduce (absolute path, `fstatat` through the
+parent's dirfd, with and without the trailing slash all answer `0`), and the
+`EIO` **does** - through a path and through `unlinkat(dirfd)`. The file is healthy
+(`nlink = 1`, `size = 1081`) and so is its directory (a fresh file created and
+unlinked in it answers `0`), so the earlier "zero-link inode" reading is wrong for
+this case: what `unlink` refuses is that inode's **blocks** (`free_blocks_of`),
+and Linux's ext4 answers `EIO` for an inconsistent bitmap too - i.e. the honest
+answer to a tree a killed install left half-written, which is the missing
+journal/write-ordering of item 342 rather than a wrong refusal. The `EFAULT`'s
+leading hypothesis is ordering inside one `rm -rf` (a failed `remove` leaves a
+record that a later `readdir` frames from changed bytes, and the caller stats a
+path built from a malformed name); the cheap test is named.
+`docs/notes/08-security-hardening.md` §8.0.20.
+
 **item 342** (2026-11-24). **An ext4 write costs a millisecond, and that is the
 acceptance's remaining gap - measured, not fixed.** The install completes but its
 command does not return inside 2 300 s, so a probe wrote the same bytes to tmpfs
