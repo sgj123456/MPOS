@@ -1424,3 +1424,33 @@ hypothesis excluded by measurement** (a damaged record), and **both symptoms
 attributed to state the kernel's own killed writes left behind** - with the
 remedy in item 342 (metadata write-back and ordering) rather than in `unlink`,
 `stat` or `rm`.
+
+**The painted window has been run**, and its two numbers are both readings
+(`build/imgcmd/paint.img`: `rust_timer` paints `sp-0x40..sp-0x600` with `0x5a` at
+every entry; the kernel-`#PF` report counts the zeros at the fault and looks for the
+first surviving pattern):
+
+```
+KERNEL PANIC: #PF at 0x0 (INSTRUCTION_FETCH) rip 0x0 cs 0x8 rsp 0xffff800078a81cf0
+  paint: zeros at rsp for 0xd0 bytes, first pattern at +0xffffffffffffffff
+```
+
+1. **208 bytes at `rsp` were painted and then zeroed** - the fault `rsp` sits
+   inside the painted window (entry `sp` is 0x270 above it), and `0x5a` does not
+   survive there, so something *wrote* those zeros after the paint. 0xd0 is one
+   word short of 0xd8 = **216 = `[u64; 27]`**, this kernel's `ABI_REG_COUNT` - the
+   size of `deliver_at_trap`'s `[0u64; 27]`, which is the one object of that size on
+   the timer path (`build_frame_at`'s frame buffer is ~944).
+2. **No pattern survives anywhere above `rsp`** (the search is 0x1f00 wide), so the
+   painted window was entirely consumed by the frames the handler built between the
+   paint and the fault - which means this shape of the instrument cannot locate the
+   *lower* boundary of the zeroed run: everything below it is used stack, not
+   pattern.
+
+So the next version has to paint **deeper than the deepest frame the handler
+reaches** (`sp-0x1000`, not `sp-0x600`) and, more importantly, record *which* pass
+laid the pattern (a counter in the paint and in the report): the 208 zeros may be a
+`deliver_at_trap` buffer that a *previous* invocation of this same handler zeroed and
+never filled - its frame is above the fault's `rsp` - in which case they are
+innocent and the `ret` to zero is a separate event. That distinction is one boot
+away with the counter, and it is the next step rather than a conclusion.

@@ -51,7 +51,16 @@ change is a dirty-block cache flushed on a boundary, or a journal - a design
 change whose crash semantics belong in `docs/notes/03-filesystem.md` before any
 code moves (§3.32 records them: allocations may be deferred and recomputed at
 mount, a referenced block may never be marked free, the link is written last).
-**The count is now pinned by an instrument**: `a_create_costs_this_many_device_writes`
+**A painted-window reading** (`rust_timer` paints `sp-0x40..sp-0x600` with
+`0x5a`, the `#PF` report counts the zeros at the fault): `zeros at rsp for 0xd0
+bytes, first pattern at +0xffffffffffffffff`. So 208 bytes at the fault's `rsp`
+were painted and then **zeroed by something** - one word short of 216 =
+`[u64; 27]`, the size of `deliver_at_trap`'s register buffer, the only object of
+that size on the timer path - and no pattern survives anywhere above because the
+handler's own frames consumed the painted window. The next version paints deeper
+and carries a **pass counter**, to tell a previous invocation's unfilled buffer
+(innocent, its frame is above the fault's `rsp`) apart from a live writer.
+**The create-count is now pinned by an instrument**: `a_create_costs_this_many_device_writes`
 mounts the host fixture on a counting device - it measures **seven**, one more than
 the walk of the code predicted, so the cache change's first task is to find that
 seventh write and its claim is to lower this number.
