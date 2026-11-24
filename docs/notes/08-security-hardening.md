@@ -1043,3 +1043,117 @@ killed: the arithmetic is a per-page disk round-trip. The next instrument is the
 I/O itself - how many requests `execve` makes, of what size, and where they
 park - and the honest fix shape is read-ahead on an executable mapping rather
 than one 4 KiB request per fault.
+
+### 8.0.20 A ring-0 page fault was delivered as a userspace signal (2026-11-24, item 340)
+
+Item 339's acceptance kept ending with `tokio-rt-worker[NNN]: segfault at 0 ip
+0000000000000000 sp ffff8000… error 10`, and the error word is the whole story
+once it is decoded: `0x10` is `P = 0, W = 0, **U = 0**, I/D = 1`. The `U` bit is
+the ring the fault came from - **the kernel's** - so this was never a program
+faulting at nothing; it was the kernel **jumping to address zero**, in ring 0.
+
+**The defect that hid it.** `rust_page_fault` decided whether a fault belonged to
+a program from the faulting *address* (`addr < 1 << 47`) and from
+`rip < 1 << 47`, not from the ring in the trap frame. `trap_common` already
+branches on `cs & 3` - the page-fault stub is the one path that did not - so a
+ring-0 fetch at 0 walked into the user tail:
+
+* it printed a user fault (`report_user_fault`, `PFDIAG`, `fault door sig=11
+  rip=0x0 byte…`), queued `SIGSEGV` with `si_addr = 0`, and
+* `deliver_at_trap` built a handler frame **from a kernel trap frame** and
+  installed it, which is a `RIP` of 0 and a direct-map `RSP` written into a user
+  context:
+
+```
+mpos: badinput sig=11 at_trap=true ip=0x0 sp=0xffff800078362cf0 \
+      isp=0xffff800078362cf0 task=18
+```
+
+A program cannot see a kernel stack pointer, and here it was handed one - then
+`rt_sigreturn` restored exactly those words (`wrote_rip=0x0 wrote_rsp=0xffff8000…
+read_rip=0x0 read_rsp=0xffff8000…`), which is how item 339's "broken resume"
+readings (and the `rt_sigreturn ret=-140735471342152`, a kernel address as the
+restored `rax`) came about. Every one of those readings was a *consequence*: a
+kernel bug, reported as a userspace `SIGSEGV`, two steps from its own cause.
+
+**The fix.** The ring decides, and the address no longer does:
+
+```rust
+let from_user = cs & 3 == 3;
+```
+
+gates the whole signal tail (`report_user_fault`, the record, `fault_stop`,
+`die_of_fatal_signal`, `deliver_at_trap`, `fault_repeats`). The address-based
+`resolve_cow_fault` / `resolve_anon_fault` / `resolve_stack_growth` arms stay
+where they are, deliberately: the kernel legally writes into a user buffer
+through a syscall (`uname`, `getrandom`, `clock_gettime`) and those faults must
+still resolve. A ring-0 fault at a *user* address now ends in the panic arm,
+which is what the comment above that test always intended.
+
+**The counterfactual, measured** (same image, same `rustup toolchain install`
+boot, two kernels):
+
+```
+before   tokio-rt-worker[716]: segfault at 0 ip 0 sp ffff800078362cf0 error 10
+         PFDIAG page=0x0 NOT MAPPED …   mpos: trap sig=11 task=18 handler=true
+after    KERNEL PANIC: #PF at 0x0 (PageFaultErrorCode(INSTRUCTION_FETCH)) \
+         rip 0x0 cs 0x8 rsp 0xffff800078889cf0
+```
+
+**The report that made it legible.** The kernel-`#PF` arm now prints more than
+the address: the fault's register file, the depth of the stack it came from
+(`gdt::kernel_stack_top()` reads `TSS.RSP0` back, and a ring-0 trap does not
+switch stacks, so that is this task's top), and 64 raw stack words. That is what
+showed the fault is a `ret` that popped a **zero**:
+
+```
+  kernel stack top 0xffff800078882000, rsp 0xffff800078881cf0, 784 bytes deep
+  regs: rax 0xffff800078881db8 rbx 0xffff800078881f60 rcx 0x0 rdx 0xffff800078881db8 \
+        rsi 0x1b rdi 0xffff800078881ce0 rbp 0x0
+  stack from rsp … (task 18): rsp+0x00..0xc8 all 0x0, then the timer path's frames
+```
+
+**Measured, and excluded, on the way:** 784 bytes into a 32 KiB stack is not
+overflow; a switch-resume contract (publish `base..top` per dispatch in
+`set_kernel_stack`, check the incoming `Context`'s stack pointer and `ret` target
+in `arch/…/context.rs`'s `switch`) did **not** fire, so no task was resumed with
+a bad stack; and `report_frames` walks the kernel stack only for words that look
+like kernel text, so its scans cannot tell a live frame from a stale one - the
+raw 64-word window and the register file are what carried the reading.
+
+**What is still open, named.** The kernel's jump to zero is *not* explained: a
+`ret` popping a zero out of a 216-byte zeroed area, with the timer path
+(`rust_timer → preempt_at → rseq::tick → with_table`) and the allocator in the
+frame. The two instruments that would settle it are a frame-pointer diagnostic
+build (the walk is otherwise guesswork) and an audit of `rseq::tick`'s
+`read_user` in interrupt context - it resolves and can populate a user page from
+a path that is documented not to allocate.
+
+**Two more readings from the same run, one explained and one not.** The
+acceptance's own `rm -rf` of the half-installed toolchain answered:
+
+```
+rm: can't remove '/root/.rustup/tmp/…/LICENSE-MIT': I/O error
+rm: can't stat '/root/.rustup/tmp/…/bk/': Bad address
+```
+
+The `EIO` is **the honest answer to a damaged tree**, and it is worth writing
+down because it names a real property of this filesystem: `ext4::unlink`
+refuses a directory entry that names an inode whose link count is already zero
+(`VfsError::Corrupt` -> `EIO`), and a *killed* install is exactly what produces
+one - the entry is written, the inode header is not, and there is no journal to
+put the two back together. The refusal is by design (the comment there records
+why it must come before anything is touched: a `links -= 1` on a zero either
+stops a debug build or wraps to 65535 and leaks the file's blocks). What this
+run adds is the *frequency*: our own repeated interrupted installs leave trees
+like this, and every later `rm -rf` then reports `I/O error` for files that are
+there. A journal, or an install path that orders its writes, is the missing
+piece; nothing in the kernel is answering wrongly here.
+
+The `Bad address` (`EFAULT`) from `stat` is **not** explained. `cstr_limit` only
+answers `EFAULT` for a path whose *page* is not mapped in the caller's space, and
+the path `rm` builds is on its own stack; a `getdents64` that returned a length
+or a name that made the caller build an address outside its mappings would look
+like this, and so would a page-crossing read of a string whose terminator lands
+past a mapping. It has no instrument yet - the entry is here so the next round
+starts from the transcript rather than rediscovering it.

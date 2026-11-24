@@ -795,6 +795,16 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     // The top of the canonical lower half: everything a process may map.
     let user_address = addr < (1 << 47);
 
+    // The ring the fault came from, read from the frame the CPU pushed. This -
+    // not the faulting *address* - is what decides whether a fault is a
+    // program's or the kernel's: a ring-0 `#PF` at a low address is a kernel
+    // jump to nothing, and treating it as a user fault fabricated a handler
+    // frame out of a kernel trap frame (`RIP = 0`, a kernel `RSP`), which is
+    // how a kernel bug became a userspace `SIGSEGV` and hid itself
+    // (`docs/notes/` §8.0.20). `trap_common` already branches on `cs & 3`;
+    // this path is the one that did not.
+    let from_user = cs & 3 == 3;
+
     // A write to a copy-on-write page is resolved whoever made it - ring 3
     // writing its own variable after a `fork`, or ring 0 filling a user buffer
     // through a syscall (`uname`, `getrandom`, `clock_gettime`). Refusing the
@@ -838,9 +848,11 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     }
 
     // Anything else at a user address is the process's own fault to bear. The
-    // `rip` test keeps a ring-0 dereference of a bad user pointer (a kernel bug)
-    // out of the signal path and in the panic below.
-    if rip < (1 << 47) {
+    // ring test keeps a ring-0 dereference of a bad user pointer (a kernel bug)
+    // out of the signal path and in the panic below - and, unlike the `rip`
+    // test this replaces, it also catches a ring-0 fault at an address *below*
+    // the user half's ceiling, which is what a kernel jump to zero produces.
+    if from_user {
         crate::hal::kernel::report_user_fault(addr, rip, rsp, code.bits() as usize);
         // Not for an object end: the page is legitimately absent, the process is
         // about to be handed the signal that says so, and the table dump would
@@ -920,13 +932,56 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     let kernel_stack = frame as usize + 160;
     crate::hal::kernel::force_serial();
     crate::hal::kernel::kprintln!(
-        "\nKERNEL PANIC: #PF at {:#x} ({:?}) rip {:#x} cs {:#x} rsp {:#x}",
+        "\nKERNEL PANIC: #PF at {:#x} ({:?}) rip {rip:#x} cs {cs:#x} rsp {rsp:#x}",
         addr,
         code,
-        rip,
-        cs,
-        kernel_stack
     );
+    // How far down its kernel stack the core had come. A ring-0 trap does not
+    // switch stacks, so `RSP0` is still this task's stack top; a depth at or
+    // past the whole block means the frame the `ret` popped was read from
+    // memory below the stack (an empty page, so a zero address).
+    let top = super::gdt::kernel_stack_top();
+    crate::hal::kernel::kprintln!(
+        "  kernel stack top {top:#x}, rsp {rsp:#x}, {} bytes deep",
+        top.wrapping_sub(rsp)
+    );
+    // The register file at the fault: a jump to nothing is almost always a
+    // `call`/`jmp` through a pointer, and the register holding zero is the
+    // answer. Printed before the walk because the walk cannot tell a live frame
+    // from a stale word.
+    let r = unsafe { &*frame };
+    crate::hal::kernel::kprintln!(
+        "  regs: rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rbp {:#x}",
+        r.rax,
+        r.rbx,
+        r.rcx,
+        r.rdx,
+        r.rsi,
+        r.rdi,
+        r.rbp
+    );
+    crate::hal::kernel::kprintln!(
+        "  regs: r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
+        r.r8,
+        r.r9,
+        r.r10,
+        r.r11,
+        r.r12,
+        r.r13,
+        r.r14,
+        r.r15
+    );
+    // The faulting stack's own top words, unfiltered, so a `call`'s return
+    // address is visible even when it is the first thing on the stack.
+    let top = rsp as *const usize;
+    crate::hal::kernel::kprintln!(
+        "  stack from rsp {rsp:#x} (task {}):",
+        crate::hal::kernel::current()
+    );
+    for index in 0..64 {
+        let word = unsafe { top.add(index).read_volatile() };
+        crate::hal::kernel::kprintln!("    rsp+{:#04x} {:#018x}", index * 8, word);
+    }
     report_frames(kernel_stack);
     crate::hal::exit_qemu(crate::hal::TEST_EXIT_PANIC)
 }
