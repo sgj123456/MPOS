@@ -1,3 +1,23 @@
+**item 345** (2026-11-24). **`strace pwd` printed one line, and the trace's three
+stop-shape defects are fixed.** The guest's `strace` reported
+`Stray PTRACE_EVENT_EXEC`, one raw-pointer `execve` and nothing else (the program
+itself ran and exited 0). Measured on Linux first, then on the machine, three
+independent defects: (1) `PTRACE_INTERRUPT` on an already-stopped tracee was
+deferred to a syscall boundary, so `strace`'s `SIGCONT` could run the tracee into
+`execve` before the tracer armed (a boot-to-boot race) - it now converts the
+existing stop to `PTRACE_EVENT_STOP` at once; (2) a syscall-exit stop was
+delivered even when that call's entry stop had never been reported (a lone exit;
+`entering, ptrace_syscall_info.op == 2`) - the exit stop is now paired by
+`Tracing::entry_reported`; (3) the exec event returned the task-table **slot**
+for `PTRACE_GETEVENTMSG` and the in-flight `ENTRY` for
+`PTRACE_GET_SYSCALL_INFO` where Linux answers the former tid and `NONE` -
+`strace`'s recovery decoded the old argv and re-hid the log. Pinned by the new
+`t-ptrace-exec` (both machines); the real `strace 7.2` in a one-shot guest went
+from that one line to the full trace, four runs in a row. The legacy (no
+`TRACEEXEC`) order is Linux's too now - entry, exit, then the plain `SIGTRAP`
+(`exec_trap_after_exit`), pinned by the same program's second phase.
+`docs/notes/` §6.121.
+
 **item 344** (2026-11-24). **`/proc/meminfo` was three keys, and the parser behind
 `rustup`'s memory query requires eight - FIXED, pinned.** §8.0.21 left open
 whether the memory-limit query falls back to `/proc/meminfo`; reading the crates

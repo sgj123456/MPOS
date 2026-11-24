@@ -1250,7 +1250,18 @@ pub(crate) fn syscall_exit_stop(
     let mut regs = capture_frame(regs_ptr, ret as usize);
     let wide = args.map(|arg| arg as u64);
     crate::sched::stop_at_syscall(false, &mut regs, nr, &wide, ip, sp);
-    apply_frame(regs_ptr, &regs) as isize
+    let ret = apply_frame(regs_ptr, &regs) as isize;
+    // A legacy (no `PTRACE_O_TRACEEXEC`) execve owes a plain `SIGTRAP` **after**
+    // this exit stop - Linux's measured order is entry, exit, trap
+    // (`build/scratch/ptrace-exec/probe_legacy.c`). The debt is independent of
+    // whether the exit stop was reported: a `PTRACE_CONT` resume suppresses that
+    // stop and not the trap.
+    if crate::sched::legacy_exec_trap_owed() {
+        let mut trap = capture_frame(regs_ptr, ret as usize);
+        crate::sched::legacy_exec_trap(&mut trap);
+        apply_frame(regs_ptr, &trap);
+    }
+    ret
 }
 
 /// Read one `struct iovec` - a base and a length - out of the caller's memory.

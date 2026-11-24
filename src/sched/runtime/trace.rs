@@ -82,7 +82,31 @@ pub fn tracer_of(id: TaskId) -> Option<TaskId> {
 pub fn request_interrupt(id: TaskId) -> bool {
     with_table(|t| match t.tasks.get_mut(id.0).and_then(Option::as_mut) {
         Some(task) if !task.exited && task.trace.tracer.is_some() => {
-            task.trace.interrupt_requested = true;
+            // A task that is **already stopped** is at a stopping point now, and
+            // Linux reports the interrupt there rather than waiting for a
+            // boundary the tracee has not reached. Deferring it is not a
+            // detail: a `SIGCONT` sent while the request is pending ends a
+            // group stop and runs the tracee - past the boundary where the
+            // interrupt would have been taken and past the point where the
+            // tracer armed it. `strace`'s own startup is exactly this shape
+            // (`SEIZE` + `INTERRUPT` + `SIGCONT`), and the lost stop made it
+            // decode an `execve` it never saw enter (`docs/notes/` §6.121).
+            if task.trace.stop.is_some() {
+                task.trace.stop = Some(Stop {
+                    signal: signal::SIGTRAP,
+                    event: PTRACE_EVENT_STOP,
+                    traced: true,
+                    reported: false,
+                    message: 0,
+                    delivering: None,
+                    syscall: None,
+                    group: false,
+                    listening: false,
+                });
+                task.trace.interrupt_requested = false;
+            } else {
+                task.trace.interrupt_requested = true;
+            }
             true
         }
         _ => false,
@@ -683,19 +707,29 @@ pub(crate) fn park(regs: &mut AbiRegs, stop: Stop) {
 ///   treats the event as the call's completion finds its enter/exit bookkeeping
 ///   one stop ahead from then on, and every later return value read off the
 ///   following call - the shape `strace`'s output had before this was right.
-/// * Without it, the trap is the completion notice: the exit hop that follows
-///   has nothing left to say, which `at_exec_exit` records for
-///   [`stop_at_syscall`] to skip. The trap is a plain `SIGTRAP` - the classic
-///   exec trap every legacy tracer is written against.
+/// * Without it, the order is the same pair and then a plain `SIGTRAP`:
+///   **entry, exit, trap**, measured (`probe_legacy.c`). The trap is the classic
+///   exec notice every legacy tracer is written against, but Linux takes it
+///   *after* the call's exit stop, so the exec path records the debt
+///   ([`Tracing::exec_trap_after_exit`]) and [`legacy_exec_trap`] delivers it
+///   once the exit handling is done.
 ///
-/// In both shapes the syscall record is left as the *entry* one: the record is
-/// only ever written at syscall stops, so at this stop it still describes the
-/// call in flight, which is what `PTRACE_GET_SYSCALL_INFO` should say here too.
+/// At the trap itself `PTRACE_GET_SYSCALL_INFO` answers
+/// `PTRACE_SYSCALL_INFO_NONE`, not the in-flight entry: measured on Linux
+/// (`build/scratch/ptrace-exec/probe.c`, `probe_legacy.c`) the event stop's op
+/// is `NONE` in both shapes, and the event's `PTRACE_GETEVENTMSG` is the former
+/// tid.
 pub fn exec_trap(regs: &mut AbiRegs) {
     let id = current();
     let options = with_table(|t| t.task(id).trace.options);
+    // The event's message is the **former tid**, and the stop answers no
+    // syscall: Linux reports `PTRACE_SYSCALL_INFO_NONE` at an exec event (the
+    // call is in flight but the stop is not a syscall boundary), measured
+    // beside the entry/exit pair (`build/scratch/ptrace-exec/probe.c`). A
+    // tracer that finds an entry record here decodes the *old* image's argv
+    // out of the *new* address space and prints raw pointers.
+    let former = crate::sched::pid_number_of(id).unwrap_or(0) as u64;
     if options & PTRACE_O_TRACEEXEC != 0 {
-        let entry = with_table(|t| t.task(id).trace.syscall);
         park(
             regs,
             Stop {
@@ -703,22 +737,35 @@ pub fn exec_trap(regs: &mut AbiRegs) {
                 event: PTRACE_EVENT_EXEC,
                 traced: true,
                 reported: false,
-                // The former tid: an exec does not change the task's number
-                // here, so it is the same one - but it is the *question* a
-                // tracer asks with `PTRACE_GETEVENTMSG` after an exec, and the
-                // answer has to come from the stop rather than from whoever
-                // happens to be reading it.
-                message: id.0 as u64,
+                message: former,
                 delivering: None,
-                syscall: entry,
+                syscall: None,
                 group: false,
                 listening: false,
             },
         );
         return;
     }
-    with_table(|t| t.task_mut(id).trace.at_exec_exit = true);
-    let entry = with_table(|t| t.task(id).trace.syscall);
+    // The option is clear: the exit stop still belongs to this call (its entry
+    // stop was the pair's other half), and the plain trap comes **after** it.
+    // Recording the debt here rather than parking keeps Linux's measured order
+    // (entry, exit, trap) instead of replacing the exit with the trap.
+    with_table(|t| t.task_mut(id).trace.exec_trap_after_exit = true);
+}
+
+/// The plain `SIGTRAP` a legacy tracer gets **after** its `execve`'s exit stop.
+///
+/// Taken by the syscall-exit path once the call's own stop (if it had one) is
+/// done with, because that is the order Linux delivers (`probe_legacy.c`:
+/// entry, exit, trap). A `PTRACE_CONT` resume of the entry stop suppresses the
+/// exit stop but not this trap, which is why the debt is not a syscall stop of
+/// its own.
+pub fn legacy_exec_trap(regs: &mut AbiRegs) {
+    let id = current();
+    let owed = with_table(|t| core::mem::take(&mut t.task_mut(id).trace.exec_trap_after_exit));
+    if !owed || !with_table(|t| t.task(id).trace.tracer.is_some()) {
+        return;
+    }
     park(
         regs,
         Stop {
@@ -728,14 +775,19 @@ pub fn exec_trap(regs: &mut AbiRegs) {
             reported: false,
             message: 0,
             delivering: None,
-            syscall: entry.map(|call| SyscallStop {
-                entry: false,
-                ..call
-            }),
+            syscall: None,
             group: false,
             listening: false,
         },
     );
+}
+
+/// Whether this task owes a legacy exec trap at its current syscall-exit
+/// handling - the cheap check the syscall layer makes before it pays for a
+/// second frame capture.
+pub fn legacy_exec_trap_owed() -> bool {
+    let id = current();
+    with_table(|t| t.task(id).trace.exec_trap_after_exit)
 }
 
 /// Which `PTRACE_EVENT_*` a child's creation is, read off the `clone` flags
@@ -960,23 +1012,28 @@ pub fn stop_at_syscall(
         );
         return;
     }
-    let (armed, options, exec_exit) = with_table(|t| {
+    let (armed, options) = with_table(|t| {
         let trace = &t.task(id).trace;
-        (
-            trace.armed && trace.tracer.is_some(),
-            trace.options,
-            trace.at_exec_exit,
-        )
+        (trace.armed && trace.tracer.is_some(), trace.options)
     });
     if !armed {
         return;
     }
-    if !entry && exec_exit {
-        // Legacy tracer (no `PTRACE_O_TRACEEXEC`): the exec trap *was* the
-        // call's completion notice. See `exec_trap`. With the option set this
-        // flag is never raised, and the exit stop follows the event stop the
-        // way ptrace(2) describes.
-        with_table(|t| t.task_mut(id).trace.at_exec_exit = false);
+    // An exit stop is the other half of an entry stop the tracer has already
+    // been handed. A syscall that entered while this task was not armed (a
+    // tracer that `PTRACE_SYSCALL`s a tracee already inside one, which is how
+    // `strace` starts from `PTRACE_SEIZE`) has no entry to pair with, and Linux
+    // reports nothing for it: its exit report is generated once, at the
+    // syscall-exit work, and that ran with no trace armed. Reporting the exit
+    // anyway is a desynchronisation - `strace` decodes the next entry as this
+    // exit and every call after it one stop behind (`docs/notes/` §6.121).
+    if !entry
+        && !with_table(|t| {
+            let task = &t.task(id);
+            task.trace.entry_reported
+        })
+    {
+        with_table(|t| t.task_mut(id).trace.syscall = None);
         return;
     }
     let stop_syscall = with_table(|t| {
@@ -984,7 +1041,7 @@ pub fn stop_at_syscall(
         // The entry's arguments are remembered across the pair of stops, so the
         // exit half can describe the call as well as the entry half can.
         if entry {
-            task.trace.at_exec_exit = false;
+            task.trace.entry_reported = true;
             task.trace.syscall = Some(SyscallStop {
                 nr,
                 args: *args,
@@ -994,6 +1051,7 @@ pub fn stop_at_syscall(
             });
             task.trace.syscall
         } else {
+            task.trace.entry_reported = false;
             let previous = task.trace.syscall.filter(|syscall| syscall.entry);
             task.trace.syscall = Some(SyscallStop {
                 nr: previous.map_or(nr, |syscall| syscall.nr),
@@ -1430,6 +1488,12 @@ pub fn resume_traced_with(id: TaskId, signal: u8, arm: bool, single_step: bool) 
             }
             task.trace.stop = None;
             task.trace.armed = arm;
+            // A resume that does not arm syscall tracing has given up the exit
+            // half of an entry stop it took: the next boundary is a new call,
+            // and its exit must not be paired with this entry.
+            if !arm {
+                task.trace.entry_reported = false;
+            }
             // The flag is set or cleared on whichever register file the stop
             // saved: a tracee stopped before its first instruction has only the
             // `user_resume` state, and one stopped by a fault has a snapshot.
@@ -1486,6 +1550,8 @@ pub fn detach_traced(id: TaskId, signal: u8) -> bool {
             task.trace.tracer = None;
             task.trace.seized = false;
             task.trace.armed = false;
+            task.trace.entry_reported = false;
+            task.trace.exec_trap_after_exit = false;
             // Measured against Linux, a detach has three cases:
             //
             // * `attach` then `detach(0)` without ever `wait`ing, and the target
