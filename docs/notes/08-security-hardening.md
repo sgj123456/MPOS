@@ -1454,3 +1454,36 @@ laid the pattern (a counter in the paint and in the report): the 208 zeros may b
 never filled - its frame is above the fault's `rsp` - in which case they are
 innocent and the `ret` to zero is a separate event. That distinction is one boot
 away with the counter, and it is the next step rather than a conclusion.
+
+**The delivery frame measured, and it moves the fault inside it.** Printing
+`deliver_at_trap`'s register buffer against the stack (`sp`, `regs`, `end`; 60
+lines, then reverted) gives, on every delivery:
+
+```
+mpos: dregs sp=0xffff800075969cf0 regs=0xffff800075969e00 end=0xffff800075969ed8
+```
+
+so the 216-byte `[0u64; ABI_REG_COUNT]` sits at **`sp + 0x110`** and ends at
+`sp + 0x1d8`. Read against the two earlier readings, that is three facts:
+
+1. The `#PF at 0x0` came with `rsp 0xffff800078a81cf0` - **the low twelve bits
+   equal this `sp`'s (`0xcf0`)**, i.e. the fault happened at exactly a delivery's
+   own frame depth (a different task, so a different stack base, same depth).
+2. The painted window measured **208 zero bytes from that `rsp` upward**, which is
+   `0xd0` - ending **0x40 short of `regs`' start**. So the zeros are *not* the
+   register buffer; they are a local area immediately **below** it in the same
+   frame.
+3. `capture_trap_regs` is the only thing that fills the buffer, and the fault's
+   `ret`/fetch to zero happens at this depth.
+
+So the picture the measurements support is: the chain is inside `preempt_at` with
+`deliver_at_trap` inlined, the frame's bottom 0xd0 bytes are zeroed, the register
+buffer sits 0x40 above them, and the code at the bottom returns into that zeroed
+area. That is a **stack-pointer** shape (something restored `sp` too high or too
+low), not a stray write - and the discriminator is one comparison that this run
+could not make because it did not fault: whether the faulting `rsp` lies in
+`[regs - 0x110, regs)` (the frame's unused local area - then the defect is in how
+`preempt_at`'s inlined body restores `sp`, and `asm!` plus `#[inline(always)]` is
+where to look) or in `[regs, end)` (then it is the buffer and
+`capture_trap_regs`' failure path). That comparison, with the full address rather
+than the depth, is the next boot's single question.
