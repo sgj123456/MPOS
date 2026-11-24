@@ -49,7 +49,13 @@ six of those at 0.5-1 ms *is* the measured 1 324 µs (`mkdir` adds the new
 directory's block and inode, hence 1 917 µs; `stat`, with none, 55 µs). So the
 change is a dirty-block cache flushed on a boundary, or a journal - a design
 change whose crash semantics belong in `docs/notes/03-filesystem.md` before any
-code moves. `docs/notes/10-performance.md` §10.7b.
+code moves (§3.32 records them: allocations may be deferred and recomputed at
+mount, a referenced block may never be marked free, the link is written last).
+**The count is now pinned by an instrument**: `a_create_costs_this_many_device_writes`
+mounts the host fixture on a counting device - it measures **seven**, one more than
+the walk of the code predicted, so the cache change's first task is to find that
+seventh write and its claim is to lower this number.
+`docs/notes/10-performance.md` §10.7b.
 
 **item 341** (2026-11-24). **The standard cgroup2 mount point was missing, and
 that is what ended `rustup`'s install - FIXED, pinned, guest-verified.** A clean

@@ -1990,3 +1990,13 @@ on a boundary (`sync`/`fsync`/a count) - Linux's write-back - or a journal that
 makes the group identical to the write set. Both are design changes with crash
 semantics to name (`docs/notes/03-filesystem.md` is where that record belongs
 before any code moves), and the two tables above are their before/after.
+
+**The instrument that pins it** now exists in the host suite:
+`vfs::ext4::tests::a_create_costs_this_many_device_writes` mounts the fixture on a
+`blk::Counted` device and asserts the count one `create` costs. It measures
+**seven**, not the six the walk of the code predicted above - which is the
+argument for an instrument over a reading: the walk counted `alloc_inode`'s four,
+the directory block and the parent's inode, and the device sees one more, whose
+identity the cache change will have to find. The bound is a ratchet (today's
+seven), so a change that raises the amplification fails there and the cache that
+lowers it lowers the constant in the same commit.
