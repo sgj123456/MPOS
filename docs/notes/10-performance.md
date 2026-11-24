@@ -1884,3 +1884,46 @@ it. This is also why the remaining cost is not a cache tuning question: with
 ~290 requests for 21 MB the walls are per-request latency (~1.3 ms), and the
 next step would be a block-layer bulk read (one park per transfer, more than
 128 KiB), not a wider run.
+
+### 10.7b A write costs a millisecond, and that is what an install spends its hour on
+
+`rustup toolchain install` completed correctly (a full stable toolchain in the
+guest, `rustc --version` in 4 s - `docs/notes/` §8.0.21) but its *command* never
+returned inside 2 300 s. The question was where the seconds go, and a probe
+(`build/scratch/wio/w.c`, `musl-gcc -static -O1`) answers it by writing the same
+bytes to tmpfs and to the ext4 root, and then by creating many small files:
+
+| case | tmpfs `/tmp` | **ext4 `/`** | host, same probe |
+|---|---|---|---|
+| 32 MB, 4 KiB writes | 242 ms | **8 573 ms** | ~17 ms |
+| 32 MB, 64 KiB writes | 26 ms | **6 278 ms** | ~10 ms |
+| 500 files × 2 KiB (create+write+close) | 35 ms | **1 195 ms** | ~1 ms |
+
+Readings, with the arithmetic spelled out because that is where the answer is:
+
+* ext4 write throughput is **3.7 MB/s** at 4 KiB and **5.1 MB/s** at 64 KiB, so
+  8 192 four-KiB writes cost 1.05 ms each and 512 sixty-four-KiB writes cost
+  12.3 ms each - the cost tracks the **bytes**, not the request count, which is
+  why widening the request from 4 KiB to 64 KiB buys only 1.4× and not 16×.
+* a small file costs **2.4 ms** all in (create + 2 KiB write + close), against
+  ~2 µs on the host: three orders of magnitude, and the dominant term of an
+  unpack, which is tens of thousands of small files.
+* tmpfs is fast in both shapes (26-242 ms, 35 ms for 500 files), so this is the
+  **block layer and ext4's write path**, not the syscall path or the page cache.
+
+That is enough to explain the hour without a second instrument: a Rust component
+is tens of megabytes and thousands of files, so at 4-5 MB/s plus 2.4 ms per file
+each component is minutes, and there are six. It is also consistent with the read
+side's measurement (§10.7a: one block per request, ~1.3 ms of latency at 64 KiB).
+
+**What the next change should be is therefore named and not guessed**: a
+sequential *write* should ask the device for a run, the way `1002f7f` made a
+sequential read do (`Ext4Ino::read_end`'s trick, on the write side, with the same
+before/after measurement above as the comparison), and the per-file cost needs
+its own reading before anything is designed - three metadata writes at ~0.8 ms
+each would be the shape, and if it is the write-back of the directory entry that
+dominates, batching *that* is the change and not the file's data.
+
+Nothing here is changed yet: the numbers are the record, and the acceptance's
+remaining gap (`the command does not return in 2300 s`) is a throughput item
+rather than a correctness one.
