@@ -1997,6 +1997,9 @@ before any code moves), and the two tables above are their before/after.
 **seven**, not the six the walk of the code predicted above - which is the
 argument for an instrument over a reading: the walk counted `alloc_inode`'s four,
 the directory block and the parent's inode, and the device sees one more, whose
-identity the cache change will have to find. The bound is a ratchet (today's
+identity the cache change will have to find. It is now read out of the code: the
+walk above omitted **`create`'s own stamp of the new inode's header**
+(`write_inode(child)` right after `alloc_inode`), and four plus the directory block
+plus the parent plus the child is exactly seven. The bound is a ratchet (today's
 seven), so a change that raises the amplification fails there and the cache that
 lowers it lowers the constant in the same commit.
