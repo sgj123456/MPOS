@@ -1007,10 +1007,30 @@ fn sigaction(args: [usize; 6]) -> isize {
         return err::EINVAL;
     }
     let id = crate::sched::current();
+    if act != 0 && !super::buffer_ok(act, core::mem::size_of::<UserSigAction>(), false, true) {
+        return err::EFAULT;
+    }
+    if old != 0 && !super::buffer_ok(old, core::mem::size_of::<UserSigAction>(), true, true) {
+        return err::EFAULT;
+    }
+    // The out-record is the disposition being **replaced**, so it is read
+    // before the install - and both buffers are validated first, so a caller
+    // whose `oldact` is unreadable hears `EFAULT` with its disposition intact.
+    // Reading it after the install handed the caller the action it had just
+    // installed: a handler that chains to "the previous one" (readline's
+    // SIGWINCH handler does exactly that) then saved **itself** and called
+    // itself for ever - a live Python spinning inside `on_sigwinch`, measured
+    // with the ring-3 tick sample as the same few addresses (`docs/notes/`
+    // §6.121).
+    let previous = if old != 0 {
+        let Some(previous) = crate::sched::signal_action(id, sig as u8) else {
+            return err::ESRCH;
+        };
+        Some(previous)
+    } else {
+        None
+    };
     if act != 0 {
-        if !super::buffer_ok(act, core::mem::size_of::<UserSigAction>(), false, true) {
-            return err::EFAULT;
-        }
         let incoming = unsafe { core::ptr::read(act as *const UserSigAction) };
         let action = crate::sched::signal::Action {
             handler: incoming.handler,
@@ -1022,13 +1042,7 @@ fn sigaction(args: [usize; 6]) -> isize {
             return err::ESRCH;
         }
     }
-    if old != 0 {
-        if !super::buffer_ok(old, core::mem::size_of::<UserSigAction>(), true, true) {
-            return err::EFAULT;
-        }
-        let Some(previous) = crate::sched::signal_action(id, sig as u8) else {
-            return err::ESRCH;
-        };
+    if let Some(previous) = previous {
         let outgoing = UserSigAction {
             handler: previous.handler,
             flags: previous.flags,

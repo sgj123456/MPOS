@@ -284,6 +284,15 @@ the commit bodies), and each moved its pin in the same commit.
     query of either answers `0` with a cleared record, an install of either is `EINVAL`) plus
     `signal.rs`'s `a_signal_is_nameable_and_installable_except_for_the_kernels_two`. Closes
     `docs/notes/` §15.11 (batch 20).
+    **And the record it writes back is the disposition being replaced.** This door installed the
+    new action first and then read "the previous" from the table, so `oldact` came back as the
+    action just installed. A signal-handler chain that saves the previous disposition to call it
+    — readline's `SIGWINCH` handler does exactly that — then called **itself** for ever: measured
+    as a live Python spinning inside the readline module at the same few ring-3 addresses
+    (`docs/notes/` §6.121). Both user buffers are validated before anything is installed, so an
+    unreadable `oldact` is `EFAULT` with the disposition intact. `t-rt-sigaction` pins the
+    replaced record (A reported when B replaces it), the query after the install, the `EFAULT`,
+    and that the refused install left the action alone.
 
 17. **`waitid(2)`'s `id`, its four idtypes and its options word are Linux's.** The door had
     three divergences, each measured on the host before it was written down

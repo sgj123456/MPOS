@@ -15,8 +15,14 @@ for `PTRACE_GETEVENTMSG` and the in-flight `ENTRY` for
 `t-ptrace-exec` (both machines); the real `strace 7.2` in a one-shot guest went
 from that one line to the full trace, four runs in a row. The legacy (no
 `TRACEEXEC`) order is Linux's too now - entry, exit, then the plain `SIGTRAP`
-(`exec_trap_after_exit`), pinned by the same program's second phase.
-`docs/notes/` §6.121.
+(`exec_trap_after_exit`), pinned by the same program's second phase. **A fourth
+defect came out of the same day's Python report**: `rt_sigaction`'s `oldact`
+reported the action being *installed* instead of the one it replaced, so
+readline's SIGWINCH handler - which saves the previous handler to chain to -
+called itself for ever, and a live Python spun in ring 3. Fixed (read the
+replaced action before installing; validate both buffers first) and pinned by
+four claims in `t-rt-sigaction`, whose first and last redden on the pre-fix
+kernel. `docs/notes/` §6.121.
 
 **item 344** (2026-11-24). **`/proc/meminfo` was three keys, and the parser behind
 `rustup`'s memory query requires eight - FIXED, pinned.** §8.0.21 left open
