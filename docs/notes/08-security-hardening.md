@@ -1239,3 +1239,55 @@ stale word, so the chain above `rsp` is a hint and not a reading. The next
 instruments are the ones item 340 names: a frame-pointer build (whose `rbp` chain
 would be a real walk) and toggling the timer door's delivery as a bisection,
 since the register file puts the fault in that path.
+
+#### Item 340's frame-pointer reading (measured 2026-11-24, same day)
+
+The jump to zero reproduced four times, most recently **before the install even
+started** (no heartbeat yet: it died inside `rustup`'s first minutes). A
+diagnostic build with `-C force-frame-pointers=yes` turns the `rbp` walk into a
+real chain — the earlier builds had `rbp = 0`, which made the walk impossible —
+and it is short:
+
+```
+KERNEL PANIC: #PF at 0x0 (PageFaultErrorCode(INSTRUCTION_FETCH)) rip 0x0 cs 0x8
+  kernel stack top 0xffff800078a8a000, rsp 0xffff800078a89cf0, 784 bytes deep
+  regs: rax 0xffff800078a89d58 rbx 0xffff800078a89f60 rcx 0x0 rdx 0xffff800078a89d58 \
+        rsi 0x1b rdi 0xffff800078a89c80 rbp 0xffff800078a89f00 \
+        r12 0xffffffff802e6490 r13 0xffffffff80243f30 r14 0xffff800078a89d58 \
+        r15 0xffffffff80520ad0
+  rbp 0xffff800078a89f00 -> ret 0xffffffff802443c6 next 0xffff800078a89f50
+  rbp 0xffff800078a89f50 -> ret 0xffffffff80243f8e next 0xffff800078a89f60
+  rbp 0xffff800078a89f60 -> ret 0x0000000000000000 next 0x0000000000000000
+```
+
+Resolved against that build: `0xffffffff802443c6` is `rust_timer + 0xd6`, the
+instruction right after `call *0xf8(%rax)` — the seam's **`preempt_at`** — and
+`0xffffffff80243f8e` is `timer_stub + 0x3e`. So the faulting frame is called
+from `rust_timer`'s `preempt_at` call, i.e. it is **`preempt_at`'s own inlined
+body** (with LTO this body carries `rseq::tick`, `preempt_now`, `check_itimer` and
+`with_table` inlined into it), and the registers say exactly where inside it:
+`r12 = TABLE`, `r15 = TABLE_DEPTH`, `r13 = _critical_section_1_0_acquire` — the
+code is at or immediately after `critical_section::with`'s indirect `acquire`
+call, i.e. inside `with_table`.
+
+Two things the earlier readings got wrong and this one fixes:
+
+* the scan's `KernelHeap::alloc`, `RawVec::finish_grow` and `check_itimer` words
+  are **stale** frame remnants, not live callers: `Table::check_itimers` allocates
+  nothing (read, not inferred), so nothing in the timer's own path can be inside a
+  `Vec` growth;
+* `rbp = 0` was not "a build without frame pointers" — it was this build's `rbp`
+  slot being zero because the faulting code has no caller frame of its own beyond
+  `preempt_at`'s, which the chain now prints.
+
+What a `ret` popping zero means here, given the frame: the return address the
+`call *%r13` pushed is the one that came back as zero, so the slot was overwritten
+between the call and the return — and a `call` cannot push zero. The zeroed words
+the report dumps (`rsp+0x00..0x68` are all zero, then plausible data) are the only
+place such a write can have landed, and the timer path holds two objects of that
+size: `deliver_at_trap`'s `[u64; 27]` (216 bytes) and `build_frame_at`'s
+`[u8; SIGNAL_FRAME_BYTES]`. The next instrument is therefore a guard on that
+window rather than a wider scan: paint the unused kernel stack below `rsp` with a
+non-zero pattern at every timer entry and, at the fault, report how many bytes of
+the pattern were overwritten with zeros — which names the writer's length, and
+with it the object.

@@ -940,10 +940,10 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     // switch stacks, so `RSP0` is still this task's stack top; a depth at or
     // past the whole block means the frame the `ret` popped was read from
     // memory below the stack (an empty page, so a zero address).
-    let top = super::gdt::kernel_stack_top();
+    let stack_top = super::gdt::kernel_stack_top();
     crate::hal::kernel::kprintln!(
-        "  kernel stack top {top:#x}, rsp {rsp:#x}, {} bytes deep",
-        top.wrapping_sub(rsp)
+        "  kernel stack top {stack_top:#x}, rsp {rsp:#x}, {} bytes deep",
+        stack_top.wrapping_sub(rsp)
     );
     // The register file at the fault: a jump to nothing is almost always a
     // `call`/`jmp` through a pointer, and the register holding zero is the
