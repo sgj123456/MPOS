@@ -1291,3 +1291,45 @@ window rather than a wider scan: paint the unused kernel stack below `rsp` with 
 non-zero pattern at every timer entry and, at the fault, report how many bytes of
 the pattern were overwritten with zeros — which names the writer's length, and
 with it the object.
+
+#### The acceptance, met (measured 2026-11-24, same day)
+
+The long run after §8.0.21 — 2 301 s of `rustup toolchain install stable
+--profile minimal`, with the resume contract of item 340 armed as a passenger —
+ends with a **complete toolchain inside the guest**:
+
+```
+inst_rc=143 secs=2301          (our own timeout; the command had not returned)
+sysinfo_failures=3
+rustc_rc=0 secs=4              ← the toolchain answers, and quickly
+```
+
+and the booted image's own directory, read back with `debugfs` afterwards, is
+`lib bin etc share libexec` with `bin/{cargo, rustc, rustdoc, rust-gdb, rust-lldb,
+rust-gdbgui}`. So the original report — `rustup toolchain install` inside this
+kernel failing at `tls handshake eof` — is closed end to end: the connection
+works, the components download and unpack, the toolchain is installed, and
+`rustc --version` answers in **4 s** (down from 11–12 s on the broken
+half-installed tree, where the proxy's resolution scanned a state that had been
+killed mid-write).
+
+Two things stay named rather than fixed:
+
+* `sysinfo failure` still appears **three times** per install even with
+  `/sys/fs/cgroup/cgroup.controllers` present, so the crate's memory query wants
+  one more thing than that file — `memory.max`/`memory.current`, which this
+  machine honestly does not have (it enforces no cgroup memory limit). It is a
+  warning in practice: the install completes anyway.
+* the install *command* does not return within 2 300 s — it keeps verifying and
+  re-fetching — so "installs in one pass with a clean exit" is still a
+  throughput question (§10), not a correctness one: the guest's syscall cost is
+  10–40× a host's (`stat` 20–43 µs, `readdir` 13 µs/entry) and this QEMU is TCG.
+
+**The resume contract of item 340 was armed through two runs (~50 minutes of
+install work, thousands of switches) and never fired** — and neither did the jump
+to zero, in either run, while the four earlier attempts without it all crashed.
+That is suggestive and not a measurement: a guard that only halts cannot prevent
+a fault, so the honest reading is that the event is flaky and layout-dependent.
+It is left out of the tree rather than shipped unexercised, and item 340 keeps
+the next instruments (a painted stack window; the frame-pointer build already
+narrowed the site to `preempt_at`'s inlined body at `critical_section::with`).

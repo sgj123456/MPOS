@@ -12,10 +12,15 @@ where a program looks. Fixed: sysfs carries `/sys/fs` + `/sys/fs/cgroup` as
 directories, the initramfs `init` mounts the view there, and `t-cgroupfs` pins
 both halves at the standard path. Guest-measured: `cgroup.controllers` is **0
 bytes**, `cgroup.procs` lists the machine's pids, `/proc/self/cgroup` reads
-`0::/`. Not yet measured: whether `sysinfo` then falls back to `/proc/meminfo` and
-lets the install finish - the run that would have answered it hit item 340's jump
-to zero first (which reproduced under the ring fix, its register file placing it
-inside `with_table` from the timer path). `docs/notes/` §8.0.21.
+`0::/`. **The acceptance is met**: a 2 301 s clean install leaves a *complete* stable
+toolchain inside the guest (`bin/{cargo,rustc,rustdoc,…}`, read back with
+`debugfs`) and `rustc --version` answers `rc=0` in **4 s**. `sysinfo failure`
+still logs three times (the query wants `memory.max`, which this machine honestly
+does not have) and the install command does not return within 2 300 s - a
+throughput question, not a correctness one. The resume contract of item 340 was
+armed through two runs (~50 min) without firing, and the jump to zero did not
+recur in either; it is left out of the tree rather than shipped unexercised.
+`docs/notes/` §8.0.21.
 
 **item 340** (2026-11-24). **A ring-0 page fault was delivered as a userspace
 signal, and it hid itself - FIXED.** Chasing item 339's
