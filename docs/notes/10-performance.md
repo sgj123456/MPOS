@@ -1964,3 +1964,29 @@ Two consequences for the next change, and one thing it must not be:
 * and it is *not* a request-width question: widening 4 KiB to 64 KiB moved the
   data path 1.4x (§10.7b), so a wider run cannot touch a 1.9 ms `mkdir` that is
   four separate blocks.
+
+#### §10.7b's arithmetic, from the code: a `create` is five or six block writes
+
+The measured 1 324 µs for `create`+`close` is not a mystery once the write calls
+are counted (`src/vfs/ext4/{mod,alloc}.rs`):
+
+| # | what | where |
+|---|---|---|
+| 1 | the inode bitmap block | `alloc_inode` → `update_block(group.inode_bitmap)` |
+| 2 | the group descriptor block (free counts) | `alloc_inode` → `bump_free(g, 0, -1)` |
+| 3 | the superblock (the same two counts, u32 shape) | `bump_free`'s second `update_block` |
+| 4 | the new inode's inode-table block | `alloc_inode` → `update_block(block)` |
+| 5 | the directory's data block (the new entry) | `dir_try_insert` |
+| 6 | the parent directory's inode-table block | `write_inode(parent)` |
+
+Six blocks at the ~0.5-1 ms per 4 KiB write §10.7b measured is 1.3 ms, which is
+the measurement. `mkdir` adds the new directory's own block plus its inode, which
+is why it is the slowest of the set at 1.9 ms - and `stat`, with none, is 55 µs.
+
+That also says what the change has to be, in the repo's terms: **the cure is not a
+wider request and not a batched data run** - it is that these six blocks must not
+each reach the device inside their own syscall. Either a dirty-block cache flushed
+on a boundary (`sync`/`fsync`/a count) - Linux's write-back - or a journal that
+makes the group identical to the write set. Both are design changes with crash
+semantics to name (`docs/notes/03-filesystem.md` is where that record belongs
+before any code moves), and the two tables above are their before/after.

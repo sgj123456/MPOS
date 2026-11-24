@@ -42,7 +42,14 @@ metadata block reached the device synchronously, one call at a time. So the room
 is in **metadata write-back** (cache the inode table / bitmap / group descriptor
 and flush on a boundary), not in the data path: batching a write into a run can
 address at most the 601 µs `write` line, and widening 4 KiB to 64 KiB already
-moved the data path only 1.4x. `docs/notes/10-performance.md` §10.7b.
+moved the data path only 1.4x. **The write calls are now counted from the code**:
+one `create` is six blocks - inode bitmap, group descriptor, superblock, the new
+inode's table block, the directory's data block, the parent's table block - and
+six of those at 0.5-1 ms *is* the measured 1 324 µs (`mkdir` adds the new
+directory's block and inode, hence 1 917 µs; `stat`, with none, 55 µs). So the
+change is a dirty-block cache flushed on a boundary, or a journal - a design
+change whose crash semantics belong in `docs/notes/03-filesystem.md` before any
+code moves. `docs/notes/10-performance.md` §10.7b.
 
 **item 341** (2026-11-24). **The standard cgroup2 mount point was missing, and
 that is what ended `rustup`'s install - FIXED, pinned, guest-verified.** A clean
