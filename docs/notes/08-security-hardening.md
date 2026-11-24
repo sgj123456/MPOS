@@ -1157,3 +1157,85 @@ or a name that made the caller build an address outside its mappings would look
 like this, and so would a page-crossing read of a string whose terminator lands
 past a mapping. It has no instrument yet - the entry is here so the next round
 starts from the transcript rather than rediscovering it.
+
+### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
+
+Item 339's acceptance had one failure left that was not "slow": a clean
+`rustup toolchain install stable --profile minimal` ran for **2 404 s**, printed
+`info: downloading N components` several times, gained `bin`, `etc`, `lib`,
+`libexec`, `share` in the toolchain directory (a heartbeat every 30 s showed it
+progressing, load 0.16–2.3), and then ended with the same line **three times**,
+after which it never finished:
+
+```
+error: can't determine memory limit: sysinfo failure
+error: can't determine memory limit: sysinfo failure
+error: can't determine memory limit: sysinfo failure
+```
+
+`sysinfo failure` is the `sysinfo` crate's own `Display` for an I/O error behind
+its memory query, so the question was *which read fails*. Instrumented with a
+bounded print in `open`, `openat` and `newfstatat` for the paths that query could
+name (`/proc/meminfo`, `/proc/self/cgroup`, `/sys/fs/cgroup/**`), one attempt
+reads:
+
+```
+mpos: probe path /proc/self/cgroup -> 3                     (an fd)
+mpos: probe path /sys/fs/cgroup/cgroup.controllers -> 0     (a stat)
+```
+
+three times, and **`/proc/meminfo` is never opened at all**. So the crate reads
+its cgroup line (`0::/` — this machine's honest answer), decides cgroup v2, and
+then *requires* `cgroup.controllers` at the standard path; the absence is the
+error, and it never reaches the meminfo fallback.
+
+**The defect on this side: sysfs had no `/sys/fs` at all.** The kernel's cgroup2
+filesystem (`src/vfs/cgroupfs.rs`) exists, is honest (no `cpu`, no `memory`, no
+`pids`, so `cgroup.controllers` is zero bytes) and is tested — but neither
+`/sys/fs` nor `/sys/fs/cgroup` existed as a directory on either image, so the
+standard mount point that every program looks for could not even be created, and
+nothing had ever mounted the tree there. `docs/uapi/`'s own row said so plainly
+("present as a mount, not as `/sys`'s child").
+
+**The fix, three pieces of one intent.** sysfs gains `/sys/fs` and
+`/sys/fs/cgroup` as directories — Linux's shape, where the directory exists
+whether or not anything is mounted on it, which is what makes it usable *as* a
+mount point; the initramfs's `init` mounts the cgroup2 view on the real root's
+`/sys/fs/cgroup`; and `t-cgroupfs` pins both halves, at the standard path, as two
+separate claims (the directory, then the zero-byte `cgroup.controllers` with the
+view mounted there).
+
+**Measured in the guest** (the same image, the file set the crate asked for):
+
+```
+--- /sys/fs:
+drwxr-xr-x    2 root     root             0 Jan  1  1970 cgroup
+--- controllers bytes:
+0
+--- procs:
+1
+587
+789
+--- self cgroup:
+0::/
+```
+
+**What is not yet measured.** Whether `sysinfo` then *falls back* to
+`/proc/meminfo` and lets the install continue: the run that would have shown it
+hit the jump-to-zero (item 340) first, and that is the next acceptance attempt's
+question. And a reader that wants a memory *limit* still finds none — `memory.max`
+does not exist here, which is this machine's honest answer (it enforces no
+cgroup memory limit), so a program has to fall back rather than be told a number
+nobody counts.
+
+**The jump to zero reproduced under the ring fix**, and its report (from item
+340) is what makes the register file readable: `rip 0x0 cs 0x8`, 784 bytes into a
+32 KiB stack, 216 zero bytes above `rsp`, and `r12 = TABLE`,
+`r15 = TABLE_DEPTH`, `r13 = _critical_section_1_0_acquire` — i.e. the fault is
+inside `with_table` → `critical_section::with`, reached from the timer path. The
+scan's text words put `rust_timer`, `Scheduler::wake`, `check_itimer` and
+`KernelHeap::alloc` on the stack, but a scan cannot tell a live frame from a
+stale word, so the chain above `rsp` is a hint and not a reading. The next
+instruments are the ones item 340 names: a frame-pointer build (whose `rbp` chain
+would be a real walk) and toggling the timer door's delivery as a bisection,
+since the register file puts the fault in that path.

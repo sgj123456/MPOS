@@ -22,6 +22,14 @@
 //! one - Linux's rule for the single writable hierarchy, and the reason a
 //! test that cleans its groups leaves nothing behind but the mount point.
 //!
+//! The last two claims move to the **standard** path, `/sys/fs/cgroup`: sysfs
+//! must carry it as a directory (a mount point, as Linux does) whether or not
+//! anything is mounted on it, and with the view mounted there
+//! `cgroup.controllers` must be zero bytes - this machine has no controllers.
+//! That pair is what a foreign program actually asks: `rustup`'s memory-limit
+//! query reads `/proc/self/cgroup`, sees `0::/`, and then requires that file
+//! (`docs/notes/` §8.0.21).
+//!
 //! # `clone3`'s `CLONE_INTO_CGROUP`
 //!
 //! The last claims here are the ones §6.10 deferred and the tree made
@@ -85,6 +93,9 @@ fn mode_of(path: &str) -> Option<u32> {
 }
 
 const AT: &str = "/tmp/t-cgroupfs.mnt";
+/// Where the cgroup2 view is mounted in the ordinary world. A sysfs directory
+/// whether or not anything sits on it - see the claims at the end of `main`.
+const STANDARD: &str = "/sys/fs/cgroup";
 
 /// The errno the last failed call answered, for the claims that name one:
 /// `ESRCH` for a pid that is not there, `EINVAL` for junk, `ENOENT` for a
@@ -492,6 +503,43 @@ fn main() {
     write_path(&root("cgroup.max.depth"), "max");
 
     let _ = unmount(AT, UnmountFlags::empty());
+
+    // The **standard** place, which is a different claim from the mount above:
+    // `/sys/fs/cgroup` is a directory in sysfs (a mount point, as on Linux)
+    // whether or not anything sits on it, and a program that asks the ordinary
+    // cgroup questions stats that path before anything else - `rustup`'s
+    // memory-limit query reads `/proc/self/cgroup`, sees `0::/`, and then
+    // requires `cgroup.controllers` there (`docs/notes/` §8.0.21). Pinned in
+    // two steps so the shape and the file are separate failures: the directory,
+    // then - with the view mounted on it - the empty controllers file, which is
+    // this machine's honest answer (no `cpu`, no `memory`, no `pids`).
+    let standard = std::fs::symlink_metadata(STANDARD)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    r.check(
+        &format!("sysfs carries the standard cgroup2 mount point ({standard})"),
+        standard,
+    );
+    let ours = std::fs::read(format!("{STANDARD}/cgroup.controllers")).ok();
+    if ours.is_none() {
+        // Not already mounted (the sweep's own initramfs leaves it empty):
+        // mount it ourselves, which is also the shape a container runtime uses.
+        if mount("cgroup2", STANDARD, "cgroup2", MountFlags::empty(), None).is_ok() {
+            let empty = std::fs::read(format!("{STANDARD}/cgroup.controllers")).ok();
+            r.check(
+                &format!("mounted there, cgroup.controllers is zero bytes ({empty:?})"),
+                empty.as_deref() == Some(&[][..]),
+            );
+            let _ = unmount(STANDARD, UnmountFlags::empty());
+        } else {
+            r.check("mounting cgroup2 at the standard path", false);
+        }
+    } else {
+        r.check(
+            &format!("the standard path is already the cgroup2 view ({ours:?})"),
+            ours.as_deref() == Some(&[][..]),
+        );
+    }
     r.finish()
 }
 

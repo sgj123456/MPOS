@@ -106,6 +106,16 @@ mount --move /dev /sysroot/dev
 # opening /dev/pts/<n> with ENOENT.
 mount -t devpts devpts /sysroot/dev/pts
 
+# The cgroup2 view, at the path every program looks for it on. `/sys/fs/cgroup`
+# is a directory in sysfs (a mount point, like Linux's) whether or not anything
+# sits on it, and a program that asks the standard cgroup questions stats
+# `cgroup.controllers` there before anything else: `rustup`'s memory-limit query
+# (`sysinfo`) reads `/proc/self/cgroup`, sees `0::/`, and then requires that file
+# - its absence is an I/O error that ends a toolchain install
+# (`docs/notes/` §8.0.21). Mounting it here also gives `/proc/<pid>/cgroup` and
+# `/sys/fs/cgroup/<group>` one tree, which is what the fs's own header promises.
+mount -t cgroup2 cgroup2 /sysroot/sys/fs/cgroup
+
 # The host share, mounted on the tree that becomes `/`. The *kernel* does not
 # mount it, and that is the rule the pseudo-filesystems above follow as well: a
 # mount belongs to the owner of the tree it lands on, and a kernel-side mount
