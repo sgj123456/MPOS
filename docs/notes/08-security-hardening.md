@@ -1333,3 +1333,41 @@ a fault, so the honest reading is that the event is flaky and layout-dependent.
 It is left out of the tree rather than shipped unexercised, and item 340 keeps
 the next instruments (a painted stack window; the frame-pointer build already
 narrowed the site to `preempt_at`'s inlined body at `critical_section::with`).
+
+#### The `rm -rf` pair, measured in the guest (2026-11-24, same day)
+
+The two lines the report carried were re-run as a probe
+(`build/scratch/rmerr/{r,s}.c`) on the image's own copy of that tree, and one of
+them is now explained - differently from the first reading:
+
+```
+lstat(…_dir/bk)            = 0   mode=40755 nlink=2 size=4096
+lstat(…_dir/bk/)           = 0   mode=40755 nlink=2 size=4096      ← the EFAULT does not reproduce
+lstat(…/clippy/LICENSE-MIT)= 0   mode=100644 nlink=1 size=1081     ← the file is healthy
+unlink(…/clippy/LICENSE-MIT) = -1 errno=5 (I/O error)              ← reproduced
+unlinkat(that dir's fd, LICENSE-MIT) = -1 errno=5 (I/O error)      ← reproduced through a dirfd too
+openat(same fd, probe-tmp, O_CREAT) = 4; unlinkat(same fd, probe-tmp) = 0
+```
+
+So the earlier "a directory entry naming a zero-link inode" reading was **wrong
+for this file**: the inode is healthy (`nlink = 1`, a plausible size) and the
+*directory* is healthy too - a fresh file created and unlinked in it answers `0`.
+What `unlink` refuses is something about **that file's own blocks**: the path
+after `data.links` reaches zero writes the inode header and then frees the block
+range (`free_blocks_of` -> `free_inode`), and that is where an `EIO` can come from
+(`VfsError::Corrupt`). Linux's ext4 answers `EIO` for an inconsistent block
+bitmap as well, so this is plausibly the *honest* answer to a tree a killed
+install left half-written - which puts the real defect where §8.0.20 already named
+it (no journal, no write ordering), not in the refusal.
+
+The `Bad address` did **not** reproduce in any of the shapes tried - absolute
+path, `fstatat` through the parent's dirfd, with and without the trailing slash -
+so the leading hypothesis is now about *ordering inside one `rm -rf`*: the run
+first fails a `remove` in a directory (the `EIO` above), and busybox keeps
+iterating that directory with `readdir` while unlinking; if our `dir_remove`
+modified the block before the later step failed, a subsequent record can be framed
+from changed bytes, the caller builds a path out of a malformed name, and the
+`stat` of that path is where `EFAULT` comes from. That is a hypothesis with a
+cheap test: after a failed `unlink` in a directory, `readdir` it again and check
+every record's `d_reclen`/name against what was there before (`build/scratch/rmerr`
+is the harness). It is not assumed here.
