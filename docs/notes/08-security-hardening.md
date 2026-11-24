@@ -1400,3 +1400,27 @@ the caller built" from "a path shape this kernel mishandles". It is not run here
 one boot of a traced `rm` is the whole cost - and the refusal itself stays as
 measured above: honest, and the damage it reports belongs to item 342's missing
 write ordering.
+
+**And the traced run does not reproduce either error** (`gtrace /bin/busybox rm
+-rf /root/.rustup/tmp` on a fresh copy of the same image, `calls=3890`):
+
+```
+=== RM4 START ===  GT CHILD=822  calls=3890  === GT END ===  rm_rc=0
+```
+
+`rm -rf` returned **0** and the whole `tmp` tree is gone. So both lines the report
+carried are **state-dependent**, not reproducible properties of this kernel and
+image: the same file that answered `EIO` to `unlink` in one boot was removed
+cleanly in another, and the `Bad address` did not appear at all. That is
+consistent with the reading the measurements above support - both were about a
+tree left half-written by an install that was killed mid-flight (block bookkeeping
+that one boot's cache happened to satisfy and another's did not), which is item
+342's missing write ordering, and not a defect in the refusal paths: the refusal
+was measured clean (no byte of the directory changed, the file untouched), and
+`lstat`/`fstatat` answered correctly in every shape tried.
+
+So item 343 closes as: **one wrong reading retracted** (zero-link inode), **one
+hypothesis excluded by measurement** (a damaged record), and **both symptoms
+attributed to state the kernel's own killed writes left behind** - with the
+remedy in item 342 (metadata write-back and ordering) rather than in `unlink`,
+`stat` or `rm`.

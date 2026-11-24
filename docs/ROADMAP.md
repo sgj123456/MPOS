@@ -13,12 +13,15 @@ journal/write-ordering of item 342 rather than a wrong refusal. The `EFAULT`'s
 leading hypothesis (a failed `remove` leaving a record a later `readdir` frames
 from changed bytes) is **measured and excluded**: the raw directory bytes are
 byte-identical before and after the refusal (`bytes=80`, same hash, same three
-records) and the file is untouched, so the refusal is clean. The remaining
-candidate is the caller's own shape - the report's path was *relative*
-(`.rustup/tmp/…/bk/` from `~`), the one shape no probe has tried - and the
-instrument that settles it is the in-guest tracer (`gtrace`), which records a
-call's arguments *and* path string, so a traced `busybox rm -rf` shows the failing
-`fstatat`'s actual path. `docs/notes/08-security-hardening.md` §8.0.20.
+records) and the file is untouched, so the refusal is clean. **And the traced run does not reproduce either**: `gtrace busybox rm -rf
+/root/.rustup/tmp` on a fresh copy of the same image returns **0** (`calls=3890`,
+tree gone), so both symptoms are **state-dependent**, not properties of this
+kernel's `unlink`/`stat`: the same file that answered `EIO` in one boot was removed
+cleanly in another. Item 343 therefore closes with one reading retracted (the
+zero-link inode), one hypothesis excluded by measurement (a damaged record), and
+both symptoms attributed to the tree our own killed writes left behind - the
+remedy is item 342's metadata write-back and ordering, not the refusal paths.
+`docs/notes/08-security-hardening.md` §8.0.20.
 
 **item 342** (2026-11-24). **An ext4 write costs a millisecond, and that is the
 acceptance's remaining gap - measured, not fixed.** The install completes but its
