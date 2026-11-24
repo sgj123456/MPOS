@@ -127,9 +127,21 @@ fn getsiginfo(pid: libc::pid_t) -> Option<SigInfo> {
 ///
 /// Bounded rather than a bare `waitpid`, because the failure this test must
 /// report - a watchpoint that never fires - leaves the tracee running for ever.
+/// The next stop of `pid`, waiting **for the event** rather than counting sleeps.
+///
+/// The bound is generous on purpose. This used to be 2000 iterations of a
+/// 500 µs `sleep`, and that window is not a wait: measured in a lane of six TCG
+/// guests (2026-11-24, lane 5 of the x86_64 arm), the window expired while the
+/// child was still queued to run, the pin then gave up and disarmed `DR7`, and
+/// the child ran its store *unarmed* - `drload` and `drtrap` each printed once
+/// **after** the failure, i.e. the kernel had armed the watchpoint and taken the
+/// trap, and the pin had stopped listening. A claim about an event has to wait
+/// for the event; the ceiling is here only so a *broken* kernel reddens the lane
+/// instead of hanging it (which the sweep's per-program timeout would do anyway,
+/// and less precisely).
 fn wait_stop(pid: libc::pid_t) -> Option<i32> {
     let mut status: i32 = 0;
-    for _ in 0..2000 {
+    for _ in 0..12_000 {
         // SAFETY: `status` is a live `c_int` and `pid` is this test's own child.
         let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if reaped == pid {
@@ -138,7 +150,7 @@ fn wait_stop(pid: libc::pid_t) -> Option<i32> {
         if reaped < 0 && errno() != 0 {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_micros(500));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     None
 }
