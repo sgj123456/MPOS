@@ -60,6 +60,13 @@ that size on the timer path - and no pattern survives anywhere above because the
 handler's own frames consumed the painted window. The next version paints deeper
 and carries a **pass counter**, to tell a previous invocation's unfilled buffer
 (innocent, its frame is above the fault's `rsp`) apart from a live writer.
+**The delivery frame is now measured**: `deliver_at_trap`'s 216-byte register
+buffer sits at `sp + 0x110 .. sp + 0x1d8`, the fault's `rsp` shares that `sp`'s low
+twelve bits (same frame depth), and the 208 painted-then-zeroed bytes end 0x40
+*below* the buffer - so the zeros are a local area at the frame's bottom, not the
+buffer, and the fault is a stack-pointer shape inside `preempt_at`'s inlined body.
+The next boot answers one comparison - is the faulting `rsp` in
+`[regs-0x110, regs)` or in `[regs, end)` - and picks which of the two to fix.
 **The create-count is now pinned by an instrument**: `a_create_costs_this_many_device_writes`
 mounts the host fixture on a counting device - it measures **seven**, one more than
 the walk of the code predicted, so the cache change's first task is to find that
