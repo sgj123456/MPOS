@@ -1375,6 +1375,21 @@ two data pointers names. The report now also prints
 for the words it holds and the entries the timer path calls, so the next crash
 either names the zeroed slot or excludes that table too.
 
+**Both tables are now excluded.** The next crash read `0 zero entries of 1226`,
+no zero vtable entry, and dereferenced both data words as 0 - which is what a
+`RefCell` borrow flag and a `TABLE_DEPTH` counter legitimately read as, not a
+pointer. What is left is the word the report already labels: the **return
+address a `call` pushed** is 0, and a `call` pushes a constant, so the slot was
+written while the callee ran. `capture_trap_regs` now reads its own
+return-address slot (`rbp + 8`) before and after its stores and prints
+
+```
+mpos: capture_trap_regs: ra slot 0x… changed 0x… -> 0x…
+```
+
+if it changed - the crash's shape caught in the frame that owns it rather than
+at the fetch, which names the writer's frame instead of a later one.
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean
