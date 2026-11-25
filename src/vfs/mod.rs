@@ -1741,6 +1741,22 @@ pub trait Inode: Send + Sync + core::any::Any {
             .map(|(at, (name, kind))| (at as u64, name, kind))
             .collect())
     }
+
+    /// Push this node's cached writes to its storage. `fsync(2)`'s question,
+    /// and the default says there is nothing to push: a memory filesystem's
+    /// bytes live where the caller put them, and a node that never buffers a
+    /// write is always in sync.
+    ///
+    /// It stopped being a formality when `ext4` began write-back caching
+    /// (`docs/notes/` §3.37): an edit lands in the block cache and reaches the
+    /// device on a later flush, so the descriptor's promise - the bytes and
+    /// the metadata are on the medium - is only true after this call has
+    /// written them out. `ext4` answers by flushing every dirty block, which
+    /// is more than the descriptor needs and exactly the guarantee Linux's
+    /// `fsync` makes for the file *and* its directory entry.
+    fn sync(&self) -> VfsResult<()> {
+        Ok(())
+    }
 }
 
 /// An inode as `mm`'s *mapped object*: what a frame-backed mapping aliases its
@@ -1895,6 +1911,18 @@ pub trait FileSystem: Send + Sync {
     }
 
     fn set_read_only(&self, _read_only: bool) {}
+
+    /// Push everything this filesystem is holding back onto its storage.
+    ///
+    /// The default is "nothing buffered", which is the truth for a filesystem
+    /// that writes each edit through as it is made (`ramfs`, the virtual
+    /// filesystems). A filesystem with a write-back cache answers this by
+    /// handing its dirty blocks to the device, and until it has been called
+    /// the last edits exist only in memory: that is exactly the window
+    /// `sync(2)`, `syncfs(2)` and `fsync(2)` are defined to close, and it is
+    /// why the first two are not answered with a constant any more
+    /// (`docs/notes/` §3.37).
+    fn sync(&self) {}
 }
 
 /// List the directory named by `path`, in one call. The convenience the
