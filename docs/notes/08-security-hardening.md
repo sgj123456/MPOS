@@ -1390,6 +1390,18 @@ mpos: capture_trap_regs: ra slot 0x… changed 0x… -> 0x…
 if it changed - the crash's shape caught in the frame that owns it rather than
 at the fetch, which names the writer's frame instead of a later one.
 
+That guard stayed silent on the next crash, so the capture's own return is not
+the one written. The same check now brackets `deliver_at_trap`'s own steps -
+`after capture`, `after take_deliverable_siginfo`, `before` and `after
+build_frame_at` - and prints the step a change first appears at:
+
+```
+mpos: deliver_at_trap ra slot 0x… changed at <step>: 0x… -> 0x…
+```
+
+so the next crash names the phase of the delivery that wrote the caller's
+return address, which is one level finer than a `ret` to zero can show.
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean

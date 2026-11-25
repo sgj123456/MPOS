@@ -242,9 +242,12 @@ name-it-or-exclude-it answer. Both tables came back clean (0 zero GOT entries,
 no zero vtable entry, and the two data words are a borrow flag and a depth
 counter - 0 is their normal value). What is left is the **return address a call
 pushed** being 0, which a call cannot push: `capture_trap_regs` now reads its
-own return-address slot before and after its stores and prints a change, naming
-the frame the scribble happened in. Still open: the audit of `rseq::tick`'s
-`read_user` in interrupt context. The
+own return-address slot before and after its stores and prints a change. That
+stayed silent, so the same check now brackets `deliver_at_trap`'s own steps
+(after the capture, after taking the pending signal, before and after building
+the frame) and names the phase a change first appears at - one level finer than
+the `ret` to zero can show. Still open: the audit of `rseq::tick`'s `read_user`
+in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
 masking); the `stat` `Bad address` remains unexplained and named.
