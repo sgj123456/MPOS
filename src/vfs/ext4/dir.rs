@@ -35,12 +35,44 @@ impl Core {
     /// The readdir behind `ls`: same block walk as `dir_lookup`, but nothing
     /// stops early.
     pub(crate) fn dir_entries(&self, dir: &InodeData) -> VfsResult<Vec<(String, NodeKind)>> {
+        Ok(self
+            .dir_entries_positioned(dir)?
+            .into_iter()
+            .map(|(_at, name, kind)| (name, kind))
+            .collect())
+    }
+
+    /// Every entry of a directory with the **cookie** a resumed listing needs:
+    /// the byte offset the entry begins at, counted from the directory's first
+    /// block.
+    ///
+    /// The offset is the position Linux's ext4 puts in `d_off`, and the reason
+    /// is a deletion: a caller reads one entry, unlinks it, then reads from the
+    /// position it was given. An ordinal counts what is left *before* the
+    /// entry, so removing one moves every later entry down and the next read
+    /// skips it; the byte offset of an entry that was not removed does not move
+    /// because another entry was. `rm -rf` on a directory larger than one
+    /// `getdents` buffer is exactly that caller, and an ordinal position leaves
+    /// names behind (measured: 3000 entries, `Directory not empty`).
+    ///
+    /// The logical block index is part of the cookie rather than the physical
+    /// block, because the block map is walked in logical order: a hole is
+    /// skipped here the way `dir_blocks` skips it, and a hole does not shift
+    /// the positions of the blocks that follow.
+    pub(crate) fn dir_entries_positioned(
+        &self,
+        dir: &InodeData,
+    ) -> VfsResult<Vec<(u64, String, NodeKind)>> {
         let block_size = self.block_size();
+        let bs = block_size as u64;
         let mut found = Vec::new();
-        for block in self.dir_blocks(dir) {
+        for logical in 0..dir.size / bs {
+            let Some(block) = self.bmap_lookup(dir, logical) else {
+                continue;
+            };
             let mut page = vec![0u8; block_size];
             self.read_bytes(block, 0, &mut page);
-            dir_walk(&page, |_ino, ftype, name| {
+            dir_walk_at(&page, |at, _ino, ftype, name| {
                 // A name that is not text names nothing we can list; skip it
                 // rather than fail the whole readdir.
                 let Ok(name) = core::str::from_utf8(name) else {
@@ -52,7 +84,7 @@ impl Core {
                     FT_CHRDEV => NodeKind::CharDev,
                     _ => NodeKind::File,
                 };
-                found.push((String::from(name), kind));
+                found.push((logical * bs + at as u64, String::from(name), kind));
                 true
             });
         }

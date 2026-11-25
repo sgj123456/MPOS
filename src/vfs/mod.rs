@@ -1721,6 +1721,26 @@ pub trait Inode: Send + Sync + core::any::Any {
         let _ = self;
         Err(VfsError::NotDir)
     }
+
+    /// The same listing, each entry carrying the **position** a reader resumes
+    /// from after it has consumed that entry - Linux's `d_off`.
+    ///
+    /// The position has to survive a deletion of something the caller has
+    /// already passed, because that is what every recursive delete does: read
+    /// an entry, unlink it, read on. An index into the number of entries left
+    /// does not survive it (the entry that moves into the freed slot is
+    /// skipped), which is why a filesystem that stores entries at stable
+    /// offsets (ext4 puts each record at a byte offset in its directory
+    /// blocks) overrides this with that offset. The default keeps an ordinal,
+    /// and is honest for a filesystem that never renumbers while it is read.
+    fn read_dir_positioned(&self) -> VfsResult<Vec<(u64, String, NodeKind)>> {
+        Ok(self
+            .read_dir()?
+            .into_iter()
+            .enumerate()
+            .map(|(at, (name, kind))| (at as u64, name, kind))
+            .collect())
+    }
 }
 
 /// An inode as `mm`'s *mapped object*: what a frame-backed mapping aliases its

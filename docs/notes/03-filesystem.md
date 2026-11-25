@@ -2290,3 +2290,108 @@ two routes: `vfs::ext4::tests::the_reach_check_follows_the_destinations_parent_c
 (up through `..`) and
 `vfs::ramfs::tests::the_reach_check_works_without_dotdot_entries` (down through
 the entries).
+
+### 3.36 A directory read that deletes as it goes lost every name it skipped, and that is why `rustup` could not unpack — **FIXED** (2026-11-25, item 349)
+
+`rustup` on the guest ended a toolchain install with
+
+```
+error: failed to extract package: IO receiver for '/root/.rustup/tmp/…/
+  rust-std-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/
+  lib/libcore-365456375c1afd0f.rmeta' disconnected MiB … doc/rust/html'
+```
+
+and the same partial tree could not be removed: `rustup toolchain uninstall
+stable-x86_64-unknown-linux-musl` answered `could not remove 'install'
+directory: '/root/.rustup/toolchains/stable-x86_64-unknown-linux-musl':
+Directory not empty (os error 39)`, and a manual `rm -rf` over the tree printed
+**57** `rm: can't remove '…': Directory not empty` lines and no other error.
+A single `rm -v index.html` inside one of those directories worked, so `unlink`
+was not the problem: `rmdir` judged the directory empty, and rm had never been
+told the names that were still there.
+
+**Measured in the guest** (`build/g3-console.log`, the same 4 GiB image, the
+same `rm -rf`):
+
+| directory | result |
+|---|---|
+| 10 empty files | `RC=0`, the directory is gone |
+| **3000** empty files | `rm: can't remove '/root/t2': Directory not empty`, `RC=1`, leftovers `f100`, `f1000`, `f1001`, … |
+
+The boundary is not the directory's size but the number of `getdents` calls it
+takes: one call's worth of names fits in any caller's buffer, and the defect
+only bites when the caller comes back for a second batch.
+
+**The mechanism.** `handle_getdents64` (`src/syscall/linux/fs/file.rs`) read the
+whole listing again on every call and used `file.pos()` as an **ordinal index**
+into it:
+
+```rust
+let entries = file.inode().read_dir()?;
+let start = file.pos() as usize;
+for (idx, (name, kind)) in entries.iter().enumerate().skip(start) { … file.set_pos((idx + 1) as u64) }
+```
+
+`rm -rf` reads one record, unlinks it, then reads on from the position it was
+handed. Unlinking the record the caller just consumed moves every later entry
+one ordinal earlier, so resuming at the old ordinal **skips the entry that moved
+into the freed slot**. The ENOTEMPTY was honest: those names were never
+reported. `handle_getdents` (the legacy door) had the identical shape.
+
+Linux's position is a **cookie that addresses the directory data**, not a count
+of what preceded it: ext4's `d_off` is the byte offset of the next dirent, so
+deleting elsewhere leaves it pointing at a real entry. That is exactly why
+`rm -rf` works there.
+
+**The fix.** The `Inode` trait gains
+
+```rust
+fn read_dir_positioned(&self) -> VfsResult<Vec<(u64, String, NodeKind)>>
+```
+
+whose default keeps the ordinal (documented as correct only for a filesystem
+that never renumbers while it is read), and the two doors that need the
+property override it:
+
+* **ext4** answers the record's byte offset in the directory's logical block
+  stream (`dir_entries_positioned`, walking each block with `dir_walk_at`), the
+  same number Linux's ext4 writes;
+* **RamFs** (`/`, `/tmp`) answers the child's **inode number** and lists the
+  directory sorted by it. A name is that map's order key, but a name is not a
+  number; the inode number comes from one monotonic counter, so a deletion
+  leaves every survivor's cookie where it was and a later creation sorts after
+  the cursor instead of in front of it.
+
+Both getdents handlers now take the positioned listing, skip records whose
+cookie is below the descriptor's position, write the **next** record's cookie as
+`d_off` (`0x7fff_ffff` for the last, Linux's own end marker) and store that
+same number back in the descriptor.
+
+**Pinned** three ways:
+
+* `vfs::ext4::tests::read_dir_positioned_cookies_are_record_offsets_that_survive_a_deletion`
+  — the first two cookies are 0 and 12, the rest ascend, and every survivor's
+  cookie is unchanged after the first name is unlinked;
+* `t-readdir-delete` (default sweep, both machines) — fills a directory with
+  **300** names, walks it with a **512-byte** raw `getdents64` buffer and
+  unlinks each name as it is reported, then requires the directory to be
+  removable; then does the same to a 1200-name directory through
+  `std::fs::remove_dir_all`, the caller rustup uses. On the old kernel the
+  walk reports fewer names and the `rmdir` answers ENOTEMPTY;
+* the guest measurement itself, re-run on the patched kernel: the 3000-file
+  `rm -rf` answers `RC=0` and the directory is gone.
+
+**The remaining gap is named.** `devfs`, `devpts`, `procfs`, `cgroupfs`,
+`sysfs` and the 9p client keep the trait's ordinal default: the first five are
+read-mostly namespaces where a reader cannot unlink what it lists, so the
+ordinal is honest for them today. **9p is not** — a share is a filesystem a
+user's program can delete from, so a delete-during-read there still skips
+entries; making the 9p client report the server's own `d_off` is the work that
+closes it, and it is not done in this commit.
+
+**Gate, 2026-11-25**: stage 1 1380 / 0; x86_64 `pass=358 fail=0`, `mpos-kunit
+47 passed, 0 failed`; aarch64 `pass=352 fail=0`, `mpos-kunit 46 passed, 0
+failed`; exit 0. Clippy within the ratchet (162/168/393/271/3/1), fmt clean.
+The aarch64 arm needed `TMPDIR` pointed somewhere writable in this sandbox:
+QEMU's `snapshot=on` overlay defaults to `/var/tmp`, which is read-only here,
+and the lane QEMU then exits before booting without a serial line at all.

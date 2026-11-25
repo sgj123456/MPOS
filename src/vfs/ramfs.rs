@@ -1702,6 +1702,32 @@ impl Inode for RamDir {
                 .collect())
         })
     }
+
+    /// The position is the child's **inode number**, and the listing is sorted
+    /// by it.
+    ///
+    /// A name is the map's order key here, but a name is not a number and
+    /// `d_off` is one. The inode number is the stable number this mount
+    /// already gives every node, from one monotonic counter: removing an entry
+    /// leaves every survivor's cookie where it was, and a node created later
+    /// sorts after the cursor rather than in front of it - which is exactly
+    /// what a recursive delete reading the directory while it empties needs
+    /// (the trait's note, and the measured `rm -rf` defect in `docs/notes/`
+    /// §3.36).
+    fn read_dir_positioned(&self) -> VfsResult<Vec<(u64, String, NodeKind)>> {
+        let mut listed: Vec<(u64, String, NodeKind)> = critical_section::with(|cs| {
+            let entries = self.entries.borrow(cs).borrow();
+            entries
+                .iter()
+                .map(|(name, node)| {
+                    let meta = node.metadata();
+                    (meta.ino, name.clone(), meta.kind)
+                })
+                .collect()
+        });
+        listed.sort_by_key(|(ino, _, _)| *ino);
+        Ok(listed)
+    }
 }
 
 /// The mount's room as its option string names it: `size=` and `nr_inodes=`, the
@@ -1893,9 +1919,10 @@ impl FileSystem for RamFs {
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::{CHUNK, Chunked, RamFs, Usage};
-    use crate::vfs::{Caller, FileSystem, NodeKind, R_OK, VfsError, X_OK, may_as};
+    use crate::vfs::{Caller, FileSystem, Inode, NodeKind, R_OK, VfsError, X_OK, may_as};
 
     /// The flags are kept, and a caller reads back what it set.
     ///
@@ -2821,5 +2848,58 @@ mod tests {
         let a = dir.lookup("a").unwrap();
         dir.link("a2", &a).unwrap();
         assert_eq!(fs.usage().inodes_used(), 4);
+    }
+
+    /// A directory's position is the child's inode number, and removing one
+    /// name moves no other cookie.
+    ///
+    /// The gate's test programs run on a RamFs root, so this is the filesystem
+    /// an `rm -rf` in the sweep walks: the map's order key is a name, but
+    /// `d_off` is a number, and the inode number is the one a consumer can
+    /// resume at after it unlinked what it was handed (`docs/notes/` §3.36).
+    #[test]
+    fn positioned_cookies_survive_a_neighbours_removal() {
+        let fs = RamFs::new();
+        let dir = fs.root().create("d", NodeKind::Dir, None).unwrap();
+        for name in ["c", "a", "b"] {
+            dir.create(name, NodeKind::File, None).unwrap();
+        }
+        let before = dir.read_dir_positioned().unwrap();
+        assert_eq!(before.len(), 3, "no `.`/`..` names are stored here");
+        assert!(
+            before.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "the listing is ordered by its own cookies: {before:?}"
+        );
+        for (ino, name, kind) in &before {
+            assert_eq!(*kind, NodeKind::File);
+            assert_eq!(dir.lookup(name).unwrap().metadata().ino, *ino);
+        }
+
+        dir.unlink("a").unwrap();
+        let kept: Vec<(u64, alloc::string::String)> = dir
+            .read_dir_positioned()
+            .unwrap()
+            .into_iter()
+            .map(|(ino, name, _)| (ino, name))
+            .collect();
+        let expected: Vec<(u64, alloc::string::String)> = before
+            .iter()
+            .filter(|(_, name, _)| name != "a")
+            .map(|(ino, name, _)| (*ino, name.clone()))
+            .collect();
+        assert_eq!(kept, expected, "a deletion moved a survivor's cookie");
+
+        dir.create("z", NodeKind::File, None).unwrap();
+        let newest = dir
+            .read_dir_positioned()
+            .unwrap()
+            .into_iter()
+            .map(|(ino, _, _)| ino)
+            .max()
+            .unwrap();
+        assert!(
+            newest > kept.last().unwrap().0,
+            "a later name sorts after every cookie already handed out"
+        );
     }
 }

@@ -1,3 +1,31 @@
+**item 349** (2026-11-25). **A directory read that deletes as it goes lost
+every name it skipped, and that is why `rustup` could not unpack - FIXED,
+pinned.** `rustup` answered `failed to extract package: IO receiver for
+'…/rust-std-x86_64-unknown-linux-musl/…/libcore-….rmeta' disconnected`, and its
+`toolchain uninstall` then answered `Directory not empty` on a directory that
+looked empty to `ls`. The cause was the directory descriptor's position: both
+`getdents64` and `getdents` stored an **ordinal index** into a listing that was
+re-read on every call, so a caller that unlinks the entry it was just handed -
+busybox `rm -rf`, Rust's `remove_dir_all`, `find -delete`, `rustup`'s unpacker -
+shifted every later entry one place earlier and the next call resumed past the
+entry that had moved into the skipped slot. Only directories with more entries
+than one `getdents` buffer lost names; ten files were fine, 3000 files answered
+`Directory not empty` and left `f100`, `f1000`, `f1001` behind. Linux's `d_off`
+is a cookie that addresses the directory data (ext4's is the byte offset of the
+next record), which is why an `rm -rf` works there. The file description now
+carries a cookie from a new `Inode::read_dir_positioned` (trait default keeps
+the ordinal, for the read-mostly namespaces); ext4 reports each record's block
+offset and RamFs its child's inode number, which is monotonic and leaves a
+survivor's cookie where it was when a neighbour is removed, so the sweep's
+RamFs root serves it too; both doors write the next record's cookie as `d_off`
+and the last record the measured `0x7fff_ffff`. Pinned by
+`vfs::ext4::tests::read_dir_positioned_cookies_are_record_offsets_that_survive_a_deletion`,
+`t-readdir-delete` (300 files through a 512-byte buffer, unlinking as it walks,
+then 1200 through `remove_dir_all`; default sweep), and a guest rerun of the
+3000-file `rm -rf` (RC 1 before, 0 after). 9p keeps the ordinal - reporting the
+server's own `d_off` is the work that closes it. `docs/notes/03-filesystem.md`
+§3.36.
+
 **item 348** (2026-11-25). **A directory with more than 512 subdirectories
 could not be renamed - FIXED, pinned.** `rustup` answered `Invalid argument` on
 renaming its extracted `rust-docs/share/doc/rust/html` into the toolchain. The

@@ -945,6 +945,18 @@ pub(crate) fn dt_type_of(kind: NodeKind) -> u8 {
     }
 }
 
+/// The `d_off` a listing reports for its **last** entry: `0x7fff_ffff`.
+///
+/// It is the one position no later entry can hold, so the next call on the
+/// same descriptor answers zero records and the loop ends. Measured on Linux
+/// 7.3.4 (`build/scratch/opathmmap/gd2.c`): the last record of a directory
+/// carries `d_off=2147483647` on both doors, whatever the directory's size.
+// Both getdents doors live on the machine build only, so the host lib has no
+// reader for it; the allow is at the site with that reason, like
+// `reclen_of_legacy`'s.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+pub(crate) const DIRENT_LAST_OFF: u64 = 0x7fff_ffff;
+
 /// The `d_reclen` a name occupies: the 19-byte header plus the name and its
 /// NUL, rounded up to the 8-byte alignment the format demands.
 pub(crate) fn reclen_of(name_len: usize) -> usize {
