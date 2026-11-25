@@ -2191,3 +2191,58 @@ tree is inconsistent and the remedy is `fsck`, or not creating the state in
 the first place. The latter is item 342's write ordering and journal: this
 section makes the state *reportable*, and the earlier §8.0.20 entry that called
 `EIO` "the honest answer" is corrected by the measurement above.
+
+### 3.34 Two writers of one block could land in the wrong order, and a dirent came back (2026-11-25, item 347)
+
+A guest's `rm -rf .rustup/` answered `Data consistency error` for four entries,
+and the image says why: each is a dirent whose inode has `Links: 0`, and one is
+not even the kind it was - `toolchains/stable-x86_64-unknown-linux-musl` is
+named by a directory-inode's entry but on disk is a **5324-byte regular file**,
+while `tmp/*_dir/bk` are 4096-byte directories with `Links: 0`. A valid inode
+(mode, size, times, extent all present) whose count is zero is the state
+`unlink` writes for a **file**; a directory's count is never written to zero by
+any door here. The only way a name can stand over such an inode is **inode
+number reuse**: the name's inode was freed, its number handed to a later file,
+and the name was never removed.
+
+**The race, and why write-through did not close it.** `update_block` edited the
+cache page under a borrow, copied it out, released the cache, and wrote the copy
+to the device. Two tasks updating the **same block** (the same directory block
+under a parallel `rustup`) each copied the page with their own edit; the device
+transfers finish in **scheduling order**, not edit order, so the **older** copy
+can land last and put back a dirent the newer writer removed. The inode behind
+that resurrected name had by then been unlinked, its number reused by the next
+create, and - if that one was also unlinked - read back as `Links: 0`. A `fill`
+racing a write has the mirror-image effect: it loads the old disk bytes into the
+cache over the fresh edit. The comment that used to sit in `update_block` called
+the window one "two writers of the same block were racing across anyway"; for a
+directory block it is not benign, it is a resurrected name.
+
+**The fix.** The cache already had a claim word for a transfer in flight
+(`loading`, the buffer lock a second asker of a block parks on). A write now
+takes that same claim for the whole read-modify-write: `begin_write(at, me)`
+marks the slot before the edit, the edit and copy-out run under it, the device
+call runs with the slot still claimed, and `end_write(at)` clears it and wakes
+the slot's waiters. Consequences, all of them the point:
+
+- a **second writer** of the block cannot edit or copy until the first's bytes
+  are on the device, so copies reach it in edit order;
+- a **reader** that would fill the block parks in `ensure_block`'s existing
+  `loading` check instead of loading the old bytes over the edit;
+- eviction cannot drop a claimed slot (`victim` skips it), so the edit's page
+  stays the one the device write describes.
+
+Claims are tracked as a list of `(slot, owner)`, not one pair: two tasks may be
+writing two **different** blocks at once, and the give-back a dead owner needs
+(`forget_abandoned`) is per claim. The claim is released on every path,
+including the one where the caller's edit declines to modify the block.
+
+**Pinned** by `vfs::ext4::cache::tests::a_write_claim_locks_the_block_until_it_ends`:
+a claimed block is not a hit, a second `begin_write` is refused, and the slot's
+waiter is handed back by the end. The ext4 suite (131 tests) is green with the
+claim in the write path.
+
+**What this does not do, named.** It does not repair a tree that already has
+such names - those are damage and `e2fsck` is the remedy (it removed the four
+entries on this image). What it removes is the *source*: a parallel workload can
+no longer resurrect a name it removed.

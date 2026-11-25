@@ -1,3 +1,21 @@
+**item 347** (2026-11-25). **Two writers of one directory block could land in
+the wrong order and resurrect a dirent - FIXED, pinned.** `rm -rf .rustup/`
+answered `Data consistency error` for four names; the image shows dirents whose
+inodes have `Links: 0`, one of them a regular file where a toolchain directory
+had been - a name over a freed and **reused** inode. `update_block` edited the
+cache page, copied it out, released the cache and wrote it; two tasks updating
+the same block (a parallel `rustup` in one temp directory) finish their device
+transfers in scheduling order, so the **older** copy could land last and put
+back the name the newer writer removed. The cache's `loading` claim - the buffer
+lock a second asker of a block already parks on - now covers the whole
+read-modify-write: `begin_write`/`end_write` around the edit and the device
+call, tracked per (slot, owner) so two different blocks can still be written at
+once, and released on every path including a declined edit. A concurrent fill
+or writer of that block waits instead of loading or copying stale bytes. Pinned
+by `a_write_claim_locks_the_block_until_it_ends`; ext4 131 host tests green.
+Existing damaged names still need `e2fsck` (it removed these four); what this
+removes is their source. `docs/notes/03-filesystem.md` §3.34.
+
 **item 346** (2026-11-24). **A dirent naming a deleted inode is `EUCLEAN` on
 Linux, and this kernel answered `EIO` while `stat` hid the state - FIXED,
 pinned.** The guest's `stat` reported `Links: 1` for `.rustup/tmp/…/bk/>&` and
