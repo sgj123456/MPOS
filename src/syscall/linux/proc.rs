@@ -417,10 +417,35 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
         }
     }
     let mut regs = [0u64; crate::hal::ABI_REG_COUNT];
+    // This call's own return-address slot, guarded across the steps below: the
+    // crash's slot is zero and a `call` pushes a constant, so whatever zeroes it
+    // runs after this frame was entered. A change names the step that wrote it,
+    // which is a finer reading than the `#PF` can give (`docs/notes/` §8.0.20).
+    #[cfg(target_arch = "x86_64")]
+    let (ra_slot, ra_before) = {
+        let rbp: usize;
+        // SAFETY: a register read; the target builds with frame pointers.
+        unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp) };
+        let slot = rbp + 8;
+        (slot, unsafe { *(slot as *const usize) })
+    };
+    #[cfg(target_arch = "x86_64")]
+    let ra_changed = |phase: &str| {
+        let now = unsafe { *(ra_slot as *const usize) };
+        if now != ra_before {
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: deliver_at_trap ra slot {ra_slot:#x} changed at {phase}: \
+                 {ra_before:#x} -> {now:#x}\n"
+            ));
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let ra_changed = |_phase: &str| {};
     // SAFETY: the caller hands the machine's own trap frame for this task.
     if !unsafe { crate::hal::capture_trap_regs(frame, crate::sched::current_tls(), &mut regs) } {
         return false;
     }
+    ra_changed("after capture");
     // The interrupted *program's* stack pointer, which is a trap-frame read and
     // not `hal::user_sp` - that one reads the gate's frame, and on a machine
     // whose trap entry pushes its own block the two objects do not line up.
@@ -434,6 +459,7 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     let Some((sig, info)) = crate::sched::take_deliverable_siginfo() else {
         return false;
     };
+    ra_changed("after take_deliverable_siginfo");
     let action = crate::sched::current_disposition(sig);
     // Which signal arrived here, on which task, and where the program was: a
     // trap-door delivery is the door a *fault* takes, and the answer this kernel
@@ -474,6 +500,7 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     // `interrupted_sp` was read and recorded with the capture above, before the
     // pending check could return - the buffer is the report's question either
     // way, and a second read of the frame here would be a second answer.
+    ra_changed("before build_frame_at");
     if !build_frame_at(
         frame,
         &regs,
@@ -486,6 +513,7 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     ) {
         crate::sched::die_of_fatal_signal(sig);
     }
+    ra_changed("after build_frame_at");
     true
 }
 
