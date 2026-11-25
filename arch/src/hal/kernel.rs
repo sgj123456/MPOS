@@ -576,6 +576,19 @@ fn registered() -> &'static dyn Kernel {
     unsafe { (*core::ptr::addr_of!(REGISTERED)).expect("no kernel services registered") }
 }
 
+/// The registered table's `(data, vtable)` words, for a fault report.
+///
+/// The table is the one place this machine turns a kernel method into a call
+/// through memory; a zeroed entry in the vtable (it lives in the writable image,
+/// not read-only) is a call to address zero that no `.got` scan would see. The
+/// report prints these and the entries the timer path uses, so a crash either
+/// names the slot or excludes the table (`docs/notes/` §8.0.20).
+pub fn registered_words() -> (usize, usize) {
+    let table: *const dyn Kernel = registered();
+    // SAFETY: a trait object is exactly these two words, and this is only read.
+    unsafe { core::mem::transmute::<*const dyn Kernel, (usize, usize)>(table) }
+}
+
 // ---------------------------------------------------------------------------
 // The forwards. Everything in the machine layer calls these; they are one-line
 // dispatches onto the registered kernel, so a handler never names `sched`.

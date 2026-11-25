@@ -233,7 +233,12 @@ It printed nothing on the next crash either, and the walk's frame 0 was
 `rbp - rsp = 0x210` again - the frame is intact, so the zero is the **call
 target**: the linker now names `.got` (`__got_start`/`__got_end`) and the report
 scans it for zero entries, printing each by address, so the next crash names the
-corrupted slot or excludes the table. Still open: the audit of `rseq::tick`'s
+corrupted slot or excludes the table. That scan came back **`0 zero entries of
+1226`**: the GOT is excluded, and the registers (`r13` = `&TABLE`, `r12` =
+`TABLE_DEPTH`'s address) place the fault inside `with_table`'s critical section.
+The report now also dereferences those two words and prints the service table's
+(data, vtable) and the vtable entries the timer path calls, for the same
+name-it-or-exclude-it answer. Still open: the audit of `rseq::tick`'s
 `read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's

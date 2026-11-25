@@ -1354,6 +1354,27 @@ scans it, printing
 so the next crash either names the corrupted slot by address or excludes the
 table for good.
 
+**The scan came back clean: `0 zero entries of 1226` - the GOT is not it.** The
+same crash's registers name the code instead: `r13` is `sched::runtime::TABLE`
+and `r12` is `TABLE_DEPTH`'s address, so the fault is inside
+`with_table`'s critical section (the tail-called `preempt` ->
+`preempt_now` -> `check_itimer` -> `with_table` chain), with `rbp - rsp = 0x210`
+again and `frame 0`'s "ret" landing in `rust_timer`'s own tail-jump epilogue -
+not a return address. A clean GOT therefore moves the question to the **other**
+call-through-memory: a function slot in kernel data (the service table's vtable
+lives in the writable image, not the read-only section), or a slot one of the
+two data pointers names. The report now also prints
+
+```
+  r12 … -> …
+  r13 … -> …
+  table data … vtable …
+  vtable entry 0x… = 0
+```
+
+for the words it holds and the entries the timer path calls, so the next crash
+either names the zeroed slot or excludes that table too.
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean
