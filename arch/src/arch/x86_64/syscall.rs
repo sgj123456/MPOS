@@ -417,6 +417,19 @@ impl crate::hal::Gate for crate::hal::Current {
             // second one.
             return false;
         }
+        // The return-address slot of this call, read before any store. The
+        // crash this guards has that slot zero at the fault: a `call` pushes a
+        // constant, so a zero there was written while the callee ran, and the
+        // callee's own `ret` then fetches at 0. The value is re-read before the
+        // answer, so a scribble names this frame instead of a later one
+        // (`docs/notes/` §8.0.20).
+        let ra_slot = {
+            let rbp: usize;
+            // SAFETY: a register read; the target builds with frame pointers.
+            unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp) };
+            rbp + 8
+        };
+        let ra_before = unsafe { *(ra_slot as *const usize) };
         // SAFETY: the caller's contract - the pointer is the block
         // `timer_stub` built on the interrupted task's own kernel stack.
         let trap = unsafe { &*(frame as *const super::idt::TrapRegs) };
@@ -453,6 +466,14 @@ impl crate::hal::Gate for crate::hal::Current {
         out[SS] = trap.ss as u64;
         out[FS_BASE] = tls as u64;
         let _ = (code, data);
+        // The same slot, read again: a change is the crash's shape, caught in
+        // the frame that owns it instead of at the fetch that follows.
+        let ra_after = unsafe { *(ra_slot as *const usize) };
+        if ra_after != ra_before {
+            crate::hal::kernel::kprintln!(
+                "mpos: capture_trap_regs: ra slot {ra_slot:#x} changed {ra_before:#x} -> {ra_after:#x}"
+            );
+        }
         true
     }
 

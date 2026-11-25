@@ -238,7 +238,12 @@ corrupted slot or excludes the table. That scan came back **`0 zero entries of
 `TABLE_DEPTH`'s address) place the fault inside `with_table`'s critical section.
 The report now also dereferences those two words and prints the service table's
 (data, vtable) and the vtable entries the timer path calls, for the same
-name-it-or-exclude-it answer. Still open: the audit of `rseq::tick`'s
+name-it-or-exclude-it answer. Both tables came back clean (0 zero GOT entries,
+no zero vtable entry, and the two data words are a borrow flag and a depth
+counter - 0 is their normal value). What is left is the **return address a call
+pushed** being 0, which a call cannot push: `capture_trap_regs` now reads its
+own return-address slot before and after its stores and prints a change, naming
+the frame the scribble happened in. Still open: the audit of `rseq::tick`'s
 `read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
