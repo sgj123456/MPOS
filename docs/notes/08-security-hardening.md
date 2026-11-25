@@ -1287,6 +1287,42 @@ The x86_64 arm's wall clock was **52.88 s** against the previous build's
 **102.27 s** against **91.53 s** (+11.7%) in the same run, so the host was also
 busier and only the x86_64 half of that gap is the flag's.
 
+**The first frame-chain crash named the function and the word** (same day,
+task 12):
+
+```
+  ret slot [0xffff800072051ce8] = 0x0
+  frame 0: rbp 0xffff800072051f00 ret 0xffffffff80245076
+  frame 1: rbp 0xffff800072051f50 ret 0xffffffff80244c02
+  frame 2: rbp 0xffff800072051f60 ret 0x0
+```
+
+`0x80245076` is the instruction after `call *0xf8(%rax)` in `rust_timer` - the
+service-table call to **`deliver_at_trap`** - and `0x80244c02` is after
+`call rust_timer` in `timer_stub`. `frame 2` is the stub's register block, not a
+frame: `[rbp + 8]` there is the saved `r14`, which is why its `ret` is zero.
+
+Read against the frame itself: `rbp = …1f00` and `rsp = …1cf0` differ by
+**0x218**, exactly `deliver_at_trap`'s prologue (`sub rsp, 0x1e8` plus five
+saved registers) - i.e. the interrupted function had `rsp` at the **bottom of
+its own frame** when it executed a `ret`, so the slot it popped
+(`rsp - 8` = `…1ce8`) is one nothing ever wrote, and it read zero. The frame
+pointer and the return address it names are intact: **it is the saved `rsp`
+that is wrong, not the saved `rip`** - which is why the phase-1 probe (RIP only)
+stayed silent.
+
+So the timer stub now stashes `[rbp + 144]` (the CPU frame's `rsp`) in `rbx`, a
+second callee-saved register, and compares it after both calls the same way:
+
+```
+mpos: timer frame rsp changed in phase N: was … now … (task …)
+```
+
+A phase line here says a scheduler/debug-door call rewrote the stack pointer the
+interrupted function will resume with; two matching words with the same crash
+would put the fault inside `deliver_at_trap`'s own code rather than in the frame
+it was given.
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean

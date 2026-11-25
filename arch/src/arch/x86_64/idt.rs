@@ -337,6 +337,13 @@ core::arch::global_asm!(
     // Whichever leaves the frame's `rip` changed names the phase a ring-0
     // `#PF at 0` came from (`docs/notes/` §8.0.20).
     "    mov  r15, [rbp + 120]",
+    // And the SP the frame will restore, for the same reason: a resumed frame
+    // that says `rsp` is the bottom of the interrupted function's own frame
+    // makes its `ret` pop a never-written (zero) slot while `rip` is untouched
+    // - which is exactly what the #PF report's frame chain showed
+    // (`docs/notes/` §8.0.20). `rbx` is callee-saved like `r15`, and the
+    // program's own value is in the block.
+    "    mov  rbx, [rbp + 144]",
     // The ring the trap came from, read from the CS the CPU pushed - at a fixed
     // offset from the base, because 15 pushes sit between it and rbp. `and
     // ecx, 3` answers 0 for a kernel CS and 3 for a user one, so the same value
@@ -371,6 +378,18 @@ core::arch::global_asm!(
     "    call {frame_changed}",
     "7:",
     "    mov  rsp, rbp",
+    // And the stack pointer the frame will restore: unchanged by the same call,
+    // or the interrupted function resumes at the bottom of its own frame.
+    "    mov  rax, [rbp + 144]",
+    "    cmp  rbx, rax",
+    "    je   9f",
+    "    mov  rdi, rbx",
+    "    mov  rsi, rax",
+    "    mov  edx, 1",
+    "    and  rsp, -16",
+    "    call {frame_rsp_changed}",
+    "9:",
+    "    mov  rsp, rbp",
     // The debug-register reload is the second caller that could leave the frame
     // changed; it must not, and the same comparison says whether it did.
     "    and  rsp, -16",
@@ -385,6 +404,16 @@ core::arch::global_asm!(
     "    and  rsp, -16",
     "    call {frame_changed}",
     "8:",
+    "    mov  rsp, rbp",
+    "    mov  rax, [rbp + 144]",
+    "    cmp  rbx, rax",
+    "    je   10f",
+    "    mov  rdi, rbx",
+    "    mov  rsi, rax",
+    "    mov  edx, 2",
+    "    and  rsp, -16",
+    "    call {frame_rsp_changed}",
+    "10:",
     "    mov  rsp, rbp",
     // Pop the block back. `rbp` is restored fifth, which is the last moment the
     // base is needed - after it the stack pointer walks up through the rest on
@@ -411,6 +440,7 @@ core::arch::global_asm!(
     rust_timer = sym rust_timer,
     enter_user = sym rust_enter_user,
     frame_changed = sym frame_changed,
+    frame_rsp_changed = sym frame_rsp_changed,
 );
 
 unsafe extern "C" {
@@ -429,6 +459,22 @@ extern "C" fn frame_changed(was: usize, now: usize, phase: u32) {
     crate::hal::kernel::force_serial();
     crate::hal::kernel::kprintln!(
         "mpos: timer frame rip changed in phase {phase}: was {was:#x} now {now:#x} (task {})",
+        crate::hal::kernel::current()
+    );
+}
+
+/// The tick's saved stack pointer no longer says where the tick interrupted.
+///
+/// The twin of [`frame_changed`] for the other word that decides how the
+/// interrupted function resumes. A frame whose `rsp` has moved to the bottom of
+/// that function's own frame makes its `ret` pop a slot nothing ever wrote - a
+/// zero - while its `rip` is still correct, which is the crash's frame chain
+/// (`docs/notes/` §8.0.20). Phase `1` is `rust_timer`, `2` is
+/// `rust_enter_user`.
+extern "C" fn frame_rsp_changed(was: usize, now: usize, phase: u32) {
+    crate::hal::kernel::force_serial();
+    crate::hal::kernel::kprintln!(
+        "mpos: timer frame rsp changed in phase {phase}: was {was:#x} now {now:#x} (task {})",
         crate::hal::kernel::current()
     );
 }
