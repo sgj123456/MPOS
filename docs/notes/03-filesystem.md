@@ -2395,3 +2395,54 @@ failed`; exit 0. Clippy within the ratchet (162/168/393/271/3/1), fmt clean.
 The aarch64 arm needed `TMPDIR` pointed somewhere writable in this sandbox:
 QEMU's `snapshot=on` overlay defaults to `/var/tmp`, which is read-only here,
 and the lane QEMU then exits before booting without a serial line at all.
+
+## §3.38 A write-back block cache measured 2.6-5x, then was reverted on a power-loss probe (item 351)
+
+**What was built.** `src/vfs/ext4/cache.rs` held edited blocks in the cache
+until a watermark (`DIRTY_WATERMARK = 256`, one MiB), with `take_dirty` /
+`end_flush` handing the bytes to the device outside every borrow, `victim` and
+`begin_run` skipping a dirty way instead of reusing it, and `Inode::sync` +
+`sync(2)`/`syncfs(2)` flushing (the write-through kernel's `SYNC` arm was a
+literal `0`). The point was measured first: a create cost seven device writes
+and 28.1 KiB (`query-blockstats`, 1000 empty files: `wr_operations +7022`,
+`wr_bytes +28764112`), a 4 KiB block write about six writes and 24.6 KiB, at
+approximately 0.39 ms per device write under TCG.
+
+**What it bought, on the x86_64 guest (whole seconds).**
+
+| operation | write-through | write-back |
+|---|---|---|
+| create 1000 / 2000 / 4000 empty files | 1 / 4 / 11 | 1 / 1 / 5 |
+| `rm -rf` 1000 / 2000 / 4000 | 2 / 3 / 6 | 0 / 1 / 2 |
+| `dd` 20 MB (+ `sync`) | 5 | 1-2 |
+| untar 2000 files | 9 | 5 |
+| `rm -rf` that tree | 3 | 0-1 |
+
+**Why it was reverted** (`66cb1a1` landed, `5189d75` reverted it): after the
+benchmark above, quitting QEMU without a final `sync` left the next boot unable
+to log in, and `/etc/shadow` read as NUL bytes. The inode was **intact**
+(`stat <379>` byte-identical to the pristine image, extent `(0):311982`), and
+`testb 311982` said the block was still marked in use, but the block's bytes
+were zeros. `e2fsck -fn` then named a duplicate claim: inode 379 and inode
+13099 - the bench's own 20 MB file - both claim block 311982. The group 9
+bitmap tells the rest: 8132 bits cleared, 18 set, while the group descriptor
+only counted 6820 frees (a drift of 1312), against a pristine group that had 18
+free blocks. So the allocator was handed a bitmap in which a used block read as
+free - a page of the bitmap that no longer agreed with the device - and
+`alloc_block`'s "a freshly allocated block reads as zeros" then wrote zeros over
+another file's record.
+
+**Hypothesis, not yet proven.** The dirty-skip has a hole: a fill or a run that
+was decided before a slot became dirty can still land its bytes on top of an
+edit (the descriptor's rolled-back count is the same shape), and the bitmap page
+then serves a stale bit. The asymmetry is measurable: a `fill` over a dirty slot
+would restore `loading` bytes, and `victim`'s skip only guards the choice, not
+the scatter.
+
+**What was not tested and must be before a re-land.** The write-through kernel
+survived the same benchmark script, but its image had 1.1 GiB free, so allocation
+never reached a nearly-full group; the two kernels have not both been run into
+the same scarce-block pressure. A host pin that reproduces the divergence is the
+missing evidence: dirty a slot, then run a multi-block `read_bytes` spanning it,
+and assert the edit survives the run - plus a guest rerun of the benchmark on a
+fresh image whose free space is the same 392 MiB the user's image has.

@@ -1,3 +1,19 @@
+**item 351** (2026-11-25). **An ext4 write-back block cache measured 2.6-5x
+and was reverted: a power-loss probe found a used block handed out twice -
+GAP, reverted as `5189d75`.** Six to seven device writes per create were the
+cost (`query-blockstats`: ≈7 writes and 28.1 KiB per empty file), and holding
+edited blocks in the cache (watermark 256) cut the guest's create 4000 from 11 s
+to 4-5 s, `rm -rf` 4000 from 6 s to 2 s, and a 20 MB `dd` from 5 s to 1-2 s.
+But after the benchmark, a QEMU quit without a final `sync` left `/etc/shadow`
+as NUL bytes: `e2fsck` found inode 379 and the bench's 20 MB file both claiming
+block 311982 (the inode itself was intact, the bitmap still said in use), and
+the group's bitmap had 8132 bits cleared against a descriptor that counted only
+6820 frees - a bitmap page in the cache that no longer agreed with the device.
+The allocator then zeroed the block it handed out. The hypotheses (a fill or a
+run scattering over a dirty slot, so a rolled-back count and a stale bit travel
+together) and the pins still owed are in `docs/notes/03-filesystem.md` §3.38.
+The correctness fix for the original `rustup` failure, `6d66285` §3.36, stands.
+
 **item 349** (2026-11-25). **A directory read that deletes as it goes lost
 every name it skipped, and that is why `rustup` could not unpack - FIXED,
 pinned.** `rustup` answered `failed to extract package: IO receiver for
