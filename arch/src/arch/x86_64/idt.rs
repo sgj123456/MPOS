@@ -1134,6 +1134,27 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         "  got {got_start:#x}..{got_end:#x}: {zeros} zero entr{} of {slots}",
         if zeros == 1 { "y" } else { "ies" }
     );
+    // The two kernel-data pointers the fault was holding, dereferenced: an
+    // indirect call or jump through a **slot** shows its zero here even when
+    // `.got` is clean (r12/r13 named `TABLE_DEPTH` and `TABLE` in the last
+    // crash, i.e. the fault was inside `with_table`'s critical section).
+    for (name, at) in [("r12", r.r12), ("r13", r.r13)] {
+        if at >= 0xffff_8000_0000_0000 {
+            let value = unsafe { *(at as *const u64) };
+            crate::hal::kernel::kprintln!("  {name} {at:#x} -> {value:#x}");
+        }
+    }
+    // The kernel service table, the other call-through-memory the timer path
+    // uses. Its vtable lives in the writable image, so a zeroed entry would be
+    // a call to 0 that the GOT scan above cannot see.
+    let (data, vtable) = crate::hal::kernel::registered_words();
+    crate::hal::kernel::kprintln!("  table data {data:#x} vtable {vtable:#x}");
+    for offset in [0xe0usize, 0xe8, 0xf0, 0xf8, 0x130] {
+        let entry = unsafe { *((vtable + offset) as *const u64) };
+        if entry == 0 {
+            crate::hal::kernel::kprintln!("  vtable entry {offset:#x} = 0");
+        }
+    }
     let top = rsp as *const usize;
     crate::hal::kernel::kprintln!(
         "  stack from rsp {rsp:#x} (task {}):",
