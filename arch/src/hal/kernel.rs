@@ -364,6 +364,22 @@ pub trait Kernel: Sync {
     #[cfg(mpos_signal_frame)]
     fn deliver_at_trap(&self, frame: *mut ()) -> bool;
 
+    /// The register-file buffer of the most recent trap-time delivery, as
+    /// `(start, words, interrupted_sp)`, or `None` before the first one.
+    ///
+    /// A diagnostic for the ring-0 `#PF` report: the delivery captures
+    /// `ABI_REG_COUNT` words into a kernel-stack local before it even asks
+    /// whether a signal is pending, and a kernel jump to zero has twice been
+    /// found at the same stack depth as that frame. With the range, the report
+    /// can say whether the fault's own `rsp` is the buffer rather than guessing
+    /// from a depth every frame shares (`docs/notes/` §8.0.20).
+    ///
+    /// The default is `None`, for a build whose machine has no trap door to
+    /// record.
+    fn trap_delivery(&self) -> Option<(usize, usize, usize)> {
+        None
+    }
+
     /// The machine took a single-step trap for the running task: turn it into
     /// the tracer's stop when one is tracing, and answer whether it did.
     ///
@@ -727,6 +743,12 @@ pub fn fault_stop(frame: *mut (), sig: u8) -> bool {
 #[inline]
 pub fn deliver_at_trap(frame: *mut ()) -> bool {
     registered().deliver_at_trap(frame)
+}
+
+/// The last trap delivery's register buffer. See [`Kernel::trap_delivery`].
+#[inline]
+pub fn trap_delivery() -> Option<(usize, usize, usize)> {
+    registered().trap_delivery()
 }
 
 /// The device-not-available trap. See [`Kernel::device_not_available`].

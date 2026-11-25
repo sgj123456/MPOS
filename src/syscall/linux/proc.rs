@@ -421,6 +421,16 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     if !unsafe { crate::hal::capture_trap_regs(frame, crate::sched::current_tls(), &mut regs) } {
         return false;
     }
+    // The interrupted *program's* stack pointer, which is a trap-frame read and
+    // not `hal::user_sp` - that one reads the gate's frame, and on a machine
+    // whose trap entry pushes its own block the two objects do not line up.
+    let interrupted_sp = unsafe { crate::hal::trap_sp(frame) } as usize;
+    // Recorded before the pending check below: the buffer is on the stack for
+    // every ring-3 tick, signal or not, and a kernel jump to zero has twice been
+    // found at this frame's depth. The ring-0 `#PF` report reads the range back
+    // and says whether the fault's own `rsp` is inside it (`docs/notes/`
+    // §8.0.20).
+    crate::sched::delivery::note(regs.as_ptr() as usize, regs.len(), interrupted_sp);
     let Some((sig, info)) = crate::sched::take_deliverable_siginfo() else {
         return false;
     };
@@ -461,13 +471,9 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
             }
         }
     }
-    // `interrupted_sp` comes from the captured file rather than from a second
-    // read of the frame: the two doors capture in different ways, and the file
-    // is what both of them have.
-    // The interrupted *program's* stack pointer, which is a trap-frame read and
-    // not `hal::user_sp` - that one reads the gate's frame, and on a machine
-    // whose trap entry pushes its own block the two objects do not line up.
-    let interrupted_sp = unsafe { crate::hal::trap_sp(frame) } as usize;
+    // `interrupted_sp` was read and recorded with the capture above, before the
+    // pending check could return - the buffer is the report's question either
+    // way, and a second read of the frame here would be a second answer.
     if !build_frame_at(
         frame,
         &regs,

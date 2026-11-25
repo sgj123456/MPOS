@@ -186,16 +186,18 @@ memory still resolve. Counterfactual, same image and same boot script: before,
 kernel-`#PF` report now prints the fault's register file, the stack depth read
 back from `TSS.RSP0` (`gdt::kernel_stack_top()`) and 64 raw stack words.
 **The jump to zero itself is still unexplained**: 784 bytes into a 32 KiB stack,
-a `ret` that popped a zero out of a 216-byte zeroed area, with the switch-resume
-contract (written, tried, not kept - it published `base..top` per dispatch and
-did not fire) excluded; next instruments are a frame-pointer diagnostic build and
-an audit of `rseq::tick`'s `read_user` in interrupt context. Two further readings
-came out of the same acceptance run: `rm -rf` answering `I/O error` for an
-`unlink` is the **honest** refusal of a directory entry naming a zero-link inode
-(`VfsError::Corrupt` -> `EIO`), which a killed install leaves behind because this
-filesystem has no journal - a journal, or an install path that orders its writes,
-is the missing piece; and a `stat` answering `Bad address` (`EFAULT`) for a path
-on the caller's own stack is **unexplained and named**.
+with the switch-resume contract (written, tried, not kept - it published
+`base..top` per dispatch and did not fire) excluded. A second crash on
+2026-11-25 sharpened it: `rsi = 27 = ABI_REG_COUNT`, `rax`/`rdx` bracketing a
+27-word stack array and `rbp = 0` - the register shape of `capture_trap_regs`,
+the object the earlier paint named (216 bytes) at the same frame depth. The
+report now prints the last trap delivery's buffer range and says whether the
+fault's `rsp` is **inside** it, so the next crash answers "is that buffer the
+subject" by address rather than by depth. Still open: a frame-pointer diagnostic
+build and an audit of `rseq::tick`'s `read_user` in interrupt context. The
+`rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
+`EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
+masking); the `stat` `Bad address` remains unexplained and named.
 `docs/notes/08-security-hardening.md` §8.0.20.
 
 **item 339** (2026-11-22). **A connecting socket reported itself readable, and a

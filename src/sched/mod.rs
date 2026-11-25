@@ -37,6 +37,8 @@ pub mod userfault;
 /// match are integers and strings.
 pub mod wchan;
 
+pub(crate) mod delivery;
+
 #[cfg(target_os = "none")]
 mod runtime;
 
