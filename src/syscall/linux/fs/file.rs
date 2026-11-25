@@ -5822,12 +5822,18 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if file.is_path_only() {
         return err::EBADF;
     }
-    let entries = match file.inode().read_dir() {
+    // The listing carries each entry's own position, not its ordinal: a
+    // caller that unlinks the entry it was just handed (every recursive
+    // delete does) must not have the entry that moves into the freed slot
+    // skipped. The trait's note has the argument; ext4 uses the record's
+    // byte offset, Linux's own `d_off`.
+    let entries = match file.inode().read_dir_positioned() {
         Ok(e) => e,
         Err(e) => return err_of(e),
     };
-    let start = file.pos() as usize;
-    if start >= entries.len() {
+    let start = file.pos();
+    let first = entries.partition_point(|(at, _, _)| *at < start);
+    if first >= entries.len() {
         return 0;
     }
 
@@ -5836,7 +5842,7 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // The `d_reclen` rounding and the `DT_*` numbering are the format's
     // contract, spelled in `abi` and pinned there by host tests.
     let mut offset = 0usize;
-    for (idx, (name, kind)) in entries.iter().enumerate().skip(start) {
+    for (idx, (_at, name, kind)) in entries.iter().enumerate().skip(first) {
         let reclen = abi::reclen_of(name.len());
         if offset + reclen > buf_len {
             if offset == 0 {
@@ -5845,10 +5851,18 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             break;
         }
         let d_type = abi::dt_type_of(*kind);
+        // The position this record hands back is the **next** entry's, and the
+        // last record hands back the one value that ends the walk - so the
+        // descriptor's cursor always names a place in the directory, never
+        // "somewhere between two records".
+        let next = entries
+            .get(idx + 1)
+            .map(|(at, _, _)| *at)
+            .unwrap_or(abi::DIRENT_LAST_OFF);
         unsafe {
             let base = (buf + offset) as *mut u8;
             (base as *mut u64).write_unaligned(idx as u64 + 1);
-            ((base.add(8)) as *mut u64).write_unaligned((idx + 1) as u64);
+            ((base.add(8)) as *mut u64).write_unaligned(next);
             ((base.add(16)) as *mut u16).write_unaligned(reclen as u16);
             base.add(18).write_unaligned(d_type);
             let name_bytes = name.as_bytes();
@@ -5856,7 +5870,7 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             base.add(19 + name_bytes.len()).write_unaligned(0);
         }
         offset += reclen;
-        file.set_pos((idx + 1) as u64);
+        file.set_pos(next);
     }
     offset as isize
 }
@@ -5916,12 +5930,17 @@ pub fn handle_getdents(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if file.is_path_only() {
         return err::EBADF;
     }
-    let entries = match file.inode().read_dir() {
+    // The same positioned walk as the 64-bit twin, and for the same reason:
+    // this door is what `ls`, `rm` and `find` on a musl system actually call
+    // through `readdir`, and an ordinal position drops entries the caller
+    // deletes as it goes.
+    let entries = match file.inode().read_dir_positioned() {
         Ok(e) => e,
         Err(e) => return err_of(e),
     };
-    let start = file.pos() as usize;
-    if start >= entries.len() {
+    let start = file.pos();
+    let first = entries.partition_point(|(at, _, _)| *at < start);
+    if first >= entries.len() {
         return 0;
     }
     // Linux's legacy record: u64 d_ino, u64 d_off, u16 d_reclen, then the name
@@ -5929,7 +5948,7 @@ pub fn handle_getdents(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // record added - so a caller that reads this buffer as `struct dirent64`
     // reads its name starting one byte late.
     let mut offset = 0usize;
-    for (idx, (name, _kind)) in entries.iter().enumerate().skip(start) {
+    for (idx, (_at, name, _kind)) in entries.iter().enumerate().skip(first) {
         let reclen = abi::reclen_of_legacy(name.len());
         if offset + reclen > buf_len {
             if offset == 0 {
@@ -5937,17 +5956,21 @@ pub fn handle_getdents(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             }
             break;
         }
+        let next = entries
+            .get(idx + 1)
+            .map(|(at, _, _)| *at)
+            .unwrap_or(abi::DIRENT_LAST_OFF);
         unsafe {
             let base = (buf + offset) as *mut u8;
             (base as *mut u64).write_unaligned(idx as u64 + 1);
-            ((base.add(8)) as *mut u64).write_unaligned((idx + 1) as u64);
+            ((base.add(8)) as *mut u64).write_unaligned(next);
             ((base.add(16)) as *mut u16).write_unaligned(reclen as u16);
             let name_bytes = name.as_bytes();
             core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), base.add(18), name_bytes.len());
             base.add(18 + name_bytes.len()).write_unaligned(0);
         }
         offset += reclen;
-        file.set_pos((idx + 1) as u64);
+        file.set_pos(next);
     }
     offset as isize
 }

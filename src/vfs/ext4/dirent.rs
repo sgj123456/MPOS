@@ -46,12 +46,25 @@ pub(crate) fn entry_name(page: &[u8], at: usize, rec: usize) -> &[u8] {
 /// Walk the entries of one directory block. Zero-inode slots are holes and
 /// are skipped; `visit` returning false stops the walk.
 pub(crate) fn dir_walk(page: &[u8], mut visit: impl FnMut(u32, u8, &[u8]) -> bool) {
+    dir_walk_at(page, |_at, ino, ftype, name| visit(ino, ftype, name));
+}
+
+/// The same walk, handing `visit` the **byte offset** the record begins at
+/// as well.
+///
+/// That offset is the cookie a directory position has to be: an entry that
+/// survives a deletion elsewhere in the directory keeps its offset, while its
+/// *ordinal* moves down by one. `getdents`'s `d_off` is a position a caller
+/// resumes from after unlinking what it was just handed - `rm -rf`,
+/// `remove_dir_all`, `find -delete` - so the cookie has to address the data,
+/// not a count of what came before it.
+pub(crate) fn dir_walk_at(page: &[u8], mut visit: impl FnMut(usize, u32, u8, &[u8]) -> bool) {
     let mut at = 0;
     while let Some(rec) = entry_rec(page, at, page.len()) {
         let ino = le32(page, at);
         if ino != 0 {
             let name = entry_name(page, at, rec);
-            if !visit(ino, page[at + 7], name) {
+            if !visit(at, ino, page[at + 7], name) {
                 return;
             }
         }

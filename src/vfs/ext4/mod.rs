@@ -80,9 +80,11 @@ mod super_block;
 mod util;
 
 pub(crate) use self::cache::Cache;
+#[cfg(test)]
+pub(crate) use self::dirent::dir_walk;
 pub(crate) use self::dirent::{
-    DIRENT_HEADER, dir_find, dir_init, dir_take, dir_try_insert, dir_walk, dirent_len, entry_name,
-    entry_rec, trim_dir_tail, write_dirent,
+    DIRENT_HEADER, dir_find, dir_init, dir_take, dir_try_insert, dir_walk_at, dirent_len,
+    entry_name, entry_rec, trim_dir_tail, write_dirent,
 };
 pub(crate) use self::extent::{
     EXTENT_ENTRY, EXTENT_HEADER, EXTENT_INIT_MAX, EXTENT_MAX_DEPTH, EXTENT_ROOT_BYTES, ExtInsert,
@@ -2146,6 +2148,16 @@ impl Inode for Ext4Ino {
         self.fs.dir_entries(&dir)
     }
 
+    /// ext4's own position: the byte offset of the record inside the
+    /// directory's block stream. This is the cookie Linux's ext4 writes into
+    /// `d_off`, and the one that lets a caller delete as it reads (see the
+    /// trait's note, and `dir_entries_positioned` for the walk).
+    fn read_dir_positioned(&self) -> VfsResult<Vec<(u64, String, NodeKind)>> {
+        self.require_dir()?;
+        let dir = self.data()?;
+        self.fs.dir_entries_positioned(&dir)
+    }
+
     /// Where this link points, spelled exactly as the filesystem stored it.
     ///
     /// Alpine is built out of these: `/bin`, `/sbin`, `/usr/bin` and `/lib`
@@ -3627,6 +3639,72 @@ mod tests {
         // A file lists nothing.
         let file = root.lookup("note").unwrap();
         assert_eq!(file.read_dir().unwrap_err(), VfsError::NotDir);
+    }
+
+    /// A directory's position is the **record's offset**, not its ordinal:
+    /// removing an entry the caller has already passed must not move the
+    /// position of one it has not.
+    ///
+    /// The counterfactual is a listing that renumbers: with ordinals, dropping
+    /// the first name moves every later name down one, and a reader resuming
+    /// from the old ordinal skips the name that took its place - the measured
+    /// `rm -rf` defect (`docs/notes/` §3.36, item 349). This pins the address,
+    /// so a change back to a count reddens here without a guest boot.
+    #[test]
+    fn read_dir_positioned_cookies_are_record_offsets_that_survive_a_deletion() {
+        let fs = mounted(Arc::new(format()));
+        let root = fs.root();
+        for name in ["alpha", "beta", "gamma"] {
+            root.create(name, NodeKind::File, None)
+                .expect("create file");
+        }
+
+        let positioned = root.read_dir_positioned().expect("positioned listing");
+        let at = |listed: &[(u64, String, NodeKind)], want: &str| -> Option<u64> {
+            listed
+                .iter()
+                .find(|(_, name, _)| name == want)
+                .map(|(at, _, _)| *at)
+        };
+        // Linux's ext4 puts the first record at 0 and the second at 12 (both
+        // short names); the rest advance by each record's own length, so the
+        // claim that survives a different name is "strictly ascending from a
+        // fixed start", not "the stride is 12".
+        assert_eq!(at(&positioned, "."), Some(0));
+        assert_eq!(at(&positioned, ".."), Some(12));
+        let ascending = positioned.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        assert!(ascending, "positions must ascend: {positioned:?}");
+
+        // Drop the first name and ask again: every survivor's position is a
+        // fact about where its record lives, so it does not move even though
+        // the listing is now one name shorter.
+        let before: Vec<(u64, String)> = positioned
+            .iter()
+            .map(|(at, name, _)| (*at, name.clone()))
+            .collect();
+        root.unlink("alpha").expect("unlink alpha");
+        let after = root
+            .read_dir_positioned()
+            .expect("listing after the unlink");
+        let after_map: Vec<(u64, String)> = after
+            .iter()
+            .map(|(at, name, _)| (*at, name.clone()))
+            .collect();
+        assert_eq!(at(&after, "alpha"), None);
+        for (at, name) in &after_map {
+            if name == "alpha" {
+                continue;
+            }
+            let was = before
+                .iter()
+                .find(|(_, was)| was == name)
+                .map(|(at, _)| *at);
+            assert_eq!(Some(*at), was, "position of {name} moved");
+        }
+        // And the plain listing is the projection the rest of the kernel reads.
+        let plain = root.read_dir().expect("plain listing");
+        assert_eq!(plain.len(), 4, "got {plain:?}");
+        assert!(plain.contains(&(String::from("beta"), NodeKind::File)));
     }
 
     /// The image's own free counts, as the superblock reports them.
