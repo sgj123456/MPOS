@@ -1395,6 +1395,17 @@ when the vtable is not a kernel-image address or the entry is zero - a call
 through a data slot is exactly the fetch at 0 this report is about. A clean body
 prints nothing; the gate boots both machines with the check in place.
 
+The body check stayed silent on the next crash, so that fat pointer is fine too.
+What remains is the shape itself: the interrupted function resumed with `rsp` at
+the bottom of its own frame and popped an unwritten slot, which a `call` cannot
+produce and a tail jump can. The one forwarding layer still visible in
+`deliver_at_trap` was the arch `Gate` implementation of `capture_trap_regs`, so
+it is `#[inline(always)]` now - the register copy is inlined into the delivery
+and the disassembly has no call or jump to it, removing that return-address slot
+from the frame the crash is in. That is a hardening of a shape, not a
+demonstrated fix; the next run either stops crashing at that depth or keeps the
+remaining lead (a call through a stack-loaded pointer) for a live debugger.
+
 **Both tables are now excluded.** The next crash read `0 zero entries of 1226`,
 no zero vtable entry, and dereferenced both data words as 0 - which is what a
 `RefCell` borrow flag and a `TABLE_DEPTH` counter legitimately read as, not a

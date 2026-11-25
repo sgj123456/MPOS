@@ -408,6 +408,11 @@ impl crate::hal::Gate for crate::hal::Current {
         frame.rax = value as usize;
     }
 
+    // Forced inline: this is a register copy, and a call to it from the signal
+    // delivery adds a return-address slot to a frame that must not have one to
+    // lose. A tail call into a function that returns is exactly the shape the
+    // `#PF at 0` reports cannot rule out (`docs/notes/` §8.0.20).
+    #[inline(always)]
     unsafe fn capture_trap_regs(frame: *mut (), tls: usize, out: &mut [u64]) -> bool {
         use super::context::uregs::*;
         if frame.is_null() {

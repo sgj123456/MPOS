@@ -257,7 +257,11 @@ is `Task::body: Option<Box<dyn FnOnce()>>` - `body()` in `task_entry`, right
 after its `with_table` - a `call_once` through **vtable + 0x18**; `task_entry`
 now checks the fat pointer before the call and prints
 `mpos: task body data … vtable … call_once …` when the vtable is not a
-kernel-image address or the entry is zero. Still open: the audit of
+kernel-image address or the entry is zero; it stayed silent, so that fat pointer
+is fine too. The arch `Gate::capture_trap_regs` is now `#[inline(always)]` - the
+register copy lands in `deliver_at_trap` and the disassembly has no call or jump
+to it, removing a return-address slot from the frame the crash is in. That is a
+hardening of the shape, not a demonstrated fix. Still open: the audit of
 `rseq::tick`'s `read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
