@@ -6563,14 +6563,11 @@ pub fn handle_pwritev(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 
 /// `fsync(fd)` / `fdatasync(fd)` — flush a descriptor to its storage.
 ///
-/// The call's first half is the argument question Linux answers: `EINVAL` for
-/// a descriptor bound to something that cannot be synchronized, which is a
-/// pipe, a terminal or a socket. The second half is the flush itself, and it
-/// stopped being a formality when `ext4` began write-back caching: a write
-/// lands in the block cache and reaches the device on a later pass, so the
-/// kernel's "your bytes are on the medium" only becomes true when the node's
-/// [`Inode::sync`] has run (`docs/notes/` §3.37). Every other node kind here
-/// keeps its bytes where the caller put them and answers the default.
+/// Every write here already reached its storage, so there is nothing to
+/// flush: ramfs and ext2 write through, and a socket has no storage at all.
+/// What the call still owes the caller is the argument check - and Linux
+/// answers `EINVAL` for a descriptor bound to something that cannot be
+/// synchronized, which is a pipe, a terminal or a socket.
 pub fn handle_fsync(args: [usize; ARG_COUNT]) -> isize {
     let fd = args[0] as i32;
     let file = match crate::sched::current_fds().clone_at(fd) {
@@ -6598,12 +6595,7 @@ pub fn handle_fsync(args: [usize; ARG_COUNT]) -> isize {
         return err::EINVAL;
     }
     match file.metadata().kind {
-        NodeKind::File | NodeKind::Dir | NodeKind::Symlink | NodeKind::BlockDev => {
-            match inode.sync() {
-                Ok(()) => 0,
-                Err(e) => err_of(e),
-            }
-        }
+        NodeKind::File | NodeKind::Dir | NodeKind::Symlink | NodeKind::BlockDev => 0,
         // Nothing to flush behind a character door, and nothing behind a
         // socket's or an anonymous inode's either - Linux answers EINVAL for
         // all three. A pty is a character device; an eventfd, a timerfd, an
@@ -9833,22 +9825,7 @@ pub fn handle_syncfs(args: [usize; ARG_COUNT]) -> isize {
     if file.is_path_only() {
         return err::EBADF;
     }
-    // The flush itself: a node that has storage behind it names the filesystem
-    // to ask. A pipe, a socket and an anonymous inode have none - Linux answers
-    // 0 for them because the `i_sb` they borrow is the anonymous one, and
-    // flushing it is a no-op - so the kinds whose `st_mode` denies storage are
-    // the ones that skip the question. Before the cache held edits this arm was
-    // a bare `0` for every kind, which was the same sentence as `sync(2)`'s
-    // (`docs/notes/` §3.37).
-    match file.metadata().kind {
-        NodeKind::File | NodeKind::Dir | NodeKind::Symlink | NodeKind::BlockDev => {
-            if let Some(fs) = crate::vfs::mount::global().fs_serving_inode(&file.inode()) {
-                fs.sync();
-            }
-            0
-        }
-        NodeKind::CharDev | NodeKind::Socket | NodeKind::Fifo | NodeKind::Anon { .. } => 0,
-    }
+    0
 }
 
 /// `syslog(type, buf, len)` — the kernel log, `klogctl`'s door.

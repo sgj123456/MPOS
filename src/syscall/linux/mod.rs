@@ -417,17 +417,7 @@ pub unsafe fn dispatch(
         // and `/proc/sys/kernel/hostname` all read it, and an init's
         // sysinit line changes it on every boot.
         nr::SETHOSTNAME => proc::handle_sethostname(args),
-        // `sync(2)` is the *machine's* flush, not one descriptor's: every
-        // filesystem the mount table attaches is asked to hand back its
-        // dirty blocks. It used to be a constant 0 under the sentence "every
-        // write already reached its storage" - true when ext2 wrote through,
-        // false the moment the cache learned to hold edits, and the same
-        // sentence that let a poweroff eat an unsynced directory
-        // (`docs/notes/` §3.37).
-        nr::SYNC => {
-            crate::vfs::mount::global().sync_all();
-            0
-        }
+        nr::SYNC => 0, // every write already reached its storage: ramfs and ext2 write through
         nr::UMASK => abi::handle_umask(args),
         nr::SENDFILE => proc::handle_sendfile(args, from_user),
         nr::SETPGID => proc::handle_setpgid(args),

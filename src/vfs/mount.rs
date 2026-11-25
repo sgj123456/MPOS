@@ -769,32 +769,6 @@ impl MountTable {
         })
     }
 
-    /// Push every filesystem this table attaches onto its storage, which is
-    /// `sync(2)`'s question.
-    ///
-    /// The root is not in the mount table (`root_fs` holds it), so it is asked
-    /// separately; a bind mount borrows its target's instance and is asked
-    /// twice, which costs a hash-less walk of the dirty list and nothing else.
-    pub fn sync_all(&self) {
-        let (root, mounts) = critical_section::with(|cs| {
-            (
-                self.root_fs.borrow(cs).borrow().clone(),
-                self.mounts
-                    .borrow(cs)
-                    .borrow()
-                    .iter()
-                    .map(|m| m.fs.clone())
-                    .collect::<alloc::vec::Vec<_>>(),
-            )
-        });
-        if let Some(fs) = root {
-            fs.sync();
-        }
-        for fs in mounts {
-            fs.sync();
-        }
-    }
-
     /// `mount(2)`'s MS_MOVE: the filesystem mounted at `at` becomes the root.
     /// The mount entry moves out of the table and into the root slot.
     ///

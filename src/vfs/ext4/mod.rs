@@ -49,15 +49,6 @@ use crate::blk::BlockDev;
 
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 
-/// How many dirty blocks may sit in the cache before an edit pays a write-back
-/// pass. 256 x 4 KiB = **1 MiB**: small enough that a machine losing power
-/// loses a bounded slice of its recent writes, large enough that a create's
-/// six or seven metadata edits (bitmap, group descriptor, inode, directory
-/// block, parent inode) coalesce with the next create's and the transfer cost
-/// is paid once per block instead of once per edit. The measurement behind the
-/// number is `docs/notes/` §3.37.
-pub(crate) const DIRTY_WATERMARK: usize = 256;
-
 const MAGIC: u16 = 0xef53;
 const ROOT_INO: u32 = 2;
 /// The superblock is a fixed 1024 bytes at byte 1024, whatever the block size.
@@ -275,7 +266,6 @@ mod claim_park {
         crate::sched::block_until_uninterruptible_armed(site, cond, arm);
         #[cfg(not(target_os = "none"))]
         {
-            let _ = site;
             arm();
             while !cond() {
                 core::hint::spin_loop();
@@ -720,10 +710,6 @@ impl Core {
             /// claim. Unreachable while the two scratches are all the claims
             /// there can be, and answered honestly anyway.
             WaitSet,
-            /// No free way because the ways are **dirty**: the answer is a
-            /// write-back, not a wait. A dirty way's owner is not a task that
-            /// will wake anyone, so parking on the set would hang (§3.37).
-            NeedsFlush,
             /// Our claim: read the device into it, outside every borrow.
             Go(cache::FillClaim),
         }
@@ -746,7 +732,6 @@ impl Core {
                         note_fill_begin();
                         Step::Go(claim)
                     }
-                    None if cache.set_blocked_by_dirty(block) => Step::NeedsFlush,
                     None => Step::WaitSet,
                 }
             });
@@ -765,9 +750,6 @@ impl Core {
                         || !self.with_cache(|cache| cache.fill_busy()),
                         || self.with_cache_mut(|cache| cache.wait_for_claim(claim_park::me())),
                     );
-                }
-                Step::NeedsFlush => {
-                    self.flush_dirty(64);
                 }
                 Step::WaitSet => {
                     claim_park::wait(
@@ -819,8 +801,6 @@ impl Core {
             /// for the span. Unreachable while two scratches are all the
             /// claims there are, and answered anyway.
             WaitSet,
-            /// A way of the span is dirty: flush rather than wait (§3.37).
-            NeedsFlush,
             /// Our claim: one device call into its scratch, outside every
             /// borrow.
             Go(cache::RunClaim),
@@ -844,9 +824,6 @@ impl Core {
                         note_run_begin();
                         Step::Go(claim)
                     }
-                    None if cache.span_blocked_by_dirty(block, cache::RUN_BLOCKS) => {
-                        Step::NeedsFlush
-                    }
                     None => Step::WaitSet,
                 }
             });
@@ -865,9 +842,6 @@ impl Core {
                         || !self.with_cache(|cache| cache.run_busy()),
                         || self.with_cache_mut(|cache| cache.wait_for_claim(claim_park::me())),
                     );
-                }
-                Step::NeedsFlush => {
-                    self.flush_dirty(64);
                 }
                 Step::WaitSet => {
                     claim_park::wait(
@@ -1018,11 +992,10 @@ impl Core {
             // right answer for a group whose descriptor pointed off the disk.
             return false;
         }
+        let block_size = self.block_size();
         enum Step {
-            Go {
-                changed: bool,
-                woken: Vec<crate::sched::TaskId>,
-            },
+            Go { at: usize, bytes: Vec<u8> },
+            Declined(Vec<crate::sched::TaskId>),
             Wait(usize),
             Retry,
         }
@@ -1035,15 +1008,6 @@ impl Core {
             // claim** on the slot, which is what keeps a concurrent fill from
             // loading the old disk bytes over it and a concurrent writer's
             // older copy from landing on the device last (`docs/notes/` §3.34).
-            //
-            // The edit no longer waits for a device write: the bytes stay in
-            // the slot, marked dirty, and reach the device in one write-back
-            // pass later (§3.37). That is what makes a create's six or seven
-            // metadata edits cost six or seven *cache* edits instead of six or
-            // seven 4 KiB transfers, and it is why the flush watermark exists:
-            // the write-back window is bounded, so a machine that dies loses
-            // at most that many blocks rather than everything since the last
-            // sync.
             self.ensure_block(block);
             let step = critical_section::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
@@ -1060,19 +1024,25 @@ impl Core {
                 let Some(f) = f.take() else {
                     return Step::Retry;
                 };
-                // The page borrow ends at this block: `end_write` borrows the
-                // cache again, and the declined arm still has to wake waiters.
-                let changed = {
+                // The page borrow ends at this block: the declined arm has to
+                // reach `end_write`, which borrows the cache again.
+                let bytes = {
                     let page = cache.page_mut(at);
-                    f(page)
+                    if f(page) { Some(page.to_vec()) } else { None }
                 };
-                let woken = cache.end_write(at);
-                if changed {
-                    cache.mark_dirty(at);
+                match bytes {
+                    Some(bytes) => Step::Go { at, bytes },
+                    // `f` declined: no byte goes to the device, and the claim
+                    // does not outlive the call. Its waiters still need the
+                    // wake the end would have given them.
+                    None => Step::Declined(cache.end_write(at)),
                 }
-                Step::Go { changed, woken }
             });
             match step {
+                Step::Declined(woken) => {
+                    claim_park::wake(woken);
+                    return false;
+                }
                 Step::Retry => continue,
                 Step::Wait(at) => {
                     claim_park::wait(
@@ -1081,60 +1051,20 @@ impl Core {
                         || self.with_cache_mut(|cache| cache.wait_on(at, claim_park::me())),
                     );
                 }
-                Step::Go { changed, woken } => {
+                Step::Go { at, bytes } => {
+                    // The device call, with the slot claimed and no borrow of
+                    // the cache anywhere in this frame: the transfer may park,
+                    // and a second reader or writer of this block waits for it
+                    // rather than seeing the old bytes.
+                    self.dev.write_at(block * block_size as u64, &bytes);
+                    let woken = critical_section::with(|cs| {
+                        let mut cache = self.cache.borrow(cs).borrow_mut();
+                        cache.end_write(at)
+                    });
                     claim_park::wake(woken);
-                    // A dirty window, not a dirty cache: past the watermark
-                    // the oldest half goes back now, outside every borrow and
-                    // in one batch - which is also what keeps a set from
-                    // filling with dirty ways that no fill can evict.
-                    if changed && self.with_cache(|cache| cache.dirty_len()) >= DIRTY_WATERMARK {
-                        self.flush_dirty(DIRTY_WATERMARK / 2);
-                    }
-                    return changed;
+                    return true;
                 }
             }
-        }
-    }
-
-    /// Write up to `limit` dirty blocks back to the device in one pass and
-    /// return how many went. The bytes are copied out under the cache lock and
-    /// written with no borrow held, the same shape every transfer in this file
-    /// takes; each slot is claimed while its bytes travel (`Cache::take_dirty`),
-    /// so a concurrent fill or eviction cannot reuse it and a reader of the
-    /// block waits for the write instead of seeing the disk's older copy.
-    fn flush_dirty(&self, limit: usize) -> usize {
-        let claims = critical_section::with(|cs| {
-            let mut cache = self.cache.borrow(cs).borrow_mut();
-            cache.forget_abandoned();
-            cache.take_dirty(limit, claim_park::me())
-        });
-        if claims.is_empty() {
-            return 0;
-        }
-        let block_size = self.block_size();
-        let mut places = Vec::with_capacity(claims.len());
-        for (at, block, bytes) in &claims {
-            self.dev.write_at(block * block_size as u64, bytes);
-            places.push(*at);
-        }
-        let woken = critical_section::with(|cs| {
-            let mut cache = self.cache.borrow(cs).borrow_mut();
-            let mut woken = Vec::new();
-            for at in places {
-                woken.extend(cache.end_flush(at));
-            }
-            woken
-        });
-        claim_park::wake(woken);
-        claims.len()
-    }
-
-    /// Everything dirty, on the device: the `fsync` half of the write-back
-    /// trade. Bounded by the cache's own slot count, one pass per
-    /// [`DIRTY_WATERMARK`] blocks.
-    pub(crate) fn flush_all(&self) {
-        while self.with_cache(|cache| cache.dirty_len()) > 0 {
-            self.flush_dirty(DIRTY_WATERMARK);
         }
     }
 
@@ -1192,7 +1122,6 @@ impl Core {
         let meta = self.sb.has_metadata_csum;
         let seed = self.sb.csum_seed;
         let isize_ = self.sb.inode_size as usize;
-
         self.update_block(block, |page| {
             if fresh && off + isize_ <= page.len() {
                 page[off..off + isize_].fill(0);
@@ -1391,17 +1320,11 @@ impl Core {
             return;
         }
         let bs = self.block_size();
-        // The bitmaps are read **through the cache**, not off the device: the
-        // cache is write-back, so the newest bits - the ones this descriptor
-        // is about to checksum - may not have reached the disk yet. A direct
-        // read here stamped the descriptor with the checksum of the *old*
-        // bitmap and left a volume that would not remount ("ext4 block bitmap
-        // checksum does not match").
         let mut blk = vec![0u8; bs];
-        self.read_bytes(g.block_bitmap, 0, &mut blk);
+        self.dev.read_at(g.block_bitmap * bs as u64, &mut blk);
         let ino_len = (self.sb.inodes_per_group as usize).div_ceil(8);
         let mut inob = vec![0u8; bs];
-        self.read_bytes(g.inode_bitmap, 0, &mut inob);
+        self.dev.read_at(g.inode_bitmap * bs as u64, &mut inob);
         let (bsum, isum) = if self.sb.has_metadata_csum {
             (
                 self::csum::bitmap_csum(self.sb.csum_seed, &blk),
@@ -1480,30 +1403,9 @@ pub struct Ext4Fs {
     core: Arc<Core>,
 }
 
-impl Ext4Fs {
-    /// Push every dirty block to the device, the `fsync` side of the
-    /// write-back trade (`Core::flush_all`).
-    ///
-    /// `Ext4Ino::sync` reaches the same method through the `Core` it holds,
-    /// and `FileSystem::sync` (the `sync(2)`/`syncfs(2)` door) is the second
-    /// caller.
-    pub(crate) fn flush_all(&self) {
-        self.core.flush_all();
-    }
-}
-
 impl FileSystem for Ext4Fs {
     fn root(&self) -> Arc<dyn Inode> {
         self.inode_of(ROOT_INO)
-    }
-
-    /// `sync(2)`/`syncfs(2)`'s answer for this filesystem: hand the dirty
-    /// blocks to the device. Without this, a caller's `sync` returned success
-    /// while up to `DIRTY_WATERMARK` blocks existed only in the cache - the
-    /// measurement that found it is §3.37's, and the `a_create_costs_...`
-    /// test is what says the cache is worth keeping.
-    fn sync(&self) {
-        self.flush_all();
     }
 
     /// What `/proc/mounts` calls this filesystem. The driver is one, the name
@@ -2310,9 +2212,9 @@ impl Inode for Ext4Ino {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        // A read may move the access time (see the `relatime` block at the
-        // end), and nothing else here touches the inode.
-        let data = self.data()?;
+        // `mut` for one reason: a read may move the access time (see the
+        // `relatime` block at the end), and nothing else here touches the inode.
+        let mut data = self.data()?;
         let kind = data.kind();
         if kind != NodeKind::File {
             // A directory is a directory; a link is a name, and reading
@@ -2433,18 +2335,6 @@ impl Inode for Ext4Ino {
         data.ctime = data.mtime;
         self.fs.write_inode(self.ino, &data);
         Ok(done)
-    }
-
-    /// `fsync(2)`: every dirty block, not just this inode's. The cache holds
-    /// the volume's metadata too (bitmaps, group descriptors, inode blocks),
-    /// and a descriptor whose data is on the medium but whose directory entry
-    /// is not has not been synced at all - the entry is what names it. Linux
-    /// draws the same line: `fsync` on a file makes the file's data and the
-    /// metadata its name needs durable.
-    fn sync(&self) -> VfsResult<()> {
-        self.fs.writable()?;
-        self.fs.flush_all();
-        Ok(())
     }
 
     /// Resize, with the three cases done differently because they are
@@ -2805,33 +2695,6 @@ mod tests {
     /// so a change that raises the write amplification fails here, and the cache
     /// that lowers it lowers this constant in the same commit (the same shape as
     /// `xtask/src/clippy.rs`'s baselines).
-    ///
-    /// Since the write-back cache (§3.37) the edit path costs **zero** device
-    /// writes: the six or seven blocks a create dirties stay in the cache and
-    /// leave in one flush, which the second half of the test measures - that is
-    /// the whole claim the cache makes, and the numbers that go with it are
-    /// `docs/notes/` §3.37.
-    /// `sync(2)`'s door: `FileSystem::sync` must hand the cache's edits to the
-    /// device, because that is the only thing that makes a program's `sync`
-    /// mean what it says. The counterfactual is the constant-0 arm §3.37
-    /// records: with the cache holding a create's blocks, a `sync` that answers
-    /// without this call leaves them in memory, and a poweroff eats them.
-    #[test]
-    fn sync_hands_the_cache_to_the_device() {
-        let dev = mpos_blk::Counted::new("ext4-sync", Arc::new(format()), || 0);
-        let fs = mounted(dev.clone());
-        fs.root()
-            .create("durable", NodeKind::File, None)
-            .expect("create answers");
-        let held = dev.writes();
-        assert_eq!(held, 0, "the create reached the device without a flush");
-        <Ext4Fs as FileSystem>::sync(&fs);
-        assert!(
-            dev.writes() > held,
-            "sync answered without handing the cache to the device"
-        );
-    }
-
     #[test]
     fn a_create_costs_this_many_device_writes() {
         let dev = mpos_blk::Counted::new("ext4-writes", Arc::new(format()), || 0);
@@ -2841,16 +2704,9 @@ mod tests {
         root.create("counted", NodeKind::File, None)
             .expect("create answers");
         let cost = dev.writes() - before;
-        assert_eq!(
-            cost, 0,
-            "a create still reaches the device directly ({cost} writes); the \
-             cache is supposed to hold it until the flush"
-        );
-        fs.flush_all();
-        let flushed = dev.writes() - before;
         assert!(
-            flushed <= 6,
-            "one create's flush cost {flushed} device writes, above the recorded 6"
+            cost <= 6,
+            "one create cost {cost} device writes, above the recorded 6"
         );
     }
 
@@ -3361,8 +3217,6 @@ mod tests {
         assert_eq!(out.write_at(0, &bytes).unwrap(), LEN);
         // Rewriting a middle chunk in place must not disturb its neighbours.
         assert_eq!(out.write_at(5 * 1024, b"MIDDLE").unwrap(), 6);
-        // The cache is write-back: the remount below can only see a flush.
-        fs.flush_all();
 
         drop(out);
         drop(root);
@@ -3425,16 +3279,12 @@ mod tests {
         // inside the block the head lives in.
         let long = vec![b'x'; 3 * 1024];
         file.write_at(0, &long).unwrap();
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (115 - 3, 61),
-            "three data blocks"
-        );
+        assert_eq!(free_counts(&dev), (115 - 3, 61), "three data blocks");
 
         file.truncate(0).expect("truncate to zero");
         assert_eq!(file.metadata().size, 0);
         assert_eq!(read_all(&*file, 16).len(), 0, "an empty file reads empty");
-        assert_eq!(flushed_counts(&fs, &dev), (115, 61), "the blocks came back");
+        assert_eq!(free_counts(&dev), (115, 61), "the blocks came back");
 
         // The inode survived - only the contents went - so the same name can
         // be written again without having to be created again.
@@ -3550,7 +3400,7 @@ mod tests {
         assert!(bytes.iter().all(|&b| b == b'a'), "the prefix is intact");
         // The tail's blocks went back to the bitmaps, and the prefix's were
         // reallocated: the file still occupies what it holds, no more.
-        assert_eq!(flushed_counts(&fs, &dev), (115 - 3, 61));
+        assert_eq!(free_counts(&dev), (115 - 3, 61));
     }
 
     #[test]
@@ -3594,11 +3444,7 @@ mod tests {
         assert_eq!(fast.metadata().kind, NodeKind::Symlink);
         assert_eq!(fast.readlink().unwrap(), "/bin/busybox");
         assert_eq!(fast.metadata().size, 12);
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (115, 61),
-            "an inode, but no data block"
-        );
+        assert_eq!(free_counts(&dev), (115, 61), "an inode, but no data block");
 
         // One that does not fit gets a block, and reads back identically - the
         // choice is invisible from outside, which is the point.
@@ -3607,11 +3453,7 @@ mod tests {
         let slow = root.symlink("long", long).expect("slow link");
         assert_eq!(slow.readlink().unwrap(), long);
         assert_eq!(slow.metadata().size, long.len() as u64);
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (114, 60),
-            "and one block for the target"
-        );
+        assert_eq!(free_counts(&dev), (114, 60), "and one block for the target");
 
         // The name is taken; the target does not have to exist.
         assert_eq!(
@@ -3623,10 +3465,6 @@ mod tests {
         drop(fast);
         drop(slow);
         drop(root);
-        // The cache is write-back: a cold mount can only see what a flush
-        // has pushed out, which is the durability point `fsync` gives a
-        // program.
-        fs.flush_all();
         drop(fs);
         let fs2 = mounted(dev);
         let root2 = fs2.root();
@@ -3659,14 +3497,10 @@ mod tests {
         // is on the filesystem - or, when the text is not a plausible number,
         // walks off the group table and panics. `/bin/busybox` reads as one.
         root.symlink("fast", "/bin/busybox").expect("fast link");
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (115, 61),
-            "an inode, and nothing else"
-        );
+        assert_eq!(free_counts(&dev), (115, 61), "an inode, and nothing else");
         root.unlink("fast").expect("unlink the fast link");
         assert_eq!(
-            flushed_counts(&fs, &dev),
+            free_counts(&dev),
             (115, 62),
             "the inode came back and no block was ever touched"
         );
@@ -3675,13 +3509,9 @@ mod tests {
         // own, and does come back.
         let long = "/usr/libexec/some/very/long/path/that/does/not/fit/in/an/inode/busybox";
         root.symlink("slow", long).expect("slow link");
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (114, 61),
-            "the block and the inode"
-        );
+        assert_eq!(free_counts(&dev), (114, 61), "the block and the inode");
         root.unlink("slow").expect("unlink the slow link");
-        assert_eq!(flushed_counts(&fs, &dev), (115, 62), "both came back");
+        assert_eq!(free_counts(&dev), (115, 62), "both came back");
     }
 
     #[test]
@@ -3696,11 +3526,7 @@ mod tests {
         // A new subdirectory is a name in its parent *and* a `..` pointing
         // back at it, so the parent gains a link as well as the child.
         assert_eq!(fs.core.read_inode(ROOT_INO).links, root_links + 1);
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (114, 61),
-            "one block and one inode"
-        );
+        assert_eq!(free_counts(&dev), (114, 61), "one block and one inode");
 
         // Not empty, and it must say so rather than take what is inside with
         // it: that is the whole difference between `rmdir` and a recursive
@@ -3721,7 +3547,7 @@ mod tests {
             "the parent's link came back"
         );
         assert_eq!(
-            flushed_counts(&fs, &dev),
+            free_counts(&dev),
             (115, 62),
             "and so did the child's block and inode"
         );
@@ -3785,10 +3611,6 @@ mod tests {
         drop(inner);
         drop(dir);
         drop(root);
-        // The cache is write-back: a cold mount can only see what a flush
-        // has pushed out, which is the durability point `fsync` gives a
-        // program.
-        fs.flush_all();
         drop(fs);
         let fs2 = mounted(dev);
         let found = fs2.root().lookup("d").unwrap().lookup("f").unwrap();
@@ -3885,15 +3707,6 @@ mod tests {
         assert!(plain.contains(&(String::from("beta"), NodeKind::File)));
     }
 
-    /// The image's own free counts **after** the cache has been pushed to it.
-    /// The cache is write-back (§3.37), so a raw read of the device is only a
-    /// question about the filesystem once a flush has happened - the same
-    /// point `fsync` gives a program.
-    fn flushed_counts(fs: &Ext4Fs, dev: &MemDev) -> (u32, u32) {
-        fs.flush_all();
-        free_counts(dev)
-    }
-
     /// The image's own free counts, as the superblock reports them.
     fn free_counts(dev: &MemDev) -> (u32, u32) {
         critical_section::with(|cs| {
@@ -3915,15 +3728,11 @@ mod tests {
             .expect("create");
         let bytes: Vec<u8> = (0..LEN).map(pattern).collect();
         assert_eq!(out.write_at(0, &bytes).unwrap(), LEN);
-        assert_eq!(
-            flushed_counts(&fs, &dev),
-            (115 - 21, 61),
-            "20 data, one indirect"
-        );
+        assert_eq!(free_counts(&dev), (115 - 21, 61), "20 data, one indirect");
 
         root.unlink("out.bin").expect("unlink");
         assert_eq!(
-            flushed_counts(&fs, &dev),
+            free_counts(&dev),
             (115, 62),
             "every block and the inode went back to the bitmaps"
         );
@@ -4159,20 +3968,20 @@ mod tests {
         let dev = Arc::new(format_sized(total_blocks));
         let ino = {
             let fs = mounted(dev.clone());
-            let dir = fs.root().create("d", NodeKind::Dir, None).expect("mkdir");
-            // The inode's block pointer is read off the device below, and the
-            // cache is write-back now: the creation has to reach the disk
-            // before the raw surgery can name the leaf.
-            fs.flush_all();
-            dir.metadata().ino as u32
+            fs.root()
+                .create("d", NodeKind::Dir, None)
+                .expect("mkdir")
+                .metadata()
+                .ino as u32
         };
         // The leaf goes right after the block the directory already owns -
         // on this little image that first block is always block 14, and a
         // leaf dropped on it would be the root indexing itself.
         let leaf_block = inode_word(&dev, ino, 40) + 1;
         make_indexed(&dev, ino, leaf_block);
-        // A fresh mount: the first mount's slots still hold the blocks the
-        // raw surgery just rewrote underneath it.
+        // A fresh mount: the block cache is write-through, and the first
+        // mount's slots still hold the blocks the raw surgery just rewrote
+        // underneath it.
         let fs = mounted(dev.clone());
         let dir = fs.root().lookup("d").expect("the directory");
         (dev, fs, dir, ino, leaf_block)
@@ -4180,7 +3989,7 @@ mod tests {
 
     #[test]
     fn an_indexed_directory_takes_an_insert() {
-        let (dev, fs, dir, ino, _leaf_block) = indexed_dir(128);
+        let (dev, _fs, dir, ino, _leaf_block) = indexed_dir(128);
 
         // The apk shape that started all this: a versioned library under a
         // symlink chain, laid into /usr/lib the way symlinkat does.
@@ -4193,9 +4002,6 @@ mod tests {
 
         // The entry landed in the leaf the index names, not in the root
         // block's dead slack, and the index still counts its alias only.
-        // The cache is write-back, so the raw device read below waits for a
-        // flush - the bytes are only on the disk after one.
-        fs.flush_all();
         let root_block = inode_word(&dev, ino, 40);
         let leaf = inode_word(&dev, ino, 44) as usize * 1024;
         critical_section::with(|cs| {
@@ -4284,7 +4090,7 @@ mod tests {
 
     #[test]
     fn removing_from_an_indexed_directory_leaves_the_index_alone() {
-        let (dev, fs, dir, ino, _leaf) = indexed_dir(512);
+        let (dev, _fs, dir, ino, _leaf) = indexed_dir(512);
 
         let names: Vec<String> = (0..40)
             .map(|i| alloc::format!("victim-{i:03}-padding"))
@@ -4292,7 +4098,6 @@ mod tests {
         for name in &names {
             dir.create(name, NodeKind::File, None).expect("insert");
         }
-        fs.flush_all();
         let root_block = inode_word(&dev, ino, 40);
         let count_before = critical_section::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
@@ -4329,16 +4134,15 @@ mod tests {
         });
         // A fresh mount, so the fs reads the scrambled block rather than the
         // cached copy from before the surgery.
-        let fs = mounted(dev.clone());
-        let dir = fs.root().lookup("d").expect("the directory");
+        let dir = {
+            let fs = mounted(dev.clone());
+            fs.root().lookup("d").expect("the directory")
+        };
 
         dir.create("after", NodeKind::File, None)
             .expect("a bad index does not stop inserts");
         dir.lookup("after").expect("the name is there");
         // The flag went with the fallback, and the directory is linear now.
-        // The inode read is raw, so the write-back cache must reach the disk
-        // first.
-        fs.flush_all();
         assert_eq!(inode_word(&dev, ino, 32) & INODE_INDEX_FL, 0);
     }
 
@@ -4413,7 +4217,6 @@ mod tests {
 
         // Root gained the sibling node; the node's halves split 63/63; the
         // leaf gained a sibling; the directory grew by two blocks.
-        fs.flush_all();
         let data = core.read_inode(ino);
         let base = data.block[0] as usize * 1024;
         let (root_count, node_count) = critical_section::with(|cs| {
@@ -4890,12 +4693,10 @@ mod tests {
             let page = vec![b'a' + (l / 10) as u8; 1024];
             file.write_at(l * 1024, &page).expect("write");
         }
-        fs.flush_all();
         let spent = before - mounted(dev.clone()).statfs().expect("statfs").bfree;
         assert_eq!(spent, 8, "the tree costs its own blocks, and no more");
         file.truncate(0).expect("truncate");
         // A fresh mount: nothing of it is in this one's cache.
-        fs.flush_all();
         let after = mounted(dev).statfs().expect("statfs").bfree;
         assert_eq!(after, before, "every block came back");
         assert_eq!(read_all(&*file, 32).len(), 0, "and the file is empty");
@@ -4917,11 +4718,9 @@ mod tests {
             let page = vec![b'a' + l as u8; 1024];
             file.write_at(l * 1024, &page).expect("write");
         }
-        fs.flush_all();
         let after_write = mounted(dev.clone()).statfs().expect("statfs").bfree;
         file.truncate(2 * 1024).expect("truncate to two blocks");
         assert_eq!(file.metadata().size, 2 * 1024, "the size shrank");
-        fs.flush_all();
         let after_trunc = mounted(dev.clone()).statfs().expect("statfs").bfree;
         assert_eq!(
             after_trunc - after_write,
@@ -4962,9 +4761,6 @@ mod tests {
             .create("summed", NodeKind::File, None)
             .expect("create");
         file.write_at(0, b"checksum payload").expect("write");
-        // The verifier below recomputes from the bytes on the disk, and the
-        // cache only puts them there on a flush.
-        fs.flush_all();
         drop(fs);
         let again = mounted(dev);
         assert_eq!(
