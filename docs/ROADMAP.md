@@ -1,3 +1,31 @@
+**item 350** (2026-11-25). **A create cost seven device writes - the ext4 block
+cache holds edits now, and `sync(2)`/`syncfs(2)` were made honest - DONE,
+pinned.** `rustup`'s many-file extraction and `rm -rf` were slow for a reason
+that is not the VFS: every block edit went to the device as it was made.
+`query-blockstats` on the guest's `hd0` measured **7.0 writes / 28.1 KiB per
+empty-file create** and **6 writes / 24.6 KiB per 4 KiB block written** on a
+journal-less image, at ~0.4 ms each. The cache is write-back now
+(`DIRTY_WATERMARK = 256` = 1 MiB, `flush_dirty` on the watermark, dirty slots
+authoritative, `victim`/`begin_run` leave them alone, runs and fills flush
+rather than park on dirt). `Inode::sync` (default: nothing buffered) flushes the
+volume for `fsync(2)`, `FileSystem::sync` + `MountTable::sync_all` serve
+`sync(2)`, and `syncfs(2)` asks the filesystem serving the descriptor - both
+used to answer `0` under "every write already reached its storage", which
+stopped being true at the first dirty slot: a hard poweroff on the write-back
+kernel left `/etc/shadow` zeroed and the next boot answered `Login incorrect`.
+Guest benchmark (x86_64 TCG, whole seconds): create 4000 files 11 s -> **5 s**,
+`rm -rf` 4000 names 6 s -> **2 s**, `tar xf` 2000 files 9 s -> **5 s**, `rm -rf`
+that tree 3 s -> **0 s**, `dd` 20 MB + `sync` 5 s -> **2 s**; RamFs unchanged
+(2 s), so the syscall path was never the cost. The attempt's own bug: the
+`update_block` success arm discarded `changed`, so every no-op insert answered
+"done" and a full directory stopped growing - found once the probes were keyed
+on `ROOT_INO = 2` instead of inode 1. Pinned by
+`vfs::ext4::tests::a_create_costs_this_many_device_writes` (0 device writes per
+create, <= 6 per flush), `vfs::ext4::tests::sync_hands_the_cache_to_the_device`,
+the ext4 suite (flush before raw reads and remounts), and a guest
+write/`sync`/poweroff/reboot probe. Named gap: no journal, so a power loss still
+drops up to 1 MiB no `sync` covered. `docs/notes/03-filesystem.md` §3.37.
+
 **item 349** (2026-11-25). **A directory read that deletes as it goes lost
 every name it skipped, and that is why `rustup` could not unpack - FIXED,
 pinned.** `rustup` answered `failed to extract package: IO receiver for
