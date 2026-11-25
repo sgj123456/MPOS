@@ -36,6 +36,14 @@ target = "x86_64-unknown-none"
 # machine's own business (`arch/x86_64/mmio.rs`, `NOTES.md` §14.3).
 rustflags = [
     "-C", "relocation-model=pic",
+    # Frame pointers in the kernel. The ring-0 `#PF` report walks `rbp` when the
+    # fault popped a zero return address, and without a frame pointer the
+    # register file shows `rbp = 0` - the chain was guesswork, and the scanned
+    # "return addresses" include words in the middle of instructions
+    # (`docs/notes/` §8.0.20). The cost is one push per call in a kernel that
+    # already saves fifteen registers per trap. This port only: the walk is the
+    # x86_64 report's, and the other machine's report reads its own frames.
+    "-C", "force-frame-pointers=yes",
     "-C", "link-arg=--script=arch/src/arch/x86_64/linker.ld",
     "-C", "link-arg=-pie",
     "-C", "link-arg=-ztext",

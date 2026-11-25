@@ -192,16 +192,20 @@ with the switch-resume contract (written, tried, not kept - it published
 27-word stack array and `rbp = 0` - the register shape of `capture_trap_regs`,
 the object the earlier paint named (216 bytes) at the same frame depth. The
 report now prints the last trap delivery's buffer range and says whether the
-fault's `rsp` is **inside** it; the next crash answered `outside`, and `[rsp]=0`
-with `cs=8` makes it an **`iretq` into ring 0 at RIP 0**, not a `ret` - the
-zeroed word is the timer stub's saved `TrapRegs.rip`, and the registers restored
-with it are a `capture_trap_regs` call's (a tick inside a signal delivery on
-behalf of a user task). The stub now keeps the interrupted RIP in a
-callee-saved register and compares it after `rust_timer` (phase 1) and
-`rust_enter_user` (phase 2), printing the phase that changed it; the gate runs
-both machines with the comparison armed and it never fired. Still open: the
-frame-pointer diagnostic build and an audit of `rseq::tick`'s `read_user` in
-interrupt context. The
+fault's `rsp` is **inside** it; the next crash answered `outside`. An interim
+reading took `[rsp]=0` with `cs=8` for an `iretq` into ring 0 at RIP 0 with the
+timer stub's saved `TrapRegs.rip` zeroed, and the registers restored with it
+are a `capture_trap_regs` call's (a tick inside a signal delivery on behalf of a
+user task). The stub keeps the interrupted RIP in a callee-saved register and
+compares it after `rust_timer` (phase 1) and `rust_enter_user` (phase 2); the
+next crash printed **neither** phase line, so the stub's frame is
+untouched and the `iretq` reading is retired - the fault is a **`ret` to a
+zero**, with `[rsp - 8]` the popped slot. The report's scanned "return
+addresses" are stale words (one lands mid-instruction), so the x86_64 kernel now
+builds with `force-frame-pointers` and the report walks `rbp`, printing each
+frame's saved return address; a frame with a zero `ret` names the caller, and a
+chain that ends at a zero `rbp` is the stack-pointer shape. Still open: the
+audit of `rseq::tick`'s `read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
 masking); the `stat` `Bad address` remains unexplained and named.

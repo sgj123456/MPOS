@@ -1250,6 +1250,42 @@ the two are now separable from one boot's wire. The gate boots both machines
 with the comparison armed and printed nothing, so it does not fire on a healthy
 timer path (1375 host tests, 356 x86_64 / 350 aarch64 programs, 47/46 kunit).
 
+**It printed nothing on the next crash either, and that retires the iret
+reading.** The panic's scanned words had shifted with the probe's own code
+(`rust_timer`/`timer_stub` +0x30/+0x40), so the instrument was in the running
+kernel; neither call changed the stub's saved RIP. The fault therefore is **not**
+the stub's `iretq`: it is a **`ret` that popped a zero**, exactly the first
+reading, because a `ret` leaves `rsp` one word *above* the slot it read and the
+dump's `[rsp]` is the next word - zero, in all three crashes. `[rsp - 8]` is
+the popped return address, and the report now prints it by name.
+
+The other lesson is about the report itself: its "return addresses" are a scan,
+not a chain. Two of them proved it - `0x8001f94ae` lands **inside** a `mov`
+instruction, and `0x800336ac` is the return point of a `call *GOT[release]`
+whose `rdi` must be the restore state (0/1) while the fault's `rdi` is a stack
+pointer. They are stale words on a reused kernel stack.
+
+**The walkable frames are the instrument now.** The x86_64 target builds with
+`force-frame-pointers`, and the ring-0 `#PF` report prints
+
+```
+  ret slot [rsp-8] = …
+  frame 0: rbp … ret …
+  frame 1: rbp … ret …
+```
+
+walking `rbp` while it stays inside `[rsp, stack_top)` and strictly climbs. The
+faulting context's `rbp` was 0 only because the build kept no frame pointer; the
+next crash's chain names the function whose `ret` slot is zero, and a chain that
+ends at a zero `rbp` before reaching a frame with a zero `ret` is the
+stack-pointer shape rather than a clobbered slot.
+
+The cost, measured by the gate that landed it: stage 1 **1375** / 0, x86_64
+**356** / 0 with kunit **47**, aarch64 **350** / 0 with kunit **46**, exit 0.
+The x86_64 arm's wall clock was **52.88 s** against the previous build's
+**45.55 s** (+16.1%); the aarch64 arm, whose code did not change, read
+**102.27 s** against **91.53 s** (+11.7%) in the same run, so the host was also
+busier and only the x86_64 half of that gap is the flag's.
 
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
