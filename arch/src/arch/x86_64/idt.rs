@@ -1032,6 +1032,34 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         r.r14,
         r.r15
     );
+    // A `ret` that popped zero leaves `rsp` one word past the slot it read, so
+    // the zero is at `rsp - 8` - printed explicitly rather than left for a
+    // reader to infer from the dump. With frame pointers in the build (this
+    // target's `rustflags`), the live frames above it are walkable, and each
+    // line's `ret` is the return address that frame will use: a frame whose
+    // `ret` is zero is the one to look at, and a chain that walks into a zero
+    // `rbp` is the stack-pointer shape rather than a clobbered slot
+    // (`docs/notes/` §8.0.20).
+    if rsp >= 8 {
+        let slot = unsafe { *((rsp - 8) as *const u64) };
+        crate::hal::kernel::kprintln!("  ret slot [{:#x}] = {slot:#x}", rsp - 8);
+    }
+    let mut rbp = r.rbp;
+    let mut depth = 0;
+    while depth < 16 && rbp != 0 && rbp >= rsp && rbp + 16 <= stack_top {
+        // SAFETY: the bound above keeps both loads inside the task's own
+        // kernel stack, whose top `RSP0` read back.
+        let saved = unsafe { *(rbp as *const u64) } as usize;
+        let ret = unsafe { *((rbp + 8) as *const u64) };
+        crate::hal::kernel::kprintln!("  frame {depth}: rbp {rbp:#x} ret {ret:#x}");
+        // A chain that does not climb is not a chain; stopping says so rather
+        // than printing the same frame sixteen times.
+        if saved <= rbp {
+            break;
+        }
+        rbp = saved;
+        depth += 1;
+    }
     // The faulting stack's own top words, unfiltered, so a `call`'s return
     // address is visible even when it is the first thing on the stack.
     let top = rsp as *const usize;
