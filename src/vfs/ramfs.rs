@@ -511,8 +511,8 @@ impl Drop for RamFile {
 /// linkable, so `RamDir` has neither and keeps the trait's fallback.
 macro_rules! counts_its_names {
     () => {
-        fn nlink(&self) -> u64 {
-            critical_section::with(|cs| self.links.borrow(cs).get())
+        fn nlink(&self) -> Option<u64> {
+            Some(critical_section::with(|cs| self.links.borrow(cs).get()))
         }
         fn name_is_gone(&self) -> bool {
             critical_section::with(|cs| self.links.borrow(cs).get()) == 0
@@ -1218,16 +1218,18 @@ impl Inode for RamDir {
     /// write on every name change instead; on a `tmpfs` whose entries are one
     /// map under one lock, the walk is the cheaper half and the one that cannot
     /// be wrong.
-    fn nlink(&self) -> u64 {
-        2 + self
-            .read_dir()
-            .map(|listed| {
-                listed
-                    .iter()
-                    .filter(|(_, kind)| *kind == NodeKind::Dir)
-                    .count() as u64
-            })
-            .unwrap_or(0)
+    fn nlink(&self) -> Option<u64> {
+        Some(
+            2 + self
+                .read_dir()
+                .map(|listed| {
+                    listed
+                        .iter()
+                        .filter(|(_, kind)| *kind == NodeKind::Dir)
+                        .count() as u64
+                })
+                .unwrap_or(0),
+        )
     }
 
     fn mode(&self) -> u32 {
@@ -1462,7 +1464,7 @@ impl Inode for RamDir {
         // The name is gone, so one fewer reaches the node - `st_nlink` follows
         // the edge count, which is what tells `ln` and `rm -i` a file has
         // another name. Floored at the trait's zero, "counts nothing".
-        child.set_nlink(child.nlink().saturating_sub(1));
+        child.set_nlink(child.nlink().unwrap_or(0).saturating_sub(1));
         Ok(())
     }
 
@@ -1493,7 +1495,7 @@ impl Inode for RamDir {
         // The second edge is up, so `st_nlink` is one more for both names -
         // the target's own count, since both names reach the same node. A
         // node that does not track one is not told (the setter's default).
-        target.set_nlink(target.nlink() + 1);
+        target.set_nlink(target.nlink().unwrap_or(0) + 1);
         Ok(())
     }
 
@@ -2362,29 +2364,33 @@ mod tests {
         let fs = RamFs::new();
         let root = fs.root();
         let file = root.create("a", NodeKind::File, None).unwrap();
-        assert_eq!(file.nlink(), 1, "a created file has the one name");
+        assert_eq!(file.nlink(), Some(1), "a created file has the one name");
 
         root.link("b", &file).unwrap();
-        assert_eq!(file.nlink(), 2, "the second name reaches the same node");
+        assert_eq!(
+            file.nlink(),
+            Some(2),
+            "the second name reaches the same node"
+        );
         assert_eq!(
             root.lookup("b").unwrap().nlink(),
-            2,
+            Some(2),
             "and both names report it"
         );
 
         root.unlink("b").unwrap();
-        assert_eq!(file.nlink(), 1, "dropping a name drops the count");
+        assert_eq!(file.nlink(), Some(1), "dropping a name drops the count");
 
         // A `mknod` placeholder and a bound socket name are counted too: they
         // are nodes like any other, and a link to one is a real second name.
         let dev = root.create("d", NodeKind::CharDev, None).unwrap();
-        assert_eq!(dev.nlink(), 1);
+        assert_eq!(dev.nlink(), Some(1));
         root.link("d2", &dev).unwrap();
-        assert_eq!(dev.nlink(), 2);
+        assert_eq!(dev.nlink(), Some(2));
         let sock = root.create("s", NodeKind::Socket, None).unwrap();
-        assert_eq!(sock.nlink(), 1);
+        assert_eq!(sock.nlink(), Some(1));
         root.link("s2", &sock).unwrap();
-        assert_eq!(sock.nlink(), 2);
+        assert_eq!(sock.nlink(), Some(2));
     }
 
     #[test]
@@ -2396,39 +2402,39 @@ mod tests {
         // nothing.
         let fs = RamFs::new();
         let root = fs.root();
-        assert_eq!(root.nlink(), 2, "an empty directory is `.` and `..`");
+        assert_eq!(root.nlink(), Some(2), "an empty directory is `.` and `..`");
 
         root.create("f", NodeKind::File, None).unwrap();
         root.symlink("l", "f").unwrap();
         root.symlink("ld", ".").unwrap();
-        assert_eq!(root.nlink(), 2, "a file and two symlinks add nothing");
+        assert_eq!(root.nlink(), Some(2), "a file and two symlinks add nothing");
 
         root.create("d1", NodeKind::Dir, None).unwrap();
-        assert_eq!(root.nlink(), 3, "a subdirectory adds its `..`");
+        assert_eq!(root.nlink(), Some(3), "a subdirectory adds its `..`");
 
         root.create("d2", NodeKind::Dir, None).unwrap();
-        assert_eq!(root.nlink(), 4);
+        assert_eq!(root.nlink(), Some(4));
 
         // Removing one takes its `..` away again.
         root.rmdir("d1").unwrap();
-        assert_eq!(root.nlink(), 3);
+        assert_eq!(root.nlink(), Some(3));
 
         // A directory moved *out* of one parent and *into* another moves a
         // link with it -- the shape a maintained counter would get wrong, and
         // why this is derived from the entries instead.
         let inner = root.create("in", NodeKind::Dir, None).unwrap();
-        assert_eq!(root.nlink(), 4, "`in` is root's second subdirectory");
-        assert_eq!(inner.nlink(), 2);
+        assert_eq!(root.nlink(), Some(4), "`in` is root's second subdirectory");
+        assert_eq!(inner.nlink(), Some(2));
         inner.create("in2", NodeKind::Dir, None).unwrap();
-        assert_eq!(inner.nlink(), 3, "a directory inside `in`");
-        assert_eq!(root.nlink(), 4, "a grandchild is not root's link");
+        assert_eq!(inner.nlink(), Some(3), "a directory inside `in`");
+        assert_eq!(root.nlink(), Some(4), "a grandchild is not root's link");
         // Moving it up: `in` gives one back, root takes one on. (A
         // `rename` is the only door for this - `link` refuses a directory,
         // which Linux does too.)
         let to: Arc<dyn crate::vfs::Inode> = root.clone();
         inner.rename_dir_into("in2", &to, "in2moved").unwrap();
-        assert_eq!(inner.nlink(), 2, "`in` gave its link back");
-        assert_eq!(root.nlink(), 5, "and root holds one more `..`");
+        assert_eq!(inner.nlink(), Some(2), "`in` gave its link back");
+        assert_eq!(root.nlink(), Some(5), "and root holds one more `..`");
     }
 
     #[test]

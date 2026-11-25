@@ -1,3 +1,23 @@
+**item 346** (2026-11-24). **A dirent naming a deleted inode is `EUCLEAN` on
+Linux, and this kernel answered `EIO` while `stat` hid the state - FIXED,
+pinned.** The guest's `stat` reported `Links: 1` for `.rustup/tmp/…/bk/>&` and
+`rm` answered `I/O error`. The image says the inode's `Links` is **0** and the
+directory entry still names it - the state a killed writer leaves. Measured on
+Linux first (a 32 MiB ext4 image with one inode's `links_count` set to 0 under
+its entry): `ext4_iget` refuses the inode, so `newfstatat` **and** `unlinkat`
+both answer `-EUCLEAN` ("Structure needs cleaning"), not `EIO`. Two defects
+here: `Inode::nlink` answered `0` both for "untracked" and for a tracked zero,
+and `nlink_of` folded it into the kind's convention (one name), so the damage
+was invisible; and the refusal lived only at the bottom of `unlink`, as
+`Corrupt` → `EIO`. `nlink` is `Option<u64>` now (`None` untracked, `Some(0)`
+deleted) and `nlink_of` reports a tracked count as it stands - `fstat` of an
+unlinked-but-open file reads 0 like Linux; ext4's `lookup` refuses a dirent
+naming a zero-link inode with a new `VfsError::Unclean` → `EUCLEAN`, so every
+path door refuses, as `ext4_iget` does. Pinned by
+`a_dirent_naming_a_deleted_inode_is_refused_as_unclean` and the stat test's
+`nlink_of(Some(0)) == 0`. The file still cannot be removed (Linux either); what
+creates such trees is item 342. `docs/notes/03-filesystem.md` §3.33.
+
 **item 345** (2026-11-24). **`strace pwd` printed one line, and the trace's three
 stop-shape defects are fixed.** The guest's `strace` reported
 `Stray PTRACE_EVENT_EXEC`, one raw-pointer `execve` and nothing else (the program

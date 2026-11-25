@@ -55,6 +55,13 @@ pub(crate) fn err_of(e: crate::vfs::VfsError) -> isize {
         // for the same reason Linux reports it - a caller can be told, and a
         // machine that stops on one bad directory entry cannot tell anyone.
         VfsError::Corrupt => err::EIO,
+        // EUCLEAN: the filesystem found a state it cannot serve and did not
+        // repair - a directory entry naming an inode already deleted
+        // (`ext4_iget`'s "deleted inode referenced"). Measured on a current
+        // host: `stat` and `unlink` of exactly that state both answer
+        // `-EUCLEAN`, which tells the caller to run `fsck`; `EIO` would say a
+        // transfer failed instead (`docs/notes/` §3.33).
+        VfsError::Unclean => err::EUCLEAN,
         // ESTALE: a file handle named an incarnation of an inode number that
         // no longer exists - the number was reused for a different file. Not a
         // damage report (`EIO`), which would say the disk is wrong: the disk is

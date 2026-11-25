@@ -28,6 +28,15 @@ pub const ESRCH: isize = -3;
 /// spells both - and a debugger distinguishes them from `EFAULT`, which
 /// means the *caller's* pointer was bad.
 pub const EIO: isize = -5;
+/// EUCLEAN: the filesystem found damage it cannot repair, and the request is
+/// refused rather than served over it. Measured on a current host for the one
+/// state that reaches it here - a directory entry naming an inode whose
+/// `i_links_count` is already 0: `ext4_iget` calls it "deleted inode
+/// referenced", and both `newfstatat` and `unlinkat` answer `-EUCLEAN`
+/// ("Structure needs cleaning") rather than `EIO`. A caller reads the two
+/// apart: `EIO` is a device or transfer failure, this is the filesystem
+/// telling it the tree needs `fsck`.
+pub const EUCLEAN: isize = -117;
 /// ESTALE: a file handle named an incarnation that no longer exists (the
 /// inode number was reused). Linux's answer for a stale handle.
 pub const ESTALE: isize = -116;

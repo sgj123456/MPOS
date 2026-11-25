@@ -173,7 +173,7 @@ mod tests {
         let meta = fd.metadata();
         assert_eq!(meta.kind, NodeKind::Anon { mode: 0o700 });
         assert_eq!(meta.size, 0);
-        assert_eq!(fd.nlink(), 0);
+        assert_eq!(fd.nlink(), None);
         assert_eq!(fd.owner(), (0, 0));
     }
 

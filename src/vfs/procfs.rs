@@ -1314,8 +1314,8 @@ impl Inode for ProcDir {
     /// it crashes on purpose. Answering the trait's `0` (the fallback any
     /// untracked directory gets) made every zygote die at startup
     /// (`docs/notes/` §4aa).
-    fn nlink(&self) -> u64 {
-        match self.links {
+    fn nlink(&self) -> Option<u64> {
+        Some(match self.links {
             Links::Children => {
                 2 + self
                     .read_dir()
@@ -1330,8 +1330,8 @@ impl Inode for ProcDir {
             Links::One => 1,
             // The trait's own "this filesystem does not track the count",
             // which the `stat` writer turns into the kind's convention.
-            Links::Untracked => 0,
-        }
+            Links::Untracked => return None,
+        })
     }
 
     fn metadata(&self) -> Metadata {
@@ -8352,33 +8352,37 @@ mod tests {
         let links = |node: &Arc<ProcDir>| node.nlink();
 
         // Empty: the two names every directory has.
-        assert_eq!(links(&dir()), 2, "an empty directory is `.' and `..'");
+        assert_eq!(links(&dir()), Some(2), "an empty directory is `.' and `..'");
 
         // A file is not a link into a directory; a subdirectory is.
         let children = dir();
         children.add("stat", NodeKind::File, file(|| String::new()));
-        assert_eq!(links(&children), 2, "a file moves no link count");
+        assert_eq!(links(&children), Some(2), "a file moves no link count");
         children.add("task", NodeKind::Dir, dir());
-        assert_eq!(links(&children), 3, "one subdirectory is one link");
+        assert_eq!(links(&children), Some(3), "one subdirectory is one link");
         children.add("fd", NodeKind::Dir, dir());
         children.add("ns", NodeKind::Dir, dir());
-        assert_eq!(links(&children), 5, "three subdirectories, three links");
+        assert_eq!(
+            links(&children),
+            Some(5),
+            "three subdirectories, three links"
+        );
 
         // `/proc/sys` and everything beneath it answers `1` whatever it holds -
         // a rule of its own, and the one the tree had wrong in the *other*
         // direction (it said `2` where Linux says `1`).
         let sys = sys_dir();
-        assert_eq!(links(&sys), 1, "`/proc/sys` is one link");
+        assert_eq!(links(&sys), Some(1), "`/proc/sys` is one link");
         sys.add("kernel", NodeKind::Dir, sys_dir());
         sys.add("ostype", NodeKind::File, file(|| String::new()));
-        assert_eq!(links(&sys), 1, "and stays one however much it holds");
+        assert_eq!(links(&sys), Some(1), "and stays one however much it holds");
 
         // The two rules are a property of the directory, not of its shape:
         // these have the same one subdirectory and answer differently.
         let ordinary = dir();
         ordinary.add("kernel", NodeKind::Dir, dir());
-        assert_eq!(links(&ordinary), 3);
-        assert_eq!(links(&sys), 1);
+        assert_eq!(links(&ordinary), Some(3));
+        assert_eq!(links(&sys), Some(1));
 
         // `/proc` itself keeps the trait's "not tracked here", which the `stat`
         // writer reads as the kind's fallback: its count is derived from the
@@ -8390,7 +8394,7 @@ mod tests {
         root.add("sys", NodeKind::Dir, sys_dir());
         assert_eq!(
             links(&root),
-            0,
+            None,
             "the root says it does not track, rather than a number it invented"
         );
     }
