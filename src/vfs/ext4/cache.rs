@@ -84,6 +84,15 @@ pub(crate) struct Slot {
     /// a second task asking for the same block finds the claim and waits
     /// instead of reading the device twice - the buffer lock Linux carries as
     /// `BH_Lock`, in the only form a `RefCell` cache can serve it.
+    ///
+    /// A **write** claim is the same word for the same reason: from the edit's
+    /// first byte until the device has the block, no other task may read the
+    /// block (a fill would load the old disk bytes over the edit) or edit it
+    /// (two writers' copies could reach the device in the wrong order, and the
+    /// older one would put back an entry the newer one removed - measured on
+    /// the image as a directory entry naming a freed and reused inode,
+    /// `docs/notes/` §3.34). [`Cache::begin_write`] sets it, [`Cache::end_write`]
+    /// clears it and wakes the slot's waiters.
     loading: bool,
     /// Tasks parked on this slot's claim, in arrival order. Drained - and
     /// woken outside every lock - by whoever ends the claim. The list's bound
@@ -181,6 +190,12 @@ pub(crate) struct Cache {
     /// The task that took the fill scratch and the way it marked `loading`.
     fill_owner: Option<TaskId>,
     fill_at: Option<usize>,
+    /// The **write** claims open right now, one per (slot, owner). A list
+    /// rather than one slot because two tasks may be writing two different
+    /// blocks at once - each with its own claim - and the give-back a dead
+    /// owner needs is per claim, not per cache. Bounded by the task table,
+    /// because a task can hold at most one at a time.
+    write_claims: Vec<(usize, TaskId)>,
     /// Tasks parked on a claim they are **not** a slot of: the fill scratch,
     /// the run scratch, or a set whose every way is in flight. Drained - and
     /// woken outside every lock - by whichever claim ends, together with the
@@ -221,6 +236,7 @@ impl Cache {
             fill_busy: false,
             fill_owner: None,
             fill_at: None,
+            write_claims: Vec::new(),
             claim_waiters: Vec::new(),
         }
     }
@@ -313,6 +329,19 @@ impl Cache {
             self.fill_owner = None;
             gave_back = true;
         }
+        if !self.write_claims.is_empty() {
+            let mut i = 0;
+            while i < self.write_claims.len() {
+                let (at, owner) = self.write_claims[i];
+                if holder_alive(Some(owner)) {
+                    i += 1;
+                } else {
+                    self.slots[at].loading = false;
+                    self.write_claims.swap_remove(i);
+                    gave_back = true;
+                }
+            }
+        }
         if self.run_busy && !holder_alive(self.run_owner) {
             for i in 0..self.run_places_len {
                 let at = self.run_places[i];
@@ -389,6 +418,53 @@ impl Cache {
         self.fill_busy = false;
         self.fill_owner = None;
         self.fill_at = None;
+        woken.append(&mut slot.waiters);
+        woken
+    }
+
+    /// Claim `at` - a slot this block is **ready** in - for an edit and the
+    /// write-through that follows it. `false` when the slot is already claimed
+    /// (a fill, a run, or another writer): the caller re-derives and waits,
+    /// exactly as [`Cache::begin_fill`]'s refusals are handled.
+    ///
+    /// The claim is what serialises the read-modify-write of one block across
+    /// the device call. Without it, two writers edit the same cache page under
+    /// separate borrows and copy their bytes out; the device transfers finish in
+    /// whichever order the two tasks are scheduled, and the **older** copy can
+    /// land last - putting back a directory entry the newer writer removed while
+    /// the inode it named is freed and its number reused. That shape was found
+    /// on the image under a parallel `rustup` (a `toolchains` entry naming a
+    /// 5324-byte file it had never been, `docs/notes/` §3.34), and a `fill`
+    /// racing the write has the same effect from the other side: it would load
+    /// the old disk bytes over the edit.
+    pub(crate) fn begin_write(&mut self, at: usize, me: TaskId) -> bool {
+        self.forget_abandoned();
+        if self.slots[at].loading {
+            return false;
+        }
+        self.slots[at].loading = true;
+        self.write_claims.push((at, me));
+        true
+    }
+
+    /// The write claim is done and the device has the block: clear the claim,
+    /// date the slot, and hand back the tasks parked on it - the caller wakes
+    /// them outside every lock, as every claim's end does.
+    pub(crate) fn end_write(&mut self, at: usize) -> Vec<TaskId> {
+        self.clock = self.clock.wrapping_add(1);
+        let mut woken = core::mem::take(&mut self.claim_waiters);
+        super::note_claim_wake(woken.len());
+        let slot = &mut self.slots[at];
+        debug_assert!(slot.loading, "a write claim ended on a slot nobody claimed");
+        slot.loading = false;
+        slot.stamp = self.clock;
+        if let Some(i) = self
+            .write_claims
+            .iter()
+            .position(|(claimed, _)| *claimed == at)
+        {
+            self.write_claims.swap_remove(i);
+        }
         woken.append(&mut slot.waiters);
         woken
     }
@@ -939,6 +1015,41 @@ mod tests {
             0,
             "the waiter's arrival asked the device for nothing"
         );
+    }
+
+    /// A write claim takes the block out of service until the device has it:
+    /// no hit, no second writer, and the slot's waiters are handed back when it
+    /// ends. This is the serialisation the read-modify-write of a directory
+    /// block depends on (`docs/notes/` §3.34).
+    #[test]
+    fn a_write_claim_locks_the_block_until_it_ends() {
+        let (mut cache, dev) = cache_and_device(8192);
+        demand(&mut cache, &dev, 7);
+        let at = cache.ready(7).expect("the demand left it ready");
+
+        assert!(cache.begin_write(at, TaskId(1)), "the write claim");
+        assert!(
+            cache.ready(7).is_none(),
+            "a block under a write claim answered as a hit"
+        );
+        assert_eq!(cache.loading(7), Some(at), "the claim is not findable");
+        assert!(
+            !cache.begin_write(at, TaskId(2)),
+            "a second writer took the claim"
+        );
+
+        cache.wait_on(at, TaskId(3));
+        let woken = cache.end_write(at);
+        assert!(
+            woken.contains(&TaskId(3)),
+            "the waiter on the write claim was not handed back"
+        );
+        assert!(cache.ready(7).is_some(), "the block after its write");
+        assert!(
+            cache.begin_write(at, TaskId(2)),
+            "the next writer, after the first ended"
+        );
+        cache.end_write(at);
     }
 
     /// A task waiting for the **scratch** - not for any one block - is handed

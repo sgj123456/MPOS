@@ -991,34 +991,77 @@ impl Core {
             return false;
         }
         let block_size = self.block_size();
-        // Residency first, edit second - and nothing between them yields:
-        // this task keeps the core from [`ensure_block`]'s return through the
-        // borrow below, and on one core that is the whole guarantee that the
-        // block is still where the ensure left it.
-        self.ensure_block(block);
-        let modified = critical_section::with(|cs| {
-            let mut cache = self.cache.borrow(cs).borrow_mut();
-            let at = cache
-                .ready(block)
-                .expect("ensure_block left the block resident");
-            let page = cache.page_mut(at);
-            if f(page) { Some(page.to_vec()) } else { None }
-        });
-        match modified {
-            // `f` declined to modify.
-            None => false,
-            Some(bytes) => {
-                // The device call, with no borrow of the cache anywhere in
-                // this frame: the transfer may park, and a second task may
-                // walk into the cache while it does. The disk holds every
-                // modification before this returns, which is the whole of
-                // write-through; what the seam between edit and write adds is
-                // only a window in which a concurrent reader sees the new
-                // cache bytes a few microseconds before the disk has them - a
-                // window two writers of the same block were racing across
-                // anyway.
-                self.dev.write_at(block * block_size as u64, &bytes);
-                true
+        enum Step {
+            Go { at: usize, bytes: Vec<u8> },
+            Declined(Vec<crate::sched::TaskId>),
+            Wait(usize),
+            Retry,
+        }
+        // `f` is `FnOnce` and must run exactly once: a retry (the slot was
+        // claimed between ensure and here) did not edit anything, so the edit
+        // stays in the option until the claim is held.
+        let mut f = Some(f);
+        loop {
+            // Residency first, edit second - and the edit is under a **write
+            // claim** on the slot, which is what keeps a concurrent fill from
+            // loading the old disk bytes over it and a concurrent writer's
+            // older copy from landing on the device last (`docs/notes/` §3.34).
+            self.ensure_block(block);
+            let step = critical_section::with(|cs| {
+                let mut cache = self.cache.borrow(cs).borrow_mut();
+                cache.forget_abandoned();
+                if let Some(at) = cache.loading(block) {
+                    return Step::Wait(at);
+                }
+                let Some(at) = cache.ready(block) else {
+                    return Step::Retry;
+                };
+                if !cache.begin_write(at, claim_park::me()) {
+                    return Step::Wait(at);
+                }
+                let Some(f) = f.take() else {
+                    return Step::Retry;
+                };
+                // The page borrow ends at this block: the declined arm has to
+                // reach `end_write`, which borrows the cache again.
+                let bytes = {
+                    let page = cache.page_mut(at);
+                    if f(page) { Some(page.to_vec()) } else { None }
+                };
+                match bytes {
+                    Some(bytes) => Step::Go { at, bytes },
+                    // `f` declined: no byte goes to the device, and the claim
+                    // does not outlive the call. Its waiters still need the
+                    // wake the end would have given them.
+                    None => Step::Declined(cache.end_write(at)),
+                }
+            });
+            match step {
+                Step::Declined(woken) => {
+                    claim_park::wake(woken);
+                    return false;
+                }
+                Step::Retry => continue,
+                Step::Wait(at) => {
+                    claim_park::wait(
+                        SLOT_WAIT,
+                        || !self.with_cache(|cache| cache.loading(block).is_some()),
+                        || self.with_cache_mut(|cache| cache.wait_on(at, claim_park::me())),
+                    );
+                }
+                Step::Go { at, bytes } => {
+                    // The device call, with the slot claimed and no borrow of
+                    // the cache anywhere in this frame: the transfer may park,
+                    // and a second reader or writer of this block waits for it
+                    // rather than seeing the old bytes.
+                    self.dev.write_at(block * block_size as u64, &bytes);
+                    let woken = critical_section::with(|cs| {
+                        let mut cache = self.cache.borrow(cs).borrow_mut();
+                        cache.end_write(at)
+                    });
+                    claim_park::wake(woken);
+                    return true;
+                }
             }
         }
     }
