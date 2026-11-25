@@ -2782,6 +2782,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_reach_check_follows_the_destinations_parent_chain() {
+        let fs = mounted(Arc::new(format()));
+        let root = fs.root();
+        let sub = root.create("sub", NodeKind::Dir, None).expect("sub");
+        let inner = sub.create("inner2", NodeKind::Dir, None).expect("inner2");
+        assert!(
+            crate::vfs::subtree_contains(&sub, &inner),
+            "sub contains inner2 through its `..`"
+        );
+        assert!(
+            !crate::vfs::subtree_contains(&inner, &sub),
+            "inner2 does not contain sub"
+        );
+        assert!(
+            !crate::vfs::subtree_contains(&sub, &root),
+            "the root is not inside sub"
+        );
+    }
+
     fn read_all(inode: &dyn Inode, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         let n = inode.read_at(0, &mut buf).expect("read_at works");

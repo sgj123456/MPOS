@@ -1,3 +1,14 @@
+**item 348** (2026-11-25). **A directory with more than 512 subdirectories
+could not be renamed - FIXED, pinned.** `rustup` answered `Invalid argument` on
+renaming its extracted `rust-docs/share/doc/rust/html` into the toolchain. The
+rename's reach check (`subtree_contains`, the "not into its own subtree" rule)
+walked the **source tree downward** and answered **true** - refuse - once it had
+visited 512 directories, so a legal rename was refused by a bound unrelated to
+the question. Linux walks **up** from the destination (`is_subdir`); the check
+now does the same through `..` until the ancestor or the root, and the source's
+size no longer enters. Pinned by `t-rename-big` (513 subdirectories, one past the
+old bound; both machines, default sweep). `docs/notes/03-filesystem.md` §3.35.
+
 **item 347** (2026-11-25). **Two writers of one directory block could land in
 the wrong order and resurrect a dirent - FIXED, pinned.** `rm -rf .rustup/`
 answered `Data consistency error` for four names; the image shows dirents whose

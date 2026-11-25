@@ -2394,6 +2394,19 @@ mod tests {
     }
 
     #[test]
+    fn the_reach_check_works_without_dotdot_entries() {
+        let fs = RamFs::new();
+        let root = fs.root();
+        let sub = root.create("sub", NodeKind::Dir, None).unwrap();
+        let inner = sub.create("inner2", NodeKind::Dir, None).unwrap();
+        // RamFs keeps no `..` name, so this is the downward walk: it must find
+        // the child and must not claim the parent or the root is inside it.
+        assert!(crate::vfs::subtree_contains(&sub, &inner));
+        assert!(!crate::vfs::subtree_contains(&inner, &sub));
+        assert!(!crate::vfs::subtree_contains(&sub, &root));
+    }
+
+    #[test]
     fn a_directory_counts_its_subdirectories_and_nothing_else() {
         // Measured on Linux 7.3.4 first, on tmpfs and on ext4 alike
         // (`build/scratch/nlkt`, every step walked): a directory is `2` plus

@@ -3562,3 +3562,81 @@ mod tests {
         assert_eq!(root.mode(), 0);
     }
 }
+
+// The one caller is the machine's `renameat2`; the host build has the tests and
+// no syscall layer, so the three are dead there by construction - hence the
+// same-line allow on each.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // only the machine's renameat2 calls this
+pub(crate) fn subtree_contains(ancestor: &Arc<dyn Inode>, node: &Arc<dyn Inode>) -> bool {
+    // Linux's `is_subdir` walks **up** from the destination: the answer is a
+    // property of the destination's ancestor chain, not of the source's
+    // contents, so a large source costs nothing. `..` is the parent on a format
+    // that keeps the edge (ext4 writes it), and the inode cache hands back one
+    // handle per incarnation, so `Arc::ptr_eq` is the dentry comparison.
+    //
+    // A format that does not keep `..` (ramfs's entries are just its children)
+    // falls back to walking the source downward. That is the shape the first fix
+    // replaced - it is O(tree), and its visit bound used to answer "contains"
+    // for a tree bigger than the bound, which is what refused renaming rustup's
+    // documentation (§3.35) - so the bound is now far past any tree a sweep or
+    // an install builds (65536 directories) and only exhaustion, a cycle or a
+    // pathological tree reaches it.
+    if let Some(answer) = subtree_reached_upward(ancestor, node) {
+        return answer;
+    }
+    subtree_contains_downward(ancestor, node)
+}
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // reached only through subtree_contains
+/// Whether `ancestor` is on `node`'s `..` chain: `Some(true)` reached it,
+/// `Some(false)` reached the root without it, `None` when the format has no
+/// `..` name to follow.
+fn subtree_reached_upward(ancestor: &Arc<dyn Inode>, node: &Arc<dyn Inode>) -> Option<bool> {
+    let mut current = node.clone();
+    for _ in 0..4096 {
+        if Arc::ptr_eq(&current, ancestor) {
+            return Some(true);
+        }
+        let parent = current.lookup("..").ok()?;
+        if Arc::ptr_eq(&parent, &current) {
+            // The root names itself as its own parent: the chain is exhausted.
+            return Some(false);
+        }
+        current = parent;
+    }
+    // Deeper than any path this kernel can serve: refuse rather than allow a
+    // move that might detach a subtree.
+    Some(true)
+}
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // reached only through subtree_contains
+/// [`subtree_reached_upward`] for a format without `..`: visit the source's
+/// directories. Bounded, and the bound answers "contains" so a tree too large to
+/// check is refused rather than allowed.
+fn subtree_contains_downward(ancestor: &Arc<dyn Inode>, node: &Arc<dyn Inode>) -> bool {
+    const VISITS_MAX: usize = 65536;
+    let mut queue: alloc::collections::VecDeque<Arc<dyn Inode>> =
+        alloc::collections::VecDeque::from([ancestor.clone()]);
+    let mut visits = 0usize;
+    while let Some(dir) = queue.pop_front() {
+        if Arc::ptr_eq(&dir, node) {
+            return true;
+        }
+        visits += 1;
+        if visits > VISITS_MAX {
+            return true;
+        }
+        let Ok(entries) = dir.read_dir() else {
+            continue;
+        };
+        for (name, kind) in entries {
+            if name == "." || name == ".." || kind != NodeKind::Dir {
+                continue;
+            }
+            if let Ok(child) = dir.lookup(&name) {
+                queue.push_back(child);
+            }
+        }
+    }
+    false
+}
