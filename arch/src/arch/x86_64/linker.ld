@@ -55,6 +55,18 @@ SECTIONS
         *(.dynamic)
     } :data :dynamic
 
+    /* The global offset table, named so the ring-0 `#PF` report can look for a
+       slot that has been written to zero. It is the one table in the writable
+       image whose entries are *function addresses*; a zero entry turns any call
+       through it into the fetch at 0 the report is about (`docs/notes/`
+       §8.0.20). Before this it was an orphan section the linker placed after
+       `.dynamic` anyway, so naming it changes no address. */
+    .got : {
+        __got_start = .;
+        *(.got .got.*)
+        __got_end = .;
+    } :data
+
     .bss (NOLOAD) : {
         __bss_start = .;
         *(.bss .bss.*)

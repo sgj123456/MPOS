@@ -1106,8 +1106,34 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         rbp = saved;
         depth += 1;
     }
-    // The faulting stack's own top words, unfiltered, so a `call`'s return
-    // address is visible even when it is the first thing on the stack.
+    // A zero entry in the global offset table is a call to address zero waiting
+    // to happen. The table holds the kernel's own function addresses (a static
+    // PIE routes every interposable call through it), so a slot written to zero
+    // turns `call *slot` into exactly this report's fetch at 0. Printing the
+    // zero slots by address either names the corruption or excludes it for good
+    // (`docs/notes/` §8.0.20).
+    unsafe extern "C" {
+        static __got_start: u64;
+        static __got_end: u64;
+    }
+    let got_start = core::ptr::addr_of!(__got_start) as usize;
+    let got_end = core::ptr::addr_of!(__got_end) as usize;
+    let slots = got_end.saturating_sub(got_start) / 8;
+    let mut zeros = 0usize;
+    for slot in 0..slots {
+        let at = got_start + slot * 8;
+        let value = unsafe { *(at as *const u64) };
+        if value == 0 {
+            zeros += 1;
+            if zeros <= 8 {
+                crate::hal::kernel::kprintln!("  got zero at {at:#x}");
+            }
+        }
+    }
+    crate::hal::kernel::kprintln!(
+        "  got {got_start:#x}..{got_end:#x}: {zeros} zero entr{} of {slots}",
+        if zeros == 1 { "y" } else { "ies" }
+    );
     let top = rsp as *const usize;
     crate::hal::kernel::kprintln!(
         "  stack from rsp {rsp:#x} (task {}):",

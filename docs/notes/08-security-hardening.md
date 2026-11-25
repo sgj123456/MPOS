@@ -1323,6 +1323,37 @@ interrupted function will resume with; two matching words with the same crash
 would put the fault inside `deliver_at_trap`'s own code rather than in the frame
 it was given.
 
+**It printed nothing on the next crash, and the frame chain now reads as a
+call target that is zero.** The chain was
+
+```
+  ret slot [0xffff800076831ce8] = 0
+  frame 0: rbp 0xffff800076831f00 ret 0xffffffff802523e6
+  frame 1: rbp 0xffff800076831f50 ret 0xffffffff80251f29
+```
+
+`0x80251f29` is after `call rust_timer` in `timer_stub`, so the chain is real up
+to `rust_timer`; `0x802523e6` is **inside `rust_timer`'s own tail-call epilogue**
+(`pop rbp; jmp *0xe0(%rax)`), which is why that frame's "ret" is not a return
+address at all - a tail jump pushes nothing, and the walk cannot know. What it
+does say is `rbp - rsp = 0x210`, again the interrupted function's **frame
+bottom**, and `[rsp - 8] = 0`: the saved frame is intact (the rsp probe is
+silent), so what is zero is the **address the code called or jumped through**.
+
+The GOT is the one writable table in the image whose entries are function
+addresses, and a static PIE routes every interposable call through it; a slot
+written to zero turns a `call *slot` into exactly this fetch. The linker script
+now names the section (`__got_start`/`__got_end`) and the ring-0 `#PF` report
+scans it, printing
+
+```
+  got zero at 0x…
+  got 0x… .. 0x…: N zero entries of M
+```
+
+so the next crash either names the corrupted slot by address or excludes the
+table for good.
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean

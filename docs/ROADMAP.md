@@ -228,7 +228,13 @@ call) with `rbp` intact and `rsp = rbp - 0x218` - the function's **frame
 bottom** - so the `ret` popped a never-written zero: the **saved `rsp`** is
 wrong, not the `rip`, which is why the RIP probe stayed silent. The stub now
 stashes the saved `rsp` too and prints `timer frame rsp changed in phase N`.
-Still open: the audit of `rseq::tick`'s `read_user` in interrupt context. The
+It printed nothing on the next crash either, and the walk's frame 0 was
+`rust_timer`'s own tail-call epilogue (`pop rbp; jmp *0xe0`) with
+`rbp - rsp = 0x210` again - the frame is intact, so the zero is the **call
+target**: the linker now names `.got` (`__got_start`/`__got_end`) and the report
+scans it for zero entries, printing each by address, so the next crash names the
+corrupted slot or excludes the table. Still open: the audit of `rseq::tick`'s
+`read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
 masking); the `stat` `Bad address` remains unexplained and named.
