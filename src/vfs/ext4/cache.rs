@@ -94,6 +94,15 @@ pub(crate) struct Slot {
     /// `docs/notes/` §3.34). [`Cache::begin_write`] sets it, [`Cache::end_write`]
     /// clears it and wakes the slot's waiters.
     loading: bool,
+    /// Bytes the cache holds that the device does not: the block was edited
+    /// and not yet written back. A dirty slot is authoritative - a fill must
+    /// never load the old disk bytes over it, and an eviction must not reuse
+    /// it - so both of those skip it, and the one thing that clears the flag
+    /// is a write-back ([`Cache::take_dirty`] then [`Cache::end_flush`]).
+    /// Write-back is bounded: [`Cache::dirty_len`] is the watermark the
+    /// filesystem flushes at, and a set with no clean way asks for a flush
+    /// instead of parking waiting for a claim that will never end.
+    dirty: bool,
     /// Tasks parked on this slot's claim, in arrival order. Drained - and
     /// woken outside every lock - by whoever ends the claim. The list's bound
     /// is the task table's own: a task registers once per wait, and the table
@@ -171,6 +180,9 @@ pub(crate) struct Cache {
     /// The access counter the `stamp`s are drawn from. Wrapping is fine and
     /// unreachable: it would take 2^64 block accesses to revisit a value.
     clock: u64,
+    /// How many slots hold a block the device has not seen: the number the
+    /// filesystem's watermark is compared against.
+    dirty: usize,
     /// Where a wide run lands before it is scattered into slots, so one device
     /// call can serve a run. Empty until the first run; then
     /// `RUN_BLOCKS * block_size` at most. Claimed by [`Cache::begin_run`]
@@ -223,10 +235,12 @@ impl Cache {
                     bytes: Vec::new(),
                     stamp: 0,
                     loading: false,
+                    dirty: false,
                     waiters: Vec::new(),
                 })
                 .collect(),
             clock: 0,
+            dirty: 0,
             run: Vec::new(),
             run_busy: false,
             run_owner: None,
@@ -286,9 +300,9 @@ impl Cache {
         &self.slots[at].bytes
     }
 
-    /// A ready slot's bytes, mutable, for the write-through edit: `f` runs on
-    /// this under the borrow, and the copy that travels to the device is
-    /// taken out of the borrow before the device call.
+    /// A ready slot's bytes, mutable, for the write-back edit: `f` runs on
+    /// this under the borrow and the slot is marked dirty afterwards, so the
+    /// bytes reach the device in a later flush rather than here (§3.37).
     pub(crate) fn page_mut(&mut self, at: usize) -> &mut [u8] {
         &mut self.slots[at].bytes
     }
@@ -509,7 +523,13 @@ impl Cache {
         for (i, place) in places[..width].iter_mut().enumerate() {
             let at = block + i as u64;
             *place = match self.ready(at) {
-                Some(at) => at,
+                // A ready slot whose bytes are dirty must **not** be scattered
+                // over: the device still holds the old block, so the run's
+                // scratch would put pre-edit bytes back into the cache. The
+                // block is already resident and authoritative, which is what
+                // the caller wanted; it is simply not part of the transfer.
+                Some(bit) if self.slots[bit].dirty => NO_WAY,
+                Some(bit) => bit,
                 None => self.victim((at % CACHE_SETS as u64) as usize * CACHE_WAYS)?,
             };
         }
@@ -521,6 +541,11 @@ impl Cache {
         // Claiming it costs a hit for the transfer's own latency - the same
         // wait a second asker of a claimed block takes - and nothing else.
         for (i, &at) in places[..width].iter().enumerate() {
+            // A dirty block already resident is not part of this transfer, and
+            // `NO_WAY` is not a slot: skip it exactly as the scatter does.
+            if at == NO_WAY {
+                continue;
+            }
             let slot = &mut self.slots[at];
             if slot.bytes.len() != block_size {
                 slot.bytes = vec![0; block_size];
@@ -548,6 +573,11 @@ impl Cache {
         let mut woken = core::mem::take(&mut self.claim_waiters);
         super::note_claim_wake(woken.len());
         for (i, &at) in claim.places[..claim.width].iter().enumerate() {
+            // A skipped place (a dirty block already resident) is not this
+            // transfer's to overwrite.
+            if at == NO_WAY {
+                continue;
+            }
             let slot = &mut self.slots[at];
             debug_assert!(slot.loading, "a run landed on a slot nobody claimed");
             debug_assert_eq!(slot.block, claim.first + i as u64);
@@ -581,6 +611,101 @@ impl Cache {
         base..base + CACHE_WAYS
     }
 
+    /// Mark the slot's bytes as not on the device. Called under the edit's
+    /// write claim, so no other task can be reading or evicting the slot; the
+    /// flag outlives the claim (that is the point - the device write it used
+    /// to wait for is now a write-back).
+    pub(crate) fn mark_dirty(&mut self, at: usize) {
+        debug_assert!(
+            self.slots[at].block != NO_BLOCK,
+            "a blank slot cannot be dirty"
+        );
+        if !self.slots[at].dirty {
+            self.slots[at].dirty = true;
+            self.dirty += 1;
+        }
+    }
+
+    /// How many slots hold bytes the device has not received: the figure the
+    /// filesystem compares against its flush watermark.
+    pub(crate) fn dirty_len(&self) -> usize {
+        self.dirty
+    }
+
+    /// Whether `block`'s set is waiting on a write-back rather than on a
+    /// claim: every way either dirty or in flight. A caller that finds no free
+    /// way asks this before parking, because a dirty way's owner is not coming
+    /// back to wake anyone - the flush it needs may be the caller's own.
+    pub(crate) fn set_blocked_by_dirty(&self, block: u64) -> bool {
+        let set = self.set_of(block);
+        let mut any_dirty = false;
+        for at in set {
+            if self.slots[at].dirty {
+                any_dirty = true;
+            }
+        }
+        any_dirty
+    }
+
+    /// Whether any set in the `width`-block span is blocked by a dirty way.
+    /// The run's blocks are consecutive and so land in consecutive sets; one
+    /// dirty set is enough to make the whole run unplaceable.
+    pub(crate) fn span_blocked_by_dirty(&self, first: u64, width: usize) -> bool {
+        (0..width).any(|i| self.set_blocked_by_dirty(first + i as u64))
+    }
+
+    /// Claim up to `limit` dirty slots for one write-back pass and hand back
+    /// their block numbers and bytes. The claims are ordinary write claims
+    /// ([`Cache::write_claims`]), so a flusher that dies has them given back
+    /// like any other holder; the dirty flag clears only in
+    /// [`Cache::end_flush`], after the device has the bytes - a flush that
+    /// dies leaves the slot dirty and the bytes still cached, which is the
+    /// safe side of the trade.
+    pub(crate) fn take_dirty(&mut self, limit: usize, me: TaskId) -> Vec<(usize, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        for at in 0..CACHE_SLOTS {
+            if out.len() >= limit {
+                break;
+            }
+            let slot = &mut self.slots[at];
+            if !slot.dirty || slot.loading || slot.block == NO_BLOCK {
+                continue;
+            }
+            slot.loading = true;
+            self.write_claims.push((at, me));
+            out.push((at, slot.block, slot.bytes.clone()));
+        }
+        out
+    }
+
+    /// One flushed block's bytes are on the device: clear the claim and the
+    /// dirty flag, date the slot, and hand back the tasks parked on it.
+    pub(crate) fn end_flush(&mut self, at: usize) -> Vec<TaskId> {
+        self.clock = self.clock.wrapping_add(1);
+        let mut woken = core::mem::take(&mut self.claim_waiters);
+        super::note_claim_wake(woken.len());
+        let slot = &mut self.slots[at];
+        debug_assert!(slot.loading, "a flush ended on a slot nobody claimed");
+        slot.loading = false;
+        if slot.dirty {
+            slot.dirty = false;
+            self.dirty -= 1;
+        }
+        slot.stamp = self.clock;
+        if let Some(i) = self
+            .write_claims
+            .iter()
+            .position(|(claimed, _)| *claimed == at)
+        {
+            self.write_claims.swap_remove(i);
+        }
+        woken.append(&mut slot.waiters);
+        woken
+    }
+
     /// Which way of this set loses its block: one that has never held one, or
     /// else the one whose block was asked for longest ago - and never a way
     /// whose claim is in flight, because a transfer's bytes must land where
@@ -595,7 +720,7 @@ impl Cache {
         let mut victim = None;
         for way in 0..CACHE_WAYS {
             let at = base + way;
-            if self.slots[at].loading {
+            if self.slots[at].loading || self.slots[at].dirty {
                 continue;
             }
             victim = match victim {
