@@ -1375,6 +1375,26 @@ two data pointers names. The report now also prints
 for the words it holds and the entries the timer path calls, so the next crash
 either names the zeroed slot or excludes that table too.
 
+**The watchpoint run, and the one dynamic call left.** An in-kernel write
+watchpoint on the four stack depths the reports put the zero at (DR0-DR3,
+re-armed per task, filtered to a slot changing from non-zero to zero) showed the
+watched words are **written by stack initialisation** - the hits were a
+soft-float helper spilling to the bootstrap stack - so the zeroed return address
+is an **unwritten** slot, not a scribble. The only dynamic call in the scheduler
+is `Task::body: Option<Box<dyn FnOnce()>>`, invoked by `task_entry` as `body()`
+right after its `with_table` - which is a `call_once` through **vtable + 0x18**
+and explains the fault's `r12`/`r13` (`TABLE_DEPTH`'s address and `&TABLE`)
+without any corrupted GOT or service vtable. `task_entry` now decomposes the fat
+pointer before the call and prints
+
+```
+mpos: task body data 0x… vtable 0x… call_once 0x…
+```
+
+when the vtable is not a kernel-image address or the entry is zero - a call
+through a data slot is exactly the fetch at 0 this report is about. A clean body
+prints nothing; the gate boots both machines with the check in place.
+
 **Both tables are now excluded.** The next crash read `0 zero entries of 1226`,
 no zero vtable entry, and dereferenced both data words as 0 - which is what a
 `RefCell` borrow flag and a `TABLE_DEPTH` counter legitimately read as, not a

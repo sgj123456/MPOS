@@ -249,9 +249,16 @@ the frame) and names the phase a change first appears at. Both stayed silent on
 the next crash, whose shape moved one push deeper and whose frame walk landed in
 the panic's own reporter; the registers still bracket `capture_trap_regs`' entry
 after its `push rbp`, and its return-address slot reads **0 there** - a call
-pushes a constant, so the guard now also prints at the doorway when it is
-entered with nothing to return to. Still open: the audit of `rseq::tick`'s
-`read_user` in interrupt context. The
+pushes a constant, so the guard also prints at the doorway when it is entered
+with nothing to return to. An in-kernel DR0-DR3 watchpoint run then showed the
+watched stack words are **born zero** (initialisation/soft-float spills), so the
+slot is unwritten rather than scribbled. The only dynamic call in the scheduler
+is `Task::body: Option<Box<dyn FnOnce()>>` - `body()` in `task_entry`, right
+after its `with_table` - a `call_once` through **vtable + 0x18**; `task_entry`
+now checks the fat pointer before the call and prints
+`mpos: task body data … vtable … call_once …` when the vtable is not a
+kernel-image address or the entry is zero. Still open: the audit of
+`rseq::tick`'s `read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
 masking); the `stat` `Bad address` remains unexplained and named.
