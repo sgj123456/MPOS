@@ -614,11 +614,17 @@ pub(crate) struct StatTimes {
 }
 
 /// The hard-link count `stat` reports for a node whose filesystem does not
-/// track one (`nlink()` answered 0): a directory has the two names POSIX gives
-/// it - `.` and the entry in its parent - and everything else has the one it
-/// was created under.
-pub(crate) fn nlink_of(meta: &Metadata, tracked: u64) -> u64 {
-    if tracked != 0 {
+/// track one (`nlink()` answered `None`): a directory has the two names POSIX
+/// gives it - `.` and the entry in its parent - and everything else has the one
+/// it was created under.
+///
+/// A filesystem that *does* track the count answers `Some`, and that answer is
+/// reported as it stands - `Some(0)` included. The zero is the deleted-inode
+/// state a directory entry can still name, and folding it into the "untracked"
+/// convention is what made such a file read as a healthy one-link file
+/// (`docs/notes/` §3.33).
+pub(crate) fn nlink_of(meta: &Metadata, tracked: Option<u64>) -> u64 {
+    if let Some(tracked) = tracked {
         tracked
     } else if meta.kind == NodeKind::Dir {
         2
@@ -686,7 +692,7 @@ pub(crate) fn write_stat(
     dev: u64,
     rdev: Option<(u32, u32)>,
     stored: Option<u32>,
-    nlink: u64,
+    nlink: Option<u64>,
     owner: (u32, u32),
     times: StatTimes,
 ) -> isize {
@@ -880,7 +886,7 @@ pub(crate) fn write_statx(
     dev: u64,
     stored: Option<u32>,
     rdev: Option<(u32, u32)>,
-    nlink: u64,
+    nlink: Option<u64>,
     owner: (u32, u32),
     times: StatTimes,
 ) -> isize {
@@ -4706,7 +4712,7 @@ mod tests {
             Some(0o640),
             // A hard-linked file: three names reach the inode, and the
             // filesystem kept three distinct clocks for it.
-            3,
+            Some(3),
             // And an owner, so the test can say where st_uid and st_gid land
             // rather than trusting two fields nobody had written yet.
             (1000, 100),
@@ -4755,7 +4761,7 @@ mod tests {
                 0,
                 None,
                 None,
-                0,      // nlink untracked
+                None,   // nlink untracked
                 (0, 0), // and no owner: root's, which is the default
                 StatTimes {
                     atime: 0,
@@ -4766,6 +4772,11 @@ mod tests {
             0
         );
         assert_eq!(u64::from_le_bytes(dbuf[16..24].try_into().unwrap()), 2);
+        // A count the filesystem *does* track is reported as it stands, even
+        // when it is zero: that is the deleted-inode state a directory entry
+        // can still name, and folding it into the untracked convention made it
+        // read as a healthy one-link file (`docs/notes/` §3.33).
+        assert_eq!(nlink_of(&meta(NodeKind::File, 1, 0), Some(0)), 0);
         // Zero permissions stored fall back to the kind's defaults, so a
         // directory statts traversable.
         assert_eq!(
@@ -4883,7 +4894,7 @@ mod tests {
                 None,
                 Some((1, 9)),
                 // A tracked count and three distinct clocks, as ext2 reports.
-                5,
+                Some(5),
                 (0, 0),
                 StatTimes {
                     atime: 1_700_000_400,
@@ -4930,7 +4941,7 @@ mod tests {
                 dev,
                 None,
                 None,
-                0, // untracked -> the directory's two names
+                None, // untracked -> the directory's two names
                 (0, 0),
                 StatTimes::default(),
             ),

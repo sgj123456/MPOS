@@ -370,6 +370,14 @@ pub enum VfsError {
     /// alternative: taking the machine down over it, or freeing the inode a
     /// second time and handing its blocks to two owners.
     Corrupt,
+    /// EUCLEAN: the filesystem found a state it cannot serve and did not
+    /// repair - the one here is a directory entry naming an inode whose link
+    /// count is already zero, which Linux's ext4 refuses with `EUCLEAN`
+    /// ("Structure needs cleaning"), measured on the same state for both
+    /// `newfstatat` and `unlinkat` (`docs/notes/` §3.33). Different from
+    /// [`Self::Corrupt`] in what it tells the caller: `EIO` is a transfer that
+    /// failed, this is the tree telling it to run `fsck`.
+    Unclean,
     /// EIO: the address does not name a mapped page of the address space it
     /// was asked about - `/proc/<pid>/mem`'s answer for a page no VMA covers
     /// (measured: a read or write `EIO(5)` at a hole, at `vaddr 0`, and at the
@@ -1488,18 +1496,25 @@ pub trait Inode: Send + Sync + core::any::Any {
 
     /// How many directory names reach this node - `st_nlink`. A hard link is
     /// the second name for one inode, and the count is what tells a caller a
-    /// file has more than one. The default `0` means "this filesystem does not
-    /// track the count", and the `stat` writer then falls back to the kind's
-    /// convention (a directory's `.` and `..`). A filesystem that keeps
-    /// `i_links_count` overrides this with the real number.
-    fn nlink(&self) -> u64 {
-        0
+    /// file has more than one.
+    ///
+    /// `None` means "this filesystem does not track the count", and the `stat`
+    /// writer then falls back to the kind's convention (a directory's `.` and
+    /// `..`). A filesystem that keeps `i_links_count` answers `Some` with the
+    /// real number - **including `Some(0)`**, which is not "untracked" but the
+    /// deleted-inode state a `stat` must be able to report: folding the two
+    /// together is what made a directory entry naming a zero-link inode read as
+    /// a healthy one-link file (`docs/notes/` §3.33).
+    fn nlink(&self) -> Option<u64> {
+        None
     }
 
     /// Whether every name that reached this node is gone - the question
-    /// [`Self::nlink`]'s `0` cannot answer on its own, because `0` there means
-    /// "this filesystem does not track the count" as often as it means "no
-    /// names". A name is what `/proc/<pid>/fd/<n>` and `/proc/<pid>/maps` print,
+    /// [`Self::nlink`]'s `None` cannot answer on its own, because "this
+    /// filesystem does not track the count" is not "no names" (a filesystem
+    /// that does track it answers `Some(0)` and this door is then redundant but
+    /// harmless). A name is what `/proc/<pid>/fd/<n>` and `/proc/<pid>/maps`
+    /// print,
     /// and Linux appends ` (deleted)` to it once it is unlinked; printing a bare
     /// path for a file that has none is naming something that is not there
     /// (`docs/notes/` §6.70). The default is `false`: a filesystem that keeps no

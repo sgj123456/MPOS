@@ -1150,6 +1150,15 @@ like this, and every later `rm -rf` then reports `I/O error` for files that are
 there. A journal, or an install path that orders its writes, is the missing
 piece; nothing in the kernel is answering wrongly here.
 
+**Corrected 2026-11-24 (item 346, `docs/notes/03-filesystem.md` §3.33).**
+Re-measured against Linux on the same state - a directory entry naming an inode
+whose `i_links_count` is 0 - both `newfstatat` and `unlinkat` answer **`EUCLEAN`**
+("Structure needs cleaning"), not `EIO`, and `ext4_iget` refuses the inode so
+`stat` never describes it. The tree *is* damaged (that reading stands), but this
+kernel's two answers were not Linux's: `stat` folded the tracked zero into the
+"untracked" convention and reported `Links: 1`, and only `unlink` refused, with
+`EIO`. Both are fixed and pinned in §3.33.
+
 The `Bad address` (`EFAULT`) from `stat` is **not** explained. `cstr_limit` only
 answers `EFAULT` for a path whose *page* is not mapped in the caller's space, and
 the path `rm` builds is on its own stack; a `getdents64` that returned a length

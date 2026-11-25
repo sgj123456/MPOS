@@ -13402,3 +13402,13 @@ nothing else from the census's legacy block is served: `uselib`, `ustat`,
 `_sysctl`, `create_module` and the `*_module` family are dead calls on modern Linux
 too, so `ENOSYS` is the right answer and they stay declared-missing rather than
 implemented.
+
+## Item 346 — a dirent naming a deleted inode is `EUCLEAN`, and `stat` no longer hides the state (LANDED 2026-11-24)
+
+| | |
+|---|---|
+| **Where it came from** | A guest `stat` reported `.rustup/tmp/…/bk/>&` healthy (`Size: 17`, `Links: 1`) and `rm` of the same path answered `I/O error`. The image's own inode says `Links: 0` with the directory entry still naming it — the state a killed writer leaves. |
+| **Measured first** | Linux 7.2.x on a 32 MiB ext4 image with one inode's `links_count` set to 0 under its entry (`debugfs -w -R 'sif <13> links_count 0'`): `ext4_iget` refuses the inode, so `newfstatat(…, AT_SYMLINK_NOFOLLOW)` **and** `unlinkat` both answer `-EUCLEAN` (117, "Structure needs cleaning"), not `EIO`. |
+| **The two defects** | (1) `Inode::nlink` answered `0` for both "untracked" and a tracked zero, and `nlink_of` folded that into the kind's convention — so `stat` reported one name for an inode with none (and `fstat` of an unlinked-but-open file the same). It is `Option<u64>` now: `None` untracked, `Some(0)` deleted, reported as it stands. (2) The refusal lived only at the bottom of `unlink` as `Corrupt` → `EIO`; ext4's `lookup` now refuses a dirent naming a zero-link inode with `VfsError::Unclean` → `EUCLEAN`, so every path door (`stat`, `open`, `unlink`, `rename`) refuses where Linux's `ext4_iget` does. `getdents` still lists the name, as Linux's does. |
+| **Pins** | `vfs::ext4::tests::a_dirent_naming_a_deleted_inode_is_refused_as_unclean` (lookup and unlink are `Unclean`, the handle's count is `Some(0)`); `abi`'s stat test asserts `nlink_of(meta, Some(0)) == 0`. |
+| **Not fixed** | The file cannot be removed — on Linux either; the tree is inconsistent and the remedy is `fsck` or not creating it (item 342's write ordering). `docs/notes/03-filesystem.md` §3.33. |

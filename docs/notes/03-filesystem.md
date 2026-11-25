@@ -2133,3 +2133,61 @@ claim; on the machine the two tables of §10.7b are the before/after. A crash te
 the harder half and is named rather than promised here: a host test can simulate it
 by dropping the cache unflushed and remounting the image, and asserting (a) every
 referenced block is still marked used and (b) the free counts equal a bitmap walk.
+
+### 3.33 A dirent naming a deleted inode is `EUCLEAN`, and `stat` was hiding the state (2026-11-24, item 346)
+
+A guest `stat` of a file reported it healthy (`Size: 17`, `Links: 1`) and `rm`
+of the same path answered `I/O error`. The image says what the file is: on
+disk, inode 9786 has **`Links: 0`** and the `bk` directory still names it
+(`debugfs: stat <9786>`; the extent is one block, the size 17, the timestamps
+the run's). That is the state a killed writer leaves - the directory entry is
+written, the inode's link count has already been dropped, and there is no
+journal to put the two back together - and it is reachable by path, so both
+doors have to answer honestly.
+
+**Linux measured first**, on a 32 MiB ext4 image with one file's `links_count`
+set to 0 under its directory entry (`debugfs -w -R 'sif <13> links_count 0'`):
+
+```
+newfstatat(AT_FDCWD, ".../f", ..., AT_SYMLINK_NOFOLLOW) = -1 EUCLEAN (Structure needs cleaning)
+unlinkat(AT_FDCWD, ".../f", 0)                          = -1 EUCLEAN (Structure needs cleaning)
+```
+
+`ext4_iget` refuses the inode itself - "deleted inode referenced" - so every
+path door refuses before describing the file. `EUCLEAN` (117) is deliberately
+not `EIO`: a caller reads the first as "the filesystem needs `fsck`" and the
+second as a failed transfer.
+
+**Two defects on this side, and they hid each other.**
+
+1. **`stat` folded a tracked zero into the "untracked" convention.**
+   `Inode::nlink` answered `0` both for "this filesystem keeps no `i_links_count`"
+   and for "the count is zero", and `nlink_of` turned that `0` into the kind's
+   convention - one name for a file. So the damage was invisible: `stat` said
+   `Links: 1` for an inode the disk says has none. The trait now answers
+   `Option<u64>` (`None` = untracked, `Some(0)` = deleted), and `nlink_of`
+   reports a tracked count as it stands. That also fixes `fstat` of an
+   unlinked-but-open file, which used to report one name where Linux reports
+   zero.
+2. **The refusal was `EIO`, and only `unlink` made it.** The check existed at
+   the bottom of `unlink` (`data.links == 0` → `Corrupt` → `EIO`), so `stat`
+   served a description first. `ext4`'s `lookup` now refuses the same state -
+   which is where Linux's `ext4_iget` refuses it - with a new
+   `VfsError::Unclean` mapped to `EUCLEAN`, and `unlink`'s own pre-check uses
+   the same variant. Every door that resolves the name (`stat`, `open`,
+   `unlink`, `rename`) hears "Structure needs cleaning"; `getdents` still lists
+   the name, as Linux's does.
+
+**Pinned twice.** `vfs::ext4::tests::a_dirent_naming_a_deleted_inode_is_refused_as_unclean`
+creates a file, writes its link count to 0 under the entry, and asserts
+`lookup` and `unlink` are `Unclean` while the handle's `nlink()` is `Some(0)`;
+`abi`'s stat test asserts `nlink_of(meta, Some(0)) == 0` so the deleted state
+cannot be folded away again. The tests that reported a count through
+`nlink()` were moved to `Some`, and the ones that mean "untracked" (a pidfd,
+procfs's `/proc` root) to `None`.
+
+**What this does not fix.** The file cannot be removed - on Linux either; the
+tree is inconsistent and the remedy is `fsck`, or not creating the state in
+the first place. The latter is item 342's write ordering and journal: this
+section makes the state *reportable*, and the earlier §8.0.20 entry that called
+`EIO` "the honest answer" is corrected by the measurement above.

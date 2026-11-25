@@ -1672,8 +1672,8 @@ impl Inode for Ext4Ino {
     /// `i_links_count`: how many names reach this inode. This is the whole
     /// point of a hard link as `stat` sees it - after `ln a b`, both names
     /// report two, and the file is only freed when the count reaches zero.
-    fn nlink(&self) -> u64 {
-        self.data_or_empty().links as u64
+    fn nlink(&self) -> Option<u64> {
+        Some(self.data_or_empty().links as u64)
     }
 
     /// Whether every name that reached *this* file is gone.
@@ -1693,6 +1693,17 @@ impl Inode for Ext4Ino {
         self.require_dir()?;
         let dir = self.data()?;
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
+        // A name that reaches an inode whose link count is already zero is a
+        // **deleted inode still referenced** - a killed writer's leftover, and
+        // damage this filesystem cannot repair. Linux's `ext4_iget` refuses
+        // exactly this with `EUCLEAN` ("Structure needs cleaning"), so every
+        // door that resolves the name (`stat`, `open`, `unlink`) hears that
+        // rather than a description of a file that should not exist (measured
+        // on a host: `newfstatat` and `unlinkat` both `-EUCLEAN`,
+        // `docs/notes/` §3.33).
+        if self.fs.read_inode(child).links == 0 {
+            return Err(VfsError::Unclean);
+        }
         Ok(self.wrap(child))
     }
 
@@ -1794,10 +1805,10 @@ impl Inode for Ext4Ino {
         // `data.links -= 1` on a zero is not a wrong answer, it is no answer:
         // in a debug build it stops the machine, and in a release build it
         // wraps to 65535 and leaks every block the inode maps - so a caller that
-        // could have been told `EIO` instead finds out much later, and through
-        // something else's corruption.
+        // could have been told `EUCLEAN` instead finds out much later, and
+        // through something else's corruption.
         if data.links == 0 {
-            return Err(VfsError::Corrupt);
+            return Err(VfsError::Unclean);
         }
         self.fs.dir_remove(&mut dir, self.ino, name)?;
         self.fs.write_inode(self.ino, &dir);
@@ -2693,6 +2704,41 @@ mod tests {
         );
     }
 
+    /// A directory entry naming an inode whose link count is already zero is
+    /// damage Linux refuses with `EUCLEAN`, and this kernel must not describe
+    /// the file instead.
+    ///
+    /// The state is what a killed writer leaves behind, and it is reachable:
+    /// `stat` used to answer `Links: 1` for it (the "untracked" convention
+    /// folding into a tracked zero) while `unlink` answered `EIO`
+    /// (`docs/notes/` §3.33). Both halves are pinned here - the lookup refuses
+    /// like `ext4_iget`, and the handle's own count is the zero the disk says.
+    #[test]
+    fn a_dirent_naming_a_deleted_inode_is_refused_as_unclean() {
+        let fs = mounted(Arc::new(format()));
+        let root = fs.root();
+        let file = root.create("ghost", NodeKind::File, None).expect("create");
+        let ino = file.number() as u32;
+
+        let mut data = fs.core.read_inode(ino);
+        data.links = 0;
+        fs.core.write_inode(ino, &data);
+
+        assert!(
+            matches!(root.lookup("ghost"), Err(VfsError::Unclean)),
+            "a reachable zero-link inode is EUCLEAN, not a described file"
+        );
+        assert!(
+            matches!(root.unlink("ghost"), Err(VfsError::Unclean)),
+            "and the door that would free it refuses the same way"
+        );
+        assert_eq!(
+            file.nlink(),
+            Some(0),
+            "the on-disk count is not folded away"
+        );
+    }
+
     fn read_all(inode: &dyn Inode, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         let n = inode.read_at(0, &mut buf).expect("read_at works");
@@ -2731,7 +2777,11 @@ mod tests {
         // The old handle now names nothing: every door that can carry an error
         // says the incarnation is gone, and none of them describes the new file.
         assert_eq!(old.read_at(0, &mut buf), Err(VfsError::Stale));
-        assert_eq!(old.nlink(), 0, "and the infallible ones say nothing at all");
+        assert_eq!(
+            old.nlink(),
+            Some(0),
+            "and the infallible ones say nothing at all"
+        );
         assert_eq!(old.metadata().size, 0);
         assert!(new.read_at(0, &mut buf).is_ok(), "the new handle is fine");
     }
