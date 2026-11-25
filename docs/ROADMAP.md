@@ -204,8 +204,13 @@ zero**, with `[rsp - 8]` the popped slot. The report's scanned "return
 addresses" are stale words (one lands mid-instruction), so the x86_64 kernel now
 builds with `force-frame-pointers` and the report walks `rbp`, printing each
 frame's saved return address; a frame with a zero `ret` names the caller, and a
-chain that ends at a zero `rbp` is the stack-pointer shape. Still open: the
-audit of `rseq::tick`'s `read_user` in interrupt context. The
+chain that ends at a zero `rbp` is the stack-pointer shape. The first chain
+named **`deliver_at_trap`** (its return lands after `rust_timer`'s service-table
+call) with `rbp` intact and `rsp = rbp - 0x218` - the function's **frame
+bottom** - so the `ret` popped a never-written zero: the **saved `rsp`** is
+wrong, not the `rip`, which is why the RIP probe stayed silent. The stub now
+stashes the saved `rsp` too and prints `timer frame rsp changed in phase N`.
+Still open: the audit of `rseq::tick`'s `read_user` in interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
 masking); the `stat` `Bad address` remains unexplained and named.
