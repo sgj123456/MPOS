@@ -2649,6 +2649,22 @@ pub(crate) extern "C" fn task_entry(slot: usize) -> ! {
         )
     });
     if let Some(body) = body {
+        // A `Box<dyn FnOnce()>` is two words (closure, vtable) and the call goes
+        // through `call_once` at vtable + 0x18. A fat pointer whose vtable word
+        // is not a kernel-image address is a call through a data slot - the
+        // shape a `#PF at 0` takes when nothing in the GOT or the service table
+        // is zero (`docs/notes/` §8.0.20) - so the pair is checked before the
+        // call and reported, rather than fetched at 0.
+        let raw = alloc::boxed::Box::into_raw(body);
+        let (data, vtable) =
+            unsafe { core::mem::transmute::<*mut dyn FnOnce(), (usize, usize)>(raw) };
+        let call_once = unsafe { *((vtable + 0x18) as *const usize) };
+        if vtable < 0xffff_ffff_8000_0000 || call_once == 0 {
+            crate::hal::kernel::print_line(format_args!(
+                "mpos: task body data {data:#x} vtable {vtable:#x} call_once {call_once:#x}\n"
+            ));
+        }
+        let body = unsafe { alloc::boxed::Box::from_raw(raw) };
         body();
         exit(0);
     }
