@@ -192,9 +192,16 @@ with the switch-resume contract (written, tried, not kept - it published
 27-word stack array and `rbp = 0` - the register shape of `capture_trap_regs`,
 the object the earlier paint named (216 bytes) at the same frame depth. The
 report now prints the last trap delivery's buffer range and says whether the
-fault's `rsp` is **inside** it, so the next crash answers "is that buffer the
-subject" by address rather than by depth. Still open: a frame-pointer diagnostic
-build and an audit of `rseq::tick`'s `read_user` in interrupt context. The
+fault's `rsp` is **inside** it; the next crash answered `outside`, and `[rsp]=0`
+with `cs=8` makes it an **`iretq` into ring 0 at RIP 0**, not a `ret` - the
+zeroed word is the timer stub's saved `TrapRegs.rip`, and the registers restored
+with it are a `capture_trap_regs` call's (a tick inside a signal delivery on
+behalf of a user task). The stub now keeps the interrupted RIP in a
+callee-saved register and compares it after `rust_timer` (phase 1) and
+`rust_enter_user` (phase 2), printing the phase that changed it; the gate runs
+both machines with the comparison armed and it never fired. Still open: the
+frame-pointer diagnostic build and an audit of `rseq::tick`'s `read_user` in
+interrupt context. The
 `rm -rf` `I/O error` reading is **superseded** (item 346: Linux answers
 `EUCLEAN`, and the tracked zero the `stat` called `Links: 1` was this kernel's
 masking); the `stat` `Bad address` remains unexplained and named.

@@ -1212,6 +1212,44 @@ address; **outside** excludes it and sends the search back to the trap stub's
 instrument the paint experiment asked for - a full-address discriminator rather
 than a depth every frame on the timer path shares.
 
+**The next crash answered `outside`, and the rest of its frame says why that is
+the useful answer** (same day, task 14, `cargo downloading`):
+
+```
+last trap delivery: regs [0xffff800071919db8, 0xffff800071919e90),
+                    interrupted_sp 0x7e36b25f6988;
+                    fault rsp 0xffff800071919cf0 is outside the register buffer
+  rax 0xffff800071919db8 rbx 0xffff800071919f60 rcx 0x0 rdx 0xffff800071919db8
+  rsi 0x1b rdi 0xffff800071919ce0 rbp 0x0
+```
+
+The recorded delivery is a **user** tick (`interrupted_sp` in `0x7e36…`), and
+its buffer sits 0xc8 **above** the fault's `rsp` - the faulting context is not
+that frame. It is the timer stub's **own saved context**, and the tells are
+that `[rsp]` is 0 while `cs` is 8: an `iretq` into ring 0 at `RIP = 0`, with
+`rsp` the value the frame restored. The registers restored with it
+(`rax`/`rdx` = the 27-word buffer's start, `rsi` = 27, `rdi` = frame, `rbp` = 0)
+are the registers of a `capture_trap_regs` call - i.e. the tick interrupted the
+kernel **inside a signal delivery**, and the frame it saved was no longer the
+instruction it interrupted when the stub returned to it. So the zeroed word is
+the **timer stub's `TrapRegs.rip`**, not a register-buffer local, and the
+question is which of the two Rust calls moved it.
+
+**The stub now answers that itself.** It keeps the interrupted RIP in `r15`
+(callee-saved, and the program's own value is already in the saved block) and
+compares it after each call:
+
+```
+mpos: timer frame rip changed in phase 1: was … now … (task …)
+```
+
+Phase `1` is `rust_timer` (the preempt/schedule path), phase `2` is
+`rust_enter_user` (the debug-register reload). A matching frame followed by the
+same `#PF at 0` would move the search to the stub's own `iretq` frame instead -
+the two are now separable from one boot's wire. The gate boots both machines
+with the comparison armed and printed nothing, so it does not fire on a healthy
+timer path (1375 host tests, 356 x86_64 / 350 aarch64 programs, 47/46 kunit).
+
 
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 

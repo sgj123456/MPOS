@@ -327,6 +327,16 @@ core::arch::global_asm!(
     // rbp becomes the frame base, now that the program's own value is safely
     // below. Every load and the epilogue's `mov rsp, rbp` go through it.
     "    mov  rbp, rsp",
+    // What the tick interrupted, kept where no Rust call may clobber it: `r15`
+    // is callee-saved by the ABI, and this stub is about to hand control to the
+    // handler and the debug-register reload, both of which must preserve it.
+    // The block's own copy of the program's `r15` is already saved at `rbp`, so
+    // using the live register here costs nothing. It is compared after each
+    // call because the two failures are different: `rust_timer` runs the
+    // preempt/schedule path, `rust_enter_user` reloads the debug registers.
+    // Whichever leaves the frame's `rip` changed names the phase a ring-0
+    // `#PF at 0` came from (`docs/notes/` §8.0.20).
+    "    mov  r15, [rbp + 120]",
     // The ring the trap came from, read from the CS the CPU pushed - at a fixed
     // offset from the base, because 15 pushes sit between it and rbp. `and
     // ecx, 3` answers 0 for a kernel CS and 3 for a user one, so the same value
@@ -349,12 +359,32 @@ core::arch::global_asm!(
     "    and  rsp, -16",
     "    call {rust_timer}",
     "    mov  rsp, rbp",
-    // The debug registers are reloaded here, on the way back to ring 3, and
-    // only when the task they belong to changed: a task that armed a
-    // watchpoint must not run without it, and a task that armed nothing
-    // must not inherit the previous tenant's.
+    // Did the handler change what the tick interrupted? `rust_timer` is the
+    // preempt/schedule half.
+    "    mov  rax, [rbp + 120]",
+    "    cmp  r15, rax",
+    "    je   7f",
+    "    mov  rdi, r15",
+    "    mov  rsi, rax",
+    "    mov  edx, 1",
+    "    and  rsp, -16",
+    "    call {frame_changed}",
+    "7:",
+    "    mov  rsp, rbp",
+    // The debug-register reload is the second caller that could leave the frame
+    // changed; it must not, and the same comparison says whether it did.
     "    and  rsp, -16",
     "    call {enter_user}",
+    "    mov  rsp, rbp",
+    "    mov  rax, [rbp + 120]",
+    "    cmp  r15, rax",
+    "    je   8f",
+    "    mov  rdi, r15",
+    "    mov  rsi, rax",
+    "    mov  edx, 2",
+    "    and  rsp, -16",
+    "    call {frame_changed}",
+    "8:",
     "    mov  rsp, rbp",
     // Pop the block back. `rbp` is restored fifth, which is the last moment the
     // base is needed - after it the stack pointer walks up through the rest on
@@ -380,10 +410,27 @@ core::arch::global_asm!(
     "    iretq",
     rust_timer = sym rust_timer,
     enter_user = sym rust_enter_user,
+    frame_changed = sym frame_changed,
 );
 
 unsafe extern "C" {
     fn timer_stub();
+}
+
+/// The tick's saved frame no longer says where the tick interrupted.
+///
+/// The stub keeps that RIP in a callee-saved register and compares it after
+/// each Rust call, so this line names the **phase** a kernel jump to zero came
+/// from: `1` is `rust_timer` (the preempt/schedule path), `2` is
+/// `rust_enter_user` (the debug-register reload). The frame is on the
+/// interrupted task's own kernel stack and neither call has any business in it.
+/// See `docs/notes/` §8.0.20.
+extern "C" fn frame_changed(was: usize, now: usize, phase: u32) {
+    crate::hal::kernel::force_serial();
+    crate::hal::kernel::kprintln!(
+        "mpos: timer frame rip changed in phase {phase}: was {was:#x} now {now:#x} (task {})",
+        crate::hal::kernel::current()
+    );
 }
 
 /// The local APIC's one-shot: a wait shorter than a tick is due now.
