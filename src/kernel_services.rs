@@ -404,6 +404,13 @@ impl Kernel for Services {
         syscall::linux::deliver_at_trap(frame)
     }
 
+    /// The register buffer the last trap delivery captured. See
+    /// [`Kernel::trap_delivery`]: a diagnostic for the ring-0 `#PF` report,
+    /// written by `deliver_at_trap` on every ring-3 tick.
+    fn trap_delivery(&self) -> Option<(usize, usize, usize)> {
+        sched::delivery::last()
+    }
+
     /// The console service, which is where a `println!` on this kernel already
     /// lands - so a machine's fault report reads the same as any other line, and
     /// reaches whichever console the boot has pointed at.

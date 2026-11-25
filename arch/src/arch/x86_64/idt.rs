@@ -945,6 +945,20 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         "  kernel stack top {stack_top:#x}, rsp {rsp:#x}, {} bytes deep",
         stack_top.wrapping_sub(rsp)
     );
+    // The one object of this size on the timer path is the delivery's register
+    // buffer (`ABI_REG_COUNT` = 27 words), and two of these faults landed at a
+    // frame depth every delivery shares. Naming the buffer's own range turns
+    // "same depth" into "the same object or not", which is the reading the
+    // earlier paint instrument could not make (`docs/notes/` §8.0.20).
+    if let Some((start, words, delivery_sp)) = crate::hal::kernel::trap_delivery() {
+        let end = start.wrapping_add(words * 8);
+        let inside = (start..end).contains(&rsp);
+        crate::hal::kernel::kprintln!(
+            "  last trap delivery: regs [{start:#x}, {end:#x}), interrupted_sp {delivery_sp:#x}; \
+             fault rsp {rsp:#x} is {} the register buffer",
+            if inside { "INSIDE" } else { "outside" }
+        );
+    }
     // The register file at the fault: a jump to nothing is almost always a
     // `call`/`jmp` through a pointer, and the register holding zero is the
     // answer. Printed before the walk because the walk cannot tell a live frame

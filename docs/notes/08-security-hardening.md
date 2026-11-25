@@ -1167,6 +1167,52 @@ like this, and so would a page-crossing read of a string whose terminator lands
 past a mapping. It has no instrument yet - the entry is here so the next round
 starts from the transcript rather than rediscovering it.
 
+#### The second crash's register file, and the instrument it bought (2026-11-25)
+
+`curl … | sh` (the rustup bootstrap) reproduced the same fault on a freshly
+checked image, now with the full register file the report prints:
+
+```
+KERNEL PANIC: #PF at 0x0 (INSTRUCTION_FETCH) rip 0x0 cs 0x8 rsp 0xffff800071ff9cf0
+  kernel stack top 0xffff800071ffa000, rsp 0xffff800071ff9cf0, 784 bytes deep
+  rax 0xffff800071ff9db8 rbx 0xffff800071ff9f60 rcx 0x0 rdx 0xffff800071ff9db8
+  rsi 0x1b rdi 0xffff800071ff9ce0 rbp 0x0
+```
+
+Three facts the earlier runs did not carry:
+
+1. **`rsi` is `0x1b` = `ABI_REG_COUNT` (27)**, `rdx` and `rax` are the same
+   stack address 0xc8 above `rsp`, and `rdi` is 0x10 below `rsp`. That is
+   `capture_trap_regs`' argument shape - the 27-word register array is the
+   object this fault is standing in.
+2. **`rbp` is 0**, which is not a frame pointer: whatever the core was in, it no
+   longer had one. A `ret` to zero and a `call`/`jmp` through a zeroed pointer
+   are still the two candidates, and the panic's scanned "return addresses" do
+   not separate them - they are any kernel-text-looking word in the window, and
+   one of them (`0x1463ce`) is a saved pointer inside `KernelHeap::alloc`, not a
+   frame on this path.
+3. The low twelve bits of `rsp` (`0xcf0`) are **the same depth** the painted
+   delivery frame was measured at, and this panic's zeroed run is again the
+   `0xd0`-byte shape.
+
+So the next question is no longer "which depth" but **"is it that buffer"**, and
+it is now one comparison away: `deliver_at_trap` records
+`(regs.as_ptr(), regs.len(), interrupted_sp)` on every ring-3 tick (before the
+pending check, because the buffer exists whether a signal is pending or not),
+and the ring-0 `#PF` report prints
+
+```
+  last trap delivery: regs [start, end), interrupted_sp …; fault rsp … is INSIDE/outside the register buffer
+```
+
+A fault `rsp` **inside** `[start, end)` makes the capture's own frame the
+subject, and the next question is which write of those 27 words moved a return
+address; **outside** excludes it and sends the search back to the trap stub's
+`iretq` frame. Either answer is a reading, not a guess, and this is the
+instrument the paint experiment asked for - a full-address discriminator rather
+than a depth every frame on the timer path shares.
+
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean
