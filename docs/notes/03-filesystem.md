@@ -2246,3 +2246,47 @@ claim in the write path.
 such names - those are damage and `e2fsck` is the remedy (it removed the four
 entries on this image). What it removes is the *source*: a parallel workload can
 no longer resurrect a name it removed.
+
+### 3.35 A large directory could not be renamed, because the reach check walked the tree (2026-11-25, item 348)
+
+`rustup` failed installing a component with
+
+```
+could not rename 'component' file from '…/rust-docs/share/doc/rust/html' to
+'…/share/doc/rust/html': Invalid argument (os error 22)
+```
+
+The rename itself was fine - both names were on one ext4, the destination did
+not exist, the source was a directory. What answered `EINVAL` was the reach
+check in `renameat2` that refuses moving a directory into its own subtree:
+`subtree_contains(ancestor, node)` walked the **source tree downward** (a BFS of
+every directory below it) and, at `VISITS_MAX = 512`, gave up by answering
+**true** - "too deep to answer, refuse the move". Rust's documentation tree has
+more than a thousand directories, so a legal rename was refused by a bound that
+had nothing to do with the question.
+
+Linux asks the opposite direction: `is_subdir`/`d_ancestor` walk **up** from the
+destination's parent through `..`, comparing dentries, so the cost is the depth
+of the destination and the source's size never enters. The check here does the
+same: from `node`, `lookup("..")` until the ancestor is reached (true) or a
+directory answers itself as its own parent (the root, false). `..` is the name
+edge every filesystem here keeps, and the inode cache returns one handle per
+incarnation, so `Arc::ptr_eq` is the dentry comparison. A chain deeper than 4096
+still refuses, which no path this kernel can serve reaches.
+
+**Pinned** by `t-rename-big`: it builds a directory with **513** subdirectories
+(one past the old visit bound, so a downward walk visits the root plus 512
+children and crosses it) and renames it beside itself. Before, that was
+`EINVAL`; now both names answer as one tree. The test runs on both machines in
+the default sweep.
+
+**One format has no `..` to follow.** `RamFs`'s directories are their entries
+and nothing else - no `.`/`..` names are stored - so the upward walk has no edge
+to take, and `/tmp` in the guest is exactly that filesystem. The check therefore
+falls back to the downward walk only when `lookup("..")` answers nothing; the
+fallback keeps a bound, but at **65536** directories rather than 512, so neither
+the 513-directory pin nor an ordinary install meets it. Two host tests pin the
+two routes: `vfs::ext4::tests::the_reach_check_follows_the_destinations_parent_chain`
+(up through `..`) and
+`vfs::ramfs::tests::the_reach_check_works_without_dotdot_entries` (down through
+the entries).
