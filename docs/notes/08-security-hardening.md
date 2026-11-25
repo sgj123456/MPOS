@@ -1402,6 +1402,22 @@ mpos: deliver_at_trap ra slot 0x… changed at <step>: 0x… -> 0x…
 so the next crash names the phase of the delivery that wrote the caller's
 return address, which is one level finer than a `ret` to zero can show.
 
+Both guards stayed silent on the next crash - and its shape had moved one push
+deeper (`rsp = top - 0x320`, 800 bytes, the delivery buffer at `rsp + 0x20`),
+with its first walked frame landing in the panic's own `report_frames`, so the
+walk had nothing to say. The registers still bracket `capture_trap_regs`' entry
+after its `push rbp`, and **its return-address slot reads 0 there** - a `call`
+pushes a constant, so that slot being zero at entry means the frame was reached
+without a call (a tail jump), and its own `ret` then fetches at 0. The guard now
+checks the doorway:
+
+```
+mpos: capture_trap_regs entered with a zero return address (slot 0x…)
+```
+
+printed before the fetch, so the next crash either confirms that shape or moves
+the zero to after the entry.
+
 ### 8.0.21 The standard cgroup2 mount point was missing, and that ended `rustup`'s install (2026-11-24, item 341)
 
 Item 339's acceptance had one failure left that was not "slow": a clean

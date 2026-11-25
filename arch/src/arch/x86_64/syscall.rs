@@ -430,6 +430,16 @@ impl crate::hal::Gate for crate::hal::Current {
             rbp + 8
         };
         let ra_before = unsafe { *(ra_slot as *const usize) };
+        // A zero here is the crash itself: a `call` pushes a constant, so a
+        // slot that is already zero means this frame was reached without one (a
+        // tail jump), and this function's own `ret` will fetch at 0. Printed at
+        // the doorway, before the fetch, so the line names the function that
+        // was entered with nothing to return to (`docs/notes/` §8.0.20).
+        if ra_before == 0 {
+            crate::hal::kernel::kprintln!(
+                "mpos: capture_trap_regs entered with a zero return address (slot {ra_slot:#x})"
+            );
+        }
         // SAFETY: the caller's contract - the pointer is the block
         // `timer_stub` built on the interrupted task's own kernel stack.
         let trap = unsafe { &*(frame as *const super::idt::TrapRegs) };
