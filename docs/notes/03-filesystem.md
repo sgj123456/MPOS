@@ -2446,3 +2446,31 @@ the same scarce-block pressure. A host pin that reproduces the divergence is the
 missing evidence: dirty a slot, then run a multi-block `read_bytes` spanning it,
 and assert the edit survives the run - plus a guest rerun of the benchmark on a
 fresh image whose free space is the same 392 MiB the user's image has.
+
+**Control measurements (the same night).** Two boots were run from a rebuilt
+*pristine* p2 (`build/clean.img` = the image's own root partition, shadow's
+inode 379 at block 311982, the same 392 MiB free), through the same
+`build/bench/bench2.sh`, each ending in a hard `quit` with no final `sync`.
+The **write-through** kernel (the reverted tree rebuilt, with the §3.36 getdents
+fix) came through with `/etc/shadow` intact, inode 379 byte-identical to the
+pristine image (ctime 16:51, extent `(0):311982`), `debugfs -R "testb 311982"`
+answering *marked in use*, and no duplicate-claim line in `e2fsck -fn` (only the
+install-time damage the image already carried: the `9739`/`9740` directory
+entries, the bitmap diffs and group 1's free count). The **guarded write-back**
+kernel (branch `wb2-guard`, `edaac23`) survived *two* consecutive benchmark runs
+in one boot: shadow intact, the same inode, the block still in use, and zero
+duplicate-claim lines.
+
+**The guard, and what it does not yet prove.** `begin_run` now skips a block
+whose resident copy is under a **flush** claim (`loading && dirty`), for the same
+reason it already skipped a ready dirty one: the claimed bytes are the cache's
+authoritative copy, and a second way for the block would put the old device image
+beside them, where a later edit can land on the stale copy and be flushed back
+over the newer block. The pin is
+`vfs::ext4::cache::tests::a_run_does_not_place_a_block_a_flush_has_claimed`
+(without the guard the run takes a victim way for the flushing block and the
+test's `places()[1] == NO_WAY` fails). What has *not* been done is the corridor
+that produced the original damage - a durability probe, a poweroff, a reboot and
+then a benchmark in the same image - so the guard is evidence-backed but the
+corruption is not yet shown fixed, and the write-back cache stays off `main`
+until it is.
