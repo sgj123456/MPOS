@@ -1,3 +1,21 @@
+**item 356** (2026-11-26). **`hx` quits and the shell never comes back - a
+thread's `exit` never returns, and the group's `Tgid` names a dead slot.** Open,
+reproduced and narrowed, not fixed. `apk add helix`, `hx`, `:q`: the editor
+closes, the shell never prints a prompt, and `^C`/`^Z` only echo. Read in a guest
+with the heartbeat kernel and the serial line driven as a pty (after `hx` runs the
+terminal is raw, so input goes to a dead process and the shell cannot be the
+instrument): `/proc/<pid>/status` every 5 s shows the editor's leader **gone** and
+one `tokio-runtime-w` thread alive reporting **`Tgid` = its own tid**, `Threads:
+2`; `strace -f` shows `2605 exit_group(0)` → `+++ exited with 0 +++` beside
+`2606 exit(0` → `<unfinished ...>` for ever. So the group never dies, `sh` stays
+parked in its child wait, and the terminal stays in the raw mode `hx` set. Two
+defects, both id bookkeeping rather than a missing feature: `exit` is
+`schedule(...)` + `unreachable!`, and because the picker skips an `exited` task it
+never completes a *worker's* leaving in the group's own terms; and `reap`'s
+`named[]`/`task.tgid` pair disagrees with `Mm::leader` once the leader is gone, so
+the group has no slot that names it. Fix and pins named, not written -
+`docs/notes/03-filesystem.md` §3.42.
+
 **item 355** (2026-11-26, corrected). **The stall after item 354 is the route, not
 the guest - and the first reading of it was wrong.** `rustup` printed
 `downloading 6 components` and appeared to stop; with `RUSTUP_LOG=debug` on the
