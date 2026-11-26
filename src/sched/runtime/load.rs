@@ -997,6 +997,7 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
             body: None,
             space: Some(space),
             user: true,
+            left_group: false,
             mm: {
                 let mm = Mm::with_image(
                     TaskId(slot),
@@ -1227,6 +1228,7 @@ pub fn try_spawn_user(
             body: None,
             space: Some(space),
             user: true,
+            left_group: false,
             mm: {
                 let mm = Mm::with_image(
                     TaskId(slot),

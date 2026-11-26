@@ -283,6 +283,15 @@ pub fn exit(code: isize) -> ! {
         // marked gone, while its counters are still the thread's own (`§6.168`,
         // measured: 300 ms of main-thread CPU moves such a timer 0 times).
         crate::sched::runtime::task::latch_thread_clocks(t, id);
+        // Left the group, which is not the same as exited (see `left_group`):
+        // `/proc`'s `Threads` counts members, and this thread is not one any
+        // more - the group's identity is the leader's slot and the leader's
+        // corpse stays a member while any thread lives (`docs/notes/` §3.42).
+        // Unless this IS the leader: its slot is the group, and a leader that
+        // exits without ending the group is a member until the group does.
+        if t.task(id).tgid != id {
+            t.task_mut(id).left_group = true;
+        }
         t.task_mut(id).exited = true;
 
         // Whether this is the **process's** death or only a thread's. Linux's
@@ -1440,6 +1449,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             body: None,
             space: Some(child_space),
             user: true,
+            left_group: false,
             // The child does not start at the entry point: it returns from the
             // `fork` that made it, so it carries a whole register file instead.
             user_entry: None,
@@ -2242,6 +2252,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             // leader alone while `/proc/<pid>/status` counts both, which is the
             // one place a `ps -T` and a `Threads:` line can disagree.
             user: true,
+            left_group: false,
             user_entry: None,
             user_resume: Some({
                 // The child returns from the call with zero, and lands on the
@@ -2574,6 +2585,11 @@ pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: T
         // group's undo list has to go now: the last thread's `exit` applies
         // the list, and a stale `Arc` would keep it from being the last.
         task.sem_undo = None;
+        // Unlinked from the group, as Linux's `de_thread` does before the exec
+        // returns: `t-exec-threads` pins `Threads: 1` afterwards, and these
+        // tasks do stay in the table (their slots are freed by the reaper), so
+        // the census must not count them as members.
+        task.left_group = true;
         t.sched.retire(id);
         ended.push(id);
     }

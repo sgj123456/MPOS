@@ -1316,6 +1316,21 @@ pub(crate) struct Task {
     /// address space of its own to look at any more - needs this to tell it
     /// from a kernel task, which never had one at all.
     pub(crate) user: bool,
+    /// Set when the task has **left its thread group** - not when it exited.
+    ///
+    /// The two are not the same question and Linux answers them at different
+    /// moments: a thread that calls `exit` (or `pthread_exit`) is gone from its
+    /// group at once, while a thread an `exec` ends is unlinked by `de_thread`
+    /// before the exec returns - and a **zombie leader** is still a member for
+    /// as long as its group has any thread left (`delay_group_leader`). So
+    /// `exited` cannot answer the group's census, and neither can "released"
+    /// (a zombie gives its resources back at its exit while its slot, its
+    /// identity and its corpse stay). This is the word that does: `/proc`'s
+    /// `Threads:` counts members, and a group whose leader has left on the
+    /// thread door reads `2` on Linux - which the first version of this kernel's
+    /// count, filtered on `!exited`, read as `1`
+    /// (`docs/notes/03-filesystem.md` §3.42, `t-leader-exit`).
+    pub(crate) left_group: bool,
     /// Where a user task's first dispatch goes: the entry point and the stack
     /// `enter_user` hands the CPU. Kernel tasks have none.
     pub(crate) user_entry: Option<(usize, usize)>,
@@ -2046,6 +2061,7 @@ impl Task {
             body: None,
             space: None,
             user: false,
+            left_group: false,
             user_entry: None,
             user_resume: None,
             signals: 0,
@@ -2939,6 +2955,7 @@ impl Table {
             body: Some(Box::new(body)),
             space: None,
             user: false,
+            left_group: false,
             mm: Mm::new(TaskId(slot), 0, alloc::vec::Vec::new()),
             clear_tid: None,
             released: false,

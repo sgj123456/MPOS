@@ -855,18 +855,34 @@ pub(crate) fn snapshot_of(t: &Table, id: TaskId, task: &Task) -> TaskSnapshot {
             .unwrap_or_else(|| alloc::string::String::from("/")),
         // Threads, counted from the table rather than read off the group's
         // counter: the two disagree exactly when a thread has ended but its
-        // slot has not been released, and Linux counts what is alive. Measured
-        // by `t-exec-threads`: a worker's `exec` ends its siblings, the execing
-        // thread takes a fresh `Mm` whose counter says 1, and the *ended*
-        // leader's task object still holds the old one counting 2 - so reading
-        // the counter answered `Threads: 2` for a process Linux calls single.
-        // A zombie is the one case the table cannot answer (every task of the
-        // group has exited) and Linux still prints 1 for it.
+        // slot has not been released. Measured by `t-exec-threads`: a worker's
+        // `exec` ends its siblings, the execing thread takes a fresh `Mm` whose
+        // counter says 1, and the *ended* leader's task object still holds the
+        // old one counting 2 - so reading the counter answered `Threads: 2` for
+        // a process Linux calls single.
+        //
+        // What counts, measured on a current host (`t-leader-exit`, a leader
+        // that leaves on the thread door under a live worker): **the zombie
+        // leader counts**. Linux answers `Threads: 2` there - `nr_threads` is a
+        // count of the group's tasks, and a leader that exited is still one
+        // until the group ends and it is collected. Filtering on `!exited`
+        // answered `1`, and that is not a formatting detail: it hid the very
+        // task whose slot the group's identity lives in
+        // (`docs/notes/03-filesystem.md` §3.42).
+        //
+        // So the filter is "still a member", which is `Task::left_group` and
+        // neither of the two cheaper words: `!exited` drops the zombie leader
+        // (Linux counts it), and "released" drops it too (a zombie gives its
+        // resources back at its exit while its slot, its identity and its corpse
+        // stay). A thread that leaves on the thread door sets the word at its
+        // exit, an exec's ended siblings set it in `end_group_siblings` (Linux's
+        // `de_thread` unlinks them before the exec returns - `t-exec-threads`
+        // pins `Threads: 1`), and the leader leaves only when the group does.
         threads: t
             .tasks
             .iter()
             .flatten()
-            .filter(|sibling| sibling.tgid == task.tgid && !sibling.exited)
+            .filter(|sibling| sibling.tgid == task.tgid && !sibling.left_group)
             .count()
             .max(1),
         rss_pages,
