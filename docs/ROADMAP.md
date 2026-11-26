@@ -1,3 +1,19 @@
+**item 355** (2026-11-26). **The stall that was left after item 354 is throughput,
+not a hang.** `rustup` printed `downloading 6 components` and appeared to stop;
+with `RUSTUP_LOG=debug` on the heartbeat kernel it is measured moving: 23 091 h2
+`Data` frames over 18 minutes and 430 `WindowUpdate`s the guest sent (~27.5 MB),
+with every counter balanced (`submits=971148 retires=971148`, `claim
+registrations=30521 handed-back=30521`, `fill=480257/480257(out=0)`) and 266
+heartbeats never missing one. A `wget` of one component (110 MB) took `real
+4m29.97s` ≈ **0.4 MB/s** where this host gets 8.6 MB/s from the same redirect.
+So a one-off toolchain install of ~700 MB is half an hour to hours of console
+that looks frozen, and the user's report is at least two events: the spin item 354
+fixed (log stops dead, core pegged) and this ceiling (machine alive, transfer
+crawling). The ceiling is a performance gap and belongs to
+`docs/notes/10-performance.md`; the separating measurement - same download over
+`-netdev user` and over a host tap, with the guest's own `/proc/net/dev` frames -
+is named there rather than guessed. `docs/notes/03-filesystem.md` §3.41's tail.
+
 **item 354** (2026-11-26). **A refused run flushed one span and waited on another,
 and the guest stopped with the interrupts off - reproduced, diagnosed, fixed.**
 Reported as `rustup default stable` freezing the machine; this time it was read

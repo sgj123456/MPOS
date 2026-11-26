@@ -2824,3 +2824,50 @@ heartbeat printing, and this one did.
 **1386 tests, 0 failed**; x86_64 `pass=358 fail=0` with `mpos-kunit 47 passed,
 0 failed`; aarch64 `pass=352 fail=0` with `mpos-kunit 46 passed, 0 failed`.
 `cargo xtask clippy` within the ratchet, `cargo fmt --check` clean.
+
+### The stall after the fix: it is throughput, not a hang (§3.41, measured twice)
+
+§3.41 called the remaining `downloading 6 components` wait "a different stall, and
+the next reading". It has now been read, and the honest answer is the opposite of
+the one that reading expected: **the guest is not stuck, it is moving 23 KB/s.**
+
+**Probe 2** (`build/probe/serial-probe2.start`, the same recipe as §3.41's,
+`RUSTUP_LOG=debug` so rustup's own reqwest/h2 traffic lands on the wire): a
+`wget` of one component first, then `rustup default stable`. Measured
+(`build/probe/serial-probe2.log`, 266 heartbeats, never missing a beat):
+
+| reading | value |
+|---|---|
+| `wget` the rustc component (110 MB) | `real 4m 29.97s` ≈ **0.4 MB/s** |
+| h2 `Data` frames received | **23 091** over 18 minutes |
+| h2 `WindowUpdate` frames the guest sent | **430** → ~27.5 MB drained |
+| heartbeat, throughout | `submits=971148 retires=971148`, `claim registrations=30521 handed-back=30521`, `fill=480257/480257(out=0)`, `run=8443/8443(out=0)` |
+| QEMU's host socket | one `ESTAB` to `:443`, alive |
+
+So every counter the freeze investigation built is **balanced**, the machine never
+stops beating, and the connection is open and moving. Throughput per minute is
+uneven (3 286 frames in 10:24, 27 in 10:28, 1 766 in 10:32) and the same file
+from this host over the same redirect answers 8.6 MB/s - so the 0.4 MB/s is the
+guest's own stack under TCG-class emulation plus slirp, not a dead wait. `wget`
+sat in `poll` (`syscall 19`) with the ordinary 5 ms park and the scheduler
+rotated normally: a slow transfer, not the §3.41 spin.
+
+**What this says about the report.** A one-off `rustup default stable` of six
+components is ~700 MB; at the measured 0.4 MB/s that is half an hour of console
+that looks frozen, and at 23 KB/s on the worse minutes it is hours. The user's
+"卡死" is at least two different events, and the two now have different names:
+the spin §3.41 fixed (log stops dead, core pegged, no heartbeat) and this
+throughput ceiling (heartbeat continues, counters balanced, transfer crawling).
+The second is a **performance gap, not a correctness one**, and it is measurable
+against a host transfer of the same object - which is what the table above is.
+
+**Not yet measured, and named rather than guessed:** whether the gap is the
+emulated NIC (slirp's per-packet round trip through user-mode networking), the
+stack's window/MSS choices (`TCP_RX_BYTES` = 64 KiB, `TCP_RX_MAX` = 128 KiB - see
+`src/net/mod.rs`'s own measurement of what the ring buys), or the guest's syscall
+and copy costs per frame. The separating measurement is the same download over
+`-netdev user` **and** over a tap/bridge on the host, plus `/proc/net/dev`'s frame
+counters from the guest on both: if the frames per second are equal and the bytes
+per frame are not, it is MSS/window; if the frames per second collapse, it is
+slirp. That is the next reading, and it is a `docs/notes/10-performance.md`
+matter rather than a filesystem one.
