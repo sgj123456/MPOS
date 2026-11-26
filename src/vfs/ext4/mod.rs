@@ -894,10 +894,10 @@ impl Core {
                         note_run_begin();
                         Step::Go(claim)
                     }
-                    None if cache.span_blocked_by_dirty(block, cache::RUN_BLOCKS) => {
-                        Step::NeedsFlush
-                    }
-                    None => Step::WaitSet,
+                    None => match cache.run_refusal(block, width) {
+                        cache::RunRefusal::Flush => Step::NeedsFlush,
+                        cache::RunRefusal::Wait => Step::WaitSet,
+                    },
                 }
             });
             claim_park::wake(released);
@@ -921,7 +921,7 @@ impl Core {
                     if self.flush_blocking(block, width) == 0 {
                         claim_park::wait(
                             SET_WAIT,
-                            || !self.with_cache(|cache| cache.set_in_flight(block)),
+                            || !self.with_cache(|cache| cache.span_in_flight(block, width)),
                             || self.with_cache_mut(|cache| cache.wait_for_claim(claim_park::me())),
                         );
                     }
@@ -929,7 +929,7 @@ impl Core {
                 Step::WaitSet => {
                     claim_park::wait(
                         SET_WAIT,
-                        || !self.with_cache(|cache| cache.set_in_flight(block)),
+                        || !self.with_cache(|cache| cache.span_in_flight(block, width)),
                         || self.with_cache_mut(|cache| cache.wait_for_claim(claim_park::me())),
                     );
                 }
