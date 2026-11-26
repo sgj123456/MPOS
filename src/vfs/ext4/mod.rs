@@ -767,7 +767,13 @@ impl Core {
                     );
                 }
                 Step::NeedsFlush => {
-                    self.flush_dirty(64);
+                    if self.flush_blocking(block, 1) == 0 {
+                        claim_park::wait(
+                            SET_WAIT,
+                            || !self.with_cache(|cache| cache.set_in_flight(block)),
+                            || self.with_cache_mut(|cache| cache.wait_for_claim(claim_park::me())),
+                        );
+                    }
                 }
                 Step::WaitSet => {
                     claim_park::wait(
@@ -867,7 +873,13 @@ impl Core {
                     );
                 }
                 Step::NeedsFlush => {
-                    self.flush_dirty(64);
+                    if self.flush_blocking(block, width) == 0 {
+                        claim_park::wait(
+                            SET_WAIT,
+                            || !self.with_cache(|cache| cache.set_in_flight(block)),
+                            || self.with_cache_mut(|cache| cache.wait_for_claim(claim_park::me())),
+                        );
+                    }
                 }
                 Step::WaitSet => {
                     claim_park::wait(
@@ -1107,6 +1119,42 @@ impl Core {
             let mut cache = self.cache.borrow(cs).borrow_mut();
             cache.forget_abandoned();
             cache.take_dirty(limit, claim_park::me())
+        });
+        if claims.is_empty() {
+            return 0;
+        }
+        let block_size = self.block_size();
+        let mut places = Vec::with_capacity(claims.len());
+        for (at, block, bytes) in &claims {
+            self.dev.write_at(block * block_size as u64, bytes);
+            places.push(*at);
+        }
+        let woken = critical_section::with(|cs| {
+            let mut cache = self.cache.borrow(cs).borrow_mut();
+            let mut woken = Vec::new();
+            for at in places {
+                woken.extend(cache.end_flush(at));
+            }
+            woken
+        });
+        claim_park::wake(woken);
+        claims.len()
+    }
+
+    /// Flush the dirty blocks that stand between a caller and the
+    /// `width`-block span at `first`: the members of the span's cache sets,
+    /// which is what the fill and run doors refuse for. Unlike [`flush_dirty`],
+    /// which takes whatever the cache scans first, this is bounded by the
+    /// question the caller asked, so a small read over one dirty set cannot
+    /// push a whole megabyte of unrelated write-back to the device (§3.39).
+    ///
+    /// Zero means the blocking dirty block is already out with another flush
+    /// claim: the caller parks on that claim instead of flushing around it.
+    fn flush_blocking(&self, first: u64, width: usize) -> usize {
+        let claims = critical_section::with(|cs| {
+            let mut cache = self.cache.borrow(cs).borrow_mut();
+            cache.forget_abandoned();
+            cache.take_dirty_blocking(first, width, claim_park::me())
         });
         if claims.is_empty() {
             return 0;

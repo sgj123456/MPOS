@@ -696,6 +696,50 @@ impl Cache {
         out
     }
 
+    /// Claim the dirty slots that stand between a caller and a span: the ones
+    /// whose blocks share a cache set with `first..first+width`. That is
+    /// exactly what `begin_fill`/`begin_run` refused the span for, so flushing
+    /// it is what makes their retry succeed.
+    ///
+    /// [`Cache::take_dirty`] answers a different question - "the first `limit`
+    /// dirty slots" - and using it here meant a miss in *one* set could push a
+    /// megabyte of unrelated write-back to the device, which is the
+    /// read-driven flush amplification §3.39 measured.
+    pub(crate) fn take_dirty_blocking(
+        &mut self,
+        first: u64,
+        width: usize,
+        me: TaskId,
+    ) -> Vec<(usize, u64, Vec<u8>)> {
+        let width = width.min(RUN_BLOCKS);
+        let mut sets = [0usize; RUN_BLOCKS];
+        for (i, set) in sets[..width].iter_mut().enumerate() {
+            *set = ((first + i as u64) % CACHE_SETS as u64) as usize;
+        }
+        let sets = &sets[..width];
+        let mut out = Vec::new();
+        for at in 0..CACHE_SLOTS {
+            let (dirty, loading, block) = {
+                let slot = &self.slots[at];
+                (slot.dirty, slot.loading, slot.block)
+            };
+            if !dirty || loading || block == NO_BLOCK {
+                continue;
+            }
+            if !sets.contains(&((block % CACHE_SETS as u64) as usize)) {
+                continue;
+            }
+            let bytes = {
+                let slot = &mut self.slots[at];
+                slot.loading = true;
+                slot.bytes.clone()
+            };
+            self.write_claims.push((at, me));
+            out.push((at, block, bytes));
+        }
+        out
+    }
+
     /// One flushed block's bytes are on the device: clear the claim and the
     /// dirty flag, date the slot, and hand back the tasks parked on it.
     pub(crate) fn end_flush(&mut self, at: usize) -> Vec<TaskId> {
@@ -1246,6 +1290,44 @@ mod tests {
     /// stale copy, whose write-back then rolls the newer block's bytes back
     /// (`docs/notes/` §3.38's poweroff evidence: the group descriptor's
     /// counted frees reappeared).
+    /// A flush asked for by a miss must take the dirty blocks that *block the
+    /// span* - the members of its cache sets - and leave every other dirty
+    /// block alone. The counterfactual is `take_dirty`, whose scan order makes
+    /// one small read push unrelated write-back to the device (the amplification
+    /// §3.39 measured): with this test as the only change, the answer for the
+    /// span 20..22 would be whichever slots the scan reached first.
+    #[test]
+    fn a_blocking_flush_takes_only_the_sets_it_was_asked_about() {
+        let (mut cache, dev) = cache_and_device(8192);
+        for block in [20u64, 21, 100, 1000, 2000] {
+            let at = demand(&mut cache, &dev, block);
+            assert!(cache.begin_write(at, TaskId(1)), "the write claim");
+            cache.page_mut(at)[0] ^= 0x5A;
+            cache.end_write(at);
+            cache.mark_dirty(at);
+        }
+        assert_eq!(cache.dirty_len(), 5, "five dirty blocks");
+
+        let claimed = cache.take_dirty_blocking(20, 2, TaskId(1));
+        let mut blocks: Vec<u64> = claimed.iter().map(|(_, block, _)| *block).collect();
+        blocks.sort_unstable();
+        assert_eq!(
+            blocks,
+            Vec::from([20u64, 21]),
+            "the flush took blocks outside the span's sets"
+        );
+        assert_eq!(
+            cache.dirty_len(),
+            5,
+            "the dirty count is the flush's to clear"
+        );
+
+        for (at, _, _) in &claimed {
+            cache.end_flush(*at);
+        }
+        assert_eq!(cache.dirty_len(), 3, "only the claimed slots cleared");
+    }
+
     #[test]
     fn a_run_does_not_place_a_block_a_flush_has_claimed() {
         let (mut cache, dev) = cache_and_device(8192);
