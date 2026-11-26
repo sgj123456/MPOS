@@ -1,3 +1,29 @@
+**item 353** (2026-11-26). **A claim's give-back released the claim and left every
+waiter asleep - and an owner was recorded as a slot number, which a later tenant
+inherits.** Reported as `rustup default stable` on the guest freezing the whole
+machine with a probability. `Cache::forget_abandoned` answers "this holder is
+gone" by clearing the flags, the owners and the ways the claims marked `loading`,
+and handed back **nobody**: every other end of a claim (`end_fill`, `end_run`,
+`end_write`, `end_flush`) drains `claim_waiters` and the claimed slots' own
+lists, and a task parked on such a wait sleeps with `u64::MAX` as its deadline,
+so the released claim's waiters never ran again. The liveness question it asked
+was `sched::task_alive(slot)`, a bare slot index a reaped task's slot hands to
+the next tenant - the class `AGENTS.md` §5 records and `docs/notes/` §6.90
+settles: a dead owner under a reused slot read **alive** (the claim never given
+back, every later reader of the block parked for ever) and a live claim could be
+given away to a stranger. The record is now `ClaimOwner { slot, generation }`
+(`sched::slot_tenant` answers the pair), a give-back accumulates the tasks it
+released into `Cache::released`, and each of the five doors that can give a claim
+back wakes them outside every borrow. `flush_all` also stops after a pass that
+claims nothing instead of spinning around a slot another task's flush holds.
+Pinned by `a_claim_given_back_hands_its_waiters_back` (its counterfactual, the
+old give-back, prints `[TaskId(10)]` where the test wants `[TaskId(9),
+TaskId(10)]`) and `a_claim_belongs_to_the_tenant_that_took_it_not_to_its_slot`
+(a slot-only comparison answers *true* for the next tenant). The freeze itself is
+not yet reproduced against a heartbeat build, and the end-to-end pin - a task
+that dies holding a claim leaves the cache usable - is still owed
+`docs/notes/03-filesystem.md` §3.40.
+
 **item 352** (2026-11-26). **A flush a missing read asks for takes the sets that
 blocked it, not the first 64 dirty slots the scan reaches.** `ensure_run`
 answered "a set of this span is dirty" with `flush_dirty(64)`, and `take_dirty`
