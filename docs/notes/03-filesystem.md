@@ -2683,3 +2683,144 @@ stage 1 **1385 tests, 0 failed**; x86_64 `pass=358 fail=0` with
 `mpos-kunit 46 passed, 0 failed`, ending on `=== END`. `cargo xtask clippy` is
 within the ratchet (no lint appeared, no count grew) and `cargo xtask depgraph`
 reports no new edge: `vfs/ext4` already depended on `sched`.
+
+## §3.41 A refused run flushed one span and waited on another, and the machine stopped (item 354)
+
+**What was reported.** `rustup default stable` inside the guest freezes the whole
+machine, sometimes. This time it was reproduced, diagnosed and fixed - the first
+time one of this workload's stalls has been read end to end, and the reading is
+worth the length: the freeze is not a queue of parked tasks, it is a **spin with
+interrupts off**, and the loop that spins asks two questions about two different
+spans.
+
+**First the image could not boot at all** (`docs/notes/` §3.40's repairs were
+already in the tree, the image was the user's own): the initramfs's `fsck` on `/`
+answered `File /var/lib/seedrng/seed.credit has 1 multiply-claimed block(s),
+shared with /root/.rustup/tmp/…/cargo/bin/cargo` → `UNEXPECTED INCONSISTENCY;
+RUN fsck MANUALLY` → `rc: Aborting!` and the runlevel never finished. A copy of
+the image was kept (`build/tmp/image-before-fsck.img`) and `e2fsck -fy` on the
+root partition repaired **21** things (`build/probe/fsck-before.out`): the one
+duplicate claim was cloned, one `i_blocks` count, ~17 narrower extent trees and
+the group/inode counters. That is the §3.38 family showing on a live image, and
+it is why the first probes ran against a machine that never reached its
+runlevel.
+
+**The reproduction.** QEMU q35/KVM, the image as `-drive
+…,snapshot=on` (the guest's writes go to an overlay, so every boot starts from
+the same tree), `-serial file:build/probe/serial.log`, and one script injected at
+`/etc/local.d/zz-rustup-probe.start` - the same shape this tree has used for
+desktop probes since §7.9b:
+
+    export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+    exec >/dev/console 2>&1        # openrc keeps a service's stdout off the wire
+    rm -rf /root/.rustup
+    rustup default stable
+
+The kernel is the `--features heartbeat` build (`Cargo.toml`'s switch), whose
+table prints every five seconds. The script is the probe's own mouth: the first
+attempt ran without the `exec` line and its `MPOS-PROBE` markers never reached
+the wire, which left the heartbeat as the only voice.
+
+**The freeze, twice, in the same shape** (`build/probe/serial-stall1.log`,
+`serial-stall2.log`/`-stall3.log`): within one to three minutes of `rustup
+default stable` the log **stops dead** while QEMU stays at 99.7 % of a core. The
+last table before the silence reads
+
+    mpos: heartbeat age=0ms fill-owner=slot 27/pid 835 alive=true exited=false
+      fill-busy=true run-busy=false blk-busy=true blk-waiter=slot 27
+      blk submits=65777 retires=65776 -- live slots:
+    mpos:   claim registrations=17749 handed-back=17748
+    mpos:   wakes calls=118474 hits=112479 misses=5995 claim-hits=17753 claim-misses=1
+      fill=33421/33420(out=1 age=2ms slot=27 syscall=82) run=1360/1360(out=0)
+    mpos:   slot 27 pid 835 name=tokio-rt-worker park 4 syscall 82 parks=29433
+    mpos:   slot 30 pid 838 name=tokio-rt-worker park 8 (ext4_scratch_wait)
+      syscall 82 parks=34499  <-- running
+
+`syscall 82` is `rename` on x86_64, slot 27 holds the fill scratch and the block
+mailbox, slot 30 waits for that scratch - and **no heartbeat follows**. That last
+line is the decisive one: the heartbeat is fired from the tick, so silence means
+the CPU stopped taking interrupts while it kept executing. A parked-task queue
+would have gone on printing the table for ever; a device transfer that is never
+retired (R.9's shape, and the `submits`/`retires` pair above is one apart) parks
+its waiter but leaves the machine's own clock running. This is neither: it is a
+ring-0 loop with interrupts masked for most of every turn.
+
+**The loop, named.** Under KVM the vCPU can be sampled without touching the
+guest: QMP's `info registers` a few times, then, once a match was suspected,
+`gdb` over `-s` to read the stack. Six samples all landed inside
+`0xffffffff801c71f1` - `0xffffffff8000_0000` is `KERNEL_VIRT_BASE`, so offset
+`0x1c71f1` - and walking the stack words named the chain:
+
+    Ext4Ino::read_at (mod.rs:2490)
+      → read_run (mod.rs:1013) → ensure_run (mod.rs:921)
+        → flush_blocking (mod.rs:1210) → take_dirty_blocking (cache.rs:891)
+
+with `Cache::forget_abandoned → holder_alive → sched::slot_tenant → with_table` on
+the same stack. **The symbolization has to be done against the kernel that ran**:
+this tree builds `strip = true` and links the kernel as a PIE at vaddr 0, so a
+release binary carries no names at all, and the first attempt - addr2line against
+a *differently laid out* build - confidently named `handle_move_mount` for a
+`rename`. What worked was booting `CARGO_PROFILE_RELEASE_STRIP=false
+CARGO_PROFILE_RELEASE_DEBUG=2 … --features heartbeat` through the loader
+(rebuilding the loader after `rm -rf target/x86_64-unknown-uefi/release/build/mpos-boot`,
+`AGENTS.md` §5's trap), so the addresses and the .debug_info come from one
+compilation.
+
+**The mechanism, and it is two questions about two spans.**
+
+* `ensure_run` is refused by `begin_run` and asks `span_blocked_by_dirty(block,
+  cache::RUN_BLOCKS)` - **sixteen** blocks wide - to choose the `NeedsFlush` arm.
+* The flush it then runs is `flush_blocking(block, width)` with the **run's own**
+  width, and `take_dirty_blocking` claims only the dirty slots whose blocks are
+  in *that* span's cache sets.
+* So a dirty way inside the sixteen and outside the width takes the flush arm for
+  a block the flush will never touch: `flush_blocking` answers **0**.
+* The arm's fallback then parks on `!set_in_flight(block)` - the **head block's
+  own set** - and that set is idle (the dirty way is eight sets further on, the
+  claim that refused the run is two), so `block_until_uninterruptible_armed`
+  returns at its first check, the loop re-derives, and the same two answers come
+  back. Every turn takes and drops a critical section, so the tick is starved:
+  the machine stops printing and burns a core, which is exactly what the log and
+  the CPU reading show.
+
+**The fix.** One door answers the refusal - `Cache::run_refusal(first, width) ->
+RunRefusal::{Flush, Wait}` - and it is asked with the run's own width;
+`span_blocked_by_dirty` is called with that width; and both the flush arm's and
+the `WaitSet` arm's park sleep on the new `Cache::span_in_flight(block, width)` -
+any way of *any* set of the span - instead of the head block's set alone. The
+door exists so the call site cannot ask one question wide and act on another: the
+width is the door's argument, and the pin is a test of the door.
+
+**Pins, with the counterfactuals measured.**
+
+* `vfs::ext4::cache::tests::a_run_waits_on_the_span_it_was_refused_for` - a dirty
+  way at 108 and an in-flight fill at 101, with the run at 100 four blocks wide:
+  `run_refusal(100, 4)` must be `Wait`, while the sixteen-block window does see
+  the dirty way and the head block's own set carries no claim. Counterfactual
+  measured: widening `run_refusal`'s window back to `RUN_BLOCKS` reddens it
+  ("the run's own span took the flush arm for a block outside it").
+* The machine-level counterfactual is the freeze itself: the same image, the same
+  probe script and the same mirror, on the fixed kernel, ran **25 minutes** with
+  the heartbeat table never missing a beat and every counter balanced -
+  `blk submits=962838 retires=962838`, `claim registrations=41243
+  handed-back=41243`, `fill=470741/470741(out=0)`, `run=8411/8411(out=0)`
+  (`build/probe/serial-fixed-25min.log`) - where the two pre-fix boots stopped at
+  65 777 and ≈41 000 transfers.
+
+**What the fixed run then showed is a different stall, and it is not the freeze.**
+rustup printed `info: downloading 6 components` and its tokio threads sat in
+`epoll`/`futex` (`park 2`, syscalls 281/202) while the block counters stopped
+moving - no progress for twenty minutes, with the machine itself alive (299
+heartbeats, the console answering, nothing parked in the cache). The mirror is
+not the cause: fetching that exact component from this host answers **8.6 MB/s**
+(the redirect lands on `lf3-static.rsproxy.cn`, 110 MB). And QEMU held **no**
+host socket for the guest at the time, so the connection the download needs was
+not open - a guest-network or rustup-side wait with no deadline, and the next
+thing to read. It is recorded here rather than folded into the freeze because the
+machine's behaviour separates them cleanly: a stall of one program leaves the
+heartbeat printing, and this one did.
+
+**Gate** (`build/gate-span.out`, `TMPDIR=$PWD/build/tmp`, exit **0**): stage 1
+**1386 tests, 0 failed**; x86_64 `pass=358 fail=0` with `mpos-kunit 47 passed,
+0 failed`; aarch64 `pass=352 fail=0` with `mpos-kunit 46 passed, 0 failed`.
+`cargo xtask clippy` within the ratchet, `cargo fmt --check` clean.

@@ -60,6 +60,14 @@ pub(crate) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
 
 pub(crate) const NO_BLOCK: u64 = u64::MAX;
 
+/// What a refused run does next: see [`Cache::run_refusal`].
+pub(crate) enum RunRefusal {
+    /// A way of the span is dirty: write it back and retry.
+    Flush,
+    /// Nothing of the span is dirty: some way of it is claimed, so wait.
+    Wait,
+}
+
 /// The most blocks one run fetch may cover, and so the width of the scratch
 /// buffer a run needs: 16 × 4 KiB = **64 KiB**, allocated once per mount when a
 /// run first asks for it (§10's rule-4 discipline - the caller steers neither the
@@ -366,6 +374,44 @@ impl Cache {
     /// it then waits on.
     pub(crate) fn set_in_flight(&self, block: u64) -> bool {
         self.set_of(block).any(|at| self.slots[at].loading)
+    }
+
+    /// Whether any way of any set in the `width`-block span is in flight -
+    /// [`Cache::set_in_flight`] for the span a run asks about.
+    ///
+    /// A run is refused for **any** of its sets, so this is the only condition
+    /// its wait can sleep on. Waiting on the head block's own set instead is a
+    /// spin, measured on the machine: the `ensure_run` loop took
+    /// `span_blocked_by_dirty` (sixteen sets wide) and `flush_blocking` (the
+    /// run's own width) as two different questions, so a dirty way inside the
+    /// first and outside the second made the flush claim nothing, and the wait
+    /// then asked a set three blocks behind the blocker and returned at once -
+    /// a loop with the interrupts off for most of every iteration, which is a
+    /// machine that stops printing and burns a core (`docs/notes/`
+    /// §3.41: gdb named `take_dirty_blocking` inside `ensure_run` as the pc).
+    pub(crate) fn span_in_flight(&self, first: u64, width: usize) -> bool {
+        (0..width).any(|i| self.set_in_flight(first + i as u64))
+    }
+
+    /// What a door does when [`Cache::begin_run`] refused the span: flush the
+    /// blocks that are in the way, or wait for the claims that are.
+    ///
+    /// One door rather than two questions at the call site, because the two
+    /// questions have to be asked about **the same span** and the livelock
+    /// §3.41 measured is exactly what happens when they are not: the arm asked
+    /// `span_blocked_by_dirty` sixteen blocks wide and `flush_blocking` the
+    /// run's own four, so a dirty way inside the first and outside the second
+    /// took the flush arm, the flush claimed nothing, and the wait then asked
+    /// only the head block's own set - which was idle - and returned at once.
+    /// The loop then re-derived into the same two answers with the interrupts
+    /// off for most of every turn: a machine that stops printing and burns a
+    /// core.
+    pub(crate) fn run_refusal(&self, first: u64, width: usize) -> RunRefusal {
+        if self.span_blocked_by_dirty(first, width) {
+            RunRefusal::Flush
+        } else {
+            RunRefusal::Wait
+        }
     }
 
     /// Whether the fill scratch is out with a claim.
@@ -826,6 +872,11 @@ impl Cache {
     /// Whether any set in the `width`-block span is blocked by a dirty way.
     /// The run's blocks are consecutive and so land in consecutive sets; one
     /// dirty set is enough to make the whole run unplaceable.
+    ///
+    /// `width` must be the **run's own** span, the one `begin_run` refused and
+    /// [`Cache::take_dirty_blocking`] will claim back. Passing a wider window
+    /// than the flush is asked about is the livelock §3.41 measured: the arm
+    /// took `NeedsFlush` for a set the flush was never going to touch.
     pub(crate) fn span_blocked_by_dirty(&self, first: u64, width: usize) -> bool {
         (0..width).any(|i| self.set_blocked_by_dirty(first + i as u64))
     }
@@ -1532,6 +1583,56 @@ mod tests {
         );
         cache.end_run(run);
         cache.end_fill(fill);
+    }
+
+    /// The span a run is refused for and the span it flushes are **one**
+    /// question, and so is the span its wait sleeps on. Asking a sixteen-block
+    /// window while flushing the run's own four blocks is the livelock measured
+    /// on the machine (`docs/notes/` §3.41): the flush claims nothing, and a
+    /// wait on the head block's own set returns at once because the blocker is
+    /// three sets further on - a loop with the interrupts off for most of every
+    /// iteration, which is a machine that stops printing and burns a core.
+    ///
+    /// The counterfactual is the pair of calls the old arm made:
+    /// `span_blocked_by_dirty(100, RUN_BLOCKS)` **true** with
+    /// `set_in_flight(100)` **false** is "flush, then do not wait", and the
+    /// loop re-derives into the same two answers for ever.
+    #[test]
+    fn a_run_waits_on_the_span_it_was_refused_for() {
+        let (mut cache, dev) = cache_and_device(8192);
+        // A dirty way eight blocks past the head: inside `RUN_BLOCKS`, outside a
+        // four-block run - so the sixteen-block window sees it and the run's own
+        // span does not.
+        demand(&mut cache, &dev, 108);
+        let at = cache.ready(108).expect("the demand left it ready");
+        assert!(cache.begin_write(at, owner(1, 1)), "the write claim");
+        cache.page_mut(at)[0] ^= 0x5A;
+        cache.end_write(at);
+        cache.mark_dirty(at);
+        // The claim that actually refused the run, on its second block.
+        let second = cache.begin_fill(101, BLOCK).expect("the in-flight claim");
+
+        assert!(
+            matches!(cache.run_refusal(100, 4), RunRefusal::Wait),
+            "the run's own span took the flush arm for a block outside it"
+        );
+        assert!(
+            cache.span_blocked_by_dirty(100, RUN_BLOCKS),
+            "the run's sixteen-block window does not see the dirty way at 108"
+        );
+        assert!(
+            !cache.span_blocked_by_dirty(100, 4),
+            "the run's own span is blocked by a block outside it"
+        );
+        assert!(
+            cache.span_in_flight(100, 4),
+            "the run's own span does not carry the claim that refused it"
+        );
+        assert!(
+            !cache.set_in_flight(100),
+            "the head block's own set carries the claim, so the test is not the one it claims"
+        );
+        cache.end_fill(second);
     }
 
     /// A run must not open a second way for a block the **flush** has

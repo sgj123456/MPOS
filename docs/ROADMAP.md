@@ -1,3 +1,27 @@
+**item 354** (2026-11-26). **A refused run flushed one span and waited on another,
+and the guest stopped with the interrupts off - reproduced, diagnosed, fixed.**
+Reported as `rustup default stable` freezing the machine; this time it was read
+end to end. `ensure_run` chose its `NeedsFlush` arm with
+`span_blocked_by_dirty(block, RUN_BLOCKS)` (sixteen sets) and then flushed
+`flush_blocking(block, width)` (the run's own width), so a dirty way inside the
+first and outside the second took the arm for a block the flush never touches;
+the flush answered 0 and the fallback park's condition - `set_in_flight(block)`,
+the head block's own set - was already true, so the loop re-derived the same two
+answers with a critical section taken and dropped each turn. The tick starved:
+the serial log stops dead while QEMU holds 99.7 % of a core, which is why this
+never looked like a queue of parked tasks (`blk submits=65777 retires=65776`).
+One door now answers the refusal with the run's own width (`Cache::run_refusal`,
+`RunRefusal::{Flush, Wait}`), and both waits sleep on `span_in_flight(block,
+width)`. Pinned by `cache::tests::a_run_waits_on_the_span_it_was_refused_for`
+(its counterfactual - the sixteen-block window back in the door - reddens it),
+and the machine counterfactual is the freeze itself: the same image and probe ran
+25 minutes on the fixed kernel with `submits=962838 retires=962838` and every
+claim balanced. The image also needed `e2fsck -fy` first (21 repairs, one
+multiply-claimed block shared with an interrupted rustup unpack), and after the
+freeze was gone rustup stalled at `downloading 6 components` with no host socket
+and a live machine - a *different* stall, named as the next reading.
+`docs/notes/03-filesystem.md` §3.41.
+
 **item 353** (2026-11-26). **A claim's give-back released the claim and left every
 waiter asleep - and an owner was recorded as a slot number, which a later tenant
 inherits.** Reported as `rustup default stable` on the guest freezing the whole
