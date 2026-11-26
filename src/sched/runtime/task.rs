@@ -3428,6 +3428,26 @@ pub fn task_alive(id: TaskId) -> bool {
     })
 }
 
+/// What the slot `id` names **now**: the generation of its tenant and whether
+/// that tenant is still running - `None` when the slot holds nobody.
+///
+/// This is the pair a claim's give-back has to ask, and [`task_alive`] answers
+/// only the second half. A slot is a *number* the table reuses the moment its
+/// tenant is reaped, so a task that died holding a claim leaves an id the next
+/// tenant adopts: "the slot holds a live task" then says nothing at all about
+/// the claim's owner, and the two failures it produces are opposite and both
+/// permanent - a dead owner read as alive never gives its claim back, and a
+/// stranger's liveness gives a live claim away. `TimerClock`'s `Thread` arm and
+/// `pidfd`'s generation answer the same question the same way, and `AGENTS.md`
+/// §5 records the class (`docs/notes/` §6.90).
+pub fn slot_tenant(id: TaskId) -> Option<(u64, bool)> {
+    with_table(|t| {
+        let generation = *t.generations.get(id.0)?;
+        let task = t.tasks.get(id.0)?.as_ref()?;
+        Some((generation, !task.exited))
+    })
+}
+
 /// [`is_exited`] that answers `false` for a slot with no task instead of
 /// panicking - the same safe shape as [`task_alive`], for the diagnostic that
 /// prints both.

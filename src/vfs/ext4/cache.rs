@@ -151,21 +151,101 @@ pub(crate) struct RunClaim {
 
 const NO_WAY: usize = usize::MAX;
 
+/// Who holds a claim: the slot **and** the generation it had when the claim was
+/// taken.
+///
+/// A `TaskId` is a slot index, and the table hands the first free slot to the
+/// next tenant (`Table::alloc_slot`), so a claim recorded against a bare id
+/// names *whichever task took that slot after the one that took the claim*. Two
+/// failures follow from that, in opposite directions, and both are the class
+/// `AGENTS.md` §5 records for pids and pidfds (`docs/notes/` §6.90):
+///
+/// * the holder died and its slot was reused, so the record reads **alive** - the
+///   claim is never given back, every later reader of the block parks for ever,
+///   and the transferred bytes land in a way a second claimant now owns;
+/// * the holder died and its slot is still empty - the claim *is* given back, to
+///   a task that is not the one the record meant.
+///
+/// Carrying the generation is the fix the tree already worked out once, for a
+/// `CLOCK_THREAD_CPUTIME_ID` timer whose creating thread exits (`TimerClock`'s
+/// `Thread` arm): the record carries the number it was made with and every read
+/// compares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClaimOwner {
+    slot: TaskId,
+    generation: u64,
+}
+
+impl ClaimOwner {
+    /// The owner a claim is recorded against: the slot and the generation it has
+    /// now, which together are the **tenant** rather than the number a later
+    /// tenant would inherit.
+    ///
+    /// `generation` is `sched::current_generation`'s answer, `None` only for a
+    /// slot index the table does not have - unreachable for a running task, since
+    /// the table hands out exactly the indices it can answer for. A zero never
+    /// matches the table's starting generation of 1, so a claim with no
+    /// generation reads as abandoned at the next door rather than as held for
+    /// ever.
+    ///
+    /// Both the taker and the reader live on the machine (and in the tests, which
+    /// drive them directly); the host library build has no scheduler to take a
+    /// claim by.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn of(id: TaskId, generation: Option<u64>) -> ClaimOwner {
+        ClaimOwner {
+            slot: id,
+            generation: generation.unwrap_or(0),
+        }
+    }
+
+    /// The owner a claim is taken by on a build with no scheduler: one fixed
+    /// identity, because there is no second tenant to confuse it with.
+    #[cfg(not(target_os = "none"))]
+    pub(crate) const PLACEHOLDER: ClaimOwner = ClaimOwner {
+        slot: TaskId(0),
+        generation: 0,
+    };
+
+    /// The slot this owner sits in - what the heartbeat's mirror prints.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot.0
+    }
+
+    /// Whether this owner still holds its claim, given what the task table says
+    /// about its slot **now**: the generation the slot has, and whether its
+    /// tenant is still running. Both halves are the question, and asking the
+    /// slot alone is the bug this struct exists for - a reused slot answers
+    /// "alive" for a claim whose task is a corpse.
+    ///
+    /// Host-compiled and host-tested: the rule is arithmetic over two numbers,
+    /// and the host build has no table to break it with, so a test here is the
+    /// only place it can be pinned.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn still_holds(self, generation: u64, alive: bool) -> bool {
+        alive && self.generation == generation
+    }
+}
+
 /// Whether a claim's holder may still give the scratch back. The measured leak is
 /// a task that exits inside the transfer arm (`fill-owner=slot 6 ... alive=false
 /// exited=true` in the heartbeat, syscall 231 = `exit_group`), so an exited holder
 /// cannot be coming back for its claim.
-fn holder_alive(owner: Option<TaskId>) -> bool {
+fn holder_alive(owner: Option<ClaimOwner>) -> bool {
     match owner {
         // Unrecorded: the instant between taking a claim and naming itself, or a
         // host test driving the cache directly. Only a *known* dead owner frees.
         None => true,
-        Some(id) => {
+        Some(owner) => {
             #[cfg(target_os = "none")]
-            return crate::sched::task_alive(id);
+            return match crate::sched::slot_tenant(owner.slot) {
+                Some((generation, alive)) => owner.still_holds(generation, alive),
+                // The slot holds nobody: the claim's task is gone.
+                None => false,
+            };
             #[cfg(not(target_os = "none"))]
             {
-                let _ = id;
+                let _ = owner;
                 true
             }
         }
@@ -191,7 +271,7 @@ pub(crate) struct Cache {
     /// Whether the run scratch is out with a claim.
     run_busy: bool,
     /// The task that took the run scratch and the ways it marked.
-    run_owner: Option<TaskId>,
+    run_owner: Option<ClaimOwner>,
     run_places: [usize; RUN_BLOCKS],
     run_places_len: usize,
     /// Where a single-block fill lands while the device works - claimed like
@@ -200,14 +280,24 @@ pub(crate) struct Cache {
     fill: Vec<u8>,
     fill_busy: bool,
     /// The task that took the fill scratch and the way it marked `loading`.
-    fill_owner: Option<TaskId>,
+    fill_owner: Option<ClaimOwner>,
     fill_at: Option<usize>,
     /// The **write** claims open right now, one per (slot, owner). A list
     /// rather than one slot because two tasks may be writing two different
     /// blocks at once - each with its own claim - and the give-back a dead
     /// owner needs is per claim, not per cache. Bounded by the task table,
     /// because a task can hold at most one at a time.
-    write_claims: Vec<(usize, TaskId)>,
+    write_claims: Vec<(usize, ClaimOwner)>,
+    /// Tasks a **give-back** released, waiting to be woken.
+    ///
+    /// Every other end of a claim hands its waiters straight to the caller
+    /// that is about to wake them; a give-back (`forget_abandoned`) runs inside
+    /// a borrow nobody can wake under, so it parks them here and the caller
+    /// drains this with [`Cache::take_released`] after the borrow. A give-back
+    /// whose waiters were never woken is a hang: their conditions are already
+    /// true, and an asleep task is woken by a hand-back, not by re-reading one
+    /// (`docs/notes/03-filesystem.md` §3.40).
+    released: Vec<TaskId>,
     /// Tasks parked on a claim they are **not** a slot of: the fill scratch,
     /// the run scratch, or a set whose every way is in flight. Drained - and
     /// woken outside every lock - by whichever claim ends, together with the
@@ -246,6 +336,7 @@ impl Cache {
             run_owner: None,
             run_places: [NO_WAY; RUN_BLOCKS],
             run_places_len: 0,
+            released: Vec::new(),
             fill: Vec::new(),
             fill_busy: false,
             fill_owner: None,
@@ -315,13 +406,13 @@ impl Cache {
     }
 
     /// Record `me` as the fill scratch's holder and the way its claim marked.
-    pub(crate) fn own_fill(&mut self, me: TaskId, at: usize) {
+    pub(crate) fn own_fill(&mut self, me: ClaimOwner, at: usize) {
         self.fill_owner = Some(me);
         self.fill_at = Some(at);
     }
 
     /// Record `me` as the run scratch's holder and the ways its claim marked.
-    pub(crate) fn own_run(&mut self, me: TaskId, places: &[usize]) {
+    pub(crate) fn own_run(&mut self, me: ClaimOwner, places: &[usize]) {
         self.run_owner = Some(me);
         let n = places.len().min(RUN_BLOCKS);
         self.run_places[..n].copy_from_slice(&places[..n]);
@@ -329,15 +420,38 @@ impl Cache {
     }
 
     /// Give back every claim whose holder has gone, in full: the flags, the
-    /// owners, and the ways the claims marked `loading`. Without the last part a
-    /// leaked claim keeps `victim` from finding a way and `begin_fill` from
-    /// starting, which is how a dozen udev workers queued behind a dead task's
-    /// fill (`docs/notes/` §7 R.9).
+    /// owners, the ways the claims marked `loading` - and **the tasks parked on
+    /// them**, which is the half whose absence is a hang rather than a slow
+    /// recovery.
+    ///
+    /// A give-back is the same event an `end_*` is, seen from the waiters' side:
+    /// the condition each of them sleeps on (`!fill_busy()`, `!loading(block)`,
+    /// `!set_in_flight(block)`) becomes true the moment the claim goes back, and
+    /// an asleep task is woken by a hand-back, not by re-reading a condition. The
+    /// end of every claim drains `claim_waiters` and the claimed slots' own
+    /// lists; a give-back that drained neither would take a claim away from
+    /// waiters who can never be woken again, because the one task that would have
+    /// ended it is dead - and they sleep with no deadline (`sched`'s
+    /// uninterruptible park, `u64::MAX`), so the leak lasts the boot
+    /// (`docs/notes/03-filesystem.md` §3.40).
     pub(crate) fn forget_abandoned(&mut self) -> bool {
+        self.reclaim(&|owner| !holder_alive(Some(owner)))
+    }
+
+    /// [`Cache::forget_abandoned`] with the liveness question passed in.
+    ///
+    /// The host build has no scheduler, so `holder_alive` answers "alive" for
+    /// every owner there and the give-back is unreachable - and with it the rule
+    /// that a give-back hands its waiters back. Tests drive this door with their
+    /// own answer instead, which is the only way that rule can be pinned off the
+    /// machine (`a_claim_given_back_hands_its_waiters_back`).
+    pub(crate) fn reclaim(&mut self, gone: &dyn Fn(ClaimOwner) -> bool) -> bool {
         let mut gave_back = false;
-        if self.fill_busy && !holder_alive(self.fill_owner) {
+        let mut released: Vec<TaskId> = Vec::new();
+        if self.fill_busy && self.fill_owner.is_some_and(gone) {
             if let Some(at) = self.fill_at.take() {
                 self.slots[at].loading = false;
+                released.append(&mut self.slots[at].waiters);
             }
             self.fill_busy = false;
             self.fill_owner = None;
@@ -347,20 +461,22 @@ impl Cache {
             let mut i = 0;
             while i < self.write_claims.len() {
                 let (at, owner) = self.write_claims[i];
-                if holder_alive(Some(owner)) {
-                    i += 1;
-                } else {
+                if gone(owner) {
                     self.slots[at].loading = false;
+                    released.append(&mut self.slots[at].waiters);
                     self.write_claims.swap_remove(i);
                     gave_back = true;
+                } else {
+                    i += 1;
                 }
             }
         }
-        if self.run_busy && !holder_alive(self.run_owner) {
+        if self.run_busy && self.run_owner.is_some_and(gone) {
             for i in 0..self.run_places_len {
                 let at = self.run_places[i];
                 if at != NO_WAY {
                     self.slots[at].loading = false;
+                    released.append(&mut self.slots[at].waiters);
                 }
             }
             self.run_places_len = 0;
@@ -368,7 +484,49 @@ impl Cache {
             self.run_owner = None;
             gave_back = true;
         }
+        if gave_back {
+            // The scratch and set waiters go too, and by the same rule the claim
+            // ends already follow: every one of them re-checks its own condition
+            // and at most re-parks, so draining the whole list is cheap and
+            // correct where guessing the released subset is neither.
+            released.append(&mut self.claim_waiters);
+            self.released.append(&mut released);
+        }
         gave_back
+    }
+
+    /// The tasks a give-back released, for the caller to wake **outside every
+    /// borrow** - the same rule every claim's end follows, because waking takes
+    /// the task table.
+    ///
+    /// Counted here rather than at the give-back, because a hand-back is counted
+    /// exactly once: the other drain is a claim's end, which counts the list it
+    /// takes. Counting both ends would make the heartbeat's
+    /// `registrations`/`handed-back` pair disagree for a reason that is not a
+    /// lost wake (`docs/notes/` §7 R.9 reads that pair).
+    pub(crate) fn take_released(&mut self) -> Vec<TaskId> {
+        let released = core::mem::take(&mut self.released);
+        if !released.is_empty() {
+            super::note_claim_wake(released.len());
+        }
+        released
+    }
+
+    /// The two scratch flags as the cache holds them right now, for the
+    /// heartbeat's mirror. A give-back changes them without any claim ending, so
+    /// a mirror written only by the take/end paths would go on printing a claim
+    /// that was given back (`docs/notes/` §7 R.9's readings are only worth
+    /// anything while these two agree with the cache).
+    pub(crate) fn scratch_out(&self) -> (bool, bool) {
+        (self.fill_busy, self.run_busy)
+    }
+
+    /// The slots the two scratches' holders sit in, for the same mirror.
+    pub(crate) fn scratch_owner_slots(&self) -> (Option<usize>, Option<usize>) {
+        (
+            self.fill_owner.map(|owner| owner.slot()),
+            self.run_owner.map(|owner| owner.slot()),
+        )
     }
 
     /// Park `me` on the claims in general - the scratch, or a set with no
@@ -421,7 +579,8 @@ impl Cache {
         self.clock = self.clock.wrapping_add(1);
         // Taken before the slot borrow: a scratch/set waiter is woken by the
         // end of *any* claim, and the fill is one.
-        let mut woken = core::mem::take(&mut self.claim_waiters);
+        let mut woken = core::mem::take(&mut self.released);
+        woken.append(&mut core::mem::take(&mut self.claim_waiters));
         super::note_claim_wake(woken.len());
         let slot = &mut self.slots[claim.at];
         debug_assert!(slot.loading, "a fill ended on a slot nobody claimed");
@@ -451,7 +610,7 @@ impl Cache {
     /// 5324-byte file it had never been, `docs/notes/` §3.34), and a `fill`
     /// racing the write has the same effect from the other side: it would load
     /// the old disk bytes over the edit.
-    pub(crate) fn begin_write(&mut self, at: usize, me: TaskId) -> bool {
+    pub(crate) fn begin_write(&mut self, at: usize, me: ClaimOwner) -> bool {
         self.forget_abandoned();
         if self.slots[at].loading {
             return false;
@@ -466,7 +625,8 @@ impl Cache {
     /// them outside every lock, as every claim's end does.
     pub(crate) fn end_write(&mut self, at: usize) -> Vec<TaskId> {
         self.clock = self.clock.wrapping_add(1);
-        let mut woken = core::mem::take(&mut self.claim_waiters);
+        let mut woken = core::mem::take(&mut self.released);
+        woken.append(&mut core::mem::take(&mut self.claim_waiters));
         super::note_claim_wake(woken.len());
         let slot = &mut self.slots[at];
         debug_assert!(slot.loading, "a write claim ended on a slot nobody claimed");
@@ -585,7 +745,8 @@ impl Cache {
     /// slots, end their claims, put the scratch back, and hand back everyone
     /// who parked on any of them.
     pub(crate) fn end_run(&mut self, claim: RunClaim) -> Vec<TaskId> {
-        let mut woken = core::mem::take(&mut self.claim_waiters);
+        let mut woken = core::mem::take(&mut self.released);
+        woken.append(&mut core::mem::take(&mut self.claim_waiters));
         super::note_claim_wake(woken.len());
         for (i, &at) in claim.places[..claim.width].iter().enumerate() {
             // A skipped place (a dirty block already resident) is not this
@@ -676,7 +837,11 @@ impl Cache {
     /// [`Cache::end_flush`], after the device has the bytes - a flush that
     /// dies leaves the slot dirty and the bytes still cached, which is the
     /// safe side of the trade.
-    pub(crate) fn take_dirty(&mut self, limit: usize, me: TaskId) -> Vec<(usize, u64, Vec<u8>)> {
+    pub(crate) fn take_dirty(
+        &mut self,
+        limit: usize,
+        me: ClaimOwner,
+    ) -> Vec<(usize, u64, Vec<u8>)> {
         let mut out = Vec::new();
         if limit == 0 {
             return out;
@@ -709,7 +874,7 @@ impl Cache {
         &mut self,
         first: u64,
         width: usize,
-        me: TaskId,
+        me: ClaimOwner,
     ) -> Vec<(usize, u64, Vec<u8>)> {
         let width = width.min(RUN_BLOCKS);
         let mut sets = [0usize; RUN_BLOCKS];
@@ -744,7 +909,8 @@ impl Cache {
     /// dirty flag, date the slot, and hand back the tasks parked on it.
     pub(crate) fn end_flush(&mut self, at: usize) -> Vec<TaskId> {
         self.clock = self.clock.wrapping_add(1);
-        let mut woken = core::mem::take(&mut self.claim_waiters);
+        let mut woken = core::mem::take(&mut self.released);
+        woken.append(&mut core::mem::take(&mut self.claim_waiters));
         super::note_claim_wake(woken.len());
         let slot = &mut self.slots[at];
         debug_assert!(slot.loading, "a flush ended on a slot nobody claimed");
@@ -825,6 +991,15 @@ mod tests {
     use super::*;
 
     const BLOCK: usize = 4096;
+
+    /// A claim's owner for a test: slot `slot`, generation `generation`. The
+    /// generation is what makes a claim the *tenant's* rather than the slot's.
+    fn owner(slot: usize, generation: u64) -> ClaimOwner {
+        ClaimOwner {
+            slot: TaskId(slot),
+            generation,
+        }
+    }
 
     /// A device that answers with a block-shaped pattern and counts the reads
     /// per block.
@@ -1211,14 +1386,14 @@ mod tests {
         demand(&mut cache, &dev, 7);
         let at = cache.ready(7).expect("the demand left it ready");
 
-        assert!(cache.begin_write(at, TaskId(1)), "the write claim");
+        assert!(cache.begin_write(at, owner(1, 1)), "the write claim");
         assert!(
             cache.ready(7).is_none(),
             "a block under a write claim answered as a hit"
         );
         assert_eq!(cache.loading(7), Some(at), "the claim is not findable");
         assert!(
-            !cache.begin_write(at, TaskId(2)),
+            !cache.begin_write(at, owner(2, 1)),
             "a second writer took the claim"
         );
 
@@ -1230,10 +1405,85 @@ mod tests {
         );
         assert!(cache.ready(7).is_some(), "the block after its write");
         assert!(
-            cache.begin_write(at, TaskId(2)),
+            cache.begin_write(at, owner(2, 1)),
             "the next writer, after the first ended"
         );
         cache.end_write(at);
+    }
+
+    /// A claim whose holder is gone must be handed back **to its waiters**, not
+    /// only released. They are asleep on a condition the give-back makes true,
+    /// and an asleep task is woken by a hand-back rather than by re-reading the
+    /// condition - so a give-back that drained nobody left them asleep with
+    /// `u64::MAX` as their deadline, for the rest of the boot
+    /// (`docs/notes/03-filesystem.md` §3.40).
+    ///
+    /// The counterfactual is the shape this replaced: `forget_abandoned` cleared
+    /// the flag, the owner and the way, answered `true`, and woke nobody - the
+    /// two claims below would leave tasks 9/10 and 11 parked for ever.
+    #[test]
+    fn a_claim_given_back_hands_its_waiters_back() {
+        let (mut cache, dev) = cache_and_device(8192);
+        let dead = owner(6, 3);
+
+        let claim = cache.begin_fill(7, BLOCK).expect("the claim");
+        cache.own_fill(dead, claim.at());
+        // A second asker of the same block parks on the claim's own list, and a
+        // third wants a different block, so the scratch is what it waits on.
+        cache.wait_on(claim.at(), TaskId(9));
+        cache.wait_for_claim(TaskId(10));
+
+        assert!(
+            cache.reclaim(&|o| o == dead),
+            "the fill claim was not given back"
+        );
+        let mut woken = cache.take_released();
+        woken.sort_by_key(|id| id.0);
+        assert_eq!(
+            woken,
+            alloc::vec![TaskId(9), TaskId(10)],
+            "the waiters the give-back released were left asleep"
+        );
+        assert!(!cache.fill_busy(), "the scratch, after the give-back");
+
+        // The write claim is the other list a give-back walks, and the same
+        // rule holds for it.
+        let at = demand(&mut cache, &dev, 12);
+        assert!(cache.begin_write(at, dead), "the write claim");
+        cache.wait_on(at, TaskId(11));
+        assert!(
+            cache.reclaim(&|o| o == dead),
+            "the write claim was not given back"
+        );
+        assert_eq!(
+            cache.take_released(),
+            alloc::vec![TaskId(11)],
+            "the waiter on the given-back write claim was left asleep"
+        );
+    }
+
+    /// The owner a claim records is the **tenant** that took it, not the slot it
+    /// sat in: the table hands a freed slot to the next task, so a claim that
+    /// asked only the slot answered "alive" for its own corpse - which keeps the
+    /// claim out of every give-back for the new tenant's lifetime (`AGENTS.md`
+    /// §5's recyclable-id trap, `docs/notes/` §6.90).
+    ///
+    /// The counterfactual is the old slot-only answer (`sched::task_alive`):
+    /// `still_holds(4, true)` would be **true** there, which is the second claim
+    /// below.
+    #[test]
+    fn a_claim_belongs_to_the_tenant_that_took_it_not_to_its_slot() {
+        let first = owner(6, 3);
+        assert!(first.still_holds(3, true), "the tenant that took it");
+        assert!(
+            !first.still_holds(4, true),
+            "a reuse of the slot was read as the claim's owner"
+        );
+        assert!(
+            !first.still_holds(3, false),
+            "an exited tenant was read as alive"
+        );
+        assert_eq!(first.slot(), 6, "the slot the heartbeat's mirror prints");
     }
 
     /// A task waiting for the **scratch** - not for any one block - is handed
@@ -1301,14 +1551,14 @@ mod tests {
         let (mut cache, dev) = cache_and_device(8192);
         for block in [20u64, 21, 100, 1000, 2000] {
             let at = demand(&mut cache, &dev, block);
-            assert!(cache.begin_write(at, TaskId(1)), "the write claim");
+            assert!(cache.begin_write(at, owner(1, 1)), "the write claim");
             cache.page_mut(at)[0] ^= 0x5A;
             cache.end_write(at);
             cache.mark_dirty(at);
         }
         assert_eq!(cache.dirty_len(), 5, "five dirty blocks");
 
-        let claimed = cache.take_dirty_blocking(20, 2, TaskId(1));
+        let claimed = cache.take_dirty_blocking(20, 2, owner(1, 1));
         let mut blocks: Vec<u64> = claimed.iter().map(|(_, block, _)| *block).collect();
         blocks.sort_unstable();
         assert_eq!(
@@ -1335,13 +1585,13 @@ mod tests {
             demand(&mut cache, &dev, block);
         }
         let at = cache.ready(21).expect("the demand left it ready");
-        assert!(cache.begin_write(at, TaskId(1)), "the write claim");
+        assert!(cache.begin_write(at, owner(1, 1)), "the write claim");
         cache.page_mut(at)[7] = 0xAB;
         cache.end_write(at);
         cache.mark_dirty(at);
         assert_eq!(cache.dirty_len(), 1);
 
-        let claimed = cache.take_dirty(8, TaskId(1));
+        let claimed = cache.take_dirty(8, owner(1, 1));
         assert_eq!(claimed.len(), 1, "the flush claims the one dirty slot");
         assert_eq!(claimed[0].1, 21, "the claimed block");
 

@@ -2578,3 +2578,108 @@ stage 1 **1383 tests 0 failed**, x86_64 `pass=358 fail=0` with `mpos-kunit 47`,
 aarch64 `pass=352 fail=0` with `mpos-kunit 46`; total 139.16 s against the
 previous green run's 96.80 s, which was taken with nothing else running - a load
 reading, not a verdict.
+
+## §3.40 A claim's give-back released the claim and left its waiters asleep (item 353)
+
+**What was reported.** `rustup default stable` inside the guest, installing a
+toolchain with rustup's own concurrency, freezes the whole machine with a
+probability - the same command comes through on some boots and leaves a console
+that answers nothing on others. Nothing here reproduced that freeze; what
+follows is what the ext4 cache's claim path said when the report was read against
+it, and the two defects that reading found. Both are on paths a rustup install
+exercises hard: it forks and reaps children (its own tokio workers `SIGKILL` a
+stuck `rustc` proxy - measured, `docs/notes/08-security-hardening.md` §8.0), it
+rewrites and re-reads one tree from several threads, and the guest's own
+`exit_group` teardown does filesystem work.
+
+**Defect 1: a give-back handed the claim back to nobody.** `Cache::forget_abandoned`
+is the door that answers "this claim's holder is gone" (`docs/notes/` §7 R.9
+built it after a dead task's fill queued a dozen udev workers behind it). It
+cleared the scratch flags, the owners and the ways the claims marked `loading`,
+answered `true`, and returned nothing else - while every other end of a claim
+(`end_fill`, `end_run`, `end_write`, `end_flush`) *drains* `claim_waiters` and the
+claimed slots' own waiter lists and hands them to the caller, which wakes them
+outside every lock. The seven call sites - `begin_fill` and `begin_write` in the
+cache, and the five filesystem doors in `mod.rs` - discarded even the `bool`.
+
+That is a permanent hang by construction rather than a slow recovery: a task
+parked on one of those waits is in `block_until_uninterruptible_armed`, whose
+sleep deadline is `u64::MAX`, and the condition it sleeps on became **true** the
+moment the claim went back - so nothing will ever look at it again. The two lists
+are also the ones the heartbeat counts (`claim registrations` vs `handed-back`),
+which is why R.9's instrument would have shown the imbalance without naming it.
+
+**Defect 2: the owner was a slot number, and a slot is a number the table
+reuses.** `holder_alive` asked `sched::task_alive(TaskId)` - the *slot*. The
+table hands a freed slot to the next tenant (`Table::alloc_slot`), so:
+
+* the holder died and its slot was reused: the record reads **alive**, the claim
+  is never given back, and every later reader of that block or set parks for ever
+  (the shape R.9 read as `fill-owner=slot 6 ... (no slot 6 in the live table)`
+  from the other side);
+* the holder died and the slot is still empty: the claim is given back to
+  whoever is there next - the safe direction, and the one that was happening.
+
+`AGENTS.md` §5 states the rule for pids and pidfds (`docs/notes/` §6.90) and the
+tree already has the worked answer: `TimerClock`'s `Thread` arm carries
+`(thread, generation)` because "a slot is recycled: the creator's number would
+name a stranger after its death".
+
+**What landed.** One record type for claim ownership - `cache::ClaimOwner
+{ slot, generation }`, taken from `sched::current`/`current_generation` at every
+claim door and compared through a new `sched::slot_tenant(id) -> Option<(u64,
+bool)>` (the slot's current generation and whether its tenant still runs) - and
+one list for a give-back's waiters: `Cache::released`, filled by `reclaim` and
+drained by `take_released` at the five doors, which wake them after the borrow.
+The four claim ends prepend `released` as well, so a give-back's wake cannot be
+left waiting behind a claim nobody ends. `reclaim` takes the liveness question as
+a parameter, because the host build's `holder_alive` answers "alive" for
+everything and the rule would otherwise be unpinnable off the machine.
+
+Two adjacent shapes came out of the same reading and are fixed with it:
+
+* `flush_all` looped `while dirty_len() > 0 { flush_dirty(DIRTY_WATERMARK) }` -
+  an unbounded hot loop when every dirty slot is under somebody else's claim
+  (which, with defect 2, was permanent). A pass that claims nothing now ends the
+  walk: a dirty slot that cannot be claimed is one another task's flush has, and
+  spinning on a one-core guest is a machine that has stopped.
+* the heartbeat's own mirrors (`fill-busy`, `fill-owner`, `run-busy`,
+  `run-owner`) were written only by the take/end paths, so after a give-back the
+  instrument went on printing a claim nobody held - the reading R.9's whole
+  investigation stood on. `mirror_from(&cache)` rewrites all four from the cache
+  whenever a give-back fires.
+
+**Pins, and their counterfactuals - measured, not argued.**
+
+* `vfs::ext4::cache::tests::a_claim_given_back_hands_its_waiters_back` - a fill
+  claim and a write claim whose holder is gone, each with a waiter on the slot
+  and one on the scratch. With the give-back's two `append`s removed (the shape
+  that was there), it answers `left: [TaskId(10)]` against
+  `[TaskId(9), TaskId(10)]`: the slot's waiter was never handed back.
+* `vfs::ext4::cache::tests::a_claim_belongs_to_the_tenant_that_took_it_not_to_its_slot`
+  - with `still_holds` reduced to its `alive` half (the slot-only answer), the
+  reuse claim fails: `a reuse of the slot was read as the claim's owner`.
+
+**What is *not* proven, and the measurement that would close it.** That this is
+*the* freeze the report describes. The next reading is one boot of a
+`--features heartbeat` kernel (`Cargo.toml`'s switch; the loader re-embedded over
+it, `AGENTS.md` §5's trap) running the same `rustup default stable` under the
+same network: a stall then names its own shape - `registrations` vs `handed-back`
+apart, a slot parked at site 7/8/9 with its condition already true, or
+`fill-busy=true` beside an `exited` holder - and any of those three is this
+family of defect. The end-to-end pin the reclaim still owes (R.9 owes it too) is
+a boot self-test: a task that dies holding a fill claim must leave the cache
+usable to the next asker. The hard half of that pin is making the death
+*deterministic*: a transfer parks in the one wait a fatal signal cannot end, so a
+task cannot be killed mid-transfer from the outside at all, and the tree's answer
+in the block layer is a **test-only door**
+(`drivers::virtio::selftest_submit_and_abandon`, driven by the boot's drain
+suite) rather than a real death. An ext4 twin of that door - abandon a fill claim
+whose recorded owner the table no longer has - is the pin to write next.
+
+**Gate** (`build/gate-claimwake2.out`, `TMPDIR=$PWD/build/tmp`, exit **0**):
+stage 1 **1385 tests, 0 failed**; x86_64 `pass=358 fail=0` with
+`mpos-kunit 47 passed, 0 failed` and exit 33; aarch64 `pass=352 fail=0` with
+`mpos-kunit 46 passed, 0 failed`, ending on `=== END`. `cargo xtask clippy` is
+within the ratchet (no lint appeared, no count grew) and `cargo xtask depgraph`
+reports no new edge: `vfs/ext4` already depended on `sched`.

@@ -238,6 +238,21 @@ fn note_run_owner(slot: Option<usize>) {
     let _ = slot;
 }
 
+/// Mirror the cache's scratch state into the scheduler's heartbeat statics.
+///
+/// Called after a **give-back**: that path changes the two flags and the two
+/// owners without any claim ending, so the writes the take/end arms make cannot
+/// be the only ones - a heartbeat reading them would go on naming a claim that
+/// has already been released, which is the reading `docs/notes/` §7 R.9's whole
+/// investigation stood on.
+fn mirror_from(cache: &cache::Cache) {
+    let (fill, run) = cache.scratch_out();
+    mirror_scratch(fill, run);
+    let (fill_owner, run_owner) = cache.scratch_owner_slots();
+    note_fill_owner(fill_owner);
+    note_run_owner(run_owner);
+}
+
 /// The park site a scratch wait should carry: [`REENTRY_WAIT`] when the waiter
 /// is itself mid-transfer, [`SCRATCH_WAIT`] otherwise.
 fn scratch_site() -> u8 {
@@ -259,6 +274,20 @@ mod claim_park {
         return crate::sched::current();
         #[cfg(not(target_os = "none"))]
         return TaskId(0);
+    }
+
+    /// The owner a claim is recorded against: this task's slot **and** the
+    /// generation it has now, so a claim outlives its task only in the sense the
+    /// text says - as a record of a tenant, not of a slot number a later tenant
+    /// inherits (`cache::ClaimOwner`, `AGENTS.md` §5).
+    pub(super) fn owner() -> super::cache::ClaimOwner {
+        #[cfg(target_os = "none")]
+        return super::cache::ClaimOwner::of(
+            crate::sched::current(),
+            crate::sched::current_generation(),
+        );
+        #[cfg(not(target_os = "none"))]
+        return super::cache::ClaimOwner::PLACEHOLDER;
     }
 
     /// Wait for a claim to end. Uninterruptible on the machine for the
@@ -728,9 +757,16 @@ impl Core {
             Go(cache::FillClaim),
         }
         loop {
+            let mut released = Vec::new();
             let step = critical_section::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
-                cache.forget_abandoned();
+                if cache.forget_abandoned() {
+                    // The heartbeat's mirror is written from the cache after a
+                    // give-back, or the instrument goes on reporting a claim
+                    // nobody holds (`docs/notes/` §7 R.9).
+                    mirror_from(&cache);
+                }
+                released = cache.take_released();
                 if cache.ready(block).is_some() {
                     return Step::Ready;
                 }
@@ -742,7 +778,7 @@ impl Core {
                 }
                 match cache.begin_fill(block, self.block_size()) {
                     Some(claim) => {
-                        cache.own_fill(claim_park::me(), claim.at());
+                        cache.own_fill(claim_park::owner(), claim.at());
                         note_fill_begin();
                         Step::Go(claim)
                     }
@@ -750,6 +786,10 @@ impl Core {
                     None => Step::WaitSet,
                 }
             });
+            // Outside every lock, the way every wake is handed - the give-back's
+            // waiters included, which is the half that makes a reclaim a recovery
+            // rather than a leak (`docs/notes/03-filesystem.md` §3.40).
+            claim_park::wake(released);
             match step {
                 Step::Ready => return,
                 Step::Wait(at) => {
@@ -832,9 +872,13 @@ impl Core {
             Go(cache::RunClaim),
         }
         loop {
+            let mut released = Vec::new();
             let step = critical_section::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
-                cache.forget_abandoned();
+                if cache.forget_abandoned() {
+                    mirror_from(&cache);
+                }
+                released = cache.take_released();
                 if cache.ready(block).is_some() {
                     return Step::Ready;
                 }
@@ -846,7 +890,7 @@ impl Core {
                 }
                 match cache.begin_run(&*self.dev, block, want, self.block_size()) {
                     Some(claim) => {
-                        cache.own_run(claim_park::me(), claim.places());
+                        cache.own_run(claim_park::owner(), claim.places());
                         note_run_begin();
                         Step::Go(claim)
                     }
@@ -856,6 +900,7 @@ impl Core {
                     None => Step::WaitSet,
                 }
             });
+            claim_park::wake(released);
             match step {
                 Step::Ready => return,
                 Step::Wait(at) => {
@@ -1057,16 +1102,20 @@ impl Core {
             // at most that many blocks rather than everything since the last
             // sync.
             self.ensure_block(block);
+            let mut released = Vec::new();
             let step = critical_section::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
-                cache.forget_abandoned();
+                if cache.forget_abandoned() {
+                    mirror_from(&cache);
+                }
+                released = cache.take_released();
                 if let Some(at) = cache.loading(block) {
                     return Step::Wait(at);
                 }
                 let Some(at) = cache.ready(block) else {
                     return Step::Retry;
                 };
-                if !cache.begin_write(at, claim_park::me()) {
+                if !cache.begin_write(at, claim_park::owner()) {
                     return Step::Wait(at);
                 }
                 let Some(f) = f.take() else {
@@ -1084,6 +1133,7 @@ impl Core {
                 }
                 Step::Go { changed, woken }
             });
+            claim_park::wake(released);
             match step {
                 Step::Retry => continue,
                 Step::Wait(at) => {
@@ -1115,11 +1165,16 @@ impl Core {
     /// so a concurrent fill or eviction cannot reuse it and a reader of the
     /// block waits for the write instead of seeing the disk's older copy.
     fn flush_dirty(&self, limit: usize) -> usize {
+        let mut released = Vec::new();
         let claims = critical_section::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
-            cache.forget_abandoned();
-            cache.take_dirty(limit, claim_park::me())
+            if cache.forget_abandoned() {
+                mirror_from(&cache);
+            }
+            released = cache.take_released();
+            cache.take_dirty(limit, claim_park::owner())
         });
+        claim_park::wake(released);
         if claims.is_empty() {
             return 0;
         }
@@ -1151,11 +1206,16 @@ impl Core {
     /// Zero means the blocking dirty block is already out with another flush
     /// claim: the caller parks on that claim instead of flushing around it.
     fn flush_blocking(&self, first: u64, width: usize) -> usize {
+        let mut released = Vec::new();
         let claims = critical_section::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
-            cache.forget_abandoned();
-            cache.take_dirty_blocking(first, width, claim_park::me())
+            if cache.forget_abandoned() {
+                mirror_from(&cache);
+            }
+            released = cache.take_released();
+            cache.take_dirty_blocking(first, width, claim_park::owner())
         });
+        claim_park::wake(released);
         if claims.is_empty() {
             return 0;
         }
@@ -1180,9 +1240,18 @@ impl Core {
     /// Everything dirty, on the device: the `fsync` half of the write-back
     /// trade. Bounded by the cache's own slot count, one pass per
     /// [`DIRTY_WATERMARK`] blocks.
+    ///
+    /// A pass that claims **nothing** ends the walk. That is not a shortfall: a
+    /// dirty slot a pass cannot claim is one another task's flush already has
+    /// (`take_dirty` skips `loading`), and its bytes are on their way - whereas
+    /// spinning for it is a hot loop with no park in it, which on a one-core
+    /// machine is a machine that has stopped (the shape `docs/notes/` §3.40
+    /// records beside the claim leak it usually accompanies).
     pub(crate) fn flush_all(&self) {
         while self.with_cache(|cache| cache.dirty_len()) > 0 {
-            self.flush_dirty(DIRTY_WATERMARK);
+            if self.flush_dirty(DIRTY_WATERMARK) == 0 {
+                break;
+            }
         }
     }
 
