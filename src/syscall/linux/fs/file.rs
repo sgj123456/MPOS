@@ -4927,8 +4927,30 @@ fn poll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>) -> isize {
         // (`docs/notes/` §6.23). The condition is read-only: it reports, and
         // the loop's own `check_ready` above fills the caller's `revents`
         // once.
+        // The clock bounds this wait **only** for descriptors whose readiness
+        // arrives with no wake behind it - a `timerfd`, an `eventfd`, a
+        // signalfd - because those are the ones nothing can announce. A wait
+        // whose every node has a waker is the ordinary `poll` shape: it sleeps
+        // until the wake or its own timeout.
+        //
+        // It used to be floored at one tick unconditionally, which turns an
+        // interactive shell's `poll(stdin, -1)` into a 250 Hz timer: `stdin`
+        // is a tty with a real waker (`tty::poll_subscribe`), so nothing was
+        // being missed - the wait simply could not stay asleep, and a shell
+        // that should be idle burnt a core asking a question it had already
+        // answered (`docs/notes/03-filesystem.md` §3.43).
+        let needs_tick = (0..nfds).any(|index| {
+            nodes
+                .get(index)
+                .and_then(|watch| watch.as_ref())
+                .is_some_and(|watch| watch.node.ready_without_waker())
+        });
         let next = crate::hal::since_boot_nanos().saturating_add(crate::hal::ns_per_tick());
-        let floor = deadline.map_or(next, |end| end.min(next));
+        let floor = if needs_tick {
+            deadline.map_or(next, |end| end.min(next))
+        } else {
+            deadline.unwrap_or(u64::MAX)
+        };
         let any_ready = || {
             (0..nfds).any(|index| {
                 let at = fds + index * POLLFD_SIZE;

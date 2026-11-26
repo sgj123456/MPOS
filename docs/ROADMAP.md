@@ -1,3 +1,27 @@
+**item 357** (2026-11-26). **`hx` quits and the shell burns a core - `poll`
+floored every wait at one tick - FIXED, pinned.** `apk add helix`, `hx`, `:q`:
+the shell never comes back, `^C`/`^Z` only echo, and the machine stays busy. Four
+earlier suspects were measured and dropped (the `exit`/`exit_group` path finishes
+and writes its `Retired`; a worker's `Tgid` is its leader's; `epoll_wait`'s
+`collect()` loses nothing) - the shell's last syscall is **271 = `ppoll`**. The
+reading that found it is the heartbeat's `parks` counter: **~200 a second** on an
+idle shell, each park lasting **4.02 ms of a 4 ms tick**, watching `fd=0` (a tty,
+`no_waker=0` - it has a waker). `poll_wait` floored *every* wait at one tick, and
+that floor belongs only to nodes that cannot announce their own readiness
+(`timerfd`, `eventfd`, signalfd). It now asks
+`Inode::ready_without_waker()` - the trait's own answer, `false` by default and
+`true` for `timerfd` - and sleeps to its deadline or a real wake when every node
+can push. Counterfactual on the machine, same image and probe: `parks`
+`7664 -> 8902 -> 11376` before, `147 -> 147 -> 147` after, and with the shell
+asleep again `hx` -> `:q` -> an `echo` prints and the prompt returns. Pinned by
+`t-poll-idle` (both machines, default sweep): a `poll` on a pipe with nothing to
+read must time out, wait its whole timeout, and take at most 50 involuntary
+context switches where a ticking wait takes 250 - counted from
+`/proc/<pid>/stat`'s `nivcsw`, so the claim is a count and not a clock.
+`docs/notes/03-filesystem.md` §3.43, whose tail also records the three deploy
+faults that had earlier readings coming from a kernel that was not the one just
+built.
+
 **item 356** (2026-11-26). **`hx` quits and the shell never comes back - the
 thread group was counted by the wrong rule - FIXED, pinned.** `apk add helix`,
 `hx`, `:q`: the editor closes, the shell never prints a prompt, `^C`/`^Z` only

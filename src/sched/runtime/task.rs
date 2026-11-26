@@ -3288,6 +3288,11 @@ impl Table {
         // naming a pid the shell had already buried: `there is no task 10`.
         // Its siblings took `user #PF` on the pages the freed space had owned.
         let mut named = [0u32; MAX_TASKS];
+        // Which slots are still carried as a **group** by a running task - the
+        // question `delay_group_leader` asks, which `named[]` cannot (it counts
+        // owners of the address space, and a leader that left on the thread door
+        // leaves the space named by nobody).
+        let mut group_runs = [false; MAX_TASKS];
         for (slot, task) in self
             .tasks
             .iter()
@@ -3310,6 +3315,9 @@ impl Table {
             // unreapable.
             if task.tgid != task.mm.leader() {
                 named[task.tgid.0] += 1;
+            }
+            if !task.exited {
+                group_runs[task.tgid.0] = true;
             }
         }
         let mut folds: alloc::vec::Vec<(
@@ -3336,6 +3344,22 @@ impl Table {
             // runs on the space this slot owns, so the slot stays a zombie
             // until that thread is gone and the count above falls to one.
             if named[slot] > 1 {
+                continue;
+            }
+            // Linux's `delay_group_leader`: a **leader** whose group still has a
+            // thread stays a zombie whatever the count above says - the group's
+            // *identity* is that slot, and every surviving thread's `tgid` names
+            // it. Freeing it hands that slot to the next `alloc_slot`, so the
+            // group's own threads report a `Tgid` that belongs to a stranger and
+            // the parent's `wait` asks a live task for a death that is not its
+            // (`docs/notes/03-filesystem.md` §3.42).
+            //
+            // `named[]` cannot answer this on its own: it counts who names the
+            // slot's *address space*, and a leader that left on the thread door
+            // is named by nobody once its `mm` has one fewer user. The question
+            // here is "does any task still carry this slot as its group", which
+            // the table answers directly.
+            if task.mm.leader().0 == slot && group_runs[slot] {
                 continue;
             }
 

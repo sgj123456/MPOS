@@ -124,3 +124,7 @@ path = "src/bin/t-ptrace-fault-stop.rs"
 [[bin]]
 name = "t-leader-exit"
 path = "src/bin/t-leader-exit.rs"
+
+[[bin]]
+name = "t-poll-idle"
+path = "src/bin/t-poll-idle.rs"
