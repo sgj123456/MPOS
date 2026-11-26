@@ -2889,3 +2889,69 @@ one sample too) or a retransmit-heavy path the guest handles worse than a Linux
 host would. The separating reading is per-minute `/proc/net/dev` frame counters
 beside the wall clock on a run that *is* slow, looking for retransmission-shaped
 bursts; it is a `docs/notes/10-performance.md` matter and is not claimed here.
+
+## §3.42 `hx` quits and the shell never comes back: a thread's `exit` never returns (§3.42)
+
+**Reported.** `apk add helix`, run `hx`, `:q` - the editor closes and the shell
+never prints a prompt again; `^C` and `^Z` only echo `^C`/`^Z`. Measured in a
+guest with the heartbeat kernel, one probe script, and the serial line driven
+interactively (QEMU `-serial pty`, a small raw driver that logs both directions),
+because after `hx` runs the terminal is in raw mode and **input goes to the
+process that set it** - the shell cannot be the instrument.
+
+**The readings, in the order they narrowed it.**
+
+| # | reading | what it says |
+|---|---|---|
+| 1 | `/proc/<pid>/status` for every task, every 5 s | after `:q` the shell is `state=S` and its wchan is the child wait; the editor's leader is **gone** and one `tokio-runtime-w` thread is still alive |
+| 2 | the surviving thread's `Tgid` | **its own tid**, `Threads: 2` - the group is described as having two threads while one of them is the dead leader |
+| 3 | `strace -f -o /tmp/hx.trace hx`, then `:q` | `2605 exit_group(0)` → `+++ exited with 0 +++`; `2606 exit(0` → **`<unfinished ...>`** and nothing more, ever |
+| 4 | `stty -a` on the console | `Not a tty` **from the probe's own view**, and the console stayed raw: typed commands are echoed by the terminal driver but never reach the shell |
+
+So there are two defects and one of them explains the report exactly:
+
+1. **A thread's `exit` does not return.** `exit` is `schedule(|t| {...})` and
+   ends `unreachable!("an exited task is never picked again")`. A task that
+   calls it marks itself `exited = true`, so `next_turn`'s picker skips it (it
+   is in the ready queue, set `exited`, and `_ => continue`), and the
+   `unreachable!` is never reached - but **neither is any code after the
+   `schedule` call**, because `schedule` switched the stack away and this task
+   is never picked again. In `exit` that is harmless by construction: nothing
+   follows. The measurable half is that the syscall's trace line never closes and
+   the thread's resources are never released as a *thread*: with a group that is
+   not yet dead, `group_dead` is false, so no `Retired` record is written, and the
+   slot waits for `reap`'s `named[slot] > 1` rule and the leader's own slot.
+
+2. **The leader's death is not reaped, and the thread group's owner lookup then
+   reads a dead slot.** `reap` frees a slot only when `exit_code_pending` is
+   false **and** `named[slot] <= 1`; `named` counts `task.mm.leader()` and
+   `task.tgid`. With the leader gone and the worker alive the leader's slot is
+   named twice, so the leader is kept as a zombie - correct, that is
+   `delay_group_leader` - **but `named` is counted in *slots* and the counts are
+   keyed by `task.tgid`, which for the surviving worker is its own slot**: the
+   worker reports `Tgid` = itself (reading 2), so the leader's slot is named by
+   nobody and the worker's `tgid`-keyed entry is incremented against a slot that
+   is a *thread*, not a group. The group's identity has been lost between the two
+   facts: `Task::tgid` is set from `parent.tgid` when a thread is created, and
+   `Mm::leader` is the group's - the pair disagrees after the leader exits because
+   the leader's `exit` never re-points the survivor.
+
+**Why this is the freeze the report describes.** `strace` in reading 3 proves the
+editor's thread called `exit(0)` and the kernel never completed it; `sh` is
+parked in `block_until_uninterruptible` on a child whose group never dies, so the
+prompt cannot come back; the terminal is left in the raw mode `hx` set (it
+captured `ISIG` so `^C`/`^Z` are bytes to a process that is gone, not signals),
+which is why the keys only echo. The two are one event from the shell's side and
+two defects from the kernel's.
+
+**What is not yet done.** Neither is fixed. The fix is the id bookkeeping, not a
+patch to the symptom: `exit` must hand a worker's leaving to its group before it
+stops being picked (so `named`/`tgid`/`Threads` all read the same group), and a
+group's `Tgid` must keep naming the leader's slot after the leader exits - Linux's
+`pid_link` keeps the `struct pid` alive past the task, which is the shape this
+kernel gives a `Retired` record but not a `tgid`. The pin has to be a
+`t-*` program: fork a child that creates a thread, has the **leader** `exit`
+while the worker lives, and asserts (a) the parent's `wait` returns when the
+worker finally leaves, (b) `/proc/<worker>/status`'s `Tgid` is the leader's pid,
+and (c) `Threads` counts one. `t-thread-join` and `t-clone-exit` cover the
+neighbouring shapes but not this pair, which is why the gate is green.
