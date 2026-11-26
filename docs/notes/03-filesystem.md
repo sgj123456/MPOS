@@ -3011,3 +3011,97 @@ disagreement it hides is not yet exercised by any claim: claim 3 measures the
 symptom that mattered (the group being described by the wrong census), not those
 bookkeeping rules. `t-thread-join` and `t-clone-exit` cover the neighbouring
 shapes.
+
+## §3.43 `hx` quits and the shell burns a core: `poll` floored every wait at one tick
+
+**Reported.** `apk add helix`, run `hx`, `:q` - the shell never prints a prompt
+again, `^C`/`^Z` only echo, and the machine stays busy.
+
+**What it is not.** Four earlier readings in this library's history pointed at the
+thread group, and each was measured and dropped: the `exit` path completes
+(`DIAGX enter` / `DIAGX cb` pair up, `group_dead=1`, the `Retired` record is
+written), a worker's `Tgid` is its leader's while the leader lives, and
+`epoll_wait`'s `collect()` is not losing events. The shell's own last syscall is
+**271 = `ppoll`**, not `wait4`.
+
+**The reading that found it.** The heartbeat's per-slot `parks` counter, sampled
+three times six seconds apart:
+
+```
+mpos:   slot 11 pid 835 name=/bin/sh park 2 (block_until_nanos) syscall 271 parks=25101
+mpos:   slot 11 pid 835 name=/bin/sh park 2 (block_until_nanos) syscall 271 parks=26293
+mpos:   slot 11 pid 835 name=/bin/sh park 2 (block_until_nanos) syscall 271 parks=27482
+```
+
+**~200 a second**, on a shell that has nothing to do. A temporary line in
+`poll_wait` printed what each park actually cost and what it watched:
+
+```
+mpos: DIAGP spin me=11 nfds=1 park_ns=4023539
+mpos: DIAGP   fd=0 ev=0x1 kind=3(tty) read=0 write=1 hup=0 err=0 no_waker=0
+```
+
+`park_ns` is **4.02 ms** of a 4 ms tick - the park came back the instant its floor
+expired, every time - and `fd=0` is the shell's own stdin, a tty, with
+`no_waker=0`: a descriptor that **has** a waker (`tty::poll_subscribe` registers
+the waiter and `receive_byte` wakes it).
+
+**The defect.** `poll_wait` floored *every* wait at one tick:
+
+```rust
+let floor = deadline.map_or(next, |end| end.min(next));
+```
+
+That floor is right for the nodes that cannot announce their own readiness -
+`timerfd`, `eventfd`, a signalfd - and the comment above it says so. Applied to a
+descriptor that *can*, it turns an idle wait into a 250 Hz timer: the wait can
+never stay asleep, so an interactive shell asks a question it has already answered
+200 times a second, forever.
+
+**The fix.** Ask the question the floor exists for:
+
+```rust
+let needs_tick = (0..nfds).any(|index| {
+    nodes.get(index).and_then(|w| w.as_ref())
+        .is_some_and(|w| w.node.ready_without_waker())
+});
+let floor = if needs_tick {
+    deadline.map_or(next, |end| end.min(next))
+} else {
+    deadline.unwrap_or(u64::MAX)
+};
+```
+
+`Inode::ready_without_waker` is the trait's own answer to exactly this - it
+defaults to `false` and `timerfd` overrides it to `true` - so the wait now sleeps
+for ever (or to its own deadline) when every node it watches can push, and falls
+back to the tick only when one cannot.
+
+**Counterfactual, measured on the machine, same image and same probe recipe.**
+
+| kernel | `sh`'s `parks` over 18 s |
+|---|---|
+| before (unconditional floor) | `7664 -> 8902 -> 11376` (**~200/s, climbing**) |
+| after (floor only for no-waker nodes) | `147 -> 147 -> 147` (**stopped**) |
+
+And with the shell asleep again, `hx` -> `:q` -> `echo RETRY` prints `RETRY` and
+the `mpos:~#` prompt comes back (`t-poll-idle`'s own claim is the same property
+without a terminal: a `poll` on a pipe, nothing to read, must spend its wait in
+one sleep - counted as `/proc/<pid>/stat`'s `nivcsw`, so the claim is a count
+rather than a clock, and it passes on a current host).
+
+**Pinned by** `t-poll-idle` (both machines, default sweep): three claims - the
+call times out, it waits its whole timeout, and it takes at most 50 involuntary
+context switches in a second where a ticking wait would take 250.
+
+**The measurement infrastructure this needed, recorded because it cost the most.**
+Three separate faults made several earlier "readings" in this file come from a
+kernel that was not the one just built: `boot/build.rs` decides whether to embed
+the kernel by the kernel *file's* mtime, so a `cargo build` that re-links nothing
+leaves a stale payload; a `cp` into the ESP with no `sync` and no md5 comparison
+silently kept the old `BOOTX64.EFI`; and a probe script that ran
+`pgrep -x qemu-system-x86` then started its own QEMU killed the child it had just
+spawned. The rule that came out of it: **a boot reading is worth nothing until
+the running kernel proves which build it is** - a marker string printed at boot
+(`KERNELMARK-ABCDEF`) and an md5 of the loader in the image against the one just
+built, both checked before the first measurement.
