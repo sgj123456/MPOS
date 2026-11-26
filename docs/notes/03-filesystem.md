@@ -2825,49 +2825,67 @@ heartbeat printing, and this one did.
 0 failed`; aarch64 `pass=352 fail=0` with `mpos-kunit 46 passed, 0 failed`.
 `cargo xtask clippy` within the ratchet, `cargo fmt --check` clean.
 
-### The stall after the fix: it is throughput, not a hang (§3.41, measured twice)
+### The stall after the fix: the guest stack is fine, the route was not (§3.41, corrected)
 
 §3.41 called the remaining `downloading 6 components` wait "a different stall, and
-the next reading". It has now been read, and the honest answer is the opposite of
-the one that reading expected: **the guest is not stuck, it is moving 23 KB/s.**
+the next reading". It has now been read four times, and the honest answer is the
+opposite of the one the first reading expected - **the guest is not the slow
+part**.
 
-**Probe 2** (`build/probe/serial-probe2.start`, the same recipe as §3.41's,
-`RUSTUP_LOG=debug` so rustup's own reqwest/h2 traffic lands on the wire): a
-`wget` of one component first, then `rustup default stable`. Measured
-(`build/probe/serial-probe2.log`, 266 heartbeats, never missing a beat):
+**Probe 2** (`build/probe/serial-probe2.start`, the §3.41 recipe plus
+`RUSTUP_LOG=debug`): a `wget` of one component, then `rustup default stable`.
+Measured (`build/probe/serial-probe2.log`, 266 heartbeats, never missing a beat):
+the transfer took `real 4m 29.97s` for 110 MB ≈ **0.41 MB/s**; 23 091 h2 `Data`
+frames and 430 `WindowUpdate`s (~27.5 MB drained) over eighteen minutes; and every
+counter the freeze investigation built is **balanced** - `submits=971148
+retires=971148`, `claim registrations=30521 handed-back=30521`,
+`fill=480257/480257(out=0)`, `run=8443/8443(out=0)` - with QEMU holding one
+`ESTAB` socket to `:443` the whole time. So: a slow transfer, not the §3.41 spin.
 
-| reading | value |
-|---|---|
-| `wget` the rustc component (110 MB) | `real 4m 29.97s` ≈ **0.4 MB/s** |
-| h2 `Data` frames received | **23 091** over 18 minutes |
-| h2 `WindowUpdate` frames the guest sent | **430** → ~27.5 MB drained |
-| heartbeat, throughout | `submits=971148 retires=971148`, `claim registrations=30521 handed-back=30521`, `fill=480257/480257(out=0)`, `run=8443/8443(out=0)` |
-| QEMU's host socket | one `ESTAB` to `:443`, alive |
+**Then the first explanation was measured and died.** The next probes compared
+`wget -O - | wc -c` against `wget -O /dev/null`, and the first run made the pipe
+look 15× worse (110 MB in **11m 58s** ≈ 0.15 MB/s through a pipe, against
+**47.89 s** ≈ 2.3 MB/s to `/dev/null`). That reading suggested a pipe/copy cost in
+this kernel. The control that settled it is the same two shapes **in the reverse
+order** on the same image, minutes later (`build/probe/serial.log`, `MPOS-ORD`):
 
-So every counter the freeze investigation built is **balanced**, the machine never
-stops beating, and the connection is open and moving. Throughput per minute is
-uneven (3 286 frames in 10:24, 27 in 10:28, 1 766 in 10:32) and the same file
-from this host over the same redirect answers 8.6 MB/s - so the 0.4 MB/s is the
-guest's own stack under TCG-class emulation plus slirp, not a dead wait. `wget`
-sat in `poll` (`syscall 19`) with the ordinary 5 ms park and the scheduler
-rotated normally: a slow transfer, not the §3.41 spin.
+| run | shape | 110 MB in | MB/s |
+|---|---|---|---|
+| probe 2 | `-O /dev/null` | 269.97 s | **0.41** |
+| net probe 1 | `wget \| wc`, first | 718.00 s | **0.15** |
+| net probe 1 | `-O /dev/null`, second | 47.89 s | **2.30** |
+| order control | `-O /dev/null`, **first** | 11.37 s | **9.67** |
+| order control | `wget \| wc`, **second** | 10.17 s | **10.81** |
 
-**What this says about the report.** A one-off `rustup default stable` of six
-components is ~700 MB; at the measured 0.4 MB/s that is half an hour of console
-that looks frozen, and at 23 KB/s on the worse minutes it is hours. The user's
-"卡死" is at least two different events, and the two now have different names:
-the spin §3.41 fixed (log stops dead, core pegged, no heartbeat) and this
-throughput ceiling (heartbeat continues, counters balanced, transfer crawling).
-The second is a **performance gap, not a correctness one**, and it is measurable
-against a host transfer of the same object - which is what the table above is.
+Both shapes reach **~10 MB/s - host speed** (the same object off the same
+redirect from this host answers 8.6 MB/s) when the route is behaving, and the pipe
+is not slower than `/dev/null` by anything that survives the reversal. The pipe
+itself was measured directly too, with no network at all (`dd` into `cat`, the
+`MPOS-PIPEPROBE` run): 256 MiB at 4 KiB a write took **0.30 s**, at 16 KiB **0.17 s**,
+and `dd | wc -c` **1.05 s** - 85-1500 MB/s, i.e. no pipe cost worth explaining a
+15× gap. `ping 10.0.2.2` answers `min/avg/max = 0.166/0.251/0.342 ms` (the slirp
+gateway, RTT is not the issue), and the guest `dd if=/dev/zero of=/dev/null bs=64k
+count=49152` does 3 GiB in **0.13 s** (no `/dev/null` sink cost either).
 
-**Not yet measured, and named rather than guessed:** whether the gap is the
-emulated NIC (slirp's per-packet round trip through user-mode networking), the
-stack's window/MSS choices (`TCP_RX_BYTES` = 64 KiB, `TCP_RX_MAX` = 128 KiB - see
-`src/net/mod.rs`'s own measurement of what the ring buys), or the guest's syscall
-and copy costs per frame. The separating measurement is the same download over
-`-netdev user` **and** over a tap/bridge on the host, plus `/proc/net/dev`'s frame
-counters from the guest on both: if the frames per second are equal and the bytes
-per frame are not, it is MSS/window; if the frames per second collapse, it is
-slirp. That is the next reading, and it is a `docs/notes/10-performance.md`
-matter rather than a filesystem one.
+**What the numbers say instead.** The spread is 0.15 → 10.8 MB/s across runs of
+the *same* object from the *same* mirror, and it does not follow the shape: it
+follows **when** the run happened. The mirror is a redirect to a CDN
+(`lf3-static.rsproxy.cn`), this host reached it at 8.6 MB/s in one minute and the
+guest at 0.15 MB/s in another, and nothing in the guest's stack, block layer or
+scheduler separates those two readings (all of which stayed balanced and beating
+throughout). So the record that item 355 first carried - "the guest moves
+0.4 MB/s" - was a measurement of the route during those minutes, not of the guest,
+which is exactly the shape `AGENTS.md` §5's "a recorded measurement is about the
+machine that made it" warns about; the correction is this table.
+
+**What this means for the report, and what is still owed.** A toolchain install
+downloading ~700 MB at 0.15 MB/s is over an hour of console that looks frozen, and
+at 10 MB/s it is a minute; that range is the network's, not the kernel's. The
+kernel's own part is now measured on both sides of what mattered: no spin (§3.41),
+no claim leak (§3.40), and throughput at host speed when the route allows it. What
+is still not explained is the *variance* - whether the guest's 0.15 MB/s minutes
+were a congested CDN edge (most likely, given the host's own 8.6 MB/s reading is
+one sample too) or a retransmit-heavy path the guest handles worse than a Linux
+host would. The separating reading is per-minute `/proc/net/dev` frame counters
+beside the wall clock on a run that *is* slow, looking for retransmission-shaped
+bursts; it is a `docs/notes/10-performance.md` matter and is not claimed here.

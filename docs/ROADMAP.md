@@ -1,18 +1,21 @@
-**item 355** (2026-11-26). **The stall that was left after item 354 is throughput,
-not a hang.** `rustup` printed `downloading 6 components` and appeared to stop;
-with `RUSTUP_LOG=debug` on the heartbeat kernel it is measured moving: 23 091 h2
-`Data` frames over 18 minutes and 430 `WindowUpdate`s the guest sent (~27.5 MB),
-with every counter balanced (`submits=971148 retires=971148`, `claim
-registrations=30521 handed-back=30521`, `fill=480257/480257(out=0)`) and 266
-heartbeats never missing one. A `wget` of one component (110 MB) took `real
-4m29.97s` ≈ **0.4 MB/s** where this host gets 8.6 MB/s from the same redirect.
-So a one-off toolchain install of ~700 MB is half an hour to hours of console
-that looks frozen, and the user's report is at least two events: the spin item 354
-fixed (log stops dead, core pegged) and this ceiling (machine alive, transfer
-crawling). The ceiling is a performance gap and belongs to
-`docs/notes/10-performance.md`; the separating measurement - same download over
-`-netdev user` and over a host tap, with the guest's own `/proc/net/dev` frames -
-is named there rather than guessed. `docs/notes/03-filesystem.md` §3.41's tail.
+**item 355** (2026-11-26, corrected). **The stall after item 354 is the route, not
+the guest - and the first reading of it was wrong.** `rustup` printed
+`downloading 6 components` and appeared to stop; with `RUSTUP_LOG=debug` on the
+heartbeat kernel it is measured *moving* (23 091 h2 `Data` frames, 430
+`WindowUpdate`s the guest sent, every counter balanced, 266 heartbeats never
+missed). Throughput, though, read 0.41 MB/s for 110 MB - and the first explanation
+(a pipe/copy cost in this kernel) died under a reversal: the same two shapes in
+the opposite order on the same image both reach **~10 MB/s**, host speed, and a
+pipe measured with no network at all (`dd` into `cat`) does 256 MiB in 0.17-0.30 s.
+The spread 0.15 -> 10.8 MB/s follows *when* the run happened, not the shape, so
+the earlier "the guest moves 0.4 MB/s" was a measurement of the mirror's CDN edge
+during those minutes - `AGENTS.md` §5's "a recorded measurement is about the
+machine that made it", which is why this item is corrected rather than left
+standing. What remains is the variance (a congested edge, or a path the guest
+handles worse than a Linux host): the separating reading is per-minute
+`/proc/net/dev` counters on a run that *is* slow, and it belongs to
+`docs/notes/10-performance.md`, not here. `docs/notes/03-filesystem.md` §3.41's
+tail.
 
 **item 354** (2026-11-26). **A refused run flushed one span and waited on another,
 and the guest stopped with the interrupts off - reproduced, diagnosed, fixed.**
