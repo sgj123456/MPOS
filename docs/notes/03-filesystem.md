@@ -2485,8 +2485,16 @@ bytes the real records. The gate on the branch: stage 1 1382 tests, 0 failed;
 x86_64 `pass=358 fail=0` and `mpos-kunit 47`; aarch64 `pass=352 fail=0` and
 `mpos-kunit 46`. The write-through control and the guarded re-land both survived
 the same benchmark and poweroff, so the guard is the difference the evidence
-supports; the concurrent race was cut short by the poweroff it ended with, so the
-multi-task pressure is exercised but not exhausted.
+supports. The concurrent pressure was ended by the hard poweroff it was meant to
+survive (a writer loop, a reader loop over the same file and a `tar cf | tar xf`
+pipeline, for the better part of an hour), and `e2fsck -fn` on that clean p2
+reports **no duplicate claim** - the same instrument that named block 311982 when
+the first landing corrupted. The shipped image cannot add to that evidence: its
+own p2 already carries thousands of pre-existing duplicate claims (3919 in one
+extract, 3316 in another, the count moving with where `e2fsck` aborts) from the
+user's interrupted `rustup` install, so its fsck counts say nothing about any
+later run; what it can say - `/etc/shadow` still reading its records and its data
+block still allocated - it said after the pressure.
 
 **Re-landed 2026-11-26.** `begin_run` now answers `NO_WAY` for a block whose
 resident copy is under a **flush** claim (`loading && dirty`), the same case as a
@@ -2506,5 +2514,13 @@ bytes the real records. The gate on the branch: stage 1 1382 tests, 0 failed;
 x86_64 `pass=358 fail=0` and `mpos-kunit 47`; aarch64 `pass=352 fail=0` and
 `mpos-kunit 46`. The write-through control and the guarded re-land both survived
 the same benchmark and poweroff, so the guard is the difference the evidence
-supports; the concurrent race was cut short by the poweroff it ended with, so the
-multi-task pressure is exercised but not exhausted.
+supports. The concurrent pressure was ended by the hard poweroff it was meant to
+survive (a writer loop, a reader loop over the same file and a `tar cf | tar xf`
+pipeline, for the better part of an hour), and `e2fsck -fn` on that clean p2
+reports **no duplicate claim** - the same instrument that named block 311982 when
+the first landing corrupted. The shipped image cannot add to that evidence: its
+own p2 already carries thousands of pre-existing duplicate claims (3919 in one
+extract, 3316 in another, the count moving with where `e2fsck` aborts) from the
+user's interrupted `rustup` install, so its fsck counts say nothing about any
+later run; what it can say - `/etc/shadow` still reading its records and its data
+block still allocated - it said after the pressure.
