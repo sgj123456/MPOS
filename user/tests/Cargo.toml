@@ -120,3 +120,7 @@ path = "src/bin/t-exec-rdx.rs"
 [[bin]]
 name = "t-ptrace-fault-stop"
 path = "src/bin/t-ptrace-fault-stop.rs"
+
+[[bin]]
+name = "t-leader-exit"
+path = "src/bin/t-leader-exit.rs"

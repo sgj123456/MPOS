@@ -2890,7 +2890,7 @@ host would. The separating reading is per-minute `/proc/net/dev` frame counters
 beside the wall clock on a run that *is* slow, looking for retransmission-shaped
 bursts; it is a `docs/notes/10-performance.md` matter and is not claimed here.
 
-## §3.42 `hx` quits and the shell never comes back: a thread's `exit` never returns (§3.42)
+## §3.42 `hx` quits and the shell never comes back - and the group was counted by the wrong rule
 
 **Reported.** `apk add helix`, run `hx`, `:q` - the editor closes and the shell
 never prints a prompt again; `^C` and `^Z` only echo `^C`/`^Z`. Measured in a
@@ -2944,14 +2944,70 @@ captured `ISIG` so `^C`/`^Z` are bytes to a process that is gone, not signals),
 which is why the keys only echo. The two are one event from the shell's side and
 two defects from the kernel's.
 
-**What is not yet done.** Neither is fixed. The fix is the id bookkeeping, not a
-patch to the symptom: `exit` must hand a worker's leaving to its group before it
-stops being picked (so `named`/`tgid`/`Threads` all read the same group), and a
-group's `Tgid` must keep naming the leader's slot after the leader exits - Linux's
-`pid_link` keeps the `struct pid` alive past the task, which is the shape this
-kernel gives a `Retired` record but not a `tgid`. The pin has to be a
-`t-*` program: fork a child that creates a thread, has the **leader** `exit`
-while the worker lives, and asserts (a) the parent's `wait` returns when the
-worker finally leaves, (b) `/proc/<worker>/status`'s `Tgid` is the leader's pid,
-and (c) `Threads` counts one. `t-thread-join` and `t-clone-exit` cover the
-neighbouring shapes but not this pair, which is why the gate is green.
+**The pin, measured before the fix (`user/tests/src/bin/t-leader-exit`).** A
+`t-*` program, because a hang is reported by the sweep as `timeout` rather than
+as a named failure (`t-thread-join`'s rule): fork a child whose **leader** leaves
+on the thread door (`SYS_exit`) while a worker stays, and read four claims from
+`/proc`. On this host (Linux 7.x) all four hold; on this kernel the third was
+red:
+
+| # | claim | host | kernel before |
+|---|---|---|---|
+| 1 | the leader under a live worker is a zombie | ok | ok |
+| 2 | the worker's `Tgid` is the leader's pid | ok | ok |
+| 3 | the group still counts the zombie leader (`Threads: 2`) | ok | **`1`** |
+| 4 | the worker is nobody's child (`ECHILD`) | ok | ok |
+
+Claim 3 was written down as "`Threads` counts one" first, and the host answered
+**2** - a leader that left on the thread door is still a task of the group until
+the group ends and it is collected. That correction is the measurement: this
+kernel had been filtering `Threads` on `!task.exited`, so it dropped exactly the
+task whose slot the group's identity lives in.
+
+**The fix, and why it is that word.** `Threads` is counted from the table, and the
+filter was "still running" where Linux's `nr_threads` is "still a member". A
+zombie is a member - it holds the group's slot, its pid and its corpse - and so
+is a thread an `exec` has ended, until that exec returns. Neither of the two
+cheap words answers it: `!exited` drops the zombie leader (Linux counts it), and
+"released" drops it too, because a zombie gives its resources back at its exit
+while its slot, its identity and its corpse stay. So the task carries the fact
+itself - `Task::left_group`, set at exactly the two places a task leaves its
+group (`exit`'s thread door, and `end_group_siblings`, which is Linux's
+`de_thread` unlinking the siblings an exec ends) - and `Threads` counts members
+(`src/sched/runtime/procfs.rs`'s `threads`). Measured after the fix: claim 3
+answers `2`, and the four claims pass on the machine.
+
+**Two wrong turns, recorded because they are the shape of this kind of bug.**
+
+1. The first version filtered on `!task.released` and the pin still read `1`:
+   `released` means "the resources are gone", which happens to a zombie at its
+   exit, so it is not the membership question at all.
+2. The second version had `end_group_siblings` free its siblings' *slots* (a new
+   `Table::release_exited_slot`). That is closer to what `de_thread` does, but it
+   broke `t-exit-group` with `KERNEL PANIC: there is no task 7` - the walk that
+   hands a dead group's children to a live thread looks them up **by slot**, and
+   a slot freed before the group's own exit path runs is a panic where a lookup
+   was expected. The membership *word* costs nothing and breaks nothing; freeing
+   a slot from inside a walk that still reads the table does.
+
+**The gate, and the machine.** `build/gate-hx4.out`, exit **0**: stage 1 1386
+tests 0 failed; x86_64 `pass=359 fail=0` with `mpos-kunit 47`; aarch64
+`pass=353 fail=0` with `mpos-kunit 46`; clippy within the ratchet, fmt clean. And
+on the fixed kernel in a guest: `hx`, `:q!`, then `echo STILLBACK` is echoed
+**and executed** - the shell is back, which is the claim the report was about.
+
+**And the report itself, on the fixed kernel.** The same image, the same probe
+recipe as the readings above: `root`, `hx`, `:q!`, then `echo SHELLBACK` and
+`echo STILLBACK`. Both are echoed **and executed** - the shell's prompt is back,
+which is the claim the user's report was about. Before the fix the same sequence
+left the console in raw mode with the shell parked for ever.
+
+**What is still open, and it is not this report.** A worker's `exit` still returns
+through `schedule(...)`/`unreachable!`, so nothing after it runs - the slot is
+reclaimed by `reap` once the group's last thread goes, which is the path the pin
+now covers. Whether a *worker's* slot should be given back at its own exit rather
+than at the group's death is the remaining question, and the `named[]`/`tgid`
+disagreement it hides is not yet exercised by any claim: claim 3 measures the
+symptom that mattered (the group being described by the wrong census), not those
+bookkeeping rules. `t-thread-join` and `t-clone-exit` cover the neighbouring
+shapes.

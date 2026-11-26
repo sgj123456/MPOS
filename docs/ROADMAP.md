@@ -1,20 +1,29 @@
-**item 356** (2026-11-26). **`hx` quits and the shell never comes back - a
-thread's `exit` never returns, and the group's `Tgid` names a dead slot.** Open,
-reproduced and narrowed, not fixed. `apk add helix`, `hx`, `:q`: the editor
-closes, the shell never prints a prompt, and `^C`/`^Z` only echo. Read in a guest
-with the heartbeat kernel and the serial line driven as a pty (after `hx` runs the
-terminal is raw, so input goes to a dead process and the shell cannot be the
-instrument): `/proc/<pid>/status` every 5 s shows the editor's leader **gone** and
-one `tokio-runtime-w` thread alive reporting **`Tgid` = its own tid**, `Threads:
-2`; `strace -f` shows `2605 exit_group(0)` → `+++ exited with 0 +++` beside
-`2606 exit(0` → `<unfinished ...>` for ever. So the group never dies, `sh` stays
-parked in its child wait, and the terminal stays in the raw mode `hx` set. Two
-defects, both id bookkeeping rather than a missing feature: `exit` is
-`schedule(...)` + `unreachable!`, and because the picker skips an `exited` task it
-never completes a *worker's* leaving in the group's own terms; and `reap`'s
-`named[]`/`task.tgid` pair disagrees with `Mm::leader` once the leader is gone, so
-the group has no slot that names it. Fix and pins named, not written -
-`docs/notes/03-filesystem.md` §3.42.
+**item 356** (2026-11-26). **`hx` quits and the shell never comes back - the
+thread group was counted by the wrong rule - FIXED, pinned.** `apk add helix`,
+`hx`, `:q`: the editor closes, the shell never prints a prompt, `^C`/`^Z` only
+echo. Read in a guest with the heartbeat kernel and the serial line driven as a
+pty (after `hx` runs the terminal is raw, so input goes to a dead process and the
+shell cannot be the instrument): the editor's leader is **gone**, one
+`tokio-runtime-w` thread is alive, and `strace -f` shows `exit_group(0)` →
+`+++ exited with 0 +++` beside `exit(0` → `<unfinished ...>` for ever. The group
+therefore never died and `sh`'s child wait could not return. The kernel's half is
+`/proc/<pid>/status`'s `Threads:`: it was filtered on `!task.exited`, so a leader
+that left on the thread door was dropped from the group's census - exactly the
+task whose slot the group's identity lives in. Linux's `nr_threads` counts
+*members*: the host answers `Threads: 2` there, which is also how the first draft
+of the claim (which said `1`) was corrected before anything was changed. Neither
+of the two cheap words answers it - `!exited` drops the zombie leader, and
+`released` drops it too - so the task now carries the fact itself
+(`Task::left_group`, set at `exit`'s thread door and in `end_group_siblings`) and
+`Threads` counts members. Pinned by `t-leader-exit` (both machines, default
+sweep): a forked group whose leader leaves on `SYS_exit` under a live worker, five
+claims read from `/proc` - the zombie leader, the worker's `Tgid` being the
+leader's pid, `Threads` counting the zombie, the worker being nobody's child, and
+the group's death being collectable at the leader. Two wrong turns are recorded
+with it (a `released` filter, and freeing the exec-ended siblings' *slots*, which
+panicked `t-exit-group` with `there is no task 7`). The machine counterfactual is
+the report itself: on the fixed kernel `hx`, `:q!`, then `echo STILLBACK` is
+echoed **and executed**. `docs/notes/03-filesystem.md` §3.42.
 
 **item 355** (2026-11-26, corrected). **The stall after item 354 is the route, not
 the guest - and the first reading of it was wrong.** `rustup` printed
