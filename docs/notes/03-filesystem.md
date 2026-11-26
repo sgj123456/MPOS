@@ -2439,14 +2439,6 @@ then serves a stale bit. The asymmetry is measurable: a `fill` over a dirty slot
 would restore `loading` bytes, and `victim`'s skip only guards the choice, not
 the scatter.
 
-**What was not tested and must be before a re-land.** The write-through kernel
-survived the same benchmark script, but its image had 1.1 GiB free, so allocation
-never reached a nearly-full group; the two kernels have not both been run into
-the same scarce-block pressure. A host pin that reproduces the divergence is the
-missing evidence: dirty a slot, then run a multi-block `read_bytes` spanning it,
-and assert the edit survives the run - plus a guest rerun of the benchmark on a
-fresh image whose free space is the same 392 MiB the user's image has.
-
 **Control measurements (the same night).** Two boots were run from a rebuilt
 *pristine* p2 (`build/clean.img` = the image's own root partition, shadow's
 inode 379 at block 311982, the same 392 MiB free), through the same
@@ -2457,7 +2449,7 @@ pristine image (ctime 16:51, extent `(0):311982`), `debugfs -R "testb 311982"`
 answering *marked in use*, and no duplicate-claim line in `e2fsck -fn` (only the
 install-time damage the image already carried: the `9739`/`9740` directory
 entries, the bitmap diffs and group 1's free count). The **guarded write-back**
-kernel (branch `wb2-guard`, `edaac23`) survived *two* consecutive benchmark runs
+kernel (the guarded write-back, now merged) survived *two* consecutive benchmark runs
 in one boot: shadow intact, the same inode, the block still in use, and zero
 duplicate-claim lines.
 
@@ -2474,3 +2466,45 @@ that produced the original damage - a durability probe, a poweroff, a reboot and
 then a benchmark in the same image - so the guard is evidence-backed but the
 corruption is not yet shown fixed, and the write-back cache stays off `main`
 until it is.
+=======
+**Re-landed 2026-11-26.** `begin_run` now answers `NO_WAY` for a block whose
+resident copy is under a **flush** claim (`loading && dirty`), the same case as a
+ready dirty one: the claimed bytes are the cache's authoritative copy, and a
+second way for the block would put the old device image beside them, where a
+later edit lands and is flushed back over the newer block - the descriptor's
+rolled-back count is that shape. Pin:
+`vfs::ext4::cache::tests::a_run_does_not_place_a_block_a_flush_has_claimed`
+(without the guard the run takes a victim way for the flushing block and the
+test's `places()[1] == NO_WAY` fails). The corridor that produced the original
+damage - the durability probe with `sync`, a hard `quit`, a reboot,
+`build/bench/bench2.sh` and `build/bench/race.sh` (a writer loop, a reader loop
+over the same file and a `tar cf | tar xf` pipeline), then a hard `quit` - now
+comes through with `/etc/shadow` valid, inode 379 byte-identical to the pristine
+image (ctime 16:51, `(0):311982`), block 311982 *marked in use* and its first
+bytes the real records. The gate on the branch: stage 1 1382 tests, 0 failed;
+x86_64 `pass=358 fail=0` and `mpos-kunit 47`; aarch64 `pass=352 fail=0` and
+`mpos-kunit 46`. The write-through control and the guarded re-land both survived
+the same benchmark and poweroff, so the guard is the difference the evidence
+supports; the concurrent race was cut short by the poweroff it ended with, so the
+multi-task pressure is exercised but not exhausted.
+
+**Re-landed 2026-11-26.** `begin_run` now answers `NO_WAY` for a block whose
+resident copy is under a **flush** claim (`loading && dirty`), the same case as a
+ready dirty one: the claimed bytes are the cache's authoritative copy, and a
+second way for the block would put the old device image beside them, where a
+later edit lands and is flushed back over the newer block - the descriptor's
+rolled-back count is that shape. Pin:
+`vfs::ext4::cache::tests::a_run_does_not_place_a_block_a_flush_has_claimed`
+(without the guard the run takes a victim way for the flushing block and the
+test's `places()[1] == NO_WAY` fails). The corridor that produced the original
+damage - the durability probe with `sync`, a hard `quit`, a reboot,
+`build/bench/bench2.sh` and `build/bench/race.sh` (a writer loop, a reader loop
+over the same file and a `tar cf | tar xf` pipeline), then a hard `quit` - now
+comes through with `/etc/shadow` valid, inode 379 byte-identical to the pristine
+image (ctime 16:51, `(0):311982`), block 311982 *marked in use* and its first
+bytes the real records. The gate on the branch: stage 1 1382 tests, 0 failed;
+x86_64 `pass=358 fail=0` and `mpos-kunit 47`; aarch64 `pass=352 fail=0` and
+`mpos-kunit 46`. The write-through control and the guarded re-land both survived
+the same benchmark and poweroff, so the guard is the difference the evidence
+supports; the concurrent race was cut short by the poweroff it ended with, so the
+multi-task pressure is exercised but not exhausted.
