@@ -2524,3 +2524,57 @@ extract, 3316 in another, the count moving with where `e2fsck` aborts) from the
 user's interrupted `rustup` install, so its fsck counts say nothing about any
 later run; what it can say - `/etc/shadow` still reading its records and its data
 block still allocated - it said after the pressure.
+
+## §3.39 A flush asked for by a miss took whatever the scan reached, not what blocked it (item 352)
+
+The write-back cache made the write benchmark 2.6-5x faster, but the *concurrent*
+workload it exists for - a writer rewriting a tree while a reader walks it back,
+which is `rustup`'s unpack-then-read shape - stayed slow: `build/bench/race2.sh`
+(60 rounds of a 64-block rewrite, two reads of it, and a `tar cf | tar xf` of 40
+files) did not finish within a ten-minute window on either build, while the
+write-only benchmark takes 18-20 s.
+
+The code path says why. `begin_run` refuses a span when any of its cache sets
+holds a dirty way (and, since the §3.38 guard, a dirty way out with a flush
+claim); `ensure_run` answered that refusal with `self.flush_dirty(64)`, and
+`flush_dirty` asks `Cache::take_dirty`, which is *"the first `limit` dirty slots
+in slot order"* - not the slots whose sets blocked the run. One miss in one set
+could therefore claim and write up to sixty-four unrelated blocks, and the retry
+could do it again. Flushing is not free: each block is one `write_at`, the same
+0.39 ms the §3.37 measurement recorded per device write, so a read of a block
+that shared a set with dirt could push megabytes of write-back to the device.
+
+The fix asks the question the door asked:
+
+* `Cache::take_dirty_blocking(first, width, me)` claims only the dirty slots
+  whose blocks share a cache set with `first..first+width` - exactly the set of
+  blocks `begin_fill`/`begin_run` refused for, and bounded by `RUN_BLOCKS * ways`.
+* `Core::flush_blocking(first, width)` writes those claims out with the same
+  shape `flush_dirty` uses (copy out under the lock, one `write_at` outside it,
+  `end_flush` under a fresh borrow).
+* Both `Step::NeedsFlush` arms (single-block fill and run) call it. A zero answer
+  means the blocking dirty block is already out with another flush claim, so the
+  caller parks on that claim (`SET_WAIT`, `set_in_flight`) rather than flushing
+  around it - the same rule §3.38 put in the run door.
+
+The pin is `vfs::ext4::cache::tests::a_blocking_flush_takes_only_the_sets_it_was_asked_about`:
+five dirty blocks at 20, 21, 100, 1000 and 2000, a flush for the span 20..22
+claims exactly `{20, 21}`, and the other three are still dirty afterwards. The
+counterfactual is the shape of the old call: `take_dirty(64, …)` returns the
+slots its scan reaches first, i.e. up to all five, which is the amplification
+the test names.
+
+**What this entry does not claim**: a measured guest speedup. The race remained
+a poor timing instrument - it did not finish a 60-round run inside the window on
+either build, RIP sampling through QMP showed the guest executing rather than
+parked (samples landed in `deliver_signal`, `handle_rt_suspend` and the syscall
+path), and the host was carrying other load, so a wall-clock comparison would
+have been a load reading. The mechanism and the pin are the evidence here; the
+isolating workload (write a dirty span, then read one uncached block whose set
+collides with it) is the measurement still owed.
+
+Gate after the fix (`build/gate-flushspan.out`, `TMPDIR=$PWD/build/tmp`): exit 0,
+stage 1 **1383 tests 0 failed**, x86_64 `pass=358 fail=0` with `mpos-kunit 47`,
+aarch64 `pass=352 fail=0` with `mpos-kunit 46`; total 139.16 s against the
+previous green run's 96.80 s, which was taken with nothing else running - a load
+reading, not a verdict.

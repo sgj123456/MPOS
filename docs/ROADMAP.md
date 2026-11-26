@@ -1,3 +1,13 @@
+**item 352** (2026-11-26). **A flush a missing read asks for takes the sets that
+blocked it, not the first 64 dirty slots the scan reaches.** `ensure_run`
+answered "a set of this span is dirty" with `flush_dirty(64)`, and `take_dirty`
+is an unordered scan, so one small miss could write back megabytes of unrelated
+blocks. `take_dirty_blocking`/`flush_blocking` claim only the span's sets; a
+zero answer parks on the flush claim instead of flushing around it. Pinned by
+`vfs::ext4::cache::tests::a_blocking_flush_takes_only_the_sets_it_was_asked_about`;
+the guest timing that would isolate the amplification is still owed
+`docs/notes/03-filesystem.md` §3.39.
+
 **item 351** (2026-11-25, re-landed 2026-11-26). **An ext4 write-back block
 cache: a create is one device write instead of seven - 2.6-5x on the guest -
 re-landed after the flush-claim hole was found and closed.** Six to seven device
