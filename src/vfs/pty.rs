@@ -33,7 +33,7 @@ use critical_section::Mutex;
 
 use super::devfs::NodePerms;
 use super::tty::{Tty, TtyOutput};
-use super::{Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
+use super::{Arrivals, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 use crate::sched::policy::TaskId;
 use crate::term::vc::VC_COUNT;
 
@@ -162,6 +162,17 @@ impl Pty {
                 .to_master
                 .extend(bytes.iter().copied());
         });
+        // The master's read side moved: this is the one direction a pty counts
+        // exactly like a pipe, because it *is* a pipe - bytes landed in the
+        // queue a reader takes from. One bump per push, not per byte: measured,
+        // two bytes in one `write` are one arrival (`build/scratch/pty/y.c`,
+        // `slave write 'x' -> mIN=1` and `slave write 'y' -> mIN=1`).
+        if !bytes.is_empty() {
+            self.slave
+                .arrivals()
+                .to_master
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Copy as much of `bytes` as fits under [`TO_MASTER_MAX`], and report how
@@ -169,13 +180,20 @@ impl Pty {
     /// takes some - see [`push_master_backpressure`](Self::push_master_backpressure).
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     fn push_master_bounded(&self, bytes: &[u8]) -> usize {
-        critical_section::with(|cs| {
+        let n = critical_section::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             let room = TO_MASTER_MAX.saturating_sub(state.to_master.len());
             let n = room.min(bytes.len());
             state.to_master.extend(bytes[..n].iter().copied());
             n
-        })
+        });
+        if n > 0 {
+            self.slave
+                .arrivals()
+                .to_master
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        n
     }
 
     /// Whether `to_master` has room a blocked writer can use. The condition the
@@ -322,7 +340,7 @@ impl Pty {
 
     /// Take up to `want` bytes the slave printed, if any.
     pub fn take_master(&self, want: usize) -> Option<Vec<u8>> {
-        let taken = critical_section::with(|cs| {
+        let taken: Option<Vec<u8>> = critical_section::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             if state.to_master.is_empty() {
                 return None;
@@ -330,6 +348,17 @@ impl Pty {
             let take = state.to_master.len().min(want);
             Some(state.to_master.drain(..take).collect())
         });
+        // The **slave's** write side, not the master's: the master reading is
+        // the peer taking what the slave printed, and on a pty that is an
+        // arrival for the writer - measured, `master read all -> sOUT=1`
+        // (`build/scratch/pty/y.c`), the rule a pipe deliberately does *not*
+        // follow (`p.c`: `[pipe] write (still writable) -> n=0`).
+        if taken.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
+            self.slave
+                .arrivals()
+                .from_slave
+                .fetch_add(1, Ordering::Relaxed);
+        }
         // Room the writers parked on only exists once the master has taken it,
         // so this is where a blocked slave is told to go on.
         if taken.is_some() {
@@ -374,6 +403,17 @@ impl Pty {
     /// interrupts exactly as it would on a serial terminal, because that is
     /// the code path they run through.
     fn write_slave(&self, bytes: &[u8]) {
+        // The master's own write is its write side's arrival, whether or not it
+        // was already writable - measured, `master write 'a' -> mOUT=1` on a
+        // queue that had room all along (`build/scratch/pty/y.c`), where the
+        // same shape on a pipe answers `n=0` (`p.c`). Bumped before the bytes
+        // are fed, so the count and the arrival are one event.
+        if !bytes.is_empty() {
+            self.slave
+                .arrivals()
+                .from_master
+                .fetch_add(1, Ordering::Relaxed);
+        }
         for &byte in bytes {
             self.slave.receive_byte(byte);
         }
@@ -756,6 +796,25 @@ impl Inode for PtyMaster {
         }
     }
 
+    /// The master's two counters, and they are *not* the slave's - the pair is
+    /// one terminal but the two ends' write sides move for different reasons,
+    /// which is the whole measured point (`docs/notes/` §3.44).
+    ///
+    /// * read: bytes entering `to_master` - the slave printing, or its echo.
+    /// * write: this end's own `write`, and the slave reading what was typed
+    ///   at it. Not "room appeared": a pty master is writable until the queue
+    ///   fills, and the queue is `TO_MASTER_MAX` bytes deep, so a
+    ///   full-to-not-full test would report almost nothing. Measured: `master
+    ///   write 'a' -> mOUT=1`, `slave read all -> mOUT=1`, `slave write 'x' ->
+    ///   mOUT=0` (`build/scratch/pty/y.c`).
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        let shared = self.pty.slave().arrivals();
+        Some(Arrivals {
+            read: shared.to_master.load(Ordering::Relaxed),
+            write: shared.from_master.load(Ordering::Relaxed),
+        })
+    }
+
     fn poll_subscribe(&self, id: TaskId) {
         self.pty.subscribe_master(id);
     }
@@ -865,6 +924,12 @@ impl Inode for PtySlave {
 
     fn poll_ready(&self) -> Ready {
         self.pty.slave().poll_ready()
+    }
+
+    /// The slave *is* the terminal, so its counters are the terminal's - the
+    /// line discipline's read arrivals and the program's own writes.
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        self.pty.slave().poll_arrivals()
     }
 
     fn poll_subscribe(&self, id: TaskId) {

@@ -50,7 +50,7 @@ use super::termios::{
     ECHO, ECHOCTL, ICANON, ICRNL, IGNCR, INLCR, ISIG, ISTRIP, IXON, ONLCR, OPOST, Termios, VEOF,
     VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART, VSTOP, VSUSP, VTIME, VWERASE,
 };
-use super::{Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
+use super::{Arrivals, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 use crate::sched::policy::TaskId;
 #[cfg(target_os = "none")]
 use crate::sched::signal::{SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};
@@ -61,6 +61,7 @@ use crate::term::vc::VC_COUNT;
 /// console mux is both machines' (`NOTES.md` §13.16).
 #[cfg(target_os = "none")]
 use crate::term::vc::{K_MEDIUMRAW, K_OFF, K_RAW, K_UNICODE, K_XLATE, KD_GRAPHICS, KD_TEXT};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const LF: u8 = b'\n';
 const CR: u8 = b'\r';
@@ -307,6 +308,22 @@ pub struct LineDiscipline {
     /// `block_until_nanos`'s condition loop and the read would sleep forever.
     /// See the read-path note in `NOTES.md` §12.4a.
     input_count: u64,
+    /// How many times something became readable for a reader of this
+    /// terminal: the count [`Tty::poll_arrivals`] answers with, and the one
+    /// `epoll`'s `EPOLLET` compares per direction.
+    ///
+    /// It counts **arrivals**, not the queue's length, and the difference is
+    /// the whole measurement (`build/scratch/pty/`, Linux 7.3.6): on a pty
+    /// slave in canonical mode a completed line is an arrival *even while an
+    /// earlier line is still unread* (`l.c`: `second line, first unread ->
+    /// n=1`), and a read that leaves a line behind is not (`after read (one
+    /// line left) -> n=0`). So the rule is "the readable content grew", which
+    /// is why the bumps below sit where bytes enter `out`/`answer` and at the
+    /// end of input - and why [`take`](Self::take) is not one of them. In raw
+    /// mode every byte is an arrival of its own (`a.c`, `k.c`); an EOF from
+    /// `^D` on an empty line is one too (`m.c`), which is the case a
+    /// length-based count would miss entirely because `out` never grew.
+    arrivals: u64,
 }
 
 impl Default for LineDiscipline {
@@ -335,6 +352,7 @@ impl LineDiscipline {
             alt_cursor: None,
             last_byte: 0,
             input_count: 0,
+            arrivals: 0,
         }
     }
 
@@ -401,6 +419,7 @@ impl LineDiscipline {
     /// Raw input: the byte is the reader's problem, editing included.
     fn raw(&mut self, byte: u8) {
         self.out.push_back(byte);
+        self.arrivals = self.arrivals.wrapping_add(1);
         if self.echo_on() {
             self.echo.push(byte);
         }
@@ -434,7 +453,14 @@ impl LineDiscipline {
             b if b == eof => {
                 // Mid-line: flush without the newline. Empty: end of input.
                 if self.pending.is_empty() {
+                    // An end of input is an arrival in itself, and the only
+                    // one here that adds no byte anywhere: `^D` on an empty
+                    // line reports `n=1` on Linux (`build/scratch/pty/m.c`),
+                    // so a count derived from `out`'s length would never
+                    // report it and a `select` on a closed terminal would
+                    // sleep through its own EOF.
                     self.eof = true;
+                    self.arrivals = self.arrivals.wrapping_add(1);
                 } else {
                     self.flush();
                 }
@@ -550,6 +576,7 @@ impl LineDiscipline {
         }
         let line = core::mem::take(&mut self.pending);
         self.out.extend(line.iter().copied());
+        self.arrivals = self.arrivals.wrapping_add(1);
     }
 
     /// `^D` mid-line: hand over what is typed, without a newline.
@@ -558,6 +585,9 @@ impl LineDiscipline {
             self.echo.push(LF);
         }
         let line = core::mem::take(&mut self.pending);
+        if !line.is_empty() {
+            self.arrivals = self.arrivals.wrapping_add(1);
+        }
         self.out.extend(line);
     }
 
@@ -1051,6 +1081,18 @@ impl LineDiscipline {
     /// Reply the way a terminal replies: on the input side.
     fn answer(&mut self, bytes: &[u8]) {
         self.answer.extend(bytes.iter().copied());
+        // An answer is the terminal's own input: a program that asked where
+        // the cursor is and then waited for the reply in `select` is woken by
+        // exactly this, so it is as much an arrival as a typed line.
+        if !bytes.is_empty() {
+            self.arrivals = self.arrivals.wrapping_add(1);
+        }
+    }
+
+    /// How many times something became readable here - see `arrivals` on the
+    /// struct for what is and is not one.
+    pub fn arrivals_read(&self) -> u64 {
+        self.arrivals
     }
 
     /// An OSC string ended (on BEL or ST). If its body was a colour *query* and
@@ -1379,6 +1421,60 @@ pub struct VtCaller {
     pub tgid: u32,
 }
 
+/// The readiness counters a terminal and its pty pair **share**.
+///
+/// They cannot live on either end, because every one of them is moved by the
+/// *other* end's action: the master's write side moves when the slave reads
+/// what was typed at it, and the slave's write side moves when the master
+/// reads what it printed. A pair is one terminal with two ends, so the numbers
+/// that describe it belong to neither.
+///
+/// Three atomics and no lock, because the bumps come from every context there
+/// is: an interrupt (a keystroke's echo), a task's `write(2)`, the console
+/// multiplexer draining a master. A count is not a structure that has to be
+/// consistent with anything else at the same instant, so a relaxed add is the
+/// whole of what it needs.
+///
+/// The slave's **read** side is not here: it is
+/// [`LineDiscipline::arrivals_read`], inside the discipline's own lock, because
+/// what counts as an arrival there is the line discipline's question (a
+/// completed line in canonical mode, every byte in raw mode, an `EOF`, an
+/// answer) and it is answered where those bytes are produced.
+pub struct TtyArrivals {
+    /// Bytes entering the master's queue - the **master's read side**. Every
+    /// push is one, the discipline's echo included: measured, a master write
+    /// that only echoes moves `mIN` (`build/scratch/pty/y.c`, canonical
+    /// `master write 'a' -> mIN=1`).
+    pub to_master: AtomicU64,
+    /// The slave's **write side**: what the program on the slave printed.
+    /// Deliberately *not* the echo - measured, a master write that echoes the
+    /// slave's own typing leaves `sOUT` at 0 (`y.c`, canonical `master write
+    /// 'a' -> sOUT=0`) while a slave `write(2)` sets it (`slave write 'x' ->
+    /// sOUT=1`). The echo is the terminal talking, not the program.
+    pub from_slave: AtomicU64,
+    /// The **master's write side**: the master's own write, and the slave
+    /// reading what was typed at it. Measured both ways (`y.c`): `master write
+    /// 'a' -> mOUT=1` and `slave read all -> mOUT=1`, while `slave write 'x'
+    /// -> mOUT=0`.
+    pub from_master: AtomicU64,
+}
+
+impl TtyArrivals {
+    pub const fn new() -> TtyArrivals {
+        TtyArrivals {
+            to_master: AtomicU64::new(0),
+            from_slave: AtomicU64::new(0),
+            from_master: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for TtyArrivals {
+    fn default() -> TtyArrivals {
+        TtyArrivals::new()
+    }
+}
+
 pub struct Tty {
     ld: Mutex<RefCell<LineDiscipline>>,
     /// Tasks blocked in [`Tty::read`]. A producer cannot name them, but the
@@ -1420,6 +1516,12 @@ pub struct Tty {
     /// common shape - a reader that opened (or `fcntl`ed) its terminal
     /// nonblocking so its event loop never parks - and that is one description.
     nonblocking: core::sync::atomic::AtomicBool,
+    /// The counters this terminal shares with its pty pair, when it has one.
+    /// A bare `Tty` - the console, a virtual console's slave - carries its own
+    /// block and nobody else reads it, which is the honest answer for a
+    /// terminal with no other end: the write side still counts its own writes
+    /// and the read side its own arrivals.
+    shared: Arc<TtyArrivals>,
 }
 
 impl Tty {
@@ -1430,7 +1532,7 @@ impl Tty {
     /// that knows which `/dev` node this terminal is; a terminal that guessed
     /// `0666` for itself would be wider than Linux in every boot that runs no
     /// udev, which is what this kernel's test sweeps do.
-    pub const fn new(dev_id: (u32, u32), output: TtyOutput, mode: u32) -> Tty {
+    pub fn new(dev_id: (u32, u32), output: TtyOutput, mode: u32) -> Tty {
         Tty {
             ld: Mutex::new(RefCell::new(LineDiscipline::new())),
             waiters: Mutex::new(RefCell::new(Vec::new())),
@@ -1440,7 +1542,15 @@ impl Tty {
             perms: super::devfs::NodePerms::new(mode, 0, 0),
             winsize: Mutex::new(RefCell::new((0, 0))),
             nonblocking: core::sync::atomic::AtomicBool::new(false),
+            shared: Arc::new(TtyArrivals::new()),
         }
+    }
+
+    /// The counters this terminal shares with its pair. [`super::pty::Pty`]
+    /// holds the same block, which is what lets the master's write side move
+    /// when this end reads.
+    pub fn arrivals(&self) -> &Arc<TtyArrivals> {
+        &self.shared
     }
 
     /// Mirror the opening description's `O_NONBLOCK` into the terminal, where
@@ -1624,6 +1734,14 @@ impl Tty {
     /// two errors a full buffer gives with nothing taken (`EAGAIN`, `EINTR`)
     /// travel out as errors, since a write of zero bytes has no other meaning.
     fn write_out(&self, bytes: &[u8], wire: Wire) -> VfsResult<usize> {
+        // A program's own output is its write side's arrival; the discipline's
+        // echo is not, because the terminal talking is not the program
+        // talking (measured, see [`TtyArrivals::from_slave`]). The bump is
+        // here rather than at the push because this is the one place that
+        // knows *whose* bytes these are.
+        if wire == Wire::Task && !bytes.is_empty() {
+            self.shared.from_slave.fetch_add(1, Ordering::Relaxed);
+        }
         let input = bytes;
         let input_len = input.len();
         let output = critical_section::with(|cs| *self.output.borrow(cs).borrow());
@@ -2322,13 +2440,22 @@ impl Tty {
     /// apart on the one question this read answers.
     #[cfg(any(test, target_os = "none"))]
     pub(crate) fn take_now(&self, buf: &mut [u8]) -> Option<usize> {
-        critical_section::with(|cs| {
+        let n = critical_section::with(|cs| {
             let mut ld = self.ld.borrow(cs).borrow_mut();
             let bytes = ld.take(buf.len())?;
             let n = bytes.len().min(buf.len());
             buf[..n].copy_from_slice(&bytes[..n]);
             Some(n)
-        })
+        })?;
+        // A read that took something is the master's write side moving: what
+        // the master typed has been consumed, which is exactly what a writer
+        // on that end waits to hear (measured, `build/scratch/pty/y.c`: `slave
+        // read all -> mOUT=1`). An empty take is not - `Some(0)` there is the
+        // end of input being reported once, not room appearing.
+        if n > 0 {
+            self.shared.from_master.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(n)
     }
 
     #[cfg(target_os = "none")]
@@ -2820,6 +2947,21 @@ impl Inode for Tty {
         }
     }
 
+    /// A terminal counts its arrivals, both directions - see [`TtyArrivals`]
+    /// for the measured rule and where each bump sits.
+    ///
+    /// A terminal is the node that most needs this: it is the one a shell, a
+    /// full-screen editor and a supervisor's event loop all wait on, and every
+    /// one of them drains it between two scans, so the scan comparison this
+    /// replaces was blind to the second of two keystrokes that arrived while
+    /// the first was being handled.
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        Some(Arrivals {
+            read: critical_section::with(|cs| self.ld.borrow(cs).borrow().arrivals_read()),
+            write: self.shared.from_slave.load(Ordering::Relaxed),
+        })
+    }
+
     /// Join the list `receive_byte` wakes when a line completes. Without this a
     /// `poll` on the console would sleep through the very keystrokes it is
     /// waiting for - the wake goes to this list, not to the sleep queue.
@@ -3110,6 +3252,62 @@ mod tests {
     /// kernel's own 250 Hz. `read_wait` takes it as an argument rather than
     /// reading the clock, which is what lets this table run on the host.
     const DS: u64 = 100_000_000;
+
+    /// The slave's read side is an **arrival** count, and every row here is a
+    /// measurement on Linux 7.3.6 (`build/scratch/pty/`):
+    ///
+    /// * raw mode: every byte is one, even beside bytes nobody took (`a.c`);
+    /// * canonical mode: a *completed line* is one, and only then - the
+    ///   half-typed line is not readable at all (`k.c`);
+    /// * a second line is one **while the first is still unread** (`l.c`), so
+    ///   the count is "readable content grew", not "readiness transitioned";
+    /// * `^D` on an empty line is one, though it adds no byte anywhere
+    ///   (`m.c`) - the case a length-derived count cannot see;
+    /// * a read is **not** one, however much it took (`l.c`: `after read (one
+    ///   line left) -> n=0`).
+    ///
+    /// The last two are why this is a counter on the discipline and not
+    /// `readable_bytes()` compared against a stored length: the EOF moves no
+    /// length, and a length can fall back to a value it held before, which a
+    /// comparison cannot tell from no arrival at all.
+    #[test]
+    fn a_terminals_read_edge_is_readable_content_growing() {
+        // Canonical: the line is the unit.
+        let mut ld = LineDiscipline::new();
+        assert_eq!(ld.arrivals_read(), 0);
+        for &b in b"hi" {
+            ld.receive(b);
+        }
+        assert_eq!(ld.arrivals_read(), 0, "a half-typed line is not readable");
+        ld.receive(b'\n');
+        assert_eq!(ld.arrivals_read(), 1, "a completed line is one arrival");
+
+        // A second line arrives while the first is still unread.
+        for &b in b"yo\n" {
+            ld.receive(b);
+        }
+        assert_eq!(
+            ld.arrivals_read(),
+            2,
+            "a line is an arrival even beside an unread one"
+        );
+
+        // Reading is not an arrival, however much it takes.
+        let _ = ld.take(64);
+        assert_eq!(ld.arrivals_read(), 2, "a read is not an arrival");
+
+        // Raw: the byte is the unit.
+        let mut raw = raw_ld();
+        for (i, &b) in b"abc".iter().enumerate() {
+            raw.receive(b);
+            assert_eq!(raw.arrivals_read(), i as u64 + 1, "every raw byte is one");
+        }
+
+        // `^D` on an empty line: an arrival that adds no byte.
+        let mut eof = LineDiscipline::new();
+        eof.receive(eof.termios().cc[VEOF]);
+        assert_eq!(eof.arrivals_read(), 1, "an EOF is an arrival (pty/m.c)");
+    }
 
     #[test]
     fn a_poll_answers_zero_bytes_without_waiting() {

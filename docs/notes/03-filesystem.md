@@ -3231,13 +3231,134 @@ syscall 61 parks=211` (waiting for its child) becomes `syscall 271 parks=212`
 prints `STILLBACK-2`. Under the old rule that same shell stayed in `wait4` for
 ever, which is the report this whole thread of work started from.
 
-**Named gap.** `pty` and `tty` still answer `None` and keep the scan comparison,
-because no measurement here says what their arrival rule is: a terminal's
-"write" is a keystroke and its "read" is a program's output, and neither has been
-asked of a real Linux the way `etfd/` asks an eventfd. They are the two nodes a
-`tokio` terminal application watches, so the shape is worth measuring before it
-is coded - and it is a gap, not a stub: the old comparison is Linux's answer for
-every node whose condition genuinely dips.
+### §3.44a A terminal's arrival rule, measured (`build/scratch/pty/`, item 358)
+
+§3.44 left `pty` and `tty` answering `None`, because no measurement said what a
+terminal's arrival was. It has now been asked, on Linux 7.3.6-arch1-1, with a
+harness that had to be rebuilt twice before its readings could be trusted.
+
+**The harness, and why the first three tables were wrong.** `y.c` runs four
+edge-triggered epoll sets - master `EPOLLIN`/`EPOLLOUT`, slave
+`EPOLLIN`/`EPOLLOUT` - and every step is *clear → act → settle → look*:
+`clear()` sleeps `SETTLE` (80 ms) then drains all four, `look()` asks all four,
+prints, then drains. The three earlier attempts failed on one mistake each, and
+they are worth writing down because each produced a plausible table:
+
+* `t.c` asked and drained **the same four epfds** in one helper, so the drain
+  after a step ate the next step's events - `u.c` then read `master write 'a'
+  -> sOUT=0` against `k.c`'s `1`, the contradiction that started the rebuild.
+* `v.c` drained *before* asking, so the measurement was of what had not yet
+  arrived.
+* `x.c` fixed the ordering but let `eat()` (the read that empties a queue) run
+  between steps, so state from step N leaked into step N+1.
+
+The rule the final harness states: **the read that empties a queue is an action
+like any other and belongs in a step of its own**, and the epfds that are asked
+must be the epfds that are not drained until after the print.
+
+**The measured table** (canonical `ECHO=1 ICANON=1`, `y.c`; every cell is
+"did this direction's arrival count move"):
+
+| step | mOUT | mIN | sOUT | sIN |
+|---|---|---|---|---|
+| fresh (ADD) | 0 | 0 | 0 | 0 |
+| master write `a` | 1 | 1 | 0 | 0 |
+| master write `b` | 1 | 1 | 0 | 0 |
+| master read all | 0 | 0 | 1 | 0 |
+| master write `\n` | 1 | 1 | 0 | 1 |
+| slave read all | 1 | 0 | 0 | 0 |
+| slave write `x` | 0 | 1 | 1 | 0 |
+| slave write `y` | 0 | 1 | 1 | 0 |
+| master read all | 0 | 0 | 1 | 0 |
+| slave read all | 0 | 0 | 0 | 0 |
+| nothing | 0 | 0 | 0 | 0 |
+
+Raw mode (`ECHO=0 ICANON=0`) differs in exactly one place, and it is the one
+canonical mode hides: a byte is readable on the slave **as it arrives**, so
+`master write 'a' -> sIN=1` where canonical answered `0`. Everything else -
+the echo moving `mIN`, a slave write moving `mIN` and `sOUT` but not `mOUT`, a
+peer's read moving the writer's side - is identical.
+
+**The model.**
+
+| direction | arrival is |
+|---|---|
+| master read | a push into `to_master` - the slave printing **or its echo** |
+| master write | this end's own `write`, **and** the slave reading what was typed |
+| slave read | the discipline's readable content growing (raw: each byte; canonical: each completed line; an `EOF`; an answer) |
+| slave write | the slave's own `write`, **and** the master taking those bytes |
+
+Two rows separate this from a pipe, and both were measured side by side in one
+process (`p.c`) rather than argued:
+
+* **a write is a write-side arrival on a pty, and is not on a pipe.** `[pty]
+  write (queue has room) -> n=1`; `[pipe] write (still writable) -> n=0`.
+* **a peer's read is a write-side arrival on a pty, and is not on a pipe.**
+  `[pty] peer read -> n=1`; the pipe's write side only counts a full → not-full
+  dip (`etfd/j.c`, §3.44).
+
+So a pty's write side is not a watermark at all: it is "my peer consumed what I
+sent, or I sent something". The scan comparison was structurally blind to it -
+`master_ready()`/`has_ready()` hold across both of those rows, so only a
+session's first arrival was ever reported, which is precisely the shape of a
+full-screen program that redraws once and then waits for ever.
+
+**The echo is the terminal talking, not the program.** A master write that the
+discipline echoes moves `mIN` (the bytes reached the queue the master reads) and
+leaves `sOUT` at `0`. That is why `TtyArrivals::from_slave` is bumped in
+`write_out` only for `Wire::Task`: a terminal that counted its own echo as the
+program's output would report a write-side edge on every keystroke, which is
+exactly the busy loop the old scan avoided by reporting too little.
+
+**Still a divergence, and named.** mpos's `TO_MASTER_MAX` is `64 * 1024`; the
+host's measured capacity was `20480` bytes, and the slave's was *unstable*
+between `11776` and `15360` across runs (`j.c`, `g.c`). The number is not copied
+because it is not one - Linux's is whatever the tty buffer allocator hands out -
+but the divergence is real and this paragraph is its record: a program that
+writes `64 KiB` to a pty master without reading gets further here than there.
+
+**The counterfactuals**, each reverting one arm and running the pin:
+
+| reverted | pin's red |
+|---|---|
+| the peer-read bump in `take_master` | `a peer's read is a write edge on a pty` (left 0, right 1) |
+| the `Wire::Task` guard on `from_slave` | `the echo is the master's read edge` (left 2, right 1) |
+| the per-line bump, counted per byte | `a completed line is one arrival` (left 3, right 1) |
+| the `eof = true` bump | `an EOF is an arrival (pty/m.c)` (left 0, right 1) |
+
+**Where the counters live.** Not on either end. Every one of the four moves on
+the *other* end's action, so they are one `TtyArrivals` block shared by the pair
+through `Arc`, with three relaxed atomics: a count is not a structure that has
+to agree with anything at the same instant, and the bumps come from every
+context there is - an interrupt (the echo of a keystroke), a task's `write(2)`,
+the console multiplexer draining a master. The slave's **read** side is the one
+that is not there: what counts as readable is the line discipline's own
+question, so it is `LineDiscipline::arrivals_read()` inside that lock, bumped
+where the bytes are produced (`raw`, `complete_line`, a non-empty `flush`, the
+`eof` branch, a non-empty `answer`) and deliberately **not** in `take`.
+
+**The machine counterfactual, and what it settles.** The pins above are host
+tests, and a host test of this shape proves the arms agree with each other; it
+cannot prove the shape a real program dies of. So the same kernel was booted
+twice from the installed image, once with both `poll_arrivals` arms answering
+`None` (the state §3.44 left them in) and once with the counters, and a static
+`tty6` probe on the serial console asked one question: read **one** byte per
+wake, so a later keystroke arrives onto a queue that is still non-empty.
+
+The script sent `ab` together, then `c`, then `q`, each two seconds apart.
+
+| kernel | arrivals | wakes |
+|---|---|---|
+| both arms `None` (pre-fix) | `a` `b` `c` `q` | **1** - the first only; `b`, `c` and `q` were never reported and the program sat in `epoll_wait` for the rest of the run |
+| counters (post-fix) | `a` `b` `c` `q` | **4**, in order, `q` included |
+
+The pre-fix run is the editor freeze in miniature: one keystroke is served, the
+program redraws and waits, and every later keystroke is invisible. The
+scan comparison is true in both cases - the terminal *is* readable - which is
+exactly why it cannot be the edge. This is the counterfactual the host pins
+cannot make, because it needs a real line discipline being fed by a real serial
+port: the guest's own `QEMU` keystrokes, arriving at the driver in interrupt
+context, with a userspace program that is asleep when they land.
 
 
 ## §3.45 An unreadable package database is unknown contents, not a broken image (item 359)

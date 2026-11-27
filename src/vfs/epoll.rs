@@ -1577,6 +1577,92 @@ mod tests {
         assert_eq!(node.waiter_count(), 0);
     }
 
+    /// A terminal's edge is an **arrival**, on each end and in each direction,
+    /// and the four rules are different from a pipe's - measured on Linux
+    /// 7.3.6 (`build/scratch/pty/y.c`, the canonical half) and pinned here as
+    /// one table:
+    ///
+    /// | action | master read | master write | slave read | slave write |
+    /// |---|---|---|---|---|
+    /// | a master `write` | yes (the echo) | yes | no (canonical holds it) | no |
+    /// | a slave `write` | yes | no | no | yes |
+    /// | the slave `read`s | no | yes | no | no |
+    /// | the master `read`s | no | no | no | yes |
+    ///
+    /// The two rows a single counter would get wrong are the interesting ones.
+    /// A master write that only *echoes* moves the master's read side but not
+    /// the slave's write side - the terminal talking is not the program talking
+    /// - while a slave write moves its own write side and not the master's. And
+    /// unlike a pipe, a peer's read is a write-side arrival here (`p.c` puts the
+    /// two nodes side by side in one process: `[pipe] write -> n=0` against
+    /// `[pty] write -> n=1`), because a pty's write side is not a
+    /// full-to-not-full transition - it is "my peer consumed what I sent".
+    ///
+    /// The scan comparison this replaced was blind to every one of these: the
+    /// condition ("the master is writable", "the slave is readable") holds
+    /// across all four rows, so only the first arrival of a session was ever
+    /// reported.
+    #[test]
+    fn a_terminals_edge_is_an_arrival_per_end_and_per_direction() {
+        let (table, ep, epfd) = epoll_fd();
+        let pty = crate::vfs::pty::allocate(950, (136, 950), 0o666);
+        let master: Arc<dyn Inode> = Arc::new(crate::vfs::pty::PtyMaster { pty: pty.clone() });
+        let slave: Arc<dyn Inode> = crate::vfs::pty::PtySlave::new(pty.clone());
+        let mfd = watch(&table, master.clone());
+        let sfd = watch(&table, slave);
+        for (fd, events) in [(mfd, EPOLLIN | EPOLLET), (sfd, EPOLLOUT | EPOLLET)] {
+            assert_eq!(
+                ep.ctl(&table, epfd, EPOLL_CTL_ADD, fd, events, fd as u64),
+                Ok(())
+            );
+        }
+        let mut out = Vec::with_capacity(4);
+
+        // `ADD` of a descriptor that is already ready reports once - `epoll(7)`'s
+        // own answer, and the reason `Arrivals::UNSEEN` exists. Take those two
+        // reports out of the way so every count below is about an *action*.
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "the slave is writable at ADD time");
+        assert_eq!(out[0].data, sfd as u64);
+        out.clear();
+        ep.collect(&table, &mut out);
+        assert!(out.is_empty(), "and quiet until something happens");
+
+        // A master write: the slave's discipline echoes it, so the master's
+        // read side moves. Canonical mode holds the byte, so the slave has
+        // nothing to read, and the echo is not the slave program's output.
+        master.write_at(0, b"a").unwrap();
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "the echo is the master's read edge");
+        assert_eq!(out[0].data, mfd as u64);
+        out.clear();
+
+        // The slave writing is its own write-side arrival, and the master's
+        // read side too: those bytes land in the queue the master reads. It is
+        // *not* the master's write side, which is what a single counter would
+        // get wrong (`y.c`: `slave write 'x' -> mOUT=0 mIN=1 sOUT=1`).
+        pty.slave().write_at(0, b"x").unwrap();
+        ep.collect(&table, &mut out);
+        assert_eq!(
+            out.len(),
+            2,
+            "the slave's write edge, and the master's read one"
+        );
+        assert!(out.iter().any(|r| r.data == sfd as u64), "the slave wrote");
+        assert!(
+            out.iter().any(|r| r.data == mfd as u64),
+            "bytes reached the master"
+        );
+        out.clear();
+
+        // The master taking those bytes is the slave's *next* write-side
+        // arrival - the pty rule a pipe does not follow.
+        pty.take_master(16);
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "a peer's read is a write edge on a pty");
+        assert_eq!(out[0].data, sfd as u64);
+    }
+
     /// `EPOLLONESHOT`: reported once, then dark - even though the condition
     /// holds - until a MOD re-arms it.
     #[test]
