@@ -64,6 +64,22 @@ pub mod socket;
 pub mod unix;
 pub mod vsock;
 
+/// This module's boot self-test: the read side's arrival arithmetic, which is
+/// the one part of an edge's rule that can be checked with no wire, no clock
+/// and no second task.
+///
+/// A **boot** suite rather than a `cfg(test)` one, and that is the whole
+/// reason it exists here: `crate::net` is compiled only for `target_os =
+/// "none"` (`src/lib.rs`), so a host test inside it would never run - the
+/// trap `xtask`'s dead-host-test check names. A `t-*` program cannot pin this
+/// either, and that was measured: `t-epoll-socket-edge` passed on the
+/// **unfixed** kernel, because a userspace race over a 64 KiB ring under TCG
+/// cannot make an occupancy sample land on the same number twice (`docs/notes/`
+/// §3.46). The property that the fix is, though, is arithmetic, and arithmetic
+/// is deterministic.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub mod kunit;
+
 use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -281,6 +297,25 @@ pub(crate) enum Channel {
         /// about the rest arriving, which a level comparison cannot say.
         seen_read: core::cell::Cell<u64>,
         seen_write: core::cell::Cell<u64>,
+        /// Bytes this kernel has handed to the application out of the receive
+        /// ring, added back into the read number.
+        ///
+        /// The ring's **occupancy** is a level, and a level cannot count
+        /// arrivals when the ring is saturated: a caller that drains a full
+        /// ring between two polls and a peer that refills it before the next
+        /// one leave the occupancy at the same number, so a sample comparison
+        /// sees no change and counts no arrival. That is not a corner case, it
+        /// is what a fast transfer *is* - measured on the guest, six loopback
+        /// downloads read by three `epoll`+`EPOLLET` threads: `epoll_wait`
+        /// woke on its own 500 ms timeout every time (`wakes` grew at exactly
+        /// 2/s per thread) while `ioctl(FIONREAD)` answered a non-empty queue
+        /// on 814 of those timeouts, and the same program on `poll(2)` or on
+        /// level-triggered `epoll` moved 52-66 MB/s with no stall at all
+        /// (`docs/notes/` §3.46). Dequeued bytes plus the current occupancy is
+        /// a **cumulative** count: draining moves one term up and the other
+        /// down, so the sum stands still, while an arrival moves only the
+        /// occupancy, so the sum can only grow.
+        read_bytes: core::cell::Cell<u64>,
         /// One more than the number of changes the matching `seen_*` has
         /// recorded.
         arrived_read: core::cell::Cell<u64>,
@@ -1778,6 +1813,7 @@ pub(crate) fn alloc_socket(family: u16, typ: u16, protocol: u32) -> Result<usize
                 seen_write: core::cell::Cell::new(u64::MAX),
                 arrived_read: core::cell::Cell::new(0),
                 arrived_write: core::cell::Cell::new(0),
+                read_bytes: core::cell::Cell::new(0),
             },
             (socket::AF_INET, socket::SOCK_DGRAM) => {
                 let rx_bytes = udp_rx_bytes(SockOpts::new(typ).rcvbuf);
@@ -2827,8 +2863,32 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
 /// the same fold in reverse made data arriving report `EPOLLOUT|EPOLLET`
 /// (`g.c`: `n=0`). The two directions are therefore two numbers (`docs/notes/`
 /// §3.44).
-fn read_arrival_number(sock: &tcp::Socket) -> u64 {
-    ((sock.recv_queue() as u64) << 16) | ((sock.state() as u64) << 4)
+///
+/// The read side is `read_bytes + recv_queue`, **not** `recv_queue`: the ring's
+/// occupancy is a level, and a saturated ring that a caller drains and a peer
+/// refills between two polls comes back to the same occupancy, so a level
+/// sample counts no arrival and the edge never fires again. The sum is
+/// cumulative - draining moves one term up and the other down, an arrival only
+/// moves the occupancy - so it grows on every arrival whatever the ring does in
+/// between (`docs/notes/` §3.46, `Channel::Tcp`'s `read_bytes`).
+fn read_arrival_number(sock: &tcp::Socket, read_bytes: u64) -> u64 {
+    read_number(read_bytes, sock.recv_queue() as u64, sock.state())
+}
+
+/// The read number's arithmetic, with the socket left out of it.
+///
+/// Separated so a boot self-test can pin the property that makes it an arrival
+/// count rather than a level sample - the one thing about this fix that can be
+/// checked without a wire and without a clock (`net::kunit`). `read_bytes` is
+/// what the application has taken out of the ring, `queued` is what is in it
+/// now; the sum is therefore **cumulative**, and a drain moves one term up and
+/// the other down while an arrival moves only the occupancy.
+///
+/// The state needs four bits (`tcp::State` has eleven values) and the sum sits
+/// above them; a socket would have to carry 2^60 bytes for the shift to lose
+/// anything.
+fn read_number(read_bytes: u64, queued: u64, state: tcp::State) -> u64 {
+    ((read_bytes + queued) << 4) | (state as u64)
 }
 
 /// The send side's own number: room in the window, and the state, because a
@@ -2856,11 +2916,12 @@ fn record_arrivals(stack: &mut Stack) {
             seen_write,
             arrived_read,
             arrived_write,
+            read_bytes,
             ..
         } = &mut entry.channel
         {
             let sock = stack.sockets_mut(*home).get_mut::<tcp::Socket>(*handle);
-            let read = read_arrival_number(sock);
+            let read = read_arrival_number(sock, read_bytes.get());
             if read != seen_read.get() {
                 seen_read.set(read);
                 arrived_read.set(arrived_read.get() + 1);

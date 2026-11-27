@@ -3411,3 +3411,130 @@ And the original report, re-run: `cargo xtask run --mode terminal` boots to
 `mpos login:`. Pinned by the xtask unit tests (`cargo test -p mpos-xtask`: 163
 pass), which assert the `Ok(None)`/`Err` split and that a full install clears
 the database first.
+
+## §3.46 A saturated ring's occupancy cannot count arrivals, so a fast transfer lost its edges (item 360)
+
+`rustup default stable` with concurrent component downloads moved zero bytes a
+second in the guest, and the program was not frozen - `Ctrl+C` interrupted it at
+once. Two probes ruled out the wire and the concurrency before this one was
+written: `two.c` moved 200 MiB per connection at 27 MB/s and `many.c` moved
+1.2 GB over six connections at 66 MB/s, both through `poll(2)`, both with zero
+stalls, both against a **host-local** server (`build/probe/serve.py` on
+`10.0.2.2:8000`, chosen because the mirror moved 0.15 -> 10.8 MB/s between runs
+and a rate that falls could not then be attributed to the guest).
+
+The variable is the **wait door**. The same workload - six connections, three
+threads, one `epoll` set each, keep-alive, `recv` to `EAGAIN` after every edge -
+through three doors:
+
+| wait door | throughput | stalls |
+|---|---|---|
+| `poll(2)` (level) | 66 MB/s | 0 |
+| `epoll` level-triggered | 52 MB/s | 0 |
+| `epoll` + `EPOLLET` | periodic freeze, ~3 s of every 6 s | every 6 s |
+
+So it is `EPOLLET` alone. `epoll_wait` woke on its **own timeout every time**:
+`wakes` grew at exactly 2/s per thread (the 500 ms timeout), i.e. parked tasks
+were never woken by a network arrival. And the decisive instrument: after a
+`epoll_wait` that returned 0, `ioctl(FIONREAD)` on each socket - **`MISSED=814`**,
+814 timeouts where a socket had bytes readable. A level-triggered door would
+have reported every one of them.
+
+**The mechanism.** `read_arrival_number` was
+
+```text
+((sock.recv_queue() as u64) << 16) | ((sock.state() as u64) << 4)
+```
+
+`recv_queue()` is the receive ring's **occupancy** - a *level*. `record_arrivals`
+runs after each `service()` poll (every 4 ms, `src/net/mod.rs`) and bumps
+`arrived_read` when the number **differs** from `seen_read`. With
+`TCP_RX_BYTES = 64 * 1024` and a transfer at 52 MB/s, the ring is refilled four
+or more times per interval, so **every sample lands on the same saturated
+65536**: no change, no arrival counted, the edge never fires. Occasional dips in
+occupancy fired one edge, which is the ~5.5 MB delivered every few seconds.
+Level-triggered never reads this counter, which is why it was clean.
+
+Three readings corroborate it: level-triggered 52 MB/s with zero stalls; ET's
+`wakes == timeouts` exactly; and `MISSED=814`.
+
+**The fix.** Cumulative bytes received = bytes the application has taken out +
+the current occupancy:
+
+```text
+((read_bytes + sock.recv_queue() as u64) << 4) | (sock.state() as u64)
+```
+
+Draining moves one term up and the other down, so the sum stands still; an
+arrival moves only the occupancy, so the sum can only grow. It is therefore
+monotonic, which `record_arrivals` needs because it counts a change in *either*
+direction. `Channel::Tcp` carries `read_bytes: Cell<u64>`, bumped in `tcp_recv`
+after `dequeue_stream` on the non-`peek` path (`MSG_PEEK` takes nothing and moves
+neither). The shift moved `<<16` -> `<<4` because `tcp::State` has eleven values
+(4 bits suffice); a socket would need 2^60 bytes to lose anything.
+
+**The write side is deliberately not changed.** `can_send()` is a boolean level
+too, but `EPOLLOUT`'s edge is "became writable" - a state transition - and a
+missed one is harmless, because the caller retries a write it knows it wants.
+`EPOLLIN`'s is fatal: the caller never learns data is there. `can_send()` stays a
+sample.
+
+**Machine counterfactual, decisive.** The same probe (`build/probe/et.c`, six
+connections, three threads, `EPOLLET`, keep-alive), before and after:
+
+| | before | after |
+|---|---|---|
+| `MISSED` | **814** | **0** |
+| `timeouts` | every wake | **0** |
+| throughput | froze ~3 s of every 6 s | **52 MB/s steady, zero `STALL`** |
+
+**Why the pin is a boot self-test and not a `t-*` program.** Two other shapes
+were tried and both were *measured* useless, which is what this section exists to
+record:
+
+* `t-epoll-socket-edge` (a loopback server, a writer thread saturating the ring,
+  a reader parking in `epoll_wait`) **passed on the unfixed kernel**. A userspace
+  race over a 64 KiB ring under TCG cannot make an occupancy sample land on the
+  same number twice. A first version that drained to `EAGAIN` each round passed
+  trivially - a drain takes the occupancy to zero and the empty window is a
+  change the old counter *does* see. A second version that took small bites and
+  left the ring full **failed on real Linux** (11 of 12 rounds), because Linux
+  reports no edge when nothing new arrives and the writer is blocked. So the
+  program pinned nothing in either direction and was deleted (§3 rule 4).
+* A `#[cfg(test)]` module in `src/net` would never run: `crate::net` is compiled
+  only for `target_os = "none"` (`src/lib.rs:246`), the trap `xtask`'s
+  dead-host-test check exists to catch.
+
+The property the fix *is*, though, is arithmetic, and arithmetic is
+deterministic. `read_number(read_bytes, queued, state)` is that arithmetic with
+the socket left out, and `src/net/kunit.rs` pins three cases on it:
+
+* `a_drain_and_a_refill_of_a_full_ring_is_an_arrival` - the three instants of a
+  saturated transfer (full, drained 4 KiB, refilled). The occupancy is the same
+  at the first and the last, which is *why* a level sample cannot count it; the
+  drain alone does not move the number; the refill does.
+* `a_drain_alone_is_not_an_arrival` - a full drain with nothing after it moves
+  nothing, which is what keeps the fix from being "count every poll".
+* `the_read_number_never_goes_backwards` - a 64-step interleaved transfer never
+  lowers the number, which `record_arrivals` needs because it counts a change in
+  either direction as one arrival.
+
+**Counterfactual, on the machine.** With `read_number` reverted to
+`(queued << 4) | state` and the rest untouched, all three cases fail and say so
+precisely:
+
+```text
+net.a_drain_and_a_refill_of_a_full_ring_is_an_arrival FAILED:
+  a drain of 4096 bytes moved the read number from 1048580 to 983044;
+  draining is not an arrival
+net.a_drain_alone_is_not_an_arrival FAILED:
+  a full drain with nothing arriving moved the read number from 1048580 to 4;
+  only an arrival may move it
+net.the_read_number_never_goes_backwards FAILED:
+  step 1 (read 1024, queued 3072) took the read number from 65540 down to 49156
+```
+
+Restored, all three are `OK` and the boot's own line moves from `42 passed, 8
+failed` to `45 passed, 5 failed` (the five are the probe machine's absent
+devices, not this change). The gate's own run: x86_64 `mpos-kunit 50 passed, 0
+failed`, aarch64 `49 passed, 0 failed` - three more than the 47/46 before it.

@@ -3829,6 +3829,7 @@ fn tcp_recv(
                 home,
                 handle: sock_handle,
                 connected,
+                read_bytes,
                 ..
             } = &mut entry.channel
             else {
@@ -3909,6 +3910,11 @@ fn tcp_recv(
                 Some(n) => {
                     if !peek {
                         dequeue_stream(sock, n);
+                        // Bytes handed to the application leave the ring, so
+                        // the ring's occupancy no longer remembers them; the
+                        // edge count does (`Channel::Tcp`'s `read_bytes`). A
+                        // `MSG_PEEK` takes nothing and so moves neither.
+                        read_bytes.set(read_bytes.get() + n as u64);
                     }
                     // `MSG_TRUNC` on a stream copies none of the bytes it
                     // counted (measured: the caller's buffer keeps every byte
@@ -5062,6 +5068,7 @@ fn install_accepted(
             seen_write: core::cell::Cell::new(u64::MAX),
             arrived_read: core::cell::Cell::new(0),
             arrived_write: core::cell::Cell::new(0),
+            read_bytes: core::cell::Cell::new(0),
         },
         SOCK_STREAM,
         super::SockOpts {

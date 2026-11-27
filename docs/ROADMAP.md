@@ -1,3 +1,34 @@
+**item 360** (2026-11-27). **A saturated ring's occupancy cannot count
+arrivals, so a fast transfer lost its edges - FIXED, pinned.** `rustup default
+stable` with concurrent component downloads moved zero bytes a second while
+`Ctrl+C` still interrupted the program at once. The wire and the concurrency were
+ruled out first (`two.c`: 200 MiB per connection at 27 MB/s; `many.c`: 1.2 GB over
+six connections at 66 MB/s; both `poll(2)`, both zero stalls, both against a
+host-local server, because the mirror itself moved 0.15 -> 10.8 MB/s between
+runs). The variable is the **wait door**: `poll(2)` 66 MB/s zero stalls,
+level-triggered `epoll` 52 MB/s zero stalls, `epoll` + `EPOLLET` frozen ~3 s of
+every 6 s - and `epoll_wait` woke on its own 500 ms timeout every time, with
+`ioctl(FIONREAD)` answering a non-empty queue on **814** of those timeouts.
+`read_arrival_number` used `recv_queue()` - the ring's **occupancy**, a level - so
+with a 64 KiB ring refilled four-plus times per 4 ms `service()` poll, every
+sample landed on the same saturated 65536 and no arrival was ever counted. It is
+now `read_bytes + recv_queue()` (`Channel::Tcp`'s new `read_bytes`, bumped in
+`tcp_recv` after `dequeue_stream`; `MSG_PEEK` moves neither): draining moves one
+term up and the other down so the sum stands still, an arrival moves only the
+occupancy so the sum only grows - monotonic, which `record_arrivals` needs because
+it counts a change in either direction. The shift went `<<16` -> `<<4` (`tcp::State`
+has eleven values). The write side stays a `can_send()` sample on purpose:
+`EPOLLOUT`'s edge is a state transition and a missed one is harmless, while
+`EPOLLIN`'s is fatal. Machine counterfactual: the same six-connection
+`EPOLLET` probe reads `MISSED=814` with periodic stalls before and `MISSED=0` at a
+steady 52 MB/s after. Pinned by three boot self-test cases on the extracted
+`read_number` (`src/net/kunit.rs`): a drain+refill of a full ring *is* an arrival
+though the occupancy is the same at both ends, a drain alone is not, and the
+number never goes backwards. `t-epoll-socket-edge` was written, measured to pass
+on the **unfixed** kernel under TCG, and deleted - the two shapes tried and why
+neither could pin it are in `docs/notes/03-filesystem.md` §3.46. Gate: x86_64
+`pass=361 fail=0` (kunit 50), aarch64 `pass=355 fail=0` (kunit 49).
+
 **item 359** (2026-11-27). **An unreadable package database is unknown
 contents, not a broken image - CLOSED.** `cargo xtask run --mode terminal`
 refused the image with `stream did not contain valid UTF-8` reading
