@@ -19481,3 +19481,107 @@ the same pty/mux reproduction - a resize 30 ms into Python's startup - prints
 Gate for the fix: stage 1 **1373 host tests, 0 failed**; x86_64 `pass=356
 fail=0` (kunit 47), aarch64 `pass=350 fail=0` (kunit 46); exit **0**;
 `t-rt-sigaction` PASS on both.
+
+## §6.203 `AT_MINSIGSTKSZ` was pinned through the libc's policy, not the kernel's rule (LANDED 2026-11-27)
+
+**Symptom.** The 2026-11-27 x86_64 gate went red on `t-proc-auxv`:
+
+```
+FAIL:  and a stack of exactly that size is accepted (2048 -> false)
+```
+
+`AT_MINSIGSTKSZ` read `2048` and the claim installed exactly that - and the
+install answered `false`. Nothing in the kernel had changed. The nightly
+toolchain's musl `libc.a` was replaced at `18:30:03`, and that is the whole of
+the delta: the previous gate at `18:27` did not even run this program (zero
+`=== RUN t-proc-auxv` lines in `build/gate-net2.log`, `pass=361 fail=0`), so
+the red was pre-existing in the tree rather than new in the kernel.
+
+**What was measured.** A guest C probe (`build/probe/mss.c`, static musl):
+
+```
+AT_MINSIGSTKSZ = 2048
+sysconf(_SC_MINSIGSTKSZ) = 3072
+raw syscall(SYS_sigaltstack, 2048) = 0
+libc sigaltstack(2048) = -1 errno=12 (ENOMEM)
+```
+
+and a binary search through the raw syscall: **the smallest accepted size is
+2048** (2047 is refused). So the kernel's floor is the number the vector
+advertises - the two agree, which is the property §6.35's neighbour claimed and
+this test exists to check. The refusal was one layer up: **musl's `sigaltstack`
+wrapper** enforces `ss_size >= sysconf(_SC_MINSIGSTKSZ)`, and
+`sysconf(_SC_MINSIGSTKSZ)` is `AT_MINSIGSTKSZ + 1024` - the same relationship
+measured on the host (`auxv 3376`, `sysconf 4400`), where the identical static
+binary also refuses 2048. The disassembly names it: `$0xf9` (249 =
+`_SC_MINSIGSTKSZ`) into `sysconf`, then `cmp %rdx,0x10(%rbx)` against the
+`ss_size` field and `jae` past a `movl $0xc,(%rax)`.
+
+**Why that made the aarch64 half a caveat instead of a claim.** The old comment
+on the x86_64-only `cfg` said aarch64's `ENOMEM` was "either a kernel
+inconsistency worth chasing or the `stack_t` that musl passes there". It was
+neither: it was this wrapper, and aarch64's `sysconf` answers `3072` for the
+same reason the host's answers `4400`. The claim is now made on **both**
+machines through `syscall(SYS_sigaltstack, …)`, and both pass:
+
+```
+ok:    AT_MINSIGSTKSZ is the value this machine stands behind (Some(2048))
+ok:    and a stack of exactly that size is accepted (2048 -> true)
+```
+
+**The rule this is an instance of**, and it is AGENTS §3 rule 2 read from the
+other side: *a claim about the kernel's rule must ask the kernel.* A libc
+wrapper is a legitimate place for policy - musl deliberately gives callers a
+margin over the floor - but a test that calls the wrapper is measuring musl's
+choice and calling it the kernel's. The tell is that the two numbers disagree
+in a *direction*: the wrapper is stricter, so the failure looks like a kernel
+that refuses something it promised. The same shape as §6.104 (a field answered
+from the common case) and §6.92 (a guard written from the source instead of
+measured).
+
+**Counterfactual**, same kernel, only the test binary differs:
+
+| test binary | claim |
+|---|---|
+| before (`SYS_sigaltstack` absent) | `FAIL: … (2048 -> false)` |
+| after | `ok: … (2048 -> true)` |
+
+Both under `md5sum`: `982389aa01930258dc001b353bc639b4` (old) and
+`e4b68d63cbdda65a0b032a43c7dfdd5a` (new), run in the same boot image.
+
+## §6.204 `clippy::large_unopt_stack_frames`: two false positives and one real finding (LANDED 2026-11-27)
+
+The 2026-11-25 nightly (`1.102.0-nightly (6c709eb42 2026-11-25)`) added this
+lint, and the ratchet opened on a table recorded 2026-11-13 - so the gate failed
+on **three** findings in a tree that had not changed:
+
+```
+mpos (x86_64-unknown-none)          clippy::large_unopt_stack_frames is at 2
+mpos (aarch64-unknown-none)         clippy::large_unopt_stack_frames is at 2
+mpos-user-tests (…-musl)            clippy::large_unopt_stack_frames is at 1
+```
+
+**Two of them are wrong about this code, and the reason is worth a reader's
+time.** `Shared::new(table: Table)` (4.5 MB) and `Table::new()` (2.3 MB) both
+take or build a `Table` by value, and clippy is right that a *called* function
+with that signature would blow the stack. Neither is ever called: the only use
+is the `TABLE` static's own initializer (`src/sched/runtime/mod.rs:163`), so the
+work happens at compile time and there is no frame at all. Allowed at the site
+with that reasoning on the line, per AGENTS §5's convention for a lint that is
+wrong about the code.
+
+**The third was real.** `t-fill-ramfs` built a `[u8; 1 MiB]` local - and in a
+test whose subject *is* memory exhaustion, a megabyte of stack frame is the
+first thing it measures rather than a style point. It is a `vec![0u8; CHUNK]`
+now.
+
+**Why the baseline was not lowered instead.** Lowering the table is the
+sanctioned answer for a count that has *grown and been argued*, but these are
+three findings with three different answers: two sites that must not be
+changed, one that must. A table entry of `2` for the kernel arms would record a
+lint that can never legitimately fire again there, which is a ratchet that has
+stopped ratcheting.
+
+Gate after: **Within the ratchet: no lint has appeared and no count has grown.**
+The user-tests arm reads `270/271`, and the improvement line for
+`clippy::while_let_loop` is a separate pre-existing note.
