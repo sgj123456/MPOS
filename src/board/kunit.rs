@@ -44,6 +44,10 @@ pub(crate) const SUITES: &[Suite] = &[
     mpos::vfs::kunit::SUITE,
     mpos::syscall::kunit::SUITE,
     mpos::syscall::kunit::IPC_SUITE,
+    // The network stack's, at the same phase: the read side's arrival number is
+    // the one part of an `EPOLLET` edge that can be checked with no wire and no
+    // clock, and it is the shape a fast transfer broke (`docs/notes/` §3.46).
+    mpos::net::kunit::SUITE,
     // The trap reporter's words: six exception vectors share one door, and the
     // table that names them is pure, so it needs nothing of the machine but the
     // allocator an answer's message uses (`docs/notes/` §6.158).
