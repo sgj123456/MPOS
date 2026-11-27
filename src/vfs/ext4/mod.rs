@@ -481,7 +481,7 @@ impl Core {
     /// last mapping, the number joins the ready set and the next allocator
     /// call frees it.
     ///
-    /// Memory only, for the reason [`crate::vfs::Inode::unpin_mapping`] gives.
+    /// Memory only, for the reason [`crate::vfs::Inode::release_number`] gives.
     fn unpin_number(&self, ino: u32) {
         critical_section::with(|cs| {
             let last = {
@@ -1777,22 +1777,22 @@ impl Inode for Ext4Ino {
 
     /// Keep this number's table entry and blocks until the mapping goes.
     ///
-    /// See [`crate::vfs::Inode::pin_mapping`] for the promise and
+    /// See [`crate::vfs::Inode::hold_number`] for the promise and
     /// [`Core::pinned`] for the bookkeeping. Its whole job here is the count:
     /// `unlink` asks whether anything is still mapping the file, and this is
     /// the answer it gets.
-    fn pin_mapping(&self) {
+    fn hold_number(&self) {
         self.fs.pin_number(self.ino);
     }
 
-    /// Release the count [`Self::pin_mapping`] took, and - if the last name
+    /// Release the count [`Self::hold_number`] took, and - if the last name
     /// went while it was held - mark the number ready to be freed.
     ///
     /// This runs in `Drop`, which may be a process exit inside the task
     /// table's critical section, so it only touches memory: the bits and the
     /// block pointers stay on disk until [`Core::drain_ready`] frees them from
     /// a task-context allocator call.
-    fn unpin_mapping(&self) {
+    fn release_number(&self) {
         self.fs.unpin_number(self.ino);
     }
 
@@ -3170,7 +3170,7 @@ mod tests {
 
         // What `mmap` of this file does: a claim on the number that outlives
         // any one page read.
-        file.pin_mapping();
+        file.hold_number();
         root.unlink("mapped").expect("unlink");
         assert!(
             file.name_is_gone(),
@@ -3197,7 +3197,7 @@ mod tests {
 
         // The mapping going is what puts the number back: the next create
         // after it may take it, and until then nothing else changed.
-        file.unpin_mapping();
+        file.release_number();
         let after = root.create("after", NodeKind::File, None).expect("create");
         assert_eq!(
             after.number(),

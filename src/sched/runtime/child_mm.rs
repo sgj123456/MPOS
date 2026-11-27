@@ -991,14 +991,14 @@ impl FilePages {
     /// that is the only place it is given back - a `fork` shares this whole
     /// `Arc`, so five processes mapping one file still pin once.
     pub fn new(inode: Arc<dyn crate::vfs::Inode>) -> Arc<dyn crate::mm::vma::MappedObject> {
-        inode.pin_mapping();
+        inode.hold_number();
         Arc::new(FilePages { inode })
     }
 }
 
 impl Drop for FilePages {
     fn drop(&mut self) {
-        self.inode.unpin_mapping();
+        self.inode.release_number();
     }
 }
 
