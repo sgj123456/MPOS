@@ -128,3 +128,7 @@ path = "src/bin/t-leader-exit.rs"
 [[bin]]
 name = "t-poll-idle"
 path = "src/bin/t-poll-idle.rs"
+
+[[bin]]
+name = "t-epoll-thread-wake"
+path = "src/bin/t-epoll-thread-wake.rs"
