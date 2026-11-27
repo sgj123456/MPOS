@@ -4808,18 +4808,22 @@ been reused in this mount.
 
 **Pins** (host tests, in `vfs::ext4::tests`, where the fixture's `MemDev` can be driven):
 
-- `an_unlinked_file_keeps_its_bytes_while_the_number_is_its_own` - read after `unlink` still answers
-  the bytes, so `unlink` did not take the mapping away;
+- `an_unlinked_file_keeps_its_bytes_while_a_description_holds_it` - read after `unlink` still answers
+  the bytes through a description, so `unlink` did not take the mapping away (renamed 2026-11-28: a
+  *bare* handle holds nothing, so under the corrected rule it is a released inode - item 365);
 - `a_recycled_inode_number_refuses_the_old_handle` - the same number is handed to a new `create`,
   the old handle's `read_at` answers `ESTALE`, its infallible getters answer zero, and the new handle
   is unaffected.
 
 Both would be green-on-red without the change: with `free_inode`'s immediate release the second test
-reads the new file's bytes through the old handle (that is the defect, reproduced).
+reads the new file's bytes through the old handle (that is the defect, reproduced). Since 2026-11-28
+the second test's counterfactual has two independent halves, and they are pinned separately: removing
+`File::new`'s `hold_number` hands the number to the next `create` while the description still writes
+it (`docs/ROADMAP.md` item 365), and removing `free_inode`'s record write leaves the released inode
+claiming its blocks (item 366).
 
 **Guest pins restored**: `t-maps` regained "a mapping of an unlinked file is listed", "and its name
 carries the suffix Linux prints" and "and the descriptor's own path says so too"; the host reference
-passes on Linux 7.2.11, and both arms of the gate are green.
 passes on Linux 7.2.11, and both arms of the gate are green.
 
 ## §6.73 A userland fault's report names the program, as Linux's does — MEASUREMENT + FIX

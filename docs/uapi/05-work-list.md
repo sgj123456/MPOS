@@ -8905,10 +8905,17 @@ so `name_is_gone()` is true without taking an open description's block pointers 
 `name_is_gone()` also answers true when the generation has moved on, which is what made the earlier
 `t-maps` claim race with allocation order.
 
-**Pins**: `vfs::ext4::tests::an_unlinked_file_keeps_its_bytes_while_the_number_is_its_own` and
+**Pins**: `vfs::ext4::tests::an_unlinked_file_keeps_its_bytes_while_a_description_holds_it` and
 `a_recycled_inode_number_refuses_the_old_handle` (host), plus `t-maps`'s three restored guest claims
 ("a mapping of an unlinked file is listed", "…suffix Linux prints", "…descriptor's own path says so
 too"). Host lib 726. Gates: x86_64 `pass=252`, aarch64 `pass=251`.
+
+**The open-descriptor half closed 2026-11-28** (`docs/ROADMAP.md` item 365): an incarnation stops a
+stale handle from *lying*, but it did not stop the number being handed out while a description held
+it, which is what made a write after a `rename` answer `ESTALE`. `File::new` now holds the number and
+its `Drop` releases it - Linux's orphan list, which is what the "Named remainder" above asked for.
+The test named above was renamed to say `a_description_holds_it` because a **bare** inode handle is a
+host-test shape with no Linux analogue and, under the correct rule, is a released inode.
 
 **Not used**: the on-disk `i_generation` at offset 100 - it is ext4's checksum/rename cookie and says
 nothing about reuses within this mount.
