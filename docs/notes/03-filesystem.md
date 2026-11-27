@@ -3647,3 +3647,89 @@ what a *process exit* does to another process's `poll`, which needs two real
 processes - so the pin forks. Both children are deliberately **not** reaped
 before their claim is made, so "closed at exit" and "closed at reap" cannot be
 confused; the reaping is a separate later claim.
+
+## §3.48 An open description did not hold its number, so a write after `rename` was `ESTALE` (item 365)
+
+`cargo r` in a fresh `cargo new hello` failed:
+
+```text
+error: failed to write file /root/hello/target/debug/incremental/hello-1rvtu4ewy68z4/
+s-hojxrxsw0s-0mon9dc-working/dep-graph.part.bin: Stale file handle (os error 116)
+```
+
+`ESTALE` is `errno` 116, and this driver has exactly one producer of it:
+`Ext4Ino::data()` refuses a handle whose `(ino, generation)` no longer names the
+live incarnation. `generation` moves in exactly one place - `Core::alloc_inode`
+via `bump_generation` - so an `ESTALE` on a write **necessarily** means the
+number was freed and handed out again between the `open` and the write.
+
+That is a shape Linux does not have, and the reason is the orphan list. When a
+file's last name goes, `ext4_unlink` does not free the inode if `i_count > 0`: it
+puts the inode on the superblock's orphan list, `ext4_orphan_add`, and
+`ext4_free_inode` waits for the last open description to close. Measured on this
+host, real ext4 (`build/scratch/orphan2/p.c`): a victim `ino=4855984`, opened,
+then `unlink`ed, was **not** handed out through 5000 subsequent `create`s, and the
+descriptor still read its 4 bytes and wrote 10 more with `errno=0`.
+
+This driver had the machinery and only half of it wired. `pin_number`/
+`unpin_number` counted holders, `mark_orphaned` noted a number whose last name
+went while it was still held, `drain_ready` freed it from a task-context
+allocator call - and the **only** caller of `pin_number` was `mmap`
+(`Ext4Ino::pin_mapping`, now `hold_number`), through `FilePages`. An open
+descriptor held nothing. `docs/uapi/05-work-list.md` item 185 admitted the gap in
+as many words: "An ext4 orphan list keeps the number from being recycled while a
+description is open ... mpos never built the open-descriptor half".
+
+The gap is reachable through `rename`, because `renameat2` is a copy and a delete
+here, not an atomic primitive: `claim_name!` in `src/syscall/linux/fs/file.rs`
+`unlink`s the destination and re-`create`s it, and the file body is copied in
+64 KiB chunks. Cargo's incremental writer does exactly that -
+`dep-graph.part.bin` written, renamed over `dep-graph.bin`, the next part file
+written in the same directory - so the number it had just released came straight
+back, and the next write through the descriptor it still held was `ESTALE`.
+
+### The fix
+
+A description is the unit `i_count` counts, so the claim belongs on `File`:
+`File::new` calls `inode.hold_number()`, and a new `impl Drop for File` calls
+`release_number()`. That is `dup`/`fork`-correct without extra work, because a
+duplicated descriptor shares the whole `Arc<File>` - five descriptors on one file
+hold the number once, and a second `open` of the same file is a second
+description, which holds it twice. `pin_number`/`unpin_number` were already a
+**counter**, so the first of two holders releasing does not unpin the second.
+
+`rmdir` was fixed to match `unlink`: it freed the child unconditionally, and a
+directory can be held too (`open(O_DIRECTORY)`, a working directory).
+
+`link` had to learn the other half. A number whose last name went while a
+description held it is in `orphaned`; giving it a name back has to cancel that
+(`unnote_orphaned`, Linux's `ext4_orphan_del` in `ext4_link`), or the last
+holder's `Drop` frees an inode a directory entry still names, and the next
+`create` hands the number to a second file while the entry keeps pointing at the
+first. This case was reachable before through `mmap`; making descriptors hold
+numbers widened it to `linkat(AT_EMPTY_PATH)`, which is how `apk` links in a file
+it wrote through `O_TMPFILE` (`t-link`'s subject).
+
+### Pins, each with its counterfactual
+
+Three host tests in `src/vfs/ext4/mod.rs`, each measured red on the unfixed code:
+
+- `an_open_descriptor_keeps_its_number_out_of_the_allocator` - with `File::new`'s
+  `hold_number()` removed, the first of eight `create`s answers the held number
+  (`left: 11, right: 11`).
+- `an_unlinked_file_keeps_its_bytes_while_a_description_holds_it` - the file is
+  readable **and writable** through a description after its name went.
+- `a_relinked_number_is_not_freed_when_its_holder_goes` - with
+  `unnote_orphaned` removed, a live name's number is handed to a second file
+  (`left: 11, right: 11`).
+
+Two existing tests changed rather than being worked around, and the reason is
+worth recording: `a_recycled_inode_number_refuses_the_old_handle` and
+`an_unlinked_file_keeps_its_bytes_while_the_number_is_its_own` both asserted that
+a **bare** `Arc<dyn Inode>` keeps reading its bytes after `unlink`. A bare handle
+is a host-test shape with no Linux analogue - nothing counts it - so under the
+correct rule it is a freed inode and reads 0. The first test's real subject is
+the generation gate (nothing holds the number, so it is recycled at once, which
+is why it is now documented as the gate's test); the second was renamed to
+`..._while_a_description_holds_it` and holds a real description, which is the
+contract that matters.
