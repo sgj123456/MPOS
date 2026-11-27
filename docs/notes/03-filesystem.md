@@ -3538,3 +3538,112 @@ Restored, all three are `OK` and the boot's own line moves from `42 passed, 8
 failed` to `45 passed, 5 failed` (the five are the probe machine's absent
 devices, not this change). The gate's own run: x86_64 `mpos-kunit 50 passed, 0
 failed`, aarch64 `49 passed, 0 failed` - three more than the 47/46 before it.
+
+## §3.47 A descriptor table was closed at the reap, not at the exit, so a zombie held a pipe open (item 361)
+
+`cargo new hello` created its project and then never returned. The parent `cargo`
+sat in
+
+```text
+poll([{fd=4, events=POLLIN}, {fd=6, events=POLLIN}], 2, -1)
+```
+
+with a timeout of `0xffffffffffffffff` - no deadline, so only the pipes could end
+it - while the `rustfmt` child it had spawned was already a **zombie**
+(`state=Z`). The zombie's `fd 1` and `fd 2` still pointed at `pipe:[542]` and
+`pipe:[543]`, which are the two pipes cargo was waiting to see close: `writers`
+never reached zero, `poll_hup()` stayed false, and the wait had no reason to end.
+`Ctrl+C` reached the parent (it was not frozen - it was parked correctly), which
+is what said the fault was the *condition*, not the park.
+
+Linux closes a process's descriptors in `do_exit` -> `exit_files`, which is
+**before** the task becomes a zombie; the reap only frees the slot and the exit
+status. So "the pipe's write end is gone" is true the moment the last thread
+leaves, and a reader waiting for `POLLHUP` must be told then. This kernel did it
+in `Table::release_exited`, gated on
+
+```text
+if Arc::strong_count(&task.fds) == 1 {
+```
+
+**The gate asked the wrong question.** `Arc<FdTable>` is cloned for *reading* as
+well as for *owning*: `current_fds()` clones the table to look one descriptor up,
+and `fds_of` and `pidfd_fd_table` hand one out for `kcmp` and `pidfd_getfd`. Such
+a clone says nothing about who owns the table, so a table with **no task naming
+it** can be over-counted indefinitely. And because `released = true` is set
+unconditionally just above the gate, there was no second attempt: one failed test
+leaked the table for the rest of the boot.
+
+**The instrument that named it.** A `heartbeat` build printing the release
+candidates' counts caught the exact shape:
+
+```text
+gone slot 12 exe=/usr/bin/rustfmt released=false retired=false fds=3 strong=2 sharers=0
+```
+
+`sharers=0` - no live task named the table - while `strong=2` refused it. The
+extra `Arc` was made **before** `exit()` was entered (an `exitentry` print at the
+top of `exit()` already read `strong=2`), which ruled out the exit path itself and
+pointed at a stack local that lives across a park.
+
+**Two shapes put the count above one, both deterministic** and both pinned by
+`t-exit-files`:
+
+* **A thread group.** `clone(CLONE_FILES)` - what every libc's `pthread_create`
+  asks for - makes two tasks name one table (`Arc::clone` in `spawn_copy` and in
+  the thread shape of `spawn`). Both are marked exited by the same `exit_group`
+  and both `Arc`s are task slots, so the count is two with **no** task naming it.
+  This is the shape a threaded program produces every time it ends.
+* **A clone that never unwinds.** `epoll_wait` binds `current_fds()` to a local
+  that lives across its park; a task killed by a fatal signal while parked leaves
+  through `die_of_fatal_signal`'s `-> !` path, so the frame is abandoned and the
+  `Arc`'s destructor never runs. The table is over-counted for the rest of the
+  boot. A `SIGALRM` from the task's own `alarm(2)` is the simplest way to die
+  inside that park.
+
+**The fix** asks the question that was meant: does any **live** task still name
+this table? A pre-pass over the due slots **counts** the *running* tasks whose
+`Arc::as_ptr` matches (`!cand.exited` - a member already on its way out is not a
+user, and of a `CLONE_FILES` group the last one out is the one that closes the
+table; counting the others would make every member skip). The gate is then
+
+```text
+let last_user = share_count == 0
+    && Arc::as_ptr(&task.fds) != Arc::as_ptr(&crate::vfs::file::kernel_fds());
+```
+
+**It is a counter and not a bitmask, and the first draft was a bitmask.**
+`MAX_TASKS` is 256 (`src/sched/runtime/task.rs:43`), so a `u64` word per slot
+(`mask |= 1u64 << other`) wraps at slot 64 and makes two different tables look
+like one - the exact class of aliasing this whole change exists to end. The
+counter is also what the lint wanted: the bitmask's `let mut mask = 0u64;` in a
+loop had opened `clippy::slow_vector_initialization`'s neighbour, and the `Vec`
+initialised through `alloc::vec![0; n]` is the shape that does not.
+
+Linux asks this of `files->count`, which only a `task_struct` holds, and its
+`atomic_dec_and_test` is true for the last one; this is that count. The kernel's
+own table is refused **by name** now rather than by count - every kernel task
+starts on it, and emptying it would close the console out from under all the
+others. That refusal used to fall out of the static's own reference happening to
+keep the `Arc` count above one, which is a rule enforced by accident.
+
+**Machine counterfactual, decisive.** The same installed image, the same program
+(`build/probe/share/t-exit-files`, statically linked against musl), two kernels
+differing only in this gate:
+
+| | unfixed | fixed |
+|---|---|---|
+| `a thread group's exit closes the descriptors it held` | **FAIL** | ok |
+| `a task killed inside a park still closes its descriptors` | **FAIL** | ok |
+| verdict | `FAILED` | `PASS` |
+
+and the original report, `cargo new hello`, returns.
+
+**Why the pin is a `t-*` program and not a host test.** The `Table` and the
+runtime modules are `#[cfg(target_os = "none")]` only; a `#[cfg(test)]` module
+there would never run (the trap `xtask`'s dead-host-test check exists to catch),
+and the host has no fd-table release path to construct one on. The claim is about
+what a *process exit* does to another process's `poll`, which needs two real
+processes - so the pin forks. Both children are deliberately **not** reaped
+before their claim is made, so "closed at exit" and "closed at reap" cannot be
+confused; the reaping is a separate later claim.
