@@ -64,6 +64,7 @@ impl InodeData {
         atime: 0,
         mtime: 0,
         ctime: 0,
+        dtime: 0,
         generation: 0,
     };
 }
@@ -100,6 +101,14 @@ pub(crate) struct InodeData {
     pub(crate) atime: u32,
     pub(crate) ctime: u32,
     pub(crate) mtime: u32,
+    /// `i_dtime`, the word at 20: when the inode was released. Linux's
+    /// `ext4_free_inode` stamps it as it zeroes the record, and `e2fsck` reads
+    /// it to tell a freed inode from one that was never used. It is a field of
+    /// this struct rather than a word `parse` skips because `store` rewrites
+    /// all 112 parsed bytes on every metadata edit - a word the struct does not
+    /// carry is one every write *erases*, which is why live inodes answered
+    /// `dtime 0` before it was here.
+    pub(crate) dtime: u32,
     /// `i_generation`, the word at 100: a cookie tying a directory block's
     /// metadata checksum (and any rename racing an open) to the inode's
     /// history. Carried and written back so a metadata edit neither zeroes
@@ -150,6 +159,7 @@ impl InodeData {
             atime: le32(bytes, 8),
             ctime: le32(bytes, 12),
             mtime: le32(bytes, 16),
+            dtime: le32(bytes, 20),
             generation: le32(bytes, 100),
         }
     }
@@ -182,6 +192,7 @@ impl InodeData {
         set32(bytes, 8, self.atime);
         set32(bytes, 12, self.ctime);
         set32(bytes, 16, self.mtime);
+        set32(bytes, 20, self.dtime);
         set32(bytes, 100, self.generation);
         for (i, value) in self.block.iter().enumerate() {
             set32(bytes, 40 + 4 * i, *value);

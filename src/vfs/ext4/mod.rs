@@ -3138,13 +3138,19 @@ mod tests {
         let freed = old.number();
         assert!(old.name_is_gone().eq(&false), "it has a name at first");
 
-        // The name goes, and with it the table entry; the file's bytes stay
-        // readable through the handle that still holds it.
+        // The name goes, and with it the table entry. Nothing holds the
+        // number, so the record is released rather than kept for a reader:
+        // its size and its block pointers are zeroed by `free_inode`, which
+        // is what stops a filesystem check finding two inodes claiming one
+        // block (`docs/notes/` §3.48).
         root.unlink("bins").expect("unlink");
         assert!(old.name_is_gone(), "the last name is gone");
         let mut buf = [0u8; 7];
-        assert_eq!(old.read_at(0, &mut buf).expect("read"), 7);
-        assert_eq!(&buf, b"first i");
+        assert_eq!(
+            old.read_at(0, &mut buf).expect("read"),
+            0,
+            "a released record holds no bytes"
+        );
 
         // The same number comes back for a different file.
         let new = root.create("bins", NodeKind::File, None).expect("create");
@@ -5625,5 +5631,82 @@ mod tests {
             reused,
             "the number did not come back once the last descriptor went"
         );
+    }
+
+    /// A released inode record stops claiming the blocks it held, which is
+    /// what keeps a filesystem check from finding two inodes on one block.
+    ///
+    /// `free_inode` used to free the blocks and clear the bitmap bit and write
+    /// nothing, so the record still carried its size, its link count and its
+    /// block pointers. Nothing could reach it - the number was free - but
+    /// `e2fsck` walks the *inode table*, not the reachable tree, so it found
+    /// the dead record and the block's new owner both naming the block. The
+    /// guest image measured 26 such inodes in two groups, and the check exited
+    /// 12 with `Filesystem state: not clean with errors`
+    /// (`build/e2fsck-full.log`).
+    ///
+    /// The shape written is Linux's, measured on real ext4 with `debugfs stat`
+    /// before and after `unlink` (`build/scratch/freeino`): size, link count,
+    /// block count and the whole block array go to zero, `i_dtime` is stamped
+    /// with the release, and the mode, owner, flags and the three live
+    /// timestamps stay - a check names the record by them.
+    #[test]
+    fn a_released_inode_stops_claiming_its_blocks() {
+        let dev = Arc::new(format());
+        let fs = Arc::new(mounted(dev.clone()));
+        let root = fs.root();
+
+        let file = root.create("doomed", NodeKind::File, None).expect("create");
+        file.write_at(0, &[0x5A; 4096]).expect("write");
+        // The cache is write-back, so the raw words below only name what the
+        // write produced once it has reached the device.
+        fs.flush_all();
+        let ino = file.number() as u32;
+        let mode_before = inode_word(&dev, ino, 0);
+        let atime_before = inode_word(&dev, ino, 8);
+
+        // It has real blocks before the name goes, so the claim below is about
+        // something that was there.
+        assert_ne!(inode_word(&dev, ino, 4), 0, "a written file has a size");
+        assert_ne!(inode_word(&dev, ino, 28), 0, "and it holds blocks");
+        assert_ne!(inode_word(&dev, ino, 40), 0, "named by its block array");
+
+        root.unlink("doomed").expect("unlink");
+        fs.flush_all();
+
+        // The record no longer claims anything.
+        assert_eq!(inode_word(&dev, ino, 4), 0, "i_size is cleared");
+        assert_eq!(inode_word(&dev, ino, 28), 0, "i_blocks is cleared");
+        assert_eq!(
+            inode_word(&dev, ino, 26) & 0xFFFF,
+            0,
+            "i_links_count is cleared"
+        );
+        for entry in 0..15 {
+            assert_eq!(
+                inode_word(&dev, ino, 40 + entry * 4),
+                0,
+                "block pointer still claims a block"
+            );
+        }
+
+        // And the release is dated, which is the word that separates "nobody
+        // owns this" from "a record that still claims its blocks".
+        assert_ne!(inode_word(&dev, ino, 20), 0, "i_dtime says when it went");
+
+        // What a check reads it by is kept: the mode and the timestamps.
+        assert_eq!(
+            inode_word(&dev, ino, 0) & 0xFFFF,
+            mode_before & 0xFFFF,
+            "the mode stays, so the record is still nameable"
+        );
+        assert_eq!(inode_word(&dev, ino, 8), atime_before, "atime stays");
+
+        // The number is free, so the next create may take it - and when it
+        // does, the record is a fresh one rather than the dead shape above.
+        let again = root.create("again", NodeKind::File, None).expect("create");
+        again.write_at(0, b"live").expect("write");
+        fs.flush_all();
+        assert_eq!(inode_word(&dev, again.number() as u32, 4), 4, "a live size");
     }
 }

@@ -1,3 +1,26 @@
+**item 366** (2026-11-28). **A released inode left its record claiming its
+blocks, so a filesystem check found duplicate blocks - FIXED, pinned.** The same
+guest image failed `e2fsck -fn` with exit **12** and 26 inodes sharing blocks in
+two groups; the legible pair was live `/root/hello` (1416) and a dead twin (1495)
+both naming block 97638, which `icheck` and a `dd` of the block showed to be
+hello's own valid directory content. The twin's record still read `Size 4096,
+Links: 2, EXTENTS (0):97638, dtime 0`. `free_inode` freed the blocks and cleared
+the bitmap bit and wrote **nothing**, so the record went on claiming blocks the
+allocator was free to hand out again - and a check walks the inode *table*, not
+the reachable tree. Linux's `ext4_free_inode` writes the record; measured on real
+ext4 here (`build/scratch/freeino`, `debugfs stat` and a raw `dd` of the 128-byte
+record before and after `unlink`, inode 4855994): `i_size`, `i_links_count`,
+`i_blocks` and the extent tree go to zero, `i_dtime` is stamped, and mode, owner,
+flags, `atime` and `mtime` are **kept** - not a memset, because a check names the
+record by them. `free_inode` now writes that shape and `write_inode` re-runs
+`inode_csum`; `i_dtime` also became an `InodeData` field rather than a word the
+parser skipped, because `store` rewrites all 112 parsed bytes on every edit, so a
+field the struct does not carry is one every write *erases* - which is why live
+inodes answered `dtime 0` as well. Pin:
+`a_released_inode_stops_claiming_its_blocks`, reading the raw on-disk words;
+counterfactual, with the write removed, `i_size` is still 4096.
+`docs/notes/03-filesystem.md` §3.49.
+
 **item 365** (2026-11-28). **An open description did not hold its number, so a
 write after a `rename` was `ESTALE` - FIXED, pinned.** `cargo r` in a fresh
 `cargo new hello` failed with `failed to write file .../dep-graph.part.bin:
