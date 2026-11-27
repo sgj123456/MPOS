@@ -47,8 +47,30 @@ instance's list was already right), with
 **both** counterfactuals run: `eventfd` answering `None` fails exactly the two
 eventfd tests, and folding the pipe's two counters into one fails exactly the
 `k.c` claim - the one a single count cannot serve.
-`docs/notes/03-filesystem.md` §3.44, which also names the gap: `pty` and `tty`
-still compare scans because nobody has measured a terminal's arrival rule.
+`docs/notes/03-filesystem.md` §3.44.
+
+The gap §3.44 named is closed (§3.44a): a terminal's arrival rule was measured on
+Linux 7.3.6 (`build/scratch/pty/y.c`, after three harnesses whose own bugs had
+produced plausible wrong tables), and `pty`/`tty` answer `poll_arrivals` now. The
+rule is one table, and two of its rows are the opposite of a pipe's: a pty's
+write side fires on **this end's own write** and on **the peer's read**, not on a
+full → not-full dip, and the discipline's **echo** is the master's read-side
+arrival but *not* the slave's write-side one - the terminal talking is not the
+program talking. The slave's read side counts "readable content grew" (raw: each
+byte; canonical: each completed line, even beside an unread one; an `EOF`, which
+adds no byte anywhere), which is why it is a counter on `LineDiscipline` rather
+than a length compared against a stored one. The four counters live in one
+`TtyArrivals` block shared by the pair through `Arc`, because every one of them
+moves on the *other* end's action. Two pins - one per end, one per direction -
+with four counterfactuals (peer-read bump, echo guard, per-line vs per-byte,
+the `EOF` bump), each failing exactly its own claim. `TO_MASTER_MAX` remains a
+named divergence (mpos 64 KiB, host measured 20480, slave's capacity unstable).
+**And the machine counterfactual, because a host pin cannot make this one**:
+the installed image was booted twice, once with both `poll_arrivals` arms back
+at `None`, and a probe on the serial console read one byte per wake so later
+keystrokes landed on a still-non-empty queue. Pre-fix it woke **once** (`a`) and
+never again - `b`, `c` and `q` were invisible, which is the editor freeze in
+miniature; post-fix it woke **four** times, in order.
 
 **item 357** (2026-11-26). **`hx` quits and the shell burns a core - `poll`
 floored every wait at one tick - FIXED, pinned.** `apk add helix`, `hx`, `:q`:
