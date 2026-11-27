@@ -379,17 +379,38 @@ impl Core {
     }
 
     /// Release an inode whose last name is gone: its data blocks first, then
-    /// its bitmap bit. Each block puts its own count back as it goes, so
-    /// only the inode is counted here.
-    /// Release an inode whose last name is gone: its data blocks first, then
-    /// its bitmap bit. Each block puts its own count back as it goes, so
-    /// only the inode is counted here.
+    /// its record, then its bitmap bit. Each block puts its own count back as
+    /// it goes, so only the inode is counted here.
+    ///
+    /// The record has to be **written**, not merely stopped being mentioned.
+    /// Freeing a block tells the allocator it may hand the block out again; it
+    /// says nothing to the inode record, which still carries `i_size`, the link
+    /// count and every block pointer it had while alive. So the next owner
+    /// legitimately claims the block while a record nothing can reach claims it
+    /// too - and `e2fsck` walks the inode *table*, not the reachable tree, so it
+    /// reports two inodes sharing a block. Measured on real ext4
+    /// (`build/scratch/freeino`, inode 4855994): Linux's `ext4_free_inode` sets
+    /// `i_size`, `i_links_count` and `i_blocks` to zero, zeroes the extent tree,
+    /// stamps `i_dtime`, and **keeps** mode, owner, flags and the timestamps -
+    /// a check still names the record by them, so this is not a memset.
+    /// (`docs/notes/` §3.49)
     pub(crate) fn free_inode(&self, ino: u32) {
         if !self.inode_is_live(ino) {
             return;
         }
 
-        self.free_blocks_of(&self.read_inode(ino));
+        let mut data = self.read_inode(ino);
+        self.free_blocks_of(&data);
+        // What a released inode says about itself: no size, no links, no
+        // blocks and no pointer to one. Everything a checker uses to *name*
+        // the record (mode, owner, flags, times) is left as it was.
+        data.size = 0;
+        data.links = 0;
+        data.blocks = 0;
+        data.block = [0; 15];
+        data.dtime = now();
+        self.write_inode(ino, &data);
+
         let g = (ino - 1) / self.sb.inodes_per_group;
         let index = (ino - 1) % self.sb.inodes_per_group;
         let group = self.group(g);

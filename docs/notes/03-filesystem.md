@@ -3733,3 +3733,47 @@ the generation gate (nothing holds the number, so it is recycled at once, which
 is why it is now documented as the gate's test); the second was renamed to
 `..._while_a_description_holds_it` and holds a real description, which is the
 contract that matters.
+
+## §3.49 A released inode left its record claiming its blocks, so e2fsck found duplicate blocks (item 366)
+
+The same guest image failed a filesystem check: `e2fsck -fn` exit **12**,
+`Filesystem state: not clean with errors`, **26 inodes sharing blocks** in two
+groups (`build/e2fsck-full.log`). Group B is the legible one: live `/root/hello`
+(inode 1416) and a dead twin (1495) both named block 97638; `icheck` showed the
+block belongs to 1416, and `dd` of it showed a valid directory block - hello's
+own content. The twin's record said `Type: directory, Size 4096, Links: 2,
+EXTENTS (0):97638, dtime 0`.
+
+The cause is `free_inode`, which freed the blocks, cleared the bitmap bit and
+wrote **nothing**. Freeing a block tells the allocator it may hand it out again;
+it does not tell the inode record, which still carried `i_size`, `i_links_count`
+and every block pointer. So the next owner legitimately claimed the block while a
+record nothing could reach still claimed it too, and a check walks the **inode
+table**, not the reachable tree.
+
+Linux's `ext4_free_inode` writes the record, measured here on real ext4
+(`build/scratch/freeino`, `debugfs stat` plus a raw 128-byte read via `dd` before
+and after `unlink`, inode 4855994): `i_size` 5000 -> 0, `i_links_count` 1 -> 0,
+`i_blocks` 10 -> 0, the extent tree zeroed (`eh_entries` -> 0), `i_dtime` stamped
+with the release; mode (`0x81a4`), uid/gid, flags and `atime`/`mtime` **kept**.
+It is not a memset - a check still names the record by its mode and times.
+
+`free_inode` now writes that shape: `size`, `links`, `blocks` and all fifteen
+`block[]` words zeroed, `dtime = now()`, the rest preserved, and `write_inode`
+re-runs `inode_csum` over the changed bytes. `i_dtime` also became a field of
+`InodeData` rather than a word the parser skipped: `store` rewrites all 112
+parsed bytes on every metadata edit, so a field the struct does not carry is one
+every write **erases** - which is why live inodes answered `dtime 0` too, one of
+e2fsck's other complaints.
+
+Pin: `a_released_inode_stops_claiming_its_blocks`, which reads the raw on-disk
+words through `inode_word` and asserts size/blocks/links/block-array all zero,
+`dtime` non-zero, and mode/atime unchanged. Counterfactual: with the write
+removed, `i_size` is still 4096.
+
+### The two defects were independent
+
+Worth stating because the symptoms arrived together: the duplicate blocks were
+**not** the `ESTALE` cause. Blocks were legitimately reallocated (the stale record
+was unreachable), and `ESTALE` came from the generation gate alone. Each was
+measured and fixed on its own.

@@ -276,6 +276,11 @@ impl Core {
             atime: now(),
             ctime: now(),
             mtime: now(),
+            // A live inode has no deletion time. `store` writes this word on
+            // every metadata edit, so leaving it at a recycled block's value
+            // would stamp a brand-new file as already released - which is one
+            // of `e2fsck`'s complaints (`docs/notes/` §3.49).
+            dtime: 0,
         };
         if extent {
             let mut root = [0u8; EXTENT_ROOT_BYTES];
