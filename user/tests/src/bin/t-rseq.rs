@@ -83,6 +83,14 @@ fn unregister(area: usize, len: usize, sig: u32) -> Result<isize, i32> {
 // The block is a real one: the signature word sits four bytes before the abort
 // label, exactly where Linux reads it. Intel syntax, because that is the
 // assembler syntax this crate's assembly is written in.
+//
+// **The descriptor is an argument, not a label.** It used to be a `.data`
+// symbol this blob named with `lea rax, [rip + rseq_descriptor]`, which made the
+// test's coverage of the alignment rule a property of wherever the linker
+// happened to put that symbol: green for months because it landed on a 32-byte
+// boundary, red the day the 2026-11-27 toolchain moved it to `0x46d350`
+// (`% 32 == 16`). A probe whose subject is an address must choose the address
+// (`docs/notes/` §6.35a).
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     r#"
@@ -90,7 +98,7 @@ std::arch::global_asm!(
     .globl rseq_arm_and_spin
     .hidden rseq_arm_and_spin
 rseq_arm_and_spin:
-    lea rax, [rip + rseq_descriptor]
+    mov rax, rsi
     lea rcx, [rip + rseq_span_start]
     mov [rax + 8], rcx
     lea rcx, [rip + rseq_span_commit]
@@ -113,10 +121,6 @@ rseq_span_commit:
 rseq_span_abort:
     mov eax, 7
     ret
-    .data
-    .align 8
-rseq_descriptor:
-    .zero 32
 "#
 );
 
@@ -127,8 +131,6 @@ std::arch::global_asm!(
     .globl rseq_arm_and_spin
     .hidden rseq_arm_and_spin
 rseq_arm_and_spin:
-    adrp x1, rseq_descriptor
-    add x1, x1, :lo12:rseq_descriptor
     adrp x3, rseq_span_start
     add x3, x3, :lo12:rseq_span_start
     str x3, [x1, #8]
@@ -152,21 +154,22 @@ rseq_span_commit:
 rseq_span_abort:
     mov w0, #7
     ret
-    .data
-    .align 8
-rseq_descriptor:
-    .word 0
-    .word 0
-    .quad 0
-    .quad 0
-    .quad 0
 "#
 );
 
 unsafe extern "C" {
-    /// Arm the section and spin through it; 0 on a commit, 7 on an abort.
-    fn rseq_arm_and_spin(area: *mut Area) -> i32;
+    /// Arm the section through `cs` and spin through it; 0 on a commit, 7 on an
+    /// abort. `cs` is a `struct rseq_cs` the caller owns, so the probe chooses
+    /// its alignment rather than inheriting the linker's.
+    fn rseq_arm_and_spin(area: *mut Area, cs: *mut u8) -> i32;
 }
+
+/// The descriptor the probe arms, 64-byte aligned so both halves of it - the
+/// aligned one and the deliberately-offset one - fit inside it.
+#[repr(C, align(64))]
+struct Cs([u8; 64]);
+
+static mut CS: Cs = Cs([0; 64]);
 
 /// Run the armed-section probe in a child, and report how it died.
 ///
@@ -174,14 +177,21 @@ unsafe extern "C" {
 /// probe runs against a real one. On Linux the child either commits (no tick
 /// landed inside the span) or aborts and exits 7; on this kernel a tick inside
 /// the span is spent, and a second one ends the child with `SIGSEGV`.
-fn armed_child() -> (bool, Option<i32>, Option<i32>) {
+///
+/// `cs_offset` places the `struct rseq_cs` inside a 64-byte aligned buffer, so
+/// the caller decides the descriptor's alignment instead of inheriting whatever
+/// the linker chose. Linux honours the descriptor at any offset (measured,
+/// `build/probe/rq2.c`); a kernel that only reads an aligned one silently treats
+/// every other offset as "outside the span" (`docs/notes/` §6.35a).
+fn armed_child(cs_offset: usize) -> (bool, Option<i32>, Option<i32>) {
     let area = area_of(unsafe { &*core::ptr::addr_of!(AREA) });
     let _ = unregister(area, 32, RSEQ_SIG);
     assert_eq!(register(area), Ok(0), "the parent's registration");
+    let cs = unsafe { core::ptr::addr_of_mut!(CS).cast::<u8>().add(cs_offset) };
 
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        let code = unsafe { rseq_arm_and_spin(core::ptr::addr_of_mut!(AREA)) };
+        let code = unsafe { rseq_arm_and_spin(core::ptr::addr_of_mut!(AREA), cs) };
         unsafe { libc::_exit(code) };
     }
     let mut status = 0;
@@ -211,10 +221,11 @@ fn armed_child() -> (bool, Option<i32>, Option<i32>) {
 /// nothing is recorded as retired, and the parent's `wait` never returns. So the
 /// fork is followed by a **bounded** poll rather than a blocking wait: a
 /// counterfactual run must fail a claim, not hang the lane (`docs/notes/` §6.77f).
-fn armed_child_with_parked_thread() -> (bool, Option<i32>) {
+fn armed_child_with_parked_thread(cs_offset: usize) -> (bool, Option<i32>) {
     let area = area_of(unsafe { &*core::ptr::addr_of!(AREA) });
     let _ = unregister(area, 32, RSEQ_SIG);
     assert_eq!(register(area), Ok(0), "the parent's registration");
+    let cs = unsafe { core::ptr::addr_of_mut!(CS).cast::<u8>().add(cs_offset) };
 
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -247,7 +258,7 @@ fn armed_child_with_parked_thread() -> (bool, Option<i32>) {
             )
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let code = unsafe { rseq_arm_and_spin(core::ptr::addr_of_mut!(AREA)) };
+        let code = unsafe { rseq_arm_and_spin(core::ptr::addr_of_mut!(AREA), cs) };
         unsafe { libc::_exit(code) };
     }
 
@@ -389,17 +400,31 @@ fn main() {
         matches!(joined, Ok(true)),
     );
 
-    // The armed-section promise.
-    let (signaled, signal, code) = armed_child();
-    if host_run() {
-        println!(
-            "note: the host rewinds a preempted section itself (signaled={signaled}, signal={signal:?}, exit={code:?})"
-        );
-    } else {
-        r.check(
+    // The armed-section promise, at both descriptor alignments. Linux asks
+    // nothing of the alignment (`build/probe/rq2.c`: offsets 0, 8, 16 and 24 of
+    // a 64-byte buffer are all honoured), so the claim is made twice - once at
+    // offset 0 and once at 16 - because a kernel that reads only an aligned
+    // descriptor looks exactly like one that reads none, and this test spent
+    // months green on the accident of a linker-placed 32-byte boundary
+    // (`docs/notes/` §6.35a).
+    for (offset, label) in [
+        (
+            0usize,
             "a tick inside an armed section ends it: the task dies of SIGSEGV, never resuming mid-span",
-            signaled && signal == Some(libc::SIGSEGV),
-        );
+        ),
+        (
+            16usize,
+            "and the descriptor's alignment is not part of the rule: an offset of 16 behaves the same",
+        ),
+    ] {
+        let (signaled, signal, code) = armed_child(offset);
+        if host_run() {
+            println!(
+                "note: the host rewinds a preempted section itself (offset={offset}, signaled={signaled}, signal={signal:?}, exit={code:?})"
+            );
+        } else {
+            r.check(label, signaled && signal == Some(libc::SIGSEGV));
+        }
     }
 
     // And the same death with a sibling parked: a fault is a *process*'s death
@@ -407,7 +432,10 @@ fn main() {
     // doors apart - `exit(-11)` sends the same `SIGSEGV` - so the claim is about
     // the group being reaped at all (`docs/notes/` §6.77f).
     if !host_run() {
-        let (reaped, faulted) = armed_child_with_parked_thread();
+        // Offset 0: this claim is about the *group* being taken, not about
+        // alignment - the alignment rule has its own claim above, and a claim
+        // that fails for two reasons names neither (`docs/notes/` §6.35a).
+        let (reaped, faulted) = armed_child_with_parked_thread(0);
         r.check(
             "a tick inside an armed section reaps the whole process, parked sibling and all",
             reaped && faulted == Some(libc::SIGSEGV),

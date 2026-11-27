@@ -344,7 +344,18 @@ pub(crate) fn tick(ip: usize) -> Tick {
     }
     let cs = cs as usize;
     let mut descriptor = [0u8; CS_LEN];
-    if cs.is_multiple_of(CS_LEN) && crate::sched::read_user(cs, &mut descriptor) {
+    // **No alignment is asked of the descriptor.** Linux reads whatever
+    // pointer `rseq_cs` names, and a kernel that demanded one would ignore the
+    // span of every caller whose linker happened to place the descriptor
+    // elsewhere - the one failure a restartable sequence cannot detect, since
+    // it looks exactly like "the span ran unbroken". Measured on Linux 7.3.6
+    // (`build/probe/rq2.c`): descriptors at offsets 0, 8, 16 and 24 of a
+    // 64-byte buffer are all honoured. This gate used to require
+    // `cs.is_multiple_of(CS_LEN)`, and the 2026-11-27 toolchain's linker put
+    // `t-rseq`'s descriptor at `0x46d350` (`% 32 == 16`) - which turned that
+    // into a real, silent miss on a machine where it had only ever been green
+    // by the accident of a 32-byte-aligned `.data` (`docs/notes/` §6.35a).
+    if crate::sched::read_user(cs, &mut descriptor) {
         let start = u64::from_ne_bytes(descriptor[OFF_CS_START_IP..][..8].try_into().unwrap());
         let span = u64::from_ne_bytes(descriptor[OFF_CS_POST_COMMIT..][..8].try_into().unwrap());
         let here = ip as u64;
