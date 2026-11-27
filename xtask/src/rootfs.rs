@@ -107,7 +107,7 @@ pub fn build_rootfs(build_dir: &Path, profile: &str, arch: Arch) -> Result<()> {
     // the full install — the direction that costs one rebuild and cannot be
     // wrong about what the image holds.
     let previous = read_stamp(build_dir, arch);
-    let full_install = needs_full_install(build_dir, arch)?;
+    let mut full_install = needs_full_install(build_dir, arch)?;
     println!(
         "{}",
         match (full_install, &previous) {
@@ -184,6 +184,21 @@ pub fn build_rootfs(build_dir: &Path, profile: &str, arch: Arch) -> Result<()> {
             .arg(mount_dir.join("boot")),
         "mount the ESP",
     )?;
+
+    // A tree whose apk database is not text cannot be diffed, and the only
+    // honest reading of "what does this image already hold" is then "unknown".
+    // That upgrades this build to the full path rather than failing: the
+    // caller may have run nothing but `cargo xtask run`, whose only wish was to
+    // refresh a boot file, and meeting it with an error naming a database it
+    // never touched is a wall where a rebuild was the answer. Measured on the
+    // machine after `e2fsck -fy` left this file full of machine code
+    // (`docs/notes/03-filesystem.md` §3.44).
+    if !full_install && installed_names_in(&mount_dir)?.is_none() {
+        println!(
+            "rootfs: the image's package database is unreadable; laying the base system again"
+        );
+        full_install = true;
+    }
 
     if full_install {
         install_base(build_dir, &mount_dir, &config, &root_dev, arch)?;
@@ -797,6 +812,24 @@ fn set_password(mount_dir: &Path, name: &str, password: &str) -> Result<()> {
 /// The password is not set here: [`set_password`] does that on both build paths,
 /// so changing it does not need the packages reinstalled. `-D` is what keeps
 /// `adduser` from assigning one of its own.
+/// Whether `name` already has a line in the tree's `/etc/passwd`.
+///
+/// The question `create_user` asks before it runs `adduser`, because that
+/// program treats an existing account as an error (`user 'mpos' in use`) while
+/// the build's own intent - "this image has this account" - is already met.
+/// Read from the file rather than asked of the tree, so it works on both
+/// machines: the second cannot `chroot` into the image at all.
+fn account_exists(mount_dir: &Path, name: &str) -> Result<bool> {
+    let passwd = match fs::read_to_string(mount_dir.join("etc/passwd")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("Failed to read the tree's /etc/passwd"),
+    };
+    Ok(passwd
+        .lines()
+        .any(|line| line.split(':').next() == Some(name)))
+}
+
 fn create_user(mount_dir: &Path, user: &UserConfig) -> Result<()> {
     if user.name.is_empty() {
         return Ok(());
@@ -813,14 +846,27 @@ fn create_user(mount_dir: &Path, user: &UserConfig) -> Result<()> {
     // existing group and re-adding a membership that is there are both fine,
     // so `addgroup`'s failures say a warning rather than stopping the build;
     // the `-D` user add is the one step that must succeed.
-    let status = Command::new("chroot")
-        .arg(mount_dir)
-        .args(["/usr/sbin/adduser", "-D", "-s", &user.shell])
-        .arg(&user.name)
-        .status()
-        .context("Failed to run adduser in the image")?;
-    if !status.success() {
-        anyhow::bail!("adduser could not create {}", user.name);
+    // The account may already be there, and that is not a failure: a build on
+    // an image that has one is the ordinary incremental shape, and a *full*
+    // install over an existing tree reaches here with the last build's account
+    // still in `/etc/passwd` - `adduser` then answers `user 'mpos' in use` and
+    // fails, which is a wall where nothing was wrong
+    // (`docs/notes/03-filesystem.md` §3.44). Asked before the call so the
+    // build says what it did rather than swallowing every other failure of
+    // `adduser` with it.
+    let already = account_exists(mount_dir, &user.name)?;
+    if already {
+        println!("rootfs: account {} already exists; keeping it", user.name);
+    } else {
+        let status = Command::new("chroot")
+            .arg(mount_dir)
+            .args(["/usr/sbin/adduser", "-D", "-s", &user.shell])
+            .arg(&user.name)
+            .status()
+            .context("Failed to run adduser in the image")?;
+        if !status.success() {
+            anyhow::bail!("adduser could not create {}", user.name);
+        }
     }
 
     for group in &user.groups {
@@ -1438,15 +1484,43 @@ pub(crate) fn parse_installed_db(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Reads the mounted tree's apk database. A missing file is an empty answer,
-/// not an error: a tree with no db is one nothing was ever installed into,
-/// which is exactly what the add side of a diff needs to hear.
-pub(crate) fn installed_names_in(mount_dir: &Path) -> Result<Vec<String>> {
+/// Reads the mounted tree's apk database - or answers `None` when the file is
+/// there but is not the text apk writes.
+///
+/// The three answers are Linux's own distinction between a thing that is not
+/// there, a thing that is, and a thing that is broken:
+///
+/// * **missing** is an empty list: a tree with no db is one nothing was ever
+///   installed into, which is exactly what the add side of a diff needs to hear;
+/// * **present and parseable** is what it says it holds;
+/// * **present and not text** is `None` - not an error, because the caller can
+///   do something honest with it. A `/lib/apk/db/installed` full of bytes is a
+///   tree whose contents nobody can enumerate, and the only safe reading of
+///   "what does this image already have" is "unknown" - which is the reason to
+///   lay it fresh (see [`needs_full_install`]).
+///
+/// That third arm is measured on the machine rather than imagined: this file
+/// has come back full of machine code from a filesystem that `e2fsck` repaired
+/// after a crash, and an unprivileged `cargo xtask run` that only wanted to
+/// copy boot files met `stream did not contain valid UTF-8` with nothing saying
+/// what to do about it (`docs/notes/03-filesystem.md` §3.44).
+pub(crate) fn installed_names_in(mount_dir: &Path) -> Result<Option<Vec<String>>> {
     let path = mount_dir.join("lib/apk/db/installed");
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(parse_installed_db(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+    match fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Vec::new())),
         Err(e) => Err(e).with_context(|| format!("Failed to read {}", path.display())),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Ok(Some(parse_installed_db(&text))),
+            Err(_) => {
+                println!(
+                    "rootfs: {} is not the text apk writes ({} bytes); the tree's \
+                     contents cannot be enumerated, so it has to be laid fresh",
+                    path.display(),
+                    fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                );
+                Ok(None)
+            }
+        },
     }
 }
 
@@ -1477,7 +1551,19 @@ pub(crate) fn apply_package_delta(
     previous: &StampRecord,
 ) -> Result<()> {
     let want = config.installed_names();
-    let present = installed_names_in(mount_dir)?;
+    // A database nobody can read means the diff has no "present" side to work
+    // from. The caller reaches this only on the incremental path, and the
+    // honest answer there is to refuse rather than to guess: treating every
+    // wanted name as absent re-installs the world, which is a full build with
+    // extra steps, and treating every name as present leaves a tree whose
+    // packages nobody can name.
+    let Some(present) = installed_names_in(mount_dir)? else {
+        anyhow::bail!(
+            "the image's apk database is not readable text, so what it already holds \
+             cannot be worked out; lay it fresh with `cargo xtask all --arch {} --force-full`",
+            arch.name()
+        );
+    };
     let to_add: Vec<String> = want
         .iter()
         .filter(|name| !present.contains(name))
@@ -1772,6 +1858,24 @@ fn install_base(
     // retry with the refresh, which is what a changed or expired index needs.
     // A full install always lands on `--initdb` — the tree's apk db starts
     // empty here whatever the cache holds.
+    //
+    // `--initdb` is apk's word for "make me a new database", not "ignore the
+    // one that is there": given a `/lib/apk/db/installed` that is not the text
+    // it wrote, apk fails to open its own database and refuses the install
+    // (`ERROR: Unable to read database: v2 database format error`), retries
+    // and all. A base install's whole premise is the tree starts empty, so the
+    // old records go before apk is asked for anything - which is also the only
+    // thing that helps a tree whose database was corrupted under it
+    // (`docs/notes/03-filesystem.md` §3.44).
+    let apk_db = mount_dir.join("lib/apk/db");
+    if apk_db.exists() {
+        println!(
+            "rootfs: clearing {} for a fresh apk database",
+            apk_db.display()
+        );
+        fs::remove_dir_all(&apk_db)
+            .with_context(|| format!("Failed to clear {}", apk_db.display()))?;
+    }
     let cache = apk_cache_dir(build_dir, arch);
     let mut base_flags: Vec<&str> = vec!["--arch", arch.name(), "--initdb"];
     base_flags.extend_from_slice(no_scripts);

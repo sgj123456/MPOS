@@ -3239,3 +3239,54 @@ asked of a real Linux the way `etfd/` asks an eventfd. They are the two nodes a
 is coded - and it is a gap, not a stub: the old comparison is Linux's answer for
 every node whose condition genuinely dips.
 
+
+## §3.45 An unreadable package database is unknown contents, not a broken image (item 359)
+
+`cargo xtask run --mode terminal` refused to boot with
+
+```
+Failed to read build/.../lib/apk/db/installed
+stream did not contain valid UTF-8
+```
+
+while `cargo xtask rootfs` alone succeeded on the same tree. The difference is
+the *path*, not the image: a plain `rootfs` formats the partition and installs
+from scratch, so it never reads the database it is about to replace; `run`
+takes the incremental path, which reads the installed set to compute a
+difference, and there the read is fatal.
+
+The database really was corrupt - `od -c` showed x86_64 machine code where
+`P:` package records belong, left by an earlier `e2fsck -fy` that "repaired" a
+directory into sharing a block with a file. So the reader was right to fail.
+What was wrong is what the failure *meant*: "I cannot read the installed set"
+is not "this image is unusable", it is "the contents are unknown", and unknown
+contents can be served by a full install. Two different facts, one error.
+
+`installed_names_in` answers `Result<Option<Vec<String>>>` now, so they are two
+values: `Ok(None)` is an unreadable database, `Err` is a real I/O fault.
+`apply_package_delta` bails with the `--force-full` hint, and `build_rootfs`
+upgrades to a full install on its own rather than making a user discover a flag
+they cannot know about.
+
+Two neighbours, found by reading the code the failure pointed at:
+`install_base` clears `lib/apk/db` before `apk`, because `--initdb` does not
+ignore a corrupt database it is pointed at - it fails on the file it was told
+to create; and `create_user` asks `account_exists`, which reads `/etc/passwd`,
+instead of chrooting into the guest to ask, which also means a cross-arch
+install no longer needs the guest's userland to answer a question about a file.
+
+**Machine measurement.** `cargo xtask rootfs --force-full` on the image that
+failed: `OK: 653.6 MiB in 356 packages`, exit 0, and then `e2fsck -fn` over
+partition 2 reports **zero** errors (before it, the same check aborted at pass 2
+with `目录 inode 8973，块 #1，偏移量 120：目录已损坏` -
+`/usr/share/helix/runtime/themes`, an `apk add helix` directory whose second
+block held a zero-length `rec_len` header where `starlight.toml`'s neighbour
+should be). The full install rebuilt the whole tree, so the older damage went
+with it; that the damage came from the earlier hand-run `e2fsck -fy` rather than
+from this kernel's writer is what the zero-error recheck after a clean install
+says.
+
+And the original report, re-run: `cargo xtask run --mode terminal` boots to
+`mpos login:`. Pinned by the xtask unit tests (`cargo test -p mpos-xtask`: 163
+pass), which assert the `Ok(None)`/`Err` split and that a full install clears
+the database first.

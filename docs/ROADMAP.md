@@ -1,3 +1,21 @@
+**item 359** (2026-11-27). **An unreadable package database is unknown
+contents, not a broken image - CLOSED.** `cargo xtask run --mode terminal`
+refused the image with `stream did not contain valid UTF-8` reading
+`lib/apk/db/installed`, while `cargo xtask rootfs` alone succeeded: the
+incremental path reads the installed set to compute a difference, the plain
+path never reads what it is about to replace. The database was genuinely corrupt
+(machine code where `P:` records belong, from an earlier hand-run `e2fsck -fy`
+that made a directory share a block), so the reader was right - but "I cannot
+read the set" is not "the image is unusable". `installed_names_in` answers
+`Result<Option<Vec<String>>>` so the two are different values, `build_rootfs`
+upgrades to a full install on its own, `install_base` clears `lib/apk/db` first
+(`--initdb` does not ignore a corrupt database), and `create_user` reads
+`/etc/passwd` instead of chrooting. Measured on the image that failed:
+`--force-full` installs 356 packages, exit 0, `e2fsck -fn` then reports zero
+errors (before it, pass 2 aborted on `/usr/share/helix/runtime/themes`), and
+`cargo xtask run --mode terminal` boots to `mpos login:`. 163 `mpos-xtask` tests
+pass. `docs/notes/03-filesystem.md` §3.45.
+
 **item 358** (2026-11-26). **`EPOLLET` is an arrival per direction - one count
 faked edges on the other side - FIXED, pinned.** With item 357's fix the shell
 stays responsive, but `hx`'s runtime still does not finish shutting down: a
