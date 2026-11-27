@@ -1,3 +1,28 @@
+**item 365** (2026-11-28). **An open description did not hold its number, so a
+write after a `rename` was `ESTALE` - FIXED, pinned.** `cargo r` in a fresh
+`cargo new hello` failed with `failed to write file .../dep-graph.part.bin:
+Stale file handle (os error 116)`. `ESTALE` has exactly one producer here
+(`Ext4Ino::data()`'s incarnation gate) and `generation` moves in exactly one place
+(`alloc_inode`), so the number had been freed and re-handed between the open and
+the write. Linux forbids that: an inode whose last name went with `i_count > 0`
+joins the orphan list and is freed when the last description closes - measured on
+this host's real ext4, an unlinked file's number was not handed out through 5000
+`create`s and its descriptor still read and wrote (`build/scratch/orphan2/p.c`).
+This driver had the machinery (`pin_number`/`mark_orphaned`/`drain_ready`) and
+only the `mmap` half wired; `docs/uapi/05-work-list.md` item 185 admitted the
+open-descriptor half was missing. Reachable through `rename`, which is a copy and
+a delete here (`claim_name!` unlinks the destination and re-creates it), and
+cargo's incremental writer does exactly that. A description is what `i_count`
+counts, so the claim moved onto `File`: `File::new` calls `hold_number()`, a new
+`Drop` calls `release_number()`, and `dup`/`fork` are correct for free because
+they share the whole `Arc<File>`. `rmdir` now holds like `unlink`; `link` cancels
+the wait (`unnote_orphaned`, Linux's `ext4_orphan_del` in `ext4_link`), without
+which a re-linked number is freed under a live name - a case `mmap` could already
+reach and `linkat(AT_EMPTY_PATH)` now can too. Three host pins, each measured red
+on the unfixed code; two existing tests were corrected because they asserted that
+a **bare** inode handle keeps reading after `unlink`, a host-test shape with no
+Linux analogue. `docs/notes/03-filesystem.md` §3.48.
+
 **item 364** (2026-11-27). **The second machine's user programs had quietly
 become `ET_DYN`, so a gate reddened on two tests that were right - a build
 flag the config said was the target's default was the toolchain's choice.**

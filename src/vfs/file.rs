@@ -268,9 +268,44 @@ pub struct File {
 /// number this mount table ever issues, so it is a safe "nobody said".
 const DEV_UNSET: u64 = u64::MAX;
 
+impl Drop for File {
+    /// Give the number back when the last description of this file goes.
+    ///
+    /// This is the other half of the claim [`File::new`] takes, and the reason
+    /// it lives on `Drop` rather than on a `close` door: a description has as
+    /// many descriptors as `dup` and `fork` care to make, and none of them is
+    /// the owner - `i_count` reaches zero when the *last* reference goes,
+    /// whatever released it. A `close(2)` that released the claim while a
+    /// `dup` still stood would free a number a live descriptor reads, which is
+    /// the very defect the claim exists to prevent.
+    ///
+    /// # This must not block
+    ///
+    /// It can run inside the task table's critical section (a process exit
+    /// dropping its fd table, §6.181), so `release_number` is contracted to
+    /// touch memory only and the block I/O waits for the next task-context
+    /// allocator call - see [`crate::vfs::Inode::release_number`].
+    fn drop(&mut self) {
+        self.inode.release_number();
+    }
+}
+
 impl File {
     /// A fresh description positioned at the start.
     pub fn new(inode: Arc<dyn Inode>) -> File {
+        // Linux's orphan list, seen from the descriptor's side: while any
+        // description of this inode is open, `unlink` may take the name but
+        // not the number, so a caller that keeps writing through a descriptor
+        // whose name went - which is what a compiler's incremental writer and
+        // every `rename`-into-place do - still writes its own file. Without
+        // this the number goes back to the allocator at `unlink`, the next
+        // `create` takes it, the incarnation moves, and the next `write` on
+        // the still-open descriptor answers `ESTALE` (`docs/notes/` §3.48).
+        //
+        // A node that does not recycle numbers answers the trait's empty
+        // default here and in `Drop`, so the flag is what keeps the pairing
+        // exact rather than the two calls being assumed to meet.
+        inode.hold_number();
         File {
             inode,
             pos: AtomicU64::new(0),

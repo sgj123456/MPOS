@@ -541,11 +541,25 @@ impl Core {
         critical_section::with(|cs| self.pinned.borrow(cs).borrow().contains_key(&ino))
     }
 
-    /// Note that `ino` has lost its last name while it is still pinned, so the
-    /// free waits for the mapping.
+    /// Note that `ino` has lost its last name while it is still held, so the
+    /// free waits for the last holder.
     fn mark_orphaned(&self, ino: u32) {
         critical_section::with(|cs| {
             self.orphaned.borrow(cs).borrow_mut().insert(ino);
+        });
+    }
+
+    /// The other half: `ino` has a name again, so its holder's release must not
+    /// free it. [`crate::vfs::Inode::link`] calls this, which is Linux's
+    /// `ext4_orphan_del`.
+    ///
+    /// The pair has to be exact or the release frees the wrong thing: a number
+    /// noted here and not un-noted is an inode that stays allocated for ever
+    /// once its last holder goes, and a number freed here while its entry still
+    /// stands is an inode whose blocks are handed out under a live name.
+    fn unnote_orphaned(&self, ino: u32) {
+        critical_section::with(|cs| {
+            self.orphaned.borrow(cs).borrow_mut().remove(&ino);
         });
     }
 
@@ -2275,8 +2289,16 @@ impl Inode for Ext4Ino {
         dir.links -= 1;
         self.fs.write_inode(self.ino, &dir);
         // The child's own two links - its name here and its `.` - went with
-        // it, so nothing is left to decrement.
-        self.fs.free_inode(child);
+        // it, so nothing is left to decrement. The number is held back for the
+        // same reason `unlink` holds a file's: a directory may be open (a
+        // descriptor from `open(O_DIRECTORY)`, or a working directory), and
+        // the next `create` handing the number out would make that reader
+        // answer `ESTALE` for a directory it still names (`docs/notes/` §3.48).
+        if self.fs.is_pinned(child) {
+            self.fs.mark_orphaned(child);
+        } else {
+            self.fs.free_inode(child);
+        }
         Ok(())
     }
 
@@ -2354,6 +2376,18 @@ impl Inode for Ext4Ino {
         self.fs.write_inode(self.ino, &dir);
         data.links += 1;
         self.fs.write_inode(child, &data);
+        // A number that lost its last name while somebody held it is waiting
+        // for its holder to go, so that its blocks can be freed. This call has
+        // just given it a name back, so it must stop waiting: otherwise the
+        // last holder's release would free an inode that is now reachable by
+        // name, and the next `create` would hand its number to a second file
+        // while the directory entry still pointed at the first.
+        //
+        // Linux's orphan list is cleared by exactly this event - `ext4_link`
+        // calls `ext4_orphan_del` - and the case is reachable through
+        // `linkat(AT_EMPTY_PATH)`, which is how a package tool links in a file
+        // it wrote through `O_TMPFILE` (`t-link`'s subject).
+        self.fs.unnote_orphaned(child);
         Ok(())
     }
 
@@ -3087,6 +3121,13 @@ mod tests {
     /// file. Measured shape: `unlink` puts the number straight back into the
     /// bitmap, so the next `create` of the same name gets it
     /// (`docs/notes/` §6.71a).
+    ///
+    /// The handle here is a bare [`Inode`] with nothing holding it - not a
+    /// description. That is a host-test shape with no Linux analogue, and it
+    /// is what makes this the test of the *gate*: nothing keeps the number, so
+    /// `unlink` frees it at once and the next `create` takes it. A description
+    /// would keep it and the recycle would not happen at all, which is the
+    /// other half of the contract and the next test's subject.
     #[test]
     fn a_recycled_inode_number_refuses_the_old_handle() {
         let fs = Arc::new(mounted(Arc::new(format())));
@@ -3123,20 +3164,48 @@ mod tests {
     }
 
     /// The file a descriptor was opened on keeps its bytes after `unlink`,
-    /// even once the number is recycled - the old handle's block pointers are
-    /// its own, and the descriptor still names the current incarnation of its
-    /// number until that number is handed out again.
+    /// because the descriptor is what holds the number out of the allocator -
+    /// Linux's orphan list, and the reason a program can keep writing a file
+    /// whose last name just went.
+    ///
+    /// The holder must be a *description*, not a bare inode handle: `i_count`
+    /// counts open files, so the claim is taken in [`crate::vfs::file::File::new`]
+    /// and given back in its `Drop`. A handle nothing holds is a freed inode,
+    /// and the test above says so.
     #[test]
-    fn an_unlinked_file_keeps_its_bytes_while_the_number_is_its_own() {
+    fn an_unlinked_file_keeps_its_bytes_while_a_description_holds_it() {
         let fs = Arc::new(mounted(Arc::new(format())));
         let root = fs.root();
         let file = root.create("bytes", NodeKind::File, None).expect("create");
         file.write_at(0, b"survives").expect("write");
+
+        // What `open` does: the description claims the number for as long as
+        // it is open, so `unlink` below takes the name and not the blocks.
+        let description = crate::vfs::file::File::new(file.clone());
         root.unlink("bytes").expect("unlink");
 
         let mut buf = [0u8; 8];
-        assert_eq!(file.read_at(0, &mut buf).expect("read"), 8);
+        assert_eq!(description.read(&mut buf).expect("read"), 8);
         assert_eq!(&buf, b"survives");
+
+        // And the bytes are the file's own, not a reread of a record that was
+        // never released: writing through the description after the name went
+        // must land.
+        description.set_pos(8);
+        description.write(b"-still").expect("write after unlink");
+        let mut all = [0u8; 14];
+        assert_eq!(description_read_at(&description, &mut all), 14);
+        assert_eq!(&all, b"survives-still");
+    }
+
+    /// Read a description from the start without disturbing where it is
+    /// positioned, for a test that wants the whole file.
+    fn description_read_at(description: &crate::vfs::file::File, buf: &mut [u8]) -> usize {
+        let saved = description.pos();
+        description.set_pos(0);
+        let n = description.read(buf).expect("read");
+        description.set_pos(saved);
+        n
     }
 
     #[test]
@@ -3291,6 +3360,55 @@ mod tests {
             reused,
             "an unmapped number was not returned to the allocator"
         );
+    }
+
+    /// A number whose last name went while a description held it comes back to
+    /// the namespace when that number is linked again - and its holder's
+    /// release must not then free an inode that a directory entry still names.
+    ///
+    /// This is the pair to the orphan list's first half. `unlink` notes the
+    /// number as waiting for its holder (`mark_orphaned`), and the release
+    /// frees it once the holder goes. A `link` in between gives the number a
+    /// name back, so the wait has to be cancelled - Linux's `ext4_link` calls
+    /// `ext4_orphan_del` for exactly this - or the last holder's `Drop` frees
+    /// an inode the directory still points at, and the next `create` hands the
+    /// number to a second file while the entry keeps naming the first.
+    ///
+    /// Reachable the way a package tool reaches it: `linkat(AT_EMPTY_PATH)` on
+    /// a description whose name went (`t-link`'s subject).
+    #[test]
+    fn a_relinked_number_is_not_freed_when_its_holder_goes() {
+        let fs = Arc::new(mounted(Arc::new(format())));
+        let root = fs.root();
+        let file = root.create("gone", NodeKind::File, None).expect("create");
+        file.write_at(0, b"payload").expect("write");
+        let number = file.number();
+
+        let description = crate::vfs::file::File::new(file.clone());
+        root.unlink("gone").expect("unlink");
+        root.link("back", &file)
+            .expect("link the number to a new name");
+
+        // The holder goes; the name stands, so nothing may be freed.
+        drop(description);
+
+        // The name still resolves to the same file, with its bytes.
+        let found = root.lookup("back").expect("the new name still resolves");
+        assert_eq!(found.number(), number, "the entry names the same inode");
+        let mut buf = [0u8; 7];
+        assert_eq!(found.read_at(0, &mut buf).expect("read"), 7);
+        assert_eq!(&buf, b"payload", "and its bytes are still its own");
+
+        // And the allocator did not hand the number to anybody else.
+        for i in 0..8 {
+            let name = alloc::format!("other-{i}");
+            let made = root.create(&name, NodeKind::File, None).expect("create");
+            assert_ne!(
+                made.number(),
+                number,
+                "a live name's number was handed to a second file"
+            );
+        }
     }
 
     /// Two superblock words say where the format's own bookkeeping starts, and
@@ -5432,5 +5550,80 @@ mod tests {
             .expect("a read, not a panic");
         assert_eq!(n, 1024, "the hole still answers for the whole block");
         assert!(buf.iter().all(|b| *b == 0), "a hole reads as zeros");
+    }
+
+    /// A descriptor that outlives its name keeps writing its own file, which
+    /// is Linux's orphan list and the reason a compiler can write into a
+    /// directory it is also renaming files inside.
+    ///
+    /// The shape is cargo's: an incremental build writes
+    /// `dep-graph.part.bin`, renames it over `dep-graph.bin`, and - in the
+    /// same directory, from the same process - writes the next part file. A
+    /// `rename` here is a copy and a delete (§3.47), so the destination's
+    /// number goes back to the allocator mid-rename and the next `create`
+    /// takes it. With nothing holding the number, the incarnation moves and
+    /// the descriptor that is still writing answers `ESTALE`; the guest
+    /// reported exactly that (`failed to write file .../dep-graph.part.bin:
+    /// Stale file handle (os error 116)`).
+    ///
+    /// The counterfactual is this test against a `File` that takes no claim:
+    /// the `write` below answers `Stale` instead of landing, which is the
+    /// guest's red. Measured on real ext4 first - an open descriptor keeps
+    /// its number out of the allocator through 5000 `create`s, and reads and
+    /// writes through it still answer (`build/scratch/unlinkfd/p.c`).
+    #[test]
+    fn an_open_descriptor_keeps_its_number_out_of_the_allocator() {
+        let fs = Arc::new(mounted(Arc::new(format())));
+        let root = fs.root();
+        let held = root
+            .create("part.bin", NodeKind::File, None)
+            .expect("create");
+        held.write_at(0, b"FIRST").expect("write");
+        let number = held.number();
+
+        // What an open does: the description claims the number for as long as
+        // it is open.
+        let description = crate::vfs::file::File::new(held.clone());
+
+        // The name goes - here by an unlink, which is half of what the
+        // rename-over-a-name does.
+        root.unlink("part.bin").expect("unlink");
+
+        // The allocator must not hand the number out while the description
+        // stands. This is the claim the orphan list makes.
+        let mut others = Vec::new();
+        for i in 0..8 {
+            let name = alloc::format!("churn-{i}");
+            let made = root.create(&name, NodeKind::File, None).expect("create");
+            assert_ne!(
+                made.number(),
+                number,
+                "the allocator handed out a number an open descriptor still writes"
+            );
+            others.push(made);
+        }
+
+        // And the descriptor still writes its own file rather than answering
+        // `ESTALE` about somebody else's.
+        description.set_pos(5);
+        description
+            .write(b"-MORE")
+            .expect("a write through a descriptor whose name went");
+
+        // The claim going is what returns the number, and only then.
+        drop(description);
+        let mut reused = false;
+        for i in 0..8 {
+            let name = alloc::format!("after-{i}");
+            let made = root.create(&name, NodeKind::File, None).expect("create");
+            if made.number() == number {
+                reused = true;
+                break;
+            }
+        }
+        assert!(
+            reused,
+            "the number did not come back once the last descriptor went"
+        );
     }
 }
