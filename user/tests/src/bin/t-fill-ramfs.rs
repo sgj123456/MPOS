@@ -65,7 +65,13 @@ fn main() {
     };
     r.check("the file to fill is created", true);
 
-    let buf = [0u8; CHUNK];
+    // **On the heap, not the stack.** A 1 MiB array as a local is a real
+    // hazard here rather than a style point: a test program's stack is the
+    // kernel's to grow, and asking one frame for a megabyte makes the test's
+    // own memory the first thing it measures. Clippy's
+    // `large_unopt_stack_frames` is right about this one, so the array moves
+    // rather than the lint being silenced (`docs/notes/` §6.204).
+    let buf = vec![0u8; CHUNK];
     let mut written = 0usize;
     let mut refusal: Option<rustix::io::Errno> = None;
     // A short write is a stop too, but it is not the answer this claim is
@@ -77,7 +83,7 @@ fn main() {
     // end on the refusal, and the bound is only so a wrong answer cannot spin
     // here forever.
     for _ in 0..1024 {
-        match write(&fd, &buf) {
+        match write(&fd, &buf[..]) {
             Ok(CHUNK) => written += CHUNK,
             Ok(n) => {
                 short_write = Some(n);
@@ -143,7 +149,7 @@ fn main() {
     );
     r.check(
         "and a full-size write fits again",
-        write(&fd, &buf) == Ok(CHUNK),
+        write(&fd, &buf[..]) == Ok(CHUNK),
     );
 
     drop(fd);

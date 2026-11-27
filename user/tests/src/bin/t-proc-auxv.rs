@@ -279,27 +279,37 @@ fn main() {
                 ss_size: floor,
                 ss_flags: 0,
             };
-            let took = libc::sigaltstack(&ss, core::ptr::null_mut()) == 0;
-            libc::sigaltstack(&off, core::ptr::null_mut());
-            // **Asked on the first machine only, and the second machine is the
-            // reason this is a caveat rather than a claim.** The kernel enforces
-            // one `MINSIGSTKSZ` (2048) on both ports, so installing exactly that
-            // size is accepted on x86_64 - measured. On aarch64 the same call
-            // answers `ENOMEM`, which is either a kernel inconsistency worth
-            // chasing or the `stack_t` that musl passes there carrying its own
-            // size; `t-sigaltstack` passes on both machines but only ever
-            // installs 8192, so it does not reach this boundary either.
-            //
-            // Pinned where it is measured, named where it is not: a claim that
-            // says "accepted on both" while one machine refuses it would be the
-            // kind of test this repository deletes.
-            #[cfg(target_arch = "x86_64")]
+            // **The raw syscall, not `libc::sigaltstack`.** musl's wrapper
+            // refuses a size below `sysconf(_SC_MINSIGSTKSZ)`, which it answers
+            // as `AT_MINSIGSTKSZ + 1024` - so a libc call here would be
+            // measuring the *libc's* policy and calling it the kernel's rule.
+            // Measured on the 2026-11-27 guest (`build/probe/mss.c`): the raw
+            // `sigaltstack(2048)` answers 0 while `libc::sigaltstack(2048)`
+            // answers ENOMEM, with `sysconf` saying 3072; the same static binary
+            // on a Linux 7.3.6 host shows the identical split (3376 vs 2048).
+            // That is why the aarch64 half of this claim used to be written off
+            // as "either a kernel inconsistency worth chasing or the `stack_t`
+            // musl passes there" - it was neither: it was this wrapper, and the
+            // kernel accepts the floor on both ports (`docs/notes/` §6.104).
+            let took = libc::syscall(
+                libc::SYS_sigaltstack,
+                &ss as *const libc::stack_t,
+                core::ptr::null::<libc::stack_t>(),
+            ) == 0;
+            libc::syscall(
+                libc::SYS_sigaltstack,
+                &off as *const libc::stack_t,
+                core::ptr::null::<libc::stack_t>(),
+            );
+            // Both machines now, because the question is the kernel's and the
+            // raw syscall is what asks it. The previous version was pinned on
+            // x86_64 alone, on the reading that aarch64 answered `ENOMEM` - a
+            // reading taken through the libc wrapper, which is exactly the
+            // confound the comment above describes (`docs/notes/` §6.104).
             report.check(
                 &format!("and a stack of exactly that size is accepted ({floor} -> {took})"),
                 took,
             );
-            #[cfg(target_arch = "aarch64")]
-            let _ = took;
         }
     }
     // `AT_HWCAP` on this machine must claim at least FPU and SSE2: the kernel

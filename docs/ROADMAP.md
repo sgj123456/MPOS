@@ -48,6 +48,33 @@ image, same binary, only the embedded kernel differs: before
 tick defers, a second inside the span kills) and the test already asserted it.
 `docs/notes/06-process-management.md` §6.35a.
 
+**item 362** (2026-11-27). **Two pre-existing gate reds that were the
+*instrument's* fault, not the kernel's - both closed.** Neither came from this
+session's changes; both had been latent and the toolchain update is what made
+them visible (proven by stashing every change and re-running: HEAD is red
+identically). (a) `t-proc-auxv`'s `and a stack of exactly that size is accepted`
+read `2048` from `AT_MINSIGSTKSZ`, installed exactly that, and answered `false`.
+The **kernel accepts it** - the raw `syscall(SYS_sigaltstack, 2048)` returns `0`
+and a binary search puts the floor at exactly `2048` (2047 refused) - but
+**musl's `sigaltstack` wrapper** enforces `ss_size >= sysconf(_SC_MINSIGSTKSZ)`,
+and that is `AT_MINSIGSTKSZ + 1024` (guest `3072`, host `4400`; the same static
+binary on real Linux refuses too). The claim was measuring libc policy and
+calling it the kernel's rule, which is the direction that *looks* like a kernel
+refusing its own promise. It now calls the raw syscall, and the `cfg` that
+limited it to x86_64 - whose comment guessed "a kernel inconsistency or the
+`stack_t` musl passes" - is gone, because the real answer was the same on both
+machines. Counterfactual: old binary `FAIL (2048 -> false)`, new binary
+`ok (2048 -> true)`, same boot image. (b) `clippy::large_unopt_stack_frames`
+(three findings) came from the 2026-11-25 nightly against a table recorded
+2026-11-13. Two are wrong about this code - `Shared::new`/`Table::new` take a
+`Table` by value but are only ever const-evaluated in the `TABLE` static's
+initializer, so there is no frame; allowed at the site with that reason on the
+line. The third was real: `t-fill-ramfs` held a `[u8; 1 MiB]` local in a test
+whose subject *is* memory exhaustion, so it is a `vec![0u8; CHUNK]` now. The
+baseline table was deliberately **not** lowered - a `2` there would record a
+lint that can never legitimately fire, which is a ratchet that stopped
+ratcheting. `docs/notes/06-process-management.md` §6.203, §6.204.
+
 **item 361** (2026-11-27). **A descriptor table was closed at the reap, not
 at the exit, so a zombie held a pipe open and `cargo new` never returned - FIXED,
 pinned.** `cargo new hello` created its project and hung; the parent `cargo` sat in
