@@ -1437,6 +1437,35 @@ are not restated in the phase sections above.
         `pass=262 fail=0`, `mpos-kunit 35 passed, 0 failed` on both, `GATE EXIT=0` - and both aarch64
         lanes printed `the one-shot woke idle() off the tick path (0 arm(s) the tick answered first)`,
         so the shipped phase ships confound-free as well as confound-proof.
+  - [x] 13.34 the second machine's user programs were quietly `ET_DYN`, so two claims about an
+        image's own address reddened a gate - the config said "non-PIE" and the toolchain disagreed.
+        **What was seen.** The aarch64 gate went red on `t-aslr`
+        (`a fixed-address image keeps its code address - that is what fixed means`, and its heap
+        anchor) and `t-stat-bounds` (`and both are inside the user half of the address space`),
+        while the x86_64 arm with the same source was green and neither file had been touched
+        (`git diff HEAD -- <file>` empty for both).
+        **The measurement.** `e_type` off the ELF header of every built test binary:
+        `x86_64: ET_DYN=0, ET_EXEC=378` against `aarch64: ET_DYN=377, ET_EXEC=0`. The whole of the
+        second machine's userland had become position-independent, which is a shape this loader
+        refuses before its first instruction - the two tests named above are simply the ones whose
+        subject *is* the image's address, so they were the ones that said so out loud. `t-rseq`
+        reddening on x86_64 the same day (§6.35a) is the same toolchain update, a different edge of
+        it: the nightly's `crt1.o`/`crti.o` were replaced at 18:29-18:30 on 2026-11-27.
+        **The cause was a sentence in `.cargo/config.toml`.** The `[target.aarch64-unknown-linux-musl]`
+        block carried only `crt-static` and `linker=rust-lld`, with a comment saying
+        "`relocation-model=static`/`-no-pie` are left to the target default: `aarch64-unknown-linux-musl`
+        is non-PIE". The first machine's block spells `-no-pie` out explicitly, which is the only
+        reason x86_64 was unaffected. The claim was true of the toolchain that was measured and false
+        of the one that arrived - and a default is not a promise the *target* makes, it is one the
+        toolchain happens to keep.
+        **The fix** is the two flags the x86_64 block already had. Measured after: `x86_64: ET_DYN=0,
+        ET_EXEC=378`, `aarch64: ET_DYN=0, ET_EXEC=377`. Gate: aarch64 `pass=355 fail=0` (kunit 49),
+        the two reds gone with no source change to either test.
+        **The rule.** A per-machine build difference that is *implied* rather than *written* is one
+        the next toolchain gets to change; where the two machines' blocks exist to say what the
+        loader accepts, both say it. The neighbouring trap is AGENTS §5's "a module has a host body
+        and a machine body - both move, or it does not build", read across the build files instead
+        of across `#[cfg]`: one block's explicit flag is not the other block's default.
   - [x] 13.19 `reboot(2)` answers Linux's shape on **both** machines - two mechanisms behind one
         symptom, and the symptom was on every aarch64 boot.
         **What was seen.** `mpos: syscall 142 -> ENOSYS`, once, between the kernel's handoff and the
