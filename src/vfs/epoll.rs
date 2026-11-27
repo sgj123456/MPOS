@@ -40,7 +40,7 @@ use core::cell::RefCell;
 use critical_section::Mutex;
 
 use super::file::{FdTable, File, RawFd};
-use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
+use super::{Arrivals, Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
 // ---------------------------------------------------------------------------
 // The ABI: event bits, operations, and the machine's epoll_event layout
@@ -173,11 +173,17 @@ struct Entry {
     /// bit 1 the write condition. An edge is a bit that was clear and is
     /// now set; see [`Epoll::collect`] for when the record is taken.
     et_last: u8,
-    /// The node's arrival count at the last report, for a node that counts
-    /// its arrivals ([`crate::vfs::Inode::poll_generation`]). An edge is a
-    /// count that moved, which a scan of the level cannot see when the caller
-    /// drained the node in between (`docs/notes/` §8.0.19, item 339).
-    et_gen: u64,
+    /// The node's arrival counts at the last report, for a node that counts
+    /// its arrivals ([`crate::vfs::Inode::poll_arrivals`]). An edge is a count
+    /// that moved, which a scan of the level cannot see when the caller drained
+    /// the node in between (`docs/notes/` §8.0.19, item 339).
+    ///
+    /// Two words because Linux's edge is per direction: a socket's send window
+    /// opening moves the write side alone and must not report a read edge, and
+    /// data arriving moves the read side alone and must not report a write edge
+    /// (`docs/notes/` §3.44). [`Arrivals::UNSEEN`] until the first report, so a
+    /// descriptor that is already ready when it is registered reports once.
+    et_gen: Arrivals,
     /// `EPOLLONESHOT`: reported once, then dark until a MOD re-arms it. The
     /// man page's words - "the user must call epoll_ctl() with
     /// EPOLL_CTL_MOD to rearm" - are what makes this a flag the *entry*
@@ -252,6 +258,11 @@ impl Epoll {
         data: u64,
     ) -> Result<(), isize> {
         use crate::err;
+        // The node a `DEL` takes off the list, captured inside the critical
+        // section and acted on after it: the departing task's registration
+        // lives on the *node*, which the interest list no longer names once
+        // the entry is gone.
+        let mut departed: Option<Arc<dyn Inode>> = None;
 
         // Entries whose number no longer names their description come out
         // first, so every question below - EEXIST, ENOENT, EPERM - is asked
@@ -359,7 +370,7 @@ impl Epoll {
                         // which is epoll(7)'s answer to "is ADD of a ready
                         // fd an event?".
                         et_last: 0,
-                        et_gen: 0,
+                        et_gen: Arrivals::UNSEEN,
                         dead: false,
                     });
                     Ok(())
@@ -382,6 +393,7 @@ impl Epoll {
                     // again, and the edge detector starts over.
                     entry.dead = false;
                     entry.et_last = 0;
+                    entry.et_gen = Arrivals::UNSEEN;
                     Ok(())
                 }
                 EPOLL_CTL_DEL => {
@@ -389,7 +401,12 @@ impl Epoll {
                         .iter()
                         .position(|entry| entry.fd == fd)
                         .ok_or(err::ENOENT)?;
-                    entries.remove(position);
+                    // Handed back so the caller can take the departing task
+                    // off the node's wait list *after* the lock above is
+                    // released - the node is gone from `entries` by then and
+                    // there is no other way to name it.
+                    let gone = entries.remove(position);
+                    departed = Some(gone.file.inode());
                     Ok(())
                 }
                 _ => Err(err::EINVAL),
@@ -407,8 +424,29 @@ impl Epoll {
         // `epoll_ctl(ADD)` of a socket a thread was already waiting on
         // (`docs/notes/` §8.0.19).
         answer?;
-        if op == EPOLL_CTL_ADD {
-            self.join_parked_waiters(caller, fd);
+        match op {
+            EPOLL_CTL_ADD => self.join_parked_waiters(caller, fd),
+            // A descriptor that *leaves* an instance somebody is parked on is
+            // that waiter's business too, and this half was missing: the entry
+            // came out of the interest list while the node's `waiters` kept the
+            // task for ever, so a departed descriptor went on waking a task
+            // that was no longer watching it. The symptom is not a hang but a
+            // wake storm - the parked wait re-scans on every write to a node it
+            // asked to forget - and it is the mirror of `ep_insert`'s rule:
+            // Linux drops the epoll's callback off the file's wait queue in
+            // `ep_remove`/`ep_unregister_pollwait`.
+            //
+            // Reconciled rather than merely unsubscribed, because one node can
+            // be watched through two descriptors (two opens of one pty, say):
+            // dropping the task from the node for one of them would deafen it
+            // for the other. Unsubscribe-then-resubscribe rebuilds exactly the
+            // set the surviving entries name, and both calls are idempotent.
+            EPOLL_CTL_DEL => {
+                if let Some(inode) = departed {
+                    self.reconcile_parked_waiters(&inode);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -470,28 +508,55 @@ impl Epoll {
                 // descriptor that is being waited on.
                 let inode = entry.file.inode();
                 let ready = inode.poll_ready_client(entry.file.ofd());
-                let generation = inode.poll_generation();
-                let bits = report(entry, ready, inode.poll_hup(), inode.poll_err(), generation);
+                let arrivals = inode.poll_arrivals();
+                let bits = report(entry, ready, inode.poll_hup(), inode.poll_err(), arrivals);
                 if bits != 0 && out.len() < capacity {
                     out.push(Reported {
                         events: bits,
                         data: entry.data,
                     });
                     if entry.events & EPOLLET != 0 {
-                        if generation != 0 {
-                            entry.et_gen = generation;
-                        } else {
-                            entry.et_last = ready_bits(ready);
+                        match arrivals {
+                            Some(counts) => entry.et_gen = counts,
+                            None => entry.et_last = ready_bits(ready),
                         }
                     }
                     if entry.events & EPOLLONESHOT != 0 {
                         entry.dead = true;
                     }
-                } else if entry.events & EPOLLET != 0 && bits == 0 && generation == 0 {
+                } else if entry.events & EPOLLET != 0 && bits == 0 && arrivals.is_none() {
                     // No edge *now*, but the condition may have dipped
                     // since the last scan and a dip is what re-arms the
                     // detector: record what is true this instant.
                     entry.et_last = ready_bits(ready);
+                }
+            }
+        });
+    }
+
+    /// Rebuild the parked tasks' registrations from the interest list as it
+    /// stands now - the `EPOLL_CTL_DEL` half of [`Self::join_parked_waiters`].
+    ///
+    /// Each parked task is dropped from every node and then re-registered on
+    /// the entries that survived, which is the only shape that is right when
+    /// one node is watched twice: a plain `poll_unsubscribe` would take the
+    /// task off a node another entry still wants it on.
+    fn reconcile_parked_waiters(&self, departed: &Arc<dyn Inode>) {
+        critical_section::with(|cs| {
+            let waiters = self.waiters.borrow(cs).borrow().clone();
+            let entries = self.state.borrow(cs).borrow();
+            for id in waiters {
+                // The departed node is not in `entries` any more, so it is
+                // named separately. Then every surviving entry puts the task
+                // back, because one node can be watched through two
+                // descriptors and the plain unsubscribe above would deafen it
+                // for the other.
+                departed.poll_unsubscribe(id);
+                for entry in entries.iter() {
+                    entry
+                        .file
+                        .inode()
+                        .poll_subscribe_client(entry.file.ofd(), id);
                 }
             }
         });
@@ -565,7 +630,7 @@ impl Epoll {
                     inode.poll_ready_client(entry.file.ofd()),
                     inode.poll_hup(),
                     inode.poll_err(),
-                    inode.poll_generation(),
+                    inode.poll_arrivals(),
                 ) != 0
             })
         })
@@ -618,7 +683,7 @@ fn ready_bits(ready: Ready) -> u8 {
 /// often the only report there will ever be again - and one waiter reads only
 /// them: udev's `spawn_wait` ends on `EPOLLHUP`, so a pipe whose writer has
 /// exited has to say so in this word rather than by staying readable.
-fn report(entry: &Entry, ready: Ready, hup: bool, err: bool, generation: u64) -> u32 {
+fn report(entry: &Entry, ready: Ready, hup: bool, err: bool, arrivals: Option<Arrivals>) -> u32 {
     if entry.dead {
         return 0;
     }
@@ -637,11 +702,17 @@ fn report(entry: &Entry, ready: Ready, hup: bool, err: bool, generation: u64) ->
         // TLS download, `docs/notes/` §8.0.19, item 339). A node that counts
         // its arrivals is therefore read through that count; one that does
         // not keeps the scan comparison it can afford.
-        if generation != 0 {
-            let moved = generation != entry.et_gen;
+        //
+        // Each direction compares **its own** count. Linux's edge is per
+        // direction and every part of that is measured (`docs/notes` §3.44):
+        // a socket's peer draining its send window moves the write side only
+        // and reports nothing for `EPOLLIN|EPOLLET` (`build/scratch/etfd/l.c`),
+        // and data arriving moves the read side only and reports nothing for
+        // `EPOLLOUT|EPOLLET` (`g.c`).
+        if let Some(counts) = arrivals {
             (
-                wants_read && ready.read && moved,
-                wants_write && ready.write && moved,
+                wants_read && ready.read && counts.read != entry.et_gen.read,
+                wants_write && ready.write && counts.write != entry.et_gen.write,
             )
         } else {
             (
@@ -1261,6 +1332,249 @@ mod tests {
         write_end.write_at(0, b"b").unwrap();
         ep.collect(&table, &mut out);
         assert_eq!(out.len(), 1, "the refill is a new edge");
+    }
+
+    /// An `EPOLLET` edge is an **arrival**, and each direction has its own.
+    ///
+    /// Every claim here is a measurement on Linux 7.3.6
+    /// (`build/scratch/etfd/`), and each one is a case the old shape got
+    /// wrong - first by comparing scans, then by counting both directions in
+    /// one number:
+    ///
+    /// * a write onto an **eventfd whose counter is already non-zero** is an
+    ///   `EPOLLIN` edge, because the condition never dips and a scan
+    ///   comparison therefore sees nothing to report (`a.c`). This is the
+    ///   shape a `tokio` runtime parks in, and the reason `hx` could not be
+    ///   quit;
+    /// * a write onto a **pipe that is already non-empty** is an `EPOLLIN`
+    ///   edge too (`c.c`);
+    /// * a **read from an eventfd** is an `EPOLLOUT` edge every time, not
+    ///   only the read that empties it (`m.c`);
+    /// * a **read from a pipe** is an `EPOLLOUT` edge only when it begins on
+    ///   a *full* pipe (`j.c`);
+    /// * a write onto an eventfd is **not** an `EPOLLOUT` edge (`d.c`) -
+    ///   which one shared counter could not say, since that same write has to
+    ///   move the read count.
+    #[test]
+    fn an_edge_is_an_arrival_per_direction() {
+        // The read side of an eventfd: every write arrives, drained or not.
+        let (table, ep, epfd) = epoll_fd();
+        let fd = crate::vfs::eventfd::EventFd::new(1, 0, true);
+        let efd = watch(&table, fd.clone());
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, efd, EPOLLIN | EPOLLET, 1),
+            Ok(())
+        );
+        let mut out = Vec::with_capacity(4);
+
+        // Nothing written yet: no edge.
+        ep.collect(&table, &mut out);
+        assert!(out.is_empty());
+
+        // A write, then a second write **without draining** - and both are
+        // edges. The second is the one a scan comparison loses.
+        fd.write_at(0, &1u64.to_ne_bytes()).unwrap();
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "the first write is an edge");
+        out.clear();
+
+        ep.collect(&table, &mut out);
+        assert!(out.is_empty(), "a held condition is not an edge");
+
+        fd.write_at(0, &1u64.to_ne_bytes()).unwrap();
+        ep.collect(&table, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "a write onto a non-zero eventfd is still an arrival (etfd/a.c)"
+        );
+    }
+
+    /// The write side of an eventfd, and the contrast with a pipe: a read is
+    /// an arrival on the eventfd every time, and on a pipe only when it began
+    /// full. Both measured (`m.c`, `j.c`).
+    #[test]
+    fn a_write_edge_follows_each_nodes_own_rule() {
+        let (table, ep, epfd) = epoll_fd();
+        let fd = crate::vfs::eventfd::EventFd::with_semaphore(1, 3, true, true);
+        let sfd = watch(&table, fd.clone());
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, sfd, EPOLLOUT | EPOLLET, 1),
+            Ok(())
+        );
+        let mut out = Vec::with_capacity(4);
+        // A fresh eventfd is writable, so ADD of it is already an edge.
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "a writable eventfd reports at the first scan");
+        out.clear();
+
+        // Each semaphore read is a write-side arrival: 3 -> 2, then 2 -> 1.
+        // Linux reports `EPOLLOUT` for both (`etfd/m.c`), where a pipe frees
+        // its writers only on a read that begins full.
+        for _ in 0..2 {
+            let mut buf = [0u8; 8];
+            fd.read_at(0, &mut buf).unwrap();
+            ep.collect(&table, &mut out);
+            assert_eq!(
+                out.len(),
+                1,
+                "every eventfd read is a write-side arrival (etfd/m.c)"
+            );
+            out.clear();
+        }
+    }
+
+    /// A pipe's write side is the half where comparing scans is **right**:
+    /// the condition really does dip, and Linux reports only the
+    /// full -> not-full transition (`etfd/j.c`). A count that moved on every
+    /// read would fabricate an edge here.
+    #[test]
+    fn a_pipes_write_edge_is_the_full_to_not_full_transition() {
+        let (table, ep, epfd) = epoll_fd();
+        let (read_end, write_end) = pipe::pair();
+        let rfd = watch(&table, read_end.clone());
+        let _wfd = watch(&table, write_end.clone());
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, rfd, EPOLLOUT | EPOLLET, 1),
+            Ok(())
+        );
+        let mut out = Vec::with_capacity(4);
+        // An empty pipe has room: the first scan reports.
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1);
+        out.clear();
+
+        // Fill it to the brim, which clears the condition - and that dip is
+        // what arms the detector for the next transition. `write_once` answers
+        // `None` rather than parking once there is no room, which is what
+        // makes this a measurement instead of a wait.
+        let chunk = alloc::vec![0u8; pipe::PIPE_BUF];
+        while matches!(write_end.write_once(&chunk), Ok(Some(_))) {}
+        ep.collect(&table, &mut out);
+        assert!(out.is_empty(), "a full pipe has no room to report");
+
+        // The first read that begins full frees room: an edge.
+        let mut buf = alloc::vec![0u8; pipe::PIPE_BUF];
+        assert!(matches!(read_end.read_once(&mut buf), Ok(Some(n)) if n > 0));
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "full -> not-full is the edge (etfd/j.c)");
+        out.clear();
+
+        // A second read that begins *not* full is not an arrival, though it
+        // frees just as much room.
+        assert!(matches!(read_end.read_once(&mut buf), Ok(Some(n)) if n > 0));
+        ep.collect(&table, &mut out);
+        assert!(
+            out.is_empty(),
+            "a read that begins not-full is not a write edge (etfd/j.c)"
+        );
+
+        // And a **write** is not a write-side arrival at all, even though it
+        // is the read side's edge. This is the claim that separates two
+        // counters from one: a shared count moves here and fabricates an
+        // `EPOLLOUT` the caller never asked for (`etfd/k.c`, `d.c`).
+        write_end.write_once(b"c").unwrap();
+        ep.collect(&table, &mut out);
+        assert!(
+            out.is_empty(),
+            "a write is the read side's edge, not the write side's (etfd/k.c)"
+        );
+    }
+
+    /// The read side of a pipe is the **opposite** rule from its write side,
+    /// and it is the same node: a write onto a pipe that is already non-empty
+    /// is an `EPOLLIN` edge (`etfd/c.c`), where the write side only counts a
+    /// full -> not-full dip. One counter for both directions cannot serve
+    /// both, which is what this pins.
+    #[test]
+    fn a_pipes_read_edge_is_every_write() {
+        let (table, ep, epfd) = epoll_fd();
+        let (read_end, write_end) = pipe::pair();
+        let rfd = watch(&table, read_end.clone());
+        let _wfd = watch(&table, write_end.clone());
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, rfd, EPOLLIN | EPOLLET, 1),
+            Ok(())
+        );
+        let mut out = Vec::with_capacity(4);
+        ep.collect(&table, &mut out);
+        assert!(out.is_empty(), "an empty pipe is not readable");
+
+        write_end.write_once(b"a").unwrap();
+        ep.collect(&table, &mut out);
+        assert_eq!(out.len(), 1, "the first write is an edge");
+        out.clear();
+
+        ep.collect(&table, &mut out);
+        assert!(out.is_empty(), "a held condition is not an edge");
+
+        // Not drained in between: the pipe is still readable, and the write
+        // is still an arrival.
+        write_end.write_once(b"b").unwrap();
+        ep.collect(&table, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "a write onto a non-empty pipe is an arrival (etfd/c.c)"
+        );
+    }
+
+    /// `EPOLL_CTL_DEL` takes the departing task off the **watched node**.
+    ///
+    /// The entry left the interest list and the node's `waiters` kept the task
+    /// for ever, so a descriptor a caller had forgotten went on waking it: not
+    /// a hang, a wake storm. The claim is read off the node, not off the
+    /// instance - the instance's list is the one that was already right.
+    ///
+    /// The second half is why `DEL` *reconciles* instead of unsubscribing: one
+    /// node watched through two descriptors must keep the task for the one that
+    /// stays, and a plain `poll_unsubscribe` would deafen it.
+    #[test]
+    fn a_delete_takes_the_task_off_the_node_it_left() {
+        let (table, ep, epfd) = epoll_fd();
+        let node = crate::vfs::eventfd::EventFd::new(1, 0, true);
+        let first = watch(&table, node.clone());
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, first, EPOLLIN, 0),
+            Ok(())
+        );
+
+        let me = crate::sched::policy::TaskId(7);
+        ep.subscribe_waits(me);
+        assert_eq!(node.waiter_count(), 1, "the park registered the task");
+
+        assert_eq!(ep.ctl(&table, epfd, EPOLL_CTL_DEL, first, 0, 0), Ok(()));
+        assert_eq!(
+            node.waiter_count(),
+            0,
+            "a departed task is off the node it asked to forget"
+        );
+
+        // The same node through two descriptors, both watched: deleting one
+        // must keep the task registered, because the surviving entry still
+        // wants it. This is the case a plain `poll_unsubscribe` breaks.
+        let first = watch(&table, node.clone());
+        let second = watch(&table, node.clone());
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, first, EPOLLIN, 0),
+            Ok(())
+        );
+        assert_eq!(
+            ep.ctl(&table, epfd, EPOLL_CTL_ADD, second, EPOLLIN, 0),
+            Ok(())
+        );
+        ep.subscribe_waits(me);
+        assert_eq!(node.waiter_count(), 1, "registered once, not twice");
+        assert_eq!(ep.ctl(&table, epfd, EPOLL_CTL_DEL, first, 0, 0), Ok(()));
+        assert_eq!(
+            node.waiter_count(),
+            1,
+            "one node watched twice keeps the task when one entry goes"
+        );
+
+        // And the last entry going takes it off for good.
+        assert_eq!(ep.ctl(&table, epfd, EPOLL_CTL_DEL, second, 0, 0), Ok(()));
+        assert_eq!(node.waiter_count(), 0);
     }
 
     /// `EPOLLONESHOT`: reported once, then dark - even though the condition

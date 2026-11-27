@@ -1,3 +1,37 @@
+**item 358** (2026-11-26). **`EPOLLET` is an arrival per direction - one count
+faked edges on the other side - FIXED, pinned.** With item 357's fix the shell
+stays responsive, but `hx`'s runtime still does not finish shutting down: a
+`tokio-rt-worker` sat in `epoll_pwait` with its `parks` counter **frozen** while
+its leader waited on a `futex` word nobody cleared - a self-pipe wake that was
+never delivered. The edge was decided by comparing scans, and §8.0.19's earlier
+fix made it one *count* for both directions, so a node that moved it for the read
+side fabricated an edge on the write side and vice versa. Measured on Linux
+7.3.6 (`build/scratch/etfd/`, twelve programs): `EPOLLET` is **wake-driven** - an
+`eventfd` reports every write while its counter is already non-zero (`a.c`), a
+pipe every write onto a non-empty buffer (`c.c`), a semaphore eventfd
+`EPOLLOUT` on every read 3->2->1->0 (`m.c`) - while the two directions have
+*different* rules on one node: a pipe's write side fires only on
+**full -> not-full** (`j.c`), a socket's sides are independent (`g.c`, `l.c`),
+and a write is never the write side's edge (`d.c`, `k.c`).
+`Inode::poll_generation() -> u64` is now `poll_arrivals() -> Option<Arrivals>`
+with `Arrivals { read, write }` (`UNSEEN` so an already-ready `ADD` reports
+once); each direction compares its own counter, and a node answering `None`
+keeps the old comparison. Counts go where the node wakes its pollers: `eventfd`
+(write/read), `pipe` (every write; a read only from `was_full`), and the socket's
+single pair split into `read_arrival_number`/`write_arrival_number` so
+`can_send` stops moving the read side. Found on the way and fixed: `EPOLL_CTL_DEL`
+never called `poll_unsubscribe`, so a departed task stayed in the node's
+`waiters` for ever - a wake storm, not a hang; it is reconciled now, because one
+node watched through two descriptors would be deafened by a plain unsubscribe.
+Pinned by five host tests in `src/vfs/epoll.rs`, one per measured row plus the
+`DEL` half (whose claim is read off the *node's* waiter count, since the
+instance's list was already right), with
+**both** counterfactuals run: `eventfd` answering `None` fails exactly the two
+eventfd tests, and folding the pipe's two counters into one fails exactly the
+`k.c` claim - the one a single count cannot serve.
+`docs/notes/03-filesystem.md` §3.44, which also names the gap: `pty` and `tty`
+still compare scans because nobody has measured a terminal's arrival rule.
+
 **item 357** (2026-11-26). **`hx` quits and the shell burns a core - `poll`
 floored every wait at one tick - FIXED, pinned.** `apk add helix`, `hx`, `:q`:
 the shell never comes back, `^C`/`^Z` only echo, and the machine stays busy. Four
@@ -480,7 +514,9 @@ never-connected socket answered `EPOLLIN` (Linux answers `EPOLLOUT|EPOLLHUP`,
 caller that drained a socket between scans was never told about the next
 arrival; and an `EPOLL_CTL_ADD` made while another thread was parked never joined
 that wait. All three fixed (`SocketInode::poll_hup`,
-`Epoll`'s parked-waiter join, `Inode::poll_generation`/`Entry::et_gen`), pinned by
+`Epoll`'s parked-waiter join, `Inode::poll_generation`/`Entry::et_gen` - the
+last of which item 358 replaced with `poll_arrivals`/`Arrivals`, one counter per
+direction), pinned by
 `t-connect-ready`'s twenty-two claims. The acceptance now reaches the component
 downloads and stops at a `tokio-rt-worker … segfault at 0 ip 0` - measured
 2026-11-23 as a `rt_sigreturn` whose frame bytes carried `RIP = 0` and a

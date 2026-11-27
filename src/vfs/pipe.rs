@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use critical_section::Mutex;
 use mpos_cred::UCred;
 
-use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
+use super::{Arrivals, Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 use crate::sched::policy::TaskId;
 
 /// Writes up to this many bytes never split across a blocking point, which is
@@ -200,6 +200,25 @@ struct PipeState {
     /// pipe never fills this list.
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     waiting_open: Vec<TaskId>,
+    /// How many times each direction's readiness has **arrived**, for `epoll`'s
+    /// `EPOLLET` - the count a comparison of two scans cannot stand in for when
+    /// the caller drains the node between them (`docs/notes/` §3.44).
+    ///
+    /// A pipe's two sides do not arrive alike, and that is measured on Linux
+    /// 7.3.6 (`build/scratch/etfd/`):
+    ///
+    /// * the **read** side arrives on **every** write, even one that lands
+    ///   beside bytes nobody has taken - `c.c` writes `'b'` with `'a'` still
+    ///   unread and `epoll_wait` reports `EPOLLIN` (`pipe_write` signals the
+    ///   wait queue unconditionally);
+    /// * the **write** side arrives only on a **full -> not-full** transition.
+    ///   `j.c` fills a pipe, reads 4096 (`EPOLLOUT`), reads another 4096
+    ///   (nothing), and has to refill it before a read reports again - which is
+    ///   `pipe_read`'s `was_full` flag. This is the half where comparing scans
+    ///   is *correct*, and it is why the two directions cannot share one count:
+    ///   a single counter would fabricate a write edge on every read.
+    arrivals_read: u64,
+    arrivals_write: u64,
 }
 
 impl PipeState {
@@ -325,6 +344,8 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
         waiting_readers: Vec::new(),
         waiting_writers: Vec::new(),
         waiting_open: Vec::new(),
+        arrivals_read: 0,
+        arrivals_write: 0,
     })));
     // One number for the pipe, not one per end: both ends are the same node.
     let ino = crate::vfs::next_anon_ino();
@@ -376,6 +397,8 @@ impl Channel {
                 waiting_readers: Vec::new(),
                 waiting_writers: Vec::new(),
                 waiting_open: Vec::new(),
+                arrivals_read: 0,
+                arrivals_write: 0,
             }))),
             kind,
             ino,
@@ -629,6 +652,7 @@ impl PipeEnd {
             if st.data.is_empty() {
                 if st.writers == 0 { Some(0) } else { None }
             } else {
+                let was_full = st.data.len() == st.capacity;
                 let mut n = buf.len().min(st.data.len());
                 // Stop the read at the byte the next handover's send ended on,
                 // so those descriptors come back with their own data and the
@@ -641,6 +665,17 @@ impl PipeEnd {
                 }
                 let n = st.data.take(buf, n);
                 st.consumed += n as u64;
+                // The write side's edge, and it is **not** every read: Linux's
+                // `pipe_read` only wakes writers when it began on a *full*
+                // pipe (`build/scratch/etfd/j.c`: 4096 freed from a full pipe
+                // reports `EPOLLOUT`, the next 4096 reports nothing, and the
+                // pipe must be refilled before a read reports again). Counting
+                // every read here would wake a writer on each drain, which is
+                // the false-edge storm the per-direction split exists to
+                // avoid.
+                if was_full {
+                    st.arrivals_write += 1;
+                }
                 Some(n)
             }
         }))
@@ -701,6 +736,9 @@ impl PipeEnd {
             let capacity = st.capacity;
             st.data.put(buf, n, capacity);
             st.written += n as u64;
+            // The read side's edge: every write is one, whether or not the
+            // pipe already held bytes (`build/scratch/etfd/c.c`).
+            st.arrivals_read += 1;
             Ok(Some(n))
         })
     }
@@ -1007,6 +1045,16 @@ impl Inode for PipeEnd {
     /// `pipe_poll`'s two conditions.
     fn poll_err(&self) -> bool {
         critical_section::with(|cs| self.state.borrow(cs).borrow().readers == 0)
+    }
+
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        Some(critical_section::with(|cs| {
+            let st = self.state.borrow(cs).borrow();
+            Arrivals {
+                read: st.arrivals_read,
+                write: st.arrivals_write,
+            }
+        }))
     }
 
     fn poll_subscribe(&self, id: TaskId) {
@@ -1320,6 +1368,20 @@ impl Inode for DuplexEnd {
     /// is not.
     fn seekable(&self) -> bool {
         false
+    }
+
+    /// The two halves keep their own counts - a socketpair is two one-way
+    /// links, so this end's *read* count lives in its read half and its
+    /// *write* count in its write half. Folding them into one number is what
+    /// let a peer draining its send window report an `EPOLLIN` edge that never
+    /// happened (`build/scratch/etfd/l.c`, `docs/notes/` §3.44).
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        let read = self.read.poll_arrivals()?;
+        let write = self.write.poll_arrivals()?;
+        Some(Arrivals {
+            read: read.read,
+            write: write.write,
+        })
     }
 
     fn poll_subscribe(&self, id: TaskId) {

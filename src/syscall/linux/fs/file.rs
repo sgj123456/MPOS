@@ -7459,7 +7459,7 @@ pub fn handle_epoll_ctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
         }
     };
     match instance.ctl(&crate::sched::current_fds(), epfd, op, fd, events, data) {
-        Ok(()) => 0,
+        Ok(_) => 0,
         Err(e) => e,
     }
 }
