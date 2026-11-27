@@ -1,3 +1,34 @@
+**item 361** (2026-11-27). **A descriptor table was closed at the reap, not
+at the exit, so a zombie held a pipe open and `cargo new` never returned - FIXED,
+pinned.** `cargo new hello` created its project and hung; the parent `cargo` sat in
+`poll([{fd=4},{fd=6}], 2, -1)` with no deadline while the `rustfmt` child it had
+spawned was already a zombie (`state=Z`). The zombie's `fd 1`/`fd 2` still pointed
+at the two pipes cargo waited to see close, so `writers` never reached zero,
+`poll_hup()` stayed false, and the wait had no reason to end. Linux closes a
+process's descriptors in `do_exit` -> `exit_files`, **before** the task becomes a
+zombie; this kernel did it in `Table::release_exited`, gated on
+`Arc::strong_count(&task.fds) == 1` - the wrong question, because `Arc<FdTable>` is
+cloned for *reading* too (`current_fds()`, `fds_of`, `pidfd_fd_table`), so a table
+no task named could be over-counted forever; and `released` is set
+unconditionally just above it, so one failed test leaked the table for the rest of
+the boot. The heartbeat named the shape exactly: `gone slot 12 ... fds=3 strong=2
+sharers=0` - two `Arc`s and not one task naming the table, the extra clone made
+**before** `exit()` was entered. The gate now asks whether any **live** task still
+names the table (`share_count == 0`, a pre-pass **counter** over running tasks with
+the same `Arc::as_ptr`, skipping already-exited members so the last one out of a
+`CLONE_FILES` group is the one that closes it - a `u64` bitmask would have been
+the wrong shape, since `MAX_TASKS` is 256 and slots 0 and 64 would alias) and
+refuses the kernel's table **by
+name** rather than by count - Linux asks this of `files->count`, which only a
+`task_struct` holds. Machine counterfactual on one installed image, two kernels
+differing only in this gate: `t-exit-files`'s two claims (`a thread group's exit
+closes the descriptors it held`, `a task killed inside a park still closes its
+descriptors`) are **FAIL/FAIL -> ok/ok**, verdict `FAILED -> PASS`, and `cargo new
+hello` returns. The pin is a `t-*` program because `Table` is
+`target_os = "none"` only; it forks, and both children are deliberately unreaped
+when their claim is made so "closed at exit" and "closed at reap" cannot be
+confused. `docs/notes/03-filesystem.md` §3.47.
+
 **item 360** (2026-11-27). **A saturated ring's occupancy cannot count
 arrivals, so a fast transfer lost its edges - FIXED, pinned.** `rustup default
 stable` with concurrent component downloads moved zero bytes a second while

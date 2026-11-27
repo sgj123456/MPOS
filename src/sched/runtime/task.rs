@@ -863,6 +863,13 @@ pub(crate) struct Shared(UnsafeCell<Table>);
 unsafe impl Send for Shared {}
 
 impl Shared {
+    // Clippy sees a by-value `Table` parameter and warns that the frame is
+    // ~4.5 MB. There is no frame: the only caller is the `TABLE` static's own
+    // initializer (`src/sched/runtime/mod.rs`), so this is const-evaluated at
+    // compile time and never entered at runtime. Allowing it here rather than
+    // lowering the threshold, because the lint is right about every other
+    // caller and wrong about this one (`docs/notes/` §6.204).
+    #[allow(clippy::large_unopt_stack_frames)]
     pub(crate) const fn new(table: Table) -> Shared {
         Shared(UnsafeCell::new(table))
     }
@@ -2166,6 +2173,11 @@ pub(crate) struct Table {
     pub(crate) next_generation: u64,
 }
 impl Table {
+    // Const-evaluated in the `TABLE` static's initializer and nowhere else, so
+    // the ~2.3 MB `Table` this builds is a compile-time constant rather than a
+    // stack frame. Same reasoning as `Shared::new` above; see
+    // `docs/notes/` §6.204.
+    #[allow(clippy::large_unopt_stack_frames)]
     pub(crate) const fn new() -> Table {
         Table {
             tasks: [const { None::<Task> }; MAX_TASKS],
@@ -3114,7 +3126,41 @@ impl Table {
         // loop already holds a mutable borrow of the table.
         let mut clear_tids: alloc::vec::Vec<(Option<TaskId>, usize)> = alloc::vec::Vec::new();
 
+        // Which **tasks** still name each due task's descriptor table. A
+        // `CLONE_FILES` sibling names the same one and must not have it
+        // emptied underneath it, so this is the question the release below
+        // asks - not how many `Arc`s point at the table (see the gate's own
+        // comment for why those are two different numbers). Collected before
+        // the loop below borrows the slots mutably.
+        //
+        // Only a task that is **still running** is a user. A task that has
+        // exited and not yet been released is on its way out too, and of a
+        // `CLONE_FILES` group the last one out is the one that closes the
+        // table: counting the others would make every member skip, and since
+        // `released` is set for each of them in this same pass none would ever
+        // look again.
+        //
+        // A count, not a bitmask: `MAX_TASKS` is 256 and a `u64` mask would
+        // fold slot 64 onto slot 0 - which is the exact shape of bug this
+        // whole change exists to stop, so the wide question gets a wide
+        // answer.
+        let mut sharing: Vec<usize> = alloc::vec![0; self.tasks.len()];
+        for (slot, _) in &due {
+            let Some(Some(task)) = self.tasks.get(*slot) else {
+                continue;
+            };
+            let me = Arc::as_ptr(&task.fds);
+            let mut users = 0usize;
+            for (other, cand) in self.tasks.iter().enumerate() {
+                let Some(cand) = cand.as_ref() else { continue };
+                if other != *slot && !cand.exited && Arc::as_ptr(&cand.fds) == me {
+                    users += 1;
+                }
+            }
+            sharing[*slot] = users;
+        }
         for (slot, group) in due {
+            let share_count = sharing[slot];
             let Some(task) = self.tasks[slot].as_mut() else {
                 continue;
             };
@@ -3171,7 +3217,44 @@ impl Table {
             // would close the console out from under all the others - the
             // table is shared, so the descriptors do not belong to the task
             // that happened to exit first.
-            if Arc::strong_count(&task.fds) == 1 {
+            //
+            // The question is whether any **task** still names the table, not
+            // how many `Arc`s point at it. Those are different numbers, and
+            // the difference is a pipe that never reaches end-of-file:
+            //
+            // `Arc<FdTable>` is cloned for reading as well as for owning.
+            // Every descriptor question goes through `current_fds()` - which
+            // clones the table to look one fd up - and `fds_of` and
+            // `pidfd_fd_table` hand one out for `kcmp` and `pidfd_getfd`. Such
+            // a clone says nothing about who owns the table, and gating on
+            // `Arc::strong_count == 1` therefore refused to close a table that
+            // no task named any more. Because `released` is set unconditionally
+            // above, there was no second attempt either, so the corpse kept its
+            // descriptors for the rest of the boot.
+            //
+            // What that costs was measured, not argued: a zombie's write end
+            // on a pipe keeps `writers` above zero, `poll_hup()` stays false,
+            // and the reader's `poll(..., -1)` never wakes. `cargo new` hung
+            // that way in `poll` with timeout `-1` while the `rustfmt` it had
+            // spawned sat in state `Z` still holding `fd 1`/`fd 2` on the two
+            // pipes cargo was waiting to see close. The `heartbeat` build named
+            // the shape exactly - `gone slot 12 … fds=3 strong=2 sharers=0`:
+            // two `Arc`s, and not one task naming the table
+            // (`docs/notes/03-filesystem.md` §3.47).
+            //
+            // Linux asks this of `files->count`, which only a `task_struct`
+            // holds, and its `atomic_dec_and_test` is true for the last one.
+            // This is that count.
+            //
+            // The kernel's own table is refused **by name** rather than by
+            // count. Every kernel task starts on it, and emptying it would
+            // close the console out from under all the others - a rule worth
+            // stating where it is enforced, instead of one that used to fall
+            // out of the static's own reference happening to keep the `Arc`
+            // count above one.
+            let last_user = share_count == 0
+                && Arc::as_ptr(&task.fds) != Arc::as_ptr(&crate::vfs::file::kernel_fds());
+            if last_user {
                 let files = task.fds.take_all();
                 if files.iter().any(|block| !block.is_empty()) {
                     // Every per-open-file resource the process was holding is
