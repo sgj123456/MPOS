@@ -18980,7 +18980,7 @@ mapping is a reference.
 Linux answers this with the orphan list: the number and the blocks stay allocated while anything still
 refers to the inode. Two halves are needed here, and the split is forced by where the release runs.
 
-- **`Inode::pin_mapping` / `Inode::unpin_mapping`** (`src/vfs/mod.rs`, defaulted to nothing) is the
+- **`Inode::hold_number` / `Inode::release_number`** (`src/vfs/mod.rs`, defaulted to nothing) is the
   claim. `FilePages::new` takes it and `Drop for FilePages` gives it back. `fork` copies the VMA table
   and shares the `Arc<dyn MappedObject>`, so five processes mapping one file pin it once and release
   it once — which is why the counter lives on the object and not on the VMA.
@@ -18988,7 +18988,7 @@ refers to the inode. Two halves are needed here, and the split is forced by wher
   (`src/vfs/ext4/mod.rs`). `unlink` at zero links now asks `is_pinned`: a pinned number is
   `mark_orphaned` (header written, blocks kept, bitmap bit untouched — an orphan) instead of
   `free_inode`.
-- **`unpin_mapping` must not block.** It runs in `Drop`, on a process exit, inside the task table's
+- **`release_number` must not block.** It runs in `Drop`, on a process exit, inside the task table's
   critical section, where parking is a stopped machine (§6.181). So it does no I/O: it decrements, and
   when the count reaches zero on an orphaned number it moves the number to `ready`. `drain_ready`
   frees those numbers and is called from **task context only** — `alloc_inode` and `unlink`, both of

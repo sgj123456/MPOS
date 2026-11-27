@@ -1133,7 +1133,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// Keep this inode's number and blocks allocated while a mapping of it is
     /// alive, which is Linux's orphan list seen from the mapping's side.
     ///
-    /// The pairing is [`Self::pin_mapping`] / [`Self::unpin_mapping`], and the
+    /// The pairing is [`Self::hold_number`] / [`Self::release_number`], and the
     /// object that keeps them equal is the mapping itself: `FilePages` calls
     /// this when it is built and the counterpart when it is dropped, and
     /// because a `fork` clones the *projection* and not the object, one
@@ -1152,9 +1152,9 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// Default: nothing to hold. Every node whose bytes this kernel reads by
     /// number already keeps them (a `memfd`, a tmpfs file, a device buffer),
     /// so the filesystem that recycles numbers is the one that overrides this.
-    fn pin_mapping(&self) {}
+    fn hold_number(&self) {}
 
-    /// Release the claim [`Self::pin_mapping`] took. Called once per pin, from
+    /// Release the claim [`Self::hold_number`] took. Called once per pin, from
     /// the mapping's `Drop`.
     ///
     /// # This must not block
@@ -1165,7 +1165,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// switch is asked for, §6.181). So an implementation may only do memory
     /// work here: record that the number is free, and let the next operation
     /// that runs in task context do the I/O.
-    fn unpin_mapping(&self) {}
+    fn release_number(&self) {}
 
     /// Whether a mapping of this node is **anonymous memory** rather than
     /// bytes read out of it - the one character device whose `mmap` Linux
