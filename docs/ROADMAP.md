@@ -1,3 +1,29 @@
+**item 363** (2026-11-27). **`rseq_cs`'s 32-byte alignment was a rule this
+kernel invented, and a linker coincidence hid it for months - FIXED, pinned.**
+The gate went red on `t-rseq`'s two armed-span claims on x86_64 while aarch64
+stayed green with the same source; the only delta was the nightly toolchain's
+musl `libc.a` at `18:30:03`, which re-laid the link and moved the test's
+descriptor to `0x46d350` (`% 32 == 16`). `src/sched/rseq.rs`'s `tick()` read the
+armed descriptor only under `cs.is_multiple_of(CS_LEN)`, and an unaligned `cs`
+fell through to the arm that *disarms* the span - so the kernel treated an armed
+sequence as an unarmed one, which user space cannot detect, because it looks
+exactly like "the span ran unbroken". Measured on Linux 7.3.6
+(`build/probe/rq.c`, `rq2.c`): descriptors at offsets 0, 8, 16 and 24 of a
+64-byte buffer are **all** rewound to the abort label, so Linux asks nothing of
+the descriptor's alignment. (The registered *area*'s alignment, `rseq.rs:243`,
+is Linux's and stays.) The alignment gate is deleted; the `read_user` guard
+stays, and it is what refuses a bad pointer. The pin had to stop inheriting the
+linker's choice - a probe whose subject is an *address* must choose the address
+- so `t-rseq`'s `global_asm!` descriptor became an **argument**
+(`rseq_arm_and_spin(area, cs)`) and the test arms a `#[repr(C, align(64))]`
+buffer at offset 0 **and** 16, one claim each. Machine counterfactual, same
+image, same binary, only the embedded kernel differs: before
+(`e0626a4fa7bfe88478e348ce30a1f418`) the offset-16 claim is **FAIL** and the run
+`FAILED`; after (`e4526a0f4152723343bbecae6720f5a2`) both offsets are `ok`. The
+`SIGSEGV` at offset 0 is *not* the bug - it is §6.35's recorded divergence (one
+tick defers, a second inside the span kills) and the test already asserted it.
+`docs/notes/06-process-management.md` §6.35a.
+
 **item 361** (2026-11-27). **A descriptor table was closed at the reap, not
 at the exit, so a zombie held a pipe open and `cargo new` never returned - FIXED,
 pinned.** `cargo new hello` created its project and hung; the parent `cargo` sat in

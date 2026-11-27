@@ -4361,6 +4361,87 @@ over an unmapped area answers `EFAULT` where Linux delivers `SIGSEGV`.
 
 Full record: `docs/uapi/` §5.1 item 120.
 
+### 6.35a `rseq_cs`'s alignment was a rule this kernel invented, and it hid behind a linker coincidence (LANDED 2026-11-27)
+
+**Symptom.** The 2026-11-27 gate went red on x86_64 with two claims in
+`t-rseq`: `a tick inside an armed section ends it: the task dies of SIGSEGV,
+never resuming mid-span`, and `a tick inside an armed section reaps the whole
+process, parked sibling and all`. aarch64 stayed green with the same source.
+The program had not changed. What changed was the nightly toolchain's musl
+`libc.a` at `18:30:03`, which re-laid the link and moved the test's
+`rseq_descriptor` from a 32-byte boundary to **`0x46d350`** (`0x46d350 % 32 ==
+16`).
+
+**Why an address decided a kernel question.** `src/sched/rseq.rs`'s `tick()`
+read the armed descriptor only when
+
+```rust
+if cs.is_multiple_of(CS_LEN) && crate::sched::read_user(cs, &mut descriptor)
+```
+
+with `CS_LEN = 32`. A `cs` that failed the first half fell through to the arm
+below, which **disarms the section** (`rseq_cs = 0`) and preempts normally - the
+same path as "this task is outside its span". So an unaligned descriptor did
+not fault, did not refuse, and did not log: it made the kernel treat an armed
+sequence as an unarmed one, which is precisely the failure a restartable
+sequence cannot detect from user space, because it looks exactly like "the span
+ran unbroken".
+
+**Measured: Linux asks nothing of the alignment.** `build/probe/rq.c` and
+`build/probe/rq2.c` (`musl-gcc -static`) arm a descriptor at offsets 0, 8, 16
+and 24 of a 64-byte aligned buffer, spinning through a span the clock must land
+inside; on Linux 7.3.6 **every offset is rewound to the abort label** (`ABORTED
+7`). The registered *area* does have an alignment rule - `rseq.rs:243` enforces
+`AREA_ALIGN`, and that is Linux's, measured in §6.35 - but the descriptor the
+area points at does not.
+
+**The guest table** (same image, same binary, only the kernel differs):
+
+| `cs` offset | real Linux 7.3.6 | this kernel, before | this kernel, after |
+|---|---|---|---|
+| 0 | rewound to abort | dies of `SIGSEGV` | dies of `SIGSEGV` |
+| 16 | rewound to abort | **committed - span ignored** | dies of `SIGSEGV` |
+
+(The `SIGSEGV` at offset 0 is not the bug: it is the named divergence §6.35
+already records - this kernel cannot rewind a user register file from the clock
+path, so it spends one tick inside the span and kills a task still there on the
+next. What was wrong is the *second* row, where the span was not seen at all.)
+
+**The fix** is the deletion of `cs.is_multiple_of(CS_LEN)` from the condition;
+the `read_user` guard stays, and it is what refuses a genuinely bad pointer.
+
+**The pin had to stop inheriting the linker's choice.** `t-rseq`'s probe was a
+`global_asm!` blob that named its descriptor with `lea rax, [rip +
+rseq_descriptor]`, so whether the test exercised the alignment rule at all was
+a property of the linker's layout: green for months because `.data` landed on a
+boundary, red the day it did not. It is now an **argument** -
+`rseq_arm_and_spin(area, cs)` - and the test owns a `#[repr(C, align(64))]`
+buffer it arms at offset 0 *and* offset 16, with a claim for each:
+
+```
+ok:    a tick inside an armed section ends it: the task dies of SIGSEGV, never resuming mid-span
+FAIL:  and the descriptor's alignment is not part of the rule: an offset of 16 behaves the same
+```
+
+(that is the **unfixed** kernel - and the same run has the group-reap claim
+passing, because it arms at offset 0 on purpose: a claim that fails for two
+reasons names neither.)
+
+**Counterfactual**, same image, same program, only the loader's embedded kernel
+differs:
+
+| loader md5 | kernel | result |
+|---|---|---|
+| `e0626a4fa7bfe88478e348ce30a1f418` | before the fix | offset-16 claim **FAIL**, `FAILED` |
+| `e4526a0f4152723343bbecae6720f5a2` | after the fix | both claims **ok**, all others ok |
+
+**The lesson, and it is the third of this shape.** A probe whose subject is an
+*address* must choose the address. "It passed for months" was not evidence
+about this kernel; it was evidence about where the linker put a symbol, and the
+first time that moved, a kernel rule nobody had written down became visible.
+The neighbouring case is §6.104's: a field readable in the common case is
+answered from the kernel, not from the common case.
+
 ### 6.36 `futex_requeue(2)` — move sleepers from one word to another — **LANDED (2026-10-28)**
 
 `futex_requeue` is the futex family's last unserved number (456 on both
