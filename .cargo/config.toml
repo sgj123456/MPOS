@@ -172,13 +172,25 @@ rustflags = [
 # measured: a cargo build of any aarch64 musl crate dies at the link step), so
 # `rust-lld` is named here rather than left to the default.
 #
-# `relocation-model=static`/`-no-pie` are left to the target default:
-# `aarch64-unknown-linux-musl` is non-PIE, and the loader accepts only the
-# ET_EXEC shape.
+# `relocation-model=static`/`-no-pie` are **spelled out**, and they used to be
+# left to the target default on the belief that `aarch64-unknown-linux-musl` was
+# non-PIE. It is not, and the belief cost a gate: the nightly toolchain's
+# `crt1.o`/`crti.o` were replaced at 2026-11-27 18:29 and every one of the 377
+# aarch64 test binaries came out `ET_DYN` (`e_type` 3) where all 378 x86_64 ones
+# stayed `ET_EXEC` - the first machine's block names `-no-pie` explicitly, which
+# is the only reason it was unaffected. The loader accepts only the static
+# `ET_EXEC` shape, so a PIE image is refused before its first instruction; the
+# programs that noticed first were the two whose claims are about the *image's
+# own address* (`t-aslr`'s "a fixed-address image keeps its code address",
+# `t-stat-bounds`' "both are inside the user half"). Measured, and the reason
+# this block now says what the other one says: with these two flags the same
+# `cargo build` produces `e_type` 2 (`docs/notes/` §13.34).
 [target.aarch64-unknown-linux-musl]
 rustflags = [
     "-C", "target-feature=+crt-static",
     "-C", "linker=rust-lld",
+    "-C", "relocation-model=static",
+    "-C", "link-arg=-no-pie",
 ]
 
 [alias]

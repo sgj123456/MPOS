@@ -1,3 +1,27 @@
+**item 364** (2026-11-27). **The second machine's user programs had quietly
+become `ET_DYN`, so a gate reddened on two tests that were right - a build
+flag the config said was the target's default was the toolchain's choice.**
+The aarch64 arm went red on `t-aslr` (`a fixed-address image keeps its code
+address - that is what fixed means`, and its heap anchor) and `t-stat-bounds`
+(`and both are inside the user half of the address space`); the x86_64 arm with
+the same source was green, and neither file had been touched. `e_type` off the
+ELF headers named it: `x86_64: ET_DYN 0 / ET_EXEC 378`, `aarch64: ET_DYN 377 /
+ET_EXEC 0` - the whole of the second machine's userland had become
+position-independent, a shape this loader refuses before its first instruction.
+`.cargo/config.toml`'s `[target.aarch64-unknown-linux-musl]` block carried only
+`crt-static` and `linker=rust-lld`, under a comment saying
+"`relocation-model=static`/`-no-pie` are left to the target default:
+`aarch64-unknown-linux-musl` is non-PIE". That was true of the toolchain that
+was measured and false of the one that arrived at 18:29 that evening (the same
+update that moved x86_64's musl `libc.a` and reddened `t-rseq`, item 363); the
+first machine's block spells `-no-pie` out, which is the only reason it was
+unaffected. Both flags are written now, and after the fix `x86_64: ET_DYN 0 /
+ET_EXEC 378`, `aarch64: ET_DYN 0 / ET_EXEC 377`; the aarch64 gate is
+`pass=356 fail=0` (kunit 49) with no change to either test. The rule: where two
+per-machine build blocks exist to say what the loader accepts, **both say it** -
+a difference that is implied rather than written is one the next toolchain gets
+to change. `docs/notes/appendix-status-board.md` §13.34.
+
 **item 363** (2026-11-27). **`rseq_cs`'s 32-byte alignment was a rule this
 kernel invented, and a linker coincidence hid it for months - FIXED, pinned.**
 The gate went red on `t-rseq`'s two armed-span claims on x86_64 while aarch64
