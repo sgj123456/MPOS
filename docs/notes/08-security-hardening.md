@@ -904,7 +904,10 @@ our zero window. Three readings closed it:
    `(state, recv_queue length, can_send)` after every stack poll, and the count of
    changes is what an `EPOLLET` entry compares instead of a scan difference
    (`Inode::poll_generation`, `Entry::et_gen`; nodes that cannot count keep the
-   old comparison, generation `0`).
+   old comparison, generation `0`). **Superseded 2026-11-26**: one count served
+   both directions, which fabricated an edge on the side that had not moved - the
+   name is `Inode::poll_arrivals`/`Arrivals` now, one counter per direction
+   (`docs/notes/03-filesystem.md` §3.44, item 358).
 
 The acceptance moved in steps, each measured on the guest's own command
 (`rustup -v toolchain install stable --profile minimal`): `client error

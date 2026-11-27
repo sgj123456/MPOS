@@ -250,12 +250,11 @@ pub(crate) enum Channel {
         /// where it is set: a completed `connect`, an `accept`, and any
         /// operation that observes the socket open.
         connected: bool,
-        /// What the socket last looked like as a number - its state, the
-        /// bytes sitting in its receive queue and whether it can send - plus
-        /// how many times that number has *changed* since the socket was
-        /// made.
+        /// What the socket last looked like, as **two** numbers - one per
+        /// direction - plus how many times each has *changed* since the socket
+        /// was made.
         ///
-        /// The count exists because an edge must be an **arrival**, not a
+        /// The counts exist because an edge must be an **arrival**, not a
         /// difference between two scans. `epoll`'s `EPOLLET` used to be the
         /// latter: an entry reported its condition, recorded it, and reported
         /// again only when a later scan saw the condition *clear*. A caller
@@ -267,13 +266,25 @@ pub(crate) enum Channel {
         /// whole answer for the rest of the transfer (`docs/notes/` §8.0.19,
         /// item 339).
         ///
-        /// The number is taken after each stack poll, so a **change** is what
-        /// the network did - one more arrival, one more transition - and a
-        /// caller that read part of a buffer still gets told about the rest
-        /// arriving, which a level comparison cannot say.
-        seen: core::cell::Cell<u64>,
-        /// One more than the number of changes `seen` has recorded.
-        arrived: core::cell::Cell<u64>,
+        /// **Two** numbers, because Linux's edge is per direction and this used
+        /// to be one (`docs/notes/` §3.44). Measured on Linux 7.3.6
+        /// (`build/scratch/etfd/`): a peer draining its send window moves the
+        /// *write* side only, and `EPOLLIN|EPOLLET` must not report for it
+        /// (`l.c`: `n=0`), while data arriving moves the read side only and
+        /// `EPOLLOUT|EPOLLET` must not report for that (`g.c`: `n=0`). The old
+        /// single number folded `can_send` into the read count, which is
+        /// exactly the false edge `l.c` refutes.
+        ///
+        /// Each is taken after each stack poll, so a **change** is what the
+        /// network did in that direction - one more arrival, one more
+        /// transition - and a caller that read part of a buffer still gets told
+        /// about the rest arriving, which a level comparison cannot say.
+        seen_read: core::cell::Cell<u64>,
+        seen_write: core::cell::Cell<u64>,
+        /// One more than the number of changes the matching `seen_*` has
+        /// recorded.
+        arrived_read: core::cell::Cell<u64>,
+        arrived_write: core::cell::Cell<u64>,
     },
     Udp {
         home: Home,
@@ -1763,8 +1774,10 @@ pub(crate) fn alloc_socket(family: u16, typ: u16, protocol: u32) -> Result<usize
                 handle: stack.add_tcp(Home::Eth),
                 local: None,
                 connected: false,
-                seen: core::cell::Cell::new(u64::MAX),
-                arrived: core::cell::Cell::new(0),
+                seen_read: core::cell::Cell::new(u64::MAX),
+                seen_write: core::cell::Cell::new(u64::MAX),
+                arrived_read: core::cell::Cell::new(0),
+                arrived_write: core::cell::Cell::new(0),
             },
             (socket::AF_INET, socket::SOCK_DGRAM) => {
                 let rx_bytes = udp_rx_bytes(SockOpts::new(typ).rcvbuf);
@@ -2802,16 +2815,31 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
 /// What a socket looks like as one number: enough to tell "the network did
 /// something" from "it looks the same as last time" after a poll.
 ///
-/// The receive queue's length is the load-bearing part - an arrival while a
-/// caller is halfway through a record leaves the connection in the same state
-/// with the same flags, so a state-only number would miss it - and the state
-/// and the send-side bit cover the handshake, a FIN and a reset.
-fn arrival_number(sock: &tcp::Socket) -> u64 {
-    ((sock.recv_queue() as u64) << 16) | ((sock.state() as u64) << 4) | (sock.can_send() as u64)
+/// The receive queue's length is the load-bearing part of the **read** side -
+/// an arrival while a caller is halfway through a record leaves the connection
+/// in the same state with the same flags, so a state-only number would miss it -
+/// and the state covers the handshake, a FIN and a reset.
+///
+/// The **write** side is `can_send` alone. It used to be folded into the read
+/// number above, which made a peer draining its send window report an
+/// `EPOLLIN|EPOLLET` edge that never happened - measured on Linux 7.3.6
+/// (`build/scratch/etfd/l.c`: 5 unread bytes, peer drains 128 KB, `n=0`), and
+/// the same fold in reverse made data arriving report `EPOLLOUT|EPOLLET`
+/// (`g.c`: `n=0`). The two directions are therefore two numbers (`docs/notes/`
+/// §3.44).
+fn read_arrival_number(sock: &tcp::Socket) -> u64 {
+    ((sock.recv_queue() as u64) << 16) | ((sock.state() as u64) << 4)
 }
 
-/// Take every stream socket's new number after a poll, bumping the count of
-/// changes an edge-triggered wait compares (`socket_arrivals`).
+/// The send side's own number: room in the window, and the state, because a
+/// closed connection is a write condition too.
+fn write_arrival_number(sock: &tcp::Socket) -> u64 {
+    ((sock.state() as u64) << 4) | (sock.can_send() as u64)
+}
+
+/// Take every stream socket's new numbers after a poll, bumping the count of
+/// changes an edge-triggered wait compares (`socket_arrivals`). Each direction
+/// counts its own changes, so one moving does not report the other.
 fn record_arrivals(stack: &mut Stack) {
     // The entry is lifted out of its slot for the same reason [`with`] lifts
     // it: the socket set and the entry table are two mutable parts of one
@@ -2824,28 +2852,42 @@ fn record_arrivals(stack: &mut Stack) {
         if let Channel::Tcp {
             home,
             handle,
-            seen,
-            arrived,
+            seen_read,
+            seen_write,
+            arrived_read,
+            arrived_write,
             ..
         } = &mut entry.channel
         {
             let sock = stack.sockets_mut(*home).get_mut::<tcp::Socket>(*handle);
-            let number = arrival_number(sock);
-            if number != seen.get() {
-                seen.set(number);
-                arrived.set(arrived.get() + 1);
+            let read = read_arrival_number(sock);
+            if read != seen_read.get() {
+                seen_read.set(read);
+                arrived_read.set(arrived_read.get() + 1);
+            }
+            let write = write_arrival_number(sock);
+            if write != seen_write.get() {
+                seen_write.set(write);
+                arrived_write.set(arrived_write.get() + 1);
             }
         }
         stack.entries[index] = Some(entry);
     }
 }
 
-pub(crate) fn socket_arrivals(handle: usize) -> u64 {
+pub(crate) fn socket_arrivals(handle: usize) -> Option<crate::vfs::Arrivals> {
     with(handle, |_stack, entry| match &entry.channel {
-        Channel::Tcp { arrived, .. } => arrived.get(),
-        _ => 0,
+        Channel::Tcp {
+            arrived_read,
+            arrived_write,
+            ..
+        } => Some(crate::vfs::Arrivals {
+            read: arrived_read.get(),
+            write: arrived_write.get(),
+        }),
+        _ => None,
     })
-    .unwrap_or(0)
+    .unwrap_or(None)
 }
 
 pub(crate) fn socket_hup(handle: usize) -> bool {

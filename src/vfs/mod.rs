@@ -248,6 +248,53 @@ impl Ready {
     };
 }
 
+/// How many times a node's readiness has **arrived**, per direction, since it
+/// was made - the count `epoll`'s `EPOLLET` compares instead of comparing two
+/// scans of the level.
+///
+/// Two counters rather than one because Linux's edge is **per direction**, and
+/// every part of that is measured on Linux 7.3.6 rather than reasoned from the
+/// code (`build/scratch/etfd/`):
+///
+/// * a **read** edge is the data arriving, and it fires on **every** write -
+///   even one that lands beside bytes nobody has taken yet (`c.c`: `'a'`
+///   unread, then `'b'` written, `epoll_wait` reports `EPOLLIN`). A condition
+///   that never dips cannot be seen by comparing scans, which is the whole
+///   reason a count exists;
+/// * a **write** edge is the room appearing, and the two node families
+///   disagree about how often it arrives: a **pipe** wakes its writers only
+///   when a read begins on a pipe that was *full* (`j.c`: freeing 4096 from a
+///   full pipe reports `EPOLLOUT`, the next 4096 does not, and the pipe has to
+///   be refilled before a read reports again - `pipe_read`'s `was_full`), while
+///   an **eventfd** wakes them on **every** read (`m.c`: a semaphore read
+///   leaving the count at 2 still reports `EPOLLOUT`);
+/// * and the two directions must not share a count: a socket whose peer drains
+///   its send window moves the *write* side only, and `EPOLLIN|EPOLLET` must
+///   not report for it (`l.c`), while data arriving moves the read side only
+///   and `EPOLLOUT|EPOLLET` must not report for that (`g.c`).
+///
+/// [`Arrivals::UNSEEN`] is what an interest list records for an entry it has
+/// never reported, so a descriptor that is already ready when it is registered
+/// is reported once - `epoll(7)`'s answer to "is ADD of a ready fd an event?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrivals {
+    pub read: u64,
+    pub write: u64,
+}
+
+impl Arrivals {
+    /// A node that does not count: the edge detector then compares scans, which
+    /// is what a node whose readiness only ever appears once can afford.
+    pub const NONE: Arrivals = Arrivals { read: 0, write: 0 };
+
+    /// What an entry that has reported nothing yet holds, so the first scan
+    /// sees a count that has moved for any direction that is ready now.
+    pub const UNSEEN: Arrivals = Arrivals {
+        read: u64::MAX,
+        write: u64::MAX,
+    };
+}
+
 /// The facts about a node that outlive any particular open of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Metadata {
@@ -1340,8 +1387,8 @@ pub trait Inode: Send + Sync + core::any::Any {
         false
     }
 
-    /// How many times this node's readiness for *anything* it was not ready
-    /// for has arrived, counted since it was made.
+    /// How many times this node's readiness has arrived, per direction,
+    /// counted since it was made.
     ///
     /// `epoll`'s `EPOLLET` reports an edge, and an edge is an arrival, not a
     /// difference between two scans: a level-triggered caller that drains the
@@ -1349,12 +1396,17 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// comparison loses the next arrival entirely. The measured shape is a
     /// TLS client's download stopping dead while its socket held unread bytes
     /// (`docs/notes/` §8.0.19, item 339). A node that can count its arrivals
-    /// answers this; the default `0` means "no count", and the edge detector
-    /// then falls back to comparing scans, which is what a node whose
-    /// readiness only ever appears once - or whose caller cannot drain it -
-    /// can afford.
-    fn poll_generation(&self) -> u64 {
-        0
+    /// answers this; `None` means "no count", and the edge detector then falls
+    /// back to comparing scans, which is what a node whose readiness only ever
+    /// appears once - or whose caller cannot drain it - can afford.
+    ///
+    /// The count is **per direction** ([`Arrivals`]) because Linux's edge is:
+    /// a socket's send window opening must not report a read edge, and a write
+    /// landing must not report a write edge - both measured, and both wrong
+    /// under the single counter this used to be (`docs/notes/`
+    /// §3.44).
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        None
     }
 
     /// Ask to be woken when this node may have become ready, and stop asking.

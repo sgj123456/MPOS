@@ -3105,3 +3105,137 @@ spawned. The rule that came out of it: **a boot reading is worth nothing until
 the running kernel proves which build it is** - a marker string printed at boot
 (`KERNELMARK-ABCDEF`) and an md5 of the loader in the image against the one just
 built, both checked before the first measurement.
+
+## §3.44 `EPOLLET` is an arrival per direction, and one count cannot say it (item 358)
+
+**The defect.** §3.43 left `hx`'s shell responsive again, but the editor's own
+shutdown still did not finish: `:q` closes the editor and the shell's prompt came
+back only because the shell was asleep, not because the runtime exited. The
+reading that named this one is the same heartbeat counter - a `tokio-rt-worker`
+parked in `epoll_pwait` with `parks=104`, **frozen** at every sample from line
+1447 to 2137 while its leader sat in `futex(202)` on a word nobody ever cleared.
+
+That shape is a `tokio` shutdown: the runtime's driver waits for a readiness
+event on an `eventfd` it uses as a self-pipe, and the worker that is supposed to
+signal it writes the counter. Both were in their syscalls, so the wake was never
+delivered - an `EPOLLET` entry that had already reported and then never again.
+
+**The old rule.** `EPOLLET` was decided by comparing *scans*: an entry kept the
+last ready-bit word it had reported (`et_last`) and reported again only when a
+scan saw a different word. §8.0.19 had already replaced the bit comparison with a
+"generation" count for sockets, because a caller that drains a socket between two
+scans was never told about the next arrival. That was half the fix: the counter
+was **one number for both directions**, so the write side's edge and the read
+side's edge were the same number, and a node that moved it for one side
+fabricated an edge on the other.
+
+**The measurements.** Linux 7.3.6-arch1-1, `build/scratch/etfd/`, one program per
+question, each reporting the `epoll_wait` return count for a named event mask:
+
+| program | shape | Linux's answer |
+|---|---|---|
+| `a.c` | `eventfd IN\|ET`, write while the counter is already non-zero | reports **every** write |
+| `b.c` | `eventfd IN\|ET`, drain and refill **between** waits | `n=1` - the dip and rise are invisible to a scan |
+| `c.c` | pipe `IN\|ET`, write while already non-empty | reports **every** write |
+| `d.c` | `eventfd IN\|ET`, a partial read | does **not** re-report `EPOLLIN` |
+| `e.c` | `eventfd IN\|ET`, drain+write between waits (the `hx` shape) | `n=1` |
+| `h.c` | `eventfd OUT\|ET` write, then read | write: `n=0`; read: `n=1` |
+| `h.c` | pipe `OUT\|ET`, filled, then freed 4096 twice | `n=0`, `n=1`, `n=0` |
+| `j.c` | pipe `OUT\|ET`, write side | fires only on **full -> not-full** |
+| `k.c` | pipe `OUT\|ET` dip-and-rise | write side `n=0`, read side `n=1` |
+| `l.c` | socket `IN\|ET`, peer frees send window | `n=0` |
+| `m.c` | semaphore `eventfd OUT\|ET`, read 3 -> 2 -> 1 -> 0 | `EPOLLOUT` on **every** read |
+| `g.c` | TCP `OUT\|ET`, read arrival | does **not** re-report `EPOLLOUT` |
+
+The table says two things at once. `EPOLLET` is **wake-driven**, not
+scan-compared: a condition that never dips still produces an edge on every
+arrival (`a.c`, `c.c`, `m.c`), which is exactly the `hx` case `b.c`/`e.c` spells
+out. And the two directions have **different** arrival rules on the *same* node -
+an eventfd's write side counts every read (`m.c`), a pipe's counts only the read
+that begins full (`j.c`), and a socket's two sides are independent (`g.c`,
+`l.c`). One counter for both directions cannot serve any of those three.
+
+**The fix.** `Inode::poll_generation() -> u64` is now
+`poll_arrivals() -> Option<Arrivals>`, where
+
+```rust
+pub struct Arrivals { pub read: u64, pub write: u64 }
+```
+
+with `Arrivals::NONE` for "nothing has arrived" and `Arrivals::UNSEEN =
+{u64::MAX, u64::MAX}` for "this entry has never reported" - so a descriptor that
+is already ready at `ADD` reports once, which is `epoll(7)`'s own rule. Each
+direction compares **its own** counter (`report()`), and a node that answers
+`None` keeps the old scan comparison, so the trait's default is still the
+conservative one.
+
+Counting happens **where the node wakes its pollers**, which is what makes the
+count an arrival rather than a state:
+
+- **`eventfd`**: `arrivals_read` moves on every `write_at`, `arrivals_write` on
+  every `read_at`. A counter born non-zero seeds `arrivals_read = 1`
+  (`with_semaphore`), because it is readable at the first wait.
+- **`pipe`**: `arrivals_read` moves on every `write_once`; `arrivals_write` moves
+  only when the read began on a **full** buffer (`was_full`), which is `j.c`'s
+  rule. `DuplexEnd` folds the two ends' counters.
+- **socket** (`src/net/mod.rs`): the single `seen`/`arrived` pair split into
+  `seen_read`/`seen_write` and `arrived_read`/`arrived_write`, and
+  `arrival_number` split into `read_arrival_number` (`recv_queue << 16 | state <<
+  4`) and `write_arrival_number` (`state << 4 | can_send`) so `can_send` no
+  longer moves the read side.
+
+**The `EPOLL_CTL_DEL` half, found on the way.** `ctl`'s `DEL` arm removed the
+interest entry and left the departing task in the watched node's `waiters` list
+for ever - the mirror of `ep_insert`'s join, which the `ADD` arm does and `DEL`
+never undid. Linux drops the epoll's callback in `ep_remove`. The symptom is not a
+hang but a wake storm: the parked wait re-scans on every write to a node it asked
+to forget. It is now reconciled rather than merely unsubscribed, because one node
+can be watched through two descriptors (two opens of one pty) and a plain
+unsubscribe would deafen the task for the other. Pinned by
+`a_delete_takes_the_task_off_the_node_it_left`, whose claim is read off the
+**node's** waiter count (a test-only accessor) rather than the instance's own
+list - the instance's list was already right, so a claim made there would pass
+without the fix. Its counterfactual is the old arm: `left: 1, right: 0`.
+
+**Pinned by** four host tests in `src/vfs/epoll.rs`, each a row of the table
+above: `an_edge_is_an_arrival_per_direction` (`a.c`), `a_pipes_read_edge_is_every_write`
+(`c.c`), `a_write_edge_follows_each_nodes_own_rule` (`m.c`), and
+`a_pipes_write_edge_is_the_full_to_not_full_transition` (`j.c`, `k.c`). **Both
+counterfactuals were run**, and the second is the one that matters:
+
+- with `eventfd::poll_arrivals` answering `None` (the old scan comparison), the
+  two eventfd tests fail and the pipe tests pass - which is right, because a pipe
+  *does* dip;
+- with the pipe's two counters **folded into one** (`read = write =
+  arrivals_read + arrivals_write`), the pipe write-side test fails on `k.c`'s
+  claim - "a write is the read side's edge, not the write side's" - and the
+  read-side test still passes. A single counter would have looked correct on
+  every claim but that one.
+
+**Counterfactual, measured on the machine.** Same image, same probe recipe
+(a scratch harness that starts QEMU as its own child, reads the pty out of
+QEMU's own log and replays a scripted keystroke list into it, with the heartbeat
+kernel verified by its md5 in the ESP before the first reading), `hx` opened on a
+file and `:q` typed:
+
+| reading | before (scan comparison) | after (`Arrivals`) |
+|---|---|---|
+| the `tokio-runtime-w` in `epoll_pwait` | `parks=104`, **frozen** for 700 heartbeat lines | `232 -> 234`, **advancing** |
+| the worker in `futex` | `parks` frozen | `13 -> 14` |
+| `sh`'s syscall after `:q` | stuck in `wait4` (61) | `ppoll` (271) - the prompt |
+| the runtime's threads | never exit | gone from the heartbeat |
+
+The decisive line is the shell's own: `slot 11 pid 837 name=/bin/sh ...
+syscall 61 parks=211` (waiting for its child) becomes `syscall 271 parks=212`
+(the prompt's `ppoll`), and the next thing typed - `echo STILLBACK-$((1+1))` -
+prints `STILLBACK-2`. Under the old rule that same shell stayed in `wait4` for
+ever, which is the report this whole thread of work started from.
+
+**Named gap.** `pty` and `tty` still answer `None` and keep the scan comparison,
+because no measurement here says what their arrival rule is: a terminal's
+"write" is a keystroke and its "read" is a program's output, and neither has been
+asked of a real Linux the way `etfd/` asks an eventfd. They are the two nodes a
+`tokio` terminal application watches, so the shape is worth measuring before it
+is coded - and it is a gap, not a stub: the old comparison is Linux's answer for
+every node whose condition genuinely dips.
+

@@ -39,7 +39,7 @@ use crate::net::packet::PacketSock;
 use crate::net::unix::UnixSock;
 use crate::net::vsock::VsockSock;
 use crate::vfs::pipe::DuplexEnd;
-use crate::vfs::{Inode, Metadata, NodeKind, Ready, VfsError};
+use crate::vfs::{Arrivals, Inode, Metadata, NodeKind, Ready, VfsError};
 
 /// The running task's credentials, in the shape `uevent` sends are stamped
 /// with, plus the pid a zero-`nl_pid` bind prefers.
@@ -876,10 +876,17 @@ impl Inode for SocketInode {
     /// the mask asked for it. The measured shape is in
     /// [`super::socket_hup`]: a never-connected socket is
     /// `EPOLLOUT|EPOLLHUP`, an ended one is readable and hung up.
-    /// The socket's arrival count: a stream's readiness rises when data
-    /// lands, the handshake completes or a FIN arrives, and each of those is
-    /// one edge an `EPOLLET` caller is owed (`super::socket_arrivals`).
-    fn poll_generation(&self) -> u64 {
+    /// The socket's arrival counts, one per direction: the read side rises
+    /// when data lands, the handshake completes or a FIN arrives, and the
+    /// write side when the send window frees - each an edge an `EPOLLET`
+    /// caller is owed (`super::socket_arrivals`).
+    ///
+    /// Two counts and not one, measured: a peer draining its send window must
+    /// not report `EPOLLIN|EPOLLET` (`build/scratch/etfd/l.c`) and data
+    /// arriving must not report `EPOLLOUT|EPOLLET` (`g.c`); the single number
+    /// this used to be folded `can_send` into the read count and did both
+    /// (`docs/notes/` §3.44).
+    fn poll_arrivals(&self) -> Option<Arrivals> {
         super::socket_arrivals(self.handle)
     }
 
@@ -5051,8 +5058,10 @@ fn install_accepted(
             handle: sock_handle,
             local: None,
             connected: true,
-            seen: core::cell::Cell::new(u64::MAX),
-            arrived: core::cell::Cell::new(0),
+            seen_read: core::cell::Cell::new(u64::MAX),
+            seen_write: core::cell::Cell::new(u64::MAX),
+            arrived_read: core::cell::Cell::new(0),
+            arrived_write: core::cell::Cell::new(0),
         },
         SOCK_STREAM,
         super::SockOpts {

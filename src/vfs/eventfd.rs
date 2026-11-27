@@ -9,11 +9,11 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use critical_section::Mutex;
 
-use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
+use super::{Arrivals, Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
 /// One eventfd.
 pub struct EventFd {
@@ -39,6 +39,30 @@ pub struct EventFd {
     /// semaphore write that would pass it is **`EAGAIN`** (measured,
     /// `sem2.c`), because a semaphore represents a count that cannot overflow.
     semaphore: bool,
+    /// How many times each direction's readiness has arrived, for `epoll`'s
+    /// `EPOLLET`.
+    ///
+    /// An eventfd's two sides move independently, and each is an arrival on the
+    /// call that is *not* the obvious one - which is why there are two counters
+    /// here and not one (`docs/notes/` §3.44, measured on Linux 7.3.6,
+    /// `build/scratch/etfd/`):
+    ///
+    /// * a **write** makes the read side ready, and it is an arrival **every**
+    ///   time: `a.c` reports `EPOLLIN` for `w2` and `w3` with the counter never
+    ///   drained between them. The condition never dips, so a scan comparison
+    ///   loses every arrival after the first - which is the shape tokio's event
+    ///   loop is parked in when `:q` hangs a shell;
+    /// * a **read** makes the write side ready, and *that* is an arrival every
+    ///   time too: `m.c` reads a semaphore 3 -> 2 -> 1 -> 0 and `EPOLLOUT` is
+    ///   reported on every one of them, not only on the one that reached zero.
+    ///   A **pipe** is the opposite and wakes its writers only when a read
+    ///   begins on a full pipe (`j.c`), which is why this is the node's own
+    ///   count rather than one rule for every channel;
+    /// * and a write must **not** report a write edge (`d.c`: `EPOLLOUT|EPOLLET`
+    ///   with the counter rising reports nothing), which one shared count could
+    ///   not express.
+    arrivals_read: AtomicU64,
+    arrivals_write: AtomicU64,
 }
 
 impl EventFd {
@@ -59,6 +83,11 @@ impl EventFd {
             waiters: Mutex::new(RefCell::new(Vec::new())),
             nonblocking: AtomicBool::new(nonblocking),
             semaphore,
+            // A counter born non-zero is readable *now*, and Linux reports that
+            // as an edge at the first wait - so the read side starts at one
+            // rather than zero.
+            arrivals_read: AtomicU64::new(u64::from(initial != 0)),
+            arrivals_write: AtomicU64::new(0),
         })
     }
 
@@ -169,6 +198,12 @@ impl Inode for EventFd {
             });
             if let Some(value) = taken {
                 buf[..8].copy_from_slice(&value.to_ne_bytes());
+                // The write side's edge: Linux wakes a poller on **every** read
+                // here, not only on the one that empties the counter
+                // (`build/scratch/etfd/m.c`: a semaphore read 3 -> 2 -> 1 -> 0
+                // reports `EPOLLOUT` each time). The wake is the counter's; this
+                // is the same fact recorded where `EPOLLET` can compare it.
+                self.arrivals_write.fetch_add(1, Ordering::Relaxed);
                 return Ok(8);
             }
             if self.nonblocking.load(Ordering::Relaxed) {
@@ -217,6 +252,13 @@ impl Inode for EventFd {
         if refused {
             return Err(VfsError::Again);
         }
+        // The read side's edge, and it is an arrival **every** time: Linux's
+        // `eventfd_write` signals the wait queue whether or not the counter was
+        // already non-zero, so `epoll_wait` reports `EPOLLIN` for each write
+        // (`build/scratch/etfd/a.c`). Comparing scans of the level instead is
+        // what lost every write after the first, which is the hang this closes
+        // (`docs/notes/` §3.44).
+        self.arrivals_read.fetch_add(1, Ordering::Relaxed);
         // Whoever is waiting on the counter looks again. On the host there is
         // no scheduler to wake and nothing asleep, so the list is empty and
         // the loop is not there at all.
@@ -235,6 +277,13 @@ impl Inode for EventFd {
             read: self.value() != 0,
             write: true,
         }
+    }
+
+    fn poll_arrivals(&self) -> Option<Arrivals> {
+        Some(Arrivals {
+            read: self.arrivals_read.load(Ordering::Relaxed),
+            write: self.arrivals_write.load(Ordering::Relaxed),
+        })
     }
 
     /// An eventfd is ready for writing always, so a writer never waits here -
@@ -261,6 +310,18 @@ impl Inode for EventFd {
         critical_section::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
         });
+    }
+}
+
+#[cfg(test)]
+impl EventFd {
+    /// How many tasks the node still believes are watching it. A test's
+    /// reading of the `waiters` list, which is otherwise private: the claim
+    /// that `epoll_ctl(DEL)` takes a departed task off the watched node is
+    /// about *this* number, and a claim read off the epoll instance's own list
+    /// would pass without the fix.
+    pub(crate) fn waiter_count(&self) -> usize {
+        critical_section::with(|cs| self.waiters.borrow(cs).borrow().len())
     }
 }
 
