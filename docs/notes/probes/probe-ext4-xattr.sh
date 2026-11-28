@@ -1,12 +1,12 @@
 #!/bin/sh
-# probe-ext4-xattr.sh - the two on-disk layouts ext4 gives an xattr, measured.
+# probe-ext4-xattr.sh - the on-disk layouts ext4 gives an xattr, measured.
 #
 # Section A: a 256-byte inode keeps two small attributes in its extra area.
 # Section B: a value too large for the area gets its own block, with a header,
 #            a block checksum on a metadata_csum volume and a per-entry hash.
-# Section C: the reference tools referee both: e2fsck -fn must find nothing to
-#            fix, and the 128-byte-inode image must keep the same block format.
-# Section D: the reference tools referee the images above.
+# Section C: a 128-byte inode has no extra area; every attribute is in a block.
+# Section D: the reference tools referee the images above: e2fsck -fn must find
+#            nothing to fix.
 # Section E (optional, $2): an image the kernel driver wrote - e2fsck and
 #            debugfs decide whether our bytes are the format or a dialect.
 # Section F: a value no block holds: libext2fs puts it in a hidden inode of
@@ -14,9 +14,12 @@
 #            inode's atime, the entry's hash over that CRC); e2fsck accepts
 #            it once the parent is charged, and debugfs reads one the driver
 #            wrote.
+# Section G: shared storage: one xattr block or one hidden inode named by two
+#            inodes, its reference count 2 - manufactured from a library-made
+#            image, and e2fsck accepts both shapes.
 #
-# Every number in docs/notes/03-filesystem.md §3.52/§3.52b comes from this
-# script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) - no root, no loop
+# Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d comes
+# from this script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) - no root, no loop
 # device, no mount: files and attributes are written through debugfs, which
 # edits the image file directly.
 set -eu
@@ -292,6 +295,191 @@ PY
     else
         echo '  e2fsck -fn with the parent charged: FOUND ERRORS'
     fi
+else
+    echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
+fi
+echo
+echo '=== G: shared storage - one block or one hidden inode named by two inodes'
+if [ -r /usr/include/ext2fs/ext2fs.h ]; then
+    cat >"$DIR/setxa.c" <<'C'
+#include <ext2fs/ext2fs.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    ext2_filsys fs;
+    struct ext2_xattr_handle *h;
+    if (argc < 6) return 2;
+    unsigned long ino = strtoul(argv[2], NULL, 0);
+    size_t len = strtoul(argv[4], NULL, 0);
+    unsigned char byte = (unsigned char)strtoul(argv[5], NULL, 0);
+    if (ext2fs_open(argv[1], EXT2_FLAG_RW | EXT2_FLAG_64BITS, 0, 0,
+                    unix_io_manager, &fs)) return 1;
+    if (ext2fs_read_bitmaps(fs)) return 1;
+    if (ext2fs_xattrs_open(fs, ino, &h)) return 1;
+    char *v = malloc(len ? len : 1);
+    memset(v, byte, len);
+    if (ext2fs_xattr_set(h, argv[3], v, len)) return 1;
+    if (ext2fs_xattrs_write(h)) return 1;
+    ext2fs_xattrs_close(&h);
+    if (ext2fs_flush(fs)) return 1;
+    ext2fs_close_free(&fs);
+    return 0;
+}
+C
+    gcc -O1 -o "$DIR/setxa" "$DIR/setxa.c" -I/usr/include -L/usr/lib -lext2fs -lcom_err
+
+    # Two images, because the two shared shapes live on different options:
+    # a shared hidden inode needs `ea_inode`, a shared block does not.
+    SE=$DIR/shared-ea.img
+    truncate -s 32M "$SE"
+    mke2fs -q -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum,ea_inode "$SE" 2>/dev/null
+    debugfs -w -R "write $DIR/f.txt f" "$SE" >/dev/null 2>&1
+    debugfs -w -R "write $DIR/f.txt g" "$SE" >/dev/null 2>&1
+    "$DIR/setxa" "$SE" 12 user.huge 60000 0x5a
+    "$DIR/setxa" "$SE" 13 user.huge 60000 0x5a
+    SB=$DIR/shared-block.img
+    truncate -s 16M "$SB"
+    mke2fs -q -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum "$SB" 2>/dev/null
+    debugfs -w -R "write $DIR/f.txt f" "$SB" >/dev/null 2>&1
+    debugfs -w -R "write $DIR/f.txt g" "$SB" >/dev/null 2>&1
+    "$DIR/setxa" "$SB" 12 user.small 300 0x3c
+    "$DIR/setxa" "$SB" 13 user.small 300 0x3c
+
+    python3 - "$SE" "$SB" <<'PY'
+import struct, sys
+def crc32c(seed, data):
+    tbl = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        tbl.append(c)
+    crc = seed
+    for b in data:
+        crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xff]
+    return crc
+def u16(b, o): return struct.unpack_from('<H', b, o)[0]
+def u32(b, o): return struct.unpack_from('<I', b, o)[0]
+def load(path):
+    img = bytearray(open(path, 'rb').read())
+    sb = img[1024:2048]
+    bs = 1024 << u32(sb, 24)
+    first = u32(sb, 20)
+    gd = (first + 1) * bs
+    return img, bs, first, gd, u16(sb, 88), u32(sb, 624)
+def rec(img, bs, gd, isz, ino):
+    it = u32(img, gd + 8)
+    o = it * bs + (ino - 1) * isz
+    return img[o:o + isz], o
+def free_block(img, bs, first, gd, block):
+    bm = u32(img, gd)
+    bit = block - first
+    img[bm * bs + bit // 8] &= ~(1 << (bit % 8))
+    struct.pack_into('<H', img, gd + 12, u16(img, gd + 12) + 1)
+    struct.pack_into('<I', img, 1024 + 12, u32(img, 1024 + 12) + 1)
+def free_inode_number(img, bs, gd, ino):
+    index = ino - 1  # one group in these fixtures: bitmap bit 0 is inode 1
+    ib = u32(img, gd + 4)
+    img[ib * bs + index // 8] &= ~(1 << (index % 8))
+    struct.pack_into('<H', img, gd + 14, u16(img, gd + 14) + 1)
+    struct.pack_into('<I', img, 1024 + 16, u32(img, 1024 + 16) + 1)
+def extents(r):
+    if u16(r, 52) != 0:  # i_block[12..]: the extent root starts at 40
+        pass
+    magic = u16(r, 40)
+    depth = u16(r, 46)
+    if magic != 0xf30a or depth != 0:
+        return None
+    out = []
+    for i in range(u16(r, 42)):
+        at = 52 + 12 * i
+        lo, length, hi = u32(r, at + 8), u16(r, at + 4), u16(r, at + 6)
+        start = (hi << 32) | lo if hi else lo
+        out.append((start, length & 0x7fff))
+    return out
+def rehash(img, sb, isz, ino, r, o, extra):
+    gen = u32(r, 100)
+    r = bytearray(r)
+    if len(r) >= 130:
+        r[124:126] = b'\0\0'
+        r[130:132] = b'\0\0'
+    c = crc32c(crc32c(crc32c(extra, struct.pack('<I', ino)), struct.pack('<I', gen)), bytes(r))
+    struct.pack_into('<H', r, 124, c & 0xffff)
+    if len(r) >= 130 and u16(r, 128) >= 4:
+        struct.pack_into('<H', r, 130, c >> 16)
+    img[o:o + isz] = r
+def entry_inum(r, name):
+    ifirst = 128 + u16(r, 128)
+    at = ifirst + 4
+    while r[at]:
+        nl = r[at]
+        if bytes(r[at + 16:at + 16 + nl]) == name:
+            return at
+        at += 16 + ((nl + 3) & ~3)
+    return None
+
+# --- the hidden inode named by f and g ---
+se, sbs, sfirst, sgd, sisz, sseed = load(sys.argv[1])
+rf, of = rec(se, sbs, sgd, sisz, 12)
+rg, og = rec(se, sbs, sgd, sisz, 13)
+at_f = entry_inum(rf, b'huge')
+at_g = entry_inum(rg, b'huge')
+ea_f, ea_g = u32(rf, at_f + 4), u32(rg, at_g + 4)
+print(f'  hidden inodes libext2fs made: f->{ea_f}, g->{ea_g} (it does not share)')
+hidden, oh = rec(se, sbs, sgd, sisz, ea_g)
+blocks = extents(hidden)
+if blocks is None or len(blocks) != 1:
+    print('  skipped the shared-inode manufacture: extent root is not one leaf')
+else:
+    for start, length in blocks:
+        for b in range(start, start + length):
+            free_block(se, sbs, sfirst, sgd, b)
+    free_inode_number(se, sbs, sgd, ea_g)
+    se[oh:oh + sisz] = b'\0' * sisz
+    struct.pack_into('<I', rg, at_g + 4, ea_f)     # g names f's inode
+    struct.pack_into('<I', rf, 28, 120)            # both parents charged
+    struct.pack_into('<I', rg, 28, 120)
+    se[of:of + sisz] = rf
+    se[og:og + sisz] = rg
+    # The count is two words on the inode every entry now names: the high half
+    # in i_ctime, the low half in osd1/i_version (ext2fs_get_ea_inode_ref).
+    fh = u32(se, sgd + 8) * sbs + (ea_f - 1) * sisz
+    struct.pack_into('<I', se, fh + 12, 0)         # ctime = 0 (high half)
+    struct.pack_into('<I', se, fh + 36, 2)         # version = 2 (low half)
+    se = bytes(se)
+    open(sys.argv[1] + '.shared', 'wb').write(se)
+    print(f'  manufactured: g -> inode {ea_f}, refcount 2 (ctime 0, version 2), '
+          f'both i_blocks 120')
+
+# --- the block named by f and g ---
+sb2, bbs, bfirst, bgd, bisz, bseed = load(sys.argv[2])
+rf2, of2 = rec(sb2, bbs, bgd, bisz, 12)
+rg2, og2 = rec(sb2, bbs, bgd, bisz, 13)
+blk_f = u32(rf2, 104)
+blk_g = u32(rg2, 104)
+print(f'  blocks libext2fs made: f->{blk_f}, g->{blk_g} (it does not share)')
+struct.pack_into('<I', rg2, 104, blk_f)
+sb2[og2:og2 + bisz] = rg2
+struct.pack_into('<I', sb2, blk_f * bbs + 4, 2)     # h_refcount 2
+free_block(sb2, bbs, bfirst, bgd, blk_g)
+open(sys.argv[2] + '.shared', 'wb').write(sb2)
+print(f'  manufactured: g -> block {blk_f}, refcount 2')
+PY
+    for i in "$SE" "$SB"; do
+        if e2fsck -fn "$i.shared" >/dev/null 2>&1; then
+            echo "  e2fsck -fn $i.shared: clean"
+        else
+            echo "  e2fsck -fn $i.shared: FOUND ERRORS"
+        fi
+    done
+    echo '  the driver reads both files and releases by count (unit tests);'
+    echo '  room for both shapes as written by libext2fs first:'
+    for i in "$SE" "$SB"; do
+        e2fsck -fn "$i" >/dev/null 2>&1 \
+            && echo "  e2fsck -fn $i: clean" \
+            || echo "  e2fsck -fn $i: FOUND ERRORS (the parent is uncharged)"
+    done
 else
     echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
 fi

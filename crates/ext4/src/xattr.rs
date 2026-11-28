@@ -59,8 +59,28 @@
 //! * `h_hash` is left zero: e2fsprogs' rehash only fills it for a shared block
 //!   and `e2fsck` accepts zero on a `h_refcount = 1` block.
 //!
-//! This kernel writes one-block stores only: values that do not fit one block
-//! are refused (`ENOSPC`), which is Linux's own answer for that case.
+//! # The hidden inode, measured
+//!
+//! When the volume advertises `ea_inode`, a value that fits neither the extra
+//! area nor one block moves into an inode of its own and the entry becomes a
+//! header-only reference: `e_value_inum` names the inode, `e_value_size` its
+//! length, and `e_hash` is the name fold rotated sixteen bits and xored with
+//! the value's CRC. The hidden inode is `0100600` with `EA_INODE|EXTENTS`, its
+//! value written through the ordinary extent mapping, its value CRC in
+//! `i_atime` and its one-reference count in the two words described under
+//! [`inode_ref`] (`docs/notes/` §3.52c).
+//!
+//! # Sharing, measured
+//!
+//! Linux shares both forms: an `h_refcount` above one on a block and an EA
+//! inode reference count above one are both legal and both remain referenced
+//! when one of their inodes drops the attribute or is deleted. `e2fsck -fn`
+//! accepts a hand-made image with a block shared by two inodes (`h_refcount =
+//! 2`) and with a hidden inode named by two entries (reference count 2), and
+//! counts the shared block in **each** inode's `i_blocks` — sharing does not
+//! exempt the charge. So a reader ignores the counts, and a writer may only
+//! rewrite or free storage whose count it owns: a count above one is
+//! decremented, never cleared (`docs/notes/` §3.52d).
 
 use crate::util::{le16, le32, set16, set32};
 
@@ -96,6 +116,43 @@ pub fn has_area(record: &[u8]) -> bool {
 /// Whether this block carries an external xattr header with the magic we write.
 pub fn has_block(block: &[u8]) -> bool {
     block.len() >= BLOCK_HEADER_LEN && le32(block, 0) == XATTR_MAGIC
+}
+
+/// The reference count an attribute-stored inode carries in two words that are
+/// timestamps on an ordinary inode.
+///
+/// `struct ext4_inode` has no spare word for an EA inode's reference count, so
+/// e2fsprogs reuses `i_ctime` (inode byte 12) for the high half and the
+/// `osd1`/`l_i_version` word (byte 36) for the low half: libext2fs'
+/// `ext2fs_get_ea_inode_ref` is exactly `(u64)i_ctime << 32 | osd1`, and its
+/// setter writes the halves back. A freshly created EA inode therefore reads 1
+/// (`i_ctime` 0, `i_version` 1), which is what this kernel writes; a shared one
+/// reads 2 or more. Measured on libext2fs 1.47.4 and accepted by `e2fsck -fn`
+/// (`docs/notes/` §3.52d).
+pub fn inode_ref(record: &[u8]) -> u64 {
+    (u64::from(le32(record, 12)) << 32) | u64::from(le32(record, 36))
+}
+
+/// Write the EA-inode reference count; see [`inode_ref`] for the two words.
+pub fn set_inode_ref(record: &mut [u8], refs: u64) {
+    set32(record, 12, (refs >> 32) as u32);
+    set32(record, 36, refs as u32);
+}
+
+/// An xattr block's `h_refcount`: how many inodes' `i_file_acl` name it.
+///
+/// One means the block belongs to the inode that names it and may be rewritten
+/// in place; more means another inode's attributes live in the same block, so
+/// a change allocates a fresh block and gives this one back (`docs/notes/`
+/// §3.52d). Read-only callers ignore it: a shared block reads exactly like a
+/// private one.
+pub fn block_refcount(block: &[u8]) -> u32 {
+    le32(block, 4)
+}
+
+/// Write a block's `h_refcount`; see [`block_refcount`].
+pub fn set_block_refcount(block: &mut [u8], refs: u32) {
+    set32(block, 4, refs);
 }
 
 /// One entry's fields, copied out so a caller can hold them across a write.
@@ -654,6 +711,33 @@ mod write_tests {
     use super::*;
     use alloc::string::ToString;
     use alloc::vec;
+
+    #[test]
+    fn the_shared_reference_counts_read_from_the_measured_words() {
+        // A fresh EA inode: i_ctime 0, i_version 1 - one reference, which is
+        // what the hidden inode writer stamps.
+        let mut record = [0u8; 256];
+        set32(&mut record, 36, 1);
+        assert_eq!(inode_ref(&record), 1);
+        // The manufactured shared image's count of two: ctime 0, version 2.
+        set_inode_ref(&mut record, 2);
+        assert_eq!(le32(&record, 12), 0);
+        assert_eq!(le32(&record, 36), 2);
+        assert_eq!(inode_ref(&record), 2);
+        // e2fsprogs splits the count across both words, so a count past 2^32
+        // fills the high one; the round trip must not lose it.
+        set_inode_ref(&mut record, 0x1_0000_0002);
+        assert_eq!(le32(&record, 12), 1);
+        assert_eq!(le32(&record, 36), 2);
+        assert_eq!(inode_ref(&record), 0x1_0000_0002);
+        // A block's count lives in word four of the header (the second word
+        // after the magic).
+        let mut block = [0u8; 1024];
+        block[0..4].copy_from_slice(&XATTR_MAGIC.to_le_bytes());
+        set_block_refcount(&mut block, 2);
+        assert_eq!(block_refcount(&block), 2);
+        assert_eq!(le32(&block, 4), 2);
+    }
 
     #[test]
     fn attributes_round_trip_through_an_inode_record() {
