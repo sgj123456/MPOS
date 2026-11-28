@@ -4717,3 +4717,107 @@ same image answers `Inode 12 通过检验，但其校验和与 inode 不符。�
 bytes a meaning must revisit this; the checksum family otherwise stands where
 §3.52b left it. The journal (format/commit/replay), atomic rename, orphan
 cleanup, deep htree/largedir and the crypto/bigalloc bits stand.
+
+## §3.58 A journal transaction can be manufactured, and replayed (item 383)
+
+The journal's start was measured in §3.56 with `e2fsprogs` alone: inode 8, an
+ordinary extent file, a big-endian jbd2 superblock in its first block, `s_start`
+0 on a clean volume, `RECOVER` as the filesystem's own bit. What was missing was
+a *transaction* - and `e2fsprogs` will not write one (`debugfs journal_write`
+writes only a commit block), while this sandbox has no Linux to mount. The
+instrument is therefore hand construction plus e2fsprogs as the referee:
+`docs/notes/probes/probe-ext4-journal.sh` builds the shapes below byte by byte,
+lets `debugfs -R "logdump -a"` walk them (the format parser) and `e2fsck -fy`
+replay them (the format verdict). Image: `mke2fs -q -F -t ext4 -b 1024 -I 256
+-O ^metadata_csum` on 32M; file `g` = inode 13; journal inode 8 = physical blocks
+16385..20480 (contiguous here, but the probe finds the first block, it does not
+assume it).
+
+**The journal superblock.** All fields big-endian: `s_sequence`@24, `s_start`@28,
+`s_feature_compat`@36, `s_feature_incompat`@40, `s_feature_ro_compat`@44 (and
+`s_checksum_type`@80 / `s_checksum`@84, corrected in this item from an earlier
+72/76 reading). A fresh `mke2fs` journal reads `s_start=0`, `s_sequence=1`,
+`incompat=0x0`; setting the *filesystem's* `RECOVER` bit is what makes a probe
+transaction eligible for the replay experiment.
+
+**The tag size is the journal superblock's own feature word, not the
+filesystem's.** With `s_feature_incompat = 0` a `journal_block_tag_t` is **8
+bytes**: `t_blocknr` be32, `t_checksum` be16 (0 when journal checksums are off),
+`t_flags` be16 - the checksum word sits *before* flags. A 16-byte uuid follows a
+tag unless that tag's flags carry `SAME_UUID` (`0x2`); `LAST_TAG` is `0x8`. The
+first attempt of this probe put flags where the checksum goes, and `logdump`
+immediately read the following tags as garbage (`FS block 4289027157 ... flags
+0x939`) - the field order is measured, not assumed. Declaring the journal's own
+`64BIT` (`0x8`) switches it to the wide tag; that shape is named unmeasured below.
+
+**A hand-built transaction replays exactly.** Descriptor at journal block 1
+(`h_magic=0xc03b3998`, `h_blocktype=1`, `h_sequence=1`), one tag
+`(blocknr, flags=LAST_TAG, uuid)`, its data block at journal block 2, the commit
+at block 3 (`type 2, sequence 1`). `logdump` prints `FS block ... logged at
+journal block 2 (flags 0x8)` and `Found expected sequence 1, type 2 (commit
+block) at block 3`; `e2fsck -fy` prints `正在恢复日志`, the target block becomes
+the logged bytes, the filesystem's `RECOVER` bit clears, and the journal
+superblock ends `sequence 1 -> 3, start 0`. A descriptor with **two tags** -
+the second `flags = 0x2|0x8` (`SAME_UUID|LAST_TAG`), therefore no uuid - and its
+two data blocks at journal blocks 2 and 3 (commit at 4) replays both target
+blocks the same way. Two sequential transactions (`seq 1` at 1-3, `seq 2` at 4-6)
+are both applied, and the journal superblock again reads `sequence 1 -> 3`: the
+**advance rule is not derived** from these readings (named open).
+
+**ESCAPE (`0x1`)** marks a data block whose first word must be the journal magic.
+At rest that word is zero; replay writes `0xc03b3998` into it. Measured with
+`flags = ESCAPE|LAST_TAG` (`0x9`): a data block whose first word is zero comes
+back as `0xc03b3998` followed by its payload. A payload that already begins with
+the magic in the data block also comes back unchanged - the magic word is
+restored either way.
+
+**Revoke (`type 5`)** is a 12-byte header plus `r_count` be32 at offset 12 (the
+bytes the table occupies) and its records from offset 16. The record size follows
+the *filesystem's* 64BIT feature, not the journal's: on this 64-bit filesystem
+records are **8 bytes** (`high` be32 then `low` be32). Read 4 bytes at a time on
+the same image and e2fsprogs prints one absurd `Revoke FS block 10127532886327`
+where it should print 2358 and 2359 - which is exactly what a probe that ignored
+the feature would write. Revoke must sit **before** the commit of its own
+transaction: placed after the commit, `logdump` answers `Found sequence 1 (not 2)
+at block 4: end of journal` and `e2fsck` hangs.
+
+**Two referee limitations, named rather than hidden.** (1) `e2fsck -fy` did not
+terminate within 20-30 s on any hand-built transaction carrying a revoke table,
+even with correct 8-byte records and a benign target; a timeout is a limit of the
+hand-built state, not a format verdict, so revoke's body is measured by
+`logdump`'s parse only, and its *replay effect* is unnamed. (2) A journal
+superblock claiming `64BIT` (`0x8`, also `0xa`/`0xc`) is rejected outright:
+`日志超级块已损坏。` (rc 12), while `0x0`, `0x2`, `0x4` are accepted - so the
+**64-bit journal tag shape and any journal checksum family** are unmeasured, and
+the journals `mke2fs` creates declare no features (8-byte tags). A read-only
+check never replays at all: `e2fsck -fn` prints `警告：跳过日志恢复流程，因为正在
+进行只读的文件系统检查。`, so a read-only mount sees the checkpoint state - which
+is exactly what this kernel's read-only mount of a `has_journal` volume does
+today.
+
+**Consequence for the missing code.** The replay reader now has measured shapes
+for: superblock start/sequence; 8-byte tags with `SAME_UUID`/`LAST_TAG`; data
+blocks in tag order; `ESCAPE`; commit sequence matching; revoke placement and
+record width; and the trigger (`s_start != 0`, independent of `RECOVER`). A
+writer emits the same shapes in reverse. What stays named: the 64-bit tag,
+journal checksums, revoke's replay effect, the sequence-advance and
+multi-transaction wraparound rules, and orphan-file processing (whose inode
+number is `s_orphan_file_inum`@640, measured in §3.56). The kernel still does
+not replay or write a journal, so a `has_journal` volume remains read-only; this
+item measures the shape that missing code must speak, it does not build it.
+
+**Pins.** The probe script itself: it manufactures the transactions, prints
+`logdump`'s walk, replays with `e2fsck -fy`, prints the resulting filesystem bit,
+the target block and the journal superblock, and ends `rc=0` only if every
+printed verdict held (the probe's whole output is the pin, as sections A-I are).
+No kernel code changed in this item.
+
+**Gate.** Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), x86_64 `pass=362 fail=0` (kunit 50/0, exit 33), aarch64 `pass=356 fail=0` (kunit 49/0, lanes ended on `=== END`), clippy every arm at its recorded count, the depgraph ratchet test ok, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** 64-bit journal tags (refused by the reference
+tools here), journal checksum families, revoke's replay effect (referee did not
+terminate), the sequence-advance rule, multi-transaction wraparound, and
+orphan-file processing. The journal itself - writer, commit, replay in the
+driver - is still absent; atomic rename and orphan cleanup remain blocked behind
+it; deep htree/largedir and the crypto/bigalloc bits stand where §3.57 left
+them.

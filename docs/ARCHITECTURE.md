@@ -315,7 +315,22 @@ a different number on any inode where that word is not zero, which is a shape
 `e2fsck` refuses even though images written by `mke2fs`/Linux never show it. The
 reader currently verifies no inode checksum at all, which is the named gap.
 
-
+**A journal transaction can be manufactured and replayed, measured (§3.58).** A
+descriptor block names the filesystem blocks to write and the journal blocks that
+hold them, the commit block ends the transaction, and replay is `e2fsck`'s own
+walker applying them; the shapes below were measured by building them by hand and
+letting `logdump` and `e2fsck -fy` judge. The journal inode is an ordinary extent
+file, its superblock's `s_start` names the first block to replay (0 = clean), the
+tags are 8 bytes (block number, checksum word, flags) with a 16-byte uuid after a
+tag unless `SAME_UUID` says the last one serves, `LAST_TAG` closes a descriptor,
+`ESCAPE` marks a data block whose first word must be the journal magic, and a
+revoke table (type 5) suppresses writes and sits before its transaction's commit.
+The replay trigger is `s_start != 0`, not only the superblock's `RECOVER` bit; a
+read-only check skips replay. 64-bit journals and journal checksums are named
+unsupported - `e2fsck` rejects a superblock claiming 64BIT outright. The kernel
+still neither replays nor writes a journal, so a `has_journal` volume remains
+read-only, but the transaction format the missing code must speak is now measured
+rather than assumed (§3.58).
 
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
 draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test
