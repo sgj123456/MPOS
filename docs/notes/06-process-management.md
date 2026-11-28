@@ -7449,6 +7449,19 @@ the amended coarse claim on the unfixed kernel reads
 (`build/boot-clkres-cf2.log`), because a fine-grained reading under a coarse label moves once per read
 while the loop crossed one tick.
 
+**Two claims kept the fixed band, and a two-arm gate found them on 2026-11-28.**
+The `CLOCK_BOOTTIME_ALARM`/`CLOCK_REALTIME_ALARM` pair still compared two reads
+against a fixed millisecond: the gate log carried
+`FAIL: CLOCK_BOOTTIME_ALARM reads with CLOCK_BOOTTIME, not with the wall clock (1438656 ns apart)`
+on the x86_64 arm while the same arm run alone was green - the gap between two
+emulated syscalls under six-lane load, not a clock. Both are bracketed now
+(`skew <= spanned + 1 ms`, the span being a read taken before and another after
+the pair), the shape the `CLOCK_TAI` claim above already uses; the ~1.8e18 ns
+that separates wall time from boot time still makes a wrong clock fail loudly.
+Gate `build/gate-xattr17.log` exit 0: stage 1 1450/0 (58.2 s), x86_64
+`pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy
+every arm at its recorded count, both fmt workspaces clean, fuzz 23 targets.
+
 **The rule.** A resolution is a promise about the readings, so the two must be computed from the same
 source: if `clock_gettime` divides a counter, `clock_getres` cannot answer the tick, and if a clock is
 named `_COARSE` its reading has to *be* the coarse one. And when two doors take the same argument,
