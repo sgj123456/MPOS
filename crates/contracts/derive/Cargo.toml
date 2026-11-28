@@ -1,0 +1,25 @@
+# The attribute half of `mpos-contracts`.
+#
+# A proc-macro crate, because Rust has no other way to provide
+# `#[debug_requires(..)]`: a declarative macro is a *call*, and a call cannot
+# sit on a function. This crate is small on purpose - it expands an attribute
+# into a `mpos_contracts::requires!(..)` call and gets out of the way, so all
+# the behaviour lives in the library where it can be read and tested.
+[package]
+name = "mpos-contracts-derive"
+version = "0.1.0"
+edition = "2024"
+description = "The `#[debug_requires]`/`#[debug_ensures]`/`#[debug_invariant]` attributes for mpos-contracts"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mpos-project/mpos"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "visit-mut"] }
+
+[lints]
+workspace = true

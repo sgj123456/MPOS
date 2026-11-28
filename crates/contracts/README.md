@@ -4,11 +4,18 @@ Contracts — preconditions, invariants and result checks — for a kernel where
 panic ends the machine.
 
 ```rust
-use mpos_contracts::pre;
+use mpos_contracts::{debug_ensures, debug_requires, old};
 
-fn read_sector(offset: u64, buf: &[u8]) {
-    pre!(offset % 512 == 0, "a sector read starts on a sector boundary");
-    pre!(!buf.is_empty(), "a sector read asks for at least one byte");
+#[debug_requires(offset % 512 == 0, "a sector read starts on a sector boundary")]
+#[debug_ensures(ret <= buf.len(), "a short read is not a long one")]
+fn read_sector(offset: u64, buf: &[u8]) -> usize {
+    let n = buf.len().min(512);
+    n
+}
+
+#[debug_ensures(*v == old(*v) + 1, "the counter moves by one")]
+fn bump(v: &mut u32) {
+    *v += 1;
 }
 ```
 
@@ -30,13 +37,23 @@ worse than no check — it reads as coverage.
 Every door is `debug_assert!`-shaped, so a release build without
 `debug-assertions` removes it entirely. `cargo xtask test` builds with them on.
 
-## The three shapes
+## The syntax
 
-| Door | What it asserts |
-|---|---|
-| `pre!` | what a caller must have ensured before the call |
-| `inv!` | a state that must hold at a point inside a function |
-| `post!` | a result the function promises, checked on the way out |
+Adopted from the [`contracts`](https://crates.io/crates/contracts) crate,
+deliberately: an attribute sits on the function it talks about, the arguments
+(and `ret` for a postcondition) are in scope by name, and `old()` names an
+argument's value on entry.
+
+| Attribute | What it asserts | Checked |
+|---|---|---|
+| `#[debug_requires(cond, "why")]` | what a caller must have ensured | assertions-on builds |
+| `#[debug_ensures(cond, "why")]` | a result the function promises | assertions-on builds |
+| `#[debug_invariant(cond, "why")]` | a state that must hold here | assertions-on builds |
+| `#[requires]` / `#[ensures]` / `#[invariant]` | the same | **always** |
+
+The `debug_` forms are the ones to use in this kernel: `requires` and friends
+survive into a shipping build, and a shipping build here is a run people depend
+on.
 
 `Range` is the shape most of this kernel's boundaries take — a byte length, an
 offset and a bound, all chosen by the caller. It answers `Option` rather than

@@ -19,6 +19,9 @@ categories = ["filesystem", "no-std", "embedded", "parser-implementations"]
 readme = "README.md"
 
 [dependencies]
+# The preconditions a caller of these parsers must honour. The doors are
+# `debug_assert!`-shaped, so a release build drops them entirely.
+mpos-contracts = { path = "../contracts" }
 
 [features]
 # The deterministic test clock. Off by default so a dependent cannot get a

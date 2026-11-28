@@ -1,6 +1,7 @@
 //! An inode record: parse, store and classify the 128 bytes that describe one node.
 
 use crate::util::{le16, le32, set16, set32};
+use mpos_contracts::debug_requires;
 /// How many blocks an inode names directly: the first twelve of `i_block`.
 pub const DIRECT_BLOCKS: usize = 12;
 /// How much of the 128-byte-plus inode we parse and rewrite. i_block ends at
@@ -196,7 +197,17 @@ pub fn counting_clock() -> u32 {
 }
 
 impl InodeData {
-    /// Read an inode record from its 128-odd on-disk bytes.
+    /// Read an inode record from its on-disk bytes.
+    ///
+    /// The caller must hand a slice holding every field [`store`](Self::store)
+    /// writes - [`INODE_PARSED`] bytes - because the words below are read at
+    /// fixed offsets. That is a *caller* contract rather than a disk fact: the
+    /// driver reads a whole inode from the table and so always has them, and a
+    /// tool that handed a truncated record is asking the wrong question.
+    #[debug_requires(
+        bytes.len() >= INODE_PARSED,
+        "an inode record is parsed from at least INODE_PARSED bytes"
+    )]
     pub fn parse(bytes: &[u8]) -> InodeData {
         let mode = le16(bytes, 0);
         let uid = le16(bytes, 2);
@@ -284,5 +295,30 @@ impl InodeData {
     /// `i_blocks` counts them.
     pub fn is_fast_symlink(&self) -> bool {
         self.size <= FAST_SYMLINK_MAX as u64 && self.blocks == 0
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    /// The precondition fires on a truncated record.
+    ///
+    /// Without the `#[debug_requires]`, `parse` indexes past the end of a short
+    /// slice and panics with "range end index 112 out of range for slice of
+    /// length 8" - true, and silent about which caller got what wrong. That is
+    /// the difference the contract is for, and it is why this test asserts on
+    /// the *message* rather than merely on the panic.
+    #[test]
+    #[should_panic(expected = "INODE_PARSED")]
+    fn a_truncated_inode_record_trips_its_precondition() {
+        let _ = InodeData::parse(&[0u8; 8]);
+    }
+
+    /// And it does not fire on the length it requires - the half that keeps a
+    /// contract from being a check nobody can pass.
+    #[test]
+    fn a_full_record_passes_it() {
+        let _ = InodeData::parse(&[0u8; INODE_PARSED]);
     }
 }

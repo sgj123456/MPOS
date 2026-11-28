@@ -1520,3 +1520,48 @@ the difference the crate is for.
 The `count-only` feature reports a violation and carries on, so a session can
 survey every one in a single boot. Off by default, because the property being
 bought is that a wrong answer does not travel.
+
+### §12.9a The syntax is `contracts`'; the crate is not (measured 2026-11-28)
+
+The first version of `mpos-contracts` had its own shape - `pre!(cond, "why")`
+as a call at the top of a function. That was wrong twice over, and the second
+half is the one worth writing down.
+
+**The syntax should be the familiar one.** `#[debug_requires(x > 0, "why")]`
+puts the contract on the line above the function it describes, brings the
+arguments and `ret` into scope by name, and lets a postcondition talk about an
+argument's entry value through `old()`. That is what
+[`contracts`](https://crates.io/crates/contracts) established and what a reader
+expects; there was no reason to invent a different one.
+
+**And the third-party crate would have worked.** The first answer here said it
+could not follow `debug_assertions`, so the kernel could not use it. That was
+wrong, and it was wrong in the way AGENTS.md §3.1 exists to prevent - it was
+argued from the feature list rather than measured. Measured, on a `no_std`
+binary with `panic = "abort"`:
+
+- `debug_requires`/`debug_ensures`/`old()` all work;
+- a release build really does drop the check (`debug_assertions=false`,
+  `inc(0) = 1`, no panic);
+- a debug build stops with `contract (precondition) broken at src/main.rs:3:
+  x is positive [x > 0]`.
+
+What it still cannot do is the one thing this kernel needs more than any other:
+**it cannot answer instead of stopping.** Every arm ends in `panic!`, and here
+`panic` aborts the machine. A program that passes a bad length to `read(2)`
+must get `EINVAL` and run its fallback, not take the kernel down with it
+(AGENTS.md §3 rule 2). `Range` is that shape: it returns `Option` so the caller
+can answer with an errno, and only the invariant that all three clauses were
+judged together is asserted.
+
+So the crate stays, with `contracts`' syntax and one addition; and the split is
+two packages, because Rust leaves no choice - an attribute macro cannot exist
+without a `proc-macro = true` crate, and such a crate cannot be linked into a
+target build. `mpos-contracts` is the library; `mpos-contracts-derive` expands
+the attributes into calls to it.
+
+Two shapes in the expansion are easy to get wrong, and both fail with a macro
+error that names nothing that is actually wrong - they are recorded in the
+derive crate's header: a `syn::Block` built with `brace_token:
+Default::default()` has no spans for its braces, and a body's tail expression
+stops being one the moment a postcondition's statements follow it.

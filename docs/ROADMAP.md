@@ -4282,27 +4282,33 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   sees `SIGSEGV`/`SEGV_MAPERR` and the parent reads what it recorded. Linux 7.2.11 and the
   guest agree; a thread with no alternate stack gets `SIGSEGV` on both (`docs/notes/` §8.0.9).
 
-**item 370** (2026-11-28). **Contracts at the trust boundaries, compiled out
-of the shipping build - DONE, pinned.** A bug that surfaces as a wrong answer
-twenty frames from its cause costs a session and a bisect; caught where it
-entered it costs a line number. `mpos-contracts` is the crate for that, and its
-scope is the interesting part: **"a contract on every function"** is the shape
-that would have made this kernel worse, because it is `panic = "abort"` and a
-disk sector the driver could not read is exactly the input a broad `assert!`
-policy turns into a stopped machine where Linux answers `EIO`. So a contract
-lives only where data the kernel did not produce becomes data it acts on - a
-syscall argument, a userland pointer, a byte off a disk, a length a peer chose
-- and past that point the 819 host tests state the behaviour, which an
-assertion cannot. Three shapes (`pre!`/`inv!`/`post!`), each taking a sentence
-saying what was required; `Range` for the boundary shape that dominates here,
-which **answers `Option` rather than asserting** because a length the caller got
-wrong is `EINVAL` to the program. Every door is `debug_assert!`-shaped, so
-`--release` removes it and the shipping property is the one measured. Pin:
-`a_truncated_inode_record_trips_its_precondition` (`#[should_panic]` on the
-message naming `INODE_PARSED`) plus its converse; without the door `parse`
-panics with "range end index 112 out of range for slice of length 8", which is
-true and says nothing about which caller got what wrong.
-`docs/notes/12-abi-truthfulness.md` §12.9.
+**item 371** (2026-11-28). **The contracts' syntax is the third-party
+crate's; the crate is not - and the first answer here was wrong.** The first
+`mpos-contracts` was `pre!(cond, "why")` calls. Two things were wrong with
+that, and the second is the one worth keeping: the syntax should be the
+familiar one (`#[debug_requires(x > 0, "why")]`, arguments and `ret` in scope,
+`old()` for an argument's entry value - what `contracts` established), and
+**the third-party crate would have worked**. The first answer said it could
+not follow `debug_assertions`; that was argued from the feature list rather
+than measured, which is the failure AGENTS.md §3.1 exists to prevent.
+Measured, on a `no_std` binary with `panic = "abort"`: `debug_requires`,
+`debug_ensures` and `old()` all work, a release build drops the check
+(`inc(0) = 1`, no panic), a debug build stops with the file, the line, the
+sentence and the expression. What it still cannot do is **answer instead of
+stopping** - every arm ends in `panic!`, and here a panic aborts the machine,
+where a bad `read(2)` length must be `EINVAL` to the program (AGENTS.md §3
+rule 2). That is `Range`, which returns `Option`. The crate stays, with
+`contracts`' syntax and that one addition, split into `mpos-contracts` (the
+library) and `mpos-contracts-derive` (the attributes - Rust leaves no choice,
+since an attribute macro needs a `proc-macro = true` crate and such a crate
+cannot be linked into a target build). Applied at two trust boundaries:
+`InodeData::parse` (`crates/ext4`) and `uaccess::buffer_ok` (the kernel's
+first). Pins: the truncated record trips the precondition with a message naming
+`INODE_PARSED`, and its converse passes;
+`old_names_the_value_on_entry_not_after_the_body_ran` proves the snapshot is
+taken at entry. Machine counterfactual: release `inc(0) = 1`, debug
+`contract (precondition) broken at src/main.rs:3: x is positive [x > 0]`.
+`docs/notes/12-abi-truthfulness.md` §12.9a.
 
 **item 369** (2026-11-28). **The evidence library cited its instruments by
 path into a gitignored directory - REPAIRED, gated.** `src/` cited 613 distinct
