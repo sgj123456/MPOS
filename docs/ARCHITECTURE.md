@@ -293,6 +293,20 @@ own cache durable. A door that stops at the transport returns success while a
 write-back cache still holds every byte - measured with a caching device whose
 remount after a power loss had no file at all.
 
+**The journal's start, measured (§3.56).** The journal is inode 8, an ordinary
+extent-mapped file (mode `0600`, extents at both ends of the mounting point's
+block numbers are not special); its block 0 is a jbd2 superblock in big-endian
+words - magic `0xc03b3998`, blocktype 4, `first` 1 so logging starts at block 1,
+`start` 0 for "nothing to replay", `sequence` 1, and no journal checksums even
+on a `metadata_csum` filesystem. The filesystem superblock's `RECOVER` bit is
+the promise that a replay is pending: e2fsck's read-only check skips it with a
+warning and the read-write check replays, clears `RECOVER` and bumps the journal
+sequence. The driver already answers the read-only half (a `RECOVER` volume
+mounts read-only); the replay, a transaction writer and the orphan-file cleanup
+(sb+640's `s_orphan_file_inum`, 12 here) are blocked on an instrument this
+sandbox cannot build - a real Linux mount to crash - and that is the named
+blocker in §3.56, not a missing shape.
+
 
 
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
