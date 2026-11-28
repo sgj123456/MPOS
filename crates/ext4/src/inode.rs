@@ -32,6 +32,9 @@ pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFLNK: u16 = 0xa000;
 /// `i_mode`'s type for a character device.
 pub const S_IFCHR: u16 = 0x2000;
+/// `S_IFBLK`: a block device. ext4 stores it beside a character device in
+/// `i_mode`, and both carry their number in the block-pointer area.
+pub const S_IFBLK: u16 = 0x6000;
 /// The most a "fast" symbolic link can hold: the target lives in the fifteen
 /// four-byte block pointers, so the format's own ceiling is 60 bytes. Alpine's
 /// userland is built almost entirely out of links shorter than that -
@@ -80,6 +83,58 @@ pub enum NodeKind {
     Other,
 }
 
+/// Whether `i_mode` names a device node, whose first two block words hold a
+/// number rather than pointers.
+fn kind_is_device(mode: u16) -> bool {
+    matches!(mode & S_IFMT, S_IFCHR | S_IFBLK)
+}
+
+/// Decode the device number from an inode's block-pointer area.
+///
+/// Measured against a real `mke2fs` ext4 (`build/rdev-probe`, read back with
+/// `debugfs -R stat` and raw bytes at `i_block`): `mknod ... c 1 3` stores
+/// `0x0103` in `i_block[0]`, while `c 136 300` stores the full 32-bit
+/// `new_encode_dev` word `0x0010882c` in `i_block[1]`; `b 8 1` uses the old
+/// half and `c 4095 1048575` the new. The old form is `(major << 8) | minor`
+/// in sixteen bits, which only fits while both halves are below 256; anything
+/// wider is in the second word. That is Linux's `old_encode_dev`/`new_encode_dev`
+/// split, and a reader that used only one word answered a *different* device
+/// for every wide minor - which is most ptys above 255.
+pub(crate) fn decode_rdev(bytes: &[u8], mode: u16) -> Option<(u32, u32)> {
+    if !kind_is_device(mode) {
+        return None;
+    }
+    let first = crate::util::le32(bytes, 40);
+    let second = crate::util::le32(bytes, 44);
+    if second != 0 {
+        let word = second;
+        Some((
+            (word & 0x000f_ff00) >> 8,
+            (word & 0xff) | ((word >> 12) & 0x000f_ff00),
+        ))
+    } else {
+        // The old encoding: eight bits of major above eight of minor.
+        Some(((first >> 8) & 0xff, first & 0xff))
+    }
+}
+
+/// Store a device number the way ext4 does. The inverse of [`decode_rdev`].
+///
+/// An old-encoded pair fits in the first word's low sixteen bits; a pair that
+/// needs more goes in the second word as the full 32-bit `new_encode_dev`
+/// value. `i_block[0]` is left zero in the new shape - that is what the
+/// measured image has, and what a reader uses to tell the two apart.
+pub(crate) fn encode_rdev(bytes: &mut [u8], (major, minor): (u32, u32)) {
+    if major < 256 && minor < 256 {
+        crate::util::set32(bytes, 40, (major << 8) | minor);
+        crate::util::set32(bytes, 44, 0);
+    } else {
+        let word = (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12);
+        crate::util::set32(bytes, 40, 0);
+        crate::util::set32(bytes, 44, word);
+    }
+}
+
 impl InodeData {
     /// An all-zero header: what a handle whose number has been recycled reports
     /// through the doors whose signature carries no error (the stat/timestamp
@@ -95,6 +150,7 @@ impl InodeData {
         links: 0,
         blocks: 0,
         block: [0; 15],
+        rdev: None,
         atime: 0,
         mtime: 0,
         ctime: 0,
@@ -130,8 +186,16 @@ pub struct InodeData {
     /// The blocks this inode occupies, in 512-byte sectors as ext2 counts them.
     pub blocks: u32,
     /// The fifteen block pointers: twelve direct, one indirect, one doubly and
-    /// one triply - or, when `flags` says extents, the root of a tree.
+    /// one triply - or, when `flags` says extents, the root of a tree. On a
+    /// device node the first one or two words hold `i_rdev` instead
+    /// ([`decode_rdev`]); the two uses are exclusive by `i_mode`.
     pub block: [u32; 15],
+    /// The device number a character or block node carries, decoded from the
+    /// block-pointer area. Linux keeps it in two shapes: the old one in
+    /// `i_block[0]` for a pair that fits, and the full `new_encode_dev` word in
+    /// `i_block[1]` when either half is too wide. `None` for every other kind -
+    /// a node that is not a device has no number to report.
+    pub rdev: Option<(u32, u32)>,
     /// Unix seconds, the ext2 on-disk words at 8, 12 and 16. `mtime` is the
     /// one callers decide by - apk judges a cached index fresh by it, and an
     /// epoch of zero read as 1970 sent every `apk add` back to the network.
@@ -227,7 +291,18 @@ impl InodeData {
             dir_acl: high,
             links: le16(bytes, 26),
             blocks: le32(bytes, 28),
-            block: core::array::from_fn(|i| le32(bytes, 40 + 4 * i)),
+            // On a device node the first two words are the number, not block
+            // pointers. Keep them zero in the parsed view so a metadata write
+            // that re-stores `block` cannot turn a device's number into a
+            // pointer to an unrelated block; `rdev` carries the value.
+            block: core::array::from_fn(|i| {
+                if kind_is_device(mode) && i < 2 {
+                    0
+                } else {
+                    crate::util::le32(bytes, 40 + 4 * i)
+                }
+            }),
+            rdev: decode_rdev(bytes, mode),
             atime: le32(bytes, 8),
             ctime: le32(bytes, 12),
             mtime: le32(bytes, 16),
@@ -269,13 +344,16 @@ impl InodeData {
         for (i, value) in self.block.iter().enumerate() {
             set32(bytes, 40 + 4 * i, *value);
         }
+        if let Some(pair) = self.rdev {
+            encode_rdev(bytes, pair);
+        }
     }
 
     /// What this inode is, from its mode's type bits.
     pub fn kind(&self) -> NodeKind {
         match self.mode & S_IFMT {
             S_IFDIR => NodeKind::Dir,
-            S_IFCHR => NodeKind::Other,
+            S_IFCHR | S_IFBLK => NodeKind::Other,
             // A link is a node in its own right, not a file that happens to
             // hold text: resolution treats it as a name to follow, and the
             // fifteen block pointers hold its target rather than data.
@@ -320,5 +398,66 @@ mod contract_tests {
     #[test]
     fn a_full_record_passes_it() {
         let _ = InodeData::parse(&[0u8; INODE_PARSED]);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    /// One measured row from a real `mke2fs` ext4 image: `mknod c 1 3` puts the
+    /// old-encoded pair `0x0103` in `i_block[0]` and leaves the next word zero;
+    /// `c 136 300` puts the full `new_encode_dev` word `0x0010882c` in
+    /// `i_block[1]`; `b 8 1` is old; `c 4095 1048575` fills the word. The
+    /// counterfactual is a reader that checks only one word: it reads `136:44`
+    /// for the pts and `0:0` for the wide node - two other devices.
+    #[test]
+    fn device_numbers_decode_from_the_word_the_format_chose() {
+        for (mode, first, second, want) in [
+            (S_IFCHR, 0x0103, 0, Some((1, 3))),
+            (S_IFCHR, 0, 0x0010_882c, Some((136, 300))),
+            (S_IFBLK, 0x0801, 0, Some((8, 1))),
+            (S_IFCHR, 0, 0xffff_ffff, Some((4095, 1_048_575))),
+        ] {
+            let mut bytes = [0u8; INODE_PARSED];
+            crate::util::set16(&mut bytes, 0, mode);
+            crate::util::set32(&mut bytes, 40, first);
+            crate::util::set32(&mut bytes, 44, second);
+            assert_eq!(decode_rdev(&bytes, mode), want, "mode {mode:#x}");
+        }
+    }
+
+    /// A regular file's first two words are block pointers, not a number: even
+    /// when they happen to hold a plausible `0x0103`, asking for `rdev` must
+    /// answer `None` or `stat` would describe a file as a device.
+    #[test]
+    fn a_regular_file_has_no_device_number() {
+        let mut bytes = [0u8; INODE_PARSED];
+        crate::util::set16(&mut bytes, 0, S_IFREG);
+        crate::util::set32(&mut bytes, 40, 0x0103);
+        assert_eq!(decode_rdev(&bytes, S_IFREG), None);
+    }
+
+    /// Encoding then decoding is a round trip in both shapes, and the words a
+    /// store writes are the ones the measured image carries - not merely a
+    /// number that decodes back to itself.
+    #[test]
+    fn a_stored_device_number_round_trips_through_the_format_words() {
+        for (pair, want_first, want_second) in [
+            ((1, 3), 0x0103, 0),
+            ((8, 1), 0x0801, 0),
+            ((136, 300), 0, 0x0010_882c),
+            ((4095, 1_048_575), 0, 0xffff_ffff),
+        ] {
+            let mut bytes = [0u8; INODE_PARSED];
+            encode_rdev(&mut bytes, pair);
+            assert_eq!(crate::util::le32(&bytes, 40), want_first, "first {pair:?}");
+            assert_eq!(
+                crate::util::le32(&bytes, 44),
+                want_second,
+                "second {pair:?}"
+            );
+            assert_eq!(decode_rdev(&bytes, S_IFCHR), Some(pair));
+        }
     }
 }

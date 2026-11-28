@@ -3710,8 +3710,9 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   leftover target made the answer look like `EINVAL`; **a probe that does not reset its
   state measures its own leftovers.** Which filesystems can answer is the man page's
   own rule and comes out opposite to Linux's list here: ramfs keeps `i_rdev` and can
-  make the node, ext4 has nowhere to put one (`Inode::create` refuses a device node
-  there for that reason), so a filesystem without support answers **`EOPNOTSUPP`** —
+  make the node, so a filesystem without support answers **`EOPNOTSUPP`** —
+  (ext4 gained an `i_rdev` in item 372, so it is no longer one of them; the pin
+  asserts either because ramfs and ext4 now both serve the node)
   and the pin asserts *either*, because the sweep's root is ramfs and aarch64's is
   ext4. `t-renameat2` **+13 (41 claims)** — and the pin **skipped its own claims
   twice**: six silently unrun because it wrote a name a previous step had left a
@@ -3723,9 +3724,10 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   **324**, aarch64 **320**, kunit 42/0 per arm, clippy unchanged at
   `162/168/393/272/3/1` — the first run reddened on **clippy alone**
   (`let_unit_value` ×2 from this change's own `let moved = …` binding a `()`), fixed by
-  dropping the binding. **Named**: a whiteout on ext4 is `EOPNOTSUPP` deliberately (no
-  `i_rdev`, so an overlay root on ext4 is not bootable); **nothing reads a whiteout
-  yet** — no mount here is an overlay, so this writes a format whose reader does not
+  dropping the binding. **Named**: a whiteout is a zero-number character node,
+  which every filesystem here can now store (ext4 gained `i_rdev` in item 372),
+  but **nothing reads a whiteout yet** — no mount here is an overlay, so this
+  writes a format whose reader does not
   exist ("we can write it" is not "we can use it"); and the door does not itself re-ask
   `CAP_MKNOD` (measured as matching, since `dev == 0` needs none, but by construction
   rather than by a check). (§6.188, item 309)
@@ -4292,6 +4294,8 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   `t-stack-overflow`: a child recurses past 8 MiB, the handler on its `sigaltstack` buffer
   sees `SIGSEGV`/`SEGV_MAPERR` and the parent reads what it recorded. Linux 7.2.11 and the
   guest agree; a thread with no alternate stack gets `SIGSEGV` on both (`docs/notes/` §8.0.9).
+
+**item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, xattrs, deep htree, whiteout, and the refused feature bits remain (`docs/notes/` §3.51).
 
 **item 371** (2026-11-28). **The contracts' syntax is the third-party
 crate's; the crate is not - and the first answer here was wrong.** The first

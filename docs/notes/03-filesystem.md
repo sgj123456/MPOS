@@ -3852,3 +3852,59 @@ and obvious when it is neither, so the driver has a named `vfs_kind()` whose
 The kernel is one caller and the crate boundary is invisible behind
 re-exports (`crate::vfs::ext4::InodeData` still resolves), so no kernel change
 followed from the move beyond the bridge above.
+
+## §3.51 ext4 keeps a device node's number, in both encodings (item 372)
+
+The ext4 half of `mknod` used to refuse a device node outright: `InodeData`
+carried no `i_rdev`, so the driver answered `EOPNOTSUPP` rather than write a
+number it had nowhere to put. That was an honest refusal, but it left the
+second machine's ext4 root unable to hold a `/dev`-shaped tree, and a whiteout
+on it was `EOPNOTSUPP` for the same reason.
+
+**Measured first, not guessed** (`build/rdev-probe`, a real `mke2fs -t ext4`
+image read back with `debugfs -R stat` and raw bytes at the inode's `i_block`;
+the rows are also in `docs/notes/probes/probe_mknod_rdev.c` against Linux
+7.2.11): ext4 stores `i_rdev` in two shapes, selected by whether the pair fits
+in the old form's eight-plus-eight bits.
+
+| node | `i_block[0]` | `i_block[1]` | Linux reads back |
+|---|---|---|---|
+| `c 1 3` | `0x0103` | `0` | `1:3` (old encoding) |
+| `b 8 1` | `0x0801` | `0` | `8:1` (old encoding) |
+| `c 136 300` | `0` | `0x0010882c` | `136:300` (new encoding) |
+| `c 4095 1048575` | `0` | `0xffffffff` | the whole field |
+
+A reader that used only the first word answered `136:44` for the pts and
+`0:0` for the wide node — *other devices* — which is why both words are
+decoded, not one word with a bit test. `S_IFBLK` was also misclassified: the
+format's `kind()` folded it into the same `Other` as a character device, so a
+block node presented as a character one. `vfs_kind` now reads the mode's type
+bits beside the format enum and separates the two.
+
+**What landed:** `InodeData` carries `rdev: Option<(u32, u32)>`, decoded from
+the two words on parse and written back in the chosen encoding on store; the
+parsed `block[]` is zero in those two slots so a metadata rewrite cannot turn
+a device's number into a block pointer. `new_inode` takes the pair and stamps
+the right `i_mode`, `create` accepts `CharDev`/`BlockDev` with a number, and
+`Ext4Ino::rdev()` answers it. The three crate-level tests pin the exact words
+against the measured rows (including the counterfactual that a regular file's
+first pointer is *not* a number), and one driver test creates four nodes,
+reads them back, remounts, and reads them from the disk again.
+
+**Pins:** `t-mknod` gained a section that makes its device nodes on `/`
+rather than `/tmp` — ramfs on the first machine, ext4 on the second — and
+asserts the number and the kind for the old char, the wide char and the old
+block pair. On the pre-fix ext4 all three fail at the door; on the pre-fix
+ramfs they pass, which is why the path is the discriminator.
+
+**Gate:** `build/gate-rdev2.log` exit 0 — stage 1 **1420 tests, 0 failed** (up
+four: three format tests, one driver test); x86_64 `pass=362 fail=0` with kunit
+50/0; aarch64 `pass=356 fail=0` with kunit 49/0; clippy within the ratchet,
+`fmt --check` clean in both workspaces.
+
+**Still named:** this gives a device node a *number*, not a driver behind it —
+opening one with no device registered still answers `ENXIO` (§15.87). The
+format still refuses external-journal, encrypted, casefold, verity, bigalloc
+and inline-data volumes, has no journal/xattrs of its own, and maintains an
+htree no deeper than one intermediate level: `i_rdev` closes one named gap,
+not the filesystem.

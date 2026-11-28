@@ -237,7 +237,12 @@ impl Core {
 
     /// A brand-new inode: reserved fields zeroed, mode and links set, and for
     /// a directory a first block holding "." and "..".
-    pub(crate) fn new_inode(&self, kind: NodeKind, parent: u32) -> VfsResult<u32> {
+    pub(crate) fn new_inode(
+        &self,
+        kind: NodeKind,
+        parent: u32,
+        rdev: Option<(u32, u32)>,
+    ) -> VfsResult<u32> {
         let ino = self.alloc_inode()?;
         let block_size = self.block_size();
         // A regular file or a directory on a filesystem that promised extents
@@ -262,8 +267,16 @@ impl Core {
                 // filesystem tool that reads this back should see what it
                 // expects.
                 NodeKind::Symlink => S_IFLNK | 0o777,
+                // A device node's type lives in `i_mode`; the number itself is
+                // stored in the block-pointer area by `InodeData::store` from
+                // the `rdev` field below. `S_IFBLK` is a real on-disk type -
+                // classifying it as a file would describe a block device as
+                // ordinary bytes.
+                NodeKind::BlockDev => S_IFBLK | 0o600,
+                NodeKind::CharDev => S_IFCHR | 0o666,
                 _ => S_IFREG | 0o644,
             },
+            rdev,
             flags: if extent { INODE_EXTENTS_FL } else { 0 },
             generation: 0,
             size: 0,
