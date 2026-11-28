@@ -1052,6 +1052,20 @@ its §5.7-era record). The shape that landed instead is the **visible** half - o
 artifact and no `mpos.elf` - which is §15's `run()` and costs none of the three
 (`docs/notes/15-boot-flow.md`, "What it deliberately does not do").
 
+**A named deferral, priced and instrumented:** SMP. The uniprocessor model — every
+kernel-mode span masked, one `IF`/`DAIF` bit carrying mutual exclusion, shared state behind the
+`Mutex<RefCell>` token — is the near-optimal answer on one core by theorem, not by habit: the
+only collision pair no other mechanism resolves is task vs same-core handler, and the global
+mask covers it once where Linux covers it thousands of times (`irqsave` + `preempt_disable`).
+Conversion is a contract re-sign across the 1 322 critical-section sites, priced in
+`docs/notes/17-smp-deferral.md` at **Tier 1/2/3: 8–15 k / 25–40 k / unbounded new lines on
+top of 60–80 k touched**, with four price tags the current model already pays (IRQ latency
+bounded by the longest gate, no NMI watchdog, tick/stime precision, the SMP rewrite itself).
+It starts when a trigger fires, not when enthusiasm does: the `sched::latency` span instrument
+(convicting measurement: `syscall max`/p99 at tens of milliseconds on a real workload), a user
+program that genuinely needs cores, or a quiet single-core surface — whichever comes first.
+Until then: new shared state keeps the `Mutex<RefCell>` token, which is the migration seam.
+
 1. **namespaces** (§6.3) — **complete** (2026-10-25): all eight kinds of `namespaces(7)` are served, each with its pin, CGROUP last with the tree it views (§6.25). What remains in the family is parity work, not kinds — the mount's re-rooting inside a cgroup namespace, controllers behind the tree if a caller ever needs one. The original text follows for the record of how each rung landed: UTS, MNT, PID, NET and TIME are landed, and the ladder's remaining work  
    is named per rung: a **wire that can move** into a namespace has landed (2026-10-16) -  
    `ip link set eth0 netns N` moves the device, and it arrives **down and unconfigured** because  
