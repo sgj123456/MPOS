@@ -3908,3 +3908,56 @@ format still refuses external-journal, encrypted, casefold, verity, bigalloc
 and inline-data volumes, has no journal/xattrs of its own, and maintains an
 htree no deeper than one intermediate level: `i_rdev` closes one named gap,
 not the filesystem.
+
+## §3.52 The ext4 in-inode xattr layout, measured before wiring it (2026-11-28)
+
+The next named ext4 gap after §3.51 is extended attributes: this kernel's
+`Inode` trait answers `xattr_vault()` with an in-memory `Vault`, which is the
+right store for ramfs but cannot persist an attribute on a disk. Ext4 keeps
+small attributes in the inode's extra area, so the two questions that must be
+answered before any trait changes are *where* the bytes go and *what* a value
+read back looks like. Both are measured here, not derived from a header.
+
+**Instrument:** `docs/notes/probes/probe-ext4-xattr.sh` makes an 8 MiB
+`mke2fs -t ext4 -b 1024 -I 256` image, sets one `user.test=hello` with
+`setfattr`, and decodes inode 12's extra area straight off the disk. Its output
+on this host (e2fsprogs 1.47.4):
+
+```
+i_extra_isize=32 h_magic=0xea020000
+entry: name_len=4 name_index=1 value_offs=0x54 value_size=5
+name=b'test' value=b'hello'
+```
+
+The raw words matter more than the summary. At inode offset 128 sits
+`i_extra_isize=32`; the xattr area starts at `128+32=160` with the four-byte
+magic `02 ea 00 00`. The first `ext4_xattr_entry` is sixteen bytes of
+`name_len`, `name_index`, `e_value_offs`, `e_value_block`, `e_value_size`, a
+hash word, then the padded name; here `4 / 1 / 0x54 / 0 / 5`, name `test`. The
+value is *not* stored after the entry: it lives near the tail of the 256-byte
+inode, at `entry_start + e_value_offs = 164 + 84 = 248`, where the five bytes
+`hello` are. In-inode values are packed from the end backwards, which is why
+an implementation cannot append and must recompute the offset on every set.
+`name_index=1` is `user.*`, the namespace this kernel serves; the magic and the
+value's placement are the part a driver has to get byte-exact for a Linux mount
+to see the same attribute.
+
+**What this measurement decides, and what it does not.** It rules out the
+obvious shortcut: a persistent ext4 xattr store cannot borrow ramfs's `Vault`
+interface (`get`/`set` over an in-memory map), because the value's offset moves
+with the inode's tail and every edit must rewrite the record and its checksum
+in one block update. The `Inode` trait's `xattr_vault() -> Option<&Vault>`
+therefore has to become a by-value interface for a disk-backed filesystem, and
+that change crosses `vfs`, `syscall/linux/fs/file.rs`, `ramfs` and `ext4` — a
+module-graph change that `docs/ARCHITECTURE.md` must record first (AGENTS.md
+§3 rule 5). It also has to keep the generic layer's answers (the name
+vocabulary, the two size probes, the flags' existence rules) unchanged: those
+were measured in §3.15 and are not ext4's to redefine.
+
+**Still open, named rather than approximated:** no persistent `Vault`
+implementation exists yet, so ext4 still answers `EOPNOTSUPP` to every xattr
+call; the in-inode *external* form (a value too large for the extra area, an
+xattr block with its own magic and refcount), the `metadata_csum` interaction
+(the inode checksum covers the extra area), and the trait redesign are all
+work this measurement sets up but does not perform. This section is the
+design record that lets that work start without guessing the bytes.
