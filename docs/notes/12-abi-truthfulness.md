@@ -1457,3 +1457,66 @@ numbering they write down, and the real thing is what the run above shows.
 **A9 ioctl buffer-direction audit.** The whole `handle_ioctl` surface was swept for the one class Phase 12 is about — a request that answers success having done less than Linux. Every `_IOR`-style getter that fills the caller's buffer was checked against the `buffer_ok(…, write, …)` direction it validates: `TIOCGWINSZ`/`TIOCGPGRP`/`TIOCGSID`/`TIOCGPTN`/`TCGETS`, the `VT_OPENQRY`/`VT_GETMODE`, `RNDGETENTCNT`, `RTC_RD_TIME` and every evdev `give`/`give_state` correctly require a **writable** destination (Linux's `put_user` faults a read-only one with `EFAULT`), and each `_IOW` setter correctly requires only a readable one. The sole outlier is the block-device size trio (`BLKGETSIZE64`/`BLKGETSIZE`/`BLKSSZGET`): they write the size into `buf` but validated it `write=false`, so a read-only destination was accepted and filled where Linux answers `EFAULT`. **Fixed in the Phase-12 leftovers pass** (docs/uapi/ §5.1): the three validations read `true` now, so a `PROT_READ` destination faults as Linux's `put_user` does — measured on a real device, all three are `EFAULT` against a `PROT_READ` mapping. It remains **unpinned in the gate** for exactly the reason it was recorded rather than fixed the first time: the host `user_accessible` stub answers accessible for both directions, and the selftest boots **without a disk**, so no block node exists to open and reach the path. When a block node enters the test image the pin is a `t-ioctl` `PROT_READ`-buffer `EFAULT` line.
 
 **What backing individual options would mean.** `prctl`'s catch-all is now `EINVAL`, which meets the objective; options like `PR_SET_DUMPABLE`/`PR_CAPBSET_*` remain unbacked by real state, and *serving* them per-device from live console state (rather than refusing) is the structural Phase 11 B2 (V-2) move, with the measured Linux values recorded in §12.1 A2 so B2 implements rather than guesses.
+
+## §12.9 Contracts at the trust boundaries, and why not everywhere (item 370)
+
+A bug that surfaces as a wrong answer twenty frames from its cause costs a
+session and a bisect. The same bug caught where it entered costs a line
+number. That is the whole of what a contracts crate buys, and it is the reason
+`mpos-contracts` exists - but the scope is the interesting part, because **"add
+a contract to every function"** is the shape that would have made this kernel
+worse.
+
+### Why not everywhere
+
+This kernel is `panic = "abort"` and a panic ends the machine. A disk sector
+the driver could not read is exactly the input a broad `assert!` policy turns
+into a stopped machine, and the answer Linux gives is `EIO` to the program. So
+a contract belongs at a **trust boundary** - where data the kernel did not
+produce becomes data it acts on:
+
+- a syscall argument or a pointer from userland (`uaccess::buffer_ok`);
+- a byte off a disk (an inode record, a superblock, a directory entry);
+- a length or a key a peer chose (a socket, a 9p wire).
+
+Past that point the data is the kernel's own, and a wrong value means a bug in
+one function - which the type system and the existing 819 host tests cover
+better than an assertion would, because a test states the *behaviour* where an
+assertion states only that something is wrong.
+
+### The three shapes, and the one that answers instead of asserting
+
+`pre!` (a caller's obligation), `inv!` (this function's own state) and `post!`
+(a promised result). Each takes a sentence saying what was required, because a
+contract whose text is "assertion failed" has told a reader that the machine
+stopped and nothing else.
+
+`Contracts::Range` exists for the boundary shape that dominates here - a byte
+length, an offset and a bound, all chosen by the caller - and it **answers
+`Option` rather than asserting**. That is not a weakening: a length the caller
+got wrong is `EINVAL` to the program, and the honest errno is the kernel's
+answer (AGENTS.md §3 rule 2). What *is* an invariant is that all three clauses
+were judged together, which is the one that gets forgotten - a length inside
+the bound with an offset that is not.
+
+### Compiled out of the shipping build
+
+Every door is `debug_assert!`-shaped, so `--release` without
+`debug-assertions` removes it entirely and the property that ships is the one
+measured. `cargo xtask test` builds with them live, which is the build where a
+contract can fire. `mpos_contracts::ENABLED` is a `const` rather than a `cfg`
+so an expensive diagnostic can be written behind `if ENABLED` and removed by
+the optimiser along with the door.
+
+### The pin, and its counterfactual
+
+`a_truncated_inode_record_trips_its_precondition` is `#[should_panic]` on the
+message that names `INODE_PARSED`, and `a_full_record_passes_it` is the half
+that keeps a contract from being a check nobody can pass. Without the `pre!`,
+`parse` panics with "range end index 112 out of range for slice of length 8" -
+a true statement that says nothing about which caller got what wrong, which is
+the difference the crate is for.
+
+The `count-only` feature reports a violation and carries on, so a session can
+survey every one in a single boot. Off by default, because the property being
+bought is that a wrong answer does not travel.
