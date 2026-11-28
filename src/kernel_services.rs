@@ -323,6 +323,14 @@ impl Kernel for Services {
         sched::charge_cpu(in_user)
     }
 
+    fn note_syscall_enter(&self) {
+        sched::latency::note_syscall_enter()
+    }
+
+    fn note_syscall_exit(&self) {
+        sched::latency::note_syscall_exit()
+    }
+
     fn tracing_self(&self) -> bool {
         sched::has_tracer(sched::current())
     }
