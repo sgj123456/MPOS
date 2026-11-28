@@ -47,7 +47,7 @@ use critical_section::Mutex;
 
 use crate::blk::BlockDev;
 
-use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
+use super::{FS_INLINE_DATA_FL, FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 use mpos_ext4::inode::NodeKind as InodeKind;
 
 /// What a format-level `i_mode` type means to the VFS.
@@ -2632,6 +2632,43 @@ impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
     }
 }
 
+impl Ext4Ino {
+    /// The record bytes an inline body lives in (§3.59).
+    fn inline_record(&self) -> VfsResult<Vec<u8>> {
+        self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)
+    }
+
+    /// The listing of an inline directory: the two dot entries the format does
+    /// not store, then the real entries from the inode record's body.
+    ///
+    /// The cookies are ours rather than the block walk's: `.` at 0, `..` at 1,
+    /// and a real entry at `4 + at` - offsets a kept entry keeps across a
+    /// deletion elsewhere, which is the whole reason the block walk hands out
+    /// byte offsets (measured, `docs/notes/` §3.59).
+    fn inline_dir_entries(&self, dir: &InodeData) -> VfsResult<Vec<(u64, String, NodeKind)>> {
+        let record = self.inline_record()?;
+        let body = mpos_ext4::inode::inline_dir_body(&record, dir.size as usize)
+            .ok_or(VfsError::Corrupt)?;
+        let mut found: Vec<(u64, String, NodeKind)> = Vec::new();
+        found.push((0u64, String::from("."), NodeKind::Dir));
+        found.push((1u64, String::from(".."), NodeKind::Dir));
+        dirent::dir_walk_at(body, |at, _ino, ftype, name| {
+            let Ok(name) = core::str::from_utf8(name) else {
+                return true;
+            };
+            let kind = match ftype {
+                FT_DIR => NodeKind::Dir,
+                FT_SYMLINK => NodeKind::Symlink,
+                FT_CHRDEV => NodeKind::CharDev,
+                _ => NodeKind::File,
+            };
+            found.push((4 + at as u64, String::from(name), kind));
+            true
+        });
+        Ok(found)
+    }
+}
+
 impl Inode for Ext4Ino {
     /// A regular file's blocks are storage a mapping can be filled from; a
     /// directory is not, and Linux answers `mmap` of one with `ENODEV` - the
@@ -2860,6 +2897,27 @@ impl Inode for Ext4Ino {
     fn lookup(&self, name: &str) -> VfsResult<Arc<dyn Inode>> {
         self.require_dir()?;
         let dir = self.data()?;
+        // An inline directory's body starts with its parent's number and then
+        // the real entries; the format stores neither `.` nor `..`, so those
+        // two questions are answered from the record itself (§3.59).
+        if dir.flags & FS_INLINE_DATA_FL != 0 {
+            let record = self.inline_record()?;
+            if name == "." {
+                return Ok(self.wrap(self.ino));
+            }
+            if name == ".." {
+                let parent =
+                    mpos_ext4::inode::inline_dir_parent(&record).ok_or(VfsError::Corrupt)?;
+                return Ok(self.wrap(parent));
+            }
+            let body = mpos_ext4::inode::inline_dir_body(&record, dir.size as usize)
+                .ok_or(VfsError::Corrupt)?;
+            let child = dirent::dir_find(body, name).ok_or(VfsError::NoEntry)?;
+            if self.fs.read_inode(child).links == 0 {
+                return Err(VfsError::Unclean);
+            }
+            return Ok(self.wrap(child));
+        }
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         // A name that reaches an inode whose link count is already zero is a
         // **deleted inode still referenced** - a killed writer's leftover, and
@@ -3286,8 +3344,11 @@ impl Inode for Ext4Ino {
 
     fn read_dir(&self) -> VfsResult<Vec<(String, NodeKind)>> {
         self.require_dir()?;
-        let dir = self.data()?;
-        self.fs.dir_entries(&dir)
+        Ok(self
+            .read_dir_positioned()?
+            .into_iter()
+            .map(|(_at, name, kind)| (name, kind))
+            .collect())
     }
 
     /// ext4's own position: the byte offset of the record inside the
@@ -3297,6 +3358,9 @@ impl Inode for Ext4Ino {
     fn read_dir_positioned(&self) -> VfsResult<Vec<(u64, String, NodeKind)>> {
         self.require_dir()?;
         let dir = self.data()?;
+        if dir.flags & FS_INLINE_DATA_FL != 0 {
+            return self.inline_dir_entries(&dir);
+        }
         self.fs.dir_entries_positioned(&dir)
     }
 
@@ -3370,6 +3434,19 @@ impl Inode for Ext4Ino {
             } else {
                 VfsError::Invalid
             });
+        }
+        // An inline regular file keeps its body in the inode record itself:
+        // the first 60 bytes are `i_block` read as raw bytes, and any tail is
+        // the value of the inode's `system.data` attribute (measured, §3.59).
+        // There are no blocks to map, so this branch is the whole read.
+        if data.flags & FS_INLINE_DATA_FL != 0 {
+            let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
+            let bytes = mpos_ext4::inode::inline_data(&record, data.size as usize)
+                .ok_or(VfsError::Corrupt)?;
+            let at = (offset as usize).min(bytes.len());
+            let n = buf.len().min(bytes.len() - at);
+            buf[..n].copy_from_slice(&bytes[at..at + n]);
+            return Ok(n);
         }
         let block_size = self.fs.block_size() as u64;
         let end = data.size.min(offset + buf.len() as u64);
@@ -6255,6 +6332,82 @@ mod tests {
         put32(disk, at + 8, start as u32);
     }
 
+    /// §3.59: `inline_data` keeps a small file's bytes in the inode record
+    /// itself (the first 60 are `i_block`) and a directory's parent word plus
+    /// entries in the same place, with no `.`/`..` entries on disk. The fixture
+    /// is patched rather than created, because creating one is the conversion
+    /// write this driver does not have - which is why the volume mounts
+    /// read-only.
+    #[test]
+    fn an_inline_file_and_directory_read_their_record_bodies() {
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 96, mpos_ext4::superblock::INCOMPAT_INLINE_DATA);
+        critical_section::with(|cs| {
+            let mut guard = dev.bytes.borrow(cs).borrow_mut();
+            let disk = &mut *guard;
+            // Inode 11: the measured three-byte inline file (data in i_block).
+            let f = ext4_inode_at(11);
+            put16(disk, f, S_IFREG | 0o644);
+            put32(disk, f + 4, 3);
+            put16(disk, f + 26, 1);
+            put32(disk, f + 28, 0);
+            put32(disk, f + 32, FS_INLINE_DATA_FL);
+            disk[f + 40..f + 100].fill(0);
+            disk[f + 40..f + 43].copy_from_slice(b"inl");
+            // Inode 12: the measured two-entry inline directory body.
+            let d = ext4_inode_at(12);
+            put16(disk, d, S_IFDIR | 0o755);
+            put32(disk, d + 4, 60);
+            put16(disk, d + 26, 2);
+            put32(disk, d + 28, 0);
+            put32(disk, d + 32, FS_INLINE_DATA_FL);
+            disk[d + 40..d + 100].fill(0);
+            put32(disk, d + 40, 2); // the parent word
+            write_dirent(disk, d + 44, 11, 12, "a", FT_REG);
+            write_dirent(disk, d + 56, 11, 44, "b", FT_REG);
+            // Root: name the inline directory in the slack hello's record
+            // leaves, the same carve a real insert would make.
+            let base = EXT4_ROOT_BLOCK as usize * 1024;
+            write_dirent(disk, base + 2 * dirent_len(1), 11, 16, "hello", FT_REG);
+            write_dirent(
+                disk,
+                base + 2 * dirent_len(1) + 16,
+                12,
+                1000 - 16,
+                "inline",
+                FT_DIR,
+            );
+        });
+        let fs = mounted(dev);
+        assert!(
+            fs.core.writable().is_err(),
+            "an inline volume writes only by converting, which this driver does not"
+        );
+        let root = fs.root();
+        let file = root.lookup("hello").expect("inode 11 is named hello");
+        let mut buf = [0u8; 8];
+        assert_eq!(file.read_at(0, &mut buf).expect("read"), 3);
+        assert_eq!(
+            &buf[..3],
+            b"inl",
+            "the bytes come from i_block, not a block"
+        );
+        let dir = root.lookup("inline").expect("inode 12 is a directory");
+        let listing: Vec<(String, NodeKind)> = dir.read_dir().expect("readdir");
+        assert_eq!(
+            listing
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [".", "..", "a", "b"],
+            "the dots are synthesized; a and b are the stored entries"
+        );
+        assert_eq!(dir.lookup("a").expect("a").metadata().ino, 11);
+        let positioned = dir.read_dir_positioned().expect("cookies");
+        assert_eq!(positioned[0].0, 0, ". is the first cookie");
+        assert_eq!(positioned[1].0, 1, ".. is the second");
+    }
+
     fn format_ext4() -> MemDev {
         let total_blocks = 128usize;
         let dev = MemDev::new(total_blocks);
@@ -7244,6 +7397,55 @@ mod tests {
     /// accepted); after this set the same image must still be clean. A fold
     /// that assumes the whole word around the checksum is borrowed answers a
     /// different number here and e2fsck says `其校验和与 inode 不符` (§3.57).
+    /// The reader against an image `mke2fs -O inline_data` made (§3.59): three
+    /// inline files (3, 70 and 120 bytes - i_block alone, then the tail from
+    /// `system.data`) and an inline directory whose body has no dots. The env
+    /// var is the image; the writer side does not exist, so the volume must
+    /// answer read-only.
+    #[test]
+    fn an_inline_data_image_reads_through_the_record() {
+        let Ok(path) = std::env::var("MPOS_EXT4_INLINE_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .open(&path)
+            .expect("the inline image");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let fs = mounted(Arc::new(FileDev { file, sectors }));
+        assert!(fs.core.writable().is_err(), "inline data mounts read-only");
+        let root = fs.root();
+        let mut buf = [0u8; 128];
+        let f = root.lookup("f").expect("f");
+        assert_eq!(f.read_at(0, &mut buf).expect("f read"), 3);
+        assert_eq!(&buf[..3], b"inl");
+        let v70 = root.lookup("v70").expect("v70");
+        assert_eq!(v70.read_at(0, &mut buf).expect("v70 read"), 70);
+        assert_eq!(&buf[..70], &[0x4bu8; 70]);
+        let v120 = root.lookup("v120").expect("v120");
+        assert_eq!(v120.read_at(0, &mut buf).expect("v120 read"), 120);
+        assert_eq!(
+            &buf[..120],
+            &[0x41u8; 120],
+            "60 from i_block, 60 from system.data"
+        );
+        let d = root.lookup("d").expect("d");
+        let listing: Vec<(String, NodeKind)> = d.read_dir().expect("readdir");
+        assert_eq!(
+            listing
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [".", "..", "a", "b"]
+        );
+        assert_eq!(d.lookup("a").expect("a").metadata().size, 14);
+        assert_eq!(d.lookup("b").expect("b").metadata().size, 9);
+        // A block-backed directory on the same volume is unaffected.
+        let big = root.lookup("big").expect("big");
+        assert_eq!(big.read_dir().expect("big readdir").len(), 14);
+        assert!(big.lookup("f00").is_ok());
+    }
+
     #[test]
     fn an_inode_with_a_nonzero_reserved_word_keeps_a_checksum_e2fsprogs_accepts() {
         use crate::vfs::xattr::XattrOps;
