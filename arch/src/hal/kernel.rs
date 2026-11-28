@@ -337,6 +337,17 @@ pub trait Kernel: Sync {
     /// Account one tick to whatever was running when the interrupt landed.
     fn charge_cpu(&self, in_user: bool);
 
+    /// Stamp the start of one Linux call's masked stretch, for the
+    /// IF=0-stretch instrument (`sched::latency`). The gate calls this on its
+    /// way in and [`Kernel::note_syscall_exit`] on its way out; the pair must
+    /// be the same entry, which a uniprocessor gate guarantees by never
+    /// re-entering itself.
+    fn note_syscall_enter(&self);
+
+    /// Close the stretch the matching [`Kernel::note_syscall_enter`] opened:
+    /// fold the span into the maximum, the slow count and the histogram.
+    fn note_syscall_exit(&self);
+
     /// Hand a signal to the task this interrupt interrupted, if one is waiting
     /// for it and can be delivered **here**.
     ///
@@ -717,6 +728,19 @@ pub fn preempt_at(ip: usize) {
 #[inline]
 pub fn charge_cpu(in_user: bool) {
     registered().charge_cpu(in_user)
+}
+
+/// Stamp the start of one Linux call's masked stretch.
+/// See [`Kernel::note_syscall_enter`].
+#[inline]
+pub fn note_syscall_enter() {
+    registered().note_syscall_enter()
+}
+
+/// Close the matching stretch. See [`Kernel::note_syscall_exit`].
+#[inline]
+pub fn note_syscall_exit() {
+    registered().note_syscall_exit()
 }
 
 /// A single-step trap for the running task. See [`Kernel::step_trap`].

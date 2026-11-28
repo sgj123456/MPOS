@@ -76,6 +76,14 @@ pub const SUITE: Suite = Suite {
             name: "a_missing_page_table_frame_ends_the_process",
             run: a_missing_page_table_frame_ends_the_process_case,
         },
+        Case {
+            name: "syscall_spans_are_recorded_through_the_bridge",
+            run: syscall_spans_are_recorded_through_the_bridge,
+        },
+        Case {
+            name: "the_span_record_reads_as_percentiles",
+            run: the_span_record_reads_as_percentiles,
+        },
     ],
 };
 
@@ -446,5 +454,94 @@ fn table_borrow_is_enforced(_info: &crate::boot::BootInfo) -> Result<(), String>
         "the borrow counter was left raised after the closure returned"
     );
     println!("a table borrow is visible while it is held, and the switch guard can see it");
+    Ok(())
+}
+
+/// The IF=0-stretch instrument records spans through the same door the gates
+/// use.
+///
+/// The case walks the full bridge the machine's gates walk - `hal::kernel`'s
+/// free fn, the registered [`crate::hal::kernel::Kernel`], the
+/// `kernel_services` impl, `sched::latency`'s statics - so every link but the
+/// two two-line hook insertions in the gate bodies themselves is pinned here.
+/// Those two hooks are the residual gap this case cannot reach (a boot suite
+/// runs before any ring-3 gate entry), and their verification is the
+/// heartbeat's `syscall max=` line on a `heartbeat` boot: the record's count
+/// only moves if a gate called it. The counterfactual is dropping the hooks:
+/// this case stays green (it drives the bridge directly), which is why the
+/// heartbeat line, not this case, is the wiring's own check (`docs/notes/`
+/// §17).
+fn syscall_spans_are_recorded_through_the_bridge(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    let before = crate::sched::latency::snapshot();
+    crate::hal::kernel::note_syscall_enter();
+    crate::hal::kernel::note_syscall_exit();
+    let after = crate::sched::latency::snapshot();
+    case_check!(
+        after.samples == before.samples + 1,
+        "an enter/exit pair through the hal bridge did not record one span \
+         (samples {before} -> {after})",
+        before = before.samples,
+        after = after.samples
+    );
+    case_check!(
+        after.max >= before.max,
+        "the high-water mark moved backwards"
+    );
+    println!(
+        "the span instrument recorded one span through the bridge (samples now {}, max {}us)",
+        after.samples,
+        after.max / 1_000
+    );
+    Ok(())
+}
+
+/// The record's percentile answer reads off the histogram, not off a second
+/// copy of the counts.
+///
+/// The arithmetic lives host-tested in `sched::latency`'s own `#[cfg(test)]`
+/// module; this case pins the one thing a boot can see - that a machine whose
+/// gates have recorded spans answers a percentile at all, and that the answer
+/// is an upper bound no recorded span can exceed. It reads rather than
+/// drives: a `reset_for_test` here would erase the machine's own boot-long
+/// record for the cases after it.
+fn the_span_record_reads_as_percentiles(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let got = crate::sched::latency::snapshot();
+    let p99 = crate::sched::latency::percentile(99);
+    case_check!(
+        p99.is_some() && got.samples > 0,
+        "the machine has run gate entries but the span record is empty \
+         (samples {}, max {})",
+        got.samples,
+        got.max
+    );
+    // The histogram and the maximum are one record, not two: the last
+    // populated bucket's upper bound must cover the recorded maximum, and the
+    // p99 answer must sit no higher than that tail bucket. A max that escaped
+    // its own histogram would mean the two halves were fed by different
+    // spans.
+    let top = crate::sched::latency::percentile(100);
+    case_check!(
+        top.unwrap() >= got.max,
+        "the histogram's top bucket does not cover the recorded maximum \
+         (top {t}us, max {m}us)",
+        t = top.unwrap() / 1_000,
+        m = got.max / 1_000
+    );
+    case_check!(
+        p99.unwrap() <= top.unwrap(),
+        "p99 answered above the histogram's top bucket \
+         (p99 {p}us, top {t}us)",
+        p = p99.unwrap() / 1_000,
+        t = top.unwrap() / 1_000
+    );
+    println!(
+        "the span record answers p99 = {}us under top = {}us against max = {}us over {} spans",
+        p99.unwrap() / 1_000,
+        top.unwrap() / 1_000,
+        got.max / 1_000,
+        got.samples
+    );
     Ok(())
 }

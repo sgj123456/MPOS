@@ -1590,6 +1590,12 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
     // so a write here would land on top of a handler's first argument -
     // measured: every aarch64 handler ran with `x0 = 0` until it moved.
     // SAFETY: the frame is the one this vector just saved the trap into.
+    // The gate is the machine's longest unbounded masked stretch, so its span
+    // is what the IF=0-stretch instrument measures (`sched::latency`): stamp
+    // at entry, fold at exit. Two clock reads in the gate, no lock - and
+    // neither touches `x0`, which is both the result slot and a handler's
+    // first argument.
+    crate::hal::kernel::note_syscall_enter();
     let _ = unsafe {
         crate::hal::kernel::dispatch_syscall(
             number,
@@ -1598,6 +1604,7 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             core::ptr::from_mut(frame).cast::<()>(),
         )
     };
+    crate::hal::kernel::note_syscall_exit();
     0
 }
 

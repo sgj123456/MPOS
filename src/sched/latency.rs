@@ -1,0 +1,257 @@
+//! The IF=0-stretch instrument: how long one Linux call keeps the machine deaf.
+//!
+//! This kernel runs every kernel-mode span with interrupts masked - the
+//! mutual-exclusion model the whole concurrency story rests on - which means
+//! the *duration of one syscall* is the duration of a stretch in which the
+//! clock, every device line and every wake-up is latched at the interrupt
+//! controller. A reader that wants to know what that costs has exactly one
+//! question: **how long is the longest span, and how far out is the tail?**
+//!
+//! This module answers it. The syscall gates call [`note_syscall_enter`] on
+//! the way in and [`note_syscall_exit`] on the way out (through the
+//! `hal::kernel` bridge, the same door `charge_cpu` uses); the span between
+//! the two `since_boot_nanos` readings is one sample. The record kept is
+//! deliberately small and cheap enough for the gate itself to pay for: a
+//! store-if-greater maximum (`note_blk_wait`'s shape), a count of spans over
+//! the slow threshold, and a 64-bucket log-2 histogram - which is what makes
+//! a real **p99** computable, not just a maximum. A maximum alone cannot tell
+//! "one pathological fork" from "every call is slow"; a histogram can.
+//!
+//! What is *not* timed here is the interrupt handlers' own stretch: a handler
+//! is architecturally bounded - it enters masked and returns before anything
+//! else runs, so its stretch is its own body's length and it cannot compound.
+//! The syscall span is the stretch that has no architectural bound, which is
+//! why it is the one measured. The deferral decision this instrument serves -
+//! when, if ever, the uniprocessor model should be traded for SMP - is
+//! `docs/notes/` §17.
+//!
+//! All reads and writes are `Relaxed` atomics with no allocation: the hooks
+//! sit in the gate itself, where a lock or a walk would be the very deadlock
+//! the concurrency rules forbid. One sample may be missed if an exit arrives
+//! with no live entry (a span cannot legally nest on a uniprocessor - the
+//! gate never re-enters itself - so this would be a lost start, not a torn
+//! pair), and a span is recorded only if its start was past the boot's first
+//! instant; both are silent undercounts of the histogram, never wrong
+//! numbers.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The clock the spans are measured against. The machine reads the free-running
+/// counter the tick itself reads; the host tests have no `hal` (it is
+/// machine-gated in `lib.rs`), and their clock's only obligation is a nonzero
+/// monotone-enough reading - the arithmetic is what the tests pin, the gate
+/// supplies the real clock.
+#[cfg(target_os = "none")]
+fn now_nanos() -> u64 {
+    crate::hal::since_boot_nanos()
+}
+
+#[cfg(not(target_os = "none"))]
+fn now_nanos() -> u64 {
+    extern crate std;
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+}
+
+/// The syscall whose span is being measured. `0` is the idle sentinel - a
+/// boot's first gate entry arrives long past the clock's first instant, so a
+/// zero start cannot be a real reading.
+static SYSCALL_START_NS: AtomicU64 = AtomicU64::new(0);
+/// The longest span seen since boot.
+static MAX_SYSCALL_NANOS: AtomicU64 = AtomicU64::new(0);
+/// Spans recorded since boot.
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// Spans over [`SLOW_SYSCALL_NANOS`] since boot.
+static SLOW_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+/// Spans per log-2 bucket: bucket `i` holds spans in `[2^i, 2^(i+1))` ns
+/// (see [`bucket_of`]), so every `u64` span has exactly one bucket.
+static HISTOGRAM: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+
+/// One span over this threshold is counted as slow. The tick is ~4 ms on this
+/// machine, so a call that outlasts two ticks has outlasted the scheduler's
+/// own rhythm twice over - that is the reading a deferral decision needs.
+const SLOW_SYSCALL_NANOS: u64 = 10_000_000;
+/// Log-2 buckets; 64 covers every `u64` span without a clamp at the top.
+const BUCKETS: usize = 64;
+
+/// The gate opened a span: stamp the clock. Called from the syscall gate
+/// itself, so the same discipline as the tick's own charging applies - no
+/// allocation, no lock, one store.
+pub fn note_syscall_enter() {
+    SYSCALL_START_NS.store(now_nanos(), Ordering::Relaxed);
+}
+
+/// The gate closed the span: measure it and fold it into the record.
+pub fn note_syscall_exit() {
+    let start = SYSCALL_START_NS.load(Ordering::Relaxed);
+    if start == 0 {
+        return;
+    }
+    SYSCALL_START_NS.store(0, Ordering::Relaxed);
+    let span = now_nanos().saturating_sub(start);
+    note_span(span);
+}
+
+/// Fold one span into the record: the count, the maximum, the slow count and
+/// the histogram all move together, so the four readings can never disagree
+/// about which spans exist.
+fn note_span(span: u64) {
+    SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if span > MAX_SYSCALL_NANOS.load(Ordering::Relaxed) {
+        MAX_SYSCALL_NANOS.store(span, Ordering::Relaxed);
+    }
+    if span > SLOW_SYSCALL_NANOS {
+        SLOW_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    HISTOGRAM[bucket_of(span)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A span's log-2 bucket: bucket 0 holds a zero span (the clock's own
+/// granularity can round a sub-microsecond call to nothing), bucket `i` for
+/// `i >= 1` holds spans in `(2^(i-1), 2^i]`. The whole `u64` range fits in 64
+/// buckets, so nothing is clamped.
+fn bucket_of(span: u64) -> usize {
+    if span == 0 {
+        0
+    } else {
+        63 - span.leading_zeros() as usize
+    }
+}
+
+/// The upper bound of bucket `i` as a span in ns - the number a percentile
+/// answer reports when its bucket is `i`. `bucket_of` is a floor log-2, so
+/// bucket `i` holds spans in `[2^i, 2^(i+1))` and its upper bound is
+/// `2^(i+1) - 1`; bucket 0 additionally holds a zero span, covered by the
+/// same bound of 1.
+fn bucket_upper(i: usize) -> u64 {
+    (1u64 << (i + 1)) - 1
+}
+
+/// One moment's reading of the whole record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// Spans recorded since boot.
+    pub samples: u64,
+    /// Spans over [`SLOW_SYSCALL_NANOS`].
+    pub slow: u64,
+    /// The longest span since boot, in ns.
+    pub max: u64,
+}
+
+/// The `p`-th percentile span as an upper bound, from the histogram - `p` in
+/// `0..=100`, computed against the samples recorded so far. `None` only
+/// before the first span, so a reader can tell "nothing measured yet" from
+/// "measured and fast".
+///
+/// One-moment reads of several counters, like `cpustat::counters`, so a
+/// printer takes the whole record from one instant rather than from loads
+/// scattered across a moving target.
+pub fn percentile(p: u64) -> Option<u64> {
+    let samples = SAMPLES.load(Ordering::Relaxed);
+    if samples == 0 {
+        return None;
+    }
+    // The rank the answer must cover, rounded **up** - so p=100 asks for every
+    // sample and p=99 of ten samples asks for ten, which lands the answer on
+    // the tail bucket a percentile of a tiny population owes. `seen >= rank`
+    // then finds the first bucket that covers the rank.
+    let rank = (samples * p).div_ceil(100);
+    let mut seen = 0u64;
+    for (i, bucket) in HISTOGRAM.iter().enumerate() {
+        seen += bucket.load(Ordering::Relaxed);
+        if seen >= rank {
+            return Some(bucket_upper(i));
+        }
+    }
+    // Unreachable when `samples > 0` - the walk reaches the samples' own last
+    // populated bucket first - but the compiler wants the arm.
+    Some(bucket_upper(BUCKETS - 1))
+}
+
+/// Read every counter at once.
+pub fn snapshot() -> Snapshot {
+    Snapshot {
+        samples: SAMPLES.load(Ordering::Relaxed),
+        slow: SLOW_SYSCALLS.load(Ordering::Relaxed),
+        max: MAX_SYSCALL_NANOS.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    SYSCALL_START_NS.store(0, Ordering::Relaxed);
+    MAX_SYSCALL_NANOS.store(0, Ordering::Relaxed);
+    SAMPLES.store(0, Ordering::Relaxed);
+    SLOW_SYSCALLS.store(0, Ordering::Relaxed);
+    for bucket in HISTOGRAM.iter() {
+        bucket.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bucket arithmetic the percentile depends on: powers of two land on
+    /// their own bucket's upper bound, spans between powers land inside, and
+    /// the whole `u64` range maps without a clamp.
+    #[test]
+    fn buckets_are_log2_and_cover_the_whole_range() {
+        assert_eq!(bucket_of(0), 0);
+        assert_eq!(bucket_of(1), 0);
+        assert_eq!(bucket_of(2), 1);
+        assert_eq!(bucket_of(1_000_000), 19); // 2^19 = 524288 < 1e6 <= 2^20
+        assert_eq!(bucket_of(10_000_000), 23);
+        assert_eq!(bucket_of(u64::MAX), 63);
+        assert_eq!(bucket_upper(0), 1); // covers the zero span too
+        assert_eq!(bucket_upper(19), (1 << 20) - 1); // holds 1e6
+    }
+
+    /// The maximum is a store-if-greater, the slow count only counts over the
+    /// threshold, and the histogram's total is the samples - the three
+    /// invariants the percentile and the heartbeat line read.
+    #[test]
+    fn spans_update_max_slow_and_histogram_together() {
+        let _lock = crate::sched::test_lock::take();
+        reset_for_test();
+        note_span(2_000); // under the threshold
+        note_span(20_000_000); // over it, and the new maximum
+        note_span(5_000); // neither
+        let got = snapshot();
+        assert_eq!(got.samples, 3);
+        assert_eq!(got.max, 20_000_000);
+        assert_eq!(got.slow, 1);
+        let total: u64 = HISTOGRAM.iter().map(|b| b.load(Ordering::Relaxed)).sum();
+        assert_eq!(total, 3);
+        // A smaller span does not lower the maximum - the reading is a
+        // high-water mark, not a last value.
+        note_span(100);
+        assert_eq!(snapshot().max, 20_000_000);
+    }
+
+    /// The percentile answers the rank the name promises: with one tail span
+    /// in ten, p99 must sit at the tail's bucket, p50 below it.
+    #[test]
+    fn percentile_reads_the_rank_off_the_histogram() {
+        let _lock = crate::sched::test_lock::take();
+        reset_for_test();
+        for _ in 0..9 {
+            note_span(1_000); // bucket 9 (2^9 = 512 < 1000 <= 2^10... 63-40 = bucket 10)
+        }
+        note_span(1_000_000); // bucket 19
+        assert_eq!(snapshot().samples, 10);
+        // p50: rank = ceil(10*50/100) = 5; cumulative reaches 5 at bucket 9
+        // (which holds 1000), so the answer is bucket 9's upper bound.
+        assert_eq!(percentile(50), Some(bucket_upper(9)));
+        // p99: rank = ceil(9.9) = 10 - a percentile of a tiny population owes
+        // the tail - so it answers bucket 19's bound.
+        assert_eq!(percentile(99), Some(bucket_upper(19)));
+        assert_eq!(percentile(100), Some(bucket_upper(19)));
+        // Before any span the answer is None, which is how a reader tells
+        // "nothing measured" from "measured and fast".
+        reset_for_test();
+        assert_eq!(percentile(50), None);
+    }
+}

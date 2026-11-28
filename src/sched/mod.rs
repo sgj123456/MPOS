@@ -12,6 +12,11 @@ pub mod exit;
 pub mod fs;
 pub mod futex;
 pub mod keys;
+/// The IF=0-stretch instrument: syscall spans timed at the gate, folded into
+/// a maximum, a slow count and a log-2 histogram. Host-compiled because the
+/// whole record is atomics and integer arithmetic - the machine-dependent
+/// half is the two gate hooks, which reach it through `hal::kernel`.
+pub mod latency;
 /// The load average: `avenrun`'s fixed-point arithmetic, host-compiled because
 /// it is integers, and the one sampling hook the tick handler calls. Its
 /// readers are `/proc/loadavg` and `sysinfo`, which must report one value.

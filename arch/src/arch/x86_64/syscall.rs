@@ -557,10 +557,15 @@ extern "C" fn rust_syscall(regs: *mut Regs) -> usize {
     // ever entered from ring 3 (a `syscall` at ring 0 would load a user CS
     // and fault), so every call here is from user.
     let regs_ptr = regs as *mut Regs as *mut ();
+    // The gate is the machine's longest unbounded masked stretch, so its span
+    // is what the IF=0-stretch instrument measures (`sched::latency`): stamp
+    // at entry, fold at exit. Two clock reads in the gate, no lock.
+    crate::hal::kernel::note_syscall_enter();
     // SAFETY: `regs_ptr` is this gate's own frame, just built by the stub.
     let answer = unsafe {
         crate::hal::kernel::dispatch_syscall(regs.rax as u64, args, true, regs_ptr) as usize
     };
+    crate::hal::kernel::note_syscall_exit();
     // `sysret` is the other way back to ring 3, so the debug registers have to
     // be put back here too: a tracee armed with a watchpoint and resumed at a
     // syscall stop leaves through this door, not through a trap's `iretq`.

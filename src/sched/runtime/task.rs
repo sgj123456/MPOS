@@ -4994,6 +4994,17 @@ fn heartbeat() {
         BLK_MAX_WAIT_NS.load(Ordering::Relaxed) / 1_000,
         BLK_SLOW_WAITS.load(Ordering::Relaxed)
     ));
+    // The IF=0-stretch record (`sched::latency`): the longest masked stretch
+    // the gates have produced, and how many calls outlasted two ticks. This
+    // line is also the gate hooks' own wiring check - the count only moves if
+    // a gate called the instrument (`docs/notes/` §17).
+    let spans = crate::sched::latency::snapshot();
+    crate::hal::kernel::print_line(format_args!(
+        "mpos:   syscall max={}us slow={} samples={}\n",
+        spans.max / 1_000,
+        spans.slow,
+        spans.samples
+    ));
     crate::hal::kernel::print_line(format_args!(
         "mpos:   claim registrations={} handed-back={}\n",
         CLAIM_REGISTRATIONS.load(Ordering::Relaxed),

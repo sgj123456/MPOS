@@ -34,10 +34,13 @@
 //! and a uniprocessor with no steal or guest notion has nothing to report in the
 //! others. Linux's own `irq`/`softirq` columns are time taken *out* of system
 //! and charged on their own; adding that split would mean timing every handler,
-//! which is a measurement this kernel does not make, and printing a plausible
-//! zero there would be the "shape that looks finished while doing less" that
-//! `AGENTS.md` §3 refuses. The gap is named in `docs/ROADMAP.md` with its
-//! measurement.
+//! which is still a measurement this kernel does not make, and printing a
+//! plausible zero there would be the "shape that looks finished while doing
+//! less" that `AGENTS.md` §3 refuses. The gap is named in `docs/ROADMAP.md`
+//! with its measurement. What *is* timed now is the other masked stretch - the
+//! syscall gate's own span, which `sched::latency` records at the gate itself;
+//! a handler's stretch needs no instrument, being architecturally bounded by
+//! its own body's length.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
