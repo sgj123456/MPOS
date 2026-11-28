@@ -332,6 +332,16 @@ still neither replays nor writes a journal, so a `has_journal` volume remains
 read-only, but the transaction format the missing code must speak is now measured
 rather than assumed (§3.58).
 
+**The journal's block formats are parsed, measured (§3.60).**
+`crates/ext4/src/journal.rs` reads the journal superblock, a descriptor and its
+narrow tags (uuid unless `SAME_UUID`, stop at `LAST_TAG`, `ESCAPE` exposed),
+a commit block's transaction number, a revoke table in the width the
+filesystem's 64BIT word dictates, and the filesystem words the mount needs
+(`has_journal`, `RECOVER`). The replay pass that would walk the log, gate on
+commits, suppress revoked blocks, restore escaped ones and checkpoint
+`s_start`/`s_sequence` is not written, so a journaled volume keeps the read-only
+mount it has today (§3.58, §3.60).
+
 **Inline bodies are read from the inode record, measured (§3.59).** A volume
 carrying `inline_data` now mounts, read-only. A small regular file keeps its
 bytes in the inode itself - the first 60 in `i_block`, the tail in a

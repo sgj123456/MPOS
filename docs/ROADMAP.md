@@ -4501,6 +4501,30 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 385** (2026-11-28). **The journal's block formats are parsed; the replay
+pass is named.** The journal has been the next gap since item 378 measured the
+crash window between two metadata updates; item 383 measured what a transaction
+is and let e2fsck replay a manufactured one. This item lands the format half of
+the reader in `crates/ext4/src/journal.rs` (no device, no mount): a journal
+superblock (`s_maxlen`/`s_first`/`s_sequence`/`s_start` and the feature word a
+non-zero value refuses), a descriptor's 8-byte tags (`t_checksum` before
+`t_flags`, the uuid unless `SAME_UUID`, stop at `LAST_TAG`, `ESCAPE` exposed for
+the replay that restores the magic word), a commit block's transaction number,
+a revoke table's 12-byte header and its 4/8-byte records (wide when the
+filesystem has 64BIT, which is what `logdump` showed), and the filesystem
+compat/incompat words (`has_journal`, `RECOVER`). Refused rather than guessed:
+journal `64BIT` tags and checksum features, impossible journal bounds,
+malformed revoke counts, a foreign volume's uuid. Pins: twelve measured unit
+tests and the `ext4_image` fuzz target feeding these parsers arbitrary bytes
+before the mount. Gate `build/gate-xattr20.log` exit 0: stage 1 1467/0 (62.05 s),
+x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0),
+clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23
+targets (11 corpus, 12 smoke). Named: the replay pass itself (order, commit gating, revoke-before-apply,
+escape restoration, checkpoint of `s_start`/`s_sequence` including the measured
+`+2`), the writer, 64-bit/checksummed journals, the orphan file, atomic rename,
+deep htree growth, encryption/casefold/verity/bigalloc/compression,
+inode-checksum verification on read, on-write EA de-duplication. A journaled
+volume still mounts read-only until the pass exists.
 **item 384** (2026-11-28). **An inline-data volume mounts, read-only, and its
 bodies are served from the inode record.** `inline_data` was a refused incompat
 bit, so a volume carrying it did not mount at all. Measured first with

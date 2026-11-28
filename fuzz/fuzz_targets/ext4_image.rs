@@ -42,6 +42,25 @@ const NAMES: [&str; 12] = [
 const OFFSETS: [u64; 5] = [0, 1, 511, 4096, 1 << 20];
 
 fuzz_target!(|data: &[u8]| {
+    // The journal's parsers read bytes the kernel trusts as soon as a volume
+    // with `has_journal` mounts: a journal superblock, descriptor tags, commit
+    // blocks and revoke tables. They run before the mount because a journal is
+    // a separate surface - one whose own magic and block types decide what each
+    // block is (docs/notes/03-filesystem.md §3.58).
+    {
+        use mpos_ext4::journal;
+        let mut uuid = [0u8; 16];
+        for (i, b) in uuid.iter_mut().enumerate() {
+            *b = data.get(i).copied().unwrap_or(0);
+        }
+        for block in data.chunks(1024).take(8) {
+            let _ = journal::Super::parse(block);
+            let _ = journal::kind(block);
+            let _ = journal::commit(block);
+            let _ = journal::descriptor(block, &uuid);
+            let _ = journal::revoke(block, data.first().is_some_and(|b| b % 2 == 0));
+        }
+    }
     let disk = MemDev::from_bytes(data);
     let Ok(fs) = Ext4Fs::mount(MemDev::as_dev(disk)) else {
         return;
