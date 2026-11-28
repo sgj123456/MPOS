@@ -5003,7 +5003,7 @@ either there or the old (absent) value - because it is its own transaction. Both
 are pins of the order, not of a tuned count: the sweep derives the count from a
 clean run.
 
-**Gate** `GATE_LOG`: NUMBERS.
+**Gate** `build/gate-xattr22.log` exit 0: stage 1 1479/0 (140.9 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, lanes ended on `=== END`), clippy every arm recorded, depgraph ratchet test ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 
 **Named, not approximated.** A batch that does not fit the log's free range
 (`count + 2 > maxlen - first`) falls back to direct writes - the crash window

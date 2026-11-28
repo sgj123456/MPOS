@@ -4534,7 +4534,7 @@ block 0, transaction 10`, and `e2fsck -fn` is clean. Pins: the fixture
 `a_write_on_a_journaled_volume_goes_through_its_log`, the two crash sweeps
 `a_crash_on_a_journaled_write_leaves_the_old_or_new_state` and
 `a_crash_on_a_journaled_create_leaves_it_absent_or_complete`, and the env writer
-refereed by `e2fsck -fn`. Gate `GATE_LOG`: NUMBERS. Named: a batch larger than
+refereed by `e2fsck -fn`. Gate `build/gate-xattr22.log` exit 0: stage 1 1479/0 (140.9 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, lanes ended on `=== END`), clippy every arm recorded, depgraph ratchet test ok, both fmt workspaces clean, fuzz 23 targets. Named: a batch larger than
 the log's free range falls back to direct writes (the §3.53 window returns for
 that batch; splitting is not written), the writer does not set `RECOVER` while
 in flight, journal checksums/64-bit tags are refused, space is not reserved
