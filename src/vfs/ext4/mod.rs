@@ -2327,9 +2327,11 @@ impl Ext4Fs {
     /// Push every dirty block to the device, the `fsync` side of the
     /// write-back trade (`Core::flush_all`).
     ///
-    /// `Ext4Ino::sync` reaches the same method through the `Core` it holds,
-    /// and `FileSystem::sync` (the `sync(2)`/`syncfs(2)` door) is the second
-    /// caller.
+    /// The sync doors now say [`Core::barrier`] instead - they must ask the
+    /// device too - so this is the test's way to reach the first half alone
+    /// and measure a crash between the transport write and the device flush
+    /// (§3.55). No non-test caller is left, which is why it is test-only.
+    #[cfg(all(test, not(target_os = "none")))]
     pub(crate) fn flush_all(&self) {
         self.core.flush_all();
     }
@@ -2341,12 +2343,14 @@ impl FileSystem for Ext4Fs {
     }
 
     /// `sync(2)`/`syncfs(2)`'s answer for this filesystem: hand the dirty
-    /// blocks to the device. Without this, a caller's `sync` returned success
-    /// while up to `DIRTY_WATERMARK` blocks existed only in the cache - the
-    /// measurement that found it is §3.37's, and the `a_create_costs_...`
-    /// test is what says the cache is worth keeping.
+    /// blocks to the device **and** ask the device to make its own cache
+    /// durable. Without the first half a caller's `sync` returned success
+    /// while up to `DIRTY_WATERMARK` blocks existed only in the cache (§3.37);
+    /// without the second it returned success while the device's write cache
+    /// still held them, which is not what `sync` promises (`docs/notes/`
+    /// §3.55, item 380).
     fn sync(&self) {
-        self.flush_all();
+        self.core.barrier();
     }
 
     /// What `/proc/mounts` calls this filesystem. The driver is one, the name
@@ -3477,15 +3481,19 @@ impl Inode for Ext4Ino {
         Ok(done)
     }
 
-    /// `fsync(2)`: every dirty block, not just this inode's. The cache holds
-    /// the volume's metadata too (bitmaps, group descriptors, inode blocks),
-    /// and a descriptor whose data is on the medium but whose directory entry
-    /// is not has not been synced at all - the entry is what names it. Linux
-    /// draws the same line: `fsync` on a file makes the file's data and the
-    /// metadata its name needs durable.
+    /// `fsync(2)`: every dirty block, not just this inode's, and then the
+    /// device's own cache. The cache holds the volume's metadata too (bitmaps,
+    /// group descriptors, inode blocks), and a descriptor whose data is on the
+    /// medium but whose directory entry is not has not been synced at all -
+    /// the entry is what names it. Linux draws the same line: `fsync` on a
+    /// file makes the file's data and the metadata its name needs durable.
+    ///
+    /// The second half is the one this door used to miss: a device that caches
+    /// writes could still hold every byte after `flush_all`, so `fsync`
+    /// returned the promise without the medium having it (§3.55, item 380).
     fn sync(&self) -> VfsResult<()> {
         self.fs.writable()?;
-        self.fs.flush_all();
+        self.fs.barrier();
         Ok(())
     }
 
@@ -3857,6 +3865,70 @@ mod tests {
 
         fn flush(&self) -> bool {
             self.inner.flush()
+        }
+    }
+
+    /// A device with a **write-back cache**: `write_at` buffers bytes and
+    /// `read_at` overlays the buffer on the medium, so the mounted filesystem
+    /// reads its own unflushed writes; only `flush()` applies them to the
+    /// `MemDev`. A power loss drops the buffer - exactly the promise `fsync`
+    /// has to keep.
+    struct CachedDev {
+        inner: Arc<MemDev>,
+        pending: Mutex<RefCell<Vec<(u64, Vec<u8>)>>>,
+        flushes: AtomicUsize,
+    }
+
+    impl CachedDev {
+        fn new(inner: Arc<MemDev>) -> CachedDev {
+            CachedDev {
+                inner,
+                pending: Mutex::new(RefCell::new(Vec::new())),
+                flushes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BlockDev for CachedDev {
+        fn capacity_sectors(&self) -> u64 {
+            self.inner.capacity_sectors()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) {
+            self.inner.read_at(offset, buf);
+            critical_section::with(|cs| {
+                let pending = self.pending.borrow(cs).borrow();
+                let start = offset as usize;
+                for (at, bytes) in pending.iter() {
+                    let at = *at as usize;
+                    let end = at + bytes.len();
+                    if start < end && at < start + buf.len() {
+                        let lo = start.max(at);
+                        let hi = (start + buf.len()).min(end);
+                        buf[lo - start..hi - start].copy_from_slice(&bytes[lo - at..hi - at]);
+                    }
+                }
+            });
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) {
+            critical_section::with(|cs| {
+                self.pending
+                    .borrow(cs)
+                    .borrow_mut()
+                    .push((offset, buf.to_vec()));
+            });
+        }
+
+        fn flush(&self) -> bool {
+            critical_section::with(|cs| {
+                let mut pending = self.pending.borrow(cs).borrow_mut();
+                for (at, bytes) in pending.drain(..) {
+                    self.inner.write_at(at, &bytes);
+                }
+            });
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            true
         }
     }
 
@@ -5066,6 +5138,44 @@ mod tests {
 
         sweep(false);
         sweep(true);
+    }
+
+    /// `fsync` puts the bytes on the **medium**, not just on the transport: a
+    /// device that caches writes holds them until it is told to flush, and a
+    /// power loss drops that cache. The counterfactual is the door without
+    /// `Core::barrier` - it returns success and the remount has no file.
+    #[test]
+    fn fsync_makes_the_write_back_reach_the_medium() {
+        let medium = Arc::new(format_ext4());
+        let cached = Arc::new(CachedDev::new(medium.clone()));
+        let fs = mounted(cached.clone());
+        let file = {
+            fs.root()
+                .create("sync", NodeKind::File, None)
+                .expect("create")
+        };
+        let body: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(file.write_at(0, &body).expect("write"), body.len());
+        file.sync().expect("fsync");
+
+        // Power loss: the mounted cache is abandoned, and the write-back
+        // buffer with it. Only what `flush()` applied to the medium survives.
+        drop(file);
+        drop(fs);
+
+        let remount = mounted(medium.clone());
+        let again = remount
+            .root()
+            .lookup("sync")
+            .expect("the name is on the medium");
+        let mut got = vec![0u8; body.len()];
+        assert_eq!(again.read_at(0, &mut got).expect("read"), body.len());
+        assert_eq!(got, body, "fsync's bytes are on the medium");
+        // And the door asked: the only way the buffer reached the medium.
+        assert!(
+            cached.flushes.load(Ordering::SeqCst) >= 1,
+            "fsync asked the device to flush its cache"
+        );
     }
 
     fn a_user_attribute_survives_a_set_get_list_remove_and_remount() {
