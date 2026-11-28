@@ -286,6 +286,14 @@ order is the guarantee. Read paths need no barrier. The journal replaces these
 three points with one commit record; until then the cost is a write-back pass
 per multi-block `setxattr` (measured in §3.54).
 
+`fsync` and `syncfs` cross the device cache, measured (§3.55). The sync doors
+(`Ext4Ino::sync`, `FileSystem::sync`) say the same barrier the store says: the
+block cache's dirty set reaches the device, and the device is asked to make its
+own cache durable. A door that stops at the transport returns success while a
+write-back cache still holds every byte - measured with a caching device whose
+remount after a power loss had no file at all.
+
+
 
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
 draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test

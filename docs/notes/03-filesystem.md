@@ -4513,3 +4513,49 @@ the counterfactual.
 replay), crash injection in the gate beyond this one test, atomic rename,
 orphan-file processing, a barrier narrowed to the operation's own blocks, and
 the deep-htree/crypto feature bits.
+
+### 3.55 `fsync` includes the device's write cache (item 380)
+
+Item 379 made the store's order explicit with a barrier at each commit point:
+`flush_all()` hands the cache's dirty blocks to the device, and
+`BlockDev::flush()` then asks the device to make its **own** cache durable. The
+two doors that publish a durability promise had not moved with it:
+`Ext4Ino::sync` (`fsync`/`fdatasync`) and `Ext4Fs::sync` (`sync`/`syncfs`)
+called `flush_all()` alone. On a device with a write-back cache, `fsync` then
+returned success with every byte still in the device's cache, and a power loss
+took the file's contents **and** the directory entry that names it.
+
+Measured with a device that models exactly that cache (`CachedDev` in the
+driver tests): `write_at` buffers bytes and applies them to the medium only on
+`flush()`, and `read_at` overlays the buffer so the mounted filesystem reads its
+own unflushed writes. Create a file, write 3000 bytes, `fsync`, then abandon the
+mount - a power loss, so no unmount and no later write-back:
+
+* before this change the remount had no `sync` file at all -
+  `the name is on the medium: NoEntry`. The creation, the data and the
+  directory entry were all still in the device's cache: the door had drained
+  the block cache into a device that caches writes, which is not the same
+  promise.
+* after it the remount finds the name, reads the 3000 bytes back byte for byte,
+  and the device's flush counter is 1. The door now says `Core::barrier`.
+
+Both doors changed, because both publish the promise: `fsync` for the file's
+data and the metadata its name needs (Linux's own line, the note on
+`Ext4Ino::sync`), `sync`/`syncfs` for the whole filesystem. Either one that
+stops at the transport is promising something the medium does not have.
+
+**Pins.** `fsync_makes_the_write_back_reach_the_medium` in the driver tests
+(the instrument above; the counterfactual is `the name is on the medium:
+NoEntry` with the pre-380 door, measured by reverting both doors to
+`flush_all`). The other half - the block cache reaching the transport at all -
+is `docs/notes/` §3.37's measurement and item 378's pins; this is the layer
+below it.
+
+**Gate** `build/gate-xattr13.log` exit 0: stage 1 `1448/0` (51.1 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy every arm at its recorded count, the depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named.** This closes the door's promise, not the crash *classes*: the ordering
+between two metadata updates is item 379's, and a device that answers `false`
+to `BlockDev::flush` has no cache to promise, which the barrier records rather
+than pretends. The journal is what replaces the three barriers of a set with
+one commit record; atomic rename, orphan-file processing, deep htree/largedir,
+and the encryption/casefold/verity/bigalloc/compression bits stand.
