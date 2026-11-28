@@ -6809,5 +6809,5 @@ fn first_iovec(iov: usize, iovlen: usize, from_user: bool) -> Option<(usize, usi
 // three that used to end this file did (NOTES.md §11.1.10, ARCHITECTURE.md §9
 // V-11). What they pinned - `send`/`recv` and the `sendmsg`/`recvmsg` shapes on
 // a `socketpair`, and its refusals (`EISCONN`, `MSG_DONTWAIT`/`EAGAIN`) - is
-// pinned by `user/tests/src/bin/t-sockmsg.rs`, which boots. `xtask`'s
+// pinned by `user/tests/src/bin/net/t-sockmsg.rs`, which boots. `xtask`'s
 // `gates::dead_host_tests` is the check that keeps a fourth from being written.

@@ -728,7 +728,7 @@ process-directed.
   threads). `SIGEV_THREAD_ID` still needs the target's `tgid == owner` and
   skips a target that has exited.
 
-**Pin** `user/tests/src/bin/t-timer-create.rs`, the "a timer belongs to the
+**Pin** `user/tests/src/bin/time/t-timer-create.rs`, the "a timer belongs to the
 thread group" family - 14 claims composed from the probe's own calls: block
 `SIGUSR1` in the main thread so an expiry can be *taken*; a worker makes and
 arms a 50 ms periodic timer and exits; the main thread reads it (`0`, interval
@@ -831,7 +831,7 @@ Every group-shaped door now loops its groups and calls the process door, so
 one copy lands per thread group, on a thread that can take it - the fan-out
 the old `send_signal_process` did would have run a handler once per thread.
 
-**Pinned** by `user/tests/src/bin/t-signal-park.rs`'s third shape,
+**Pinned** by `user/tests/src/bin/signal/t-signal-park.rs`'s third shape,
 "whose park a process-directed signal ends": a leader that blocks `SIGTERM`
 before forking its worker, a worker that unblocks it and parks in
 `FUTEX_WAIT`, and the three claims "a process-directed signal reaches a
@@ -936,7 +936,7 @@ Why the frame is the blocker, per machine - both read from the code:
 **The instrument now exists, and its first version was wrong.** The reading above claims the probe
 was "staged as `t-iret`", and it was not: no such program was in the tree, so
 `build/boot-iret1.log` could not be reproduced by anybody - a measurement whose instrument is missing
-is a sentence, not evidence. `user/tests/src/bin/t-iret.rs` is that program now, in the
+is a sentence, not evidence. `user/tests/src/bin/misc/t-iret.rs` is that program now, in the
 `diagnostic` group, and it reproduces both sides on demand (`build/boot-iret-gap{1,2}.log` after
 `build/boot-iret-new1.log`):
 

@@ -32,7 +32,7 @@ use std::process::Command;
 /// The build's farm list, compiled in: the same file
 /// `xtask/src/rootfs.rs::lay_applet_farm` links from, so the machine and the
 /// build that made its image cannot disagree about which paths the farm is.
-const FARM: &str = include_str!("../../../../assets/configs/busybox-applets.txt");
+const FARM: &str = include_str!("../../../../../assets/configs/busybox-applets.txt");
 
 fn main() {
     println!("t-busybox-farm");

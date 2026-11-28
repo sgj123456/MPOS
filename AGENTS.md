@@ -221,8 +221,11 @@ falls to `_ => ENOSYS` (§3). (5) a conformance program + its `[[bin]]` entry (n
 and `docs/notes/` when a measurement or a lesson is added — a call moving
 between served / refused / wrong-shape belongs in both.
 
-**Add a user test program.** `std`/`rustix` → `user/tests/src/bin/t-<name>.rs` (flat,
-auto-discovered), because that shape runs on **both** machines and takes its per-claim printing and
+**Add a user test program.** `std`/`rustix` → `user/tests/src/bin/<group>/t-<name>.rs`, with a
+matching `[[bin]]` entry in `user/tests/Cargo.toml`: the sources are grouped by subsystem
+(`fs`, `proc`, `mm`, `signal`, `sched`, `ipc`, `net`, `ns`, `time`, `drm`, `drivers`, `misc`), but the
+binary keeps its `t-` name because the test `/init` globs `/bin/t-*` and `xtask`'s collector
+walks the subdirectories. That shape runs on **both** machines and takes its per-claim printing and
 exit status from the crate's own `Report` (`user/tests/src/lib.rs`) instead of a local copy. Use
 `rustix` first; drop to `libc` only where the crate's rule allows it, and read that rule where it is
 owned — `user/tests/Cargo.toml`'s header states the measured clauses (unbound call, wrong wrapper

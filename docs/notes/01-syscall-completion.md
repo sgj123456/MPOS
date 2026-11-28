@@ -234,7 +234,7 @@ are machine-only, and fails `E0432: unresolved import mpos::boot::handoff` (meas
 lines before the error). `--lib` is the half that exists on the host.
 
 **The four fixes, each a claim that was false rather than a style preference.**
-`clippy::mut_from_ref` at `user/tests/src/bin/t-io-uring.rs:232` was the tree's one *error*: a
+`clippy::mut_from_ref` at `user/tests/src/bin/ipc/t-io-uring.rs:232` was the tree's one *error*: a
 hand-built io_uring `fn push(&self) -> &mut Sqe` handed a caller a mutable borrow of memory it held
 only shared. The test binds its ring immutably and then mutates through it, so the honest fix is the
 `&mut self` chain (`push`, `one`, and the two `let ring`/`let tiny` bindings). `clippy::erasing_op`

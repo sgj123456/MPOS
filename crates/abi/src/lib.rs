@@ -50,7 +50,7 @@ pub const DEFAULT_UMASK: u32 = 0o022;
 /// The payload grammar is one row per registered disk, rendered live at call
 /// time: `version` = `"#1 "` followed by `<name>:<reads>:<writes>,` for every
 /// disk in registration order. The reader-side spelling of both halves — the
-/// word and the rows — is `user/tests/src/bin/t-diskbench.rs`.
+/// word and the rows — is `user/tests/src/bin/drivers/t-diskbench.rs`.
 pub const DISKSTAT_OSRELEASE_MAGIC: u64 = 0x6D70_6F73_0000_0001;
 
 // `clone(2)` flag bits. Each one names a part of the caller that the child
