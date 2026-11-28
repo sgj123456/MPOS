@@ -1,10 +1,12 @@
 # The contracts a function declares, and the doors that check them.
 #
-# A leaf of assertions rather than of behaviour: every item here is a
-# precondition, an invariant or a result check, and what the crate buys is that
-# a violated contract stops at the function that broke it instead of surfacing
-# three layers away as a wrong answer. See its module docs for why it is narrow
-# and why the checks are compiled out of the shipping build.
+# Two packages, not one: the *doors* (a `no_std` library, the runtime half) and
+# the *attributes* (a proc-macro, the syntax half). They are split because Rust
+# gives no choice - an attribute macro cannot be an attribute macro without a
+# `proc-macro = true` crate, and such a crate cannot be linked into a target
+# build. So `mpos-contracts` is the library a kernel uses, and
+# `mpos-contracts-derive` is what turns `#[debug_requires(..)]` into a call to
+# it.
 [package]
 name = "mpos-contracts"
 version = "0.1.0"
@@ -18,13 +20,13 @@ categories = ["no-std", "development-tools::debugging"]
 readme = "README.md"
 
 [dependencies]
+mpos-contracts-derive = { path = "derive" }
 
 [features]
 default = []
 # Fail the contract *and* carry on, instead of halting. Off by default: the
 # whole point is that a violated contract stops the machine before the wrong
-# answer travels. A session that wants to survey every violation in one boot
-# instead of one per boot turns this on deliberately.
+# answer travels.
 count-only = []
 
 [lints]

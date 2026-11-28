@@ -681,6 +681,18 @@ version = "0.1.0"
 [[package]]
 name = "mpos-contracts"
 version = "0.1.0"
+dependencies = [
+ "mpos-contracts-derive",
+]
+
+[[package]]
+name = "mpos-contracts-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "mpos-cred"
@@ -701,6 +713,9 @@ version = "0.1.0"
 [[package]]
 name = "mpos-ext4"
 version = "0.1.0"
+dependencies = [
+ "mpos-contracts",
+]
 
 [[package]]
 name = "mpos-fdt"

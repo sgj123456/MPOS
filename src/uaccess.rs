@@ -109,6 +109,18 @@ pub(crate) fn err_of(e: crate::vfs::VfsError) -> isize {
 }
 
 /// Validate a user buffer: length within bounds and pages accessible.
+///
+/// This is the kernel's first trust boundary - every `read`/`write`/`ioctl`
+/// argument arrives here - which is why the one invariant that can be checked
+/// for free lives at it. A length above [`MAX_IO`] is a program asking for
+/// something no call may do, and answering `false` is correct; an address whose
+/// sum with its length wraps the address space is the same refusal. The
+/// invariant is on the *pair*, because each half alone is legal and a caller
+/// whose arithmetic wrapped has handed a range that is not the one it meant.
+#[mpos_contracts::debug_invariant(
+    buf.checked_add(len).is_some(),
+    "a user buffer's address plus its length must not wrap the address space"
+)]
 pub(crate) fn buffer_ok(buf: usize, len: usize, write: bool, from_user: bool) -> bool {
     len <= MAX_IO && (!from_user || user_accessible(buf, len, write))
 }
