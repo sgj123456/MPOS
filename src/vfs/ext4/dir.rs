@@ -214,7 +214,7 @@ impl Core {
 
     pub(crate) fn set_dir_parent(&self, ino: u32, parent: u32) -> VfsResult<()> {
         let data = self.read_inode(ino);
-        if data.kind() != NodeKind::Dir {
+        if data.kind() != InodeKind::Dir {
             return Err(VfsError::NotDir);
         }
         let mut done = false;

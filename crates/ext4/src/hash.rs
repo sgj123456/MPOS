@@ -1,6 +1,8 @@
+//! The directory hash ext4 uses to name a leaf for a new entry (half-MD4).
+
 /// The largest hash an index entry can name; `<< 1` is where the clamped
 /// ones go.
-pub(crate) const HTREE_EOF_32BIT: u32 = 0x7fff_ffff;
+pub const HTREE_EOF_32BIT: u32 = 0x7fff_ffff;
 
 // ---- the directory hash (htree) ----
 //
@@ -12,7 +14,7 @@ pub(crate) const HTREE_EOF_32BIT: u32 = 0x7fff_ffff;
 // hash, a cut-down MD4 and a TEA - fed by the same seed from the superblock.
 
 /// One round of the cut-down MD4: `a += f(b, c, d) + x`, rotated.
-pub(crate) fn md4_round(
+pub fn md4_round(
     f: impl Fn(u32, u32, u32) -> u32,
     a: u32,
     b: u32,
@@ -26,7 +28,7 @@ pub(crate) fn md4_round(
 
 /// Half of MD4 - rounds 1..3 over eight words, the whole of what the htree
 /// needs of the real thing.
-pub(crate) fn half_md4_transform(buf: &mut [u32; 4], input: &[u32; 8]) {
+pub fn half_md4_transform(buf: &mut [u32; 4], input: &[u32; 8]) {
     // The round constants of MD4's middle and last rounds.
     const K2: u32 = 0o13240474631;
     const K3: u32 = 0o15666365641;
@@ -68,7 +70,7 @@ pub(crate) fn half_md4_transform(buf: &mut [u32; 4], input: &[u32; 8]) {
 }
 
 /// The TEA round the htree uses as a second mixing function.
-pub(crate) fn tea_transform(buf: &mut [u32; 4], input: &[u32; 4]) {
+pub fn tea_transform(buf: &mut [u32; 4], input: &[u32; 4]) {
     const DELTA: u32 = 0x9e37_79b9;
     let (mut b0, mut b1) = (buf[0], buf[1]);
     let (a, b, c, d) = (input[0], input[1], input[2], input[3]);
@@ -87,7 +89,7 @@ pub(crate) fn tea_transform(buf: &mut [u32; 4], input: &[u32; 4]) {
 }
 
 /// The original ext2 hash, before there was a tree to sort with.
-pub(crate) fn dx_hack_hash(name: &[u8], unsigned: bool) -> u32 {
+pub fn dx_hack_hash(name: &[u8], unsigned: bool) -> u32 {
     let (mut hash0, mut hash1) = (0x12a3_fe2d_u32, 0x37ab_e8f9_u32);
     for &byte in name {
         let c = if unsigned {
@@ -108,7 +110,7 @@ pub(crate) fn dx_hack_hash(name: &[u8], unsigned: bool) -> u32 {
 /// Pack name bytes into `out.len()` words the way the transforms consume
 /// them. `unsigned` decides whether a byte above 127 enters the word
 /// sign-extended or zero-filled - the one place the two hash flavors differ.
-pub(crate) fn str2hashbuf(msg: &[u8], out: &mut [u32], unsigned: bool) {
+pub fn str2hashbuf(msg: &[u8], out: &mut [u32], unsigned: bool) {
     let len = msg.len().min(out.len() * 4);
     let mut pad = len as u32 | (len as u32) << 8;
     pad |= pad << 16;
@@ -133,7 +135,9 @@ pub(crate) fn str2hashbuf(msg: &[u8], out: &mut [u32], unsigned: bool) {
     out[word..].fill(pad);
 }
 
-pub(crate) fn byte_of(b: u8, unsigned: bool) -> u32 {
+/// One byte as the 32-bit word the MD4 round consumes: signed or unsigned, as
+/// the byte's position in its word decides.
+pub fn byte_of(b: u8, unsigned: bool) -> u32 {
     if unsigned {
         b as u32
     } else {
@@ -148,12 +152,7 @@ pub(crate) fn byte_of(b: u8, unsigned: bool) -> u32 {
 /// Stored versions 0..=2 are the signed variants; the superblock's unsigned
 /// flag renumbers them onto the unsigned ones (+3). Every hash is even - the
 /// low bit is reserved to mark a leaf that continues the previous one.
-pub(crate) fn dx_hash_name(
-    name: &[u8],
-    version: u8,
-    seed: [u32; 4],
-    unsigned: bool,
-) -> Option<u32> {
+pub fn dx_hash_name(name: &[u8], version: u8, seed: [u32; 4], unsigned: bool) -> Option<u32> {
     let version = match version {
         0..=2 if unsigned => version + 3,
         v => v,
@@ -199,6 +198,8 @@ pub(crate) fn dx_hash_name(
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     const IV: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
 

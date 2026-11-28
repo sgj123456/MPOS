@@ -1,22 +1,34 @@
-pub(crate) fn le16(bytes: &[u8], at: usize) -> u16 {
+//! Little-endian word access at an offset - the whole of the byte-order rule.
+
+/// A little-endian `u16` at byte `at`.
+///
+/// Panics when the word does not fit: every caller here has already checked
+/// the block size it is indexing into, so a short buffer is a bug in the
+/// caller rather than a fact about the disk.
+pub fn le16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(bytes[at..at + 2].try_into().expect("in-bounds u16"))
 }
 
-pub(crate) fn le32(bytes: &[u8], at: usize) -> u32 {
+/// A little-endian `u32` at byte `at`, under the same contract as [`le16`].
+pub fn le32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("in-bounds u32"))
 }
 
-pub(crate) fn set16(bytes: &mut [u8], at: usize, value: u16) {
+/// Write a little-endian `u16` at byte `at`, touching only those two bytes.
+pub fn set16(bytes: &mut [u8], at: usize, value: u16) {
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
 
-pub(crate) fn set32(bytes: &mut [u8], at: usize, value: u32) {
+/// Write a little-endian `u32` at byte `at`, touching only those four bytes.
+pub fn set32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// The four helpers are one idea in four spellings: an on-disk word is
     /// little-endian, reads and writes agree, and a word at an offset is the

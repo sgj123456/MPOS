@@ -4302,6 +4302,28 @@ command would be forging the record. Three xtask tests pin the gate, including
 the half that matters - that it is silent on kept probes, `§N.M` pointers and
 code. `docs/notes/11-architectural-debt.md` §11.3.
 
+**item 367** (2026-11-28). **The ext4 format is its own `no_std` crate -
+DONE, pinned.** `src/vfs/ext4/` held 11,792 lines and most of it was a format
+rather than a driver: of twelve modules, nine named no `crate::` path at all,
+and six of those needed no `Core` - they merely parsed and wrote bytes. That is
+the shape `crates/` exists for (downward-only, host-testable), and the cost of
+not splitting it was that 47 tests ran inside the kernel's `#[cfg(test)]`
+module where nothing but `cargo test -p mpos` reached them, and a fuzz target
+had to go through a mount to feed a parser. `mpos-ext4` now holds the
+superblock, inode record, extent tree, directory entry, hash, checksum and
+byte-order helpers - 2,246 lines, `#![no_std]`, `#![deny(missing_docs)]`, with
+the 47 tests, a doctest and a README. The driver keeps what needs a device: the
+block cache, the allocator, index maintenance and the VFS glue. Two judgement
+calls, both written down in `docs/notes/03-filesystem.md` §3.50: the wall clock
+became a `Clock` function-pointer parameter (a `static` clock in a library is a
+decision its dependents cannot override, and the old `#[cfg(target_os)]` pair
+was the format crate knowing about the OS), and the crate's `NodeKind` is
+*not* the VFS's (a `From` impl would claim a conversion that is not total; the
+driver has a named `vfs_kind()` whose `Other` arm says what a volume can
+produce). `super.rs` became `superblock.rs` because `super` is a keyword. The
+split is invisible to the kernel behind re-exports, so the proof it lost
+nothing is the count: 866 - 47 = 819.
+
 **item 366** (2026-11-28). **A released inode left its record claiming its
 blocks, so a filesystem check found duplicate blocks - FIXED, pinned.** The same
 guest image failed `e2fsck -fn` with exit **12** and 26 inodes sharing blocks in

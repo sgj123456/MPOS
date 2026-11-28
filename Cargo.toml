@@ -110,6 +110,21 @@ mpos-pci = { path = "crates/pci" }
 # arithmetic, both host-tested - and the crate boundary is what keeps it from
 # naming the kernel it serves.
 mpos-blk = { path = "crates/blk" }
+# The ext4 on-disk format: superblock, inode record, extent tree, directory
+# entry, hash and checksum. Extracted for the same reason `blk` was - it is a
+# *format*, it names no hardware and no task, and the crate boundary is what
+# keeps a byte layout from acquiring a dependency on the VFS that reads it. It
+# is also usable outside this kernel: a tool can walk an image with it, and a
+# fuzz target can feed it bytes without a machine - which is what makes its
+# parsers testable against the inputs that used to be reachable only by booting.
+# `docs/notes/03-filesystem.md` § 3.50.
+mpos-ext4 = { path = "crates/ext4" }
+# The contracts, and the doors that check them. A leaf of assertions rather
+# than behaviour: every item is a precondition, invariant or result check, and
+# what it buys is that a broken promise stops at the function that broke it.
+# Compiled out of the shipping build, live in the test build; scope is the
+# trust boundaries only (AGENTS.md §3, `docs/notes/12-abi-truthfulness.md` §12.9).
+mpos-contracts = { path = "crates/contracts" }
 # Two more leaves of the same kind, extracted after the seven above: the terminal
 # emulator (a cell grid is not a filesystem fact, NOTES.md §11.1.4) and the AHCI
 # port decode (arithmetic on three `u32`s whose only reader is machine-only).
