@@ -273,6 +273,20 @@ they are cross-crate edges.
 **The crash window of the unjournaled store, measured (§3.53).** The disk store's multi-block updates are issued in one order: write the new storage (a block, or a hidden inode and its data), one inode-record edit naming that storage - the commit point, a single block write - and only after that edit succeeds, the release of storage the set no longer uses. A crash at any point cannot leave a name for storage that was never written, which is the data-losing shape; it can only leave storage nothing names, which `e2fsck` repairs by clearing the unreferenced bitmap bits and the unattached inode (space lost, no attribute lost). Both shapes are `e2fsck`-visible because there is no journal to replay, so a journal is a separate project with a written prerequisite list: transaction boundaries around the block and hidden-inode arms, a journal block/commit/replay format, replay before a writable mount (`RECOVER` stays a read-only refusal for images this kernel cannot replay), a barrier between the data writes and the commit record (the block layer has `flush()`, the ext4 dirty-block cache needs the ordering contract), and crash injection in the gate - the probe manufactures the states by hand today. Atomic rename needs the same layer. Measurement: `docs/notes/03-filesystem.md` §3.53, probe section I.
 | Services | `crates/*` (leaf crates — §1); `src/rand.rs`, `src/uevent.rs`, `src/logging.rs`, `src/sync/`, `src/uaccess.rs` | One concern each, host-compiled where the logic is pure. The leaf crates depend only downward and cannot name the kernel — the split is the enforcement. `err` is the errno table itself: a leaf of constants every layer may answer with, so refusing in Linux's language never means naming `syscall` from below. `uaccess` is the userland-boundary leaf (`buffer_ok`/`user_accessible`/`MAX_IO`/`err_of`): a layer below `syscall` validates a caller's pointer and maps a `VfsError` without reaching up into the ABI layer | — |
 
+**The durable order is a barrier, measured (§3.54).** The order §3.53 records is
+the order of the cache edits, and the medium does not have to see them that
+way: the write-back pass hands the device its claims in cache-slot scan order,
+so the record can land before the block it names. The store therefore names a
+commit point explicitly - `Core::barrier` is every dirty block written back
+(`flush_all`) and the device asked to flush its own cache (`BlockDev::flush`),
+said after new storage and before the record that names it, and after the
+record before the storage it stopped naming is released. A device that answers
+`false` to the flush has no cache concept, and the synchronous writes' program
+order is the guarantee. Read paths need no barrier. The journal replaces these
+three points with one commit record; until then the cost is a write-back pass
+per multi-block `setxattr` (measured in §3.54).
+
+
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
 draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test
 too) re-extracts every `crate::` reference and fails when an edge appears that was not recorded the

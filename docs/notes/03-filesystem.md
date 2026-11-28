@@ -4453,3 +4453,63 @@ tree (its sweep medium's `snapshot=on` overlay otherwise hits the read-only
 barrier), crash injection in the gate, atomic rename across the two directory
 edits, and orphan-file processing in place of the current read-only refusal
 when `ORPHAN_PRESENT` is set. The deep-htree and crypto feature bits stand.
+
+## §3.54 The durable order of a metadata update is a barrier (item 379)
+
+§3.53 measured what a crash leaves *given* the store's order, and took that
+order from the code: block or hidden-inode bytes first, then the one inode
+record that names them, then the release of the storage the old record named.
+That is the order of the **cache edits**. It was not the order of the medium,
+and the gap between the two is what this item measures and closes.
+
+**The instrument.** A `BlockDev` wrapper in the driver tests (`CrashingDev`)
+counts `write_at` calls and silently drops every write after a chosen count -
+a power loss at that write. The bytes that did land stay readable, so the test
+remounts the frozen image with the ordinary in-memory device. Two shapes are
+swept: a 300-byte value (the external block arm) and a 2000-byte value (the
+hidden-inode arm), each against a durable baseline whose `user.small` holds
+`old`. For every crash point of the operation the remount must find the file
+and read `old` or the new value; an unreadable attribute is the failure.
+
+**What it measured before this item.** A `set` issued **0** device writes at
+the call: both the storage edit and the record edit stayed in the dirty-block
+cache, and a *later* write-back pass wrote them together. That pass hands the
+device its claims in cache-slot scan order, not in edit order, so the record
+can reach the medium before the block it names. The sweep's counterfactual
+says exactly that: emptying the barrier makes both shapes fail at one crash
+point with `crash after 4 of 5 writes left the attribute unreadable: NoData` -
+the record landed, its block did not. §3.53's "a crash loses space, not data"
+was therefore a statement about the cache's order only; on the medium the
+data-losing shape was reachable.
+
+**The barrier.** `Core::barrier` is `flush_all()` then `dev.flush()`: the first
+writes every dirty block back, the second asks the device to make its own cache
+durable (`BlockDev::flush`, whose `false` answer - a device with no cache
+concept - leaves the synchronous `write_at` program order as the guarantee, so
+the answer is deliberately ignored). `store_xattrs` says it at the three
+points that define the order: after the new storage is written and before the
+record names it; in the block arm between the block write and the record edit;
+after the record edit and before the old storage is released. With the barrier
+the same set issues **5** device writes at the call in the external-block shape
+and **8** in the hidden-inode shape (measured), and the sweep is green at every
+crash point in both - old value or new, never unreadable, mount
+always succeeds.
+
+**Cost, measured.** Five (block shape) or eight (hidden-inode shape) immediate
+device writes per `setxattr`, where the call previously issued none (its writes happened at the next pass). The
+barrier's flush is `flush_all`, i.e. every dirty block, so its cost is the
+cache's whole dirty set rather than this operation's two or three blocks; a
+narrower barrier that flushes only the blocks the operation touched is named
+below, and the journal will replace these three points with one commit record.
+
+**Pins.** `a_crash_never_leaves_a_record_naming_storage_that_did_not_land`
+(`src/vfs/ext4/mod.rs` tests) sweeps both shapes at every write; it fails with
+`NoData` at the fourth of five writes when the barrier is emptied, which is
+the counterfactual.
+
+**Gate** `build/gate-xattr12.log` exit 0: stage 1 `1447/0` (55.4 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy every arm recorded (mpos none 0/0, aarch64 11/11, --lib 342/342, user-tests 270/270, xtask 3/3, boot 1/1), the depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The journal itself (format, commit record,
+replay), crash injection in the gate beyond this one test, atomic rename,
+orphan-file processing, a barrier narrowed to the operation's own blocks, and
+the deep-htree/crypto feature bits.

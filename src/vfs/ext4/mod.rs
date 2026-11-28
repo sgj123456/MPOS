@@ -1348,6 +1348,27 @@ impl Core {
         }
     }
 
+    /// A **commit point**: everything the cache holds dirty is written back to
+    /// the device and the device is asked to make its own cache durable.
+    ///
+    /// [`Core::flush_all`] alone reaches the transport, not the medium: a
+    /// device that caches writes (a real disk, a virtio queue behind a write
+    /// cache) can still hold them all when the machine stops. And the
+    /// write-back pass writes a batch in cache-slot scan order, not in the
+    /// order the edits were made, so two edits this file believes ordered can
+    /// land in either order. A path that must not be seen out of order says
+    /// this between them (item 379, `docs/notes/` §3.54); the journal will
+    /// eventually replace these points with one commit record.
+    ///
+    /// `false` from the device means it has no cache to flush and the caller
+    /// keeps the order the transport gives it - the synchronous `write_at`
+    /// calls above, which are in program order - so the barrier still holds
+    /// and the answer is deliberately ignored.
+    fn barrier(&self) {
+        self.flush_all();
+        let _ = self.dev.flush();
+    }
+
     fn write_bytes(&self, block: u64, off: usize, src: &[u8]) {
         self.update_block(block, |page| {
             page[off..off + src.len()].copy_from_slice(src);
@@ -1928,6 +1949,14 @@ impl Core {
         let hidden_delta = hidden_units(new_hidden) as i64 - hidden_units(old_hidden) as i64;
         let block_charge = self.block_units(data.flags) as i64;
 
+        // The hidden inodes this set created are dirty in the cache; the
+        // record must not name one until its bytes - the inode record and the
+        // data - are on the medium, or a crash can leave the record naming an
+        // inode that did not land (item 379, §3.54).
+        if in_inode {
+            self.barrier();
+        }
+
         let freed_block = old_acl != 0;
         if in_inode {
             let ok = self.edit_inode_xattrs(ino, |rec| {
@@ -1976,6 +2005,10 @@ impl Core {
                 set32(&mut block, 16, c);
             }
             self.write_bytes(block_no, 0, &block);
+            // The block's bytes must be durable before the record names it;
+            // otherwise a crash can leave `i_file_acl` pointing at a block
+            // whose write-back never happened (item 379, §3.54).
+            self.barrier();
             // The parent was already charged for the old block, so only a
             // block that did not exist before adds sectors: a reused block
             // keeps the old charge and a replacement swaps one charge for
@@ -2012,6 +2045,11 @@ impl Core {
                 return Err(Error::NoSpace);
             }
         }
+
+        // The commit edit itself must be durable before the storage it stops
+        // naming is released: releasing first would let a crash leave the
+        // freed bytes still named by the old record (item 379, §3.54).
+        self.barrier();
 
         // The record no longer names these inodes, so they are unreferenced
         // now. Free them only after the new record is on disk: a crash between
@@ -3788,6 +3826,40 @@ mod tests {
         });
     }
 
+    use core::sync::atomic::AtomicUsize;
+
+    /// A device that applies the first `crash_after` writes and then silently
+    /// drops every later one: a power loss at write `crash_after`. The bytes
+    /// that did land stay readable through `inner`, so the test remounts the
+    /// frozen image with a normal `MemDev`.
+    struct CrashingDev {
+        inner: Arc<MemDev>,
+        writes: AtomicUsize,
+        crash_after: usize,
+    }
+
+    impl BlockDev for CrashingDev {
+        fn capacity_sectors(&self) -> u64 {
+            self.inner.capacity_sectors()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) {
+            // A write at index `writes` is the one that would have gone next;
+            // after the crash the medium never sees it.
+            if self.writes.fetch_add(1, Ordering::SeqCst) < self.crash_after {
+                self.inner.write_at(offset, buf);
+            }
+        }
+
+        fn flush(&self) -> bool {
+            self.inner.flush()
+        }
+    }
+
     fn mounted(dev: Arc<dyn BlockDev>) -> Ext4Fs {
         Ext4Fs::mount(dev).expect("the test image mounts")
     }
@@ -4892,7 +4964,110 @@ mod tests {
         assert_eq!(store3.list(None), Ok(0));
     }
 
+    /// A crash at **any** device write of a two-block store leaves an
+    /// attribute a reader can still open: the old value or the new one, never
+    /// an entry naming storage that did not land.
+    ///
+    /// The counterfactual is the order without the barriers: both blocks are
+    /// dirty in one write-back batch, the batch goes out in cache-slot scan
+    /// order, and a crash can leave the record edited while the block it names
+    /// is still in the cache - a read then fails. §3.54 records that reading;
+    /// this test is the pin and item 379 is the barrier the store now says.
     #[test]
+    #[test]
+    fn a_crash_never_leaves_a_record_naming_storage_that_did_not_land() {
+        use crate::vfs::xattr::XattrOps;
+        use core::sync::atomic::Ordering;
+
+        // A durable baseline: the file exists and holds a small in-inode
+        // attribute, and that state is on the medium before the crash run.
+        fn baseline(new_is_hidden: bool) -> Arc<MemDev> {
+            let dev = Arc::new(format_ext4());
+            if new_is_hidden {
+                ext4_feature(&dev, 1024 + 96, mpos_ext4::superblock::INCOMPAT_EA_INODE);
+            }
+            let fs = mounted(dev.clone());
+            let file = { fs.root().create("f", NodeKind::File, None).expect("create") };
+            let store = file.xattr_store().expect("a store");
+            assert_eq!(store.set("user.small", b"old", 0), Ok(()));
+            fs.flush_all();
+            dev
+        }
+
+        // What a fresh mount of the frozen bytes reads, or the error that says
+        // the crash left a state no reader can interpret.
+        fn durable(dev: &Arc<MemDev>) -> Result<Vec<u8>, crate::vfs::xattr::Error> {
+            let fs = mounted(dev.clone());
+            let file = fs.root().lookup("f").expect("the file survived the crash");
+            let store = file.xattr_store().expect("a store");
+            let mut buf = vec![0u8; 2000];
+            let n = store.get("user.small", Some(&mut buf))?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+
+        // A clean set of the new value, with its device-write count.
+        fn clean_writes(new_is_hidden: bool, new: &[u8]) -> (usize, Vec<u8>) {
+            let dev = baseline(new_is_hidden);
+            let crash = Arc::new(CrashingDev {
+                inner: dev.clone(),
+                writes: AtomicUsize::new(0),
+                crash_after: usize::MAX,
+            });
+            let fs = mounted(crash.clone());
+            let file = fs.root().lookup("f").expect("the file");
+            let store = file.xattr_store().expect("a store");
+            assert_eq!(store.set("user.small", new, 0), Ok(()));
+            // The machine keeps running until the next write-back pass, and
+            // that is where a store with no barrier leaves its two blocks: a
+            // batch written in scan order, not edit order.
+            fs.flush_all();
+            (crash.writes.load(Ordering::SeqCst), new.to_vec())
+        }
+
+        // Crash after each write of the operation, remount, and read.
+        fn sweep(new_is_hidden: bool) {
+            let new = if new_is_hidden {
+                vec![0x5au8; 2000]
+            } else {
+                vec![0x5au8; 300]
+            };
+            let (count, new) = clean_writes(new_is_hidden, &new);
+            assert!(count >= 2, "a two-block store writes more than one block");
+            for crash_after in 0..=count {
+                let dev = baseline(new_is_hidden);
+                let crash = Arc::new(CrashingDev {
+                    inner: dev.clone(),
+                    writes: AtomicUsize::new(0),
+                    crash_after,
+                });
+                {
+                    let fs = mounted(crash.clone());
+                    let file = fs.root().lookup("f").expect("the file");
+                    let store = file.xattr_store().expect("a store");
+                    assert_eq!(store.set("user.small", &new, 0), Ok(()));
+                    // The next write-back pass runs before the power loss, as
+                    // it would on a machine that stays up for a while; then
+                    // the cache and the device are abandoned where they stood.
+                    fs.flush_all();
+                }
+                let got = durable(&dev).unwrap_or_else(|e| {
+                    panic!(
+                        "crash after {crash_after} of {count} writes left the attribute unreadable: {e:?}"
+                    )
+                });
+                assert!(
+                    got == b"old" || got == new,
+                    "crash after {crash_after} of {count} writes read {:?}",
+                    got
+                );
+            }
+        }
+
+        sweep(false);
+        sweep(true);
+    }
+
     fn a_user_attribute_survives_a_set_get_list_remove_and_remount() {
         use crate::vfs::xattr::XattrOps;
         let dev = Arc::new(format_ext4());
