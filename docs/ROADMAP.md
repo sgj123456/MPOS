@@ -4501,6 +4501,39 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 386** (2026-11-28). **A committed journal is replayed before the mount
+hands the volume out, and a journaled volume then mounts writable.** Item 385
+parsed the journal's blocks and named the replay pass; this item writes it.
+`crates/ext4/src/journal.rs` gained `plan`/`apply`: a descriptor's tags name the
+data blocks that follow in tag order, revoke tables are collected and swept
+before any write lands, `ESCAPE` restores the jbd2 magic word, a commit whose
+sequence matches closes a transaction, a truncated tail transaction is dropped
+(shapes measured in §3.58, crash window §3.53), a sequence mismatch is refused,
+and - measured defect - a log that claims a transaction but yields none is
+refused rather than replayed as "nothing". The driver reads journal inode 8
+through its extent tree (64 MiB cap), applies planned writes through
+`update_block`, flushes the cache and the device, checkpoints `s_start = 0` /
+`s_sequence = old + 2` (the `+2` is measured, its derivation is named),
+clears the filesystem `RECOVER` bit, and recomputes the superblock checksum when
+the volume carries one - in the same block update. `Super` grew
+`needs_recovery` and `metadata_csum_ok`; `must_read_only` stopped counting
+`has_journal`, so a clean or replayed journal volume mounts writable, while
+`inline_data` and an untrusted checksum still stay read-only. A failed replay
+sets a sticky `recovery_failed`, which `set_read_only` keeps across
+`remount,rw` (only a fresh mount retries the log). Measured on
+`build/replay/img.img` (mke2fs + one crafted committed transaction overwriting
+`g`'s data block): before the mount `g` is `old-content`; after it `g` is the
+logged bytes, `incompat` has dropped from `0x2c6` to `0x2c2`, the journal
+superblock reads `s_start 0, s_sequence 3`, `logdump` prints `Journal starts at
+block 0, transaction 3`, and `e2fsck -fn` is clean (rc 0). Pins: seven crate
+plan/apply tests (incl. the dirty-log-no-transaction refusal), two fixture
+driver tests (replayed / cannot-replay-stays-read-only), and the env test
+`a_dirty_journal_image_is_replayed_at_mount`. **Gate** `build/gate-xattr21.log` exit 0: stage 1 1476/0 (80.0 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+Named: the journal **writer** is absent, so this driver's own writes are still
+unjournaled (§3.53's crash window stands); journal checksums and 64-bit tags
+remain parsed-and-refused (§3.60); orphan cleanup, atomic rename, deep htree
+growth, encryption/casefold/verity/bigalloc/compression, inode-checksum
+verification on read and on-write EA de-duplication stand.
 **item 385** (2026-11-28). **The journal's block formats are parsed; the replay
 pass is named.** The journal has been the next gap since item 378 measured the
 crash window between two metadata updates; item 383 measured what a transaction

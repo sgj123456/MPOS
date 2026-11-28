@@ -4898,3 +4898,71 @@ notice in `Core::mount`). The writer side, 64-bit-tag and checksummed journals, 
 file, with its cleanup, atomic rename, deep htree growth, encryption/casefold/
 verity/bigalloc/compression, inode-checksum verification on read and on-write EA
 de-duplication all still stand.
+
+## 3.61 The journal is replayed at mount (item 386)
+
+Item 385 left the parsers in place and named the replay pass. The instrument is
+`build/replay/img.img`: `truncate -s 32M`, `mke2fs -q -F -t ext4 -b 1024 -I 256
+-O ^metadata_csum`, a file `g` written with `debugfs -w -R "write old.txt g"`
+(12 bytes, `old-content\n`), and one transaction crafted with the shapes §3.58
+measured: the journal inode 8 maps physical blocks 16385-20480, its superblock
+says `s_maxlen 4096, s_first 1, s_sequence 1, s_start 1`, the descriptor at log
+block 1 carries `tag(2360, LAST|uuid)`, log block 2 holds `REPLAYED-BY-MPOS\n`,
+and log block 3 is the commit. The filesystem superblock advertises `RECOVER`
+(`incompat` `0x2c6`). `debugfs -R "logdump -a"` reads all three blocks, so the
+log is a shape e2fsprogs itself accepts.
+
+**What the mount does.** `Core::mount` reads inode 8's record, walks its
+extent tree block by block (`extent_lookup`), caps the log at 64 MiB, and
+parses block 0 with `journal::Super::parse`. `s_start == 0` is the clean case -
+nothing to replay. Otherwise `journal::plan` walks the log: a descriptor's tags
+name the data blocks that follow it in tag order, zero or more revoke tables are
+collected, a commit whose sequence matches closes the transaction, and only then
+do its writes and revokes count; a revoke table suppresses every write it names
+in the committed set; an escaped data block is replayed with the jbd2 magic
+restored. A truncated tail transaction is dropped (that is the crash window
+§3.53), a sequence mismatch is refused, and a log that claims a transaction but
+yields none is refused rather than replayed as "nothing" - the first fixture
+attempt walked a corrupt descriptor as end-of-log and mounted writable with no
+writes, which is the defect this refusal pins.
+
+The writes go through `update_block` (so a cached copy is updated with the
+device), then `flush_all` and the device's flush make them durable, then the
+journal's own block 0 is checkpointed: `s_start = 0`, `s_sequence =
+s_sequence + 2` (measured; the derivation of the `+2` is not, and is named). The
+filesystem superblock's `RECOVER` bit is cleared and, on a `metadata_csum`
+volume, its checksum recomputed in the same block update. Only then is the
+volume handed out: writable, unless it also carries `inline_data` (whose
+conversion this driver does not write) or a superblock checksum the mount could
+not trust. A replay that fails sets `recovery_failed`, which `set_read_only`
+keeps across `remount,rw` - only a fresh mount retries the log.
+
+**Measured verdicts.** Before the mount: `debugfs -R "cat g"` is
+`old-content`. After the driver's mount replayed the image: `g` reads 12 bytes
+`REPLAYED-BY-` (the file's size, not the log block's full payload), the
+filesystem `incompat` is `0x2c2` (`RECOVER` cleared), the journal superblock
+reads `s_start 0, s_sequence 3`, `debugfs -R "logdump -a"` prints `Journal
+starts at block 0, transaction 3`, and `e2fsck -fn` on the driver-replayed image
+exits **0** clean. Mounting the same bytes without the replay pass (the
+pre-item-386 driver) leaves the volume read-only and `g` still `old-content`.
+
+**Pins.** Crate: the plan/apply tests incl. `a_committed_transaction_plans_its_write`,
+`a_revoke_table_suppresses_the_write_it_names`,
+`a_transaction_without_its_commit_writes_nothing`, and the measured
+`a_dirty_log_that_yields_no_transaction_is_refused`. Driver: the fixture tests
+`a_committed_journal_is_replayed_when_the_volume_mounts` and
+`a_journal_whose_log_cannot_be_replayed_stays_read_only`; the env test
+`a_dirty_journal_image_is_replayed_at_mount` (`MPOS_EXT4_JOURNAL_IMG`), refereed
+by the `e2fsck -fn` above.
+
+**Gate** `build/gate-xattr21.log` exit 0: stage 1 1476/0 (80.0 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The **writer** is absent: this driver's own
+metadata writes are not journaled, so a crash between two of them still leaves
+the shapes §3.53 measured (the replay pass only consumes a journal somebody
+else wrote). Journal checksums and 64-bit-tag journals are parsed-and-refused
+§3.60. The orphan file and its cleanup, atomic rename (which is the journal's
+crash atomicity), deep htree growth, encryption/casefold/verity/bigalloc/
+compression, inode-checksum verification on read and on-write EA de-duplication
+stand.
+

@@ -344,6 +344,173 @@ impl Mount {
     }
 }
 
+/// One filesystem block a committed transaction asks to be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Write<'a> {
+    /// The filesystem block the tag names.
+    pub block: u64,
+    /// The journal block that carries the bytes (still escaped if `escaped`).
+    pub data: &'a [u8],
+    /// `TAG_ESCAPE`: the journal stored the magic word instead of block 0's
+    /// first word, so the replay writes `MAGIC` there and the rest as stored.
+    pub escaped: bool,
+}
+
+/// What replaying one journal would do: the writes of committed transactions
+/// with revoked blocks taken out, plus the transaction number after them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan<'a> {
+    /// The writes, in journal order, with revoked blocks already taken out.
+    pub writes: Vec<Write<'a>>,
+    /// Every block a committed revoke table named.
+    pub revoked: Vec<u64>,
+    /// The sequence the journal names after these transactions, i.e. the one
+    /// the next transaction would carry.
+    pub next_sequence: u32,
+    /// How many committed transactions the walk consumed.
+    pub transactions: u32,
+}
+
+/// Walk the journal region (`blocks[0]` is the journal superblock, in the
+/// journal's own block order) and return what a replay of it would write.
+///
+/// The order is the format's, measured in §3.58: one descriptor, its data
+/// blocks in tag order, zero or more revoke tables, then one commit whose
+/// sequence is the promise those writes may land. A transaction without its
+/// commit is a crash (§3.53), so its writes are dropped. Revoke tables are
+/// collected from committed transactions and suppress writes to the blocks
+/// they name, which is jbd2's own rule (its replay pass sweeps the revoke
+/// lists first, then skips any write whose block is on them). `wide` is the
+/// filesystem's 64BIT feature: the revoke records are 8 bytes there and 4
+/// bytes otherwise (measured through logdump, §3.58).
+///
+/// `None` means the log is not one this reader can follow safely - a sequence
+/// that does not match, a block type it does not know, a truncated region -
+/// and the caller keeps the volume read-only rather than replaying a guess.
+pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) -> Option<Plan<'a>> {
+    let mut at = sb.start as usize;
+    if sb.start != 0 && (at < sb.first as usize || at >= blocks.len() || at >= sb.maxlen as usize) {
+        return None;
+    }
+    let mut expected = sb.sequence;
+    let mut writes: Vec<Write<'a>> = Vec::new();
+    let mut revoked: Vec<u64> = Vec::new();
+    let mut transactions = 0u32;
+    'walk: while at < blocks.len() && at < sb.maxlen as usize {
+        let Some((blocktype, sequence)) = kind(blocks[at]) else {
+            break;
+        };
+        match blocktype {
+            SUPERBLOCK_V2 => break,
+            DESCRIPTOR => {
+                let read = descriptor(blocks[at], uuid)?;
+                if read.sequence != expected {
+                    return None;
+                }
+                at += 1;
+                let mut pending: Vec<Write<'a>> = Vec::with_capacity(read.tags.len());
+                for tag in &read.tags {
+                    if at >= blocks.len() || at >= sb.maxlen as usize {
+                        return None;
+                    }
+                    pending.push(Write {
+                        block: tag.block,
+                        data: blocks[at],
+                        escaped: tag.escaped(),
+                    });
+                    at += 1;
+                }
+                let mut tables: Vec<u64> = Vec::new();
+                loop {
+                    if at >= blocks.len() || at >= sb.maxlen as usize {
+                        break 'walk;
+                    }
+                    let Some((blocktype, sequence)) = kind(blocks[at]) else {
+                        break 'walk;
+                    };
+                    match (blocktype, sequence) {
+                        (REVOKE, sequence) if sequence == expected => {
+                            let (_, records) = revoke(blocks[at], wide)?;
+                            tables.extend(records);
+                            at += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if at >= blocks.len() || at >= sb.maxlen as usize {
+                    break 'walk;
+                }
+                let Some(committed) = commit(blocks[at]) else {
+                    break 'walk;
+                };
+                if committed != expected {
+                    return None;
+                }
+                at += 1;
+                writes.extend(pending);
+                revoked.extend(tables);
+                transactions += 1;
+                expected = expected.wrapping_add(1);
+            }
+            // A commit-only transaction: the journal's own writer emits one for
+            // an empty transaction (measured: `debugfs journal_write`), so it is
+            // a legal log entry that writes nothing, not a malformed block.
+            COMMIT => {
+                if sequence != expected {
+                    return None;
+                }
+                at += 1;
+                transactions += 1;
+                expected = expected.wrapping_add(1);
+            }
+            _ => return None,
+        }
+    }
+    writes.retain(|write| !revoked.contains(&write.block));
+    // A log that claims a transaction is waiting and yields none is not a
+    // clean journal: replaying "nothing" would mount a volume whose owner was
+    // promised a transaction. Refuse it, and the mount stays read-only.
+    if sb.start != 0 && transactions == 0 {
+        return None;
+    }
+    Some(Plan {
+        writes,
+        revoked,
+        next_sequence: expected,
+        transactions,
+    })
+}
+
+/// Apply a plan, one write at a time, through whatever writes the disk.
+///
+/// An escaped block is restored from `scratch`: the journal stored the magic
+/// word where the block's first word belongs (so that a block whose first word
+/// is the magic cannot be mistaken for a journal block), and replay puts it
+/// back - measured twice, including a payload that already began with it (§3.58).
+/// `scratch` must hold one block; `false` means it did not, or the callback
+/// refused a write, and a caller must not checkpoint the journal then.
+pub fn apply(
+    plan: &Plan<'_>,
+    scratch: &mut [u8],
+    mut write: impl FnMut(u64, &[u8]) -> bool,
+) -> bool {
+    for item in &plan.writes {
+        if item.escaped {
+            if scratch.len() < item.data.len() || scratch.len() < 4 {
+                return false;
+            }
+            scratch[..item.data.len()].copy_from_slice(item.data);
+            scratch[..4].copy_from_slice(&MAGIC.to_be_bytes());
+            if !write(item.block, &scratch[..item.data.len()]) {
+                return false;
+            }
+        } else if !write(item.block, item.data) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
@@ -530,5 +697,185 @@ mod tests {
         assert_eq!(kind(&header(DESCRIPTOR, 4)[..]), Some((DESCRIPTOR, 4)));
         assert_eq!(kind(b"not a journal"), None);
         assert_eq!(kind(&[0u8; 11]), None);
+    }
+
+    fn journal_super(start: u32, sequence: u32, maxlen: u32) -> [u8; 1024] {
+        let mut block = header(SUPERBLOCK_V2, 0);
+        block[16..20].copy_from_slice(&maxlen.to_be_bytes());
+        block[20..24].copy_from_slice(&1u32.to_be_bytes());
+        block[24..28].copy_from_slice(&sequence.to_be_bytes());
+        block[28..32].copy_from_slice(&start.to_be_bytes());
+        block
+    }
+
+    fn revoke_table(sequence: u32, records: &[u32]) -> [u8; 1024] {
+        let mut block = header(REVOKE, sequence);
+        let used = 16 + records.len() * 4;
+        block[12..16].copy_from_slice(&(used as u32).to_be_bytes());
+        for (i, blocknr) in records.iter().enumerate() {
+            block[16 + i * 4..20 + i * 4].copy_from_slice(&blocknr.to_be_bytes());
+        }
+        block
+    }
+
+    #[test]
+    fn a_committed_transaction_plans_its_write() {
+        let sb_block = journal_super(1, 1, 8);
+        let mut descriptor = header(DESCRIPTOR, 1);
+        descriptor[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        descriptor[20..36].copy_from_slice(&UUID);
+        let data = {
+            let mut block = [0u8; 1024];
+            block[..4].copy_from_slice(b"new\n");
+            block
+        };
+        let commit = header(COMMIT, 1);
+        let blocks: [&[u8]; 4] = [&sb_block, &descriptor, &data, &commit];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        let plan = plan(&blocks, &sb, &UUID, false).expect("a plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].block, 4417);
+        assert_eq!(plan.writes[0].data, &data[..]);
+        assert!(!plan.writes[0].escaped);
+        assert_eq!(plan.transactions, 1);
+        assert_eq!(plan.next_sequence, 2);
+        assert!(plan.revoked.is_empty());
+    }
+
+    #[test]
+    fn a_transaction_without_its_commit_writes_nothing() {
+        // The measured crash window (§3.53): descriptor and data are in the
+        // journal, the commit never landed. The earlier committed transaction
+        // still applies; the incomplete one is dropped rather than guessed.
+        let sb_block = journal_super(1, 1, 8);
+        let mut first = header(DESCRIPTOR, 1);
+        first[12..20].copy_from_slice(&tag(1, TAG_LAST));
+        first[20..36].copy_from_slice(&UUID);
+        let first_data = [1u8; 1024];
+        let first_commit = header(COMMIT, 1);
+        let mut second = header(DESCRIPTOR, 2);
+        second[12..20].copy_from_slice(&tag(2, TAG_LAST));
+        second[20..36].copy_from_slice(&UUID);
+        let second_data = [2u8; 1024];
+        let blocks: [&[u8]; 6] = [
+            &sb_block,
+            &first,
+            &first_data,
+            &first_commit,
+            &second,
+            &second_data,
+        ];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        let plan = plan(&blocks, &sb, &UUID, false).expect("the committed prefix");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].block, 1);
+        assert_eq!(plan.transactions, 1);
+    }
+
+    #[test]
+    fn a_revoke_table_suppresses_the_write_it_names() {
+        let sb_block = journal_super(1, 1, 8);
+        let mut first = header(DESCRIPTOR, 1);
+        first[12..20].copy_from_slice(&tag(2360, TAG_LAST));
+        first[20..36].copy_from_slice(&UUID);
+        let first_data = [1u8; 1024];
+        let first_commit = header(COMMIT, 1);
+        let mut second = header(DESCRIPTOR, 2);
+        second[12..20].copy_from_slice(&tag(2361, TAG_LAST));
+        second[20..36].copy_from_slice(&UUID);
+        let second_data = [2u8; 1024];
+        let revoke = revoke_table(2, &[2360]);
+        let commit = header(COMMIT, 2);
+        let blocks: [&[u8]; 8] = [
+            &sb_block,
+            &first,
+            &first_data,
+            &first_commit,
+            &second,
+            &second_data,
+            &revoke,
+            &commit,
+        ];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        let plan = plan(&blocks, &sb, &UUID, false).expect("a plan");
+        assert_eq!(plan.writes.len(), 1, "the revoked 2360 write is suppressed");
+        assert_eq!(plan.writes[0].block, 2361);
+        assert_eq!(plan.revoked, vec![2360u64]);
+        assert_eq!(plan.next_sequence, 3);
+    }
+
+    #[test]
+    fn a_sequence_that_does_not_match_the_commit_is_refused() {
+        let sb_block = journal_super(1, 1, 8);
+        let mut descriptor = header(DESCRIPTOR, 1);
+        descriptor[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        descriptor[20..36].copy_from_slice(&UUID);
+        let data = [0u8; 1024];
+        let wrong = header(COMMIT, 2);
+        let blocks: [&[u8]; 4] = [&sb_block, &descriptor, &data, &wrong];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        assert_eq!(plan(&blocks, &sb, &UUID, false), None);
+    }
+
+    #[test]
+    fn an_escaped_block_is_applied_with_the_magic_word_restored() {
+        // Measured (§3.58): `TAG_ESCAPE` marks a data block whose first word is
+        // the journal magic at rest, and replay writes the magic word back.
+        let sb_block = journal_super(1, 1, 8);
+        let mut descriptor = header(DESCRIPTOR, 1);
+        descriptor[12..20].copy_from_slice(&tag(4417, TAG_ESCAPE | TAG_LAST));
+        descriptor[20..36].copy_from_slice(&UUID);
+        let mut data = [0u8; 1024];
+        data[..4].copy_from_slice(&0u32.to_be_bytes());
+        data[4..8].copy_from_slice(b"tail");
+        let commit = header(COMMIT, 1);
+        let blocks: [&[u8]; 4] = [&sb_block, &descriptor, &data, &commit];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        let plan = plan(&blocks, &sb, &UUID, false).expect("a plan");
+        assert!(plan.writes[0].escaped);
+        let mut scratch = [0u8; 1024];
+        let mut seen: Vec<(u64, Vec<u8>)> = Vec::new();
+        assert!(apply(&plan, &mut scratch, |block, bytes| {
+            seen.push((block, bytes.to_vec()));
+            true
+        }));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, 4417);
+        assert_eq!(&seen[0].1[..4], &MAGIC.to_be_bytes());
+        assert_eq!(&seen[0].1[4..8], b"tail");
+    }
+
+    #[test]
+    fn a_dirty_log_that_yields_no_transaction_is_refused() {
+        // `s_start != 0` is the journal saying "a transaction is waiting".
+        // Walking it and finding none is not the clean case: a volume whose
+        // owner was promised a transaction must not mount writable, so the
+        // planner refuses rather than hand back an empty plan (§3.61).
+        let superblock = journal_super(1, 1, 8);
+        let parsed = Super::parse(&superblock).expect("a journal superblock");
+        let garbage = [0x11u8; 1024];
+        let blocks: [&[u8]; 3] = [&superblock, &garbage, &garbage];
+        assert_eq!(plan(&blocks, &parsed, &UUID, false), None);
+        // And a clean journal (start 0) is the one case an empty plan is right.
+        let clean = journal_super(0, 1, 8);
+        let parsed = Super::parse(&clean).expect("a journal superblock");
+        let blocks: [&[u8]; 1] = [&clean];
+        let planned = plan(&blocks, &parsed, &UUID, false).expect("a clean journal");
+        assert_eq!(planned.transactions, 0);
+        assert!(planned.writes.is_empty());
+    }
+
+    #[test]
+    fn a_commit_only_transaction_counts_and_writes_nothing() {
+        // `debugfs journal_write` emits exactly this for an empty transaction
+        // (§3.58): a commit block is a legal log entry on its own.
+        let sb_block = journal_super(1, 1, 8);
+        let commit = header(COMMIT, 1);
+        let blocks: [&[u8]; 2] = [&sb_block, &commit];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        let plan = plan(&blocks, &sb, &UUID, false).expect("a plan");
+        assert!(plan.writes.is_empty());
+        assert_eq!(plan.transactions, 1);
+        assert_eq!(plan.next_sequence, 2);
     }
 }

@@ -342,6 +342,22 @@ commits, suppress revoked blocks, restore escaped ones and checkpoint
 `s_start`/`s_sequence` is not written, so a journaled volume keeps the read-only
 mount it has today (§3.58, §3.60).
 
+**The journal is replayed before the volume is handed out, measured (§3.61).**
+`Core::mount` reads inode 8's log through its extent tree, parses the journal
+superblock, and - when `s_start` is not zero - plans the committed transactions
+only: a descriptor's data blocks in tag order, revoke tables collected and
+swept before the writes they name ever land, escaped blocks restored with the
+jbd2 magic, an incomplete tail transaction dropped rather than guessed. The
+planned writes go through the block cache's own update door, are made durable
+with the flush the device's cache needs, and are followed by the journal
+superblock's checkpoint (`s_start 0`, sequence + 2 measured) and the
+filesystem superblock's `RECOVER` clearing - its checksum recomputed in the
+same update when the volume carries one. A replay that fails sets a sticky
+`recovery_failed`; a successful one is what lets a journaled volume mount
+writable at all, except where `inline_data` or an untrusted superblock checksum
+still say otherwise. The writer side - journaling this driver's own metadata
+writes - is not written, so §3.53's crash window stands.
+
 **Inline bodies are read from the inode record, measured (§3.59).** A volume
 carrying `inline_data` now mounts, read-only. A small regular file keeps its
 bytes in the inode itself - the first 60 in `i_block`, the tail in a
