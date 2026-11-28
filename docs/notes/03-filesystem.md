@@ -4559,3 +4559,89 @@ to `BlockDev::flush` has no cache to promise, which the barrier records rather
 than pretends. The journal is what replaces the three barriers of a set with
 one commit record; atomic rename, orphan-file processing, deep htree/largedir,
 and the encryption/casefold/verity/bigalloc/compression bits stand.
+
+## §3.56 The jbd2 journal's start, measured (item 381)
+
+Item 378 measured what a crash between the store's two metadata updates leaves,
+and item 379 gave the store a barrier so that the updates at least land in the
+order it edits them. Both say the same thing in their "named" tails: the journal
+is what replaces a set's three commit points with one. Before any of it can be
+designed, the journal's own start has to be measured - where it lives, what it
+looks like before it is written, and what the superblock's `RECOVER` flag
+promises a reader.
+
+**Instrument.** `docs/notes/probes/probe-ext4-journal.sh`, e2fsprogs plus
+python3 only - no root, no loop device, no mount. `mke2fs -q -F -t ext4
+-b 1024 -I 256 -O has_journal,^metadata_csum` on a 64M image, a second image
+with mke2fs' default features, `dumpe2fs`, `debugfs -R "stat <8>"`,
+`debugfs -R "dump <8>"` and a big-endian decode of the dumped bytes. It is the
+same rule as every other measurement here: the number beside the claim, and a
+script that reproduces it. What it cannot produce is a *transaction* - a journal
+with a descriptor/tag/commit block in it - because `debugfs`' writes bypass the
+journal and this sandbox cannot mount Linux. That is the named blocker at the
+end of this section.
+
+**The journal is inode 8, an ordinary extent-mapped file.** Measured on the
+`^metadata_csum` image: `Inode: 8 Type: regular Mode: 0600 Flags: 0x80000`,
+`Size: 4194304`, `Links: 1`, `Blockcount: 8192` (sectors), extra inode fields 32,
+`EXTENTS: (0-4095):16385-20480` - four megabytes of journal in 4096 contiguous
+one-kilobyte blocks. `dumpe2fs -h` prints the same size as `Total journal
+size: 4096k` / `Total journal blocks: 4096`, and names the inode: `Journal
+inode: 8`, `Journal backup: inode blocks`.
+
+**Block 0 of that file is the jbd2 superblock, big-endian.** Measured fields:
+magic `0xc03b3998`; `blocktype 4` (superblock v2); `sequence0` 0; `blocksize`
+1024; `maxlen` 4096; `first` 1 (block 0 holds the superblock, logging starts at
+block 1); `sequence` 1; `start` 0; `errno` 0; `feature_compat` 0, `incompat` 0,
+`ro_compat` 0; the uuid is the filesystem's own; `nr_users` 1; `dynsuper` 0;
+`checksum_type` 0 and `checksum` 0. The image made with mke2fs' default features
+(`metadata_csum` on) has the same journal superblock - `Journal features:
+(none)` - so **mke2fs leaves journal checksums off**, and `start 0` is the
+journalled equivalent of item 379's "nothing is in flight": no transaction is
+pending.
+
+**`RECOVER` promises a replay, and a read-only reader must skip it.** A copy of
+the image with the filesystem superblock's `INCOMPAT_RECOVER` bit (`1 << 2`, at
+sb+96; measured 0x2c2 -> 0x2c6) set answers differently to the two e2fsck
+modes:
+
+- `e2fsck -fn`: `警告：跳过日志恢复流程，因为正在进行只读的文件系统检查。`
+  - the read-only check does not replay; it only refuses to pretend the medium
+  is clean.
+- `e2fsck -fy`: `...: 正在恢复日志` - it replays, exits 0, clears `RECOVER`
+  (incompat back to 0x2c2), and bumps the journal superblock's `sequence`
+  1 -> 2 while `start` stays 0. Block 1 of the journal is zeros. A following
+  `e2fsck -fn` is clean.
+
+This is the measurement behind the driver's existing answer to `RECOVER`:
+`Super::parse` already sets `must_read_only` for `incompat & INCOMPAT_RECOVER`,
+which is exactly the read-only e2fsck's rule. A writable mount needs the replay
+first; the replay is what changes the superblock and the journal sequence, not a
+read that leaves the medium alone.
+
+**The orphan file is a real feature bit and a real number.** mke2fs 1.47 turns
+`orphan_file` on by default, `dumpe2fs` prints `Orphan file inode: 12`, and the
+number lives in the filesystem superblock at **sb+640 (0x280)**
+(`s_orphan_file_inum`), measured 12 by diffing the superblock bytes of an
+`orphan_file` image against a `-O ^orphan_file` one. `orphan_file` is a compat
+bit, so it is safe to mount; `ORPHAN_PRESENT` is a ro_compat bit, and a volume
+carrying it is already read-only here for the same reason `RECOVER` is. Its
+cleanup is journal work: the file is a list of inodes to release, replayed on
+the writable mount the driver does not perform yet.
+
+**Pins.** The probe script is the pin: it prints every number above and its
+`e2fsck -fn` tail is the clean verdict. No kernel behaviour is pinned by this
+section, because the kernel does not act on a journal yet.
+
+**Gate** `build/gate-xattr14.log` exit 0: stage 1 1448/0 (38.7 s), x86_64 pass=362 fail=0 (kunit 50/0), aarch64 pass=356 fail=0 (kunit 49/0), clippy every arm at its recorded count, the depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The transaction format is **not measured**: a
+journal with a descriptor, tag and commit block cannot be produced with
+e2fsprogs alone (`debugfs` does not journal its writes) and this sandbox has no
+Linux mount to crash. A journal writer, a replay and the orphan-file cleanup are
+therefore blocked on that instrument, not on effort - and until they exist the
+driver's `RECOVER` -> read-only answer stays the honest one. The named gaps this
+item leaves behind are exactly the ones item 380's tail listed: the journal
+itself (format, commit, replay), atomic rename (its crash atomicity is the
+journal's), orphan-file processing, deep htree/largedir, and the
+encryption/casefold/verity/bigalloc/compression bits.
