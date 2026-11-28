@@ -1365,7 +1365,7 @@ impl MountTable {
 
     /// The root this **caller** is jailed to: its own `chroot` root when it has
     /// one, else this table's root. One function because there is one question
-    /// - "where does an absolute path begin for whoever is asking" - and two
+    /// "where does an absolute path begin for whoever is asking" - and two
     /// answers by context: a syscall arrives with a task whose slot may carry a
     /// re-homed directory (`sched::current_root`, which itself falls back to the
     /// machine's root), and everything else - boot code running before any task

@@ -219,6 +219,7 @@ pub(crate) type EchoQueue = alloc::sync::Arc<
 /// leaves the buffer in charge of when a sender is refused
 /// (`docs/uapi/` §5.1 item 58).
 const UDP_PACKET_SLOTS: usize = 16;
+#[allow(dead_code)]
 const UDP_PAYLOAD_BYTES: usize = 16 * 1024;
 
 /// The largest datagram an IPv4 socket can carry: the IP packet's 65 535 bytes
@@ -1386,6 +1387,7 @@ impl Stack {
     }
 
     /// A datagram socket with the default-sized ring.
+    #[allow(dead_code)]
     pub(crate) fn add_udp(&mut self, home: Home) -> SocketHandle {
         self.add_udp_sized(home, UDP_PAYLOAD_BYTES)
     }
@@ -1637,6 +1639,11 @@ pub(crate) fn with_namespace<R>(ns: Option<u64>, f: impl FnOnce(&mut Stack) -> R
 /// "bare metal" and the collector comes with it instead of inventing a
 /// capability no other caller would declare.
 #[cfg(target_os = "none")]
+// A row of a live socket read from the home table: a local port, an optional
+// remote one, which table it came from, the socket's handle and the peer.
+// A `type` alias would name the tuple and hide which field is which at the
+// one place it is built and the one place it is consumed.
+#[allow(clippy::type_complexity)]
 pub(crate) fn collect_net_sockets(tcp: bool) -> Vec<crate::vfs::procfs::NetRow> {
     use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
     let zero = || IpEndpoint {
@@ -3220,6 +3227,10 @@ pub(crate) fn with_machine_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R
 /// Linux frees it with the last `struct net`.
 static NAMESPACES: Mutex<RefCell<Vec<(u64, Stack)>>> = Mutex::new(RefCell::new(Vec::new()));
 
+// A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+// state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+// is the one thing a reader of a `static` must not have to go and look up.
+#[allow(clippy::type_complexity)]
 /// Which namespace each socket descriptor's entry lives in, and where in that
 /// namespace's registry it sits.
 ///

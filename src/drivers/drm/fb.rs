@@ -612,6 +612,7 @@ pub(crate) fn destroy_handle(handle: usize, ofd: u64) -> isize {
         // name. The prime records are *not* dropped here: they name the object, so
         // a later import of the same dma-buf still finds it, and they go with the
         // object in `take_buffer`.
+        #[allow(clippy::question_mark)]
         let Some(buffer) = st.dumb.get(handle - 1).and_then(|slot| slot.as_ref()) else {
             return None;
         };

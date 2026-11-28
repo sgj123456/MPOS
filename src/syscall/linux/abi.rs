@@ -87,7 +87,7 @@ pub(super) const O_CREAT: usize = 0o100;
 /// `O_WRONLY|O_CREAT|O_NOCTTY|O_APPEND|O_NONBLOCK`: the kernel read the
 /// `O_NOCTTY` bit as `O_EXCL`, the file existed, and the answer was `EEXIST`
 /// - so the log file was never written and every message went to the console
-/// instead.
+///   instead.
 pub(super) const O_EXCL: usize = 0o200;
 /// `O_TRUNC`: an existing file is emptied as part of the open. Without it a
 /// writer that reopens a name it wrote before keeps whatever tail was longer
@@ -272,6 +272,7 @@ pub(super) const POLLNVAL: i16 = 0x020;
 
 /// The ABI's ceiling on a descriptor number in an `fd_set`. Linux answers
 /// `EINVAL` for anything past it, and so does this.
+#[allow(dead_code)]
 pub(super) const FD_SETSIZE: usize = 1024;
 
 // ---------------------------------------------------------------------------
@@ -676,6 +677,10 @@ pub(crate) fn new_decode_dev(dev: usize) -> (u32, u32) {
     (major, minor)
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// Write the calling ABI's `struct stat` for `meta` - [`STAT_BYTES`] bytes of
 /// it, and not one byte more.
 ///
@@ -801,6 +806,10 @@ pub(crate) fn encode_fsid(dev: u64) -> u64 {
     (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// Write the 120-byte Linux x86_64 `struct statfs`: `f_type`, one word per
 /// counter, and the eight bytes of `f_fsid` at offset 56 - two `u32`s whose
 /// low half comes first.
@@ -859,6 +868,10 @@ pub(super) const STATX_BASIC_STATS: u32 = 0x7ff;
 /// caller's own bytes in the tail.
 pub(super) const STATX_SIZE: usize = 256;
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// Write `struct statx` for `meta`, reporting the `STATX_BASIC_STATS` bits
 /// of `mask` as filled and everything else as absent.
 ///
@@ -905,7 +918,7 @@ pub(crate) fn write_statx(
         (at(28) as *mut u16).write_unaligned(mode_of(meta, stored) as u16); // stx_mode
         (at(32) as *mut u64).write_unaligned(meta.ino); // stx_ino
         (at(40) as *mut u64).write_unaligned(meta.size); // stx_size
-        (at(48) as *mut u64).write_unaligned(meta.size.div_ceil(512) as u64); // stx_blocks
+        (at(48) as *mut u64).write_unaligned(meta.size.div_ceil(512)); // stx_blocks
         // The three clocks, each at Linux's own slot with a zero nanosecond half
         // (ext2's on-disk inode has no sub-second clock). `stx_btime` at 80 is
         // left zero and `STATX_BASIC_STATS` does not claim one: a birth time is
@@ -1486,6 +1499,10 @@ const FPREGS_ABI_TAIL: usize = FPCR_IN_ABI + 4;
 /// for the same reason the register file is: the buffer belongs to the tracer,
 /// and its alignment is whatever the tracer chose.
 pub(crate) fn write_user_fpregs(at: usize, bytes: &[u8; FPREGS_BYTES], moved: usize) {
+    // `chunks_exact` and not `as_chunks`: the remainder matters here - a byte
+    // string whose length is not a whole number of words must still have its
+    // body consumed, and `as_chunks` would drop it silently.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     #[cfg(not(target_arch = "aarch64"))]
     for (word, chunk) in bytes.chunks_exact(8).enumerate() {
         if word * 8 >= moved {
@@ -1527,12 +1544,20 @@ pub(crate) fn write_user_fpregs(at: usize, bytes: &[u8; FPREGS_BYTES], moved: us
 pub(crate) fn read_user_fpregs(at: usize) -> [u8; FPREGS_BYTES] {
     let mut bytes = [0u8; FPREGS_BYTES];
     #[cfg(not(target_arch = "aarch64"))]
+    // The loop names the word position to compute the source address; the
+    // slice is the ABI's fixed 512-byte width, and `as_chunks_mut` would
+    // only reshape the same walk.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for (word, chunk) in bytes.chunks_exact_mut(8).enumerate() {
         let value = unsafe { ((at + word * 8) as *const u64).read_unaligned() };
         chunk.copy_from_slice(&value.to_le_bytes());
     }
     #[cfg(target_arch = "aarch64")]
     {
+        // The first 512 bytes are the FPREG words (a whole number of them);
+        // the tail is handled below, so the chunked walk covers exactly the
+        // words and nothing else.
+        #[allow(clippy::chunks_exact_to_as_chunks)]
         for (word, chunk) in bytes[..512].chunks_exact_mut(8).enumerate() {
             let value = unsafe { ((at + word * 8) as *const u64).read_unaligned() };
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -1641,7 +1666,7 @@ pub(crate) fn write_syscall_info(
             // `IS_ERR_VALUE`: a return in the last 4095 slots below zero is an
             // errno, not a result. The boundary is what every libc uses, and
             // the caller reads `is_error` to decide whether to negate it.
-            let is_error = ret < 0 && ret >= -4095;
+            let is_error = (-4095..0).contains(&ret);
             ((at + 32) as *mut u8).write_unaligned(is_error as u8);
         }
     }

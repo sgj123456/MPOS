@@ -449,6 +449,9 @@ impl Credentials {
     /// single-user machine the checks almost never fire - which is exactly why
     /// they are written down rather than assumed away: the day a program drops
     /// `CAP_SETPCAP` they are the only thing between it and everything.
+    // `Err(())` is the whole answer here: the syscall door turns it into
+    // `EPERM`, so a named error type would add a vocabulary nobody reads.
+    #[allow(clippy::result_unit_err)]
     pub fn capset(&mut self, effective: u64, permitted: u64, inheritable: u64) -> Result<(), ()> {
         if !self.has_effective(CAP_SETPCAP) {
             if effective & !permitted != 0 {

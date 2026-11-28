@@ -1387,7 +1387,8 @@ impl Inode for RamDir {
         if !self.fs.charge_name(name.len()) {
             return Err(VfsError::NoSpace);
         }
-        let made = critical_section::with(|cs| {
+
+        critical_section::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             if entries.contains_key(name) {
                 // The ledger was charged for a node no name will reach; the
@@ -1399,8 +1400,7 @@ impl Inode for RamDir {
             entries.insert(String::from(name), node.clone());
             self.mtime.borrow(cs).set(at);
             Ok(node)
-        });
-        made
+        })
     }
 
     fn symlink(&self, name: &str, target: &str) -> VfsResult<Arc<dyn Inode>> {

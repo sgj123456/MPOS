@@ -78,6 +78,10 @@ fn build_frame(
     )
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// The same, for a delivery that already holds the interrupted register file.
 ///
 /// Two doors lead here and they capture their frame differently, which is why
@@ -150,13 +154,12 @@ fn build_frame_at(
     // interrupted `sp`, then the write again. A frame the stack cannot back
     // (beyond the slack, past `RLIMIT_STACK`) still refuses, and the default
     // action is what follows.
-    if !crate::sched::write_user(at.sp, &bytes) {
-        if interrupted_sp == 0
+    if !crate::sched::write_user(at.sp, &bytes)
+        && (interrupted_sp == 0
             || !crate::sched::resolve_stack_growth(at.sp)
-            || !crate::sched::write_user(at.sp, &bytes)
-        {
-            return false;
-        }
+            || !crate::sched::write_user(at.sp, &bytes))
+    {
+        return false;
     }
     // `regs` now describes the handler's first instruction, and one of the two
     // writers puts it back - the return address, the stack, and the three
@@ -473,7 +476,7 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
                 "mpos: trap sig={sig} task={} handler={} sp={:#x}\n",
                 crate::sched::current().0,
                 crate::sched::current_disposition(sig).is_handler(),
-                unsafe { crate::hal::trap_sp(frame as *mut ()) }
+                unsafe { crate::hal::trap_sp(frame) }
             ));
         }
     }
@@ -911,6 +914,10 @@ fn finish_wait_event(
     }
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// Encode an already-formed status word and answer the child's pid. The
 /// counterpart of [`finish_wait`] for the two events that are not a death.
 fn write_wait_status(
@@ -963,6 +970,10 @@ fn pid_answer(id: TaskId, numbers: &[(u64, u32)]) -> isize {
     crate::sched::pid_number_of(id).map_or(id.0 as isize, |n| n as isize)
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// The two outputs of a successful `wait`: the child's pid as the return value,
 /// and the exit encoded into `*status`. A null `status` is "not interested" and
 /// writes nothing, which is what the man page says.
@@ -3558,18 +3569,19 @@ pub(super) fn handle_process_madvise(args: [usize; ARG_COUNT], from_user: bool) 
                     // What the range did before the hole stands: Linux drops
                     // the mapped page before it finds the next one missing and
                     // still answers ENOMEM.
-                    if advice == abi::MADV_DONTNEED && hole > base {
-                        if let Err(e) = crate::sched::madvise_dontneed(base, hole - base) {
-                            return advised_or_error(advised, e);
-                        }
+                    if advice == abi::MADV_DONTNEED
+                        && hole > base
+                        && let Err(e) = crate::sched::madvise_dontneed(base, hole - base)
+                    {
+                        return advised_or_error(advised, e);
                     }
                     return advised_or_error(advised, err::ENOMEM);
                 }
                 None => {
-                    if advice == abi::MADV_DONTNEED {
-                        if let Err(e) = crate::sched::madvise_dontneed(base, len) {
-                            return advised_or_error(advised, e);
-                        }
+                    if advice == abi::MADV_DONTNEED
+                        && let Err(e) = crate::sched::madvise_dontneed(base, len)
+                    {
+                        return advised_or_error(advised, e);
                     }
                     // Every other known advice is the best-effort hint
                     // `madvise` already answers without work - the shared
@@ -6105,7 +6117,10 @@ pub(super) fn handle_futex_requeue(args: [usize; ARG_COUNT]) -> isize {
     let private = nr::FUTEX_PRIVATE_FLAG as u32;
     let structural = FUTEX_32 | private | NUMA_MPOL;
     // `(uaddr, val, flags)` for the source (index 0) and the destination (1).
+    // `index` is the caller's array position, and every offset below is
+    // computed from it - it is the address arithmetic, not a loop counter.
     let mut pair = [(0usize, 0u32, 0u32); 2];
+    #[allow(clippy::needless_range_loop)]
     for index in 0..2 {
         let at = waiters + index * WAITV_BYTES;
         // The array is the caller's memory: the page check proved 24 readable
@@ -6781,7 +6796,7 @@ pub(super) fn handle_clock_getres(args: [usize; ARG_COUNT]) -> isize {
 ///
 /// The modern wait: instead of a pid and a packed status word, `WEXITED` and
 /// friends say which transitions count and the child arrives as an info record
-/// - `si_pid`, `si_status`, and a `si_code` saying whether it exited, was
+/// `si_pid`, `si_status`, and a `si_code` saying whether it exited, was
 /// killed, stopped or resumed. `WNOHANG` answers zero with `si_pid` cleared
 /// when no child is ready, which is how a caller polls without blocking.
 ///
@@ -6851,17 +6866,17 @@ pub(super) fn handle_waitid(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     // a reported death fills it *before* the record is touched - which is what
     // leaves the record exactly as the caller wrote it when the rusage pointer
     // is the one that cannot be written (P).
-    if let Some(reported) = &answer.reported {
-        if let Some(e) = write_wait_rusage(
+    if let Some(reported) = &answer.reported
+        && let Some(e) = write_wait_rusage(
             rusage,
             reported.cpu,
             reported.maxrss,
             reported.switches,
             (reported.minflt, 0),
             from_user,
-        ) {
-            return e;
-        }
+        )
+    {
+        return e;
     }
 
     // The record last, on every path: a report writes the event, and a

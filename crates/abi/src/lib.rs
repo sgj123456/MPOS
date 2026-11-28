@@ -600,8 +600,8 @@ pub const CLD_CONTINUED: i32 = 6;
 ///
 /// The bit is **not** about a core file being written, which is what this
 /// kernel's own comments used to say: the same probe runs the whole set with
-/// `RLIMIT_CORE` at 0 (read back as 0) and `SIGSEGV` still answers `CLD_DUMPED`
-/// - so it is the signal's default action, and the "no core is written here"
+/// `RLIMIT_CORE` at 0 (read back as 0) and `SIGSEGV` still answers `CLD_DUMPED`.
+/// So it is the signal's default action, and the "no core is written here"
 /// reason this tree gave was answering a different question. The stop-class,
 /// continue-class and ignore-class signals have no corpse to classify and are
 /// deliberately absent from both sets.

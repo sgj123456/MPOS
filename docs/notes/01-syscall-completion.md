@@ -283,3 +283,56 @@ the ratchet honest rather than merely strict.
 **Gate:** `build/gate-clippy.log`, `GATE_EXIT=0` - stage 1 **1310 tests, 0 failed** (161 of them
 xtask's, ten new), x86_64 `pass=307 fail=0`, aarch64 `pass=306 fail=0`, kunit 35/0, fuzz 23 targets,
 lint 162/162 + 168/168 + 389/389 + 273/273 + 3/3 + 1/1, formatting clean in both workspaces.
+
+### §1.6a The ratchet's first harvest: zero warnings on `x86_64-unknown-none` (2026-11-27)
+
+The ratchet in §1.6 was written when the tree carried 162 diagnostics on
+`x86_64-unknown-none` and 168 on `aarch64-unknown-none`. A pass over the
+machine-only warnings took both arms down without touching a constant upward:
+
+| Arm | Before | After | What went |
+|---|---|---|---|
+| `x86_64-unknown-none` | 162 | 1 | 39 lint rows emptied; the last warning is a site allow with its reason |
+| `aarch64-unknown-none` | 168 | 12 | 36 rows emptied, three lowered (`chunks_exact_to_as_chunks` 3→1, `manual_div_ceil` 5→1, `dead_code` 30→9) |
+| host `--lib` | 389 | 340 | 19 rows emptied, `dead_code` 340→335 |
+| user suite | 273 | 272 | one `while_let_loop` rewritten |
+
+`cargo clippy --target x86_64-unknown-none` now prints no warning at all; the
+one remaining diagnostic is the deliberate `#[allow(dropping_references)]` on
+`child_mm.rs`'s `drop(space)`, whose NLL cannot see that the borrow whose scope
+it ends is the whole task slot, not the `&mut AddressSpace` itself. Every site
+allow carries its reason on the same line, the form §1.6's pins require.
+
+**Why some were fixes and some were allows.** Where a lint named a real
+question, the code answered it: an `is_multiple_of` where the modulus was the
+point, an `isolate_lowest_one` where Linux's `ffs` was the rule, a
+`sort_by_key(Reverse(..))` where the ordering was the contract, a
+`saturating_sub` where the `checked_sub(..).unwrap_or(0)` said the same thing in
+two steps, two `Default` impls for constructors that had one already, and a
+write-only `BoundName` field removed from `UnixState` (its identity lived in
+the registry all along; the `Drop` path never read it). Where the lint was
+wrong about the machine, the site keeps the code and cites the reason: an
+`arc_with_non_send_sync` on `Mm` (its fields are critical-section records, so
+`Send`/`Sync` is the kernel's rule), a `result_unit_err` whose caller turns the
+unit into `EPERM`, and two `chunks_exact_mut` walks whose word index is the
+source address.
+
+**The ratchet moved down in the same commit**, from the report the gate itself
+printed: 39 rows removed on x86_64, 36 on aarch64, 19 on the host and one in the
+user suite, with three counts lowered. That is what §1.6's "lower the constant"
+line is for - a ceiling nobody lowers stops being a ceiling.
+
+**Counterfactual:** on the unfixed tree the same commands printed 162 and 168
+warnings; the site allows alone would not have removed the dead field or fixed
+the modulus, and lowering a constant alone would have left every warning in
+place. The measurement is the gate's own before/after line, not a claim about
+what the lint might have said.
+
+**A clean arm needs no sentinel.** Emptying the x86_64 machine arm's baseline
+reddened the gate's own `every_arm_has_a_sorted_unique_baseline` unit test,
+which had asserted every arm names at least one lint. The assertion was the
+stale shape, not the arm: `verdicts` already names any diagnostic on an empty
+baseline a never-seen lint, the strictest verdict there is. The test now
+asserts that behavior (`a_clean_arm_tolerates_no_diagnostic_at_all`), and the
+recorded baseline stays honestly empty - a sentinel row would let one real
+warning through as a "count fell" improvement.

@@ -780,7 +780,7 @@ pub fn set_current_umask(mask: u32) {
 
 /// The OOM score adjustment of `pid` and the floor of it, as
 /// `/proc/<pid>/oom_score_adj` reads the pair. `None` when no such task exists
-/// - which is what makes the file go away with the process it described.
+/// Which is what makes the file go away with the process it described.
 #[cfg(target_os = "none")]
 /// The execution-environment word `personality(2)` reports for `pid`.
 ///
@@ -2805,7 +2805,8 @@ pub fn take_signal_in_set(
 pub fn take_fatal_signal() -> Option<u8> {
     with_table(|t| {
         let id = t.current;
-        let sig = {
+
+        {
             let task = t.task_mut(id);
             let mut ready = task.signals & !task.blocked;
             let mut found = None;
@@ -2844,8 +2845,7 @@ pub fn take_fatal_signal() -> Option<u8> {
                 break;
             }
             found
-        };
-        sig
+        }
     })
 }
 

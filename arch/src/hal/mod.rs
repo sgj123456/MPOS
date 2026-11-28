@@ -417,25 +417,24 @@ pub trait Console {
     fn interrupt_driven() -> bool;
 }
 
-/// ---------------------------------------------------------------------------
-/// Optional capability traits.
-///
-/// The baseline concerns above are what *every* machine this kernel runs on
-/// has: a clock, a wall clock, a CPU, a wired interrupt controller, page tables,
-/// task contexts, and a console sink. These four are not universal - they are one
-/// machine's way of doing something another machine does differently or not at
-/// all. A port implements the baseline and only the optional ones its hardware
-/// actually has (`AGENTS.md` §4 rule 4: refuse rather than approximate), so a
-/// capability is expressible as *absent* rather than as a method every machine
-/// must answer. `crate::Platform` names only the baseline concerns; these are
-/// reached through their own forwards, each gated on a `mpos_*` capability flag
-/// the build declares for the target (`mpos_msi`, `mpos_serial_ring`,
-/// `mpos_fpu_trap`, `mpos_signal_frame`, `mpos_console_input` - the sets are in
-/// `.cargo/config.toml`'s `[target.…]` blocks, beside each machine's linker
-/// script). The gate names the capability, never the
-/// architecture, so this file contains no machine name: a port declares the set
-/// it has where it already declares its script.
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Optional capability traits.
+//
+// The baseline concerns above are what *every* machine this kernel runs on
+// has: a clock, a wall clock, a CPU, a wired interrupt controller, page tables,
+// task contexts, and a console sink. These four are not universal - they are one
+// machine's way of doing something another machine does differently or not at
+// all. A port implements the baseline and only the optional ones its hardware
+// actually has (`AGENTS.md` §4 rule 4: refuse rather than approximate), so a
+// capability is expressible as *absent* rather than as a method every machine
+// must answer. `crate::Platform` names only the baseline concerns; these are
+// reached through their own forwards, each gated on a `mpos_*` capability flag
+// the build declares for the target (`mpos_msi`, `mpos_serial_ring`,
+// `mpos_fpu_trap`, `mpos_signal_frame`, `mpos_console_input` - the sets are in
+// `.cargo/config.toml`'s `[target.…]` blocks, beside each machine's linker
+// script). The gate names the capability, never the
+// architecture, so this file contains no machine name: a port declares the set
+// it has where it already declares its script.
 
 /// Message-signalled interrupt delivery: the local APIC page a PCI device maps
 /// its MSI-X table through, and the vector such a table entry must carry.
@@ -1880,6 +1879,11 @@ pub fn fpu_trapped() -> bool {
 }
 
 /// Save the live FPU registers into a task's state.
+/// # Safety
+///
+/// The caller must be the task the state belongs to, running on the core that
+/// owns the registers: these touch the live FPU context, which the scheduler
+/// switches only at a switch point.
 #[cfg(mpos_fpu_trap)]
 #[inline]
 pub unsafe fn save_live_fpu(state: &mut Fpu) {
@@ -1888,6 +1892,11 @@ pub unsafe fn save_live_fpu(state: &mut Fpu) {
 }
 
 /// Load a task's FPU state into the registers.
+/// # Safety
+///
+/// The caller must be the task the state belongs to, running on the core that
+/// owns the registers: these touch the live FPU context, which the scheduler
+/// switches only at a switch point.
 #[cfg(mpos_fpu_trap)]
 #[inline]
 pub unsafe fn restore_fpu(state: &Fpu) {
@@ -1896,6 +1905,11 @@ pub unsafe fn restore_fpu(state: &Fpu) {
 }
 
 /// Take ownership of the live FPU registers for the current task.
+/// # Safety
+///
+/// The caller must be the task the state belongs to, running on the core that
+/// owns the registers: these touch the live FPU context, which the scheduler
+/// switches only at a switch point.
 #[cfg(mpos_fpu_trap)]
 #[inline]
 pub unsafe fn claim_live_fpu() {
@@ -1904,6 +1918,11 @@ pub unsafe fn claim_live_fpu() {
 }
 
 /// Give the FPU back to "no task owns it".
+/// # Safety
+///
+/// The caller must be the task the state belongs to, running on the core that
+/// owns the registers: these touch the live FPU context, which the scheduler
+/// switches only at a switch point.
 #[cfg(mpos_fpu_trap)]
 #[inline]
 pub unsafe fn reset_live_fpu() {
@@ -2084,7 +2103,9 @@ pub unsafe fn syscall_number(frame: *mut ()) -> u64 {
 /// Write a syscall number into the frame. See [`Gate::set_syscall_number`].
 ///
 /// # Safety
-/// As [`Gate::user_ip`].
+///
+/// As [`Gate::user_ip`]: the frame must be the one this core is about to
+/// return to, and valid for the writes the trait's own documentation requires.
 #[inline]
 pub unsafe fn set_syscall_number(frame: *mut (), nr: u64) {
     unsafe { <Current as Gate>::set_syscall_number(frame, nr) }
@@ -2095,7 +2116,9 @@ pub unsafe fn set_syscall_number(frame: *mut (), nr: u64) {
 /// holds on a machine whose number register is somewhere else.
 ///
 /// # Safety
-/// As [`Gate::user_ip`], for a frame that may be null.
+///
+/// As [`Gate::user_ip`], for a frame that may be null: the caller must know
+/// the entry path, not a return, is the one that will read the slot.
 #[inline]
 pub unsafe fn syscall_entry_result_slot(frame: *mut (), nr: usize) -> usize {
     unsafe { <Current as Gate>::syscall_entry_result_slot(frame, nr) }
@@ -2104,12 +2127,20 @@ pub unsafe fn syscall_entry_result_slot(frame: *mut (), nr: usize) -> usize {
 /// Put a call's result in the frame's result slot. See [`Gate::set_result`].
 ///
 /// # Safety
-/// As [`Gate::set_result`].
+///
+/// As [`Gate::set_result`]: the frame must be the caller's own, live one.
 #[inline]
 pub unsafe fn user_sp(frame: *mut ()) -> u64 {
     unsafe { <Current as Gate>::user_sp(frame) }
 }
 
+/// Write a syscall's return value into the frame. See [`Gate::set_result`].
+///
+/// # Safety
+///
+/// As [`Gate::set_result`]: the frame must be the one this core is about to
+/// return to, and valid for the write the trait's documentation requires.
+#[inline]
 pub unsafe fn set_result(frame: *mut (), value: isize) {
     unsafe { <Current as Gate>::set_result(frame, value) }
 }

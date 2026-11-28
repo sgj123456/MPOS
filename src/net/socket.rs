@@ -289,28 +289,50 @@ const SOL_SOCKET: usize = 1;
 const SO_TYPE: usize = 3;
 const SO_ERROR: usize = 4;
 // The option names `setsockopt`/`getsockopt` exchange, in the x86_64 numbering.
+//
+// Some of these are **known and not served**: an option listed here with no
+// arm in the two doors falls to `_ => ENOPROTOOPT`, which is Linux's answer for
+// an option a socket type does not have - and is the honest answer for one this
+// kernel does not model. They are written down rather than deleted because the
+// number is the fact (`SO_MARK` is 36 on every Linux; an arm added later must
+// not guess), and because a reader comparing this table against a `<socket.h>`
+// should see the gaps marked rather than have to infer them from an absent arm.
+// That is AGENTS.md §3 rule 5's "a gap gets a name", applied to a table of
+// numbers.
+#[allow(dead_code)]
 const SO_REUSEADDR: usize = 2;
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
 const SO_KEEPALIVE: usize = 9;
+#[allow(dead_code)]
 const SO_OOBINLINE: usize = 10;
 const SO_LINGER: usize = 13;
 /// `struct timeval`-valued options: `SO_RCVTIMEO` and `SO_SNDTIMEO`.
 const SO_RCVTIMEO: usize = 20;
 const SO_SNDTIMEO: usize = 21;
+#[allow(dead_code)]
 const SO_RCVLOWAT: usize = 18;
+#[allow(dead_code)]
 const SO_SNDLOWAT: usize = 19;
 const SO_ACCEPTCONN: usize = 30;
+#[allow(dead_code)]
 const SO_TIMESTAMP: usize = 29;
+#[allow(dead_code)]
 const SO_INCOMING_CPU: usize = 49;
+#[allow(dead_code)]
 const SO_BUSY_POLL: usize = 46;
 const SO_PROTOCOL: usize = 38;
 const SO_DOMAIN: usize = 39;
+#[allow(dead_code)]
 const SO_MARK: usize = 36;
+#[allow(dead_code)]
 const SO_PRIORITY: usize = 12;
+#[allow(dead_code)]
 const SO_BROADCAST: usize = 6;
+#[allow(dead_code)]
 const SO_DONTROUTE: usize = 5;
 /// `SOL_NETLINK`, whose one option a device-event socket refuses to model.
+#[allow(dead_code)]
 const SOL_NETLINK: usize = 270;
 const SOL_TCP: usize = 6;
 const TCP_NODELAY: usize = 1;
@@ -1086,6 +1108,7 @@ fn wait_for_event(_handle: usize) -> isize {
 ///   * `SCM_CREDENTIALS` - `uid 0, gid 0, pid 0` for a kernel event, with the
 ///     ids rendered through the **reader's** user namespace (the peer's or the
 ///     kernel's stored ids, mapped at the read; `observed_event_cred`).
+///
 /// The `recv(2)`/`recvfrom(2)` door onto a device-event socket: the same queue
 /// [`recvmsg_netlink`] serves, with the source reported in the `sockaddr_nl`
 /// the caller left room for. A blocking call waits for an event rather than
@@ -1131,6 +1154,10 @@ fn recvfrom_netlink(
     }) as isize
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 ///     `nlplug-findfs` drops every message that arrives without credentials,
 ///     which makes this the difference between an initramfs that finds its
 ///     root and one that waits forever; libudev's monitor demands the record
@@ -3202,7 +3229,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
             // never reads back a stale word. A `MSG_PEEK` reports the same cut:
             // the copy was still short even though the message stays.
             let flags = if n < msg.len() { MSG_TRUNC } else { 0 };
-            ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(flags as i32);
+            ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(flags);
             if name != 0 && namelen != 0 {
                 let at = |offset: usize| (name + offset) as *mut u8;
                 (at(0) as *mut u16).write_unaligned(crate::uevent::AF_NETLINK);
@@ -3805,7 +3832,7 @@ fn dequeue_stream(sock: &mut tcp::Socket, mut n: usize) {
 ///
 /// `peek` is `MSG_PEEK`: look at the front of the buffer without dequeuing it.
 /// `truncate` is `MSG_TRUNC`, whose meaning on a stream is not the datagram's
-/// - measured on a current host, a stream's `MSG_TRUNC` receives answer the
+/// Measured on a current host, a stream's `MSG_TRUNC` receives answer the
 /// number of bytes they *would* have copied and copy nothing (the  probe
 /// `probe_msg_peek4.c`: 3 of 10 answers 3, 100 of 10 answers 10, and the
 /// caller's buffer is untouched in both).
@@ -4442,6 +4469,7 @@ fn raw_wildcard_recv(
         // taking it; the take is the pop, and both happen under the one lock -
         // a copy and a pop from two separate critical sections would let a
         // second reader on the same descriptor pop the packet this one copied.
+        #[allow(clippy::question_mark)]
         let answer = critical_section::with(|cs| {
             let mut q = queue.borrow(cs).borrow_mut();
             let Some(slot) = q.front() else {
@@ -4938,7 +4966,7 @@ const SOCK_NONBLOCK_F: usize = 0x800;
 ///
 /// The queue is filled by the poll, so this polls before every look and parks
 /// on the same question `poll(2)` asks of a listener - `listener_has_pending`
-/// - which means a waiter that is woken cannot find the queue empty, and a take
+/// Which means a waiter that is woken cannot find the queue empty, and a take
 /// that finds it empty cannot have missed a wake.
 fn accept_tcp(
     handle: usize,
@@ -5021,6 +5049,10 @@ fn accept_tcp(
     }
 }
 
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects").
+#[allow(clippy::too_many_arguments)]
 /// Turn one completed connection into a descriptor: the registry entry, the
 /// inode, and the flags the caller asked for.
 fn install_accepted(
@@ -5093,10 +5125,11 @@ fn install_accepted(
     }
     // The caller's `addr`/`addrlen`, when present: the peer a connection came
     // from, which is what Linux writes back for an accepted connection.
-    if addr_ptr != 0 && len_ptr != 0 {
-        if let Some(peer) = peer {
-            let _ = write_sockaddr_in(addr_ptr, len_ptr, peer);
-        }
+    if addr_ptr != 0
+        && len_ptr != 0
+        && let Some(peer) = peer
+    {
+        let _ = write_sockaddr_in(addr_ptr, len_ptr, peer);
     }
     new_fd as isize
 }
@@ -5594,7 +5627,7 @@ pub(crate) fn handle_getpeername(args: [usize; 6], _from_user: bool) -> isize {
             // A listener is connected to nobody, which is what Linux answers
             // here (measured), and the same errno an inactive TCP socket gets
             // below.
-            Channel::TcpListen { .. } => return Err(err::ENOTCONN),
+            Channel::TcpListen { .. } => Err(err::ENOTCONN),
             Channel::Tcp {
                 home,
                 handle: sock_handle,
@@ -6114,7 +6147,7 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
 /// answers `ENOPROTOOPT` and `17`/`0`/`999` answer `EOPNOTSUPP`. So the rule
 /// is "is this level's protocol on this socket", not a fixed list.
 fn unknown_level_is_unsupported(typ: u16, level: usize) -> bool {
-    let stream = typ == SOCK_STREAM as u16;
+    let stream = typ == SOCK_STREAM;
     match level {
         // The socket layer itself is on every socket.
         1 => false,
@@ -6185,7 +6218,11 @@ pub(crate) fn handle_getsockopt(args: [usize; 6], from_user: bool) -> isize {
         // At most four words: a `struct timeval` is 16 bytes. The row's own
         // expansion supplies the high half of an eight-byte field as
         // `Opt::Zero`, so this loop is the same shape for all three layouts.
+        // The index is the *word position* in the expanded field, which is
+        // what `named.word(i)` and the write both take; an iterator over
+        // `words` would say `value` where the answer is also about `i`.
         let mut words = [0i32; 4];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..(width / 4) {
             words[i] = named
                 .word(i)
@@ -6201,6 +6238,9 @@ pub(crate) fn handle_getsockopt(args: [usize; 6], from_user: bool) -> isize {
             return err::EFAULT;
         }
         let full = copy / 4;
+        // Same shape as the read loop above: `i` is the word position and the
+        // byte offset into `optval` at once.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..full {
             unsafe {
                 ((optval + i * 4) as *mut i32).write_unaligned(words[i]);

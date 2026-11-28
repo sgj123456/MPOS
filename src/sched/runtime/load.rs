@@ -745,7 +745,7 @@ pub(crate) fn load_user(
         end_data = end_data.max(start + segment.filesz);
         memsz_end = memsz_end.max(start + segment.memsz);
     }
-    let mut bounds = ImageBounds {
+    let bounds = ImageBounds {
         start_code: if end_code == 0 { 0 } else { start_code },
         end_code,
         start_stack: user_rsp,

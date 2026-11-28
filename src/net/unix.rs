@@ -193,7 +193,7 @@ pub struct UnixSock {
 
 /// One connection waiting in a listener's queue, in the shape its family
 /// carries.
-enum Pending {
+pub(crate) enum Pending {
     /// A byte-stream connection: the server half of a `DuplexEnd` pair, the
     /// connector's credentials for `SO_PEERCRED`, the *listener's* address -
     /// which the socket `accept` mints inherits as its own, because Linux's
@@ -208,10 +208,6 @@ enum Pending {
 }
 
 struct UnixState {
-    /// The name `bind` planted: the filesystem node it made (the identity
-    /// the bind table keys on) and the path spelled at the call, which is
-    /// what `getsockname` echoes.
-    bound: Option<BoundName>,
     /// The address this socket answers `getsockname` with, which is *not* the
     /// same question as "did `bind` plant a name".
     ///
@@ -333,20 +329,6 @@ const SOCK_DGRAM: u16 = 2;
 /// connection, the shape a named listener and an accepted pair carry.
 const SOCK_SEQPACKET: u16 = 5;
 
-enum BoundName {
-    /// A name in the filesystem: the path spelled at `bind`, and the node's
-    /// identity. The node itself is *not* kept - `(dev, ino)` is what the
-    /// table keys on and `unlink` retires, and ramfs mints inode numbers from
-    /// a counter that only moves forward, so pinning the node would hold a
-    /// deleted name's memory for nothing.
-    Path { path: String, key: (u64, u64) },
-    /// An abstract name: bytes that no filesystem holds, so nothing outside
-    /// this module can retire them. The name lives exactly as long as a
-    /// descriptor does, which is what [`Drop`] is for (Linux has no
-    /// `unlink` on this namespace either).
-    Abstract(Vec<u8>),
-}
-
 impl UnixSock {
     fn new(id: usize, typ: u16, owner: UCred, net_ns: Option<u64>) -> Arc<UnixSock> {
         Arc::new(UnixSock {
@@ -354,7 +336,6 @@ impl UnixSock {
             typ,
             net_ns,
             state: Mutex::new(RefCell::new(UnixState {
-                bound: None,
                 local: None,
                 peer_name: None,
                 backlog: None,
@@ -787,7 +768,7 @@ impl UnixSock {
     /// but the bare family (measured: an unbound socket of any type, and both
     /// ends of a `socketpair`, answer two bytes of `family` alone, where a
     /// `bind` of an empty path answers three - the family and a NUL).
-    pub fn local_addr(&self) -> Option<UnixAddr> {
+    pub(crate) fn local_addr(&self) -> Option<UnixAddr> {
         critical_section::with(|cs| self.state.borrow(cs).borrow().local.clone())
     }
 
@@ -805,7 +786,7 @@ impl UnixSock {
     /// The address of the peer this socket dialled, as the connect recorded
     /// it - what `getpeername` answers, and `None` for a socket that never
     /// dialled anything (a listener, a fresh socket, a bound one).
-    pub fn peer_addr(&self) -> Option<UnixAddr> {
+    pub(crate) fn peer_addr(&self) -> Option<UnixAddr> {
         critical_section::with(|cs| self.state.borrow(cs).borrow().peer_name.clone())
     }
 }
@@ -1201,7 +1182,6 @@ pub(crate) fn bind(sock: &Arc<UnixSock>, _node: Arc<dyn Inode>, path: String, ke
         // path still answers it (measured: `getsockname` keeps the bound path
         // after the node is gone, on both ends of a live connection).
         st.local = Some(UnixAddr::Path(path.clone()));
-        st.bound = Some(BoundName::Path { path, key });
     });
 }
 
@@ -1236,7 +1216,6 @@ pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
         }
         let mut st = sock.state.borrow(cs).borrow_mut();
         st.local = Some(UnixAddr::Abstract(name.clone()));
-        st.bound = Some(BoundName::Abstract(name));
         0
     })
 }
@@ -1554,7 +1533,7 @@ fn connect_to(
                 // the way pipe parks: register, wait on the condition
                 // (a catchable signal ends it), unregister, retry.
                 #[cfg(target_os = "none")]
-                if room_wait(&listener).is_err() {
+                if room_wait(listener).is_err() {
                     // `EINTR`: nothing was connected, and whether to retry is
                     // the caller's decision - which is the difference between
                     // this and the `Again` above, the one the caller asked for.

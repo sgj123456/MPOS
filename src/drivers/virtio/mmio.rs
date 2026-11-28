@@ -409,6 +409,10 @@ impl Mailbox {
     }
 }
 
+// A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+// state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+// is the one thing a reader of a `static` must not have to go and look up.
+#[allow(clippy::type_complexity)]
 /// One armed line and everything its completion needs: the line number, the
 /// device whose transport register must be acknowledged before the line will
 /// deassert, and the mailbox its parked submitter waits on. A machine boots
@@ -421,8 +425,8 @@ static ARMED: Mutex<RefCell<alloc::vec::Vec<(u32, SharedBlk, Arc<Mailbox>)>>> =
 /// acknowledge what it names. The crate's own door for it, on the transport
 /// the device holds - reached through the same lock the transfer path takes,
 /// which is free at interrupt time because a transfer parks holding neither.
+#[allow(dead_code)]
 fn ack(device: &SharedBlk) {
-    use virtio_drivers::transport::Transport;
     critical_section::with(|cs| {
         let _ = device.borrow(cs).borrow_mut().ack_interrupt();
     });
@@ -443,7 +447,6 @@ pub fn complete_irq() {
             // Ack every registered device whose line is up: reading the
             // status is side-effect-free, and only the asserting one has
             // anything to acknowledge.
-            use virtio_drivers::transport::Transport;
             let status = device.borrow(cs).borrow_mut().ack_interrupt();
             if status.intersects(
                 InterruptStatus::QUEUE_INTERRUPT | InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT,

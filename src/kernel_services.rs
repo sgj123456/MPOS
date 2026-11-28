@@ -565,7 +565,7 @@ pub fn trap_name(vector: u8) -> &'static str {
 /// The name is truncated at the first NUL (`comm` is 16 bytes, NUL-padded) and
 /// anything that is not printable becomes `?`: a `comm` may hold any bytes a
 /// program wrote with `PR_SET_NAME`, and a report that one of them could steer
-/// - a newline, an escape sequence - would corrupt the very line an operator is
+/// A newline, an escape sequence - would corrupt the very line an operator is
 /// reading.
 fn fault_identity() -> (alloc::string::String, u32) {
     let raw = sched::current_comm_bytes();

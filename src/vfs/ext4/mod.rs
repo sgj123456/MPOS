@@ -379,6 +379,10 @@ struct Core {
     sb: Super,
     groups: u32,
     cache: Mutex<RefCell<Cache>>,
+    // A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+    // state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+    // is the one thing a reader of a `static` must not have to go and look up.
+    #[allow(clippy::type_complexity)]
     inodes: Mutex<RefCell<BTreeMap<(u32, u32), Arc<dyn Inode>>>>,
     /// The incarnation of every inode number this mount has handed out a
     /// handle for. A handle is `(ino, generation)`, and a lookup asks whether

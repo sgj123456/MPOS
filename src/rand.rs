@@ -174,11 +174,11 @@ fn seed() -> [u8; 32] {
     // device is not this module's business and must not happen inside a
     // critical section it holds.
     let source = critical_section::with(|cs| *DEVICE_SOURCE.borrow(cs).borrow());
-    if let Some(source) = source {
-        if let Some(device) = source() {
-            for (byte, host) in seed.iter_mut().zip(device) {
-                *byte ^= host;
-            }
+    if let Some(source) = source
+        && let Some(device) = source()
+    {
+        for (byte, host) in seed.iter_mut().zip(device) {
+            *byte ^= host;
         }
     }
 

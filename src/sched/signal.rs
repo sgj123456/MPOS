@@ -1295,6 +1295,12 @@ impl RtQueue {
     }
 }
 
+impl Default for RtQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A pending-signal set: one bit per signal number, with bit *n* naming
 /// signal *n*.
 ///

@@ -1908,10 +1908,10 @@ impl Tty {
         // back. Giving the foreground up (`TIOCNOTTY`) does not free it - the
         // allocation outlives the session, which is what makes the second
         // `VT_DISALLOCATE` `EBUSY` (measured, the init7.c probe).
-        if pgid.is_some() {
-            if let Some(vc) = self.vc_number() {
-                crate::vfs::vcmux::mark_allocated(vc);
-            }
+        if pgid.is_some()
+            && let Some(vc) = self.vc_number()
+        {
+            crate::vfs::vcmux::mark_allocated(vc);
         }
         critical_section::with(|cs| {
             *self.foreground.borrow(cs).borrow_mut() = pgid;

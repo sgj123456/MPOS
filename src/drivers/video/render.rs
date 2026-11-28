@@ -459,8 +459,7 @@ fn publish_card(device: &mut dyn GpuDevice) {
         let Ok(info) = device.get_capset_info(index) else {
             continue;
         };
-        let mut bytes = Vec::new();
-        bytes.resize(info.capset_max_size as usize, 0);
+        let mut bytes = alloc::vec![0u8; info.capset_max_size as usize];
         let Ok(len) = device.get_capset(info.capset_id, info.capset_max_version, &mut bytes) else {
             continue;
         };
