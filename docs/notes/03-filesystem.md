@@ -4220,8 +4220,9 @@ inverted CRC fails the `e2fsck` referee.
 reference-counted from several inodes) are not written: every large value gets
 its own inode at refcount 1. `h_blocks > 1` is not a format to implement
 (§3.52e); journaling of the parent, block and inode updates (a crash between
-them may leak a block or a hidden inode, never a stale pointer), and the
-deep-htree/crypto gaps stand.
+them may leak a block or a hidden inode, never a stale pointer - the window
+and its `e2fsck` verdicts are measured in §3.53), and the deep-htree/crypto
+gaps stand.
 
 ## §3.52d Shared xattr storage, and giving storage back on delete
 
@@ -4335,7 +4336,7 @@ this kernel never deduplicates two equal values into one block or inode, so it
 only ever writes count 1. `h_blocks > 1` is not a format to implement
 (§3.52e); the journal, deep htree and the crypto gaps stand; a crash between
 the record write and the releases leaks storage rather than corrupting the
-tree.
+tree (§3.53).
 
 ## §3.52e `h_blocks` is a count of one: escaping a block is `ENOSPC`
 
@@ -4379,3 +4380,76 @@ records.
 
 **Named, not approximated.** Nothing new: `EA_INODE` sharing/deduplication,
 the journal, deep htree and the crypto gaps stand untouched by this section.
+
+## §3.53 The crash window between the metadata updates, measured (item 378)
+
+The ext4 store is not journaled. Every disk-backed attribute operation is
+several block updates, and the order they are issued in is the only thing
+between a crash and a filesystem e2fsck can repair without losing an
+attribute. This section measures what a crash *within* that sequence actually
+leaves, with `docs/notes/probes/probe-ext4-xattr.sh` section I: each state is
+manufactured by hand from a clean image (a driver-clean block attribute, and a
+libext2fs image whose parent was charged), then handed to `e2fsck -fn`.
+
+**The order the store issues.** A set that needs new storage writes that
+storage first (a block, or a hidden inode plus its data blocks), then makes
+one inode-record edit name it, and only after that release edit's success
+frees storage the set no longer uses. The record edit is the commit point: it
+is a single block write, so it is either wholly before or wholly after the
+`e2fsck` run's view. Two shapes follow:
+
+- *storage allocated, nothing names it* (a crash before the record edit):
+  measured on the block shape, `块位图的差异： -1173` (block bitmap difference,
+  `-1173`) and `rc=4`; on the hidden-inode shape, `Inode 12 中的扩展属性含有
+  一个无效的大小值 (60000)` (invalid size), `i_blocks 为 120，应为 2` and
+  `普通文件系统 inode 13 被设置了 EA_INODE 标志` (`rc=4`). e2fsck's repair is
+  to clear the unreferenced bitmap bits and the unattached inode: **space is
+  lost, no attribute is lost.**
+- *a name for storage that is not there* (a crash after the record edit but
+  before the storage write - the order the store never issues): measured on
+  the block shape, `Inode 12 有一个损坏的扩展属性块 1300`, `读取扩展属性块
+  1300 时出错（扩展属性块的头部有误）`, `rc=12`. e2fsck must clear the
+  attribute to repair that, i.e. this shape loses user data. On the hidden
+  inode shape: `无效的大小值` plus `块位图的差异： -(2329--2387)` and `rc=4`.
+
+With the parent charged and the record edit landed, the hidden-inode shape
+`ea.img.charged` is `clean` (that is item 375's own ordering). So the store's
+order converts a would-be data-losing state into a space-leaking one; it does
+not make a crash invisible. **A crash between the updates still leaves an
+e2fsck-visible filesystem**, and there is no mount-time replay to hide it:
+this is exactly the piece a journal would supply (redo of the committed
+record edit and revoke/free of the storage written before it, replayed before
+the filesystem is exposed).
+
+**What the journal milestone needs, named.** (a) transaction boundaries around
+each multi-block store (the inode arm's record edit is already one block; the
+block and hidden-inode arms are two or three); (b) a journal block format,
+commit record and replay pass (redo + revoke) inside `crates/ext4`; (c) replay
+before the driver exposes a writable mount, with `RECOVER` read-only refusal
+kept for images this kernel cannot replay; (d) a barrier between the data
+writes and the commit record - `crates/blk` exposes `flush()`
+(`crates/blk/src/lib.rs:304`, `part.rs:77`) but the ext4 dirty-block cache
+issues its own write-back, so an ordering contract there is the first missing
+piece; (e) crash injection in the test harness (QEMU kill at an injected
+write count), because the states above are currently manufactured by hand in
+the probe rather than produced by a crash. Atomic rename needs the same
+transaction layer (its two directory edits are separate today, `ROADMAP` item
+~3656), and orphan-file processing belongs to replay as well.
+
+**Pins.** Probe section I is the instrument: it manufactures both shapes for
+both stores and prints the `e2fsck` verdict for each. Nothing in the kernel is
+pinned by it - there is no kernel change here - and that is the honest state
+until a transaction layer exists.
+
+**Gate** `build/gate-xattr11.log` exit 0: stage 1 1446/0 (37.1 s), x86_64
+`pass=362 fail=0` (kunit 50/0, exit 33), aarch64 `pass=356 fail=0` (kunit 49/0,
+lanes ended on `=== END`), clippy within ratchet (every arm recorded, none
+grown), the depgraph ratchet test ok, both fmt workspaces clean, fuzz 23
+targets built (11 corpus, 12 smoke). The aarch64 arm needs `TMPDIR` in the
+tree (its sweep medium's `snapshot=on` overlay otherwise hits the read-only
+`/var/tmp` of this sandbox).
+
+**Named, not approximated.** The journal itself (format, commit, replay,
+barrier), crash injection in the gate, atomic rename across the two directory
+edits, and orphan-file processing in place of the current read-only refusal
+when `ORPHAN_PRESENT` is set. The deep-htree and crypto feature bits stand.

@@ -4353,9 +4353,9 @@ targets (the aarch64 arm needs `TMPDIR` in the tree - its sweep medium's
 Named: a set that does not fit **one** block answers `ENOSPC` (measured:
 `h_blocks > 1` is not a format, §3.52e), `EA_INODE` (hidden-inode values; item
 375) and shared blocks (`h_refcount > 1`; read and released by count in item
-376) were the other gaps, and the two block updates are unjournaled (a crash
-can leak the block, never a stale pointer) - the journal/deep-htree/crypto
-gaps stand. (§3.52b)
+376) were the other gaps, and the two block updates are unjournaled - a crash
+can only leave storage nothing names, measured in item 378 (§3.53) - the
+journal/deep-htree/crypto gaps stand. (§3.52b)
 
 **item 375** (2026-11-28). **An ext4 attribute larger than a block lives in
 an inode of its own.** Item 374 named `EA_INODE` as a gap: a value no single
@@ -4389,7 +4389,8 @@ tests against real images (our reader on the library's, our writer refereed by
 (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet,
 depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
 Named: shared EA inodes (`h_refcount > 1`) and journaling of the three
-updates (a crash may leak a block or an inode, never a stale pointer);
+updates (a crash leaves storage nothing names, never a name for unwritten
+storage - measured, item 378, §3.53);
 `h_blocks > 1` is not a format to implement (§3.52e); the deep-htree/crypto
 gaps stand. (§3.52c)
 
@@ -4436,7 +4437,7 @@ aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, depgraph
 unmoved, both fmt workspaces clean, the fuzz workspace builds.
 Named: sharing is released, not created - no de-duplicating on write;
 journaling (a crash between the releases leaks storage, never a dangling
-pointer), the deep-htree/crypto gaps stand; `h_blocks > 1` is not a format
+pointer - the window is measured in item 378, §3.53), the deep-htree/crypto gaps stand; `h_blocks > 1` is not a format
 (§3.52e). (§3.52d)
 
 **item 377** (2026-11-28). **`h_blocks` is a count of one: escaping a block is
@@ -4465,6 +4466,7 @@ ratchet, depgraph unmoved, both fmt workspaces clean.
 Named: nothing new; `EA_INODE` sharing/deduplication, the journal, deep htree
 and the crypto gaps stand (§3.52e).
 
+**item 378** (2026-11-28). **The crash window between ext4's metadata updates is measured, and the journal's prerequisites are written down.** The disk store is not journaled: a block or hidden-inode write, one inode-record edit naming it, then the release of old storage. Probe section I manufactures the two states a crash can leave and hands each to `e2fsck -fn`. Storage allocated but unnamed - a crash before the record edit - is `rc=4` with `块位图的差异： -1173` (block shape) or, on the hidden-inode shape, `扩展属性含有一个无效的大小值 (60000)` and `普通文件系统 inode 13 被设置了 EA_INODE 标志`; e2fsck's repair clears the unreferenced bits and unattached inode, so space is lost and no attribute is. A name for storage that is not there - the reversed order the store never issues - is `rc=12` (`损坏的扩展属性块 1300`, `读取扩展属性块 1300 时出错`), a shape whose repair loses the attribute. With the parent charged the hidden-inode image is clean, reproducing item 375's order. So the store's order turns a data-losing crash into a space-leaking one, but a crash still leaves an `e2fsck`-visible filesystem - there is no mount-time replay. The journal milestone's prerequisites are named in `docs/ARCHITECTURE.md` §3 and `docs/notes/03-filesystem.md` §3.53: transaction boundaries around the block/hidden-inode arms, a journal format with commit and replay (redo + revoke), replay before a writable mount (the `RECOVER` read-only refusal stays), a barrier between data writes and the commit record (`crates/blk` has `flush()`; the ext4 dirty-block cache needs the ordering contract), and crash injection in the gate (the probe manufactures the states by hand today). Atomic rename and orphan-file processing belong to the same layer. Gate `build/gate-xattr11.log` exit 0: stage 1 1446/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, the depgraph ratchet test ok, both fmt workspaces clean, fuzz 23 targets. Named: the journal itself, crash injection, atomic rename, orphan processing; the deep-htree/crypto feature bits stand.
 **item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 
 **item 371** (2026-11-28). **The contracts' syntax is the third-party
