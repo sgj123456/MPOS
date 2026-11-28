@@ -7,7 +7,7 @@
 //! *does* keep, where Linux's tmpfs stores `user.*` attributes. A caller told
 //! "not supported" goes looking for a different medium; a caller told
 //! `ENODATA` knows the medium is fine and the name is not set. So the refusal
-//! moved to the filesystems that really keep no store (ext4, procfs, devfs),
+//! moved to the filesystems that really keep no store (procfs, devfs) - ext4 gained one in item 373,
 //! and the in-memory ones answer Linux's way.
 //!
 //! Measured on a current host (Linux 7.2.11, `/dev/shm`, uid 1000; the
@@ -544,6 +544,53 @@ fn main() {
             libc::umount2(target.as_ptr(), 0);
         }
     }
+
+    // ------------------------------------- an attribute on the root filesystem
+    //
+    // Every claim above lives under `/tmp`, which is a ramfs where `user.*`
+    // has always been kept in memory. The ext4 root - the second machine's
+    // sweep root - used to keep no store at all, so every one of these doors
+    // answered EOPNOTSUPP there. A file at `/` is ramfs on the first machine
+    // and ext4 on the second, so both now answer the same way and a store
+    // that only worked in memory fails on the second.
+    const ROOT_FILE: &str = "/t-xattr-root";
+    let _ = std::fs::remove_file(ROOT_FILE);
+    let made = std::fs::write(ROOT_FILE, b"payload").is_ok();
+    r.check(
+        &format!("a file on the root filesystem is made at {ROOT_FILE}"),
+        made,
+    );
+    if made {
+        r.check(
+            "the root filesystem keeps a user attribute that reads back",
+            setxattr(ROOT_FILE, "user.root", b"disk", 0) == 0
+                && getxattr_probe(ROOT_FILE, "user.root") == 4,
+        );
+        let mut buf = [0u8; 8];
+        r.check(
+            "and the value read through a buffer is the one that was set",
+            getxattr(ROOT_FILE, "user.root", &mut buf) == 4 && &buf[..4] == b"disk",
+        );
+        let mut names = [0u8; 64];
+        let n = listxattr(ROOT_FILE, &mut names);
+        r.check(
+            &format!(
+                "the root filesystem lists the name it kept (n={n}, got {:?})",
+                &names[..n.max(0) as usize]
+            ),
+            n == 10 && &names[..10] == b"user.root\0",
+        );
+        let mut after_buf = [0u8; 8];
+        r.check(
+            "and a removed attribute is gone from the root filesystem",
+            removexattr(ROOT_FILE, "user.root") == 0
+                && failed(
+                    getxattr(ROOT_FILE, "user.root", &mut after_buf),
+                    libc::ENODATA,
+                ),
+        );
+    }
+    let _ = std::fs::remove_file(ROOT_FILE);
 
     // --------------------------------------------------------------- cleanup
     drop(file);

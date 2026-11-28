@@ -1471,7 +1471,7 @@ fn xattr_answer(
     name: &str,
     args: [usize; ARG_COUNT],
 ) -> isize {
-    use crate::vfs::xattr::Namespace;
+    use crate::vfs::xattr::{Namespace, XattrOps};
     if ns != Namespace::User {
         // `system.*` is what Linux answers `EOPNOTSUPP` for when no filesystem
         // has a handler for it, and this kernel keeps no namespace but
@@ -1487,7 +1487,7 @@ fn xattr_answer(
             Xattr::Set | Xattr::Remove => err::EPERM,
         };
     }
-    let Some(vault) = inode.xattr_vault() else {
+    let Some(store) = inode.xattr_store() else {
         // The filesystem keeps no store: Linux's answer for a filesystem with
         // no xattr support, and the reason the call is wired to a handler at
         // all. Before it was, the number fell through to `ENOSYS`, which a
@@ -1496,9 +1496,9 @@ fn xattr_answer(
         return err::EOPNOTSUPP;
     };
     match op {
-        Xattr::Get => xattr_get(vault, name, args[2], args[3]),
-        Xattr::Set => xattr_set(vault, name, args[2], args[3], args[4]),
-        Xattr::Remove => match vault.remove(name) {
+        Xattr::Get => xattr_get(&store, name, args[2], args[3]),
+        Xattr::Set => xattr_set(&store, name, args[2], args[3], args[4]),
+        Xattr::Remove => match store.remove(name) {
             Ok(()) => 0,
             Err(e) => xattr_errno(e),
         },
@@ -1514,7 +1514,12 @@ fn xattr_answer(
 /// attribute is `ENODATA` whatever the buffer, and there is no cap on the size
 /// this direction may name (`getxattr` with a 70000-byte buffer is not
 /// `E2BIG`; only `setxattr`'s value is capped).
-fn xattr_get(vault: &crate::vfs::xattr::Vault, name: &str, buf: usize, size: usize) -> isize {
+fn xattr_get(
+    vault: &dyn crate::vfs::xattr::XattrOps,
+    name: &str,
+    buf: usize,
+    size: usize,
+) -> isize {
     let mut slot: Option<&mut [u8]> = None;
     if size != 0 {
         if !buffer_ok(buf, size, true, true) {
@@ -1532,7 +1537,7 @@ fn xattr_get(vault: &crate::vfs::xattr::Vault, name: &str, buf: usize, size: usi
 /// word. Empty is a value (measured: a zero-length attribute reads back as
 /// length 0), so only a non-zero size reads the pointer.
 fn xattr_set(
-    vault: &crate::vfs::xattr::Vault,
+    vault: &dyn crate::vfs::xattr::XattrOps,
     name: &str,
     value: usize,
     size: usize,
@@ -1558,10 +1563,11 @@ fn xattr_set(
 /// lists nothing and writes nothing, so a FIFO answers 0 and leaves the buffer
 /// alone - unlike `get`, which answers `ENODATA` there.
 fn xattr_list(inode: &Arc<dyn Inode>, buf: usize, size: usize) -> isize {
+    use crate::vfs::xattr::XattrOps;
     if !kind_takes_user_xattrs(inode.metadata().kind) {
         return 0;
     }
-    let Some(vault) = inode.xattr_vault() else {
+    let Some(store) = inode.xattr_store() else {
         return err::EOPNOTSUPP;
     };
     let mut slot: Option<&mut [u8]> = None;
@@ -1571,7 +1577,7 @@ fn xattr_list(inode: &Arc<dyn Inode>, buf: usize, size: usize) -> isize {
         }
         slot = Some(unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size) });
     }
-    match vault.list(slot) {
+    match store.list(slot) {
         Ok(n) => n as isize,
         Err(e) => xattr_errno(e),
     }
