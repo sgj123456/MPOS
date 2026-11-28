@@ -227,6 +227,7 @@ dependencies = [
  "mpos-binfmt",
  "mpos-blk",
  "mpos-bootinfo",
+ "mpos-contracts",
  "mpos-cred",
  "mpos-date",
  "mpos-err",
@@ -297,6 +298,10 @@ dependencies = [
 
 [[package]]
 name = "mpos-bootinfo"
+version = "0.1.0"
+
+[[package]]
+name = "mpos-contracts"
 version = "0.1.0"
 
 [[package]]

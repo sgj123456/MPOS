@@ -4324,6 +4324,21 @@ command would be forging the record. Three xtask tests pin the gate, including
 the half that matters - that it is silent on kept probes, `§N.M` pointers and
 code. `docs/notes/11-architectural-debt.md` §11.3.
 
+**item 368** (2026-11-28). **The documentation library had no ceiling - it has
+one now.** `docs/` is this project's evidence library and it only grows:
+measured 2026-11-28 at 77,970 lines over 53 files, with `docs/notes/` moving
+3,045 KiB -> 3,902 KiB across the last 400 commits (~2 KiB a commit). One file
+was **19,585 lines** and another 13,421, with nothing in the toolchain that
+would ever notice. `gates::doc_budget` holds a total (84,000 lines) and a
+per-file share (21,000), set with a margin above where the tree measured so it
+landed without an argument. Both numbers are checked because they fail
+differently: a total that creeps is forty files each slightly longer, a file
+that creeps is one section appended to forever. The red names the three honest
+exits - cut a section that repeats itself, archive a superseded one to
+`docs/notes/archive/` (outside the count), or split a file that outgrew its
+phase. Three xtask tests pin it, including the half that keeps archiving worth
+doing. `docs/notes/11-architectural-debt.md` §11.3.
+
 **item 367** (2026-11-28). **The ext4 format is its own `no_std` crate -
 DONE, pinned.** `src/vfs/ext4/` held 11,792 lines and most of it was a format
 rather than a driver: of twelve modules, nine named no `crate::` path at all,
