@@ -594,10 +594,12 @@ dependencies = [
  "mpos-binfmt",
  "mpos-blk",
  "mpos-bootinfo",
+ "mpos-contracts",
  "mpos-cred",
  "mpos-date",
  "mpos-err",
  "mpos-evdev",
+ "mpos-ext4",
  "mpos-fdt",
  "mpos-gpu",
  "mpos-link",
@@ -677,6 +679,10 @@ name = "mpos-bootinfo"
 version = "0.1.0"
 
 [[package]]
+name = "mpos-contracts"
+version = "0.1.0"
+
+[[package]]
 name = "mpos-cred"
 version = "0.1.0"
 
@@ -690,6 +696,10 @@ version = "0.1.0"
 
 [[package]]
 name = "mpos-evdev"
+version = "0.1.0"
+
+[[package]]
+name = "mpos-ext4"
 version = "0.1.0"
 
 [[package]]

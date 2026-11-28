@@ -3777,3 +3777,78 @@ Worth stating because the symptoms arrived together: the duplicate blocks were
 **not** the `ESTALE` cause. Blocks were legitimately reallocated (the stale record
 was unreachable), and `ESTALE` came from the generation gate alone. Each was
 measured and fixed on its own.
+
+## §3.50 The ext4 format is a crate, and the crate is what a tool can use (item 367)
+
+Twelve thousand lines of ext4 sat in `src/vfs/ext4/`, and most of them had
+nothing to do with the kernel. Measured before the split: of twelve modules,
+**nine named no `crate::` path at all** - `alloc csum dirent dx extent hash
+inode mapping super util` were `use super::*` and nothing else - and of those
+nine, six needed no `Core`: `csum dir_* extent hash superblock inode util`
+parsed and wrote bytes and asked for nothing.
+
+That is the shape a leaf crate is for, and this tree already had the rule
+(`crates/` = downward-only, host-testable). What it did not have was the split,
+and the cost was visible in the test count: those 47 tests ran inside the
+kernel's `#[cfg(test)]` module, where nothing but `cargo test -p mpos` could
+reach them, and a fuzz target had to go through a mount to feed a parser.
+
+### What moved and what stayed
+
+**Moved** (`mpos-ext4`, 2,246 lines before documentation):
+
+| Module | Subject |
+|---|---|
+| `superblock` | the superblock, its feature negotiation and group descriptors |
+| `inode` | one record: parse, store, classify from `i_mode` |
+| `extent` | the run list a modern inode maps its blocks with |
+| `dirent` | the entry list inside a directory block |
+| `hash` | the half-MD4 directory hash |
+| `csum` | crc32c and the metadata seed |
+| `util` | little-endian words at an offset |
+
+**Stayed**: `mod.rs`, `cache.rs`, `alloc.rs`, `dir.rs`, `dx.rs`, `mapping.rs` -
+the driver. Every one of those needs a device, a lock, a block cache or a
+scheduler, and the line is exactly that: *a format reads and writes bytes; a
+driver decides which bytes are live*.
+
+`super.rs` became `superblock.rs` in the crate because `super` is a Rust
+keyword and a `mod` declaration cannot bind it - the kernel had been reaching
+the file through `#[path = "super.rs"] mod super_block;`, and a published crate
+does not get to keep a name that only works behind an attribute.
+
+### The two judgement calls
+
+**The clock became a parameter.** [`InodeData::store`] writes `atime`/`ctime`/
+`mtime`/`dtime`, so something must supply them - and the old code did it with
+`#[cfg(target_os = "none")]`/`#[cfg(not(...))]` pairs calling
+`hal::boot_epoch()` on the machine and a test counter on the host. A `static`
+clock in a library is a decision its dependents cannot override, and a `#[cfg]`
+on the *target OS* inside a format crate is the crate knowing something it
+should not. It is now `Clock` - a plain function pointer, because there is
+nothing to be generic about - and the kernel passes its own `now()`.
+
+**`NodeKind` was not shared.** An inode's `i_mode` type bits *do*
+classify it, so the crate has its own four-variant `NodeKind`. The VFS's is a
+different enum: it carries a `Socket`, a `BlockDev` and an inline anon fd, none
+of which `i_mode` describes. A `From` impl would claim the conversion is total
+and obvious when it is neither, so the driver has a named `vfs_kind()` whose
+`Other` arm states what this volume can and cannot produce.
+
+### The pins
+
+- **47 unit tests moved with the code** and still pass (the kernel's suite went
+  866 → 819, which is exactly 47 - a split that loses a test shows up as a
+  count, not as a silence).
+- **A doctest**, which is new: the crate's front page example builds a minimal
+  superblock and reads its block size, so a published page that no longer
+  compiles fails `cargo test`.
+- **`#![deny(missing_docs)]`**: 67 public items had no doc comment. All 67
+  have one now, which is what "publishable" costs and what it buys - `cargo doc`
+  produces a page a stranger can read rather than a wall of bare names.
+- **`fuzz/Cargo.toml` depends on the crate directly**, so a future target can
+  feed the parsers without a mount in front of them.
+
+The kernel is one caller and the crate boundary is invisible behind
+re-exports (`crate::vfs::ext4::InodeData` still resolves), so no kernel change
+followed from the move beyond the bridge above.

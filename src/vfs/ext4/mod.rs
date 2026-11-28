@@ -48,6 +48,27 @@ use critical_section::Mutex;
 use crate::blk::BlockDev;
 
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
+use mpos_ext4::inode::NodeKind as InodeKind;
+
+/// What a format-level `i_mode` type means to the VFS.
+///
+/// The two enums are deliberately apart. The crate's is the *format's* - the
+/// four shapes `i_mode`'s type bits can describe - and it exists so a tool with
+/// no VFS can classify an inode. The VFS's carries cases the format has no
+/// opinion about (a socket, a block device, an anonymous fd), and it is what
+/// every caller above this driver speaks. A `From` impl would say the
+/// conversion is total and obvious; it is neither, so it is a named function
+/// and the `Other` arm is written out where a reader can see what it decides.
+fn vfs_kind(kind: InodeKind) -> NodeKind {
+    match kind {
+        InodeKind::File => NodeKind::File,
+        InodeKind::Dir => NodeKind::Dir,
+        InodeKind::Symlink => NodeKind::Symlink,
+        // A character device is the one `Other` this driver can produce -
+        // `i_mode` names it and nothing else does here.
+        InodeKind::Other => NodeKind::CharDev,
+    }
+}
 
 /// How many dirty blocks may sit in the cache before an edit pays a write-back
 /// pass. 256 x 4 KiB = **1 MiB**: small enough that a machine losing power
@@ -58,66 +79,93 @@ use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 /// number is `docs/notes/` §3.37.
 pub(crate) const DIRTY_WATERMARK: usize = 256;
 
-const MAGIC: u16 = 0xef53;
+/// The superblock magic a test writes; a reader takes it from the crate.
+#[cfg(test)]
+const MAGIC: u16 = mpos_ext4::inode::MAGIC;
 const ROOT_INO: u32 = 2;
 /// The superblock is a fixed 1024 bytes at byte 1024, whatever the block size.
 const SUPERBLOCK_AT: u64 = 1024;
 const SUPERBLOCK_BYTES: usize = 1024;
-const GROUP_DESC_BYTES: usize = 32;
+/// A descriptor's size on disk, for the tests' hand-built images.
+#[cfg(test)]
+const GROUP_DESC_BYTES: usize = mpos_ext4::superblock::GROUP_DESC_BYTES;
 /// The most of a descriptor this driver reads: the `64bit` layout is the
 /// 32-byte ext2 one with the high halves appended, and nothing past that
 /// changes how a block or an inode is found.
 const GROUP_DESC_BYTES_MAX: usize = 64;
 
 mod cache;
-mod csum;
 mod dir;
-mod dirent;
 mod dx;
-mod extent;
-mod hash;
-mod inode;
 mod mapping;
+// The format itself - superblock, inode record, extent tree, directory entry,
+// hash, checksum - is `mpos-ext4`, a `no_std` crate with its own host tests,
+// fuzz surface and doctests. It is a crate for the same reason `blk` and `err`
+// are: it is a *format*, it names no hardware and no task, and a tool that
+// inspects an image without mounting it should be able to depend on it. This
+// driver is one caller; the re-exports below keep every kernel path spelled the
+// way it was (`crate::vfs::ext4::InodeData`), so the split is invisible here.
+use mpos_ext4::{csum, dirent};
 // The module files keep the names the split planned. `super` and `alloc` are
 // words a `mod` declaration cannot bind - one reserved, the other shadowing
 // the crate every `use alloc::` path starts from - so these two declarations
 // reach the files under different names.
 #[path = "alloc.rs"]
 mod allocation;
-#[path = "super.rs"]
-mod super_block;
-mod util;
 
 pub(crate) use self::cache::Cache;
 #[cfg(test)]
-pub(crate) use self::dirent::dir_walk;
-pub(crate) use self::dirent::{
+pub(crate) use mpos_ext4::dirent::dir_walk;
+pub(crate) use mpos_ext4::dirent::{
     DIRENT_HEADER, dir_find, dir_init, dir_take, dir_try_insert, dir_walk_at, dirent_len,
     entry_name, entry_rec, trim_dir_tail, write_dirent,
 };
-pub(crate) use self::extent::{
+pub(crate) use mpos_ext4::extent::{
     EXTENT_ENTRY, EXTENT_HEADER, EXTENT_INIT_MAX, EXTENT_MAX_DEPTH, EXTENT_ROOT_BYTES, ExtInsert,
     ExtSplit, ext_depth, ext_entries, ext_index, ext_init_header, ext_insert, ext_leaf, ext_len,
     ext_max, ext_ok, ext_put_root, ext_raw_len, ext_root, ext_set_entries, ext_write_index,
     ext_write_leaf,
 };
-pub(crate) use self::hash::dx_hash_name;
-pub(crate) use self::inode::{
+pub(crate) use mpos_ext4::hash::dx_hash_name;
+pub(crate) use mpos_ext4::inode::{
     DIRECT_BLOCKS, FAST_SYMLINK_MAX, FT_CHRDEV, FT_DIR, FT_REG, FT_SYMLINK, INODE_EXTENTS_FL,
-    INODE_HUGE_FILE_FL, INODE_INDEX_FL, INODE_PARSED, InodeData, S_IFDIR, S_IFLNK, S_IFREG, now,
+    INODE_HUGE_FILE_FL, INODE_INDEX_FL, INODE_PARSED, InodeData, S_IFDIR, S_IFLNK, S_IFREG,
 };
-pub(crate) use self::super_block::{Group, Super};
-pub(crate) use self::util::{le16, le32, set16, set32};
+pub(crate) use mpos_ext4::superblock::{Group, Super};
+pub(crate) use mpos_ext4::util::{le16, le32, set16, set32};
+
+/// The wall clock, in unix seconds - what an inode timestamp is written in.
+///
+/// The format crate takes this as a `mpos_ext4::Clock` parameter rather than
+/// owning one, because a `static` clock in a `no_std` library is a decision its
+/// dependents cannot override. This is the kernel's answer: the RTC anchor plus
+/// the tick counter, which is the same sum `gettimeofday` reports.
+#[cfg(target_os = "none")]
+pub(crate) fn now() -> u32 {
+    (crate::hal::boot_epoch() + crate::hal::ticks() / crate::hal::TICK_HZ as u64) as u32
+}
+
+/// The host's answer, for the unit tests: a counter that moves.
+///
+/// The host has no clock to read - and a test asserting "the mtime is near
+/// now()" would be a statement about the test machine rather than about the
+/// driver, so deterministic beats real here.
+#[cfg(not(target_os = "none"))]
+pub(crate) fn now() -> u32 {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static HOST_NOW: AtomicU32 = AtomicU32::new(1_700_000_000);
+    HOST_NOW.fetch_add(1, Ordering::Relaxed)
+}
 // The tests name these directly; no kernel path uses the bindings,
 // so they are re-exported for the test build only.
 #[cfg(test)]
 pub(crate) use self::dx::dx_root_limit;
 #[cfg(test)]
-pub(crate) use self::extent::EXTENT_MAGIC;
+pub(crate) use mpos_ext4::extent::EXTENT_MAGIC;
 #[cfg(test)]
-pub(crate) use self::inode::INODE_SIZE_HIGH;
+pub(crate) use mpos_ext4::inode::INODE_SIZE_HIGH;
 #[cfg(test)]
-pub(crate) use self::super_block::{
+pub(crate) use mpos_ext4::superblock::{
     COMPAT_HAS_JOURNAL, COMPAT_ORPHAN_FILE, INCOMPAT_64BIT, INCOMPAT_EXTENTS, INCOMPAT_FILETYPE,
     ROCOMPAT_METADATA_CSUM, STATE_VALID_FS,
 };
@@ -1345,7 +1393,7 @@ impl Core {
                 // Low half at 124 (a u16 in a word the format otherwise
                 // leaves reserved), high half at 130 once the extra area
                 // reaches that far - e2fsprogs' exact test.
-                let (lo, hi) = self::csum::inode_csum(seed, ino, le32(rec, 100), rec);
+                let (lo, hi) = csum::inode_csum(seed, ino, le32(rec, 100), rec);
                 set16(rec, 124, lo);
                 if le16(rec, 128) >= 4 {
                     set16(rec, 130, hi);
@@ -1380,7 +1428,7 @@ impl Core {
         if tail + 4 > node.len() {
             return;
         }
-        let c = self::csum::ext_csum(self.sb.csum_seed, ino, genc, &node[..tail]);
+        let c = csum::ext_csum(self.sb.csum_seed, ino, genc, &node[..tail]);
         set32(node, tail, c);
     }
 
@@ -1398,7 +1446,7 @@ impl Core {
         page[bs - 12..bs - 8].fill(0);
         set16(page, bs - 8, 12);
         set16(page, bs - 6, 0xDE00);
-        let c = self::csum::dir_csum(self.sb.csum_seed, dir_ino, dir_gen, page);
+        let c = csum::dir_csum(self.sb.csum_seed, dir_ino, dir_gen, page);
         set32(page, bs - 4, c);
     }
 
@@ -1406,7 +1454,7 @@ impl Core {
     /// or the block less its twelve-byte checksum trailer.
     pub(crate) fn leaf_limit(&self, block_size: usize) -> usize {
         if self.sb.has_metadata_csum {
-            block_size - self::dirent::DIR_LEAF_TAIL
+            block_size - dirent::DIR_LEAF_TAIL
         } else {
             block_size
         }
@@ -1435,7 +1483,7 @@ impl Core {
         }
         let head = [page[tail], page[tail + 1], page[tail + 2], page[tail + 3]];
         page[tail..tail + 4].fill(0);
-        let c = self::csum::dx_csum(
+        let c = csum::dx_csum(
             self.sb.csum_seed,
             dir_ino,
             dir_gen,
@@ -1472,9 +1520,9 @@ impl Core {
             let stored = le16(&d, 30);
             if stored != 0 {
                 let want = if self.sb.has_metadata_csum {
-                    self::csum::gdt_csum(self.sb.csum_seed, g, &mut d)
+                    csum::gdt_csum(self.sb.csum_seed, g, &mut d)
                 } else {
-                    self::csum::gdt_csum16(&self.sb.uuid, g, &mut d)
+                    csum::gdt_csum16(&self.sb.uuid, g, &mut d)
                 };
                 if want != stored {
                     return Err("ext4 group descriptor checksum does not match");
@@ -1493,9 +1541,9 @@ impl Core {
             if blk_sum != 0 && g0.block_bitmap != 0 && self.block_is_live(g0.block_bitmap) {
                 self.dev.read_at(g0.block_bitmap * bs as u64, &mut page);
                 let want = if self.sb.has_metadata_csum {
-                    self::csum::bitmap_csum(self.sb.csum_seed, &page)
+                    csum::bitmap_csum(self.sb.csum_seed, &page)
                 } else {
-                    u32::from(self::csum::bitmap_csum16(&self.sb.uuid, g, &page))
+                    u32::from(csum::bitmap_csum16(&self.sb.uuid, g, &page))
                 };
                 if want != blk_sum {
                     return Err("ext4 block bitmap checksum does not match");
@@ -1535,13 +1583,13 @@ impl Core {
         self.read_bytes(g.inode_bitmap, 0, &mut inob);
         let (bsum, isum) = if self.sb.has_metadata_csum {
             (
-                self::csum::bitmap_csum(self.sb.csum_seed, &blk),
-                self::csum::bitmap_csum(self.sb.csum_seed, &inob[..ino_len]),
+                csum::bitmap_csum(self.sb.csum_seed, &blk),
+                csum::bitmap_csum(self.sb.csum_seed, &inob[..ino_len]),
             )
         } else {
             (
-                u32::from(self::csum::bitmap_csum16(&self.sb.uuid, group, &blk)),
-                u32::from(self::csum::bitmap_csum16(
+                u32::from(csum::bitmap_csum16(&self.sb.uuid, group, &blk)),
+                u32::from(csum::bitmap_csum16(
                     &self.sb.uuid,
                     group,
                     &inob[..ino_len],
@@ -1564,9 +1612,9 @@ impl Core {
             }
             let d = &mut page[desc_off..desc_off + desc_size];
             let c = if meta {
-                self::csum::gdt_csum(seed, group, d)
+                csum::gdt_csum(seed, group, d)
             } else {
-                self::csum::gdt_csum16(&uuid, group, d)
+                csum::gdt_csum16(&uuid, group, d)
             };
             set16(page, desc_off + 30, c);
             true
@@ -1593,7 +1641,7 @@ impl Core {
             // An entry that still runs over the trailer's home gives the
             // overhang back first; then the edit, then the trailer whose
             // checksum covers whatever the block now holds.
-            let trimmed = trim_dir_tail(page, page.len() - self::dirent::DIR_LEAF_TAIL);
+            let trimmed = trim_dir_tail(page, page.len() - dirent::DIR_LEAF_TAIL);
             let wrote = f(page);
             if !wrote && !trimmed {
                 return false;
@@ -1753,7 +1801,7 @@ impl Ext4Ino {
     }
 
     fn require_dir(&self) -> VfsResult<()> {
-        if self.data()?.kind() == NodeKind::Dir {
+        if vfs_kind(self.data()?.kind()) == NodeKind::Dir {
             Ok(())
         } else {
             Err(VfsError::NotDir)
@@ -1766,12 +1814,12 @@ impl Inode for Ext4Ino {
     /// directory is not, and Linux answers `mmap` of one with `ENODEV` - the
     /// kind, not the filesystem, is the question (measured, the `mmapdir` probe).
     fn mappable(&self) -> bool {
-        matches!(self.data().map(|data| data.kind()), Ok(NodeKind::File))
+        matches!(self.data().map(|data| vfs_kind(data.kind())), Ok(NodeKind::File))
     }
 
     fn metadata(&self) -> Metadata {
         let data = self.data_or_empty();
-        let kind = data.kind();
+        let kind = vfs_kind(data.kind());
         Metadata {
             ino: self.ino as Ino,
             kind,
@@ -2066,7 +2114,7 @@ impl Inode for Ext4Ino {
         // directory exactly as it was.
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         let mut data = self.fs.read_inode(child);
-        if data.kind() == NodeKind::Dir {
+        if vfs_kind(data.kind()) == NodeKind::Dir {
             return Err(VfsError::IsDir);
         }
         // A directory entry naming an inode whose link count is already zero is
@@ -2239,7 +2287,7 @@ impl Inode for Ext4Ino {
         let mut dir = self.data()?;
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         let data = self.fs.read_inode(child);
-        if data.kind() != NodeKind::Dir {
+        if vfs_kind(data.kind()) != NodeKind::Dir {
             return Err(VfsError::NotDir);
         }
         let dst = to
@@ -2271,7 +2319,7 @@ impl Inode for Ext4Ino {
         let mut dir = self.data()?;
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         let data = self.fs.read_inode(child);
-        if data.kind() != NodeKind::Dir {
+        if vfs_kind(data.kind()) != NodeKind::Dir {
             return Err(VfsError::NotDir);
         }
         // `.` and `..` are entries of every directory and are not contents.
@@ -2363,14 +2411,17 @@ impl Inode for Ext4Ino {
         }
         let child = target.metadata().ino as u32;
         let mut data = self.fs.read_inode(child);
-        if data.kind() == NodeKind::Dir {
+        if vfs_kind(data.kind()) == NodeKind::Dir {
             return Err(VfsError::Invalid);
         }
+        // The record's `d_type` is the *format's* classification, so it is read
+        // from the crate's enum rather than through the VFS bridge - a socket
+        // or a block device on this volume is `Other` and lands on `FT_REG`
+        // with the plain files, which is what every reader here expects.
         let ftype = match data.kind() {
-            NodeKind::File => FT_REG,
-            NodeKind::CharDev => FT_CHRDEV,
-            NodeKind::Symlink => FT_SYMLINK,
-            _ => FT_REG,
+            InodeKind::File | InodeKind::Other => FT_REG,
+            InodeKind::Dir => FT_DIR,
+            InodeKind::Symlink => FT_SYMLINK,
         };
         self.fs.dir_add(&mut dir, self.ino, name, child, ftype)?;
         self.fs.write_inode(self.ino, &dir);
@@ -2414,7 +2465,7 @@ impl Inode for Ext4Ino {
     /// loader. Resolution is what follows them; this is what says where.
     fn readlink(&self) -> VfsResult<String> {
         let data = self.data()?;
-        if data.kind() != NodeKind::Symlink {
+        if vfs_kind(data.kind()) != NodeKind::Symlink {
             return Err(VfsError::Invalid);
         }
         // An inode's `size` is a field **on disk**, so it is the filesystem's
@@ -2465,13 +2516,14 @@ impl Inode for Ext4Ino {
         // end), and nothing else here touches the inode.
         let data = self.data()?;
         let kind = data.kind();
-        if kind != NodeKind::File {
+        let vfs = vfs_kind(kind);
+        if kind != InodeKind::File {
             // A directory is a directory; a link is a name, and reading
             // through one is a caller that skipped resolution. Neither may
             // reach the block pointers - a link keeps its target *there*, so
             // reading it as data asks the device for a block number spelled
             // out of the link's own text.
-            return Err(if kind == NodeKind::Dir {
+            return Err(if vfs == NodeKind::Dir {
                 VfsError::IsDir
             } else {
                 VfsError::Invalid
@@ -2545,11 +2597,12 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         let mut data = self.data()?;
         let kind = data.kind();
-        if kind != NodeKind::File {
+        let vfs = vfs_kind(kind);
+        if kind != InodeKind::File {
             // The same refusal as a read, for the same reason: a link's block
             // pointers are its target, and writing "data" there would rewrite
             // where the link points.
-            return Err(if kind == NodeKind::Dir {
+            return Err(if vfs == NodeKind::Dir {
                 VfsError::IsDir
             } else {
                 VfsError::Invalid
@@ -2616,8 +2669,8 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         let mut data = self.data()?;
         match data.kind() {
-            NodeKind::File => {}
-            NodeKind::Dir => return Err(VfsError::IsDir),
+            InodeKind::File => {}
+            InodeKind::Dir => return Err(VfsError::IsDir),
             // A link's block pointers are its target: there is nothing here
             // to resize, and truncating it would rewrite where it points.
             _ => return Err(VfsError::Invalid),
@@ -4855,7 +4908,7 @@ mod tests {
             let was = le32(&disk, at);
             put32(&mut disk, at, was | bits);
             if le32(&disk, 1024 + 100) & ROCOMPAT_METADATA_CSUM != 0 {
-                let c = self::csum::sb_csum(&disk[1024..1024 + 1020]);
+                let c = csum::sb_csum(&disk[1024..1024 + 1020]);
                 put32(&mut disk, 1024 + 1020, c);
             }
         });

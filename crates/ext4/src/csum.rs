@@ -19,7 +19,7 @@
 /// running value. This is the raw streaming primitive the kernel's
 /// `crc32c` and e2fsprogs' `ext2fs_crc32c` both mean: no initial ones, no
 /// final complement - those belong to whoever frames a message.
-pub(crate) fn crc32c(seed: u32, bytes: &[u8]) -> u32 {
+pub fn crc32c(seed: u32, bytes: &[u8]) -> u32 {
     let mut crc = seed;
     for &b in bytes {
         crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize];
@@ -30,7 +30,7 @@ pub(crate) fn crc32c(seed: u32, bytes: &[u8]) -> u32 {
 /// The RFC-3720 framing: complement in, complement out. A digest of one
 /// buffer, where the streaming fold has to begin and end at a constant.
 #[cfg(test)]
-pub(crate) fn crc32c_of(bytes: &[u8]) -> u32 {
+pub fn crc32c_of(bytes: &[u8]) -> u32 {
     !crc32c(!0, bytes)
 }
 
@@ -63,7 +63,7 @@ const fn build_crc32c_table() -> [u32; 256] {
 /// and without final XOR. Group descriptors under `GDT_CSUM` fold the
 /// superblock's UUID, the group number and the descriptor bytes through
 /// exactly this.
-pub(crate) fn crc16(seed: u16, bytes: &[u8]) -> u16 {
+pub fn crc16(seed: u16, bytes: &[u8]) -> u16 {
     let mut crc = seed;
     for &b in bytes {
         crc ^= b as u16;
@@ -88,7 +88,7 @@ pub(crate) fn crc16(seed: u16, bytes: &[u8]) -> u16 {
 /// The checksum seed as both implementations compute it: the superblock's
 /// written-down seed when `metadata_csum_seed` names its location, and the
 /// raw streaming fold of `!0` through the UUID otherwise.
-pub(crate) fn csum_seed(written: Option<u32>, uuid: &[u8; 16]) -> u32 {
+pub fn csum_seed(written: Option<u32>, uuid: &[u8; 16]) -> u32 {
     written.unwrap_or_else(|| crc32c(!0, uuid))
 }
 
@@ -96,7 +96,7 @@ pub(crate) fn csum_seed(written: Option<u32>, uuid: &[u8; 16]) -> u32 {
 /// at `bg_checksum` (offset 30 of the descriptor): the seed, the group
 /// number as a little-endian word, then the descriptor itself with its own
 /// checksum field zeroed.
-pub(crate) fn gdt_csum(seed: u32, group: u32, desc: &mut [u8]) -> u16 {
+pub fn gdt_csum(seed: u32, group: u32, desc: &mut [u8]) -> u16 {
     let old = (desc[30], desc[31]);
     desc[30] = 0;
     desc[31] = 0;
@@ -109,7 +109,7 @@ pub(crate) fn gdt_csum(seed: u32, group: u32, desc: &mut [u8]) -> u16 {
 /// The same descriptor under the older `GDT_CSUM`/`uninit_bg` spelling: a
 /// CRC-16 over UUID, group number, and the first 32 bytes of the descriptor
 /// with its checksum field (offset 30 of that layout) zeroed.
-pub(crate) fn gdt_csum16(uuid: &[u8; 16], group: u32, desc: &mut [u8]) -> u16 {
+pub fn gdt_csum16(uuid: &[u8; 16], group: u32, desc: &mut [u8]) -> u16 {
     let old = (desc[30], desc[31]);
     desc[30] = 0;
     desc[31] = 0;
@@ -125,20 +125,20 @@ pub(crate) fn gdt_csum16(uuid: &[u8; 16], group: u32, desc: &mut [u8]) -> u16 {
 /// A bitmap block's checksum, stored as the descriptor's 16+16 block/inode
 /// bitmap halves: the seed and the bitmap bytes, nothing else - neither the
 /// group number nor an inode.
-pub(crate) fn bitmap_csum(seed: u32, bitmap: &[u8]) -> u32 {
+pub fn bitmap_csum(seed: u32, bitmap: &[u8]) -> u32 {
     crc32c(seed, bitmap)
 }
 
 /// The same under the older `GDT_CSUM` spelling: a 16-bit fold of UUID,
 /// group number, and the bitmap.
-pub(crate) fn bitmap_csum16(uuid: &[u8; 16], group: u32, bitmap: &[u8]) -> u16 {
+pub fn bitmap_csum16(uuid: &[u8; 16], group: u32, bitmap: &[u8]) -> u16 {
     crc16(crc16(crc16(!0, uuid), &group.to_le_bytes()), bitmap)
 }
 
 /// The superblock's own checksum: a crc32c over its first 1020 bytes from a
 /// raw all-ones start - not the volume's seed - stored at 1020 of the
 /// superblock's own area.
-pub(crate) fn sb_csum(head: &[u8]) -> u32 {
+pub fn sb_csum(head: &[u8]) -> u32 {
     crc32c(!0, head)
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn sb_csum(head: &[u8]) -> u32 {
 /// that hosts the result - the tail's own front (`det_reserved_zero1`) is
 /// part of the covered region only as far as the tail begins; the checksum
 /// word lives in the tail's last four octets.
-pub(crate) fn dir_csum(seed: u32, dir_ino: u32, dir_gen: u32, block: &[u8]) -> u32 {
+pub fn dir_csum(seed: u32, dir_ino: u32, dir_gen: u32, block: &[u8]) -> u32 {
     let body = &block[..block.len().saturating_sub(12)];
     let s = crc32c(seed, &dir_ino.to_le_bytes());
     let s = crc32c(s, &dir_gen.to_le_bytes());
@@ -158,7 +158,7 @@ pub(crate) fn dir_csum(seed: u32, dir_ino: u32, dir_gen: u32, block: &[u8]) -> u
 /// bytes run only through the live index entries, then the four octets of
 /// the tail that precede its checksum, then a zero word standing where the
 /// checksum itself will be written.
-pub(crate) fn dx_csum(
+pub fn dx_csum(
     seed: u32,
     dir_ino: u32,
     dir_gen: u32,
@@ -181,7 +181,7 @@ pub(crate) fn dx_csum(
 /// with no extra space carries no checksum anywhere; both implementations
 /// read that as nothing to verify, and a record whose stored fields are
 /// zero alike.
-pub(crate) fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) {
+pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) {
     let (lo0, lo1, lo2, lo3) = (rec[124], rec[125], rec[126], rec[127]);
     let (h0, h1) = (rec[130], rec[131]);
     rec[124..128].fill(0);
@@ -203,7 +203,7 @@ pub(crate) fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16
 /// and live entries up to where the tail's checksum word goes. Where that
 /// end falls (twelve header bytes plus twelve per entry) is the caller's
 /// arithmetic; this folds what it hands over.
-pub(crate) fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
+pub fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
     let s = crc32c(seed, &ino.to_le_bytes());
     let s = crc32c(s, &gen_.to_le_bytes());
     crc32c(s, covered)

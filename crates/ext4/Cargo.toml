@@ -1,0 +1,29 @@
+# The ext4 on-disk format, as code that reads and writes it.
+#
+# Its own crate for the same reason `blk` and `err` are: everything here is a
+# *format* - a superblock, an inode record, an extent tree, a directory entry, a
+# hash, a checksum - and a format is worth a host test, a fuzz target and a
+# reader outside this kernel. It names no hardware, no task and no scheduler, so
+# the downward-only rule is a compile error rather than a convention, and a
+# tool that checks a disk image can depend on it without depending on an OS.
+[package]
+name = "mpos-ext4"
+version = "0.1.0"
+edition = "2024"
+
+description = "A `no_std` reader and writer for the ext4 on-disk format"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mpos-project/mpos"
+keywords = ["ext4", "filesystem", "no_std", "embedded"]
+categories = ["filesystem", "no-std", "embedded", "parser-implementations"]
+readme = "README.md"
+
+[dependencies]
+
+[features]
+# The deterministic test clock. Off by default so a dependent cannot get a
+# fake timestamp by accident.
+test-clock = []
+
+[lints]
+workspace = true

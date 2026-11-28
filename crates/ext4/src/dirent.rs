@@ -1,17 +1,21 @@
-use super::*;
+//! Directory entries: the linked list inside a directory block, and the tails that seal it.
 
-pub(crate) const DIRENT_HEADER: usize = 8;
+use crate::inode::FT_DIR;
+use crate::util::{le16, le32, set16, set32};
+/// Bytes every directory entry spends before its name: the inode number, the
+/// record length and the type byte.
+pub const DIRENT_HEADER: usize = 8;
 /// What a checksummed leaf block reserves for its trailer: the twelve-byte
 /// fake entry at the block's end, past the last real entry. Every insert and
 /// every last-record-length in such a block runs to the block less this, not
 /// to the block's end.
-pub(crate) const DIR_LEAF_TAIL: usize = 12;
+pub const DIR_LEAF_TAIL: usize = 12;
 
 // ---- directory entry encoding, pure over a block image ----
 
 /// Full length of an entry with a `name_len`-byte name: header plus name,
 /// padded to a 4-byte boundary.
-pub(crate) fn dirent_len(name_len: usize) -> usize {
+pub fn dirent_len(name_len: usize) -> usize {
     (DIRENT_HEADER + name_len).next_multiple_of(4)
 }
 
@@ -24,7 +28,7 @@ pub(crate) fn dirent_len(name_len: usize) -> usize {
 /// (`ext2_readdir` prints "corrupt directory" and stops), and it is the only
 /// one that keeps a bad block from being a dead kernel: an `assert!` here costs
 /// the whole machine what fsck could have fixed.
-pub(crate) fn entry_rec(page: &[u8], at: usize, limit: usize) -> Option<usize> {
+pub fn entry_rec(page: &[u8], at: usize, limit: usize) -> Option<usize> {
     if at + DIRENT_HEADER > limit || limit > page.len() {
         return None;
     }
@@ -38,14 +42,14 @@ pub(crate) fn entry_rec(page: &[u8], at: usize, limit: usize) -> Option<usize> {
 /// for. Reading it literally is the out-of-bounds slice a corrupt block hands
 /// to the caller; clamping to the record is what the format means, since an
 /// entry's name lives entirely inside its record.
-pub(crate) fn entry_name(page: &[u8], at: usize, rec: usize) -> &[u8] {
+pub fn entry_name(page: &[u8], at: usize, rec: usize) -> &[u8] {
     let len = usize::from(page[at + 6]).min(rec - DIRENT_HEADER);
     &page[at + DIRENT_HEADER..at + DIRENT_HEADER + len]
 }
 
 /// Walk the entries of one directory block. Zero-inode slots are holes and
 /// are skipped; `visit` returning false stops the walk.
-pub(crate) fn dir_walk(page: &[u8], mut visit: impl FnMut(u32, u8, &[u8]) -> bool) {
+pub fn dir_walk(page: &[u8], mut visit: impl FnMut(u32, u8, &[u8]) -> bool) {
     dir_walk_at(page, |_at, ino, ftype, name| visit(ino, ftype, name));
 }
 
@@ -58,7 +62,7 @@ pub(crate) fn dir_walk(page: &[u8], mut visit: impl FnMut(u32, u8, &[u8]) -> boo
 /// resumes from after unlinking what it was just handed - `rm -rf`,
 /// `remove_dir_all`, `find -delete` - so the cookie has to address the data,
 /// not a count of what came before it.
-pub(crate) fn dir_walk_at(page: &[u8], mut visit: impl FnMut(usize, u32, u8, &[u8]) -> bool) {
+pub fn dir_walk_at(page: &[u8], mut visit: impl FnMut(usize, u32, u8, &[u8]) -> bool) {
     let mut at = 0;
     while let Some(rec) = entry_rec(page, at, page.len()) {
         let ino = le32(page, at);
@@ -72,7 +76,11 @@ pub(crate) fn dir_walk_at(page: &[u8], mut visit: impl FnMut(usize, u32, u8, &[u
     }
 }
 
-pub(crate) fn dir_find(page: &[u8], want: &str) -> Option<u32> {
+/// The inode a name has in this directory block, or `None`.
+///
+/// The lookup is the linear walk a small directory uses; a hashed directory
+/// narrows to the leaf block first, and this is what runs inside it.
+pub fn dir_find(page: &[u8], want: &str) -> Option<u32> {
     let mut hit = None;
     dir_walk(page, |ino, _type, name| {
         if name == want.as_bytes() {
@@ -85,14 +93,9 @@ pub(crate) fn dir_find(page: &[u8], want: &str) -> Option<u32> {
     hit
 }
 
-pub(crate) fn write_dirent(
-    page: &mut [u8],
-    at: usize,
-    ino: u32,
-    rec: usize,
-    name: &str,
-    ftype: u8,
-) {
+/// Store one directory entry at `at`, sealing the record's slack as an
+/// unused entry so the block's chain stays walkable.
+pub fn write_dirent(page: &mut [u8], at: usize, ino: u32, rec: usize, name: &str, ftype: u8) {
     set32(page, at, ino);
     set16(page, at + 4, rec as u16);
     page[at + 6] = name.len() as u8;
@@ -106,7 +109,7 @@ pub(crate) fn write_dirent(
 /// claims the trailer's twelve bytes - is repaired by taking the overhang
 /// back, which is exactly what the kernel does when it adds the trailer to
 /// an old block. Returns whether it changed anything.
-pub(crate) fn trim_dir_tail(page: &mut [u8], limit: usize) -> bool {
+pub fn trim_dir_tail(page: &mut [u8], limit: usize) -> bool {
     let mut at = 0;
     let mut changed = false;
     while at + DIRENT_HEADER <= limit {
@@ -128,13 +131,7 @@ pub(crate) fn trim_dir_tail(page: &mut [u8], limit: usize) -> bool {
 /// slack after a live entry wide enough for the entry plus a header's worth
 /// of its own hole. `limit` is the end of the usable block - the block's
 /// full length, less the checksum trailer where a volume has one.
-pub(crate) fn dir_try_insert(
-    page: &mut [u8],
-    limit: usize,
-    name: &str,
-    child: u32,
-    ftype: u8,
-) -> bool {
+pub fn dir_try_insert(page: &mut [u8], limit: usize, name: &str, child: u32, ftype: u8) -> bool {
     let needed = dirent_len(name.len());
     // A block nothing has been written into yet - zero inode, zero record.
     // Fresh in a way no damaged entry is: every byte empty. It takes the
@@ -191,7 +188,7 @@ pub(crate) fn dir_try_insert(
 /// `dir_take` cannot do it - that one removes the entry and gives its space to
 /// its predecessor - and a remove-plus-insert would move the entry in the
 /// block, which is a rewrite of the block for a four-byte fact.
-pub(crate) fn rewrite_dirent_inode(page: &mut [u8], name: &str, new_ino: u32) -> bool {
+pub fn rewrite_dirent_inode(page: &mut [u8], name: &str, new_ino: u32) -> bool {
     let limit = page.len();
     let mut at = 0usize;
     while at < limit {
@@ -215,7 +212,13 @@ pub(crate) fn rewrite_dirent_inode(page: &mut [u8], name: &str, new_ino: u32) ->
     false
 }
 
-pub(crate) fn dir_take(page: &mut [u8], name: &str, found: &mut Option<u32>) -> bool {
+/// Remove an entry from this block, reporting the inode it named through
+/// `found`.
+///
+/// Returns whether the block changed. Removal does not move entries - it
+/// folds the record into the one before it, or into the slack of the last -
+/// so a directory never has to be rewritten to lose a name.
+pub fn dir_take(page: &mut [u8], name: &str, found: &mut Option<u32>) -> bool {
     let mut at = 0;
     let mut prev: Option<usize> = None;
     while let Some(rec) = entry_rec(page, at, page.len()) {
@@ -240,7 +243,7 @@ pub(crate) fn dir_take(page: &mut [u8], name: &str, found: &mut Option<u32>) -> 
 /// Initialise a fresh directory block with "." and "..", the latter taking
 /// the rest of the usable block - which on a checksummed volume stops short
 /// of the trailer that follows.
-pub(crate) fn dir_init(page: &mut [u8], limit: usize, dir_ino: u32, parent_ino: u32) -> bool {
+pub fn dir_init(page: &mut [u8], limit: usize, dir_ino: u32, parent_ino: u32) -> bool {
     write_dirent(page, 0, dir_ino, dirent_len(1), ".", FT_DIR);
     write_dirent(
         page,
@@ -256,6 +259,9 @@ pub(crate) fn dir_init(page: &mut [u8], limit: usize, dir_ino: u32, parent_ino: 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
+    use crate::inode::{FT_REG, FT_SYMLINK};
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// A block with `.` and `..` laid down, the way a fresh one starts.
     fn fresh(limit: usize) -> Vec<u8> {

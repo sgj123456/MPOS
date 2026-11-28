@@ -1,29 +1,42 @@
-use super::*;
+//! The superblock and its group descriptors: the geometry every other reader needs.
 
-pub(crate) const INCOMPAT_FILETYPE: u32 = 1 << 1;
+use crate::inode::MAGIC;
+
+/// Where the superblock sits: 1024 bytes into the filesystem, because block 0
+/// holds the boot sector on every ext filesystem that was ever made.
+pub const SUPERBLOCK_AT: u64 = 1024;
+/// How many bytes a primary superblock occupies.
+pub const SUPERBLOCK_BYTES: usize = 1024;
+/// A group descriptor's size before `64BIT`: 32 bytes on disk.
+pub const GROUP_DESC_BYTES: usize = 32;
+/// The largest descriptor a 64-bit filesystem may use.
+pub const GROUP_DESC_BYTES_MAX: usize = 64;
+use crate::util::{le16, le32};
+/// Directory entries carry a type byte.
+pub const INCOMPAT_FILETYPE: u32 = 1 << 1;
 /// The journal holds transactions that were never applied. A filesystem in
 /// this state is not merely one we choose not to write - it is mid-repair,
 /// and writing over it is the one thing guaranteed to lose data.
-pub(crate) const INCOMPAT_RECOVER: u32 = 1 << 2;
+pub const INCOMPAT_RECOVER: u32 = 1 << 2;
 /// Inodes map their data with extent trees instead of block maps.
-pub(crate) const INCOMPAT_EXTENTS: u32 = 1 << 6;
+pub const INCOMPAT_EXTENTS: u32 = 1 << 6;
 /// Block numbers are 64 bits wide: group descriptors grow to 64 bytes to hold
 /// the high halves, and the superblock's block count grows a high word.
-pub(crate) const INCOMPAT_64BIT: u32 = 1 << 7;
+pub const INCOMPAT_64BIT: u32 = 1 << 7;
 /// A group's bitmaps and inode table may live outside the group itself. That
 /// is harmless here because every reader starts from the descriptor, which
 /// still names where they went - unlike `META_BG`, which moves the
 /// descriptors themselves out of the block following the superblock.
-pub(crate) const INCOMPAT_FLEX_BG: u32 = 1 << 9;
+pub const INCOMPAT_FLEX_BG: u32 = 1 << 9;
 /// A filesystem may keep a checksum seed in the superblock. It only matters
 /// to whoever recomputes metadata checksums, which this driver does not.
-pub(crate) const INCOMPAT_CSUM_SEED: u32 = 1 << 13;
+pub const INCOMPAT_CSUM_SEED: u32 = 1 << 13;
 /// Directory indexes may grow deeper than the one intermediate level this
 /// driver maintains. Reads are a linear walk and do not care; only insertion
 /// into a directory that actually needs the extra level would.
-pub(crate) const INCOMPAT_LARGEDIR: u32 = 1 << 14;
+pub const INCOMPAT_LARGEDIR: u32 = 1 << 14;
 /// The incompatible features this driver understands and can honour.
-pub(crate) const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
+pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_RECOVER
     | INCOMPAT_EXTENTS
     | INCOMPAT_64BIT
@@ -34,7 +47,7 @@ pub(crate) const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
 /// a block or an inode *means* - compressed, encrypted, inline - so reading
 /// past the refusal would hand back the wrong bytes, and refusing costs one
 /// error at mount.
-pub(crate) const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
+pub const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
     | (1 << 3)                            // JOURNAL_DEV
     | (1 << 4)                            // META_BG
     | (1 << 8)                            // MMP
@@ -45,7 +58,7 @@ pub(crate) const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
     | (1 << 17); // CASEFOLD
 /// Everything this driver can at least read unchanged: directory indexes,
 /// files past 2 GiB, directories past 65000 links, inodes with extra space.
-pub(crate) const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
+pub const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
     | (1 << 1)                            // LARGE_FILE
     | (1 << 2)                            // BTREE_DIR (DIR_INDEX)
     | (1 << 3)                            // HUGE_FILE
@@ -58,7 +71,7 @@ pub(crate) const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
 /// Read-only-compatible features that change the unit of allocation or the
 /// meaning of a file's contents, and so cannot be read correctly by a driver
 /// that does not implement them.
-pub(crate) const ROCOMPAT_REFUSED: u32 = (1 << 7)    // HAS_SNAPSHOT
+pub const ROCOMPAT_REFUSED: u32 = (1 << 7)    // HAS_SNAPSHOT
     | (1 << 9)                            // BIGALLOC
     | (1 << 11)                           // REPLICA
     | (1 << 15)                           // VERITY
@@ -66,117 +79,149 @@ pub(crate) const ROCOMPAT_REFUSED: u32 = (1 << 7)    // HAS_SNAPSHOT
 /// Metadata carries checksums this driver neither verifies nor recomputes.
 /// Reading is fine - a checksum is not data - but every write would leave a
 /// stale one behind, and a Linux that later mounts the image would trust it.
-pub(crate) const ROCOMPAT_METADATA_CSUM: u32 = 1 << 10;
+pub const ROCOMPAT_METADATA_CSUM: u32 = 1 << 10;
 /// Group descriptors carry a checksum, for the same reason and with the same
 /// consequence: `bump_free` rewrites a descriptor on every allocation.
-pub(crate) const ROCOMPAT_GDT_CSUM: u32 = 1 << 4;
+pub const ROCOMPAT_GDT_CSUM: u32 = 1 << 4;
 /// The compatible features, which by their own definition a reader may
 /// ignore - except the two that decide whether writing is safe at all:
 /// a filesystem with a journal must not be written by a driver that does not
 /// maintain the journal, and one whose mount state says it was not unmounted
 /// cleanly may be mid-repair. Both force the read-only answer below.
-pub(crate) const COMPAT_DIR_PREALLOC: u32 = 1 << 0;
-pub(crate) const COMPAT_IMAGIC_INODES: u32 = 1 << 1;
-pub(crate) const COMPAT_HAS_JOURNAL: u32 = 1 << 2;
-pub(crate) const COMPAT_EXTENDED_ATTR: u32 = 1 << 3;
-pub(crate) const COMPAT_RESIZE_INODE: u32 = 1 << 4;
-pub(crate) const COMPAT_DIR_INDEX: u32 = 1 << 5;
+pub const COMPAT_DIR_PREALLOC: u32 = 1 << 0;
+/// The obsolete "imagic inodes" feature, which changes what an inode's bytes
+/// mean.
+pub const COMPAT_IMAGIC_INODES: u32 = 1 << 1;
+/// A journal is present. Readable without replay, as long as the filesystem
+/// was left clean - which the mount checks.
+pub const COMPAT_HAS_JOURNAL: u32 = 1 << 2;
+/// Inodes may carry extended attributes in their overflow space.
+pub const COMPAT_EXTENDED_ATTR: u32 = 1 << 3;
+/// The reserved inode that lets the filesystem grow online.
+pub const COMPAT_RESIZE_INODE: u32 = 1 << 4;
+/// Directories may carry a hash tree instead of being one linear list.
+pub const COMPAT_DIR_INDEX: u32 = 1 << 5;
 /// The modern orphan tracking: deleted-open inodes chained through inode 11
 /// instead of the classic list head. This driver frees at unlink and never
 /// writes either form, so seeing the bit costs nothing - but it is a named
 /// bit, not a mystery, and the mount table stays honest about it.
-pub(crate) const COMPAT_ORPHAN_FILE: u32 = 1 << 12;
+pub const COMPAT_ORPHAN_FILE: u32 = 1 << 12;
 /// The compat bits this driver can see and still honour: prealloc and attr
 /// and dir-index and resize are writes it simply does not make use of;
 /// `has_journal` is read-only until the journal milestone lands. `imagic`
 /// redefines what the reserved inodes *are*, so it joins the refused set
 /// below rather than this one.
-pub(crate) const COMPAT_SUPPORTED: u32 = COMPAT_DIR_PREALLOC
+pub const COMPAT_SUPPORTED: u32 = COMPAT_DIR_PREALLOC
     | COMPAT_HAS_JOURNAL
     | COMPAT_EXTENDED_ATTR
     | COMPAT_RESIZE_INODE
     | COMPAT_DIR_INDEX
     | COMPAT_ORPHAN_FILE;
-pub(crate) const COMPAT_REFUSED: u32 = COMPAT_IMAGIC_INODES;
+/// Compatible features this reader refuses, because honouring them would mean
+/// interpreting bytes differently than it does.
+pub const COMPAT_REFUSED: u32 = COMPAT_IMAGIC_INODES;
 /// `EXT2_VALID_FS`: `s_state` without it means the volume was not unmounted
 /// cleanly - the crash marker every fsck honors.
-pub(crate) const STATE_VALID_FS: u16 = 0x0001;
+pub const STATE_VALID_FS: u16 = 0x0001;
 
 /// `EXT2_FLAGS_UNSIGNED_HASH` in the superblock: the tree's hashes were made
 /// with unsigned character semantics, which renumbers the stored hash
 /// version from the signed variants onto the unsigned ones.
-pub(crate) const SB_FLAGS_UNSIGNED_HASH: u32 = 1 << 1;
+pub const SB_FLAGS_UNSIGNED_HASH: u32 = 1 << 1;
 
 /// The fields of the on-disk superblock this driver keeps.
-pub(crate) struct Super {
-    pub(crate) inodes_count: u32,
+pub struct Super {
+    /// The inode count the superblock advertises.
+    pub inodes_count: u32,
     /// Blocks in the whole filesystem, high word included. A 64-bit image
     /// writes its size in two places, and a driver that reads only the low
     /// one sees a 4 TiB filesystem as a zero-block one - or, worse, as a
     /// plausible small one whose every block number is past its own end.
-    pub(crate) blocks_count: u64,
-    pub(crate) first_data_block: u32,
-    pub(crate) log_block_size: u32,
-    pub(crate) blocks_per_group: u32,
-    pub(crate) inodes_per_group: u32,
-    pub(crate) first_ino: u32,
-    pub(crate) inode_size: u16,
+    pub blocks_count: u64,
+    /// The first block that holds data: 1 on a 1 KiB filesystem (block 0 holds
+    /// the boot sector), 0 on every larger one.
+    pub first_data_block: u32,
+    /// `log2` of the block size, so block size is `1024 << this`.
+    pub log_block_size: u32,
+    /// Blocks in each block group.
+    pub blocks_per_group: u32,
+    /// Inodes in each block group.
+    pub inodes_per_group: u32,
+    /// The first inode number a caller may allocate; below it are reserved.
+    pub first_ino: u32,
+    /// Bytes per inode record - 128, or more when xattrs need the room.
+    pub inode_size: u16,
     /// Bytes per group descriptor: 32 for ext2, 64 once `64bit` is on, which
     /// is where the high halves of the bitmap and inode-table pointers live.
     /// Every walk of the descriptor table is strided by this, not by 32.
-    pub(crate) desc_size: u16,
+    pub desc_size: u16,
     /// Inodes map data with extent trees. It is a property of the filesystem,
     /// not of an inode: a file created here has to be born extent-mapped or a
     /// Linux that later mounts the image finds a block map where the feature
     /// flags promised a tree.
-    pub(crate) has_extents: bool,
+    pub has_extents: bool,
     /// Block numbers and block counts are 64 bits wide.
-    pub(crate) has_64bit: bool,
+    pub has_64bit: bool,
     /// Whether this filesystem must stay read-only however it was mounted.
     /// Checksums this driver cannot recompute, or a journal with unapplied
     /// transactions, make every write a corruption - so the mount that asked
     /// for read-write gets read-only, and says so through `statfs` and every
     /// refused write rather than by failing outright: an image worth reading
     /// is worth reading.
-    pub(crate) must_read_only: bool,
+    pub must_read_only: bool,
     /// Whether this filesystem carries a journal at all. Read here so the
     /// mount can say out loud what it will not be maintaining, and so the
     /// journal milestone has one place to grow from.
-    pub(crate) has_journal: bool,
+    pub has_journal: bool,
     /// `metadata_csum`: every structure's checksum is the CRC-32C chain
     /// below. `GDT_CSUM` (`uninit_bg`): the same idea in the older, weaker
     /// CRC-16 spelling. The write paths branch on these constantly.
-    pub(crate) has_metadata_csum: bool,
-    pub(crate) has_gdt_csum: bool,
+    pub has_metadata_csum: bool,
+    /// Whether the group descriptors carry checksums, which a writer must
+    /// recompute when it edits one.
+    pub has_gdt_csum: bool,
     /// The filesystem's UUID (`s_uuid`, offset 104). Every metadata checksum
     /// seeds from it - the group descriptors' CRC-16 literally folds its
     /// bytes in - so a driver that recomputes checksums has to know it, and
     /// a driver that reads them cannot place the descriptors' tails without
     /// it either.
-    pub(crate) uuid: [u8; 16],
+    pub uuid: [u8; 16],
     /// The seed the metadata checksums start from: `s_checksum_seed` (offset
     /// 264) when the `metadata_csum_seed` bit says it is written down, and
     /// otherwise the CRC-32C of the UUID itself - the same answer from two
     /// places, which is why an image copied with a new UUID and the old seed
     /// left in place fails every checksum inside it.
-    pub(crate) csum_seed: u32,
+    pub csum_seed: u32,
     /// The htree hash seed: four words at `s_hash_seed` (offset 236, past
     /// the journal fields the rev-1 layout grew), salt shared by every
     /// directory index on this filesystem.
-    pub(crate) hash_seed: [u32; 4],
+    pub hash_seed: [u32; 4],
     /// Whether those indexes were built with unsigned character semantics -
     /// the `s_flags` bit (offset 352) Linux records the first time it mounts
     /// a filesystem whose hash flavor was never written down. A filesystem
     /// that says nothing, like this image's, reads as signed.
-    pub(crate) hash_unsigned: bool,
+    pub hash_unsigned: bool,
     /// The superblock's own home: block and offset within it. It moves with
     /// the block size, so the free counters can be rewritten in place later.
-    pub(crate) sb_block: u64,
-    pub(crate) sb_off: usize,
+    pub sb_block: u64,
+    /// Where the superblock was found, relative to the filesystem's start.
+    pub sb_off: usize,
 }
 
 impl Super {
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Super, &'static str> {
+    /// The block size this superblock describes: `1024 << log_block_size`.
+    ///
+    /// The unit every other offset in the format is relative to, which is why
+    /// it is a method here rather than a constant a caller recomputes.
+    pub fn block_size(&self) -> usize {
+        1024usize << self.log_block_size
+    }
+
+    /// Decode and validate a superblock.
+    ///
+    /// The error is a static string because its whole purpose is a boot log line
+    /// saying which feature or which inconsistency refused the mount.
+    pub fn parse(bytes: &[u8]) -> Result<Super, &'static str> {
         if le16(bytes, 56) != MAGIC {
             return Err("no ext2 magic at byte 1024");
         }
@@ -218,7 +263,7 @@ impl Super {
         // e2fsprogs put it and where `dumpe2fs` reads it from. Without the
         // bit, the seed is the CRC-32C of the UUID from an all-ones start,
         // which is how old images and new agree.
-        let csum_seed = super::csum::csum_seed(
+        let csum_seed = crate::csum::csum_seed(
             if incompat & INCOMPAT_CSUM_SEED != 0 {
                 Some(le32(bytes, 624))
             } else {
@@ -244,7 +289,7 @@ impl Super {
             // wrote them; the recompute-on-write that makes fresh writes
             // honest is no reason to trust a volume that arrived lying.
             || (ro_compat & ROCOMPAT_METADATA_CSUM != 0
-                && le32(bytes, 1020) != super::csum::sb_csum(&bytes[..1020]));
+                && le32(bytes, 1020) != crate::csum::sb_csum(&bytes[..1020]));
         let (inode_size, first_ino) = match le32(bytes, 76) {
             0 => (128, 11),
             _ => (le16(bytes, 88) as usize, le32(bytes, 84)),
@@ -332,20 +377,28 @@ impl Super {
 /// is free. Kept as a value read fresh from disk whenever needed - the disk is
 /// the authority, and the cache makes re-reading cheap.
 #[derive(Clone, Copy)]
-pub(crate) struct Group {
-    pub(crate) block_bitmap: u64,
-    pub(crate) inode_bitmap: u64,
-    pub(crate) inode_table: u64,
+pub struct Group {
+    /// Where this group's block bitmap lives.
+    pub block_bitmap: u64,
+    /// Where this group's inode bitmap lives.
+    pub inode_bitmap: u64,
+    /// The first block of this group's inode table.
+    pub inode_table: u64,
     /// Free counts as u32 because `64bit` splits each of them across two
     /// u16s, and a driver that reads only the low one reports a nearly-full
     /// group for one that is nearly empty.
-    pub(crate) free_blocks: u32,
-    pub(crate) free_inodes: u32,
+    pub free_blocks: u32,
+    /// Inodes free in this group, as its descriptor counts them.
+    pub free_inodes: u32,
 }
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
+    use crate::csum;
+    use crate::util::{set16, set32};
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// A superblock that parses: revision 0, 1 KiB blocks, no feature bits at
     /// all - the shape an old ext2 has, and the least a driver can be asked
