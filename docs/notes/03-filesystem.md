@@ -4645,3 +4645,75 @@ item leaves behind are exactly the ones item 380's tail listed: the journal
 itself (format, commit, replay), atomic rename (its crash atomicity is the
 journal's), orphan-file processing, deep htree/largedir, and the
 encryption/casefold/verity/bigalloc/compression bits.
+
+## §3.57 The inode checksum borrows only its checksum fields
+
+Item 381's review found the last write-side checksum defect of the ext4 line: the
+crate's `csum::inode_csum` zeroed **four** bytes before folding, `i_checksum_lo`
+(124..126) and the reserved word behind it (126..128). The ext4 inode layout
+borrows only the fields that hold the checksum: `l_i_checksum_lo` at 124..126
+and `l_i_checksum_hi` at 130..132, with `l_i_reserved` between them folded as
+stored. The two folds agree on every inode whose reserved word is zero - which
+is every inode `mke2fs` or Linux writes in practice, and why a self-test could
+not see it - and disagree on any inode where it is not.
+
+**Measured** (`docs/notes/probes/probe-ext4-inode-csum.sh`; e2fsprogs alone, no
+root, no loop, no mount). A 16 MiB `mke2fs -q -F -t ext4 -b 1024 -I 256 -O
+^has_journal` image (features include `metadata_csum`; `metadata_csum_seed`
+`0x4cb8f8b5`), file `f` = inode 12 whose checksum e2fsprogs wrote is
+`0x865dcd21`. Replace its reserved word with `a5a5` and ask the reference tool
+which fold it accepts:
+
+| fold | bytes borrowed | value | `e2fsck -fn` |
+|---|---|---|---|
+| as stored | 124..126, 130..132 | `0x0d4ba4b3` | clean |
+| reserved too | also 126..128 | `0x865dcd21` | `Inode 12 通过检验，但其校验和与 inode 不符。修复？否` (rc 4) |
+
+The borrowed fold is exactly the checksum of the record with the reserved word
+zero - the number e2fsprogs had written before the patch, and the reason the
+defect is invisible on ordinary images. The as-stored fold is the one the format
+defines. A second image (`build/cprobe/two.img`, reserved `a5a5`, stored
+`(0x1285, 0x5e40)`) is the unit vector.
+
+**Consequence, and what caught it.** Before the fix, every metadata write to an
+inode whose reserved word was not zero - a `setxattr`, an allocation - recomputed
+that inode's checksum with the borrowed fold, so the written record answered a
+checksum `e2fsck` rejects: the kernel wrote a shape the reference tools refuse.
+Nothing in this kernel noticed, because **the ext4 reader does not verify inode
+checksums at all** - a corrupt inode record is read as if its bytes were what the
+inode says. That is §3.57's named gap, not something this item closes.
+
+**Implementation.** `inode_csum` saves and restores only `lo0`/`lo1` and
+`h0`/`h1`, zeroes 124..126 (and 130..132 when the record is long enough to carry
+the high half), and folds the record as stored. The driver's two inode-rewriting
+paths (`edit_inode_record`, `write_inode_record`) both call it, so the fix covers
+the xattr store, creation and data writes at once.
+
+**Pins, and what would fail without the fix.**
+
+* `crates/ext4/src/csum.rs::an_inode_with_a_nonzero_reserved_word_folds_it_as_stored`
+  embeds a real 256-byte inode whose reserved word is `a5a5` and asserts
+  `inode_csum(0xdc94_34b7, 12, 0, &mut rec) == (0x1285, 0x5e40)`; it also pins
+  that the four-byte fold would answer `0xd5567b17`, and that the reserved word
+  survives the call.
+* the existing `each_checksum_is_the_documented_fold_chain` now zeroes only the
+  checksum fields in its expectation.
+* `src/vfs/ext4/mod.rs::an_inode_with_a_nonzero_reserved_word_keeps_a_checksum_e2fsprogs_accepts`
+  (`MPOS_EXT4_RESERVED_IMG`) sets one attribute on that image through the driver,
+  then asserts in-process that the stored checksum equals the *as-stored* fold and
+  differs from the *borrowed* one; the external referee is `e2fsck -fn` on the
+  same file, which is clean with the fix (`ea_list f` -> `user.reserved (300)`).
+
+**Counterfactual.** Splicing HEAD's four-byte `inode_csum` back in keeps the env
+test's mount and set green but fails its assertion - `left: (34043, 13339),
+right: (60777, 48909)`, the stored and as-stored halves - and `e2fsck -fn` on the
+same image answers `Inode 12 通过检验，但其校验和与 inode 不符。修复？否` with
+`文件系统上仍有错误`.
+
+**Gate.** Gate `build/gate-xattr16.log` exit 0: stage 1 1450/0 (37.6 s), x86_64 `pass=362 fail=0` (kunit 50/0, exit 33), aarch64 `pass=356 fail=0` (kunit 49/0, lanes ended on `=== END`), clippy every arm at its recorded count, the depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke) - second run, after the first had `t-clock-getres`' fixed 1 ms band between two clock reads red on the x86_64 arm under six-lane load (`1438656 ns apart`; that arm alone was green - §6.97's fixed-band class, left as its own item).
+
+**Named, not approximated.** The reader's missing checksum verification (above);
+`l_i_reserved` is folded as stored, so a future inode shape that gives those two
+bytes a meaning must revisit this; the checksum family otherwise stands where
+§3.52b left it. The journal (format/commit/replay), atomic rename, orphan
+cleanup, deep htree/largedir and the crypto/bigalloc bits stand.

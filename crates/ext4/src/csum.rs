@@ -210,7 +210,7 @@ pub fn dx_csum(
 /// read that as nothing to verify, and a record whose stored fields are
 /// zero alike.
 pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) {
-    let (lo0, lo1, lo2, lo3) = (rec[124], rec[125], rec[126], rec[127]);
+    let (lo0, lo1) = (rec[124], rec[125]);
     // A 128-byte inode ends where the extra area would begin: its checksum is
     // the low half alone, and the bytes at 130 belong to the next record.
     let has_high = rec.len() >= 130;
@@ -219,7 +219,15 @@ pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) 
     } else {
         (0, 0)
     };
-    rec[124..128].fill(0);
+    // **Only the two checksum fields are zeroed.** The two bytes between the
+    // low checksum and `i_extra_isize` (`l_i_reserved`, 126..128) are part of
+    // the fold as stored - measured, because the obvious reading of the
+    // structure is that the whole word around the checksum is borrowed. A
+    // real image with 0xa5 0xa5 there and the checksum e2fsprogs computes is
+    // accepted by `e2fsck -fn`; a fold that zeroes those bytes too answers a
+    // different number and e2fsck says `其校验和与 inode 不符` (§3.57).
+    rec[124] = 0;
+    rec[125] = 0;
     if has_high {
         rec[130] = 0;
         rec[131] = 0;
@@ -229,8 +237,6 @@ pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) 
     let c = crc32c(s, rec);
     rec[124] = lo0;
     rec[125] = lo1;
-    rec[126] = lo2;
-    rec[127] = lo3;
     if has_high {
         rec[130] = h0;
         rec[131] = h1;
@@ -360,7 +366,10 @@ mod tests {
         let (lo, hi) = inode_csum(seed, 13, 9, &mut rec);
         let expect = {
             let mut r = rec;
-            r[124..128].fill(0);
+            // Only the checksum fields are borrowed; the reserved word
+            // between them (0x04 0x04 here) is folded as stored.
+            r[124] = 0;
+            r[125] = 0;
             r[130] = 0;
             r[131] = 0;
             let s = crc32c(seed, &13u32.to_le_bytes());
@@ -392,5 +401,28 @@ mod tests {
         rec.copy_from_slice(&rec_bytes);
         let (lo, hi) = inode_csum(0x822f_1421, 2, 0, &mut rec);
         assert_eq!((lo, hi), (0x1069, 0xff9c));
+    }
+
+    /// The reserved word between the checksum's halves is part of the fold:
+    /// a real 1 KiB volume's inode 12 with 0xa5 0xa5 written into
+    /// `l_i_reserved` (126..128) and the checksum recomputed the way
+    /// e2fsprogs does it is accepted by `e2fsck -fn`. This is that record
+    /// byte for byte, with the seed `metadata_csum_seed` gave the volume and
+    /// the answer e2fsck accepted (`0x5e401285`). A fold that zeroes
+    /// 126..128 as well answers `0xd5567b17` - which is why the two bytes are
+    /// left in (§3.57).
+    #[test]
+    fn an_inode_with_a_nonzero_reserved_word_folds_it_as_stored() {
+        let hex = "a4810000030000002cd20a6b2cd20a6b2cd20a6b00000000000001000200000000000800000000000af3010004000000000000000000000001000000940400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008512a5a52000405e0000000000000000000000002cd20a6b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+        let rec_bytes = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect::<alloc::vec::Vec<u8>>();
+        assert_eq!(rec_bytes.len(), 256);
+        let mut rec = [0u8; 256];
+        rec.copy_from_slice(&rec_bytes);
+        assert_eq!(&rec[126..128], &[0xa5, 0xa5], "the measured reserved word");
+        let (lo, hi) = inode_csum(0xdc94_34b7, 12, 0, &mut rec);
+        assert_eq!((lo, hi), (0x1285, 0x5e40));
+        assert_eq!(&rec[126..128], &[0xa5, 0xa5], "and it survives the fold");
     }
 }

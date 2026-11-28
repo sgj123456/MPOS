@@ -7236,6 +7236,73 @@ mod tests {
         fs.flush_all();
     }
 
+    /// The inode checksum folds the reserved word between its two halves, so
+    /// a set on an inode whose `l_i_reserved` is not zero must leave the
+    /// checksum the reference tools accept. The image named by
+    /// `MPOS_EXT4_RESERVED_IMG` carries such an inode (bytes 126..128 =
+    /// `0xa5 0xa5`, the checksum e2fsprogs computes and `e2fsck -fn` already
+    /// accepted); after this set the same image must still be clean. A fold
+    /// that assumes the whole word around the checksum is borrowed answers a
+    /// different number here and e2fsck says `其校验和与 inode 不符` (§3.57).
+    #[test]
+    fn an_inode_with_a_nonzero_reserved_word_keeps_a_checksum_e2fsprogs_accepts() {
+        use crate::vfs::xattr::XattrOps;
+        let Ok(path) = std::env::var("MPOS_EXT4_RESERVED_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let f = fs.root().lookup("f").expect("the measured inode's name");
+        let ino = f.number() as u32;
+        let store = f.xattr_store().expect("a store");
+        assert_eq!(store.set("user.reserved", &vec![0x11u8; 300], 0), Ok(()));
+        drop(store);
+        fs.flush_all();
+
+        // The pin is in-process, not only the external `e2fsck -fn`: the
+        // rewritten record must carry the fold that keeps bytes 126..128, and
+        // must *not* carry the fold that borrows them. The second number is
+        // what a fold assuming the whole word is borrowed writes, which is
+        // what the counterfactual in HEAD did.
+        let mut rec = fs.core.inode_record(ino).expect("the inode's record");
+        assert_eq!(&rec[126..128], &[0xa5, 0xa5], "the reserved word survived");
+        assert!(fs.core.sb.has_metadata_csum, "this image carries summaries");
+        let stored = (le16(&rec, 124), le16(&rec, 130));
+        let fold = |borrow_reserved: bool| {
+            let mut r = rec.clone();
+            r[124] = 0;
+            r[125] = 0;
+            r[130] = 0;
+            r[131] = 0;
+            if borrow_reserved {
+                r[126] = 0;
+                r[127] = 0;
+            }
+            let s = csum::crc32c(fs.core.sb.csum_seed, &ino.to_le_bytes());
+            let s = csum::crc32c(s, &le32(&rec, 100).to_le_bytes());
+            csum::crc32c(s, &r)
+        };
+        let as_stored = fold(false);
+        let borrowed = fold(true);
+        assert_ne!(as_stored, borrowed, "the two folds differ on this record");
+        assert_eq!(
+            stored,
+            ((as_stored & 0xffff) as u16, (as_stored >> 16) as u16),
+            "the stored checksum folds the reserved word as stored"
+        );
+        assert_ne!(
+            stored,
+            ((borrowed & 0xffff) as u16, (borrowed >> 16) as u16),
+            "and not the one that borrows it"
+        );
+    }
+
     /// Write to a real mke2fs image through the driver and read it back. The
     /// script that runs this then hands the same image to the host's debugfs,
     /// which is the referee: whatever this kernel wrote, the reference tools
