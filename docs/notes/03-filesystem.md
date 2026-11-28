@@ -4118,3 +4118,104 @@ shared blocks (`h_refcount > 1`, whose `h_hash` would matter) all answer
 `ENOSPC` today. The two block updates (block bytes, then the inode) are not
 journaled; the journal, deep htree, encryption, casefold, verity, bigalloc and
 compression gaps from item 372 stand unchanged.
+
+### §3.52c  An ext4 attribute larger than a block lives in an inode of its own
+
+**Measured, and the instrument.** `debugfs` cannot produce this shape: its
+`ea_set` truncates a 60000-byte value to one block whatever the features say.
+The reference library can, and a two-dozen-line C program over
+`ext2fs_xattr_set` is the instrument the probe script compiles
+(`docs/notes/probes/probe-ext4-xattr.sh`, section F): on a 32 MiB
+`mke2fs -b 1024 -I 256 -O ^has_journal,ea_inode` image with a file at inode
+12, setting `user.huge` to 60000 bytes of 0x5a stores the value outside the
+inode. `libext2fs` externalizes when the value does not fit the block's
+remaining room, not at `block_size`: measured, 1000 bytes (block 1024, whose
+32-byte header and entry leave about 972) got a hidden inode, while 601 and
+300 stayed inline.
+
+**The parent's record.** `i_file_acl` is 0 and `i_blocks`@28 counts the file's
+own data plus the hidden inode's sectors - measured 2 for a 3-byte file plus
+118 for the hidden inode's 59 1 KiB blocks = 120, and `e2fsck -fn`'s only
+complaint about the library's image was exactly that (`Inode 12 的 i_blocks 为
+2，应为 120`). The entry at IFIRST+4 carries `name_len=4`, `name_index=1`,
+`e_value_offs=0`, `e_value_inum=13`, `e_value_size=60000` and a nonzero
+`e_hash`.
+
+**The hidden inode.** Mode `0100600`, flags `0x00280000` (`EXT4_EA_INODE_FL`
+`0x00200000` | `EXT4_EXTENTS_FL` `0x00080000`), size = value length, links 1,
+the data itself in extents, and three words that are the format's:
+`i_atime`@8 is the value's CRC-32C (`crc32c(csum_seed, value)`, the raw
+streaming primitive), `i_ctime`@12 is 0, and `i_version`@36 is 1 (the
+format's refcount word; `ext2fs_get_ea_inode_ref` reads it with the high half
+of `i_ctime`). The inode is unshared: one value, one inode, refcount 1.
+
+**The entry's hash.** For an entry that names an inode the hash is the name
+fold (`rol5` per byte, xor) then one value step of `rol16 ^ inode hash`, i.e.
+`rol16(name_hash) ^ crc32c(seed, value)`. Disassembling
+`ext2fs_ext_attr_hash_entry3`@0x1fc50 in `libext2fs.so` confirms it reads the
+inode's `i_atime` (via `ext2fs_get_ea_inode_hash`, which is
+`mov 0x8(%rdi),%eax`) rather than hashing bytes. Measured vectors: seed
+`0x05a0b900` over 60000 bytes of `0x5a` -> `0x7986f58c` (the stored atime),
+seed `0x0f9d2ab7` over 1000 bytes of `0x5a` -> `0x7714d392`; a stored entry
+for name `huge` reading `0x6df90198` is `rol16(0x0035d885) ^ 0xb57c01ad`,
+where `0x0035d885` is the name fold and `0xb57c01ad` the inode's atime.
+In-inode entries stay at hash 0 (what `debugfs` writes and `e2fsck` accepts);
+only external-block entries and inode-backed entries carry one.
+
+**The checksum, once more.** The hidden inode's own checksum is the ordinary
+inode checksum: the measured patch script recomputed the raw `crc32c` chain
+(two little-endian words, then the record with bytes 124..126 and 130..132
+zeroed) and turned the library image's accounting complaint into
+`e2fsck -fn: clean`; the same chain under an inverted/framed CRC was the one
+reading `e2fsck` rejected (`inode 校验和与 inode 不符`).
+
+**Implementation.** `crates/ext4::csum::ea_inode_hash`, and in
+`crates/ext4::xattr` an `Attr` that is either inline bytes or
+`inode: Some(n)` + `value_len` + the carried hash, with `entry_hash_for_inode`
+and header-only entries in both stores. `Core::create_ea_inode` allocates an
+inode, initializes its extent root the way `dir.rs::new_inode` does (a zeroed
+root is corrupt, not empty), writes the value through the ordinary data path,
+then stamps atime/ctime/version in one record update; `read_ea_inode` reads
+through the inode handle - whose read moves no timestamps, so the hash
+survives - and verifies the stored CRC; `store_xattrs` externalizes a value
+only when it cannot stay in the inode's area or in one block, reuses an inum
+entry whose length and hash still match, nets the parent's `i_blocks` in the
+same record edit that sets or clears `i_file_acl`, and frees a hidden inode
+only after the parent's record is safe. On a volume without `ea_inode` an
+oversized set is still honestly `ENOSPC`; the guest's own root image is built
+without the feature (`^has_journal,^metadata_csum` plus mkfs' default set,
+measured with `dumpe2fs -h`), which is why `t-xattr`'s ext4-root branch keeps
+claiming `ENOSPC` for 60000 bytes.
+
+**Pins.** `crates/ext4/src/xattr.rs`: the two measured hash vectors, the
+measured inum entry decoded as a reference, an inode-backed entry
+round-tripping through a record, and one sharing a block with an inline value.
+Driver: `a_value_no_block_holds_lives_in_a_hidden_inode_and_moves_back` - a
+2000-byte value becomes a hidden inode and charges the parent 4 sectors, a
+300-byte value joins it in an external block, a remount reads both, shrinking
+frees the inode and decays the parent, and removing the block value returns
+the rest; the fixture's superblock advertises `ea_inode`. Env-gated, against
+real images: the reader on the library's 60000-byte image, and the writer on a
+fresh `-O ea_inode` image refereed by `e2fsck -fn` and `debugfs ea_get` (2055
+bytes byte-exact, `File ACL: 0`, `Blockcount: 6`, hidden inode `0600` /
+`0x280000` / `Version 1` / atime the CRC). Probe script section F is the
+measurement these numbers come from.
+
+**Gate** `build/gate-xattr8.log` exit 0: stage 1 1441/0 (56.8 s), x86_64
+`pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, ended on
+`=== END`), clippy within ratchet (every arm recorded, none grown), depgraph
+unmoved, both fmt workspaces clean, fuzz 23 targets built (11 corpus, 12 smoke).
+The aarch64 arm needs `TMPDIR` in the tree: its sweep medium's `snapshot=on`
+overlay otherwise hits the read-only `/var/tmp` of this sandbox.
+
+**Counterfactual.** Without externalization a 2000-byte set is `ENOSPC`;
+without the parent accounting `e2fsck` reddens with the measured
+`i_blocks ... should be 120`; a zeroed extent root on the hidden inode makes
+its first write `Corrupt` (this was the first failing driver test); an
+inverted CRC fails the `e2fsck` referee.
+
+**Named, not approximated.** Shared EA inodes and `h_refcount > 1` (one value
+reference-counted from several inodes) are not written: every large value gets
+its own inode at refcount 1. `h_blocks > 1`, journaling of the parent, block
+and inode updates (a crash between them may leak a block or a hidden inode,
+never a stale pointer), and the deep-htree/crypto gaps stand.

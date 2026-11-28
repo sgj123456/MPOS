@@ -29,12 +29,19 @@ pub const INCOMPAT_64BIT: u32 = 1 << 7;
 /// descriptors themselves out of the block following the superblock.
 pub const INCOMPAT_FLEX_BG: u32 = 1 << 9;
 /// A filesystem may keep a checksum seed in the superblock. It only matters
-/// to whoever recomputes metadata checksums, which this driver does not.
+/// to whoever recomputes metadata checksums, which the write paths do.
 pub const INCOMPAT_CSUM_SEED: u32 = 1 << 13;
 /// Directory indexes may grow deeper than the one intermediate level this
 /// driver maintains. Reads are a linear walk and do not care; only insertion
 /// into a directory that actually needs the extra level would.
 pub const INCOMPAT_LARGEDIR: u32 = 1 << 14;
+/// An attribute value too large for the inode's extra area or for one xattr
+/// block lives in an inode of its own, which the entry names by number
+/// (`e_value_inum`) instead of by offset. The driver reads and writes that
+/// shape, always at the reference count a single owner has: the hidden inode's
+/// link count is its number of owners, so sharing one value between inodes is
+/// a separate promise this driver does not make.
+pub const INCOMPAT_EA_INODE: u32 = 1 << 10;
 /// The incompatible features this driver understands and can honour.
 pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_RECOVER
@@ -42,7 +49,8 @@ pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_64BIT
     | INCOMPAT_FLEX_BG
     | INCOMPAT_CSUM_SEED
-    | INCOMPAT_LARGEDIR;
+    | INCOMPAT_LARGEDIR
+    | INCOMPAT_EA_INODE;
 /// The ones it understands well enough to refuse: each of them redefines what
 /// a block or an inode *means* - compressed, encrypted, inline - so reading
 /// past the refusal would hand back the wrong bytes, and refusing costs one
@@ -51,7 +59,6 @@ pub const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
     | (1 << 3)                            // JOURNAL_DEV
     | (1 << 4)                            // META_BG
     | (1 << 8)                            // MMP
-    | (1 << 10)                           // EA_INODE
     | (1 << 12)                           // DIRDATA
     | (1 << 15)                           // INLINE_DATA
     | (1 << 16)                           // ENCRYPT
@@ -162,6 +169,12 @@ pub struct Super {
     pub has_extents: bool,
     /// Block numbers and block counts are 64 bits wide.
     pub has_64bit: bool,
+    /// An oversized attribute value may live in an inode of its own, named by
+    /// the entry's `e_value_inum`. Writing one is a promise the filesystem
+    /// makes with this bit, so a value too large for the inline layouts is
+    /// only moved there when it is set; otherwise the honest answer is
+    /// `ENOSPC`.
+    pub has_ea_inode: bool,
     /// Whether this filesystem must stay read-only however it was mounted.
     /// Checksums this driver cannot recompute, or a journal with unapplied
     /// transactions, make every write a corruption - so the mount that asked
@@ -347,6 +360,7 @@ impl Super {
             desc_size,
             has_extents: incompat & INCOMPAT_EXTENTS != 0,
             has_64bit,
+            has_ea_inode: incompat & INCOMPAT_EA_INODE != 0,
             must_read_only,
             has_journal,
             has_metadata_csum: ro_compat & ROCOMPAT_METADATA_CSUM != 0,

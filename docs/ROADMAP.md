@@ -4355,6 +4355,41 @@ Named: a set that does not fit **one** block (`h_blocks > 1`), `EA_INODE`
 updates being unjournaled (a crash can leak the block, never a stale pointer)
 - the journal/deep-htree/crypto gaps stand. (§3.52b)
 
+**item 375** (2026-11-28). **An ext4 attribute larger than a block lives in
+an inode of its own.** Item 374 named `EA_INODE` as a gap: a value no single
+xattr block holds was `ENOSPC`, and ext4's answer is a hidden inode named by
+the entry's `e_value_inum`. Measured first with a libext2fs program (the
+probe script compiles it; `debugfs ea_set` truncates a large value to one
+block, so the reference library is the only instrument): on a
+`mke2fs -O ea_inode` image a 60000-byte `user.huge` becomes a parent entry with
+`e_value_inum=13` and `e_value_size=60000`, the hidden inode carries mode
+`0100600`, flags `0x280000` (`EA_INODE|EXTENTS`), links 1, `i_version`@36=1,
+`i_ctime`@12=0, and the value's CRC-32C in `i_atime`@8; the entry's `e_hash`
+is `rol16(name hash) ^ that CRC` (recovered from
+`ext2fs_ext_attr_hash_entry3`, measured `rol16(0x0035d885) ^ 0xb57c01ad =
+0x6df90198`). The only `e2fsck -fn` complaint about the library's image was
+the parent's `i_blocks` (2 where 120 was required - 2 own sectors plus the
+hidden inode's 118), and recomputing the parent's checksum over that fix made
+`e2fsck -fn` clean. `crates/ext4` now has `csum::ea_inode_hash`, an `Attr`
+that is inline bytes or an inode reference, inum entries in both stores, and
+`entry_hash_for_inode`; the driver allocates the hidden inode (extent root
+initialized as `new_inode` does), writes the value, stamps the attribute
+words in one record edit, verifies the CRC on read, reuses a matching inum
+entry, charges and decays the parent's `i_blocks` inside the same edit that
+sets `i_file_acl`, and keeps answering `ENOSPC` when the volume does not
+advertise the feature (the guest root image does not). Pins: the two measured
+hash vectors, the measured inum entry as a reference, an inode-backed record
+round trip and a mixed block; a driver test that moves a 2000-byte value into
+a hidden inode, joins a 300-byte one in a block, remounts, shrinks the value
+back (freeing the inode and its sectors), then frees the block; two env-gated
+tests against real images (our reader on the library's, our writer refereed by
+`e2fsck -fn` and `debugfs ea_get`). Gate `build/gate-xattr8.log` exit 0: stage 1 1441/0, x86_64 `pass=362 fail=0`
+(kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+Named: shared EA inodes (`h_refcount > 1`), `h_blocks > 1`, and journaling of
+the three updates (a crash may leak a block or an inode, never a stale
+pointer); the deep-htree/crypto gaps stand. (§3.52c)
+
 **item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 
 **item 371** (2026-11-28). **The contracts' syntax is the third-party

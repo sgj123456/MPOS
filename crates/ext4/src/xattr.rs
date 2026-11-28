@@ -16,7 +16,7 @@
 //!   area starts at `128 + extra`;
 //! * the first four bytes are the magic `0xea020000` (stored `02 ea 00 00`);
 //! * each entry is 16 bytes: `name_len`, `name_index`, `value_offs` (2 bytes),
-//!   `value_block` (4), `value_size` (4), `hash` (4), then the name padded to a
+//!   `value_inum` (4), `value_size` (4), `hash` (4), then the name padded to a
 //!   four-byte boundary. A zero `name_len` ends the list;
 //! * `name_index = 1` is `user.*`, the one namespace this kernel keeps;
 //! * values are packed from the **end** of the inode backwards. The measured
@@ -111,10 +111,9 @@ pub struct EntryView {
     /// (`area_start + 4`); in an external block it is relative to the block
     /// start. Both bases are chosen by the caller's reader, never by the entry.
     pub value_offs: usize,
-    /// `e_value_block`: zero for a value stored in this block; non-zero names
-    /// an inode whose blocks hold the value (`EA_INODE`, which this kernel does
-    /// not write and refuses to decode).
-    pub value_block: u32,
+    /// `e_value_inum`: zero for a value stored beside the entry; non-zero
+    /// names an inode whose blocks hold the value (the `EA_INODE` layout).
+    pub value_inum: u32,
     /// Byte length of the value.
     pub value_len: usize,
 }
@@ -138,7 +137,7 @@ pub fn walk(record: &[u8], mut visit: impl FnMut(EntryView)) {
         }
         let name_index = record[at + 1];
         let value_offs = le16(record, at + 2) as usize;
-        let value_block = le32(record, at + 4);
+        let value_inum = le32(record, at + 4);
         let value_len = le32(record, at + 8) as usize;
         let padded = (name_len + 3) & !3;
         if at + 16 + padded > limit {
@@ -149,7 +148,7 @@ pub fn walk(record: &[u8], mut visit: impl FnMut(EntryView)) {
             name_len,
             name_index,
             value_offs,
-            value_block,
+            value_inum,
             value_len,
         });
         at += 16 + padded;
@@ -172,7 +171,7 @@ fn walk_block(block: &[u8], mut visit: impl FnMut(EntryView)) {
         }
         let name_index = block[at + 1];
         let value_offs = le16(block, at + 2) as usize;
-        let value_block = le32(block, at + 4);
+        let value_inum = le32(block, at + 4);
         let value_len = le32(block, at + 8) as usize;
         let padded = (name_len + 3) & !3;
         if at + 16 + padded > limit {
@@ -183,7 +182,7 @@ fn walk_block(block: &[u8], mut visit: impl FnMut(EntryView)) {
             name_len,
             name_index,
             value_offs,
-            value_block,
+            value_inum,
             value_len,
         });
         at += 16 + padded;
@@ -199,7 +198,7 @@ pub fn name_of<'a>(record: &'a [u8], entry: &EntryView) -> &'a [u8] {
 /// inode puts `hello` at `IFIRST + value_offs` (164 + 0x54 = 248), so that is
 /// the base this reads - for every entry, not just the first.
 pub fn value_of<'a>(record: &'a [u8], entry: &EntryView) -> Option<&'a [u8]> {
-    if entry.value_block != 0 {
+    if entry.value_inum != 0 {
         return None;
     }
     let base = area_start(record)?.checked_add(4)?;
@@ -211,18 +210,23 @@ pub fn value_of<'a>(record: &'a [u8], entry: &EntryView) -> Option<&'a [u8]> {
     Some(&record[at..end])
 }
 
-/// The `e_hash` an external block's entry carries, as e2fsprogs 1.47.4
-/// computes it: the name is folded five bits at a time, then every whole
-/// little-endian word of the value (the stored slot is padded to a word)
-/// rotates the running hash sixteen bits and is xor'd in. Read off
-/// `ext2fs_ext_attr_hash_entry` in `libext2fs.so`; a zero hash is what
-/// `e2fsck` calls `invalid hash (0)`, which is why this is written at all
-/// although the kernel never reads it.
-fn entry_hash(name: &[u8], value: &[u8]) -> u32 {
+/// The name fold both hashes start from: five bits at a time over the on-disk
+/// name (`user.` stripped), from `ext2fs_ext_attr_hash_entry`.
+fn name_hash(name: &[u8]) -> u32 {
     let mut hash: u32 = 0;
     for &byte in name {
         hash = hash.rotate_left(5) ^ u32::from(byte);
     }
+    hash
+}
+
+/// The `e_hash` an external block's entry carries for a value stored beside it,
+/// as e2fsprogs 1.47.4 computes it: the name fold, then one value step per whole
+/// value word. A zero hash is what `e2fsck` calls `invalid hash (0)`, which is
+/// why this is written although the kernel only reads it as a consistency
+/// check.
+fn entry_hash(name: &[u8], value: &[u8]) -> u32 {
+    let mut hash = name_hash(name);
     let mut rest = value;
     while !rest.is_empty() {
         let take = rest.len().min(4);
@@ -234,10 +238,18 @@ fn entry_hash(name: &[u8], value: &[u8]) -> u32 {
     hash
 }
 
+/// The `e_hash` of an entry whose value lives in a hidden inode: the name fold,
+/// then one value step over the inode's own hash. Measured on the libext2fs
+/// image (§3.52c): name `huge` folds to 0x0035d885, one step with the inode's
+/// `i_atime` 0xb57c01ad answers the stored 0x6df90198.
+pub fn entry_hash_for_inode(name: &[u8], inode_hash: u32) -> u32 {
+    name_hash(name).rotate_left(16) ^ inode_hash
+}
+
 /// The value bytes of one external-block entry. Here `e_value_offs` is
 /// relative to the block start, the other base the same field can carry.
 fn value_of_block<'a>(block: &'a [u8], entry: &EntryView) -> Option<&'a [u8]> {
-    if entry.value_block != 0 {
+    if entry.value_inum != 0 {
         return None;
     }
     let at = entry.value_offs;
@@ -328,32 +340,81 @@ mod tests {
     }
 }
 
-/// The names and values currently in a record, as owned copies the driver can
-/// edit and then write back in one pass. Keeping the values as `Vec<u8>` lets a
-/// set shrink or grow one without disturbing the others.
+/// One attribute as the store holds it: the name the VFS speaks (`user.test`),
+/// the value bytes, and - when the value lives in an inode of its own - that
+/// inode's number and its own hash. Keeping the value materialised even for the
+/// inode case is what lets one set rewrite the whole namespace in one pass; the
+/// inode number is the only thing the on-disk entry stores instead of the bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attr {
+    /// Full name, namespace prefix included (`user.test`).
+    pub name: alloc::string::String,
+    /// The value bytes. Empty only for an inode-backed attribute read off disk
+    /// whose bytes the caller has not loaded yet.
+    pub value: alloc::vec::Vec<u8>,
+    /// On-disk `e_value_inum`: `Some` when the value lives in a hidden inode of
+    /// its own (the `EA_INODE` layout).
+    pub inode: Option<u32>,
+    /// The hidden inode's own value hash, carried in its `i_atime`.
+    pub inode_hash: u32,
+    /// On-disk `e_value_size`: the value's byte length. Kept separately so a
+    /// reader that has not loaded inode-backed bytes still knows their size.
+    pub value_len: usize,
+}
+
+impl Attr {
+    /// An attribute whose value the caller already holds in memory.
+    pub fn new(name: alloc::string::String, value: alloc::vec::Vec<u8>) -> Attr {
+        let value_len = value.len();
+        Attr {
+            name,
+            value,
+            inode: None,
+            inode_hash: 0,
+            value_len,
+        }
+    }
+}
+
+/// The attributes currently in a record, as owned copies the driver can edit
+/// and then write back in one pass. Keeping the values as `Vec<u8>` lets a set
+/// shrink or grow one without disturbing the others.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attributes {
     /// Full names, namespace prefix included (`user.test`), in on-disk order.
-    pub entries: alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>,
+    pub entries: alloc::vec::Vec<Attr>,
 }
 
 impl Attributes {
     /// Read every `user.*` attribute out of an inode record. Names on disk are
     /// stored without the `user.` prefix and carry `name_index = 1`; the VFS
-    /// store speaks the full name, so the prefix is added here.
+    /// store speaks the full name, so the prefix is added here. An entry whose
+    /// `e_value_inum` is set names a hidden inode: its bytes are not in this
+    /// record, so the value is left empty and the inode number carried out.
     pub fn from_record(record: &[u8]) -> Attributes {
         let mut entries = alloc::vec::Vec::new();
         walk(record, |entry| {
-            if entry.name_index != NAME_INDEX_USER || entry.value_block != 0 {
+            if entry.name_index != NAME_INDEX_USER {
                 return;
             }
             let name = name_of(record, &entry);
-            let value = value_of(record, &entry).unwrap_or(&[]);
+            let Ok(suffix) = core::str::from_utf8(name) else {
+                return;
+            };
             let mut full = alloc::string::String::from("user.");
-            if let Ok(s) = core::str::from_utf8(name) {
-                full.push_str(s);
+            full.push_str(suffix);
+            if entry.value_inum != 0 {
+                entries.push(Attr {
+                    name: full,
+                    value: alloc::vec::Vec::new(),
+                    inode: Some(entry.value_inum),
+                    inode_hash: 0,
+                    value_len: entry.value_len,
+                });
+            } else {
+                let value = value_of(record, &entry).unwrap_or(&[]).to_vec();
+                entries.push(Attr::new(full, value));
             }
-            entries.push((full, value.to_vec()));
         });
         Attributes { entries }
     }
@@ -362,25 +423,37 @@ impl Attributes {
     pub fn from_block(block: &[u8]) -> Attributes {
         let mut entries = alloc::vec::Vec::new();
         walk_block(block, |entry| {
-            if entry.name_index != NAME_INDEX_USER || entry.value_block != 0 {
+            if entry.name_index != NAME_INDEX_USER {
                 return;
             }
             let name = name_of(block, &entry);
-            let value = value_of_block(block, &entry).unwrap_or(&[]);
+            let Ok(suffix) = core::str::from_utf8(name) else {
+                return;
+            };
             let mut full = alloc::string::String::from("user.");
-            if let Ok(s) = core::str::from_utf8(name) {
-                full.push_str(s);
+            full.push_str(suffix);
+            if entry.value_inum != 0 {
+                entries.push(Attr {
+                    name: full,
+                    value: alloc::vec::Vec::new(),
+                    inode: Some(entry.value_inum),
+                    inode_hash: 0,
+                    value_len: entry.value_len,
+                });
+            } else {
+                let value = value_of_block(block, &entry).unwrap_or(&[]).to_vec();
+                entries.push(Attr::new(full, value));
             }
-            entries.push((full, value.to_vec()));
         });
         Attributes { entries }
     }
 
     /// Write all attributes back into one inode record. The layout matches the
     /// measured image: magic at `area_start`, 16-byte-aligned entries with the
-    /// suffix name after `user.`, and values packed from the record's tail.
-    /// Returns `false` when the attributes cannot fit in the extra area - the
-    /// driver then places them in an external block with [`Self::store_into_block`].
+    /// suffix name after `user.`, and values packed from the record's tail. An
+    /// entry naming a hidden inode occupies a header and no value space. Returns
+    /// `false` when the attributes cannot fit the extra area - the driver then
+    /// places them in an external block with [`Self::store_into_block`].
     pub fn store_into(&self, record: &mut [u8]) -> bool {
         // A fresh inode this driver writes has `i_extra_isize = 0`: the whole
         // record was zeroed, and nothing claimed the extra fields. Linux gives
@@ -407,35 +480,39 @@ impl Attributes {
         let Some(start) = area_start(record) else {
             return false;
         };
-        // Lay the entry headers out from `start + 4`; values are packed
+        // Lay the entry headers out from `start + 4`; in-line values are packed
         // backward from the record's end. Plan both first so a failure leaves
         // the caller's record untouched.
         let mut header_size = 4usize;
-        let mut planned: alloc::vec::Vec<(usize, &[u8], usize)> = alloc::vec::Vec::new();
-        for (full, value) in &self.entries {
-            let suffix = full.strip_prefix("user.").unwrap_or(full);
+        let mut planned: alloc::vec::Vec<(usize, &[u8], bool)> = alloc::vec::Vec::new();
+        for attr in &self.entries {
+            let suffix = attr.name.strip_prefix("user.").unwrap_or(&attr.name);
             let name = suffix.as_bytes();
             if name.is_empty() || name.len() > 255 {
                 return false;
             }
             let entry_at = start + header_size;
             header_size += 16 + ((name.len() + 3) & !3);
-            planned.push((entry_at, name, value.len()));
+            planned.push((entry_at, name, attr.inode.is_some()));
         }
         let mut value_cursor = record.len();
-        let mut positions: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-        for (_, _, vlen) in &planned {
+        let mut positions: alloc::vec::Vec<Option<usize>> = alloc::vec::Vec::new();
+        for (attr, (_, _, in_inode)) in self.entries.iter().zip(planned.iter()) {
+            if *in_inode {
+                positions.push(None);
+                continue;
+            }
             // ext4 reserves `EXT4_XATTR_SIZE(vlen)` = round up to four, so each
             // value starts four-byte aligned and the padding sits between it
             // and the next value. Reproducing the rounded size (not merely
             // rounding the cursor down afterwards) is what puts the probe's
             // second value at its measured address.
-            let slot = (*vlen + 3) & !3;
+            let slot = (attr.value_len + 3) & !3;
             value_cursor = match value_cursor.checked_sub(slot) {
                 Some(at) => at,
                 None => return false,
             };
-            positions.push(value_cursor);
+            positions.push(Some(value_cursor));
         }
         // The value area must not overlap the entry headers.
         if value_cursor < start + header_size {
@@ -443,27 +520,44 @@ impl Attributes {
         }
         set32(record, start, XATTR_MAGIC);
         let ifirst = start + 4;
-        for (i, ((entry_at, name, _), value_at)) in planned.iter().zip(positions.iter()).enumerate()
-        {
+        for (i, (entry_at, name, _)) in planned.iter().enumerate() {
+            let attr = &self.entries[i];
             record[*entry_at] = name.len() as u8;
             record[*entry_at + 1] = NAME_INDEX_USER;
-            // e_value_offs is relative to IFIRST, the first entry just past
-            // the magic word - measured on the two-entry probe (§3.52).
-            let off = match value_at.checked_sub(ifirst) {
-                Some(off) => off,
-                None => return false,
-            };
-            if off > u16::MAX as usize {
-                return false;
+            match (attr.inode, positions[i]) {
+                (Some(ino), _) => {
+                    // The value is in the inode's own blocks: the entry names it
+                    // and carries no offset. Its hash folds the inode's hash in
+                    // where a stored value's words would go (§3.52c).
+                    set16(record, *entry_at + 2, 0);
+                    set32(record, *entry_at + 4, ino);
+                    set32(record, *entry_at + 8, attr.value_len as u32);
+                    set32(
+                        record,
+                        *entry_at + 12,
+                        entry_hash_for_inode(name, attr.inode_hash),
+                    );
+                }
+                (None, Some(value_at)) => {
+                    // e_value_offs is relative to IFIRST, the first entry just
+                    // past the magic word - measured on the two-entry probe
+                    // (§3.52).
+                    let Some(off) = value_at.checked_sub(ifirst) else {
+                        return false;
+                    };
+                    if off > u16::MAX as usize {
+                        return false;
+                    }
+                    set16(record, *entry_at + 2, off as u16);
+                    set32(record, *entry_at + 4, 0); // e_value_inum: value is here
+                    set32(record, *entry_at + 8, attr.value_len as u32);
+                    set32(record, *entry_at + 12, 0); // hash: not used in-inode
+                    record[value_at..value_at + attr.value_len].copy_from_slice(&attr.value);
+                }
+                (None, None) => return false,
             }
-            set16(record, *entry_at + 2, off as u16);
-            set32(record, *entry_at + 4, 0); // e_value_block: none in-inode
-            set32(record, *entry_at + 8, self.entries[i].1.len() as u32);
-            set32(record, *entry_at + 12, 0); // hash: not used by this kernel
             let name_at = *entry_at + 16;
             record[name_at..name_at + name.len()].copy_from_slice(name);
-            record[*value_at..*value_at + self.entries[i].1.len()]
-                .copy_from_slice(&self.entries[i].1);
         }
         // Terminate the list after the last entry.
         let terminator = start + header_size;
@@ -473,10 +567,10 @@ impl Attributes {
         true
     }
 
-    /// Write all attributes into one external xattr block. The block is
-    /// cleared first, so no stale entry from an earlier incarnation survives.
-    /// The header's checksum is left zero here - the driver fills it after
-    /// this returns, once it knows the block number. Returns `false` when the
+    /// Write all attributes into one external xattr block. The block is cleared
+    /// first, so no stale entry from an earlier incarnation survives. The
+    /// header's checksum is left zero here - the driver fills it after this
+    /// returns, once it knows the block number. Returns `false` when the
     /// attributes cannot fit one block, which the driver reports as `ENOSPC`.
     pub fn store_into_block(&self, block: &mut [u8]) -> bool {
         let len = block.len();
@@ -484,26 +578,30 @@ impl Attributes {
             return false;
         }
         let mut header_size = BLOCK_HEADER_LEN;
-        let mut planned: alloc::vec::Vec<(usize, &[u8], usize)> = alloc::vec::Vec::new();
-        for (full, value) in &self.entries {
-            let suffix = full.strip_prefix("user.").unwrap_or(full);
+        let mut planned: alloc::vec::Vec<(usize, &[u8], bool)> = alloc::vec::Vec::new();
+        for attr in &self.entries {
+            let suffix = attr.name.strip_prefix("user.").unwrap_or(&attr.name);
             let name = suffix.as_bytes();
             if name.is_empty() || name.len() > 255 {
                 return false;
             }
             let entry_at = header_size;
             header_size += 16 + ((name.len() + 3) & !3);
-            planned.push((entry_at, name, value.len()));
+            planned.push((entry_at, name, attr.inode.is_some()));
         }
         let mut value_cursor = len;
-        let mut positions: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-        for (_, _, vlen) in &planned {
-            let slot = (*vlen + 3) & !3;
+        let mut positions: alloc::vec::Vec<Option<usize>> = alloc::vec::Vec::new();
+        for (attr, (_, _, in_inode)) in self.entries.iter().zip(planned.iter()) {
+            if *in_inode {
+                positions.push(None);
+                continue;
+            }
+            let slot = (attr.value_len + 3) & !3;
             value_cursor = match value_cursor.checked_sub(slot) {
                 Some(at) => at,
                 None => return false,
             };
-            positions.push(value_cursor);
+            positions.push(Some(value_cursor));
         }
         if value_cursor < header_size {
             return false;
@@ -515,22 +613,36 @@ impl Attributes {
         set32(block, 8, 1); // h_blocks: the whole store is this one block
         set32(block, 12, 0); // h_hash: not consulted at refcount 1
         set32(block, 16, 0); // h_checksum: the driver fills it in
-        for (i, ((entry_at, name, _), value_at)) in planned.iter().zip(positions.iter()).enumerate()
-        {
+        for (i, (entry_at, name, _)) in planned.iter().enumerate() {
+            let attr = &self.entries[i];
             block[*entry_at] = name.len() as u8;
             block[*entry_at + 1] = NAME_INDEX_USER;
-            // e_value_offs is relative to the block start in an external block.
-            if *value_at > u16::MAX as usize {
-                return false;
+            match (attr.inode, positions[i]) {
+                (Some(ino), _) => {
+                    set16(block, *entry_at + 2, 0);
+                    set32(block, *entry_at + 4, ino);
+                    set32(block, *entry_at + 8, attr.value_len as u32);
+                    set32(
+                        block,
+                        *entry_at + 12,
+                        entry_hash_for_inode(name, attr.inode_hash),
+                    );
+                }
+                (None, Some(value_at)) => {
+                    // e_value_offs is relative to the block start here.
+                    if value_at > u16::MAX as usize {
+                        return false;
+                    }
+                    set16(block, *entry_at + 2, value_at as u16);
+                    set32(block, *entry_at + 4, 0); // e_value_inum: value is in-block
+                    set32(block, *entry_at + 8, attr.value_len as u32);
+                    set32(block, *entry_at + 12, entry_hash(name, &attr.value));
+                    block[value_at..value_at + attr.value_len].copy_from_slice(&attr.value);
+                }
+                (None, None) => return false,
             }
-            set16(block, *entry_at + 2, *value_at as u16);
-            set32(block, *entry_at + 4, 0); // e_value_block: value is in-block
-            set32(block, *entry_at + 8, self.entries[i].1.len() as u32);
-            set32(block, *entry_at + 12, entry_hash(name, &self.entries[i].1));
             let name_at = *entry_at + 16;
             block[name_at..name_at + name.len()].copy_from_slice(name);
-            block[*value_at..*value_at + self.entries[i].1.len()]
-                .copy_from_slice(&self.entries[i].1);
         }
         // The four bytes after the last entry are already zero (the fill).
         true
@@ -549,8 +661,8 @@ mod write_tests {
         set16(&mut rec, 128, 32); // a 256-byte inode's extra area
         let attrs = Attributes {
             entries: vec![
-                ("user.test".to_string(), b"hello".to_vec()),
-                ("user.second".to_string(), b"a longer value".to_vec()),
+                Attr::new("user.test".to_string(), b"hello".to_vec()),
+                Attr::new("user.second".to_string(), b"a longer value".to_vec()),
             ],
         };
         assert!(attrs.store_into(&mut rec));
@@ -571,8 +683,8 @@ mod write_tests {
         set16(&mut rec, 128, 32);
         let attrs = Attributes {
             entries: vec![
-                ("user.test".to_string(), b"hello".to_vec()),
-                ("user.second".to_string(), b"longervalue".to_vec()),
+                Attr::new("user.test".to_string(), b"hello".to_vec()),
+                Attr::new("user.second".to_string(), b"longervalue".to_vec()),
             ],
         };
         assert!(attrs.store_into(&mut rec));
@@ -592,7 +704,7 @@ mod write_tests {
         let mut rec = [0u8; 256];
         set16(&mut rec, 128, 32);
         let attrs = Attributes {
-            entries: vec![("user.test".to_string(), b"hello".to_vec())],
+            entries: vec![Attr::new("user.test".to_string(), b"hello".to_vec())],
         };
         assert!(attrs.store_into(&mut rec));
         assert!(has_area(&rec));
@@ -606,7 +718,7 @@ mod write_tests {
         let mut rec = [0u8; 256];
         set16(&mut rec, 128, 32);
         let attrs = Attributes {
-            entries: vec![("user.big".to_string(), vec![0x5a; 200])],
+            entries: vec![Attr::new("user.big".to_string(), vec![0x5a; 200])],
         };
         assert!(!attrs.store_into(&mut rec));
         assert!(!has_area(&rec), "a refused write leaves no half-built area");
@@ -617,8 +729,8 @@ mod write_tests {
         let mut block = vec![0u8; 1024];
         let attrs = Attributes {
             entries: vec![
-                ("user.a".to_string(), vec![b'A'; 100]),
-                ("user.b".to_string(), vec![b'B'; 120]),
+                Attr::new("user.a".to_string(), vec![b'A'; 100]),
+                Attr::new("user.b".to_string(), vec![b'B'; 120]),
             ],
         };
         assert!(attrs.store_into_block(&mut block));
@@ -645,22 +757,121 @@ mod write_tests {
     fn a_store_too_large_for_one_block_is_refused() {
         let mut block = vec![0u8; 1024];
         let attrs = Attributes {
-            entries: vec![("user.big".to_string(), vec![0x5a; 1000])],
+            entries: vec![Attr::new("user.big".to_string(), vec![0x5a; 1000])],
         };
         assert!(!attrs.store_into_block(&mut block));
     }
 
     #[test]
-    fn an_entry_naming_an_inode_block_is_not_decoded_as_bytes() {
-        // `e_value_block != 0` means the value lives in another inode's blocks
-        // (`EA_INODE`), which this kernel does not write. It must be skipped,
-        // not read as a byte range of the surrounding record.
+    fn an_entry_naming_an_inode_is_carried_as_a_reference() {
+        // `e_value_inum != 0` means the value lives in another inode's blocks
+        // (`EA_INODE`): the entry names it and must not be read as a byte range
+        // of the surrounding block, but it is an attribute the store does serve.
         let mut block = vec![0u8; 1024];
         let attrs = Attributes {
-            entries: vec![("user.a".to_string(), vec![b'A'; 8])],
+            entries: vec![Attr::new("user.a".to_string(), vec![b'A'; 8])],
         };
         assert!(attrs.store_into_block(&mut block));
-        set32(&mut block, 32 + 4, 99); // entry's e_value_block
-        assert!(Attributes::from_block(&block).entries.is_empty());
+        set32(&mut block, 32 + 4, 99); // entry's e_value_inum
+        let back = Attributes::from_block(&block);
+        assert_eq!(back.entries.len(), 1);
+        assert_eq!(back.entries[0].inode, Some(99));
+        assert!(back.entries[0].value.is_empty());
+        assert_eq!(back.entries[0].value_len, 8);
+    }
+
+    #[test]
+    fn the_hash_fields_match_the_measured_ea_inode_image() {
+        // build/xprobe-ea/ealib.img, 60000 bytes of 0x7e in inode 13: the whole
+        // value folds to 0xb57c01ad (stored in i_atime) and the parent's entry
+        // for `huge` carries 0x6df90198 (§3.52c).
+        let value = vec![0x5a; 60_000];
+        assert_eq!(
+            crate::csum::ea_inode_hash(0x05a0_b900, &value),
+            0x7986_f58c,
+            "the hidden inode's i_atime"
+        );
+        assert_eq!(
+            entry_hash_for_inode(b"huge", 0xb57c_01ad),
+            0x6df9_0198,
+            "the entry's e_hash"
+        );
+    }
+
+    #[test]
+    fn the_measured_ea_inode_entry_decodes_to_a_reference() {
+        // The parent record of that image: extra_isize 32, magic at 160, one
+        // entry at 164 whose value is named by inode, not stored beside it.
+        let mut rec = [0u8; 256];
+        set16(&mut rec, 128, 32);
+        set32(&mut rec, 160, XATTR_MAGIC);
+        rec[164] = 4;
+        rec[165] = NAME_INDEX_USER;
+        set16(&mut rec, 166, 0);
+        set32(&mut rec, 168, 13); // e_value_inum
+        set32(&mut rec, 172, 60_000);
+        set32(&mut rec, 176, 0x6df9_0198);
+        rec[180..184].copy_from_slice(b"huge");
+        let attrs = Attributes::from_record(&rec);
+        assert_eq!(attrs.entries.len(), 1);
+        assert_eq!(attrs.entries[0].name, "user.huge");
+        assert_eq!(attrs.entries[0].inode, Some(13));
+        assert!(attrs.entries[0].value.is_empty());
+        assert_eq!(attrs.entries[0].value_len, 60_000);
+    }
+
+    #[test]
+    fn an_inode_backed_attribute_round_trips_through_a_record() {
+        let mut rec = [0u8; 256];
+        set16(&mut rec, 128, 32);
+        let attrs = Attributes {
+            entries: vec![Attr {
+                name: "user.huge".to_string(),
+                value: vec![0x7e; 60_000],
+                inode: Some(13),
+                inode_hash: 0xb57c_01ad,
+                value_len: 60_000,
+            }],
+        };
+        assert!(
+            attrs.store_into(&mut rec),
+            "an entry with no inline value fits"
+        );
+        assert_eq!(le32(&rec, 168), 13, "e_value_inum");
+        assert_eq!(le32(&rec, 172), 60_000, "e_value_size");
+        assert_eq!(
+            le32(&rec, 176),
+            0x6df9_0198,
+            "e_hash folds the inode's hash"
+        );
+        assert_eq!(le16(&rec, 166), 0, "an inode-backed value has no offset");
+        let back = Attributes::from_record(&rec);
+        assert_eq!(back.entries[0].inode, Some(13));
+        assert_eq!(back.entries[0].value_len, 60_000);
+    }
+
+    #[test]
+    fn an_inode_backed_attribute_shares_a_block_with_an_inline_one() {
+        let mut block = vec![0u8; 1024];
+        let attrs = Attributes {
+            entries: vec![
+                Attr {
+                    name: "user.huge".to_string(),
+                    value: vec![0x7e; 60_000],
+                    inode: Some(13),
+                    inode_hash: 0xb57c_01ad,
+                    value_len: 60_000,
+                },
+                Attr::new("user.small".to_string(), b"ok".to_vec()),
+            ],
+        };
+        assert!(attrs.store_into_block(&mut block));
+        assert_eq!(le32(&block, 32 + 4), 13, "huge names its inode");
+        assert_eq!(le32(&block, 32 + 12), 0x6df9_0198, "huge's e_hash");
+        assert_eq!(
+            &block[1020..1022],
+            b"ok",
+            "the inline value packs at the tail"
+        );
     }
 }
