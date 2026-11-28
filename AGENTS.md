@@ -383,6 +383,9 @@ gitignored). Never push to a remote unless explicitly asked.
   the working list of *served* / *honestly refused* / *wrong shape* (only the third is work).
 - `docs/ARCHITECTURE.md` §9 — the debt audit, mirrored in `docs/notes/` Phase 11 with an ordered
   remediation plan.
+- `docs/PROCESS-REVIEW.md` — a measured review of this repository's structure and process: what the
+  layering does well, which files have outgrown navigation, and the gates still missing. Read it
+  before proposing a restructure; it is a survey with numbers, not a plan.
 - `docs/notes/probes/` — the **instruments**: the C/Rust/shell programs a measurement was taken
   with, in the repository so a number can be reproduced. A probe that settles a rule lands here in
   the same commit as the `§N.M` that quotes it; a code comment cites the **section**, not the
