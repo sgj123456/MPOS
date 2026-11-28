@@ -1,0 +1,101 @@
+#!/bin/sh
+# probe-ext4-inode-csum.sh - which bytes an inode's checksum borrows, measured.
+#
+# Run from the repository root:  sh docs/notes/probes/probe-ext4-inode-csum.sh [DIR]
+#
+# Needs only e2fsprogs and python3: no root, no loop device, no mount. The
+# question is what `metadata_csum`'s inode checksum zeroes before folding: the
+# two checksum fields alone, or the whole four-byte window around them. The
+# two candidate folds differ on any inode whose `l_i_reserved` bytes (126..128)
+# are not zero, and e2fsck is the referee: it accepts the one the format
+# defines (§3.57).
+set -eu
+DIR=${1:-build/csum-probe}
+mkdir -p "$DIR"
+I="$DIR/c.img"
+
+rm -f "$I"
+truncate -s 16M "$I"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal "$I"
+printf 'hi\n' > "$DIR/f.txt"
+debugfs -w -R "write $DIR/f.txt f" "$I" >/dev/null 2>&1
+
+echo "== the volume and the inode e2fsprogs wrote =="
+dumpe2fs -h "$I" 2>/dev/null | grep -Ei 'features|inode size|block size'
+debugfs -R "stat f" "$I" 2>/dev/null |
+    grep -E 'Inode:|Mode:|Size:|Inode checksum|extra inode'
+
+python3 - "$I" "$DIR" <<'PY'
+import struct, sys, subprocess
+
+img, outdir = sys.argv[1], sys.argv[2]
+bs = 1024
+d = bytearray(open(img, 'rb').read())
+sb = d[1024:2048]
+gd = d[2048:3072]
+it = struct.unpack_from('<I', gd, 8)[0]
+isz = struct.unpack_from('<H', sb, 88)[0]
+seed = struct.unpack_from('<I', sb, 624)[0]
+assert seed, "this probe wants metadata_csum_seed (mke2fs writes it)"
+ino = 12  # debugfs prints the same number for f
+
+
+def table():
+    t = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        t.append(c)
+    return t
+
+
+T = table()
+
+
+def crc32c(seed, data):
+    c = seed
+    for b in data:
+        c = T[(c ^ b) & 0xFF] ^ (c >> 8)
+    return c
+
+
+off = it * bs + (ino - 1) * isz
+rec = bytearray(d[off:off + isz])
+gen = struct.unpack_from('<I', rec, 100)[0]
+print("inode %d: seed %#x generation %d reserved bytes %s" %
+      (ino, seed, gen, rec[126:128].hex()))
+
+# Put a nonzero word where the two candidate folds disagree.
+rec[126:128] = b'\xa5\xa5'
+stored_orig = struct.unpack_from('<H', rec, 124)[0] | (
+    struct.unpack_from('<H', rec, 130)[0] << 16)
+print("checksum e2fsprogs wrote before the patch: %#010x" % stored_orig)
+
+for borrow in (False, True):
+    r = bytearray(rec)
+    r[124] = 0
+    r[125] = 0
+    if struct.unpack_from('<H', r, 128)[0] >= 4:
+        r[130] = 0
+        r[131] = 0
+    if borrow:
+        r[126] = 0
+        r[127] = 0
+    c = crc32c(crc32c(crc32c(seed, struct.pack('<I', ino)),
+                     struct.pack('<I', gen)), bytes(r))
+    name = 'borrowed' if borrow else 'stored'
+    # patch the checksum into a copy and let e2fsck judge the record
+    e = bytearray(d)
+    rec2 = bytearray(rec)
+    struct.pack_into('<H', rec2, 124, c & 0xFFFF)
+    struct.pack_into('<H', rec2, 130, (c >> 16) & 0xFFFF)
+    e[off:off + isz] = rec2
+    path = "%s/%s.img" % (outdir, name)
+    open(path, 'wb').write(e)
+    res = subprocess.run(['e2fsck', '-fn', path], capture_output=True, text=True)
+    lines = [l for l in (res.stdout + res.stderr).splitlines()
+             if '校验和' in l or 'extended attribute' in l.lower()]
+    print("%-8s fold %#010x -> e2fsck rc %d %s" %
+          (name, c, res.returncode, ('|'.join(lines)) if lines else '(clean)'))
+PY

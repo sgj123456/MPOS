@@ -307,6 +307,14 @@ mounts read-only); the replay, a transaction writer and the orphan-file cleanup
 sandbox cannot build - a real Linux mount to crash - and that is the named
 blocker in §3.56, not a missing shape.
 
+**The inode checksum borrows only its checksum fields, measured (§3.57).** The
+record a metadata write recomputes is folded with `i_checksum_lo` (124..126) and
+`i_checksum_hi` (130..132) zeroed and every other byte - including the reserved
+word between them - as stored; a fold that also steals the reserved bytes answers
+a different number on any inode where that word is not zero, which is a shape
+`e2fsck` refuses even though images written by `mke2fs`/Linux never show it. The
+reader currently verifies no inode checksum at all, which is the named gap.
+
 
 
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
