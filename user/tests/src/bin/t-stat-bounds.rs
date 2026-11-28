@@ -2,26 +2,26 @@
 //! the address of the program image's text and the address the process was
 //! entered at.
 //!
-//! Measured on a current host (Linux 7.2.14, probes in `build/scratch/`):
+//! Measured on a current host (Linux 7.2.14, probes in the  probe):
 //!
 //! * `startcode` is the linked address of the **lowest** executable `PT_LOAD`
-//!   segment, not page-aligned (`build/scratch/statcode/start.S` +
+//!   segment, not page-aligned (the start.S probe +
 //!   `report.c`: `0x401000` for a page-aligned text, `0x401234` for one linked
 //!   off a page).
 //! * `endcode` is that segment's end **of file bytes**: a single `RWE` load
 //!   with `FileSiz 0x640` and a 1 MiB `.bss` behind it reads
 //!   `endcode - startcode = 0x640`, not `0x100648`
-//!   (`build/scratch/statcode/x.c` - the decisive probe, since a `.bss` inside
+//!   (the x.c probe - the decisive probe, since a `.bss` inside
 //!   an executable segment is the only way to make the two differ).
 //! * `startstack` is the `rsp` the program was entered with, exactly - an
 //!   assembly entry that saves `%rsp` before anything touches it reads back
-//!   the same number `delta 0` (`build/scratch/statcode/start.S`). It is not
+//!   the same number `delta 0` (the start.S probe). It is not
 //!   the `[stack]` mapping's boundary and not the current `rsp`: inside `main`
 //!   the live `rsp` was 5024 bytes *below* it.
 //! * A `fork`ed child that has not `exec`ed reports the parent's three values
 //!   byte for byte; an `exec` replaces them; an uncollected zombie has no
 //!   address space and reports `0` for all three
-//!   (`build/scratch/statcode/inherit2.c`, `zombiev/z.c`).
+//!   (the inherit2.c probe, `zombiev/z.c`).
 //!
 //! The two claims that a constant cannot pass are the *relations*: adding a
 //! large anonymous mapping must not move `startcode`/`endcode` (they are the

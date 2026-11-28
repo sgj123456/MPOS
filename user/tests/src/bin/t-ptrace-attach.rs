@@ -36,7 +36,7 @@
 //! attached init means nothing reaps and the machine stops moving.
 //!
 //! **What the host measured is a door that does not open at all.** The probe
-//! (`.workbuddy/probe_ptrace.c`) cannot make one `ptrace` call on this
+//! (`docs/notes/probes/probe_ptrace.c`) cannot make one `ptrace` call on this
 //! sandbox's host: the container's seccomp profile answers `EPERM` for *every*
 //! request, before the pid is even resolved - attaching to the caller's own
 //! child, which `yama`'s scope 1 would allow, fails the same way. So a host
@@ -79,8 +79,7 @@ fn ptrace(request: libc::c_int, pid: libc::pid_t, data: libc::c_long) -> isize {
 }
 
 /// The host's seccomp wall: this sandbox's container answers `EPERM` for
-/// every `ptrace` request before the pid is resolved (`.workbuddy/
-/// probe_ptrace.c`), so a host run cannot measure the door. Accepted under
+/// every `ptrace` request before the pid is resolved (`docs/notes/probes/probe_ptrace.c`), so a host run cannot measure the door. Accepted under
 /// `MPOS_ON_HOST` only - the gate keeps pinning this kernel's answers.
 fn refused_host(answer: isize) -> bool {
     host_run() && answer == -(libc::EPERM as isize)

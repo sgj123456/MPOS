@@ -305,7 +305,7 @@ the device, the interface built around it and its name leave the stack that owns
 handed to the stack the request names - by pid (`IFLA_NET_NS_PID`) or by an open
 `/proc/<pid>/ns/net` (`IFLA_NET_NS_FD`, resolved the way `setns` resolves one). What "served" has
 to mean was measured on this developer's Linux *first*, because the shape is not the obvious one
-(`.workbuddy/probe-netns-move.sh` and `.workbuddy/probe-netns-errno2.py`, kernel 7.2):
+(`docs/notes/probes/probe-netns-move.sh` and `docs/notes/probes/probe-netns-errno2.py`, kernel 7.2):
 
 | question | Linux's answer |
 |---|---|
@@ -320,7 +320,7 @@ is why a moved interface has to be configured again. Two traps in the measuring,
 line: `ip` validates `netns <n>` in userland and refuses before the kernel ever sees it, so the
 `ESRCH` above is only reachable with a hand-built message - and a first draft of that message
 numbered `IFLA_NET_NS_PID` **27**, which is not what `linux/if_link.h` gives it (**19**, printed
-by `.workbuddy/probe-ifla.c`). Every request answered a plain `0`, including the ones that should
+by `probe-ifla.c`). Every request answered a plain `0`, including the ones that should
 have failed, which is exactly the silence this rung's earlier claim was written against.
 
 The pin is `t-ns-net`'s `wire_moves_into_a_namespace`, a whole round trip: the machine moves its
@@ -443,7 +443,7 @@ second write nor a pause changed its answer. What is pinned here is the minimal 
 divergence is named and not explained.
 
 **USER: the sixth rung's shape, measured whole and none of it built (2026-10-16).** Five probes
-(`.workbuddy/probe-userns{,2,3,4,5}.c`), each run twice - once as root and once as an unprivileged
+(`probe-userns.c/probe-userns2.c/probe-userns3.c/probe-userns4.c/probe-userns5.c`), each run twice - once as root and once as an unprivileged
 caller (`setpriv --reuid=65534 --clear-groups`) - because the two answer differently and the
 difference is the kind:
 
@@ -515,7 +515,7 @@ Two counterfactuals, and the first is why the claims are written the way they ar
 `getuid` family reads the ids a task stores *about itself*; `stat` reads the ids an
 *inode* stores, and one rule governs both - an id is stored once, in the parent
 namespace's numbering, and every observation of it is mapped through the observing
-namespace's table. `.workbuddy/probe-userns6.c` measures the second half on this host,
+namespace's table. `probe-userns6.c` measures the second half on this host,
 run twice (root and `setpriv --reuid=1000`, which pick different stored ids for the map
 line to name):
 
@@ -554,7 +554,7 @@ the machine's identity map is for.
 grant was the rung's other half, and the one the first measurement called expensive: every task
 on this image starts with the full set (`Credentials::initial`), so "full inside a namespace you
 made" was indistinguishable from "full because you are root" *until the caller drops first*.
-`.workbuddy/probe-userns7.c` measures the grant on this host (7.2.9), run as root and
+`docs/notes/probes/probe-userns7.c` measures the grant on this host (7.2.9), run as root and
 unprivileged, across all four doors into a namespace:
 
 | question | Linux's answer |
@@ -598,12 +598,12 @@ records whose each namespace is *made* its owner - a user namespace its own, Lin
 owner rather than about their own set). The rung's third named shape - a namespace descriptor that
 did **not** pin the namespace it named, so a re-join through one was the no-op a copy would give -
 was closed the same day: the descriptor is the namespace-shaped file `docs/uapi/` §5.1 item 44
-describes (`vfs::ns::NsFile`; `.workbuddy/probe_ns_fd_stat.c` for the file's own shape,
-`.workbuddy/probe_ns_fd_pin.c` for the pin). **The `mknod` device-node gate is the
+describes (`vfs::ns::NsFile`; `docs/notes/probes/probe_ns_fd_stat.c` for the file's own shape,
+`probe_ns_fd_pin.c` for the pin). **The `mknod` device-node gate is the
 first caller-visible consequence of it, measured** (2026-10-17, `docs/uapi/` §5.1 item 36): Linux's
 `vfs_mknod` asks `capable(CAP_MKNOD)`, which is the *initial* namespace, so a caller that has entered
 a user namespace - uid 0 in it, the whole set read back - still cannot make a device node on a
-filesystem the parent namespace owns (`.workbuddy/probe_mknod_userns.sh`: `touch` in the same
+filesystem the parent namespace owns (`probe_mknod_userns.sh`: `touch` in the same
 directory answers `0` while `mknod c 1 3` answers `EPERM`, and the `dev 0` whiteout is served there
 as it is outside), where this kernel's gate, asking the caller's own namespace, served it (§15.56
 is where that became the initial-namespace question). The
@@ -612,7 +612,7 @@ earlier gates' scoping was not measured this way; this one was.
 **Step 6d, landed: the socket surface, and the third reader of the same table.** The two surfaces
 above read an id a task stores about *itself* (`getuid`) and an id an *inode* stores (`stat`); a
 socket is the third - the ids a *peer* or a *message* carries, which `SO_PEERCRED` and
-`SCM_CREDENTIALS` hand the reader as a `struct ucred`. `.workbuddy/probe-userns8.c` measures the
+`SCM_CREDENTIALS` hand the reader as a `struct ucred`. `docs/notes/probes/probe-userns8.c` measures the
 shape on this host (7.2.9), run as root and unprivileged, with a reader that reads once *before* it
 unshares and again *after*, so capture-time and read-time translation are told apart:
 
@@ -646,7 +646,7 @@ disturbed.
 `setns` move a *live* task into a namespace; `clone(CLONE_NEWUSER)` makes a child that is born
 already inside one of its own - Linux's `create_user_ns` running for the new task. It was the one
 door of this rung Linux serves and this kernel answered `EOPNOTSUPP` to, because a child born in a
-fresh namespace is a different construction from a caller that moves. `.workbuddy/probe-userns9.c`
+fresh namespace is a different construction from a caller that moves. `docs/notes/probes/probe-userns9.c`
 measures the shape on this host (7.2.9), run as root and unprivileged:
 
 | question | Linux's answer |
@@ -656,7 +656,7 @@ measures the shape on this host (7.2.9), run as root and unprivileged:
 | the child's capability set at birth | the **full** set (`capeff=1ff:ffffffff`), the grant applied to the child too |
 | who may write the child's map | the **parent** (in the namespace's parent) or the **child itself**, with the same one-line rule `7 <outer> 1` |
 
-And `.workbuddy/probe-userns10.c` measures what the flag word does to the *other* kinds: a word
+And `docs/notes/probes/probe-userns10.c` measures what the flag word does to the *other* kinds: a word
 carrying `CLONE_NEWUSER` **lifts** the capability gate for the rest of it - `NEWUSER|NEWUTS`,
 `|NEWNS`, `|NEWPID`, `|NEWNET`, `|NEWIPC` and `|NEWCGROUP` all succeed unprivileged, while each of
 those kinds *alone* is `EPERM`. That is why `clone_namespace_verdict`'s gate is two rules: a word
@@ -676,7 +676,7 @@ forked helper whose own sets are emptied first - a child born this way still hol
 The helper exists because every task on this image starts with everything: without a parent that
 holds nothing, "full at birth" is indistinguishable from "full because it inherited everything".
 The drop cannot live in the main process, because a **root** caller that has emptied its sets may
-not write a uid map at all (measured, `.workbuddy/probe-userns13.c` - the child's own write is
+not write a uid map at all (measured, `docs/notes/probes/probe-userns13.c` - the child's own write is
 `EPERM` there while the unprivileged one succeeds), so the grant is pinned with no map write and
 the maps by a caller that still holds what it takes.
 
@@ -690,7 +690,7 @@ namespace is wrong) and every other program is untouched.
 surface's `uid`/`gid` are the *user* namespace's question (Step 6d); the same `struct ucred`'s
 `pid` is the **pid** namespace's, and Linux answers it the same way - `SO_PEERCRED` fills it with
 `pid_vnr(u->peer_pid)` and `SCM_CREDENTIALS` with the sender's number, both in the reader's
-**active** pid namespace. `.workbuddy/probe-ucredpid.c` measures it on this host (7.2.9), run as
+**active** pid namespace. `docs/notes/probes/probe-ucredpid.c` measures it on this host (7.2.9), run as
 root (a pid namespace needs `CAP_SYS_ADMIN`):
 
 | question | Linux's answer |
@@ -724,10 +724,10 @@ code):
 
 | question | Linux's answer |
 |---|---|
-| a peer's `uid`/`gid`, read by a reader in a user namespace mapping the stored id to 7 | **7** - rendered through the *reader's* user namespace (`.workbuddy/probe-nlcred.c`) |
-| the kernel's own zero `uid`/`gid`, read by that same reader | **7** - the zero is the *stored* id and is rendered too (`.workbuddy/probe-nluevent.c`) |
+| a peer's `uid`/`gid`, read by a reader in a user namespace mapping the stored id to 7 | **7** - rendered through the *reader's* user namespace (`docs/notes/probes/probe-nlcred.c`) |
+| the kernel's own zero `uid`/`gid`, read by that same reader | **7** - the zero is the *stored* id and is rendered too (`docs/notes/probes/probe-nluevent.c`) |
 | a peer's `pid`, read by a reader in a *pid* namespace the sender is not in | the sender's number, **not** `0` - the reader's pid namespace does not move it |
-| a sender inside a pid namespace, read by a peer in the same one | the sender's number **there** (`1`) (`.workbuddy/probe-nlpid.c`) |
+| a sender inside a pid namespace, read by a peer in the same one | the sender's number **there** (`1`) (`docs/notes/probes/probe-nlpid.c`) |
 | a socket bound with `nl_pid == 0` by a sender inside a pid namespace | the port id is that same `1` |
 
 The two halves are stored at *send* and rendered at *read*, and only the ids are the reader's to
@@ -795,7 +795,7 @@ of NET's design (one opaque `net_ns: Option<u64>` on `Task` rather than an `Arc`
 `sched` does not name `net` and turn the existing `net -> sched` recall edge into a mutual pair; the
 machine's own network namespace number minted in `vfs::ns`, which both layers may name; a fresh
 namespace's stack holding `lo`, down and unaddressed, and no wire) is unchanged and recorded in
-`.workbuddy/netns/PLAN.md` with its file/line inventory.
+`PLAN.md` with its file/line inventory.
 
 **The rung's second socket family, landed: a unix name is its namespace's, and only the abstract half of it is.**
 The follow-up the gap list named last time ("keying `AF_UNIX` per namespace") came out of a probe
@@ -820,7 +820,7 @@ trap table already carries in another shape ("a recorded measurement is about th
 made it"): **a refused probe is a measurement of the probe, not of the question** - and a probe
 that answered `EPERM` once is exactly the thing nobody re-runs.
 
-`.workbuddy/probe_unix_netns.c` + `probe_unix_netns2.c` (the first leaves for a second namespace
+`probe_unix_netns.c` + `probe_unix_netns2.c` (the first leaves for a second namespace
 and asks; the second keeps a handle on the first one, walks back, and asks from the other side):
 
 ```
@@ -835,12 +835,12 @@ namespace B = ino 4026533227
 ```
 
 The same name binding a second time is the strong half of the first line: two tables, not one table
-with a filter. And `.workbuddy/probe_unix_inner.c` holds the control the sequence above cannot -
+with a filter. And `probe_unix_inner.c` holds the control the sequence above cannot -
 inside the fresh namespace a socket made *there* binds a name and another socket made there connects
 and accepts (`OK`, `OK`, `OK`) - so the refusals are a boundary rather than a family that stopped
 working there.
 
-`.workbuddy/probe_unix_netns3.c` adds the question none of those can answer: **whose** namespace is
+`docs/notes/probes/probe_unix_netns3.c` adds the question none of those can answer: **whose** namespace is
 it, the calling task's or the socket's? They differ exactly when a socket outlives an `unshare`,
 which is the case this rung has already paid for once (the IP stack's handle map):
 
@@ -880,7 +880,7 @@ dead socket - the same errno for the wrong reason, which would have made the cla
 measuring anything.
 
 **And vsock is the item the measurement retired rather than confirmed.**
-`.workbuddy/probe_vsock2.c` asks the same question of the second family:
+`probe_vsock2.c` asks the same question of the second family:
 
 ```
 namespace A: bind(cid=ANY,port=12345) = OK
@@ -938,7 +938,7 @@ the recorded `net -> sched`, and the namespace spelling it shares with the IP re
 The rung's remaining named gap was "a namespace's pid-1 death does not zap the namespace", and the
 step that closes it turns out to be two rules about one task - the number 1 - with a third and a
 fourth rule about *making* a namespace that the same probes turned up and this kernel does **not**
-have yet. All of it measured: `.workbuddy/probe_pid1.c`, `probe_pid1_handler.c`,
+have yet. All of it measured: `docs/notes/probes/probe_pid1.c`, `probe_pid1_handler.c`,
 `probe_pid1_sigsegv.c`, `probe_pid1_alarm.c`, `probe_pid1_fault.c`, `probe_pid1_zap.c`,
 `probe_pid1_nested.c`, `probe_fork_after_init.c`, `probe_pid_ns_again.c`. Two lessons repeat
 already-recorded ones: this host *can* create namespaces (`unshare -Ur`, §6.3's own correction), and
@@ -1132,7 +1132,7 @@ change), and `cargo fmt --check` is red only on the pre-existing `EOPNOTSUPP` no
 that still handed back the machine's slot, and it is the one call whose whole *purpose* is to name a
 process - a program asks `F_GETLK` to learn which process is in its way. Linux's
 `locks_translate_pid` asks `pid_nr_ns(holder, reader's namespace)` for it, and all three answers were
-measured on the host (`.workbuddy/probe_getlk.c`):
+measured on the host (`docs/notes/probes/probe_getlk.c`):
 
 ```
 a task inside the namespace reading the init's lock:  l_pid = 1
@@ -1433,7 +1433,7 @@ answer too now, in "Step 3, landed" below.
 carried - all six answering `0` for every caller, where Linux refuses three of
 them once a sibling exists - is closed, and closing it needed the measurement
 first, because the rule is not the shape a recalled answer gives.
-`.workbuddy/probe_unshare_flags.c` (host 7.2.9, one `fork` per flag, one child per
+`docs/notes/probes/probe_unshare_flags.c` (host 7.2.9, one `fork` per flag, one child per
 case, the sibling case making a live `pthread`) measured:
 
 | `unshare(flag)` | with a live sibling | alone |
@@ -1538,7 +1538,7 @@ working no-op.
 
 **What was reasoned rather than measured, and why that is written down.** This sandbox cannot
 create a PID namespace: `CapEff` is 0, so `unshare(CLONE_NEWPID)` answers `EPERM` for root and
-`unshare --pid --fork` fails the same way (`.workbuddy/probe_pidns.c`, which still measures what
+`unshare --pid --fork` fails the same way (`docs/notes/probes/probe_pidns.c`, which still measures what
 it can - `/proc/<pid>/status` carries `NSpid`, and `/proc/<pid>/ns` lists only the kinds the
 machine actually has). Every semantic above therefore comes from this section's design record
 and Linux's rules, not from an observation here. Two consequences are *named*: the
@@ -1708,7 +1708,7 @@ Linux's `/proc/<pid>/ns/<kind>` is an openable link whose target is a report, an
 and it is the shape a container runtime is built out of: a parent that makes a
 mount namespace, and the processes that join it afterwards.
 
-**Measured first** (`.workbuddy/probe_setns.c`, host 7.2.9), because almost every
+**Measured first** (`docs/notes/probes/probe_setns.c`, host 7.2.9), because almost every
 claim here is about Linux's answer rather than this kernel's:
 
 | question | the host's answer |
@@ -1872,7 +1872,7 @@ The file a crash reporter reads to find a program's base address: every mapping 
 
 What that extension also uncovered is a defect this note has to name rather than fix in place: extending the same block to a **private file mapping** made the pin red on a pre-existing claim, and a dump showed the same `rw-s` range printed **twice** — an unnamed, inode-`0` line above the named one — so `line_at` (first match) read the line with no object behind it. Both lines are `rw-s`, and `mapping_lines` renders a recorded eager range `rw-p`, so the second line is not an eager range; the VMA table is a `BTreeMap` keyed by start and cannot hold two entries for one range, so the duplicate's origin is not yet established. A dedupe attempt (skip an eager range any VMA overlaps) did not clear it and was reverted; the duplicate's own claim was therefore dropped from this pin rather than left red. **Next instrument**: dump the snapshot (`facts.vmas.iter()` and `facts.eager`) beside the parsed file for the run that fails, and compare start/end/permissions of the two lines — the pin's own address-dependent flakiness (it failed in 2 of 5 runs with the extra mappings present) says the pair is produced by a mapping this pin creates, whose range then collides with a stale record.
 
-**The permission column is the grant, not the bit this kernel records "present" in** (fixed 2026-10-18). The fourth character was always the `MAP_SHARED` bit; the first three were read straight off the VMA's `prot`, and that field does not mean what Linux's `VM_READ`/`VM_WRITE`/`VM_EXEC` mean here: `mmap` and `mprotect` record `READ` for *any* present range and add `USER` only when the caller asked for a non-empty protection (`syscall::linux::proc`'s two conversions), and `USER` is the bit that makes a page reachable from ring 3 — it is the first thing `Vma::permits` asks. So a `PROT_NONE` reservation and every guard page musl maps reported `r--p`, a word a reader branches on: `pmap`, and a crash reporter deciding whether a range is readable, would try to read a range whose every access faults. Measured on a current host first (`.workbuddy/probe_maps_prot.c`, Linux 7.2.11): a two-page `PROT_NONE` reservation prints `7f9132fd1000-7f9132fd3000 ---p 00000000 00:00 0`, a read-only one `r--p`, and a `PROT_NONE` span whose middle was `mprotect`ed to `rw-p` splits into `---p` / `rw-p` / `---p` — the shape the same file reported as `r--p` / `rw-p` / `r--p` here. The fix is one function at the one place both readers take their permissions from (`procfs::granted`: the four permission bits when `USER` is set, and nothing when it is not), so the host unit test `a_permission_column_is_the_grant_and_not_the_present_bit` pins the rule and `t-maps` pins the line (`a PROT_NONE reservation is reported with no permission at all`). It is also what `smaps`' field block needed: its header *is* this line, and its `VmFlags` words are these bits.
+**The permission column is the grant, not the bit this kernel records "present" in** (fixed 2026-10-18). The fourth character was always the `MAP_SHARED` bit; the first three were read straight off the VMA's `prot`, and that field does not mean what Linux's `VM_READ`/`VM_WRITE`/`VM_EXEC` mean here: `mmap` and `mprotect` record `READ` for *any* present range and add `USER` only when the caller asked for a non-empty protection (`syscall::linux::proc`'s two conversions), and `USER` is the bit that makes a page reachable from ring 3 — it is the first thing `Vma::permits` asks. So a `PROT_NONE` reservation and every guard page musl maps reported `r--p`, a word a reader branches on: `pmap`, and a crash reporter deciding whether a range is readable, would try to read a range whose every access faults. Measured on a current host first (`probe_maps_prot.c`, Linux 7.2.11): a two-page `PROT_NONE` reservation prints `7f9132fd1000-7f9132fd3000 ---p 00000000 00:00 0`, a read-only one `r--p`, and a `PROT_NONE` span whose middle was `mprotect`ed to `rw-p` splits into `---p` / `rw-p` / `---p` — the shape the same file reported as `r--p` / `rw-p` / `r--p` here. The fix is one function at the one place both readers take their permissions from (`procfs::granted`: the four permission bits when `USER` is set, and nothing when it is not), so the host unit test `a_permission_column_is_the_grant_and_not_the_present_bit` pins the rule and `t-maps` pins the line (`a PROT_NONE reservation is reported with no permission at all`). It is also what `smaps`' field block needed: its header *is* this line, and its `VmFlags` words are these bits.
 
 
 ### 6.7 A group's threads outlive their leader, so the slot that owns their address space outlives the exit code — **LANDED**
@@ -1957,7 +1957,7 @@ first; this is the family it was waiting for. All three doors are one design - a
 descriptor that opens, a wait that consumes it, and a signal that names it - and a
 descriptor nothing can wait on would be half a door.
 
-**Measured whole on a current host first** (Linux 7.2.11; `.workbuddy/probe_pidfd.c`,
+**Measured whole on a current host first** (Linux 7.2.11; `probe_pidfd.c`,
 `probe_pidfd2.c`, `probe_pidfd3.c`, `probe_pidfd5.c`, `probe_pidfd6.c`,
 `probe_pidfd7.c`, `probe_waitid_pidfd_zombie.c`, `probe_flags.c`,
 `probe_selfsig2.c`):
@@ -1998,7 +1998,7 @@ descriptor nothing can wait on would be half a door.
   `F_SETFL`) answers `EAGAIN` when a live child has nothing, while an explicit
   `WNOHANG` still wins with the cleared zero record. A zombie is reported normally.
 * **event classes.** A dead child under `WSTOPPED`/`WCONTINUED` alone is `ECHILD`,
-  not "nothing yet" - for `P_PID` as well as `P_PIDFD` (`.workbuddy/probe_waitid_classes.c`).
+  not "nothing yet" - for `P_PID` as well as `P_PIDFD` (`docs/notes/probes/probe_waitid_classes.c`).
 
 **The landing** gives the descriptor a generation as well as a slot.
 `Table::generations` starts at 1 for every slot and `next_generation` at 2, so the
@@ -2073,7 +2073,7 @@ not a snapshot of the descriptor's flags and position: two fetches of the same
 target read through one offset, and closing one leaves the other.
 
 **Measured on a current host first** (Linux 7.2.11,
-`.workbuddy/probe_pidfd_getfd{,2}.c`), because the refusal order is not the
+`probe_pidfd_getfd.c/probe_pidfd_getfd2.c`), because the refusal order is not the
 order the arguments are written in:
 
 * flags → pidfd descriptor → task → authority → target fd. A non-zero flag word
@@ -2158,7 +2158,7 @@ would otherwise have to `pidfd_open` a number it was handed and hope nothing
 was scheduled in between.
 
 **Measured on a current host first** (Linux 7.2.11,
-`.workbuddy/probe_clone3{,b,c,d,e,f,g,h,i}.c`), and every rule below is a call,
+`probe_clone3.c/probe_clone3b.c/probe_clone3c.c/probe_clone3d.c/probe_clone3e.c/probe_clone3f.c/probe_clone3g.c/probe_clone3h.c/probe_clone3i.c`), and every rule below is a call,
 not a reading of the man page:
 
 * **the size decides everything else.** Below `CLONE_ARGS_SIZE_VER0` (64) is
@@ -2278,8 +2278,8 @@ makes `S_ISCHR` a question a device probe must not answer yes to. This kernel
 reported the first five as `S_IFCHR` and named them `anon:[<ino>]` in
 `/proc/<pid>/fd`, because only `pidfd` had a `fd_name` of its own.
 
-**Measured on a current host first** (`.workbuddy/probe_anon_fd_stat.c`,
-`.workbuddy/probe_anon_read0.c`, `.workbuddy/probe_inotify0{,b}.c`, Linux
+**Measured on a current host first** (`docs/notes/probes/probe_anon_fd_stat.c`,
+`docs/notes/probes/probe_anon_read0.c`, `probe_inotify0.c/probe_inotify0b.c`, Linux
 7.2.11): every row is type 0; the permission word is `0600` for the five and
 `0700` for the pidfd; the links are `anon_inode:[eventfd]`, `[timerfd]`,
 `[signalfd]`, `[eventpoll]`, `anon_inode:inotify` (the one without brackets) and
@@ -2320,12 +2320,12 @@ The queue half is here now: `mq_open`, `mq_unlink`, `mq_timedsend`,
 itself is still refused, and its reason has shrunk to SysV.
 
 **Measured whole on a current host first** (Linux 7.2.11,
-`.workbuddy/probe_mqueue{,2}.c`), because almost every rule is a choice between
+`docs/notes/probes/probe_mqueue.c, docs/notes/probes/probe_mqueue2.c`), because almost every rule is a choice between
 two plausible answers:
 
 * **the name is bare.** Both libcs strip the leading `/` the caller writes and
   reject a name without one, so the *kernel* receives `name`, not `/name` - and
-  the raw probe (`.workbuddy/probe_mqueue_names.c`) measured the kernel's own
+  the raw probe (`docs/notes/probes/probe_mqueue_names.c`) measured the kernel's own
   rule: 255 bytes fits and 256 is `ENAMETOOLONG`, **any** slash is `EACCES`, and
   the empty name is `ENOENT`. The first draft of this landing implemented the
   libc's rule instead and every `mq_open` on the image answered `EINVAL`, which
@@ -2401,14 +2401,14 @@ the fault path already asks for - and not `vfs`: nothing opens it by path,
 `/proc/<pid>/maps`) both speak `MappedObject`. The id is Linux's arithmetic,
 factored into `mm::ipc_id` because the other two families will use it verbatim:
 `id = slot + generation * 32768`. Measured on a current host
-(`.workbuddy/probe_shm_ids.c`): a fresh boot's first segment is `0` with
+(`docs/notes/probes/probe_shm_ids.c`): a fresh boot's first segment is `0` with
 `shm_perm.seq` 0, and after that slot has been removed and made again the number
 is `32768` with `seq` 1 - so the generation belongs to the *slot*, not to the
 namespace, which is what makes a retained number answer `EINVAL` instead of
 naming a stranger.
 
 **Measured whole on a current host first** (Linux 7.2.11,
-`.workbuddy/probe_sysv_shm.c`, `probe_shm_perm.c`, `probe_shm_ids.c`,
+`docs/notes/probes/probe_sysv_shm.c`, `probe_shm_perm.c`, `probe_shm_ids.c`,
 `probe_shm_rmid.c`, `probe_shm_order.c`), because almost every rule is a choice
 between two plausible answers:
 
@@ -2442,7 +2442,7 @@ between two plausible answers:
   leaves the creator alone; the mode update preserves the bits above the triads;
 * **`SHM_LOCK`** sets a mode bit read back as `02600`, clears on `SHM_UNLOCK`,
   and on this host asks no capability at all - an unprivileged caller locks a
-  segment it does not own (`.workbuddy/probe_shm_lock.c`, both as uid 1000 and as
+  segment it does not own (`probe_shm_lock.c`, both as uid 1000 and as
   root). The bit's value is the measurement's (`0o2000`), not an older header's;
 * **the table-wide reports**: `IPC_INFO`/`SHM_INFO` return the highest slot index
   (the number `ipcs` walks), `SHM_STAT(index)` answers the segment's id and
@@ -2503,7 +2503,7 @@ It sits beside `futex` for the same reason that module does. The number a set is
 known by is the segment table's arithmetic reused verbatim (`mm::ipc_id`).
 
 **Measured whole on a current host first** (Linux 7.2.11,
-`.workbuddy/probe_sysv_sem.c`, `probe_sem2.c`, `probe_sem3.c`,
+`docs/notes/probes/probe_sysv_sem.c`, `probe_sem2.c`, `probe_sem3.c`,
 `probe_sem_unshare.c`, `probe_ipc_order.c`), because almost every rule is a
 choice between two plausible answers:
 
@@ -2554,7 +2554,7 @@ draft used the asm-generic offsets on both machines and its own probe printed
 `nsems=1792746339` (a `ctime` read as a count) while the kernel wrote sixteen
 bytes past the caller's record. The offsets are now `abi`'s, per port, next to
 `STAT_BYTES`' precedent, with the measurement beside them
-(`.workbuddy/probe_sem_stat.c`).
+(`docs/notes/probes/probe_sem_stat.c`).
 
 **What this kernel chose, and named**: `SEMMNI` 4096, `SEMMSL` 1024, `SEMMNS`
 65536 semaphores, `SEMOPM` 500, `SEMVMX`/`SEMAEM` 32767 - all reported through
@@ -2607,7 +2607,7 @@ gate's own says are unchanged because the two were wrong together.
 The fourth door on the IPC namespace's contents: `msgget` (68/186), `msgsnd`
 (69/189), `msgrcv` (70/188) and `msgctl` (71/187) fell through the dispatch to
 `ENOSYS`. Measured on a current host first (Linux 7.2.11,
-`.workbuddy/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`, plus two one-off
+`docs/notes/probes/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`, plus two one-off
 probes under `/tmp` recorded here for the `MSG_INFO`/`IPC_INFO` fields and
 `MSG_COPY` without `IPC_NOWAIT`), as root and unprivileged.
 
@@ -2668,7 +2668,7 @@ run, both about `msgrcv`'s arguments rather than about its queue:
 
 * the size word is gated by its **sign**, not by a cap: `do_msgrcv` opens with
   `(long) msgsz < 0` → `EINVAL`, so `LONG_MAX` is accepted and `LONG_MAX + 1`
-  is refused with the message still queued (`.workbuddy/probe_msgrcv_bound2.c`:
+  is refused with the message still queued (`probe_msgrcv_bound2.c`:
   `9223372036854775807` returns the 5-byte message, `9223372036854775808` is
   `EINVAL` and `qnum` stays 1). The handler validated `8 + msgsz` instead,
   which **wraps** for a sign-bit-set `size_t`: a 7-byte range then passes
@@ -2679,7 +2679,7 @@ run, both about `msgrcv`'s arguments rather than about its queue:
   which is what Linux copies;
 * a destination the kernel cannot write is `EFAULT` **after** the message has
   been unlinked, so the failed call loses it (measured: `qnum` 1 → 0 across a
-  `msgrcv` to the NULL page, `.workbuddy/probe_msgrcv_huge.c`). The first draft
+  `msgrcv` to the NULL page, `probe_msgrcv_huge.c`). The first draft
   validated the destination before taking the message and so left it queued —
   the kinder answer, and the wrong one: a caller that retries after `EFAULT`
   re-reads the same message here where Linux hands it the next one, so the
@@ -2716,7 +2716,7 @@ for the semaphore family's `semusz`/`semaem`).
   correction, and it cost two wrong notes:** a first round of probes read
   `shmctl` as having the split *reversed* (`SHM_STAT` answering a mode-`0000`
   segment while `SHM_STAT_ANY` refused it) and recorded that as a reproducible
-  oddity. A decisive re-probe (`.workbuddy/probe_stat_decisive.c`, which
+  oddity. A decisive re-probe (`probe_stat_decisive.c`, which
   `unshare(CLONE_NEWIPC)`s first so the caller's *own* user namespace owns the
   IPC namespace) served all three spellings on a mode-`0000` segment, and named
   the mechanism: every answer in that family is `ipcperms`'s, and `ipcperms`
@@ -2727,15 +2727,15 @@ for the semaphore family's `semusz`/`semaem`).
   this kernel implements, measured where the capability cannot colour it;
 * **the `MSG_STAT` argument form is not settled.** Two probes on the same host
   disagree: a generation-nonzero queue whose slot was handed to `MSG_STAT`
-  answered `EINVAL` (`.workbuddy/probe_stat_gen.c`) and, in a second run of the
-  same shape, the full id (`.workbuddy/probe_stat_key.c`). Neither explains the
+  answered `EINVAL` (`docs/notes/probes/probe_stat_gen.c`) and, in a second run of the
+  same shape, the full id (`probe_stat_key.c`). Neither explains the
   other, so this kernel keeps the reading `ipcid_to_idx` (a slot *or* a full id
   is accepted, the number is reduced modulo the stride) and the pin asks only
   what both readings agree on; a claim that a slot is `EINVAL` would have been
   a guess dressed as a measurement, which is the shape §13.15 warns about;
 * `MSG_COPY`'s index shapes are measured now and the pin holds them: past the
   end, **negative** (`-1`) and `INT_MAX` all answer `ENOMSG` and none of them
-  takes a message (`.workbuddy/probe_stat_any.c`);
+  takes a message (`probe_stat_any.c`);
 * `IPC_SET` stores whatever uid/gid the record names; Linux maps the id
   through the caller's user namespace first and answers `EINVAL` for one it
   does not cover (`make_kuid`'s validity check — measured on a host whose own
@@ -2770,7 +2770,7 @@ each of its four contents landed (§6.12–§6.15). This is the object: one numb
 per namespace, minted from the identity pool every kind shares, and the four
 tables keyed by it.
 
-Measured on a current host first (Linux 7.2.11, `.workbuddy/probe_ipcns.c`, run
+Measured on a current host first (Linux 7.2.11, `docs/notes/probes/probe_ipcns.c`, run
 as root **inside a user namespace** — this host's own capabilities do not reach
 `CAP_SYS_ADMIN`, and `unshare(CLONE_NEWIPC)` outside one is `EPERM`, which is
 the first thing the probe pins):
@@ -2859,7 +2859,7 @@ themselves still alive.
   detaches holds its frames until that address space goes, which is Linux's
   answer too;
 * **`clone(CLONE_NEWIPC)` is served** (same day, the increment after this
-  landing): measured first (`.workbuddy/probe_clone_ipc.c`, as root inside a
+  landing): measured first (`docs/notes/probes/probe_clone_ipc.c`, as root inside a
   user namespace) — the **child** moves into the fresh namespace and the
   **parent keeps its own**, which is what the pair below the door looks like:
   the parent's key still resolves to the parent's queue while the child finds it
@@ -2880,7 +2880,7 @@ themselves still alive.
 stored whatever `uid`/`gid` its record carried, where Linux maps each through
 the **caller's** user namespace and refuses an uncovered one with `EINVAL`
 (`ipc_update_perm`'s `make_kuid`/`make_kgid` check). Measured with a one-id map
-(`.workbuddy/probe_ipc_set_map.c`, as root inside a user namespace): `uid=0`/
+(`docs/notes/probes/probe_ipc_set_map.c`, as root inside a user namespace): `uid=0`/
 `gid=0` is accepted, `uid=1`, `uid=9` and `uid=65534` are `EINVAL`, **both** ids
 are asked, and all three doors answer the same. The check sits after the owner
 and `CAP_SYS_RESOURCE` questions - Linux's own order - which this host could not
@@ -2926,7 +2926,7 @@ sub-operation names an anonymous mapping, so `/proc/<pid>/maps` prints
 `name` field it writes is one `Vma` already carried for the loader and for
 `[heap]`.
 
-Measured on a current host first (`.workbuddy/probe_vma_name.c`,
+Measured on a current host first (`docs/notes/probes/probe_vma_name.c`,
 `probe_vma_name2.c`), every claim then re-run against a real kernel:
 
 * naming a **sub-range splits** the mapping at its ends, exactly as `mprotect`
@@ -2989,7 +2989,7 @@ The option was another `prctl` catch-all refusal, and what it buys is a shell's
 whole job: a grandchild whose own parent died is reparented to the nearest
 ancestor that asked for it instead of to init, so the shell can reap it and see
 its status. Measured on a current host first
-(`.workbuddy/probe_subreaper.c`), then re-run against a real kernel:
+(`docs/notes/probes/probe_subreaper.c`), then re-run against a real kernel:
 
 * the setter takes **any `int`** and stores a boolean - `7` reads back as `1` -
   and `PR_GET_CHILD_SUBREAPER` writes that `int` through its pointer (`EFAULT`
@@ -3041,7 +3041,7 @@ did not exist, and a *divergence* the day a program needed the door. So the flag
 is modelled for that door, and named as such rather than presented as a
 privilege-escalation guard it is not yet.
 
-Measured on a current host first (`.workbuddy/probe_nnp.c`):
+Measured on a current host first (`docs/notes/probes/probe_nnp.c`):
 
 * the setter takes **exactly `(1, 0, 0, 0)`**: `2`, a non-zero third/fourth/fifth
   argument and a clearing `0` are all `EINVAL`, so the flag is **one-way**;
@@ -3078,7 +3078,7 @@ lives, which is the address a joiner sleeps on. The state existed - the thread
 path had recorded it since `CLONE_CHILD_CLEARTID` was served - and the option
 reports it.
 
-Measured on a current host first (`.workbuddy/probe_tidaddr.c`): a `clone` child
+Measured on a current host first (`docs/notes/probes/probe_tidaddr.c`): a `clone` child
 with `CLONE_CHILD_CLEARTID` reads back **exactly** the address its creator passed
 as `child_tid`; a pointer that cannot be written is `EFAULT`; arguments past the
 second are ignored. A plain process's value is **not** claimed - a libc may set
@@ -3120,7 +3120,7 @@ reason. Writing the reasons down is the deliverable: each is the shape a later
 session would "fix" into a success that does nothing.
 
 **`PR_SET_TIMERSLACK` / `PR_GET_TIMERSLACK` (29/30)** — measured on a current
-host (`.workbuddy/probe_misc_prctl.c`): the getter answers the default
+host (`probe_misc_prctl.c`): the getter answers the default
 **50000** ns, the setter stores a value and the getter reads it back, and
 `SET(0)` **resets to the default** rather than to zero. The value is real state
 with a real reader (a timer may fire up to `slack` late), and that reader is what
@@ -3479,8 +3479,8 @@ struct — the `cgroup` word of `struct clone_args`.
 
 **Measured on a current host before anything was built** (`/sys/fs/cgroup`, Linux
 7.2.11, root inside the machine's own hierarchy, probes
-`.workbuddy/probe_clone3_cgroup{1,2,3,4,5}.c`, `.workbuddy/probe_clone3_order.c`,
-`.workbuddy/probe_cgroup_cap.c`):
+`probe_clone3_cgroup1.c/probe_clone3_cgroup2.c/probe_clone3_cgroup3.c/probe_clone3_cgroup4.c/probe_clone3_cgroup5.c`, `docs/notes/probes/probe_clone3_order.c`,
+`probe_cgroup_cap.c`):
 
 * **the child and its own fork** read the target's path in
   `/proc/<pid>/cgroup` (`0::/mposprobe`, `0::/mposprobe/a`), and the caller's own
@@ -3584,7 +3584,7 @@ killed, waited for, or found in `/proc` by it. Measured in the gate before the
 fix: a child whose own `getpid()` was `2` was announced by its parent's `fork`
 as `9`, and `waitpid(2)` answered `9` for it.
 
-**Measured on a current host first** (`.workbuddy/probe_pid_numbers.c`, Linux
+**Measured on a current host first** (`docs/notes/probes/probe_pid_numbers.c`, Linux
 7.2.11, the probe standing as pid 1 of a fresh pid namespace, so every number is
 small enough to read):
 
@@ -3651,7 +3651,7 @@ to the same question (§6.10's "probed and deferred", this section's "served")
 differ in what was measured, not in what the host said.
 
 **Measured first, on the host** (Linux 7.2.11, uid 1000 with an empty effective
-capability set; `.workbuddy/probe_process_madvise.c`, then `probe3.c` through
+capability set; `docs/notes/probes/probe_process_madvise.c`, then `probe3.c` through
 `probe8.c`, every probe printing `rc`/`errno` per case):
 
 * **The answer is a byte count.** One 4096-byte iovec answers `4096`; a 2000-byte
@@ -3789,7 +3789,7 @@ exists for exactly that gap. It was the futex family's last `ENOSYS` that a
 real thread runtime reaches for (`docs/uapi/01-syscall-table.md`).
 
 **Measured first**, on a Linux 7.2.11 host, before any kernel code:
-`build/scratch/futex-waitv/probe_waitv.c`, `probe_flags.c` and
+`probe_waitv.c`, `probe_flags.c` and
 `probe_shared.c` (all three kept in the tree's scratch dir). The probe's first
 shape put `FUTEX_PRIVATE_FLAG` in the call's own `flags` word and every
 positive case answered `EINVAL`; a ctypes script and `strace` showed the
@@ -3869,7 +3869,7 @@ stacks keep there. Their shape is small, closed, and (unlike a notification
 engine) entirely synchronous, which is what made them a done-in-one-pass item
 rather than a subsystem.
 
-**Measured first** (Linux 7.2.11, `build/scratch/fanokey/`; the probes are
+**Measured first** (Linux 7.2.11, ``; the probes are
 `probe_keyctl*.c`, `probe_keyperm.c`, `probe_keyfork.c`, and the caller was an
 ordinary user, uid 1000, no `CAP_SYS_ADMIN`):
 
@@ -4013,7 +4013,7 @@ ring that only accepts the descriptor turns every later promise into a wrong
 answer. So the shape that had to be measured first is the ring's own ABI - the
 mapping offsets, the SQ/CQ words, and what each opcode puts in `cqe.res`.
 
-**Measured on Linux 7.2.11** (real root: `build/scratch/iouring/probe4.c`,
+**Measured on Linux 7.2.11** (real root: `probe4.c`,
 `probe5.c` - `io_uring_setup` needs no capability here, but the probe was run
 in a hand-built ring, no liburing):
 
@@ -4077,7 +4077,7 @@ on `enter`, `EINTR` from the `GETEVENTS` park (via a one-second `SIGALRM`), and
 the three divergences above on the guest only.
 
 **Counterfactual**: the three dispatch arms removed (`// TEMP-CF` in
-`src/syscall/linux/mod.rs`, backup `build/scratch/mod-io_uring.bak`, restored in
+`src/syscall/linux/mod.rs`, backup `mod-io_uring.bak`, restored in
 the same job): `CF-EXIT=1`, `pass=221 fail=1 (222 built)`, and only
 `t-io-uring` red - it panics at its own `Ring::setup(8)` with
 `a ring of eight entries can be built: -38`, because `io_uring_setup` then
@@ -4100,8 +4100,8 @@ user on this host (`/proc/sys/vm/unprivileged_userfaultfd` is `0`), and `uid 0`
 inside `unshare -Ur` is `EPERM` too, because the call asks `CAP_SYS_ADMIN` in
 the **initial** user namespace. So the shape was measured on Linux 7.2.11 as
 real root: the host kernel booted in QEMU with an initramfs whose `/init` *is*
-the probe (`build/scratch/uffd/probe.c`, `probe3.c`, packed by
-`build/scratch/uffd/mkcpio.py`; the recipe and its one trap - a newc cpio's
+the probe (`probe.c`, `probe3.c`, packed by
+`mkcpio.py`; the recipe and its one trap - a newc cpio's
 magic is the six characters `070701`, not a zero-padded hex field - are in the
 probe's own directory). A faulting task must be a **thread** of the group that
 holds the descriptor: a `fork` gives the child no uffd context without
@@ -4194,7 +4194,7 @@ aarch64) and `futex_wait(2)` (455, the same on both) — one thirty-two-bit
 word, a **bitset** as the wake's mask, and on the wait side an absolute
 deadline plus an explicit `clockid`.
 
-Measured first, on the host (`build/scratch/futex2/probe*.c`, Linux
+Measured first, on the host (`probe*.c`, Linux
 7.2.11), because the argument words are not what the names suggest:
 
 | question | answer |
@@ -4260,7 +4260,7 @@ runs, and the table of deliberate refusals (§12.1 A6) had carried the number as
 `ENOSYS` for exactly why a user-space program cannot do it for itself: the
 kernel is what knows the CPU and what can avoid the interruption.
 
-**Measured as real root** (Linux 7.2.11; `build/scratch/rseq/` — every probe a
+**Measured as real root** (Linux 7.2.11; `` — every probe a
 fresh `musl-gcc -static` task, because a glibc binary's own startup registers a
 33-byte area and every later call in that thread then answers `EINVAL`; the
 `mini`/`probe` binaries that directory already held were stale and were not
@@ -4325,7 +4325,7 @@ Gates: x86_64 `pass=225 fail=0`, aarch64 `pass=224 fail=0`, `mpos-kunit 34 passe
 both, host suite 685.
 
 **The v2 area is served, with its facts answered honestly.** Measured on Linux
-7.2.11 first (`build/scratch/rseq2/probe.c`): lengths 33, 34, 40, 63, 64, 65 and
+7.2.11 first (`probe.c`): lengths 33, 34, 40, 63, 64, 65 and
 96 are accepted on a 64-byte aligned area, each writing `flags = 0x10`
 (Linux's read-only feature bits for the time-slice extension; `0x30` when
 `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` is asked), `node_id = 0`, `slice_ctrl = 0`, and
@@ -4387,8 +4387,8 @@ sequence as an unarmed one, which is precisely the failure a restartable
 sequence cannot detect from user space, because it looks exactly like "the span
 ran unbroken".
 
-**Measured: Linux asks nothing of the alignment.** `build/probe/rq.c` and
-`build/probe/rq2.c` (`musl-gcc -static`) arm a descriptor at offsets 0, 8, 16
+**Measured: Linux asks nothing of the alignment.** `rq.c` and
+`rq2.c` (`musl-gcc -static`) arm a descriptor at offsets 0, 8, 16
 and 24 of a 64-byte aligned buffer, spinning through a span the clock must land
 inside; on Linux 7.3.6 **every offset is rewound to the abort label** (`ABORTED
 7`). The registered *area* does have an alignment rule - `rseq.rs:243` enforces
@@ -4448,7 +4448,7 @@ answered from the kernel, not from the common case.
 machines), and its shape is the whole of `FUTEX_WAITV`'s descriptor pair plus
 two counts: `futex_requeue(waiters /*two struct futex_waitv*/, flags,
 nr_wake, nr_requeue)`. Everything was measured first, on host Linux 7.2.11
-(`build/scratch/futex-req/probe.c`, musl static, so no library had registered
+(`probe.c`, musl static, so no library had registered
 a block of its own):
 
 * `flags` must be 0; a NULL descriptor array, either negative count, a second
@@ -4655,7 +4655,7 @@ Full record: `docs/uapi/` §5.1 item 183.
 ### 6.70 An unlinked descriptor's name lacks " (deleted)" — **a named divergence (2026-11-02)**
 
 Linux appends ` (deleted)` to a name once the path it was opened by is gone, and it does so on both
-doors (`build/scratch/del/del.c`, Linux 7.2.11):
+doors (`del.c`, Linux 7.2.11):
 
 ```
 /proc/self/fd/3 -> /tmp/delprobe.5WhpiH
@@ -4684,7 +4684,7 @@ name column once every name that reached the file is gone, and this kernel could
 `nlink()`'s `0` means "no names" *or* "this filesystem keeps no count". §6.70's prerequisite was the
 missing answer, and this section adds it.
 
-**Measured first** (`build/scratch/del/del.c`, Linux 7.2.11): opening `/tmp/delprobe.XXXXXX`, mapping
+**Measured first** (`del.c`, Linux 7.2.11): opening `/tmp/delprobe.XXXXXX`, mapping
 it shared, then unlinking it gives
 
 ```
@@ -4724,7 +4724,7 @@ descriptor reads as `<path> (deleted)`. Counterfactual: dropping the suffix in `
 exactly that test fail (measured). The guest-side behaviour is a named remainder, with its own
 prerequisite — an ext4 orphan list — recorded as the next item.
 
-Two further facts from the guest probe (`build/scratch/orphan/aa-orphan.start`, on an image built
+Two further facts from the guest probe (`aa-orphan.start`, on an image built
 before this change): reading an unlinked-but-open ext4 file **still answers its bytes** ("hello
 world" after `unlink`), so the missing orphan list does not lose data today; and that kernel printed
 the descriptor as `anon:[12939]`, which is the pre-§6.69 behaviour the label work replaced.
@@ -4735,7 +4735,7 @@ The plan this section ended with was an ext4 orphan list (Linux's answer: keep a
 inode's table entry and its blocks until the last reference goes). Two measurements say that plan
 addresses the wrong thing, and both were made before anything was written.
 
-**1. The bytes survive today, even after the space is reused.** `build/scratch/orph2/orph.c` writes
+**1. The bytes survive today, even after the space is reused.** `orph.c` writes
 256 KiB with a known pattern, `unlink`s the file while keeping the descriptor open, then creates 64
 fillers of the same size to force block reuse, and reads the descriptor back. On this kernel (built
 from `5a8fb24`, run in the guest as `/t-orph` through a `musl-gcc -static` binary) and on the host's
@@ -4834,7 +4834,7 @@ code=PageFaultErrorCode(USER_MODE) rip=0x7e276355cc53`, `PFDIAG page=0x0 NOT MAP
 something a person or a log reader can act on: the number is reused the moment the task dies, and a
 boot's slot 10 was `/sbin/udevd` in one run and `/usr/bin/weston` in the next.
 
-### What Linux files (7.2.11, `build/scratch/segv/`, `dmesg -C` before each run)
+### What Linux files (7.2.11, ``, `dmesg -C` before each run)
 
 Six fault shapes, one line each, quoted from the boot's own dmesg:
 
@@ -4925,7 +4925,7 @@ number its **leader** was born with. This kernel ended nothing: it emptied the o
 list out from under the threads still running on it, which is a page handed to a new owner while
 somebody is still fetching instructions from it.
 
-### The measured crash (`build/scratch/execthr/s.img`, kernel `89e1fa7`)
+### The measured crash (`s.img`, kernel `89e1fa7`)
 
 Probe `s.c` (`musl-gcc -O1 -static -pthread`): the leader forks once, the child starts a sibling that
 fills a private page and reports over the inherited fd 1, and a worker that `execve`s `/bin/sh`. The
@@ -4955,7 +4955,7 @@ allocator and been handed to somebody else. The same shape is what udevd, `openr
 zero (`udevd[10]: segfault at 30 … error 4 in /sbin/udevd`, `at 10 … error 4 in
 /lib/ld-musl-x86_64.so.1`), which is what a recycled-and-zeroed page looks like from the inside.
 
-### Linux's identity rule (7.2.11 / 7.2.14, `build/scratch/execthr/`)
+### Linux's identity rule (7.2.11 / 7.2.14, ``)
 
 - `id.c`: main tid 72987, a **worker** execs → `sh` reports `own pid=72987`, `Tgid 72987`, `Pid
   72987`. The numbers are the leader's.
@@ -5007,8 +5007,8 @@ which is why the counterfactual is quoted against that one.
 
 ### Gates
 
-- x86_64: `verdict pass=254 fail=0` (`build/scratch/gate-execthr-x3.log`), kunit 35.
-- aarch64: `verdict pass=253 fail=0` (`build/scratch/gate-execthr-a1.log`), kunit 35.
+- x86_64: `verdict pass=254 fail=0` (`gate-execthr-x3.log`), kunit 35.
+- aarch64: `verdict pass=253 fail=0` (`gate-execthr-a1.log`), kunit 35.
 - `cargo fmt --all -- --check` clean, `cargo xtask depgraph` within the ratchet, `cargo test -p
   mpos-xtask` 146, host lib 726.
 
@@ -5049,7 +5049,7 @@ symptom it produced was `udevd`'s threads dying inside musl's `mallocng` with `#
 `#PF at 0x30` - a metadata word reading back as zero, because a forked child had overwritten the
 parent's heap.
 
-### The measurement (`build/scratch/frk/pf.c`, `musl-gcc -static`)
+### The measurement (`pf.c`, `musl-gcc -static`)
 
 Creates a four-page file, maps it `PROT_READ|PROT_WRITE, MAP_PRIVATE`, fills it with `'A'`, forks,
 the child overwrites every page with `'C'` and exits, the parent re-reads.
@@ -5057,7 +5057,7 @@ the child overwrites every page with `'C'` and exits, the parent re-reads.
 | | `[0]` | `[8192]` | verdict |
 |---|---|---|---|
 | Linux 7.2.11 (host) | `A` | `A` | `child's writes visible to the parent: no (correct)` |
-| this kernel, `4930158`..`fa7e5cd` (`build/scratch/frk/f.img`) | `C` | `C` | `child's writes visible to the parent: YES (BROKEN)` |
+| this kernel, `4930158`..`fa7e5cd` (`f.img`) | `C` | `C` | `child's writes visible to the parent: YES (BROKEN)` |
 
 Same binary, opposite answer. The guest boot's `/root/frk.txt` carries `rc=1`.
 
@@ -5085,7 +5085,7 @@ is red and everything else stays green (recorded with the run below).
 ### A claim corrected while writing it
 
 The same file's older "past the end of the file" claim asserted a page **wholly** past EOF reads
-zero. Measured on Linux 7.2.11 (`build/scratch/frk/tail.c`): a read of a page wholly beyond EOF kills
+zero. Measured on Linux 7.2.11 (`tail.c`): a read of a page wholly beyond EOF kills
 the reader with `SIGBUS` (`Bus error`), while a byte inside the file's last partial page past its
 data reads zero. The claim now grows the file into the page and asserts the second shape, because
 that is what Linux answers - the `SIGBUS` shape belongs to a fault the machine has to raise, which is
@@ -5097,7 +5097,7 @@ weston was recorded parked after `caught signal 15` (`park 1 block_until_on`, §
 question about any such stall is whether the signal path can end a park at all. It can, and the
 shape is a claim now.
 
-### Linux 7.2.11 (`build/scratch/sigpark/{e,p}.c`, `musl-gcc -static`)
+### Linux 7.2.11 (`e.c/p.c`, `musl-gcc -static`)
 
 A child parks, the parent sends `SIGTERM` 300 ms later, and the child prints its call's answer:
 
@@ -5109,7 +5109,7 @@ CHILD read -> -1 errno=4 (Interrupted system call) handler_ran=1           (2 ru
 So an interruptible wait answers `-1`/`EINTR` and the handler has run by the time it returns - for
 the `epoll_wait(2)` of an empty set with `-1` and for a `read(2)` of a pipe nobody writes.
 
-### This machine (`build/scratch/wsig/`, one boot)
+### This machine (``, one boot)
 
 The same `epoll_wait` probe on the guest prints the identical line, `rc=0`. The same boot also ran
 weston and `kill -TERM`ed it 20 s in: weston was **gone** (`alive after TERM: no`, `state=Z`), so
@@ -5147,7 +5147,7 @@ FAILED
 ```
 
 That run was taken on a counterfactual kernel booted with the pin staged into the image
-(`build/scratch/sigpark/cf2.img`, `/root/sigpark.txt`): the pipe door keeps its `EINTR` because the
+(`cf2.img`, `/root/sigpark.txt`): the pipe door keeps its `EINTR` because the
 counterfactual touched only the epoll arm, which is exactly the discrimination wanted. A coarser counterfactual - removing
 the interruption check from `block_until_nanos` entirely - makes *lane 0 of the sweep hang* (its
 serial's last line is `=== RUN t-signal-park`, the lane dies of its 900 s bound): the interruption is
@@ -5173,7 +5173,7 @@ is still the one a full boot gives.
 ### §6.77 a fatal signal ends only the thread that took it, not the group
 
 The compositor's stalls (§7.4h) left a worker thread parked on a futex after the main thread was gone.
-A minimal probe (`build/scratch/fx/p.c`, host build with glibc, guest with `musl-gcc -static -pthread`)
+A minimal probe (`p.c`, host build with glibc, guest with `musl-gcc -static -pthread`)
 makes the same shape without any display code: fork a child; the child starts a thread that parks on
 `futex(FUTEX_WAIT)` on a word nobody will ever change, waits 100 ms, then either `exit_group(0)` or
 `sends SIGKILL to its own group`; the parent waits up to 4 s and reports.
@@ -5185,7 +5185,7 @@ mode 0 (exit_group): reaped, status=0
 mode 1 (SIGKILL): reaped, status=0
 ```
 
-This kernel (image `build/scratch/fx/f.img`, kernel `c39bf49`):
+This kernel (image `f.img`, kernel `c39bf49`):
 
 ```
 mode 0 (exit_group): reaped, status=0
@@ -5300,7 +5300,7 @@ fixture parks the leader in `pause(2)`, which would take the signal inside a wai
 path.
 
 Counterfactual, measured with the fix's call sites reverted to bare `exit`s on the shipped
-`take_fatal_signal`-ends-the-group code, one test booted alone (`build/probe/oneshot/serial.log`):
+`take_fatal_signal`-ends-the-group code, one test booted alone (`serial.log`):
 
 ```
 === RUN t-kill-ends-group
@@ -5321,7 +5321,7 @@ change: x86_64 `pass=255 fail=0 (255 built)`, aarch64 `pass=254 fail=0 (254 buil
 **A trap that cost an hour, recorded so the next session does not pay it again.** The UEFI loader
 carries the kernel *inside its own image* (`boot/src/lib.rs:176`,
 `PACKED_KERNEL = include_bytes!(concat!(env!("OUT_DIR"), "/kernel.deflate"))`). Rebuilding
-`-p mpos` alone changes nothing a boot can see: `.workbuddy/one-test-boot.sh` copies
+`-p mpos` alone changes nothing a boot can see: `one-test-boot.sh` copies
 `target/x86_64-unknown-uefi/release/mpos-boot.efi`, which still holds the previous kernel. Two
 "counterfactual" boots at 23:48 and 23:55 reported the pin green because they were running the 23:09
 loader; the reading was of the *fixed* kernel both times. Every hand-verification of a kernel change
@@ -5441,7 +5441,7 @@ The audit that produced §6.77b and §6.77c left one naming on its risk list: th
 `SECCOMP_RET_KILL_THREAD`. Its own comment argued they were the same call. They are not, and the
 difference is the whole content of the two words: one is a thread's death, the other a process's.
 
-**Measured on Linux first** (`build/scratch/sckill/p.c`, gcc -O1 -pthread). The probe forks per mode;
+**Measured on Linux first** (`p.c`, gcc -O1 -pthread). The probe forks per mode;
 the child parks a `pthread_create`d worker in `futex(word, FUTEX_WAIT|FUTEX_PRIVATE_FLAG, 2)` on a
 `MAP_SHARED|MAP_ANONYMOUS` word, sleeps 200 ms, installs a filter answering the mode's action for
 `SYS_getpid`, then makes that call. The parent polls `waitpid(WNOHANG)` for 6 s:
@@ -5530,8 +5530,8 @@ process whose leader has exited and whose worker still lives - answered `ESRCH`,
 after it had no bound. So the pin was not measuring the seccomp gate at all; it was measuring what a
 pid number means.
 
-**Measured on Linux first** (`.workbuddy/probe_kill_leaderless.c`, Linux 7.2.11, merged from the
-four scratch probes `build/scratch/zombiekill/p{,2,3,4,6,7,8}.c`; a `static` flag is *not* shared
+**Measured on Linux first** (`docs/notes/probes/probe_kill_leaderless.c`, Linux 7.2.11, merged from the
+four scratch probes `p.c/p2.c/p3.c/p4.c/p6.c/p7.c/p8.c`; a `static` flag is *not* shared
 across `fork`, so the worker's handler result is published through a `MAP_SHARED` page - that detail
 cost the first probe its reading, `p5.c`):
 
@@ -5567,7 +5567,7 @@ Two rules, and they differ:
 **This machine had one answer for both**, and it was the thread's: `kill`, `tkill`, `tgkill` and
 `rt_sigqueueinfo` each resolved a number through `sched::resolve_pid` to a **slot**, and
 `send_signal_info` answers `Sent::NoTask` for an exited task, so every door said `ESRCH`. Measured
-on the guest (`build/scratch/zombiekill/t-zkall.c`, booted with the kernel and loader both rebuilt):
+on the guest (`t-zkall.c`, booted with the kernel and loader both rebuilt):
 
 ```
 kill(leaderless 6, 0)       = -1 errno=3
@@ -5734,7 +5734,7 @@ observed only "nothing was collected in 200 ms", which a busy machine can produc
 *is* running — and equally for one that is still parked, which is why the reds were load-shaped and
 not reproducible.
 
-**The reading, instrumented on the machine** (`build/probe/oneshot/serial.log`):
+**The reading, instrumented on the machine** (`serial.log`):
 
 ```
 mpos-dbg: ptrace detach state="T" gone=false
@@ -5830,13 +5830,13 @@ the shape Linux does not have, and it is what a later spurious wake plus a clear
 The two probes were written to make that differential visible and **both shapes hold on this machine as
 they do on Linux**, so neither is a pin for it:
 
-* Linux first (`build/scratch/stoptimer/p2.c`, `gcc -O1`): a child asking for 2500 ms of `nanosleep` and
+* Linux first (`p2.c`, `gcc -O1`): a child asking for 2500 ms of `nanosleep` and
   `SIGSTOP`ped 150 ms in is `T` 2600 ms later — a second past the deadline it had already armed — with
   nothing collected, and `SIGCONT` is what gets it running again. The same shape on the machine's own
-  probe (`build/scratch/stoptimer/t-stoptimer.c`, musl static, booted by `.workbuddy/one-test-boot.sh`)
+  probe (`t-stoptimer.c`, musl static, booted by `one-test-boot.sh`)
   reads `reported stopped = 1` / `after four of its own ticks inside the stop: state=T collected=0` /
   `collected after SIGCONT = no`.
-* Linux's interval-timer shape (`build/scratch/stoptimer/p3.c`): `state=T collected=0` after four of the
+* Linux's interval-timer shape (`p3.c`): `state=T collected=0` after four of the
   child's own 200 ms ticks fire inside the stop. The machine answers the same, with the `PARKWAKE` line
   above sitting between the stop and the reading.
 * The claim written for it (`t-signal-park`'s "a stopped process stays stopped while its own timer
@@ -5888,18 +5888,18 @@ flags=0x0` or `0x7d0f00`), is reparented to init when its forker exits, and **ne
 ms=1000 at=…` timestamps rise by ~1.004 s per iteration, so the `nanosleep` itself returns and it is the
 loop around it that never ends. On Linux the same `busybox timeout -s KILL 120 /bin/true` returns in
 3 ms, and on this kernel's **x86_64** arm the same three wrapper shapes answer at once
-(`build/scratch/to-boot.sh`: `=== A exit=0`, `=== B exit=1` — the program's own argv rule — `=== C
+(`to-boot.sh`: `=== A exit=0`, `=== B exit=1` — the program's own argv rule — `=== C
 exit=137`), so the loop is aarch64-only and is not the wrapper's normal path.
 
 **Owed:** the aarch64 `busybox timeout` loop's own mechanism — read what the wrapper does after its child
-dies on that machine (`build/scratch/` probes and the six `build/gate-slots*.log` runs are the record).
+dies on that machine (`` probes and the six `build/gate-slots*.log` runs are the record).
 
 ## §6.81 A machine with no room for another task answers `EAGAIN`, not a panic (LANDED 2026-11-04)
 
 §6.80 left a panic and two candidates, and said the answer the *caller* would have got was a dead
 machine where Linux answers `EAGAIN`. That half needed no further measurement to act on, so it landed
 first and the leak stayed named. Linux's own answer, measured on this host before the fix
-(`build/scratch/forklimit/p.c`, `gcc -O1 -o p p.c`: every child parks on a pipe read, the parent counts
+(`p.c`, `gcc -O1 -o p p.c`: every child parks on a pipe read, the parent counts
 until `fork()` fails, then kills and reaps them all and forks once more):
 
 ```
@@ -5972,7 +5972,7 @@ if retired.len() == RETIRED_CAP { retired.remove(0); }   // in record_retired
 A record is removed otherwise only by `drop_retired(id)` when its slot is handed to a new tenant - so one
 record per slot is the most this machine can ever owe at once, and the slot count is 64. The cap was
 half the table, and the eviction dropped the **oldest** uncollected death. Measured with a forty-line
-probe (`build/scratch/retired/t-retired.c`: forty children `_exit` while the parent sleeps, then one
+probe (`t-retired.c`: forty children `_exit` while the parent sleeps, then one
 `waitpid` each):
 
 ```
@@ -6040,7 +6040,7 @@ gate exercises.
 §6.80 left one question open - *which* `busybox` was in a one-second loop, and why the lane keeps one per
 program - and the answer is: none of the kernel's business. It is `busybox timeout`'s own **watchdog**.
 
-Measured on the first machine with the smallest boot that shows it (`build/scratch/watchdog-init.sh`, one
+Measured on the first machine with the smallest boot that shows it (`watchdog-init.sh`, one
 `busybox timeout -s KILL 5 /bin/true` and three `ls /proc` dumps around it):
 
 ```
@@ -6057,7 +6057,7 @@ TASK 7 cmd=[/bin/busybox timeout -s KILL 5 /bin/true ]
 TASK 1 cmd=[/bin/sh /init ]
 ```
 
-Twelve wrappers in a row (`build/scratch/leak-init.sh`) leave twelve of them, each its own session leader
+Twelve wrappers in a row (`leak-init.sh`) leave twelve of them, each its own session leader
 (`stat` reads `pgrp=pid`, `session=pid`) and each reparented to init, and each gone once its own deadline
 passed. So `timeout` forks a watcher that sleeps until the budget expires and then kills the program's
 group; when the program finishes early - which is the normal case for a test - the watcher still has the
@@ -6160,7 +6160,7 @@ blocked signal between the stop and the `SETREGS`.
 **A second attempt, with the reference running (2026-11-04).** The pin was rewritten from
 `seccomp_stop_reaches_a_tracer` and run on this host first. Measuring the fixture rather than assuming it
 paid twice on the way: `seccomp(SECCOMP_SET_MODE_FILTER)` answers `EACCES` unless the caller has already
-made the `PR_SET_NO_NEW_PRIVS` promise (`build/scratch/nsig/p.c`: `install without nnp: r=-1 errno=13`,
+made the `PR_SET_NO_NEW_PRIVS` promise (`p.c`: `install without nnp: r=-1 errno=13`,
 `nnp: 0`, `install with nnp: r=0 errno=0`), which is what the first attempt's `status 0xc00` had been - the
 child's own `_exit(12)`, not a stop. With the promise made, the host run reached the question:
 
@@ -6237,7 +6237,7 @@ both are lessons in their own right:
    claim that reads it. Judging `getuid`, which neither inherited filter touches, makes the question
    askable at the end of `main`.
 2. **The install needs `PR_SET_NO_NEW_PRIVS`** on a host (and on any guest that is not root): `EACCES`
-   without it, `build/scratch/nsig/p.c`.
+   without it, `p.c`.
 
 Measured on both machines with that shape: the stop arrives (`status 0x7057f: stopped=true event=7`), a
 blocked `SIGUSR1` can be queued to the stopped tracee, `PTRACE_SETREGS` answers **`Ok(0)`**, and the tracee
@@ -6480,7 +6480,7 @@ ok:    and leaves the caller's rusage record untouched
   collected" is `ECHILD`, and the shape that would give it here is: a blocking wait must re-check
   `take_retired_current`/`has_matching_children` inside its own park predicate, not only before it parks.
   **Measured false (2026-11-06).** The blocking second wait does answer `ECHILD` here
-  (`build/scratch/reapwait/p.c` on a current host and the same probe on the machine): `second (WNOHANG)
+  (`p.c` on a current host and the same probe on the machine): `second (WNOHANG)
   waitpid=-1 errno=10`, `second (blocking) waitpid=-1 errno=10`, and `wait4`/`waitid` the same - the
   `is_child` check already refuses the collected number before any park. The parked reading above was a
   *different* defect wearing the same clothes: the wait was on the collected child 7 at a moment when slot 7
@@ -6598,7 +6598,7 @@ mpos` rebuild alone measures the old one, §6.77b):
 | without `leave_ready` + the re-park loop | `ok: a stop outlives a timer ... (answer Some(Ok(0)))` then **`FAIL: and the tracee has not run past it (waitpid 6)`**, `=== t-seccomp exit=1` |
 | with the fix | `ok: and the tracee has not run past it (waitpid 0)`, `ok: the traced timer's tracee then runs to its exit (status 0x0: exited=true)`, `PASS`, `=== t-seccomp exit=0` |
 
-Linux answers the same way (`build/scratch/stoppedsig/t.c`): a stopped task's timer expiring does not release
+Linux answers the same way (`t.c`): a stopped task's timer expiring does not release
 the stop - six samples 100 ms apart all read state `T` and `waitpid` 0, and only `SIGCONT` ends it. The tracee's
 pending `SIGALRM` after the resume is a signal-delivery stop the tracer must answer, which is why the fixture's
 tail continues it while `WSTOPSIG(status) == SIGALRM` rather than assuming one `PTRACE_CONT` reaches the exit.
@@ -6623,7 +6623,7 @@ roadmap had only ever mentioned in passing.
 **The shape.** I hold a number for a child I have already collected. Somebody else's process takes that slot.
 What do `kill` and `/proc/<n>` answer?
 
-Linux, `build/scratch/reapwait/kslot.c` on a current host (7.2.11), `musl-gcc -static`:
+Linux, `kslot.c` on a current host (7.2.11), `musl-gcc -static`:
 
 ```text
 my child 72463 collected
@@ -6659,8 +6659,7 @@ child and the very next `fork` takes its number. Linux's answer to the same ques
 header says so and names this consequence instead of hiding it ("the *init* namespace still numbers by slot,
 so slot reuse there is exactly what `docs/notes/` §7.1 records as an open problem, unmoved by this crate").
 
-**Part of it is already safe, measured - and the measurement found a worse hole beside it.** `build/scratch/
-reapwait/{stranger,slotowner,p}.c` booted as `t-stranger`, `t-slotowner` and `t-reapwait` all read
+**Part of it is already safe, measured - and the measurement found a worse hole beside it.** `stranger.c/slotowner.c/p.c` booted as `t-stranger`, `t-slotowner` and `t-reapwait` all read
 `waitpid(<stale>, WNOHANG) = -1 errno=10 (ECHILD)` on the machine, the same as Linux, because the number
 named a **live** stranger and `handle_wait` asks `crate::sched::is_child(id, me, kind)` (around
 `src/syscall/linux/proc.rs:568`) before it does anything with the slot. `t-waitid`'s *a second wait for a
@@ -6709,7 +6708,7 @@ The cheap half that is worth doing first, and is **not** done here either: the f
 should share one resolver whose contract states what it can and cannot promise, so the next reader does not
 have to rediscover that two of them bypass the namespace map entirely.
 
-**Pinned as a measurement, not as a check.** The probe is `build/scratch/reapwait/kslot.c` and its two
+**Pinned as a measurement, not as a check.** The probe is `kslot.c` and its two
 siblings; they are booted by hand, because a check that asserts Linux's answer would be red on this machine
 every run and the sweep must stay a statement about the kernel (AGENTS.md §5's group rule - a known
 divergence measured is a `diagnostic`, not a check). The claim that *is* pinned is the safe half, already in
@@ -6720,7 +6719,7 @@ divergence measured is a `diagnostic`, not a check). The claim that *is* pinned 
 Found while booting §6.89's instrument for its machine reading. The instrument asked the natural follow-up
 question of a stale number - what does `waitpid` answer - and got the stranger's exit status back.
 
-**Measured, this machine** (`t-kslot`, `build/probe/oneshot/serial.log`, boot `BOOT EXIT=0`):
+**Measured, this machine** (`t-kslot`, `serial.log`, boot `BOOT EXIT=0`):
 
 ```
 === RUN t-kslot
@@ -6740,7 +6739,7 @@ numbers it was measured with. Every one of those probes asked about a **live** s
 enough to refuse a live task that is somebody else's child. The moment the stranger's own victim was a
 **zombie**, a different door answered, and it did so before `is_child` was ever consulted.
 
-**Measured, Linux** (`build/scratch/reapwait/steal.c`, musl-gcc -static -O1, this host's 7.2.11): a helper
+**Measured, Linux** (`steal.c`, musl-gcc -static -O1, this host's 7.2.11): a helper
 forks a child that `_exit`s at once, leaves the record uncollected, and sleeps on a pipe; an unrelated
 process waits for it:
 
@@ -6850,7 +6849,7 @@ its next `fork` is the namespace's init. The init then forks `work`, which has n
 and gives itself a distinctive `RLIMIT_NOFILE` of `123/456` and a nice of 7. Every call below is made by the
 init with the number `2` - a number that names exactly one task, here.
 
-**Measured on Linux first** (`build/scratch/nsnum/p.c`, `q.c`, `r.c`, musl-gcc -static -O1, 7.2.11):
+**Measured on Linux first** (`p.c`, `q.c`, `r.c`, musl-gcc -static -O1, 7.2.11):
 
 ```
 the namespace's init has pid 1
@@ -6928,7 +6927,7 @@ FAILED
 === t-nsnumbers exit=1
 ```
 
-With the fix (`build/probe/oneshot/serial.log`, same tree and same boot recipe) all six are `ok:`, `PASS`,
+With the fix (`serial.log`, same tree and same boot recipe) all six are `ok:`, `PASS`,
 `=== t-nsnumbers exit=0`. `MPOS_ON_HOST=1` reads the same six.
 
 **Two claims deliberately not in the pin.** `sched_getparam`'s *success* cannot be claimed on the host this
@@ -6957,7 +6956,7 @@ worst form: it is not a refusal, it is a success about a different subject.
 The rest of the family was wrong too, and this machine had no way to notice either: it has one CPU, so every
 task's affinity is the same bit and the only visible part of the answer was the byte count.
 
-**Linux, measured** (`build/scratch/aff/q2.c`, `r3.c`, `r4.c`; host kernel 7.2.14, 16 CPUs, `sizeof(long)` 8):
+**Linux, measured** (`q2.c`, `r3.c`, `r4.c`; host kernel 7.2.14, 16 CPUs, `sizeof(long)` 8):
 
 | call | Linux | this kernel, before |
 |---|---|---|
@@ -6986,7 +6985,7 @@ calls in one line is measuring the interaction, not the calls.
 
 **The pin** is `user/tests/src/bin/t-affinity-rules.rs`, 15 claims. On the unfixed kernel nine are red
 (`build/boot-affrules-pin1.log`); with the fix all fifteen are `ok:` and `PASS`
-(`build/probe/oneshot/serial.log`), and `MPOS_ON_HOST=1` reads the same fifteen against real Linux. The two
+(`serial.log`), and `MPOS_ON_HOST=1` reads the same fifteen against real Linux. The two
 authority claims took a second counterfactual, because they are a separate door: with only
 `affinity_may_retarget` removed and the rest of the fix kept, `build/boot-affperm-cf.log` reads
 `FAIL:  a dropped program cannot retarget its root parent (uid 65534)` beside
@@ -7011,7 +7010,7 @@ is gone: filling bytes the caller did not ask about is a write, and Linux does n
 
 **The authority half, and a sentence above that was wrong.** The paragraph that stood here said the setter's
 `CAP_SYS_NICE` check and a getter-side `ptrace_may_access` check were both missing, and that neither could be
-pinned because the payload runs as root. Re-measured (`build/scratch/affperm/s.c`, `t.c`, `u.c`, `v.c`; uid 1000,
+pinned because the payload runs as root. Re-measured (`s.c`, `t.c`, `u.c`, `v.c`; uid 1000,
 empty `CapEff`, 16 CPUs), the rule is narrower and the second half does not exist:
 
 | call | another user's task | the same user's task, anyone's child | own task |
@@ -7049,7 +7048,7 @@ that task read the intruder's value. The doc comment said why it was "not needed
 rule is moot for this single-rooted kernel, which accepts the whole range."* That sentence was inherited, never
 measured, and wrong in three separate ways.
 
-**Linux, measured** (`build/scratch/niceperm/{y,g2,s2,z,ns,w,x2,y2}.c`; musl static, host kernel 7.2.14,
+**Linux, measured** (`y.c/g2.c/s2.c/z.c/ns.c/w.c/x2.c/y2.c`; musl static, host kernel 7.2.14,
 uid 1000, empty `CapEff`, `RLIMIT_NICE` 0/0, every process at nice 19):
 
 | call | Linux | this kernel, before |
@@ -7195,7 +7194,7 @@ a caller that asks for its thread's CPU is told its request was malformed, and h
 The refusal was not a decision recorded anywhere; it was the `if who != SELF && who != CHILDREN`
 guard, and the two-valued world behind it.
 
-**What Linux answers.** Measured on host 7.2.14 (`build/scratch/batch/b.c`, musl-gcc -static -O1
+**What Linux answers.** Measured on host 7.2.14 (`b.c`, musl-gcc -static -O1
 -pthread) - a process with one spinner thread, `ru_utime` in seconds:
 
 ```
@@ -7211,8 +7210,8 @@ answers the *calling task's* own CPU, with no child term. (Linux's own `getrusag
 glibc is served from `current->utime/stime`, which is why the two rows above diverge exactly by what
 the spinner burned.)
 
-**What this kernel answered.** A probe calling all three (`build/scratch/batch/a.c`, run through the
-one-test boot, `build/probe/oneshot/serial.log`):
+**What this kernel answered.** A probe calling all three (`a.c`, run through the
+one-test boot, `serial.log`):
 
 ```
 getrusage(RUSAGE_SELF, &ru)      = 0
@@ -7279,7 +7278,7 @@ report" - but by the time this was measured, `wchan` had already stopped being z
 `park_site`) and CPU had been accounted since `times()` landed. So the sentence was true when it was
 written and had been overtaken twice; the zero was the one part of it that nothing revisited.
 
-**The Linux reading** (`build/scratch/batch/s8.c`, musl static, a spinner thread plus the main
+**The Linux reading** (`s8.c`, musl static, a spinner thread plus the main
 thread, Linux 7.2.14, `sysconf(_SC_CLK_TCK) = 100`):
 
 ```
@@ -7342,7 +7341,7 @@ frame pacing and a program's own back-off all read it to decide how coarse their
 be. Two things were wrong with this kernel's answer, and they were two halves of one subject - what
 the clock family says about itself versus what it delivers.
 
-**What the host answers.** `build/scratch/batch/g.c` (musl static, Linux 7.2.14) walks all the ids a
+**What the host answers.** `g.c` (musl static, Linux 7.2.14) walks all the ids a
 real kernel keeps:
 
 ```
@@ -7354,7 +7353,7 @@ MONOTONIC_RAW     rc=0 res=0.000000001     BOOTTIME_ALARM    rc=0 res=0.00000000
 bad id 12345      rc=-1 errno=22 (EINVAL)
 ```
 
-and the readings match those claims (`build/scratch/batch/k.c`): in 5000 back-to-back reads
+and the readings match those claims (`k.c`): in 5000 back-to-back reads
 `CLOCK_MONOTONIC` moved 5000 times with a smallest step of **20 ns**, `CLOCK_MONOTONIC_COARSE` moved
 **0** times, and `CLOCK_REALTIME_COARSE` once, by a millisecond. The coarse clocks are the tick's own
 reading, and the fine ones are the counter's.
@@ -7375,7 +7374,7 @@ Two more facts came out of the same walk:
   for a malformed argument. One argument, two doors, two verdicts: the same shape §6.95 recorded for
   `RUSAGE_THREAD`.
 - `CLOCK_BOOTTIME_ALARM` (9) was answered as **wall** time while `CLOCK_BOOTTIME` (7) is boot-relative.
-  Measured on the host (`build/scratch/batch/m.c`): `BOOTTIME_ALARM` is `752 ns` from `BOOTTIME`, and
+  Measured on the host (`m.c`): `BOOTTIME_ALARM` is `752 ns` from `BOOTTIME`, and
   `REALTIME_ALARM` `1313 ns` from `REALTIME` - each alarm clock reads like the clock it alarms from,
   and the two bases are ~1.8e18 ns apart, so this was not a rounding difference.
 
@@ -7459,7 +7458,7 @@ whichever of the two is "right" about the number.
 ## §6.98 `/proc/loadavg` printed zeros, and `sysinfo.loads` printed zeros beside it (LANDED 2026-11-07)
 
 **What Linux answers.** A load average is not the runnable count; it is a decayed integral of it, in
-fixed point, resampled once every five seconds. `build/scratch/loadavg/p.c` (musl static, 16 CPUs,
+fixed point, resampled once every five seconds. `p.c` (musl static, 16 CPUs,
 Linux 7.2.14) read both doors on an idle host, then with four spinner threads:
 
 ```
@@ -7541,7 +7540,7 @@ divergence waiting to happen.
 
 **What Linux answers.** The two cputime clocks are not clocks that run with the machine: they report
 CPU time, so they stand still while the task sleeps and cover only what the machine charged to it.
-`build/scratch/cpuclock/p.c` (musl static pthread, Linux 7.2.14) on a process 46.4 ms old:
+`p.c` (musl static pthread, Linux 7.2.14) on a process 46.4 ms old:
 
 ```
 process before: cpu=46409 us   rusage_self=46410 us
@@ -7607,11 +7606,11 @@ thread burns CPU" - any running counter satisfies it, which is exactly why the o
 **The gate found a fixture that had been written against the old answer.** The first two-arm run of
 this change was green on 265 of 266 programs on x86_64 and 264 of 265 on aarch64, both red on the same
 claim: `t-ns-time`'s `FAIL:  CLOCK_PROCESS_CPUTIME_ID is unmoved by 0 s in the child and unmoved here`
-(`build/gate-cpuclock.log`, `build/test-lane-x86_64-1/serial.log`, `build/test-lane-aarch64-0/`). That
+(`build/gate-cpuclock.log`, `build/test-lane-x86_64-1/serial.log`, ``). That
 claim brackets a child's reading between the parent's two readings of **the same scale** -
 `child - after <= offset <= child - before` - which is exact for the four uptime readings and was
 never exact for this one: a CPU clock counts the work of the process that reads it, and Linux
-**starts a forked child's at zero**. Measured for this repair (`build/scratch/forkcpu/f.c`, musl
+**starts a forked child's at zero**. Measured for this repair (`f.c`, musl
 static, Linux 7.2.14):
 
 ```
@@ -7637,7 +7636,7 @@ reading moves in tick steps, the advertised resolution has to be the tick.
 
 **What Linux answers.** `/proc/stat` is the first file a monitor reads, and every field in it is a
 *counter*: two readings subtracted are a rate, one reading is "since boot". Measured on the host
-(`build/scratch/stat/s.c`, musl static pthread, Linux 7.2.14):
+(`s.c`, musl static pthread, Linux 7.2.14):
 
 ```
 cpu  2372652 1659219 418642 84996969 90527 127699 64261 0 10254 12726   (ten columns)
@@ -7669,7 +7668,7 @@ ctxt 0
 ```
 
 with no `btime`, `processes`, `procs_running` or `procs_blocked` line at all. Measured on the machine
-before the fix (`build/scratch/stat/read.c` staged as `t-statread`, log `build/boot-statread-cf.log`):
+before the fix (`read.c` staged as `t-statread`, log `build/boot-statread-cf.log`):
 
 ```
 --- t=0
@@ -7756,7 +7755,7 @@ name it.
 `"0"`, so a process that had called `setpriority` was still described by a `ps` as nice 0 at priority
 20. It is one number reported twice, and the kernel had it stored (`Task::nice`, `src/sched/runtime/
 task.rs:1291`) the whole time: the file simply did not read it. Measured on a current host that the
-pair is one number (`build/scratch/psig/n.c`, Linux 7.2.14): with the process at nice 19 the two
+pair is one number (`n.c`, Linux 7.2.14): with the process at nice 19 the two
 fields read
 
 ```
@@ -7807,7 +7806,7 @@ All four were already in the table: `Task::signals` and `Task::blocked` are the 
 words (`signal::Pending`, a `u64` with signal *n* in bit *n-1*), and the group's dispositions sit in
 `Task::dispositions` (`Arc<SignalHand>`, shared across the threads by `CLONE_SIGHAND`).
 
-Measured first (`build/scratch/sigfield/p.c`, Linux 7.2.14), one call at a time so the layout is a
+Measured first (`p.c`, Linux 7.2.14), one call at a time so the layout is a
 reading rather than a guess:
 
 ```
@@ -7882,7 +7881,7 @@ and this kernel formatted `vsize` as `rss_pages * 4096` and printed `rss_pages` 
 `statm`. So a process that mapped a gigabyte and touched one page was reported as one page: an
 address-space leak was invisible, and the file could not answer the question it exists for.
 
-**Measured on a current host first** (`build/scratch/vsize/p.c`, Linux 7.2.14, x86_64, one page
+**Measured on a current host first** (`p.c`, Linux 7.2.14, x86_64, one page
 size of 4096):
 
 ```
@@ -7971,7 +7970,7 @@ starttime/USER_HZ`. A zero there tells every reader that every process on the ma
 it - a plausible-looking `00:00` in `ps`'s `START` column instead of an error, which is why it
 survived.
 
-**Measured on a current host** (`build/scratch/starttime/p.c`, Linux 7.2.14,
+**Measured on a current host** (`p.c`, Linux 7.2.14,
 `sysconf(_SC_CLK_TCK) = 100`):
 
 ```
@@ -8031,7 +8030,7 @@ honest "nothing measured" that had stopped being true the moment the scheduler h
 
 ### What Linux does (measured)
 
-`build/scratch/rusage/switch.c` (musl static, `-pthread`, Linux 7.2.14, one CPU):
+`switch.c` (musl static, `-pthread`, Linux 7.2.14, one CPU):
 
 ```
 200x nanosleep(1ms): nvcsw +200 nivcsw +0
@@ -8046,7 +8045,7 @@ single-CPU machine 200 back-to-back yields cost exactly one switch (the yield re
 task). The spinning row is noise (the libc's own futex waits land in `nvcsw`), which is why no claim
 in the pin is built from it.
 
-`build/scratch/rusage/threadsw.c` answers the second question — whose switches are these:
+`threadsw.c` answers the second question — whose switches are these:
 
 ```
 RUSAGE_SELF before 0/0 after 101/1 (nvcsw +101 nivcsw +1)
@@ -8153,7 +8152,7 @@ not a missing feature but a second door that had not been told.
 
 ### What Linux prints (measured)
 
-`build/scratch/status/t.c` (musl static, Linux 7.2.14):
+`t.c` (musl static, Linux 7.2.14):
 
 ```
 blocked USR1+INT+ILL:             SigBlk:	000000000000020a
@@ -8163,11 +8162,11 @@ raised USR1 (blocked):            SigPnd:	0000000000000200
 ```
 
 Sixteen lowercase hex digits, zero padded, signal `n` at bit `n - 1` — the same layout `stat`'s
-words use, in the other notation. `build/scratch/status/s.c` additionally showed the disposition
+words use, in the other notation. `s.c` additionally showed the disposition
 words partition: setting `SIGUSR2` to `SIG_IGN` moves its bit from `SigCgt` to `SigIgn`, never both.
 
 The switch lines are the **thread's** own, which is the fact that decides where they come from.
-`build/scratch/status/u.c`:
+`u.c`:
 
 ```
 main before voluntary=15
@@ -8252,7 +8251,7 @@ The capability words were the worst of the five kinds of wrong: they were **righ
 and wrong for everything else**, so a `t-status`-style reading of a dropped program reported the full
 set it no longer held.
 
-### What Linux prints (measured, `build/scratch/status2/p.c`)
+### What Linux prints (measured, `p.c`)
 
 ```
 baseline                             Umask: 0022  TracerPid: 0  NoNewPrivs: 0  Seccomp: 0  Seccomp_filters: 0
@@ -8266,7 +8265,7 @@ tracer's own status                         TracerPid: 0
 `Seccomp_filters:` how many filters are stacked; `TracerPid:` is the tracer's number **in the
 reader's namespace** (the same door `Pid:` goes through) and `0` when nobody is attached. The five
 `Cap*` words are sixteen lowercase hex digits and come from the credential model's own masks —
-`build/scratch/status2/p.c` read `CapInh 0000000800000000`, `CapPrm`/`CapEff` `0000000000000000`
+`p.c` read `CapInh 0000000800000000`, `CapPrm`/`CapEff` `0000000000000000`
 (a container drops them), `CapBnd 000001ffffffffff`.
 
 ### The fix
@@ -8331,7 +8330,7 @@ literal part after the tab - empty for every task - while the identity record ha
 supplementary group list since `setgroups(2)` was served (`Identity::groups`, in the order the call
 gave them).
 
-### What Linux prints (measured, `build/scratch/status2/g.c`)
+### What Linux prints (measured, `g.c`)
 
 ```
 Groups:	953 966 992 998 1000 
@@ -8417,7 +8416,7 @@ four lines.
 
 ### What Linux answers (7.2.14, measured)
 
-`build/scratch/vmfields/u.c` maps 4 MiB `MAP_PRIVATE|MAP_ANONYMOUS`, touches all of it, then
+`u.c` maps 4 MiB `MAP_PRIVATE|MAP_ANONYMOUS`, touches all of it, then
 unmaps it, reading the four lines at each step with `sscanf(strchr(buf, ':') + 1, "%ld", …)` (the
 tab after the colon is why a fixed `buf + 6` reads -1):
 
@@ -8433,7 +8432,7 @@ So the file is four books, not one number with four names: `VmSize` is the addre
 the largest resident set. The unmap row is the whole distinction — the two current counts fall back
 and the two high waters do not unhappen.
 
-`build/scratch/vmfields/w.c` also measured a subtlety worth writing down before it becomes a false
+`w.c` also measured a subtlety worth writing down before it becomes a false
 claim: `VmHWM` is **not** `max(VmRSS)` sampled at every instant. It is the synced `mm->hiwater_rss`,
 and on this host it dipped `4188 -> 4112 kB` across a `munmap` while `ru_maxrss` stayed at
 `4112 kB`. A pin asserting `VmHWM >= the largest transient VmRSS reading this program took` would be
@@ -8515,7 +8514,7 @@ Two more lines of `status_of` were literals: `FDSize:\t64` and `SigQ:\t0/64`. Ne
 the kernel's. Linux 7.2.14, measured with probes that hold their own `/proc/self/status` stream
 open (a probe that reopens the file allocates an fd and perturbs the very table it is reading):
 
-`build/scratch/fdq/formula.c` (fd 3 held, `rewind` on each read):
+`formula.c` (fd 3 held, `rewind` on each read):
 
 ```
 start FDSize=64
@@ -8538,7 +8537,7 @@ field is needed; the earlier `both.c` reading that "the select clamp stays 64 wh
 was a probe that read its own status file through a fresh `fopen` each time. `TaskSnapshot` now
 carries `fd_slots`, and the pure `fd_size(slots)` in `src/vfs/procfs.rs` derives the 64-slot step.
 
-`SigQ` is two books, not one number. `build/scratch/fdq/sigq.c`:
+`SigQ` is two books, not one number. `sigq.c`:
 
 ```
 baseline SigQ=1/125239
@@ -8617,7 +8616,7 @@ wrong because `fopen` opened an fd.
 
 `/proc/<pid>/stat`'s field 25 is `rsslim`. Linux prints the *task's* `RLIMIT_RSS.rlim_cur` as a
 bare `u64` word: infinity is the twenty digits of `u64::MAX`, not `-1` and not `0`. Measured on
-the host, Linux 7.2.14 (`build/scratch/rsslim/q.c`, the token read raw rather than through
+the host, Linux 7.2.14 (`q.c`, the token read raw rather than through
 `atol`, which overflowed the first probe into `-1`):
 
 ```
@@ -8698,7 +8697,7 @@ charges against, and give the claim a second task with a different row.
 
 `/proc/<pid>/stat`'s field 52 is `exit_code`, but it is **not** a raw exit code: it is the encoded
 `wait4` status word of the zombie, and `0` while the task (or its group) is still alive. Measured
-on the host, Linux 7.2.14 (`build/scratch/statmore/q.c`, `ulimit -c 0`, field 52 read next to the
+on the host, Linux 7.2.14 (`q.c`, `ulimit -c 0`, field 52 read next to the
 `waitpid` status of the same child):
 
 ```
@@ -8711,11 +8710,11 @@ SIGABRT (core)    field52=134    wait_status=134    WTERMSIG=6  WCOREDUMP=128
 
 The `0x80` core bit follows the signal and the process's dumpability, not whether a core file was
 actually written (`src/syscall/linux/abi.rs`'s old `wait_status` doc recorded the same measurement
-against `.workbuddy/probe_wcore_dumpable.c`). Two more readings bound the "alive" half
-(`build/scratch/statmore/r.c`, `s.c`): a live task reads `0`; a group whose leader has exited
+against `docs/notes/probes/probe_wcore_dumpable.c`). Two more readings bound the "alive" half
+(`r.c`, `s.c`): a live task reads `0`; a group whose leader has exited
 while a sibling still runs still reads `0` (`waitpid` eventually answers `0`); and only after the
 whole group dies of `SIGTERM` does the zombie's field read `15`. A first probe
-(`build/scratch/rsslim/p.c`) parsed the `u64` token with `atol` and turned `u64::MAX` into `-1` —
+(`p.c`) parsed the `u64` token with `atol` and turned `u64::MAX` into `-1` —
 that overflow was the probe's, not Linux's, which is why the new pin parses field 52 as `u64`.
 
 This kernel printed `Cow::Borrowed("0")` for the field on every task. The "before" reading
@@ -8812,7 +8811,7 @@ that record for `/proc/<pid>/status`'s `VmHWM` (`Mm::hwm_frames`), so the gap
 became closable. What was missing was not the measurement but the *wiring* from
 that one record to the three `getrusage` readers and the two `wait` doors.
 
-Measured on Linux 7.2.14, musl static, in `build/scratch/maxrss/`. The first
+Measured on Linux 7.2.14, musl static, in ``. The first
 probe (`p.c`) ran in an already-existing process and was useless: this
 container's own `ru_maxrss` baseline is ~1.09 GB, so an 8 MiB mapping never
 moved it and `RUSAGE_CHILDREN` was pinned by an older, larger child. Every
@@ -8913,7 +8912,7 @@ not (§6.105).
 
 ### 6.114 the seven `sched_*` doors read a 64-bit register where Linux reads a `pid_t` (LANDED 2026-11-08)
 
-Measured on Linux 7.2.14 (`build/scratch/schedpid/vector.c`, musl static, raw
+Measured on Linux 7.2.14 (`vector.c`, musl static, raw
 `syscall()` so the *full 64-bit word* reaches the kernel and the truncation is
 the kernel's, not a userspace wrapper's). Each row is the errno of all seven
 doors — `sched_setparam`, `sched_getparam`, `sched_setscheduler`,
@@ -8929,7 +8928,7 @@ doors — `sched_setparam`, `sched_getparam`, `sched_setscheduler`,
 2^32-1   setparam=22 getparam=22 setsched=22 getsched=22 rr_int=22 setattr=22 getattr=22
 ```
 
-`build/scratch/schedpid/w.c` pinned the truncation one value at a time
+`w.c` pinned the truncation one value at a time
 (`4294967296 -> self`, `4294967295 -> EINVAL`, `4294967297 -> pid 1`): the kernel
 reads the pid as a **signed 32-bit `pid_t`**. `2^32` truncates to `0` (self) and
 `2^32-1` truncates to `-1`, so those two rows exactly repeat `0` and `-1`. A
@@ -8980,7 +8979,7 @@ names. When the same wrong shape appears in seven handlers, the fix belongs in
 the one function they all share, and that function belongs host-side where its
 truncation can be pinned. The refusal-*ordering* differences between the doors
 (`sched_getparam` checks its buffer before the pid, `sched_rr_get_interval`
-checks the pid first — `build/scratch/schedattr/shapes.c`) are a separate named
+checks the pid first — `shapes.c`) are a separate named
 gap; this change deliberately keeps every handler's existing order and the pin
 uses only well-formed buffers. `sched_rr_get_interval`'s slice value itself is
 also still host-configuration-dependent (§6.114's own measurement: 2 ms on
@@ -8991,7 +8990,7 @@ refuse-not-approximate, not a value to guess.
 
 §6.114 closed the negative-pid half of the `sched_*` family and deliberately
 left its counterpart named: the *order* in which the doors refuse. Measured on
-Linux 7.2.14 (`build/scratch/schedorder/matrix.c`, `edges.c`, `ambig.c`,
+Linux 7.2.14 (`matrix.c`, `edges.c`, `ambig.c`,
 `sizes.c`, musl static, raw `syscall()` so no userspace wrapper pre-validates
 the buffer). Five doors take a userspace struct — `sched_getparam`,
 `sched_setparam`, `sched_setscheduler`, `sched_getattr`, `sched_setattr` —
@@ -9074,9 +9073,9 @@ precedence all five buffered doors share.
 NULL-buffer-before-pid guard, but the two `sched_*attr` doors have their own
 `size` and `flags` guards with a *different* order. Every measurement here is
 Linux 7.2.14 via raw `syscall()` (no wrapper truncates a word or validates a
-buffer first), probes in `build/scratch/schedattrorder/` (`q.c`, `r.c` with
+buffer first), probes in `` (`q.c`, `r.c` with
 `strerror`, `s.c` for the 32-bit truncation, `order.c` for a bad pointer),
-`build/scratch/schedorder/edges.c` re-measured to kill a stale reading.
+`edges.c` re-measured to kill a stale reading.
 `PAGE_SIZE` is 4096 on both the measuring host and this kernel
 (`crates/vm/src/lib.rs:33`). The errno words: EINVAL 22, ESRCH 3, EFAULT 14,
 **E2BIG 7** (`Argument list too long`, `r.c`), EOPNOTSUPP 95.
@@ -9219,12 +9218,12 @@ bytes, not memory bytes), and `startstack` is the entry `rsp`.
 #### The measurements
 
 Fetched from `git.kernel.org/.../torvalds/linux.git/plain/<path>` into
-`build/scratch/` (`task_mmu.c`, `binfmt_elf.c`, `mmap.c`, `vma.h`, `mm.h`,
+`` (`task_mmu.c`, `binfmt_elf.c`, `mmap.c`, `vma.h`, `mm.h`,
 `mm_types.h`, `internal.h`, `mm_inline.h`, `mman.h`), then checked against
 probes on Linux 7.2.14.
 
 *`VmData` counts writable private mappings, resident or not* -
-`build/scratch/vmlines/f.c`, one probe per perturbation:
+`f.c`, one probe per perturbation:
 
 | change | `VmData` | `VmStk` | `VmSize` |
 |---|---|---|---|
@@ -9237,7 +9236,7 @@ The `alloca` row is the one that separates the books: a stack that grew by 900
 kB moved `VmStk` and left `VmData` alone. Page granularity, not bytes.
 
 *`VmData` does not count shared, and `VmStk` does not follow `MAP_STACK`* -
-`build/scratch/vmlines/b.c` and `c.c`, 2 MiB each:
+`b.c` and `c.c`, 2 MiB each:
 
 | mapping | `VmData` | `VmLib` |
 |---|---|---|
@@ -9252,7 +9251,7 @@ kB moved `VmStk` and left `VmData` alone. Page granularity, not bytes.
 | anon rw with `MAP_STACK` | 2252 | 1704 (`VmStk` unmoved) |
 
 *`VmExe` is a span, not a sum.* Two executable `PT_LOAD`s and a custom linker
-script (`build/scratch/vmlines/*.ld` + `PHDRS`; two `.text.*` sections get
+script (`*.ld` + `PHDRS`; two `.text.*` sections get
 merged into one segment by `ld`, so the probes use two distinct section names):
 
 | probe | segments | `VmExe` | `VmLib` |
@@ -9269,7 +9268,7 @@ starts in to the page the last one ends in, clamped to `exec_vm` — which is
 also why `VmLib` is 0 there (`text` clamps to the whole book).
 
 *`endcode` is file bytes, not memory bytes* - the decisive probe is a single
-`RWE` `PT_LOAD` with a 1 MiB `.bss` inside it, `build/scratch/statcode/x.S`
+`RWE` `PT_LOAD` with a 1 MiB `.bss` inside it, `x.S`
 linked with `-N`:
 
 ```
@@ -9280,7 +9279,7 @@ startcode = 0x400158   endcode = 0x400798   endcode - startcode = 0x640
 `0x640` is `FileSiz`. With `MemSiz` the difference would have been
 `0x100648`.
 
-*`startstack` is the entry `rsp`, exactly* - `build/scratch/statcode/start.S`
+*`startstack` is the entry `rsp`, exactly* - `start.S`
 saves `%rsp` before anything else touches it:
 
 ```
@@ -9291,7 +9290,7 @@ startstack = 0x00007ffe289e0f20   delta 0
 and inside `main` the live `rsp` was 5024 bytes below it, so the field is
 neither the current pointer nor the `[stack]` mapping's boundary.
 
-*fork/exec/zombie* - `build/scratch/statcode/inherit2.c`, `zombiev/z.c`:
+*fork/exec/zombie* - `inherit2.c`, `zombiev/z.c`:
 
 | state | `startcode` | `endcode` | `startstack` |
 |---|---|---|---|
@@ -9434,7 +9433,7 @@ Measured on Linux 7.2.14 before a line was written.
 
 **The span against the clamp** is the decisive one, because it is one `mm`
 read through two doors at one instant. A custom linker script
-(`build/scratch/vmlines/far.ld`) puts two one-page `PT_LOAD`s at `0x400000` and
+(`far.ld`) puts two one-page `PT_LOAD`s at `0x400000` and
 `0x900000`:
 
 ```
@@ -9449,7 +9448,7 @@ same tree's adjacent version (`near.ld`, `0x400000` + `0x500000`) reads
 `VmExe / 4` in field 4 answers 4 for a binary whose text spans 1281 pages, and
 a kernel that prints the span in `VmExe:` breaks the split `VmLib` needs.
 
-**The stack is inside `data`.** `build/scratch/statm/d.c` at rest:
+**The stack is inside `data`.** `d.c` at rest:
 
 ```
 statm:  744 463 438 1 0 84 0
@@ -9466,7 +9465,7 @@ goes 33 → 259 with `VmData` unmoved — the page-count relation
 `resident` alone; touching it moves `resident`. That is the same
 mapped-vs-resident split §6.103 taught `statm`'s `size`/`resident` pair.
 
-**A zombie is seven zeros** (`build/scratch/statm/z.c`): `task_statm` is
+**A zombie is seven zeros** (`z.c`): `task_statm` is
 reachable only through an `mm`, and a zombie has none. `status` prints no `Vm*`
 line at all for the same reason (§6.117).
 
@@ -9555,8 +9554,8 @@ placeholder."* It was not the truth. It was a zero that agreed with a no-op.
 
 Everything below was read off a current host (7.2.14, `euid` 1000,
 `RLIMIT_MEMLOCK` `8388608/8388608`) with the probes in
-`build/scratch/mlk/`, and cross-checked against `mm/mlock.c` fetched from
-the kernel tree (`build/scratch/mlock/mlock.c`).
+``, and cross-checked against `mm/mlock.c` fetched from
+the kernel tree (`mlock.c`).
 
 **1. The limit is enforced, and re-locking is free.** `do_mlock` computes
 `locked = len >> PAGE_SHIFT`, adds `mm->locked_vm`, and — *only if that
@@ -9728,7 +9727,7 @@ immediately after that, and `mm->env_end = p` after the environment loop.
 **`arg_end` and `env_start` are the same address**, and the strings run
 ascending - `argv` in order, then the environment, then the `AT_EXECFN` path.
 
-**Measured on the host** (Linux 7.2.14, `build/scratch/stataddr/`):
+**Measured on the host** (Linux 7.2.14, ``):
 
 | probe | what it read |
 |---|---|
@@ -9825,7 +9824,7 @@ were the instrument that showed it.
 ## §6.121 A pid number is a promise: the init namespace allocates its own, it does not number by slot
 
 **The reading, before and after.** `t-stale-pid` is what §6.89's hand-booted probe became
-(`build/scratch/reapwait/kslot.c` → `user/tests/src/bin/t-kslot.rs` → this): it collects a child,
+(`kslot.c` → `user/tests/src/bin/t-kslot.rs` → this): it collects a child,
 lets an unrelated helper's child take the pool slot that number just left, and then asks the
 collected number the three things a caller does with one. On `c683813`'s kernel
 (`build/boot-kslot0.log`):
@@ -9853,7 +9852,7 @@ ok:    an unreaped zombie's number still names it (state Z, kill 0)
 ok:    and reaping it spends the number too (18 -> ENOENT)
 ```
 
-**Linux's answer, measured.** `build/scratch/pidreuse/reuse.c` (host 7.2.14): ten children born and
+**Linux's answer, measured.** `reuse.c` (host 7.2.14): ten children born and
 collected one at a time are `129232`..`129241`; fifty children born *after* them reuse none of those
 numbers; and the collected number answers `kill(<n>, 0) = -1 errno=3 (ESRCH)`, `/proc/<n>` =
 `ENOENT`, `waitpid` = `-1/errno 10 (ECHILD)`, `pidfd_open` = `-1/errno 3 (ESRCH)`. A pid is a
@@ -10190,7 +10189,7 @@ answering from them). What was left was a refusal with a reason that no longer e
 
 ### What Linux does, measured
 
-`timer_create` on every clock id, on the host (7.2.14, `build/scratch/timerclock/t.c`):
+`timer_create` on every clock id, on the host (7.2.14, `t.c`):
 
 ```text
 timer_create(0  REALTIME)          -> 0
@@ -10213,7 +10212,7 @@ So the four refusals this kernel already answered correctly are the raw/coarse t
 reason this kernel does not model (there is no `CAP_WAKE_ALARM`). The divergence was clock 2.
 
 What the accepted timer then *does* is the whole question, because a timer that expires on the wrong
-clock is worse than a refusal (`build/scratch/timerclock/fire.c`, `SIGEV_SIGNAL` to a `SIGUSR1`
+clock is worse than a refusal (`fire.c`, `SIGEV_SIGNAL` to a `SIGUSR1`
 handler, one 30 ms value and one 10/10 ms periodic):
 
 ```text
@@ -10295,7 +10294,7 @@ Two traps were paid for here:
   sentence is still true and §2.13 says why: its handlers get an `InterruptStackFrame` with the
   GPRs saved below it where Rust cannot name them, so `Gate::capture_trap_regs` answers `false`
   there. **`docs/notes/` §2.13 measures that difference and names what remains**
-  (`build/scratch/timerclock/iret.c` on the host, `build/boot-iret1.log` here).
+  (`iret.c` on the host, `build/boot-iret1.log` here).
   §7.4h is about a different question - which thread a delivered signal went to.
 - **A test's contract moves when the kernel starts serving the field it measured.** `t-timer-create`
   carried a claim written as `a clock with no accounting behind it is EOPNOTSUPP`, which was true
@@ -10349,7 +10348,7 @@ of the family each answer two questions - is the request well-formed, and is the
 there - and a man page does not say which is asked first. It matters because a wrong errno sends
 the caller down a fallback for a problem it does not have. All of it was measured at the raw-syscall
 level on a host 7.2.14 before any code was touched
-(`build/scratch/timerorder/{final,truth,gaps,both,oldarm,abstime,edges}.c`); several early probes
+(`final.c/truth.c/gaps.c/both.c/oldarm.c/abstime.c/edges.c`); several early probes
 had to be thrown away because a `timer_t` corrupted by an earlier bad `create` made a later
 `settime` read as success. The confound-free probes each use a fresh timer for every row.
 
@@ -10515,7 +10514,7 @@ Two old interval-timer calls answer three questions at once — *is this request
 *which clock does it name*, *what did the previous timer look like*. Which question is asked first
 is a promise, and one of the four checks changes a **side effect** as well as an errno. Everything
 here was measured on a host Linux 7.2.14 with raw `SYS_setitimer`/`SYS_getitimer` probes in
-`build/scratch/itimer/` before this kernel was touched; a man page does not say which half of a
+`` before this kernel was touched; a man page does not say which half of a
 refusal the caller branches on.
 
 `src/syscall/linux/proc.rs`'s `handle_setitimer` doc had been wrong for some time. It said the
@@ -10529,7 +10528,7 @@ back faithfully but never expire. Three stale doc claims (that `proc.rs` doc, th
 larger change that also collides with §2.13 (a handled signal is delivered only on a syscall
 return), so it is **not** done here.
 
-### Linux's answers (host 7.2.14, `build/scratch/itimer/`)
+### Linux's answers (host 7.2.14, ``)
 
 `which` is a 32-bit `int`, not the `usize` register it arrives in. `width.c` passes the full 64-bit
 word as a vararg so the kernel does the `(int)` truncation:
@@ -10663,7 +10662,7 @@ places the wrong diagnosis was committed.
 
 `/proc/uptime` is two columns, each `%lu.%02lu`: seconds plus a **zero-padded two-digit**
 centisecond fraction. The second column is the sum of per-CPU idle time, a live counter — not a
-constant. `build/scratch/uptime/shape.c` (1200 reads across a second boundary, host 7.2.14):
+constant. `shape.c` (1200 reads across a second boundary, host 7.2.14):
 
 ```
 after 1200 reads: every first fraction had exactly 2 digits
@@ -10752,7 +10751,7 @@ renderer test); x86_64 `pass=290 fail=0 (290 built)`, `mpos-kunit 35 passed, 0 f
 total 69.35 s, -1.0%); aarch64 `pass=289 fail=0 (289 built)`, `mpos-kunit 35 passed, 0 failed`
 (130.08 s, total 221.65 s, +65.0% against the single-arm quick green). The pin ran and passed on
 **both** arms (`build/test-lane-x86_64-1/serial.log:4571`,
-`build/test-lane-aarch64-1/serial.log:4433`).
+`serial.log:4433`).
 
 ### Named gaps this does not close
 
@@ -10784,7 +10783,7 @@ see whether a child is making progress reads a constant as "running" forever.
 
 ### What Linux answers, measured
 
-`build/scratch/rrslice/` — eight probes on host 7.2.14 (`nproc` 16, `sched_rr_timeslice_ms = 100`),
+`` — eight probes on host 7.2.14 (`nproc` 16, `sched_rr_timeslice_ms = 100`),
 raw syscall, uid 1000:
 
 | probe | shape it varies | answer |
@@ -10934,7 +10933,7 @@ number is stale" and "your number is what I would have told you".
 
 ### What Linux does — measured
 
-`build/scratch/getcpu/p.c`, `q.c`, `r.c` on the host (7.2.14), raw `syscall(SYS_getcpu, …)`, both
+`p.c`, `q.c`, `r.c` on the host (7.2.14), raw `syscall(SYS_getcpu, …)`, both
 buffers reset to a sentinel before each call so "was it written" is a comparison rather than an
 assumption:
 
@@ -11049,7 +11048,7 @@ x86_64 `pass=292 fail=0 (292 built)` over 2 lanes in 51.67 s, `mpos-kunit 35 pas
 total 69.37 s (-2.9%); aarch64 `pass=291 fail=0 (291 built)` over 2 lanes in 133.81 s,
 `mpos-kunit 35 passed, 0 failed`, total 225.09 s (-5.2%), both lanes on `=== END`. The new program
 ran on both arms: `build/test-lane-x86_64-0/serial.log:3825` / `:3842` and
-`build/test-lane-aarch64-1/serial.log:4907` / `:4924` (`RUN` / `PASS`).
+`serial.log:4907` / `:4924` (`RUN` / `PASS`).
 
 ### Named gaps this does not close
 
@@ -11087,7 +11086,7 @@ Both reasons had expired, and neither had noticed:
 
 ### What Linux answers — measured
 
-`build/scratch/ttynr/b.c` on the host (7.2.14). The probe forks, because a container's shell is
+`b.c` on the host (7.2.14). The probe forks, because a container's shell is
 already a process-group leader and `setsid` then answers `EPERM`; it also sets
 `setvbuf(stdout, NULL, _IONBF, 0)`, because a child that exits with buffered output loses exactly the
 lines the measurement needs. The first word after the **last** `)` is field 3, so field `n` is at
@@ -11206,7 +11205,7 @@ stage 1 `1265 tests, 0 failed` (53.01 s — the +2 are `tty_nr`'s host test in t
 (-23.1%), `mpos-kunit 35 passed, 0 failed`; aarch64 `pass=292 fail=0 (292 built)` over 2 lanes in
 188.25 s (-14.8%), `mpos-kunit 35 passed, 0 failed`, `16 not run - see tests.toml`. The new program
 ran on both arms: `build/test-lane-x86_64-1/serial.log:1442` and
-`build/test-lane-aarch64-0/serial.log:1573`.
+`serial.log:1573`.
 
 **The first gate run failed, and not on the machine.** `build/gate-stattty.log` came back
 `GATE EXIT=1` with every kernel-side number green (`mpos-kunit 35 passed`, `pass=293 fail=0`,
@@ -11251,7 +11250,7 @@ one on the task for the thread, and a reap that folds a dead child's total into 
 
 ### What Linux answers — measured
 
-`build/scratch/statflags/` on the host (7.2.14). `field(pid, n)` is the zero-based index `n - 3` of
+`` on the host (7.2.14). `field(pid, n)` is the zero-based index `n - 3` of
 the split that starts after the **last** `)`; the first attempt in this session indexed from field 1
 and read one column to the left everywhere.
 
@@ -11384,7 +11383,7 @@ what the task *is* at this moment, which is why a literal cannot be approximatel
 
 ### What the reference host prints
 
-`build/scratch/statflags2/flags2.c` and its siblings, at the raw `/proc` level, decoding field 9 as a
+`flags2.c` and its siblings, at the raw `/proc` level, decoding field 9 as a
 **decimal** word (`flags3.c` first read it as hex and produced `0x4194304`, an artefact of the probe,
 not of the kernel):
 
@@ -11407,7 +11406,7 @@ task/<tid> spelling of it       flags=0x400000
 So the word is five facts: `PF_FORKNOEXEC` (`0x40`, set between fork/clone and exec), `PF_RANDOMIZE`
 (`0x400000`, a property of the machine's layout), the death bits (`0x4|0x8|0x8000`), `PF_SIGNALED`
 (`0x400`, only when a signal killed it) and `PF_DUMPCORE` (`0x200`, only when that signal was a
-core-dumping one). `build/scratch/statflags2/nolimit.c` confirms the dump bit follows the *signal*, not
+core-dumping one). `nolimit.c` confirms the dump bit follows the *signal*, not
 the file: `RLIMIT_CORE` 0 and unlimited both read `0x40864c` and both report `WCOREDUMP`, which is the
 same rule `wait_status` already encodes (§6.112).
 
@@ -11457,7 +11456,7 @@ The fixture's hardest bug was not in either kernel. The `SIGSEGV` claim hung **t
 hung — and `strace -f` showed `kill(…, SIGSEGV) = 0`, the child still alive, and the parent parked in
 `wait4`. The cause is that **`fork` copies signal dispositions**: Rust's standard library installs a
 `SIGSEGV` handler for stack-overflow reporting, the child inherited it, the signal was caught, the
-handler returned, and the child went back to `pause()`. `build/scratch/statflags2/inherit.c` isolates
+handler returned, and the child went back to `pause()`. `inherit.c` isolates
 it: without a reset the child survives the signal, with `signal(SIGSEGV, SIG_DFL)` it dies with
 `signaled=1 sig=11 core=128`. The fixture now resets the disposition explicitly, and says in a comment
 why a test that wants the default death has to ask for it.
@@ -11491,7 +11490,7 @@ It was not a bug in the kernel. It was a bug in the claim, and the reference hos
 
 ### The measurement
 
-`build/scratch/rrstate/p.c` is the pin's fixture transplanted to the host: fork a child that blocks in
+`p.c` is the pin's fixture transplanted to the host: fork a child that blocks in
 a `read` on a pipe nobody writes to, sleep 150 ms, then per iteration read `/proc/<pid>/stat` field 3,
 call `sched_rr_get_interval`, and read field 3 again.
 
@@ -11514,7 +11513,7 @@ n=30000 zero=28015 slice=1985 (of which both-reads-S=1985, letter moved=0)
 Every slice was answered while both reads said `S`, and the letter never moved. The rate itself is a
 function of load: 2% to 19% depending on what else the box was doing.
 
-`build/scratch/rrstate/s.c` then sampled the blocked child *beside* a spinner in the same window, eight
+`s.c` then sampled the blocked child *beside* a spinner in the same window, eight
 runs of 200 samples each:
 
 ```
@@ -11552,7 +11551,7 @@ often than not. The first half held in 8/8 pairable runs and 5/5 rounds; the sec
 - `t-rr-interval`'s blocked-child claim is **machine-only** (`!host_run()`), and asserts `blocked_zero
   == SAMPLES` — 200 of 200. That is legitimate because this kernel's answer is not a sample of a moving
   record: `handle_sched_rr_get_interval` asks `task_state` inside the same table lock that decides the
-  answer, so there is no window between the letter and the number. `build/scratch/rrstate/m.c` read
+  answer, so there is no window between the letter and the number. `m.c` read
   1500 of 1500 zeros on the machine.
 - The **paired** claim replaces it as the host-visible one: the runnable child beside the blocked one
   must read `runnable_zero == 0 && runnable_slice == SAMPLES`, and the blocked child's counts are
@@ -11579,7 +11578,7 @@ never learns that the number it passed is not open.
 
 ### What Linux does, measured
 
-`build/scratch/rworder/{o,z,p,v,w,x,y,z2,copy,copy2}.c`, a current host (Linux 7.2.14), `BAD =
+`o.c/z.c/p.c/v.c/w.c/x.c/y.c/z2.c/copy.c/copy2.c`, a current host (Linux 7.2.14), `BAD =
 (void *)1`, every call at the raw-syscall level:
 
 ```text
@@ -11693,7 +11692,7 @@ refusal about something the caller had not yet committed to.
 `/proc/<pid>/stat`'s field 35 records the *last* park a task entered - it is the stuck-machine
 instrument, and it is meant to stay set after the task wakes. `/proc/<pid>/wchan` is the other
 question: what is this task waiting on *now*. This kernel had no such file at all, and the two
-answers are measurably different (host 7.2.14, `build/scratch/wchan/`):
+answers are measurably different (host 7.2.14, ``):
 
 ```
 running (self)                     n=1  text="0"
@@ -11799,7 +11798,7 @@ an expiry date, and the way to keep it honest is to derive it from the thing it 
 This kernel had no `/proc/<pid>/io` at all (`grep -c '"io"' src/vfs/procfs.rs` was 0), which meant a
 program asking how much it had read got `ENOENT` where Linux gives it seven numbers. The file is one
 answering five questions, and the answers are not the ones a kernel gets by counting at the obvious
-places (host 7.2.14, `build/scratch/pidio/`):
+places (host 7.2.14, ``):
 
 ```
 rchar: 2026894      <- bytes this task asked to receive
@@ -11924,7 +11923,7 @@ words later. This kernel wrote the vector onto the stack and kept nothing: the
 file did not exist, and the only record of what a program was told was the copy
 in its own memory, which nothing in the kernel could read back.
 
-Measured on a current host first (`build/scratch/auxv/`, Linux 7.2.14, uid 1000):
+Measured on a current host first (``, Linux 7.2.14, uid 1000):
 
 ```
 mode 0400  size 0
@@ -12067,7 +12066,7 @@ second, worse defect: this kernel's `timer_t` **was the slot index**, so the
 create after a delete handed the caller the deleted number back and its old
 handle silently began naming a different timer.
 
-Everything here was measured on a host Linux first (`build/scratch/ptimers/`,
+Everything here was measured on a host Linux first (``,
 7.2.14), with raw syscalls - no libc on Linux binds `sigevent`, `itimerspec` or
 `timer_t`, the same reason `t-timer-create` goes through `libc::syscall`.
 
@@ -12194,7 +12193,7 @@ fail=0 (300 built)`, `mpos-kunit 35 passed, 0 failed`, `total 70.44 s` (-5.8%
 against the previous green); aarch64 `pass=299 fail=0 (299 built)`, kunit 35/0,
 `total 227.88 s` (-0.5%). `t-proc-timers` passed on both arms:
 `build/test-lane-x86_64-0/serial.log:4425` and
-`build/test-lane-aarch64-0/serial.log:4655`.
+`serial.log:4655`.
 
 ### The rule
 
@@ -12224,7 +12223,7 @@ of the call is that the caller does not have to wait.
 
 ### What the host answers
 
-Measured on Linux 7.2.14 (`build/scratch/advice/{p,q,r,t,u,v,w,x,y}.c`), with one
+Measured on Linux 7.2.14 (`p.c/q.c/r.c/t.c/u.c/v.c/w.c/x.c/y.c`), with one
 correction worth stating up front: the first probe passed the range words through
 `syscall(2)`'s variable arguments as `int`, so the register held
 `0x0000_0000_ffff_ffff` rather than `-1` and the kernel read a positive
@@ -12347,7 +12346,7 @@ code already answered.
 2 lane(s), total `71.08 s`, `+0.9%` against the previous green); aarch64
 `pass=300 fail=0 (300 built)` with kunit 35/0 (128.05 s over 2 lane(s), total
 `221.48 s`, `-2.8%`). `t-range-advice` is `=== PASS` on both arms
-(`build/test-lane-x86_64-1/serial.log:4171`, `build/test-lane-aarch64-1/serial.log:4641`).
+(`build/test-lane-x86_64-1/serial.log:4171`, `serial.log:4641`).
 
 ### Named gaps
 
@@ -12391,7 +12390,7 @@ sentence, and each belonged to a caller with something to lose:
 
 ### What the host answers
 
-Measured on Linux 7.2.14 (`build/scratch/advice/{f,g,h,i,j}.c`):
+Measured on Linux 7.2.14 (`f.c/g.c/h.c/i.c/j.c`):
 
 ```
 fadvise(regular, 0, 4096, 0..=5)          = 0
@@ -12463,7 +12462,7 @@ green is `fadvise_has_six_advices_and_a_signed_range_that_may_wrap`). x86_64
 2 lane(s), total `72.16 s`, `+1.5%`); aarch64 `pass=300 fail=0 (300 built)` with
 kunit 35/0 (138.82 s, total `232.84 s`, `+5.1%`). `t-fadvise` is `=== PASS` on
 both arms (`build/test-lane-x86_64-0/serial.log:3740`,
-`build/test-lane-aarch64-0/serial.log:5178`).
+`serial.log:5178`).
 
 ### Named gaps
 
@@ -12498,7 +12497,7 @@ kernel predates the interface and has no fallback for the platform. What this
 kernel actually is, for both calls, is a filesystem whose filesystems have no
 export operations - and Linux has a word for exactly that, which callers
 already know how to handle: `EOPNOTSUPP`. Measured on a current host (Linux
-7.2.14, `build/scratch/nhandle/{p,q,r,t,u,v,w}.c`), on `/proc/self/stat`, whose
+7.2.14, `p.c/q.c/r.c/t.c/u.c/v.c/w.c`), on `/proc/self/stat`, whose
 filesystem is one of those:
 
 ```
@@ -12616,7 +12615,7 @@ supervisor or `lsof` has no other door to ask about somebody else's descriptor.
 
 Linux renders it from `seq_file`: four generic lines every kind has, then
 whatever the node's own `show_fdinfo` adds. Measured whole on Linux 7.2.14
-(`build/scratch/fdinfo/*.c`):
+(`*.c`):
 
 ```text
 pos:	7
@@ -12643,7 +12642,7 @@ Two of those hold more than they look like they do.
 **`flags` is not `F_GETFL`.** It is `F_GETFL | (FD_CLOEXEC ? O_CLOEXEC : 0)`, and
 the two halves have different owners: the access mode and the status bits live on
 the *description*, `FD_CLOEXEC` on the *descriptor*. Measured
-(`build/scratch/fdinfo/cloexec.c`): `open(O_RDONLY|O_CLOEXEC)` answers
+(`cloexec.c`): `open(O_RDONLY|O_CLOEXEC)` answers
 `02100000` from this line while `F_GETFL` answers `0100000`, `F_SETFD(0)` takes
 the bit back out, and `dup` of an `O_CLOEXEC` descriptor gives a number without
 it. A renderer that printed `F_GETFL` would lose the half that tells a tool the
@@ -12687,7 +12686,7 @@ the machine build (they hand out physical pages), so the host build has no
 
 ### The directory is not the `fd` one
 
-Measured (`build/scratch/fdinfo/{edge,size}.c`), Linux's two directories have
+Measured (`edge.c/size.c`), Linux's two directories have
 different words, and both halves matter:
 
 | | `/proc/<pid>/fd` | `/proc/<pid>/fdinfo` |
@@ -12811,7 +12810,7 @@ both are the kind of file that is easy to serve *wrongly* by keeping a second
 copy of a fact that already has an owner. Neither existed here: a program that
 opened either got `ENOENT`.
 
-Measured on Linux 7.2.14 (`build/scratch/procsyscall/{pers,oomadj}.c`):
+Measured on Linux 7.2.14 (`pers.c/oomadj.c`):
 
 ```text
 /proc/self/personality     00000000          mode 0400, read-only
@@ -12899,7 +12898,7 @@ The file `strace -p` reads, and the only door for a task's **current** syscall
 that needs neither the caller to be a tracer nor the task to be stopped:
 `PTRACE_GET_SYSCALL_INFO` needs both. It did not exist here - `ENOENT`.
 
-Measured whole on Linux 7.2.14 (`build/scratch/procsyscall/p.c`), four shapes:
+Measured whole on Linux 7.2.14 (`p.c`), four shapes:
 
 ```text
 in a call     0 0x3 0x7ffe7e3c2360 0x1ff 0x0 0x0 0x0 0x7ffe7e3c2340 0x7ff78a911b0d
@@ -13054,7 +13053,7 @@ reads before it decides whom to spare. It did not exist here - a read was
 (with the floor beside it), the resident-page count `/proc/<pid>/statm` prints,
 and the frame total `/proc/meminfo` prints.
 
-Measured on the reference host first (`build/scratch/oomscore/m.c`, Linux
+Measured on the reference host first (`m.c`, Linux
 7.2.14, page 4096):
 
 ```text
@@ -13283,7 +13282,7 @@ claim is skipped there for §6.132's reason.
 
 Host (`MPOS_ON_HOST=1`, rebuilt for `x86_64-unknown-linux-musl`): `t-proc-syscall`, `t-wchan`,
 `t-waitid` and `t-rr-interval` all `PASS`. Guest, single-boot harness (`MEM=3072`,
-`.workbuddy/one-test-boot.sh`, three boots each): `build/boot-pa-procsyscall-{1,2,3}.log`,
+`one-test-boot.sh`, three boots each): `build/boot-pa-procsyscall-{1,2,3}.log`,
 `build/boot-pa-wchan-{1,2,3}.log`, `build/boot-pa-waitid-{1,2,3}.log`, `build/boot-pa-rr-{1,2,3}.log`
 - 3/3 green each. The aarch64 arm (the machine that failed) ran green three times:
   `build/gate-pa-aarch64-{1,2}.log` (`verdict pass=305 fail=0`) and the final gate's own arm.
@@ -13307,7 +13306,7 @@ non-sequitur: **the two tables that describe the address space already say what
 backs each range**, and `smaps` has been reading them for months
 (`mapping_lines`, `src/vfs/procfs.rs:2978`).
 
-### The measurement (Linux 7.2.14, `build/scratch/rsssplit/{p,q,r,s}.c`)
+### The measurement (Linux 7.2.14, `p.c/q.c/r.c/s.c`)
 
 Read `/proc/self/status` and `/proc/self/statm` at one instant, then make and
 **touch** one mapping at a time. The three lines are not three estimates of
@@ -13416,9 +13415,9 @@ keep their seven-space zero. A first draft using `\t   ` reddened
   a `Process` with `rss_split = (100, 50, 10)` must print 400/200/40 kB and a
   `statm` third field of 60. Counterfactually verified: reverting `vm_block`
   to `anon = rss_kb`, literal `0`/`0` and `statm_text`'s third field to `0`
-  fails it (`build/scratch/cf-rsssplit.log`), and restoring the file returns
+  fails it (`cf-rsssplit.log`), and restoring the file returns
   794/794 green.
-* One-shot x86_64 boot (`build/scratch/oneshot-rss2.log`): 13/13 `PASS` on the
+* One-shot x86_64 boot (`oneshot-rss2.log`): 13/13 `PASS` on the
   real kernel, `RssFile: 416 kB` where the old kernel printed 0 and
   `RssShmem: 0 -> 4096 kB`.
 * Full gate `build/gate-rsssplit-final.log`, `GATE_EXIT=0`: stage 1 **1311 tests, 0
@@ -13450,7 +13449,7 @@ was missing was the *door*.
 
 ### What Linux actually does (measured, Linux 7.2.14, uid 1000)
 
-`build/scratch/setfl/{p,q,r,s,t,u}.c`, `gcc -O1`:
+`p.c/q.c/r.c/s.c/t.c/u.c`, `gcc -O1`:
 
 | call | result |
 |---|---|
@@ -13515,11 +13514,11 @@ the ordering is the measurement, not a convenience.
   and the stranger's `EPERM` - that last one guest-only, printing the same
   `note:` `t-atime` does when a host run cannot drop below uid 1000. Green on
   real Linux (`MPOS_ON_HOST=1`, 8/8 + the note) and in the guest (9/9,
-  `build/scratch/oneshot-setfl.log`), and in **both** gate arms
+  `oneshot-setfl.log`), and in **both** gate arms
   (`=== PASS t-setfl` in `build/test-lane-x86_64-3/serial.log` and
-  `build/test-lane-aarch64-2/serial.log` - the aarch64 arm shows all nine
+  `serial.log` - the aarch64 arm shows all nine
   claims, the stranger's `EPERM` included; `build/test-costs-*.tsv` 20/239 ms).
-- **Guest counterfactual** (`build/scratch/oneshot-setfl-cf.log`): with
+- **Guest counterfactual** (`oneshot-setfl-cf.log`): with
   `SETFL_MASK` narrowed back and `read` reverted to `born()`, four claims redden -
   `F_SETFL sets O_NOATIME`, `and clears one an open had asked for`, `the set bit
   leaves the access clock alone`, `O_NOATIME|O_NONBLOCK sets both` - and the
@@ -13570,7 +13569,7 @@ answers a third (the file's own `open` is the step that fails):
 | `wchan` | 14 B | 1 B (`0`) | - | - |
 
 Measured on a current host, Linux 7.2.14 (the four probes are kept as
-`.workbuddy/probe_zombiemm_{z,q,s,t}.c`; `z.c` for the middle columns, `s.c`
+`probe_zombiemm_z.c/probe_zombiemm_q.c/probe_zombiemm_s.c/probe_zombiemm_t.c`; `z.c` for the middle columns, `s.c`
 under `sudo -n` for the last, `t.c` for the memory files the table above adds,
 `q.c` for the capture). Three shapes, and each one
 is a different promise:
@@ -13579,7 +13578,7 @@ is a different promise:
    address space is gone, so a file that reads it is `ESRCH`; a number no task
    answers to is `ENOENT`. This kernel answered neither at the open - `auxv`
    opened and refused the read with `ENOENT` (the guest probe:
-   `build/scratch/oneshot-procded.log`, `auxv open ok, read -> errno 2`), and
+   `oneshot-procded.log`, `auxv open ok, read -> errno 2`), and
    `environ` did not refuse at all: it handed out the dead task's 14 bytes of
    environment. `smaps_rollup`, a *sum* of the mappings, printed a header whose
    every number was zero - a reader would conclude the process still exists with
@@ -13638,7 +13637,7 @@ Counterfactuals, each reverting only the kernel half (`diff -q` clean after each
 
 | reverted | red claims |
 |---|---|
-| the `open_check` call in the handler | `auxv` `ESRCH` (`None vs 3`), `environ` `ESRCH` (`None vs 3`), and the capture (`got 0` of 288) - `build/scratch/oneshot-procdead-cf2.log` |
+| the `open_check` call in the handler | `auxv` `ESRCH` (`None vs 3`), `environ` `ESRCH` (`None vs 3`), and the capture (`got 0` of 288) - `oneshot-procdead-cf2.log` |
 | `cmdline_of`'s zombie branch and `mapping_lines`' `exited` branch | `cmdline` (`17 bytes`), `maps` (`539`), `smaps` (`5364`) - `.../cf3.log` |
 | `smaps_rollup` back to a plain generated file | `smaps_rollup` `ESRCH` (`None vs 3`) - `.../cf4.log` |
 
@@ -13674,7 +13673,7 @@ and `build/test-lane-aarch64-0`).
 
 §6.149 ended by naming `pagemap` as a file with **no node at all**. Item 269 built
 it. The shape was measured on a current host before it was written
-(`build/scratch/pmap/{p,q,s}.c`, `gcc -O1`, Linux 7.2.14, uid 1000; `s.c` under
+(`p.c/q.c/s.c`, `gcc -O1`, Linux 7.2.14, uid 1000; `s.c` under
 `sudo -n` for the permission column):
 
 | question | answer on Linux 7.2.14 |
@@ -13743,7 +13742,7 @@ The open is where Linux puts two refusals, and their order is load-bearing:
 
 Pins: `user/tests/src/bin/t-pagemap.rs`, 17 claims (`MPOS_ON_HOST=1` answers 16
 `ok:` plus the stranger's `note:` on Linux 7.2.14; the guest answers all 17,
-`build/probe/oneshot/serial.log`), and two host unit tests in `src/vfs/procfs.rs`
+`serial.log`), and two host unit tests in `src/vfs/procfs.rs`
 - `a_pagemap_read_is_whole_words_or_refused` (the EINVAL edges, the byte offset,
 the end-of-file past the top, a run that starts inside and ends past) and
 `a_pagemap_word_names_the_facts_it_can_answer` (the measured words themselves,
@@ -13794,7 +13793,7 @@ and a slice answer in exactly that moment is the *correct* answer, not a
 disagreement. Two reads of one moving record cannot prove a state was continuous
 across the interval between them; only a reader that saw the wake could.
 
-Measured on the machine that failed (`build/test-lane-aarch64-3/serial.log`):
+Measured on the machine that failed (`serial.log`):
 **156** samples had `S` on both sides, **1** of them caught the wake window and
 was answered a slice, **34** samples had the letter move between the two reads
 (those were already counted apart, `blocked_moved`, not as disagreements). The
@@ -13838,7 +13837,7 @@ sides of this file - the words and the stream - and the stream is where a poke h
 do two things a plain copy of a physical address cannot: ignore the target's *own*
 permission bits (`FOLL_FORCE`), and break a copy-on-write page before storing.
 
-### What Linux does (measured first, 7.2.14, `build/scratch/pmem/{m,n,o,p}.c`)
+### What Linux does (measured first, 7.2.14, `m.c/n.c/o.c/p.c`)
 
 | question | measured answer |
 |---|---|
@@ -14047,7 +14046,7 @@ The report came from the guest, not from a probe: `chromium` answered
 and the user asked whether the disk was too small. It was not. `/usr/lib/chromium/chromium` is
 **296242984 bytes**, the launcher at line 36 is `exec "$PROGDIR/chromium" …`, and the root
 filesystem of the same image had **140528 free 4 KiB blocks (549 MB)** - `dumpe2fs -h` on
-`build/scratch/root-part2.ext4`, extracted from GPT partition 2 of `build/mpos-uefi-x86_64.img`
+`root-part2.ext4`, extracted from GPT partition 2 of `build/mpos-uefi-x86_64.img`
 (`start_lba 264192`, 3928064 sectors). The number in the message belonged to the **memory**
 allocator, not to the disk:
 
@@ -14087,7 +14086,7 @@ so a padded copy of a real program still runs.
 `/bin/sh` copy **padded to 96 MiB** loads and answers its own exit code; a 96 MiB file that is no
 program answers `ENOEXEC`; a 96 MiB **script** runs; and a file of ordinary size is the control.
 `MPOS_ON_HOST=1` → PASS on Linux 7.2.14; guest one-shot → **5/5 `ok:`, `=== t-exec-big exit=0`**
-(`build/scratch/oneshot-execbig3.log`). Two details the pin taught, both recorded in the file: a
+(`oneshot-execbig3.log`). Two details the pin taught, both recorded in the file: a
 busybox copy takes its applet from `argv[0]`, so a padded copy must be exec'd as `sh -c …`; and a
 "the child exited 8" and "execve answered ENOEXEC" are the same integer, so the errno crosses a
 `CLOEXEC` pipe rather than the exit status.
@@ -14143,9 +14142,9 @@ Three boots name it, and they are the counterfactual:
 
 | kernel | root | serial ends at |
 |---|---|---|
-| before the fix (item 272 as landed) | ext4 | `MPOS_SWITCH_ROOT_OK`, then the triple fault (`build/scratch/qemu-int2.log`) |
-| item 272's image read **whole** in `handle_execve` (streaming loader kept) | ext4 | `mpos login:` (`build/scratch/run-cf-whole.log`) |
-| after this fix (streaming loader kept) | ext4 | `mpos login:`, after openrc's services report `[ ok ]` (`build/scratch/run-fix1.log`) |
+| before the fix (item 272 as landed) | ext4 | `MPOS_SWITCH_ROOT_OK`, then the triple fault (`qemu-int2.log`) |
+| item 272's image read **whole** in `handle_execve` (streaming loader kept) | ext4 | `mpos login:` (`run-cf-whole.log`) |
+| after this fix (streaming loader kept) | ext4 | `mpos login:`, after openrc's services report `[ ok ]` (`run-fix1.log`) |
 
 The middle row is the discriminating one: the same streaming loader with the image read *outside*
 the lock reaches a prompt, so the loader's page reads were correct and only their position was
@@ -14194,7 +14193,7 @@ three four-byte locals, so every call overwrote the four bytes immediately above
 callers' saved words and pointers. musl's allocator found the wreckage a few instructions later and
 took the machine's only remaining exit, `a_crash()`.
 
-**Measured on the host first** (`build/scratch/resid/k.c`, Linux 7.2.14): a canary word placed
+**Measured on the host first** (`k.c`, Linux 7.2.14): a canary word placed
 immediately after each slot comes back `0x11111111, 0x22222222, 0x33333333` unchanged for `getresuid`
 and the same shape for `getresgid`; and three slots that each end a page - the next page unmapped -
 are written without complaint. Both are statements only a four-byte store satisfies.
@@ -14207,13 +14206,13 @@ two extra bytes landed inside the array that was about to be overwritten anyway.
 **The pin.** `t-posix` gained six claims: `getresuid`/`getresgid` still succeed against three
 *separate* `#[repr(C)]` slots, and each slot's canary word is untouched; and a `u32` slot that ends
 a page (its next page unmapped) is written rather than refused. Counterfactual, with the eight-byte
-store restored (`build/scratch/oneshot-resid-cf.log`): exactly those three red -
+store restored (`oneshot-resid-cf.log`): exactly those three red -
 `getresuid writes four bytes per slot, leaving the next word alone`,
 `getresgid writes four bytes per slot, leaving the next word alone`,
 `a four-byte slot that ends a page is written, not EFAULT` - and the fixed kernel is green
-(`build/scratch/oneshot-resid.log`). Host `MPOS_ON_HOST=1` green too: the claims are Linux's answer.
+(`oneshot-resid.log`). Host `MPOS_ON_HOST=1` green too: the claims are Linux's answer.
 
-**`setsid` is not a bug here.** Measured both ways (`build/scratch/setsid/b.c`, and the same program
+**`setsid` is not a bug here.** Measured both ways (`b.c`, and the same program
 run in the guest): a plain child (not a group leader) gets `setsid` = its own pid and a second call
 `EPERM`; a child that `setpgid(0,0)`s first gets `EPERM`; a group leader gets `EPERM`. This kernel
 answers exactly that. The crashpad line in the user's log did not come back after the fix - in the
@@ -14253,7 +14252,7 @@ something under musl was answering with a number pulseaudio had no case for.
 ### The measurement that named it
 
 A probe replicating pulseaudio's attribute sequence, run on the host and then in the guest
-(`build/scratch/pifutex/`, the guest's copy staged into the image's `/root` with `debugfs`):
+(``, the guest's copy staged into the image's `/root` with `debugfs`):
 
 | call | host (Linux 7.2.14) | guest (this kernel) |
 |---|---|---|
@@ -14281,7 +14280,7 @@ fixed the same day, §6.158).
 
 ### Linux's answers, measured first
 
-`build/scratch/pifutex/probe.c` (`gcc -O1`, 7.2.14):
+`probe.c` (`gcc -O1`, 7.2.14):
 
 | call | answer |
 |---|---|
@@ -14339,8 +14338,8 @@ bit 31, `FUTEX_OWNER_DIED` at bit 30.
 With the three dispatch arms made to answer `ENOSYS` (the state before this item) and everything
 else untouched, the guest reddens **17** claims — every PI claim including
 `pthread_mutexattr_setprotocol(PRIO_INHERIT) answers 0` — and ends `FAILED`
-(`build/scratch/oneshot-pifutex-cf.log`); the restored kernel answers 22/22 again
-(`build/scratch/oneshot-pifutex3.log`).
+(`oneshot-pifutex-cf.log`); the restored kernel answers 22/22 again
+(`oneshot-pifutex3.log`).
 
 ### What this does not do, named
 
@@ -14409,7 +14408,7 @@ word.
 
 ### What was measured, and what could not be
 
-- The `#UD` was produced deliberately: `build/scratch/trapname/u.c` is `__asm__ volatile("ud2")`,
+- The `#UD` was produced deliberately: `u.c` is `__asm__ volatile("ud2")`,
   exits 132 (`Illegal instruction (core dumped)`) on Linux 7.2.14.
 - **Linux's own wording per vector could not be measured here**: `dmesg` answers
   `读取内核缓冲区失败: 不允许的操作` (no `CAP_SYSLOG` in this container), and `printk`'s trap
@@ -14452,8 +14451,8 @@ the boot it is reporting on — so the pin is the table, which is the whole of t
     answer a word, pairwise distinct, and none of them the `"trap"` fallback.
   - `a_vector_the_idt_never_installs_is_still_named` — six uninstalled vectors answer a non-empty
     word (the total function's contract).
-- Guest, selftest kernel booted on its own (`.workbuddy/one-test-boot.sh`, serial log
-  `build/scratch/boot-kunit.log`): all three cases `OK`; the boot's total is `32 passed, 6 failed`
+- Guest, selftest kernel booted on its own (`one-test-boot.sh`, serial log
+  `boot-kunit.log`): all three cases `OK`; the boot's total is `32 passed, 6 failed`
   because that harness is not the sweep's wiring (no display, hence the display suite's six
   cases — the same 6 before and after this change).
 
@@ -14471,7 +14470,7 @@ mpos-kunit: kernel_services.a_vector_the_idt_never_installs_is_still_named OK
 mpos-kunit: 30 passed, 8 failed
 ```
 
-`build/scratch/boot-kunit-cf.log`; the third case stays green because the fallback is orthogonal to
+`boot-kunit-cf.log`; the third case stays green because the fallback is orthogonal to
 the bug, which is why it is written as its own claim.
 
 ### The field reading
@@ -14486,7 +14485,7 @@ traps: chromium[736] general protection fault ip:7d9af876f126 sp:3f966d40 error:
 ```
 
 and a `ud2` executed deliberately inside the guest by a program dropped on the 9p share
-(`build/scratch/uaddr.c`, musl, `fork` + `ud2` in the child) is reported as the trap it is:
+(`uaddr.c`, musl, `fork` + `ud2` in the child) is reported as the trap it is:
 
 ```
 traps: uaddr[764] invalid opcode ip:4011a9 sp:3fe9ccb0 error:0
@@ -14526,16 +14525,16 @@ x86_64 crate's `set_handler_fn` installs a Ring-0 gate by default; software `int
 `CPL <= DPL`, so a plain breakpoint never reached the handler at all: the CPU raised `#GP` with
 error `0x1a`, whose IDT index (`0x1a >> 3 = 3`) literally names the vector it could not deliver.
 The kernel then reported a protection fault and killed the process with `SIGSEGV`. Measured in the
-guest (`build/scratch/int3/i.c`, static musl on the 9p share, `build/scratch/xt17.log`):
+guest (`i.c`, static musl on the 9p share, `xt17.log`):
 `traps: i-musl[839] general protection fault ip:401277 sp:3fff0c20 error:1a` → `INT3_RC=139`.
-Setting the gate to Ring 3 alone (`build/scratch/xt18.log`) removed the `#GP` but left `int3`
+Setting the gate to Ring 3 alone (`xt18.log`) removed the `#GP` but left `int3`
 with **no signal at all** — the `breakpoint` handler only bumped a counter and printed, so the
 program carried on to its next instruction. Nearly-right twice; neither could ship.
 
 ### The measurement, on the host first
 
 Linux 7.2.14, one instruction in a forked child per trial, read back through `wait4`'s
-`WTERMSIG` (`build/scratch/trapsig/w.c`, `g.c`, `ac.c`, `s.c`):
+`WTERMSIG` (`w.c`, `g.c`, `ac.c`, `s.c`):
 
 | instruction | vector | `WTERMSIG` | with a handler, `si_code` |
 |---|---|---|---|
@@ -14594,7 +14593,7 @@ of the same instruction. That is a named gap, not a design presented as complete
   changed *every* vector's answer, or that routed `#PF` through the trap door, reddens them.
   Every fault runs in a forked child and is read through `wait4` (`libc`'s raw call is the
   crate's clause (b): no wrapper names the wait-status word). Host `MPOS_ON_HOST=1` → PASS;
-  guest `build/scratch/oneshot-trapsignal.log` → PASS, with `traps: … breakpoint / invalid
+  guest `oneshot-trapsignal.log` → PASS, with `traps: … breakpoint / invalid
   opcode / divide error / general protection fault / alignment check` each naming its vector.
   The `#AC` claim is accelerator-tolerant: under TCG the program prints a `note:` that the
   machine cannot raise `#AC` instead of pretending the claim was tested, and the host unit test
@@ -14602,15 +14601,15 @@ of the same instruction. That is a named gap, not a design presented as complete
 
 ### The counterfactual
 
-The five changed kernel files were saved to `build/scratch/*.trapfix`, the map replaced with
+The five changed kernel files were saved to `*.trapfix`, the map replaced with
 `match vector { _ => SIGSEGV }`, the breakpoint gate put back to DPL 0, and the kernel + loader
-rebuilt (payload cache cleared). Guest one-shot `build/scratch/oneshot-trapsignal-cf.log`:
+rebuilt (payload cache cleared). Guest one-shot `oneshot-trapsignal-cf.log`:
 **FAILED**, five red claims — `int3 ends the child with SIGTRAP`, `ud2 ends the child with
 SIGILL`, `idiv by zero (#DE): the child died of a signal`, `an integer divide by zero ends the
 child with SIGFPE`, `an alignment-check exception ends the child with SIGBUS`. The two
 `SIGSEGV` controls stayed green, which is the point of writing them. All five files restored
 byte-identically (sha256), rebuilt, guest PASS again
-(`build/scratch/oneshot-trapsignal-restore.log`).
+(`oneshot-trapsignal-restore.log`).
 
 ### Gate
 
@@ -14665,7 +14664,7 @@ address faulted" was told a process id. Three different writers laid the
 left two wrong.
 
 The delivery itself is not reliable enough to be a gate pin:
-`build/scratch/siginfo/rel.c` forked 16 children with a null-store handler on
+`rel.c` forked 16 children with a null-store handler on
 the guest (KVM) and measured `REL null-store: handler_ran=2/16 died=14
 other=0` — the two that ran printed `H sig=11 code=0 addr=0xb` /
 `addr=0xc`. `fault_repeats` kills a re-faulting task after three tries, and
@@ -14677,7 +14676,7 @@ vectors is therefore still the named gap of §6.159; this item pins the
 ### The measurement, on the host first
 
 Linux 7.2.14, one forked child per trial, an `SA_SIGINFO` handler that prints
-and `_exit(0)`s (`build/scratch/siginfo/wire.c`, `faultcodes.c`, `probe2.c`).
+and `_exit(0)`s (`wire.c`, `faultcodes.c`, `probe2.c`).
 `sizeof(siginfo_t) = 128`. A null store's first 48 bytes:
 
 ```
@@ -14752,7 +14751,7 @@ faults again.
   `a_fault_siginfo_puts_the_address_at_sixteen FAILED: si_addr is
   0x580000004d, not 0x10` (the decoy pid/uid spelling), while the sender and
   child cases stay `OK`. All nine files were restored byte-identically
-  (`build/scratch/item280/good.sha`), and a production-kernel field reading
+  (`good.sha`), and a production-kernel field reading
   then printed `H sig=11 code=1 addr=0x10` twice where the old kernel had
   `code=0 addr=0xb`/`0xc`.
 - **Verification.** `cargo fmt --all --check` root + fuzz clean; host lib
@@ -14795,10 +14794,10 @@ a prologue Rust cannot address. Twenty-for-one: a sixteen-child null-store
 probe ran its handler **2/16** times in a guest; the other fourteen re-faulted
 at the same `rip` and `fault_repeats` killed them after
 [`FAULT_REPEAT_LIMIT`] = 3 before a ~4 ms tick arrived
-(`build/scratch/item280/rel-guest.log`, `docs/notes/` §6.160's gap 1). Linux
+(`rel-guest.log`, `docs/notes/` §6.160's gap 1). Linux
 does not do this: its handler runs *at the fault*.
 
-**Measure first (Linux 7.2.14, `build/scratch/pfdeliver/`).** Three C probes,
+**Measure first (Linux 7.2.14, ``).** Three C probes,
 each a forked child with an `SA_SIGINFO` `SIGSEGV` handler:
 
 | Probe | What the handler does | Linux's answer |
@@ -14867,8 +14866,8 @@ accepts either and refuses `SI_USER` (0). That divergence is named in §6.160.
 still fault-shaped; only its handover point moves back to the PIT) reddens the
 claim exactly as the gap predicted: `FAIL: all 8 handled faults resumed at the
 trap (good=2 died=6 other=0)` → `FAILED`, `exit=1`
-(`build/scratch/pfdeliver/pin-cf.log`). The stub and door were restored
-byte-identically (`build/scratch/pfdeliver/good.sha`) and the guest passed
+(`pin-cf.log`). The stub and door were restored
+byte-identically (`good.sha`) and the guest passed
 again. A production field reading with the older sixteen-child null-store
 probe now prints `REL null-store: handler_ran=16/16 died=0 other=0` where the
 pre-change kernel printed `2/16`.
@@ -14916,7 +14915,7 @@ from the CPU's page-table error word instead: `PageFaultErrorCode::PROTECTION_VI
 set meant `SEGV_ACCERR`. §6.161's gap 3 named the consequence and Item 280/281's
 pin accepted either code, which is how a wrong answer stayed green.
 
-**Measure first (Linux 7.2.14, `build/scratch/protcode/`).** Four probes, each
+**Measure first (Linux 7.2.14, ``).** Four probes, each
 trial a forked child with an `SA_SIGINFO` `SIGSEGV` handler that prints
 `H signo=%d code=%d addr=%p` and `_exit(0)`s:
 
@@ -14982,14 +14981,14 @@ takes a `prepare` step that runs after the mapping.
 
 **Counterfactual, twice.** `let mapped = false;` in the new seam reddens exactly
 the two `SEGV_ACCERR` claims and leaves the two `SEGV_MAPERR` ones and every
-`si_addr` claim green (`build/scratch/oneshot-sicode-cf.log`). Then the honest
+`si_addr` claim green (`oneshot-sicode-cf.log`). Then the honest
 "before": `git stash push` of the five files, kernel and loader rebuilt from
-HEAD `9230404`, same guest run (`build/scratch/oneshot-sicode-before.log`) — the
+HEAD `9230404`, same guest run (`oneshot-sicode-before.log`) — the
 same two reds, and a second fact the `P`-bit reading had been hiding: at HEAD an
 untouched anonymous page has **no leaf at all**, so even "write a `PROT_READ`
 page" was reported not-present. The old door got *both* described-access classes
 wrong, not only `PROT_NONE`. Restored with `git stash pop` + `sha256sum -c`
-(`build/scratch/sicode/good.sha`, all four verified), rebuilt, guest **9 ok,
+(`good.sha`, all four verified), rebuilt, guest **9 ok,
 `PASS`** again.
 
 **Gate.** `build/gate-sicode-v3.log` exit 0: stage 1 **1330** host tests, 0
@@ -15052,8 +15051,8 @@ a sweep that already forks; the disk I/O is one file overwritten six times.
 **Counterfactual.** `stack_top: USER_STACK_TOP` (the draw deleted) → six runs,
 and the claim reddens: `FAIL: the stack start lands on more than one page
 across six runs` → `FAILED`, while the other four claims stay green
-(`build/scratch/oneshot-aslr-cf.log`). Restored, rebuilt, guest `PASS`
-(`build/scratch/oneshot-aslr-restore.log`). The mmap claim's own counterfactual
+(`oneshot-aslr-cf.log`). Restored, rebuilt, guest `PASS`
+(`oneshot-aslr-restore.log`). The mmap claim's own counterfactual
 is the same shape and was not measured separately — `MMAP_BASE` and the stack
 draw are two `random_pages` calls with the same failure mode.
 
@@ -15080,7 +15079,7 @@ learns to re-run it away.
 **The observation.** Item 282's report closed with a named gap: only `#PF` had
 a register-preserving stub, so a *handled* `SIGILL`, `SIGFPE` or `SIGTRAP` was
 queued and then waited for the next system call or timer tick. A guest probe
-(`build/scratch/traptrap/t.c`, musl static, three forked children) measured what
+(`t.c`, musl static, three forked children) measured what
 that costs:
 
 ```
@@ -15113,7 +15112,7 @@ program's own rip/rsp/rflags *and* r12, so the signal can be handed over at the
 trap and `iretq` enters the handler directly. §2.13's `deliver_at_trap` was
 already the door; there was simply no frame for it to write into.
 
-**What the machine measured first.** Linux 7.2.14, `build/scratch/traptrap/h.c`
+**What the machine measured first.** Linux 7.2.14, `h.c`
 (fork per trial, `SA_SIGINFO` handler that steps `REG_RIP` by two for `SIGILL`):
 
 | instruction | signal | saved `rip` | Linux's resume |
@@ -15122,7 +15121,7 @@ already the door; there was simply no frame for it to write into.
 | `ud2` | `SIGILL` 4 | the address **of** the instruction | handler must add 2 |
 | `idiv` by 0 | `SIGFPE` 8 | the address **of** the instruction | nothing can resume it |
 
-and `build/scratch/traptrap/si.c` for the record:
+and `si.c` for the record:
 
 | instruction | `si_code` | `si_addr` |
 |---|---|---|
@@ -15162,7 +15161,7 @@ program never wrote.
   `iretq` had taken the fifth and sixth stack words for `rsp`/`ss`. A probe that
   printed the raw block before any shift settled it: a ring-0 `int3` leaves
   `+120 0x3 / +128 0x0 / +136 rip / +144 0x8 / +152 0x283 / +160 <kernel rsp> /
-  +168 0x10` (`build/scratch/bp-raw.log`). In 64-bit mode the CPU pushes `SS:RSP`
+  +168 0x10` (`bp-raw.log`). In 64-bit mode the CPU pushes `SS:RSP`
   at **every** privilege level, so there is one frame shape and one shift;
 - `rust_trap` is `user_fault_or_die`'s body with `deliver_at_trap(frame)` at the
   end — the trap-time handover item 281 built, now reached by every vector;
@@ -15188,7 +15187,7 @@ rather than a description. It sat in `tests.toml`'s `[aarch64] gaps` while the
 second machine's `el0_sync` had no `ESR`→signal map; item 284 gave it one and
 the program now runs on both (§6.165).
 
-Guest, on the new kernel (`build/scratch/traptrap/boot-pin.log`, 24 children):
+Guest, on the new kernel (`boot-pin.log`, 24 children):
 
 ```
 ok:  int3 (#BP):    all 8 ... (good=8 died=0 wrong=0)
@@ -15198,7 +15197,7 @@ PASS
 ```
 
 The siginfo probe reads back Linux's own table on the new kernel
-(`build/scratch/traptrap/g.c` → `g-musl`, guest): `int3` → `code=128 addr=0`
+(`g.c` → `g-musl`, guest): `int3` → `code=128 addr=0`
 with `rip` past the instruction, `ud2` → `code=2 addr=rip`, `div0` →
 `code=1 addr=rip`. Byte for byte the host's four columns. `t-trap-signal`
 (17 claims) also passes unchanged, which matters: it was written against the
@@ -15209,7 +15208,7 @@ layer up.
 handover deleted from `rust_trap` → the pin **still passes**, `24/24`. That is
 the tick-rate lottery doing its work: this probe's children fault right after a
 syscall, so a tick usually wins the race. (b) The whole `idt.rs` restored from
-before the item (`build/scratch/traptrap/idt.rs.before`, kernel and loader both
+before the item (`idt.rs.before`, kernel and loader both
 rebuilt) →
 
 ```
@@ -15225,8 +15224,8 @@ honest counterfactual is (b); (a) is written down here because it is the more
 useful lesson — *removing one call from a working design is not a
 counterfactual when the design has a backstop that usually fires in time*.
 
-Restored from `build/scratch/traptrap/good/` with `sha256sum -c` on all four
-files, rebuilt, guest `PASS` again (`build/scratch/traptrap/boot-restore.log`).
+Restored from `` with `sha256sum -c` on all four
+files, rebuilt, guest `PASS` again (`boot-restore.log`).
 
 **Gate.** `build/gate-trapstub2.log`, exit 0 — stage 1 **1330** tests 0 failed
 (29.16 s), x86_64 `pass=321 fail=0`, aarch64 `pass=316 fail=0`, `mpos-kunit
@@ -15395,7 +15394,7 @@ Three readings, each a measurement rather than a description:
 `arch/src/arch/aarch64/vectors.rs` (the three `die_of_fatal_signal` sites back,
 `grep -c "deliver_or_die\|FaultKind"` → 0), rebuilding kernel and loader and
 re-running the arm gave `EXIT=1`, `Error: self-test failed on: aarch64`, and this
-from `build/test-lane-aarch64-2/serial.log`:
+from `serial.log`:
 
 ```
 FAIL:  PROT_NONE read: the handler ran (not a default death)
@@ -15434,7 +15433,7 @@ workspaces formatted.
 3. **`si_addr_lsb`, `si_addr_bnd`, `si_pkey` stay zero** on every record.
    This list used to add "and `signalfd_siginfo.ssi_addr` still is not written",
    as though that were a gap - and **it is not one**, which item 290 measured
-   rather than reasoned (`build/scratch/sfdaddr2/{t,t2,t3}.c`, Linux 7.3.4): a
+   rather than reasoned (`t.c/t2.c/t3.c`, Linux 7.3.4): a
    record only reaches a `signalfd` if its signal is *blocked*, and a real CPU
    fault **kills the process even with its fault signal blocked** (SIGSEGV,
    SIGBUS, SIGFPE and SIGILL all died `WIFSIGNALED`). Every class that *can*
@@ -15465,7 +15464,7 @@ It also explained a second, quieter thing: musl's `SIGEV_THREAD` helper checks
 `si_code == SI_TIMER` before running the callback, which worked, and then the
 callback it ran for a `timer_create` timer had no way to learn its handle.
 
-**Measured first** (`build/scratch/sfdhost/`, Linux 7.3.4-arch1-1, 2026-11-15).
+**Measured first** (``, Linux 7.3.4-arch1-1, 2026-11-15).
 Every reading below is one of those probes, and every one was taken for
 `SIGALRM` (14) *and* `SIGRTMIN+3` because the two classes turned out to matter.
 
@@ -15548,7 +15547,7 @@ two record-shape tests in `src/vfs/signalfd.rs` and `src/sched/signal.rs`), and
 `t-sfd-timer-record` for the machine.
 
 **Guest reading, against the host's line for line.** One probe
-(`build/scratch/sfdhost/mprobe.c`, musl, static) run on both. The kernel's
+(`mprobe.c`, musl, static) run on both. The kernel's
 answers and Linux 7.3.4's are identical on both signal classes:
 
 ```
@@ -15560,13 +15559,13 @@ E. getoverrun after 2nd read = 2
 F. getoverrun after disarm   = 0
 ```
 
-(`build/scratch/sfdhost/guest-fixed.log`; the same program printed 9/9 for the
+(`guest-fixed.log`; the same program printed 9/9 for the
 door and 0 for the real-time record before the second half of the fix.)
 
 **Counterfactual.** The kernel half stashed (`git stash push` of the six files),
 kernel and loader rebuilt, and `t-sfd-timer-record` run in the guest: **9
 claims red**, `=== FAIL t-sfd-timer-record exit=1`
-(`build/scratch/sfdhost/guest-pin-cf.log`), and the four that name the subject:
+(`guest-pin-cf.log`), and the four that name the subject:
 
 ```
 FAIL: the frame's si_timerid (byte 16, raw word 4) is the handle (3), got 0
@@ -15575,7 +15574,7 @@ FAIL: its ssi_code is SI_KERNEL (128), not SI_TIMER (-2), got -2
 FAIL: its ssi_tid is the one-shot's handle
 ```
 
-Restored from `build/scratch/sfdhost/good/*.rs` with `sha256sum -c good.sha` on
+Restored from `*.rs` with `sha256sum -c good.sha` on
 all six files (成功 on every one), rebuilt, `=== PASS t-sfd-timer-record exit=0`.
 
 **And the earlier, hand-run probe of the pre-fix kernel**, from before the pin
@@ -15657,7 +15656,7 @@ answers `EAGAIN`; this kernel leaves the record takeable." Reading that as a
 one-line change would have been wrong in two directions — it is not "keep versus
 free the record", and the divergence was worse than the sentence said.
 
-**Measured first** (`build/scratch/timerdel/{del,del2,del3,del4}.c`, Linux
+**Measured first** (`del.c/del2.c/del3.c/del4.c`, Linux
 7.3.4, for `SIGALRM` and `SIGRTMIN+3` alike):
 
 ```
@@ -15733,14 +15732,14 @@ nothing queued reports false; a popped freed record still carries the flag).
 `host_run` branch, and they are **green on both arms**: the bit is still set
 after the delete, the take answers `EAGAIN`, and that failed take has dropped
 the bit. Guest `=== PASS t-timer-create exit=0`
-(`build/scratch/timerdel/guest-green.log`).
+(`guest-green.log`).
 
 **Counterfactual.** The kernel half stashed (three files), kernel and loader
 rebuilt, `t-timer-create` in the guest: **one claim red** —
 `FAIL: so a take of that number answers EAGAIN, not a record (got Ok(14))`
-(`build/scratch/timerdel/guest-cf.log`, `exit=1`) — and the other two green,
+(`guest-cf.log`, `exit=1`) — and the other two green,
 which is the right shape: the bit's survival never depended on the fix, and the
-take is the promise that did. Restored from `build/scratch/timerdel/good/*.rs`
+take is the promise that did. Restored from `*.rs`
 with `sha256sum -c good.sha` (成功 on all three), rebuilt, `PASS`.
 
 **Gate.** `build/gate-item287-x86.log` (`X86_EXIT=0`): stage 1 **1337** host
@@ -15780,7 +15779,7 @@ express a frozen reading" — was measured first, and it was right about the
 ownership and **wrong about the mechanism**: Linux does not freeze a reading, it
 **disarms the timer**.
 
-**Measured on Linux 7.3.4** (`build/scratch/thrcpu/{t,t2,t3,t4}.c`):
+**Measured on Linux 7.3.4** (`t.c/t2.c/t3.c/t4.c`):
 
 * `timer_create(CLOCK_THREAD_CPUTIME_ID, …)` is **accepted** (0), which is what
   the refusal here owes.
@@ -15836,7 +15835,7 @@ rebuilt, the pin in the guest: **one claim red** -
 95, kind: Unsupported }))` - with the rest gated behind it, which is the right
 shape for a "serve this" item: the refusal is the promise that moved, and every
 later claim is about a timer that could not be made. Restored from
-`build/scratch/thrcpu/good/*.rs` with `sha256sum -c` (成功 on all six), rebuilt,
+`*.rs` with `sha256sum -c` (成功 on all six), rebuilt,
 `PASS`.
 
 **Gate.** `build/gate-item288.log` (x86_64 arm, `TMPDIR` unset) and
@@ -15937,7 +15936,7 @@ caller named — and the two can be different threads. No fixture exercised a pa
 that differs, so "the record goes to the named thread" was a reading of the code
 rather than a measurement.
 
-**Measured first** (`build/scratch/thrsig/t.c`, Linux 7.3.4). Three threads: a
+**Measured first** (`t.c`, Linux 7.3.4). Three threads: a
 **target** that blocks the signal and owns a `signalfd` but burns no CPU, a
 **creator** that owns the clock (it calls `timer_create`) and burns ~120 ms of its
 own CPU, and a main thread that owns neither. The timer is
@@ -15990,8 +15989,7 @@ re-arm -> -1 errno=3
 
 **The count is the machine's, not the kernel's.** 28 on the host against 91 on
 the guest is the *burn's duration*, not a defect: the same 120 M-iteration loop
-takes **499 ms** on the host and **1635 ms** under TCG (`build/scratch/thrsig/
-t2.c`, measured on both). That is why the land's claim is about **routing** and
+takes **499 ms** on the host and **1635 ms** under TCG (`t2.c`, measured on both). That is why the land's claim is about **routing** and
 the **end**, never about how many records arrived — a count claim there would be
 a claim about the host's speed, the same mistake §6.169 records for a drain
 length.
@@ -16016,8 +16014,8 @@ FAIL:  the record goes to the named thread (0 records on tid 12)
 
 with everything else green, which is the shape wanted: the routing claim is the
 one that moved, and the clock's lifetime claims are unaffected by where the
-record goes. Restored from `build/scratch/thrsig/task.rs.good`, rebuilt, `PASS`
-(`build/scratch/thrsig/{guest-cf,guest-green}.log`).
+record goes. Restored from `task.rs.good`, rebuilt, `PASS`
+(`guest-cf.log/guest-green.log`).
 
 **Gate.** `build/gate-item289.log`, `GATE_EXIT=0` — **both arms in one run**,
 which is itself the answer to §6.169: with `TMPDIR=$PWD/build/tmp` in the
@@ -16050,7 +16048,7 @@ said `signalfd_siginfo.ssi_addr` "still is not written", as though `signalfd` ow
 it. Measuring that turned out to be two findings, and the second is the item.
 
 **`ssi_addr` at zero is correct, not a gap.** Measured on Linux 7.3.4
-(`build/scratch/sfdaddr2/{t,t2,t3}.c`):
+(`t.c/t2.c/t3.c`):
 
 * a record reaches a `signalfd` only for a **blocked** signal;
 * a real CPU fault **kills the process even with its fault signal blocked** -
@@ -16103,7 +16101,7 @@ rebuilt, `t-signalfd` in the guest: **one claim red** -
 `FAIL: raise's record is SI_TKILL (-6), the code tgkill sends, got 0` - with
 `kill`'s `SI_USER` claim green, which is the right shape: only the door that
 moved changed, and the control stayed put. Restored from
-`build/scratch/sfdaddr2/good/*.rs` with `sha256sum -c` (成功 on all five),
+`*.rs` with `sha256sum -c` (成功 on all five),
 rebuilt, `PASS`.
 
 **Gate.** `build/gate-item290.log`, `GATE_EXIT=0`, both arms in one run (the
@@ -16193,7 +16191,7 @@ FAIL: a COPY of 16 pages is EINVAL, not truncated (got Err(-2))   ENOENT
 paths** on one malformed argument (the 2-page case ran into the EEXIST of the
 already-installed page, the 4- and 16-page cases fell out of `covers_span`), so a
 caller could not have predicted the answer from the request. Restored from
-`build/scratch/uffdlen/good/*.rs` with `sha256sum -c` (成功 on both), rebuilt,
+`*.rs` with `sha256sum -c` (成功 on both), rebuilt,
 `PASS`.
 
 **Gate.** `build/gate-item291.log`, `GATE_EXIT=0`, both arms in one run (third
@@ -16229,7 +16227,7 @@ all bounded, and `listmount`'s and `readv`'s are kernel-side. What the walk foun
 was in `vfs`: an inode's on-disk `size` used as an allocation length.
 
 **The measurement first, because the whole fix is one number.** Linux 7.3.4
-(`build/scratch/symcap/t.c`):
+(`t.c`):
 
 ```
 symlink(len=4095) -> 0        readlink -> 4095
@@ -16360,7 +16358,7 @@ the legacy name **delegates** or keeps its own body. Seven do; two did not
 (`chmod`→`handle_chmod`, `mknod`→`handle_mknod`), and of those only one had
 drifted.
 
-**Measured first** (`build/scratch/doorpair/t.c`, Linux 7.3.4): an inotify watch
+**Measured first** (`t.c`, Linux 7.3.4): an inotify watch
 on a directory, then the same entry made through each door of each pair. All four
 answer `mask=0x100` (`IN_CREATE`) naming what was made:
 
@@ -16442,7 +16440,7 @@ FAIL: the watch hears mknod's entry as IN_CREATE
 shape for a pair audit: the claim is *per door*, so the one that drifted is the
 one that reddens, and a single "a create is seen" claim would have passed on
 whichever door the test happened to use. Restored from
-`build/scratch/doorpair/good/*.rs`, `sha256sum -c` 成功 on all three, rebuilt,
+`*.rs`, `sha256sum -c` 成功 on all three, rebuilt,
 `PASS`.
 
 **Gate.** `build/gate-item293b.log`, `GATE_EXIT=0`, both arms in one run after the
@@ -16496,7 +16494,7 @@ leaked it across `execve`. Nothing failed loudly, which is why it survived - a
 descriptor that outlives an `execve` is a security property no ordinary program
 notices missing.
 
-**Measured first** (`build/scratch/dupclox/t.c`, Linux 7.3.4):
+**Measured first** (`t.c`, Linux 7.3.4):
 
 ```
 dup3(a, 200, O_CLOEXEC) -> 200    F_GETFD(200) = 0x1   FD_CLOEXEC SET
@@ -16518,7 +16516,7 @@ returns. The measurement above is what caught it (the expected value is `0x1`, n
 
 **Verified beyond the flag word.** `F_GETFD` says the bit is stored; what
 close-on-exec *means* is that the number is gone after `execve`. A probe
-(`build/scratch/dupclox/t2.c`) dups onto 300 with the flag and 301 without, then
+(`t2.c`) dups onto 300 with the flag and 301 without, then
 `execve`s a child that reports both: the child reads **300 → `EBADF`** and
 **301 → open**, on this kernel after the fix. That is the property, measured
 rather than inferred from the bit.
@@ -16538,7 +16536,7 @@ the guest: **exactly one claim red** -
 FAIL: and the flag is really set (F_GETFD = 0x0, want FD_CLOEXEC = 1)
 ```
 
-- with the no-flag complement green. Restored from `build/scratch/dupclox/good/`,
+- with the no-flag complement green. Restored from ``,
 `sha256sum -c` 成功, rebuilt, `PASS`.
 
 **Gate.** `build/gate-item294.log`, `GATE_EXIT=0`, both arms in one run. Stage 1
@@ -16571,7 +16569,7 @@ behaviour (a write after `lseek(0)`), `O_DIRECTORY` by refusal on a non-director
 and `EFD_SEMAPHORE` by what a read returns.
 
 Twelve rows. On Linux all twelve answer correctly
-(`build/scratch/flagsw/t.c`); on this kernel **eleven did and one did not print at
+(`t.c`); on this kernel **eleven did and one did not print at
 all** —
 
 ```
@@ -16584,7 +16582,7 @@ all** —
   `host_run` branch accepting Linux's success and naming the difference - which is
   the shape §3 rule 2 forbids dressed as honesty, and it hid a real gap.
 
-**Measured, whole, before implementing** (`build/scratch/flagsw/{sem,sem2,ovf}.c`,
+**Measured, whole, before implementing** (`sem.c/sem2.c/ovf.c`,
 Linux 7.3.4):
 
 | question | Linux |
@@ -16631,7 +16629,7 @@ in the guest: **exactly one claim red** -
 FAIL: eventfd(3, EFD_SEMAPHORE) is served, got EOPNOTSUPP
 ```
 
-- with the plain neighbour green. Restored from `build/scratch/flagsw/good/*.rs`,
+- with the plain neighbour green. Restored from `*.rs`,
 `sha256sum -c` 成功 on all three, rebuilt, `PASS`.
 
 **Gate.** `build/gate-item296.log`, `GATE_EXIT=0`, both arms in one run. Stage 1
@@ -16664,7 +16662,7 @@ what every other door answers on the descriptor.
 
 **The behavioural half came out clean**, and that is worth recording because a
 sweep that only reports its wins is a sweep nobody can trust. Seven rows on Linux
-7.3.4 (`build/scratch/behavflags/t.c`) — `O_TRUNC` empties a 10-byte file and
+7.3.4 (`t.c`) — `O_TRUNC` empties a 10-byte file and
 leaves size 0; `O_EXCL|O_CREAT` on an existing name is `EEXIST` **and does not
 truncate**; `O_NOFOLLOW` on a symlink is `ELOOP`; `O_TRUNC|O_RDONLY` truncates
 despite the read-only mode (Linux permits it, POSIX leaves it undefined);
@@ -16687,7 +16685,7 @@ So a descriptor whose entire purpose is "name this, do not open it" **read the
 file**. A flag accepted, reported back and enforced nowhere is worse than one
 refused: the caller has been told it holds something it does not.
 
-**Measured whole before implementing** (`build/scratch/opath/{t,combos}.c`, Linux
+**Measured whole before implementing** (`t.c/combos.c`, Linux
 7.3.4):
 
 | what | Linux |
@@ -16741,7 +16739,7 @@ FAIL: O_DIRECTORY|O_NOFOLLOW on a symlink is ENOTDIR, got ELOOP
 
 - which is the most informative red this series has produced: one flag, three
   different wrong answers, and the pin names each. Restored from
-  `build/scratch/opath/good/*.rs`, `sha256sum -c` 成功 on all three, rebuilt,
+  `*.rs`, `sha256sum -c` 成功 on all three, rebuilt,
   `PASS`.
 
 **Gate.** `build/gate-item297.log`, `GATE_EXIT=0`, both arms in one run. Stage 1
@@ -16772,7 +16770,7 @@ unchanged at `162/168/389/273/3`; both workspaces formatted.
 **What was swept.** §6.177 closed with "`O_PATH` as a dirfd was not exercised — it
 is the flag's largest remaining use". This is that walk: an `O_PATH` descriptor on
 a directory handed to every `*at` door, plus the doors that must refuse it. Fourteen
-rows on Linux 7.3.4 (`build/scratch/opathfd/t.c`), all served or refused as Linux
+rows on Linux 7.3.4 (`t.c`), all served or refused as Linux
 does.
 
 **One real defect, and it was not about `O_PATH` at all.** `linkat(dirfd, "file",
@@ -16840,7 +16838,7 @@ FAIL: getdents64(O_PATH fd) is EBADF (raw), got rc=48
 ```
 
 - `fchmod` returning 0 and `getdents64` returning 48 bytes, which is the directory's
-contents. Restored from `build/scratch/opathfd/good/*.rs`, `sha256sum -c` 成功 on
+contents. Restored from `*.rs`, `sha256sum -c` 成功 on
 all three, rebuilt, `PASS`.
 
 **A regression this item caused, and what it taught.** The first versions of both
@@ -16905,7 +16903,7 @@ but a line nobody has written is a gap, not a guarantee." This is the rest of th
 set, and the sentence was right about the cost and wrong about the size: seven more
 doors needed the line, and two of those were not merely lenient.
 
-**Measured first**, all raw (`build/scratch/opathrest/t.c`, Linux 7.3.4), because
+**Measured first**, all raw (`t.c`, Linux 7.3.4), because
 §6.178 showed that two of these doors have libc fallbacks that hide the kernel's
 answer:
 
@@ -16969,7 +16967,7 @@ FAIL: ftruncate(O_PATH fd) …, got rc=-1        (EINVAL)
 FAIL: ioctl(TCGETS)(O_PATH fd) …, got rc=-1    (ENOTTY)
 ```
 
-Restored from `build/scratch/opathrest/good/*.rs`, `sha256sum -c` 成功 on all
+Restored from `*.rs`, `sha256sum -c` 成功 on all
 three, rebuilt, `PASS`.
 
 **A refusal that could kill the machine, found by the gate.** The first version of
@@ -17027,7 +17025,7 @@ the half that is wrong could be in either direction." This is that read, and the
 shape of the answer is why it belongs to the `O_PATH` family rather than to the
 lock family: **`fcntl` is a table, and `O_PATH` partitions it.**
 
-**Measured first**, raw on Linux 7.3.4 (`build/scratch/fcntl/t.c`). On an `O_PATH`
+**Measured first**, raw on Linux 7.3.4 (`t.c`). On an `O_PATH`
 descriptor:
 
 | group | commands | Linux |
@@ -17086,7 +17084,7 @@ FAIL: F_OFD_SETLK(O_PATH fd) is EBADF, got rc=-1 errno=11 (EAGAIN)
 
 - and the `EAGAIN` is the reading worth keeping: it is the *lock table's* answer,
 arriving from a door that should not have reached it. Restored from
-`build/scratch/fcntl/good/*.rs`, `sha256sum -c` 成功 on both, rebuilt, `PASS`.
+`*.rs`, `sha256sum -c` 成功 on both, rebuilt, `PASS`.
 
 **Gate.** `build/gate-item300.log`, `GATE_EXIT=0`, both arms in one run. Stage 1
 **1340** host tests 0 failed (63.29 s); stage 2 **324** programs over 6 lanes on
@@ -17289,7 +17287,7 @@ lock table) directly, and that is the mechanism: §6.179's arrangement - "put th
 rule where they all funnel" - was right, and these nine were outside the funnel.
 
 **Measured first, whole, on Linux 7.3.4**
-(`build/scratch/opathmmap/{matrix,sweep,order6,order7,order9,order10,sf,fa2}.c`).
+(`matrix.c/sweep.c/order6.c/order7.c/order9.c/order10.c/sf.c/fa2.c`).
 Twelve doors, and **all twelve refuse an `O_PATH` descriptor with `EBADF`**:
 `mmap`, `readahead`, `sync_file_range`, `fsync`, `fdatasync`, `sendfile`,
 `copy_file_range`, `splice`, `flock`, `fallocate`, plus `ftruncate`/`fadvise64`
@@ -17425,7 +17423,7 @@ failure too, which is stage 1's verdict and not a second defect.
 **What this does not do, named.**
 
 1. **`linkat(fd, "", …, AT_EMPTY_PATH)` is served on Linux** and this kernel's
-   `linkat` has no such arm (measured, `build/scratch/opathmmap/p.c`: on an
+   `linkat` has no such arm (measured, `p.c`: on an
    `O_PATH` descriptor it answers 0, with `AT_SYMLINK_FOLLOW` too, and the
    documented `CAP_DAC_READ_SEARCH` requirement is *not* enforced on a file the
    caller owns - the `linkat(O_PATH_dir, …)` case is `EPERM`, which is a different
@@ -17476,7 +17474,7 @@ asks `R_OK` for an `O_PATH` open, which is precisely the divergence the fix
 removed. The claims §6.182 shipped would have stayed green through a regression of
 its most important half.
 
-**Measured first.** Linux 7.3.4, `build/scratch/opathmmap/{opening2,shadow}.c`:
+**Measured first.** Linux 7.3.4, `opening2.c/shadow.c`:
 
 | caller | file | `O_RDONLY` | `O_PATH` |
 |---|---|---|---|
@@ -17553,7 +17551,7 @@ Item 303 wrote: "**`syncfs`** takes a descriptor too and was not swept; it is `E
 here rather than refused for an `O_PATH` one, so it belongs with the unimplemented
 family." The first clause of that sentence was false: `nr::SYNCFS => fs::handle_syncfs`
 has been in the dispatch, and the handler checked the descriptor and answered 0.
-Measured on Linux 7.3.4 (`build/scratch/opathmmap/gaps.c`):
+Measured on Linux 7.3.4 (`gaps.c`):
 
 | call | Linux |
 |---|---|
@@ -17580,7 +17578,7 @@ sound about `apk` and wrong about the ABI: this is the only call that gives a fi
 with **no name at all** one, which is what `O_TMPFILE` authors use and what
 `shm_open`-style code expects.
 
-Measured (`build/scratch/opathmmap/{p,q2,gaps}.c`): served for an **`O_PATH`**
+Measured (`p.c/q2.c/gaps.c`): served for an **`O_PATH`**
 descriptor and for an ordinary one; a **non-empty** name beside the flag is
 `ENOTDIR` (20) - the flag says the name is empty, so a caller giving one is
 describing a walk its source is not; without the flag an empty name is `ENOENT`; an
@@ -17614,7 +17612,7 @@ now, and the shape is the interesting part:
 
 * the recipient is the **description's** (`File::f_owner`), so a `dup` shares it and
   a second `open` of the same file has its own - measured
-  (`build/scratch/opathmmap/gaps2.c`): set a pid on one, `F_GETOWN` on a `dup` reads
+  (`gaps2.c`): set a pid on one, `F_GETOWN` on a `dup` reads
   it, on a fresh `open` reads 0;
 * what is **stored** is what `F_GETOWN` reports, not the argument. A **negative**
   (process-group) target, `0` and `-1` all read back **0**; a positive pid reads
@@ -17629,7 +17627,7 @@ now, and the shape is the interesting part:
 Also item 300's. The pipe's capacity was a `const CAPACITY` static to the ring, so
 the pair could not have been served honestly: it moved onto `PipeState`, where both
 ends and every `dup` share one number - Linux's own shape (`pipe_inode_info`'s
-`max_usage`). Measured (`build/scratch/opathmmap/gaps2.c`): default `65536`; a
+`max_usage`). Measured (`gaps2.c`): default `65536`; a
 request below a page rounds **up** to `4096`; `4097` reads back `8192`; a **shrink
 is honoured** (`1048576 -> 4096` reads 4096); past `pipe-max-size` (1 MiB) is
 `EPERM` without `CAP_SYS_RESOURCE`; and a regular file, an `O_PATH` descriptor or
@@ -17697,7 +17695,7 @@ it is the flag's largest remaining use (`openat(O_PATH_fd, "child")`), and the p
 only used it as a *subject*". That is the question this section answers, and closing
 it found a defect the flag had nothing to do with.
 
-**Measured first, whole, on Linux 7.3.4** (`build/scratch/opathmmap/dirfd.c`).
+**Measured first, whole, on Linux 7.3.4** (`dirfd.c`).
 Twelve `*at` doors, all served with an **`O_PATH`** dirfd: `openat` (the flag's own
 largest use, and it ignores the dirfd entirely for an absolute name), `fstatat`
 (name and `AT_EMPTY_PATH`), `unlinkat`, `mkdirat`, `symlinkat`, `readlinkat`,
@@ -17821,8 +17819,7 @@ splits where Linux splits:
 * **the syscall arm** — everything that does not need the nodes, and the rules
   measured below.
 
-**Measured first, on Linux 7.3.4** (`build/scratch/opathmmap/{rename_dir,
-rename_dir2}.c`):
+**Measured first, on Linux 7.3.4** (`rename_dir.c/rename_dir2.c`):
 
 | what | Linux |
 |---|---|
@@ -17887,8 +17884,7 @@ on aarch64 with `mpos-kunit 42/0` per arm; clippy ratchet unchanged at
 it: the door refuses both flag bits as a pair rather than half-serving them."
 After the directory rename landed, the first of those became servable.
 
-**Measured first, on Linux 7.3.4** (`build/scratch/opathmmap/{rex,rex2,rex3,
-rex5}.c`):
+**Measured first, on Linux 7.3.4** (`rex.c/rex2.c/rex3.c/rex5.c`):
 
 | what | Linux |
 |---|---|
@@ -17988,7 +17984,7 @@ So the support was there and the flag was not connected to it. That is the third
 time in this family that a *sentence* rather than a reading closed an item —
 §6.184's `syncfs`, §6.186's parent pointer, and this.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/{wout2,wflags}.c`):
+**Measured first, Linux 7.3.4** (`wout2.c/wflags.c`):
 
 | what | Linux |
 |---|---|
@@ -18073,7 +18069,7 @@ The census is worth recording as a method. Every earlier item in this family
 started from a list somebody wrote; this one started from *the ABI's own table
 minus ours*, and it found a served-by-nobody call that no gap list mentioned.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/exat.c`):
+**Measured first, Linux 7.3.4** (`exat.c`):
 
 | what | Linux |
 |---|---|
@@ -18160,7 +18156,7 @@ answered `ENOSYS`. `ionice(1)` is the caller everybody has.
 
 **The measurement corrected the draft four times, and each is a rule a
 written-from-memory version gets wrong** (Linux 7.3.4,
-`build/scratch/opathmmap/{iop,iop2,iop3,iop5,iop6,iop7,iop8}.c`):
+`iop.c/iop2.c/iop3.c/iop5.c/iop6.c/iop7.c/iop8.c`):
 
 1. **The `IOPRIO_WHO_*` values are 1, 2, 3** — not 0, 1, 2. The first draft wrote
    them 0-based, which would have answered `EINVAL` for every real caller: `which=0`
@@ -18234,7 +18230,7 @@ landed; this is the third and the cheapest, because `splice` was already here. T
 number was never declared, so the dispatch answered `ENOSYS`; `tee(1)` is the
 caller everybody has.
 
-**Measured first**, Linux 7.3.4 (`build/scratch/opathmmap/{tee1,tee2,tee3}.c`):
+**Measured first**, Linux 7.3.4 (`tee1.c/tee2.c/tee3.c`):
 
 | what | Linux |
 |---|---|
@@ -18304,7 +18300,7 @@ clippy ratchet unchanged at `162/168/393/272/3/1`; both workspaces formatted.
 `execveat` (310), `ioprio_get`/`ioprio_set` (311), `tee` (312), `vmsplice` (313).
 Never declared, so the dispatch answered `ENOSYS`.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/{vms1,vms2,vms3}.c`):
+**Measured first, Linux 7.3.4** (`vms1.c/vms2.c/vms3.c`):
 
 | what | Linux |
 |---|---|
@@ -18374,7 +18370,7 @@ one — `mpos-kunit 42 passed, 0 failed` per arm; clippy ratchet unchanged at
 because the first pass had skipped these two as "the modern call exists, so the
 legacy one is the same". That reading is wrong, and the measurement is why.
 
-**Measured on Linux 7.3.4** (`build/scratch/opathmmap/{legacy,legacy2}.c`):
+**Measured on Linux 7.3.4** (`legacy.c/legacy2.c`):
 
 | call | Linux |
 |---|---|
@@ -18441,8 +18437,7 @@ the remaining plausible gaps were `pkey_alloc`/`pkey_free`/`pkey_mprotect`
 than a missing prerequisite, and this section is about making the difference
 explicit.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/{pkey,pkey2,pkey3,
-pkey4,pkey5}.c`):
+**Measured first, Linux 7.3.4** (`pkey.c/pkey2.c/pkey3.c/pkey4.c/pkey5.c`):
 
 | what | Linux |
 |---|---|
@@ -18514,8 +18509,7 @@ dispatch answered `ENOSYS`. The pair is the whole point: the first names a
 names a thread and nobody else may. A program that wants one specific thread to
 hear a payload has no other door.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/{tgsq,tgsq2,tgsq3,
-tgsq4,tgsq5}.c`):
+**Measured first, Linux 7.3.4** (`tgsq.c/tgsq2.c/tgsq3.c/tgsq4.c/tgsq5.c`):
 
 | what | Linux |
 |---|---|
@@ -18593,7 +18587,7 @@ handle** from `io_setup`, a `struct iocb` per request passed by pointer, and a
 `struct io_event` per completion read out. All four were undeclared, so a libaio
 caller heard `ENOSYS` from the first of them.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/{aio,aio2,aio3,aio4}.c`):
+**Measured first, Linux 7.3.4** (`aio.c/aio2.c/aio3.c/aio4.c`):
 
 | what | Linux |
 |---|---|
@@ -18682,7 +18676,7 @@ heard `ENOSYS`. Most of the census's remaining numbers are dead calls or whole
 features; this one is a **second spelling whose records differ**, which is exactly
 the case where "the modern call exists, so the old one is the same" is wrong.
 
-**Measured first, Linux 7.3.4** (`build/scratch/opathmmap/{gd,gd2,gd3,gd4}.c`).
+**Measured first, Linux 7.3.4** (`gd.c/gd2.c/gd3.c/gd4.c`).
 The same directory through both doors:
 
 ```text
@@ -18794,7 +18788,7 @@ asserts equality or inequality and never a specific value; a first draft asserte
 That is the same lesson §6.170 records for a comparison whose *direction* is the
 implicit part.
 
-**Measured, Linux 7.3.4** (`build/scratch/opathmmap/{kcmp,kcmp2,kcmp3}.c`):
+**Measured, Linux 7.3.4** (`kcmp.c/kcmp2.c/kcmp3.c`):
 
 | type | compares | measured |
 |---|---|---|
@@ -18882,14 +18876,14 @@ cache, so the first question was whether the five fields map onto it.
 | `nr_recently_evicted` | reclaimed under pressure | same |
 
 **The eviction pair is the decisive one, and it took a measurement to see.**
-Measured on Linux 7.3.4 (`build/scratch/opathmmap/cs3.c`): two back-to-back calls
+Measured on Linux 7.3.4 (`cs3.c`): two back-to-back calls
 on the same descriptor both answer `0`, and a *second* descriptor to the same file
 answers `0` too — because the count is **relative to that descriptor's previous
 call**. So the field is a per-fd record of what was reclaimed between the caller's
 own questions, and this kernel keeps no such record. It cannot be derived; it has
 to be accumulated.
 
-**And the other numbers** (`build/scratch/opathmmap/{cs,cs2}.c`): a file whose 16
+**And the other numbers** (`cs.c/cs2.c`): a file whose 16
 pages are resident reads `nr_cache=16` and zeros for the rest; an untouched file
 reads all zeros; `off`/`len` need not be page-aligned; a `NULL` range or stat is
 `EFAULT`, a bad descriptor `EBADF`, and **`flags` must be 0** — every nonzero word,
@@ -18957,7 +18951,7 @@ from was the package `apk` was in the middle of replacing.
 
 ### The mechanism, measured in three probes
 
-`build/scratch/stalemap/` holds the three programs, each built twice (`gcc -static` for the Linux
+`` holds the three programs, each built twice (`gcc -static` for the Linux
 reference, `musl-gcc -static` for the guest):
 
 | probe | what it does | Linux `/tmp` | MPOS tmpfs | MPOS ext4 |
@@ -19061,7 +19055,7 @@ made.
 
 **The image had already been upgraded by the user's own session.** `build/mpos-uefi-x86_64.img` — the
 image `cargo xtask run` boots read-write — now holds `libcrypto3 3.5.9-r1`, while the pre-session backup
-`build/imgcmd/mpos-uefi-x86_64.img.polluted-bak` holds `3.5.9-r0` (`debugfs -R "dump /lib/apk/db/installed"`
+`mpos-uefi-x86_64.img.polluted-bak` holds `3.5.9-r0` (`debugfs -R "dump /lib/apk/db/installed"`
 over the ext4 partition at `offset=$((264192*512))`, then `P:`/`V:` lines). So `apk upgrade` on the
 current image answers `OK: 1344.5 MiB in 480 packages` in **5 s** and replaces nothing — the very
 condition under test is gone from it. The comparison therefore runs on a copy of the backup, which is
@@ -19069,7 +19063,7 @@ the state the report came from.
 
 **The measurement pair, one script, one interruption point, both kernels.**
 
-The script (`build/imgcmd/apkint2.sh`) starts `apk upgrade --no-progress` in the background, waits
+The script (`apkint2.sh`) starts `apk upgrade --no-progress` in the background, waits
 until `/tmp/up.log` says `Upgrading`, sleeps a further 6 s, sends `SIGINT` to that pid, waits for it to
 go, exercises the machine (`ls`, `busybox echo`, a create/read/remove cycle on `/`), then **resumes the
 upgrade to the end** and re-reads the database.
@@ -19147,12 +19141,12 @@ there is no `e2fsck` in the guest to care.
 
 ### The measurement that started it
 
-`docs/notes/06-process-management.md` §6.71b's own follow-up note (`:5004`, `build/scratch/frk/tail.c`,
+`docs/notes/06-process-management.md` §6.71b's own follow-up note (`:5004`, `tail.c`,
 Linux 7.2.11) had recorded half of this and named the rest as "its own item": a page lying **wholly**
 past the end of a mapped file kills its reader with `SIGBUS`, while a byte **inside** the file's last
 partial page but past its data reads zero with no fault. Nothing had ever built the first half.
 
-Re-measured on 7.2.11 before designing (`build/scratch/bus/p.c`), the pair is exact:
+Re-measured on 7.2.11 before designing (`p.c`), the pair is exact:
 
 | access | Linux 7.2.11 |
 |---|---|
@@ -19163,7 +19157,7 @@ Re-measured on 7.2.11 before designing (`build/scratch/bus/p.c`), the pair is ex
 | a private *write* to that page | signal 7, `si_code` 2 |
 | a shared read of that page | signal 7, `si_code` 2 |
 
-**The scope question is per object kind**, and it was measured too (`build/scratch/bus/scope.c`):
+**The scope question is per object kind**, and it was measured too (`scope.c`):
 
 | object | page wholly past its end |
 |---|---|
@@ -19179,7 +19173,7 @@ Linux's zeros, and answering it `SIGBUS` would be a new wrong answer in place of
 
 ### What this kernel answered
 
-`build/scratch/bus/g.c`, statically linked with `musl-gcc` and run against the installed image's ext4
+`g.c`, statically linked with `musl-gcc` and run against the installed image's ext4
 root:
 
 ```
@@ -19333,7 +19327,7 @@ after the execve**, and the execve's arguments were raw pointers rather than
 decoded strings. The same command on Linux prints the exec and then every call
 `pwd` makes.
 
-**Linux measured first**, with three probes in `build/scratch/ptrace-exec/`
+**Linux measured first**, with three probes in ``
 (`probe.c`, `probe_seize.c`, `probe_legacy.c`). A traced
 single-threaded exec with `TRACEEXEC | TRACESYSGOOD` is:
 
@@ -19501,7 +19495,7 @@ the delta: the previous gate at `18:27` did not even run this program (zero
 `=== RUN t-proc-auxv` lines in `build/gate-net2.log`, `pass=361 fail=0`), so
 the red was pre-existing in the tree rather than new in the kernel.
 
-**What was measured.** A guest C probe (`build/probe/mss.c`, static musl):
+**What was measured.** A guest C probe (`mss.c`, static musl):
 
 ```
 AT_MINSIGSTKSZ = 2048

@@ -6,7 +6,7 @@
 //! following its last name - `lstat`, `statx` with `AT_SYMLINK_NOFOLLOW`,
 //! `open(..., O_NOFOLLOW)` - used to look the name up in its parent and stop
 //! there, so they answered the covered directory instead. Measured on a current
-//! host first (`.workbuddy/probe_mountpoint_doors.c`, Linux 7.2.9): a tmpfs over
+//! host first (`docs/notes/probes/probe_mountpoint_doors.c`, Linux 7.2.9): a tmpfs over
 //! a `0755` directory answers **its own root** - its mode, its `st_dev` - to
 //! `lstat`, `stat`, `statx` with and without `AT_SYMLINK_NOFOLLOW`,
 //! `newfstatat`, `open` and `access` alike. The crossing is not something

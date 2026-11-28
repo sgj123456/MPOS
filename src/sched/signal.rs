@@ -44,19 +44,19 @@ pub const SIGKILL: u8 = 9;
 pub const SIGUSR1: u8 = 10;
 /// An instruction the CPU cannot execute: x86_64's `#UD` (`ud2`), and a64's
 /// undefined-instruction exception. Measured on Linux 7.2.14
-/// (`build/scratch/trapsig/w.c`): a child that executes `ud2` with no handler
+/// (the w.c probe): a child that executes `ud2` with no handler
 /// dies `WIFSIGNALED`/`WTERMSIG=4`, and a `SA_SIGINFO` handler reads
 /// `si_code=2` (`ILL_ILLOPN`).
 pub const SIGILL: u8 = 4;
 /// A bad memory alignment or a bus error: x86_64's `#AC`. Measured on Linux
-/// 7.2.14 (`build/scratch/trapsig/ac.c`): setting EFLAGS.AC from ring 3 and
+/// 7.2.14 (the ac.c probe): setting EFLAGS.AC from ring 3 and
 /// loading an odd address dies `WTERMSIG=7` (the same unaligned load with AC
 /// clear exits normally), so the vector's signal is neither `SIGSEGV` nor a
 /// guess.
 pub const SIGBUS: u8 = 7;
 /// An arithmetic exception: x86_64's `#DE` (integer divide by zero), and the
 /// aarch64 FP traps this kernel does not enable. Measured on Linux 7.2.14
-/// (`build/scratch/trapsig/w.c`): a `div` by zero dies `WTERMSIG=8`, and a
+/// (the w.c probe): a `div` by zero dies `WTERMSIG=8`, and a
 /// handler reads `si_code=1` (`FPE_INTDIV`).
 pub const SIGFPE: u8 = 8;
 /// A bad memory reference. Userspace reaches it through the machine's own fault
@@ -103,7 +103,7 @@ pub const SIGTTOU: u8 = 22;
 /// `SIGWINCH` - and that default is the reason it is here at all: a
 /// `clone` child may be born to report it, and the death-notify rule asks
 /// whether a `SIG_DFL` disposition would ignore it ([`ignored_by_default`]).
-/// Measured on a host (`.workbuddy/probe_exitsig.c`): a `clone(SIGURG)` child's
+/// Measured on a host (`docs/notes/probes/probe_exitsig.c`): a `clone(SIGURG)` child's
 /// death is dropped at `SIG_DFL` unblocked and delivered while blocked.
 pub const SIGURG: u8 = 23;
 /// The terminal's window changed size. Nothing happens by default - a program
@@ -276,7 +276,7 @@ impl Actions {
     /// `exec`'s rule: a caught signal returns to `SIG_DFL`, while an ignored
     /// one stays ignored - which is what makes `nohup` and a shell's
     /// `SIG_IGN` across `exec` work. Measured on a current host
-    /// (`.workbuddy/probe_sig_inherit.c`, Linux 7.2.11): after `exec`, a
+    /// (`docs/notes/probes/probe_sig_inherit.c`, Linux 7.2.11): after `exec`, a
     /// `SIGUSR1` handler read back `SIG_DFL` and a `SIGUSR2` `SIG_IGN` read
     /// back `SIG_IGN`.
     pub fn reset_caught(&mut self) {
@@ -294,7 +294,7 @@ impl Actions {
 /// identical until a thread installs a handler: Linux points every thread of a
 /// group at one `sighand_struct` (`CLONE_SIGHAND`, implied by `CLONE_THREAD`),
 /// so a handler installed by any thread is the handler the leader reads back.
-/// Measured on a current host (`.workbuddy/probe_thread_sighand.c`, Linux
+/// Measured on a current host (`docs/notes/probes/probe_thread_sighand.c`, Linux
 /// 7.2.11): a `pthread` that installs `SIGUSR1` leaves the main thread reading
 /// that same address, and a `fork` child inherits the table as a copy - the
 /// parent changing one afterwards does not move the child's.
@@ -454,7 +454,7 @@ pub fn stops_by_default(sig: u8) -> bool {
 /// The signal a synchronous x86_64 CPU exception ends a process with.
 ///
 /// A CPU exception is not one event with one answer: Linux 7.2.14 measured
-/// (`build/scratch/trapsig/w.c`, `ac.c`, `g.c`) ends a child with `SIGFPE` for
+/// (the w.c probe, `ac.c`, `g.c`) ends a child with `SIGFPE` for
 /// `#DE` (integer divide by zero), `SIGTRAP` for `#BP` (`int3`), `SIGILL` for
 /// `#UD` (`ud2`), `SIGBUS` for `#AC` (EFLAGS.AC set from ring 3, then an
 /// unaligned load), and `SIGSEGV` for `#GP` (`hlt`, `mov %cr0`) and `#PF`.
@@ -495,7 +495,7 @@ pub fn signal_for_kind(kind: FaultKind) -> u8 {
         FaultKind::Alignment => SIGBUS,
         // The object's own answer, and Linux's measured one: a page past the
         // end of what was mapped is a bus error, not a segmentation fault
-        // (`build/scratch/bus/scope.c`). `BUS_ADRERR` rather than a `SEGV_*`
+        // (the scope.c probe). `BUS_ADRERR` rather than a `SEGV_*`
         // code, because the mapping covered the address and the access was
         // legal - the *object* has no such page.
         FaultKind::ObjectEnd => SIGBUS,
@@ -538,9 +538,9 @@ pub fn fault_kind_of_vector(vector: u8) -> FaultKind {
 /// lives in `sched::runtime::child_signal::notify_parent_of_death`).
 ///
 /// Measured one exit signal at a time on a host, `SIG_DFL` and unblocked:
-/// `SIGURG` and `SIGWINCH` deliver nothing (`.workbuddy/probe_exitsig.c`, G1
+/// `SIGURG` and `SIGWINCH` deliver nothing (`docs/notes/probes/probe_exitsig.c`, G1
 /// and J), while `SIGTERM` and `SIGUSR1` kill and **`SIGCONT` resumes a stopped
-/// parent** (`.workbuddy/probe_exitsig_cont.c` - the one J cannot see, because a
+/// parent** (`docs/notes/probes/probe_exitsig_cont.c` - the one J cannot see, because a
 /// delivered `SIGCONT` has no fatal default and its helper survives either
 /// way). So `SIGCONT` is *not* in the set, whatever its "resume" disposition
 /// might suggest, and the predicate is not "the action is `Ignore` *or*
@@ -583,20 +583,20 @@ pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
 /// `SI_MESGQ`: a POSIX message queue's notification, the code a `mq_notify`
 /// registration's signal carries. Measured on a current host
-/// (`.workbuddy/probe_mqueue.c`): the handler reads `si_code = -3` and the
+/// (`docs/notes/probes/probe_mqueue.c`): the handler reads `si_code = -3` and the
 /// registration's `sigval`.
 pub const SI_MESGQ: i32 = -3;
 /// `SI_TKILL` is `tgkill`'s own code, and it is the one negative code a
 /// caller may not hand to `rt_sigqueueinfo`/`pidfd_send_signal`: Linux's
 /// `do_rt_sigqueueinfo` treats it like a positive code (`EPERM`), because it
 /// names a sender the kernel itself would have to have produced. Measured on
-/// a current host (`.workbuddy/probe_qinfo.c`): `si_code=-6` is `EPERM` while
+/// a current host (the probe_qinfo.c probe): `si_code=-6` is `EPERM` while
 /// `-1`, `-2`, `-7`, `-8` and `-100` are accepted and preserved.
 pub const SI_TKILL: i32 = -6;
 
 /// `si_code` values for a **synchronous CPU exception** - the fault-shaped
 /// branch of the union, not a sender's. Each is measured on Linux 7.2.14
-/// (`build/scratch/siginfo/faultcodes.c`, one forked child per trial with an
+/// (the faultcodes.c probe, one forked child per trial with an
 /// `SA_SIGINFO` handler that prints and `_exit(0)`s), beside the vector that
 /// produces it:
 ///
@@ -678,7 +678,7 @@ pub struct SigInfo {
     /// be confused with "never written": the second timer's records read
     /// `si_timerid` 1 through a handler's `siginfo_t` (`[4]=1` on the raw
     /// words) and `ssi_tid` 1 through a `signalfd` read, while the first
-    /// timer's read 0 (`build/scratch/sfdhost/{h2,dump,all}.c`). Zero for
+    /// timer's read 0 (the h2.c/dump.c/all.c probes). Zero for
     /// every other sender, whose record has no such member.
     pub tid: i32,
     /// `si_overrun`: how many expiries of that timer found the previous signal
@@ -689,13 +689,12 @@ pub struct SigInfo {
     /// handed over, so a caller that reads the record and then asks
     /// `timer_getoverrun` gets the same answer (measured: a 20 ms repeating
     /// timer left 200 ms reads record `overrun` 9 and `timer_getoverrun` 9;
-    /// `build/scratch/sfdhost/{life2,last}.c`). Zero for every other sender.
+    /// the life2.c/last.c probes). Zero for every other sender.
     pub overrun: i32,
     /// This record's `sigqueue` was **freed while the pending bit stayed set**:
     /// `timer_delete` of a timer whose expiry had already queued a signal.
     ///
-    /// Linux's shape, measured on 7.3.4 (`build/scratch/timerdel/{del,del2,
-    /// del3,del4}.c`) and stranger than it looks: after the delete the bit is
+    /// Linux's shape, measured on 7.3.4 (the del.c/del2.c/del3.c/del4.c probes) and stranger than it looks: after the delete the bit is
     /// still in `sigpending`, but there is no record behind it any more - so a
     /// take answers `EAGAIN`, a **blocking** `sigtimedwait` parks for its whole
     /// timeout and *then* answers `EAGAIN`, unblocking runs no handler at all,
@@ -771,7 +770,7 @@ impl SigInfo {
     /// The record a caller handed in through `rt_sigqueueinfo`/`pidfd_send_signal`.
     ///
     /// Linux copies the caller's `si_errno`, `si_pid`, `si_uid` and `si_value`
-    /// verbatim (measured, `.workbuddy/probe_qinfo.c`: 4242/4242 and the value
+    /// verbatim (measured, the probe_qinfo.c probe: 4242/4242 and the value
     /// arrive unchanged), and the **code** is the caller's too - every
     /// negative code except [`SI_TKILL`], not just `SI_QUEUE`. This is why the
     /// two doors cannot reuse [`SigInfo::queue`], which writes the sender's
@@ -823,14 +822,14 @@ impl SigInfo {
     /// whose handle was 1 delivered a record reading `si_code` -2,
     /// `si_timerid` 1 and `si_overrun` equal to the number of expiries that
     /// arrived while the previous signal was still unread
-    /// (`build/scratch/sfdhost/{h2,all,life2}.c`). The two slots are the ones a
+    /// (the h2.c/all.c/life2.c probes). The two slots are the ones a
     /// `_rt` sender spends on the sender's pid and uid - wire offsets 16 and
     /// 20 - so the class decides which pair a renderer writes, and this record
     /// is the only one with these two.
     ///
     /// A `setitimer` expiry is **not** this record: it has no handle, and
     /// Linux's measured `si_code` for it is `SI_KERNEL` rather than
-    /// `SI_TIMER` (`build/scratch/sfdhost/it2.c`: an `ITIMER_REAL` expiry
+    /// `SI_TIMER` (the it2.c probe: an `ITIMER_REAL` expiry
     /// arrives with code 128, `si_timerid` 0, `si_overrun` 0). It uses
     /// [`SigInfo::kernel`], which is why that constructor exists beside this
     /// one.
@@ -870,12 +869,12 @@ impl SigInfo {
     /// signal's default action *and* the child's `dumpable`); the death path
     /// computes it once for both this record and the retired one behind
     /// `waitid`. Measured on a current host through every door that renders it
-    /// (`.workbuddy/probe_signalfd_chld.c`, Linux 7.2.9): a child that exits 7
+    /// (`docs/notes/probes/probe_signalfd_chld.c`, Linux 7.2.9): a child that exits 7
     /// is `CLD_EXITED` with `si_status` 7 in a `signalfd` record, in a
     /// handler's `siginfo_t` and in `sigtimedwait`'s, a child killed by
     /// `SIGKILL` is `CLD_KILLED` with `si_status` 9, and one killed by a
     /// core-dumping signal is `CLD_DUMPED` with the signal
-    /// (`.workbuddy/probe_coredump_signals.c`).
+    /// (`docs/notes/probes/probe_coredump_signals.c`).
     ///
     /// `uid` is the child's **real** id, which is what Linux fills here
     /// (`task_uid`, not the effective one) and what the retired record carries
@@ -887,7 +886,7 @@ impl SigInfo {
     /// pair), so the group's totals are the wrong-side-up thing to read: the
     /// caller hands them in already converted, because the sender computes them
     /// once at the death where the `mm` still holds the counters. Measured on a
-    /// current host (`.workbuddy/probe_sigchld_cputime.c`, Linux 7.2.9): a child
+    /// current host (`docs/notes/probes/probe_sigchld_cputime.c`, Linux 7.2.9): a child
     /// that burns ~100 ms arrives as `si_utime` 9, a child that only exits as
     /// `0`/`0`, the same pair through a handler's `siginfo_t` and a `signalfd`
     /// read - and `waitid` does **not** carry them, its record having no such
@@ -930,7 +929,7 @@ impl SigInfo {
     /// measured layout: Linux 7.2.14's null store renders
     /// `signo=11 code=1 addr=0x10` with the first 48 bytes
     /// `0b 00 00 00 00 00 00 00 / 01 00 00 00 00 00 00 00 /
-    /// 10 00 00 00 00 00 00 00 / 00 …` (`build/scratch/siginfo/wire.c`).
+    /// 10 00 00 00 00 00 00 00 / 00 …` (the wire.c probe).
     pub fn fault(sig: u8, code: i32, addr: usize) -> SigInfo {
         SigInfo {
             signo: sig as i32,
@@ -957,7 +956,7 @@ impl SigInfo {
 /// zero for a trap with no address), the interrupted `rip`, and - for a page
 /// fault - whether a mapping **describes** the address at all. Linux's
 /// `si_code` and `si_addr` for each are measured, not guessed
-/// (`build/scratch/siginfo/faultcodes.c`, Linux 7.2.14):
+/// (the faultcodes.c probe, Linux 7.2.14):
 ///
 /// | vector | signal | `si_code` | `si_addr` |
 /// |---|---|---|---|
@@ -976,7 +975,7 @@ impl SigInfo {
 ///
 /// The `#PF` answer is the *mapping's*, not the CPU's. Linux asks "does a
 /// mapping describe this address": four measured classes agree
-/// (`build/scratch/protcode/`, Linux 7.2.14) - a read of a `PROT_NONE` page
+/// (the  probe, Linux 7.2.14) - a read of a `PROT_NONE` page
 /// `code=2`, a write to a `PROT_READ` page `code=2`, an instruction fetch from
 /// a non-executable anon page `code=2`, a write to a read-only *file* mapping
 /// `code=2`, while a never-mapped read and a read from the hole between two
@@ -1175,7 +1174,7 @@ impl RtQueue {
     /// (see [`bump_overrun`](Self::bump_overrun)'s neighbour and
     /// [`mark_freed`](Self::mark_freed)); every door that could hand a signal
     /// over asks this first, because Linux answers "nothing here" to all of
-    /// them (`build/scratch/timerdel/del3.c`).
+    /// them (the del3.c probe).
     pub fn holds_freed(&self, sig: u8) -> bool {
         self.q[..self.len]
             .iter()
@@ -1187,7 +1186,7 @@ impl RtQueue {
     /// that into the answer its door owes: `sigqueue`/`rt_sigqueueinfo` are
     /// **`EAGAIN`** (Linux's `send_sigqueue`), while `kill`/`tgkill` deliver
     /// nothing and still report success — measured: at `RLIMIT_SIGPENDING` a
-    /// `kill` of a real-time number returns 0 (`.workbuddy/probe_sigpending.c`)
+    /// `kill` of a real-time number returns 0 (`docs/notes/probes/probe_sigpending.c`)
     /// and the extra copies are dropped. The `false` here is the whole of the
     /// "the queue could not take it" fact; which door reports it is the
     /// syscall layer's business.
@@ -1221,7 +1220,7 @@ impl RtQueue {
     /// a second copy (Linux's `send_sigqueue` bumps the count of the one
     /// sitting in the queue), so the counter has to be mutable on the record
     /// itself; measured identical for both classes on 7.3.4
-    /// (`build/scratch/sfdhost/life2.c`).
+    /// (the life2.c probe).
     ///
     /// The oldest record for `sig` is the one raised longest ago and therefore
     /// the one an expiry has been waiting behind, which is why it is the one
@@ -1244,7 +1243,7 @@ impl RtQueue {
     /// is what `timer_delete` does to an expiry nobody read yet.
     ///
     /// Answers whether such a record was found. Measured on Linux 7.3.4
-    /// (`build/scratch/timerdel/{del,del2,del3,del4}.c`): after the delete the
+    /// (the del.c/del2.c/del3.c/del4.c probes): after the delete the
     /// bit is still in `sigpending`, a take answers `EAGAIN`, a blocking wait
     /// parks for its whole timeout and then answers `EAGAIN`, unblocking runs
     /// no handler, a `signalfd` read is `EAGAIN`, and the bit disappears at the
@@ -1460,7 +1459,7 @@ mod tests {
         assert_eq!(SIGURG, 23);
         assert_eq!(SIGWINCH, 28);
         // The `si_code` words a fault's handler reads (`signal(7)`,
-        // `build/scratch/siginfo/faultcodes.c`, Linux 7.2.14). `SEGV_MAPERR`
+        // the faultcodes.c probe, Linux 7.2.14). `SEGV_MAPERR`
         // and `FPE_INTDIV` sharing 1 is why the union's discriminator is the
         // record's origin, not `(signo, code)`.
         assert_eq!(SEGV_MAPERR, 1);
@@ -1614,9 +1613,9 @@ mod tests {
     /// default a parent would ignore is dropped at `SIG_DFL` and delivered once
     /// blocked. Linux's `sig_kernel_ignore` is `SIGCHLD`, `SIGURG` and
     /// `SIGWINCH` - measured one helper per signal on a host
-    /// (`.workbuddy/probe_exitsig.c` J) - and `SIGCONT` is deliberately not one
+    /// (`docs/notes/probes/probe_exitsig.c` J) - and `SIGCONT` is deliberately not one
     /// of them: a `clone(SIGCONT)` child's death *resumes* a stopped parent on
-    /// Linux (`.workbuddy/probe_exitsig_cont.c`), so it is delivered.
+    /// Linux (`docs/notes/probes/probe_exitsig_cont.c`), so it is delivered.
     #[test]
     fn only_the_three_sig_kernel_ignore_signals_are_ignored_by_default() {
         for sig in [SIGCHLD, SIGURG, SIGWINCH] {
@@ -1648,7 +1647,7 @@ mod tests {
 
     /// `exec` resets a caught disposition and keeps an ignored one - the rule
     /// that makes `nohup` and a shell's `SIG_IGN` survive an `exec`, measured
-    /// on a current host (`.workbuddy/probe_sig_inherit.c`).
+    /// on a current host (`docs/notes/probes/probe_sig_inherit.c`).
     #[test]
     fn exec_resets_caught_dispositions_and_keeps_ignored_ones() {
         let mut actions = Actions::default();
@@ -1732,7 +1731,7 @@ mod tests {
         // them on the same record: the handle `timer_create` answered, the
         // count of expiries that found the previous signal unread, and the
         // caller's payload (`docs/notes/` §6.166, measurement
-        // `build/scratch/sfdhost/dump.c`).
+        // the dump.c probe).
         assert_eq!(t.tid, 3, "si_timerid is the timer_create handle");
         assert_eq!(
             t.overrun, 7,
@@ -1744,7 +1743,7 @@ mod tests {
     /// A `setitimer` expiry is **not** a `SI_TIMER` record: it has no
     /// `timer_create` handle and no overrun counter, and Linux answers
     /// `SI_KERNEL` with both `_timer` words zero for `ITIMER_REAL`
-    /// (`build/scratch/sfdhost/itimer.c` on 7.3.4). This kernel queued it as
+    /// (the itimer.c probe on 7.3.4). This kernel queued it as
     /// `SI_TIMER` until item 286, which told a caller it had a handle it never
     /// had.
     #[test]
@@ -1855,7 +1854,7 @@ mod tests {
     /// version of the timer scan skipped, because the standard-signal path
     /// stores its record in a per-signal slot and the real-time one stores it
     /// here. Both classes answer identically on Linux 7.3.4
-    /// (`build/scratch/sfdhost/life2.c`: `si_overrun` 9 then 2 for `SIGALRM`
+    /// (the life2.c probe: `si_overrun` 9 then 2 for `SIGALRM`
     /// and for `SIGRTMIN+3`, one record available at a time). Without this
     /// method the queue could only be appended to and popped from, so a
     /// `SIGEV_THREAD` timer - musl's shape for a POSIX callback timer - handed
@@ -1886,7 +1885,7 @@ mod tests {
     /// This is the half `timer_delete` needs. Linux keeps the bit and drops the
     /// `sigqueue`, so every door that could hand the signal over must be able
     /// to ask "is the record behind this bit a freed one?" and answer yes
-    /// (`build/scratch/timerdel/del3.c`: a handler does not run, a `signalfd`
+    /// (the del3.c probe: a handler does not run, a `signalfd`
     /// read is `EAGAIN`, and the bit disappears at that failed dequeue). The
     /// test pins the marker's own contract: it names a record by *handle*, so a
     /// second timer's queued record on the same number is not marked by mistake,

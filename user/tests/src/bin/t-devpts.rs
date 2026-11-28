@@ -5,7 +5,7 @@
 //! (`mount -t devpts devpts /dev/pts -o mode=0620,gid=5`), and the mount's
 //! third behaviour - the slave's uid - is the minting process's. Measured on
 //! Linux 7.2.11 before any of this was written, with the probes
-//! `build/scratch/devpts-probe/probe{2,3,4}.py` under `unshare -Urm`:
+//! the probe2.py/probe3.py/probe4.py probes under `unshare -Urm`:
 //!
 //! - a mount with no options births the slave `0600 0:0` - the kernel's own
 //!   default, not the `0620` a comment here used to claim (the `0620` a normal

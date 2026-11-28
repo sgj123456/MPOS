@@ -2,7 +2,7 @@
 //! `size`/`flags` guards are 32-bit words with a specific **order**, and that
 //! order is part of the errno a caller branches on (§6.116).
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/schedattrorder/{q,r,s,order}.c`,
+//! Measured on Linux 7.2.14 (the q.c/r.c/s.c/order.c probes,
 //! musl static, raw `syscall()` so no wrapper truncates a word or pre-validates
 //! the buffer). `PAGE_SIZE` is 4096 on both the measuring host and this kernel
 //! (`crates/vm/src/lib.rs:33`). The decisive rows:

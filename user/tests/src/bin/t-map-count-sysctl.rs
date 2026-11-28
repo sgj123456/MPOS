@@ -1,7 +1,7 @@
 //! `/proc/sys/vm/max_map_count` is the ceiling `mmap` asks, not a second
 //! number: a write to the file moves the gate the next `mmap` meets.
 //!
-//! Measured on Linux 7.2.11 first (`build/scratch/sysctl/p1.c`, `p2.c`, as root
+//! Measured on Linux 7.2.11 first (the p1.c probe, `p2.c`, as root
 //! with the host's own sysctl restored afterwards, and as uid 1000 for the
 //! refusal):
 //!

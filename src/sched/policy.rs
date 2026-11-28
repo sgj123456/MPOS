@@ -49,7 +49,7 @@ pub struct TaskId(pub usize);
 /// moments, which is why they are one answer here and not two `None`s: a number
 /// that names nothing is `ENOENT` from path resolution, while a task that
 /// exists but whose address space is gone - a zombie, whose `mm` `exit_mm`
-/// released - is `ESRCH` from `mm_access` at the **open** (`build/scratch/zombiemm/z.c`,
+/// released - is `ESRCH` from `mm_access` at the **open** (the z.c probe,
 /// Linux 7.2.14: `open("/proc/<zombie>/auxv")` = -1 `errno=3`, the same for
 /// `environ`; after the parent reaps, both are -1 `errno=2`).
 ///
@@ -262,7 +262,7 @@ impl Scheduler {
     /// header says why a transfer cannot unwind); this function only records
     /// the state, so that the load average can count it the way Linux's
     /// `nr_uninterruptible` does. Measured on the host
-    /// (`build/scratch/loadavg/p.c`): the three averages include a task that is
+    /// (the p.c probe): the three averages include a task that is
     /// in `D`, and a kernel that counted only `R` would report less load than
     /// Linux while a disk was busy.
     pub fn sleep_uninterruptible(&mut self, id: TaskId, priority: Priority, nanos: u64) {
@@ -397,7 +397,7 @@ mod tests {
 
     /// The load average's `active` counts a `D`-state sleeper and nothing else
     /// does: an ordinary sleep is `S`, and `ps` distinguishes them. Measured on
-    /// the host (`build/scratch/loadavg/p.c`): the three averages include tasks
+    /// the host (the p.c probe): the three averages include tasks
     /// in an uninterruptible wait, so the queue must be able to name them.
     #[test]
     fn an_uninterruptible_sleeper_is_counted_apart_from_an_interruptible_one() {

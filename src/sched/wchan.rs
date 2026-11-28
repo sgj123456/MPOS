@@ -6,7 +6,7 @@
 //! machine, where the interesting task is the one that stopped moving
 //! (`docs/notes/` §7 R.9). This file is Linux's `wchan`, and Linux answers it
 //! from the task's *current* state: measured on a current host
-//! (`build/scratch/wchan/{w,stale,f35}.c`, Linux 7.2.14), a task asleep in a
+//! (the w.c/stale.c/f35.c probes, Linux 7.2.14), a task asleep in a
 //! pipe read prints `anon_pipe_read`, and the same task one moment after it was
 //! woken prints `0` - while its `stat` field 35 still reads `1`. So the two
 //! doors disagree on purpose, and this module is the half that has to be live.
@@ -15,17 +15,17 @@
 //!
 //! * **`0` is "not waiting"**, and it is the answer for a task that is running,
 //!   for a zombie, and for a task the reader may not inspect - Linux does not
-//!   refuse that last case, it reports nothing (`build/scratch/wchan/perm3.c`:
+//!   refuse that last case, it reports nothing (the perm3.c probe:
 //!   a child dropped to uid 65534 reads `0` from its parent's `/proc`, and
 //!   `pid 1` reads `0` too). A refusal here would be a different syscall's
 //!   answer.
 //! * **A stop is a wait with its own name**: `do_signal_stop` for a task held by
 //!   a stop signal and `ptrace_stop` for one held by its tracer
-//!   (`build/scratch/wchan/{w,ptrace}.c`).
+//!   (the w.c/ptrace.c probes).
 //! * **No trailing newline.** The file's whole content is the word; a reader
 //!   that `read`s it gets the name and nothing else.
 //! * **`0444`**, and `ENOENT` once the task has been collected
-//!   (`build/scratch/wchan/perm.c`, `w.c`).
+//!   (the perm.c probe, `w.c`).
 //!
 //! What this module holds is only the *word*: the state that produces it is the
 //! scheduler's, and the file that serves it is `vfs::procfs`. Host-compiled

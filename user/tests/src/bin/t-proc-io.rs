@@ -1,7 +1,7 @@
 //! `/proc/<pid>/io` reports what a task moved, and it is not `read`'s byte
 //! count.
 //!
-//! Measured on a current host first (Linux 7.2.14, `build/scratch/pidio/`):
+//! Measured on a current host first (Linux 7.2.14, the  probe):
 //!
 //! ```text
 //! rchar: 2026894      bytes this task asked to receive
@@ -25,7 +25,7 @@
 //!   `rchar` by zero; one that answered `EBADF` moved neither, because it never
 //!   got past the descriptor. Measured by a child performing one call per round
 //!   while its parent reads `/proc/<pid>/io` around it
-//!   (`build/scratch/pidio/charge3.c`).
+//!   (the charge3.c probe).
 //! * **A vectored call is one call.** Two iovecs of two bytes moved `rchar` by
 //!   four and `syscr` by one - not by two.
 //! * **The group and the thread are two books.** `/proc/<pid>/io` is the

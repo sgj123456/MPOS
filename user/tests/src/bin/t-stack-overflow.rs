@@ -1,7 +1,7 @@
 //! A stack that runs out is a `SIGSEGV` the program's own handler receives, on
 //! the alternate stack it installed.
 //!
-//! Measured on Linux 7.2.11 (`build/scratch/overflow/o.c`, `ulimit -s 8192`) before
+//! Measured on Linux 7.2.11 (the o.c probe, `ulimit -s 8192`) before
 //! this was written: a `SA_SIGINFO|SA_ONSTACK` handler entered on a `sigaltstack`
 //! buffer, `si_code` 1 (`SEGV_MAPERR`), `si_addr` the page below the exhausted
 //! stack, and the probe's own exit word 42 read back by the parent. The same probe

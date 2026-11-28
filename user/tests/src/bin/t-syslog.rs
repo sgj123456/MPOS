@@ -18,7 +18,7 @@
 //! second machine), the last no-std literal this program carried.
 //!
 //! **What the host measured is a gate this kernel does not have.** The
-//! probe (`.workbuddy/probe_syslog.c`) cannot get past Linux's privilege
+//! probe (`docs/notes/probes/probe_syslog.c`) cannot get past Linux's privilege
 //! check: this sandbox's real Linux answers `EPERM` for *every* type -
 //! the counters and the bookkeeping types included - because
 //! `dmesg_restrict` is on and a container's root does not hold
@@ -69,7 +69,7 @@ fn syslog(kind: i32, buf: *mut u8, len: usize) -> isize {
 }
 
 /// The host's privilege gate: this sandbox's Linux answers `EPERM`
-/// before it looks at anything else (`.workbuddy/probe_syslog.c`), so a
+/// before it looks at anything else (`docs/notes/probes/probe_syslog.c`), so a
 /// host run cannot measure the log at all. Accepted under `MPOS_ON_HOST`
 /// only - the gate keeps pinning this kernel's answers.
 fn privileged_host(answer: isize) -> bool {
@@ -169,7 +169,7 @@ fn main() {
     // not the caller's own. The two differ for a caller that has entered a user
     // namespace of its own, which holds the whole capability set *in it* (the
     // rung's measured grant, §6.3) and is refused the ring anyway. Measured on
-    // a current host first (`.workbuddy/probe_capable_scope.sh`), where the
+    // a current host first (`docs/notes/probes/probe_capable_scope.sh`), where the
     // answer is `EPERM` both outside and inside - the initial namespace's own
     // caller holds no `CAP_SYSLOG` in this sandbox either, so the *pair* is
     // what discriminates: inside the namespace the capability is demonstrably

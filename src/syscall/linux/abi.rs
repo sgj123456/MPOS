@@ -200,7 +200,7 @@ pub(super) const F_SETLKW: usize = 7;
 /// The numbering is `36..=38`, straight after the commands above, and
 /// `F_OFD_GETLK` reports `l_pid = -1` for the conflicting lock - there is no
 /// process to name, which is why Linux's `locks_translate_pid` returns `-1`
-/// before it translates. All measured on the host (`.workbuddy/probe_ofd.c`).
+/// before it translates. All measured on the host (`docs/notes/probes/probe_ofd.c`).
 pub(super) const F_OFD_GETLK: usize = 36;
 pub(super) const F_OFD_SETLK: usize = 37;
 pub(super) const F_OFD_SETLKW: usize = 38;
@@ -225,7 +225,7 @@ pub(super) const F_DUPFD_CLOEXEC: usize = 1030;
 /// `F_SETOWN` takes a signed word: a **positive** number is a pid and a
 /// **negative** one is a process group (`-pgrp`), and `F_GETOWN` reports the
 /// stored target. Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/gaps2.c`): a fresh descriptor reads `0`, setting
+/// (the gaps2.c probe): a fresh descriptor reads `0`, setting
 /// it to `getpid()` reads back that pid, and setting it to `-getpgrp()` or to
 /// `0`/`-1` reads back **0** - the group case is reported as 0 rather than as
 /// its absolute value, so a reader cannot recover the sign from `F_GETOWN`.
@@ -238,7 +238,7 @@ pub(super) const F_SETOWN: usize = 8;
 /// Linux reports rounded up to a page and makes settable within
 /// `/proc/sys/fs/pipe-max-size`. Numbers 1032/1031 in the Linux-specific block
 /// (`F_LINUX_SPECIFIC_BASE + 8` and `+ 7`). Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/gaps2.c`): the default is 65536, a request below a
+/// (the gaps2.c probe): the default is 65536, a request below a
 /// page reads back 4096, `4097` reads back `8192`, and a request past
 /// `pipe-max-size` is `EPERM` - while a regular file, an `O_PATH` descriptor
 /// and any non-pipe answer `EBADF`.
@@ -291,7 +291,7 @@ pub(super) const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 /// available - `ENOMEM` - never a silent 4 KiB mapping that pretends otherwise.
 pub(super) const MAP_HUGETLB: usize = 0x4_0000;
 /// `MAP_LOCKED` (`0x2000`) - "pin what you are about to map", the `mmap(2)`
-/// spelling of `mlock`. Measured on Linux 7.2.14 (`build/scratch/mlk/mapl2.c`):
+/// spelling of `mlock`. Measured on Linux 7.2.14 (the mapl2.c probe):
 /// the mapping succeeds and `VmLck` grows by its size, and a request that would
 /// exceed `RLIMIT_MEMLOCK` fails with `EAGAIN` - not `ENOMEM`, which is what
 /// `mlock` itself answers for the same overrun.
@@ -318,7 +318,7 @@ pub(super) const MADV_DONTNEED: usize = 4;
 /// `MADV_FREE` (`8`) — "the pages may be reclaimed, the contents stay". This
 /// kernel answers it as a hint (§5.2) except for one refusal `mseal(2)` added:
 /// on a sealed, read-only anonymous page Linux answers `EPERM`, measured
-/// (`build/scratch/mseal/probe4.c`, `probe6.c`).
+/// (the probe4.c probe, `probe6.c`).
 pub(super) const MADV_FREE: usize = 8;
 
 /// Whether `advice` is one of the values `madvise(2)`'s vocabulary knows, and
@@ -342,7 +342,7 @@ pub(crate) fn madvise_advice_is_known(advice: usize) -> bool {
 /// caller wrote as a length can never name more than it, and `process_madvise`
 /// counts what it served after that clamp rather than after the caller's
 /// number (measured: an iovec of `0x8000_0000` over one lazy 3 GiB VMA answers
-/// `0x7fff_f000` bytes, `.workbuddy/probe7.c`, Linux 7.2.11).
+/// `0x7fff_f000` bytes, the probe7.c probe, Linux 7.2.11).
 pub(super) const MAX_RW_COUNT: usize = 0x7fff_f000;
 
 /// `process_madvise(2)`'s advice vocabulary for **another** process's address
@@ -350,7 +350,7 @@ pub(super) const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// deliberate on Linux's side: only an advice that cannot lose data is allowed
 /// at a process the caller is not, and the rest are `EINVAL`.
 ///
-/// The set below is the measured one (Linux 7.2.11, `.workbuddy/probe_process_madvise.c`
+/// The set below is the measured one (Linux 7.2.11, `docs/notes/probes/probe_process_madvise.c`
 /// and `probe3.c`): a same-uid child is `EPERM` for exactly these four and
 /// `EINVAL` for every other advice including `MADV_DONTNEED` — the privilege
 /// gate runs *after* this one, which is why `DONTNEED` refuses `EINVAL` rather
@@ -377,7 +377,7 @@ pub(super) const MADV_COLLAPSE: usize = 25;
 /// `rw_copy_check_uvector` applies them.
 ///
 /// The order is the measured one, and it is what makes the refusal classes
-/// distinguishable (`.workbuddy/probe6.c`, Linux 7.2.11):
+/// distinguishable (the probe6.c probe, Linux 7.2.11):
 ///
 /// * the length is read as a **signed** `ssize_t`, so a word above `SSIZE_MAX`
 ///   is a negative length — `EINVAL` — even though the same bits written as
@@ -492,7 +492,7 @@ pub(crate) fn mode_of(meta: &Metadata, stored: Option<u32>) -> u32 {
         NodeKind::Socket => 0o140_000,
         NodeKind::Fifo => 0o010_000,
         // An anonymous inode has no file type: measured, a pidfd answers
-        // `st_mode` `0700`, not `S_IFCHR|0700` (`.workbuddy/probe_pidfd6.c`).
+        // `st_mode` `0700`, not `S_IFCHR|0700` (`docs/notes/probes/probe_pidfd6.c`).
         NodeKind::Anon { .. } => 0,
     };
     match stored {
@@ -507,7 +507,7 @@ pub(crate) fn mode_of(meta: &Metadata, stored: Option<u32>) -> u32 {
             NodeKind::Fifo => 0o010_644,     // FIFO prw-r--r--
             // The anonymous family's own mode: Linux's is `0600` for the
             // descriptor families and `0700` for a pidfd, measured
-            // (`.workbuddy/probe_anon_fd_stat.c`), so the inode carries it.
+            // (`docs/notes/probes/probe_anon_fd_stat.c`), so the inode carries it.
             NodeKind::Anon { mode } => mode,
         },
     }
@@ -535,7 +535,7 @@ pub(crate) fn mode_of(meta: &Metadata, stored: Option<u32>) -> u32 {
 ///
 /// Measured off this host's headers *and* off the kernel's own writes (a
 /// `semctl(IPC_STAT)` into a 128-byte buffer, dumped word by word:
-/// `.workbuddy/probe_sem_stat.c`). Getting it wrong is not a tidy-up: writing
+/// `docs/notes/probes/probe_sem_stat.c`). Getting it wrong is not a tidy-up: writing
 /// the x86_64 104 on aarch64 puts sixteen bytes past the caller's record, and
 /// reading aarch64's 88 on x86_64 reads a clock as `sem_nsems` - this kernel's
 /// first `semctl` draft did exactly that, and its own probe printed
@@ -643,7 +643,7 @@ pub(crate) fn nlink_of(meta: &Metadata, tracked: Option<u64>) -> u64 {
 /// [`new_decode_dev`].
 ///
 /// Measured on a current host through `syscall(2)`
-/// (`.workbuddy/probe_mknod_rdev.c`, Linux 7.2.11, on a tmpfs and on ext4
+/// (`docs/notes/probes/probe_mknod_rdev.c`, Linux 7.2.11, on a tmpfs and on ext4
 /// alike): `mknod(path, S_IFCHR|0666, makedev(136, 300))` reports
 /// `st_rdev` `0x0010882c` and reads back as `136:300`; `4095:1048575` - the
 /// whole field - reports `0xffffffff`; and a *block* node's `254:70000`
@@ -791,7 +791,7 @@ pub(crate) fn fstype_magic(name: &str) -> u64 {
 /// 30 bits before widening it to 64. A filesystem with a UUID does not use it
 /// at all - modern Linux hashes the UUID into `f_fsid` instead - but a
 /// pseudo-filesystem does, which is the whole of what this kernel mounts, and
-/// measured on a current host (`.workbuddy/probe_fsid.c`, Linux 7.2.11):
+/// measured on a current host (`docs/notes/probes/probe_fsid.c`, Linux 7.2.11):
 /// procfs's `f_fsid` is exactly `0x18`, its `st_dev`'s encoding, while ext4's,
 /// tmpfs's and sysfs's are UUID hashes no predicate could predict. That is why
 /// what gets pinned is the *structure* and not a value - see item 89/90.
@@ -949,7 +949,7 @@ pub(crate) fn dt_type_of(kind: NodeKind) -> u8 {
 ///
 /// It is the one position no later entry can hold, so the next call on the
 /// same descriptor answers zero records and the loop ends. Measured on Linux
-/// 7.3.4 (`build/scratch/opathmmap/gd2.c`): the last record of a directory
+/// 7.3.4 (the gd2.c probe): the last record of a directory
 /// carries `d_off=2147483647` on both doors, whatever the directory's size.
 // Both getdents doors live on the machine build only, so the host lib has no
 // reader for it; the allow is at the site with that reason, like
@@ -967,7 +967,7 @@ pub(crate) fn reclen_of(name_len: usize) -> usize {
 /// `d_type` byte and whose `d_ino`/`d_off` are `unsigned long` (eight bytes each
 /// on the two machines here).
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/gd.c`): the header is 24
+/// Measured on Linux 7.3.4 (the gd.c probe): the header is 24
 /// bytes before the name — `d_ino` 0..8, `d_off` 8..16, `d_reclen` 16..18, and
 /// the name at 18 — so a one-character name needs 24 bytes in the record and the
 /// whole thing rounds to 8. That is one byte *shorter* than [`reclen_of`]'s
@@ -1011,7 +1011,7 @@ pub(crate) fn lseek_target(cur: i64, size: i64, offset: i64, whence: i32) -> Opt
 /// Linux's `may_mknod`.
 ///
 /// The order is measured, not read: on a current host through `syscall(2)`
-/// (`.workbuddy/probe_mknod.c`, Linux 7.2.9) `S_IFDIR` is `EPERM` and an
+/// (`docs/notes/probes/probe_mknod.c`, Linux 7.2.9) `S_IFDIR` is `EPERM` and an
 /// uncreatable type (`S_IFLNK`) is `EINVAL` while the *name* is still an empty
 /// string - which names nothing and would be `ENOENT` had the type been asked
 /// second - and the same two answers come back over a name that already exists
@@ -1036,7 +1036,7 @@ pub(crate) fn mknod_type_is_creatable(mode: usize) -> Result<(), isize> {
 /// device node an unprivileged caller asks for, measured *after* `EEXIST`).
 ///
 /// The `S_IFMT` field's cre***atable values all answer here: measured on a
-/// current host through `syscall(2)` (`.workbuddy/probe_mknod.c`, Linux 7.2.9),
+/// current host through `syscall(2)` (`docs/notes/probes/probe_mknod.c`, Linux 7.2.9),
 /// `S_IFREG` and a plain mode (including `0`) create a **regular file**,
 /// `S_IFSOCK` a **socket node** (`0`, unprivileged - a kind this kernel already
 /// has, since devfs mints socket names and `bind` owns them), and
@@ -1069,7 +1069,7 @@ pub(crate) fn mknod_kind(mode: usize) -> Result<NodeKind, isize> {
 /// asks for at all.
 ///
 /// Measured on a current host through `syscall(2)` as an **unprivileged**
-/// caller (`.workbuddy/probe_mknod_cap.c`, Linux 7.2.9): `S_IFCHR` and
+/// caller (`docs/notes/probes/probe_mknod_cap.c`, Linux 7.2.9): `S_IFCHR` and
 /// `S_IFBLK` are `EPERM`, and every other creatable type is served - `S_IFREG`,
 /// `S_IFIFO` and `S_IFSOCK` make their node for a caller holding not one
 /// capability, so the gate is a *device* node's rather than a create's.
@@ -1134,7 +1134,7 @@ pub(crate) const PTRACE_SETFPREGS: usize = 15;
 pub(crate) const PTRACE_ATTACH: usize = 16;
 /// The modern attach pair, and why it is a **different call** rather than an
 /// alias of `ATTACH`: measured on Linux 7.3.4
-/// (`build/scratch/seize/s.c`), `PTRACE_SEIZE` attaches **without stopping**
+/// (the s.c probe), `PTRACE_SEIZE` attaches **without stopping**
 /// the tracee (`waitpid(WNOHANG)` still answers 0 afterwards) and
 /// `PTRACE_INTERRUPT` then asks for a stop, which arrives as **`SIGTRAP`**,
 /// not the `SIGSTOP` a `PTRACE_ATTACH` produces. Crashpad (Chromium's crash
@@ -1143,7 +1143,7 @@ pub(crate) const PTRACE_ATTACH: usize = 16;
 ///
 /// The options word is taken at seize time, and a bit this kernel does not
 /// know is `EIO` rather than `SETOPTIONS`' `EINVAL` (measured,
-/// `build/scratch/seize2/p.c`: `SEIZE(child, 0x200)` reads `EIO` 5).
+/// the p.c probe: `SEIZE(child, 0x200)` reads `EIO` 5).
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) const PTRACE_SEIZE: usize = 0x4206;
 /// See [`PTRACE_SEIZE`]: stop a **seized** tracee now. Its stop is `SIGTRAP`
@@ -1157,7 +1157,7 @@ pub(crate) const PTRACE_INTERRUPT: usize = 0x4207;
 /// See [`PTRACE_SEIZE`]: leave a seized tracee stopped in its group stop and
 /// tell the tracer about the *next* stop instead of resuming it.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/listen/l{1,2,3,4}.c`):
+/// Measured on Linux 7.3.4 (the l1.c/l2.c/l3.c/l4.c probes):
 ///
 /// - served only for a tracee sitting in a **group stop of a seized tracee** —
 ///   `EIO` for one merely `ATTACH`ed, for a tracee stopped by `INTERRUPT`
@@ -1689,7 +1689,7 @@ pub use crate::abi::{CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOP
 /// Linux's answer rather than an omission: `struct waitid_info` has no such
 /// field, the syscall writes exactly the six words above, and it leaves the
 /// caller's other bytes alone. So a caller initialising its buffer to zero reads
-/// zero through this door - measured (`.workbuddy/probe_sigchld_cputime.c`, Linux
+/// zero through this door - measured (`docs/notes/probes/probe_sigchld_cputime.c`, Linux
 /// 7.2.9: `waitid` answers `0`/`0` for a child that burned 100 ms, where the same
 /// death through a `SIGCHLD` record is `si_utime` 9). A `SIGCHLD` *record* carries
 /// the CPU (`signal::SigInfo::child`); `waitid` does not.
@@ -1702,7 +1702,7 @@ pub use crate::abi::{CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOP
 /// on stay whatever the caller left there. This function does the same, which
 /// costs it a page check per word: the check is *per word* rather than for the
 /// record, and that is measurable, not cosmetic
-/// (`.workbuddy/probe_waitid_record.c`, Linux 7.2.9). A record whose second half
+/// (`docs/notes/probes/probe_waitid_record.c`, Linux 7.2.9). A record whose second half
 /// is unmapped but whose six words all land is **accepted** (scenario X: `0`,
 /// record written), and a record whose *third* word straddles the boundary is
 /// `EFAULT` with the two words before it already written (scenario AG:
@@ -1820,7 +1820,7 @@ pub(crate) fn validate_clone_flags(
         // `CLONE_INTO_CGROUP` is `clone3`'s bit alone: `clone(2)` has no
         // cgroup descriptor argument to pass with it, and Linux **accepts and
         // ignores** it there rather than refusing the word (measured,
-        // `.workbuddy/probe_clone3_cgroup.c`: a `clone(2)` whose flag word
+        // `docs/notes/probes/probe_clone3_cgroup.c`: a `clone(2)` whose flag word
         // carries the bit starts an ordinary child, placed where its parent
         // is grouped). Refusing it would be an `EINVAL` Linux does not answer;
         // the bit means something only through [`clone3_verdict`].
@@ -1891,7 +1891,7 @@ pub(crate) fn validate_clone_flags(
 /// and `VER2` read as zero, and a `size` past `VER2` is allowed only while every
 /// byte past `VER2` is zero - otherwise `E2BIG` ("your struct has fields this
 /// kernel has never heard of"). Measured on Linux 7.2.11
-/// (`.workbuddy/probe_clone3{,c,d}.c`): sizes 64..=128 with a zero tail start a
+/// (the probe_clone3.c/probe_clone3c.c/probe_clone3d.c probes): sizes 64..=128 with a zero tail start a
 /// child, `size = 8` is `EINVAL`, and a nonzero byte at 100 is `E2BIG`.
 pub const CLONE_ARGS_SIZE_VER0: usize = 64;
 pub const CLONE_ARGS_SIZE_VER1: usize = 80;
@@ -1941,7 +1941,7 @@ impl CloneArgs {
 /// How much of the argument struct a caller's `size` asks the kernel to read:
 /// `min(size, VER2)` bytes, or `EINVAL` for a `size` too small to be a
 /// `clone_args` at all. The `EINVAL` comes *before* the pointer is looked at,
-/// measured (`.workbuddy/probe_clone3g.c`: a bogus pointer with `size = 8` is
+/// measured (`docs/notes/probes/probe_clone3g.c`: a bogus pointer with `size = 8` is
 /// `EINVAL`, with `size = 64` it is `EFAULT`).
 pub fn clone3_read_len(size: usize) -> Result<usize, isize> {
     if size < CLONE_ARGS_SIZE_VER0 {
@@ -1989,7 +1989,7 @@ pub struct Clone3Plan {
 
 /// Decide what a `clone3` argument struct asks for, before anything is created.
 ///
-/// The measurements behind each rule are `.workbuddy/probe_clone3{,b,c,d,e,f,g}.c`
+/// The measurements behind each rule are the probe_clone3.c/probe_clone3b.c/probe_clone3c.c/probe_clone3d.c/probe_clone3e.c/probe_clone3f.c/probe_clone3g.c probes
 /// on Linux 7.2.11, one call per case:
 ///
 /// * `CLONE_CHILD_SETTID` **is** a `clone3` flag, and unlike `clone(2)` it needs
@@ -2024,7 +2024,7 @@ pub struct Clone3Plan {
 /// * `CLONE_CLEAR_SIGHAND` resets the child's handler table to `SIG_DFL`,
 ///   where the same child without it inherits the parent's dispositions -
 ///   Linux's `copy_sig` rule, measured on a current host
-///   (`.workbuddy/probe_sig_inherit.c`, Linux 7.2.11): a `SIGUSR1` handler
+///   (`docs/notes/probes/probe_sig_inherit.c`, Linux 7.2.11): a `SIGUSR1` handler
 ///   installed before the call ran in the plain child and read back `SIG_DFL`
 ///   with this bit. It is `EINVAL` beside `CLONE_SIGHAND` (Linux's own pair
 ///   rule, measured in the same probe), which also refuses it beside
@@ -2081,14 +2081,14 @@ pub fn clone3_verdict(args: &CloneArgs) -> Result<Clone3Plan, isize> {
     // group's cgroup and cannot be given another one, which Linux answers
     // `EOPNOTSUPP` for - measured with a target that differs from the
     // caller's group and with one that does not, both refused
-    // (`.workbuddy/probe_clone3_cgroup.c`, Linux 7.2.11). The descriptor
+    // (`docs/notes/probes/probe_clone3_cgroup.c`, Linux 7.2.11). The descriptor
     // itself is resolved by the handler, after every field rule below.
     if flags & n::CLONE_INTO_CGROUP != 0 && flags & n::CLONE_THREAD != 0 {
         return Err(err::EOPNOTSUPP);
     }
     // Linux's `clone3` check: clearing the table and sharing it are opposite
     // requests. Measured on a current host: `CLEAR|SIGHAND` is `EINVAL`, with
-    // `CLONE_VM` beside them or without (`.workbuddy/probe_sig_inherit.c`).
+    // `CLONE_VM` beside them or without (`docs/notes/probes/probe_sig_inherit.c`).
     if flags & n::CLONE_CLEAR_SIGHAND != 0 && flags & n::CLONE_SIGHAND != 0 {
         return Err(err::EINVAL);
     }
@@ -2450,7 +2450,7 @@ pub(crate) fn ppoll_ms(sec: i64, nsec: i64) -> Result<u64, isize> {
 /// `select` a `struct timeval` (microseconds).
 ///
 /// The two shapes disagree about an out-of-unit sub-second field, and the
-/// difference is measured rather than read off a man page (`build/scratch/sel/`
+/// difference is measured rather than read off a man page (the  probe
 /// `t2.c`, `t3.c`, `t6.c`, Linux 7.2.11):
 ///
 /// * `pselect6` **refuses** `tv_nsec` outside `0..=999_999_999` - `EINVAL`,
@@ -2876,7 +2876,7 @@ pub(crate) fn handle_prctl(args: [usize; crate::syscall::ARG_COUNT]) -> isize {
         // `PR_SET_VMA` names an anonymous mapping - what Mesa and Chrome tag
         // their arenas with, and the last prctl option this kernel had state
         // for. Measured whole on a current host
-        // (`.workbuddy/probe_vma_name.c`): a sub-operation other than
+        // (`docs/notes/probes/probe_vma_name.c`): a sub-operation other than
         // `PR_SET_VMA_ANON_NAME` and a misaligned start are `EINVAL`; `len == 0`
         // is accepted and does nothing; a range nothing is mapped in is
         // **`ENOMEM`**; a range a *file* mapping sits in is **`EBADF`**; a name
@@ -3296,7 +3296,7 @@ fn affinity_target(pid: usize) -> Option<()> {
 ///
 /// The setter is the half of this family that carries authority; the getter
 /// carries none at all. Measured on the host as uid 1000 with an empty
-/// `CapEff` (`build/scratch/affperm/s.c`, `t.c`, `v.c`, musl static):
+/// `CapEff` (the s.c probe, `t.c`, `v.c`, musl static):
 ///
 /// * a task with **another uid** is `EPERM` - pid 1 as uid 1000, every time,
 ///   whatever the mask and the length;
@@ -3345,7 +3345,7 @@ fn affinity_may_retarget(_pid: usize) -> bool {
 ///
 /// One CPU, so the mask is bit 0 and the answer is the byte count Linux
 /// returns: the words a caller scans for bits. Three rules come straight from
-/// the host's own answers (`build/scratch/aff/q2.c`, `r3.c`):
+/// the host's own answers (the q2.c probe, `r3.c`):
 ///
 /// * `len` must be a whole number of words - `12` is `EINVAL` while `8` and
 ///   `16` succeed - and that judgement happens **before** the pid is looked
@@ -3377,7 +3377,7 @@ pub(crate) fn handle_sched_getaffinity(args: [usize; crate::syscall::ARG_COUNT])
 /// keeps it; anything else asks for a machine that is not here.
 ///
 /// The order of the three refusals is not symmetric with the getter's, and
-/// that is measured, not chosen (`build/scratch/aff/r4.c`):
+/// that is measured, not chosen (the r4.c probe):
 ///
 /// * the mask is copied **first**, so a NULL with a usable length is `EFAULT`
 ///   even for a number that names nothing (`set(bad, 8, NULL)` is `EFAULT`).
@@ -3389,7 +3389,7 @@ pub(crate) fn handle_sched_getaffinity(args: [usize; crate::syscall::ARG_COUNT])
 /// * then the authority [`affinity_may_retarget`] describes: another user's
 ///   task is `EPERM` unless the caller holds `CAP_SYS_NICE`. That check sits
 ///   **before** the mask is judged, which is measured, not chosen
-///   (`build/scratch/affperm/t.c`): a caller without the capability reads
+///   (the t.c probe): a caller without the capability reads
 ///   `EPERM` for a mask that names no CPU, so it cannot probe the machine's
 ///   CPUs one refusal at a time.
 /// * then the mask has to name a CPU this machine has. Any length from one
@@ -3404,7 +3404,7 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
         return err::ESRCH;
     }
     // Authority comes after the copy and after the number, and before the
-    // mask is judged - measured (`build/scratch/affperm/t.c`): as uid 1000,
+    // mask is judged - measured (the t.c probe): as uid 1000,
     // `set(root's task, 0, mem)` and `set(root's task, 8, empty)` are both
     // `EPERM`, so a caller cannot tell a malformed mask from a refused one
     // until it is allowed to make the request at all.
@@ -4001,7 +4001,7 @@ pub(super) fn position_offset(args: [usize; 6]) -> i64 {
 /// `sched_setattr` and `sched_getattr`. Linux reads the first argument into a
 /// `pid_t` before it decides anything, so a word that is negative *after the
 /// 32-bit truncation* is refused `EINVAL`, while the same low bits in a wider
-/// word are not: `build/scratch/schedattr/w.c` measured on 7.2.14 that
+/// word are not: the w.c probe measured on 7.2.14 that
 /// `sched_getparam(-1)` is `-22`, `sched_getparam(0xffff_ffff)` is `-22`,
 /// `sched_getparam(0x1_0000_0000)` is `0` (the high bits are dropped, so it is
 /// self), and `sched_getparam(0x1_0000_0001)` is `1`. A number that names no
@@ -4034,7 +4034,7 @@ pub(crate) fn sched_pid_verdict(word: usize) -> Result<i32, isize> {
 /// `EINVAL` even when the pid names nobody — the guard wins over the
 /// `ESRCH` a failed `find_process_by_pid` would give.
 ///
-/// `build/scratch/schedorder/matrix.c` measured all five doors on 7.2.14:
+/// the matrix.c probe measured all five doors on 7.2.14:
 /// `NULL + self` and `NULL + pid 999999` are `EINVAL`(22) on every door,
 /// while a well-formed buffer gives success on self and `ESRCH`(3) for
 /// 999999. `edges.c` adds that a bad *non-NULL* pointer is still `EFAULT`
@@ -4062,7 +4062,7 @@ pub(crate) fn sched_buffered_pid_verdict(word: usize, buffer: usize) -> Result<i
 
 /// `sched_rr_get_interval`'s answer: the round-robin slice, or **zero**.
 ///
-/// This door looks like a constant and is not one. `build/scratch/rrslice/`
+/// This door looks like a constant and is not one. the  probe
 /// measured all four shapes on 7.2.14 before this kernel was touched:
 ///
 /// * a task that is **not on the runqueue** answers a `timespec` of all
@@ -4097,7 +4097,7 @@ pub(crate) const SCHED_ATTR_SIZE_V1: usize = 48;
 
 /// `sched_getattr`'s `usize` word, read as Linux's 32-bit `unsigned int`.
 ///
-/// `build/scratch/schedattrorder/{q,r,s}.c` measured on 7.2.14 that this
+/// the q.c/r.c/s.c probes measured on 7.2.14 that this
 /// guard runs **before** the pid is looked up: `usize = 0, 1, 4, 47` and
 /// `4097` answer `EINVAL`(22) for self, for pid 999999 (which would otherwise
 /// be `ESRCH`) and for a negative pid alike, while `48, 56, 4096` let the
@@ -4121,7 +4121,7 @@ pub(crate) fn sched_getattr_usize_verdict(word: usize) -> Result<u32, isize> {
 
 /// A `sched_*attr` door's `flags` word, read as Linux's 32-bit `unsigned int`.
 ///
-/// Any non-zero word is `EINVAL`. `build/scratch/schedattrorder/s.c` measured
+/// Any non-zero word is `EINVAL`. the s.c probe measured
 /// `flags = 2^32` served (it truncates to zero) and `2^32 + 1` refused, so the
 /// truncation is part of the promise. Where this verdict sits in the handler
 /// is *not* part of it: `sched_getattr` checks it after the pid lookup
@@ -4139,7 +4139,7 @@ pub(crate) fn sched_attr_flags_verdict(word: usize) -> Result<(), isize> {
 /// readable. Zero means "use the kernel's own version" and is served; a
 /// positive size below the first version's 48 bytes, or above `PAGE_SIZE`, is
 /// `E2BIG` — not `EINVAL`, and not the `ESRCH` a failed pid lookup would
-/// give. `build/scratch/schedattrorder/q.c` measured `size = 4, 47, 4097`
+/// give. the q.c probe measured `size = 4, 47, 4097`
 /// as errno 7 (`Argument list too long`, `r.c`) on *both* self and pid
 /// 999999, so this guard too runs before the lookup; `0, 48, 56, 4096` let
 /// it happen. Before this, `handle_sched_setattr` answered `EINVAL` for every
@@ -4159,14 +4159,14 @@ pub(crate) fn sched_setattr_size_verdict(size: u32) -> Result<(), isize> {
 /// `sched_setscheduler`'s policy word. It is not a policy number - Linux masks
 /// it off the word before it reads which policy that is - and at the modern
 /// `sched_setattr` door the same behaviour travels in the struct's
-/// `sched_flags` word, *not* in its policy field: `build/scratch/statpolicy/f.c`
+/// `sched_flags` word, *not* in its policy field: the f.c probe
 /// measured `policy = RESET|SCHED_OTHER` refused with `EINVAL` there.
 pub(crate) const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
 
 /// The scheduling policy a number names. The set is Linux's `valid_policy()`:
 /// `0, 1, 2, 3, 5, 6, 7`. The holes are not typos - 4 is unused, 6 is
 /// `SCHED_DEADLINE`, and 7 is `SCHED_EXT`, the extensible class that this
-/// kernel's own 7.2.14 reference host serves (`build/scratch/statpolicy/e.c`:
+/// kernel's own 7.2.14 reference host serves (the e.c probe:
 /// `sched_get_priority_max(7) = 0`, while `policy 8` and `0x10000000` are
 /// `EINVAL` on every door).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4197,7 +4197,7 @@ fn policy_number(word: usize) -> Result<Policy, isize> {
 
 /// `sched_setscheduler`'s reading of its policy word: the
 /// `SCHED_RESET_ON_FORK` bit comes off first, so `RESET|SCHED_OTHER` is a
-/// policy word and `RESET|8` still is not. `build/scratch/statpolicy/d.c`
+/// policy word and `RESET|8` still is not. the d.c probe
 /// measured both (`RESET|OTHER` and `RESET|7` are served, `0x10000000` is
 /// `EINVAL`), and `f.c` measured that `sched_get_priority_max(RESET|0)` is
 /// `EINVAL`: this door masks the flag, its sibling switches on the raw word,
@@ -4227,7 +4227,7 @@ pub(crate) fn policy_band(policy: Policy) -> (i32, i32) {
 /// word names a policy this scheduler does not run, `Err` for a word or a
 /// priority that is not a request at all.
 ///
-/// The order is the one `build/scratch/statpolicy/d.c` measured, one `fork`
+/// The order is the one the d.c probe measured, one `fork`
 /// per case: the word first (`policy 8` is `EINVAL` whatever the priority),
 /// then the policy's own band (`SCHED_FIFO` at 0 and at 100 are both
 /// `EINVAL`, where 10 gets as far as authority and answers `EPERM`), and only
@@ -4261,7 +4261,7 @@ pub(crate) fn sched_setscheduler_verdict(word: usize, priority: i32) -> Result<b
 /// `Ok(true)` apply the nice, `Ok(false)` `EOPNOTSUPP`, `Err` `EINVAL`.
 ///
 /// This door reads its policy field *raw* - no reset-flag masking, because
-/// the flag travels in `sched_flags` here (`build/scratch/statpolicy/f.c`:
+/// the flag travels in `sched_flags` here (the f.c probe:
 /// `RESET|OTHER` is `EINVAL` at this door while `sched_setscheduler` serves
 /// the same word) - and it judges the band the same way (`g.c`:
 /// `OTHER`/`BATCH`/`IDLE`/`EXT` with priority 1, `RR` at 0 and `FIFO` at 100
@@ -4312,7 +4312,7 @@ pub(crate) fn priority_bound_verdict(policy: usize, max: bool) -> isize {
 /// `timer_settime`'s `flags` word, read the way Linux reads it: a 32-bit
 /// `unsigned int` whose only named bit is `TIMER_ABSTIME` (1). Every other bit
 /// is **ignored**, not refused - measured on the host
-/// (`build/scratch/timerorder/final.c`, 7.2.14): `flags = 0, 2, 4, 6, 8,
+/// (the final.c probe, 7.2.14): `flags = 0, 2, 4, 6, 8,
 /// 0x7ffffffe, -2, 2^32, 2^32|2` all arm the timer and answer 0, while
 /// `2^32|1` is truncated to `TIMER_ABSTIME` and interpreted as an absolute
 /// deadline. A word with a bit the kernel does not know is not an invalid
@@ -4348,7 +4348,7 @@ pub(crate) fn timer_settime_flags_verdict(word: usize) -> Result<(), isize> {
 /// `EINVAL` either way, but only by accident; the bound is inclusive of a
 /// thousand and twenty-four; and the answer is **the count**, because every
 /// caller that has one has to use it afterwards. Measured on a current host
-/// (Linux 7.2.14, `build/scratch/rworder/{v,x}.c`): `readv(mut, one, 1025)`
+/// (Linux 7.2.14, the v.c/x.c probes): `readv(mut, one, 1025)`
 /// and `readv(mut, one, -1)` are both `EINVAL`, while `readv(-1, one, -1)` is
 /// `EBADF` - the descriptor answers before the count, which is why this is
 /// asked *after* the mode in both doors.
@@ -4371,7 +4371,7 @@ pub(crate) fn iov_count_verdict(count: usize) -> Result<usize, isize> {
 /// second time by way of the sign: `2^63` written as an unsigned count is
 /// `EINVAL` while `2^63 - 1` is accepted, which is only possible if the word is
 /// read as an `i64`. Measured on a current host (Linux 7.2.14,
-/// `build/scratch/advice/{p,q,r,t}.c`): `readahead(regular, 0, i64::MAX) = 0`,
+/// the p.c/q.c/r.c/t.c probes): `readahead(regular, 0, i64::MAX) = 0`,
 /// `readahead(regular, 0, 2^63) = EINVAL`, `readahead(regular, -1, 0) = EINVAL`
 /// (a negative offset is refused even with nothing to read), and
 /// `readahead(regular, 0, 131073) = 0`.
@@ -4388,7 +4388,7 @@ pub(crate) fn readahead_range_verdict(offset: i64, count: i64) -> Result<(), isi
 /// The call is a hint, which is why "everything is a hint, so nothing is
 /// refused" survived: the range is still a range, and Linux refuses one that
 /// runs backwards. Measured on a current host (Linux 7.2.14,
-/// `build/scratch/advice/{g,i}.c`): `fadvise(regular, -1, 0)`, `(0, -1)`,
+/// the g.c/i.c probes): `fadvise(regular, -1, 0)`, `(0, -1)`,
 /// `(-1, -1)` and `(-4096, 4096)` are all `EINVAL`, while `(0, 0)`,
 /// `(0, i64::MAX)`, `(i64::MAX, 0)` and `(2^62, i64::MAX)` are all 0 - so this
 /// door, like `readahead`, lets its range wrap and unlike `sync_file_range` does
@@ -4401,7 +4401,7 @@ pub(crate) fn fadvise_range_verdict(offset: i64, len: i64) -> Result<(), isize> 
 }
 /// The flag word `name_to_handle_at(2)` accepts.
 ///
-/// Measured on a current host (Linux 7.2.14, `build/scratch/nhandle/v.c`),
+/// Measured on a current host (Linux 7.2.14, the v.c probe),
 /// one bit at a time through a descriptor nothing is open on - so the flag
 /// question is answered before the descriptor ever is:
 ///
@@ -4436,7 +4436,7 @@ pub(crate) fn name_to_handle_at_flags_verdict(flags: usize) -> Result<(), isize>
 /// knows; anything else is `EINVAL`, including the sign-extended `-1`. The width
 /// matters as it does for every other word this kernel reads: a caller's
 /// `0x1_0000_0003` is `NORMAL` after the truncation Linux performs and was
-/// `EINVAL` before it (Linux 7.2.14, `build/scratch/advice/{f,j}.c`:
+/// `EINVAL` before it (Linux 7.2.14, the f.c/j.c probes:
 /// `advice=0x100000003` is 0 and `advice=0x100000006` is `EINVAL`).
 pub(crate) fn fadvise_advice_verdict(word: usize) -> Result<(), isize> {
     if word as u32 > 5 {
@@ -4452,7 +4452,7 @@ pub(crate) fn fadvise_advice_verdict(word: usize) -> Result<(), isize> {
 /// the one place the two doors disagree, and the disagreement is measurable:
 /// `readahead(regular, 2^62, i64::MAX) = 0` while
 /// `sync_file_range(regular, 2^62, 2^62) = EINVAL` (Linux 7.2.14,
-/// `build/scratch/advice/{t,y}.c`). `sync_file_range(regular, 0, i64::MAX)` is
+/// the t.c/y.c probes). `sync_file_range(regular, 0, i64::MAX)` is
 /// still 0, and so is `(i64::MAX, 0)`: it is the *sum* that may not wrap, not
 /// either word.
 ///
@@ -4462,7 +4462,7 @@ pub(crate) fn fadvise_advice_verdict(word: usize) -> Result<(), isize> {
 /// `0x0000_0000_ffff_ffff` rather than `-1` and the kernel was reading a
 /// positive 4294967295: the reading said "negative offsets are accepted" and the
 /// truth was a probe that never sent one. Passing the words as `long` gives the
-/// table this function encodes (`build/scratch/advice/{w,x}.c`).
+/// table this function encodes (the w.c/x.c probes).
 pub(crate) fn sync_file_range_range_verdict(offset: i64, nbytes: i64) -> Result<(), isize> {
     if offset < 0 || nbytes < 0 || offset.checked_add(nbytes).is_none() {
         return Err(err::EINVAL);
@@ -4476,7 +4476,7 @@ pub(crate) fn sync_file_range_range_verdict(offset: i64, nbytes: i64) -> Result<
 /// are the vocabulary; Linux's `generic_write_sync` family ignores all three on
 /// a filesystem whose writes already reached the medium, but a word carrying
 /// bit 8 or the sign bit is `EINVAL` before the file is looked at - measured on
-/// a current host (Linux 7.2.14, `build/scratch/advice/{p,r,s}.c`):
+/// a current host (Linux 7.2.14, the p.c/r.c/s.c probes):
 /// `flags = 0|1|2|4|7` all answer 0, `flags = 8|0x10|0x18|~0` all answer
 /// `EINVAL`, and `(pipe, flags=8)` answers `EINVAL` where `(pipe, flags=0)`
 /// answers `ESPIPE` - the flag word is judged before the file's own answer,
@@ -4493,7 +4493,7 @@ pub(crate) fn sync_file_range_flags_verdict(word: usize) -> Result<(), isize> {
 /// `setitimer`/`getitimer`'s `which` is a 32-bit `int`, not the `usize` the
 /// syscall register carries. Linux's `do_setitimer` takes it into an `int`, so
 /// a caller whose word has anything above bit 31 is really naming the low
-/// 32 bits: `build/scratch/itimer/width.c` measured `which = 2^32` arming
+/// 32 bits: the width.c probe measured `which = 2^32` arming
 /// `ITIMER_REAL` (`rc=0`, `getitimer` then reads `armed=yes it_value=9.999976`),
 /// `which = 2^32 + 3` answering `EINVAL(22)`, `getitimer(2^32) = 0`, and the
 /// sign-extended `-1` (`0xffff_ffff_ffff_ffff`) answering `EINVAL`. The three
@@ -4522,7 +4522,7 @@ pub(crate) fn itimer_which_verdict(word: usize) -> Result<usize, isize> {
 /// The wall clocks print the number the caller passed: Linux's `proc_timers_show`
 /// renders `timer->it_clock`, and for `CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`/`TAI`
 /// that member *is* the caller's id (measured: `ClockID: 0`, `1`, `7`, `11`,
-/// `build/scratch/ptimers/t.c` on the host, 7.2.14).
+/// the t.c probe on the host, 7.2.14).
 ///
 /// A CPU clock is the exception, and it is not our invention: Linux encodes the
 /// clock as `(~pid << 3) | which` with `pid` zero meaning "the creating process",
@@ -4539,7 +4539,7 @@ pub(crate) fn itimer_which_verdict(word: usize) -> Result<usize, isize> {
 /// **912**, with `DR0..DR3` at 848/856/864/872, `DR4`/`DR5` at 880/888 (a CPU
 /// does not decode that pair - Linux refuses a write and answers a zero read),
 /// `DR6` at 896 and `DR7` at 904. Every number is measured on 7.3.4
-/// (`build/scratch/dr/dr2.c`).
+/// (the dr2.c probe).
 #[cfg(not(target_arch = "aarch64"))]
 // The door that reads these is reachable only from the machine build, so a host
 // lib counts them as unused - the same shape every other ABI constant here has.
@@ -4675,7 +4675,7 @@ mod tests {
         assert_eq!(mode_of(&meta(NodeKind::Symlink, 1, 0), None), 0o120_777);
         // An anonymous inode has no format bits at all: a pidfd's `st_mode`
         // is permission bits alone, `0700`, not `S_IFCHR|0700` (measured,
-        // `.workbuddy/probe_pidfd6.c`).
+        // `docs/notes/probes/probe_pidfd6.c`).
         assert_eq!(
             mode_of(&meta(NodeKind::Anon { mode: 0o700 }, 1, 0), None),
             0o700
@@ -4856,7 +4856,7 @@ mod tests {
     /// `f_fsid`'s source is Linux's `new_encode_dev`, and the one row a host
     /// lets this be read against rather than guessed: procfs has no UUID, so
     /// Linux answers it from the superblock's device - measured
-    /// (`.workbuddy/probe_fsid.c`, Linux 7.2.11) as `f_fsid == 0x18` for a
+    /// (`docs/notes/probes/probe_fsid.c`, Linux 7.2.11) as `f_fsid == 0x18` for a
     /// procfs whose `st_dev` is `0x18`. Every other filesystem there answered
     /// a UUID hash instead, which is why no value beyond this one is claimed.
     #[test]
@@ -4991,7 +4991,7 @@ mod tests {
     /// The **legacy** `getdents` record: the same name in one byte less of
     /// header, because it carries no `d_type`.
     ///
-    /// The measurement (`build/scratch/opathmmap/gd2.c`) walked one directory
+    /// The measurement (the gd2.c probe) walked one directory
     /// through both doors and the `alpha` record was 32 bytes in each - but that
     /// name is four characters, so both layouts round to the same multiple. The
     /// difference shows in the **name's start**, not only in the length: 18
@@ -5069,7 +5069,7 @@ mod tests {
 
     /// `mknod(2)`: the `S_IFMT` field picks the kind, and Linux's answer for
     /// each of the field's eight values is a measurement rather than a reading
-    /// (`.workbuddy/probe_mknod.c`) - a plain mode and `S_IFREG` make a regular
+    /// (`docs/notes/probes/probe_mknod.c`) - a plain mode and `S_IFREG` make a regular
     /// file, a socket node is made, a directory is `EPERM` and a link `EINVAL`
     /// **before the name is looked at all**, and a FIFO is the channel node
     /// `docs/uapi/` §5.1 item 26 built.
@@ -5096,7 +5096,7 @@ mod tests {
         // And *who* may make which of them: only the two device types ask for
         // `CAP_MKNOD`, and the character node whose `dev` is `0` does not (a
         // whiteout, which Linux serves unprivileged - measured in
-        // `.workbuddy/probe_mknod_cap.c` beside the rest).
+        // `docs/notes/probes/probe_mknod_cap.c` beside the rest).
         assert!(mknod_needs_capability(0o020_666, 0x0103)); // S_IFCHR
         assert!(mknod_needs_capability(0o060_660, 0x0700)); // S_IFBLK
         assert!(!mknod_needs_capability(0o020_666, 0)); // the whiteout's `dev`
@@ -5113,7 +5113,7 @@ mod tests {
     /// bits reachable at all.
     ///
     /// Every row below is a node made and read back on a current host
-    /// (`.workbuddy/probe_mknod_rdev.c`, Linux 7.2.11) rather than a
+    /// (`docs/notes/probes/probe_mknod_rdev.c`, Linux 7.2.11) rather than a
     /// rearrangement of the arithmetic: the word is what `stat` reported for
     /// exactly that `mknod`, on a tmpfs and on ext4 alike.
     #[test]
@@ -5172,8 +5172,8 @@ mod tests {
         // file written: for a dumpable child the coredumping signals set it
         // where `SIGKILL` and `SIGTERM` do not, and a `SIGSEGV` death's low bits
         // still read back as 11 under the mask's `& 0x7f`. Measured on a current
-        // host with `.workbuddy/probe_coredump_signals.c`, RLIMIT_CORE 0
-        // throughout; the dumpable half with `.workbuddy/probe_wcore_dumpable.c`.
+        // host with `docs/notes/probes/probe_coredump_signals.c`, RLIMIT_CORE 0
+        // throughout; the dumpable half with `docs/notes/probes/probe_wcore_dumpable.c`.
         assert_eq!(
             wait_status(-11, true) & 0x80,
             0x80,
@@ -5262,7 +5262,7 @@ mod tests {
     /// 12 and the whole tail from 28 on. Linux writes exactly this much, and the
     /// difference is visible - a caller can tell "the kernel cleared my buffer"
     /// from "the kernel filled six fields" (measured,
-    /// `.workbuddy/probe_waitid_record.c` scenarios S and AG, Linux 7.2.9).
+    /// `docs/notes/probes/probe_waitid_record.c` scenarios S and AG, Linux 7.2.9).
     #[test]
     fn waitid_info_leaves_the_bytes_it_does_not_own() {
         let mut buf = [0xAAu8; 128];
@@ -5390,7 +5390,7 @@ mod tests {
         // `CLONE_NEWNS` among them, which this mask carries so the scheduler can
         // answer it (below) - so the unknown bit named here is above every
         // vocabulary either kernel defines. Measured on the host: Linux has no
-        // such check at all and starts the child (`.workbuddy/probe_clone_unknown.c`).
+        // such check at all and starts the child (`docs/notes/probes/probe_clone_unknown.c`).
         assert_eq!(
             validate_clone_flags(n::CLONE_VM | (1 << 44), 0, 0),
             Err(crate::syscall::err::EINVAL)
@@ -5472,7 +5472,7 @@ mod tests {
 
     /// `clone3(2)`: the struct's size rules and every call the verdict refuses.
     /// One measured case per line on Linux 7.2.11
-    /// (`.workbuddy/probe_clone3{,b,c,d,e,f,g}.c`), because `clone3` is not
+    /// (the probe_clone3.c/probe_clone3b.c/probe_clone3c.c/probe_clone3d.c/probe_clone3e.c/probe_clone3f.c/probe_clone3g.c probes), because `clone3` is not
     /// `clone` with a struct: it rejects `CLONE_DETACHED`, which `clone(2)` keeps
     /// as a no-op; it does not require the tid pointers, and its `stack` is the *base* of the new
     /// stack rather than the top `clone(2)` names.
@@ -6174,7 +6174,7 @@ mod tests {
 
     /// `select(2)`/`pselect6(2)`: the two shapes disagree about a sub-second
     /// field that does not fit its own unit, and both were measured on Linux
-    /// 7.2.11 rather than taken from a man page (`build/scratch/sel/t2.c`,
+    /// 7.2.11 rather than taken from a man page (the t2.c probe,
     /// `t3.c`, `t6.c`).
     #[test]
     fn select_timeouts_are_validated_against_their_own_unit() {
@@ -6543,7 +6543,7 @@ mod tests {
     /// the byte count Linux returns.
     ///
     /// The three length rules here were measured on the host
-    /// (`build/scratch/aff/q2.c`, `r3.c`) rather than assumed, and the two
+    /// (the q2.c probe, `r3.c`) rather than assumed, and the two
     /// that used to be the other way round are called out where they sit: a
     /// **short** mask is fine for the setter (Linux reads only the bytes it
     /// was given - `set(len 1, bit 0)` is `0`), while the **getter** needs a
@@ -6947,7 +6947,7 @@ mod tests {
     }
 
     /// `process_madvise`'s import predicate, replayed from the measured host
-    /// table (`.workbuddy/probe6.c`, Linux 7.2.11). Every row here is a call
+    /// table (the probe6.c probe, Linux 7.2.11). Every row here is a call
     /// the real kernel answered, so the counterfactual is the observable one:
     /// without the signed-length check a `SIZE_MAX` iovec would be clamped and
     /// served; without the clamp the same word would be refused `EINVAL`; and
@@ -7031,7 +7031,7 @@ mod tests {
     }
 
     /// `process_madvise`'s cross-process vocabulary is a closed set of four,
-    /// and it is not `madvise`'s (`.workbuddy/probe_process_madvise.c`,
+    /// and it is not `madvise`'s (`docs/notes/probes/probe_process_madvise.c`,
     /// `probe3.c`): a same-uid child answered `EPERM` for exactly these and
     /// `EINVAL` for every other advice, `MADV_DONTNEED` included. The handler
     /// gates on this predicate before it asks for `CAP_SYS_NICE`, which is the
@@ -7632,7 +7632,7 @@ mod diskstat_tests {
 
     /// `sched_*`'s `pid` is a 32-bit `pid_t`, and a negative one is `EINVAL`
     /// rather than the `ESRCH` a failed number lookup would give. The words
-    /// below are the ones `build/scratch/schedattr/w.c` measured on 7.2.14:
+    /// below are the ones the w.c probe measured on 7.2.14:
     /// the low 32 bits decide, so `2^32` is self and `2^32-1` is `-1`.
     ///
     /// This is a real counterfactual: the pre-fix reading (`word as isize`)
@@ -7662,8 +7662,7 @@ mod diskstat_tests {
     }
 
     /// The five buffered `sched_*` doors check a NULL buffer together with
-    /// the pid, *before* the pid is looked up. `build/scratch/schedorder/
-    /// matrix.c` measured `NULL + self` and `NULL + pid 999999` as EINVAL(22)
+    /// the pid, *before* the pid is looked up. the matrix.c probe measured `NULL + self` and `NULL + pid 999999` as EINVAL(22)
     /// on all five doors on 7.2.14; a well-formed buffer leaves self as
     /// success and 999999 as the resolver's ESRCH.
     ///
@@ -7700,7 +7699,7 @@ mod diskstat_tests {
 
     /// `sched_getattr`'s `usize` is a 32-bit word, refused with `EINVAL` both
     /// below the 48-byte first version and above `PAGE_SIZE`, and the guard
-    /// wins over a failed pid lookup. `build/scratch/schedattrorder/{q,r,s}.c`
+    /// wins over a failed pid lookup. the q.c/r.c/s.c probes
     /// measured `0/1/4/47/4097 → EINVAL` and `48/56/4096 → served` on 7.2.14,
     /// with `2^32+48` served and `2^32+0` refused. A `< 48` check on the full
     /// 64-bit word would serve `4097` and `2^32+48`; an `ESRCH`-first handler
@@ -7727,7 +7726,7 @@ mod diskstat_tests {
     }
 
     /// A `sched_*attr` door's `flags` is a 32-bit word: only zero is served.
-    /// `build/scratch/schedattrorder/s.c` measured `2^32` served (it truncates
+    /// the s.c probe measured `2^32` served (it truncates
     /// to zero) and `2^32+1`/`2` refused. An untruncated `word != 0` check
     /// would refuse `2^32`.
     #[test]
@@ -7741,8 +7740,7 @@ mod diskstat_tests {
 
     /// `sched_setattr`'s in-struct `size`: zero is the kernel default and is
     /// served, a positive size below 48 or above `PAGE_SIZE` is `E2BIG` (not
-    /// `EINVAL`), and 48/56/4096 are served. `build/scratch/schedattrorder/
-    /// q.c` measured errno 7 (`Argument list too long`, `r.c`) for 4/47/4097
+    /// `EINVAL`), and 48/56/4096 are served. the q.c probe measured errno 7 (`Argument list too long`, `r.c`) for 4/47/4097
     /// on self and pid 999999 alike — the guard beats the lookup. The old
     /// handler's `size < 48 → EINVAL` fails every row here but 48/56.
     #[test]
@@ -7762,7 +7760,7 @@ mod diskstat_tests {
     /// The policy word is a policy number with an optional flag, and which
     /// door masks the flag is part of the promise: `sched_setscheduler` does
     /// (`RESET|OTHER` is served), the priority table does not
-    /// (`priority_max(RESET|OTHER)` is `EINVAL`). `build/scratch/statpolicy`
+    /// (`priority_max(RESET|OTHER)` is `EINVAL`). the statpolicy probe
     /// measured both on 7.2.14.
     #[test]
     fn the_policy_word_is_masked_by_the_door_and_not_by_the_number() {
@@ -7856,7 +7854,7 @@ mod diskstat_tests {
     /// every word here except the ABSTIME ones, and `2^32` truncating to 0 —
     /// `readv`/`writev`'s count is Linux's `int` and Linux's `UIO_MAXIOV`:
     /// `1024` is the last count that is a count, and a register holding `-1`
-    /// is negative rather than enormous (`build/scratch/rworder/{v,x}.c`).
+    /// is negative rather than enormous (the v.c/x.c probes).
     #[test]
     fn an_iov_count_is_an_int_up_to_unixs_own_bound() {
         assert_eq!(iov_count_verdict(0), Ok(0));
@@ -8008,7 +8006,7 @@ mod diskstat_tests {
     /// The two halves of §6.127 as one table: a runqueue answer is the
     /// machine's slice, and every other answer is zero — not a small slice.
     ///
-    /// The readings this encodes (`build/scratch/rrslice/{d,e}.c`) are 2 ms
+    /// The readings this encodes (the d.c/e.c probes) are 2 ms
     /// for a runnable target and 0 for a blocked, stopped or zombie one, on a
     /// host whose HZ makes its own slice 2 ms. The value is the machine's;
     /// only "zero or not" is a contract, which is why this test asks both

@@ -7,7 +7,7 @@
 //! `/dev/zero` because POSIX guarantees it, and Linux serves it.
 //!
 //! Every claim below is a Linux 7.2.14 measurement first
-//! (`build/scratch/zeromap/{z,w,v,mat,n}.c`), so this program is a reading of
+//! (the z.c/w.c/v.c/mat.c/n.c probes), so this program is a reading of
 //! that behaviour on both machines and not a description of what this kernel
 //! happens to do:
 //!

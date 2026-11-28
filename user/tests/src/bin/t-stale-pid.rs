@@ -3,7 +3,7 @@
 //! On Linux a pid is a refcounted `struct pid` whose lifetime is its own, so a
 //! number a caller remembers stays *spent* after the child is collected: `kill`
 //! answers `ESRCH`, `/proc/<it>` is `ENOENT`, and no later `fork` can hand the
-//! number to somebody else. Measured on 7.2.14 (`build/scratch/pidreuse/reuse.c`):
+//! number to somebody else. Measured on 7.2.14 (the reuse.c probe):
 //! ten children born and collected one at a time are `129232`..`129241`, fifty
 //! children born after them reuse none of those numbers, and after collection
 //! `kill(<n>, 0)` = `-1/ESRCH`, `/proc/<n>` = `-1/ENOENT`, `waitpid` =

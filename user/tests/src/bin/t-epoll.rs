@@ -301,7 +301,7 @@ fn main() {
     // `INT_MAX / sizeof(struct epoll_event)` - 178 956 970 twelve-byte records -
     // because above it the caller's own byte count overflows a signed `int`:
     // measured at the boundary on 7.2.11, 178 956 970 served and 178 956 971
-    // `EINVAL` (`build/scratch/epmax/m`). Both sides are claimed here because
+    // `EINVAL` (the m probe). Both sides are claimed here because
     // the boundary is what Linux's answer *is*; a kernel that refused every
     // large number would pass a one-sided claim.
     // The record's width is the machine's: 12 bytes on x86_64, 16 on aarch64

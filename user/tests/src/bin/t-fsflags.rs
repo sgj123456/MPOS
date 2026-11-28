@@ -422,7 +422,7 @@ fn main() {
     // `fallocate` is the third door to the same bytes, and the one that reaches
     // the inode without going through a write or a resize: Linux gates it on
     // this flag too, because `vfs_fallocate` ends in `file_modified` (measured
-    // on a current host, `.workbuddy/probe_fallocate_mode.c` J - the descriptor
+    // on a current host, `docs/notes/probes/probe_fallocate_mode.c` J - the descriptor
     // has to be opened *before* the flag, since `open(O_RDWR)` is itself EPERM
     // once it is on, which is exactly the shape here). A `KEEP_SIZE` request is
     // used because it cannot be refused for the range's sake: this is the flag
@@ -676,7 +676,7 @@ fn main() {
     // same way the unprivileged uid above was, even though entering it handed
     // that caller the whole capability set *in it* (the rung's own measured
     // grant, §6.3). Measured on a current host first
-    // (`.workbuddy/probe_capable_scope.sh`). The descriptor is this process's
+    // (`docs/notes/probes/probe_capable_scope.sh`). The descriptor is this process's
     // own `O_RDWR` one, inherited across the `fork`: the ioctl needs a writable
     // descriptor, and the namespace's ids are unmapped, so a file it could open
     // by name is one nobody wrote for this test. `NODUMP` beside `IMMUTABLE` is

@@ -5,7 +5,7 @@
 //! in any of its filesystems - so the honest answer for a served call is
 //! `EOPNOTSUPP`, the same answer Linux gives on a filesystem without export
 //! operations. Measured on a current host (Linux 7.2.14,
-//! `build/scratch/nhandle/{p,q,r,t,u,v,w}.c`), on `/proc/self/stat`, which is
+//! the p.c/q.c/r.c/t.c/u.c/v.c/w.c probes), on `/proc/self/stat`, which is
 //! such a filesystem there:
 //!
 //! ```

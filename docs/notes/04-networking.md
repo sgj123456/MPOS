@@ -62,7 +62,7 @@ non-blocking second read that follows it. **Measured 2026-10-20, that
 deadlock-avoidance is this kernel's and not Linux's for a *stream*:** a
 zero-byte `sendmsg` that carried a descriptor answers `EAGAIN` on `recv`,
 `recvfrom` **and** `recvmsg` on the host - every door - until a byte arrives
-(`.workbuddy/probe_unix_peek6.c`, `probe_unix_peek7.c`), while the caller the
+(`docs/notes/probes/probe_unix_peek6.c`, `probe_unix_peek7.c`), while the caller the
 rule was written for - eudev's worker channel - is a **datagram** pair, whose
 zero-byte message is a message a reader does reach. The `empty_handover` path
 stays (a deadlock is worse), and §4.1.2 records the divergence rather than
@@ -125,7 +125,7 @@ reason has been measured false is a wrong shape, and the wrong shape is the work
 (`docs/uapi/` §5's list).
 
 **The rules were measured before they were written**
-(`.workbuddy/probe_unix_abstract.c`, run on the host; three of the numbers are
+(`docs/notes/probes/probe_unix_abstract.c`, run on the host; three of the numbers are
 ones a guess gets wrong):
 
 | call | Linux |
@@ -181,8 +181,8 @@ Both flags used to answer `EOPNOTSUPP` on every unix receive door, and the modul
 carried the reason: a pipe could not look at its front without taking it. The flags are what a
 supervisor composes with - peek to see whether a whole message has arrived, `MSG_TRUNC` to learn
 a datagram's length without room for it - and the reasons turned out to be two different
-contracts, measured whole on a current host first (`.workbuddy/probe_unix_peek{,2,3,4,5,6,7}.c`,
-Linux 7.2.x, `.workbuddy/mpos` working tree):
+contracts, measured whole on a current host first (`probe_unix_peek.c/probe_unix_peek2.c/probe_unix_peek3.c/probe_unix_peek4.c/probe_unix_peek5.c/probe_unix_peek6.c/probe_unix_peek7.c`,
+Linux 7.2.x, `mpos` working tree):
 
 * **a stream peek copies and takes nothing.** Four bytes of ten answer 4, fill the caller's
   buffer with `abcd`, and the next read still returns all ten; the look is repeatable, a
@@ -228,7 +228,7 @@ boundaries over a stream" carried a byte stream. A `socketpair(AF_UNIX, SOCK_SEQ
 half was already a message queue; a *named* one was not, and the two shapes disagreed about the
 same type name.
 
-Measured whole on a current host first (`.workbuddy/probe_unix_seqpacket{,2,3}.c`, Linux 7.2.11,
+Measured whole on a current host first (`probe_unix_seqpacket.c/probe_unix_seqpacket2.c/probe_unix_seqpacket3.c`, Linux 7.2.11,
 over abstract and path names):
 
 | The call | Linux 7.2.11 |
@@ -273,7 +273,7 @@ already-connected seqpacket socket answered `EISCONN` where Linux sends it to th
 Item 78's named residual was two rules wearing one sentence. Both message families answered
 `EISCONN` when a connected socket's send named a destination; Linux decides by the type, and a
 connected *datagram* socket does the opposite of a connected seqpacket one. Measured on a
-current host first (`.workbuddy/probe_unix_sendto_connected{,2}.c`,
+current host first (`probe_unix_sendto_connected.c/probe_unix_sendto_connected2.c`,
 `probe_unix_sendto_family_only.c`, `probe_unix_sendto_long_name.c`,
 `probe_unix_sendto_wrongtype.c`, `probe_unix_sendto_huge_name.c`, Linux 7.2.11):
 
@@ -318,7 +318,7 @@ caller left behind it is storage, not part of the name. This kernel answered
 `EINVAL` - an error for a name Linux serves, which is the wrong shape a caller
 cannot fall back from (AGENTS.md §3).
 
-**Measured whole on a current host first** (`.workbuddy/probe_unix_path_tail.c`,
+**Measured whole on a current host first** (`docs/notes/probes/probe_unix_path_tail.c`,
 Linux 7.2.11), one fresh name per scenario:
 
 | The address | Linux 7.2.11 |
@@ -367,7 +367,7 @@ wrong in three different directions. Linux keeps the *address* on the socket
 (`unix_sk(sk)->addr`) and the *peer's address* on the socket too (`unix_peer`),
 and both outlive the things this kernel was reading them from.
 
-**Measured whole on a current host first** (`.workbuddy/probe_unix_unnamed.c`,
+**Measured whole on a current host first** (`probe_unix_unnamed.c`,
 `probe_unix_names{,2}.c`, `probe_unix_accepted_name.c`, `probe_unix_bind_after.c`,
 `probe_unix_from.c`, `probe_unix_noname_bytes.c`, Linux 7.2.11):
 
@@ -431,7 +431,7 @@ its peer, while a stream socket's second connect is `EISCONN` - after the name
 has resolved.
 
 **Measured whole on a current host first**
-(`.workbuddy/probe_unix_reconnect{,2,3,4,5}.c`,
+(`probe_unix_reconnect.c/probe_unix_reconnect2.c/probe_unix_reconnect3.c/probe_unix_reconnect4.c/probe_unix_reconnect5.c`,
 `probe_unix_dgram_connect.c`, `probe_unix_selfconnect.c`,
 `probe_unix_connect_order{,2}.c`, Linux 7.2.11):
 
@@ -480,7 +480,7 @@ stream socket opened an accept queue nothing could ever reach. Linux's
 there is none, and asks its **state** as well, so a connected socket and an
 accepted end are refused too.
 
-**Measured whole on a current host first** (`.workbuddy/probe_unix_listen.c`,
+**Measured whole on a current host first** (`probe_unix_listen.c`,
 `probe_unix_listen2.c`, Linux 7.2.11):
 
 | The call | Linux 7.2.11 |
@@ -515,7 +515,7 @@ and `listen on an unbound seqpacket socket is EINVAL`.
 unconnected stream socket, a listener and a datagram socket all succeed, and the
 only thing refused is the `how` word.
 
-**Measured whole on a current host first** (`.workbuddy/probe_unix_shutdown.c`,
+**Measured whole on a current host first** (`probe_unix_shutdown.c`,
 Linux 7.2.11):
 
 | The call | Linux 7.2.11 |
@@ -550,7 +550,7 @@ to model". It was a *record*, not a measurement, and it made a correct answer
 look like a gap - `t-unix-rustix` asserted it as "(divergence: Linux joins)" and
 `t-unix` accepted either answer under `MPOS_ON_HOST`.
 
-**Measured on a current host first** (`.workbuddy/probe_unix_unlistened{,2}.c`,
+**Measured on a current host first** (`probe_unix_unlistened.c/probe_unix_unlistened2.c`,
 Linux 7.2.11):
 
 | The call | Linux 7.2.11 |
@@ -582,7 +582,7 @@ Linux writes the **connector's** name there: it is the answer to "who just
 connected", and a server that reads its own address back concludes every client
 is itself.
 
-**Measured whole on a current host first** (`.workbuddy/probe_unix_accept3.c`,
+**Measured whole on a current host first** (`probe_unix_accept3.c`,
 `probe_unix_accept{,2}.c`, Linux 7.2.11):
 
 | The call | Linux 7.2.11 |
@@ -603,7 +603,7 @@ listener's own name. The nameless case then falls out of `write_addr`'s
 `accept` and `getpeername` on the accepted end now agree, as they do on Linux.
 
 **The two pointers are asked about separately**, which is Linux's shape and was
-measured in the same session (`.workbuddy/probe_unix_accept4.c`,
+measured in the same session (`probe_unix_accept4.c`,
 `probe_unix_accept5.c`): a NULL `addr` is "I do not want the name" and the call
 serves it, leaving `addrlen` exactly as the caller left it (a seeded 12345 comes
 back 12345), while a NULL `addrlen` beside a real `addr` is `EFAULT` (14). The
@@ -634,8 +634,8 @@ readiness looked only at its receive queue, so the close was indistinguishable
 from an empty queue. The client sat out settle's whole **120-second** default,
 and the boot line `* Waiting for uevents to be processed ...` owned the delay.
 
-**Measured whole on a current host first** (`.workbuddy/probe_unix_close.c`
-and `.workbuddy/probe_seq_send_close.c`, Linux 7.2.11). Every connected shape -
+**Measured whole on a current host first** (`docs/notes/probes/probe_unix_close.c`
+and `probe_seq_send_close.c`, Linux 7.2.11). Every connected shape -
 `socketpair` or named listener,
 `SOCK_STREAM` or `SOCK_SEQPACKET` - answers a peer's close the same way:
 
@@ -647,7 +647,7 @@ and `.workbuddy/probe_seq_send_close.c`, Linux 7.2.11). Every connected shape -
 | `send` (seqpacket) | `EPIPE` (32) |
 
 The contrast is the **datagram** socket, whose dead peer is not an end of
-stream (`.workbuddy/probe_dgram_close.c`): `poll(POLLIN|POLLOUT)` reports
+stream (`probe_dgram_close.c`): `poll(POLLIN|POLLOUT)` reports
 `POLLOUT` alone (`0x004`), a receive is `EAGAIN` and a send is
 `ECONNREFUSED` (111) - the peer can be replaced by another `connect`, so a
 hang-up there would be a lie.
@@ -723,7 +723,7 @@ wrong: a seqpacket `send` to the dead peer answered `ENOTCONN`, a plain
 kernel raised no `SIGPIPE` for any broken channel at all - the pipe's write
 returned `EPIPE` to a program Linux would have killed.
 
-**Measured whole on a current host first** (`.workbuddy/probe_sigpipe.c`,
+**Measured whole on a current host first** (`docs/notes/probes/probe_sigpipe.c`,
 `probe_sigpipe2.c`, `probe_sigpipe3.c`, `probe_sigpipe4.c`; Linux 7.2.11):
 
 | the broken channel | `write`/`send` | handler runs? |
@@ -913,7 +913,7 @@ question `accept` parks on, so a waiter that is woken cannot find the queue empt
 
 Closing a listener **resets** the connections still in its queue, which is
 Linux's answer - the client's next read is `ECONNRESET` and its next write
-`EPIPE` (measured, `.workbuddy/probe-linger.c`) - and this used to be a recorded
+`EPIPE` (measured, `docs/notes/probes/probe-linger.c`) - and this used to be a recorded
 divergence because the note that once justified it was wrong (see 4.3.4): the
 connections are `abort()`ed, and smoltcp's poll turns that into the `RST`. A
 connection the listener *did* hand out is untouched, exactly as on Linux.
@@ -1000,7 +1000,7 @@ stores twice the ask (item 58) and the *effective* data capacity is roughly half
 the stored figure, per-skb overhead taking the rest; a listener's `sk_rcvbuf` is
 copied onto every accepted socket (`inet_csk_clone_lock`), whether the option was
 set before or after `listen`. Measured first on a current host
-(`.workbuddy/probe_tcp_rcvbuf.c`, Linux 7.2.11), with a server that never reads
+(`docs/notes/probes/probe_tcp_rcvbuf.c`, Linux 7.2.11), with a server that never reads
 and a client whose send buffer is 4096:
 
 | listener asks | accepted socket reads | unread bytes absorbed |
@@ -1079,7 +1079,7 @@ identical; only the wait is short.
 The number was already Linux's; it was not yet about the queue. A datagram
 socket's `SO_RCVBUF` is the memory its receive queue is allowed to spend, and
 Linux spends it per datagram on the skb's truesize (payload plus its own
-overhead). Measured on the host (`build/scratch/udprcv/probe.c`, 7.2.11,
+overhead). Measured on the host (`probe.c`, 7.2.11,
 1400-byte datagrams on loopback, a non-blocking receive counted until `EAGAIN`):
 
 | `SO_RCVBUF` ask | stored | Linux queued | here |
@@ -1159,7 +1159,7 @@ carries it. What the note was probably seeing is the shape that *does* go
 silent: `abort()` and then removing the socket before the poll, which is exactly
 what `Stack::teardown` exists to prevent. The last close of a socket carrying
 `{on, 0}` is now an `abort()`, and the peer's observation was measured on this
-host's kernel first (`.workbuddy/probe-linger.c`):
+host's kernel first (`docs/notes/probes/probe-linger.c`):
 
 | the close | the peer's read | the peer's next write |
 |---|---|---|
@@ -1292,7 +1292,7 @@ did the same behind its block. A peek that takes is worse than a peek refused - 
 a number and loses the message it asked about - which is why this was a *wrong shape* and not a
 smaller feature.
 
-Measured whole on a current host first (`.workbuddy/probe_netlink_peek.c`, Linux 7.2.11, over a
+Measured whole on a current host first (`docs/notes/probes/probe_netlink_peek.c`, Linux 7.2.11, over a
 `RTM_GETLINK` dump, so the queue holds several answers and "was the front taken?" is answered by
 *which interface* the next answer names, not by an empty-queue `EAGAIN` alone):
 
@@ -1351,10 +1351,10 @@ The named gaps, each with what it waits on:
   The old `EOPNOTSUPP` was wrong twice over: it refused a shape a caller (an ARP
   resolver, a bridge, `busybox`'s own raw paths) legitimately wants, and it was
   not even Linux's refusal for an unsupported *type* — measured on the host
-  (`.workbuddy/probe_afpacket_type.c`, run under `sudo` for `CAP_NET_RAW`), an
+  (`probe_afpacket_type.c`, run under `sudo` for `CAP_NET_RAW`), an
   `AF_PACKET` of any type but `SOCK_DGRAM`/`SOCK_RAW` answers `ESOCKTNOSUPPORT`
   (94), while `SOCK_RAW` itself *opens*. The shape that landed, each rule
-  measured first (`.workbuddy/probe_afpacket_raw.c`, `probe_afpacket_raw2.c`,
+  measured first (`probe_afpacket_raw.c`, `probe_afpacket_raw2.c`,
   `probe_afpacket_addr.c`, over a veth pair, so the wire is real):
 
   * On **receive** a `SOCK_RAW` socket is handed the **whole** frame, its
@@ -1385,7 +1385,7 @@ The named gaps, each with what it waits on:
   `MSG_TRUNC` names the frame's own length.** Both were ignored here: every packet door
   refused `MSG_PEEK` with `EOPNOTSUPP`, and `MSG_TRUNC` changed nothing (the `recvmsg` door set
   the bit in `msg_flags` but still returned the copy). Measured whole on a current host first
-  (`.workbuddy/probe_packet_peek.c`, Linux 7.2.11), inside
+  (`docs/notes/probes/probe_packet_peek.c`, Linux 7.2.11), inside
   `unshare(CLONE_NEWUSER | CLONE_NEWNET)` — the capability the host lacks made the way item
   74's probe made it — with `lo` up and one frame the socket sends to itself, since loopback
   hands the skb back through the receive path:
@@ -1439,7 +1439,7 @@ The named gaps, each with what it waits on:
   over a door userland drives, and not a number this kernel decided. The
   raw-IP door's unicast half, once named below, is closed (2026-10-15).
 * **What a first attempt at that door measured, and why it was reverted** (2026-10-12).
-  The rules were measured on the host first (`.workbuddy/probe_rawip.c`): `IP_HDRINCL`
+  The rules were measured on the host first (`docs/notes/probes/probe_rawip.c`): `IP_HDRINCL`
   reads **1** on a fresh `SOCK_RAW`/`IPPROTO_RAW` socket (the protocol implies the
   option rather than the caller setting it); `sendto` with no destination is
   `EDESTADDRREQ`; a header shorter than its IHL is `EINVAL`; the **header's**
@@ -1563,7 +1563,7 @@ The named gaps, each with what it waits on:
   **unicast** destination is the gap two bullets up named: it needs the route
   and the neighbour's MAC, the lookup smoltcp performs for every socket it sends
   and which this direct-to-device door has to do for itself. The routing rule was
-  measured on the host first (`.workbuddy/arp_probe.c`, an `IPPROTO_RAW` socket
+  measured on the host first (`arp_probe.c`, an `IPPROTO_RAW` socket
   over a veth pair and a route-less netns):
 
   * **No route is `ENETUNREACH`**, synchronously. An `IPPROTO_RAW` `sendto` in a
@@ -1612,7 +1612,7 @@ The datagram family carried one wrong number for a long time: `sendto` answered
 (`src/net/mod.rs`'s `UDP_PAYLOAD_BYTES`), so a 20 000-byte telemetry frame was
 refused by the *buffer's* size while Linux sends it. The ring's number was the
 only line. Two lines were measured on a current host first
-(`.workbuddy/probe_dgram.c`, `probe_dgram2.c`, `probe_dgram3.c`; Linux 7.2.11,
+(`probe_dgram.c`, `probe_dgram2.c`, `probe_dgram3.c`; Linux 7.2.11,
 uid 1000 unless said otherwise):
 
 | caller's shape | Linux's answer |
@@ -1707,7 +1707,7 @@ before anything was written, and the four parks that now honour it.
 
 ### What Linux does (7.2.11, measured on the host)
 
-`build/scratch/rcvt/a.c` and `b.c`, unbuffered stdout, every answer timed with
+`a.c` and `b.c`, unbuffered stdout, every answer timed with
 `CLOCK_MONOTONIC` around the call.
 
 **A bound on every door of the family.** `SO_RCVTIMEO` `{0, 200000}` on an
@@ -1820,7 +1820,7 @@ less*: a zero is a claim that the socket was told a value, and nobody stored
 one. A caller that asks `SO_DOMAIN` and reads 0 learns the socket is
 `AF_UNSPEC`, which is not a domain it can use.
 
-### What Linux 7.2.11 answers (measured; `build/scratch/sockopt2/`)
+### What Linux 7.2.11 answers (measured; ``)
 
 The value a *modelled* name reports, on a `SOCK_DGRAM` socket:
 

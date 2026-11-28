@@ -29,6 +29,11 @@ arbitrary = { version = "1", features = ["derive"] }
 [dependencies.mpos-acpi]
 path = "../crates/acpi"
 
+# The ext4 format crate, directly: its parsers are the ones that read the
+# bytes, so a target can feed them without a mount in front of them.
+[dependencies.mpos-ext4]
+path = "../crates/ext4"
+
 # The kernel library, built for the host. Everything reachable here is what
 # `src/lib.rs` leaves un-gated for a `target_os = "none"`-free build: the
 # parsers that decide what the kernel trusts from bytes - ELF, ustar, the

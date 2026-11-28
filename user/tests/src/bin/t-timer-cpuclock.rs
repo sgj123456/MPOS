@@ -11,7 +11,7 @@
 //! * its `timer_gettime` remaining did not move across the sleep at all, and
 //!   read 0 once the value had been burned through.
 //!
-//! Measured on Linux 7.2.14 with `build/scratch/timerclock/fire.c` (`SIGEV_SIGNAL`
+//! Measured on Linux 7.2.14 with the fire.c probe (`SIGEV_SIGNAL`
 //! to a `SIGUSR1` handler). That is the whole claim here: a timer that expires
 //! against the tick counter instead would fire during the sleep - which is what
 //! this kernel did before the fix, and why the sleeping half is the
@@ -431,7 +431,7 @@ fn main() {
     //
     // `CLOCK_THREAD_CPUTIME_ID` counts the **creating thread's** CPU and stops
     // when that thread exits, so the timer outlives its clock. Linux 7.3.4's
-    // three measured answers (`build/scratch/thrcpu/{t4,disarm}.c`, `§6.168`):
+    // three measured answers (the t4.c/disarm.c probes, `§6.168`):
     // the creator's CPU fires it and another thread's does not; once the creator
     // is gone `timer_gettime` still succeeds with `value = interval = 0`
     // (disarmed, not deleted), `timer_getoverrun` is 0, `timer_settime` answers
@@ -526,7 +526,7 @@ fn main() {
     //
     // Item 288 left this pair unwitnessed: a timer whose **clock** names the
     // creating thread's CPU while its `SIGEV_THREAD_ID` names a *different*
-    // thread. Measured on Linux 7.3.4 (`build/scratch/thrsig/t.c`), and the two
+    // thread. Measured on Linux 7.3.4 (the t.c probe), and the two
     // roles are independent:
     //
     //  * `timer_create` accepts the pair;

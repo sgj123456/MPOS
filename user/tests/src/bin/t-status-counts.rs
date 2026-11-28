@@ -7,7 +7,7 @@
 //!
 //! # What Linux answers (measured before this was written)
 //!
-//! `build/scratch/fdq/formula.c` holds `/proc/self/status` open on fd 3 and
+//! the formula.c probe holds `/proc/self/status` open on fd 3 and
 //! `rewind`s it for each reading, so the probe's own descriptor does not perturb
 //! the table it is measuring. `dup(2)` up to each boundary:
 //!
@@ -28,7 +28,7 @@
 //! `slot_count().next_power_of_two().max(64)`, the same one `select_clamp`
 //! already uses in `src/vfs/file.rs`.
 //!
-//! `build/scratch/fdq/sigq.c` and `sigq3.c` answer the other line. With five
+//! the sigq.c probe and `sigq3.c` answer the other line. With five
 //! real-time copies queued, `setrlimit(RLIMIT_SIGPENDING, {3, ...})` turns
 //! `SigQ: 6/125239` into `SigQ: 6/3`: the denominator is **this task's** soft
 //! limit (it follows `setrlimit`), and the numerator is allowed to be larger

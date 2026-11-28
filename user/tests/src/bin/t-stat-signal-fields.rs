@@ -11,7 +11,7 @@
 //! group's dispositions were in the signal table all along.
 //!
 //! Linux's shape was measured before any of this was written
-//! (`build/scratch/sigfield/p.c`, Linux 7.2.14): blocking `SIGUSR1` (10) moved
+//! (the p.c probe, Linux 7.2.14): blocking `SIGUSR1` (10) moved
 //! field 32 to `512` = `1 << 9`; `signal(SIGUSR2, SIG_IGN)` added `2048` =
 //! `1 << 11` to field 33; installing a `SIGTERM` handler put `16384` = `1 << 14`
 //! in field 34; raising a blocked `SIGWINCH` (28) put `134217728` = `1 << 27` in

@@ -19,7 +19,7 @@
 //! round N did. A kernel that leaked the save slot, or left the descriptor on
 //! the previous file, would fail here and pass every claim `t-dup2` makes.
 //!
-//! **Measured on a current Linux first** (`.workbuddy/probe_fd_restore.c` and
+//! **Measured on a current Linux first** (the probe_fd_restore.c probe and
 //! the shell probe beside it): a `for f in *; do read a b c <"$f"; done` loop
 //! restores fd 0 to the shell's own `pipe:[N]` after *every* iteration, and
 //! each iteration reads a different file's first line. With a regular file on
@@ -95,7 +95,7 @@ fn main() {
     // The "shell's own stdin" stand-in is a regular file, and the first draft
     // of this test used a pipe - which went red on the guest at the *fixture*
     // claim and at every claim about the kernel, so the reading was worthless.
-    // Measured on a current Linux (`.workbuddy/probe_pipe_ino.c`): a pipe does
+    // Measured on a current Linux (the probe_pipe_ino.c probe): a pipe does
     // carry a nonzero `st_ino`, shared by both ends, where this kernel answers
     // 0 for one - so `st_ino` is not an identity word for a pipe here and the
     // fixture was comparing a number the machine may legitimately leave unset.

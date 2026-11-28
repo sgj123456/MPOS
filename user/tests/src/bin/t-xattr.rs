@@ -11,7 +11,7 @@
 //! and the in-memory ones answer Linux's way.
 //!
 //! Measured on a current host (Linux 7.2.11, `/dev/shm`, uid 1000; the
-//! instruments are the `.workbuddy/probe_xattr*.c` sketches, the table is
+//! instruments are the the probe_xattr*.c probe sketches, the table is
 //! `docs/notes/` section 3.15):
 //!
 //!  * `setxattr`/`getxattr`/`removexattr` answer on a regular file, a directory

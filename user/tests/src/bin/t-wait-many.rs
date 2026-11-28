@@ -5,7 +5,7 @@
 //! it is collected - not until some store fills up. Linux keeps the zombie's
 //! `struct pid` and its code until `wait` takes them, so a parent that sleeps
 //! while forty children die still hears forty deaths. Measured on a current
-//! host before this was written (`build/scratch/retired/t-retired.c`, `gcc -O1`):
+//! host before this was written (the t-retired.c probe, `gcc -O1`):
 //! `heard 40 of 40 deaths`.
 //!
 //! This kernel frees the slot the moment a task is reaped and keeps the code in

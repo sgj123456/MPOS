@@ -467,7 +467,7 @@ struct RamFile {
     /// moves atime under `relatime`, `utimensat` moves the two it names and
     /// stamps ctime. A *regular file* keeps all three because Linux's tmpfs
     /// does, and a fresh file's first read is exactly the case that tells it
-    /// from the old one-clock shape (`.workbuddy/probe_atime.c`: the three are
+    /// from the old one-clock shape (`docs/notes/probes/probe_atime.c`: the three are
     /// equal at creation, and a read moves only atime).
     atime: Mutex<Cell<u64>>,
     mtime: Mutex<Cell<u64>>,
@@ -646,7 +646,7 @@ impl Inode for RamFile {
 
     /// The access clock of a read that moved bytes - **every** read, which is
     /// Linux's `strictatime` and what a tmpfs does. Measured on a current host
-    /// (`.workbuddy/probe_atime.c`, its `/tmp` being a tmpfs): a future atime
+    /// (`docs/notes/probes/probe_atime.c`, its `/tmp` being a tmpfs): a future atime
     /// set with `utimensat` is pulled back to "now" by the next read, where an
     /// ext4 mount (relatime) leaves it standing. The two filesystems answer
     /// differently, so the driver spells the rule rather than reusing ext4's.
@@ -792,7 +792,7 @@ impl Inode for RamSymlink {
     }
 
     /// `utimensat`, on the shape Linux keeps: a symlink's and a socket's
-    /// clocks are settable (`.workbuddy/utimensat_host.c`), and the atime
+    /// clocks are settable (`docs/notes/probes/utimensat_host.c`), and the atime
     /// is accepted and dropped here for the same reason a file's is - one
     /// clock stands for all three in this filesystem.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
@@ -819,7 +819,7 @@ impl Inode for RamSymlink {
 /// one half of it: the node keeps what `mknod` said - its kind, its number, its
 /// word - and `open(2)` of it refuses `ENXIO`, which is Linux's answer for a
 /// number no driver owns and therefore the answer for **every** number here
-/// (`.workbuddy/probe_mknod_rdev.c`, Linux 7.2.11).
+/// (`docs/notes/probes/probe_mknod_rdev.c`, Linux 7.2.11).
 ///
 /// Answering anything else would be the lie this replaced: the node used to
 /// open, read end-of-file and swallow writes, which is exactly what
@@ -919,7 +919,7 @@ impl Inode for RamDev {
     }
 
     /// `utimensat`: kept rather than refused, which is what Linux's `mknod`ed
-    /// device nodes do (measured on a host, `.workbuddy/utimensat_host.c`) -
+    /// device nodes do (measured on a host, `docs/notes/probes/utimensat_host.c`) -
     /// and folded into one clock, the shape every node here has.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
         critical_section::with(|cs| self.mtime.borrow(cs).set(mtime));
@@ -950,7 +950,7 @@ struct RamSocket {
     flags: NodeFlags,
     /// Extended attributes. Measured: a unix socket on a tmpfs takes `user.*`
     /// where a FIFO and a device node answer `EPERM`
-    /// (`.workbuddy/probe_xattr4.c`).
+    /// (the probe_xattr4.c probe).
     xattrs: Vault,
 }
 
@@ -988,7 +988,7 @@ impl Inode for RamSocket {
     }
 
     /// `utimensat`, on the shape Linux keeps: a symlink's and a socket's
-    /// clocks are settable (`.workbuddy/utimensat_host.c`), and the atime
+    /// clocks are settable (`docs/notes/probes/utimensat_host.c`), and the atime
     /// is accepted and dropped here for the same reason a file's is - one
     /// clock stands for all three in this filesystem.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
@@ -1045,7 +1045,7 @@ impl Inode for RamSocket {
 /// runs the rendezvous (an `open(O_RDONLY)` with no writer parks, and the
 /// reverse) and returns the end the direction asks for, so the reads and writes
 /// behind the name are a pipe's. `docs/uapi/` §5.2 carries the measured
-/// contract; `.workbuddy/probe_fifo.c` is where it was measured.
+/// contract; `docs/notes/probes/probe_fifo.c` is where it was measured.
 struct RamFifo {
     /// The mount whose inode count this node is charged to, released when the
     /// last reference to it goes.
@@ -1158,7 +1158,7 @@ struct RamDir {
     /// immutable one takes nothing at all.
     flags: NodeFlags,
     /// Extended attributes. Linux's tmpfs lets a directory carry `user.*` the
-    /// same way it lets a file - measured, `.workbuddy/probe_xattr3.c`.
+    /// same way it lets a file - measured, the probe_xattr3.c probe.
     xattrs: Vault,
     entries: Mutex<RefCell<BTreeMap<String, Arc<dyn Inode>>>>,
 }
@@ -1207,7 +1207,7 @@ impl Inode for RamDir {
     /// and adds one there, and a `rename` that replaces an empty directory
     /// takes one and gives one. Measured on tmpfs and on ext4, with the
     /// rename/rmdir/symlink cases walked one at a time
-    /// (`build/scratch/nlkt`, Linux 7.3.4): both filesystems answer
+    /// (the nlkt probe, Linux 7.3.4): both filesystems answer
     /// `2 + subdirectories` at every step, and `mv d1/a d2/` moves exactly one
     /// from `d1`'s count to `d2`'s. Since the entries map *is* the tree, the
     /// count cannot disagree with it - which is the property a counter does not
@@ -1733,7 +1733,7 @@ impl Inode for RamDir {
 /// The mount's room as its option string names it: `size=` and `nr_inodes=`, the
 /// two numbers Linux's tmpfs keeps.
 ///
-/// Measured on Linux 7.2.11 (probes under `build/scratch/tmpfs-mnt`, `mount(8)`
+/// Measured on Linux 7.2.11 (probes under the tmpfs-mnt probe, `mount(8)`
 /// which drives the new mount API): `size=1M` makes a mount whose `statfs`
 /// carries 256 4 KiB blocks and whose seventeenth 64 KiB write answers
 /// `ENOSPC`; `size=4k`, `size=2m`, `size=1G`, `size=50%` all move the number
@@ -2436,7 +2436,7 @@ mod tests {
     #[test]
     fn a_directory_counts_its_subdirectories_and_nothing_else() {
         // Measured on Linux 7.3.4 first, on tmpfs and on ext4 alike
-        // (`build/scratch/nlkt`, every step walked): a directory is `2` plus
+        // (the nlkt probe, every step walked): a directory is `2` plus
         // one per child *directory*, because each of those holds a `..` back
         // to it. Files, symlinks and a symlink aimed at a directory add
         // nothing.
@@ -2651,7 +2651,7 @@ mod tests {
     /// node answered as a *character* device, and the mode came from the kind
     /// rather than from the call.
     ///
-    /// Measured on a current host (`.workbuddy/probe_mknod_rdev.c`, Linux
+    /// Measured on a current host (`docs/notes/probes/probe_mknod_rdev.c`, Linux
     /// 7.2.11, a tmpfs and an ext4 agreeing on every row): `mknod(p,
     /// S_IFCHR|0666, makedev(136, 300))` leaves `st_rdev` `0x0010882c`, which
     /// decodes back to `136:300`; `S_IFBLK` leaves a **block** node; and `0666`
@@ -2710,7 +2710,7 @@ mod tests {
     ///
     /// Which is what makes the number above honest rather than decorative. On
     /// Linux a number reaches the driver that registered it - measured beside
-    /// the rows above (`.workbuddy/probe_mknod_rdev.c`, Linux 7.2.11): in a
+    /// the rows above (`docs/notes/probes/probe_mknod_rdev.c`, Linux 7.2.11): in a
     /// tree that permits devices, a node made with `makedev(1, 3)` opens the
     /// **real** `/dev/null`, one made with `makedev(4095, 4095)` answers
     /// `ENXIO`, and a block node nobody owns is `ENXIO` too. Behind every

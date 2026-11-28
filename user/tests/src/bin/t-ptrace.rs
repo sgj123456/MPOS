@@ -453,7 +453,7 @@ fn entry_stop_rewrite_changes_the_call(r: &mut Report) {
 /// it with another number.
 ///
 /// Measured on this developer's Linux first (kernel 7.2,
-/// `.workbuddy/probe-ptrace-cancel.c`): writing `-1` into the number slot at a
+/// `docs/notes/probes/probe-ptrace-cancel.c`): writing `-1` into the number slot at a
 /// `write`'s entry stop leaves the pipe **empty**, the tracee's `syscall()`
 /// answers `-1` with `ENOSYS`, and the exit stop's result is `-ENOSYS` (`rax =
 /// -38`). The same probe showed two neighbours worth stating rather than
@@ -654,7 +654,7 @@ fn entry_stop_cancel_skips_the_call(r: &mut Report) {
 ///
 /// The call has already run by then, so the number names nothing that can still
 /// happen. Measured on this developer's Linux first (kernel 7.2,
-/// `.workbuddy/probe-ptrace-cancel.c`, case 4): rewriting `orig_rax` at a
+/// `docs/notes/probes/probe-ptrace-cancel.c`, case 4): rewriting `orig_rax` at a
 /// `getpid`'s exit stop left the tracee's answer as its own real pid. This is
 /// worth a pin because the natural way to get the cancel wrong is to apply it
 /// at the wrong stop - a kernel that treated the exit stop's `-1` as a cancel

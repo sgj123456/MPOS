@@ -1,6 +1,6 @@
 //! `getrusage`'s `ru_maxrss` is the resident-set high-water mark, in KB.
 //!
-//! Linux keeps TWO books for the field (`build/scratch/maxrss/`, musl static,
+//! Linux keeps TWO books for the field (the  probe, musl static,
 //! 7.2.14). A process has its own peak; a reaped child's peak folds into its
 //! parent's `RUSAGE_CHILDREN` as a **MAX**, not a sum; and `wait4`'s `rusage`
 //! reports the child's own peak OR the largest peak of the children it reaped,

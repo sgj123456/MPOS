@@ -21,7 +21,7 @@
 //! this descriptor used to get wrong. The exit queues a real `SIGCHLD` — with
 //! Linux's own `CLD_EXITED`/`CLD_KILLED` record, the status and the child's uid
 //! — when the parent wants the signal at all (a handler, or `SIGCHLD` blocked;
-//! `.workbuddy/probe_signalfd_chld.c` measures all four dispositions), and the
+//! `docs/notes/probes/probe_signalfd_chld.c` measures all four dispositions), and the
 //! read below hands *that* over like any other queued signal. What it must not
 //! do is invent a second record out of the pending-exit table `wait(2)` works
 //! from: a parent that never asked to be signalled — an unblocked `SIG_DFL`,
@@ -58,11 +58,11 @@ const SSI_UID: usize = 16;
 /// record has its own offsets: measured on Linux 7.3.4, an `SI_TIMER` record
 /// read `ssi_tid` 1 for the second timer created while the same record through
 /// a handler's `siginfo_t` read `si_timerid` 1 at raw word 4
-/// (`build/scratch/sfdhost/{dump,all}.c`).
+/// (the dump.c/all.c probes).
 const SSI_TID: usize = 24;
 /// `ssi_overrun`: how many expiries of that timer found the previous signal
 /// still pending - the number `timer_getoverrun` reports, measured equal to it
-/// in the same instant (`build/scratch/sfdhost/{dump,life2}.c`). Zero for every
+/// in the same instant (the dump.c/life2.c probes). Zero for every
 /// other sender.
 const SSI_OVERRUN: usize = 32;
 const SSI_STATUS: usize = 40;
@@ -73,7 +73,7 @@ const SSI_STATUS: usize = 40;
 /// not `siginfo_t`'s: Linux fills both for a `sigqueue` or a timer whose
 /// payload is an `int` (measured: a `sigqueue` of `0xdeadbeef` read `ssi_int`
 /// -559038737 and `ssi_ptr` 0x77441122deadbeef; a timer's 4242 read both
-/// slots, `build/scratch/sfdhost/{fields,all}.c`). This kernel wrote only the
+/// slots, the fields.c/all.c probes). This kernel wrote only the
 /// pointer word, so a caller that reads the `int` view of its payload was
 /// handed a zero.
 const SSI_INT: usize = 44;
@@ -150,7 +150,7 @@ impl Inode for SignalFd {
     /// [`Inode::as_eventfd`] has, for the same reason: `/proc/<pid>/fdinfo`'s
     /// `mnt_id` line names the *filesystem* a descriptor is on, and a
     /// `signalfd` lives on `anon_inodefs` like the four kinds beside it
-    /// (`build/scratch/fdinfo/rel.c`: all five answer `mnt_id: 19`).
+    /// (the rel.c probe: all five answer `mnt_id: 19`).
     fn as_signalfd(&self) -> Option<&SignalFd> {
         Some(self)
     }
@@ -164,7 +164,7 @@ impl Inode for SignalFd {
     }
 
     /// Linux's name for the descriptor in `/proc/<pid>/fd` (measured,
-    /// `.workbuddy/probe_anon_fd_stat.c`).
+    /// `docs/notes/probes/probe_anon_fd_stat.c`).
     fn fd_name(&self) -> Option<alloc::string::String> {
         Some(alloc::string::String::from("anon_inode:[signalfd]"))
     }
@@ -172,7 +172,7 @@ impl Inode for SignalFd {
     /// The `signalfd` block Linux's `show_fdinfo` adds: the signal set this
     /// descriptor reports, as sixteen hex digits.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/fdinfo/pertype.c`): a `signalfd`
+    /// Measured on Linux 7.2.14 (the pertype.c probe): a `signalfd`
     /// for `{SIGUSR1, SIGTERM}` (`{10, 15}`) answers
     /// `sigmask:\t0000000000004200`, one for `{1}` answers
     /// `sigmask:\t0000000000000001`, and one for `{1, 31}` answers
@@ -236,7 +236,7 @@ impl Inode for SignalFd {
 /// The three fields this kernel used to leave zero are the `_timer` member and
 /// the payload's int view - written here from the record's own fields, which
 /// the timer's expiry fills (`docs/notes/` §6.166, measured against Linux
-/// 7.3.4 in `build/scratch/sfdhost/`).
+/// 7.3.4 in the  probe).
 fn write_record(buf: &mut [u8], sig: u8, info: &signal::SigInfo) {
     buf.fill(0);
     buf[SSI_SIGNO..SSI_SIGNO + 4].copy_from_slice(&(sig as i32).to_ne_bytes());
@@ -288,7 +288,7 @@ mod tests {
     /// The `sigmask` line is the wire `sigset_t`: sixteen zero-padded hex
     /// digits, signal *n* in bit *n-1*.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/fdinfo/pertype.c`):
+    /// Measured on Linux 7.2.14 (the pertype.c probe):
     /// `{SIGUSR1, SIGTERM}` = `{10, 15}` read
     /// `sigmask:\t0000000000004200`; `{1}` read `...0001`; `{1, 31}` read
     /// `...0000000040000001`. The three are the check that no shift belongs
@@ -320,7 +320,7 @@ mod tests {
     /// `signalfd_siginfo` keeps them, and **not** where `siginfo_t` keeps a
     /// sender's pid/uid - this struct is flat, so the two disagree.
     ///
-    /// Measured on Linux 7.3.4 (`build/scratch/sfdhost/dump.c`): an `SI_TIMER`
+    /// Measured on Linux 7.3.4 (the dump.c probe): an `SI_TIMER`
     /// record for the timer whose handle is 3 read raw words
     /// `[6]=3` (`ssi_tid`, offset 24), `[11]=16962` (`ssi_int`, offset 44) and
     /// `[12]=16962` (`ssi_ptr`, offset 48). This kernel wrote none of the first

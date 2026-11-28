@@ -186,7 +186,7 @@ fn main() {
     // answers - Linux's `unix_peer` keeps the address on the socket rather
     // than reading it off the peer, so it outlives both the peer and the
     // name's node (measured on a current host,
-    // `.workbuddy/probe_unix_names2.c`).
+    // the probe_unix_names2.c probe).
     match getpeername(&client).map(|any| any.and_then(|a| SocketAddrUnix::try_from(a).ok())) {
         Ok(Some(back)) => r.check(
             "getpeername on the connected end names the listener",

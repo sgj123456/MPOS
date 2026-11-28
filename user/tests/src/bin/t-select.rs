@@ -2,7 +2,7 @@
 //! by what the machine can hold.
 //!
 //! Pinned here, against Linux 7.2.11 measured on the host
-//! (`build/scratch/sel/`, `docs/notes/` §10.14):
+//! (the  probe, `docs/notes/` §10.14):
 //!
 //! * `nfds` is **never** refused for being past `FD_SETSIZE`. That number is a
 //!   libc constant, not a kernel limit: Linux serves 1024, 1025, 2^20 and even
@@ -327,7 +327,7 @@ fn main() {
     //
     // The bit has to sit **below** the clamp or the kernel never looks at it:
     // with three descriptors open the table holds 64, so fd 7 is examined and
-    // fd 900 is not. Measured on 7.2.11 (`build/scratch/sel/s4.c`): bit 7 with
+    // fd 900 is not. Measured on 7.2.11 (the s4.c probe): bit 7 with
     // `nfds = 8` answers `EBADF`, bit 2000 with `nfds = 2048` answers 0.
     // A descriptor this program has just given back, so "closed" is a fact
     // and not an assumption about which numbers the runtime happens to use.
@@ -359,8 +359,7 @@ fn main() {
     );
 
     // `select` folds an over-unit microsecond field into seconds instead of
-    // refusing it - its own shape, measured on x86_64 (`build/scratch/sel/
-    // t3.c`: `{0, 2_000_000}` parks 2.002 s). aarch64 has no `select` syscall
+    // refusing it - its own shape, measured on x86_64 (the t3.c probe: `{0, 2_000_000}` parks 2.002 s). aarch64 has no `select` syscall
     // to have the shape; libc's emulation multiplies into nanoseconds, where
     // `pselect6` refuses a field of a second or more.
     #[cfg(target_arch = "x86_64")]

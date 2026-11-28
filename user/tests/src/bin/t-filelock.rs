@@ -23,7 +23,7 @@
 //! 0`. The `F_OFD_*` group is the third ownership model - a record lock owned
 //! by the description rather than the process - and its verdicts
 //! (`0, 0, WOULDBLOCK, 0, (F_WRLCK, -1), WOULDBLOCK, 0, 0, 0`) were measured
-//! the same way, with `.workbuddy/probe_ofd.c`.
+//! the same way, with `docs/notes/probes/probe_ofd.c`.
 //!
 //! # The description's locks outlive a `dup`'s close
 //!
@@ -31,7 +31,7 @@
 //! Linux releases them when the *last* descriptor referring to it closes -
 //! measured on a current host, `flock(a, LOCK_EX)`, `close(dup_of_a)`, then a
 //! fresh `open()` of the file still answers `EWOULDBLOCK`, and an
-//! `F_OFD_SETLK` behaves the same (`.workbuddy/probe_ofd.c`, case D). This
+//! `F_OFD_SETLK` behaves the same (`docs/notes/probes/probe_ofd.c`, case D). This
 //! kernel used to drop them on **any** close of the description, so a process
 //! that dups its lock descriptor and closes the dup silently lost its lock -
 //! and a second process could take it, which is exactly what `apk`'s database
@@ -275,7 +275,7 @@ fn main() {
     // A record lock in the same conflict domain as POSIX's, but owned by the
     // open file description - so two `open()`s contend while a `dup` shares,
     // exactly as `flock` behaves, and no process can be named as the holder.
-    // Every verdict here was measured on the host first (`.workbuddy/probe_ofd.c`).
+    // Every verdict here was measured on the host first (`docs/notes/probes/probe_ofd.c`).
     r.check(
         "the flock holder releases before the OFD pair",
         flock(&first, FlockOperation::Unlock) == Ok(()),
@@ -312,7 +312,7 @@ fn main() {
     );
     // The OFD lock is the description's too, so a `dup`'s close does not
     // release it - the same rule as the `flock` above, measured the same way
-    // (`.workbuddy/probe_ofd.c`, case D).
+    // (`docs/notes/probes/probe_ofd.c`, case D).
     let ofd_survivor = match dupfd(first.as_raw_fd(), DUP_FLOOR) {
         Ok(fd) => fd,
         Err(_) => {

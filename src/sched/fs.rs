@@ -15,7 +15,7 @@
 //! `/tmp` moves *its process's* cwd - the creating thread's own `getcwd` follows
 //! it - and after the thread calls `unshare(CLONE_FS)` its `chdir` leaves the
 //! creating thread where it was. So the default is share, and the call is what
-//! splits. The probe is `.workbuddy/probe_unshare_flags.c`.
+//! splits. The probe is `docs/notes/probes/probe_unshare_flags.c`.
 //!
 //! **Why one lock for all four, and a leaf lock at that.** The values are read
 //! and written from inside a scheduler borrow (`with_table`) *and* from outside

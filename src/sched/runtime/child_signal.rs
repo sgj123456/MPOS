@@ -49,7 +49,7 @@ pub fn has_deliverable_signal() -> bool {
 /// answers apart: a child that has simply not exited yet is a 0, while having no
 /// child at all is `ECHILD`. The kind is the option word's: a "clone" child is
 /// not a child as far as a wait without `__WCLONE` is concerned, so it must not
-/// keep this answer true (measured, `.workbuddy/probe_wclone.c` G1: Linux
+/// keep this answer true (measured, `docs/notes/probes/probe_wclone.c` G1: Linux
 /// answers `ECHILD` rather than parking).
 pub fn has_children(parent: TaskId, kind: ChildKind) -> bool {
     with_table(|t| {
@@ -65,7 +65,7 @@ fn discarded_when_generated(task: &Task, sig: u8) -> bool {
 /// default.
 ///
 /// Linux's rule, and every clause of it is measured on the host rather than read
-/// off a page (`.workbuddy/probe_pid1*.c`; `docs/notes/` §6.3). Four things
+/// off a page (the probe_pid1*.c probe; `docs/notes/` §6.3). Four things
 /// reach an init that has no handler for the signal, and everything else with a
 /// default disposition is dropped:
 ///
@@ -155,7 +155,7 @@ pub(crate) fn force_signal(task: &mut Task, sig: u8) {
 ///
 /// Whether the parent is told is the parent's own decision, and the rule is not
 /// what either half of it suggests. Measured one scenario per disposition on a
-/// host (`.workbuddy/probe_exitsig.c`), the child's byte the only variable:
+/// host (`docs/notes/probes/probe_exitsig.c`), the child's byte the only variable:
 ///
 ///   * `0`: nothing, whatever the parent's mask - "no signal" is the request
 ///     (C1: a `SIGCHLD`-blocked parent reads nothing, while `__WCLONE` still
@@ -174,7 +174,7 @@ pub(crate) fn force_signal(task: &mut Task, sig: u8) {
 ///     reason the byte has to be delivered rather than folded into `SIGCHLD`.
 ///     `SIGCONT` is one of these and not an ignored-by-default signal: a
 ///     `clone(SIGCONT)` child's death is delivered, and on Linux it *resumes* a
-///     stopped parent (`.workbuddy/probe_exitsig_cont.c`). This path `enqueue`s
+///     stopped parent (`docs/notes/probes/probe_exitsig_cont.c`). This path `enqueue`s
 ///     the record as it does every other byte's; the state change that resume
 ///     is - Linux's sender-side `signal_wake_up` - lives in the `kill` path and
 ///     is not done for a death record, which is named rather than pretended.
@@ -243,7 +243,7 @@ fn enqueue(task: &mut Task, sig: u8, mut info: crate::sched::signal::SigInfo) ->
 /// One question in one place because three doors have to agree about it, and a
 /// door that disagrees is how a stale bit keeps a promise nobody can keep:
 /// Linux's answer to all of them is "there is no signal here" (measured on
-/// 7.3.4, `build/scratch/timerdel/{del3,del4}.c` - unblocking runs no handler, a
+/// 7.3.4, the del3.c/del4.c probes - unblocking runs no handler, a
 /// `signalfd` read is `EAGAIN`, and a blocking `sigtimedwait` parks its whole
 /// timeout and then answers `EAGAIN`), and the bit is dropped by whichever door
 /// looks first.
@@ -271,7 +271,7 @@ pub enum Sent {
     /// The target's queued-signal budget is full, so the copy was **not**
     /// queued. Only `sigqueue`/`rt_sigqueueinfo` report this (`EAGAIN`);
     /// `kill`/`tgkill` drop the copy and still answer 0, which is Linux's
-    /// measured split (`.workbuddy/probe_sigpending.c`, `probe_sigpending8.c`).
+    /// measured split (`docs/notes/probes/probe_sigpending.c`, `probe_sigpending8.c`).
     QueueFull,
 }
 
@@ -306,7 +306,7 @@ pub fn send_signal(id: TaskId, sig: u8) -> bool {
 /// gives `kill(2)` `SI_USER` and `tkill`/`tgkill` `SI_TKILL`, which is the one
 /// negative code `rt_sigqueueinfo` refuses to accept from a caller because it
 /// names a sender only the kernel can have produced. Measured on 7.3.4
-/// (`build/scratch/sfdaddr2/t4.c`, one blocked signal read through a `signalfd`
+/// (the t4.c probe, one blocked signal read through a `signalfd`
 /// per door): `raise` -6, `kill(self)` 0, `tgkill(self)` -6, `tkill(self)` -6,
 /// `sigqueue` -1. This kernel answered 0 for all four sender doors, so a
 /// receiver could not tell `tgkill` from `kill` at all.
@@ -332,7 +332,7 @@ pub fn send_signal_tkill(id: TaskId, sig: u8) -> bool {
 ///
 /// Linux raises it **inside** the call, so the handler runs on the way out of
 /// the same syscall and sees the write's `EPIPE` in its `ucontext` - measured
-/// on a current host (`.workbuddy/probe_sigpipe.c`, Linux 7.2.11): a handler's
+/// on a current host (`docs/notes/probes/probe_sigpipe.c`, Linux 7.2.11): a handler's
 /// flag is already set when `write` returns, and a blocked signal is pending
 /// with the write's `EPIPE` returned. The record is `SI_USER`, which is what
 /// `send_sig(SIGPIPE, current, 0)` stamps (measured `si_code == 0`).
@@ -356,7 +356,7 @@ pub fn raise_sigpipe() {
 /// next blocking point.
 ///
 /// The budget is `RLIMIT_SIGPENDING`, and it is Linux's in three ways measured
-/// on a real kernel (`.workbuddy/probe_sigpending{5,7,9,10}.c`): the quantity is
+/// on a real kernel (the probe_sigpending5.c/probe_sigpending7.c/probe_sigpending9.c/probe_sigpending10.c probes): the quantity is
 /// the *user's* queued total, counted across that user's tasks and across signal
 /// numbers (a sibling that queued nothing is refused while the caller holds the
 /// quota); the limit is the **target's**, not the sender's (a sender with a
@@ -453,7 +453,7 @@ pub fn send_signal_info(id: TaskId, sig: u8, info: crate::sched::signal::SigInfo
             // the protocol the stop exists for.
             //
             // A **listening** stop is the one exception, and it is measured
-            // (`build/scratch/listen/l6.c`): `SIGCONT` while listening leaves
+            // (the l6.c probe): `SIGCONT` while listening leaves
             // the tracee stopped and hands the tracer an *event* stop -
             // `status >> 8 == 0x8005`, `/proc/<pid>/stat` still `t` - because
             // `PTRACE_LISTEN` is the tracer saying "do not resume me, tell me".
@@ -496,10 +496,10 @@ pub fn send_signal_info(id: TaskId, sig: u8, info: crate::sched::signal::SigInfo
 ///
 /// This is the quantity Linux's `RLIMIT_SIGPENDING` bounds — its
 /// `user_struct::sigpending`, charged in `__sigqueue_alloc` from the *target*
-/// task's credentials. Measured on a real kernel (`.workbuddy/probe_sigpending7.c`):
+/// task's credentials. Measured on a real kernel (`docs/notes/probes/probe_sigpending7.c`):
 /// filling one number to the limit refuses a `sigqueue` of a different number,
 /// and a sibling process of the same uid is refused while the filler holds the
-/// quota (`.workbuddy/probe_sigpending.c`).
+/// quota (`docs/notes/probes/probe_sigpending.c`).
 pub(crate) fn queued_for_user(t: &Table, ruid: u32) -> u64 {
     t.tasks
         .iter()
@@ -600,7 +600,7 @@ pub fn current_is_session_leader() -> bool {
 /// other task gives up only its own record, and the session keeps the line.
 ///
 /// Both halves are measurements, not readings of `tty_ioctl` (a current host,
-/// `.workbuddy/probe_tty_notty.c`): a child's `TIOCNOTTY` leaves the leader's
+/// `docs/notes/probes/probe_tty_notty.c`): a child's `TIOCNOTTY` leaves the leader's
 /// `/proc/<pid>/stat` `tty_nr` unchanged and the terminal still answer
 /// `TIOCGPGRP` with the leader's group, while a leader's leaves `tty_nr` at
 /// zero, `tcgetpgrp` at `ENOTTY` and `/dev/tty` at `ENXIO`.
@@ -721,7 +721,7 @@ pub fn fds_of(target: TaskId) -> Option<alloc::sync::Arc<crate::vfs::file::FdTab
 /// triple, a handler table and an I/O context are shared by the group rather than
 /// held per task. So the identity to compare is the group's, and `self`/`self` is
 /// equal while a forked child is not - which is what Linux answered for the same
-/// pairs (`build/scratch/opathmmap/kcmp2.c`).
+/// pairs (the kcmp2.c probe).
 pub fn group_identity(target: TaskId) -> usize {
     thread_group_of(target).unwrap_or(target).0
 }
@@ -869,7 +869,7 @@ pub fn set_ioprio(task: TaskId, word: u16) -> bool {
 /// The word `ioprio_get`'s **`IOPRIO_WHO_PGRP`/`_USER`** shapes answer: the
 /// strongest priority any member holds.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/iop5.c`), and it is not a
+/// Measured on Linux 7.3.4 (the iop5.c probe), and it is not a
 /// plain max: the **class** is the highest any member has, and among members
 /// *of that class* the **data is the lowest number** - so a parent at `BE/7`
 /// beside a child at `BE/1` answers `BE/1` (`0x4001`), because a lower data
@@ -1352,7 +1352,7 @@ pub fn unshare_user() {
         // The namespace being made belongs to the one the caller is standing in
         // *now*, which is the parent of the one it is about to move into: a
         // user namespace's owner is its parent, and that is the rung `setns`
-        // into one is measured to ask about (`.workbuddy/probe_ns_owner.c`:
+        // into one is measured to ask about (`docs/notes/probes/probe_ns_owner.c`:
         // joining a child user namespace from the machine's own is served,
         // joining a *sibling* from inside one is `EPERM`).
         let parent = Arc::clone(&t.task(me).user_ns);
@@ -1451,7 +1451,7 @@ pub fn charge_cpu(in_user: bool) {
         // (a picked task is in neither queue), and the sleepers whose wait
         // ignores signals - `t-blk-sleep`'s transfers park there, and Linux
         // counts a task in `D` as load. Measured on the host
-        // (`build/scratch/loadavg/p.c`): the three figures move only at
+        // (the p.c probe): the three figures move only at
         // 5-second boundaries, and four spinners lift the one-minute average
         // from 1.94 to 2.27 at the next one.
         if crate::sched::loadavg::sample_tick(crate::hal::TICK_HZ) {
@@ -1473,7 +1473,7 @@ pub fn charge_cpu(in_user: bool) {
 /// the number the load average itself samples, which also counts the sleepers
 /// in an uninterruptible wait (`charge_cpu` adds them). The two numbers differ
 /// exactly while a transfer is in flight, and measured on the host
-/// (`build/scratch/loadavg/p.c`) the field changes between every pair of reads
+/// (the p.c probe) the field changes between every pair of reads
 /// while the averages change once per five seconds.
 #[cfg(target_os = "none")]
 pub fn runnable_count() -> usize {
@@ -1504,7 +1504,7 @@ pub fn blocked_count() -> usize {
 /// Distinct from [`current_cpu_ticks`], which is the group's: a process with two
 /// threads where one spins has a growing `RUSAGE_SELF` and an unchanged
 /// `RUSAGE_THREAD` in the idle thread (measured on Linux 7.2.14,
-/// `build/scratch/batch/b.c`: 0.033 s -> 0.046 s against 0.031 s -> 0.031 s).
+/// the b.c probe: 0.033 s -> 0.046 s against 0.031 s -> 0.031 s).
 /// `(0, 0)` before the scheduler runs or if `current` names no live task.
 #[cfg(target_os = "none")]
 pub fn current_thread_cpu_ticks() -> (u64, u64) {
@@ -1525,7 +1525,7 @@ pub fn current_thread_cpu_ticks() -> (u64, u64) {
 ///
 /// The group's, not the thread's, for the same reason the CPU pair is: a
 /// worker that sleeps moves the process's count (measured on Linux 7.2.14,
-/// `build/scratch/rusage/threadsw.c`: a hundred sleeps in a joined thread moved
+/// the threadsw.c probe: a hundred sleeps in a joined thread moved
 /// `RUSAGE_SELF` 0/0 -> 101/1 while that thread's own `RUSAGE_THREAD` read
 /// 100/0). `(0, 0, 0, 0)` before the scheduler runs.
 #[cfg(target_os = "none")]
@@ -1575,7 +1575,7 @@ pub fn current_thread_switches() -> (u64, u64) {
 /// point where the answer is known, which is what makes the counters mean what
 /// Linux's mean. `chars` is the **return value**: zero for a refusal, the count
 /// for a transfer. `calls` is always one, because Linux counts a call whether or
-/// not it moved anything - measured (`build/scratch/pidio/charge3.c`): a
+/// not it moved anything - measured (the charge3.c probe): a
 /// `read` that answered `EISDIR` or `EFAULT` still moved `syscr`, while one that
 /// answered `EBADF` did not (it never got past the descriptor).
 ///
@@ -1671,7 +1671,7 @@ pub fn io_of_group(id: TaskId) -> Option<(u64, u64, u64, u64)> {
 /// Three numbers because Linux keeps three: `RUSAGE_SELF` reads the group's
 /// own count, `RUSAGE_CHILDREN` the total the reap folded in, and
 /// `RUSAGE_THREAD` this thread's own - measured as one book with `/proc`'s
-/// fields 10 and 11 (`build/scratch/statflags/o.c`: `5227`/`4281`/`4557` from
+/// fields 10 and 11 (the o.c probe: `5227`/`4281`/`4557` from
 /// the three `who` values a moment apart, and `statflags/r.c` for the thread
 /// half). `(0, 0, 0)` before the scheduler runs or if `current` names no live
 /// task.
@@ -1708,9 +1708,9 @@ pub fn minflt_of(id: TaskId) -> Option<u64> {
 /// The running process's resident-set peak in KB, `(own, reaped-children)`.
 /// `getrusage(RUSAGE_SELF)` and `RUSAGE_THREAD` both read the first: Linux
 /// keeps the peak on the process's shared signal struct, so a thread has no
-/// separate high water (`build/scratch/maxrss/q.c` reads SELF == THREAD);
+/// separate high water (the q.c probe reads SELF == THREAD);
 /// `RUSAGE_CHILDREN` reads the second, the MAX of the children this process
-/// has waited for (`build/scratch/maxrss/u.c`). `(0, 0)` before the scheduler
+/// has waited for (the u.c probe). `(0, 0)` before the scheduler
 /// runs. This is `ru_maxrss` - the field `write_rusage` left as one of its
 /// twelve unmeasured longs until §6.113 gave the kernel a high-water record.
 #[cfg(target_os = "none")]
@@ -1782,7 +1782,7 @@ pub fn current_owner() -> (u32, u32) {
 
 /// The pair a **filesystem** asks: `fsuid`/`fsgid`, which `setfsuid(2)` moves
 /// without moving the effective ids. Measured on a current host
-/// (`.workbuddy/probe_fsuid.c`, Linux 7.2.11): a root caller that sets
+/// (the probe_fsuid.c probe, Linux 7.2.11): a root caller that sets
 /// `fsuid=65534` is refused `EACCES` on a `0600` root file, and allowed again
 /// after `setfsuid(0)`, while its `euid` never moved. `current_owner` stays the
 /// effective pair: Linux's `ipcperms` and the capability questions read that
@@ -1864,7 +1864,7 @@ pub fn group_members(pgid: TaskId) -> alloc::vec::Vec<TaskId> {
 /// Linux's `group_send_sig_info`, which puts **one** copy in the thread
 /// group's shared pending set - so a two-thread process runs its handler
 /// once, not once per thread. Measured on a current host inside a fresh pid
-/// namespace before this walk was written (`.workbuddy/probe_kill_pgrp.c`,
+/// namespace before this walk was written (`docs/notes/probes/probe_kill_pgrp.c`,
 /// Linux 7.2.11): `kill(-pgrp, SIGUSR1)` at a two-thread process is exactly
 /// one handler run.
 ///
@@ -1940,14 +1940,14 @@ pub enum GroupSend {
 /// against the target's real/saved id); the capability half is
 /// [`crate::userns::Caller::capable_in`], asked of the namespace the target
 /// stands in rather than the caller's own. Both halves were measured on a
-/// current host before they were wired here (`.workbuddy/probe_killperm.c`:
-/// uid 1000's `kill(1, 0)` is `EPERM`; `.workbuddy/probe_ns_owner.c`: a
+/// current host before they were wired here (the probe_killperm.c probe:
+/// uid 1000's `kill(1, 0)` is `EPERM`; `docs/notes/probes/probe_ns_owner.c`: a
 /// capability is a fact about the object's namespace).
 ///
 /// The third door is the **session**: a caller whose ids and capabilities both
 /// refuse may still send `SIGCONT` to a process it shares a session with, and
 /// nothing else. Measured on a current host with the shape the uid rule needs -
-/// a 65534 child and its root parent (`.workbuddy/probe_sigcont_session.c`,
+/// a 65534 child and its root parent (`docs/notes/probes/probe_sigcont_session.c`,
 /// Linux 7.2.11): the same-session child reads `EPERM` for `kill(0)` and
 /// `SIGUSR1` but `0` for `SIGCONT` through `kill`, `tgkill` and
 /// `rt_sigqueueinfo`, while a `setsid` child reads `EPERM` for all four; a
@@ -2050,7 +2050,7 @@ pub fn send_signal_group_info(
 ///
 /// Linux's `kill_something_info` loop, and every clause below was measured on
 /// a current host inside a fresh user+pid namespace before it was written
-/// (`.workbuddy/probe_kill_neg1.c`, Linux 7.2.11, the probe standing as pid 1
+/// (`docs/notes/probes/probe_kill_neg1.c`, Linux 7.2.11, the probe standing as pid 1
 /// of its own namespace so nothing outside it could be touched):
 ///
 /// * the set is **not** a process group: a sibling that made itself a group
@@ -2169,7 +2169,7 @@ impl Named {
 /// while any of its threads is, so `kill(<pid>)` reaches the surviving worker
 /// after the leader has exited (`group_send_sig_info` broadcasts to the whole
 /// group). Measured on a current host before this walk was written
-/// (`.workbuddy/probe_kill_leaderless.c`, Linux 7.2.11): a child whose leader
+/// (`docs/notes/probes/probe_kill_leaderless.c`, Linux 7.2.11): a child whose leader
 /// thread `pthread_exit`ed under a parked worker answers `kill(pid, 0)` **0**,
 /// and a real signal to that number runs the *worker's* handler.
 ///
@@ -2217,7 +2217,7 @@ pub fn named_process(number: u32) -> Option<Named> {
 /// leader's number *is* its group's number and outlives the thread, while the
 /// same call aimed at a dead worker is `ESRCH` because that number died with
 /// it. Both readings on a current host
-/// (`.workbuddy/probe_kill_leaderless.c`, Linux 7.2.11): `tkill(<dead leader>,
+/// (`docs/notes/probes/probe_kill_leaderless.c`, Linux 7.2.11): `tkill(<dead leader>,
 /// 0)` = 0 with the worker's handler never running, `tkill(<dead worker>, 0)`
 /// = -1 `ESRCH` whether that thread waits to be joined or has been.
 pub fn named_thread(number: u32) -> Option<Named> {
@@ -2304,7 +2304,7 @@ pub fn pidfd_generation(id: TaskId) -> Option<u64> {
 /// there to take a signal even when its group lives on. Linux still answers 0
 /// for the send (the leader's zombie is a valid target that will never read
 /// it); what the flag decides is that the signal goes to *that* thread and not
-/// to a worker (measured, `.workbuddy/probe_pidfd7.c`: flags=1 on a group whose
+/// to a worker (measured, `docs/notes/probes/probe_pidfd7.c`: flags=1 on a group whose
 /// leader is a zombie answers 0, and the worker never sees it).
 pub fn pidfd_task_alive(id: TaskId, generation: u64) -> bool {
     with_table(|t| {
@@ -2320,7 +2320,7 @@ pub fn pidfd_task_alive(id: TaskId, generation: u64) -> bool {
 /// Linux's process pidfd becomes readable when the last thread leaves, not
 /// when the leader does: a leader that exited while a worker lives is not the
 /// process's death (`docs/notes/` §15.86). Measured on a current host
-/// (`.workbuddy/probe_pidfd5.c`): the fd's poll is 0 while the worker lives and
+/// (`docs/notes/probes/probe_pidfd5.c`): the fd's poll is 0 while the worker lives and
 /// `POLLIN` once it too is gone.
 pub fn pidfd_group_alive(id: TaskId, generation: u64) -> bool {
     with_table(|t| {
@@ -2335,7 +2335,7 @@ pub fn pidfd_group_alive(id: TaskId, generation: u64) -> bool {
 ///
 /// `None` is Linux's `ESRCH` for `pidfd_getfd(2)`: a reaped slot, a slot now
 /// held by another tenant, or a task that has already exited. Measured on a
-/// current host (`.workbuddy/probe_pidfd_getfd{,2}.c`, Linux 7.2.11): a
+/// current host (the probe_pidfd_getfd.c/probe_pidfd_getfd2.c probes, Linux 7.2.11): a
 /// zombie's pidfd answers `ESRCH` - both while it waits to be reaped and after
 /// the reap - and so does a leader that exited under a live worker, even though
 /// the worker's descriptors are still the group's.
@@ -2418,7 +2418,7 @@ pub fn send_signal_process(tgid: TaskId, sig: u8) -> bool {
 /// the thread group's *shared* pending set, `complete_signal` walks the group
 /// and the first thread whose mask lets the signal through takes it — and if
 /// every thread blocks it, it stays on the shared set until one unblocks.
-/// Measured on a current host (`.workbuddy/probe_futex_signal.c`, Linux
+/// Measured on a current host (the probe_futex_signal.c probe, Linux
 /// 7.2.11): a process whose leader blocks `SIGTERM` while its only worker
 /// unblocks it and parks in `FUTEX_WAIT` has the handler run **on the worker**
 /// (`handler ran=1 on tid 9`, the main thread being tid 2), and that worker's
@@ -2592,7 +2592,7 @@ pub fn take_deliverable_signal() -> Option<u8> {
 /// record's count becomes what `timer_getoverrun` answers, and the live
 /// accumulator starts again from zero for the next record.
 ///
-/// Measured on 7.3.4 (`build/scratch/sfdhost/life2.c`): a record delivered
+/// Measured on 7.3.4 (the life2.c probe): a record delivered
 /// with `si_overrun` 9 leaves `timer_getoverrun` answering 9, three further
 /// unread expiries leave it at 9 (it does not track the accumulation), and the
 /// next record delivers 2 - which is what "reset the accumulator on delivery"
@@ -2684,7 +2684,7 @@ pub fn take_deliverable_siginfo() -> Option<(u8, crate::sched::signal::SigInfo)>
             // A record whose `sigqueue` was freed - a deleted timer's - is not
             // a signal any more: the bit goes (Linux drops it at the same
             // dequeue) and nothing is delivered. Measured on 7.3.4
-            // (`build/scratch/timerdel/del3.c`): unblocking runs no handler and
+            // (the del3.c probe): unblocking runs no handler and
             // a `signalfd` read is `EAGAIN`, where this kernel used to run the
             // handler and hand back a full record.
             if info.freed {
@@ -2772,8 +2772,7 @@ pub fn take_signal_in_set(
                 // A freed record is not a signal to be taken: Linux answers
                 // `EAGAIN` from this door and *drops the stale bit* doing it -
                 // measured with a zero timeout and with a 150 ms one, which
-                // parks the whole timeout first (`build/scratch/timerdel/
-                // {del2,del4}.c`). Clearing the bit here is what keeps the
+                // parks the whole timeout first (the del2.c/del4.c probes). Clearing the bit here is what keeps the
                 // stale marker from outliving its one misleading read.
                 if record.freed {
                     task.signals &= !crate::sched::signal::bit(sig);
@@ -2831,7 +2830,7 @@ pub fn take_fatal_signal() -> Option<u8> {
                 // nothing happens: measured on 7.3.4, unblocking a stale bit
                 // runs no handler *and does not kill the task* even though the
                 // number's default action is to terminate
-                // (`build/scratch/timerdel/del2.c`: `handler runs after unblock
+                // (the del2.c probe: `handler runs after unblock
                 // = 0`). Dropping the bit here is the failed-dequeue half. This
                 // door used to `die_of_fatal_signal` on it, so a guest program
                 // that deleted an unread timer died of the signal it had just

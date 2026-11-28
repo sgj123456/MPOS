@@ -13,7 +13,7 @@
 //!   the modern floor; writing it moves the modern word and writing the modern
 //!   word moves it back.
 //!
-//! Measured on Linux 7.2.14 first (`build/scratch/procsyscall/{pers,oomadj}.c`).
+//! Measured on Linux 7.2.14 first (the pers.c/oomadj.c probes).
 
 use mpos_user_tests::Report;
 

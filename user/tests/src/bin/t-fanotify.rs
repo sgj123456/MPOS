@@ -1,7 +1,7 @@
 //! `fanotify_init(2)` and `fanotify_mark(2)` — the notification class.
 //!
 //! The measured table this program pins was taken on a real-root Linux 7.2.11
-//! (`build/scratch/fanokey/fanotify_probe.c`, booted as PID 1), because the
+//! (the fanotify_probe.c probe, booted as PID 1), because the
 //! call asks `CAP_SYS_ADMIN` in the *initial* user namespace: an ordinary user
 //! is refused `EPERM` there before a flag word is looked at, and so is uid 0
 //! inside a user namespace. The gate's programs run as root in the payload, so

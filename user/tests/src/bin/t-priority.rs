@@ -101,7 +101,7 @@ fn setpriority(which: i32, who: i32, nice: i32) -> Result<(), Errno> {
 ///
 /// A second door onto the same number `getpriority` reports: Linux prints the
 /// stored nice in field 19 and its `20 + nice` encoding in field 18 (measured
-/// on a current host, `build/scratch/psig/n.c`: nice 19 reads `39`/`19`), so a
+/// on a current host, the n.c probe: nice 19 reads `39`/`19`), so a
 /// `ps` and a `getpriority` that disagree about one process are two answers to
 /// one question. Read through the last `)` because field 2 is the command name
 /// and may contain spaces.

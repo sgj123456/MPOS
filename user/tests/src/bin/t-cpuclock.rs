@@ -1,7 +1,7 @@
 //! `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` are CPU time, not
 //! clocks that run with the machine.
 //!
-//! Measured on a current host (`build/scratch/cpuclock/p.c`): a process 46.4 ms
+//! Measured on a current host (the p.c probe): a process 46.4 ms
 //! into its life read `cpu=46409 us` while `RUSAGE_SELF` answered `46410 us`,
 //! the clock advanced **9 us** across a 300 ms sleep, and a worker thread that
 //! burned 298 ms of CPU while the main thread burned 450 ms read 298 ms on its

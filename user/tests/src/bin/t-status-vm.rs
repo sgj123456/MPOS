@@ -3,7 +3,7 @@
 //!
 //! Linux answers each from a different count, and the four rules were measured
 //! one at a time on a current host (Linux 7.2.14, probes in
-//! `build/scratch/vmlines/`), then checked against the kernel's own source
+//! the  probe), then checked against the kernel's own source
 //! (`fs/proc/task_mmu.c`'s `task_mem`, `mm/mmap.c`'s `vm_stat_account`,
 //! `mm/vma.h`'s three predicates):
 //!

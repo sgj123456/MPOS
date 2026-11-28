@@ -17,7 +17,7 @@
 //! record: `17` for a `fork`'s child, `0` for a `clone(0)` child, `15` for a
 //! `clone(SIGTERM)` child, `-1` for a thread, the leader's own byte beside it,
 //! and a zombie keeps the byte it died with. Measured in the same first pass
-//! (`.workbuddy/probe_exit_signal_field.c`), which also checked that Linux's
+//! (`docs/notes/probes/probe_exit_signal_field.c`), which also checked that Linux's
 //! `/proc/<pid>/status` has no such line at all - the field is `stat`'s. A
 //! thread's record is reachable two ways - through the group, at
 //! `<pid>/task/<tid>/stat`, and at the tid's own `/proc/<tid>/stat` - and this
@@ -31,7 +31,7 @@
 //! Whether the parent is told is the parent's own disposition and mask, and the
 //! answer differs between `SIGCHLD` and every other signal, so neither half
 //! alone is the rule. Measured first, one scenario per disposition, on a host
-//! (`.workbuddy/probe_exitsig.c`, Linux 7.2.11), the child's byte the only
+//! (`docs/notes/probes/probe_exitsig.c`, Linux 7.2.11), the child's byte the only
 //! variable:
 //!
 //!   * **byte `0`**: nothing, whatever the parent's mask.
@@ -47,7 +47,7 @@
 //!     child's death. `SIGCONT` is one of these and not an ignored-by-default
 //!     signal, which is measured the hard way: `SIGCONT`'s default is *resume*,
 //!     no-op-looking for a running parent, but a `clone(SIGCONT)` child's death
-//!     *resumes a stopped* parent on Linux (`.workbuddy/probe_exitsig_cont.c`,
+//!     *resumes a stopped* parent on Linux (`docs/notes/probes/probe_exitsig_cont.c`,
 //!     where the other probe's J row cannot tell the two apart).
 //!
 //! # The record
@@ -410,7 +410,7 @@ fn main() {
     // default suggests: blocked, a clone(SIGCONT) child's death is delivered
     // under its own number. (Its unblocked shape is the one a running parent
     // cannot see - a delivered SIGCONT is a no-op - which is why the stopped
-    // case is the measurement: `.workbuddy/probe_exitsig_cont.c`.)
+    // case is the measurement: `docs/notes/probes/probe_exitsig_cont.c`.)
     let old = block(libc::SIGCONT);
     let set = one(libc::SIGCONT);
     let pid = spawn(libc::SIGCONT, 7);
@@ -451,7 +451,7 @@ fn main() {
     // created with `CLONE_THREAD` has it stored as **-1** (a thread never
     // notifies anyone of its death), so the field is a signed word and carries
     // a number no signal byte can. Measured whole on a current host first
-    // (`.workbuddy/probe_exit_signal_field.c`, Linux 7.2.11), the byte the only
+    // (`docs/notes/probes/probe_exit_signal_field.c`, Linux 7.2.11), the byte the only
     // variable: a `fork`'s child `17`, a raw `clone(0)` child `0`, a
     // `clone(SIGTERM)` child `15`, a thread `-1`, the *leader* of a threaded
     // process its own `17`, and a zombie keeps the byte it died with. The file
@@ -510,7 +510,7 @@ fn main() {
     // tid's own `/proc/<tid>/stat` is the spelling a debugger reads (measured
     // under `strace` on a current host: `gdb -p <tid>` opens
     // `/proc/<tid>/status` outright, where `ps -eLf` walks the group's `task/`;
-    // `.workbuddy/probe_tid_dir.c`), and until item 64 this kernel answered a
+    // `docs/notes/probes/probe_tid_dir.c`), and until item 64 this kernel answered a
     // tid with `ENOENT` - a `/proc` directory here was a *leader*'s
     // (`docs/uapi/` §5.2 named the gap, `t-tid-dir` is its pin).
     let (tid_tx, tid_rx) = std::sync::mpsc::channel();

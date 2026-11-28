@@ -451,7 +451,7 @@ fn main() {
     // ---- FIONREAD on the descriptors that have a queue-length story ----
     //
     // Linux answers this request per file type, measured on the host first
-    // (`.workbuddy/probe_fionread.c`, `probe_fionread2.c`, Linux 7.2.9) before
+    // (`docs/notes/probes/probe_fionread.c`, `probe_fionread2.c`, Linux 7.2.9) before
     // any of it was made: a regular file reports `i_size - f_pos` - 10 at the
     // start of a ten-byte file, 6 after a four-byte read, 0 at end of file, and
     // **-10** at offset 20, because the wide subtraction is truncated to `int`
@@ -534,7 +534,7 @@ fn main() {
     // first write - and the writer's own end (whose receive queue is empty)
     // answers 0. A **datagram** end is only the **first** pending message: the
     // queue carries whole messages, and Linux reports the length at the front
-    // rather than their sum (`.workbuddy/probe_fionread2.c`, Linux 7.2.9).
+    // rather than their sum (`docs/notes/probes/probe_fionread2.c`, Linux 7.2.9).
     match socketpair(
         AddressFamily::UNIX,
         SocketType::STREAM,

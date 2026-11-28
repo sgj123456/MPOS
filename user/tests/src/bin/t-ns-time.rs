@@ -48,7 +48,7 @@
 //! Nothing. `CLONE_NEWTIME` needs `CAP_SYS_ADMIN`, which this container's
 //! capabilities do not hold, so the program notes that and exits green - the
 //! same shape `t-ns-net` and `t-ns-pid` have. Every rule below was measured on a
-//! host that *could* make one first (`.workbuddy/probe-timens{,1..10}.c`,
+//! host that *could* make one first (the probe-timens.c/probe-timens1..10.c probes,
 //! `probe-clone-timens.c`, `probe-timens-links.sh`), which is how the shape was
 //! known before it was built rather than discovered by building it.
 
@@ -196,7 +196,7 @@ fn bracketed(ok: bool, child: i64, before: i64, after: i64, offset: i64) -> bool
 /// uptime, and the first version of this program learned that from the gate: a
 /// bracket is two samples of *one* scale one offset apart, while a CPU clock
 /// counts the work of the process that reads it, so a **forked** child's reading
-/// is its own CPU and not the parent's (`build/scratch/forkcpu/f.c`, measured on
+/// is its own CPU and not the parent's (the f.c probe, measured on
 /// a current host: the parent's `242041816 ns` of CPU against its child's
 /// `12794 ns` at entry, `47711431 ns` after a 50 ms burn). So the child reports
 /// this number beside its clocks and the cputime row is judged by the sibling

@@ -2,7 +2,7 @@
 //! `msgctl`, and the `/proc/sysvipc/msg` row that describes what they made.
 //!
 //! Every claim is one measured on a current host first (Linux 7.2.11,
-//! `.workbuddy/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`; the evidence and
+//! `docs/notes/probes/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`; the evidence and
 //! the decisions are `docs/notes/` §6.15) and then pinned against this kernel,
 //! which had no System V message queue at all before the landing this program
 //! is the pin of - the third and last of the families `CLONE_NEWIPC` waits on:
@@ -573,7 +573,7 @@ fn main() {
 
     // The commands' *argument form* is deliberately not claimed here: two
     // probes on the same host disagreed about whether the plain `MSG_STAT`
-    // accepts a slot index at all (`.workbuddy/probe_stat_gen.c` said `EINVAL`,
+    // accepts a slot index at all (`docs/notes/probes/probe_stat_gen.c` said `EINVAL`,
     // `probe_stat_key.c` answered the full id), so these claims ask only what
     // both readings agree on - the full id works, and the `_ANY` spelling
     // accepts the slot - and the question is named open in `docs/notes/` §6.16.

@@ -398,7 +398,7 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     // this signal at `PTRACE_CONT` - and what is left is the delivery Linux
     // performs immediately: the program's own handler runs, at the faulting
     // instruction, whether or not a tracer is watching. Measured on Linux 7.3.4
-    // (`build/scratch/fsp2` shape B: handler prints and the child reaches its
+    // (the fsp2 probe shape B: handler prints and the child reaches its
     // own `_exit` on the *first* resume after the pass-on). Refusing it here left
     // a traced task with a handler neither the handler nor its death - the gap
     // `docs/notes/07-chromium-analysis.md` §4z names.
@@ -679,7 +679,7 @@ pub(super) fn handle_set_tid_address(args: [usize; ARG_COUNT]) -> isize {
 /// same thing in both words and two decodings could drift.
 ///
 /// `__WALL` wins when both are set: measured rather than assumed
-/// (`.workbuddy/probe_wclone.c` F1, a `__WALL|__WCLONE` wait on a `SIGCHLD`
+/// (`docs/notes/probes/probe_wclone.c` F1, a `__WALL|__WCLONE` wait on a `SIGCHLD`
 /// child answered with that child, which `__WCLONE` alone answers `ECHILD`
 /// for).
 fn wait_child_kind(options: usize) -> crate::sched::ChildKind {
@@ -723,7 +723,7 @@ fn wait_child_kind(options: usize) -> crate::sched::ChildKind {
 /// `__WCLONE` and `__WALL` are read, not waved through: they name which *kind*
 /// of child the caller may be answered about (`sched::ChildKind`), and a child
 /// of the other kind is `ECHILD` here - not "nothing yet" - exactly as Linux
-/// answers (measured, `.workbuddy/probe_wclone.c`: B1-B3 for the non-blocking
+/// answers (measured, `docs/notes/probes/probe_wclone.c`: B1-B3 for the non-blocking
 /// shapes, G1-G3 for the blocking ones, D for the mixed set where the default
 /// wait must return the `SIGCHLD` child and then say there is nobody left while
 /// a clone child is still alive). `__WALL` wins when both bits are set (`F1`).
@@ -792,7 +792,7 @@ pub(super) fn handle_wait(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // The kind is the option word's, not the selector's: naming the child does
     // not make a "clone" child one a wait without `__WCLONE` may be answered
     // about, and the answer is `ECHILD` rather than a park (measured:
-    // `.workbuddy/probe_wclone.c` B2/B3). Asked before anything below, because
+    // `docs/notes/probes/probe_wclone.c` B2/B3). Asked before anything below, because
     // a record is read without a scan and would otherwise be handed over.
     if !crate::sched::child_visible_to(id, kind) {
         return err::ECHILD;
@@ -950,7 +950,7 @@ fn pid_answer(id: TaskId, numbers: &[(u64, u32)]) -> isize {
     // slot is reaped and `pid_number_of` has nothing left to ask, so the record
     // carries the numbers per namespace level (`crate::sched::Retired::numbers`)
     // and this picks the level the caller stands at. Measured on a current host
-    // inside a fresh pid namespace (`.workbuddy/probe_pid_numbers.c`): `fork`
+    // inside a fresh pid namespace (`docs/notes/probes/probe_pid_numbers.c`): `fork`
     // answers `2`, `wait4(-1)` reports `2`, and a `CLONE_NEWPID` child reads
     // `1` to itself while the parent's `wait` reports the parent's number.
     let reader = crate::sched::current_pid_ns_id();
@@ -976,7 +976,7 @@ fn pid_answer(id: TaskId, numbers: &[(u64, u32)]) -> isize {
 /// wrapper uses (`copy_to_user` runs once the child is reported, after the wait
 /// wrote the status) - so a caller that hands an unwritable `rusage` pointer is
 /// answered `EFAULT` with its status word already written and the child already
-/// collected. Measured, `.workbuddy/probe_wait4_rusage.c` scenario N.
+/// collected. Measured, `docs/notes/probes/probe_wait4_rusage.c` scenario N.
 fn finish_wait(
     id: TaskId,
     numbers: &[(u64, u32)],
@@ -1014,7 +1014,7 @@ fn finish_wait(
 /// Only a *report* fills it. Linux's `wait4` copies the struct when the wait
 /// returned a pid and `waitid` when it reported an event, so the `WNOHANG`
 /// "nothing yet" zero and `ECHILD` leave the caller's bytes alone (measured,
-/// `.workbuddy/probe_wait4_rusage.c` scenarios J, K, L and M, Linux 7.2.9: all
+/// `docs/notes/probes/probe_wait4_rusage.c` scenarios J, K, L and M, Linux 7.2.9: all
 /// four leave a 0xAA-filled struct untouched). A death's peak comes off the
 /// record (`RUSAGE_BOTH`, own MAX reaped children); a stop or resume asks the
 /// still-live task through `maxrss_of`.
@@ -1066,7 +1066,7 @@ fn write_rusage(
     // copy is Linux's `copy_to_user`: a *range* copy that writes the pages it
     // can and answers `EFAULT` for the one it cannot. A record that straddles
     // into an unmapped page therefore leaves its mapped head written
-    // (measured, `.workbuddy/probe_waitid_record.c` scenario AH, Linux 7.2.9),
+    // (measured, `docs/notes/probes/probe_waitid_record.c` scenario AH, Linux 7.2.9),
     // where a check-then-write would refuse the whole thing and write nothing.
     let mut wire = [0u8; RUSAGE_BYTES];
     let secs = (utime / hz) as i64;
@@ -1078,15 +1078,13 @@ fn write_rusage(
     wire[16..24].copy_from_slice(&secs.to_le_bytes()); // ru_stime.tv_sec
     wire[24..32].copy_from_slice(&usecs.to_le_bytes()); // ru_stime.tv_usec
     // `ru_maxrss` is the long at 32, in KB. Linux's high water does not fall
-    // on `munmap` even where `/proc`'s `VmHWM` dips (`build/scratch/maxrss/
-    // t.c`), and a `wait` reports the child's own peak MAX its reaped
-    // children's (`build/scratch/maxrss/r.c`, `u.c`) - both of which the
+    // on `munmap` even where `/proc`'s `VmHWM` dips (the t.c probe), and a `wait` reports the child's own peak MAX its reaped
+    // children's (the r.c probe, `u.c`) - both of which the
     // snapshot/record hands us already folded.
     wire[32..40].copy_from_slice(&maxrss_kb.to_le_bytes()); // ru_maxrss
     // The fault pair sits between `ru_maxrss` and the switch pair: Linux's
     // `struct rusage` puts `ru_minflt` at 64 and `ru_majflt` at 72 - two of the
-    // ten counters this kernel used to leave zero (`build/scratch/statflags/
-    // o.c` reads both offsets back). `minflt` is a real counter now (§6.130);
+    // ten counters this kernel used to leave zero (the o.c probe reads both offsets back). `minflt` is a real counter now (§6.130);
     // `majflt` stays zero and is the named gap that section records, because
     // `MappedObject::frame_at` cannot say whether a page came from the device.
     wire[64..72].copy_from_slice(&faults.0.to_le_bytes()); // ru_minflt
@@ -1287,7 +1285,7 @@ pub(crate) fn syscall_exit_stop(
     let ret = apply_frame(regs_ptr, &regs) as isize;
     // A legacy (no `PTRACE_O_TRACEEXEC`) execve owes a plain `SIGTRAP` **after**
     // this exit stop - Linux's measured order is entry, exit, trap
-    // (`build/scratch/ptrace-exec/probe_legacy.c`). The debt is independent of
+    // (the probe_legacy.c probe). The debt is independent of
     // whether the exit stop was reported: a `PTRACE_CONT` resume suppresses that
     // stop and not the trap.
     if crate::sched::legacy_exec_trap_owed() {
@@ -1382,7 +1380,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
 
     // `PTRACE_SEIZE` is **not** `ATTACH` spelled differently, and the difference
     // is the whole reason crashpad prefers it. Measured on Linux 7.3.4
-    // (`build/scratch/seize/s.c`): `SEIZE` writes the link **without stopping
+    // (the s.c probe): `SEIZE` writes the link **without stopping
     // the tracee** - `waitpid(WNOHANG)` still answers 0 afterwards - and the
     // tracer asks for a stop explicitly with `PTRACE_INTERRUPT`. So there is no
     // `SIGSTOP` here; the stop is the interrupt's job.
@@ -1391,7 +1389,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     // seize time, where `ATTACH` takes none and `SETOPTIONS` sets them later);
     // it is stored so a later `INTERRUPT` stop reports the events the tracer
     // asked for. A bit the kernel does not know is **`EIO` here**, not the
-    // `EINVAL` `SETOPTIONS` answers - measured (`build/scratch/seize2/p.c`:
+    // `EINVAL` `SETOPTIONS` answers - measured (the p.c probe:
     // `SEIZE(child, 0x200)` reads `EIO` 5), which is Linux judging the request
     // word before it looks at the options table. A second `SEIZE` on an
     // already-traced task is `EPERM` on Linux (measured), not a quiet
@@ -1425,7 +1423,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     //
     // The two refusals are different questions and Linux keeps them apart: a
     // target with no tracer at all is `ESRCH`, while one that was merely
-    // `ATTACH`ed is `EIO` (`build/scratch/seize2/p.c`: `ATTACH` then `INTERRUPT`
+    // `ATTACH`ed is `EIO` (the p.c probe: `ATTACH` then `INTERRUPT`
     // reads `EIO` 5) - the request is only meaningful for the seized pair.
     if request == abi::PTRACE_INTERRUPT {
         if crate::sched::tracer_of(id) != Some(me) {
@@ -1447,7 +1445,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     // tells the tracer about the next stop rather than resuming it - the call
     // crashpad makes after `SEIZE`+`INTERRUPT` so a crashing client can be
     // watched without being resumed. Its refusals are measured
-    // (`build/scratch/listen/l{1,2,3}.c`): a tracee that is running, one held
+    // (the l1.c/l2.c/l3.c probes): a tracee that is running, one held
     // at an `INTERRUPT` stop, and one merely `ATTACH`ed are all `EIO`; a target
     // that is not this caller's tracee is `ESRCH`.
     if request == abi::PTRACE_LISTEN {
@@ -1517,7 +1515,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
             // `struct user` is not only the register file: the debug-register
             // area sits at byte 848, past the 216-byte file, and it is what a
             // debugger arms a hardware breakpoint or a data watchpoint with.
-            // Linux's offsets and refusals are measured (`build/scratch/dr/dr2.c`):
+            // Linux's offsets and refusals are measured (the dr2.c probe):
             // `DR0..DR3` at 848/856/864/872, `DR4`/`DR5` at 880/888 answering a
             // zero read and `EIO` on a write, `DR6` at 896, `DR7` at 904, and
             // anything at or past `sizeof(struct user)` (912) `EIO`.
@@ -1627,7 +1625,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
                     return err::EFAULT;
                 };
                 // The `iov_len` contract, measured on Linux 7.3.4
-                // (`build/scratch/regsz/q.c`) rather than assumed:
+                // (the q.c probe) rather than assumed:
                 //
                 // | offered | Linux |
                 // |---|---|
@@ -1672,7 +1670,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
                 // An unrecognised note type is `EINVAL`, measured - not `EIO`,
                 // which is what this answered and which a tracer reads as "the
                 // kernel does not know ptrace at all" rather than "not this
-                // register set" (`build/scratch/regsz/q.c`: `which=99` is
+                // register set" (the q.c probe: `which=99` is
                 // `EINVAL` 22).
                 return err::EINVAL;
             }
@@ -1680,7 +1678,7 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
                 return err::EFAULT;
             };
             if len < abi::uregs::BYTES {
-                // Measured (`build/scratch/regsz/q.c`): a **short** `NT_PRSTATUS`
+                // Measured (the q.c probe): a **short** `NT_PRSTATUS`
                 // buffer is `EINVAL` (22), not `EIO` and not a truncated success
                 // - the general-register set is the one Linux refuses to cut
                 // down, unlike `NT_PRFPREG` above, which it truncates. Both
@@ -2256,7 +2254,7 @@ fn transfer_iovs(
 /// The *group* of the spawner, because that is the word Linux answers with:
 /// `getppid` is `task_tgid_vnr(current->real_parent)`, so a child forked by a
 /// non-leader thread is named to its **group** rather than to that thread's
-/// own tid. Measured on a current host (`.workbuddy/probe_children_owner.c`,
+/// own tid. Measured on a current host (`docs/notes/probes/probe_children_owner.c`,
 /// Linux 7.2.11): the child of a thread read `getppid` as the group's leader,
 /// and the same number through `status`'s `PPid` and `stat`'s field 4 - which
 /// is why one accessor (`sched::parent_group_of`) answers all three.
@@ -2341,7 +2339,7 @@ pub(super) fn handle_execve(
 /// `execveat(dirfd, path, argv, envp, flags)` — `execve` with a directory
 /// descriptor, and the one door that can run a **descriptor's own file**.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/exat.c`):
+/// Measured on Linux 7.3.4 (the exat.c probe):
 ///
 ///   * a relative name plus a dirfd is served, exactly as `execve` serves the
 ///     same name resolved against its cwd;
@@ -2421,12 +2419,12 @@ fn exec_inode(
 ) -> isize {
     // `/proc/<pid>/exe` reports an **absolute canonical** pathname, whatever the
     // caller passed to `execve`. Measured on Linux 7.3.4
-    // (`build/scratch/rex.c`, invoked as `./rexprobe` from `/tmp`):
+    // (the rex.c probe, invoked as `./rexprobe` from `/tmp`):
     // `readlink(/proc/self/exe)` answers `/tmp/rexprobe` - not `./rexprobe` -
     // and the same absolute path when invoked absolutely.
     //
     // This kernel used to store the caller's raw argument, and the difference is
-    // observable: measured in the guest (`build/probe/rel/serial.log`), a
+    // observable: measured in the guest (the lane's serial log), a
     // program exec'd as `./probe-exepath` from `/bin` read back
     // `exe=./probe-exepath` where Linux answers `/bin/probe-exepath`. A program
     // that locates its own resources with `dirname(readlink(...))` then looks in
@@ -2449,7 +2447,7 @@ fn exec_inode(
     // everything downstream derives from it: `comm`, and a resource loader's
     // `dirname(readlink("/proc/self/exe"))`.
     //
-    // Measured on Linux 7.3.4 (`build/scratch/selfexec/t.c`): a program exec'd
+    // Measured on Linux 7.3.4 (the t.c probe): a program exec'd
     // via `/proc/self/exe` reads `/home/mp/.../t` back and has `comm` `t`.
     // Measured here before this fix (`probe-selfexec` in the guest): the child
     // read `/proc/self/exe` back **as its own path** - a self-reference that
@@ -2463,7 +2461,7 @@ fn exec_inode(
     // Any other path keeps the caller's spelling, because that is what Linux
     // reports for it.
     // **Two different questions, and Linux answers them differently.** Measured
-    // on 7.3.4 (`build/scratch/selfexec/{t,e}.c`):
+    // on 7.3.4 (the t.c/e.c probes):
     //
     //   * `AT_EXECFN` keeps the **caller's spelling** - a child exec'd through
     //     `/proc/self/exe` reads `AT_EXECFN == "/proc/self/exe"`;
@@ -2776,7 +2774,7 @@ pub(super) fn handle_fork(nr: u64, _args: [usize; ARG_COUNT], regs_ptr: *mut ())
     // The answer is the child's number **in the caller's namespace** - what a
     // `wait` will report and what `kill` accepts - and not the scheduler's
     // slot. Measured on a current host before this was fixed
-    // (`.workbuddy/probe_pid_numbers.c`, inside a fresh pid namespace): `fork`
+    // (`docs/notes/probes/probe_pid_numbers.c`, inside a fresh pid namespace): `fork`
     // answers `2` for a child whose own `getpid` is `2`, and a `wait4(-1)`
     // reports `2` as well. A parent *outside* the namespace cannot see the
     // difference (its number and the slot coincide), which is why nothing had
@@ -2854,7 +2852,7 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
     // and `wait`'s `__WCLONE`/`__WALL` bits read it back at the other end, where
     // a "clone" child (born to report nothing or something other than
     // `SIGCHLD`) is `ECHILD` to a wait that did not ask for one
-    // (`sched::ChildKind`, measured in `.workbuddy/probe_wclone.c`).
+    // (`sched::ChildKind`, measured in `docs/notes/probes/probe_wclone.c`).
     // `CLONE_THREAD` is the one word whose byte is not a statement about a
     // waitable child - Linux rewrites it away, and a thread here is not its
     // creator's child at all - so the thread door's own literal sets that one.
@@ -2880,7 +2878,7 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
         None
     };
     // The child's IPC namespace, by the same rule and in the same layer: the
-    // child moves, the parent stays (measured, `.workbuddy/probe_clone_ipc.c`).
+    // child moves, the parent stays (measured, `docs/notes/probes/probe_clone_ipc.c`).
     let ipc_ns = if flags & crate::abi::CLONE_NEWIPC != 0 {
         Some(crate::vfs::ns::IpcNs::fresh(crate::sched::current_user_ns()))
     } else {
@@ -2906,7 +2904,7 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
     }
     // The number this door answers with, and the one `CLONE_PARENT_SETTID`
     // stores, are the same question: the child's pid **in the caller's**
-    // namespace. Measured on a current host (`.workbuddy/probe_pid_numbers.c`):
+    // namespace. Measured on a current host (`docs/notes/probes/probe_pid_numbers.c`):
     // a `clone(CLONE_NEWPID|CLONE_PARENT_SETTID)` child is `1` to itself, the
     // parent's word says the parent's number for it, and a `wait4(-1)` reports
     // that same number - so all three agree, which is what lets one door's
@@ -2925,7 +2923,7 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
 /// `clone3(args, size)` - `clone` with an extensible argument struct, and the
 /// one door `CLONE_PIDFD` is spelled through.
 ///
-/// The measured contract (`.workbuddy/probe_clone3{,b,c,d,e,f,g}.c`, Linux
+/// The measured contract (the probe_clone3.c/probe_clone3b.c/probe_clone3c.c/probe_clone3d.c/probe_clone3e.c/probe_clone3f.c/probe_clone3g.c probes, Linux
 /// 7.2.11), with the rules themselves spelled in [`abi::clone3_verdict`]:
 ///
 /// * `size` decides how much of the struct is read, and it is decided *before*
@@ -3006,7 +3004,7 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
     // attach a task to one) is `cgroupfs`'s. Asked after the field rules and
     // the pidfd destination above, which is the order the measurements show:
     // a bad descriptor beside `exit_signal = 99` is `EINVAL`, and beside
-    // `pidfd = 0` it is `EFAULT` (`.workbuddy/probe_clone3_order.c`).
+    // `pidfd = 0` it is `EFAULT` (`docs/notes/probes/probe_clone3_order.c`).
     let cgroup = if plan.flags & nr::CLONE_INTO_CGROUP != 0 {
         let file = match crate::sched::current_fds().clone_at(plan.cgroup as i32) {
             Ok(file) => file,
@@ -3152,7 +3150,7 @@ pub(super) fn handle_kill(args: [usize; ARG_COUNT]) -> isize {
             };
             // Who may signal whom is one rule, shared with `tgkill`'s other
             // half and with the two doors that carry a record. Measured on a
-            // current host first (`.workbuddy/probe_killperm.c`): uid 1000's
+            // current host first (the probe_killperm.c probe): uid 1000's
             // `kill(1, 0)` is `EPERM`, while its own child's is 0. Asked about
             // the slot the number resolved to, because a zombie's credentials
             // are still its own.
@@ -3194,7 +3192,7 @@ pub(super) fn handle_kill(args: [usize; ARG_COUNT]) -> isize {
 /// names a thread and a thread's number dies with the thread - except when that
 /// thread leads the group, whose number is the group's number and outlives it.
 /// Both halves are measured on a current host
-/// (`.workbuddy/probe_kill_leaderless.c`, Linux 7.2.11): `tkill(<dead leader>,
+/// (`docs/notes/probes/probe_kill_leaderless.c`, Linux 7.2.11): `tkill(<dead leader>,
 /// 0)` = 0 with the surviving worker's handler never running, `tkill(<dead
 /// worker>, 0)` = -1 `ESRCH` whether that thread waits to be joined or has been.
 ///
@@ -3218,7 +3216,7 @@ pub(super) fn handle_tkill(args: [usize; ARG_COUNT]) -> isize {
         crate::sched::Named::Thread(target) => {
             // `SI_TKILL`, not `SI_USER`: the code names which door raised the
             // signal, and a receiver reads it. Measured on 7.3.4
-            // (`build/scratch/sfdaddr2/t4.c`): `tgkill(self)` and `tkill(self)`
+            // (the t4.c probe): `tgkill(self)` and `tkill(self)`
             // arrive as -6 while `kill(self)` is 0. This kernel answered 0 for
             // all of them, so a receiver could not tell the doors apart.
             if crate::sched::send_signal_tkill(target, sig as u8) {
@@ -3232,7 +3230,7 @@ pub(super) fn handle_tkill(args: [usize; ARG_COUNT]) -> isize {
 
 /// `kill(-1)`'s branch: every process the caller may signal, rather than one
 /// group. `crate::sched::send_signal_every_process` owns the set and carries
-/// the measurement (`.workbuddy/probe_kill_neg1.c`, Linux 7.2.11), and the
+/// the measurement (`docs/notes/probes/probe_kill_neg1.c`, Linux 7.2.11), and the
 /// two answers this door adds are Linux's:
 ///
 /// * `ESRCH` when there was no candidate at all - a lone caller reads it
@@ -3265,7 +3263,7 @@ fn kill_group(pgid: crate::sched::TaskId, sig: usize) -> isize {
 
 /// `pidfd_open(pid, flags)` — a descriptor that names a process, not a number.
 ///
-/// The measured contract (`docs/notes/` §15.86, `.workbuddy/probe_pidfd*.c`):
+/// The measured contract (`docs/notes/` §15.86, the probe_pidfd*.c probe):
 ///
 /// * the only flag Linux accepts is `O_NONBLOCK`, and it is validated before
 ///   the pid is looked at - `O_CLOEXEC` is `EINVAL`, because the descriptor is
@@ -3326,7 +3324,7 @@ fn pidfd_for_task(id: crate::sched::TaskId, status_flags: u32) -> Result<i32, is
 /// `pidfd_getfd(pidfd, targetfd, flags)` — duplicate one of the named
 /// process's descriptors into the caller's own table.
 ///
-/// The measured contract (`.workbuddy/probe_pidfd_getfd{,2}.c`, Linux 7.2.11):
+/// The measured contract (the probe_pidfd_getfd.c/probe_pidfd_getfd2.c probes, Linux 7.2.11):
 ///
 /// * the order is **flags → pidfd descriptor → task → permission → target
 ///   fd**, which is not the order the arguments are written in. A bad flag
@@ -3394,7 +3392,7 @@ pub(super) fn handle_pidfd_getfd(args: [usize; ARG_COUNT]) -> isize {
 /// address space a pidfd names.
 ///
 /// It is the pidfd family's last call, and the shape below is measured on a
-/// current host before any of it was written (`.workbuddy/probe_process_madvise.c`,
+/// current host before any of it was written (`docs/notes/probes/probe_process_madvise.c`,
 /// `probe3.c` through `probe8.c`, Linux 7.2.11). The measurements that decide
 /// the code:
 ///
@@ -3593,7 +3591,7 @@ pub(super) fn handle_process_madvise(args: [usize; ARG_COUNT], from_user: bool) 
 
 /// The answer a walk that has already advised `advised` bytes gives when the
 /// next range refuses: Linux reports the bytes it served, because a partial
-/// success is not a failure (`.workbuddy/probe6.c`: a good iovec followed by a
+/// success is not a failure (the probe6.c probe: a good iovec followed by a
 /// hole answers `4096`), and only a walk that served nothing reports the error.
 fn advised_or_error(advised: usize, error: isize) -> isize {
     if advised > 0 { advised as isize } else { error }
@@ -3634,7 +3632,7 @@ fn first_hole(base: usize, end: usize) -> Option<usize> {
 
 ///
 /// The refusal order is measured, and it is not the order the arguments are
-/// written in (`.workbuddy/probe_pidfd6.c`, Linux 7.2.11):
+/// written in (`docs/notes/probes/probe_pidfd6.c`, Linux 7.2.11):
 ///
 /// 1. the flags word (`0`, `PIDFD_SIGNAL_THREAD`, `PIDFD_SIGNAL_THREAD_GROUP`,
 ///    `PIDFD_SIGNAL_PROCESS_GROUP` - `1`, `2`, `4` alone; `1|2` and everything
@@ -3665,7 +3663,7 @@ pub(super) fn handle_pidfd_send_signal(args: [usize; ARG_COUNT], from_user: bool
     // The scopes are a **choice**, not a bitmask: `0`, `1`, `2` and `4` are
     // each valid on their own, and every combination - `1|2`, `2|4`, `1|4` -
     // is `EINVAL` even though each bit is one Linux defines (measured,
-    // `.workbuddy/probe_flags.c`, Linux 7.2.11: flags 3, 5, 6, 7 and 8 all
+    // the probe_flags.c probe, Linux 7.2.11: flags 3, 5, 6, 7 and 8 all
     // answer `EINVAL`, while 0 and 1 and 2 are accepted and 4 reaches the
     // group check). Testing the unknown-bit mask alone would accept 3, which
     // is why the set is spelled out.
@@ -3712,7 +3710,7 @@ pub(super) fn handle_pidfd_send_signal(args: [usize; ARG_COUNT], from_user: bool
         // A record whose code is the kernel's own is a record only the kernel
         // may make - unless the target is the caller's own group, where Linux
         // lets it through verbatim (measured: self with `SI_USER` and spoofed
-        // `si_pid`/`si_uid` arrives unchanged, `.workbuddy/probe_selfsig2.c`).
+        // `si_pid`/`si_uid` arrives unchanged, the probe_selfsig2.c probe).
         if !own_group && (si_code >= 0 || si_code == crate::sched::signal::SI_TKILL) {
             return err::EPERM;
         }
@@ -3926,7 +3924,7 @@ pub(super) fn handle_reboot(args: [usize; ARG_COUNT]) -> isize {
     // have, which is the measured half of Linux's rule: `ns_capable` asks the
     // *pid* namespace's owner, and a caller with no pid namespace of its own -
     // which is every task here, and what the probe ran as - is refused by the
-    // initial one (`.workbuddy/probe_capable_scope.sh`: a user-namespace root
+    // initial one (`docs/notes/probes/probe_capable_scope.sh`: a user-namespace root
     // gets `EPERM` for any command). The refinement is named in `docs/uapi/`
     // §5.2: a task in a pid namespace of its own asks *that* namespace's owner,
     // which this word cannot express. Nor is the order Linux's own, and that is
@@ -4051,7 +4049,7 @@ pub(super) fn handle_rt_sigtimedwait(args: [usize; ARG_COUNT], from_user: bool) 
                 // `siginfo_t` carries them at 16/20 - Linux 7.3.4 answers a
                 // repeating timer's record with its handle and its missed
                 // count, and `timer_getoverrun` agrees with the count
-                // (`build/scratch/sfdhost/{dump,life2}.c`).
+                // (the dump.c/life2.c probes).
                 let wire = crate::hal::SignalInfo {
                     signo: record.signo,
                     errno: record.errno,
@@ -4112,7 +4110,7 @@ pub(super) fn handle_sendfile(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         Err(e) => return err_of(e),
     };
     // The two halves of `f_mode`, **before the count**: measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/sf.c`), `sendfile(…, count=0)` over a write-only
+    // (the sf.c probe), `sendfile(…, count=0)` over a write-only
     // source, a read-only destination or an `O_PATH` descriptor on either side
     // is `EBADF`, where the same zero count over two ordinary descriptors is
     // `0`. The comment below used to say the count was "asked first" - that was
@@ -4127,7 +4125,7 @@ pub(super) fn handle_sendfile(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         return 0;
     }
     // A directory is not a source, and its answer is this call's rather than its
-    // own read's: measured on a current host (`.workbuddy/probe_dir_io.c`, Linux
+    // own read's: measured on a current host (`docs/notes/probes/probe_dir_io.c`, Linux
     // 7.2.9), `sendfile(/dev/null, dir, NULL, 16)` answers **`EINVAL`** (22)
     // where `read(dir, buf, 16)` on the same descriptor is `EISDIR` (21) - the
     // copy goes through the source's splice path, and a directory has none, so
@@ -4177,7 +4175,7 @@ pub(super) fn handle_sendfile(args: [usize; ARG_COUNT], from_user: bool) -> isiz
                     break;
                 }
                 // `sendfile` to a readerless pipe is EPIPE and SIGPIPE -
-                // measured on a current host (`.workbuddy/probe_sigpipe3.c`,
+                // measured on a current host (`docs/notes/probes/probe_sigpipe3.c`,
                 // Linux 7.2.11: -1/EPIPE with the handler run).
                 if e == crate::vfs::VfsError::BrokenPipe {
                     super::fs::raise_sigpipe(out_fd, false);
@@ -4205,7 +4203,7 @@ pub(super) fn handle_sendfile(args: [usize; ARG_COUNT], from_user: bool) -> isiz
     if sent > 0 {
         super::fs::notice_access(in_fd);
         // The destination was written, so a watcher on it hears `IN_MODIFY`,
-        // also once per call - measured, `.workbuddy/probe_inotify_modify.c`
+        // also once per call - measured, `docs/notes/probes/probe_inotify_modify.c`
         // scenario O (a 10 KB sendfile is three chunks and one record). The
         // chunks are written through `write_quiet` so they do not each report
         // their own, and the one event is said here.
@@ -4278,7 +4276,7 @@ pub(super) fn handle_madvise(args: [usize; ARG_COUNT]) -> isize {
 /// `mseal(addr, len, flags)` — seal a span so it cannot be unmapped, resized
 /// or have its protections rewritten.
 ///
-/// The shape is Linux's, measured on 7.2.11 (`build/scratch/mseal/probe*.c`):
+/// The shape is Linux's, measured on 7.2.11 (the probe*.c probe):
 /// `flags` must be zero (`EINVAL` otherwise), the start must be page-aligned
 /// (`EINVAL`), a length that rounds up past the address space is `EINVAL`
 /// (`end < start`), and an empty span is a success that seals nothing. The
@@ -4450,7 +4448,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
                 // clauses below, because it has *no* mode to judge: `acc_mode =
                 // 0` at the open means neither read nor write, and Linux's
                 // `do_mmap` asks `FMODE_READ` of the file and finds none.
-                // Measured on Linux 7.3.4 (`build/scratch/opathmmap/matrix.c`,
+                // Measured on Linux 7.3.4 (the matrix.c probe,
                 // `order6.c`): `EBADF` for `MAP_PRIVATE`/`MAP_SHARED`,
                 // `PROT_READ`/`PROT_NONE`, and on a directory alike, while an
                 // ordinary directory descriptor is `ENODEV` - so the two
@@ -4465,7 +4463,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
                 }
                 // The descriptor's own access mode is part of the request, and
                 // Linux asks it before it asks the node anything - measured on
-                // Linux 7.2.14 (`build/scratch/zeromap/{mat,n,o}.c`), where a
+                // Linux 7.2.14 (the mat.c/n.c/o.c probes), where a
                 // directory mapped `MAP_SHARED | PROT_WRITE` answers `EACCES`
                 // while the same directory mapped `MAP_SHARED | PROT_READ`
                 // answers `ENODEV`: the mode question comes first.
@@ -4564,8 +4562,8 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
     // `MAP_LOCKED`, and the promise `mlockall(MCL_FUTURE)` made earlier: both
     // ask whether this mapping fits under `RLIMIT_MEMLOCK`, and Linux asks
     // before it installs anything (`mm/mmap.c:424-430`). The two doors differ
-    // in their refusals, measured (`build/scratch/mlk/mapl2.c`, and
-    // `build/scratch/mlk/onf.c` for the overrun): `MAP_LOCKED` with the limit
+    // in their refusals, measured (the mapl2.c probe, and
+    // the onf.c probe for the overrun): `MAP_LOCKED` with the limit
     // at 0 is `EPERM` - `can_do_mlock` - while a range that does not fit is
     // `EAGAIN`, the mmap-side error, not `mlock`'s own `ENOMEM`.
     let pin = flags & MAP_LOCKED != 0 || crate::sched::lock_future();
@@ -4653,7 +4651,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
         //
         // Which of the two anonymous shapes it takes is the caller's flag, not
         // the node's: measured on Linux 7.2.14
-        // (`build/scratch/zeromap/{w,v}.c`), a `MAP_SHARED` mapping of
+        // (the w.c/v.c probes), a `MAP_SHARED` mapping of
         // `/dev/zero` is *not* aliased by a second one (`a[0] = 0xabc` leaves
         // `b[0] = 0`) and a `MAP_PRIVATE` one is independent of both, so both
         // answers are the same "fresh memory" with only the sharing bookkeeping
@@ -4726,7 +4724,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
         }
         // A node with no storage behind it cannot be mapped at all, and the
         // answer is Linux's: `ENODEV`, from a file whose `f_op->mmap` does not
-        // exist. Measured on Linux 7.2.14 (`build/scratch/mmapdir/{p,q}.c`): a
+        // exist. Measured on Linux 7.2.14 (the p.c/q.c probes): a
         // directory, a FIFO, a socket, `/dev/null` and every `procfs`/`sysfs`
         // file are `-1 ENODEV`, while `/etc/hostname` maps. Asked here, before
         // the two copy arms below, because both of them spend frames on a node
@@ -4735,7 +4733,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
         // touched rather than an errno at the call. That is exactly how
         // `mkfontscale` died: it maps every entry of the directory it scans, a
         // directory was accepted, and the first read of it killed the process
-        // (`build/test-.../serial.log`'s `PFDIAG`, and the guest's own
+        // (the lane's serial log's `PFDIAG`, and the guest's own
         // `strace`: `mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 4, 0)` on
         // `./.local`, `st_mode=S_IFDIR|0700`, then `killed by SIGSEGV`).
         Some(file) if !file.inode().mappable() => return err::ENODEV,
@@ -5172,7 +5170,7 @@ unsafe fn write_itimerval(at: usize, snapshot: Option<crate::sched::ItimerSnapsh
 /// calls, which §2.13 still refuses. The old reason here - "no per-task CPU
 /// accounting" - stopped being true three phases ago.
 ///
-/// The judgement order is Linux's, measured in `build/scratch/itimer/final.c`
+/// The judgement order is Linux's, measured in the final.c probe
 /// and `width.c`: an unreadable `new_value` is `EFAULT` *before* a bad `which`
 /// (`setitimer(3, BAD, 0) = 14`), the `timeval` shape is validated and `which`
 /// is resolved, then the timer is **armed**, and only then is `old_value`
@@ -5304,7 +5302,7 @@ const ITIMERSPEC_SIZE: usize = 32;
 /// resolved through the leader, a sibling's `timer_delete` finds the timer, a
 /// worker's timer outlives its maker, and a process-directed expiry goes to a
 /// live thread that does not block the signal, leader first. Measured on the
-/// guest the way Linux answers it (`build/scratch/ipc/truth.c`: a worker's
+/// guest the way Linux answers it (the truth.c probe: a worker's
 /// `timer_create`, then the leader's `timer_delete` -> 0 on both). This
 /// comment said the opposite for a while after the group table landed - the
 /// stale sentence is exactly what the pin exists to catch.
@@ -5332,7 +5330,7 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
 
     // Linux copies the caller's `struct sigevent` in **before** it judges the
     // clock: a `sevp` it cannot read is `EFAULT` even when the clock number is
-    // one it would refuse (`build/scratch/timerorder/final.c`: `create(999,
+    // one it would refuse (the final.c probe: `create(999,
     // sevp=1)` and `create(4, sevp=1)` both answer 14 on the host, 7.2.14).
     // Copy the validated bytes now, but judge their *meaning* only after the
     // clock, because `create(4, bad notify)` is `EOPNOTSUPP` there, not
@@ -5358,7 +5356,7 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
     // a different epoch) are measured against the one clock the machine keeps.
     //
     // The rest are refused with the errno Linux itself uses, measured on the
-    // host rather than read off a man page (`build/scratch/timerclock/t.c`,
+    // host rather than read off a man page (the t.c probe,
     // 7.2.14): the raw/coarse pair (4, 5, 6) answers `EOPNOTSUPP` there - "this
     // clock exists, and this timer cannot be built on it" - each of the two
     // alarm clocks (8, 9) answers `EPERM` because they need `CAP_WAKE_ALARM`, a
@@ -5386,7 +5384,7 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
         // `CLOCK_THREAD_CPUTIME_ID` counts the **creating thread's** CPU and
         // stops when that thread exits - measured on Linux 7.3.4, so the clock
         // is named by the caller's slot and its generation rather than by a
-        // reading taken now (`build/scratch/thrcpu/{t2,t3,t4}.c`, `§6.168`).
+        // reading taken now (the t2.c/t3.c/t4.c probes, `§6.168`).
         CLOCK_THREAD_CPUTIME_ID => TimerClock::Thread {
             thread: crate::sched::current(),
             generation: match crate::sched::current_generation() {
@@ -5486,7 +5484,7 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
 /// call the host would have armed.
 ///
 /// The judgement order is the host's, not a convenient one
-/// (`build/scratch/timerorder/{final,oldarm}.c`, 7.2.14): the new-value
+/// (the final.c/oldarm.c probes, 7.2.14): the new-value
 /// pointer and the flags word first, then the id and both `timespec`s, then
 /// the `old_value` pointer. A bad id with a bad `old_value` is `EINVAL`, not `EFAULT`; a
 /// malformed `tv_nsec` with a bad `old_value` is `EINVAL`, not `EFAULT`. And
@@ -5540,7 +5538,7 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
     // `EINVAL`, and a thread-clock timer whose thread has exited is `ESRCH` -
     // the timer still exists (a following `timer_delete` answers 0) but has no
     // reading left to arm a deadline against, which is exactly Linux's word for
-    // it (`build/scratch/thrcpu/disarm.c`, `§6.168`).
+    // it (the disarm.c probe, `§6.168`).
     let (old_interval, old_remaining) =
         match crate::sched::timer_arm(id, interval_ticks, value_ticks) {
             crate::sched::TimerArm::Armed(interval, remaining) => (interval, remaining),
@@ -5562,7 +5560,7 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
 ///
 /// The id is judged **before** the output buffer: the host measures
 /// `gettime(bad, curr=1)` as `EINVAL`, not `EFAULT`
-/// (`build/scratch/timerorder/final.c`, 7.2.14). A bad pointer with a good id
+/// (the final.c probe, 7.2.14). A bad pointer with a good id
 /// is `EFAULT`; the two questions are not asked in the same order here as
 /// `timer_settime` asks its `old_value`, and that asymmetry is Linux's (`§6.124`).
 pub(super) fn handle_timer_gettime(args: [usize; ARG_COUNT], from_user: bool) -> isize {
@@ -5635,7 +5633,7 @@ pub(super) fn handle_sysinfo(args: [usize; ARG_COUNT]) -> isize {
         // `loads[3]` at offsets 8/16/24: Linux's `get_avenrun(loads, 0,
         // SI_LOAD_SHIFT - FSHIFT)`, the same fixed-point averages
         // `/proc/loadavg` prints - one sample, two doors, and they must agree
-        // (`build/scratch/loadavg/p.c`: `1.94` in the file beside
+        // (the p.c probe: `1.94` in the file beside
         // `loads[0] = 127456`, which is `3983 << 5`). Leaving these zero
         // answered "nothing has ever wanted the CPU", which is a fact only an
         // idle machine can state (`docs/notes/` §6.98).
@@ -5703,7 +5701,7 @@ pub(super) fn handle_clock_gettime(args: [usize; ARG_COUNT]) -> isize {
     // The two *coarse* clocks are the exception, and they are the reason their
     // `clock_getres` answer is the tick: Linux's coarse clocks are the tick's
     // own reading, not an interpolated one - measured on the host
-    // (`build/scratch/batch/k.c`, 5000 back-to-back reads) `MONOTONIC_COARSE`
+    // (the k.c probe, 5000 back-to-back reads) `MONOTONIC_COARSE`
     // moved **0** times and `REALTIME_COARSE` once by a millisecond, while
     // `MONOTONIC` moved 5000 times in 20 ns steps. On this kernel they used to
     // be as fine as the fine clocks (4827 distinct steps in 5000 reads), which
@@ -5720,7 +5718,7 @@ pub(super) fn handle_clock_gettime(args: [usize; ARG_COUNT]) -> isize {
         // sleeps and covers only what the machine charged to it. This kernel
         // answered them with `since_boot_nanos` - machine uptime - which every
         // caller reads as its own CPU time and is wildly wrong: measured on the
-        // probe (`build/scratch/cpuclock/p.c`, `§6.99`), a process 1.1 s into a
+        // probe (the p.c probe, `§6.99`), a process 1.1 s into a
         // boot read `cpu=1113219 us` where Linux reads `46409 us`, and the
         // number advanced 301 ms across a 300 ms sleep where Linux advanced
         // 9 us. They also stayed in step with the machine rather than with the
@@ -5766,7 +5764,7 @@ pub(super) fn handle_clock_gettime(args: [usize; ARG_COUNT]) -> isize {
     };
     // The caller's time namespace moves some of these clocks and none of the
     // others, which is the whole point of the kind and is measured rather than
-    // guessed (§6.3, `.workbuddy/probe-timens5.c`/`7.c`): the three monotonic
+    // guessed (§6.3, `docs/notes/probes/probe-timens5.c`/`7.c`): the three monotonic
     // clocks that are not the coarse *raw* hardware counter all read through the
     // monotonic offset, `BOOTTIME` through its own, and REALTIME, TAI and the
     // two cputime clocks are untouched - a certificate's validity must not move
@@ -6023,7 +6021,7 @@ pub(super) fn handle_futex(args: [usize; ARG_COUNT]) -> isize {
         }
         // The priority-inheritance trio. The word carries the owner's task id
         // and the two bits above it, and the operations are Linux's measured
-        // answers (`build/scratch/pifutex/probe.c`): a free word is taken and
+        // answers (the probe.c probe): a free word is taken and
         // reads back the taker's id, the taker's own repeat is `EDEADLK`, a
         // stranger's `UNLOCK_PI` is `EPERM`, and a `FUTEX_CLOCK_REALTIME`
         // request is `ENOSYS` because these operations take no clock flag -
@@ -6075,7 +6073,7 @@ pub(super) fn handle_futex(args: [usize; ARG_COUNT]) -> isize {
 /// nr_wake, nr_requeue)`.
 ///
 /// Measured on Linux 7.2.11 with a `musl-gcc -static` probe
-/// (`build/scratch/futex-req/probe.c`): the call's own `flags` word must be
+/// (the probe.c probe): the call's own `flags` word must be
 /// zero, the two descriptors must be identical in their flag word, a negative
 /// count is `EINVAL`, and the source's `val` is the comparison value - a word
 /// that moved answers `EAGAIN` before any place is touched. The answer counts
@@ -6314,7 +6312,7 @@ pub(super) fn handle_futex2_wake(args: [usize; ARG_COUNT]) -> isize {
 /// which is why `0` here does **not** mean "success" the way it does everywhere
 /// else in this interface.
 ///
-/// **Measured on Linux 7.3.4** (`build/scratch/opathmmap/{kcmp,kcmp2}.c`):
+/// **Measured on Linux 7.3.4** (the kcmp.c/kcmp2.c probes):
 ///
 /// | type | compares | measured |
 /// |---|---|---|
@@ -6359,7 +6357,7 @@ pub(super) fn handle_kcmp(args: [usize; ARG_COUNT]) -> isize {
     }
     // `KCMP_EPOLL_TFD`'s `idx` is a **pointer to a `struct epoll_slot`**, not a
     // number, and Linux answers `EFAULT` for a `NULL` one (measured,
-    // `build/scratch/opathmmap/kcmp3.c`). This door does not import that struct,
+    // the kcmp3.c probe). This door does not import that struct,
     // so a non-`NULL` pointer is refused with `EINVAL` and a `NULL` one keeps
     // Linux's own `EFAULT` - the shape is named rather than approximated.
     if kind == KCMP_EPOLL_TFD && (idx1 == 0 || idx2 == 0) {
@@ -6659,7 +6657,7 @@ pub(super) fn handle_getrusage(args: [usize; ARG_COUNT]) -> isize {
     //
     // The two differ the moment a process has a second thread, and a kernel
     // that answered one with the other would be a shape that looks finished:
-    // measured on Linux 7.2.14 (`build/scratch/batch/b.c`), a spinner thread
+    // measured on Linux 7.2.14 (the b.c probe), a spinner thread
     // moved `RUSAGE_SELF`'s `ru_utime` 0.033 s -> 0.046 s while
     // `RUSAGE_THREAD` inside the idle main thread stayed at 0.031 s. This
     // kernel answers `EINVAL` for `who == 1` before the change - a valid
@@ -6693,15 +6691,15 @@ pub(super) fn handle_getrusage(args: [usize; ARG_COUNT]) -> isize {
     };
     // The resident peak's three-way split is simpler than the CPU's: Linux
     // keeps the high water on the process's shared signal struct, so SELF and
-    // THREAD read the same own peak (`build/scratch/maxrss/q.c` reads them
+    // THREAD read the same own peak (the q.c probe reads them
     // equal), while CHILDREN reads the MAX of the children this process has
-    // waited for (`build/scratch/maxrss/u.c`).
+    // waited for (the u.c probe).
     let (own, children) = crate::sched::current_maxrss();
     let maxrss_kb = abi::rusage_maxrss(own, children, who == RUSAGE_CHILDREN);
     // The fault pair, by the same three-way split as the CPU and the switches:
     // `SELF` is the group's own count, `THREAD` this thread's own, and
     // `CHILDREN` the group's child total the reap folded in. Measured on Linux
-    // 7.2.14 (`build/scratch/statflags/o.c`): `RUSAGE_SELF 5227`,
+    // 7.2.14 (the o.c probe): `RUSAGE_SELF 5227`,
     // `RUSAGE_THREAD 4557`, `RUSAGE_CHILDREN 4281` - three different numbers
     // for one field, which is what a constant cannot be. `ru_majflt` stays
     // zero: see [`write_rusage`] and §6.130's named gap.
@@ -6725,7 +6723,7 @@ pub(super) fn handle_getrusage(args: [usize; ARG_COUNT]) -> isize {
 /// The earlier version answered one tick for every clock, under a comment saying
 /// the tick counter was the only source of time there was. That sentence had
 /// been overtaken: `clock_gettime` had long interpolated the counter inside the
-/// tick, and measured on the machine (`build/scratch/batch/k.c`) its
+/// tick, and measured on the machine (the k.c probe) its
 /// `CLOCK_MONOTONIC` step 616 ns while `CLOCK_MONOTONIC_COARSE` stepped 352 ns -
 /// so the resolution was four million times coarser than the readings and the
 /// coarse clock was not coarse at all. Measured on the host for the answer:
@@ -6739,7 +6737,7 @@ pub(super) fn handle_getrusage(args: [usize; ARG_COUNT]) -> isize {
 /// `docs/notes/` §6.97 records. Both alarm clocks are accepted too, and they
 /// read like the clock they alarm from: `CLOCK_REALTIME_ALARM` is wall time,
 /// `CLOCK_BOOTTIME_ALARM` is boot-relative, measured on the host as equal to
-/// their bases to within the read (`build/scratch/batch/m.c`).
+/// their bases to within the read (the m.c probe).
 pub(super) fn handle_clock_getres(args: [usize; ARG_COUNT]) -> isize {
     const CLOCK_PROCESS_CPUTIME_ID: usize = 2;
     const CLOCK_THREAD_CPUTIME_ID: usize = 3;
@@ -6813,7 +6811,7 @@ pub(super) fn handle_clock_getres(args: [usize; ARG_COUNT]) -> isize {
 /// cloned with no exit signal or one other than `SIGCHLD`, `__WALL` widens to
 /// both kinds, and neither means the non-clone children only
 /// (`sched::ChildKind`) - the same reading `wait4` gives the same word, measured
-/// in `.workbuddy/probe_wclone.c`. `__WNOTHREAD` is still accepted and ignored,
+/// in `docs/notes/probes/probe_wclone.c`. `__WNOTHREAD` is still accepted and ignored,
 /// and it is the only one that is: this kernel has no second `wait` scan to
 /// exclude a sibling group's children from.
 ///
@@ -6824,7 +6822,7 @@ pub(super) fn handle_clock_getres(args: [usize; ARG_COUNT]) -> isize {
 /// the `struct rusage` is copied **before** the info record, so an unwritable
 /// `rusage` pointer is `EFAULT` with the record left as the caller wrote it,
 /// where `wait4` has by then already written `*status` (measured,
-/// `.workbuddy/probe_wait4_rusage.c` scenarios N and O, Linux 7.2.9).
+/// `docs/notes/probes/probe_wait4_rusage.c` scenarios N and O, Linux 7.2.9).
 pub(super) fn handle_waitid(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // `which`, `upid` and `options` are `int`s in Linux's signature
     // (`SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, ...)`), so the upper
@@ -6842,7 +6840,7 @@ pub(super) fn handle_waitid(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     // (or refuses) inside `kernel_waitid` and copies out afterwards, so the
     // child is already gone when an `EFAULT` comes back, and a refusal that
     // never reached a child still writes the record. Measured whole,
-    // `.workbuddy/probe_waitid_record.c`, Linux 7.2.9: P (a bad `rusage` still
+    // `docs/notes/probes/probe_waitid_record.c`, Linux 7.2.9: P (a bad `rusage` still
     // collects), Q (a bad record still fills the rusage and still collects),
     // T/U/V/AD (a refusal still gets the record written).
     let answer = waitid_collect(idtype, id, options);
@@ -6977,7 +6975,7 @@ fn waitid_collect(idtype: usize, id: isize, options: usize) -> WaitIdAnswer {
     // it into this door. Linux reads it here, not from the option word: a
     // blocking pidfd wait on a live process is `EAGAIN`, and the same call with
     // `WNOHANG` explicitly asked for is the zero record instead (measured,
-    // `.workbuddy/probe_pidfd5.c`: the `F_SETFL(O_NONBLOCK)` form answers the
+    // `docs/notes/probes/probe_pidfd5.c`: the `F_SETFL(O_NONBLOCK)` form answers the
     // same `EAGAIN` as the `pidfd_open(..., O_NONBLOCK)` one).
     let mut nonblock = false;
     let sel = match idtype {
@@ -7010,7 +7008,7 @@ fn waitid_collect(idtype: usize, id: isize, options: usize) -> WaitIdAnswer {
         // idtype are read first (`EINVAL`), a negative id is `EINVAL` before
         // any table lookup, and only then is the descriptor resolved - a
         // number that names nothing, or a file that is not a pidfd, is
-        // `EBADF` (`.workbuddy/probe_pidfd6.c`; a bad *record pointer* still
+        // `EBADF` (`docs/notes/probes/probe_pidfd6.c`; a bad *record pointer* still
         // outranks that, because the record is written after this function
         // returns and `handle_waitid` turns the failed write into `EFAULT`).
         P_PIDFD => {
@@ -7044,7 +7042,7 @@ fn waitid_collect(idtype: usize, id: isize, options: usize) -> WaitIdAnswer {
     // A wait is answered about a death only when `WEXITED` asked for one. A
     // dead child under `WSTOPPED`/`WCONTINUED` alone is `ECHILD`, not "nothing
     // yet" - both for a pid and for a pidfd (measured,
-    // `.workbuddy/probe_waitid_classes.c`).
+    // `docs/notes/probes/probe_waitid_classes.c`).
     let exited = options & WEXITED != 0;
     // The same narrowing `wait4` reads out of its word - one function, so the
     // two doors cannot disagree about which children a `__W*` bit admits.

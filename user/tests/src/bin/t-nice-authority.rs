@@ -4,7 +4,7 @@
 //! The call used to accept the whole range from anybody and write it
 //! (`docs/notes/` §6.93): a program running as one user could lower the nice of
 //! another user's task and the call answered `0`. Measured on the host
-//! (`build/scratch/niceperm/{y,g2,s2,w,x2}.c`, musl static, uid 1000, empty
+//! (the y.c/g2.c/s2.c/w.c/x2.c probes, musl static, uid 1000, empty
 //! `CapEff`), Linux separates the two refusals:
 //!
 //! * **`EPERM` is ownership** - a target that is not the caller's (another

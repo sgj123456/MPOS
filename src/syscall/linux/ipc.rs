@@ -11,7 +11,7 @@
 //! and the layer below owns what a queue or a segment *is*.
 //!
 //! The contract is Linux's, measured on a current host before any of it was
-//! written (Linux 7.2.11, `.workbuddy/probe_mqueue{,2}.c`; the evidence and the
+//! written (Linux 7.2.11, `docs/notes/probes/probe_mqueue.c, docs/notes/probes/probe_mqueue2.c`; the evidence and the
 //! decisions are `docs/notes/` §6.12). The measurements that shaped *this* file:
 //!
 //! * a name without its leading `/` is `EINVAL`, a second `/` is `EACCES` and a
@@ -444,7 +444,7 @@ pub fn handle_mq_timedreceive(args: [usize; ARG_COUNT], from_user: bool) -> isiz
 /// arrives here, so one that does is `EINVAL`. `SIGEV_NONE` is *not* the
 /// unregister call, whatever POSIX says: a registration of it holds the queue's
 /// slot exactly as a signal one does, and the next registration is `EBUSY` until
-/// a send clears it (measured twice over, `.workbuddy/probe_mqueue2.c`).
+/// a send clears it (measured twice over, `docs/notes/probes/probe_mqueue2.c`).
 pub fn handle_mq_notify(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     let (_file, mq) = match queue_file(args[0]) {
         Ok(pair) => pair,
@@ -538,7 +538,7 @@ pub fn handle_mq_getsetattr(args: [usize; ARG_COUNT], from_user: bool) -> isize 
 //
 // The objects are `mm::sysv_shm`'s; this is the validating face, the same split
 // the message queues above have. Every rule below was measured on a current host
-// first (`docs/notes/` §6.13, probes under `.workbuddy/`):
+// first (`docs/notes/` §6.13, probes under the  probe):
 //
 // * `shmget`'s mode is the low nine bits of `shmflg` and **no umask** is applied
 //   - a `0666` request under `umask 0777` stores `0666` (measured);
@@ -982,7 +982,7 @@ pub fn handle_shmctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
                     // null hears `EFAULT` and not `EPERM`, while `IPC_STAT`
                     // answers the permission question first. Two orders in one
                     // call, which is why each is pinned
-                    // (`.workbuddy/probe_ipc_order.c`, `docs/notes/` §6.14).
+                    // (`docs/notes/probes/probe_ipc_order.c`, `docs/notes/` §6.14).
                     if !buffer_ok(buf, SHM_DS_BYTES, false, from_user) {
                         return err::EFAULT;
                     }
@@ -1471,7 +1471,7 @@ pub fn handle_semctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 // no per-process record at death - the message family has no undo list - so
 // unlike its siblings there is no exit hook at all. Every rule below was
 // measured on a current host first (Linux 7.2.11,
-// `.workbuddy/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`; the record is
+// `docs/notes/probes/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`; the record is
 // `docs/notes/` §6.15):
 //
 // * the queue is FIFO and *selection* is the receive's rule: `type > 0` names
@@ -1530,7 +1530,7 @@ const MSGINFO_BYTES: usize = 32;
 /// refuses one that namespace does not cover with `EINVAL` (`make_kuid`'s
 /// validity check).
 ///
-/// Measured on a current host (`.workbuddy/probe_ipc_set_map.c`, run as root
+/// Measured on a current host (`docs/notes/probes/probe_ipc_set_map.c`, run as root
 /// inside a user namespace whose map is a single id): `uid=0`/`gid=0` is
 /// accepted, `uid=1`, `uid=9` and `uid=65534` are `EINVAL`, and the answer is
 /// the same from `msgctl`, `shmctl` and `semctl` - so **both** ids are asked,
@@ -1746,8 +1746,7 @@ pub fn handle_msgrcv(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // Linux's own gate, and it is the sign of the `size_t` rather than any
     // size cap: `do_msgrcv` opens with `if (msqid < 0 || (long) msgsz < 0)
     // return -EINVAL`, so `LONG_MAX` is accepted and `LONG_MAX + 1` is refused
-    // with the message still queued (measured, `.workbuddy/
-    // probe_msgrcv_bound2.c`). It also has to come first here: the destination
+    // with the message still queued (measured, the probe_msgrcv_bound2.c probe). It also has to come first here: the destination
     // range below is `8 + msgsz`, which wraps for a value whose sign bit is
     // set and would then validate almost nothing before writing a whole
     // message through it.
@@ -1839,7 +1838,7 @@ pub fn handle_msgctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             //
             // **The argument form is not settled by measurement.** Two probes on
             // the same host disagreed about whether a *slot* is accepted by the
-            // plain `MSG_STAT` at all - `.workbuddy/probe_stat_gen.c` had it
+            // plain `MSG_STAT` at all - `docs/notes/probes/probe_stat_gen.c` had it
             // `EINVAL` on a generation-nonzero queue while
             // `probe_stat_key.c` had the same call answer the full id - and
             // neither explains the other, so this keeps the reduction that

@@ -58,7 +58,7 @@
 //! the buffer was still all zeros - which a kernel that wrote *nothing* would
 //! also pass. The migrated claim seeds the whole record with `0xAA` first, so
 //! what it pins is the kernel's write. Measured on a host Linux
-//! (`.workbuddy/probe_times.c`): the whole 144 bytes come back zero.
+//! (`docs/notes/probes/probe_times.c`): the whole 144 bytes come back zero.
 
 use mpos_user_tests::{Report, Rusage, Timeval, host_run};
 use rustix::io::Errno;
@@ -292,7 +292,7 @@ fn main() {
 
     // --- getrusage(RUSAGE_THREAD): this thread's own CPU, not the group's ---
     //
-    // Measured on Linux 7.2.14 (`build/scratch/batch/b.c`): a spinner thread
+    // Measured on Linux 7.2.14 (the b.c probe): a spinner thread
     // moved `RUSAGE_SELF`'s `ru_utime` 0.033 s -> 0.046 s while `RUSAGE_THREAD`
     // in the joined-but-idle main thread stayed at 0.031 s. So `who == 1` is a
     // valid constant that Linux serves with the *task's* own CPU, and a kernel
@@ -444,7 +444,7 @@ fn main() {
 
         // --- /proc/<pid>/stat carries the same numbers through procfs ---
         //
-        // Measured on Linux 7.2.14 (`build/scratch/batch/s8.c`): field 14
+        // Measured on Linux 7.2.14 (the s8.c probe): field 14
         // tracked `RUSAGE_SELF` while a second thread spun (`66` USER_HZ ticks =
         // 0.667 s) and not the reading thread's own `RUSAGE_THREAD`
         // (0.030 s) - the process file carries the *group's* CPU. A kernel that

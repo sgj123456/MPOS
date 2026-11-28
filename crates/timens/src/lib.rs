@@ -221,7 +221,7 @@ impl TimeNs {
 /// Parse the offsets file into `into`, which starts as the values it already
 /// has, so the clocks a text does not name keep theirs.
 ///
-/// The grammar, all of it measured (§6.3, `.workbuddy/probe-timens{7,9,10}.c`):
+/// The grammar, all of it measured (§6.3, the probe-timens7.c/probe-timens9.c/probe-timens10.c probes):
 /// one line per clock, in **either order**; leading whitespace and any run of
 /// whitespace between the fields; a trailing newline that may be missing; text
 /// after the two numbers ignored; whole seconds that may be negative; and a

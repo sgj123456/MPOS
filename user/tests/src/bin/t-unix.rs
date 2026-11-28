@@ -267,7 +267,7 @@ fn main() {
         //
         // No filesystem holds the name, so the bytes *are* the address. Every
         // answer below was measured on the host first
-        // (`.workbuddy/probe_unix_abstract.c`), and it is the namespace
+        // (`docs/notes/probes/probe_unix_abstract.c`), and it is the namespace
         // `xwayland-satellite` binds as `@/tmp/.X11-unix/X0`.
         let abs_name = SocketAddrUnix::new_abstract_name(b"t-unix-abs").unwrap();
         let srv = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
@@ -432,7 +432,7 @@ fn main() {
     // Linux's `unix_mkname` takes `strnlen` and stops at the first NUL, so
     // whatever the caller left after the terminator is storage, not part of
     // the name. Measured on a current host first
-    // (`.workbuddy/probe_unix_path_tail.c`, Linux 7.2.11): `bind` succeeds,
+    // (`docs/notes/probes/probe_unix_path_tail.c`, Linux 7.2.11): `bind` succeeds,
     // `getsockname` echoes the prefix with the short length, the node on disk
     // is the prefix's, and a connection spelled with the same trailing bytes
     // reaches the listener. The 108-byte boundary is the other half of the
@@ -567,7 +567,7 @@ fn main() {
     // The accepted descriptor's own name is the listener's (above), but the
     // address `accept` writes back is the **peer's** - what a server uses to
     // tell one client from another. Measured on a current host first
-    // (`.workbuddy/probe_unix_accept3.c`, Linux 7.2.11): an unbound client
+    // (the probe_unix_accept3.c probe, Linux 7.2.11): an unbound client
     // produces `addrlen` 2 (the bare family), and a client that bound a path
     // produces that path with its own length.
     let accept_name = "/tmp/t-unix-acc-listen.sock";
@@ -656,7 +656,7 @@ fn main() {
     // NULL `addr` is "I do not want the name" and the call serves it, leaving
     // `addrlen` exactly as the caller left it; a NULL `addrlen` beside a real
     // `addr` is the caller breaking their own word - `EFAULT` (14). Measured
-    // on a current host first (`.workbuddy/probe_unix_accept4.c`, Linux
+    // on a current host first (the probe_unix_accept4.c probe, Linux
     // 7.2.11).
     let acc_c3 = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
     let c3_ok = connect_raw(acc_c3.as_raw_fd(), &acc_l_addr, acc_l_len) == 0;
@@ -709,7 +709,7 @@ fn main() {
     // sets a flag on the socket and reports success, so an unconnected
     // stream socket, a listener and a datagram socket all answer 0, and only
     // the `how` word is validated (`EINVAL` outside 0..=2). Measured on a
-    // current host first (`.workbuddy/probe_unix_shutdown.c`, Linux 7.2.11).
+    // current host first (the probe_unix_shutdown.c probe, Linux 7.2.11).
     let quiet = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
     r.check(
         "shutdown on an unconnected stream socket answers 0",
@@ -747,7 +747,7 @@ fn main() {
     // datagram socket has no accept queue at all and answers `EOPNOTSUPP`
     // (95), bound or not. A connected socket and an accepted end are `EINVAL`
     // too - they have an address and a channel, and neither is a listener.
-    // Measured on a current host first (`.workbuddy/probe_unix_listen{,2}.c`,
+    // Measured on a current host first (the probe_unix_listen.c/probe_unix_listen2.c probes,
     // Linux 7.2.11).
     let unbound_stream = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
     r.check(
@@ -811,8 +811,8 @@ fn main() {
     // answers the family and a NUL (three), and an **accepted** end inherits
     // the listener's address - which then refuses it a bind of its own with
     // `EINVAL`, the same refusal a listener gets. Measured on a current host
-    // first (`.workbuddy/probe_unix_unnamed.c`, `.workbuddy/probe_unix_names.c`,
-    // `.workbuddy/probe_unix_bind_after.c`, Linux 7.2.11).
+    // first (the probe_unix_unnamed.c probe, the probe_unix_names.c probe,
+    // the probe_unix_bind_after.c probe, Linux 7.2.11).
     let unnamed = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
     let mut u_echo = Storage {
         family: 0,
@@ -1054,7 +1054,7 @@ fn main() {
             // dialled, kept on the socket rather than read off the peer's
             // slot: Linux's `unix_peer` records it, so it survives the peer's
             // death and its node's `unlink` (measured -
-            // `.workbuddy/probe_unix_names2.c`). The raw form again, because
+            // the probe_unix_names2.c probe). The raw form again, because
             // the echoed `addrlen` is half the claim.
             match getpeername_raw(client) {
                 Some((fam, path, len)) => {
@@ -1201,7 +1201,7 @@ fn main() {
     // A connect to a bound-but-never-listened name is `ECONNREFUSED`, and that
     // is Linux's answer rather than this kernel's: unix(7)'s "implicit
     // rendezvous" is a shape no current kernel has (measured -
-    // `.workbuddy/probe_unix_unlistened{,2}.c`: `SO_ACCEPTCONN` 0 and `connect`
+    // the probe_unix_unlistened.c/probe_unix_unlistened2.c probes: `SO_ACCEPTCONN` 0 and `connect`
     // 111 for a stream socket and a sequenced-packet one, and the same name
     // connects the moment `listen` runs). The nonblocking spelling keeps the
     // claim from parking on a kernel that did model the rendezvous.

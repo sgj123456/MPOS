@@ -27,7 +27,7 @@
 //! `libc::CAP_LAST_CAP` and `libc::SIG*`, and the mmap'd page is
 //! `rustix::mm::mmap_anonymous`.
 //!
-//! **The probe (`.workbuddy/probe_posix.c`, `probe_seccomp_mode.c`)
+//! **The probe (`docs/notes/probes/probe_posix.c`, `probe_seccomp_mode.c`)
 //! measured four divergences, each one a gate or a service this kernel does
 //! not have.** The host's `getcpu` answers the core it really ran on (12 in
 //! the probe) where this single-core kernel pins 0; `personality(0x1000)`
@@ -86,7 +86,7 @@ fn rc(rc: libc::c_int) -> libc::c_int {
 
 /// The scheduler doors, raw: this target's `libc::sched_getscheduler`
 /// wrapper answers `ENOSYS` where the raw door succeeds (measured,
-/// `.workbuddy/diag.rs`), and the claims pin the kernel's answers.
+/// the diag.rs probe), and the claims pin the kernel's answers.
 fn sched_getscheduler(pid: libc::c_int) -> isize {
     sys2(libc::SYS_sched_getscheduler, pid as usize, 0)
 }
@@ -195,7 +195,7 @@ fn main() {
     r.check("the gids are root's", gids == [0, 0, 0]);
 
     // The write is one `uid_t`, and a `uid_t` is four bytes. Measured on a
-    // current host (`build/scratch/resid/k.c`, Linux 7.2.14): a canary word
+    // current host (the k.c probe, Linux 7.2.14): a canary word
     // placed immediately after each slot survives the call untouched, and a
     // four-byte slot at the very end of a page - the next page unmapped - is
     // written without complaint. This kernel used to store eight bytes per
@@ -288,7 +288,7 @@ fn main() {
     // itself again through the saved one - the word that never moved. The
     // dance itself, and everything that follows from it: the host's kernel
     // answers `EINVAL` for this exact shape (raw and glibc alike,
-    // `.workbuddy/probe_diag.c`) where this kernel lowers the effective id -
+    // `docs/notes/probes/probe_diag.c`) where this kernel lowers the effective id -
     // so on a host run the dance is named and not made, and the claims that
     // depend on being lowered are skipped with it.
     let lowered = rc(unsafe { libc::setresuid(u32::MAX, 1, u32::MAX) });
@@ -669,7 +669,7 @@ fn main() {
         sys3(libc::SYS_seccomp, 99, 0, 0) == -(libc::EINVAL as isize),
     );
     // The host refuses STRICT outright (`EFAULT`, flags or no flags - the
-    // container will not install it, `.workbuddy/probe_seccomp_mode.c`), so
+    // container will not install it, `docs/notes/probes/probe_seccomp_mode.c`), so
     // its stray-flags refusal is that same refusal rather than this kernel's
     // `EINVAL`; a host run accepts it.
     let strict_flags = sys3(libc::SYS_seccomp, 0, 1, 0);

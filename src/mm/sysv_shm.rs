@@ -34,7 +34,7 @@
 //! **The table is per IPC namespace**: one slot space each, keyed by the
 //! namespace number `sched::current_ipc_ns` answers (`None` for the machine's
 //! own), because the number a segment is known by restarts at 0 in a fresh
-//! namespace (measured, `.workbuddy/probe_ipcns.c`) and because `SHMALL` is a
+//! namespace (measured, `docs/notes/probes/probe_ipcns.c`) and because `SHMALL` is a
 //! per-namespace allowance. A number from one space never names an object of
 //! another; the reaper finds a segment by *identity* because a number is only
 //! unique inside one (`docs/notes/` §6.16).
@@ -348,7 +348,7 @@ impl Drop for Segment {
 /// One namespace's slot space.
 ///
 /// The number a segment is known by restarts at 0 in a fresh IPC namespace
-/// (measured, `.workbuddy/probe_ipcns.c`), which only a slot vector per space can
+/// (measured, `docs/notes/probes/probe_ipcns.c`), which only a slot vector per space can
 /// produce - so a space is what the table holds, keyed by the namespace. `pages`
 /// is the space's `SHMALL` allowance, per namespace because Linux's limit is.
 struct Space {

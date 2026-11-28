@@ -6,7 +6,7 @@
 //! - but until §6.137 nothing let a program list what it held, so a probe that
 //! wanted to know which numbers were live had to remember every call it made.
 //!
-//! Everything below was measured on a host Linux first (`build/scratch/ptimers/`,
+//! Everything below was measured on a host Linux first (the  probe,
 //! 7.2.14), because the shape is not the shape a man page describes:
 //!
 //! * mode `0444`, `st_size` **0**, and **no per-thread spelling** - the file is
@@ -412,7 +412,7 @@ fn main() {
     );
 
     // 12. A zombie *keeps* the file, empty; the reap takes it away. Measured on
-    //     the host (`build/scratch/ptimers/z.c`): a killed-but-unreaped child
+    //     the host (the z.c probe): a killed-but-unreaped child
     //     read `0 bytes` and the same number read `ENOENT` after `waitpid`,
     //     because Linux keeps the `signal_struct` until the task is collected
     //     and tears the timers down at exit.

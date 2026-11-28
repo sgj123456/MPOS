@@ -6,7 +6,7 @@
 //! named gap and must still answer `ENOSYS` - the last claim asks.
 //!
 //! Measured on Linux 7.2.11 before any of this was written
-//! (`build/scratch/mountapi/probe{2,3,4}.c`, under `unshare -Urm
+//! (the probe2.c/probe3.c/probe4.c probes, under `unshare -Urm
 //! --map-root-user`, because the calls want mount-namespace authority):
 //!
 //! - a descriptor is a name for a mount, not a file: `fstat` answers a

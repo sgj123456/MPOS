@@ -4,7 +4,7 @@
 //! The descriptor `io_uring_setup` answers is not a file: it is a *region of
 //! memory* the caller maps three ways, plus the kernel that reads and writes
 //! the same pages. Everything the ABI promises is in this layout, and the
-//! layout is Linux's, byte for byte - `build/scratch/iouring/probe4.c` measured
+//! layout is Linux's, byte for byte - the probe4.c probe measured
 //! it on Linux 7.2.11 (`io_uring_params` for `entries=8`: `sq_entries=8`,
 //! `cq_entries=16`, `features=0x3ffff`, `sq_off.array=320`, `cq_off.cqes=64`,
 //! `sq_off.head=0`, `cq_off.head=8`, and so on) - because the applications

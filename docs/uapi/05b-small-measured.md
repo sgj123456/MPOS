@@ -9,7 +9,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   2026-11-01** (`docs/uapi/` §5.1 item 172, `docs/notes/` §4.8). `getsockopt(2)` on an IP
   socket ended in `_ => 0`, so an unmodelled name answered zero - a claim that the socket had
   been told a value nobody stored. Measured on Linux 7.2.11 first
-  (`build/scratch/sockopt2/{o,g,m,l,t}.c`): the socket answers what it *is* (`SO_TYPE` 2/1,
+  (`o.c/g.c/m.c/l.c/t.c`): the socket answers what it *is* (`SO_TYPE` 2/1,
   `SO_DOMAIN` 2, `SO_PROTOCOL` 17/6, `SO_ACCEPTCONN` 0 until it listens, `SO_ERROR` 0), and
   an unmodelled name is refused by whether the socket's protocol stack has that level -
   `ENOPROTOOPT` when it does, `EOPNOTSUPP` when it does not; the `set` door is `ENOPROTOOPT`
@@ -22,7 +22,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **A socket's timeout bounds the wait, and every family keeps it.** **Landed 2026-11-01**
   (`docs/uapi/` §5.1 item 171, `docs/notes/` §4.7). `SO_RCVTIMEO`/`SO_SNDTIMEO` were stored,
   read back, and consulted by nothing: a `recv` on a socket with a 200 ms bound parked until
-  the peer spoke. Measured on Linux 7.2.11 first (`build/scratch/rcvt/{a,b}.c`): a 16-byte
+  the peer spoke. Measured on Linux 7.2.11 first (`a.c/b.c`): a 16-byte
   `struct timeval` whose `tv_usec` is rounded **up** to the next millisecond with carry
   (`{0,999999}` -> `{1,0}`) and refused as **`EDOM`** outside its unit; `{0,0}` is *no bound*;
   the bound ends an empty `recv`/`read`/`recvfrom`/`recvmsg` at 207-209 ms with `EAGAIN` and
@@ -40,7 +40,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   **Landed 2026-10-21** (`docs/uapi/` §5.1 item 96) - `fork`/`clone` started every process
   at `SIG_DFL`, which is why `clone3`'s `CLONE_CLEAR_SIGHAND` was refused `EOPNOTSUPP`;
   `exec` also wiped an ignored disposition and the pending set. Measured on Linux 7.2.11
-  first (`.workbuddy/probe_sig_inherit.c`, `.workbuddy/probe_altstack_fork.c`): a fork
+  first (`docs/notes/probes/probe_sig_inherit.c`, `docs/notes/probes/probe_altstack_fork.c`): a fork
   child carries the handler, `SIG_IGN`, blocked mask and alternate stack; after an exec a
   caught handler is `SIG_DFL`, `SIG_IGN` stays, the mask and a pending blocked signal
   cross, and the old alternate stack is gone; `clone3` hands the handler down and the
@@ -55,10 +55,10 @@ Section numbers are unchanged from the original `UAPI.md`.
   `udev-settle`: `udevadm settle` polls a connected `SOCK_SEQPACKET` control socket,
   udevd closes, and Linux answers `POLLIN|POLLHUP` at once where this kernel's client slept
   out the 120-second default at `* Waiting for uevents to be processed ...`. Measured on
-  Linux 7.2.11 first (`.workbuddy/probe_unix_close.c`, `probe_seq_send_close.c`):
+  Linux 7.2.11 first (`docs/notes/probes/probe_unix_close.c`, `probe_seq_send_close.c`):
   `socketpair` and named ends, stream and seqpacket alike, answer poll `0x011`, epoll
   `0x11`, `recv` 0 and a seqpacket `send` `EPIPE`; a datagram's dead peer is the contrast -
-  `POLLOUT` alone, `recv` `EAGAIN`, `send` `ECONNREFUSED` (`.workbuddy/probe_dgram_close.c`).
+  `POLLOUT` alone, `recv` `EAGAIN`, `send` `ECONNREFUSED` (`probe_dgram_close.c`).
   Pins: **`t-unix-close`, 19 claims**, wakes 99/97 ms against a 100 ms child and a 5 s
   patience; the counterfactual (gone-peer predicate removed) is 7 of 19 red, wakes at
   4997/5000 ms. Gate: x86_64 stage 1 1073/0, stage 2 `pass=196 fail=0`, `mpos-kunit` 32/0;
@@ -70,7 +70,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   **Landed 2026-10-21** (`docs/uapi/` §5.1 item 97). The sender's half of item 95: a
   seqpacket `send` to a dead peer was `ENOTCONN`, a stream's write raised nothing, and no
   broken channel generated `SIGPIPE` at all. Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_sigpipe{,2,3,4}.c`): a pipe, a `SOCK_STREAM` pair and a listener's
+  (`docs/notes/probes/probe_sigpipe.c, docs/notes/probes/probe_sigpipe2.c, docs/notes/probes/probe_sigpipe3.c, docs/notes/probes/probe_sigpipe4.c`): a pipe, a `SOCK_STREAM` pair and a listener's
   send answer `EPIPE` **and run the handler before the call returns** (`si_code`
   `SI_USER`); a seqpacket pair answers `EPIPE` **silently** and remembers; a connected
   datagram answers `ECONNREFUSED` **once** and forgets, then `ENOTCONN`; an unconnected
@@ -87,7 +87,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   left in the AF_UNIX family: a listener's accepted pair used to be a `DuplexEnd` byte
   channel, so a type named "message boundaries over a stream" carried a byte stream for
   exactly the connections reached by a name. Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_unix_seqpacket{,2,3}.c`): 3 then 5 bytes read back as 3 then 5, a 4+4+2
+  (`probe_unix_seqpacket.c/probe_unix_seqpacket2.c/probe_unix_seqpacket3.c`): 3 then 5 bytes read back as 3 then 5, a 4+4+2
   `sendmsg` chain is one message of 10, a short read discards the rest, `MSG_TRUNC` returns
   the message's own length while `MSG_PEEK` leaves it, a zero-length send is a message while
   `read(fd, buf, 0)` is a no-op, and `SCM_RIGHTS` rides the message. Pins:
@@ -106,14 +106,14 @@ Section numbers are unchanged from the original `UAPI.md`.
   `recvmsg` popped the front answer whatever `MSG_PEEK` said and returned the copy whatever
   `MSG_TRUNC` said, the uevent socket's `recvmsg` did the same, and every `AF_PACKET` door
   refused `MSG_PEEK` with `EOPNOTSUPP`. Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_netlink_peek.c`, `.workbuddy/probe_packet_peek.c`): a peek answers and
+  (`docs/notes/probes/probe_netlink_peek.c`, `docs/notes/probes/probe_packet_peek.c`): a peek answers and
   leaves the front, a short receive answers 8 and consumes, and `MSG_TRUNC` returns the
   answer's **own** length (3020 through 8 bytes) with `msg_flags` reporting the cut unasked;
   for `AF_PACKET`, 8 bytes of a 16-byte frame answers 16 under the flag and 8 without it.
   Pins: `t-netlink` 14 new claims, `t-uevent` 5, `t-dhcp` 4 (external group), and one
   `mpos-link` unit test. Gate: x86_64 `pass=192 fail=0`, aarch64 `pass=191 fail=0`,
   `mpos-kunit` 32/0 on both. Named: the **vsock** family, measured and not served -
-  `.workbuddy/probe_vsock_recv.c`: serves a peek (10 of 10, still queued) and **ignores**
+  `probe_vsock_recv.c`: serves a peek (10 of 10, still queued) and **ignores**
   `MSG_TRUNC` (4 of 10 answers 4 and consumes), uses the **whole** iovec chain (4+4+2 answers
   10), answers 0 for a zero-length room, and leaves a short room's remainder queued. The
   sweep's machine has no vsock peer to pin a peek against; the chain and zero-length room are
@@ -125,7 +125,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   just bound - only `recvmsg(2)` served the family, because `handle_recvfrom` had branches for
   the route family, packet, unix, channel and vsock sockets and then fell through to the IP
   registry (which answers `EBADF` for a kobject handle), while `handle_recvmsg` alone asked
-  `crate::uevent::exists`. Measured on Linux 7.2.11 first (`build/scratch/uevdoor/`): all
+  `crate::uevent::exists`. Measured on Linux 7.2.11 first (``): all
   three doors answer the announcement (156 bytes each), an empty queue is `EAGAIN` on each
   when the caller asked not to wait, and a blocking door is woken by an event 300 ms later.
   Served now: `recvfrom_netlink` - the same queue, the same `sockaddr_nl` source (kernel:
@@ -138,7 +138,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **AF_UNIX's receive doors look without taking, and a datagram's `MSG_TRUNC` is its own
   length.** **Landed 2026-10-20** (`docs/uapi/` §5.1 item 76) - the AF_UNIX half of the
   `MSG_PEEK` bullet below. Both flags used to be refused `EOPNOTSUPP` on every unix door.
-  Measured on Linux 7.2.x first (`.workbuddy/probe_unix_peek{,2,3,4,5,6,7}.c`): a stream peek
+  Measured on Linux 7.2.x first (`probe_unix_peek.c/probe_unix_peek2.c/probe_unix_peek3.c/probe_unix_peek4.c/probe_unix_peek5.c/probe_unix_peek6.c/probe_unix_peek7.c`): a stream peek
   copies without taking and is repeatable; a stream's `MSG_TRUNC` changes nothing; a datagram
   peek leaves the front message and reports its own length under `MSG_TRUNC`, while a
   zero-length non-peek receive consumes; `recvmsg` sets `MSG_TRUNC` in `msg_flags` unasked;
@@ -154,7 +154,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   storage.** **Landed 2026-10-22** (`docs/uapi/` §5.1 item 82) - the last divergence §4.1.1
   carried, and an error rather than a gap: `bind`/`connect`/`sendto` answered `EINVAL` for
   an address Linux serves. Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_unix_path_tail.c`): `bind` with `"abc"` + NUL + `"XYZ"` succeeds and
+  (`docs/notes/probes/probe_unix_path_tail.c`): `bind` with `"abc"` + NUL + `"XYZ"` succeeds and
   `getsockname` answers `family + "abc" + NUL` (six bytes); a 108-byte field with no NUL is
   taken whole and reported as **111** bytes; a `connect` with the trailing bytes reaches that
   listener and `"abc"` alone does not. Pin: **`t-unix`**, 74 → 80 claims. Gate: x86_64
@@ -164,7 +164,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **A socket's address is three answers, and `getpeername` is the connect's record.**
   **Landed 2026-10-22** (`docs/uapi/` §5.1 item 83). Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_unix_unnamed.c`, `probe_unix_names{,2}.c`,
+  (`probe_unix_unnamed.c`, `probe_unix_names{,2}.c`,
   `probe_unix_accepted_name.c`, `probe_unix_bind_after.c`, `probe_unix_from.c`,
   `probe_unix_noname_bytes.c`): an unbound socket (and a `socketpair` end) answers the bare
   family, two bytes, while binding the empty path answers three; `getpeername` is `ENOTCONN`
@@ -178,7 +178,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **A second `connect` moves a datagram's peer, and the name is resolved before it is
   refused.** **Landed 2026-10-22** (`docs/uapi/` §5.1 item 84). Measured on Linux 7.2.11
-  first (`.workbuddy/probe_unix_reconnect{,2,3,4,5}.c`, `probe_unix_dgram_connect.c`,
+  first (`probe_unix_reconnect.c/probe_unix_reconnect2.c/probe_unix_reconnect3.c/probe_unix_reconnect4.c/probe_unix_reconnect5.c`, `probe_unix_dgram_connect.c`,
   `probe_unix_selfconnect.c`, `probe_unix_connect_order{,2}.c`): a datagram's second connect
   moves the peer, and a refused reconnect (dead name, wrong-type name, family-only address)
   leaves the previous one; a stream/seqpacket second connect is `EISCONN` (106) but only
@@ -191,7 +191,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **`listen` is the named call, and a connected socket is not a listener.** **Landed
   2026-10-22** (`docs/uapi/` §5.1 item 85). Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_unix_listen{,2}.c`): an unbound `SOCK_STREAM`/`SOCK_SEQPACKET` is
+  (`probe_unix_listen.c/probe_unix_listen2.c`): an unbound `SOCK_STREAM`/`SOCK_SEQPACKET` is
   `EINVAL` (22); a bound or abstract-bound one is 0, as is a second `listen`; a connected or
   accepted end is `EINVAL`; a datagram socket is `EOPNOTSUPP` (95). Pin: **`t-unix`** 91 →
   96. Gate: x86_64 `pass=193 fail=0`, aarch64 `pass=192 fail=0`, `mpos-kunit` 32/0.
@@ -199,7 +199,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **`shutdown` is a flag on the socket, not a handshake with a peer.** **Landed 2026-10-22**
   (`docs/uapi/` §5.1 item 86). Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_unix_shutdown.c`): an unconnected `SOCK_STREAM`, a listener, an
+  (`probe_unix_shutdown.c`): an unconnected `SOCK_STREAM`, a listener, an
   unconnected datagram and a connected socket of every type answer 0 for all three
   directions; only `how` outside `0..=2` is `EINVAL` (22). Pin: **`t-unix`** 96 → 99. Gate:
   x86_64 `pass=193 fail=0`, aarch64 `pass=192 fail=0`, `mpos-kunit` 32/0. Counterfactual:
@@ -207,14 +207,14 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **The "implicit rendezvous" was never Linux's shape.** **Corrected 2026-10-22**
   (`docs/uapi/` §5.1 item 87). Measured on Linux 7.2.11
-  (`.workbuddy/probe_unix_unlistened{,2}.c`): `SO_ACCEPTCONN` is 0, `connect` is
+  (`probe_unix_unlistened.c/probe_unix_unlistened2.c`): `SO_ACCEPTCONN` is 0, `connect` is
   `ECONNREFUSED` (111) until `listen`, a seqpacket answers the same, and a bound datagram
   connects without `listen`. Both machines already agreed; the record and two test claims
   were the only thing wrong.
 
 - **`accept`'s `addr` is the connector's name, and its two pointers are asked separately.**
   **Landed 2026-10-22** (`docs/uapi/` §5.1 item 88). Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_unix_accept3.c`, `probe_unix_accept{,2,4,5}.c`): an unbound client
+  (`probe_unix_accept3.c`, `probe_unix_accept{,2,4,5}.c`): an unbound client
   reports `addrlen` **2**; a bound one reports its path; a 4-byte room still reports the
   needed length; a NULL `addr` is served with `addrlen` untouched; a NULL `addrlen` beside a
   real `addr` is `EFAULT` (14). Pin: **`t-unix`** 99 → 106. Gate: x86_64 `pass=193 fail=0`,
@@ -225,7 +225,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   **Landed 2026-10-20** (`docs/uapi/` §5.1 item 72). The §5.3 bullet it replaced said the flag
   was refused `EOPNOTSUPP`; smoltcp's `tcp::peek`/`udp::peek` already existed, and what was
   missing was reading the flag word. Measured on Linux 7.2.x first
-  (`.workbuddy/probe_msg_peek{,2,3,4}.c`): a UDP peek does not consume, a short one leaves the
+  (`probe_msg_peek.c/probe_msg_peek2.c/probe_msg_peek3.c/probe_msg_peek4.c`): a UDP peek does not consume, a short one leaves the
   datagram whole, `MSG_TRUNC` answers its own length, a zero-length peek answers 0 without
   taking; a non-peek zero-length datagram receive consumes, and a short one copies the prefix
   and drops the rest (where this kernel answered `EMSGSIZE`); a stream's `MSG_TRUNC` answers
@@ -244,7 +244,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   **Landed 2026-10-20** (`docs/uapi/` §5.1 item 73) - the item the `MSG_PEEK` bullet above left
   named. The message door had read the *first non-empty iovec* and nothing else: a `4+4+2`
   chain got four bytes of a ten-byte message, and a zero-length data room was `EINVAL` for
-  every family. Measured on Linux 7.2.x first (`.workbuddy/probe_recvmsg_iov.c`): a datagram
+  every family. Measured on Linux 7.2.x first (`docs/notes/probes/probe_recvmsg_iov.c`): a datagram
   fills the chain in order (`12` into `5+5+5` answers 12; `12` into `4+4+2` answers 10, copies
   the prefix and sets `MSG_TRUNC` in `msg_flags` unasked; with the flag asked for, the return
   is the datagram's own length while the copy stays 10), a zero-length chain and an empty
@@ -265,7 +265,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   `unshare(CLONE_NEWUSER|CLONE_NEWNET)` hands the whole set inside a user namespace of its own,
   and a network namespace it owns is one `ns_capable(CAP_NET_RAW)` answers for (item 43's rule
   from the other side); `lo` up, ICMP echo replies to itself (type 0, so one send is one
-  packet). Every answer is the datagram's (`.workbuddy/probe_raw_recvmsg.c`, Linux 7.2.11): a
+  packet). Every answer is the datagram's (`docs/notes/probes/probe_raw_recvmsg.c`, Linux 7.2.11): a
   zero-length room answers 0 with `MSG_TRUNC` and **consumes**, no iovec answers 0 and
   consumes, a 4-byte segment of a 36-byte packet answers 4 with `MSG_TRUNC` **unasked** and 36
   when the flag is asked, `MSG_PEEK` copies without taking, a chain 4+`PROT_NONE` is `EFAULT`
@@ -292,7 +292,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   (`docs/uapi/` §5.1 item 69) — §7.6a's follow-on: the ECAM window reached 4 KiB per function
   and every reader still stopped at 256. Linux sizes the file from the **device**, not the
   mechanism the firmware named. Measured on Linux 7.2.11 first
-  (`.workbuddy/probe_pci_ext.c`): `/sys/.../config` is 4096 for PCIe functions and host
+  (`docs/notes/probes/probe_pci_ext.c`): `/sys/.../config` is 4096 for PCIe functions and host
   bridges and 256 for an IOMMU, an SMBus controller and an LPC bridge; as root a 4096-byte
   file answers at 0x100, 0xfff and 0xff8 (8 bytes of 16), with 0x1000 EOF, while a 256-byte
   file is EOF at 0x100. Linux's `pci_cfg_space_size` is the rule: only a PCIe function, a
@@ -306,7 +306,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **A framebuffer is its description's object, and it has no properties.** **Landed
   2026-10-19** (`docs/uapi/` §5.1 item 68) — the entry §7.4 carried as "a framebuffer
   object's own properties" was two facts, and the empty list it asked for was the wrong
-  half of both. Measured on a current host first (`.workbuddy/probe_drm_fb_owner.c`,
+  half of both. Measured on a current host first (`docs/notes/probes/probe_drm_fb_owner.c`,
   `probe_fb_props.c`, Linux 7.2.11): `GETRESOURCES`'s `count_fbs`/`fb_id_ptr` are the
   **open file description's** — a child that made fb 464 read 1, its own, while the
   parent on a second description read 0; after the parent made 465 its own list read 1
@@ -327,7 +327,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   2026-10-19** (`docs/uapi/` §5.1 item 65) — item 64's own residual, and the entry it replaces is
   the paragraph at the end of item 64's below, which said `children` was the *task's* list on
   Linux and the process's here. Both halves of one link were wrong, and one probe settled both
-  (`.workbuddy/probe_children_owner.c`, Linux 7.2.11, a leader forking a child beside a thread
+  (`docs/notes/probes/probe_children_owner.c`, Linux 7.2.11, a leader forking a child beside a thread
   forking another, three identical runs):
 
   * **the file is the `task/` set's alone.** `/proc/<pid>/children` and `/proc/<tid>/children`
@@ -360,10 +360,10 @@ Section numbers are unchanged from the original `UAPI.md`.
   (`docs/uapi/` §5.1 item 66) — item 65's own residual, and the correction of the sentence above
   that said "this kernel's clone stores the creating task": `spawn_thread` gave a thread **no
   link** (`parent: None`), so `getppid`, `status`'s `PPid` and `stat`'s field 4 read `0`. Measured
-  on a current host (`.workbuddy/probe_children_owner.c`, Linux 7.2.11): the leader `87096`, whose
+  on a current host (`docs/notes/probes/probe_children_owner.c`, Linux 7.2.11): the leader `87096`, whose
   own parent was `87094`, started the worker `87099`, and the worker read `87094` through all
   three doors. The three behaviours that move with the link were measured in the same session,
-  and the leader-exit mirror in a second probe (`.workbuddy/probe_leader_exit.c`):
+  and the leader-exit mirror in a second probe (`docs/notes/probes/probe_leader_exit.c`):
 
   * **a thread's death notifies nobody** — a `fork` child's death queues `SIGCHLD` with the signal
     blocked, a thread's queues none;
@@ -389,7 +389,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   group's **last** thread leaving, so a non-leader's `exit_group(2)` is the process's death — the
   parent reaps the **leader**, with the dying thread's code — and a leader that leaves first is a
   zombie (`Z`, `WNOHANG` 0, not `ECHILD`) until its group ends. Measured on a current host first
-  (`.workbuddy/probe_exit_group_thread.c`, Linux 7.2.11, five scenarios): a worker's
+  (`docs/notes/probes/probe_exit_group_thread.c`, Linux 7.2.11, five scenarios): a worker's
   `exit_group(7)` reaps the leader with 7 (A); the leader's own `exit_group(3)` with a worker
   alive reaps it with 3 (B); a leader that `pthread_exit`s first is reaped only when the group
   dies, with the *last thread's* code (7 under `exit_group`, 5 under plain `exit`) (C, C2); a
@@ -409,7 +409,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   one, and named what the fix turned on (`process_dir` for a non-leader tid, the number a reader
   names such a task by, the `NSpid`-shaped fields). It also named the question worth measuring
   *first* — which of the two names a **program** uses — and that is measured now
-  (`.workbuddy/probe_tid_dir.c`, Linux 7.2.11): under `strace`, `ps -eLf` walks the group (306
+  (`docs/notes/probes/probe_tid_dir.c`, Linux 7.2.11): under `strace`, `ps -eLf` walks the group (306
   opens of the *relative* name `task`, beside not one absolute `/proc/<pid>/task/<tid>` path)
   while `gdb -p <tid>` opens **`/proc/<tid>/status`** outright. Both spellings have a program
   behind them, and the tid's own is a debugger's.
@@ -455,7 +455,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   reader counts as a reader, so the arriving writer releases it), `O_RDWR` is its own peer and does
   not park, `O_RDONLY|O_NONBLOCK` returns at once, `O_WRONLY|O_NONBLOCK` with no reader is
   **`ENXIO`**, the buffer is **discarded** when both counts reach zero, and an opened description
-  reports `S_IFIFO` (and `ESPIPE`s a seek). The whole measured contract (`.workbuddy/probe_fifo.c`,
+  reports `S_IFIFO` (and `ESPIPE`s a seek). The whole measured contract (`docs/notes/probes/probe_fifo.c`,
   Linux 7.2.9) is §5.1 item 26's, and `t-fifo` (42 claims) is its pin.
 
   **The one residual this entry used to carry is closed (2026-10-17, `docs/uapi/` §5.1 item 28).** It
@@ -465,7 +465,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   first read the problem: the *wait* is what had to change, and Linux's own order is the answer —
   the park ends for a fatal signal like it does for a catchable one, the `open` runs the give-back it
   already had, and the death happens at the syscall gate, exactly where `fifo_open`'s `err_rd:` runs
-  on `ERESTARTSYS`. Measured on a current host first (`.workbuddy/probe_fifo_park.c`, Linux 7.2.9): a
+  on `ERESTARTSYS`. Measured on a current host first (`docs/notes/probes/probe_fifo_park.c`, Linux 7.2.9): a
   parked reader killed inside the park leaves `open(O_WRONLY|O_NONBLOCK)` at **`ENXIO`**, a parked
   writer's death leaves a reader reading **`0`**, and `t-fifo`'s killed-opener section pins both on
   both machines — so the rendezvous claims no longer need to release their openers to stay honest,
@@ -479,7 +479,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   the meantime (`set_current_identity` runs `Credentials::on_identity_change`, the measured
   `cap_emulate_setxuid` rule `t-caps` pins), so the gate is asked now — of the caller's **effective
   set**, and of exactly one kind of node. Measured whole on a current host first
-  (`.workbuddy/probe_mknod_cap.c`, Linux 7.2.9, an unprivileged caller, one scenario per answer):
+  (`docs/notes/probes/probe_mknod_cap.c`, Linux 7.2.9, an unprivileged caller, one scenario per answer):
   `S_IFCHR` and `S_IFBLK` are **`EPERM`**; `S_IFREG`, `S_IFIFO` and `S_IFSOCK` are **served** to a
   caller holding not one capability; the character node whose `dev` is **`0`** is served too — that is
   how overlayfs spells a *whiteout*, and the exception is the character type's alone, since a *block*
@@ -493,7 +493,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   Linux's `vfs_mknod` asks `capable(CAP_MKNOD)`, and `capable` is the **initial** user namespace —
   so a caller that has entered a user namespace, is uid 0 in it and reads the whole set back *still*
   cannot make a device node on a filesystem the parent namespace owns (measured:
-  `.workbuddy/probe_mknod_userns.sh`, Linux 7.2.9 — `touch` in the same directory answers `0` while
+  `probe_mknod_userns.sh`, Linux 7.2.9 — `touch` in the same directory answers `0` while
   `mknod c 1 3` answers `EPERM`, and the `dev 0` whiteout is served there as it is outside). The
   entry this replaces said this kernel's checks ask the caller's own namespace, so that caller was
   served here, and named the gap as the capability model's. It is closed for the four call sites
@@ -521,7 +521,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   did there (opened, read end-of-file, swallowed writes) was `/dev/null`'s own answer
   coming back for a device that was not there.
 
-  **Measured whole before it was written** (`.workbuddy/probe_mknod_rdev.c`, Linux
+  **Measured whole before it was written** (`docs/notes/probes/probe_mknod_rdev.c`, Linux
   7.2.11, a tmpfs and an ext4 agreeing on every row): `makedev(136, 300)` reports
   `st_rdev` `0x0010882c` and decodes back to `136:300`; a block node's
   `makedev(254, 70000)` reports `0x1110fe70`; `4095:1048575` - the whole field -
@@ -545,7 +545,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **A descriptor's second name now denotes the file behind it — and what that leaves.** **Landed
   2026-10-16** (`docs/uapi/` §5.1 item 24). The entry this replaces said a pipe "cannot be named by
   its own descriptor's procfs link here", and read the answer as `ENOENT` from the code; the
-  measurement (`.workbuddy/probe_fdlink.c`, Linux 7.2.9, through `syscall(2)`) says the call
+  measurement (`docs/notes/probes/probe_fdlink.c`, Linux 7.2.9, through `syscall(2)`) says the call
   answered **`EINVAL`**, and that the door was acting on the link rather than on the file the name
   denotes. It was never only about a pipe: *every* following door acted on the link, so `stat` of
   `/proc/self/fd/N` returned a success carrying the *link's* metadata where Linux returns the
@@ -590,7 +590,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   `size: 0`, and the *observable* was the kind's default in both fields — `lstat` answered
   `S_IFLNK | 0777` and size `0`, because `reported_mode` reads a filesystem that keeps no modes as
   its kind's default, so the `0` was never what a caller saw (the counterfactual run reads back
-  `got Some(1ff)`). Measured whole on a current host first (`.workbuddy/probe_proclink_mode.c`,
+  `got Some(1ff)`). Measured whole on a current host first (`docs/notes/probes/probe_proclink_mode.c`,
   Linux 7.2.9, `lstat` through `syscall(2)`): the link's mode is the *direction* its descriptor was
   opened in, as two bits — `0500` read-only, `0300` write-only, `0700` both, and `0` for a
   descriptor with neither (`O_PATH`) — its `st_size` is **64** whatever the target's text is
@@ -610,7 +610,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **Every other procfs/sysfs node reports its own word. Landed 2026-10-17** (`docs/uapi/` §5.1
   item 37) — the entry (d) above used to name this as its remaining half. Measured whole on a
-  current host first (`.workbuddy/probe_proc_node_modes.c`, Linux 7.2.9, `lstat` through
+  current host first (`docs/notes/probes/probe_proc_node_modes.c`, Linux 7.2.9, `lstat` through
   `syscall(2)`, over every path this kernel's two trees build): a proc directory is `0555`
   (`/proc` itself, `/proc/sys/...`, every `/proc/<pid>`, `/proc/<pid>/task`,
   `/proc/bus/pci/<bus>`); a generated file nothing can write is `0444` (`/proc/version`,
@@ -674,7 +674,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   Linux canonicalises it, because this kernel's cwd was the path *string* `chdir` stored; the fix
   makes `adopt_cwd` - the one writer of the cwd - store the name `MountTable::path_of` finds for
   the directory instead of the argument, with the caller's spelling kept as the fallback for a node
-  the tree cannot name. Measured whole on a current host first (`.workbuddy/probe_getcwd.c`, Linux
+  the tree cannot name. Measured whole on a current host first (`docs/notes/probes/probe_getcwd.c`, Linux
   7.2.9): a symlink at the end and in the middle of the argument answers the target, a descriptor's
   `/proc/self/fd/N` name and a `fchdir` through a symlinked descriptor answer the canonical path,
   and a `..` taken after a link that crosses to another parent climbs from the *target's* parent.
@@ -691,7 +691,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   clears it. **The other half landed 2026-10-18** (`docs/uapi/` §5.1 item 49): what the open was
   *asked* for comes back too, because Linux reports `filp->f_flags` and `F_SETFL` only rewrites the
   `SETFL_MASK` member of it. Measured on a current host through `syscall(2)`
-  (`.workbuddy/probe_getfl.c`, Linux 7.2.11): `open(O_RDONLY)` reports `0x8000` and
+  (`docs/notes/probes/probe_getfl.c`, Linux 7.2.11): `open(O_RDONLY)` reports `0x8000` and
   `open(O_WRONLY)` `0x8001`, where `0x8000` is `O_LARGEFILE` - the kernel *adds* that bit to every
   path open, machine-dependently (`0o100000` on x86_64, `0o20000` on arm64, where this repository's
   own uapi table deliberately defines neither) - and beside it every flag the caller named:
@@ -726,7 +726,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   `__WALL` both, and neither is the non-clone kind alone. This kernel accepted the
   bit and reported every child, so the two doors disagreed with Linux about which
   children the caller has — measured whole on a current host first
-  (`.workbuddy/probe_wclone.c` and `probe_wclone_block.c`, Linux 7.2.9):
+  (`docs/notes/probes/probe_wclone.c` and `probe_wclone_block.c`, Linux 7.2.9):
 
   * **a "clone" child is not a child a plain wait has**: `clone(0)` child exited,
     `wait4(-1, WNOHANG)` is `ECHILD` (**not** `WNOHANG`'s 0) — and so is
@@ -750,7 +750,7 @@ Section numbers are unchanged from the original `UAPI.md`.
     the parent, so a `clone(SIGTERM)` child's death puts a `SIGTERM` —
     **not** a `SIGCHLD` — with `si_code` `CLD_EXITED` (1), the child's pid and real
     uid and the exit code in the parent's queue. Measured one scenario per
-    disposition on a current host first (`.workbuddy/probe_exitsig.c`, Linux
+    disposition on a current host first (`docs/notes/probes/probe_exitsig.c`, Linux
     7.2.11): a `clone(0)` child delivers **nothing** whatever the mask; the byte
     is the signal, not a flag; and the predicate has two named halves — `SIG_IGN`
     **drops** a non-`SIGCHLD` byte even when blocked, the one place "a blocked
@@ -761,7 +761,7 @@ Section numbers are unchanged from the original `UAPI.md`.
     **kills** the parent. `SIGCONT` is *not* in that set, which a second probe
     settles the only way it can be seen — its default is *resume*, so a
     `clone(SIGCONT)` child's death resumes a **stopped** parent
-    (`.workbuddy/probe_exitsig_cont.c`), and the record is delivered. Served by
+    (`docs/notes/probes/probe_exitsig_cont.c`), and the record is delivered. Served by
     `sched::notify_parent_of_death`, pinned by `t-clone-exit`.
     `__WNOTHREAD` also stays accepted-and-ignored (there is no second scan for it
     to exclude a sibling group from). The record's own byte as a *report* — the
@@ -786,7 +786,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **`signalfd(2)` and `SIGCHLD`: the three divergences are served, and what the
   record still leaves.** **Landed 2026-10-17** (`docs/uapi/` §5.1 item 29), after
   the whole contract was re-measured on a current host with
-  `.workbuddy/probe_signalfd_chld.c` (Linux 7.2.9) — a scenario per disposition,
+  `docs/notes/probes/probe_signalfd_chld.c` (Linux 7.2.9) — a scenario per disposition,
   each in its own forked child, because the first draft of that probe measured
   its own leftovers. The entry this replaces named three divergences; all three
   are gone, and the measurement is what replaced them:
@@ -833,7 +833,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **A death by a core-dumping signal is `CLD_DUMPED` with `WCOREDUMP` — when the
   child was dumpable.** **Landed 2026-10-17** (`docs/uapi/` §5.1 item 32). The
   third residual of the `SIGCHLD` entry above, closed. Two probes, because the
-  rule has two halves. `.workbuddy/probe_coredump_signals.c` (Linux 7.2.9,
+  rule has two halves. `docs/notes/probes/probe_coredump_signals.c` (Linux 7.2.9,
   `RLIMIT_CORE` 0) walks every fatal signal and reads back both the `wait4`
   status word and `waitid`'s `si_code`: exactly **`SIGQUIT`, `SIGILL`, `SIGTRAP`,
   `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGSEGV`, `SIGXCPU`, `SIGXFSZ`, `SIGSYS`** dump
@@ -841,7 +841,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   and the bit ignores `RLIMIT_CORE`, which is what made the "mpos writes no core
   files" reason this kernel's comment gave the *wrong* reason: a `SIGSEGV` child
   reports the bit with the limit at 0 and read back as 0. The second probe,
-  `.workbuddy/probe_wcore_dumpable.c`, then split *signal* from *dump attempted*:
+  `docs/notes/probes/probe_wcore_dumpable.c`, then split *signal* from *dump attempted*:
   under `PR_SET_DUMPABLE 0` — which makes `do_coredump()` bail at its first check,
   where this host's **pipe** `core_pattern` defeats `RLIMIT_CORE` — the *same*
   `SIGSEGV` death is `CLD_KILLED`/bit-clear, while `dumpable` 1 sets it, and the
@@ -878,7 +878,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   The condition now asks **both** of `enqueue`'s questions: the packet count and the payload window
   (`udp_room_for`), whose one blind spot — the ring's wraparound — clears as the buffer drains and
   costs one more turn of a loop bounded by the four packet slots. **Measured whole on a current host
-  first** (`.workbuddy/probe-udpblock*.c`, Linux 7.2.9): with `SO_SNDBUF` at its floor and an on-link
+  first** (`probe-udpblock*.c`, Linux 7.2.9): with `SO_SNDBUF` at its floor and an on-link
   neighbour that never answers ARP holding the charge, three 1400-byte datagrams go in, the fourth
   *blocking* send sleeps **3072-3098 ms** until the neighbour gives up and then returns the datagram,
   and the non-blocking send at the same point is `EAGAIN` at once; a signal inside the park answers
@@ -903,7 +903,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   names. Landed 2026-10-18** (`docs/uapi/` §5.1 item 58). What stood here was
   "`SO_SNDBUF`/`SO_RCVBUF` are record-only": this kernel stored the caller's figure
   unchanged, read it back unchanged, and let the ring behind it answer for capacity.
-  Measured whole on a current host first (`.workbuddy/probe_sockbuf.c`, Linux 7.2.11,
+  Measured whole on a current host first (`docs/notes/probes/probe_sockbuf.c`, Linux 7.2.11,
   `net.core.wmem_max` and `rmem_max` both 4194304, their `*_default` both 212992):
   `setsockopt` stores **twice** the ask (2304 reads 4608, 10000 reads 20000, 100000 reads
   200000); the doubling is clamped from below at each option's own floor - `SO_SNDBUF`
@@ -948,7 +948,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   accepts. Landed 2026-10-21** (`docs/uapi/` §5.1 item 98). Item 58 made `SO_RCVBUF`
   Linux's number, but on a stream the number still governed nothing: the listener's option
   stayed there, and every accepted connection was built with the default ring. Measured
-  whole on a current host first (`.workbuddy/probe_tcp_rcvbuf.c`, Linux 7.2.11, a server
+  whole on a current host first (`docs/notes/probes/probe_tcp_rcvbuf.c`, Linux 7.2.11, a server
   that never reads): a listener asking 2048 is inherited as 4096 by the accepted socket and
   absorbs 8192 unread bytes, 32768 as 65536 and 47104, 262144 as 524288 and 212886 - before
   and after `listen` alike. The ring is half the stored figure (`tcp_rx_bytes`), the
@@ -975,7 +975,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   as the terminal's foreground ("the same answer for a program that never asks") - so a
   program that read a tty it never claimed became its owner: it received the typed
   `SIGINT`/`SIGQUIT`/`SIGTSTP` and the resize `SIGWINCH`, and `tcgetpgrp` named it.
-  Measured whole on a current host first (`.workbuddy/probe_tty_fg.c` and
+  Measured whole on a current host first (`docs/notes/probes/probe_tty_fg.c` and
   `probe_tty_fg2.c`, Linux 7.2.11, every scenario in a session of its own):
 
   * **a pair nobody holds has no group**: `TIOCGPGRP` on the *slave* is `ENOTTY`
@@ -1020,7 +1020,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule
-  *per file type*, all measured on a current host first (`.workbuddy/probe_fionread.c`,
+  *per file type*, all measured on a current host first (`docs/notes/probes/probe_fionread.c`,
   `probe_fionread2.c`, `probe_ttyinq.c`, `probe_netinq.c`, `probe_unixinq.c`, Linux 7.2.9): a
   regular file is `i_size - f_pos` and is **not clamped** (a 10-byte file at offset 20 answers
   `-10`, because Linux's `put_user(i_size_read(inode) - file->f_pos, int __user *)` truncates the
@@ -1150,7 +1150,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   (`docs/notes/` §3.4, item 110). A pty slave's devpts `mode=`/`gid=` mount options are
   served by item 111 (below).
 - **A pty slave is born with its devpts mount's `mode=`/`gid=` — served (item 111).** Measured
-  on Linux 7.2.11 (`build/scratch/devpts-probe/probe{,2,3,4}.py` under `unshare -Urm`): an
+  on Linux 7.2.11 (`probe.py/probe2.py/probe3.py/probe4.py` under `unshare -Urm`): an
   option-less mount births the slave `0600 0:0` (not the `0620` a comment here used to claim —
   that is the init script's own request), `mode=`/`gid=` set the slave's bits and group,
   `uid=` overrides the minting euid (which is otherwise the owner, and the minting process's
@@ -1238,7 +1238,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   cleared the whole record up front, which made a bad `rusage` leave *zeros* where Linux
   leaves the caller's bytes, and made a bad record refuse *before* the wait — so the child
   Linux collects was still there. Measured whole on a current host first
-  (`.workbuddy/probe_waitid_record.c`, Linux 7.2.9, scenarios P–Z and AA–AH):
+  (`docs/notes/probes/probe_waitid_record.c`, Linux 7.2.9, scenarios P–Z and AA–AH):
 
   * **the wait comes first, and its child is gone by the time anything is refused**: a bad
     `rusage` (P), a bad record (Q), both (R) and a *straddling* rusage (AH) all leave the
@@ -1295,7 +1295,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   `*status` was checked with a whole-word `buffer_ok` before a single write, and the open question
   was whether Linux's `put_user` there is **atomic** or a range copy that leaves its head behind the
   way `struct rusage` does (AG). Measured on a current host first
-  (`.workbuddy/probe_wait4_status.c`, Linux 7.2.9, fourteen scenarios A–N), and the answer is
+  (`docs/notes/probes/probe_wait4_status.c`, Linux 7.2.9, fourteen scenarios A–N), and the answer is
   atomic — so this door's shape was right and nothing in the kernel changed. With the whole page
   filled `0xAA` before every call:
 
@@ -1351,7 +1351,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   why it was not a two-line fix is what the landing turned on: one helper answered both questions,
   and the stat doors want the crossing while the make-or-remove doors want the covered **name**
   (Linux's `rmdir` of a mount point is `EBUSY`, not the removal of the mounted root). Measured whole
-  on a current host first, in nine sections (`.workbuddy/probe_mountpoint_doors.c`, Linux 7.2.9,
+  on a current host first, in nine sections (`docs/notes/probes/probe_mountpoint_doors.c`, Linux 7.2.9,
   root) with a tmpfs over a `0755` directory and a file bind so one mode word and one `st_dev` say
   which inode answered; the tables, the orderings and the tokens are in §5.1 item 45 and in
   `docs/notes/` §15.63. **What landed is the split the sentence implied**: `resolve_walk` gained a
@@ -1376,7 +1376,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   gives the model the two questions Linux's own call sites ask — the caller's *own* namespace
   (`has_effective`, what `unshare`'s `CAP_SYS_ADMIN` and `chroot`'s `CAP_SYS_CHROOT` ask) and the
   **initial** one (`capable`, what `mknod`'s, `fileattr_set`'s, `syslog`'s and `reboot`'s ask,
-  measured in `.workbuddy/probe_capable_scope.sh`: a user-namespace root is served the first two and
+  measured in `docs/notes/probes/probe_capable_scope.sh`: a user-namespace root is served the first two and
   refused the last four). Linux has three more shapes, and each site below asks one of them:
 
   - **`setns` asks the namespace being *joined*** — `ns_capable(ns->user_ns, CAP_SYS_ADMIN)` — and
@@ -1406,7 +1406,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   - **`CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` ask the *file's* filesystem's user namespace**
     - `capable_wrt_inode_uidgid` - and they are the reason a check is not "is the
     caller root". **Landed 2026-10-17** (`docs/uapi/` §5.1 item 39). Measured whole on a current
-    host first (`.workbuddy/probe_capable_scope.sh dac`, root with each capability dropped from the
+    host first (`probe_capable_scope.sh dac`, root with each capability dropped from the
     effective set in turn, against mode `0000` and `0444` fixtures): `CAP_DAC_OVERRIDE` grants a
     read *and* a write on a non-directory **whatever its bits are** - the clause that required some
     triad to carry the bit is gone from Linux, so a `chmod 000` file is readable and writable by a
@@ -1432,7 +1432,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   `file_remove_privs` runs the same two bits off a **write** and a **truncate** as it does off a
   `chown`, which is the whole reason a set-uid program cannot be handed to somebody by editing it
   in place - and it is `CAP_FSETID` that spares them, so this is the same capability's third door.
-  Measured on a current host (`.workbuddy/probe_suid_write.c`, Linux 7.2.9, a root caller writing
+  Measured on a current host (`docs/notes/probes/probe_suid_write.c`, Linux 7.2.9, a root caller writing
   one byte to fixtures carrying the bits): with the whole set held a write to `04755` leaves
   `04755` and one to `02755` leaves `02755`, and with `CAP_FSETID` dropped alone both come back
   storing **`0755`** - the set-uid bit **and** the set-group-id bit, including the set-group-id of
@@ -1459,7 +1459,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   allocated. This door reached `Inode::truncate` directly, so it passed none of them, and the two
   paths that grow nothing (`KEEP_SIZE`, a range already inside the file) passed nothing at all
   because they never reached the truncate. Measured whole on a current host first
-  (`.workbuddy/probe_fallocate_mode.c`, Linux 7.2.9, on ext4 under `/home` and on tmpfs under
+  (`docs/notes/probes/probe_fallocate_mode.c`, Linux 7.2.9, on ext4 under `/home` and on tmpfs under
   `/tmp`, the two agreeing):
 
   * **the bits go on every successful call, not only on a resize**: a `4755` file stores `0755` for
@@ -1495,7 +1495,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **A namespace descriptor *is* the namespace, and the pin is what makes `setns` a
   join. Named 2026-10-18, landed the same day** (`docs/uapi/` §5.1 item 44;
-  `.workbuddy/probe_ns_fd_pin.c` for the pin, `.workbuddy/probe_ns_fd_stat.c` for
+  `probe_ns_fd_pin.c` for the pin, `docs/notes/probes/probe_ns_fd_stat.c` for
   the file's shape, Linux 7.2.9). Linux's `/proc/<pid>/ns/<kind>` is a procfs *link*
   whose target is an `nsfs` inode - opening it resolves the object **once**, and the
   descriptor names that namespace for as long as it is held. That is what makes
@@ -1542,7 +1542,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   *opened* writable at all (`open(dir, O_RDWR)`/`O_WRONLY` are `EISDIR`), so a caller only ever
   meets a read-only description's `EBADF`. The whole table — five read doors, the two
   `sendfile` answers, the open refusals and the controls on a regular file — is
-  `.workbuddy/probe_dir_io.c`, and the pin is `t-dir-io` (14 claims) beside the host unit test
+  `docs/notes/probes/probe_dir_io.c`, and the pin is `t-dir-io` (14 claims) beside the host unit test
   `a_directory_has_no_byte_reader`; item 47 carries the gates and the counterfactual.
 
 
@@ -1575,7 +1575,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   "the read path does not bump atime, so the event would be half a lie". The read path *does*
   bump atime now (ext4's `relatime` bump, §3.3), and Linux's answer is unconditional — one
   `IN_ACCESS` per successful read-family or copy call that moved bytes, whatever the stored
-  time then says. Measured whole on a current host first (`.workbuddy/probe_inotify_access.c`,
+  time then says. Measured whole on a current host first (`docs/notes/probes/probe_inotify_access.c`,
   Linux 7.2.11, one scenario per leaf): a `read` reports one record with an empty name, and so
   do `pread`, a two-iovec `readv` (**one**, not two), `sendfile` (either offset form),
   `copy_file_range`'s source and a file→pipe `splice`; a read at EOF, a zero-length read, a
@@ -1595,7 +1595,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   a `copy_file_range` or a pipe→file `splice` wrote through `Inode::write_at`, below the
   `File::write` chokepoint that reports, so a watcher on the destination heard nothing — and the
   `File::write` comment claiming every copy door reached it "so the event is said once" was
-  simply false. Measuring on a current host first (`.workbuddy/probe_inotify_modify.c`, Linux
+  simply false. Measuring on a current host first (`docs/notes/probes/probe_inotify_modify.c`, Linux
   7.2.11) found the rule is the one `IN_ACCESS` already follows — *one `IN_MODIFY` per call
   however many pieces carried it*: a two-iovec `writev`/`pwritev`/`pwritev2` reports **one**, and
   so does a 10 KB `sendfile` (three 4 KiB chunks), a 10 KB `copy_file_range` and a pipe→file
@@ -1615,7 +1615,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **A rename that replaces a name is one move, and it retires the replaced inode's watch
   (item 267).** The watched directory was told `IN_MOVED_FROM` + `IN_MOVED_TO` on one cookie and
-  **nothing else** — measured on a current host first (`.workbuddy/probe_inotify_rename.c`, Linux
+  **nothing else** — measured on a current host first (`docs/notes/probes/probe_inotify_rename.c`, Linux
   7.2.14), where `vfs_rename` does not report the unlink it performs — while the victim's own watch
   heard `IN_DELETE_SELF` then retired with `IN_IGNORED`, after which `inotify_rm_watch` of it is
   `EINVAL`. This kernel's copy-based rename unlinked the victim through `dir.unlink` and reported
@@ -1630,7 +1630,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 - **A datagram socket's `SO_RCVBUF` sizes its receive queue — served (item 58's boundary).**
   The number was Linux's and nothing read it: the receive ring was a fixed 16 KiB, so a
   small ask did not shrink the queue and a large one did not grow it. Measured on the host
-  first (`build/scratch/udprcv/probe.c`, Linux 7.2.11, 1400-byte datagrams on loopback,
+  first (`probe.c`, Linux 7.2.11, 1400-byte datagrams on loopback,
   non-blocking receive counted until `EAGAIN`): the stored figure *is* the queue's budget —
   ask 1024 stored 2304 queued 1; 4096/8192/3; 16384/32768/14; 65536/131072/56; the 212992
   default queued 92, i.e. about 2.3 KiB charged per full-size datagram (its skb's truesize).
@@ -1658,7 +1658,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   `/proc/<pid>/auxv` and `/proc/<pid>/environ` refused at the read and always with `ENOENT`, so a
   task that had just died looked like a number that never existed — and `environ` did not refuse at
   all, handing out the dead task's 14 bytes of environment. Measured on a current host first
-  (`build/scratch/zombiemm/z.c`, `q.c`, `s.c`, `t.c`; Linux 7.2.14): a zombie's `auxv`, `environ`,
+  (`z.c`, `q.c`, `s.c`, `t.c`; Linux 7.2.14): a zombie's `auxv`, `environ`,
   `smaps_rollup`, `pagemap` and `mem` refuse the **open** with `ESRCH`, a collected number with
   `ENOENT`, a stranger's open of a root-owned zombie with `EACCES` (the permission word answers
   first), and `cmdline`/`maps`/`smaps`/`numa_maps` open and read nothing; a descriptor opened while
@@ -1678,7 +1678,7 @@ Section numbers are unchanged from the original `UAPI.md`.
 
 - **`/proc/<pid>/pagemap` answers the page tables as words (item 269), with three bits named as
   models.** No node existed at all (`ENOENT` for the path). Measured on a current host first
-  (`build/scratch/pmap/{p,q,s}.c`, Linux 7.2.14): `0400` and `st_size` **0**; the offset is a byte
+  (`p.c/q.c/s.c`, Linux 7.2.14): `0400` and `st_size` **0**; the offset is a byte
   offset into a stream of 8-byte words, so a non-word offset or a non-word length is `EINVAL(22)`
   and a read past the top of the address space is a plain end-of-file; a touched private anon page
   reads `0x8180_0000_0000_0000` (present, exclusive, soft-dirty), an untouched page of the same
@@ -1697,7 +1697,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   redden exactly 3 and exactly 1 claim. `docs/notes/` §6.150.
 
 - **`/proc/<pid>/mem` serves the address space as a byte stream, both directions (item 270).**
-  Linux measured first (`build/scratch/pmem/{m,n,o,p}.c`, 7.2.14): `0600` and `st_size 0`; the
+  Linux measured first (`m.c/n.c/o.c/p.c`, 7.2.14): `0600` and `st_size 0`; the
   offset is the virtual address, byte granular; `EIO(5)` in no mapping and `EINVAL(22)` for a
   negative offset; short transfers that stop at the first unservable page; `FOLL_FORCE` serving
   writes into `PROT_READ` and both halves of a `PROT_NONE` page; `EBADF` for the wrong direction;
@@ -1719,7 +1719,7 @@ and `/root/.local` is a **directory**. The guest's own `strace` shows the call -
 answered it with a mapping. The first touch asked the directory for its bytes, `read_at`
 answered `EISDIR`, and the fault killed the task.
 
-Measured on Linux 7.2.14 (`build/scratch/mmapdir/{p,q,r}.c`): `mmap` of a directory, a FIFO, a
+Measured on Linux 7.2.14 (`p.c/q.c/r.c`): `mmap` of a directory, a FIFO, a
 socket, `/dev/null` and every `procfs`/`sysfs` file is `-1 ENODEV`; a regular file maps and
 reads back; `/dev/zero` maps. `len 0` and an unaligned offset are `EINVAL`, `fd = -1` is
 `EBADF`, all before the node is asked - and `PROT_NONE`/`MAP_SHARED` are still `ENODEV`.
@@ -1759,7 +1759,7 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `task_struct`. This kernel kept it on `Mm`, which the whole thread group shares, so the second
   `pthread_create` overwrote the first thread's address and the first thread out cleared the
   *second* thread's word - and the first thread's joiner slept for ever. Measured before the fix:
-  two threads plus `pthread_join` never returns (`build/scratch/race/j3.c`, a static glibc program;
+  two threads plus `pthread_join` never returns (`j3.c`, a static glibc program;
   the survivors park on `block_until_nanos` while the futex contract itself is correct). It is
   `Task::clear_tid` now, and every thread that named a word clears it, including the one that takes
   the last reference (that read had sat in `release_exited`'s `else` arm). Pin `t-thread-join`,
@@ -1768,4 +1768,4 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   different addresses - because `std::thread::join` and musl's `pthread_join` both **passed on a
   kernel carrying the defect** and only static glibc's hangs: a pin that depends on which libc the
   payload links is a pin of the libc. Two claims redden on the pre-fix kernel
-  (`build/imgcmd/disk-prefix.img`, `FAILED exit=1`) and all four pass on the fixed one.
+  (`disk-prefix.img`, `FAILED exit=1`) and all four pass on the fixed one.

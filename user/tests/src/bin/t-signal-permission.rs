@@ -7,7 +7,7 @@
 //! whatever they were asked to - so a process that had dropped to another user
 //! could end a root process.
 //!
-//! Measured on a current host first (`.workbuddy/probe_killperm.c`, Linux
+//! Measured on a current host first (the probe_killperm.c probe, Linux
 //! 7.2.11, uid 1000): `kill(1, 0)` is `EPERM`, `kill(self, 0)` is 0 and
 //! `kill(child, 0)` is 0. The guest pins the other half of the same table:
 //! a child that dropped to uid 65534 is refused a signal to its root parent,
@@ -22,7 +22,7 @@
 //! continue a process it shares a **session** with, and no other signal
 //! crosses that line. Measured on a current host with the shape this program
 //! already builds - a 65534 child and its root parent
-//! (`.workbuddy/probe_sigcont_session.c`, Linux 7.2.11): the same-session
+//! (`docs/notes/probes/probe_sigcont_session.c`, Linux 7.2.11): the same-session
 //! child reads `EPERM` for `kill(0)` and `SIGUSR1` but `0` for `SIGCONT`
 //! through `kill`, `tgkill` and `rt_sigqueueinfo`, while a `setsid` child reads
 //! `EPERM` for all four; a caller the ids already allow reads `0` whatever the
@@ -31,7 +31,7 @@
 //!
 //! `tgkill` and `rt_sigqueueinfo` are the same question at two more doors, and
 //! the record door additionally refuses `SI_TKILL` and a non-negative
-//! `si_code` to somebody else - measured in `.workbuddy/probe_qinfo.c`, where
+//! `si_code` to somebody else - measured in the probe_qinfo.c probe, where
 //! `-1`, `-2`, `-7`, `-8` and `-100` arrive unchanged but `0`, `+1` and `-6`
 //! are `EPERM`. This program pins those two refusals as well.
 //!

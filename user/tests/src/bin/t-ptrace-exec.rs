@@ -9,7 +9,7 @@
 //! This is `strace`'s own startup shape: the child raises `SIGSTOP`, the parent
 //! `PTRACE_SEIZE`s it with `TRACEEXEC | TRACESYSGOOD | TRACEEXIT`, `INTERRUPT`s
 //! it and then `SIGCONT`s it. The exec half was measured on a current host
-//! first (`build/scratch/ptrace-exec/probe.c`; `probe_legacy.c` for the
+//! first (the probe.c probe; `probe_legacy.c` for the
 //! no-`TRACEEXEC` order):
 //!
 //! ```text
@@ -236,7 +236,7 @@ fn main() {
         }
     }
 
-    // The Linux shape (`build/scratch/ptrace-exec/probe_seize.c`): the
+    // The Linux shape (the probe_seize.c probe): the
     // interrupt stop, then the tracee's own syscalls, the execve entry, the
     // event (NONE, former tid = pid), the exit, then the new image.
     let first = stops.first().copied().unwrap_or_default();

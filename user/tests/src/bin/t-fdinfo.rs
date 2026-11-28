@@ -12,7 +12,7 @@
 //! * `pos:` is the position `lseek(SEEK_CUR)` reports and a `read` advances.
 //! * `flags:` is `F_GETFL` **or** `O_CLOEXEC` when `FD_CLOEXEC` is set - the
 //!   bit `F_GETFL` deliberately does *not* report, measured on Linux 7.2.14
-//!   (`build/scratch/fdinfo/cloexec.c`): `open(O_RDONLY|O_CLOEXEC)` answers
+//!   (the cloexec.c probe): `open(O_RDONLY|O_CLOEXEC)` answers
 //!   `02100000` where `F_GETFL` answers `0100000`, and `F_SETFD(0)` takes it
 //!   back out. So the claim is made against `F_GETFL` and the descriptor flag
 //!   the program can also read, and a kernel that printed `F_GETFL` alone would
@@ -30,7 +30,7 @@
 //! answer; each claim reads its line only when the kernel reports one, and the
 //! test says which kinds it expects to have one (see the per-kind section).
 //!
-//! Measured on Linux 7.2.14 first (`build/scratch/fdinfo/*.c`), and this
+//! Measured on Linux 7.2.14 first (the *.c probe), and this
 //! program is green on that host as well as in this kernel's guest - the two
 //! machines answer the same relations because they are relations.
 
@@ -246,7 +246,7 @@ fn generic_block(r: &mut Report) {
 
     // A descriptor that does not exist names no file here, and neither does a
     // name that is not the descriptor's decimal spelling. Measured on Linux
-    // 7.2.14 (`build/scratch/fdinfo/edge.c`): `abc`, `-1`, `00`, ` 3`, `3x`,
+    // 7.2.14 (the edge.c probe): `abc`, `-1`, `00`, ` 3`, `3x`,
     // `0x10` and `4294967296` are all `ENOENT` from this directory - `00` in
     // particular parses as 0 and Linux still refuses it.
     let absent: Vec<&str> = vec!["999", "abc", "-1", "00", "3x", "0x10"];
@@ -359,7 +359,7 @@ fn per_kind(r: &mut Report) {
             if let Some(line) = info.line("eventfd-count:") {
                 let field = line.trim_start_matches("eventfd-count:").trim();
                 // Linux prints this one in hex (`ff` for 255) - measured
-                // `build/scratch/fdinfo/radix2.c`. A kernel printing decimal
+                // the radix2.c probe. A kernel printing decimal
                 // would answer `255` and fail here.
                 r.check(
                     &format!("eventfd-count is the counter in hex (got {field})"),
@@ -456,7 +456,7 @@ fn per_kind(r: &mut Report) {
     }
 
     // A pipe end reports pipefs's pseudo id and a socket sockfs's - the two
-    // numbers measured on Linux (`build/scratch/fdinfo/rel.c`), the ones a
+    // numbers measured on Linux (the rel.c probe), the ones a
     // reader comparing against mountinfo has to find nowhere.
     let mut pp = [0i32; 2];
     if unsafe { libc::pipe(pp.as_mut_ptr()) } == 0 {

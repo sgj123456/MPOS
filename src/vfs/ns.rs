@@ -81,7 +81,7 @@ pub enum Kind {
     /// (`sched`'s three SysV tables, `vfs`'s POSIX queue table): each keys its
     /// own table by this namespace's number, exactly as `net` keys its stack, so
     /// nothing here has to name any of them. Measured on a current host
-    /// (`.workbuddy/probe_ipcns.c`, as root inside a user namespace, which is the
+    /// (`docs/notes/probes/probe_ipcns.c`, as root inside a user namespace, which is the
     /// only way an unprivileged caller may make one): the number a queue is known
     /// by **restarts at 0** in a fresh namespace, an id from the namespace left
     /// behind answers `EINVAL`, all four families move together, `/proc/sysvipc/*`
@@ -417,7 +417,7 @@ impl Namespace {
     /// object's owner, not of the caller's own - Linux's
     /// `ns_capable(ns->user_ns, cap)`, whose walk and measurements are
     /// [`crate::userns::Caller::capable_in`]. Measured on a current host
-    /// (`.workbuddy/probe_ns_owner.c`): a caller inside a bare user namespace is
+    /// (`docs/notes/probes/probe_ns_owner.c`): a caller inside a bare user namespace is
     /// `EPERM` joining the mount namespace it is standing in, and served joining
     /// one made inside its own.
     ///
@@ -453,7 +453,7 @@ impl Namespace {
 /// lets a namespace outlive the process that opened it.
 ///
 /// This inode is the shape that was missing (measured on a current host before
-/// any of it was written, `.workbuddy/probe_ns_fd_stat.c`, Linux 7.2.9, as root
+/// any of it was written, `docs/notes/probes/probe_ns_fd_stat.c`, Linux 7.2.9, as root
 /// and as an unprivileged caller):
 ///
 /// | the door | Linux | this kernel, before |

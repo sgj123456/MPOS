@@ -8,7 +8,7 @@
 //! `ENOSYS` — a call Linux has served since 2.6.17, and one whose whole point is
 //! that the caller does not have to wait for the data.
 //!
-//! The host's answers (Linux 7.2.14, measured in `build/scratch/advice/`):
+//! The host's answers (Linux 7.2.14, measured in the  probe):
 //!
 //! | call | answer |
 //! |---|---|

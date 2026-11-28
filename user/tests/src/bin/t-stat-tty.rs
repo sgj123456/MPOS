@@ -5,7 +5,7 @@
 //! been false for a long time (`setsid` and `TIOCSCTTY` both work), and the
 //! second is a claim about the machine, not about the file.
 //!
-//! What Linux answers, measured on 7.2.14 (`build/scratch/ttynr/b.c` and
+//! What Linux answers, measured on 7.2.14 (the b.c probe and
 //! `c.c`, which fork, `setsid`, open `/dev/pts/N` and `TIOCSCTTY` in the
 //! child because a container's shell is already a process-group leader):
 //!

@@ -9,7 +9,7 @@
 //! `udp_send` now serves it).
 //!
 //! Measured on a current host before any of this was written
-//! (`.workbuddy/probe-udpblock*.c`, Linux 7.2.9). The state is made by sending
+//! (the probe-udpblock*.c probe, Linux 7.2.9). The state is made by sending
 //! to an on-link address that never answers ARP: the first datagram queues
 //! behind the incomplete neighbour entry and an skb sitting there keeps its
 //! `sk_wmem_alloc` charge, so the socket's send buffer fills behind it exactly

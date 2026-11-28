@@ -2,7 +2,7 @@
 //! keeps the number its leader had.
 //!
 //! Linux's `de_thread` runs before the image is replaced, and what it leaves
-//! behind is measured on 7.2.11 (`build/scratch/execthr/`): a worker's `execv`
+//! behind is measured on 7.2.11 (the  probe): a worker's `execv`
 //! leaves `Threads: 1`, a sibling parked in a futex never runs again, and
 //! `Tgid`/`Pid` are still the numbers the **group leader** was born with - not
 //! the execing worker's tid.
@@ -10,7 +10,7 @@
 //! The shape that made this a defect here is not "the sibling survives": it is
 //! that the old image's pages went back to the allocator while a sibling was
 //! still executing on them. Measured on the machine
-//! (`build/scratch/execthr/s.log`): the sibling died with `t-s[17]: segfault at
+//! (the s.log probe): the sibling died with `t-s[17]: segfault at
 //! 40715c ip 000000000040715c error 14` - error 14 is an instruction fetch, in
 //! the *old* image's `.text`, which is a page handed to a new owner.
 //!

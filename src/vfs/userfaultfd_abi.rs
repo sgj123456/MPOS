@@ -11,7 +11,7 @@
 //! answers, so a mistake in it is caught without booting anything.
 //!
 //! **Every number below was measured on Linux 7.2.11 as real root**
-//! (`build/scratch/uffd/probe.c`, `probe3.c` - the call is `EPERM` for an
+//! (the probe.c probe, `probe3.c` - the call is `EPERM` for an
 //! unprivileged user, `vm.unprivileged_userfaultfd` being 0, so the shape has
 //! no other source). The measured record is `docs/notes/06-process-management.md`
 //! §6.33.

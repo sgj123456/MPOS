@@ -6,7 +6,7 @@
 //! success for something not implemented - and it was invisible to every
 //! reader: `VmLck` printed the literal `0 kB`, `smaps`'s `Locked:` too, and no
 //! caller could tell a pin from a shrug. Linux's answers, measured on 7.2.14
-//! with `RLIMIT_MEMLOCK` 8 MiB (`build/scratch/mlk/*.c`):
+//! with `RLIMIT_MEMLOCK` 8 MiB (the *.c probe):
 //!
 //! * `RLIMIT_MEMLOCK` is enforced, and the pages already pinned **inside the
 //!   range** come off the count first, so re-locking a range does not charge it
@@ -241,7 +241,7 @@ fn main() {
     );
 
     // `MAP_LOCKED` is `mlock`'s `mmap(2)` spelling: the mapping arrives pinned
-    // and `VmLck` grows by its size (`build/scratch/mlk/mapl2.c`).
+    // and `VmLck` grows by its size (the mapl2.c probe).
     let before_map = vmlck();
     // SAFETY: an anonymous private mapping of four pages; the result is
     // checked below.
@@ -266,7 +266,7 @@ fn main() {
     );
 
     // A pin is not the advice's to take: `MADV_DONTNEED` on a locked range is
-    // `EINVAL` and the contents stay (`build/scratch/mlk/dont.c`).
+    // `EINVAL` and the contents stay (the dont.c probe).
     if locked_map != libc::MAP_FAILED {
         // SAFETY: the mapping is four pages and is ours.
         unsafe { std::ptr::write_bytes(locked_map as *mut u8, 7, 4096) };
@@ -292,7 +292,7 @@ fn main() {
     // `mlockall(MCL_FUTURE)` pins what is mapped *next*, and a forked child
     // inherits neither the pins nor the promise: Linux's `dup_mmap` clears
     // `VMA_LOCKED_MASK` and `mm_init` starts `locked_vm` and `def_vma_flags`
-    // fresh (`build/scratch/mlk/futfork.c`).
+    // fresh (the futfork.c probe).
     let future = mlockall(MCL_FUTURE);
     let before_future = vmlck();
     let Some(future_page) = anon(4) else {

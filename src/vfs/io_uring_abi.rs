@@ -3,8 +3,7 @@
 //!
 //! This half is host-compiled on purpose. The values here are Linux's ABI, not
 //! this machine's hardware, so a host test can pin them - and it must, because
-//! they are the part a wrong byte would break silently: `build/scratch/iouring/
-//! probe4.c` measured every one of them on Linux 7.2.11 (an `entries=8` ring:
+//! they are the part a wrong byte would break silently: the probe4.c probe measured every one of them on Linux 7.2.11 (an `entries=8` ring:
 //! `sq_entries=8`, `cq_entries=16`, `features=0x3ffff`, `sq_off` at bytes
 //! `0,4,16,24,36,32,array=320`, `cq_off` at bytes `8,12,20,28,44,64,40`), and a
 //! caller computes its pointers from these words. `params_words` is the single

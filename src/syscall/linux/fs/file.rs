@@ -103,7 +103,7 @@ fn followed_link(path: &str, base: Arc<dyn Inode>) -> VfsResult<Arc<dyn Inode>> 
 /// at all* when the name is absolute.
 ///
 /// Linux asks the name's first character before it touches the dirfd. Measured
-/// on a current host (`.workbuddy/probe_at_dirfd.c`, Linux 7.2.9), every member
+/// on a current host (`docs/notes/probes/probe_at_dirfd.c`, Linux 7.2.9), every member
 /// of the family - `openat`, `openat2`, `newfstatat`, `statx`, `faccessat`,
 /// `faccessat2`, `readlinkat`, `utimensat`, `futimesat`, `mkdirat`, `unlinkat`,
 /// `symlinkat`, `renameat`, `renameat2`, `linkat` (both of its dirfds),
@@ -131,7 +131,7 @@ fn followed_link(path: &str, base: Arc<dyn Inode>) -> VfsResult<Arc<dyn Inode>> 
 /// **An empty name is refused here too**, and for the same reason: it is a
 /// question the *name* answers, so it comes before the descriptor is asked
 /// anything - neither whether it is open nor what kind it is. Measured for all
-/// nineteen doors (`.workbuddy/probe_at_dirfd.c`), an empty name answers
+/// nineteen doors (`docs/notes/probes/probe_at_dirfd.c`), an empty name answers
 /// `ENOENT` through a closed dirfd, one open on a regular file *and* one open on
 /// a directory, where the relative name beside it answers `EBADF`, `ENOTDIR` and
 /// the walk's `ENOENT` respectively. This kernel reached the descriptor first,
@@ -234,7 +234,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
     // of the flag rather than a courtesy: the descriptor exists so a caller may
     // hold a *name* it has no right to open, which is what `openat2`-style and
     // `/proc`-style doors are built on. Measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/{opening2,shadow}.c`): as uid 1000,
+    // (the opening2.c/shadow.c probes): as uid 1000,
     // `open("/etc/shadow", O_RDONLY)` is `EACCES` (mode `0600`, owned by
     // `nobody`) while `open("/etc/shadow", O_PATH)` is **served** - and the
     // descriptor it returns answers `EBADF` from `read`, `mmap` and `fsync`,
@@ -283,7 +283,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
     // at the final component. Resolve the path without following its last name
     // - a *walk*, so a mount covering that name is crossed exactly as it is
     // without the flag, which is Linux's answer for `lstat` and for this door
-    // alike (measured, `.workbuddy/probe_mountpoint_doors.c`: `open(mount
+    // alike (measured, `docs/notes/probes/probe_mountpoint_doors.c`: `open(mount
     // point, O_NOFOLLOW)` succeeds and reads the mounted root) - and if what it
     // lands on is a link, ELOOP (measured on the host:
     // open(symlink, O_NOFOLLOW) is ELOOP, open(regular, O_NOFOLLOW) succeeds,
@@ -296,7 +296,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
     // `O_PATH|O_NOFOLLOW` exists: it is how a caller opens the *link itself*
     // rather than its target - the pair `readlink` has, for the `/proc`-style
     // doors that need a descriptor on a link. Measured on Linux 7.3.4
-    // (`build/scratch/opath/combos.c`):
+    // (the combos.c probe):
     //
     //     O_RDONLY|O_NOFOLLOW      -> ELOOP (40)
     //     O_PATH|O_NOFOLLOW        -> served, and `fstat` says S_ISLNK
@@ -308,7 +308,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
     {
         // `O_PATH|O_NOFOLLOW` is the one combination that opens the **link**
         // rather than refusing: it is how a caller holds a descriptor on a link
-        // itself (measured, `build/scratch/opath/combos.c`: served, and `fstat`
+        // itself (measured, the combos.c probe: served, and `fstat`
         // says `S_ISLNK`). Every other combination is `ELOOP`, except that
         // `O_DIRECTORY` asks the kind first and answers `ENOTDIR` - a link is
         // not a directory - which is why the bit is tested before the refusal.
@@ -337,7 +337,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
         Ok(fd) => Ok(fd),
         // **Not under `O_PATH`**, where the create flag is folded away and a
         // missing name is simply `ENOENT`: measured, Linux 7.3.4
-        // (`build/scratch/opathmmap/opening2.c`) - `open(missing, O_PATH|O_CREAT)`
+        // (the opening2.c probe) - `open(missing, O_PATH|O_CREAT)`
         // answers `ENOENT` **and creates nothing**, while this kernel made the
         // file and returned a descriptor. A flag that exists so a caller can
         // name a thing without acting on it must not be the thing that brings
@@ -424,7 +424,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
                     // asks the method, and root's `open(O_WRONLY)` of a
                     // read-only sysfs attribute is `EACCES` there while its
                     // `O_WRONLY` of a `0444` regular file is a descriptor
-                    // (measured, `build/scratch/wopen/q.c`; `docs/notes/`
+                    // (measured, the q.c probe; `docs/notes/`
                     // §3.25). The word was asked a line above; this is the
                     // other half of what an open for writing needs.
                     if want & W_OK != 0 && !inode.has_write_method() {
@@ -462,7 +462,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
                 // the file or holds `CAP_FOWNER`. It is asked after
                 // `may_open`'s shape and access refusals - `open(dir,
                 // O_WRONLY|O_NOATIME)` is `EISDIR`, not `EPERM` - and the
-                // measurement is `.workbuddy/probe_atime.c`: a 65534 child's
+                // measurement is `docs/notes/probes/probe_atime.c`: a 65534 child's
                 // open of a root file is `EPERM`, the owner's is 0.
                 if flags & crate::vfs::file::O_NOATIME as usize != 0 {
                     let inode = file.inode();
@@ -480,7 +480,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
                 // where a zombie's `ESRCH` comes from - and why the refusal is
                 // here and not in `open_replacement`, which runs before the
                 // permission word and would answer a stranger `ESRCH` where
-                // Linux answers `EACCES` (`build/scratch/zombiemm/s.c`).
+                // Linux answers `EACCES` (the s.c probe).
                 if let Err(e) = file.inode().open_check() {
                     let _ = crate::sched::current_fds().close(fd);
                     return err_of(e);
@@ -525,7 +525,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
             // `acc_mode = 0`, so an open asked for with
             // `O_PATH|O_APPEND|O_NONBLOCK|O_SYNC|O_TRUNC|O_NOFOLLOW`
             // answers `F_GETFL = 0x220000` - `O_PATH|O_NOFOLLOW` only
-            // (measured, Linux 7.3.4, `build/scratch/opathmmap/fold.c`).
+            // (measured, Linux 7.3.4, the fold.c probe).
             // This kernel reported the whole word plus the access bits
             // (`0x208001` for `O_PATH|O_WRONLY`, measured on the guest), so
             // `F_GETFL` claimed an `O_PATH` descriptor was writable: the
@@ -617,7 +617,7 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
             // **Not under `O_PATH`**: the word is folded away first (see
             // `recorded` above), so `open(O_PATH|O_TRUNC)` on a 10-byte file
             // leaves all 10 bytes - measured, Linux 7.3.4
-            // (`build/scratch/opathmmap/fold.c`: the size is unchanged after the
+            // (the fold.c probe: the size is unchanged after the
             // call, with `F_GETFL` reporting no `O_TRUNC`). Here the truncate
             // ran anyway, which turned a descriptor that only names the file
             // into an operation on its contents - the same inversion as the
@@ -784,7 +784,7 @@ pub fn flock(args: [usize; ARG_COUNT]) -> isize {
     };
     // An `O_PATH` descriptor takes no lock: the lock belongs to the *open file*
     // and an `O_PATH` one never opened the file. Measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/order3.c`): `flock(O_PATH, LOCK_SH)` is `EBADF`,
+    // (the order3.c probe): `flock(O_PATH, LOCK_SH)` is `EBADF`,
     // and the `EINVAL` for a bad operation outranks it (`flock(O_PATH, 0x99)` is
     // `EINVAL`) - which is why this sits *after* the word's validation and not
     // before it. On the guest this kernel **granted the lock**: `flock(O_PATH,
@@ -848,7 +848,7 @@ pub fn ftruncate(args: [usize; ARG_COUNT]) -> isize {
     // its length argument before it looked at the descriptor, so
     // `ftruncate(O_PATH_fd, 0)` answered `EINVAL` (a legal length refused for
     // the wrong reason) where Linux answers `EBADF`. Measured raw on 7.3.4
-    // (`build/scratch/opathrest/t.c`): every descriptor-taking door refuses
+    // (the t.c probe): every descriptor-taking door refuses
     // `EBADF` for an `O_PATH` descriptor, and `EBADF` outranks the argument.
     if file.is_path_only() {
         return err::EBADF;
@@ -859,7 +859,7 @@ pub fn ftruncate(args: [usize; ARG_COUNT]) -> isize {
     // vocabulary's only word for an unnamed channel, and the word `epoll`'s
     // pollable test reads it by - so the pipe is asked about separately, or the
     // refusal comes from the node's default `truncate` as `EOPNOTSUPP`.
-    // Measured on the host (`.workbuddy/probe_fsize.c`): `ftruncate` answers
+    // Measured on the host (`docs/notes/probes/probe_fsize.c`): `ftruncate` answers
     // `EINVAL` on *both* ends of a pipe - the read end through the write-mode
     // check below, and the write end because a pipe's inode has no `setattr`
     // for the resize to reach.
@@ -889,7 +889,7 @@ pub fn ftruncate(args: [usize; ARG_COUNT]) -> isize {
     match file.inode().truncate(length as u64) {
         Ok(()) => {
             // A resize is a change to the bytes, whichever way it goes - down
-            // or up - so the set-id bits go with it (`.workbuddy/probe_suid_write.c`:
+            // or up - so the set-id bits go with it (`docs/notes/probes/probe_suid_write.c`:
             // both directions of `ftruncate` on a `4755` file store `0755`).
             crate::vfs::remove_privs(&file.inode());
             crate::vfs::inotify::emit(&file.inode(), crate::vfs::inotify::IN_MODIFY, "");
@@ -917,7 +917,7 @@ pub fn truncate(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // Only a regular file has a size to set, and Linux's two answers for what
     // is not one are the ones `setattr_prepare` gives: a directory is `EISDIR`,
     // and anything else that is not a regular file is `EINVAL` - measured
-    // through `syscall(2)` on the host (`.workbuddy/probe_fsize.c`), where
+    // through `syscall(2)` on the host (`docs/notes/probes/probe_fsize.c`), where
     // `/tmp` answers `EISDIR` and `/dev/null` answers `EINVAL`. The question is
     // asked here rather than left to the node, because the node's default
     // `truncate` answers `EOPNOTSUPP` - the refusing shape `src/vfs/ext4/`'s own
@@ -928,8 +928,8 @@ pub fn truncate(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // unnamed channel - so it is asked beside the kind, exactly as `ftruncate`
     // asks it (§5.1 item 22). The path spelling answers Linux's `EINVAL` for
     // *both* of a pipe's ends, measured through `syscall(2)` on a current host
-    // (`.workbuddy/probe_fdlink.c`, where the name is a pipe's own
-    // `/proc/self/fd/<N>` as well as a `mknod`'d FIFO in `.workbuddy/probe_fsize.c`),
+    // (`docs/notes/probes/probe_fdlink.c`, where the name is a pipe's own
+    // `/proc/self/fd/<N>` as well as a `mknod`'d FIFO in `docs/notes/probes/probe_fsize.c`),
     // and this door is the one that reaches it now that the walk denotes a
     // descriptor's second name as the file behind it.
     match inode.metadata().kind {
@@ -964,7 +964,7 @@ pub fn truncate(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
 /// number the open recorded, which is what makes this door and `statfs` on the
 /// same path one answer: a descriptor carries no path, and an inode does not
 /// name the filesystem it sits in, so a file inside a mount would otherwise
-/// report the root. Measured on a current host (`.workbuddy/probe_fstatfs.c`,
+/// report the root. Measured on a current host (`docs/notes/probes/probe_fstatfs.c`,
 /// Linux 7.2.11), and every shape agrees there.
 pub fn fstatfs(args: [usize; ARG_COUNT]) -> isize {
     let file = match crate::sched::current_fds().clone_at(args[0] as i32) {
@@ -1332,7 +1332,7 @@ fn xattr_inode_of_fd(fd: i32) -> Result<Arc<dyn Inode>, isize> {
     // the file through this helper: an `O_PATH` descriptor names the file and
     // does not open it, so `fgetxattr`/`fsetxattr`/`flistxattr`/`fremovexattr`
     // are each `EBADF` (measured raw on Linux 7.3.4
-    // (`build/scratch/opathrest/t.c`), where this kernel served all four).
+    // (the t.c probe), where this kernel served all four).
     if file.is_path_only() {
         return Err(err::EBADF);
     }
@@ -1670,7 +1670,7 @@ const UTIME_OMIT: i64 = (1 << 30) - 2;
 /// caller that may write a file somebody else owns may still not name a time
 /// for it.
 ///
-/// Measured whole on a current host (`.workbuddy/probe_capable_scope.sh own`,
+/// Measured whole on a current host (the probe_capable_scope.sh own probe,
 /// as a root caller with its capabilities dropped one at a time, against files
 /// that belong to uid 1000):
 ///
@@ -1732,7 +1732,7 @@ fn store_times(inode: &Arc<dyn Inode>, atime: u64, mtime: u64, shape: TimesShape
     }
     // A node whose timestamps are a mirror of something else refuses the
     // request outright, and it refuses it for root too - `/proc/<pid>` is the
-    // case Linux measured (`build/scratch/attr2/p2.c`). It is asked before the
+    // case Linux measured (the p2.c probe). It is asked before the
     // caller's standing, because this is the node's answer and not a verdict
     // about who is asking.
     if inode.refuses_times_change() {
@@ -1776,7 +1776,7 @@ fn resolve_time(ts: &Utimespec, keep: u64, now: u64) -> Option<u64> {
 ///
 /// Linux names that same request in a *second* spelling, an empty name together
 /// with `AT_EMPTY_PATH`, and this door serves both (measured on a current host,
-/// `.workbuddy/probe_at_dirfd.c`: `utimensat(fd, "", NULL, AT_EMPTY_PATH)`
+/// `docs/notes/probes/probe_at_dirfd.c`: `utimensat(fd, "", NULL, AT_EMPTY_PATH)`
 /// answers `0` for a descriptor the caller owns and `EBADF` for one nothing is
 /// open on, exactly as the NULL form does). The flag beside a name that is
 /// really there is inert - the name answers it - and an empty name *without* the
@@ -2041,7 +2041,7 @@ pub fn mkdirat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // *name*, so it is asked of the directory that holds it rather than by
     // walking it - a name a mount covers is still a taken name, and Linux
     // answers `EEXIST` for it just the same (measured,
-    // `.workbuddy/probe_mountpoint_doors.c`); [`resolve_entry_at`] is that
+    // `docs/notes/probes/probe_mountpoint_doors.c`); [`resolve_entry_at`] is that
     // question and [`resolve_no_follow_at`] is the other one.
     if crate::vfs::resolve_entry_at(&path, base.clone()).is_ok() {
         return err::EEXIST;
@@ -2082,8 +2082,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     const RENAME_WHITEOUT: usize = 0x4;
 
     let flags = args[4];
-    // The pair rules, measured on Linux 7.3.4 (`build/scratch/opathmmap/
-    // {rex,rex2,wout,wflags}.c`): `EXCHANGE` may not be combined with **either**
+    // The pair rules, measured on Linux 7.3.4 (the rex.c/rex2.c/wout.c/wflags.c probes): `EXCHANGE` may not be combined with **either**
     // of the others (`EXCHANGE|NOREPLACE` and `EXCHANGE|WHITEOUT` are `EINVAL`,
     // and so is all three), but **`WHITEOUT|NOREPLACE` is legal** and answers
     // `EEXIST` when the target is taken - it is one operation with two rules
@@ -2178,7 +2177,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // **`RENAME_WHITEOUT`** moves the name and leaves a whiteout behind it - a
     // character device with device number `0`, which is how overlayfs records
     // "this name was deleted from the lower layer". Measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/wout2.c`): the node reads `mode 0000`,
+    // (the wout2.c probe): the node reads `mode 0000`,
     // `S_ISCHR`, `rdev 0`; the move is an ordinary rename otherwise (a taken
     // target is replaced, a missing one created); a **directory** may be
     // whited out and its tree travels.
@@ -2236,7 +2235,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     }
 
     // **`RENAME_EXCHANGE` swaps the two names**, and its rules are its own.
-    // Measured on Linux 7.3.4 (`build/scratch/opathmmap/rex.c`, `rex2.c`):
+    // Measured on Linux 7.3.4 (the rex.c probe, `rex2.c`):
     //
     //   * **both names must exist** - `EXCHANGE` onto a missing one is
     //     `ENOENT` where a plain rename would create it;
@@ -2260,7 +2259,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
             return 0;
         }
         // **The two names may be in two directories**, and that is measured
-        // rather than assumed: Linux 7.3.4 (`build/scratch/opathmmap/rex3.c`,
+        // rather than assumed: Linux 7.3.4 (the rex3.c probe,
         // `rex5.c`) serves `renameat2(p/f, q/g, EXCHANGE)` across two
         // directories, both files and whole directory subtrees - and each
         // exchanged directory keeps the `..` it already had, because **both
@@ -2320,7 +2319,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // come first and they need both of them: renaming a file onto a directory
     // is `EISDIR` and a directory onto a file is `ENOTDIR`, and each of those
     // beats the mount refusal and the permission check. Measured on a current
-    // host (`.workbuddy/probe_mountpoint_doors.c` §5): `rename(file, mounted
+    // host (`docs/notes/probes/probe_mountpoint_doors.c` §5): `rename(file, mounted
     // dir)` answers `EISDIR` where `rename(dir, mounted dir)` answers `EBUSY`,
     // and `rename(mounted dir, file)` answers `ENOTDIR` where
     // `rename(mounted dir, dir)` answers `EBUSY` - so the type is asked first
@@ -2457,7 +2456,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         // empty of contents, and the destination must not be inside the subtree
         // being moved.
         NodeKind::Dir => {
-            // Measured on Linux 7.3.4 (`build/scratch/opathmmap/rename_dir2.c`):
+            // Measured on Linux 7.3.4 (the rename_dir2.c probe):
             // a directory onto a **non-empty** directory is `ENOTEMPTY` and
             // nothing moves; onto an empty one it is served and the source's
             // inode takes the name.
@@ -2480,7 +2479,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
             }
             // An **empty directory already holding the new name is replaced**,
             // not refused: measured on Linux 7.3.4
-            // (`build/scratch/opathmmap/rename_dir2.c`), `rename(src, dst)` over
+            // (the rename_dir2.c probe), `rename(src, dst)` over
             // an empty `dst` is served, `dst`'s old inode goes, and the name now
             // reaches `src`'s inode. The emptiness was checked above, so taking
             // that name away here is `rmdir`'s job and the `ENOTEMPTY` case
@@ -2536,7 +2535,7 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // that unlink is not the one above: the victim is a *different* inode,
     // nothing was told its watchers, and their registrations stayed in the
     // table for ever keyed on an inode no name reached. Measured on a current
-    // host (`.workbuddy/probe_inotify_rename.c`, Linux 7.2.14): the watch on the
+    // host (`docs/notes/probes/probe_inotify_rename.c`, Linux 7.2.14): the watch on the
     // replaced file hears `IN_DELETE_SELF` then retires with `IN_IGNORED`,
     // and a later `inotify_rm_watch` of it is `EINVAL`; the watched directory
     // hears only the moved pair - never an `IN_DELETE` for the victim.
@@ -2612,7 +2611,7 @@ fn readlink_named(path: &str, buf: usize, size: usize, base: &Arc<dyn Inode>) ->
                 // that may inspect it: Linux runs `ptrace_may_access` here, so
                 // a dropped process's `fd/<N>` or `ns/<kind>` is `EACCES` to
                 // another user even though the link's own word is `0777`
-                // (`build/scratch/ptraceacc/p.c`, `docs/notes/` §3.24).
+                // (the p.c probe, `docs/notes/` §3.24).
                 if let Some(pid) = node.describes_task()
                     && crate::sched::may_inspect(crate::sched::TaskId(pid)) == Some(false)
                 {
@@ -2650,7 +2649,7 @@ fn readlink_named(path: &str, buf: usize, size: usize, base: &Arc<dyn Inode>) ->
 /// descriptor first (`EBADF` when it is not open) and then refuses the name, so
 /// the answer is `ENOENT` once the descriptor is open *whatever* it is - a
 /// regular file included, where `base_for`'s kind check would answer `ENOTDIR`
-/// and Linux does not (measured; `.workbuddy/probe_at_dirfd.c`). Each of the
+/// and Linux does not (measured; `docs/notes/probes/probe_at_dirfd.c`). Each of the
 /// three shapes is pinned in `t-at-empty-name`.
 pub fn readlinkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     let (buf, size) = (args[2], args[3]);
@@ -2685,7 +2684,7 @@ pub fn readlinkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
 /// the name already being taken, or the filesystem refusing to hold a link.
 pub fn symlink(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // The target is a whole path, not one component: Linux's limit is
-    // `PATH_MAX - 1` = 4095, measured (`build/scratch/symcap/t.c`: 4095
+    // `PATH_MAX - 1` = 4095, measured (the t.c probe: 4095
     // succeeds, 4096 is `ENAMETOOLONG`). `cstr_arg`'s 255 is the *name* cap and
     // belongs to `args[1]` below.
     let target = match crate::syscall::cstr_limit(args[0], true, crate::syscall::MAX_SYMLINK_TARGET)
@@ -3122,7 +3121,7 @@ fn mount_root_of(
 /// the mount's own root (a directory), `readlink /proc/self/fd/N` answers `/`
 /// for a detached copy and the mounted path for a reference, and `read(2)`
 /// answers `EBADF` because there is no byte stream behind it. The flags are the
-/// host's measured vocabulary (`build/scratch/mountapi/probe.c`): the clone bit,
+/// host's measured vocabulary (the probe.c probe): the clone bit,
 /// `O_CLOEXEC`, `AT_SYMLINK_NOFOLLOW`, `AT_NO_AUTOMOUNT`, `AT_EMPTY_PATH` and
 /// `AT_RECURSIVE` are accepted, anything else is `EINVAL`, and `AT_RECURSIVE`
 /// without `OPEN_TREE_CLONE` is `EINVAL` too.
@@ -3947,7 +3946,7 @@ pub fn handle_eventfd(args: [usize; ARG_COUNT]) -> isize {
     // `EFD_SEMAPHORE` is **served**, and it changes the node rather than the
     // door: a read takes one instead of the whole counter, and a write that
     // would pass the ceiling is `EAGAIN` rather than saturating. Measured whole
-    // on 7.3.4 (`build/scratch/flagsw/{sem,sem2}.c`, `docs/notes/` §6.176).
+    // on 7.3.4 (the sem.c/sem2.c probes, `docs/notes/` §6.176).
     let semaphore = flags & EFD_SEMAPHORE != 0;
     let fd = match crate::vfs::open_inode(crate::vfs::eventfd::EventFd::with_semaphore(
         next_anon_ino(),
@@ -4214,7 +4213,7 @@ pub fn fcntl(args: [usize; ARG_COUNT]) -> isize {
             Ok(file) => {
                 // An `O_PATH` descriptor takes no `F_SETFL`: it does not open the
                 // file, so there is no status word to change. Measured raw on
-                // Linux 7.3.4 (`build/scratch/fcntl/t.c`): `F_GETFD`, `F_GETFL`,
+                // Linux 7.3.4 (the t.c probe): `F_GETFD`, `F_GETFL`,
                 // `F_SETFD` and `F_DUPFD*` are **served** on one, and `F_SETFL`,
                 // the lock family and `F_GETOWN`/`F_SETOWN` all answer `EBADF`.
                 if file.is_path_only() {
@@ -4226,7 +4225,7 @@ pub fn fcntl(args: [usize; ARG_COUNT]) -> isize {
                 // the word (a combined `O_NOATIME|O_NONBLOCK` leaves neither
                 // bit). Re-affirming an already-set bit (1->1) and clearing it
                 // (1->0) are both served. Measured on Linux 7.2.14
-                // (`build/scratch/setfl/{r,t,u}.c`); the open's own guard above
+                // (the r.c/t.c/u.c probes); the open's own guard above
                 // asks the same ownership question before any read. The edge is
                 // a pure host-tested function so this bare-metal door cannot
                 // drift from what the pin checks.
@@ -4266,7 +4265,7 @@ pub fn fcntl(args: [usize; ARG_COUNT]) -> isize {
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
             // One refusal covers all six, because they are one arm: an `O_PATH`
             // descriptor takes no lock command at all - measured raw on Linux
-            // 7.3.4 (`build/scratch/fcntl/t.c`: `F_SETLK`/`F_GETLK`/
+            // 7.3.4 (the t.c probe: `F_SETLK`/`F_GETLK`/
             // `F_OFD_SETLK` on one are each `EBADF`). The check sits here rather
             // than in `record_lock` so the door's own answer stays the table's.
             match crate::sched::current_fds().clone_at(fd) {
@@ -4304,7 +4303,7 @@ pub fn fcntl(args: [usize; ARG_COUNT]) -> isize {
         //
         // `F_SETOWN` validates the **target**, and the two shapes are one rule
         // with one errno: measured on Linux 7.3.4
-        // (`build/scratch/opathmmap/gaps2.c`), `99999` and `-99999` both answer
+        // (the gaps2.c probe), `99999` and `-99999` both answer
         // `ESRCH`, so the existence check runs whichever sign the caller used.
         // What is *stored* is what `F_GETOWN` reports rather than the argument:
         // a negative group target and the `0`/`-1` spellings all read back 0
@@ -4341,7 +4340,7 @@ pub fn fcntl(args: [usize; ARG_COUNT]) -> isize {
             Err(e) => err_of(e),
         },
         // `F_GETPIPE_SZ`/`F_SETPIPE_SZ`: a pipe's buffer ceiling. Measured on
-        // Linux 7.3.4 (`build/scratch/opathmmap/gaps2.c`): a regular file, an
+        // Linux 7.3.4 (the gaps2.c probe): a regular file, an
         // `O_PATH` descriptor and anything that is not a pipe answer `EBADF`
         // (not `EINVAL`), and the pair is `1032`/`1031` - Linux-specific block.
         F_GETPIPE_SZ => match crate::sched::current_fds().clone_at(fd) {
@@ -4359,7 +4358,7 @@ pub fn fcntl(args: [usize; ARG_COUNT]) -> isize {
                 // when the request is below what the pipe already holds -
                 // measured, a pipe buffering 32768 bytes refuses a shrink to
                 // 4096 with `EBUSY` and keeps its old capacity
-                // (`build/scratch/opathmmap/shrink.c`).
+                // (the shrink.c probe).
                 Some(pipe) => match pipe.set_capacity(arg) {
                     Ok(now) => now as isize,
                     Err(e) => err_of(e),
@@ -4444,7 +4443,7 @@ fn lock_take(
 /// The rule every pid-crossing call in this kernel follows, and Linux's
 /// `locks_translate_pid` asking `pid_nr_ns(holder, reader's namespace)` for
 /// exactly it. All three cases measured on the host
-/// (`.workbuddy/probe_getlk.c`; `docs/notes/` §6.3):
+/// (`docs/notes/probes/probe_getlk.c`; `docs/notes/` §6.3):
 ///
 /// * a reader in the holder's namespace is handed the holder's number there - a
 ///   task inside a namespace reading the init's lock sees `1`, not the init's
@@ -4549,7 +4548,7 @@ fn record_lock(fd: i32, cmd: usize, arg: usize) -> isize {
                     );
                     // An OFD holder has no process to name, so Linux answers
                     // `-1` before it ever translates a pid - measured on the
-                    // host (`.workbuddy/probe_ofd.c`, case B).
+                    // host (`docs/notes/probes/probe_ofd.c`, case B).
                     let reported = if held.ofd {
                         -1
                     } else {
@@ -4808,7 +4807,7 @@ fn note_poll_spin(
     // where the executable belonged and the path where the resolved-node count
     // did. A reader chasing a spin was told the wrong process was spinning and
     // that one descriptor had resolved when the count was never printed at all
-    // (`build/imgcmd/serial.log`, the chromium runs of 2026-11-17).
+    // (the chromium runs of 2026-11-17).
     crate::hal::kernel::print_line(format_args!(
         "mpos: poll spin slot={slot} exe={exe} before={before} fd={fd} events={events:#x} nfds={nfds} nodes={resolved} ready={ready_mask:x} kind={kind} ino={ino} size={size} fs={fs} read={read} write={write} hup={hup} err={err}\n",
         slot = me.0,
@@ -4824,7 +4823,7 @@ fn poll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>) -> isize {
     // the ceiling as `RLIMIT_NOFILE` and refuses past it with `EINVAL`, and it
     // answers that *before* it looks at the array at all - a second argument
     // one past the limit is `EINVAL` even when the array is an unmapped
-    // address (`build/scratch/pnfds/l7.c`: unmapped + over the limit ->
+    // address (the l7.c probe: unmapped + over the limit ->
     // `EINVAL`, unmapped + within it -> `EFAULT`). The count is the *only*
     // thing this refusal reads, so it is checked before any byte of the
     // caller's memory, which is also why it cannot be spelled as a size.
@@ -4837,7 +4836,7 @@ fn poll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>) -> isize {
     };
     // An `nfds` of zero is a *wait*, not a no-op: Linux's `poll(NULL, 0, ms)`
     // sleeps for the timeout (measured on a current host,
-    // `.workbuddy/probe_poll0.c`: `100.1 ms` for a 100 ms timeout) and
+    // the probe_poll0.c probe: `100.1 ms` for a 100 ms timeout) and
     // `ppoll(NULL, 0, NULL)` never returns without a signal. That second shape
     // is not academic - **`pause()` is that call on arm64**, where musl builds it
     // as `ppoll(NULL, 0, NULL, NULL, 0)` (measured: `llvm-objdump` of musl's
@@ -4848,9 +4847,9 @@ fn poll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>) -> isize {
     // The array is validated one entry at a time, as it is read, never as one
     // range: a range is a *size*, and a size the caller chooses is not how
     // Linux measures this call. Measured on the host: a wait at the descriptor
-    // limit with every entry reachable is served (`build/scratch/pmax/s.c`,
+    // limit with every entry reachable is served (the s.c probe,
     // 524288 entries, 4 MiB of array), while a hole anywhere the wait has to
-    // read is `EFAULT` when it reaches it (`build/scratch/pnfds/l6.c`). A
+    // read is `EFAULT` when it reaches it (the l6.c probe). A
     // whole-range check made the first shape impossible above `MAX_IO` (one
     // mebibyte is 131072 entries, a quarter of that host's own limit) - the
     // same defect `epoll_wait` carried until `eaef723`.
@@ -5143,7 +5142,7 @@ fn select_inner(args: [usize; ARG_COUNT], timespec: bool) -> isize {
         (args[0], args[1], args[2], args[3], args[4]);
 
     // The timeout is judged before the descriptor count and before the sets.
-    // Measured on 7.2.11 (`build/scratch/sel/t11.c`, `t12.c`): `nfds = -1` with
+    // Measured on 7.2.11 (the t11.c probe, `t12.c`): `nfds = -1` with
     // an unmapped timeval is `EFAULT` (the pointer fault wins), and `nfds = -1`
     // with a `tv_sec` of -1 is `EINVAL` (the value wins over the count); only a
     // negative count with a *valid* timeout answers `EINVAL` for the count.
@@ -5280,7 +5279,7 @@ fn select_inner(args: [usize; ARG_COUNT], timespec: bool) -> isize {
     if count < 0 {
         // A signal ends the wait. The sets stay exactly as they arrived -
         // Linux leaves the interest untouched, garbage bytes past the clamp
-        // included (measured `build/scratch/sel/t17.c`) - but the **time left
+        // included (measured the t17.c probe) - but the **time left
         // is rewritten anyway**, so a caller looping on `select` can see how
         // much of its timeout the signal ate (`{3,0}` interrupted at 1 s
         // answers `{1, 999934}`). Refusing to answer an event kind that has
@@ -5333,7 +5332,7 @@ fn select_inner(args: [usize; ARG_COUNT], timespec: bool) -> isize {
 /// lines: writing microseconds into a `timespec` is off by a factor of a
 /// thousand, and a `pselect6` caller that loops on the remainder would then
 /// believe a nanosecond-scale wait had finished 999 999 times too early.
-/// Measured on 7.2.11 (`build/scratch/sel/t18.c`): `pselect6` interrupted at
+/// Measured on 7.2.11 (the t18.c probe): `pselect6` interrupted at
 /// 1 s answers `{1, 999948210}` - nanoseconds, not microseconds.
 fn write_time_left(tvp: usize, deadline: Option<u64>, timespec: bool) {
     if tvp == 0 {
@@ -5486,7 +5485,7 @@ pub fn handle_read(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // The descriptor and the node come first, the buffer last: Linux asks
     // "is this a readable description of something that can be read" before it
     // asks "can I write to the caller's bytes". Measured on a current host
-    // (Linux 7.2.14, `build/scratch/rworder/o.c`): `read(-1, BAD, 8)` is
+    // (Linux 7.2.14, the o.c probe): `read(-1, BAD, 8)` is
     // `EBADF` and `read(dir, BAD, 8)` is `EISDIR`, where this door used to
     // answer `EFAULT` to both - the divergence `docs/notes/` §6.133 records.
     if let Err(e) = crate::vfs::pre_read(fd as i32) {
@@ -5504,7 +5503,7 @@ pub fn handle_read(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     } else if len == 0 {
         // A zero-length read is a success for a description that can read at
         // all, and the buffer is not looked at: `read(mut, BAD, 0)` is 0 on the
-        // host (`build/scratch/rworder/z.c`).
+        // host (the z.c probe).
         match crate::vfs::read(fd as i32, &mut []) {
             Ok(_) => 0,
             Err(e) => err_of(e),
@@ -5526,7 +5525,7 @@ pub fn handle_read(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // `/proc/<pid>/io`: the call is counted here, past the descriptor check and
     // wherever the answer landed, with the *return value* as the byte count -
     // `read(dir)` is `EISDIR` and still one call, `read(-1)` is `EBADF` and no
-    // call at all (`build/scratch/pidio/charge3.c`).
+    // call at all (the charge3.c probe).
     crate::sched::charge_io(true, answer.max(0) as u64);
     answer
 }
@@ -5536,7 +5535,7 @@ pub fn handle_read(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// Linux raises it **inside** the call, so a handler runs before the caller's
 /// next instruction, and `MSG_NOSIGNAL` is a send's only suppression. The
 /// measured exception is a `SOCK_SEQPACKET` AF_UNIX send, whose `EPIPE` arrives
-/// with no signal at all (`.workbuddy/probe_sigpipe2.c`, Linux 7.2.11) - the
+/// with no signal at all (`docs/notes/probes/probe_sigpipe2.c`, Linux 7.2.11) - the
 /// door passes both facts: `suppressed` is its flags word, `fd` is how it asks
 /// the socket. A partial write raises nothing here: the count is the answer,
 /// and a pipe's own break has already raised inside the VFS (`pipe::pair_ends`).
@@ -5571,7 +5570,7 @@ pub fn handle_write(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     let len = stream_len(args[2]);
     // The write half of the same order, and the same measurement: `write(-1,
     // BAD, 8)` is `EBADF` and `write(dir, one, 8)` is `EBADF` before the
-    // buffer is ever looked at (`build/scratch/rworder/{o,z2}.c`).
+    // buffer is ever looked at (the o.c/z2.c probes).
     if let Err(e) = crate::vfs::pre_write(fd as i32) {
         return err_of(e);
     }
@@ -5728,7 +5727,7 @@ fn close_one(fd: i32) -> isize {
 
 /// `close_range(2)` — close, or mark close-on-exec, a span of descriptors.
 ///
-/// Measured on Linux 7.2.11 (`build/scratch/closerange/probe.c`, `probe2.c`):
+/// Measured on Linux 7.2.11 (the probe.c probe, `probe2.c`):
 ///
 /// | call | Linux |
 /// |---|---|
@@ -5840,7 +5839,7 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     };
     // A directory read through an `O_PATH` descriptor is `EBADF` - the
     // descriptor names the directory and does not open it (measured raw,
-    // `build/scratch/opathfd/fin.c`).
+    // the fin.c probe).
     if file.is_path_only() {
         return err::EBADF;
     }
@@ -5904,7 +5903,7 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// of one byte in a header is the kind that reads as a wrong name rather than as
 /// a wrong call.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/{gd,gd2}.c`), the same
+/// Measured on Linux 7.3.4 (the gd.c/gd2.c probes), the same
 /// directory through both doors:
 ///
 /// ```text
@@ -5934,7 +5933,7 @@ pub fn handle_getdents64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 pub fn handle_getdents(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     let (fd, buf, buf_len) = (args[0] as i32, args[1], args[2]);
     // **The descriptor is judged before the buffer**, and the order is measured
-    // (`build/scratch/opathmmap/gd4.c`): `getdents(-1, NULL, 64)` is `EBADF`,
+    // (the gd4.c probe): `getdents(-1, NULL, 64)` is `EBADF`,
     // not `EFAULT`, and a good descriptor with a `NULL` buffer is the `EFAULT`.
     // A first draft checked the buffer first, so a bad descriptor with a bad
     // buffer answered about the buffer - the class of defect the sibling
@@ -6151,7 +6150,7 @@ pub fn handle_pipe(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// tree could not name the cwd ([`MountTable::path_of`]'s `None`).
 ///
 /// One case the derivation does not reach, measured on the host
-/// (`.workbuddy/probe_getcwd.c`): a cwd removed underneath the caller answers
+/// (`docs/notes/probes/probe_getcwd.c`): a cwd removed underneath the caller answers
 /// `ENOENT` there, because its dentry chain no longer reaches the root, where
 /// this kernel - which keeps no parent edge to notice the disconnect from -
 /// still answers the name the directory had. Named in `docs/uapi/` §5.2 rather
@@ -6201,13 +6200,13 @@ pub fn handle_writev(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     let fd = args[0] as i32;
     let n = writev_inner(args, from_user);
     // `/proc/<pid>/io` counts a vectored call once, not once per iovec -
-    // measured (`build/scratch/pidio/charge3.c`): a two-iovec `readv` moved
+    // measured (the charge3.c probe): a two-iovec `readv` moved
     // `syscr` by one and `rchar` by the four bytes it returned. This is also the
     // body `pwritev`/`pwritev2` run through, so all three are charged once.
     crate::sched::charge_io(false, n.max(0) as u64);
     // One `IN_MODIFY` for the whole call, not one per iovec: Linux reports a
     // write, and a vectored write is one however many iovecs carried it
-    // (measured, `.workbuddy/probe_inotify_modify.c` - a two-iovec `writev`
+    // (measured, `docs/notes/probes/probe_inotify_modify.c` - a two-iovec `writev`
     // answers one record). This is also the body `pwritev`/`pwritev2` run
     // through, so all three get it once, and the inner writes run through
     // `write_quiet` so they do not each report their own.
@@ -6220,7 +6219,7 @@ pub fn handle_writev(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 fn writev_inner(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     let (fd, iov_ptr, iov_cnt) = (args[0] as i32, args[1], args[2]);
     // Linux's order for the vectored doors, measured on a current host (Linux
-    // 7.2.14, `build/scratch/rworder/{v,x,z2}.c`): the *description* first
+    // 7.2.14, the v.c/x.c/z2.c probes): the *description* first
     // (`writev(ro, BAD, 1)` and `writev(-1, one, 1025)` are both `EBADF`), then
     // the count (`writev(mut, BAD, 1025)` is `EINVAL` - the count is judged
     // before the array it describes), then the array itself
@@ -6309,7 +6308,7 @@ pub fn handle_readv(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // The read half of the `handle_writev` charge, and the same measurement.
     crate::sched::charge_io(true, n.max(0) as u64);
     // One `IN_ACCESS` for the whole call, not one per iovec: Linux reports a
-    // read, and a vectored read is one (measured, `.workbuddy/probe_inotify_access.c`
+    // read, and a vectored read is one (measured, `docs/notes/probes/probe_inotify_access.c`
     // scenario L - two full iovecs still answer one record). This is also the
     // body `preadv`/`preadv2` run through, so all three get it once.
     if n > 0 {
@@ -6404,7 +6403,7 @@ fn readv_inner(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// chain and reports the canonical path, so `chdir("/x/link")` through a link to
 /// `/y/real` reads back `/y/real` there - and a later `..` climbs from the
 /// target's parent, not from the link's. Measured whole on a current host
-/// (`.workbuddy/probe_getcwd.c`, Linux 7.2.9): a link at the end or in the
+/// (`docs/notes/probes/probe_getcwd.c`, Linux 7.2.9): a link at the end or in the
 /// middle of the argument, a descriptor's `/proc/self/fd/N` name, and a
 /// `fchdir` through a symlinked descriptor all canonicalise; a `..` taken after
 /// a link that crosses to another parent lands on the *target's* parent; a name
@@ -6467,7 +6466,7 @@ pub fn handle_pread64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // The offset is judged first (above), then the description, and only then
     // the caller's buffer: `pread64(ro, BAD, 8, 0)` is `EFAULT` but
     // `pread64(-1, BAD, 8, 0)` is `EBADF` and `pread64(ro, BAD, 8, -1)` is
-    // `EINVAL` (`build/scratch/rworder/{p,y}.c`).
+    // `EINVAL` (the p.c/y.c probes).
     if let Err(e) = crate::vfs::pre_read(fd) {
         return err_of(e);
     }
@@ -6502,7 +6501,7 @@ pub fn handle_pwrite64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // Same three questions as `handle_pread64`, in the same order and for the
     // same measurement: `pwrite64(ro, BAD, 8, 0)` is `EBADF` where
     // `pwrite64(mut, BAD, 8, 0)` copies and answers 8
-    // (`build/scratch/rworder/{p,copy}.c`).
+    // (the p.c/copy.c probes).
     if let Err(e) = crate::vfs::pre_write(fd) {
         return err_of(e);
     }
@@ -6543,7 +6542,7 @@ fn io_at_position(
     // iovec follow inside `readv`/`writev`, which is Linux's order too - and
     // the kind is asked only inside the transfer, which is why
     // `readv(dir, BAD, 1)` is `EFAULT` rather than `EISDIR`
-    // (`build/scratch/rworder/{w,x}.c`).
+    // (the w.c/x.c probes).
     let mode = if writing {
         crate::vfs::pre_write_mode(fd)
     } else {
@@ -6601,7 +6600,7 @@ pub fn handle_fsync(args: [usize; ARG_COUNT]) -> isize {
     };
     // An `O_PATH` descriptor has nothing to flush: it never opened the file.
     // `EBADF`, and it comes before the kind question - measured, Linux 7.3.4
-    // (`build/scratch/opathmmap/order6.c`): `fsync(O_PATH)` is `EBADF` while
+    // (the order6.c probe): `fsync(O_PATH)` is `EBADF` while
     // `fsync(pipe)` is the `EINVAL` below, so the two refusals are one door's
     // two questions in Linux's order. Here the flag was never asked, so a
     // name-only descriptor of a regular file heard **0** - "your bytes reached
@@ -6650,7 +6649,7 @@ pub fn handle_fsync(args: [usize; ARG_COUNT]) -> isize {
 /// else's file would otherwise open.
 ///
 /// Both rules were measured on a current host
-/// (`.workbuddy/probe_capable_scope.sh own`, one capability dropped at a time
+/// (the probe_capable_scope.sh own probe, one capability dropped at a time
 /// from a root caller against fixtures that belong to uid 1000): with
 /// `CAP_FOWNER` gone the `chmod` of another user's file is `EPERM` and the
 /// `chmod` of the caller's own is served, and with `CAP_FSETID` gone
@@ -6670,8 +6669,7 @@ fn chmod_mode(inode: &Arc<dyn Inode>, mode: u32) -> Result<u32, isize> {
     // A node whose filesystem can give it no attributes is `EPERM` before the
     // caller is even looked at: Linux's procfs has no `setattr` operation, so
     // its answer is about the node and not about standing - root reads the same
-    // `EPERM` an ordinary user does (measured 2026-10-30, `build/scratch/
-    // attrrefuse/p1.c`; root's `chmod` on a sysfs directory there is `0`, which
+    // `EPERM` an ordinary user does (measured 2026-10-30, the p1.c probe; root's `chmod` on a sysfs directory there is `0`, which
     // is why this asks the inode and not the filesystem). `docs/notes/` §3.17,
     // item 138.
     if inode.refuses_mode_change() {
@@ -6726,7 +6724,7 @@ pub fn handle_fchmod(args: [usize; ARG_COUNT]) -> isize {
             // `fchmod` over an `O_PATH` descriptor is `EBADF`: the descriptor
             // does not open the file, so it may not change its mode. Measured
             // with the **raw** door on Linux 7.3.4
-            // (`build/scratch/opathfd/fin.c`) - and the raw door is the only
+            // (the fin.c probe) - and the raw door is the only
             // one that measures it, because musl's `fchmod()` falls back to
             // `fchmodat(AT_FDCWD, "/proc/self/fd/N")`, which Linux *does* serve.
             if file.is_path_only() {
@@ -6770,7 +6768,7 @@ pub fn handle_fchmod(args: [usize; ARG_COUNT]) -> isize {
 ///
 /// The ids being *the ones the node already holds* is not a standing either,
 /// and that is the half the id-shaped rule got wrong. Measured
-/// (`.workbuddy/probe_capable_scope.sh own`): a caller that owns neither an
+/// (the probe_capable_scope.sh own probe): a caller that owns neither an
 /// unchanging call - `chown(2)` naming the owner the file already has, or
 /// `chgrp(2)` naming its existing group - is `EPERM`, because it is still
 /// naming an owner it has no standing over, while the file's own owner naming
@@ -6824,7 +6822,7 @@ fn chown_allowed(inode: &Arc<dyn Inode>, uid_arg: i32, gid_arg: i32) -> Result<(
 ///
 /// It is not, however, a rule about the *caller*, which is what this kernel
 /// wrote down (`uid != 0`). Measured whole on a current host
-/// (`.workbuddy/probe_chown_bits.c`, a root caller with one capability dropped
+/// (`docs/notes/probes/probe_chown_bits.c`, a root caller with one capability dropped
 /// at a time against fixtures carrying both bits):
 ///
 /// ```text
@@ -6900,7 +6898,7 @@ pub fn handle_fchown(args: [usize; ARG_COUNT]) -> isize {
     match crate::sched::current_fds().clone_at(args[0] as i32) {
         Ok(file) => {
             // `fchown` over an `O_PATH` descriptor is `EBADF`, the same rule as
-            // `fchmod` (measured raw, `build/scratch/opathrest/t.c`); this
+            // `fchmod` (measured raw, the t.c probe); this
             // kernel answered 0 and changed the owner.
             if file.is_path_only() {
                 return err::EBADF;
@@ -6998,7 +6996,7 @@ pub fn handle_linkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // name before `getname` of the new one); `renameat2` below is the family's
     // other shape, reading both names before it resolves either.
     // The flag word first, as Linux validates it: an unknown bit is `EINVAL`
-    // whatever the names say. Measured (`build/scratch/opathmmap/gaps.c`):
+    // whatever the names say. Measured (the gaps.c probe):
     // `linkat(fd, "", …, 0x40000000)` is `EINVAL`, not `ENOENT`.
     const LINKAT_FLAGS: usize = abi::AT_SYMLINK_FOLLOW | AT_EMPTY_PATH;
     if args[4] & !LINKAT_FLAGS != 0 {
@@ -7012,7 +7010,7 @@ pub fn handle_linkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // the one door that gives a file with no name of its own one: `apk` writes
     // its repository index through `O_TMPFILE` and links it in this way, and
     // `shm_open`-style and `/proc`-style authors do the same. Measured on Linux
-    // 7.3.4 (`build/scratch/opathmmap/{p,q2,gaps}.c`):
+    // 7.3.4 (the p.c/q2.c/gaps.c probes):
     //
     //   * served for an `O_PATH` descriptor **and** for an ordinary one, and
     //     for a `memfd`/`O_TMPFILE` inode that no name reaches;
@@ -7148,7 +7146,7 @@ pub fn handle_linkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         // `absolute()` uses cwd, which is right only for `AT_FDCWD`, so a
         // `linkat(dirfd, "file", AT_FDCWD, "/x")` compared `/cwd/file` against
         // `/x` and answered `EXDEV` for a link inside one filesystem
-        // (`build/scratch/opathfd/l2.c`: Linux serves it; the same call with
+        // (the l2.c probe: Linux serves it; the same call with
         // *both* sides on the dirfd worked here, which is what named the bug).
         //
         // Resolving the dirfd to a **path** and composing is what keeps the
@@ -7163,7 +7161,7 @@ pub fn handle_linkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         // was the bug: it composed a plausible path in the wrong tree, and
         // `linkat(O_PATH_dirfd, "file", …, "hard")` answered `EXDEV` on the
         // guest while the same call with an absolute path was served
-        // (`build/scratch/opathmmap/dirfd.c` and the guest's own
+        // (the dirfd.c probe and the guest's own
         // `probe-link-dirfd`: `errno=18` on the dirfd spelling, 0 on the
         // absolute one - and `t-link` had never asked, because every one of its
         // claims passes `CWD` with an absolute name).
@@ -7327,7 +7325,7 @@ fn link_descriptor_into(
 /// is answered 0 and does nothing, which is what Linux does with an advice it
 /// does not act on. What the door still owes is its three refusals, and the order
 /// between them - measured on a current host (Linux 7.2.14,
-/// `build/scratch/advice/{f,g,h,i,j}.c`):
+/// the f.c/g.c/h.c/i.c/j.c probes):
 ///
 /// * a descriptor that is not open is `EBADF`, and it outranks everything else
 ///   (`(999, advice=6)` is `EBADF`, not `EINVAL`);
@@ -7354,7 +7352,7 @@ pub fn handle_fadvise64(args: [usize; ARG_COUNT]) -> isize {
     };
     // An `O_PATH` descriptor first: this door answered 0 for one, i.e. told the
     // caller its advice had been taken about a file it never opened. Measured
-    // raw on 7.3.4 (`build/scratch/opathrest/t.c`).
+    // raw on 7.3.4 (the t.c probe).
     if file.is_path_only() {
         return err::EBADF;
     }
@@ -7490,7 +7488,7 @@ fn epoll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>, from_user: bool) 
     };
     // The caller's array is *not* validated up front, and that is Linux's
     // shape rather than an omission: only the records actually written need to
-    // be addressable. Measured (`build/scratch/epmax/d`): a one-record buffer
+    // be addressable. Measured (the d probe): a one-record buffer
     // announced as `maxevents=64` answers 0 when nothing is ready and 1 when one
     // event is - a kernel checking `maxevents * 12` bytes first answers EFAULT
     // to both, which is what this did. So the check moved to the write loop
@@ -7646,7 +7644,7 @@ pub fn handle_timerfd_create(args: [usize; ARG_COUNT]) -> isize {
 /// The second argument is not part of the call: Linux's `SYSCALL_DEFINE1(eventfd,
 /// unsigned int, count)` takes one word, and whatever a caller puts in the second
 /// register is ignored rather than validated. Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/{legacy,legacy2}.c`): `eventfd(0, 0x7ffff)` is
+/// (the legacy.c/legacy2.c probes): `eventfd(0, 0x7ffff)` is
 /// served and the descriptor comes back with `F_GETFL` `O_RDWR` and **no**
 /// `FD_CLOEXEC` and no non-blocking behaviour, where `eventfd2(0, 0x99)` is
 /// `EINVAL` for the same word.
@@ -7663,7 +7661,7 @@ pub fn handle_eventfd_legacy(args: [usize; ARG_COUNT]) -> isize {
 
 /// `inotify_init()` — the **legacy** door, number 253, with no flags.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/legacy.c`): the descriptor
+/// Measured on Linux 7.3.4 (the legacy.c probe): the descriptor
 /// comes back with `F_GETFL` 0 (`O_RDONLY`) and `FD_CLOEXEC` **clear**, where
 /// `inotify_init1(IN_CLOEXEC)` sets it. So this is `inotify_init1(0)` and nothing
 /// more — but it is a separate door because on aarch64 neither it nor `eventfd`
@@ -7719,7 +7717,7 @@ pub fn handle_inotify_init1(args: [usize; ARG_COUNT]) -> isize {
 /// same spelling the keyring's privileged test takes (`sched::keys`).
 ///
 /// The order after the privilege test is Linux's, measured on a real-root
-/// Linux 7.2.11 (`build/scratch/fanokey/fanotify_probe.c`): a bit outside the
+/// Linux 7.2.11 (the fanotify_probe.c probe): a bit outside the
 /// uapi's words is `EINVAL`; the content classes, the `FAN_REPORT_*` shapes,
 /// `FAN_ENABLE_AUDIT` and the two `FAN_UNLIMITED_*` limits are shapes this
 /// kernel does not serve, and each is refused `EOPNOTSUPP` by name rather than
@@ -8090,7 +8088,7 @@ pub fn handle_fallocate(args: [usize; ARG_COUNT]) -> isize {
     let (fd, mode, offset, len) = (args[0] as i32, args[1], args[2] as i64, args[3] as i64);
     // The descriptor is looked up first, so a missing one is `EBADF` before
     // anything else - and an **`O_PATH`** one is `EBADF` here, *before* the
-    // range: measured on Linux 7.3.4 (`build/scratch/opathmmap/fa2.c`),
+    // range: measured on Linux 7.3.4 (the fa2.c probe),
     // `fallocate(O_PATH_fd, 0, -1, 4096)` is `EBADF` while the same bad offset
     // on an `O_RDONLY` descriptor is the `EINVAL` below. Every `O_PATH` shape in
     // that matrix (a bad offset, an unknown mode bit, a reshaper) answered
@@ -8146,7 +8144,7 @@ pub fn handle_fallocate(args: [usize; ARG_COUNT]) -> isize {
     // this door on: an `i` file refuses the allocation with `EPERM` and changes
     // nothing, where an `a` file is *served*, because a range that grows the
     // file is an append and Linux does not refuse the interior case either
-    // (measured, `.workbuddy/probe_fallocate_mode.c` J, I and K, on a
+    // (measured, `docs/notes/probes/probe_fallocate_mode.c` J, I and K, on a
     // descriptor opened *before* the flag was set, since `open(O_RDWR)` is
     // itself `EPERM` afterwards). That is [`crate::vfs::may_modify`] and not
     // [`crate::vfs::may_alter`]: the latter would refuse an append-only file,
@@ -8158,7 +8156,7 @@ pub fn handle_fallocate(args: [usize; ARG_COUNT]) -> isize {
         // A pipe's metadata answers `File` - the vocabulary's only word for an
         // unnamed channel - and it is told apart here by the node, because its
         // answer is *not* the `ENODEV` below: measured on the host
-        // (`.workbuddy/probe_fsize.c`), a writable pipe end answers `ESPIPE`
+        // (`docs/notes/probes/probe_fsize.c`), a writable pipe end answers `ESPIPE`
         // where a socket, an anon-inode descriptor and a character device all
         // answer `ENODEV`. The unwritable end never reaches this match - the
         // write-mode check above answers `EBADF`, which is Linux's own order.
@@ -8166,7 +8164,7 @@ pub fn handle_fallocate(args: [usize; ARG_COUNT]) -> isize {
         NodeKind::File => {}
         NodeKind::Dir => return err::EISDIR,
         // A FIFO is a channel, not storage: Linux answers `ESPIPE` for a
-        // `fallocate` on one (measured, `.workbuddy/probe_fifo.c`), the same
+        // `fallocate` on one (measured, `docs/notes/probes/probe_fifo.c`), the same
         // refusal a pipe's writable end gets one arm above.
         NodeKind::Fifo => return err::ESPIPE,
         // A socket, an anon-inode descriptor, a character device: no byte range
@@ -8194,7 +8192,7 @@ pub fn handle_fallocate(args: [usize; ARG_COUNT]) -> isize {
     // Linux's `vfs_fallocate` ends every successful path in `file_modified`,
     // so a `KEEP_SIZE` allocation and a range already inside the file cost the
     // set-id bits and stamp the clocks exactly as a growing one does
-    // (`.workbuddy/probe_fallocate_mode.c` B, D and E - a `4755` file stores
+    // (`docs/notes/probes/probe_fallocate_mode.c` B, D and E - a `4755` file stores
     // `0755` in all three, with `mtime` moved off the value `utimensat` had
     // pinned).
     fallocate_modified(&file.inode());
@@ -8205,7 +8203,7 @@ pub fn handle_fallocate(args: [usize; ARG_COUNT]) -> isize {
 /// Linux's `file_modified`, in its order.
 ///
 /// Three things, and each was measured rather than assumed
-/// (`.workbuddy/probe_fallocate_mode.c`, Linux 7.2.9, ext4 and tmpfs agreeing):
+/// (`docs/notes/probes/probe_fallocate_mode.c`, Linux 7.2.9, ext4 and tmpfs agreeing):
 ///
 /// * the set-id bits go, and `CAP_FSETID` is the only thing that spares them -
 ///   a root caller keeps `4755` where the same call as an ordinary user stores
@@ -8250,7 +8248,7 @@ pub fn handle_copy_file_range(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         args[5],
     );
     // **The two descriptors come first**, before the flags word and before the
-    // length. Measured on Linux 7.3.4 (`build/scratch/opathmmap/order7.c`):
+    // length. Measured on Linux 7.3.4 (the order7.c probe):
     // `copy_file_range(999, …, flags=1)` is `EBADF` and
     // `copy_file_range(999, …, len=0)` is `EBADF`, while the same two words with
     // two good descriptors are `EINVAL` and `0`. This door judged its arguments
@@ -8269,7 +8267,7 @@ pub fn handle_copy_file_range(args: [usize; ARG_COUNT], from_user: bool) -> isiz
     };
     // Then the two halves of `f_mode`: the source must be readable and the
     // destination writable. Measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/{order7,order9}.c`): `EBADF` for a write-only
+    // (the order7.c/order9.c probes): `EBADF` for a write-only
     // source and for a read-only destination, and `EBADF` for `O_PATH` on
     // either side **before** the flags word is judged - `copy_file_range(…,
     // flags=1)` over an `O_PATH` descriptor answers `EBADF`, where two ordinary
@@ -8382,7 +8380,7 @@ pub fn handle_copy_file_range(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         notice_access(in_fd);
         // And the destination was written, so a watcher on it hears
         // `IN_MODIFY`, also one per call however many chunks the copy took -
-        // measured, `.workbuddy/probe_inotify_modify.c` scenario N. Emitted
+        // measured, `docs/notes/probes/probe_inotify_modify.c` scenario N. Emitted
         // here because the copy writes through `Inode::write_at` and never
         // reaches `File::write`, the write doors' reporter.
         notice_modify(out_fd);
@@ -8769,7 +8767,7 @@ pub fn handle_fchmodat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize
 pub fn handle_mknodat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // The type is the first question, before the name is copied and before the
     // dirfd is looked at - Linux's `may_mknod`, measured through `syscall(2)`
-    // (`.workbuddy/probe_mknod.c`, Linux 7.2.9): `S_IFDIR` answers `EPERM` and
+    // (`docs/notes/probes/probe_mknod.c`, Linux 7.2.9): `S_IFDIR` answers `EPERM` and
     // an uncreatable type `EINVAL` even with an *empty* name, which names
     // nothing and would be `ENOENT` had the type been asked second, and the
     // same two come back over a name that already exists. `t-at-empty-name`
@@ -8795,7 +8793,7 @@ pub fn handle_mknodat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         Err(e) => return err_of(e),
     };
     // A name that is already there is `EEXIST` — measured on a current host,
-    // through `syscall(2)` (`.workbuddy/probe_mknod.c`): over a node of the same
+    // through `syscall(2)` (`docs/notes/probes/probe_mknod.c`): over a node of the same
     // type, over one of a *different* type (including a type this kernel
     // refuses, which Linux serves), over a *dangling link* (the question is
     // about the name, so it is asked of the directory that holds it), and
@@ -8826,12 +8824,12 @@ pub fn handle_mknodat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // the last question this call has: only a *device* node asks, and the
     // namespace that answers is the **initial** one - `capable()`, not the
     // caller's own. Measured as an unprivileged caller on a current host
-    // (`.workbuddy/probe_mknod_cap.c`, Linux 7.2.9): a character or block node
+    // (`docs/notes/probes/probe_mknod_cap.c`, Linux 7.2.9): a character or block node
     // is `EPERM`, a `S_IFREG`/`S_IFIFO`/`S_IFSOCK` node is served, the character
     // node whose `dev` is `0` (an overlayfs whiteout) is served too, and every
     // refusal above comes first - `EEXIST`, `EACCES` in a directory the caller
     // may not write, `ENOENT` for a path that is not there. Measured again from
-    // inside a user namespace (`.workbuddy/probe_capable_scope.sh`): the
+    // inside a user namespace (`docs/notes/probes/probe_capable_scope.sh`): the
     // device-node refusal survives the namespace's capability grant, which is
     // what makes this the initial-namespace question and not the caller's.
     if abi::mknod_needs_capability(args[2], args[3])
@@ -8999,7 +8997,7 @@ pub fn handle_utime(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>, from_user: b
 /// The last of item 310's four census calls, and the only one whose contract is
 /// about *memory*: the man page describes it as grafting pages into a pipe so a
 /// later `splice` can move them without a copy. Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/{vms1,vms2,vms3}.c`):
+/// (the vms1.c/vms2.c/vms3.c probes):
 ///
 /// * on a pipe's **write** end, the iovecs' bytes land in the pipe
 ///   (`vmsplice(p[1], "HELLO")` then a `read` yields `HELLO`);
@@ -9144,7 +9142,7 @@ pub fn handle_vmsplice(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 ///
 /// The handle is written through the caller's pointer and is what every other
 /// door in the family is given. Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/{aio,aio2}.c`): `io_setup(0, …)` is `EINVAL`, a
+/// (the aio.c/aio2.c probes): `io_setup(0, …)` is `EINVAL`, a
 /// `NULL` pointer is `EFAULT`, and an absurd `nr_events` is `EINVAL` too.
 ///
 /// **This is not `io_uring`.** That is a ring of shared memory (number 425,
@@ -9189,7 +9187,7 @@ pub fn handle_io_destroy(args: [usize; ARG_COUNT]) -> isize {
 /// Each `iocb` is executed **inside this call** and its completion queued (the
 /// module header gives that scope and why it is still a real completion queue).
 /// The door validates in Linux's order, measured
-/// (`build/scratch/opathmmap/aio2.c`): the context, then the array, then each
+/// (the aio2.c probe): the context, then the array, then each
 /// `iocb` in turn - a bad descriptor is that `iocb`'s `EBADF`, an unknown
 /// opcode is `EINVAL` (opcode 99), and **a failure part-way leaves the earlier
 /// requests done**, which is what Linux's answer of "the count submitted" means.
@@ -9254,7 +9252,7 @@ fn submit_one(
     // machine, so `aio_lio_opcode` sits at **16** and `aio_fildes` at **20**,
     // not at 8 and 16. A first draft used the field order and read the opcode
     // out of `aio_rw_flags`, which made every `iocb` an unknown opcode
-    // (`build/scratch/opathmmap/aio2.c`'s `offsetof` run is the reference:
+    // (the aio2.c probe's `offsetof` run is the reference:
     // data 0, key 8, rw_flags 12, opcode 16, reqprio 18, fildes 20, buf 24,
     // nbytes 32, offset 40, and the struct is 64 bytes).
     let opcode = unsafe { ((iocb_ptr + 16) as *const u16).read_unaligned() };
@@ -9291,7 +9289,7 @@ fn submit_one(
                     return Ok(());
                 }
                 // **A bad descriptor fails the `io_submit` itself.** Measured
-                // (`build/scratch/opathmmap/aio4.c`): `io_submit` with
+                // (the aio4.c probe): `io_submit` with
                 // `aio_fildes = 9999` answers `-1`/`EBADF` and queues no event -
                 // a first draft queued a completion carrying `-EBADF` in `res`,
                 // which is the shape for a request that *failed after being
@@ -9320,7 +9318,7 @@ fn submit_one(
         // list is shorter than the header suggests.** Linux 7.3.4 on this host
         // serves `PREAD` and `PWRITE` (and `PREADV` given a real iovec); it
         // answers `EINVAL` for `FSYNC`, `FDSYNC`, `POLL` and `NOOP`
-        // (`build/scratch/opathmmap/aio3.c`). A first draft served `FSYNC`,
+        // (the aio3.c probe). A first draft served `FSYNC`,
         // `FDSYNC` and `NOOP` because their names suggest work a synchronous
         // kernel can do - and that would have been a *success* for calls Linux
         // refuses, which is the one thing `AGENTS.md` §3.2 forbids. The two
@@ -9387,7 +9385,7 @@ pub fn handle_io_getevents(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 ///
 /// The pair to [`handle_splice`]: a caller that wants one stream both read
 /// locally and forwarded reaches for this rather than reading and writing.
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/{tee1,tee2}.c`):
+/// Measured on Linux 7.3.4 (the tee1.c/tee2.c probes):
 ///
 /// * both descriptors must be **pipes** — `len` bytes are duplicated, the
 ///   source is left intact and the destination gains a copy;
@@ -9428,7 +9426,7 @@ pub fn handle_tee(args: [usize; ARG_COUNT], from_user: bool) -> isize {
         Err(e) => return err_of(e),
     };
     // **Both mode questions come before both pipe questions**, and the
-    // measurement is what says so (`build/scratch/opathmmap/tee3.c`):
+    // measurement is what says so (the tee3.c probe):
     //
     //     tee(RDWR file, pipe)    EINVAL   source readable, but not a pipe
     //     tee(WRONLY file, pipe)  EBADF    source not readable
@@ -9532,7 +9530,7 @@ pub fn handle_splice(args: [usize; ARG_COUNT], from_user: bool) -> isize {
         Err(e) => return err_of(e),
     };
     // The two halves of `f_mode`, **before** the pipe question: measured on
-    // Linux 7.3.4 (`build/scratch/opathmmap/order10.c`), `splice` with two
+    // Linux 7.3.4 (the order10.c probe), `splice` with two
     // ordinary files and a write-only input answers `EBADF` rather than the
     // `EINVAL` two non-pipe ends earn - so the mode is judged first, and the
     // answer a name-only descriptor gets is `EBADF` on either side. This door
@@ -9582,7 +9580,7 @@ pub fn handle_splice(args: [usize; ARG_COUNT], from_user: bool) -> isize {
                     break;
                 }
                 // A broken pipe on the output side is EPIPE *and* SIGPIPE -
-                // measured on a current host (`.workbuddy/probe_sigpipe3.c`,
+                // measured on a current host (`docs/notes/probes/probe_sigpipe3.c`,
                 // Linux 7.2.11: `splice` to a readerless pipe answers -1/EPIPE
                 // with the handler run). A partial move that a later break
                 // cut short is the pipe's own raise (`pipe::pair_ends`).
@@ -9606,8 +9604,8 @@ pub fn handle_splice(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // hears `IN_MODIFY` - one record per call either way. At most one side is
     // a file, because a splice needs a pipe on one end (two pipes is the
     // pipe-to-pipe move, which reports nothing). Measured both directions in
-    // `.workbuddy/probe_inotify_access.c` scenarios K and M, and the write
-    // side again in `.workbuddy/probe_inotify_modify.c` scenario P. The write
+    // `docs/notes/probes/probe_inotify_access.c` scenarios K and M, and the write
+    // side again in `docs/notes/probes/probe_inotify_modify.c` scenario P. The write
     // goes through `Inode::write_at`, below `File::write`'s reporter, so the
     // one `IN_MODIFY` is said here.
     if moved > 0 {
@@ -9628,7 +9626,7 @@ pub fn handle_splice(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// measured one: it used to be "the descriptor exists, therefore 0", and that
 /// answered a write-only descriptor, a directory, a pipe and a character device
 /// all with the same 0 Linux uses for a file it will really read. Measured on a
-/// current host (Linux 7.2.14, `build/scratch/advice/{p,q,r,t,u}.c`):
+/// current host (Linux 7.2.14, the p.c/q.c/r.c/t.c/u.c probes):
 ///
 /// * `readahead(write-only regular fd) = EBADF`, and it stays `EBADF` when the
 ///   offset is also bad - the mode is asked first;
@@ -9678,7 +9676,7 @@ pub fn handle_readahead(args: [usize; ARG_COUNT]) -> isize {
 /// point of the call is that the caller does not have to wait for the data.
 ///
 /// Linux's order, measured on a current host (Linux 7.2.14,
-/// `build/scratch/advice/{p,q,r,s,u,v}.c`):
+/// the p.c/q.c/r.c/s.c/u.c/v.c probes):
 ///
 /// * a missing descriptor is `EBADF`, and `(999, flags=8)` is `EBADF` rather
 ///   than `EINVAL` - the descriptor comes first;
@@ -9700,7 +9698,7 @@ pub fn handle_readahead(args: [usize; ARG_COUNT]) -> isize {
 /// one is `EBADF` though, and the placement is measured: Linux asks it
 /// **before** the flag word and before the range - `(O_PATH, flags=8)` is
 /// `EBADF` where `(O_RDONLY, flags=8)` is the `EINVAL` in
-/// `build/scratch/opathmmap/order6.c`. Here the descriptor was looked up and
+/// the order6.c probe. Here the descriptor was looked up and
 /// then both verdicts ran, so a name-only descriptor with a bad flag word heard
 /// `EINVAL` and a legal call heard **0** for a flush of a file it never opened.
 pub fn handle_sync_file_range(args: [usize; ARG_COUNT]) -> isize {
@@ -9742,7 +9740,7 @@ pub fn handle_sync_file_range(args: [usize; ARG_COUNT]) -> isize {
 /// and keeps no decode table, so the honest answer for a served call is
 /// `EOPNOTSUPP` — and that is exactly what Linux answers on a filesystem
 /// without export operations. Measured on a current host (Linux 7.2.14,
-/// `build/scratch/nhandle/{p,q,r,t,u,v}.c`):
+/// the p.c/q.c/r.c/t.c/u.c/v.c probes):
 ///
 /// * `procfs`, which has none, answers `EOPNOTSUPP(95)` for **every** buffer
 ///   size (0, 1 and 128 bytes measured) and leaves the caller's `handle_bytes`
@@ -9799,7 +9797,7 @@ pub fn handle_name_to_handle_at(args: [usize; ARG_COUNT], from_user: bool) -> is
 /// so there is nothing a caller could have been handed to open.
 ///
 /// The order before that answer is Linux's, measured on a current host
-/// (Linux 7.2.14, `build/scratch/nhandle/{p,q,s}.c`):
+/// (Linux 7.2.14, the p.c/q.c/s.c probes):
 ///
 /// * a handle whose `handle_bytes` is 0 is `EINVAL`, before the privilege and
 ///   before the mount descriptor;
@@ -9840,7 +9838,7 @@ pub fn handle_open_by_handle_at(args: [usize; ARG_COUNT], from_user: bool) -> is
 /// so the flush is empty; the call still owes the descriptor check, and there
 /// are **two** of them.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/gaps.c`): a missing
+/// Measured on Linux 7.3.4 (the gaps.c probe): a missing
 /// descriptor is `EBADF`, an **`O_PATH`** one is `EBADF` too, and a **pipe** is
 /// **served with 0**. The last row is the surprise and it is why the check
 /// cannot be "is this a file": Linux's `syncfs` is
@@ -9889,7 +9887,7 @@ pub fn handle_syslog(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // (host-measured: the container's unknown type 99 came back `EPERM`, not
     // `EINVAL`, `NOTES.md` §15.11 batch 29). The check is first for exactly
     // that ordering, and the namespace it asks is the **initial** one - measured
-    // (`.workbuddy/probe_capable_scope.sh`): a user-namespace root, holding the
+    // (`docs/notes/probes/probe_capable_scope.sh`): a user-namespace root, holding the
     // whole set in its own namespace, is still refused the ring's size.
     if !crate::sched::current_credentials().capable(crate::cred::CAP_SYSLOG) {
         return err::EPERM;

@@ -374,7 +374,7 @@ impl Kernel for Services {
         // The machine's trap block is not the ABI register file, so the same
         // conversion `step_trap` uses carries the instruction pointer into the
         // stop - and that pointer is this stop's `si_addr`, the measured shape
-        // of Linux's `TRAP_HWBKPT` record (`build/scratch/dr/dr2.c`).
+        // of Linux's `TRAP_HWBKPT` record (the dr2.c probe).
         // The machine names the instruction the trap came from: the ABI's
         // register file has the same word, but asking the machine keeps this
         // layer from spelling a register index (which the module graph forbids
@@ -519,7 +519,7 @@ impl Kernel for Services {
 /// The words are this kernel's own, not Linux's: Linux prints a `traps:` line
 /// whose wording per vector could not be measured on the machine that made this
 /// change (its kernel log is unreadable without `CAP_SYSLOG`,
-/// `build/scratch/trapname/u.c`), and a diagnostic that *claims* to be Linux's
+/// the u.c probe), and a diagnostic that *claims* to be Linux's
 /// while being recalled is the failure mode the report itself exists to avoid.
 /// What a reader needs is which exception happened and where, and that is what
 /// this states.

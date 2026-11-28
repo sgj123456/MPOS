@@ -55,7 +55,7 @@
 //!     unblocked `SIG_DFL` parent is told nothing at all (the corpse is still
 //!     `wait(2)`'s), and a parent that ignores it gets nothing *and* has the
 //!     child reaped for it. Measured on a current host, all four dispositions,
-//!     with `.workbuddy/probe_signalfd_chld.c`: unblocked `-1`/`EAGAIN`,
+//!     with `docs/notes/probes/probe_signalfd_chld.c`: unblocked `-1`/`EAGAIN`,
 //!     blocked one 128-byte record, `SIG_IGN` nothing and `ECHILD`;
 //!   * one death is therefore **one** record, which is what the drain below
 //!     used to be shaped around: this kernel kept the exit in a second table
@@ -64,7 +64,7 @@
 //! `si_utime`/`si_stime` are answered too now: a queued `SIGCHLD` record
 //! carries the child's CPU in `USER_HZ` ticks, the same pair through the
 //! descriptor and through a handler's `siginfo_t` (measured on a current host,
-//! `.workbuddy/probe_sigchld_cputime.c`: `9` for a child that burned 100 ms,
+//! `docs/notes/probes/probe_sigchld_cputime.c`: `9` for a child that burned 100 ms,
 //! `0`/`0` for one that only exited; `docs/uapi/` §5.2). The `CLD_DUMPED` half
 //! of a signalled death is *answered* now as well - the section below the
 //! `SIGKILL` block pins that a core-dumping signal reports `CLD_DUMPED` where
@@ -362,7 +362,7 @@ fn main() {
     // them with the child's CPU in `USER_HZ` ticks (`do_notify_parent`'s
     // `nsec_to_clock_t(tsk->utime + tsk->signal->utime)`), and this kernel used
     // to leave both zero. Measured on a current host
-    // (`.workbuddy/probe_sigchld_cputime.c`, Linux 7.2.9): a child that burns
+    // (`docs/notes/probes/probe_sigchld_cputime.c`, Linux 7.2.9): a child that burns
     // ~100 ms of CPU arrives as `si_utime` 9 through the descriptor, through a
     // handler's `siginfo_t` and through `sigtimedwait`, where a child that only
     // exits is `0`/`0` - the claim the block above makes. A busy *user* loop is
@@ -526,7 +526,7 @@ fn main() {
     // The third code. `CLD_KILLED` is *not* what Linux says for every signalled
     // death: the ten signals whose default action dumps core report
     // `CLD_DUMPED` instead, measured on a current host with
-    // `.workbuddy/probe_coredump_signals.c`, which walks every fatal signal and
+    // `docs/notes/probes/probe_coredump_signals.c`, which walks every fatal signal and
     // reads back both this code and `wait4`'s `WCOREDUMP` bit. `SIGSEGV` is one
     // of the ten; the `SIGKILL` block above is the control that stays
     // `CLD_KILLED`. The bit follows the *signal*, not a core file written - the
@@ -534,7 +534,7 @@ fn main() {
     //
     // The child sets its own `dumpable` to 1 explicitly, for the same reason the
     // block below sets 0: the code needs the signal **and** the child's flag
-    // (`.workbuddy/probe_wcore_dumpable.c`), and this program moved its real uid
+    // (`docs/notes/probes/probe_wcore_dumpable.c`), and this program moved its real uid
     // earlier, which on this kernel also resets the flag - so pinning the
     // *signal* half means asking for a dumpable child on purpose rather than
     // inheriting whatever the parent happens to hold.
@@ -582,7 +582,7 @@ fn main() {
 
     // ---- ...but the bit needs the child to be dumpable ---------------------
     //
-    // The signal is only half the rule. `.workbuddy/probe_wcore_dumpable.c`
+    // The signal is only half the rule. `docs/notes/probes/probe_wcore_dumpable.c`
     // (Linux 7.2.9) measures the other half: a child under `PR_SET_DUMPABLE 0`
     // dies `CLD_KILLED`, not `CLD_DUMPED`, of the *same* `SIGSEGV` - because
     // `do_coredump()` bails at its first check and never classifies the death.
@@ -746,7 +746,7 @@ fn main() {
     //
     // `si_code` is not decoration: a receiver reads it to learn how a signal
     // arrived, and four doors answer four different codes. Measured on Linux
-    // 7.3.4 (`build/scratch/sfdaddr2/t4.c`, one blocked signal read through a
+    // 7.3.4 (the t4.c probe, one blocked signal read through a
     // descriptor per door): `raise` -6, `kill(self)` 0, `tgkill(self)` -6,
     // `tkill(self)` -6, `sigqueue` -1. This kernel answered `SI_USER` (0) for
     // every sender door, so a receiver could not tell `tgkill` from `kill` -

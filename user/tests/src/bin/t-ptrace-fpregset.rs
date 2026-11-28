@@ -135,7 +135,7 @@ fn main() {
 
     // === the `iov_len` contract, all six shapes ==========================
     //
-    // Measured on Linux 7.3.4 (`build/scratch/regsz/q.c`), because the two sets
+    // Measured on Linux 7.3.4 (the q.c probe), because the two sets
     // disagree and generalising from one to the other was wrong twice:
     //
     // | what | Linux |

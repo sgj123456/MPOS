@@ -1,14 +1,14 @@
 //! `/proc/<pid>/stat`'s `exit_code` (field 52) - the encoded wait status of a
 //! zombie, or `0` while the task (or its group) is still alive.
 //!
-//! Measured on a current host (`build/scratch/statmore/q.c`, Linux 7.2.14,
+//! Measured on a current host (the q.c probe, Linux 7.2.14,
 //! `ulimit -c 0`): a child that calls `exit(42)` and is not yet reaped reads
 //! `10752` (`42 << 8`) and `waitpid` reports that same word; `SIGTERM` reads
 //! `15`, `SIGKILL` `9`, and `SIGSEGV` `139` (`WTERMSIG 11 | WCOREDUMP 128`),
 //! each identical to the `waitpid` status. The core-dump bit follows the
 //! signal and the process's dumpability, not whether a core file was written.
 //! A live task, and a group whose leader has exited while a sibling still
-//! runs (`build/scratch/statmore/r.c`), both read `0`.
+//! runs (the r.c probe), both read `0`.
 //!
 //! Field 52 is a promise about *which* word: Linux's `wait4` status, not a
 //! raw exit code and not a flag. It is also a promise about *whose* word: the

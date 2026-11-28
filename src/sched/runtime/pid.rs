@@ -141,7 +141,7 @@ pub fn current_pid_ns_id() -> u64 {
 /// `CLONE_CHILD_SETTID` puts in the child's memory (measured on a current host:
 /// a `CLONE_NEWPID` child's word is `1`, its own `getpid`, while its parent's
 /// `CLONE_PARENT_SETTID` word and the parent's `fork` answer are the number in
-/// the *parent's* namespace - `.workbuddy/probe_pid_numbers.c`).
+/// the *parent's* namespace - `docs/notes/probes/probe_pid_numbers.c`).
 #[cfg(target_os = "none")]
 pub fn own_pid_number(slot: TaskId) -> u32 {
     with_table(|t| {
@@ -265,7 +265,7 @@ pub fn unshare_pid() {
 /// come from different namespaces. So a process makes a pid namespace **once**:
 /// a second `unshare(CLONE_NEWPID)` is `EINVAL`, and so is a
 /// `clone(CLONE_NEWPID)` after one (both measured:
-/// `.workbuddy/probe_pid_ns_again.c`; `docs/notes/` §6.3).
+/// the probe_pid_ns_again.c probe; `docs/notes/` §6.3).
 ///
 /// A task whose namespace is already sealed is refused for the same reason from
 /// the other side - there is nothing left of that namespace to make another

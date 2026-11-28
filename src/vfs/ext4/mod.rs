@@ -1764,7 +1764,7 @@ impl Ext4Ino {
 impl Inode for Ext4Ino {
     /// A regular file's blocks are storage a mapping can be filled from; a
     /// directory is not, and Linux answers `mmap` of one with `ENODEV` - the
-    /// kind, not the filesystem, is the question (measured `build/scratch/mmapdir/p.c`).
+    /// kind, not the filesystem, is the question (measured, the `mmapdir` probe).
     fn mappable(&self) -> bool {
         matches!(self.data().map(|data| data.kind()), Ok(NodeKind::File))
     }
@@ -1902,7 +1902,7 @@ impl Inode for Ext4Ino {
     /// Linux's `relatime_need_update`: move `i_atime` only when the recorded one
     /// has nothing to say since - it is not newer than the inode's mtime or
     /// ctime, or it is a day old. The comparison is `<=`, measured on a current
-    /// host (`.workbuddy/probe_atime.c`, Linux 7.2.11): a freshly created file,
+    /// host (`docs/notes/probes/probe_atime.c`, Linux 7.2.11): a freshly created file,
     /// whose three clocks are equal, **does** move its atime on the first read;
     /// the `atime < ctime` shape this kernel carried did not, and missed the
     /// mtime half entirely.
@@ -2423,7 +2423,7 @@ impl Inode for Ext4Ino {
         // length, and trusting the field is §8.0.2's shape - a `Vec` grown at a
         // number somebody else wrote. The bound is Linux's own measured one:
         // `symlink` refuses a target past `PATH_MAX - 1`, so no filesystem that
-        // Linux would serve can hold a longer one (`build/scratch/symcap/t.c`:
+        // Linux would serve can hold a longer one (the `symcap` probe:
         // 4095 accepted, 4096 `ENAMETOOLONG`). A longer field is a corrupt
         // inode, and `Invalid` is the honest answer rather than a guess at what
         // the bytes meant.
@@ -3705,7 +3705,7 @@ mod tests {
         // Linux's default mount is `relatime`, and the comparison is `<=`: the
         // access time moves when it is **not newer** than mtime or ctime, or
         // when it is a day old. Measured on a current host
-        // (`.workbuddy/probe_atime.c`): a freshly created file - three equal
+        // (`docs/notes/probes/probe_atime.c`): a freshly created file - three equal
         // clocks - *does* move its atime on the first read.
         //
         // The rule is not decoration: the access time lives in the inode, so a
@@ -5353,7 +5353,7 @@ mod tests {
     /// Mount an image made by the host's mke2fs and read what it wrote - the
     /// fixture above is built from the spec and cannot disagree with it, so
     /// the real thing is the only check that the spec was read right. Skipped
-    /// unless `MPOS_EXT4_IMG` names an image; `.workbuddy/verify-ext4.sh`
+    /// unless `MPOS_EXT4_IMG` names an image; `docs/notes/probes/verify-ext4.sh`
     /// makes one and runs this against it.
     #[test]
     fn an_image_the_host_mke2fs_made_mounts_and_reads() {
@@ -5576,7 +5576,7 @@ mod tests {
     /// the `write` below answers `Stale` instead of landing, which is the
     /// guest's red. Measured on real ext4 first - an open descriptor keeps
     /// its number out of the allocator through 5000 `create`s, and reads and
-    /// writes through it still answer (`build/scratch/unlinkfd/p.c`).
+    /// writes through it still answer (the `unlinkfd` probe).
     #[test]
     fn an_open_descriptor_keeps_its_number_out_of_the_allocator() {
         let fs = Arc::new(mounted(Arc::new(format())));
@@ -5646,7 +5646,7 @@ mod tests {
     /// (`build/e2fsck-full.log`).
     ///
     /// The shape written is Linux's, measured on real ext4 with `debugfs stat`
-    /// before and after `unlink` (`build/scratch/freeino`): size, link count,
+    /// before and after `unlink` (the `freeino` probe): size, link count,
     /// block count and the whole block array go to zero, `i_dtime` is stamped
     /// with the release, and the mode, owner, flags and the three live
     /// timestamps stay - a check names the record by them.

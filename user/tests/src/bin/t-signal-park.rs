@@ -1,7 +1,7 @@
 //! t-signal-park - a handled signal ends a parked wait with `EINTR`.
 //!
 //! Pinned here, per signal(7) and measured on Linux 7.2.11
-//! (`build/scratch/sigpark/{e,p}.c`): a wait that is *interruptible* - the
+//! (the e.c/p.c probes): a wait that is *interruptible* - the
 //! `epoll_wait(2)` of an empty set with `-1`, a `read(2)` of a pipe with no
 //! writer activity - returns `-1`/`EINTR` when a caught signal arrives, and the
 //! handler has run by the time the call returns. A signal whose disposition is
@@ -10,7 +10,7 @@
 //! Why it exists: weston on this machine was recorded parked after
 //! `caught signal 15` (`park 1 block_until_on`, `docs/notes/` §7.4g), and the
 //! first question about any such stall is whether the signal path itself can
-//! end a park. It can - measured on the machine, `build/scratch/wsig/`: the
+//! end a park. It can - measured on the machine, the  probe: the
 //! same probe that Linux answers `-1 errno=4` prints the same line there - and
 //! the shape is a claim now so a later park rewrite cannot quietly lose it.
 //!
@@ -202,7 +202,7 @@ fn claim_park(r: &mut Report, park: Park, listed: &str, what: &str) {
 ///
 /// This one asks a different question than the two above - not "can the signal
 /// path end a park" but "**whose** park does a process-directed signal end".
-/// Linux's answer, measured on 7.2.11 (`.workbuddy/probe_futex_signal.c`): the
+/// Linux's answer, measured on 7.2.11 (the probe_futex_signal.c probe): the
 /// copy goes on the thread group's shared pending set, where the first thread
 /// whose mask lets it through takes it - so a leader that blocks `SIGTERM`
 /// while its only worker unblocks it and parks in `FUTEX_WAIT` has the handler

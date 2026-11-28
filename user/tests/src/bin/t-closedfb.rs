@@ -11,7 +11,7 @@
 //! (`docs/notes/` §7.4a).
 //!
 //! Pinned here, measured on Linux 7.2.11 against a real card
-//! (`build/scratch/cfb/{cfb,q,pad}.c`):
+//! (the cfb.c/q.c/pad.c probes):
 //!
 //! * The first close of a framebuffer this descriptor made answers **0**.
 //! * After it, every door answers **`ENOENT`**: a second close, a close sent

@@ -2,7 +2,7 @@
 //! the name; it never answers a zero nobody stored.
 //!
 //! Pinned here, against Linux 7.2.11 measured on the host
-//! (`build/scratch/sockopt2/{o,g,l,m,r,t}.c`, `docs/notes/` §4.8):
+//! (the o.c/g.c/l.c/m.c/r.c/t.c probes, `docs/notes/` §4.8):
 //!
 //! * A socket's **identity names** answer the truth it was made with: a
 //!   `SOCK_DGRAM` socket reads `SO_TYPE` 2, `SO_DOMAIN` `AF_INET` (2) and
@@ -93,7 +93,7 @@ fn main() {
     //
     // Linux answers these from the socket's own record, not from a table of
     // defaults: a `SOCK_DGRAM` socket is type 2, family 2, protocol 17, and a
-    // `SOCK_STREAM` one is 1, 2, 6 (`build/scratch/sockopt2/g.c`). Answering
+    // `SOCK_STREAM` one is 1, 2, 6 (the g.c probe). Answering
     // zero - which this kernel did - is indistinguishable from "the socket is
     // an unset AF_UNSPEC stream", a value no socket can have.
     r.check(
@@ -124,7 +124,7 @@ fn main() {
     // ---- the identity names are read-only ----------------------------------
     //
     // A socket cannot be told its own type: Linux refuses every one of these
-    // with `ENOPROTOOPT` (measured, `build/scratch/sockopt2/r.c`). Accepting
+    // with `ENOPROTOOPT` (measured, the r.c probe). Accepting
     // the write would be a lie the next query would have to repeat.
     for (label, name) in [
         ("SO_TYPE", SO_TYPE),
@@ -150,7 +150,7 @@ fn main() {
     // claims about values nobody stored. Linux refuses them, and it refuses
     // them by *class*: a name under a level the socket has is `ENOPROTOOPT`,
     // a name under a level the socket lacks is `EOPNOTSUPP` on the get side
-    // (`build/scratch/sockopt2/m.c`, `l.c`).
+    // (the m.c probe, `l.c`).
     r.check(
         "an unknown SOL_SOCKET name is refused",
         get_int(udp, SOL_SOCKET, 9999) == Err(libc::ENOPROTOOPT),

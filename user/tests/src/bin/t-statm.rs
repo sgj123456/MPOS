@@ -12,17 +12,17 @@
 //!   pages, **without the `min()` that clamps `status`'s `VmExe` to the
 //!   executable book**. Two one-page executable segments 1 MiB apart make this
 //!   field 257 pages while the same binary's `VmExe:` line reads 16 kB - a
-//!   probe in `build/scratch/vmlines/far.c` reads `statm: 43 4 2 1281 0 33 0`
+//!   probe in the far.c probe reads `statm: 43 4 2 1281 0 33 0`
 //!   beside `VmExe: 16 kB` on one `mm`. A kernel that printed `VmExe / 4` here
 //!   answers 4 for a binary whose text spans 1281 pages.
 //! * field 6 `data` is `data_vm + stack_vm` - the stack is counted here, where
 //!   `status` splits it out into `VmStk` and leaves it out of `VmData`.
-//!   Traced on Linux 7.2.14 (`build/scratch/statm/d.c`): `data` is 84 pages at
+//!   Traced on Linux 7.2.14 (the d.c probe): `data` is 84 pages at
 //!   rest and equals `VmData/4 + VmStk/4` exactly; a 1 MiB stack frame moves
 //!   `data` from 84 to 310 as `VmStk` goes 33 to 259, `VmData` unmoved.
 //! * a zombie's `statm` is seven zeros, because `task_statm` is reached only
 //!   through an `mm` and a zombie has none
-//!   (`build/scratch/statm/z.c`: `zombie statm: 0 0 0 0 0 0 0`).
+//!   (the z.c probe: `zombie statm: 0 0 0 0 0 0 0`).
 //!
 //! The clock ticks `dt` at the end are Linux's to print and are zero here for
 //! the same reason `status`'s are: this kernel counts no page-table accounting.

@@ -265,7 +265,7 @@ pub(crate) fn show_cursor() -> isize {
         // only `TRANSFER_TO_HOST_2D` refills that image - so an update without
         // a transfer re-sends whatever the last transfer left, exactly as a
         // bare move would, at the cost of a command that names the resource
-        // again. `.workbuddy/curprobe.c` is the measurement: a 64x64 buffer
+        // again. `docs/notes/probes/curprobe.c` is the measurement: a 64x64 buffer
         // refilled blue and re-posted kept showing the red it was bound with,
         // on both the 2D and the GL card.
         if st

@@ -2,7 +2,7 @@
 //! `semctl`, and the `/proc/sysvipc/sem` row that describes what they made.
 //!
 //! Every claim is one measured on a current host first (Linux 7.2.11,
-//! `.workbuddy/probe_sysv_sem.c`, `probe_sem2.c`, `probe_sem3.c`,
+//! `docs/notes/probes/probe_sysv_sem.c`, `probe_sem2.c`, `probe_sem3.c`,
 //! `probe_sem_unshare.c`, `probe_ipc_order.c`; the evidence and the decisions
 //! are `docs/notes/` §6.14) and then pinned against this kernel, which had no
 //! System V objects at all before the two landings this program's family is the

@@ -11,7 +11,7 @@
 //! cleanup `sched` already owns (ARCHITECTURE §3's V-3).
 //!
 //! The contract is Linux's, measured before any of it was written (Linux
-//! 7.2.11, `.workbuddy/probe_sysv_sem.c`, `probe_sem2.c`, `probe_sem3.c`,
+//! 7.2.11, `docs/notes/probes/probe_sysv_sem.c`, `probe_sem2.c`, `probe_sem3.c`,
 //! `probe_sem_unshare.c`; the record is `docs/notes/` §6.14). The facts that
 //! shaped this file:
 //!
@@ -36,7 +36,7 @@
 //!
 //! **The table is per IPC namespace**, one slot space each, for the reason
 //! `sysv_msg`'s header gives: the number a set is known by restarts at 0 in a
-//! fresh namespace (measured, `.workbuddy/probe_ipcns.c`), so a slot index only
+//! fresh namespace (measured, `docs/notes/probes/probe_ipcns.c`), so a slot index only
 //! means anything inside its own space. Two consequences ride with it, both
 //! handled here rather than hidden: waiters and `SEM_UNDO` records are keyed by
 //! the set object (`Set::handle`) and not by its number, because two namespaces
@@ -903,7 +903,7 @@ pub fn apply_undo(list: &UndoList, mut wake: impl FnMut(TaskId)) {
 /// `unshare(CLONE_SYSVSEM)`'s half: give the caller a list of its own, carrying
 /// the records it already had.
 ///
-/// Measured on a current host (`.workbuddy/probe_sem_unshare.c`): a process that
+/// Measured on a current host (`docs/notes/probes/probe_sem_unshare.c`): a process that
 /// records `+1` with `SEM_UNDO`, calls `unshare(CLONE_SYSVSEM)` and exits has
 /// its adjustment applied - so the records are *kept*, not dropped. Moving them
 /// out of the shared list is what keeps that true for a process that unshares

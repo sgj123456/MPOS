@@ -123,7 +123,7 @@ const ITIMER_REAL: c_int = 0;
 // --- the records -----------------------------------------------------------------
 //
 // Spelled as `drm.h` lays them out, sizes as `size_of`, offsets as compile-time
-// asserts off `.workbuddy/syncobjsize.c`. `libc` binds none of these.
+// asserts off `docs/notes/probes/syncobjsize.c`. `libc` binds none of these.
 
 /// `struct drm_syncobj_create`, `sizeof` 8.
 #[repr(C)]

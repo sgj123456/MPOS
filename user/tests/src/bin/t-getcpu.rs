@@ -5,7 +5,7 @@
 //! many of the two pointers get written when one of them cannot be*: Linux
 //! performs two separate `put_user`s and or's the errors, so a bad `node`
 //! still leaves the caller's `cpu` filled in, and a bad `cpu` still leaves
-//! `node` filled in. Measured on the host (`build/scratch/getcpu/r.c`, both
+//! `node` filled in. Measured on the host (the r.c probe, both
 //! buffers reset to a sentinel before each call):
 //!
 //! ```text
@@ -16,7 +16,7 @@
 //!
 //! and a NULL pointer is not an error at all — `(NULL, good)` answers 0 and
 //! writes only `node`, `(NULL, NULL)` answers 0 and writes nothing
-//! (`build/scratch/getcpu/q.c`). The third parameter, `tcache`, is the one the
+//! (the q.c probe). The third parameter, `tcache`, is the one the
 //! man page retires: Linux never reads it, so a `tcache` at address 1 answers
 //! 0 both when the outputs are readable and when they are NULL.
 //!

@@ -69,7 +69,7 @@ silent drop) is closed, in Linux's shape. The quantity is the **target user's**
 queued total — across that user's tasks and across signal numbers — and the limit
 is the **target's** `RLIMIT_SIGPENDING`; `sigqueue`/`rt_sigqueueinfo` answer
 `EAGAIN` at it, while `kill`/`tgkill` drop the copy and still answer 0. Measured
-on Linux 7.2 before it was built (`.workbuddy/probe_sigpending{1,5,7,9,10}.c`):
+on Linux 7.2 before it was built (`probe_sigpending1.c/probe_sigpending5.c/probe_sigpending7.c/probe_sigpending9.c/probe_sigpending10.c`):
 with the soft limit at N, N `sigqueue`s of one number are taken and the N+1th is
 `EAGAIN`; a *second* RT number meets the same total; a same-uid sibling that
 queued nothing is refused while the filler holds the quota; a sender whose own
@@ -301,7 +301,7 @@ new `pidfd_send_signal` (item 92) would have been a second door onto the same
 hole. Linux's rule is `kill_ok_by_cred` plus the capability, and this kernel
 had neither half.
 
-**Measured whole on a current host first** (`.workbuddy/probe_killperm.c`,
+**Measured whole on a current host first** (`probe_killperm.c`,
 Linux 7.2.11, uid 1000): `kill(1, 0)` is `EPERM` (1), `kill(self, 0)` is 0,
 `kill(child, 0)` is 0, and `kill(-1, 0)` is 0 — the last one because it reaches
 at least one process the caller may signal, which is a *set* question rather
@@ -311,7 +311,7 @@ than a group one (§2.10 carries that set and its own measurement). The uid comp
 not on the list.
 
 The record door's shape was measured in the same pass
-(`.workbuddy/probe_qinfo.c`): `si_code` `-1`, `-2`, `-7`, `-8` and `-100` are
+(`probe_qinfo.c`): `si_code` `-1`, `-2`, `-7`, `-8` and `-100` are
 accepted and arrive **verbatim**, with the caller's `si_pid`/`si_uid` (4242 and
 4242 in the probe) and `si_value` unchanged; `si_code` 0, +1 and **`SI_TKILL`
 (`-6`)** are `EPERM` for a signal to another process. The old door overwrote
@@ -377,7 +377,7 @@ by the time the door was taken, the session field, `setsid` and
 `become_session_leader` all existed (§13.12's getty is their user), so the
 clause was served rather than deferred again.
 
-**Measured on a current host first** (`.workbuddy/probe_sigcont_session.c`,
+**Measured on a current host first** (`docs/notes/probes/probe_sigcont_session.c`,
 Linux 7.2.11, a container's root so the uid drop is reachable), four shapes
 through `kill`, `tgkill` and `rt_sigqueueinfo`:
 
@@ -442,8 +442,8 @@ table. The divergence was visible the day `clone3` landed (§6.10): its
 `CLONE_CLEAR_SIGHAND` could not be served because the flagged and unflagged
 child were identical, and the item named the inheritance as the prerequisite.
 
-**Measured whole on a current host first** (`.workbuddy/probe_sig_inherit.c`
-and `.workbuddy/probe_altstack_fork.c`, Linux 7.2.11):
+**Measured whole on a current host first** (`docs/notes/probes/probe_sig_inherit.c`
+and `docs/notes/probes/probe_altstack_fork.c`, Linux 7.2.11):
 
 | The door | Linux 7.2.11 |
 |---|---|
@@ -501,7 +501,7 @@ plain `fork`/`clone` gets `SignalHand::copy`, `CLONE_CLEAR_SIGHAND` gets a fresh
 `SIG_DFL` table, and `exec` **unshares** before it resets (Linux's
 `unshare_sighand`), so a sibling cannot see the new image's table.
 
-**Measured on a current host first** (`.workbuddy/probe_thread_sighand.c`,
+**Measured on a current host first** (`docs/notes/probes/probe_thread_sighand.c`,
 Linux 7.2.11): a `pthread`'s `sigaction(SIGUSR1, handler)` leaves the leader
 reading that same address; a change the leader makes **after** the thread
 exists is what the live thread reads back; and a `fork` child keeps its own
@@ -561,7 +561,7 @@ The option was one of the ones the `prctl` catch-all refused with `EINVAL` (the
 honest answer for an option nothing backs), and it is the last of that family with
 real state behind it: the value is read by the **exit path**, not by a getter.
 
-Measured on a current host first (`.workbuddy/probe_pdeathsig.c`), every claim
+Measured on a current host first (`docs/notes/probes/probe_pdeathsig.c`), every claim
 then re-run against a real kernel before it was pointed at this one:
 
 * a fresh process can already have one - this sandbox's shell carries `SIGKILL`,
@@ -613,7 +613,7 @@ reached — and `kill(-pgid)`/`kill(0)`/the tty's `Ctrl-C` delivered the signal 
 every *thread* of a process, so a two-thread target ran its handler twice.
 
 **Measured on a current host before anything was changed**
-(`.workbuddy/probe_kill_neg1.c` and `.workbuddy/probe_kill_pgrp.c`, Linux
+(`docs/notes/probes/probe_kill_neg1.c` and `docs/notes/probes/probe_kill_pgrp.c`, Linux
 7.2.11), inside a fresh user+pid namespace so that "every process" was a set
 small enough to watch — the probe stood as pid 1 of its own namespace and
 nothing outside it could be touched:
@@ -696,7 +696,7 @@ group's to inherit. Linux keeps the object on the thread group - the timer is
 the process's, addressable by any of its threads, and its signal is
 process-directed.
 
-**Measured on Linux 7.2.11 first** (`build/scratch/timerown/probe.c` and
+**Measured on Linux 7.2.11 first** (`probe.c` and
 `fork.c`, musl-static, raw `SYS_timer_*`; the probe children flush before
 `_exit`):
 
@@ -741,7 +741,7 @@ child is refused both calls (`EINVAL`) while the parent's copy still answers 0.
 Host reference first: `MPOS_ON_HOST=1 ./target/x86_64-unknown-linux-musl/debug/t-timer-create`
 → all fourteen `ok:`, `PASS`.
 
-**Counterfactual** (`build/scratch/timerown-cf2.log`, `src/sched/runtime/task.rs`
+**Counterfactual** (`timerown-cf2.log`, `src/sched/runtime/task.rs`
 reverted to the per-task table, the pin kept): `CF-EXIT=1`, `pass=228 fail=1
 (229 built)`, the one red program `t-timer-create` failing exactly six claims -
 `FAIL: the timer outlives the thread that made it (got EINVAL)`, `FAIL: and it
@@ -752,7 +752,7 @@ once its maker is gone (got EAGAIN)`, `FAIL: and it is the timer's own record
 EINVAL)`. The fix was restored and `grep -c "let leader = t.task(t.current).tgid"`
 answers 5.
 
-**Gate** `build/scratch/timerown-gate2.log`: `EXIT=0` - x86_64 `pass=229
+**Gate** `timerown-gate2.log`: `EXIT=0` - x86_64 `pass=229
 fail=0`, aarch64 `pass=228 fail=0`, `mpos-kunit 34 passed, 0 failed` on both
 arms, stage 1 `1178 tests, 0 failed 24.51 s`.
 
@@ -776,7 +776,7 @@ thread whose mask blocks it, the one thread that would have taken it stays
 parked in a futex, and nothing in the group ever runs a handler.
 
 **Measured on a current host before anything was changed** (Linux 7.2.11;
-`build/scratch/futexsig/p.c` and `p2.c`, `gcc -O1 -pthread`):
+`p.c` and `p2.c`, `gcc -O1 -pthread`):
 
 * `p.c` - the mask untouched, the handler installed, a worker parked in
   `syscall(SYS_futex, word, FUTEX_WAIT, 2, NULL, NULL, 0)`, then
@@ -795,8 +795,8 @@ may take it, and that thread's park ends with `EINTR` (`complete_signal` /
 `wants_signal` pick the member; the group's shared pending set means the
 copy is not tied to the thread that was chosen first).
 
-**Measured on this machine** (`build/scratch/futexsig/t-futexsig.c`, musl
-static, booted with `MEM=3072`; `build/probe/oneshot/serial.log`):
+**Measured on this machine** (`t-futexsig.c`, musl
+static, booted with `MEM=3072`; `serial.log`):
 
 ```
 t-futexsig
@@ -861,7 +861,7 @@ third claim reads, and nothing in the sweep depends on the finer choice yet.
 handler reach it? Linux says yes, at the next trap. This kernel says no: the signal is queued and
 waits for the task's next kernel entry.
 
-**Measured on Linux first** (`build/scratch/timerclock/iret.c`, gcc -O1, musl static, host 7.2.14).
+**Measured on Linux first** (`iret.c`, gcc -O1, musl static, host 7.2.14).
 The loop is `for (i = 0; i < limit && !got; i++) x += (double)i;` with a `volatile double`
 accumulator and a `sig_atomic_t` the handler sets - **nothing in it is a syscall**, and it leaves
 either because the handler ran or because the counter ran out:
@@ -875,9 +875,9 @@ loop left by THE SIGNAL after 4257819 iteration(s) (limit 400000000)
 So the handler ran while the task was still in its own ring-3 code, 4 257 819 iterations into a
 400-million-iteration limit: the signal did not have to wait for a kernel entry.
 
-**The same program, asked of this machine** (`build/scratch/timerclock/iret2.c` staged as `t-iret`,
+**The same program, asked of this machine** (`iret2.c` staged as `t-iret`,
 budget 5 ms so the deadline is certainly reached, `build/boot-iret1.log`,
-`build/probe/oneshot/serial.log:163-166`):
+`serial.log:163-166`):
 
 ```
 iret: create(PROCESS_CPUTIME, SIGUSR1) = 0 errno=0
@@ -1058,7 +1058,7 @@ table about that slot. The fix is a predicate that names the absence: `sched::in
 path cannot assume a task exists; the boot takes traps of its own, and the only reason this was
 found in minutes rather than by a user is that the gate boots the machine.
 
-**The measurement** (`build/test-lane-aarch64-4/serial.log`, `cargo xtask test --arch aarch64
+**The measurement** (`serial.log`, `cargo xtask test --arch aarch64
 --groups diagnostic`, `build/gate-iret-aarch64b.log` `GATE_EXIT=0`):
 
 ```

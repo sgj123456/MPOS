@@ -42,7 +42,7 @@ pub fn handle_ioctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // to remember the rule - the mistake `ftruncate` made one branch over, where
     // the argument was judged before the descriptor and a legal length came back
     // as `EINVAL`. Measured raw on Linux 7.3.4
-    // (`build/scratch/opathrest/t.c`): `ioctl(O_PATH_fd, TCGETS)` is `EBADF`.
+    // (the t.c probe): `ioctl(O_PATH_fd, TCGETS)` is `EBADF`.
     //
     // The lookup is fallible and **must** be: this runs before the request is
     // dispatched, which means it also runs for the ioctls the payload's own
@@ -205,7 +205,7 @@ pub fn handle_ioctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             // session claimed it with `TIOCSCTTY` (`__proc_set_tty`), and only
             // that session may move it. A pair nobody holds has no foreground
             // to report and no group to hand anywhere - measured on a current
-            // host (`.workbuddy/probe_tty_fg.c`, `probe_tty_fg2.c`, Linux
+            // host (`docs/notes/probes/probe_tty_fg.c`, `probe_tty_fg2.c`, Linux
             // 7.2.11): `TIOCGPGRP` on the *slave* of a fresh pair is `ENOTTY`,
             // and on its *master* answers `0` (Linux asks the controlling-
             // terminal question of the slave end only); `TIOCSPGRP` is
@@ -303,7 +303,7 @@ pub fn handle_ioctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             // compares the descriptor's terminal with the caller's record of
             // it: the master end of a pair is a different terminal, so a caller
             // that owns the slave and asks through the master is refused
-            // (measured, `.workbuddy/probe_tty_notty.c`, Linux 7.2.11). Every
+            // (measured, `docs/notes/probes/probe_tty_notty.c`, Linux 7.2.11). Every
             // other shape - no controlling terminal at all, a session leader
             // that never claimed one, a plain process that opened the slave
             // `O_NOCTTY` - is the same `ENOTTY`.
@@ -868,7 +868,7 @@ pub fn handle_ioctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             //
             // Linux answers this one *per file type* rather than with one rule,
             // and the whole zoo was measured on a current host before any of it
-            // was written (`.workbuddy/probe_fionread.c`, `probe_fionread2.c`,
+            // was written (`docs/notes/probes/probe_fionread.c`, `probe_fionread2.c`,
             // `probe_ttyinq.c`, `probe_netinq.c`, `probe_unixinq.c`, Linux
             // 7.2.9):
             //
@@ -1441,7 +1441,7 @@ fn fs_flags_ioctl(fd: i32, request: u32, buf: usize, from_user: bool) -> isize {
             // `chattr` run does, since it reads the word, edits one bit and
             // writes the whole thing back. The namespace asked is the
             // **initial** one - `capable()`, Linux's `fileattr_set`: measured
-            // (`.workbuddy/probe_capable_scope.sh`), a user-namespace root
+            // (`docs/notes/probes/probe_capable_scope.sh`), a user-namespace root
             // (uid 0 in it, the whole capability set read back) is refused this
             // ioctl on a file it owns.
             let old = crate::vfs::flags_of(&inode);

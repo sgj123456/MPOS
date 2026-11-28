@@ -1,7 +1,7 @@
 //! t-fault-sicode - a page fault's `si_code` answers the *mapping's* question:
 //! does a VMA describe this address, and did it refuse the access?
 //!
-//! Linux's discriminator is measured, not assumed (`build/scratch/protcode/`,
+//! Linux's discriminator is measured, not assumed (the  probe,
 //! Linux 7.2.14): a VMA covers the address and refuses the access answers
 //! `SEGV_ACCERR` (2), and only an address no VMA describes answers
 //! `SEGV_MAPERR` (1). Four refused-access classes agree - a read of a

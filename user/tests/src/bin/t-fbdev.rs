@@ -240,7 +240,7 @@ fn main() {
 
     // `O_RDWR`, because the mapping below is `MAP_SHARED|PROT_WRITE`: Linux
     // refuses that on a read-only descriptor with `EACCES` for *every* file -
-    // measured on a host (`build/scratch/zeromap/{mat,n}.c`): `O_RDONLY` +
+    // measured on a host (the mat.c/n.c probes): `O_RDONLY` +
     // `MAP_SHARED` + a write protection is `-1 EACCES` on `/dev/zero` and on
     // `/etc/hostname` alike, while the same request privately is served. A
     // compositor draws through the mapping, so it opens the card for writing;

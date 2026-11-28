@@ -28,7 +28,7 @@
 //! boot uses rather than this file's memory of the pair. And the gate is
 //! `CAP_SYS_BOOT`, asked of the **initial** user namespace - `capable()`, not
 //! the caller's own: measured on a current host
-//! (`.workbuddy/probe_capable_scope.sh`), a user-namespace root holding the
+//! (`docs/notes/probes/probe_capable_scope.sh`), a user-namespace root holding the
 //! whole capability set *in it* is refused every command, which is the claim
 //! the last section below makes. (This header used to say the kernel asked
 //! nobody, which stopped being true when the gate landed.) The policy words are
@@ -74,7 +74,7 @@ fn main() {
     // has entered one of its own is refused every command - including the two
     // policy words this program exists for, which it may not reach by being in
     // a namespace rather than by lacking the capability. Measured on a current
-    // host first (`.workbuddy/probe_capable_scope.sh`). Linux's own rule is one
+    // host first (`docs/notes/probes/probe_capable_scope.sh`). Linux's own rule is one
     // step finer - `ns_capable(task_active_pid_ns(current)->user_ns, ...)`, the
     // *pid* namespace's owner - and `docs/uapi/` §5.2 names that refinement;
     // every caller this kernel can have is in the initial pid namespace, where

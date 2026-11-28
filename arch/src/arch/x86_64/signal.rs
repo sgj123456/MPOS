@@ -81,8 +81,7 @@ mod sc {
 /// order *is* the instruction's, measured by comparing a frame's 512 bytes with
 /// an `fxsave` taken immediately before the trapped signal: they differ in
 /// nothing but the 96 bytes of padding Linux uses for its XSAVE extension
-/// record, which this machine has no extended state for (`.workbuddy/
-/// probe_signal_fp2.c`). Those bytes stay zero here.
+/// record, which this machine has no extended state for (`docs/notes/probes/probe_signal_fp2.c`). Those bytes stay zero here.
 const SIGFRAME_BYTES: usize = FPSTATE + FPU_BYTES;
 /// Offset of `struct ucontext` inside the frame - that is, `sizeof(char *)`.
 const UCONTEXT: usize = 8;
@@ -324,7 +323,7 @@ impl SignalFrame for Current {
         // "reset it", not "leave the registers alone": measured, a handler that
         // nulls `uc_mcontext.fpstate` and returns comes back with zeroed xmm
         // registers and `mxcsr` 0x1f80, the architectural init state
-        // (`.workbuddy/probe_signal_fp2.c`'s `NO_RESTORE` run). So the answer is
+        // (`docs/notes/probes/probe_signal_fp2.c`'s `NO_RESTORE` run). So the answer is
         // the reset image - the same one `Context::empty` hands a task that has
         // never run a floating-point instruction, rather than a second
         // definition of the same state.

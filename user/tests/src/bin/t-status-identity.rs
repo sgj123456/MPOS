@@ -7,7 +7,7 @@
 //! task's `trace.tracer`, `no_new_privs`, `seccomp_strict`/`seccomp_filters`, and
 //! the credential model's four masks.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/status2/p.c`, musl static):
+//! Measured on Linux 7.2.14 (the p.c probe, musl static):
 //!
 //! ```text
 //! baseline                          Umask: 0022  TracerPid: 0  NoNewPrivs: 0  Seccomp: 0  Seccomp_filters: 0
@@ -341,7 +341,7 @@ fn main() {
 
     // The `Groups:` line is the supplementary group list, and `getgroups(2)` is
     // the other door onto it. Measured on Linux 7.2.14
-    // (`build/scratch/status2/g.c`): `Groups:\t953 966 992 998 1000 ` - one
+    // (the g.c probe): `Groups:\t953 966 992 998 1000 ` - one
     // space after every gid, the last included. A payload that starts with no
     // supplementary groups is the clean case: the line is empty, then it lists
     // exactly what `setgroups(2)` was given.

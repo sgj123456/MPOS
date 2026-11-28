@@ -13,7 +13,7 @@
 //! Every claim in this file is Linux's answer on both machines, with no
 //! per-machine branch and no named divergence of its own. `ftruncate` answers
 //! `EINVAL` on *both* ends of a pipe here, as it does on real Linux (measured
-//! through `syscall(2)`, `.workbuddy/probe_fsize.c`) - the read end because the
+//! through `syscall(2)`, `docs/notes/probes/probe_fsize.c`) - the read end because the
 //! mode refuses first (that kernel's `!(f_mode & FMODE_WRITE)`), the write end
 //! because a pipe has no `setattr` for the resize to reach. A pipe is built out
 //! of a `File` inode here, so the handler's "not a regular file" test cannot see
@@ -105,7 +105,7 @@ fn main() {
 
     // A descriptor that is not a regular file, asked about *both* ends of a
     // pipe - and both answers are Linux's now (measured through `syscall(2)`
-    // on a current host, `.workbuddy/probe_fsize.c`). The read end is
+    // on a current host, `docs/notes/probes/probe_fsize.c`). The read end is
     // read-only, so the mode refuses it first: `EINVAL`, which is that
     // kernel's `!(f_mode & FMODE_WRITE)` answer for `ftruncate`. The write end
     // is writable and reaches the inode, and `EINVAL` is what Linux answers
@@ -160,7 +160,7 @@ fn main() {
     // The path spelling's own two answers for what is not a regular file, and
     // they are not the descriptor spelling's: Linux gives a directory `EISDIR`
     // and everything else that is not a regular file `EINVAL` (both measured
-    // through `syscall(2)`, `.workbuddy/probe_fsize.c`; `ftruncate` gives
+    // through `syscall(2)`, `docs/notes/probes/probe_fsize.c`; `ftruncate` gives
     // `EINVAL` for the directory, because its write-mode check answers first
     // and a directory cannot be opened for writing). The fixtures are a
     // directory and a device both payloads carry.

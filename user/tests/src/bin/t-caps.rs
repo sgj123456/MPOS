@@ -199,7 +199,7 @@ fn truncate_it(path: &str) -> u32 {
 /// door, which is a write to the file's blocks without a byte going through
 /// the caller's buffer. `fallocate` on a `4755` file stores `0755` unless
 /// `CAP_FSETID` is held, and it does so whether or not the length moves
-/// (measured: `.workbuddy/probe_fallocate_mode.c` A, B, D and E).
+/// (measured: `docs/notes/probes/probe_fallocate_mode.c` A, B, D and E).
 fn fallocate_it(path: &str) -> u32 {
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
         use std::os::fd::AsRawFd;
@@ -375,7 +375,7 @@ fn main() {
 
     // Raw sockets are the other family this model gates. Linux asks for
     // `CAP_NET_RAW` *before* it looks at the protocol - measured on the host
-    // (`.workbuddy/probe_rawip.c`, an unprivileged caller): ICMP, IPPROTO_RAW,
+    // (`docs/notes/probes/probe_rawip.c`, an unprivileged caller): ICMP, IPPROTO_RAW,
     // TCP and a protocol number nothing has are all EPERM - so the claim that
     // tells the two orders apart is the one with a protocol that is *not*
     // served, and it must answer EPERM rather than EPROTONOSUPPORT.
@@ -473,7 +473,7 @@ fn main() {
     // `may_as`'s override is Linux's `capable_wrt_inode_uidgid`, which is asked
     // of the **file's** filesystem's user namespace and is *two* capabilities
     // rather than one. Measured on a current host
-    // (`.workbuddy/probe_capable_scope.sh dac`, root with each capability
+    // (the probe_capable_scope.sh dac probe, root with each capability
     // dropped from the effective set in turn, against mode `0000` and `0444`
     // fixtures): `CAP_DAC_OVERRIDE` grants a read and a write on a file
     // **whatever its bits are** - the clause that required some triad to carry
@@ -616,7 +616,7 @@ fn main() {
     // *only* thing that could answer a read is a capability in the namespace
     // the file's filesystem belongs to. There is none: a capability is held in
     // a namespace and its descendants, and this file's filesystem is the
-    // initial one's. Measured (`.workbuddy/probe_capable_scope.sh`, the
+    // initial one's. Measured (`docs/notes/probes/probe_capable_scope.sh`, the
     // mapped-root row): `EACCES`. The file beside it, owned by the namespace's
     // own stored uid, is the control - the child does read what it owns.
     let foreign = "/tmp/t-caps-foreign-0600";
@@ -661,7 +661,7 @@ fn main() {
     // timestamps all turn on `inode_owner_or_capable` - the node's own uid, or
     // `CAP_FOWNER` - with `in_group_or_capable(CAP_FSETID)` deciding the
     // set-group-id bit and `CAP_CHOWN` an owner change. Measured on a current
-    // host (`.workbuddy/probe_capable_scope.sh own`, one capability dropped at
+    // host (the probe_capable_scope.sh own probe, one capability dropped at
     // a time from a root caller, against fixtures belonging to uid 1000): with
     // `CAP_FOWNER` gone, another user's file is refused a `chmod` while the
     // caller's own is served; with `CAP_FSETID` gone, `chmod 2755` on the
@@ -681,12 +681,12 @@ fn main() {
     // `CAP_CHOWN` even with `CAP_FOWNER` gone, so the moment a row has made it
     // the file is this caller's and the ownership question is no longer being
     // asked. Separate files are how the host probe keeps the two apart too
-    // (`.workbuddy/probe_capable_scope.c`, whose `times_matrix` reads
+    // (`docs/notes/probes/probe_capable_scope.c`, whose `times_matrix` reads
     // `other0600`/`other0666` while its chown rows read `other`).
     let timesfile = "/tmp/t-caps-times";
     // Three more fixtures for the set-id bits' *other* door: changing a file's
     // bytes costs it the two bits, and `CAP_FSETID` is the only thing that
-    // spares them (`.workbuddy/probe_suid_write.c`). One carries both bits with
+    // spares them (`docs/notes/probes/probe_suid_write.c`). One carries both bits with
     // group execute (the ordinary case), one a set-group-id with no group
     // execute (a locking mark, which nobody takes), and one is the resize door.
     let wbits = "/tmp/t-caps-wbits";
@@ -694,7 +694,7 @@ fn main() {
     let wtrunc = "/tmp/t-caps-wtrunc";
     // The fourth byte-door fixture: `fallocate` lays out blocks rather than
     // writing bytes, and it costs the file the same two bits - measured on a
-    // current host (`.workbuddy/probe_fallocate_mode.c` A against H).
+    // current host (`docs/notes/probes/probe_fallocate_mode.c` A against H).
     let wfalloc = "/tmp/t-caps-wfalloc";
     // The four fixtures the set-id rows below turn on, each in a group this
     // caller is not in: a file carrying both bits, a file whose set-group-id
@@ -702,7 +702,7 @@ fn main() {
     // file whose set-uid carries no execute at all, and a directory, where
     // neither bit means an authority. What a `chown` takes away is *not* a
     // capability's question, so these four shapes are how the clauses are told
-    // apart (`.workbuddy/probe_chown_bits.c`).
+    // apart (`docs/notes/probes/probe_chown_bits.c`).
     let bits = "/tmp/t-caps-bits";
     let bitsmark = "/tmp/t-caps-bitsmark";
     let bitssuid = "/tmp/t-caps-bitssuid";

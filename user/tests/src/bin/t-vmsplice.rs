@@ -5,7 +5,7 @@
 //! implemented at all: the number was never declared, so the dispatch answered
 //! `ENOSYS`.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{vms1,vms2,vms3}.c`) before
+//! Measured on Linux 7.3.4 (the vms1.c/vms2.c/vms3.c probes) before
 //! any claim:
 //!
 //! | what | Linux |

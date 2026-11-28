@@ -2,7 +2,7 @@
 //!
 //! Linux's file answers the task's *current* state, and that is measurably not
 //! the same question `/proc/<pid>/stat`'s field 35 asks. Measured on a current
-//! host (Linux 7.2.14, `build/scratch/wchan/{w,stale,f35,threaded,perm3}.c`):
+//! host (Linux 7.2.14, the w.c/stale.c/f35.c/threaded.c/perm3.c probes):
 //!
 //! ```text
 //! running (self)                     n=1  text="0"
@@ -259,7 +259,7 @@ fn main() {
 
     // The rule for a task the caller may not inspect is that this file is
     // *readable*: Linux answers `0` rather than refusing, where `maps`/`smaps`
-    // answer `EACCES` for the same target (`build/scratch/wchan/perm3.c`, where
+    // answer `EACCES` for the same target (the perm3.c probe, where
     // a child dropped to uid 65534 and `pid 1` both read `0` from an
     // unprivileged parent). The word itself is not asserted here because it
     // depends on the *caller*: this payload runs as root on the machine, so it

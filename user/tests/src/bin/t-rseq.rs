@@ -1,7 +1,7 @@
 //! t-rseq - `rseq(2)`, the restartable-sequence registration.
 //!
 //! The shape pinned here is Linux 7.2.11's, measured as real root
-//! (`build/scratch/rseq/`, every probe a fresh `musl-gcc -static` task: a glibc
+//! (the  probe, every probe a fresh `musl-gcc -static` task: a glibc
 //! binary registers a 33-byte area at startup, and every later call in that
 //! thread then answers `EINVAL`). What the measurement established:
 //!
@@ -181,7 +181,7 @@ static mut CS: Cs = Cs([0; 64]);
 /// `cs_offset` places the `struct rseq_cs` inside a 64-byte aligned buffer, so
 /// the caller decides the descriptor's alignment instead of inheriting whatever
 /// the linker chose. Linux honours the descriptor at any offset (measured,
-/// `build/probe/rq2.c`); a kernel that only reads an aligned one silently treats
+/// the rq2.c probe); a kernel that only reads an aligned one silently treats
 /// every other offset as "outside the span" (`docs/notes/` §6.35a).
 fn armed_child(cs_offset: usize) -> (bool, Option<i32>, Option<i32>) {
     let area = area_of(unsafe { &*core::ptr::addr_of!(AREA) });
@@ -401,7 +401,7 @@ fn main() {
     );
 
     // The armed-section promise, at both descriptor alignments. Linux asks
-    // nothing of the alignment (`build/probe/rq2.c`: offsets 0, 8, 16 and 24 of
+    // nothing of the alignment (the rq2.c probe: offsets 0, 8, 16 and 24 of
     // a 64-byte buffer are all honoured), so the claim is made twice - once at
     // offset 0 and once at 16 - because a kernel that reads only an aligned
     // descriptor looks exactly like one that reads none, and this test spent

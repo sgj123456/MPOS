@@ -157,7 +157,7 @@ unmap. This kernel had no arm for it (the number `462` was unserved), which is
 one of the cheap shapes to add *if* the answers are Linux's - and the two edge
 answers are not the ones a reader guesses.
 
-**Measured first**, on Linux 7.2.11 (`build/scratch/mseal/probe.c`, `probe4.c`,
+**Measured first**, on Linux 7.2.11 (`probe.c`, `probe4.c`,
 `probe5.c`, `probe6.c`, `probe7.c`):
 
 | question | answer |
@@ -250,7 +250,7 @@ told the call succeeded - **nearly-right is worse than absent**, in its exact
 form: an errno at the call would have been freetype's own "not a font" path;
 instead the process died inside a mapping it believed in.
 
-**Measured on Linux 7.2.14 first** (`build/scratch/mmapdir/{p,q,r}.c`):
+**Measured on Linux 7.2.14 first** (`p.c/q.c/r.c`):
 
 | node | `mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0)` |
 |---|---|
@@ -317,7 +317,7 @@ zero-page mapping operation to write. What `/dev/zero` hands a mapping is
 `/dev/random`, `/dev/urandom`) are the ones a mapping must refuse, and they were
 already refused.
 
-**Measured on Linux 7.2.14 first** (`build/scratch/zeromap/{z,w,v,mat,n}.c`):
+**Measured on Linux 7.2.14 first** (`z.c/w.c/v.c/mat.c/n.c`):
 
 | question | answer |
 |---|---|
@@ -342,7 +342,7 @@ zeroes could not tell the difference. `/dev/zero` is anonymous memory wearing a
 device's name.
 
 **The descriptor's access mode is part of the rule, and it does not exist in this
-kernel at all** (`build/scratch/zeromap/mat.c`, `n.c`):
+kernel at all** (`mat.c`, `n.c`):
 
 | fd mode | `MAP_PRIVATE` | `MAP_SHARED` |
 |---|---|---|
@@ -390,15 +390,15 @@ files), kernel and loader rebuilt: the two `/dev/null` refusals stay green and
 **all fifteen `/dev/zero` claims go red**, every one of them answering errno 19
 (`ENODEV`) — including the three `EACCES` rows, which is the reading that proves
 the descriptor rule is new rather than an accident of the node question. Output:
-`build/scratch/zeromap/guest-cf.log`, `=== t-dev-zero-mmap exit=1`. Restored
-with `git stash pop` and `sha256sum -c build/scratch/zeromap/good/good.sha` (all
+`guest-cf.log`, `=== t-dev-zero-mmap exit=1`. Restored
+with `git stash pop` and `sha256sum -c` over the eight saved hashes (all
 eight 成功), rebuilt, 17/17 green again.
 
 **The first gate was red, on a pin that predates this item.** `t-fbdev` opened
 `/dev/fb0` **`O_RDONLY`** and then mapped it `MAP_SHARED|PROT_WRITE`, which the
 new descriptor rule refuses with `EACCES` — `FAIL: the framebuffer maps`, both
 arms. The measurement that decided which side was wrong is the host's own card,
-as root (`build/scratch/zeromap/fb.c`): `open RDONLY /dev/fb0 = 3`,
+as root (`fb.c`): `open RDONLY /dev/fb0 = 3`,
 `RDONLY + SHARED|RW = EACCES`, `RDONLY + PRIVATE|RW = ok`. Linux refuses that
 call too, so the *test* was asking for a mapping no kernel hands out; a
 compositor draws through the mapping and therefore opens the card for writing.

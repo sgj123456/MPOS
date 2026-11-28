@@ -1,7 +1,7 @@
 //! The seven `sched_*` doors read their `pid` as a signed 32-bit `pid_t`, and a
 //! negative one is `EINVAL` — not `ESRCH`.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/schedpid/vector.c`, musl static,
+//! Measured on Linux 7.2.14 (the vector.c probe, musl static,
 //! `syscall()` so the *full 64-bit word* reaches the kernel and the truncation
 //! is the kernel's, not a userspace wrapper's). Each row is the errno of all
 //! seven doors for one pid word; `0` means the call succeeded:
@@ -17,7 +17,7 @@
 //!
 //! `2^32` truncates to `0` (self) and `2^32-1` truncates to `-1`, which is why
 //! those two rows are the same as `0` and `-1`: the kernel reads a `pid_t`, not
-//! the 64-bit register word. `build/scratch/schedpid/w.c` pinned the truncation
+//! the 64-bit register word. the w.c probe pinned the truncation
 //! one value at a time (`4294967296 -> self`, `4294967295 -> EINVAL`,
 //! `4294967297 -> pid 1`).
 //!

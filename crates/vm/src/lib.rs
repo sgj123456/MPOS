@@ -82,7 +82,7 @@ pub enum FaultKind {
     /// both machines without either port growing a second copy of the signal
     /// decision.
     ///
-    /// Measured on Linux 7.2.11 (`build/scratch/bus/{p,scope}.c`), and the row
+    /// Measured on Linux 7.2.11 (the p.c/scope.c probes), and the row
     /// is *not* "a SIGBUS for a bad page" in general: a page wholly past EOF of
     /// a private **or** shared mapping of a regular file is `SIGBUS`
     /// `BUS_ADRERR` (2), and so is one of a `memfd`; a byte inside the file's

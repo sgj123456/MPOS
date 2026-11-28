@@ -31,7 +31,7 @@
 //! stayed byte-for-byte what it was before this crate existed - and the cost of
 //! it is the reason this file changed. A slot is **reused**; a pid must not be.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/pidreuse/reuse.c`): ten children born
+//! Measured on Linux 7.2.14 (the reuse.c probe): ten children born
 //! and collected one at a time come back `129232`..`129241`, fifty children born
 //! after them reuse none of those numbers, and once a child is collected
 //! `kill(<its number>, 0)` answers `ESRCH`, `/proc/<its number>` answers
@@ -43,7 +43,7 @@
 //! lowest free index - so the very next `fork` after a `waitpid` took the number
 //! the caller had just collected, and `kill(<collected>, SIGTERM)` ended a
 //! process it had never had anything to do with
-//! (`build/scratch/reapwait/`'s `kslot.c`; `docs/notes/` §6.89, §6.121; the pin
+//! (the  probe's `kslot.c`; `docs/notes/` §6.89, §6.121; the pin
 //! is `user/tests/src/bin/t-stale-pid.rs`).
 //!
 //! That could not be fixed in the readers. `kill`, `tgkill` and `/proc/<n>` each
@@ -109,7 +109,7 @@ pub struct PidNs {
     ///
     /// Linux's rule, measured: a task whose children go into a namespace whose
     /// init has exited answers `ENOMEM` to `fork`
-    /// (`.workbuddy/probe_fork_after_init.c`; `docs/notes/` §6.3), and the state
+    /// (the probe_fork_after_init.c probe; `docs/notes/` §6.3), and the state
     /// is what `zap_pid_ns_processes` leaves behind - the namespace's child
     /// reaper is gone, so there is nothing left to reap a new init or to speak
     /// for the namespace at all. A pid namespace is therefore a *one-shot*
@@ -257,7 +257,7 @@ impl PidNs {
     ///
     /// The one task a namespace has rules of its own for, and both are
     /// measured on the host rather than read off a page
-    /// (`.workbuddy/probe_pid1.c`, `probe_pid1_handler.c`; `docs/notes/` §6.3):
+    /// (`docs/notes/probes/probe_pid1.c`, `probe_pid1_handler.c`; `docs/notes/` §6.3):
     /// signals sent to it by a member of its own namespace are discarded while
     /// their disposition is the default one - a signal it has installed a
     /// handler for is delivered like any other - and its own death takes the

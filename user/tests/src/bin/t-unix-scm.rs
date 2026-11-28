@@ -41,7 +41,7 @@
 //! # The one divergence, measured rather than assumed
 //!
 //! The last section - the handover that carries no bytes at all - is this
-//! kernel's own answer. Measured on a host Linux (`.workbuddy/probe_unix_scm.c`):
+//! kernel's own answer. Measured on a host Linux (`docs/notes/probes/probe_unix_scm.c`):
 //! a data-less `SCM_RIGHTS` on a *stream* socketpair is *accepted* and then
 //! queues nothing, so a `recvmsg` with no `MSG_DONTWAIT` parks there - the very
 //! state the section's comment says this kernel's fix took it out of. The
@@ -756,7 +756,7 @@ fn main() {
         let mut rbuf = [0u8; 8];
         let mut ctrl = Ctrl::new();
         if mpos_user_tests::host_run() {
-            // Measured on a host Linux (`.workbuddy/probe_unix_scm.c`): a
+            // Measured on a host Linux (`docs/notes/probes/probe_unix_scm.c`): a
             // data-less `SCM_RIGHTS` on a *stream* socketpair is accepted and
             // then queues nothing - a `recvmsg` with no `MSG_DONTWAIT` parks
             // there, which is exactly the state this kernel's fix took it out of.

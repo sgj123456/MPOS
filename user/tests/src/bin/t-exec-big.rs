@@ -3,7 +3,7 @@
 //! `execve` used to read the whole file into one `Vec<u8>` before it knew what
 //! the file was, and the frame allocator's largest block is 64 MiB, so a
 //! 296 MB binary was refused with the *disk's* errno (`ENOSPC`). Measured on
-//! the guest (`build/probe/oneshot`): `/usr/bin/chromium`, a 296242984-byte
+//! the guest (the oneshot probe): `/usr/bin/chromium`, a 296242984-byte
 //! launcher target, answered
 //!
 //! ```text

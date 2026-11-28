@@ -81,7 +81,7 @@ and this kernel's own note (`src/sched/runtime/child_exit.rs`) records the measu
 shape: **`error 14` is an instruction fetch from a not-present page.** QEMU sets the
 bits that are undefined rather than leaving them clear.
 
-Measured on a Linux host for comparison (`build/scratch/pfcode/p.c`): a write to a
+Measured on a Linux host for comparison (`p.c`): a write to a
 present `r-x` page, a present `r--` page and a `PROT_NONE` page all report `error 6`;
 a never-mapped address reports `error 6` with `si_code` `SEGV_MAPERR`. So `14` is
 this machine's spelling of "not present", not a distinct fault class.
@@ -244,7 +244,7 @@ Two other things are visible and are **new information**:
 
   **It was chased on 2026-11-17 and deliberately left unpinned.** The obvious
   fix — overriding `ProcDir::create` to answer Linux's measured `ENOENT`
-  (`build/scratch/mkerr/m.c`) instead of the default `EOPNOTSUPP` — was written,
+  (`m.c`) instead of the default `EOPNOTSUPP` — was written,
   pinned, and then **withdrawn**: the counterfactual (restoring `Unsupported`)
   left every pin claim green, so the pin named nothing. `mkdir /proc/self/locales`
   answers `ENOENT` on the *test* boot already, which means the `EOPNOTSUPP` in the
@@ -296,7 +296,7 @@ regression this change could have caused by taking the wrong branch.
 After the two kernel fixes (A2 `mremap`, B `NT_PRFPREG`), the picture changed
 enough that the earlier "it takes its own CHECK and dies" reading no longer holds.
 A harness that starts Chromium in the **background** and lets the guest shell
-print 45 seconds later (`build/imgcmd/bg.sh`, `wait.sh`) settles it:
+print 45 seconds later (`bg.sh`, `wait.sh`) settles it:
 
 ```
   chromium pid=715; sleeping 45s
@@ -335,10 +335,10 @@ instrument. No code change is claimed here.
 
 ## 3f. The live process, sampled over time — DOM once, then a stable stall on resources
 
-Sampling `/proc/<pid>/syscall` three times across ~44 s (`build/imgcmd/ipc2.sh`)
+Sampling `/proc/<pid>/syscall` three times across ~44 s (`ipc2.sh`)
 produced **9096 bytes of output in one run** — the only time DOM-like output has
 ever appeared — but a repeat with a longer wait and **no sampling** produced 0
-bytes after 90 s (`build/imgcmd/dom2.sh`). So the success was not stable, and the
+bytes after 90 s (`dom2.sh`). So the success was not stable, and the
 sampling itself may have changed timing. Do not claim "Chromium renders" from
 one run.
 
@@ -375,7 +375,7 @@ They are recorded so a later reader does not re-litigate them.
 - **An ENOSYS note naming crashpad's missing call**: the kernel prints
   `mpos: syscall <nr> -> ENOSYS` once per number, so a fresh Chromium run should
   name the exact call behind crashpad's "Function not implemented (38)". A
-  dedicated run (`build/imgcmd/eno.sh`) produced **no ENOSYS notes at all** —
+  dedicated run (`eno.sh`) produced **no ENOSYS notes at all** —
   and, like several repeats this session, **0 bytes of output** with the main
   process still alive. So the earlier stderr that named `sched_getscheduler` was
   from a *different*, non-reproducing run. There is no measured syscall gap to
@@ -401,7 +401,7 @@ locates itself with `dirname(readlink("/proc/self/exe"))`, so a **relative** lin
 sends it to the wrong directory. That was the lead, and it turned out to be a real
 kernel defect with a clean measurement on both sides.
 
-**Measured on Linux 7.3.4** (`build/scratch/rex.c`), invoked as `./rexprobe` from
+**Measured on Linux 7.3.4** (`rex.c`), invoked as `./rexprobe` from
 `/tmp`:
 
 ```
@@ -410,7 +410,7 @@ exe=/tmp/rexprobe      <- absolute, though argv0 was ./rexprobe
 
 and the same absolute path when invoked absolutely. Linux canonicalises.
 
-**Measured in this kernel, before the fix** (`build/probe/rel/serial.log`), with a
+**Measured in this kernel, before the fix** (`serial.log`), with a
 purpose-built boot whose `/init` `cd`s to `/bin` and execs `./probe-exepath`:
 
 ```
@@ -440,7 +440,7 @@ as first observed — and restoring it is green on both arms.
 **A harness fact that cost three attempts**: `one-test-boot.sh` rewrites
 `stage/init` from its own template on every run, so a custom init is silently
 overwritten. The measurement only worked once the boot script was written
-separately (`.workbuddy/relative-exec-boot.sh`), and the earlier "the relative case
+separately (`relative-exec-boot.sh`), and the earlier "the relative case
 was never measured" conclusion in this file was a consequence of that, not of the
 kernel.
 
@@ -488,7 +488,7 @@ borrow is what suffers). Nothing was changed on that basis.
 ## 3j. The stall is real and stable: output freezes at ~100 s and never moves
 
 Earlier passes called this "flaky" because short runs differed. A long,
-uninterrupted run with progress sampled every 25 s (`build/imgcmd/long.sh`)
+uninterrupted run with progress sampled every 25 s (`long.sh`)
 settles it - and the answer is **not** flakiness:
 
 ```
@@ -524,7 +524,7 @@ Sample `/proc/<pid>/syscall` **after** the freeze, not before it.
 ## 3k. Post-freeze sample: the main process is GONE, zygotes are zombies
 
 Section 3j said output freezes at ~100 s. Sampling `/proc` **after** the freeze
-(`build/imgcmd/frozen.sh`, t=130 s) shows why, and it is not a deadlock:
+(`frozen.sh`, t=130 s) shows why, and it is not a deadlock:
 
 ```
   pid=717 comm=chrome_crashpad   tid=717 st=S   tid=743 st=S
@@ -653,7 +653,7 @@ Chromium's crash handler repeats `sched_getscheduler: Function not implemented
 (38)`, and three passes treated it as a possible kernel gap. It is not, and the
 measurement is direct rather than an inference.
 
-**On Linux 7.3.4** (`build/scratch/schedcmp/s.c`) and **in the guest**
+**On Linux 7.3.4** (`s.c`) and **in the guest**
 (`probe-sched`, `probe-sched2`), every call in the family answers the same:
 
 | call | Linux | this kernel |
@@ -749,7 +749,7 @@ that is already a contract.
 
 Every earlier pass lost Chromium's stderr because the guest's `/tmp` died with
 it. A run whose shell prints `tail -30 /tmp/te.txt` **after** the browser is
-killed finally closed that gap (`build/imgcmd/tail.sh`). The last three lines:
+killed finally closed that gap (`tail.sh`). The last three lines:
 
 ```
 [..:WARNING:crashpad..process_reader_linux.cc:95] sched_getscheduler: Function not implemented (38)   x27
@@ -871,7 +871,7 @@ got `EIO`, crashpad concluded it could not inspect the crashing process, and
 `thread ID 719 not found in process` followed.
 
 **Landed 2026-11-16 (`57a9529`), and re-measured 2026-11-17 against Linux 7.3.4
-(`build/scratch/seize2/{p,q,r,t}.c`).** `SEIZE` writes the link and takes the
+(`p.c/q.c/r.c/t.c`).** `SEIZE` writes the link and takes the
 `PTRACE_O_*` word in its `data`; `INTERRUPT` records a request the tracee honours at
 its next syscall boundary. Four answers separate it from `ATTACH`, and all four are
 pinned by `t-ptrace-seize`:
@@ -890,7 +890,7 @@ own initial stop is `SIGTRAP` + `PTRACE_EVENT_STOP` — not the `SIGSTOP` an
 `ATTACH`-era child gets.
 
 **`PTRACE_LISTEN` — landed 2026-11-18**, with the whole shape measured first
-(`build/scratch/listen/l{1,2,3,4,5,6}.c`, Linux 7.3.4). The earlier note here had
+(`l1.c/l2.c/l3.c/l4.c/l5.c/l6.c`, Linux 7.3.4). The earlier note here had
 two rows wrong, and the probes that produced it are kept because the correction is
 the interesting part:
 
@@ -1116,7 +1116,7 @@ memory-management change) or an acceptance that `maps`-based unwinders cannot
 resolve this kernel's images". The first reading was too strong, and measuring
 before designing is what showed it.
 
-**What Linux actually provides** (`build/scratch/execmap/{probe6,s1,t1,t2}.c`):
+**What Linux actually provides** (`probe6.c/s1.c/t1.c/t2.c`):
 a program's segments are printed with **their own file offset, the file's device
 and its inode**, and a segment whose `p_memsz` exceeds its `p_filesz` gets a
 **second line** for the zero-filled tail - `rw-p 00000000 00:00 0 ` with a blank
@@ -1156,7 +1156,7 @@ neighbour.
 pages are still filled at load time, so `mprotect(PROT_WRITE)` on the text does
 not change the file, `MAP_SHARED` semantics do not apply to an image, and
 `ETXTBSY` - which Linux raises for a write-open of a running executable
-(`build/scratch/execmap/t1.c`: `O_WRONLY` and `O_RDWR` are `26 (Text file
+(`t1.c`: `O_WRONLY` and `O_RDWR` are `26 (Text file
 busy)` while a copy runs, `truncate` the same, `unlink` succeeds) - is not
 implemented here. That is the smaller half of Linux's answer and it is what a
 boot loader's "replace the running binary" step would need; it is not on
@@ -1175,7 +1175,7 @@ ptracer.cc:569  ptrace: No such process (3)
 The first line is exact and was the real defect: `PTRACE_GETREGSET` answered `0`
 (served) while leaving the caller's `iov_len` at **0**, so a tracer read a
 successful call as an empty register file. Measured on Linux 7.3.4
-(`build/scratch/regsz/q.c`) - and the two register sets **disagree**, which is
+(`q.c`) - and the two register sets **disagree**, which is
 why each row was taken rather than generalised:
 
 | offered | Linux |
@@ -1214,7 +1214,7 @@ real divergence from Linux's `__unhash_process` (it unhooks a task at exit
 *unless it leads the group*, so a zombie keeps its directory until it is
 collected). It does not: **the shell was reaping its own background child**, so
 every reading was of a *collected* process - `ENOENT` on Linux too. A probe that
-never calls `waitpid` (`build/scratch/zprobe/{z,y}.c`) shows the truth:
+never calls `waitpid` (`z.c/y.c`) shows the truth:
 
 - a killed, unreaped child keeps `/proc/<pid>/stat` at `state=Z`, and its
   `/proc/<pid>/task` stays readable;
@@ -1306,7 +1306,7 @@ saved; a `#DB` vector was installed (`trap_db`, signed `SIGTRAP` through a new
 stop through a new `Kernel::step_trap` seam rather than into a signal. A resume
 that is **not** a step clears the bit, or a tracee would trap for ever.
 
-**What the working instrument then showed** (`build/scratch/zprobe/bp{7,8,9}.c`,
+**What the working instrument then showed** (`bp7.c/bp8.c/bp9.c`,
 frame converted through `capture_trap_regs`/`restore_trap_regs` - the `TrapRegs`
 block is *not* the ABI register file, its word 15 is `rip` where `uregs` keeps
 `orig_rax`, and the first cast-based version faulted on step two):
@@ -1403,8 +1403,8 @@ is green again. The lesson is the repository's own: a change to how a trap is
 tracer's path.
 
 **2. Where the static-exit fault actually is.** With breakpoints that work, three
-stops bracket the exit (`build/scratch/zprobe/near.c`,
-`build/scratch/zprobe/final.c`):
+stops bracket the exit (`near.c`,
+`final.c`):
 
 ```
 planted; guard at start = 0
@@ -1433,7 +1433,7 @@ applied (read *after* the instruction).
 
 §4h ended with a narrow question: read the node that the second trip through
 `__run_exit_handlers` dispatches from. Measured
-(`build/scratch/zprobe/{trip2,rd}.c`, breakpoints at `0x4063ff` and `0x406427`):
+(`trip2.c/rd.c`, breakpoints at `0x4063ff` and `0x406427`):
 
 ```
 DISPATCH trip 1: r15(node)=0x4bb360 rax(count)=0x2
@@ -1484,7 +1484,7 @@ verify first.
 §4i's probe misread the entry, so this pass read the **register** instead of a
 guessed struct offset, and then walked the whole exit with breakpoints.
 
-**Everything through `call_fini` is correct** (`build/scratch/zprobe/{reg,reg2,fin,ret}.c`):
+**Everything through `call_fini` is correct** (`reg.c/reg2.c/fin.c/ret.c`):
 
 ```
 CALL #1: rax=0x402f80 (guard non-zero)          <- call_fini, unmangled correctly
@@ -1538,7 +1538,7 @@ retracted.
 
 §4j left one question: is the node's `count` decrementing, and what does each
 dispatch actually call. Read from the register, at the mangle pair itself
-(`build/scratch/zprobe/{same,first,dump,cnt}.c`):
+(`same.c/first.c/dump.c/cnt.c`):
 
 ```
 mangle site: rax(mangled)=0x1b185b1a3aed5ed4 guard=0xaf6a0d8c2dcd32f6
@@ -1599,7 +1599,7 @@ site's `int3` replaces the call. Every breakpoint experiment that asks a
 ## 4l. `call_fini` returns, the guard byte works, and the fault is inside the first `dtors` call
 
 §4k's last probe patched a call site *and* its return, which makes "did it return"
-unanswerable. With **one patch at a time** (`build/scratch/zprobe/{one,w,two}.c`)
+unanswerable. With **one patch at a time** (`one.c/w.c/two.c`)
 the answers are clean:
 
 ```
@@ -1720,7 +1720,7 @@ back.
 Three hypotheses from §4m fell in one pass, each to a reading.
 
 **`.bss` is not the problem.** A probe that writes every page of a 1 MiB `.bss`
-and reads it back (`build/scratch/zprobe/bss.c`):
+and reads it back (`bss.c`):
 
 ```
 __bss_start=0x4bb000 _end=0x5c1888 span=1075336 bytes
@@ -1784,7 +1784,7 @@ stranger: **a page of the process's own `.bss` is overwritten with `0xff` as it
 dies.**
 
 Measured with a sentinel, a value no code in this program writes
-(`build/scratch/zprobe/{lock,ff,sentinel,lastlive,alive}.c`):
+(`lock.c/ff.c/sentinel.c/lastlive.c/alive.c`):
 
 ```
 exec:              obj.root=0 obj.lock=0 frm.root=0
@@ -1851,7 +1851,7 @@ death" - is **wrong, and it was the probe.** Two readings settle it.
 
 **`ptrace` returns `-1` with an errno when it cannot read, and my probe cast that
 to an unsigned word.** With the return value honoured
-(`build/scratch/zprobe/{strict,pre,notrace}.c`):
+(`strict.c/pre.c/notrace.c`):
 
 ```
 stop 0: alive=0 peek_ok=0 val=0 errno=3
@@ -1864,7 +1864,7 @@ instead, the same page answers `0x5e571e1100000001` while alive and `EIO` at
 death, never `0xff`.
 
 **And `ESRCH` is Linux's own answer there**: measured on the host
-(`build/scratch/zprobe/lx.c`), `open("/proc/<pid>/mem")` on an unreaped zombie is
+(`lx.c`), `open("/proc/<pid>/mem")` on an unreaped zombie is
 `-1 ESRCH` on Linux 7.3.4 too.
 
 **TLS is not the defect either.** §4p's momentary suspect was `%fs` being zero,
@@ -1921,7 +1921,7 @@ pass narrows where inside `malloc` it happens, and clears the parts that are fin
 
 **The `%fs`-relative arena lookup is correct.** Breaking right after the
 `mov %fs:0xffffffffffffffb0,%rcx` at `0x40b154` (one patch, return values
-honoured, `build/scratch/zprobe/{mp,fs2,f3}.c`):
+honoured, `mp.c/fs2.c/f3.c`):
 
 ```
 fs-load gave rcx=0x486ec0  (arena) ok=1 [arena]=0  rax(sz)=0x1d
@@ -2038,7 +2038,7 @@ not advance**.
 
 Two breakpoints, one before the count is decremented (`0x4063dc`) and one after
 (`0x4063ff`), both printing the node's own count word at `0x4bb368`
-(`build/scratch/zprobe/{cx,cnt2,deep}.c`):
+(`cx.c/cnt2.c/deep.c`):
 
 ```
 BEFORE decrement: count=0x2 rsp=0x3ff69a10
@@ -2152,7 +2152,7 @@ them.
 ## 4u. A fault's signal never reaches the tracer - the gap that hid every crash from me
 
 §4t ended with "the next probe must re-arm correctly". It can, now
-(`build/scratch/zprobe/clean.c` is a harness whose peek failure is fatal and
+(`clean.c` is a harness whose peek failure is fatal and
 whose re-arm is a single-step over the original instruction), and its first
 reading is clean and short:
 
@@ -2258,7 +2258,7 @@ earlier reading of this crash was taken from a corpse because it could not.
 
 With §4v's `fault_stop` in, a breakpoint at `call_fini`'s loop body and `_fini`'s
 `ret` produces a complete, trustworthy trace of the finaliser walk
-(`build/scratch/zprobe/{loop2,after}.c`):
+(`loop2.c/after.c`):
 
 ```
 LOOP rbx=0x2 -> *(r12+rbx*8)=[0x4b5178] ok=1 0x402dc0
@@ -2440,12 +2440,12 @@ never measured, and the measurement refuted the rule.
 "Linux's own answer for the handler case is that the handler does not run while the
 task is traced - each pass-on is a fresh signal-delivery-stop, and only a tracer's
 `PTRACE_CONT` **with signal 0** after that lets the tracee run the handler". That
-came from `build/scratch/fsp`, whose handler could not repair the page: it printed,
+came from `fsp`, whose handler could not repair the page: it printed,
 returned, and the faulting instruction faulted again, so every resume produced a
 `0x0b7f` stop and the probe read protocol where it was looking at its own fixture.
 The identical-looking stops are **new faults**, not repeated delivery stops.
 
-**The measurement that decides it** (`build/scratch/fsp2`, the same fork/trace/
+**The measurement that decides it** (`fsp2`, the same fork/trace/
 fault fixture as a host Rust `std` program, Linux 7.3.4, two handler shapes):
 
 | handler | what the tracer sees after one pass-on |
@@ -2741,7 +2741,7 @@ directory, and the host answers `3` for a directory holding one.
 
 That is the same defect in a *third* filesystem, and the rule is the same one:
 `2 + subdirectories`. Measured on the host with every step walked
-(`build/scratch/nlkt`):
+(`nlkt`):
 
 ```
 mkdir -p d1/a d2 ; touch f     root=4  d1=3  d2=2    2 subdirs, and `a` inside d1
@@ -2856,7 +2856,7 @@ It reproduced something else, and it is a kernel defect, not a Chromium one.
 
 **The observation.** A 4-thread fixture that touches one distinct file page per
 thread printed every read as `ok:` and then never printed `all joined`
-(`build/scratch/race/hang.c`, `=== exit=143` from the harness's `timeout`). A
+(`hang.c`, `=== exit=143` from the harness's `timeout`). A
 fixture with **no mmap at all** hung the same way (`j4.c`), so it was not the
 page faults. The smallest reproduction is 2 threads and a join (`j3.c`; workers
 `usleep(120000)` so they are alive when the join arrives):
@@ -2881,7 +2881,7 @@ The same fixture on a current host (Linux 7.3.4) joins both threads, so the hang
 was the kernel's. A post-hang `/proc/<pid>/stat` sample shows the surviving
 thread `S` with `wchan` = `block_until_nanos`: parked for ever on a futex nobody
 would wake. The futex contract itself measured **correct**
-(`build/scratch/race/fx.c`: a mismatched `FUTEX_WAIT` is `EAGAIN` at once, a
+(`fx.c`: a mismatched `FUTEX_WAIT` is `EAGAIN` at once, a
 timeout is `ETIMEDOUT`), so the wait was legitimate and the wake never came.
 
 **The mechanism.** `pthread_join` waits on a word the exiting thread stores zero
@@ -2913,7 +2913,7 @@ that passes with *and* without the change pins nothing). `user/tests/src/bin/t-t
 1. `std::thread::spawn` + `join` - passed on a kernel carrying the defect. Rust's
    join does not wait on the word this flag clears for a plain worker.
 2. musl's own `pthread_create`/`pthread_join` - passed on the **genuine pre-fix
-   kernel** (`build/imgcmd/disk-prefix.img`). musl's join re-reads its worker's
+   kernel** (`disk-prefix.img`). musl's join re-reads its worker's
    word on a retry path and survives the wrong address; static **glibc**'s does
    not. A pin that depends on which libc the payload links is a pin of the libc.
 3. A hang as the claim - a sweep reports `timeout`, not a named failure, so a
@@ -2937,7 +2937,7 @@ Three instrument bugs were paid for on the way and are recorded in the file: the
 `prctl` request number (`0x5005` remembered, where the ABI's value is 40 - the
 kernel refused the unknown option and the claim failed on a *correct* kernel); the
 argument position of the output pointer (the second, measured in
-`build/scratch/prt/r.c`: a pointer in the third slot is `-1` with the word
+`r.c`: a pointer in the third slot is `-1` with the word
 untouched); and a spin barrier, which cannot work on this machine
 (`assets/configs/machine.toml`: `qemu.cpus = 1`) and hung the fixture until it
 became a parking `Barrier`.
@@ -3007,7 +3007,7 @@ defect instead of a rate.
 
 ### What the boot did
 
-`build/imgcmd/dom6.sh` ran `--dump-dom about:blank` five times in one boot. Three
+`dom6.sh` ran `--dump-dom about:blank` five times in one boot. Three
 runs launched and none produced a DOM (`rc=0 ve=8840 vo=0`, `rc=143 ve=2434 vo=0`,
 `rc=0 ve=6526 vo=0`); runs 4 and 5 never started, because after run 3 the kernel
 entered a panic loop and stayed in it until the harness powered the machine off:
@@ -3149,7 +3149,7 @@ order in `rust_page_fault`: `deliver_at_trap` hands the signal to the program's
 own handler and returns, so the backstop (limit 3, keyed on the same task and ip)
 is never consulted. The handler here returned without repairing the page, so the
 instruction re-executed and faulted again - which is exactly what Linux does with
-a `SIGSEGV` handler that cannot fix its page (§4z's `build/scratch/fsp2` shape A
+a `SIGSEGV` handler that cannot fix its page (§4z's `fsp2` shape A
 measured the same loop, 4 stops and counting). The `comm` changing halfway
 (`CacheThread_Blo` -> `Shutdown watchd`) is the same thread renaming itself, not
 a second task. So the repeats are the program's own loop, not a kernel gap; what
@@ -3239,12 +3239,12 @@ whose RAM it has claimed.
 ### What the measurements rule out, and what they point at
 
 Three probes, each its own boot on the same image
-(`build/imgcmd/disk-flood.img`):
+(`disk-flood.img`):
 
-1. **A repeating fault does not eat frames.** `build/scratch/flood/flood2.c` - a
+1. **A repeating fault does not eat frames.** `flood2.c` - a
    `SIGSEGV` handler that returns without repairing the page, so the faulting
    store re-executes - ran for 150 s under a heartbeat script
-   (`build/imgcmd/flood3.sh`): `hb 1..30 alive=yes` every 5 s, the machine healthy
+   (`flood3.sh`): `hb 1..30 alive=yes` every 5 s, the machine healthy
    throughout, no panic, no frame refusal. So the 1 210 946-fault storm in §4af's
    boot was **not** what used the machine up; the loop is merely where the
    pressure was noticed. (It is also slow: fewer than 250 000 faults in 150 s,
@@ -3255,7 +3255,7 @@ Three probes, each its own boot on the same image
    of "the serial goes silent" was the shell waiting on a foreground child, not a
    dead machine - a reading worth recording because it is the second time in this
    file that silence was read as death.
-3. **An exited child does return its frames.** `build/scratch/flood/leak.c` forks
+3. **An exited child does return its frames.** `leak.c` forks
    a child that touches N MiB, waits for it, then touches the same N MiB itself,
    and repeats - so a frame the reaper fails to return shows up as a round that
    cannot allocate rather than as a silent drift. Measured in the guest
@@ -3311,7 +3311,7 @@ unreachable by a program") and carries the three probes and the reserve analysis
 kernel heap — and it was reasonable to ask whether that gap was what kept
 `--dump-dom` from producing output. It is not. The same five-run instrument
 (§4ad) was booted on the **same image** with the guest given 6144 MiB instead of
-3072 (`.workbuddy/img-command-boot-2d.sh` takes `MEM`, so no rebuild was
+3072 (`img-command-boot-2d.sh` takes `MEM`, so no rebuild was
 involved) and 1500 s of budget:
 
 ```
@@ -3343,9 +3343,9 @@ now on a machine with three times the frame headroom and no kernel panic at all.
 
 §4ab corrected §3a's `error 14` to `0x14` = `P=0, I/D=1` — an instruction fetch
 from a not-present page — but left the mechanism open. This section closes it.
-The instrument is `build/imgcmd/domverbose.sh`: one `--dump-dom about:blank` with
+The instrument is `domverbose.sh`: one `--dump-dom about:blank` with
 `--enable-logging=stderr --v=1`, sampled at t=120 s and t=300 s, on the current
-kernel (rebuilt into `build/imgcmd/disk-chromium.img`; the installed image had
+kernel (rebuilt into `disk-chromium.img`; the installed image had
 been stale by several commits). The browser was **alive** — six processes at
 both samples — with `dom=0` bytes and `stderr=13493` bytes frozen after t=120,
 no `CHECK` and no `FATAL`. So this is a hang of the browser proper, not the
@@ -3376,7 +3376,7 @@ race, not a bad PTE:
 
 Linux's second caller gets `VM_FAULT_NOPAGE` and returns to the faulting
 instruction. A diagnostic counter in `adopt_claimed`'s `Err(_)` arm, booted into
-`build/imgcmd/disk-race.img` with `build/imgcmd/raceprobe.sh`, measured it
+`disk-race.img` with `raceprobe.sh`, measured it
 directly:
 
 ```
@@ -3479,7 +3479,7 @@ content-and-script path itself is now measured working.
 
 The populated-page run above hung once to the outer timeout on its first attempt.
 Before treating that as a probabilistic kernel hang, I measured a **four-round**
-sequence in one boot with a bounded harness (`build/imgcmd/domflakerate.sh`:
+sequence in one boot with a bounded harness (`domflakerate.sh`:
 `timeout -k 10 360`, early exit as soon as the DOM file is non-empty, and a
 `HANG STATE: chromium procs=…` line whenever the 360 s KILL backstop fires):
 
@@ -3512,7 +3512,7 @@ Three findings, each a correction of an earlier reading:
    "nothing brought it in" is the §5.6 shape (a mapping whose node has no pages
    once the allocator itself is out), not a new fault path.
 3. **Frames are returned correctly when the processes actually exit.** A
-   follow-up (`build/imgcmd/leakprobe2.sh`) matched **all** chrome-family process
+   follow-up (`leakprobe2.sh`) matched **all** chrome-family process
    names (`chrom|crashpad`, the original `grep '[c]hromium'` missed
    `chrome_crashpad`), printed the survivor list, and sampled `MemFree` between
    rounds:

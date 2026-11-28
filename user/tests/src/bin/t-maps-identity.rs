@@ -141,7 +141,7 @@ fn main() {
     // symboliser) reads exactly these columns. Linux prints the segment's own
     // file offset, the file's device and its inode on each line, and a separate
     // zero line for the `.bss` tail
-    // (`build/scratch/execmap/{probe6,s1}.c`).
+    // (the probe6.c/s1.c probes).
     let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
     let exe_str = exe.to_string_lossy().to_string();
     if !exe_str.is_empty() {
@@ -213,7 +213,7 @@ fn main() {
         // The `.bss` tail, when a segment has one, is a **separate** line
         // whose three columns are zero and which carries no name - Linux's
         // `rw-p 00000000 00:00 0 ` with a blank last column
-        // (`build/scratch/execmap/probe6.c`). A program whose loads have no
+        // (the probe6.c probe). A program whose loads have no
         // memory tail has none, so the claim only says the shape holds for the
         // lines that are there.
         let unnamed_image: Vec<&Line> = lines

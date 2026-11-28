@@ -412,7 +412,7 @@ the driver takes no interrupt for a TX completion. That reasoning is wrong about
 wakeup source rather than its existence: the stack's wake list is woken by **every** poll (the
 background service task each tick, `irq_service` on a device interrupt), and a poll is exactly the
 event that drains a socket's send buffer. The state was measured on a current host
-(`.workbuddy/probe-udpblock*.c`, Linux 7.2.9) in the one shape that fills the buffer without root —
+(`probe-udpblock*.c`, Linux 7.2.9) in the one shape that fills the buffer without root —
 an **on-link neighbour that never answers ARP**, whose queue holds the first datagram and whose skb
 keeps its `sk_wmem_alloc` charge, so the buffer fills behind it exactly as it would behind a slow
 device, and the neighbour gives up about three seconds later:
@@ -1273,7 +1273,7 @@ It is QEMU's own threshold on the **client's** `Tversion` ask, and the client as
 negotiated size (`msize - header`), so the number is a request count: a 64 MiB
 read is 8192 requests at 8 KiB and 512 at 128 KiB.
 
-**Measured on the same wiring** (`.workbuddy/p9bench-boot.sh`: a throwaway
+**Measured on the same wiring** (`docs/notes/probes/p9bench-boot.sh`: a throwaway
 initramfs that mounts the share and runs `dd if=/mnt/share/bench.bin
 of=/dev/null bs=1M count=64`, QEMU 11.1.2 under TCG):
 
@@ -1389,7 +1389,7 @@ program's marks printed. So a process could not reach Linux's own ceiling at
 all, which is why the fix is both a tree and a bound.
 
 **Linux reference measured first** (7.2.11, uid 1000, probes
-`build/scratch/mmapcount/p1.c` and `.workbuddy/probe_mapcount.c`):
+`p1.c` and `probe_mapcount.c`):
 `/proc/sys/vm/max_map_count` on this host is **1 048 576** (the kernel's default
 is 65 530; this host is tuned up). Mapping one-page `PROT_NONE`/`PROT_READ`
 regions alternately — so neighbours cannot merge — was refused after
@@ -1446,9 +1446,9 @@ page — the machine serves on after a process sat at the ceiling. The host
 branch reports the host's own `/proc/sys/vm/max_map_count` as context instead of
 pretending to measure the boundary (it is 1 048 576 on the development host).
 
-**Gates**: x86_64 `all 235 user tests passed` / `mpos-kunit 34 passed` (`build/scratch/mmapcount-gate3.log`); aarch64 `all 234 user tests passed` / `mpos-kunit 34 passed` (`build/scratch/mmapcount-gate-a2.log`); the first aarch64 attempt failed on stage 1 alone — the documented host-suite load flake, 1200 tests in the same command being green standalone — and the re-run quoted above.
+**Gates**: x86_64 `all 235 user tests passed` / `mpos-kunit 34 passed` (`mmapcount-gate3.log`); aarch64 `all 234 user tests passed` / `mpos-kunit 34 passed` (`mmapcount-gate-a2.log`); the first aarch64 attempt failed on stage 1 alone — the documented host-suite load flake, 1200 tests in the same command being green standalone — and the re-run quoted above.
 
-**Counterfactual**: the ceiling check disabled (`if false && crate::sched::vma_count_reached()`) → `t-mmap-count` alone red, `pass=234 fail=1` of 235 built, with exactly its first two claims red — `FAIL: the ceiling refuses with ENOMEM (errno 0)` and `FAIL: the process holds Linux's default 65530 descriptions … (65563 were handed out)` — while the relieved and forked claims stayed green (`build/scratch/mmapcount-cf.log`). The tree's own before/after is the 20 480-mapping number above: 120 s budget exhausted before, 24 ms after.
+**Counterfactual**: the ceiling check disabled (`if false && crate::sched::vma_count_reached()`) → `t-mmap-count` alone red, `pass=234 fail=1` of 235 built, with exactly its first two claims red — `FAIL: the ceiling refuses with ENOMEM (errno 0)` and `FAIL: the process holds Linux's default 65530 descriptions … (65563 were handed out)` — while the relieved and forked claims stayed green (`mmapcount-cf.log`). The tree's own before/after is the 20 480-mapping number above: 120 s budget exhausted before, 24 ms after.
 
 #### 10.11a The ceiling is a file, and the word on it is enforced — **DONE** (2026-10-30)
 
@@ -1457,8 +1457,8 @@ number. On Linux that number *is* a file, and the next `mmap` is answered agains
 what the file says — so this kernel keeps it there too, and the file is the gate
 rather than a copy of it.
 
-**Measured first** (Linux 7.2.11; `.workbuddy/probe_max_map_count.c` and
-`.workbuddy/probe_max_map_count_write.c`; the second runs as root): the file is mode
+**Measured first** (Linux 7.2.11; `probe_max_map_count.c` and
+`probe_max_map_count_write.c`; the second runs as root): the file is mode
 `0644`, owner root, and reads **`1 048 576`** on this host — a distribution's tuning;
 the kernel's compiled default is 65 530. A root write of `1024` moves the ceiling, and
 the *next* `mmap` is answered against 1 024 (993–994 one-page mappings fit, then
@@ -1509,9 +1509,9 @@ reference against Linux and agrees on seven of eight claims, the eighth being th
 host's tuning.
 
 **Gates**: x86_64 `all 237 user tests passed` / `mpos-kunit 34 passed`
-(`build/scratch/sysctl-gate4.log`); aarch64 x86_64 `all 236 user tests passed` / `mpos-kunit 34 passed, 0 failed` (verdict `pass=236 fail=0`, `X-EXIT=0`, `build/scratch/sysctl-gate5.log`); aarch64 `all 235 user tests passed` / `mpos-kunit 34 passed` (verdict `pass=235 fail=0`, `A-EXIT=0`, total 31.63 s, `build/scratch/sysctl-gate-a2.log`).
+(`sysctl-gate4.log`); aarch64 x86_64 `all 236 user tests passed` / `mpos-kunit 34 passed, 0 failed` (verdict `pass=236 fail=0`, `X-EXIT=0`, `sysctl-gate5.log`); aarch64 `all 235 user tests passed` / `mpos-kunit 34 passed` (verdict `pass=235 fail=0`, `A-EXIT=0`, total 31.63 s, `sysctl-gate-a2.log`).
 
-**Counterfactual**: two, one per half. **The file is not the gate** — `max_map_count()` answering the compiled default again, which is the shape before this item — → `t-map-count-sysctl` alone red, `pass=235 fail=1` of 236 built, on exactly two claims: `FAIL: root may lower the ceiling to 1024` and `FAIL: the lowered ceiling is the one the next mmap is answered against (refused with 0, 1536 mapped, 1483 map rows now)` (`build/scratch/sysctl-cf1.log`). **The word is decorative again** — the `may_by_mode` call removed from `ProcCtl::write_at` — → exactly one claim red, `FAIL: an unprivileged writer cannot move the number (answered 100)`, the other seven green (`build/scratch/sysctl-cf2.log`); both stubs reverted before the final gate..
+**Counterfactual**: two, one per half. **The file is not the gate** — `max_map_count()` answering the compiled default again, which is the shape before this item — → `t-map-count-sysctl` alone red, `pass=235 fail=1` of 236 built, on exactly two claims: `FAIL: root may lower the ceiling to 1024` and `FAIL: the lowered ceiling is the one the next mmap is answered against (refused with 0, 1536 mapped, 1483 map rows now)` (`sysctl-cf1.log`). **The word is decorative again** — the `may_by_mode` call removed from `ProcCtl::write_at` — → exactly one claim red, `FAIL: an unprivileged writer cannot move the number (answered 100)`, the other seven green (`sysctl-cf2.log`); both stubs reverted before the final gate..
 
 ### 10.12 A wait's buffer is sized by what can be filled, and validated as it is written — **DONE** (2026-11-01)
 
@@ -1531,7 +1531,7 @@ against the caller's 12 per record) asked for in order to report at most
 (`docs/notes/` §8.0), so a process could end the machine by asking for a large
 wait with nothing in its interest list.
 
-**Linux reference measured first** (7.2.11, `build/scratch/epmax/`).
+**Linux reference measured first** (7.2.11, ``).
 * The ceiling exists and is arithmetic: `INT_MAX / sizeof(struct epoll_event)`.
   `m.c`: with a null array, `maxevents` 178 956 970 is **served** (0) and
   178 956 971 is **`EINVAL`**; the same boundary with a real one-record buffer
@@ -1575,8 +1575,8 @@ pins `MAX_EVENTS`, both sides of it, the non-positive refusals and the
 clamping.
 
 **Gates**: x86_64 `verdict pass=246 fail=0`, `mpos-kunit 35 passed`
-(`build/scratch/epcap-gate3.log`); aarch64 `verdict pass=245 fail=0`, kunit 35
-(`build/scratch/epcap-gate-a2.log`); host lib 720.
+(`epcap-gate3.log`); aarch64 `verdict pass=245 fail=0`, kunit 35
+(`epcap-gate-a2.log`); host lib 720.
 
 **Counterfactual**: `collect_capacity` returning the caller's number again
 (no ceiling, no clamp) did not merely fail a claim — the pin's own legal
@@ -1601,8 +1601,8 @@ other wait. `poll(2)`/`ppoll(2)` measured `nfds` against `MAX_IO` (one mebibyte,
 bookkeeping `Vec` by the count the caller named. Both are the same two defects
 `epoll_wait` had, reached through a different door.
 
-**Linux's answer, measured** (`build/scratch/pmax/{p,q,r,s,u,v}.c`,
-`build/scratch/pnfds/{l6,l7}.c`, 7.2.11, host):
+**Linux's answer, measured** (`p.c/q.c/r.c/s.c/u.c/v.c`,
+`l6.c/l7.c`, 7.2.11, host):
 
 - The ceiling is the caller's own descriptor limit, not a constant:
   `nfds` = `RLIMIT_NOFILE` is served, `+1` is `EINVAL`. Lowering the soft limit
@@ -1656,7 +1656,7 @@ absolute counts differ. The *rule* is the same; the number is the caller's.
 copy from the caller's own number. Both halves are wrong, and the second one
 was hiding a real defect: the write-back wrote microseconds into a `timespec`.
 
-Measured on Linux 7.2.11 (`build/scratch/sel/`, static, `setvbuf(_IONBF)` — an
+Measured on Linux 7.2.11 (``, static, `setvbuf(_IONBF)` — an
 alarmed probe's buffered output is otherwise lost):
 
 | what | Linux | this kernel, before |
@@ -1728,7 +1728,7 @@ Found while chasing why `sway` with `WLR_BACKENDS=drm` printed nothing for twent
 
 `libLLVM.so.23.1` is 189 132 768 bytes; the loader maps it, then the `PROT_EXEC` piece, and each
 call is seconds. Measured directly in the guest with one probe
-(`build/scratch/ipc/pf2.c`, the page cache cold at each size):
+(`pf2.c`, the page cache cold at each size):
 
 | mapping | `mmap(2)` itself | first touch of every page |
 |---:|---:|---:|
@@ -1795,8 +1795,8 @@ mapping of an ordinary file into a faulting one, but `kernel_lazy_accessible` �
 only `VmaKind::Anon`. So a page of such a mapping that the process had not touched yet answered
 **`EFAULT`**, where Linux's `copy_from_user` faults it in exactly as a ring-3 load does.
 
-Measured on the guest (kernel `9a0e0e6`, probe `build/scratch/egl/cold.c` -> `/t-cold`, image
-`build/scratch/egl/n3.img`; the probe creates its own 8 MiB file, maps it `PROT_READ MAP_PRIVATE`,
+Measured on the guest (kernel `9a0e0e6`, probe `cold.c` -> `/t-cold`, image
+`n3.img`; the probe creates its own 8 MiB file, maps it `PROT_READ MAP_PRIVATE`,
 never touches the page it then hands to `write(2)`):
 
 ```
@@ -1857,7 +1857,7 @@ which is the state they were in before this item and costs the fast path nothing
 its kernel time in `map_image`'s per-page read: 4 641 pages, one `read_at` of
 4 KiB each, and `read_at`'s own request width is the caller's
 (`want = div_ceil(len, block) = 1`). Measured with a four-phase timer inside
-`map_image` (`build/scratch/diag-mk/load.rs`; the instrument was reverted):
+`map_image` (`load.rs`; the instrument was reverted):
 
 | phase, 4 641 pages | before | after |
 |---|---|---|
@@ -1890,7 +1890,7 @@ next step would be a block-layer bulk read (one park per transfer, more than
 `rustup toolchain install` completed correctly (a full stable toolchain in the
 guest, `rustc --version` in 4 s - `docs/notes/` §8.0.21) but its *command* never
 returned inside 2 300 s. The question was where the seconds go, and a probe
-(`build/scratch/wio/w.c`, `musl-gcc -static -O1`) answers it by writing the same
+(`w.c`, `musl-gcc -static -O1`) answers it by writing the same
 bytes to tmpfs and to the ext4 root, and then by creating many small files:
 
 | case | tmpfs `/tmp` | **ext4 `/`** | host, same probe |
@@ -1930,7 +1930,7 @@ rather than a correctness one.
 
 #### §10.7b's second reading: it is the metadata, not the data
 
-The same question asked per operation (`build/scratch/wcost/c.c`: 300 of each on the
+The same question asked per operation (`c.c`: 300 of each on the
 ext4 root and on tmpfs, host numbers from the same probe):
 
 | operation | **ext4 `/`** | tmpfs `/tmp` | host ext4 |

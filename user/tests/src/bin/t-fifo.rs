@@ -7,7 +7,7 @@
 //! regular file here, so a name a reader met end-of-file at once could not be
 //! told from an empty channel — the wrong *shape*, worse than a refusal. The
 //! whole contract was measured on a current host through `syscall(2)`
-//! (`.workbuddy/probe_fifo.c`, Linux 7.2.9) before any of it was built, and
+//! (`docs/notes/probes/probe_fifo.c`, Linux 7.2.9) before any of it was built, and
 //! `docs/uapi/` §5.2 carries the measurement and the design.
 //!
 //! What is claimed here, in the order the sections run:
@@ -43,7 +43,7 @@
 //! rendezvous landed, and every claim below *released* its parked opener so as
 //! not to depend on it. It is served now, and the section that says so kills its
 //! openers. Measured on a current host before it was built
-//! (`.workbuddy/probe_fifo_park.c`, Linux 7.2.9): a reader parked in
+//! (`docs/notes/probes/probe_fifo_park.c`, Linux 7.2.9): a reader parked in
 //! `open(O_RDONLY)` and killed inside the park leaves `open(O_WRONLY|O_NONBLOCK)`
 //! answering **`ENXIO`**, and a parked **writer**'s death leaves a reader
 //! reading **`0`** — both the answers above with no peer at all, and both what

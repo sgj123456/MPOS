@@ -319,7 +319,7 @@ fn main() {
     //
     // `nfds` of zero is a *wait*, not a no-op. Linux sleeps for the timeout
     // (`poll(NULL, 0, 100)` measured at `100.1 ms` on a current host,
-    // `.workbuddy/probe_poll0.c`) and `ppoll(NULL, 0, NULL)` never returns
+    // the probe_poll0.c probe) and `ppoll(NULL, 0, NULL)` never returns
     // without a signal. That second shape is not academic: **`pause()` is that
     // call on arm64**, where musl builds it as `ppoll(NULL, 0, NULL, NULL, 0)`
     // (measured: `llvm-objdump` of musl's `pause.lo` for

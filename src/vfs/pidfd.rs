@@ -11,7 +11,7 @@
 //!
 //! * `fstat` answers mode `0700` with **no** file-type bits - an anonymous
 //!   inode, not a regular file, a character device or a socket - and size 0,
-//!   nlink 1 (`docs/notes/` §15.86; `.workbuddy/probe_pidfd6.c`);
+//!   nlink 1 (`docs/notes/` §15.86; `docs/notes/probes/probe_pidfd6.c`);
 //! * `/proc/self/fd/<n>` reads back `anon_inode:[pidfd]`;
 //! * `read`, `pread` and `write` are `EINVAL` (the inode has no byte stream at
 //!   all, so even a zero-length call) and `lseek` is `ESPIPE`;
@@ -70,7 +70,7 @@ impl PidFd {
     ///
     /// This is the `POLLIN` question. Linux's process pidfd becomes readable on
     /// `group_dead`; a leader that exited while a worker still runs is not the
-    /// process's death (`docs/notes/` §15.86, `.workbuddy/probe_pidfd5.c`).
+    /// process's death (`docs/notes/` §15.86, `docs/notes/probes/probe_pidfd5.c`).
     /// On the host there is no scheduler and no task table, so the question has
     /// no answer to give and the stand-in says "not ready" rather than inventing
     /// one; the tests that need a live table are the booted ones.

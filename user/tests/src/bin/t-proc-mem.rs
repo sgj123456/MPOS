@@ -1,7 +1,7 @@
 //! `/proc/<pid>/mem`: another task's address space as one byte stream, addressed
 //! by virtual address.
 //!
-//! Measured on a current host first (Linux 7.2.14, `build/scratch/pmem/`,
+//! Measured on a current host first (Linux 7.2.14, the  probe,
 //! `gcc -O1`), uid 1000:
 //!
 //! ```text
@@ -583,7 +583,7 @@ fn main() {
         }
         // A zombie sibling too: Linux puts the permission word *before* the
         // address space, so a stranger asking about a dead task is `EACCES`
-        // rather than `ESRCH` (measured, `build/scratch/pmem/p.c`). That ordering
+        // rather than `ESRCH` (measured, the p.c probe). That ordering
         // is the whole reason the node asks `describes_task` as well as
         // `open_check`, and it is what a single ladder would get wrong.
         let dead = unsafe { libc::fork() };

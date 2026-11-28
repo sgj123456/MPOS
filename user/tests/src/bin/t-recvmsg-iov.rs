@@ -4,7 +4,7 @@
 //! received into the first non-empty one only - so a caller with a 4+4+2 chain
 //! got four bytes of a ten-byte message and the rest of the chain untouched.
 //! The contract below was measured on a current host first
-//! (`.workbuddy/probe_recvmsg_iov.c`, Linux 7.2.x), one claim per answer, and
+//! (`docs/notes/probes/probe_recvmsg_iov.c`, Linux 7.2.x), one claim per answer, and
 //! the two families disagree in ways one sentence would have got wrong:
 //!
 //! * a **datagram** fills the chain in order and stops where the chain ends:

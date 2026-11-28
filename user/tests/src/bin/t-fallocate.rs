@@ -19,7 +19,7 @@
 //! `ENODEV` is not what a pipe answers on either machine: the read end is
 //! read-only and gets `EBADF`, and the write end is a FIFO, which is the one
 //! non-file Linux answers `ESPIPE` to - both measured through `syscall(2)`
-//! (`.workbuddy/probe_fsize.c`), and both this kernel's answer now.
+//! (`docs/notes/probes/probe_fsize.c`), and both this kernel's answer now.
 //!
 //! # Why this one is all `rustix`
 //!
@@ -179,7 +179,7 @@ fn main() {
     // changes the file. Linux's `vfs_fallocate` ends every successful path in
     // `file_modified`, which stamps the modification clock - measured on a
     // current host with the clock pinned to a known second first
-    // (`.workbuddy/probe_fallocate_mode.c`, Linux 7.2.9, ext4 and tmpfs
+    // (`docs/notes/probes/probe_fallocate_mode.c`, Linux 7.2.9, ext4 and tmpfs
     // agreeing): the pinned `1000000000` becomes the current second on all six
     // successful shapes, *including* the `KEEP_SIZE` that allocates without
     // moving the length and the range that already sits inside the file (B, D,
@@ -259,7 +259,7 @@ fn main() {
     // way it answers `EINVAL` for `ftruncate`). The write end is writable and
     // reaches the inode, where a FIFO is the one non-file Linux answers
     // `ESPIPE` to rather than `ENODEV` (measured through `syscall(2)` on this
-    // host, `.workbuddy/probe_fsize.c`) - so the man page's `ENODEV` this test
+    // host, `docs/notes/probes/probe_fsize.c`) - so the man page's `ENODEV` this test
     // used to pin for *both* ends was the man page's word rather than either
     // machine's answer.
     match pipe_with(PipeFlags::empty()) {

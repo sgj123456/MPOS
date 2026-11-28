@@ -544,7 +544,7 @@ pub struct SignalInfo {
     /// there instead of those two fields. Measured on Linux 7.2.14 with a
     /// null-store `SIGSEGV` handler: `+16` reads `0x10` (the faulting
     /// address), `+8` reads `si_code = 1` (`SEGV_MAPERR`), and `+24..+48`
-    /// are zero (`build/scratch/siginfo/wire.c`).
+    /// are zero (the wire.c probe).
     pub addr: u64,
     /// Whether this record is a CPU fault rather than a signal a sender sent.
     /// The union class cannot be derived from [`code`](Self::code) alone:
@@ -596,7 +596,7 @@ impl SignalInfo {
     /// is measured rather than assumed: an `ITIMER_REAL` expiry arrives with
     /// `si_code` 128 (`SI_KERNEL`) and both words zero on Linux 7.2.14, while
     /// a `timer_create` expiry of the same signal arrives with -2 and its
-    /// handle (`build/scratch/sfdhost/{it2,dump}.c`). This kernel
+    /// handle (the it2.c/dump.c probes). This kernel
     /// used to queue a `setitimer` expiry as `SI_TIMER`, which told a caller
     /// it had a handle it never had.
     pub fn timer_union(&self) -> bool {
@@ -632,7 +632,7 @@ impl SignalInfo {
             // `SI_TIMER` record read both words as the timer's handle and
             // count, measured with two timers created so a handle of 0 could
             // not be mistaken for "never written"
-            // (`build/scratch/sfdhost/{dump,hov}.c`: raw words `[4]=3`,
+            // (the dump.c/hov.c probes: raw words `[4]=3`,
             // `si_timerid=1`, `si_overrun=29`).
             wire[16..20].copy_from_slice(&self.tid.to_le_bytes());
             wire[20..24].copy_from_slice(&self.overrun.to_le_bytes());
@@ -640,7 +640,7 @@ impl SignalInfo {
             // sender's does (byte 24): the `_timer` arm is
             // `{ int _tid; int _overrun; sigval_t _sigval; struct rusage _sigchld; }`
             // so the payload is the same field a `sigqueue` fills. Measured on
-            // Linux 7.3.4 (`build/scratch/sfdhost/hov.c`): a handler for a
+            // Linux 7.3.4 (the hov.c probe): a handler for a
             // repeating timer read raw words `[4]=1 [5]=3 [6]=16962`, i.e.
             // `si_timerid` 1, `si_overrun` 3 and the `sival_int` 4242 at word 6.
             // A first version of this arm stopped after the two `int`s, so a
@@ -707,7 +707,7 @@ pub struct SignalDelivery {
     /// the frame answers with the architectural reset state - not with an all-zero
     /// block, whose `mxcsr` of zero would unmask every SSE exception, and not with
     /// a null `sigcontext.fpstate`, which Linux's `rt_sigreturn` reads as "reset
-    /// the registers" (measured, `.workbuddy/probe_signal_fp2.c`'s
+    /// the registers" (measured, `docs/notes/probes/probe_signal_fp2.c`'s
     /// `NO_RESTORE` run).
     pub fpu: Option<[u8; FPU_BYTES]>,
 }
@@ -1337,7 +1337,7 @@ pub trait Contexts {
     /// [`Contexts::ABI_REG_COUNT`] is, and it moved here from `vfs::epoll`'s own
     /// `#[cfg(target_arch)]` pair (§13.2): the event code above the machine
     /// should not name one. Measured on an x86_64 host
-    /// (`.workbuddy/probe_epoll_event.c`, Linux 7.2.11): `sizeof` is 12 with
+    /// (`docs/notes/probes/probe_epoll_event.c`, Linux 7.2.11): `sizeof` is 12 with
     /// `data` at 4; the aarch64 half (16, data at 8) cannot be read from this
     /// host and is pinned on that machine by `t-epoll`'s own record (§13).
     const EPOLL_EVENT_BYTES: usize;
@@ -1850,7 +1850,7 @@ pub type AbiRegs = [u64; ABI_REG_COUNT];
 /// Linux's `u_debugreg` is at byte offset 848 of `struct user` with
 /// `sizeof(struct user)` 912, and its slots are `DR0..DR3`, two slots the CPU
 /// does not decode (`DR4`/`DR5` at 880/888), then `DR6` and `DR7` at 896/904 -
-/// all measured (`build/scratch/dr/dr2.c`). AArch64 has no such table
+/// all measured (the dr2.c probe). AArch64 has no such table
 /// (`u_hwdebug_state` is its shape, a named gap), so on that machine the type
 /// exists to be carried and ignored.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

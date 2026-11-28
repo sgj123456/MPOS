@@ -5,8 +5,7 @@
 //! own ABI: `ionice(1)` is the caller everybody has, and a program that sets a
 //! class and reads it back must see what it set.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{iop,iop2,iop3,iop5,iop6,
-//! iop7}.c`) before any claim:
+//! Measured on Linux 7.3.4 (the iop.c/iop2.c/iop3.c/iop5.c/iop6.c/iop7.c probes) before any claim:
 //!
 //! | what | Linux |
 //! |---|---|
@@ -171,7 +170,7 @@ fn main() {
     // than the fixture's own, and the answer was right about a membership this
     // test did not mean to name.
     //
-    // The sync is the C probe's own (`build/scratch/opathmmap/iop8.c`, which is
+    // The sync is the C probe's own (the iop8.c probe, which is
     // where the rule was measured): a short sleep in the parent, which is long
     // enough for a child to have run one syscall. Two pipe-based drafts of this
     // were **worse**, not better - the first reused one pipe in both directions

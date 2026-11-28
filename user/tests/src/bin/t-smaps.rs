@@ -13,7 +13,7 @@
 //! # Why the fixtures are shaped the way they are
 //!
 //! Two measurements decided that, and both are about the *host* the claims were
-//! first run against (`.workbuddy/probe_smaps*.c`):
+//! first run against (the probe_smaps*.c probe):
 //!
 //! * **Adjacent mappings with equal flags are one VMA.** The first draft mapped
 //!   two anonymous ranges in a row and the host merged them into a single
@@ -135,7 +135,7 @@ fn record_at(text: &str, addr: u64) -> Option<Record> {
 }
 
 /// Linux's field lines, in Linux's order (`fs/proc/task_mmu.c`'s `show_smap`),
-/// measured over a whole process on a current host (`.workbuddy/probe_smaps.c`,
+/// measured over a whole process on a current host (`docs/notes/probes/probe_smaps.c`,
 /// where every one of them appeared on every record).
 const FIELD_ORDER: [&str; 24] = [
     "Size",
@@ -192,7 +192,7 @@ fn read_into(path: &str, into: &mut String) {
 }
 
 /// Linux's `smaps_rollup` field lines, in Linux's order - twenty-two of them,
-/// measured on a current host (`.workbuddy/probe_rollup.c`).
+/// measured on a current host (`docs/notes/probes/probe_rollup.c`).
 ///
 /// It is `smaps`' list with three taken out and three put in: a total has no
 /// `Size`, `KernelPageSize` or `MMUPageSize` to report, and no `THPeligible`,

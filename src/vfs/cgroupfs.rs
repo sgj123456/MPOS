@@ -299,7 +299,7 @@ pub(crate) fn common_root(a: &str, b: &str) -> String {
 /// the question is *not* the target's own file.
 ///
 /// Measured on a current host before it was built
-/// (`.workbuddy/probe_clone3_cgroup*.c`, `probe_cgroup_cap.c`, Linux 7.2.11;
+/// (the probe_clone3_cgroup*.c probe, `probe_cgroup_cap.c`, Linux 7.2.11;
 /// the caller's own group under `user.slice` and the target a fresh group
 /// under the machine root, so the first common ancestor is `/`):
 ///
@@ -341,7 +341,7 @@ pub(crate) fn may_attach(target: &Arc<CgDir>) -> VfsResult<()> {
 /// The group a `clone3(CLONE_INTO_CGROUP)` descriptor names, or the errno
 /// Linux answers for it.
 ///
-/// Measured on a current host (`.workbuddy/probe_clone3_cgroup*.c`, Linux
+/// Measured on a current host (the probe_clone3_cgroup*.c probe, Linux
 /// 7.2.11, root inside the machine's own hierarchy):
 ///
 /// * a descriptor that is not a cgroup **directory** is `EBADF` - a regular

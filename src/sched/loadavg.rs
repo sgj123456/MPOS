@@ -9,7 +9,7 @@
 //! `AGENTS.md` §3 rule 5's "a shape that looks finished while doing less" is
 //! exactly this, so the numbers are computed here instead of printed.
 //!
-//! **Measured first, on Linux 7.2.14** (musl, `build/scratch/loadavg/p.c`):
+//! **Measured first, on Linux 7.2.14** (musl, the p.c probe):
 //! an idle 16-CPU host printed `1.85 2.04 2.21 3/1312`, and forty reads 100 ms
 //! apart saw the three averages change only at 5-second boundaries - `1.85
 //! 2.04 2.21` became `1.94 2.05 2.22`, then `2.27 2.12 2.24` five seconds
@@ -199,7 +199,7 @@ mod tests {
     }
 
     /// The host measured `sysinfo.loads = 127456` beside `loadavg`'s `1.94`
-    /// (`build/scratch/loadavg/p.c`); both come out of one fixed-point value.
+    /// (the p.c probe); both come out of one fixed-point value.
     #[test]
     fn the_two_doors_report_the_same_fixed_point_value() {
         let avenrun = 3983;

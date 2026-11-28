@@ -313,7 +313,7 @@ pub struct LineDiscipline {
     /// `epoll`'s `EPOLLET` compares per direction.
     ///
     /// It counts **arrivals**, not the queue's length, and the difference is
-    /// the whole measurement (`build/scratch/pty/`, Linux 7.3.6): on a pty
+    /// the whole measurement (the  probe, Linux 7.3.6): on a pty
     /// slave in canonical mode a completed line is an arrival *even while an
     /// earlier line is still unread* (`l.c`: `second line, first unread ->
     /// n=1`), and a read that leaves a line behind is not (`after read (one
@@ -455,7 +455,7 @@ impl LineDiscipline {
                 if self.pending.is_empty() {
                     // An end of input is an arrival in itself, and the only
                     // one here that adds no byte anywhere: `^D` on an empty
-                    // line reports `n=1` on Linux (`build/scratch/pty/m.c`),
+                    // line reports `n=1` on Linux (the m.c probe),
                     // so a count derived from `out`'s length would never
                     // report it and a `select` on a closed terminal would
                     // sleep through its own EOF.
@@ -1180,7 +1180,7 @@ impl LineDiscipline {
     /// return right now - a queued answer, plus the completed lines (canonical)
     /// or raw bytes (non-canonical) in `out`. The line still being typed is
     /// **not** counted, which is Linux's shape: measured on the host
-    /// (`.workbuddy/probe_ttyinq.c`, Linux 7.2.9), a canonical `"hi"` with no
+    /// (`docs/notes/probes/probe_ttyinq.c`, Linux 7.2.9), a canonical `"hi"` with no
     /// newline answers 0 and `"hi\n"` answers 3, while raw `"hello"` answers 5.
     pub fn readable_bytes(&self) -> usize {
         self.answer.len() + self.out.len()
@@ -1443,7 +1443,7 @@ pub struct VtCaller {
 pub struct TtyArrivals {
     /// Bytes entering the master's queue - the **master's read side**. Every
     /// push is one, the discipline's echo included: measured, a master write
-    /// that only echoes moves `mIN` (`build/scratch/pty/y.c`, canonical
+    /// that only echoes moves `mIN` (the y.c probe, canonical
     /// `master write 'a' -> mIN=1`).
     pub to_master: AtomicU64,
     /// The slave's **write side**: what the program on the slave printed.
@@ -1907,7 +1907,7 @@ impl Tty {
         // the console now has an allocation `VT_DISALLOCATE` may later give
         // back. Giving the foreground up (`TIOCNOTTY`) does not free it - the
         // allocation outlives the session, which is what makes the second
-        // `VT_DISALLOCATE` `EBUSY` (measured, `build/scratch/vt3/init7.c`).
+        // `VT_DISALLOCATE` `EBUSY` (measured, the init7.c probe).
         if pgid.is_some() {
             if let Some(vc) = self.vc_number() {
                 crate::vfs::vcmux::mark_allocated(vc);
@@ -2200,7 +2200,7 @@ impl Tty {
             // 0 refuses, 1 agrees, and 2 is `VT_ACKACQ`, the acknowledge an
             // acquiring console gives.
             //
-            // All three were measured on Linux 7.2.11 (`build/scratch/vt3/`):
+            // All three were measured on Linux 7.2.11 (the  probe):
             // a console in `VT_AUTO` answers `EINVAL` to every argument, a
             // `VT_PROCESS` console with nothing outstanding answers `EINVAL` to 0
             // and 1 but **0** to 2 (twice in a row) - the acknowledgement is its
@@ -2273,7 +2273,7 @@ impl Tty {
             // wakeable by the release that finally moves it.
             //
             // The number is checked against Linux's vocabulary, not against this
-            // machine's consoles: measured (`build/scratch/vt3/init4.c`),
+            // machine's consoles: measured (the init4.c probe),
             // `VT_WAITACTIVE(1000)` is `ENXIO` at once while `VT_WAITACTIVE(63)` -
             // legal, with no console behind it - **parked** until a signal
             // interrupted it, which is Linux leaving that wait to the caller's
@@ -2292,7 +2292,7 @@ impl Tty {
             // VT_DISALLOCATE: give a console back. The arm used to answer 0 for
             // every argument - a success for a command that freed nothing, which
             // is exactly the lie this kernel must not tell. Measured on Linux
-            // 7.2.11 (`build/scratch/vt3/init{6,7,8}.c`): 0 is a no-op that
+            // 7.2.11 (the init6.c/init7.c/init8.c probes): 0 is a no-op that
             // answers 0 and leaves the state mask alone; a number above
             // `MAX_NR_CONSOLES` is `ENXIO`; a legal number with no console behind
             // it, a console nothing ever opened, the console on the screen and a
@@ -2332,7 +2332,7 @@ impl Tty {
             // VT_LOCKSWITCH / VT_UNLOCKSWITCH: Linux's `vt_dont_switch`, the
             // machine-wide "hold the screen still" flag. Both need
             // `CAP_SYS_TTY_CONFIG` - measured as uid 1000 they answer `EPERM`,
-            // as root 0 (`build/scratch/vt3/init5.c`). The lock gates new switch
+            // as root 0 (the init5.c probe). The lock gates new switch
             // requests; one already in flight finishes.
             //
             // The second of the two numbers is where this kernel used to answer an
@@ -2411,7 +2411,7 @@ impl Tty {
         // `TIOCSCTTY` or `TIOCSPGRP` and nowhere else, so a program that reads
         // a terminal it never claimed is a background reader - it gets the
         // bytes and none of the typed signals, which is Linux's answer and
-        // what `tcgetpgrp` has to be able to report (`.workbuddy/probe_tty_fg.c`
+        // what `tcgetpgrp` has to be able to report (`docs/notes/probes/probe_tty_fg.c`
         // measured the pair-nobody-holds case as `ENOTTY` on the slave). The
         // interrupt, quit and suspend paths below read `foreground` for what
         // the session said, never for who happens to be blocked in here.
@@ -2449,7 +2449,7 @@ impl Tty {
         })?;
         // A read that took something is the master's write side moving: what
         // the master typed has been consumed, which is exactly what a writer
-        // on that end waits to hear (measured, `build/scratch/pty/y.c`: `slave
+        // on that end waits to hear (measured, the y.c probe: `slave
         // read all -> mOUT=1`). An empty take is not - `Some(0)` there is the
         // end of input being reported once, not room appearing.
         if n > 0 {
@@ -2874,7 +2874,7 @@ impl Inode for Tty {
     /// `FIONREAD` on a terminal reports its input queue: the completed lines
     /// (canonical) or raw bytes (non-canonical) a read would return, plus any
     /// queued answer. The line still being typed is excluded - measured on the
-    /// host (`.workbuddy/probe_ttyinq.c`, Linux 7.2.9): a canonical `"hi"` with
+    /// host (`docs/notes/probes/probe_ttyinq.c`, Linux 7.2.9): a canonical `"hi"` with
     /// no newline answers 0, `"hi\n"` answers 3. Same answer at the pty slave
     /// and at a virtual console, which is the same node here.
     fn fionread(&self) -> Option<VfsResult<usize>> {
@@ -3254,7 +3254,7 @@ mod tests {
     const DS: u64 = 100_000_000;
 
     /// The slave's read side is an **arrival** count, and every row here is a
-    /// measurement on Linux 7.3.6 (`build/scratch/pty/`):
+    /// measurement on Linux 7.3.6 (the  probe):
     ///
     /// * raw mode: every byte is one, even beside bytes nobody took (`a.c`);
     /// * canonical mode: a *completed line* is one, and only then - the

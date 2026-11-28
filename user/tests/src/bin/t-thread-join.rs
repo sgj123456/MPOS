@@ -11,7 +11,7 @@
 //! process. The second `pthread_create` therefore overwrote the first thread's
 //! address: the first thread out cleared the *second* thread's word, and the
 //! joiner of the first slept for ever on a word nobody was going to write.
-//! Measured in the guest before the fix (`build/scratch/race/j3.c`, a static
+//! Measured in the guest before the fix (the j3.c probe, a static
 //! **glibc** program; `docs/notes/07-chromium-analysis.md` §4ac):
 //!
 //! ```text
@@ -107,7 +107,7 @@ fn read_it(id: usize) {
     let mut answered: libc::c_ulong = 0;
     // SAFETY: the **second** argument is a valid pointer to a `c_ulong` this
     // frame owns, which is what `PR_GET_TID_ADDRESS` writes through. The
-    // position is measured, not guessed (`build/scratch/prt/r.c`, Linux 7.3.4):
+    // position is measured, not guessed (the r.c probe, Linux 7.3.4):
     // a pointer in the second slot is answered, one in the third is `-1` with
     // the word untouched, and arguments past the second are ignored.
     unsafe {

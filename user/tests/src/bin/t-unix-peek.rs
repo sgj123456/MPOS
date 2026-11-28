@@ -2,7 +2,7 @@
 //!
 //! Both flags used to be refused here (`EOPNOTSUPP`), and both answers are
 //! Linux's rather than a shape this kernel found convenient. Measured whole on
-//! a current host first (`.workbuddy/probe_unix_peek{,2,3,4,5,6}.c`, Linux
+//! a current host first (the probe_unix_peek.c/probe_unix_peek2.c/probe_unix_peek3.c/probe_unix_peek4.c/probe_unix_peek5.c/probe_unix_peek6.c probes, Linux
 //! 7.2.x):
 //!
 //! * **A stream peek copies without taking.** A 4-byte look at ten queued bytes

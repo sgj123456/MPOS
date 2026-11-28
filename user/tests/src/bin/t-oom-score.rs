@@ -11,7 +11,7 @@
 //! * another process's file is readable and follows that process's adjustment;
 //! * a reaped pid is `ENOENT`.
 //!
-//! **Measured on the host first** (`build/scratch/oomscore/m.c`, Linux 7.2.14),
+//! **Measured on the host first** (the m.c probe, Linux 7.2.14),
 //! and one line of that measurement is why the claims stop at relations: at a
 //! fixed small resident set the host read `800` at `oom_score_adj` 200, `866` at
 //! 300, `1000` at 500 and `1333` at 1000 - a step of *two thirds* of the

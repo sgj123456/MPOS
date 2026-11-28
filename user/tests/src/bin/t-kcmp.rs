@@ -14,7 +14,7 @@
 //! depending on address order and therefore not being a contract. The claims
 //! below assert equality or inequality, never "returns 2".
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{kcmp,kcmp2}.c`):
+//! Measured on Linux 7.3.4 (the kcmp.c/kcmp2.c probes):
 //!
 //! | what | Linux |
 //! |---|---|

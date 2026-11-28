@@ -101,7 +101,7 @@ pub const MAX_SIGNAL: u8 = 64;
 /// at zero or past it (`vt_ioctl.c`: `arg == 0 || arg > MAX_NR_CONSOLES`).
 ///
 /// **Measured on Linux 7.2.11** (host kernel in an isolated initramfs, `-vga std`,
-/// the `/init` probe in `build/scratch/vt3/init4.c`): `VT_ACTIVATE(1000)` and
+/// the `/init` probe in the init4.c probe): `VT_ACTIVATE(1000)` and
 /// `VT_WAITACTIVE(1000)` both answered `ENXIO` (6), and `VT_ACTIVATE(63)` - a
 /// legal number with no console behind it - answered **0** and moved nothing,
 /// while `VT_WAITACTIVE(63)` parked until a signal interrupted it. The range
@@ -111,7 +111,7 @@ pub const MAX_NR_CONSOLES: u32 = 63;
 /// `VT_ACKACQ` (`VT_RELDISP`'s third argument and `<linux/vt.h>`'s `VT_ACKACQ`):
 /// the console acknowledging that it got the screen.
 ///
-/// **Measured on Linux 7.2.11** (`build/scratch/vt3/init2.c`, `init3.c`): on a
+/// **Measured on Linux 7.2.11** (the init2.c probe, `init3.c`): on a
 /// `VT_PROCESS` console `VT_RELDISP(2)` answered 0 with nothing outstanding (twice
 /// in a row), and on a `VT_AUTO` console the same argument was `EINVAL` - like
 /// every other argument. `VT_RELDISP(0)` with a release outstanding is a refusal
@@ -363,7 +363,7 @@ pub enum Decision {
     /// `VT_LOCKSWITCH` is set for the machine: the request is accepted - Linux
     /// answers `VT_ACTIVATE` 0 - and **nothing moves**, and a request already
     /// queued while the machine was locked is dropped rather than replayed when
-    /// it is unlocked. Measured on Linux 7.2.11 (`build/scratch/vt3/init4.c`):
+    /// it is unlocked. Measured on Linux 7.2.11 (the init4.c probe):
     /// lock, `VT_ACTIVATE(2)` -> 0 with the screen still on console 1, unlock,
     /// still console 1, and only a fresh `VT_ACTIVATE(2)` switched.
     Blocked { to: u32 },

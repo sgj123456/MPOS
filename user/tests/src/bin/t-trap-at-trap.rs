@@ -1,7 +1,7 @@
 //! t-trap-at-trap - a handled CPU exception enters its handler *at the trap*,
 //! with the program's own registers, and resumes where Linux says it does.
 //!
-//! Measured in a guest before Item 283 (`build/scratch/traptrap/t.c`, musl
+//! Measured in a guest before Item 283 (the t.c probe, musl
 //! static): `int3` and `ud2` resumed only because a PIT tick happened to hand
 //! the queued signal over before the repeat guard fired, and `idiv` by zero
 //! **never** did - three `divide error` lines, then `task 6 died of signal 8 it
@@ -33,8 +33,7 @@
 //!     leaves through `_exit(0)` - the claim there is that the handler ran at
 //!     all, which the old entry failed.
 //!
-//! The Linux side of the table was measured on 7.2.14 (`build/scratch/traptrap/
-//! {h,si}.c`): `int3` -> `SIGTRAP`, `si_code` 128, `si_addr` 0, saved `rip`
+//! The Linux side of the table was measured on 7.2.14 (the h.c/si.c probes): `int3` -> `SIGTRAP`, `si_code` 128, `si_addr` 0, saved `rip`
 //! after the instruction; `ud2` -> `SIGILL`, `si_code` 2, `si_addr` = the
 //! faulting `rip`; `idiv` by zero -> `SIGFPE`, `si_code` 1, `si_addr` = the
 //! faulting `rip`. `MPOS_ON_HOST=1` runs this same fixture against real Linux
@@ -78,7 +77,7 @@ static SEEN_RIP: AtomicU64 = AtomicU64::new(0);
 const TRIALS: usize = 8;
 
 /// Linux 7.2.14's `si_code` for each vector, measured through `WTERMSIG` and an
-/// `SA_SIGINFO` handler (`build/scratch/traptrap/si.c`).
+/// `SA_SIGINFO` handler (the si.c probe).
 #[cfg(target_arch = "x86_64")]
 const SI_KERNEL: i32 = 128;
 #[cfg(target_arch = "x86_64")]

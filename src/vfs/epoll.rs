@@ -117,7 +117,7 @@ pub const EPOLL_EVENT_DATA: usize = 4;
 /// The largest `maxevents` a wait accepts: `INT_MAX / sizeof(struct
 /// epoll_event)`, because above it the caller's own record array overflows a
 /// signed `int` of bytes. Measured at the boundary on Linux 7.2.11
-/// (`build/scratch/epmax/m`): 178 956 970 is served, 178 956 971 is `EINVAL`.
+/// (the m probe): 178 956 970 is served, 178 956 971 is `EINVAL`.
 pub const MAX_EVENTS: usize = i32::MAX as usize / EPOLL_EVENT_SIZE;
 
 /// How much room a wait's collect buffer needs, given the caller's
@@ -706,7 +706,7 @@ fn report(entry: &Entry, ready: Ready, hup: bool, err: bool, arrivals: Option<Ar
         // Each direction compares **its own** count. Linux's edge is per
         // direction and every part of that is measured (`docs/notes` §3.44):
         // a socket's peer draining its send window moves the write side only
-        // and reports nothing for `EPOLLIN|EPOLLET` (`build/scratch/etfd/l.c`),
+        // and reports nothing for `EPOLLIN|EPOLLET` (the l.c probe),
         // and data arriving moves the read side only and reports nothing for
         // `EPOLLOUT|EPOLLET` (`g.c`).
         if let Some(counts) = arrivals {
@@ -772,7 +772,7 @@ fn report(entry: &Entry, ready: Ready, hup: bool, err: bool, arrivals: Option<Ar
 /// an interest-list entry holds.
 ///
 /// The format is Linux's `ep_show_fdinfo`, and every width and radix in it was
-/// measured on Linux 7.2.14 (`build/scratch/fdinfo/pertype.c`, an epoll over two
+/// measured on Linux 7.2.14 (the pertype.c probe, an epoll over two
 /// pipe ends) rather than read off a man page:
 ///
 /// ```text
@@ -869,7 +869,7 @@ impl Inode for Epoll {
     }
 
     /// Linux's name for the descriptor in `/proc/<pid>/fd` (measured,
-    /// `.workbuddy/probe_anon_fd_stat.c`). The spelling is `eventpoll`, the
+    /// `docs/notes/probes/probe_anon_fd_stat.c`). The spelling is `eventpoll`, the
     /// subsystem's own name, not `epoll`.
     fn fd_name(&self) -> Option<alloc::string::String> {
         Some(alloc::string::String::from("anon_inode:[eventpoll]"))
@@ -1337,7 +1337,7 @@ mod tests {
     /// An `EPOLLET` edge is an **arrival**, and each direction has its own.
     ///
     /// Every claim here is a measurement on Linux 7.3.6
-    /// (`build/scratch/etfd/`), and each one is a case the old shape got
+    /// (the  probe), and each one is a case the old shape got
     /// wrong - first by comparing scans, then by counting both directions in
     /// one number:
     ///
@@ -1579,7 +1579,7 @@ mod tests {
 
     /// A terminal's edge is an **arrival**, on each end and in each direction,
     /// and the four rules are different from a pipe's - measured on Linux
-    /// 7.3.6 (`build/scratch/pty/y.c`, the canonical half) and pinned here as
+    /// 7.3.6 (the y.c probe, the canonical half) and pinned here as
     /// one table:
     ///
     /// | action | master read | master write | slave read | slave write |
@@ -1866,7 +1866,7 @@ mod tests {
     /// The two bounds a `maxevents` meets are different questions, and the
     /// expensive one is the kernel's own buffer. Linux refuses above
     /// `INT_MAX / sizeof(struct epoll_event)` - measured at the boundary: 178
-    /// 956 970 served, 178 956 971 `EINVAL` (`build/scratch/epmax/m`) - while
+    /// 956 970 served, 178 956 971 `EINVAL` (the m probe) - while
     /// this kernel used to size its collect buffer from the number itself, so a
     /// 1 GiB user buffer (a legal 89 478 485 records) bought a 2.1 GB `Vec` to
     /// report at most `MAX_WATCHES` entries.
@@ -1900,7 +1900,7 @@ mod tests {
     /// The `tfd:` line is Linux's measured bytes, width for width and radix for
     /// radix.
     ///
-    /// Both strings are the ground truth from `build/scratch/fdinfo/pertype.c`
+    /// Both strings are the ground truth from the pertype.c probe
     /// (Linux 7.2.14, an epoll over two pipe ends), with the values that
     /// produced them: descriptor 10 with events `0x1c` and data `0x2a`,
     /// descriptor 9 with events `0x80000019` and data `0xaabb`, both watching

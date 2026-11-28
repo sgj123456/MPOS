@@ -1,7 +1,7 @@
 //! `/proc/<pid>/auxv` is the vector the program was handed, in the bytes its
 //! initial stack carries.
 //!
-//! Measured on a current host first (Linux 7.2.14, `build/scratch/auxv/`):
+//! Measured on a current host first (Linux 7.2.14, the  probe):
 //!
 //! ```text
 //! mode 0400  size 0
@@ -36,7 +36,7 @@
 //! `/proc/<pid>/task/<tid>/auxv`. A `fork` child, which runs the same program
 //! from the same stack, reads its parent's bytes; a child that `exec`s gets a
 //! new vector, and its `AT_EXECFN` names the path it was executed by
-//! (`build/scratch/auxv/q.c`).
+//! (the q.c probe).
 
 use mpos_user_tests::{Report, host_run};
 use std::io::Read;
@@ -283,7 +283,7 @@ fn main() {
             // refuses a size below `sysconf(_SC_MINSIGSTKSZ)`, which it answers
             // as `AT_MINSIGSTKSZ + 1024` - so a libc call here would be
             // measuring the *libc's* policy and calling it the kernel's rule.
-            // Measured on the 2026-11-27 guest (`build/probe/mss.c`): the raw
+            // Measured on the 2026-11-27 guest (the mss.c probe): the raw
             // `sigaltstack(2048)` answers 0 while `libc::sigaltstack(2048)`
             // answers ENOMEM, with `sysconf` saying 3072; the same static binary
             // on a Linux 7.3.6 host shows the identical split (3376 vs 2048).

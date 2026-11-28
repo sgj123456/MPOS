@@ -163,7 +163,7 @@ fn main() {
     //
     // A read takes **one**, not the whole counter, and a write past the ceiling
     // is `EAGAIN` rather than saturating. Measured on Linux 7.3.4
-    // (`build/scratch/flagsw/{sem,sem2,ovf}.c`, `docs/notes/` §6.176): a
+    // (the sem.c/sem2.c/ovf.c probes, `docs/notes/` §6.176): a
     // semaphore with 3 reads 1, 1, 1 and then `EAGAIN`; a plain eventfd with 3
     // reads 3 and is then empty; and **both** shapes answer `EAGAIN` to a write
     // that would pass `0xfffffffffffffffe`.

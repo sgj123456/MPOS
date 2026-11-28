@@ -4,7 +4,7 @@
 //! so `getsockopt` used to answer **zero** for every option name it was not
 //! told about - a claim that the socket had been set to a value it never
 //! stored. Linux's own answers were measured first
-//! (`build/scratch/opt/{wide,set,set2,tv,trunc,pc}.c`, 7.2.11, as root and
+//! (the wide.c/set.c/set2.c/tv.c/trunc.c/pc.c probes, 7.2.11, as root and
 //! unprivileged - the two agree), and the three that mattered are visible to
 //! any listener:
 //!

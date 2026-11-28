@@ -136,7 +136,7 @@ fn main() {
     // Linux measures `nfds` against `RLIMIT_NOFILE` and answers `EINVAL` past
     // it, *before* it reads a single entry - a second argument one past the
     // limit is `EINVAL` even when the array is an address nothing maps
-    // (measured on the host, `build/scratch/pnfds/l7.c`: unmapped + over the
+    // (measured on the host, the l7.c probe: unmapped + over the
     // limit -> `EINVAL`, unmapped + inside it -> `EFAULT`). The shape this
     // pins is that a wait may name exactly as many descriptors as it is
     // allowed to hold, and that the array is judged by the entries it reaches
@@ -147,7 +147,7 @@ fn main() {
     // descriptors than it holds must still answer 0 at a zero timeout where
     // the entries below the count are reachable, because the wait never reads
     // further than the array it was handed. That is Linux's own lazy shape
-    // (`build/scratch/pmax/s.c`: 524288 entries of a mapped array, 0 answered)
+    // (the s.c probe: 524288 entries of a mapped array, 0 answered)
     // and it is what a *size* check cannot express.
     let mut limit = libc::rlimit {
         rlim_cur: 0,

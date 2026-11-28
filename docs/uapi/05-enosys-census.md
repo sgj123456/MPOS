@@ -10,7 +10,7 @@ flat "70 numbers return ENOSYS" list cannot tell them apart.
 Both sides, with zero arguments, each call in a child so a destructive call cannot
 take the measuring process with it:
 
-- Linux 7.3.4, `build/scratch/census/c.c` — `syscall(nr, 0,0,0,0,0,0)` per number;
+- Linux 7.3.4, `c.c` — `syscall(nr, 0,0,0,0,0,0)` per number;
 - this kernel, a guest program over the same list.
 
 The zero-argument call is deliberate and it has a limitation worth stating: an

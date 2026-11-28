@@ -68,12 +68,12 @@ type LargeGenerator = Box<dyn Fn() -> VfsResult<alloc::vec::Vec<u8>> + Send + Sy
 /// and `/proc/<pid>/environ` grab the task's address space there (`mm_access`),
 /// which is where the two refusals come from - `ESRCH` for a task whose memory
 /// is gone and `ENOENT` for a number that names nothing
-/// (`build/scratch/zombiemm/z.c`, and `s.c` for the stranger whose `EACCES` the
+/// (the z.c probe, and `s.c` for the stranger whose `EACCES` the
 /// permission word answers first).
 ///
 /// The body is captured here too, not only checked: Linux's open holds the
 /// address space it grabbed, so the descriptor keeps serving after the task
-/// dies (`build/scratch/zombiemm/q.c`: 16 bytes while live, 352 more after the
+/// dies (the q.c probe: 16 bytes while live, 352 more after the
 /// child was killed and reaped).
 type Capture = Box<dyn Fn() -> VfsResult<alloc::sync::Arc<alloc::vec::Vec<u8>>> + Send + Sync>;
 
@@ -96,7 +96,7 @@ type Entries = Mutex<RefCell<BTreeMap<String, (Arc<dyn Inode>, NodeKind)>>>;
 ///
 /// Linux's procfs makes `/proc/<pid>` and everything it lists carry the ids of
 /// the process (`mpos_cred::task_dump_owner`, measured on a current host:
-/// `build/scratch/attr2/powner*.c`), and takes them back to root's for a
+/// the powner*.c probe), and takes them back to root's for a
 /// process that has made itself un-dumpable - except the directories that name
 /// the process, which keep its ids whatever it did. A node is therefore born
 /// with no owner and told one when the directory that listed it knows the
@@ -147,7 +147,7 @@ struct ProcFile {
     /// The process this file describes, when access to it is the *ptrace*
     /// question rather than the word's: `maps`/`smaps` report `0444` and still
     /// refuse another user with `EACCES`, because Linux runs
-    /// `ptrace_may_access` on them (`build/scratch/ptraceacc/p.c`, measured).
+    /// `ptrace_may_access` on them (the p.c probe, measured).
     describes: Option<usize>,
     /// The body this instance last rendered, kept so a read that arrives in
     /// several chunks cannot splice two snapshots together. Held as the `Vec`
@@ -184,7 +184,7 @@ impl Inode for ProcFile {
     /// Asked by the open handler *after* the shape, the permission word and the
     /// flags have answered, because that is Linux's order: `open("/proc/<root>
     /// zombie>/auxv")` as a stranger is `EACCES`, not `ESRCH` (measured,
-    /// `build/scratch/zombiemm/s.c`).
+    /// the s.c probe).
     fn open_check(&self) -> VfsResult<()> {
         let Some(capture) = &self.capture else {
             return Ok(());
@@ -228,7 +228,7 @@ impl Inode for ProcFile {
     }
 
     /// The timestamps are accepted and dropped: Linux answers `0` for the
-    /// three `utimensat(2)` shapes on this node (`build/scratch/attr2/p2.c`,
+    /// three `utimensat(2)` shapes on this node (the p2.c probe,
     /// 2026-10-30), so the store that cannot keep them is not a refusal.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
@@ -310,7 +310,7 @@ impl Inode for ProcFile {
 /// saying what the page tables have behind that page.
 ///
 /// The shape is Linux's, measured before it was written down
-/// (`build/scratch/pmap/{p,q,s}.c`, Linux 7.2.14, item 269): `0400` and
+/// (the p.c/q.c/s.c probes, Linux 7.2.14, item 269): `0400` and
 /// `st_size` **0**; the offset is a byte offset into a file of 8-byte words, so
 /// a read that is not a whole number of words - or that starts anywhere but a
 /// word boundary - is `EINVAL(22)`, while a read past the top of the address
@@ -329,7 +329,7 @@ impl Inode for ProcFile {
 /// - **soft-dirty is always set inside a VMA**, because nothing in this kernel
 ///   has ever cleared a reference - which is Linux's state before the first
 ///   `/proc/<pid>/clear_refs` write; the cleared state is a named gap, not a
-///   silently zeroed bit (`build/scratch/pmap/p.c`, where an untouched page of
+///   silently zeroed bit (the p.c probe, where an untouched page of
 ///   a touched mapping reads `0x0080_0000_0000_0000`, soft-dirty alone);
 /// - **exclusive** is a model: there is no page mapcount here, a private page
 ///   is this address space's own copy (the kernel copies rather than sharing),
@@ -342,7 +342,7 @@ impl Inode for ProcFile {
 ///
 /// The permission order is Linux's too, and it is why this node leans on
 /// [`Inode::describes_task`] rather than checking at the open: a stranger
-/// opening a dead task's pagemap is `EACCES`, not `ESRCH` (`build/scratch/pmap/s.c`),
+/// opening a dead task's pagemap is `EACCES`, not `ESRCH` (the s.c probe),
 /// so the ptrace gate must answer before the address space is even asked about.
 #[cfg(target_os = "none")]
 struct PageMap {
@@ -410,7 +410,7 @@ fn pagemap_span(offset: usize, len: usize, limit: usize) -> VfsResult<(usize, us
 ///
 /// `inside` is "some VMA maps this address", and it is load-bearing: a page
 /// outside every mapping reads `0`, while a page inside one that has no frame
-/// reads soft-dirty alone (both measured, `build/scratch/pmap/p.c`). The other
+/// reads soft-dirty alone (both measured, the p.c probe). The other
 /// three are only meaningful for a page that has a frame.
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 fn pagemap_entry(present: bool, inside: bool, file: bool, shared: bool) -> u64 {
@@ -455,7 +455,7 @@ fn pagemap_word(facts: &crate::sched::MapFacts, pid: usize, vaddr: usize) -> u64
 impl Inode for PageMap {
     /// The words describe a task's address space, so the ptrace gate answers
     /// for this node exactly as it does for `maps`: a stranger who may not
-    /// inspect the task is `EACCES` (`build/scratch/pmap/s.c`).
+    /// inspect the task is `EACCES` (the s.c probe).
     fn describes_task(&self) -> Option<usize> {
         Some(self.pid)
     }
@@ -463,11 +463,11 @@ impl Inode for PageMap {
     /// Linux's `pagemap_open` -> `proc_mem_open` -> `mm_access`: the address
     /// space is taken at the open, and a task that no longer has one is
     /// `ESRCH(3)` while a number that names nothing is `ENOENT(2)` (both
-    /// measured, `build/scratch/pmap/p.c` and `s.c`).
+    /// measured, the p.c probe and `s.c`).
     ///
     /// The permission word has already answered by the time this runs, which is
     /// Linux's order: the stranger's refusal is `EACCES`, even for a zombie
-    /// (`build/scratch/pmap/s.c`).
+    /// (the s.c probe).
     fn open_check(&self) -> VfsResult<()> {
         match crate::sched::address_space_of(crate::sched::TaskId(self.pid)) {
             crate::sched::TaskMemory::Bytes(_) => Ok(()),
@@ -508,7 +508,7 @@ impl Inode for PageMap {
     fn metadata(&self) -> Metadata {
         // `st_size` 0, which is Linux's: the number of words is the address
         // space's business and the file is a stream of them (measured,
-        // `build/scratch/pmap/p.c`).
+        // the p.c probe).
         Metadata {
             ino: self.ino,
             kind: NodeKind::File,
@@ -548,7 +548,7 @@ impl Inode for PageMap {
 /// The `/proc/<pid>/mem` node: the target's address space as one byte stream,
 /// addressed by **virtual address**.
 ///
-/// Linux's shape was measured before this was written (`build/scratch/pmem/n.c`,
+/// Linux's shape was measured before this was written (the n.c probe,
 /// 7.2.14): the offset *is* the address and needs no alignment; a page no VMA
 /// covers is `EIO(5)`, at `vaddr 0` and at the top of the user half alike; a
 /// transfer that runs off the end of a mapping answers the bytes it had (a read
@@ -599,7 +599,7 @@ fn process_mem_file(pid: usize) -> Arc<dyn Inode> {
 /// address's: a negative `loff_t` is `EINVAL(22)` before this node is reached
 /// (measured: `pread(fd, …, -8)`), and an address at or above the machine's user
 /// limit is `EIO(5)` - the same answer a page in no VMA gives, and what Linux
-/// answers at `1 << 47` (`build/scratch/pmem/n.c`).
+/// answers at `1 << 47` (the n.c probe).
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 fn mem_address(offset: u64, limit: usize) -> VfsResult<usize> {
     if offset & (1 << 63) != 0 {
@@ -762,7 +762,7 @@ fn mem_write(pid: usize, offset: u64, buf: &[u8]) -> VfsResult<usize> {
 impl Inode for ProcessMem {
     /// The stream is the task's address space, so the ptrace question answers
     /// for this node first, exactly as for `maps` and `pagemap`: a stranger is
-    /// `EACCES` (`build/scratch/pmem/p.c`).
+    /// `EACCES` (the p.c probe).
     fn describes_task(&self) -> Option<usize> {
         Some(self.pid)
     }
@@ -805,7 +805,7 @@ impl Inode for ProcessMem {
     fn metadata(&self) -> Metadata {
         // `st_size` 0, which is Linux's: the file is as long as the address
         // space, and `fstat` reports none of it (measured,
-        // `build/scratch/pmem/n.c`).
+        // the n.c probe).
         Metadata {
             ino: self.ino,
             kind: NodeKind::File,
@@ -859,7 +859,7 @@ impl Inode for ProcCtl {
     }
 
     /// The timestamps are accepted and dropped: Linux answers `0` for the
-    /// three `utimensat(2)` shapes on this node (`build/scratch/attr2/p2.c`,
+    /// three `utimensat(2)` shapes on this node (the p2.c probe,
     /// 2026-10-30), so the store that cannot keep them is not a refusal.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
@@ -867,7 +867,7 @@ impl Inode for ProcCtl {
 
     /// A `/proc/sys` file has no `setattr` operation, so `chown(2)` on it is
     /// `EPERM` for root as well - measured, and separate from the timestamps
-    /// it accepts (`build/scratch/attr2/p1.c`).
+    /// it accepts (the p1.c probe).
     fn refuses_owner_change(&self) -> bool {
         true
     }
@@ -955,7 +955,7 @@ struct ProcLink {
     /// text that was registered rather than the text `readlink` later answers -
     /// and the two are not the same thing for a name whose answer depends on who
     /// reads it. Measured on a current host
-    /// (`.workbuddy/probe_proc_self_links.c`): `/proc/self` and
+    /// (`docs/notes/probes/probe_proc_self_links.c`): `/proc/self` and
     /// `/proc/thread-self` are **0**, because they were registered with an empty
     /// target whatever number they hand back, while `/proc/mounts` is **11** -
     /// the length of `self/mounts`, the only target in this tree that was
@@ -980,7 +980,7 @@ impl Inode for ProcLink {
     }
 
     /// The timestamps are accepted and dropped: Linux answers `0` for the
-    /// three `utimensat(2)` shapes on this node (`build/scratch/attr2/p2.c`,
+    /// three `utimensat(2)` shapes on this node (the p2.c probe,
     /// 2026-10-30), so the store that cannot keep them is not a refusal.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
@@ -1018,7 +1018,7 @@ impl Inode for ProcLink {
         // `stat` follows the name to the file (item 24's whole point) and
         // `lstat` stops here. Linux gives a descriptor's second name the
         // direction the descriptor was opened in and every other magic link
-        // `0777` (measured, `.workbuddy/probe_proclink_mode.c`).
+        // `0777` (measured, `docs/notes/probes/probe_proclink_mode.c`).
         match self.fd {
             Some(fd) => {
                 fd_link_mode(fd_access(self.pid, fd).unwrap_or(crate::vfs::file::ACC_RDONLY))
@@ -1048,7 +1048,7 @@ impl Inode for ProcLink {
     /// descriptor *number* is only meaningful in the table it came from. This
     /// door asks a different question - what the link names - and answers with
     /// the inode, so `stat("/proc/<other>/fd/N")` reports the file rather than
-    /// `ENOENT` (Linux's own resolution, measured in `build/scratch/fdns/p2.c`).
+    /// `ENOENT` (Linux's own resolution, measured in the p2.c probe).
     /// The process this link describes: a descriptor's second name and a
     /// namespace's name both answer *about* that process, and Linux asks
     /// `ptrace_may_access` before it answers either (measured: a dropped
@@ -1161,7 +1161,7 @@ struct ProcDir {
     /// (`/proc/<pid>`) - rather than listing the tree's own names. Linux's
     /// pid directory has no `setattr`, so `chown(2)` and the three
     /// `utimensat(2)` shapes are `EPERM` there whatever the caller holds
-    /// (`build/scratch/attr2/p1.c`/`p2.c`); every directory this tree makes for
+    /// (the p1.c probe/`p2.c`); every directory this tree makes for
     /// itself accepts the timestamps and drops them. The distinction is a flag
     /// rather than "has generated children", because `/proc` itself has those
     /// and is not a mirror.
@@ -1283,7 +1283,7 @@ impl Inode for ProcDir {
 
     /// A pid directory mirrors a process, and Linux's has no `setattr`:
     /// `chown(2)` and all three `utimensat(2)` shapes are `EPERM` for root too
-    /// (`build/scratch/attr2/p1.c`/`p2.c`). Every other procfs directory
+    /// (the p1.c probe/`p2.c`). Every other procfs directory
     /// accepts the timestamps and drops them.
     fn refuses_owner_change(&self) -> bool {
         self.mirror
@@ -1580,7 +1580,7 @@ fn maybe_file(generate: impl Fn() -> Option<String> + Send + Sync + 'static) -> 
 ///
 /// `/proc/<pid>/io` is the second one: it reports another process's activity -
 /// which files it touched and how much - so it belongs to its owner exactly as
-/// `environ` does. Measured on a current host (`build/scratch/pidio/perm.c`,
+/// `environ` does. Measured on a current host (the perm.c probe,
 /// Linux 7.2.14): `/proc/1/io` read by uid 1000 answers `EACCES`. `environ` is
 /// the first, and it now carries a [`Capture`] of its own; the two differ only
 /// in the generator they carry.
@@ -1605,7 +1605,7 @@ fn owner_file(generate: impl Fn() -> Option<String> + Send + Sync + 'static) -> 
 /// and Linux gives both a `proc_open` that does real work: it calls
 /// `mm_access`, which is why a zombie's `auxv` and `environ` refuse with
 /// `ESRCH` while `statm` and `status` - which only name the process - still
-/// answer (`build/scratch/zombiemm/z.c`, Linux 7.2.14; a reaped number is
+/// answer (the z.c probe, Linux 7.2.14; a reaped number is
 /// `ENOENT` for both). The permission word answers first: a stranger's open of
 /// a root-owned zombie is `EACCES`, not `ESRCH` (`.../s.c`, measured under
 /// `sudo`), which is why this node is asked *after* the word rather than in
@@ -1650,7 +1650,7 @@ fn memory_file(
 ///
 /// The gate is the measured half: Linux refuses `/proc/<pid>/smaps_rollup`'s
 /// open with `ESRCH` for a task whose address space is gone and with `ENOENT`
-/// for a number that names nothing (`build/scratch/zombiemm/t.c`, Linux
+/// for a number that names nothing (the t.c probe, Linux
 /// 7.2.14), while its neighbour `numa_maps` opens and reads nothing. The rollup
 /// is a *sum* of the mappings, so a zombie's header (`Rss: 0 kB`, and so on)
 /// would tell a reader the process still exists with no memory instead of that
@@ -1728,7 +1728,7 @@ fn ctl(
 
 /// Parse one `/proc/sys` decimal count.
 ///
-/// Linux's own refusals, measured (`build/scratch/inoctl/r.c`, 7.2.14): `abc`,
+/// Linux's own refusals, measured (the r.c probe, 7.2.14): `abc`,
 /// `-1` and `2147483648` each answer `EINVAL` and leave the value alone, while
 /// `0` is a legal count. The text a tool writes carries a trailing newline,
 /// which `trim` takes off - `sysctl -w` and `echo` both end there.
@@ -1775,7 +1775,7 @@ fn link(target: impl Fn() -> Option<String> + Send + Sync + 'static) -> Arc<dyn 
 /// `proc_symlink(name, parent, target)` stores the text and sets `st_size` to its
 /// length, so this link reports 11 where a live target reports 0 - measured, and
 /// the reason `/proc/mounts`' size is 11 while `/proc/self`'s is 0
-/// (`.workbuddy/probe_proc_self_links.c`).
+/// (`docs/notes/probes/probe_proc_self_links.c`).
 fn fixed_link(target: &'static str) -> Arc<dyn Inode> {
     Arc::new(ProcLink {
         ino: next_ino(),
@@ -2145,7 +2145,7 @@ fn process_ids() -> Vec<usize> {
 /// *process* keeps its `/proc/<pid>` until it is reaped (a `ps` reads a
 /// zombie's record, and item 63's pin reads a zombie's byte through it) while a
 /// dead *thread*'s tid names nothing at all. Measured on a current host
-/// (`.workbuddy/probe_tid_dir.c`, Linux 7.2.11): a thread that returns from its
+/// (`docs/notes/probes/probe_tid_dir.c`, Linux 7.2.11): a thread that returns from its
 /// start routine - joined or not, and in the same instant - is gone from
 /// `/proc/<pid>/task`, and `/proc/<tid>` is `ENOENT`, with its leader still
 /// listed beside it.
@@ -2184,7 +2184,7 @@ fn thread_ids(_pid: usize) -> Vec<usize> {
 ///
 /// Keyed on the *forking task* and not on the process, which is Linux's own
 /// link (`real_parent`) and the whole of what item 64's residual named.
-/// Measured on a current host (`.workbuddy/probe_children_owner.c`, Linux
+/// Measured on a current host (`docs/notes/probes/probe_children_owner.c`, Linux
 /// 7.2.11, a live thread of a live group): a child forked by a **non-leader
 /// thread** is listed under `/proc/<pid>/task/<tid>/children` alone - the
 /// group's file held the leader's own child and not the thread's, and the
@@ -2264,7 +2264,7 @@ fn fd_target(_pid: usize, _fd: usize) -> Option<String> {
 /// The permission bits a proc directory reports about itself.
 ///
 /// Not the kind's `0755`. Measured whole on a current host
-/// (`.workbuddy/probe_proc_node_modes.c`, Linux 7.2.9, `lstat` through
+/// (`docs/notes/probes/probe_proc_node_modes.c`, Linux 7.2.9, `lstat` through
 /// `syscall(2)`, over every path this tree builds): `/proc`, `/proc/sys`,
 /// `/proc/sys/kernel`, `/proc/net`, `/proc/bus`, `/proc/bus/pci`, every
 /// `/proc/<pid>` and `/proc/<pid>/task` answer `0555` - a reader of the tree
@@ -2301,7 +2301,7 @@ const PROC_RW_FILE_MODE: u32 = 0o644;
 /// The size an `/proc/<pid>/fd/<N>` link reports about itself.
 ///
 /// 64 on Linux, for every descriptor and whatever it names - measured on a
-/// current host with `.workbuddy/probe_proclink_mode.c` (`lstat` through
+/// current host with `docs/notes/probes/probe_proclink_mode.c` (`lstat` through
 /// `syscall(2)`, Linux 7.2.9): the read-only link to a 9-byte `/dev/null`, the
 /// `O_RDWR` one, and one whose target is a pathless socket all answer 64, while
 /// `readlink` answers the target's *text* and the same call on `exe`/`cwd`/
@@ -2313,7 +2313,7 @@ const FD_LINK_SIZE: u64 = 64;
 /// The permission bits an `/proc/<pid>/fd/<N>` link reports about itself, from
 /// the direction its descriptor was opened in.
 ///
-/// Measured on a current host (`.workbuddy/probe_proclink_mode.c`, `lstat`
+/// Measured on a current host (`docs/notes/probes/probe_proclink_mode.c`, `lstat`
 /// through `syscall(2)`, one descriptor per direction): `0500` read-only,
 /// `0300` write-only, `0700` both - the two halves are *bits*, so a descriptor
 /// opened both ways carries both - and `0` for one opened with neither, which is
@@ -2489,7 +2489,7 @@ fn task(_pid: usize) -> Option<Process> {
 /// **`-1`** for a task created with `CLONE_THREAD` (its `copy_process`: a
 /// thread never notifies anyone of its death), and prints what it stored - so
 /// the field is a *signed* word carrying a number no signal byte can. Measured
-/// whole on a current host first (`.workbuddy/probe_exit_signal_field.c`, Linux
+/// whole on a current host first (`docs/notes/probes/probe_exit_signal_field.c`, Linux
 /// 7.2.11), the byte the only variable: a `fork`'s child reports `17`, a raw
 /// `clone(0)` child `0`, a `clone(SIGTERM)` child `15` (its own number, which
 /// is what makes this a report rather than a constant), a **thread** `-1`
@@ -2522,12 +2522,12 @@ fn task(_pid: usize) -> Option<Process> {
 /// Two shapes it keeps deliberately:
 ///
 /// * **No newline.** Linux's file is the word and nothing else - measured
-///   (`build/scratch/wchan/w.c`), where `read` of the whole file answers 14
+///   (the w.c probe), where `read` of the whole file answers 14
 ///   bytes for `anon_pipe_read` and 1 for `0`. That is the one place this file
 ///   differs from `/proc/<pid>/comm`, which does end in a newline.
 /// * **`None` only for a task that is gone**, so the read answers `ENOENT` for
 ///   a collected pid. A task the caller may not inspect is *not* `None`: Linux
-///   answers `0` there rather than refusing (`build/scratch/wchan/perm3.c`), and
+///   answers `0` there rather than refusing (the perm3.c probe), and
 ///   that distinction is the one thing a naive "ptrace gate" would get wrong.
 fn wchan_text(tid: usize) -> Option<String> {
     #[cfg(target_os = "none")]
@@ -2549,7 +2549,7 @@ fn wchan_text(tid: usize) -> Option<String> {
 /// A pure function so the shape is pinned by a host test - the numbers come from
 /// a task table the host does not have, but the *format* is this file's whole
 /// contract and is checkable anywhere. Measured on a current host (Linux 7.2.14,
-/// `build/scratch/pidio/shape.c`), byte for byte:
+/// the shape.c probe), byte for byte:
 ///
 /// ```text
 /// rchar: 2026894
@@ -2570,7 +2570,7 @@ fn wchan_text(tid: usize) -> Option<String> {
 /// (`read_bytes`/`write_bytes`) and writes that were cancelled before they did
 /// (`cancelled_write_bytes`). This kernel's ext4 cache knows a fill from a hit,
 /// but nothing counts *device-layer* bytes per task, so a number would be
-/// invented. Linux's own measurement (`build/scratch/pidio/storage.c`): a cold
+/// invented. Linux's own measurement (the storage.c probe): a cold
 /// 4 KiB read moved `read_bytes` by 4096, a second read of the same file moved it
 /// again, and `read(/dev/zero)` moved `rchar` by 8528 while `read_bytes` stayed
 /// put. See `docs/notes/` §6.135.
@@ -2590,7 +2590,7 @@ fn io_text(rchar: u64, wchar: u64, syscr: u64, syscw: u64) -> alloc::string::Str
 ///
 /// Two readings, one per spelling: `/proc/<pid>/io` is the **group's** totals and
 /// `/proc/<pid>/task/<tid>/io` is that thread's own - measured on a current host
-/// (`build/scratch/pidio/shape.c`): a process whose worker had read 352402 bytes
+/// (the shape.c probe): a process whose worker had read 352402 bytes
 /// read `rchar: 2026894` in its own file and `352402` in the worker's.
 fn io_body(slot: usize, whole: bool) -> Option<alloc::string::String> {
     #[cfg(target_os = "none")]
@@ -2614,7 +2614,7 @@ fn io_body(slot: usize, whole: bool) -> Option<alloc::string::String> {
 /// first.
 ///
 /// Linux writes, per timer (`kernel/time/posix-timers.c`'s `proc_timers_show`,
-/// read off a 7.2.14 host in `build/scratch/ptimers/`):
+/// read off a 7.2.14 host in the  probe):
 ///
 /// ```text
 /// ID: 2
@@ -2700,7 +2700,7 @@ fn timers_body(slot: usize) -> Option<alloc::string::String> {
 /// It is a function of the open, not of the read: `/proc/<pid>/auxv` grabs the
 /// address space when it is opened (`mm_access`), so a zombie's is `ESRCH` and a
 /// reaped number's is `ENOENT` rather than a read that fails. Measured on a
-/// current host (`build/scratch/zombiemm/z.c`, Linux 7.2.14): open of a live
+/// current host (the z.c probe, Linux 7.2.14): open of a live
 /// child's `auxv` succeeds and reads 368 bytes; the same child as a zombie is
 /// `-1 errno=3`; after the parent reaps, `-1 errno=2`.
 fn auxv_memory(tid: usize) -> crate::sched::TaskMemory {
@@ -2779,7 +2779,7 @@ fn exit_signal_field(exit_signal: u8, is_thread: bool) -> i32 {
 /// thread's own). The two spellings reach this function with the same two
 /// numbers, so the difference cannot be read off the arguments - it is the
 /// caller that knows which file it is building. Measured on a current host
-/// (`build/scratch/batch/s8.c`, Linux 7.2.14): `/proc/<pid>/stat`'s field 14
+/// (the s8.c probe, Linux 7.2.14): `/proc/<pid>/stat`'s field 14
 /// answered `66` while the reading thread's own CPU was `0.030 s` of `0.667 s`.
 /// A kernel tick count as `USER_HZ` ticks, the unit `/proc/<pid>/stat`'s CPU
 /// fields are in on Linux.
@@ -2893,7 +2893,7 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
         Cow::Owned(alloc::format!("{cstime}")),
         // priority/nice: one number twice, the way Linux reports it - the
         // stored nice and its `20 + nice` encoding. Measured on a current host
-        // (`build/scratch/psig/n.c`): nice 19 reads `39`/`19`.
+        // (the n.c probe): nice 19 reads `39`/`19`.
         Cow::Owned(alloc::format!("{}", 20 + task.nice)),
         Cow::Owned(alloc::format!("{}", task.nice)),
         Cow::Owned(alloc::format!("{}", task.threads)),
@@ -2901,7 +2901,7 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
         // starttime: when this task came into being, in `USER_HZ` ticks since
         // boot - the unit `sysconf(_SC_CLK_TCK)` names (100), not this kernel's
         // `TICK_HZ` (250). Measured on a current host
-        // (`build/scratch/starttime/p.c`, Linux 7.2.14): two children created a
+        // (the p.c probe, Linux 7.2.14): two children created a
         // second apart read `6343185` and `6343194`, and `ps` makes an age of it
         // by subtracting the field from the boot time it read elsewhere. Printing
         // `0` claimed every process started with the machine, which is the shape
@@ -2910,13 +2910,13 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
         // vsize: the pages the address space has *mapped*, in bytes. Not the
         // resident set - a mapping nobody has touched still holds addresses,
         // which is what this field is a claim about. Measured on a current
-        // host (`build/scratch/vsize/p.c`, Linux 7.2.14): mapping 4 MiB and
+        // host (the p.c probe, Linux 7.2.14): mapping 4 MiB and
         // touching none of it moved `vsize` from `258048` to `4452352` while
         // the resident count stayed at 24 pages (`docs/notes/` §6.103).
         Cow::Owned(alloc::format!("{}", vsize_bytes(&task))),
         Cow::Owned(alloc::format!("{}", task.rss_pages)), // rss
         // rsslim (field 25): the task's `RLIMIT_RSS` soft limit as Linux's bare
-        // `u64` word. Measured (`build/scratch/rsslim/q.c`, Linux 7.2.14):
+        // `u64` word. Measured (the q.c probe, Linux 7.2.14):
         // infinity reads `18446744073709551615`, a 4 MiB soft limit reads
         // `4194304`. The literal `0` this replaces claimed no process had ever
         // been given a resident-set ceiling, and a reader comparing field 25
@@ -2928,26 +2928,26 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
         // `endcode` the *highest* one's end of file bytes - not of memory
         // bytes: a single `RWE` load with `FileSiz 0x640` and a 1 MiB `.bss`
         // reads `endcode - startcode = 0x640`
-        // (`build/scratch/statcode/x.c`). `startstack` is the `rsp` the
+        // (the x.c probe). `startstack` is the `rsp` the
         // program was entered with, not the `[stack]` VMA's boundary and not
-        // the current one (`build/scratch/statcode/start.S`). A forked child
+        // the current one (the start.S probe). A forked child
         // inherits all three (`inherit2.c`); an `exec` replaces them; a
         // zombie, having no address space, reads `0` for all three
-        // (`build/scratch/zombiev/z.c`).
+        // (the z.c probe).
         Cow::Owned(address_word(task.image.start_code)),
         Cow::Owned(address_word(task.image.end_code)),
         Cow::Owned(address_word(task.image.start_stack)),
         // kstkesp and kstkeip stay literal zeros, which is Linux's own answer
         // on every architecture this kernel targets: they are `esp`/`eip`,
         // registers an x86_64 or aarch64 machine does not have, so Linux's
-        // `do_task_stat` leaves both `0` there (`build/scratch/statbounds/a.c`
+        // `do_task_stat` leaves both `0` there (the a.c probe
         // read them as `0` on a current host).
         Cow::Borrowed("0"),
         Cow::Borrowed("0"),
         // The four signal words: this task's pending and blocked sets, then
         // the group's two disposition sets. All four are `signal::Pending`
         // (a `u64`, signal n in bit n-1), which is the shape Linux prints -
-        // measured, `build/scratch/sigfield/p.c`, `docs/notes/` §6.102.
+        // measured, the p.c probe, `docs/notes/` §6.102.
         Cow::Owned(alloc::format!("{}", task.pending)), // signal
         Cow::Owned(alloc::format!("{}", task.blocked)), // blocked
         Cow::Owned(alloc::format!("{}", task.ignored)), // sigignore
@@ -2975,9 +2975,9 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
         // Fields 45-51: where the image was loaded and where its entry block's
         // strings sit, all recorded at load. Linux writes them from
         // `fs/binfmt_elf.c`'s program-header walk once per `exec` and prints
-        // them back unchanged - `build/scratch/stataddr/a.c`, where a
+        // them back unchanged - the a.c probe, where a
         // `malloc(1 MiB)` moves none of the seven. A zombie has no `mm` and
-        // reads seven zeros (`build/scratch/zombiev/z.c`), which is what
+        // reads seven zeros (the z.c probe), which is what
         // `ImageBounds::default` already carries by the time it gets here.
         Cow::Owned(address_word(task.image.start_data)),
         Cow::Owned(address_word(task.image.end_data)),
@@ -3025,7 +3025,7 @@ fn vsize_bytes(task: &Process) -> usize {
 /// `USER_HZ` is 100 - the number `sysconf(_SC_CLK_TCK)` reports and the one a
 /// reader divides by - so the nanosecond record is truncated to centiseconds.
 /// This is the same unit `vfs::procfs`'s `btime` and `ps`'s arithmetic meet in:
-/// measured on a current host (`build/scratch/starttime/p.c`, Linux 7.2.14), a
+/// measured on a current host (the p.c probe, Linux 7.2.14), a
 /// child created one second after another read a `starttime` one hundred ticks
 /// larger, and the machine's own field put the reading process's age at
 /// `0.090 s` against a `uptime` of `63431.94 s` (`docs/notes/` §6.104).
@@ -3044,7 +3044,7 @@ fn starttime_ticks(task: &Process) -> u64 {
 /// disagree about it in one place: `task_mem` clamps it to the executable
 /// book (`text = min(text, exec_vm << PAGE_SHIFT)`), `task_statm` does not
 /// (`*text = (PAGE_ALIGN(mm->end_code) - (mm->start_code & PAGE_MASK)) >>
-/// PAGE_SHIFT`). Measured on one `mm` (`build/scratch/vmlines/far.c`, a
+/// PAGE_SHIFT`). Measured on one `mm` (the far.c probe, a
 /// custom linker script putting two one-page `PT_LOAD`s at `0x400000` and
 /// `0x900000`, Linux 7.2.14): `statm` reads `text` 1281 pages while the same
 /// process's `VmExe:` reads `16 kB`. A kernel printing one number in both
@@ -3067,13 +3067,13 @@ fn text_span_pages(bounds: crate::mm::ImageBounds) -> usize {
 /// is `rss_split`'s file + shmem pages. It used to print `0` under a named gap
 /// (`docs/uapi/` Item 232); the split is now folded from the describing ranges
 /// by [`rss_split`], and the generator fills `task.rss_split` before calling
-/// here. Measured on Linux 7.2.14 (`build/scratch/rsssplit/s.c`): at every
+/// here. Measured on Linux 7.2.14 (the s.c probe): at every
 /// step `shared == (RssFile_kB + RssShmem_kB)/4` and `resident == VmRSS/4`
 /// exactly, so the two files are two units over one resident set.
 ///
 /// Three of these are **not** what `status` prints beside them, and the
 /// difference is Linux's own, measured on one `mm` at one instant
-/// (`build/scratch/statm/d.c`, Linux 7.2.14):
+/// (the d.c probe, Linux 7.2.14):
 ///
 /// * `data` is `data_vm + stack_vm` - the stack's pages are inside this field
 ///   and outside `VmData:`. At rest the file reads `84` pages and equals
@@ -3094,7 +3094,7 @@ fn text_span_pages(bounds: crate::mm::ImageBounds) -> usize {
 /// such a page stays `RssFile` here (`docs/notes/` §6.147).
 ///
 /// A zombie is seven zeros because `task_statm` is only reachable through an
-/// `mm` and a zombie has none (`build/scratch/statm/z.c`: `0 0 0 0 0 0 0`).
+/// `mm` and a zombie has none (the z.c probe: `0 0 0 0 0 0 0`).
 fn statm_text(task: &Process) -> alloc::string::String {
     if task.state == 'Z' {
         return alloc::string::String::from("0 0 0 0 0 0 0\n");
@@ -3114,7 +3114,7 @@ fn statm_text(task: &Process) -> alloc::string::String {
 /// `stat`'s field 25, `rsslim`: the task's `RLIMIT_RSS` soft limit, as the bare
 /// `u64` word Linux prints. A literal `0` claimed no process had ever been
 /// given a resident-set ceiling; the honest answer starts at the full twenty
-/// digits of `u64::MAX` and moves with `setrlimit` (`build/scratch/rsslim/q.c`,
+/// digits of `u64::MAX` and moves with `setrlimit` (the q.c probe,
 /// Linux 7.2.14: `18446744073709551615` -> `4194304` -> back). Kept as a pure
 /// function of the row because `stat_line` reads `Process` through a machine
 /// snapshot (`task()` is `None` on the host), so the rendering itself is the
@@ -3131,7 +3131,7 @@ fn rsslim_word(limit: u64) -> alloc::string::String {
 /// [`crate::mm::ImageBounds`], and what this owns is that a value is printed
 /// in full. Linux prints these with `%lu` off the `mm`'s own fields, so a
 /// 64-bit address has all its digits and a zero is `0`
-/// (`build/scratch/statcode/report.c` parses them back and compares against
+/// (the report.c probe parses them back and compares against
 /// `p_vaddr`).
 fn address_word(address: usize) -> alloc::string::String {
     alloc::format!("{address}")
@@ -3142,7 +3142,7 @@ fn address_word(address: usize) -> alloc::string::String {
 /// `crate::abi::wait_status` through the sched snapshot; this function only
 /// renders it, so the host can hold the rendering to a counterfactual (the
 /// same reason `rsslim_word` is a pure function). Measured on Linux 7.2.14
-/// (`build/scratch/statmore/q.c`): `exit(42)` reads `10752`, `SIGTERM` `15`,
+/// (the q.c probe): `exit(42)` reads `10752`, `SIGTERM` `15`,
 /// `SIGKILL` `9`, a core-dumping `SIGSEGV` `139` - every one the same word
 /// `waitpid` answers. A borrowed `"0"` failed all four (§6.112).
 fn exit_code_word(status: i32) -> alloc::string::String {
@@ -3155,7 +3155,7 @@ fn exit_code_word(status: i32) -> alloc::string::String {
 /// Two of the seven are the kernel's to answer and are: `total` is the pages
 /// the address space has mapped (the same number `stat`'s `vsize` prints in
 /// bytes) and `resident` the pages that are present (the same number `stat`'s
-/// `rss` prints). Measured on a current host (`build/scratch/vsize/p.c`, Linux
+/// `rss` prints). Measured on a current host (the p.c probe, Linux
 /// 7.2.14): mapping 4 MiB and touching none of it moved `total` from `63` to
 /// `1087` while `resident` stayed `24`, and touching it moved `resident` to
 /// `1048` with `total` unchanged - the two questions a reader of this file
@@ -3202,7 +3202,7 @@ const MAPS_NAME_COLUMN: usize = 73;
 /// So the report is the grant, and the difference is one a reader acts on:
 /// printed from the internal bit, a `PROT_NONE` reservation read `r--p` where
 /// Linux prints `---p` (measured over a two-page reservation and a
-/// `PROT_NONE`/`rw-p`/`PROT_NONE` span, `.workbuddy/probe_maps_prot.c`), and a
+/// `PROT_NONE`/`rw-p`/`PROT_NONE` span, the probe_maps_prot.c probe), and a
 /// tool that decided it could read the range on that word would take the fault
 /// Linux's own answer tells it not to try.
 fn granted(prot: MapFlags) -> MapFlags {
@@ -3463,7 +3463,7 @@ pub struct SmapsLine {
     /// `Locked:` reports as the range's own size in kilobytes.
     ///
     /// It is a per-mapping *bit*, not a residency figure: measured
-    /// (`build/scratch/mlk/onf.c`), 8 pages locked with `mlock2(...,
+    /// (the onf.c probe), 8 pages locked with `mlock2(...,
     /// MLOCK_ONFAULT)` read `Locked: 32 kB` before a single one is touched.
     pub locked: bool,
 }
@@ -3473,7 +3473,7 @@ pub struct SmapsLine {
 ///
 /// The field set, its order and its layout are Linux's `show_smap` exactly -
 /// twenty-four `label: value` lines and a `VmFlags` word list, in the order
-/// measured on a current host (`.workbuddy/probe_smaps.c`), with every value
+/// measured on a current host (`docs/notes/probes/probe_smaps.c`), with every value
 /// right-aligned so that it ends in column 24 whatever its width. A parser that
 /// reads this file as a map (one `name -> value` per record) is the whole
 /// reason the layout is not this kernel's own.
@@ -3494,7 +3494,7 @@ pub struct SmapsLine {
 /// here: no KSM, no huge pages, no soft-dirty tracking's `THPeligible` page, no
 /// pkeys and no swap. `Locked:` is real: it is the range's size when `mlock`
 /// has pinned it, which is a bit on the mapping rather than a residency
-/// figure (`build/scratch/mlk/onf.c`).
+/// figure (the onf.c probe).
 ///
 /// ```
 /// use mpos::vfs::procfs::{MapLine, SmapsLine, format_smaps};
@@ -3657,7 +3657,7 @@ fn vma_flags(line: &MapLine) -> alloc::vec::Vec<&'static str> {
 /// Linux's line is `<start> <policy>[ file=<path>| heap| stack] anon=N dirty=N
 /// mapped=N mapmax=N active=N N<node>=N kernelpagesize_kB=4`, and every one of
 /// those was measured on a current host before this file was written
-/// (`.workbuddy/probe_numamaps.c`, `probe_numamaps2.c`, Linux 7.2.11, one node).
+/// (`docs/notes/probes/probe_numamaps.c`, `probe_numamaps2.c`, Linux 7.2.11, one node).
 /// What the measurement says, and what this kernel can stand behind:
 ///
 /// * **the address is the start alone** - no `-end`, unlike a `maps` line - and
@@ -3794,7 +3794,7 @@ fn push_escaped_path(out: &mut Body, path: &str) -> VfsResult<()> {
 /// was reading the whole file to add it up.
 ///
 /// Its field list is `smaps`' with three taken out and three put in (measured on
-/// a current host, `.workbuddy/probe_rollup.c`): out go the three that belong to
+/// a current host, `docs/notes/probes/probe_rollup.c`): out go the three that belong to
 /// one mapping (`Size`, `KernelPageSize`, `MMUPageSize`) and the three that are
 /// per-mapping flags (`THPeligible`, `ProtectionKey`, `VmFlags`); in come
 /// `Pss_Anon`, `Pss_File` and `Pss_Shmem`, the split of the proportional set
@@ -3925,7 +3925,7 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // A zombie's address space is gone, and every file that describes it reads
     // nothing rather than describing a memory the process no longer has:
     // measured, Linux's `maps` and `smaps` open a zombie successfully and read
-    // 0 bytes (`build/scratch/zombiemm/z.c`, Linux 7.2.14 - 512 while the child
+    // 0 bytes (the z.c probe, Linux 7.2.14 - 512 while the child
     // lived, 0 once it exited), and `cmdline` the same. `maps` is not `ENOENT`
     // there: the process still exists, it is the memory that does not.
     if meta.exited {
@@ -3951,7 +3951,7 @@ fn mapping_lines(pid: usize) -> VfsResult<Vec<SmapsLine>> {
     // The table's length is the process's mapping count, which the process
     // steers: 20 000 kept-apart mappings make a body near 1.4 MB, and a heap
     // whose next doubling step is 2.4 MB cannot serve it (measured,
-    // `docs/notes/` §8.0.6, `build/scratch/allocfail2/squeeze.c`). Asking for
+    // `docs/notes/` §8.0.6, the squeeze.c probe). Asking for
     // the whole count up front turns that into one refusal the reader can act
     // on, instead of a `Vec` that doubles until the allocator ends the machine.
     // The table is copied field by field under its own lock and formatted
@@ -4122,7 +4122,7 @@ fn cmdline_of(pid: usize) -> Option<String> {
     let task = task(pid)?;
     // A dead task's command line is empty rather than stale: Linux reads 0
     // bytes from a zombie's `cmdline` while the open succeeds
-    // (`build/scratch/zombiemm/z.c`, Linux 7.2.14, 21 bytes while the child
+    // (the z.c probe, Linux 7.2.14, 21 bytes while the child
     // lived and 0 once it exited), because the words it pointed at lived in
     // the address space `exit_mm` released.
     if task.state == 'Z' || task.state == 'X' {
@@ -4143,7 +4143,7 @@ fn cmdline_of(pid: usize) -> Option<String> {
 /// Linux prints rather than one number twice: `Tgid` is the *group's* and
 /// `Pid` is the *task's*, so a thread's own directory reports the tid where its
 /// leader's reports the pid. Measured on a current host
-/// (`.workbuddy/probe_tid_dir.c`, Linux 7.2.11) for a live thread of a live
+/// (`docs/notes/probes/probe_tid_dir.c`, Linux 7.2.11) for a live thread of a live
 /// group: `Tgid 16084 / Pid 16085 / NStgid 16084 / NSpid 16085 / NSpgid 16082 /
 /// NSsid 16075`, with the `NS*` chains running the same way - `NStgid` the
 /// leader's chain and `NSpid` the task's. `Name` is the task's own `comm`,
@@ -4154,7 +4154,7 @@ fn cmdline_of(pid: usize) -> Option<String> {
 /// Render a signal mask the way `/proc/<pid>/status` prints it: sixteen
 /// lowercase hex digits, zero padded, the bit for signal `n` at `n - 1`.
 ///
-/// Measured on a current host (`build/scratch/status/t.c`, Linux 7.2.14): with
+/// Measured on a current host (the t.c probe, Linux 7.2.14): with
 /// `SIGUSR1` (10), `SIGINT` (2) and `SIGILL` (4) blocked the line read
 /// `SigBlk:\t000000000000020a` - lowercase, padded, and `2`, `4` and `10`
 /// where the bits of `1`, `3` and `9` sit. A host can test this without a
@@ -4165,7 +4165,7 @@ fn mask_word(mask: u64) -> alloc::string::String {
 
 /// The `Umask:` word: four **octal** digits with a leading zero, which is what
 /// Linux prints (`0022` for a shell's default, `0077` after `umask(077)` -
-/// `build/scratch/status2/p.c`). Hex here would read as a plausible mask and be
+/// the p.c probe). Hex here would read as a plausible mask and be
 /// the wrong number; decimal would be ambiguously short.
 fn umask_word(umask: u32) -> alloc::string::String {
     alloc::format!("{:04o}", umask & 0o777)
@@ -4191,7 +4191,7 @@ fn tracer_number(_slot: usize) -> usize {
 }
 
 /// The `Groups:` word: every gid followed by one space, which is Linux's own
-/// rendering (`build/scratch/status2/g.c`: `953 966 992 998 1000 ` - note the
+/// rendering (the g.c probe: `953 966 992 998 1000 ` - note the
 /// space after the last one) and empty for an identity with no supplementary
 /// groups, which is the state a fresh root process is in.
 fn groups_line(groups: &[u32]) -> alloc::string::String {
@@ -4264,7 +4264,7 @@ fn vm_lines(facts: VmFacts) -> (usize, usize, usize, usize) {
 /// and `resident_pages` re-enters `with_table` once per page so interrupts
 /// stay on across a gigabyte-sized walk (AGENTS.md §3 rule 5).
 ///
-/// Linux's three values sum to `VmRSS` exactly (`build/scratch/rsssplit/q.c`),
+/// Linux's three values sum to `VmRSS` exactly (the q.c probe),
 /// so the fold *makes* that true by construction: `shared` is capped at
 /// `rss_pages`, file is capped at `shared`, shmem is the rest of `shared`, and
 /// anon is `rss_pages - shared`. One frame described by two ranges - a shared
@@ -4340,7 +4340,7 @@ fn rss_split(pid: usize, rss_pages: usize) -> (usize, usize, usize) {
 /// report `VmExe: 16 kB` (`exec_vm` is those two pages, but the span is 257
 /// pages, so `min` clamps `text` to the whole book and `VmLib` is 0), while
 /// the same two segments placed adjacently report `VmExe: 8 kB` and `VmLib:
-/// 8 kB` (`build/scratch/vmlines/` - the `two`/`twos` probes and the `A`/`B`/
+/// 8 kB` (the  probe - the `two`/`twos` probes and the `A`/`B`/
 /// `C`/`D` pairs).
 ///
 /// The clamp is why the arithmetic is safe for an image whose segments are
@@ -4363,7 +4363,7 @@ fn text_and_lib_kb(bounds: crate::mm::ImageBounds, exec_pages: usize) -> (usize,
 /// `FDSize:` is the descriptor table's high-water slot count rounded up to a
 /// power of two, floored at one machine word's worth of bits (64).
 ///
-/// Measured on Linux 7.2.14 (`build/scratch/fdq/formula.c`, `boundary2.c`) by
+/// Measured on Linux 7.2.14 (the formula.c probe, `boundary2.c`) by
 /// holding `/proc/self/status` open on fd 3 and `dup`ing to each boundary: 64
 /// slots still report 64, the 65th slot reports 128, the 129th 256, the 257th
 /// 512 and the 513th 1024; a `dup2` to 1000 reports 1024. It is the same rule
@@ -4382,11 +4382,11 @@ fn fd_size(slots: usize) -> usize {
 ///
 /// The numerator is **not** this task's queue: Linux's count is the user's,
 /// shared across that user's tasks and signal numbers (`user_struct::sigpending`,
-/// `build/scratch/fdq/sigq3.c` - a child's two new records raised the parent's
+/// the sigq3.c probe - a child's two new records raised the parent's
 /// `SigQ` too). The denominator is the task being read: lowering its own limit
 /// moved `6/125239` to `6/3` while the six records stayed queued, so a numerator
 /// above the denominator is a real answer, not an error to clamp
-/// (`build/scratch/fdq/sigq.c`). `status_of` used to print `0/64` - a numerator
+/// (the sigq.c probe). `status_of` used to print `0/64` - a numerator
 /// that never moved and a denominator that was never this task's limit.
 fn sigq_line(queued: u64, limit: u64) -> alloc::string::String {
     alloc::format!("{queued}/{limit}")
@@ -4396,7 +4396,7 @@ fn sigq_line(queued: u64, limit: u64) -> alloc::string::String {
 ///
 /// Linux reaches `task_mem` only through an `mm` that still exists, so a
 /// `state=Z` task's `status` has `State:` followed by `Threads:` and no mapping
-/// line at all (`build/scratch/zombiev/z.c`, Linux 7.2.14). Printing
+/// line at all (the z.c probe, Linux 7.2.14). Printing
 /// `VmSize: 0 kB` instead would answer a different question - "the address
 /// space is empty" rather than "there is no address space".
 ///
@@ -4415,7 +4415,7 @@ fn sigq_line(queued: u64, limit: u64) -> alloc::string::String {
 /// They now read `task.rss_split` (anon/file/shmem **pages**), which
 /// [`rss_split`] folds from the VMA and eager-range tables; `status_of` fills
 /// that field before calling here. Linux's three sum to `VmRSS` exactly
-/// (`build/scratch/rsssplit/q.c`), so the fold makes anon the remainder and
+/// (the q.c probe), so the fold makes anon the remainder and
 /// caps file+shmem at the resident count - the one claim that cannot be wrong
 /// is the sum. The residual is the per-page CoW move (a private file page
 /// Linux sends from `RssFile` to `RssAnon` when written), which this kernel
@@ -4484,7 +4484,7 @@ fn status_of(slot: usize) -> Option<String> {
     // Four different facts, which one number used to pretend to be: the address
     // space (`VmSize`), its high water (`VmPeak`), what is present (`VmRSS`) and
     // the high water of that (`VmHWM`). Measured on Linux 7.2.14
-    // (`build/scratch/vmfields/u.c`): a 4 MiB private anonymous mapping raises
+    // (the u.c probe): a 4 MiB private anonymous mapping raises
     // `VmSize` and `VmPeak` to 4344 kB while `VmRSS` stays 88 kB; touching it
     // raises `VmRSS`/`VmHWM` to 4184 kB and leaves the sizes alone; unmapping it
     // drops `VmSize` back to 248 kB while `VmPeak` keeps 4344 kB.
@@ -4497,7 +4497,7 @@ fn status_of(slot: usize) -> Option<String> {
     let fd_size_value = fd_size(task.fd_slots);
     let sig_q = sigq_line(task.sig_queued, task.sig_pending_limit);
     // `VmData`/`VmStk`/`VmExe`/`VmLib` are built from the three page books the
-    // VMA and eager tables classify into (`build/scratch/vmlines/` measured
+    // VMA and eager tables classify into (the  probe measured
     // each rule on Linux 7.2.14) and the one interval the image's text spans,
     // which splits the executable book. The `Rss*` lines are a *different*
     // question - what backs each resident page - and come from `rss_split`'s
@@ -4507,12 +4507,12 @@ fn status_of(slot: usize) -> Option<String> {
     let data_kb = vm_kilobytes(data_pages);
     let stack_kb = vm_kilobytes(stack_pages);
     // `VmLck` is the pinned-page count `RLIMIT_MEMLOCK` bounds, not a resident
-    // set: measured (`build/scratch/mlk/acct.c`), 8 locked pages of untouched
+    // set: measured (the acct.c probe), 8 locked pages of untouched
     // anonymous memory read `VmLck 32 kB` before anything is touched.
     let locked_kb = vm_kilobytes(task.locked_pages);
     // Linux prints no `Vm*` line at all for a zombie: the address space is
     // gone, and `task_mem` is only reached through an `mm` that still exists
-    // (`build/scratch/zombiev/z.c` - a `state=Z` child's `/proc/<pid>/status`
+    // (the z.c probe - a `state=Z` child's `/proc/<pid>/status`
     // has `State:` and `Threads:` and nothing between them). Printing
     // `VmSize: 0 kB` would be a different answer to the same question: "the
     // address space is empty" rather than "there is no address space".
@@ -4621,7 +4621,7 @@ fn status_of(slot: usize) -> Option<String> {
         nonvoluntary = task.switches.1,
         // `Umask:` is four **octal** digits, not hex and not decimal: Linux
         // prints `0022` for the shell's default and `0077` after `umask(077)`
-        // (`build/scratch/status2/p.c`).
+        // (the p.c probe).
         umask = umask_word(task.umask),
         tracer_pid = tracer_number(slot),
         // The five capability words are sixteen lowercase hex digits, off the
@@ -4649,7 +4649,7 @@ fn status_of(slot: usize) -> Option<String> {
 ///
 /// The file belongs to the *thread* set, so it is reached through `task/` and
 /// nowhere else: measured on a current host
-/// (`.workbuddy/probe_children_owner.c`, Linux 7.2.11), `/proc/<pid>/children`
+/// (`docs/notes/probes/probe_children_owner.c`, Linux 7.2.11), `/proc/<pid>/children`
 /// and `/proc/<tid>/children` are both `ENOENT` even for a task that has
 /// children - `children` is one of the names Linux's `tid_base_stuff` carries
 /// and `base_stuff` does not - which is why [`process_dir`] adds none, and why
@@ -4733,7 +4733,7 @@ fn limits_of_pid(pid: usize) -> Option<String> {
 /// about whose children they are. It is the *thread's* list, and its doc
 /// carries the measurement: a child forked by a non-leader thread is listed
 /// here and on the leader's file nowhere. Measured whole on a current host
-/// (`.workbuddy/probe_tid_dir.c`, `.workbuddy/probe_children_owner.c`, Linux
+/// (`docs/notes/probes/probe_tid_dir.c`, `docs/notes/probes/probe_children_owner.c`, Linux
 /// 7.2.11): the `task/` spelling carries `children` where `/proc/<tid>` does
 /// not, and the other way round lacks `autogroup`, `coredump_filter`,
 /// `map_files`, `mountstats`, `task`, `timens_offsets`, `timers` and
@@ -4771,13 +4771,13 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
     node.add("status", NodeKind::File, maybe_file(move || status_of(tid)));
     // The wait *this thread* is in, by the thread's own name - the one file
     // whose answer is per-thread rather than per-group. Measured
-    // (`build/scratch/wchan/threaded.c`, Linux 7.2.14): with a worker blocked
+    // (the threaded.c probe, Linux 7.2.14): with a worker blocked
     // in a pipe read and the leader running, `/proc/<pid>/wchan` and
     // `/proc/<pid>/task/<leader>/wchan` both read `0` while
     // `/proc/<pid>/task/<worker>/wchan` reads `anon_pipe_read`.
     node.add("wchan", NodeKind::File, maybe_file(move || wchan_text(tid)));
     // The bytes and calls *this thread* moved - the per-thread spelling, where
-    // `/proc/<pid>/io` is the group's. Measured (`build/scratch/pidio/shape.c`,
+    // `/proc/<pid>/io` is the group's. Measured (the shape.c probe,
     // Linux 7.2.14): a process whose worker had read 352402 bytes read
     // `rchar: 2026894` in its own file and `352402` here.
     node.add(
@@ -4788,7 +4788,7 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
     // The vector this thread was handed, under the thread's own name. Linux
     // answers it here with the same bytes as the process's: the vector lives
     // on the shared `mm`, so every thread of a group reads one copy
-    // (`build/scratch/auxv/q.c`).
+    // (the q.c probe).
     node.add(
         "auxv",
         NodeKind::File,
@@ -4797,7 +4797,7 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
     // The address space's own words, under the thread's name too: Linux binds
     // this file in a task directory as well as a process one, and both read the
     // group's `mm` (measured: `/proc/self/task/<tid>/pagemap` exists, `0400`,
-    // `st_size` 0 - the same node, `build/scratch/pmap/p.c` for the file's
+    // `st_size` 0 - the same node, the p.c probe for the file's
     // own shape).
     #[cfg(target_os = "none")]
     node.add("pagemap", NodeKind::File, pagemap_file(tid));
@@ -4805,7 +4805,7 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
     // Linux's sibling of `pagemap`, and the file a debugger actually trades
     // bytes through. Both of this task's names are one descriptor shape - the
     // group's `mm` - and the open's refusals are `pagemap`'s ladder with the
-    // permission word first, measured on the host (`build/scratch/pmem/p.c`).
+    // permission word first, measured on the host (the p.c probe).
     #[cfg(target_os = "none")]
     node.add("mem", NodeKind::File, process_mem_file(tid));
     node.add(
@@ -4825,7 +4825,7 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
     // The descriptors are the process's, and Linux gives a thread directory
     // its own way to reach them (`/proc/<pid>/task/<tid>/fd`) - measured on a
     // current host, where a thread's `fd` directory answers `0500` and its
-    // names are the group's descriptors (`build/scratch/fdns/p2.c`). The
+    // names are the group's descriptors (the p2.c probe). The
     // directory is the process's, asked for through the thread's name.
     node.add("fd", NodeKind::Dir, descriptor_dir(pid));
     // The descriptors' *state*, one file per number - Linux gives a thread
@@ -4859,7 +4859,7 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
 /// `1000`, while `-17` is the *special* "never kill me" that maps to the floor
 /// `-1000` rather than through the same multiplication (`-17 * 1000 / 15` would
 /// be `-1133`, outside the modern scale). Measured on Linux 7.2.14
-/// (`build/scratch/procsyscall/oomadj.c`): `oom_adj` read `3` where
+/// (the oomadj.c probe): `oom_adj` read `3` where
 /// `oom_score_adj` read `200` (`200 * 15 / 1000`), a write of `15` moved the
 /// modern word to `1000`, and a write of `-17` from an unprivileged process was
 /// `EACCES` - the floor's own `CAP_SYS_RESOURCE` rule, which the modern file
@@ -4944,7 +4944,7 @@ fn oom_score_adj_ctl(pid: usize) -> Arc<dyn Inode> {
 ///
 /// It is not a second store. Linux keeps one `oom_score_adj` and renders this
 /// file from it, and a process that writes this one moves that one - measured
-/// on Linux 7.2.14 (`build/scratch/procsyscall/oomadj.c`): `oom_score_adj` 200
+/// on Linux 7.2.14 (the oomadj.c probe): `oom_score_adj` 200
 /// reads here as `3` (`200 * 15 / 1000`), a write of `15` moved the modern word
 /// to `1000`, and `write 200` to the modern file made this one read `3` again.
 /// Keeping two stores would let them disagree the moment either is written, so
@@ -5003,7 +5003,7 @@ fn oom_adj_ctl(pid: usize) -> Arc<dyn Inode> {
 /// claim is the shape of it, which the host measurement below confirms and the
 /// pin tests as relations.
 ///
-/// Measured on the host first (`build/scratch/oomscore/m.c`, Linux 7.2.14):
+/// Measured on the host first (the m.c probe, Linux 7.2.14):
 /// the body is a bare decimal plus one newline (`800\n`, no padding, width =
 /// digits), the mode is `0444` and a write-open is `EACCES`, another process's
 /// file is readable (pid 1 included), a reaped pid is `ENOENT`, a larger
@@ -5061,7 +5061,7 @@ fn oom_score_file(pid: usize) -> Arc<dyn Inode> {
 /// `PTRACE_GET_SYSCALL_INFO` needs the caller to be the tracer and the tracee to
 /// be stopped, while this door needs neither.
 ///
-/// Measured whole on Linux 7.2.14 (`build/scratch/procsyscall/p.c`), four shapes:
+/// Measured whole on Linux 7.2.14 (the p.c probe), four shapes:
 ///
 /// ```text
 /// in a call     0 0x3 0x7ffe7e3c2360 0x1ff 0x0 0x0 0x0 0x7ffe7e3c2340 0x7ff78a911b0d
@@ -5123,7 +5123,7 @@ fn syscall_file(pid: usize, slot: usize) -> Arc<dyn Inode> {
 /// `/proc/<pid>/personality`: the execution-environment word `personality(2)`
 /// reports, as eight lowercase hex digits.
 ///
-/// Measured on Linux 7.2.14 (`build/scratch/procsyscall/pers.c`): `00000000`
+/// Measured on Linux 7.2.14 (the pers.c probe): `00000000`
 /// for the default persona, `00040000` once `personality(ADDR_NO_RANDOMIZE)`
 /// was set - eight digits, zero-padded, lowercase - at `0400`, and read-only
 /// (`open(O_WRONLY)` answered `EACCES`). The same run read another process's
@@ -5399,7 +5399,7 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
     // agree by construction: `maps`, `fd` and `ns` name the task's own
     // structures, and a thread that unshared one is the case that tells them
     // apart. Measured whole on a current host first
-    // (`.workbuddy/probe_tid_dir.c`, Linux 7.2.11, a live thread of a live
+    // (`docs/notes/probes/probe_tid_dir.c`, Linux 7.2.11, a live thread of a live
     // group): `/proc/<tid>` carries the *process* file set - its names are the
     // leader's exactly - while `/proc/<pid>/task/<tid>` is the narrower
     // *thread* set, which is `children` against eight process-only names
@@ -5452,7 +5452,7 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
         memory_file(move || auxv_memory(slot)),
     );
     // One 64-bit word per page of the address space, `0400`, `st_size` 0 - the
-    // shape measured on the host (`build/scratch/pmap/{p,q,s}.c`). It is the
+    // shape measured on the host (the p.c/q.c/s.c probes). It is the
     // group's `mm`, so this node and the thread's are two names for one answer.
     #[cfg(target_os = "none")]
     node.add("pagemap", NodeKind::File, pagemap_file(slot));
@@ -5685,7 +5685,7 @@ struct Descriptors {
 /// than the kind's default.
 ///
 /// It is the one proc directory whose own mode and size are about its contents:
-/// measured on a current host (`.workbuddy/probe_proclink_mode.c`), `lstat`
+/// measured on a current host (`docs/notes/probes/probe_proclink_mode.c`), `lstat`
 /// answers `S_IFDIR | 0500` - not the `0555` every other proc directory carries
 /// - and a size that is the number of descriptors it lists, so opening another
 /// descriptor moves it by one and closing one moves it back. A listing tool
@@ -5732,13 +5732,13 @@ impl Dynamic for Descriptors {
 ///
 /// Linux's two directories have measured, different words: `/proc/<pid>/fd` is
 /// `0500` and a symlink per descriptor, `/proc/<pid>/fdinfo` is `0555` with a
-/// `0444` file per descriptor (`build/scratch/fdinfo/edge.c`, Linux 7.2.14).
+/// `0444` file per descriptor (the edge.c probe, Linux 7.2.14).
 /// The same `0500`-style narrowing would be wrong here - a caller that may not
 /// read a descriptor's name may still read its state, which is what makes the
 /// file useful from outside - so this directory carries the tree's own `0555`
 /// and its files the read-only word every generated file here reports. Its
 /// `st_size` is **zero** where `/proc/<pid>/fd`'s is the entry count: measured
-/// (`build/scratch/fdinfo/size.c`), the `fd` directory's size moved `3 -> 6 ->
+/// (the size.c probe), the `fd` directory's size moved `3 -> 6 ->
 /// 3` as three descriptors were opened and closed while `fdinfo`'s stayed `0`
 /// throughout, so the count-is-size rule is that one directory's and not this
 /// one's.
@@ -5761,7 +5761,7 @@ impl Dynamic for FdInfos {
     fn node(&self, name: &str) -> Option<Arc<dyn Inode>> {
         // The name must be the descriptor *number*, in Linux's spelling: the
         // one decimal form with no leading zeros. Measured on Linux 7.2.14
-        // (`build/scratch/fdinfo/edge.c`): `abc`, `-1`, `00`, ` 3`, `3x`,
+        // (the edge.c probe): `abc`, `-1`, `00`, ` 3`, `3x`,
         // `0x10` and `4294967296` are all `ENOENT` from this directory, so a
         // name that is merely *parseable* as a number is not enough - `00`
         // parses to 0 and Linux still refuses it. The test is therefore
@@ -6658,7 +6658,7 @@ impl ProcFs {
                 // `avenrun` feeds both this file and `sysinfo.loads`, the way
                 // Linux's `loadavg_proc_show` and `do_sysinfo` share
                 // `get_avenrun` - measured on the host
-                // (`build/scratch/loadavg/p.c`) as `1.94` beside
+                // (the p.c probe) as `1.94` beside
                 // `loads[0] = 127456`, one fixed-point value printed two ways
                 // (`docs/notes/` §6.98).
                 let [one, five, fifteen] = crate::sched::loadavg::AVENRUN.get();
@@ -6699,8 +6699,7 @@ impl ProcFs {
         // takes those fields as counters and does arithmetic on the deltas, so
         // a minute of uptime read back as ten thousand times the CPU time the
         // machine had spent, and the missing lines were a reader's parse error.
-        // The shape below is Linux's, measured on the host (`build/scratch/stat/
-        // s.c`, `§6.100`): ten `cpu` columns, one `cpuN` line per CPU, `ctxt`,
+        // The shape below is Linux's, measured on the host (the s.c probe, `§6.100`): ten `cpu` columns, one `cpuN` line per CPU, `ctxt`,
         // `btime`, `processes`, `procs_running`, `procs_blocked`.
         //
         // Three of those ten columns are what this kernel actually counts
@@ -6860,7 +6859,7 @@ impl ProcFs {
         // itself enforces, unlike the stubs above - the queue's cap, the
         // instance cap and the watch cap all read these numbers, so a write
         // changes what the next allocation answers. Measured on a current
-        // host (`build/scratch/inoctl/r.c`, Linux 7.2.14): root's write is
+        // host (the r.c probe, Linux 7.2.14): root's write is
         // accepted (`EACCES` for anyone else, the file is `0644`), `abc`,
         // `-1` and `2147483648` are each `EINVAL` with the value untouched,
         // and `max_user_watches = 3` makes the next `inotify_add_watch`
@@ -6901,7 +6900,7 @@ impl ProcFs {
         // `/proc/sys/vm`: the one knob in this tree whose number the kernel
         // *asks*. `max_map_count` is the ceiling the `mmap` handler reads
         // (`vma_count_reached`), so a write here changes what the next `mmap`
-        // answers - measured on Linux 7.2.11 first (`build/scratch/sysctl/p2.c`):
+        // answers - measured on Linux 7.2.11 first (the p2.c probe):
         // root-only (an unprivileged open for write is `EACCES`, 13), `0` and
         // any number up to `INT_MAX` accepted, `abc`/`-1`/`2147483648` each
         // `EINVAL` with the value untouched, and a write *below* the count a
@@ -6954,7 +6953,7 @@ impl ProcFs {
         // own column layout. Measured off a current host - the header line and
         // every column's width, including the two 22-wide right-hand counters -
         // because a reader splits the line rather than parsing names
-        // (`.workbuddy/probe_shm_perm.c`; `docs/notes/` §6.13).
+        // (`docs/notes/probes/probe_shm_perm.c`; `docs/notes/` §6.13).
         let sysvipc = dir();
         sysvipc.add("shm", NodeKind::File, file(sysvipc_shm_text));
         sysvipc.add("sem", NodeKind::File, file(sysvipc_sem_text));
@@ -7235,7 +7234,7 @@ mod tests {
     use super::{oom_adj_from_score_adj, oom_score_adj_from_adj, oom_score_from};
 
     /// The two `oom_adj` conversions, against Linux 7.2.14's measured round
-    /// trips (`build/scratch/procsyscall/oomadj.c`).
+    /// trips (the oomadj.c probe).
     ///
     /// Three facts, each a line of the measurement: `oom_score_adj` 200 reads
     /// back as `oom_adj` 3 (`200 * 15 / 1000`); a write of `15` lands on `1000`
@@ -7263,7 +7262,7 @@ mod tests {
     /// `/proc/<pid>/oom_score` is the resident proportion plus the adjustment,
     /// and the relations are the claim rather than any absolute number.
     ///
-    /// Measured on the host first (`build/scratch/oomscore/m.c`, Linux 7.2.14):
+    /// Measured on the host first (the m.c probe, Linux 7.2.14):
     /// the file reads a decimal plus one newline, is `0444`, refuses a
     /// write-open with `EACCES`, reads `800` at `oom_score_adj` 200 and `1333`
     /// at `1000` at a fixed small resident set (a step of two thirds of the
@@ -7521,7 +7520,7 @@ mod tests {
 
     /// `/proc/<pid>/fd/<N>`'s own permission bits come from the direction its
     /// descriptor was opened in, and the three directions are the three words
-    /// measured on a current host (`.workbuddy/probe_proclink_mode.c`).
+    /// measured on a current host (`docs/notes/probes/probe_proclink_mode.c`).
     #[test]
     fn an_fd_links_own_mode_is_the_direction_it_was_opened_in() {
         use crate::vfs::file::{ACC_RDONLY, ACC_RDWR, ACC_WRONLY};
@@ -7536,7 +7535,7 @@ mod tests {
     /// `/proc/<pid>/stat`'s field 38 is the signal this task's death reports,
     /// and a **thread**'s is `-1` - a number no signal byte can carry, and the
     /// reason the field is signed. Measured whole on a current host
-    /// (`.workbuddy/probe_exit_signal_field.c`, Linux 7.2.11): `17` for a
+    /// (`docs/notes/probes/probe_exit_signal_field.c`, Linux 7.2.11): `17` for a
     /// `fork`'s child, `0` for a raw `clone(0)` child, `15` for a
     /// `clone(SIGTERM)` child, `-1` for a thread, and the leader of a threaded
     /// process keeps its own byte.
@@ -7562,7 +7561,7 @@ mod tests {
     /// charged, and *which* numbers fields 14 and 15 carry is Linux's `whole`
     /// flag: the group's for `/proc/<pid>/stat` and a thread's `/proc/<tid>/stat`,
     /// this thread's own only for `/proc/<pid>/task/<tid>/stat`. Measured on a
-    /// current host (`build/scratch/batch/s8.c`, Linux 7.2.14): field 14
+    /// current host (the s8.c probe, Linux 7.2.14): field 14
     /// answered `66` USER_HZ ticks (`0.667 s`, the whole group) while the
     /// reading thread's own `RUSAGE_THREAD` was `0.030 s`.
     ///
@@ -7591,7 +7590,7 @@ mod tests {
     /// `vsize` is the address space a process has *mapped*, not the pages it
     /// has touched, and `statm` prints the same two numbers in pages.
     ///
-    /// Measured on a current host (`build/scratch/vsize/p.c`, Linux 7.2.14):
+    /// Measured on a current host (the p.c probe, Linux 7.2.14):
     /// mapping 4 MiB with `MAP_ANONYMOUS|MAP_PRIVATE` and touching none of it
     /// moved `/proc/self/statm`'s total from `63` to `1087` while `resident`
     /// stayed `24`; touching it moved `resident` to `1048` with `total`
@@ -7629,7 +7628,7 @@ mod tests {
 
     #[test]
     fn a_group_list_is_gids_separated_by_one_space_each() {
-        // Measured on a host (`build/scratch/status2/g.c`): `Groups:\t953 966
+        // Measured on a host (the g.c probe): `Groups:\t953 966
         // 992 998 1000 ` - a space after every number, the last included.
         assert_eq!(groups_line(&[]), "");
         assert_eq!(groups_line(&[10]), "10 ");
@@ -7638,7 +7637,7 @@ mod tests {
 
     #[test]
     fn a_umask_is_four_octal_digits() {
-        // Measured on a host (`build/scratch/status2/p.c`): `0022` at the
+        // Measured on a host (the p.c probe): `0022` at the
         // default, `0077` after `umask(077)`. Octal, zero padded to four - the
         // kind of notation a field's contract includes and a plausible-looking
         // alternative (hex `0x22` -> `0022`, dec `34`) gets wrong.
@@ -7651,7 +7650,7 @@ mod tests {
     #[test]
     fn a_signal_mask_is_sixteen_lowercase_hex_digits() {
         // Measured on a host: `SIGUSR1 | SIGINT | SIGILL` blocked is
-        // `000000000000020a` in `/proc/self/status` (`build/scratch/status/t.c`).
+        // `000000000000020a` in `/proc/self/status` (the t.c probe).
         assert_eq!(mask_word(0), "0000000000000000");
         assert_eq!(mask_word(0x20a), "000000000000020a");
         // `SIGTERM` is 15, so its bit is `1 << 14` - the pad and the position
@@ -7690,7 +7689,7 @@ mod tests {
     #[test]
     fn rsslim_is_the_u64_row_not_a_literal_zero() {
         // §6.111: `stat`'s field 25 was the borrowed `"0"`. These are the three
-        // readings `build/scratch/rsslim/q.c` took on Linux 7.2.14, and a
+        // readings the q.c probe took on Linux 7.2.14, and a
         // constant answers all three the same - so this fails without the fix.
         let infinity = crate::abi::RLIM_INFINITY;
         assert_eq!(rsslim_word(infinity), "18446744073709551615");
@@ -7708,7 +7707,7 @@ mod tests {
     #[test]
     fn exit_code_is_the_encoded_status_not_a_literal_zero() {
         // §6.112: `stat`'s field 52 was the borrowed `"0"`. These are the four
-        // readings `build/scratch/statmore/q.c` took on Linux 7.2.14, and a
+        // readings the q.c probe took on Linux 7.2.14, and a
         // constant answers all four the same - so this fails without the fix.
         assert_eq!(exit_code_word(0), "0");
         assert_eq!(exit_code_word(crate::abi::wait_status(42, false)), "10752");
@@ -7727,7 +7726,7 @@ mod tests {
     }
 
     /// §6.129: fields 6, 7 and 8 were a `pgid` copy and two borrowed literals
-    /// (`"0"`, `"-1"`). The readings this pins are `build/scratch/ttynr/b.c` on
+    /// (`"0"`, `"-1"`). The readings this pins are the b.c probe on
     /// Linux 7.2.14, and every one of them is a number a constant cannot be.
     #[test]
     fn stat_prints_the_session_the_encoded_terminal_and_its_foreground() {
@@ -7790,7 +7789,7 @@ mod tests {
     /// the group's own count on the process spelling and this thread's on the
     /// `task/<tid>/` one, while field 11 is always the group's children.
     ///
-    /// Linux's numbers are `build/scratch/statflags/r.c`: one worker faulting
+    /// Linux's numbers are the r.c probe: one worker faulting
     /// 400 pages read the group's `5401` from `/proc/<pid>/stat`, the leader's
     /// own `4525` from `task/<leader>`, and the worker's `403` from
     /// `task/<worker>`. So a group of two threads has three different answers
@@ -7855,7 +7854,7 @@ mod tests {
     /// two facts a reader branches on - "forked and not yet `exec`ed" and "this
     /// task is over" - reach the file.
     ///
-    /// Linux's words are `build/scratch/statflags2/flags2.c` and `flags3.c`
+    /// Linux's words are the flags2.c probe and `flags3.c`
     /// (7.2.14), read twice, with ASLR on and under `setarch -R`: a plain
     /// process is `0x400000`/`0x0`, a `fork` child that has not `exec`ed is
     /// `0x400040`/`0x40`, and a corpse is `0x40804c`/`0x804c`. The layout half
@@ -7927,11 +7926,11 @@ mod tests {
         assert_eq!(fields[27 - 3], "94162478154997", "endcode, field 27");
         assert_eq!(fields[28 - 3], "140722496264592", "startstack, field 28");
         // `kstkesp`/`kstkeip` stay literal zeros: they are registers neither
-        // target has, and Linux answers `0` on both (`build/scratch/statbounds/a.c`).
+        // target has, and Linux answers `0` on both (the a.c probe).
         assert_eq!(fields[29 - 3], "0", "kstkesp, field 29");
         assert_eq!(fields[30 - 3], "0", "kstkeip, field 30");
         // A zombie has no address space, so all three are zero - the same
-        // reading Linux gave an uncollected one (`build/scratch/zombiev/z.c`).
+        // reading Linux gave an uncollected one (the z.c probe).
         let mut zombie = process(8, 8, None, 7, 'Z');
         zombie.image = crate::mm::ImageBounds::default();
         let line = stat_text(&stat_fields(&zombie, zombie.tid, true), zombie.pid);
@@ -7942,7 +7941,7 @@ mod tests {
     }
 
     /// The `VmExe`/`VmLib` split, against the five probes that distinguish the
-    /// two candidate rules (`build/scratch/vmlines/`). The rule is Linux's
+    /// two candidate rules (the  probe). The rule is Linux's
     /// `task_mem`: the span of the image's text, clamped to the executable
     /// book, with the rest of the book as `VmLib`.
     #[test]
@@ -8052,7 +8051,7 @@ mod tests {
 
     /// A zombie's `status` carries no `Vm*` line at all - not one reading
     /// zero. Linux reaches `task_mem` only through an `mm` that still exists,
-    /// and a zombie has none (`build/scratch/zombiev/z.c`).
+    /// and a zombie has none (the z.c probe).
     #[test]
     fn a_zombies_status_has_no_vm_line() {
         let zombie = process(8, 8, None, 7, 'Z');
@@ -8150,7 +8149,7 @@ mod tests {
     /// The two numbers are what separate this from a literal `0`: a process a
     /// second and a bit into the boot reads a tick count, and two processes a
     /// second apart read counts a hundred ticks apart (measured,
-    /// `build/scratch/starttime/p.c`; `docs/notes/` §6.104).
+    /// the p.c probe; `docs/notes/` §6.104).
     #[test]
     fn starttime_is_the_creation_instant_in_user_hz_ticks() {
         let mut earlier = process(7, 7, None, 0, 'R');
@@ -8179,7 +8178,7 @@ mod tests {
     /// `__unhash_process`, and the clause that lets a tid's directory be served
     /// at all without serving one for a thread that has left.
     ///
-    /// Measured whole on a current host (`.workbuddy/probe_tid_dir.c`, Linux
+    /// Measured whole on a current host (`docs/notes/probes/probe_tid_dir.c`, Linux
     /// 7.2.11): a thread that returned from its start routine - joined or not -
     /// is out of `/proc/<pid>/task` and `/proc/<tid>` is `ENOENT`, while the
     /// zombie *process* of item 63's pin still answers its own `stat`.
@@ -8206,7 +8205,7 @@ mod tests {
 
     /// The three names Linux answers as **links** are links here, with the two
     /// sizes it reports for them - measured on a current host
-    /// (`.workbuddy/probe_proc_self_links.c`): a live target is registered with
+    /// (`docs/notes/probes/probe_proc_self_links.c`): a live target is registered with
     /// an empty text and so reports `st_size` **0** even though `readlink`
     /// answers several bytes, where a fixed target reports **11**, the length of
     /// `self/mounts`.
@@ -8282,7 +8281,7 @@ mod tests {
     /// The word a procfs node reports about itself is its own shape's, not the
     /// kind's default, and the three nodes whose word is narrower than their
     /// shape say so - each measured on a current host
-    /// (`.workbuddy/probe_proc_node_modes.c`).
+    /// (`docs/notes/probes/probe_proc_node_modes.c`).
     #[test]
     /// A `procfs` file is generated per read, so it has no pages to map -
     /// Linux answers `mmap` of one with `ENODEV` (measured: `/proc/self/stat`,
@@ -8329,7 +8328,7 @@ mod tests {
             0o400
         );
         // `/proc/<pid>/io` is the other 0400 file, and for the same reason: it
-        // reports another process's activity. Measured (`build/scratch/pidio/perm.c`):
+        // reports another process's activity. Measured (the perm.c probe):
         // `/proc/1/io` read by uid 1000 is `EACCES`.
         assert_eq!(owner_file(|| None).mode(), 0o400);
     }
@@ -8402,8 +8401,8 @@ mod tests {
     /// The memory files' own `open` is where Linux's two refusals come from, and
     /// where the body the descriptor will serve is captured. Both halves are
     /// pure, so they are pinned here; the measurement behind them is on a current
-    /// host (`build/scratch/zombiemm/{z,q,s}.c`, Linux 7.2.14) and on the guest
-    /// (`build/scratch/oneshot-procdead-cf{2,3}.log`).
+    /// host (the z.c/q.c/s.c probes, Linux 7.2.14) and on the guest
+    /// (the oneshot-procdead-cf2.log/oneshot-procdead-cf3.log probes).
     #[test]
     fn a_memory_files_open_carries_the_two_refusals_and_the_body() {
         use crate::sched::TaskMemory;
@@ -8448,7 +8447,7 @@ mod tests {
 
     /// The seven lines are the file's whole contract, so they are pinned here byte
     /// for byte against a reading taken on a current host
-    /// (`build/scratch/pidio/shape.c`, Linux 7.2.14):
+    /// (the shape.c probe, Linux 7.2.14):
     ///
     /// ```text
     /// rchar: 2026894
@@ -8907,7 +8906,7 @@ mod tests {
     /// The permission column is the *grant*, not the bit this kernel records
     /// "the range is present" in: a mapping nobody may touch prints `---p`,
     /// which is the line Linux prints for the same reservation (measured,
-    /// `.workbuddy/probe_maps_prot.c`: `7f9132fd1000-7f9132fd3000 ---p
+    /// the probe_maps_prot.c probe: `7f9132fd1000-7f9132fd3000 ---p
     /// 00000000 00:00 0`).
     ///
     /// The counterfactual is the shape this replaced: printed from the internal
@@ -8951,7 +8950,7 @@ mod tests {
 
     /// One whole `smaps` record, byte for byte against the record real Linux
     /// printed for the same shape (host, 2026-10-18: a private anonymous
-    /// mapping of two pages with one of them resident, `.workbuddy/probe_smaps.c`).
+    /// mapping of two pages with one of them resident, `docs/notes/probes/probe_smaps.c`).
     ///
     /// Every line, the order of them and the column each number ends in are the
     /// file's whole contract: its readers are parsers (`smem`, `ps_mem`, and
@@ -9276,7 +9275,7 @@ mod tests {
     /// range whose pages are the mapping's own, `dirty` always (the rule
     /// `smaps` applies), `active=0` because there is no LRU to be active on,
     /// and `N0` the resident count because there is one node. All measured on
-    /// a current host first (`.workbuddy/probe_numamaps2.c`, Linux 7.2.11):
+    /// a current host first (`docs/notes/probes/probe_numamaps2.c`, Linux 7.2.11):
     /// `7f9092bdf000 default anon=1 dirty=1 active=0 N0=1 kernelpagesize_kB=4`.
     #[test]
     fn a_numa_maps_line_is_the_start_the_policy_and_the_resident_count() {
@@ -9377,7 +9376,7 @@ mod tests {
     /// name, then the twenty-two field lines that survive the summing: the
     /// three per-mapping sizes and the three per-mapping flags drop out, and
     /// the three `Pss_*` that only a total can carry come in. Measured on a
-    /// current host (`.workbuddy/probe_rollup.c`).
+    /// current host (`docs/notes/probes/probe_rollup.c`).
     #[test]
     fn the_rollup_is_one_record_for_the_whole_space() {
         let line = |start, end, pages, anonymous| SmapsLine {
@@ -9527,7 +9526,7 @@ mod tests {
             minflt_own: 0,
             // A quiet, exec'd, single-threaded process on a machine that draws
             // its layouts: Linux reads `0x400000` for exactly this shape
-            // (`build/scratch/statflags2/flags2.c`), and a test that wants a
+            // (the flags2.c probe), and a test that wants a
             // corpse or a forked child sets the field itself (§6.131).
             flags: crate::abi::stat_flags(false, false, false, false, true),
         }
@@ -9536,7 +9535,7 @@ mod tests {
     /// A task's `children` file lists the children **it** forked - by the link
     /// and not by the group - which is item 64's residual and the rule one
     /// probe settled. Measured on a current host
-    /// (`.workbuddy/probe_children_owner.c`, Linux 7.2.11): a child forked by a
+    /// (`docs/notes/probes/probe_children_owner.c`, Linux 7.2.11): a child forked by a
     /// non-leader thread was listed under that thread's `task/<tid>/children`
     /// alone, while the leader's file carried the leader's own child.
     ///
@@ -9583,7 +9582,7 @@ mod tests {
     /// `/proc/<pid>/pagemap` answers 8-byte words or refuses the read, and the
     /// offset is a **byte** offset even though a caller thinks in page indices.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/pmap/q.c`): a `pread` of 8 bytes
+    /// Measured on Linux 7.2.14 (the q.c probe): a `pread` of 8 bytes
     /// at `page * 8` answers a word; the same read at `page * 8 + 1` is
     /// `EINVAL(22)`; a 4-byte buffer is `EINVAL(22)` too. Past the top of the
     /// address space (`limit / PAGE_SIZE` words) there is nothing to answer, and
@@ -9591,7 +9590,7 @@ mod tests {
     /// while a read that starts inside the space and runs past its top answers
     /// the words it has.
     /// A `/proc/sys` count is digits and nothing else, with `INT_MAX` as its
-    /// ceiling - measured on a current host (`build/scratch/inoctl/r.c`,
+    /// ceiling - measured on a current host (the r.c probe,
     /// Linux 7.2.14): `abc`, `-1` and `2147483648` are each `EINVAL` with the
     /// value untouched, `0` is a legal count, and the text a tool writes ends
     /// in a newline.
@@ -9645,7 +9644,7 @@ mod tests {
     }
 
     /// What the word means, against the values measured on Linux 7.2.14's own
-    /// pages (`build/scratch/pmap/p.c`, an unprivileged reader, so the frame
+    /// pages (the p.c probe, an unprivileged reader, so the frame
     /// number is zeroed by the kernel on both sides):
     ///
     /// - a touched private anonymous page reads `0x8180_0000_0000_0000`
@@ -9664,7 +9663,7 @@ mod tests {
     /// top bit is the same answer arriving by the only door left open to it. An
     /// address at or above the user limit is `EIO(5)`, which is Linux's answer
     /// at `1 << 47` as surely as at a hole inside a mapping
-    /// (`build/scratch/pmem/n.c`). Everything below it is asked about, and
+    /// (the n.c probe). Everything below it is asked about, and
     /// address `0` is included: what Linux refuses there, it refuses from the
     /// page walk - `EIO` for a page no VMA covers - not from the offset check.
     #[test]

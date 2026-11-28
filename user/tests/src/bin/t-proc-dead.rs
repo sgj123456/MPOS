@@ -1,7 +1,7 @@
 //! `/proc/<pid>`'s memory files for a task that has died: which ones refuse the
 //! **open**, which read nothing, and which keep serving what their open saw.
 //!
-//! Measured on a current host first (Linux 7.2.14, `build/scratch/zombiemm/`,
+//! Measured on a current host first (Linux 7.2.14, the  probe,
 //! `gcc -O1`), uid 1000, against this process's own child:
 //!
 //! ```text
@@ -137,7 +137,7 @@ fn main() {
     // ---- a zombie's memory files refuse the open with ESRCH. `smaps_rollup`
     // is the third: it is a *sum* of the mappings, so a header whose numbers are
     // all zero would describe the process as still there with no memory, where
-    // Linux refuses outright (`build/scratch/zombiemm/t.c`).
+    // Linux refuses outright (the t.c probe).
     for file in ["auxv", "environ", "smaps_rollup"] {
         let path = format!("/proc/{child}/{file}");
         let answer = open_errno(&path);

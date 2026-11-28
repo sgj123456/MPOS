@@ -1,7 +1,7 @@
 //! t-atime - a read moves the access clock, `relatime` decides when, and
 //! `O_NOATIME` is the promise that it does not.
 //!
-//! Measured on a current host first (`.workbuddy/probe_atime.c`, Linux 7.2.11,
+//! Measured on a current host first (`docs/notes/probes/probe_atime.c`, Linux 7.2.11,
 //! a container's root so the uid drop is reachable):
 //!
 //! * a **fresh** file's three clocks are equal, and its first read moves atime;

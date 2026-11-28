@@ -19,7 +19,7 @@
 //! word is reached at all, so an unwritable pointer costs nothing there; a
 //! refusal that *does* reach a report has already taken the event, which is why
 //! a refused stop is gone on the next look. Those are the fourteen shapes
-//! `.workbuddy/probe_wait4_status.c` walked, and the claims below pin them.
+//! `docs/notes/probes/probe_wait4_status.c` walked, and the claims below pin them.
 //!
 //! # The migration
 //!
@@ -62,7 +62,7 @@
 //! *reports* (a death, a stop, a resume) and not for the "nothing yet" zero, and
 //! the claims below are the shapes that tell those apart. Their measurements,
 //! including the two orderings that differ from `waitid`'s, are in
-//! `.workbuddy/probe_wait4_rusage.c`.
+//! `docs/notes/probes/probe_wait4_rusage.c`.
 
 use mpos_user_tests::{Report, Rusage, burn_cpu_ms, host_run};
 use rustix::io::Errno;
@@ -301,7 +301,7 @@ fn main() {
     // child's CPU, and it does so for **every** event it reports - a death, a
     // stop and a resume alike - while leaving the caller's bytes alone when it
     // reports nothing. Every shape below was measured against real Linux first
-    // (`.workbuddy/probe_wait4_rusage.c`, Linux 7.2.9): a child that burnt
+    // (`docs/notes/probes/probe_wait4_rusage.c`, Linux 7.2.9): a child that burnt
     // 200 ms answers `ru_utime` 0.1997, the *same* number
     // `getrusage(RUSAGE_CHILDREN)` reports once the reap has folded it in; a
     // `WNOHANG` that finds nothing and an `ECHILD` both leave a seeded record
@@ -330,7 +330,7 @@ fn main() {
         // nanoseconds to microseconds independently - the running total is read
         // once before the reap and once after - so the difference carries that
         // rounding and nothing else: measured, 200 reaps land in 0..=2 us
-        // (`.workbuddy/probe_wait4_delta.c`). And the fold itself runs on the
+        // (`docs/notes/probes/probe_wait4_delta.c`). And the fold itself runs on the
         // scheduler's *next* turn here rather than inside the wait - Linux
         // accumulates in `wait_task_zombie`, this kernel in `reap()`, which
         // `t-times` records for the same claim - so the re-read is a bounded
@@ -472,7 +472,7 @@ fn main() {
     // the mapping leaves its head behind. `*status` is not: Linux writes it
     // with one `put_user`, and a word that starts inside the mapping and ends
     // outside is `EFAULT` with **not one byte** written - measured,
-    // `.workbuddy/probe_wait4_status.c` scenarios B, C and D, against scenario
+    // `docs/notes/probes/probe_wait4_status.c` scenarios B, C and D, against scenario
     // AH of `probe_waitid_record.c` for the contrast. Both doors here answer
     // that way already (a whole-word `buffer_ok` before a single write), which
     // is what the shapes below pin: they are the fourteen that probe walked,
@@ -849,14 +849,14 @@ fn main() {
     //
     // `WIFSIGNALED` is true and `WTERMSIG` is the signal; and the core-dump bit
     // (0x80, `WCOREDUMP`) follows the *signal*, not a core file written -
-    // measured on this host with `.workbuddy/probe_coredump_signals.c` at
+    // measured on this host with `docs/notes/probes/probe_coredump_signals.c` at
     // `RLIMIT_CORE` 0, which walks every fatal signal: `SIGSEGV` and the other
     // nine core-dumping signals set the bit while `SIGKILL`, `SIGTERM` and the
     // rest do not. `rustix`'s `WaitStatus` exposes the signal but not the bit,
     // so the claim reads the raw word the way a libc's `WCOREDUMP` macro does.
     //
     // The bit is the signal's default action **and** the dying child's own
-    // `dumpable` flag: `.workbuddy/probe_wcore_dumpable.c` shows the same
+    // `dumpable` flag: `docs/notes/probes/probe_wcore_dumpable.c` shows the same
     // `SIGSEGV` death clearing the bit under `PR_SET_DUMPABLE 0`, which is the
     // gate this kernel would otherwise miss - the "core-dumping signal" half
     // alone is not the rule. The non-dumpable case below pins it.
@@ -948,7 +948,7 @@ fn main() {
     // second kind when the caller sets `__WCLONE`, or `__WALL` for both. The
     // narrowing is not a hint: a caller that did not ask is answered `ECHILD`,
     // the same word as having no child at all - not `WNOHANG`'s 0, and not a
-    // park. Measured on a current host first (`.workbuddy/probe_wclone.c`,
+    // park. Measured on a current host first (`docs/notes/probes/probe_wclone.c`,
     // Linux 7.2.9), and these claims are that file's B, D and G scenarios.
     //
     // Both `__W*` bits are Linux's own private spelling rather than the man
@@ -1031,7 +1031,7 @@ fn main() {
     // The mixed set, which is the shape that tells a filter from a widening: a
     // forked child and a clone child, both alive. The default wait must return
     // the forked one and then say there is nobody left, while the clone child is
-    // still running - the answer Linux gives (`.workbuddy/probe_wclone.c` D1,
+    // still running - the answer Linux gives (`docs/notes/probes/probe_wclone.c` D1,
     // D2).
     let forked = start(cstr(FALSE_PROG), cstr(FALSE_ARG0));
     let mixed = start_clone(0, None);

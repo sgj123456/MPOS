@@ -13,7 +13,7 @@
 //! its filesystem - so a file inside a mount reported the root. The descriptor
 //! records the device number it was opened on (`File::dev`), and the mount
 //! table is keyed by that number now, so `fstatfs(fd)` and `statfs(path)` are
-//! one answer (measured on a current host, `.workbuddy/probe_fstatfs.c`).
+//! one answer (measured on a current host, `docs/notes/probes/probe_fstatfs.c`).
 //!
 //! `/tmp` is memory-backed in every boot, but *which* memory filesystem owns
 //! it depends on the boot: the kernel's own M7 self-test mounts a ramfs there
@@ -258,7 +258,7 @@ fn main() {
             // answer no longer needs a path - and a file that is not the
             // mount's root inode is exactly the shape that used to fall back
             // to the root filesystem. Measured on a current host
-            // (`.workbuddy/probe_fstatfs.c`, Linux 7.2.11): `fstatfs` on a file
+            // (`docs/notes/probes/probe_fstatfs.c`, Linux 7.2.11): `fstatfs` on a file
             // inside `/dev/shm` or `/proc` reports that mount's magic exactly
             // as `statfs` on the same path does.
             //
@@ -314,7 +314,7 @@ fn main() {
             // answers it zero: modern kernels hash the superblock's UUID into
             // it, and a filesystem with no UUID gets the superblock's device
             // number encoded instead. Measured on a current host
-            // (`.workbuddy/probe_fsid.c`, Linux 7.2.11): `/` answers a UUID
+            // (`docs/notes/probes/probe_fsid.c`, Linux 7.2.11): `/` answers a UUID
             // hash, `/proc` answers `0x18` — exactly its own `st_dev` put
             // through `new_encode_dev` — and in every row `statfs(path)` and
             // `fstatfs(fd)` agree on it.

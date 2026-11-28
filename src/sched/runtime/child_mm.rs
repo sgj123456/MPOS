@@ -301,7 +301,7 @@ fn owner_of_root(t: &Table, root: usize) -> Option<TaskId> {
 /// `/proc/<pid>/mem`, and it is a *second door* rather than a relaxation of the
 /// first - a ring-3 store into a read-only page is still `SIGSEGV` through
 /// [`resolve_anon_fault`], which passes `false`. Measured on a current host
-/// before this parameter existed (`build/scratch/pmem/n.c`, Linux 7.2.14):
+/// before this parameter existed (the n.c probe, Linux 7.2.14):
 /// writing eight bytes at a child's `PROT_READ` page answered `8` and the child
 /// read them back, and a `PROT_NONE` page took the write too.
 pub(crate) fn populate_in(
@@ -339,7 +339,7 @@ pub(crate) fn populate_in(
                 return FaultAnswer::OutOfMemory;
             };
             // A fresh anonymous frame costs no I/O, so this is a *minor*
-            // fault and Linux counts it as one (`build/scratch/statflags/j.c`).
+            // fault and Linux counts it as one (the j.c probe).
             // The frame-backed arm below deliberately does not: whether that
             // page came from the page cache or from the device is exactly the
             // signal `MappedObject::frame_at` does not carry, so counting it
@@ -435,7 +435,7 @@ pub(crate) fn populate_in(
         mm.charge_minor_fault();
         // The thread half of the same fault: `/proc/<pid>/task/<tid>/stat`'s
         // field 10 is the faulting thread's, while `/proc/<pid>/stat`'s is the
-        // group's (`build/scratch/statflags/r.c` - one worker faulting 400
+        // group's (the r.c probe - one worker faulting 400
         // pages left the leader filing 4525 of its own and the group 5401).
         let faulting = t.current;
         if let Some(taker) = t.tasks[faulting.0].as_ref() {
@@ -755,7 +755,7 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
 /// where the range does not permit the access.
 ///
 /// The one caller is `/proc/<pid>/mem`, whose whole business is the target's
-/// memory rather than its own: measured (`build/scratch/pmem/n.c`, 7.2.14), a
+/// memory rather than its own: measured (the n.c probe, 7.2.14), a
 /// write of eight bytes at a `PROT_READ` page answered `8`, and a `PROT_NONE`
 /// page answered both the read and the write. Nothing that faults for a *task*
 /// reaches this - [`resolve_anon_fault`] keeps the permission check, because a
@@ -939,7 +939,7 @@ pub fn map_anon(virt: usize, len: usize, flags: MapFlags) {
 /// [`map_anon`] with the name `/proc/<pid>/maps` prints for the range.
 ///
 /// The name is not decoration: a private mapping of `/dev/zero` is anonymous
-/// memory (measured on Linux 7.2.14, `build/scratch/zeromap/v.c`, which reads
+/// memory (measured on Linux 7.2.14, the v.c probe, which reads
 /// `Anonymous: 4 kB` in its `smaps`), and Linux still prints the file the
 /// caller named beside those anonymous pages - `/dev/zero`. The two facts are
 /// independent, which is why the name cannot be inferred from the kind: an
@@ -1016,7 +1016,7 @@ impl crate::mm::vma::MappedObject for FilePages {
     /// A file knows its own length, so it is one of the objects that can tell a
     /// page past its end (`SIGBUS`) from a read that failed (`SIGSEGV`).
     ///
-    /// Measured on Linux 7.2.11 (`build/scratch/bus/{p,scope}.c`), and the two
+    /// Measured on Linux 7.2.11 (the p.c/scope.c probes), and the two
     /// halves are both needed: a page **wholly** past EOF raises `SIGBUS` with
     /// `si_code` `BUS_ADRERR`, for a private *and* a shared mapping, read or
     /// write; a byte **inside** the file's last partial page but past its data
@@ -1283,7 +1283,7 @@ pub fn destructive_advice_refused(virt: usize, end: usize) -> bool {
 /// Linux's `madvise_dontneed_free_valid_vma` (`mm/madvise.c:886`) puts
 /// `VM_LOCKED` in the forbidden set unless the advice is
 /// `MADV_DONTNEED_LOCKED`, and takes the same `-EINVAL` path for both
-/// behaviours. Measured on 7.2.14 (`build/scratch/mlk/dont.c`): a 32-page
+/// behaviours. Measured on 7.2.14 (the dont.c probe): a 32-page
 /// locked range answers `-1 EINVAL` to `MADV_DONTNEED`, keeps its contents, and
 /// answers `-1 EINVAL` to `MADV_FREE` too - while `mprotect(PROT_NONE)` over the
 /// same pages is `0` and leaves `VmLck` alone.
@@ -1330,7 +1330,7 @@ pub fn madvise_dontneed(virt: usize, len: usize) -> Result<(), isize> {
     }
     let end = virt.saturating_add(len);
     // `mseal(2)`'s madvise half, measured on Linux 7.2.11
-    // (`build/scratch/mseal/probe4.c`, `probe6.c`): a destructive advice on a
+    // (the probe4.c probe, `probe6.c`): a destructive advice on a
     // sealed mapping is refused **only** when the pages are anonymous and not
     // writable - `EPERM` for a sealed read-only anonymous page, `0` for a
     // sealed writable one and for any file-backed mapping (shared or private,
@@ -1977,7 +1977,7 @@ pub(crate) fn child_alive(t: &Table, parent: TaskId) -> bool {
 /// `has_matching_children`: a group selector asks every child's own `pgid`, and
 /// the kind asks the signal it was born to report - a live "clone" child a
 /// default wait cannot be answered about is not a reason to park, it is the
-/// `ECHILD` Linux answers (measured, `.workbuddy/probe_wclone.c` G1).
+/// `ECHILD` Linux answers (measured, `docs/notes/probes/probe_wclone.c` G1).
 pub(crate) fn child_alive_for(t: &Table, parent: TaskId, sel: WaitFor, kind: ChildKind) -> bool {
     // The caller's **group**, not its slot: a child forked on a worker thread is
     // still the leader's to wait for (`do_wait` walks every thread of the
@@ -1997,7 +1997,7 @@ pub(crate) fn child_alive_for(t: &Table, parent: TaskId, sel: WaitFor, kind: Chi
             // An exited leader whose group still runs is a child a wait can
             // still park on: the process's death is its **last** thread's, and
             // until then Linux answers "nothing yet" rather than `ECHILD`
-            // (`.workbuddy/probe_exit_group_thread.c`, C/C2). Once the group is
+            // (`docs/notes/probes/probe_exit_group_thread.c`, C/C2). Once the group is
             // dead the record exists instead, so there is no gap between the
             // two: the last thread's exit writes the record in the same
             // critical section that clears this clause.
@@ -2085,7 +2085,7 @@ pub(crate) fn split_cow(space: &mut crate::hal::AddressSpace, mm: &Mm, virt: usi
     crate::mm::free_frames(old_phys, 0);
     // A copy-on-write split is a minor fault: the new frame is a copy, no
     // device was read. Linux counts it as one and so does
-    // `build/scratch/statflags/k.c` (256 COW writes moved the child's `minflt`
+    // the k.c probe (256 COW writes moved the child's `minflt`
     // by 259, its own write to the parent's count by none).
     mm.charge_minor_fault();
     true
@@ -2097,7 +2097,7 @@ pub(crate) fn split_cow(space: &mut crate::hal::AddressSpace, mm: &Mm, virt: usi
 /// field 10 and `RUSAGE_SELF` read, the thread's is what
 /// `/proc/<pid>/task/<tid>/stat` and `RUSAGE_THREAD` read, and one worker
 /// faulting 400 pages made them differ by exactly that much
-/// (`build/scratch/statflags/r.c`).
+/// (the r.c probe).
 pub(crate) fn charge_thread_minor_fault(t: &Table, id: TaskId) {
     if let Some(task) = t.tasks[id.0].as_ref() {
         task.minflt
@@ -2222,7 +2222,7 @@ pub fn resolve_stack_growth(addr: usize) -> bool {
             }
             task.mm.own(frame);
             // A new stack page is a minor fault, like any other anonymous frame -
-            // Linux counts it (`build/scratch/statflags/m.c`: 48 fresh stack pages
+            // Linux counts it (the m.c probe: 48 fresh stack pages
             // moved `minflt` by exactly 48). Both books: the group's here, and the
             // faulting thread's below, because a thread growing its stack charges
             // itself and not its neighbours.
@@ -2255,7 +2255,7 @@ pub struct Mm {
     /// `VmHWM`, the high-water resident set. It is recorded where the frames
     /// table grows ([`Self::own`]) and nowhere derived: a process that mapped 4
     /// MiB, touched it and freed it reads `VmHWM: 4096 kB` and `VmRSS: 0 kB` on
-    /// Linux (`build/scratch/vmfields/p.c`), which is a fact about the past that
+    /// Linux (the p.c probe), which is a fact about the past that
     /// no current count can answer. `ru_maxrss` is the same number in KB, so
     /// this is also the group's own half of that field (§6.113).
     pub(crate) hwm_frames: core::sync::atomic::AtomicUsize,
@@ -2263,7 +2263,7 @@ pub struct Mm {
     /// **reaped** - Linux's `RUSAGE_CHILDREN`. It is a MAX, not a sum: a fresh
     /// worker that reaps an 8 MiB child reads `8204`, then reaps a 0-byte child
     /// and still reads `8204`, then reaps a 1 MiB child with an 8 MiB
-    /// grandchild and still reads `8204` (`build/scratch/maxrss/u.c`, Linux
+    /// grandchild and still reads `8204` (the u.c probe, Linux
     /// 7.2.14). Recorded on wait as `fetch_max`, off the child's record, so the
     /// parent's own peak (`hwm_frames`) and its children's peak stay two
     /// separate books - exactly the split §6.105 gave the CPU and switch pairs.
@@ -2344,13 +2344,13 @@ pub struct Mm {
     /// because it had nothing to run (a sleep, a wait, a blocking read) and
     /// **involuntary** when the CPU was taken from it (a preemption by the
     /// clock, or a `sched_yield` that found somebody else). Measured on a
-    /// current host (`build/scratch/rusage/switch.c`, Linux 7.2.14): 200
+    /// current host (the switch.c probe, Linux 7.2.14): 200
     /// `nanosleep(1 ms)` calls moved `ru_nvcsw` by exactly 200 and `ru_nivcsw`
     /// by 0; 200 `sched_yield` calls moved `ru_nvcsw` by 0 and `ru_nivcsw` by 1.
     ///
     /// On the group rather than the task for the reason the CPU counters are:
     /// `RUSAGE_SELF` is the process's, and a thread's switches are the
-    /// process's - measured in the same run (`build/scratch/rusage/threadsw.c`),
+    /// process's - measured in the same run (the threadsw.c probe),
     /// a worker that slept 100 times moved the leader's `RUSAGE_SELF` by 101
     /// while the worker's own `RUSAGE_THREAD` read 100.
     pub(crate) nvcsw: core::sync::atomic::AtomicU64,
@@ -2365,7 +2365,7 @@ pub struct Mm {
     ///
     /// This is `/proc/<pid>/stat`'s field 10 (`minflt`) and `getrusage`'s
     /// `ru_minflt`, one book behind both doors for `utime`'s reason - measured
-    /// on Linux 7.2.14 (`build/scratch/statflags/o.c`), `RUSAGE_SELF`'s
+    /// on Linux 7.2.14 (the o.c probe), `RUSAGE_SELF`'s
     /// `ru_minflt` and the leader's `stat` field 10 read the same number.
     ///
     /// The *major* half - a page the kernel had to read back from a device - is
@@ -2384,7 +2384,7 @@ pub struct Mm {
     /// threads' sum, and `/proc/<pid>/task/<tid>/io` is that one thread's.
     ///
     /// Measured on a current host (Linux 7.2.14,
-    /// `build/scratch/pidio/shape.c`): a process whose worker had read 352402
+    /// the shape.c probe): a process whose worker had read 352402
     /// bytes read `rchar: 2026894` in its own `/proc/<pid>/io` and `352402` in
     /// `task/<tid>/io`. A **child's** io does *not* fold into the parent -
     /// unlike `cminflt`/`cnvcsw`, which are the reaped children's totals - so
@@ -2408,19 +2408,19 @@ pub struct Mm {
     /// recoverable from the mapping tables. `endcode` is `p_filesz`'s end, not
     /// the page the text *occupies* - a segment with a 1 MiB `.bss` behind it
     /// still ends at `start_code + p_filesz` (measured:
-    /// `build/scratch/statcode/x.c`, a single `RWE` load with `FileSiz 0x640`
+    /// the x.c probe, a single `RWE` load with `FileSiz 0x640`
     /// and `MemSiz 0x100648` reads `endcode - startcode = 0x640`). `startstack`
     /// is the `rsp` the process was *entered* with, which no current register
     /// and no `[stack]` VMA boundary answers: measured
-    /// `build/scratch/statcode/start.S`, a program that saves `%rsp` in its
+    /// the start.S probe, a program that saves `%rsp` in its
     /// first instruction reads exactly that value back out of `/proc/self/stat`
     /// while its own `main` is 5024 bytes deeper. And `start_brk` is the
     /// page-aligned end of the image's `p_memsz`, not the live break: measured
-    /// `build/scratch/stataddr/a.c`, a `malloc(1 MiB)` leaves it where it was.
+    /// the a.c probe, a `malloc(1 MiB)` leaves it where it was.
     ///
     /// `fork` copies the whole record - a child's address space is its
     /// parent's, and Linux's `copy_mm` takes these with it
-    /// (`build/scratch/statcode/inherit2.c`) - while `execve` replaces it with
+    /// (the inherit2.c probe) - while `execve` replaces it with
     /// the new image's. A task with no user address space keeps zeros.
     pub(crate) image: Mutex<RefCell<ImageBounds>>,
     /// The auxiliary vector this address space was handed, in the bytes the
@@ -2439,7 +2439,7 @@ pub struct Mm {
     /// made from now on is locked as it is made, which is Linux's
     /// `mm->def_vma_flags`' `VM_LOCKED` bit.
     ///
-    /// Measured (`build/scratch/mlk/acct2.c`): `mlockall(MCL_FUTURE)` alone
+    /// Measured (the acct2.c probe): `mlockall(MCL_FUTURE)` alone
     /// leaves `VmLck` at 0, then a 4-page `mmap` takes it to `16 kB`. Cleared by
     /// `munlockall`, after which a new `mmap` leaves `VmLck` untouched.
     pub(crate) lock_future: core::sync::atomic::AtomicBool,
@@ -2582,7 +2582,7 @@ impl Mm {
     /// `clone(CLONE_VM)` do, whose child is running the same program from the
     /// same stack. Linux's `copy_mm` copies the `mm`'s image addresses with
     /// the rest of it, so a child's report is its parent's down to these ten
-    /// addresses (`build/scratch/statcode/inherit2.c`).
+    /// addresses (the inherit2.c probe).
     pub(crate) fn set_image_bounds(&self, bounds: ImageBounds) {
         critical_section::with(|cs| *self.image.borrow(cs).borrow_mut() = bounds);
     }
@@ -2893,7 +2893,7 @@ impl Mm {
     /// The answer is the *difference* in pinned pages, not the range's own
     /// page count: re-locking an already-locked range must report 0 so that a
     /// caller past its `RLIMIT_MEMLOCK` can still repeat itself, which is what
-    /// a current host does (`build/scratch/mlk/acct.c`: locking 8 pages twice
+    /// a current host does (the acct.c probe: locking 8 pages twice
     /// reads `VmLck 32 kB` both times, and `ackt2.c`'s sub-range `munlock`
     /// takes off exactly its own 3 pages).
     pub(crate) fn set_locked(&self, start: usize, end: usize, locked: bool) -> usize {
@@ -3001,10 +3001,10 @@ impl Mm {
     /// (`mm/memory.c`, and `mm_init` starts the new `mm` with `locked_vm = 0`
     /// and a fresh `def_vma_flags`), which is why a child of a process that
     /// `mlock`ed 4 pages reads `VmLck 0` and can `munlock` pages it never
-    /// pinned without a word - measured (`build/scratch/mlk/fork4.c`): parent
+    /// pinned without a word - measured (the fork4.c probe): parent
     /// `VmLck 16 kB`, child after `fork` `0`, child's `munlock` `0`, and the
     /// parent still `16`. The same applies to `mlockall(MCL_FUTURE)`
-    /// (`build/scratch/mlk/futfork.c`): the child's own `mmap` is not pinned.
+    /// (the futfork.c probe): the child's own `mmap` is not pinned.
     pub(crate) fn clear_locks(&self) {
         self.lock_future.store(false, Ordering::Relaxed);
         critical_section::with(|cs| {
@@ -3267,7 +3267,7 @@ impl Mm {
     /// reach, so the sum is the answer to "how much address space does this
     /// process hold".
     ///
-    /// Measured on a current host (`build/scratch/vsize/p.c`, Linux 7.2.14):
+    /// Measured on a current host (the p.c probe, Linux 7.2.14):
     /// mapping 4 MiB with `MAP_ANONYMOUS|MAP_PRIVATE` and touching none of it
     /// moved `/proc/self/statm`'s total from `63` to `1087` pages (and `vsize`
     /// with it) while `resident` stayed `24` - mapping is the claim, presence
@@ -3360,8 +3360,8 @@ impl Mm {
     /// half. A frame is `PAGE_SIZE` bytes and Linux's field is KB, so the
     /// conversion is a single multiply off the recorded peak, not a second
     /// counter: a process that touched 8 MiB and unmapped it still reads
-    /// `8204` (`build/scratch/maxrss/q.c`, Linux 7.2.14), while `/proc`'s
-    /// `VmHWM` may dip on the same `munmap` (`build/scratch/maxrss/t.c`).
+    /// `8204` (the q.c probe, Linux 7.2.14), while `/proc`'s
+    /// `VmHWM` may dip on the same `munmap` (the t.c probe).
     pub(crate) fn maxrss_kb(&self) -> u64 {
         let page = crate::mm::pframe::PAGE_SIZE as u64;
         self.hwm_frames.load(core::sync::atomic::Ordering::Relaxed) as u64 * page / 1024
@@ -3370,7 +3370,7 @@ impl Mm {
     /// The two books `getrusage` asks about, `(own, reaped-children)`. Linux's
     /// `RUSAGE_SELF`/`RUSAGE_THREAD` read the first (the peak lives on the
     /// process's shared signal struct, so a thread has no separate one -
-    /// `build/scratch/maxrss/q.c` reads them equal); `RUSAGE_CHILDREN` reads
+    /// the q.c probe reads them equal); `RUSAGE_CHILDREN` reads
     /// the second, the MAX of every child's peak this process has waited for.
     pub(crate) fn maxrss_all(&self) -> (u64, u64) {
         (
@@ -3381,7 +3381,7 @@ impl Mm {
 
     /// What a `wait4`/`waitid` `struct rusage` reports for this group: the
     /// greater of its own peak and the peaks of the children it reaped -
-    /// Linux's `RUSAGE_BOTH`. Measured (`build/scratch/maxrss/r.c`): a child
+    /// Linux's `RUSAGE_BOTH`. Measured (the r.c probe): a child
     /// whose own peak was ~2060 KB but which reaped an 8 MiB grandchild is
     /// reported by its parent's `wait4` as `8204`, and `u.c`'s reaper with a
     /// 1 MiB own peak and an 8 MiB grandchild is reported `8204` too.
@@ -3393,7 +3393,7 @@ impl Mm {
     /// Fold one reaped child's `RUSAGE_BOTH` peak into this process's
     /// `RUSAGE_CHILDREN`. It is a MAX, not the CPU/switch pairs' sum: Linux
     /// reports the largest child, and a later smaller child does not lower it
-    /// (`build/scratch/maxrss/u.c`: `8204` stays `8204` after a `0` child).
+    /// (the u.c probe: `8204` stays `8204` after a `0` child).
     pub(crate) fn absorb_child_maxrss(&self, child_kb: u64) {
         // `fetch_max` is the atomic form of the leaf's `fold_child_maxrss`:
         // MAX, not a sum, and a later smaller child cannot lower it.
@@ -3429,7 +3429,7 @@ impl Mm {
     /// RUSAGE_BOTH, ...)` is asked for when `wait4` or `waitid` reports a
     /// child - and the reason a grandchild's CPU reaches the child's parent
     /// through the child that reaped it (measured,
-    /// `.workbuddy/probe_wait4_rusage.c` scenario D, Linux 7.2.9: 200 ms burnt
+    /// `docs/notes/probes/probe_wait4_rusage.c` scenario D, Linux 7.2.9: 200 ms burnt
     /// by a grandchild reads as 200 ms in the reaping child's `ru_utime`). It is
     /// deliberately *not* the pair a `SIGCHLD` record carries: Linux's
     /// `do_notify_parent` fills `si_utime`/`si_stime` from the group's own
@@ -3521,12 +3521,12 @@ impl Mm {
     /// the program's. Linux counts the same set: a fresh anonymous page, a
     /// copy-on-write split and a stack growth are all minor faults, while a
     /// page read back from a file after being evicted is a major one
-    /// (`build/scratch/statflags/j.c`, `k.c`, `m.c`, Linux 7.2.14).
+    /// (the j.c probe, `k.c`, `m.c`, Linux 7.2.14).
     ///
     /// The group and the faulting thread are charged separately for
     /// `Task::cpu_user`'s reason: `/proc/<pid>/stat` reports the group's count
     /// and `/proc/<pid>/task/<tid>/stat` the thread's. Measured on the same host
-    /// (`build/scratch/statflags/r.c`): one thread faulting 400 pages moved the
+    /// (the r.c probe): one thread faulting 400 pages moved the
     /// group's `minflt` by 400 and the main thread's own by 0.
     pub(crate) fn charge_minor_fault(&self) {
         self.minflt
@@ -3536,7 +3536,7 @@ impl Mm {
     /// This group's own minor faults, no children folded in - `/proc`'s field
     /// 10 and `RUSAGE_SELF`'s `ru_minflt` both read this one, and a faulting
     /// process is the only way to tell it from a literal zero
-    /// (`build/scratch/statflags/o.c`: `stat` `5230`, `RUSAGE_SELF` `5227`,
+    /// (the o.c probe: `stat` `5230`, `RUSAGE_SELF` `5227`,
     /// the same counter read a few faults apart).
     pub(crate) fn minor_faults_own(&self) -> u64 {
         self.minflt.load(core::sync::atomic::Ordering::Relaxed)
@@ -3556,7 +3556,7 @@ impl Mm {
     /// the parent's `cminflt` grows by the child's own count plus the child's
     /// own child count, so a grandchild reaches the grandparent through the
     /// child that collected it. Measured on Linux 7.2.14
-    /// (`build/scratch/statflags/l.c`): reaping a child that faulted 50 pages
+    /// (the l.c probe): reaping a child that faulted 50 pages
     /// moved `cminflt` by 71, and `RUSAGE_CHILDREN`'s `ru_minflt` read the same
     /// number - the two doors report one book.
     pub(crate) fn absorb_child_faults(&self, child_minor: u64) {

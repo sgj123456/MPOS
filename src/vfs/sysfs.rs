@@ -110,7 +110,7 @@ impl Inode for SysDir {
     /// stores it here, for the mount's life - Linux's kernfs does the same on
     /// the inode (measured: root's `chmod 0700 /sys/kernel` answers `0` and
     /// `stat` then reports `0700`, while an ordinary user's is `EPERM`;
-    /// `build/scratch/sysfsattr/p.c`).
+    /// the p.c probe).
     fn keeps_modes(&self) -> bool {
         true
     }
@@ -120,8 +120,7 @@ impl Inode for SysDir {
     }
     /// sysfs reports a mode and keeps no timestamps, and Linux answers `0` to
     /// root's `utimensat(2)` here (an ordinary user gets `EACCES` from the
-    /// reported word, which `may_touch` asks) - measured, `build/scratch/
-    /// attr2/p2.c`.
+    /// reported word, which `may_touch` asks) - measured, the p2.c probe.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
     }
@@ -194,7 +193,7 @@ impl Inode for SysFile {
     /// `kernfs_fop_open` refuses an `O_WRONLY`/`O_RDWR` open of such an
     /// attribute with `EACCES` before the caller's ids are even weighed - root
     /// gets `EACCES` on a `0444` attribute and a descriptor on a writable one
-    /// (measured, `build/scratch/wopen/q.c`, `docs/notes/` §3.25).
+    /// (measured, the q.c probe, `docs/notes/` §3.25).
     fn has_write_method(&self) -> bool {
         false
     }
@@ -203,7 +202,7 @@ impl Inode for SysFile {
     /// stores it here, for the mount's life - Linux's kernfs does the same on
     /// the inode (measured: root's `chmod 0700 /sys/kernel` answers `0` and
     /// `stat` then reports `0700`, while an ordinary user's is `EPERM`;
-    /// `build/scratch/sysfsattr/p.c`).
+    /// the p.c probe).
     fn keeps_modes(&self) -> bool {
         true
     }
@@ -213,8 +212,7 @@ impl Inode for SysFile {
     }
     /// sysfs reports a mode and keeps no timestamps, and Linux answers `0` to
     /// root's `utimensat(2)` here (an ordinary user gets `EACCES` from the
-    /// reported word, which `may_touch` asks) - measured, `build/scratch/
-    /// attr2/p2.c`.
+    /// reported word, which `may_touch` asks) - measured, the p2.c probe.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
     }
@@ -252,7 +250,7 @@ impl Inode for SysFile {
 ///
 /// The emptiness is the answer: `udevadm` (pid 18) asked for
 /// `/sys/devices/pci0000:00/uevent` and this tree answered `ENOENT`
-/// (`build/scratch/info-boot.log`), which reads as "no such directory".
+/// (the info-boot.log probe), which reads as "no such directory".
 struct SysEmptyEvent {
     ino: Ino,
     mode: AtomicU32,
@@ -359,7 +357,7 @@ impl Inode for SysLiveFile {
 /// treats as "not empty" -- so it waits out its whole timeout. Measured on the
 /// desktop image: `udev-settle` parked 120 s in `poll(7)` with nothing in the
 /// block layer, and `/sys/kernel/uevent_seqnum` did not exist
-/// (`build/scratch/settle.txt`, `docs/notes/` §7.9c).
+/// (the settle.txt probe, `docs/notes/` §7.9c).
 ///
 /// The shape is Linux's attribute: `0444`, a decimal word and a newline, read
 /// from the live counter rather than stored, because the counter moves under
@@ -433,8 +431,7 @@ struct SysSymlink {
 impl Inode for SysSymlink {
     /// sysfs reports a mode and keeps no timestamps, and Linux answers `0` to
     /// root's `utimensat(2)` here (an ordinary user gets `EACCES` from the
-    /// reported word, which `may_touch` asks) - measured, `build/scratch/
-    /// attr2/p2.c`.
+    /// reported word, which `may_touch` asks) - measured, the p2.c probe.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
     }
@@ -479,7 +476,7 @@ impl Inode for SysConfig {
     /// stores it here, for the mount's life - Linux's kernfs does the same on
     /// the inode (measured: root's `chmod 0700 /sys/kernel` answers `0` and
     /// `stat` then reports `0700`, while an ordinary user's is `EPERM`;
-    /// `build/scratch/sysfsattr/p.c`).
+    /// the p.c probe).
     fn keeps_modes(&self) -> bool {
         true
     }
@@ -489,8 +486,7 @@ impl Inode for SysConfig {
     }
     /// sysfs reports a mode and keeps no timestamps, and Linux answers `0` to
     /// root's `utimensat(2)` here (an ordinary user gets `EACCES` from the
-    /// reported word, which `may_touch` asks) - measured, `build/scratch/
-    /// attr2/p2.c`.
+    /// reported word, which `may_touch` asks) - measured, the p2.c probe.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
     }
@@ -549,7 +545,7 @@ impl Inode for SysPciEvent {
     /// stores it here, for the mount's life - Linux's kernfs does the same on
     /// the inode (measured: root's `chmod 0700 /sys/kernel` answers `0` and
     /// `stat` then reports `0700`, while an ordinary user's is `EPERM`;
-    /// `build/scratch/sysfsattr/p.c`).
+    /// the p.c probe).
     fn keeps_modes(&self) -> bool {
         true
     }
@@ -559,8 +555,7 @@ impl Inode for SysPciEvent {
     }
     /// sysfs reports a mode and keeps no timestamps, and Linux answers `0` to
     /// root's `utimensat(2)` here (an ordinary user gets `EACCES` from the
-    /// reported word, which `may_touch` asks) - measured, `build/scratch/
-    /// attr2/p2.c`.
+    /// reported word, which `may_touch` asks) - measured, the p2.c probe.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
     }
@@ -632,7 +627,7 @@ impl Inode for SysEventAttr {
     /// stores it here, for the mount's life - Linux's kernfs does the same on
     /// the inode (measured: root's `chmod 0700 /sys/kernel` answers `0` and
     /// `stat` then reports `0700`, while an ordinary user's is `EPERM`;
-    /// `build/scratch/sysfsattr/p.c`).
+    /// the p.c probe).
     fn keeps_modes(&self) -> bool {
         true
     }
@@ -642,8 +637,7 @@ impl Inode for SysEventAttr {
     }
     /// sysfs reports a mode and keeps no timestamps, and Linux answers `0` to
     /// root's `utimensat(2)` here (an ordinary user gets `EACCES` from the
-    /// reported word, which `may_touch` asks) - measured, `build/scratch/
-    /// attr2/p2.c`.
+    /// reported word, which `may_touch` asks) - measured, the p2.c probe.
     fn set_times(&self, _atime: u64, _mtime: u64) -> VfsResult<()> {
         Ok(())
     }
@@ -1446,7 +1440,7 @@ pub struct SysLink {
 ///
 /// This tree had no `class/net` at all, and a desktop boot's refusal table said
 /// so: `udevadm` (pid 20) asked for `/sys/class/net/lo` and `/sys/class/net/eth0`
-/// and got `ENOENT` (`build/scratch/info-boot.log`). A device manager walks this
+/// and got `ENOENT` (the info-boot.log probe). A device manager walks this
 /// class, so an absent one is a machine whose every client is told there is no
 /// network device, whatever `ip link` answers.
 fn build_net(
@@ -2145,7 +2139,7 @@ mod tests {
 
     #[test]
     fn a_sysfs_node_reports_its_own_mode_rather_than_the_trees_kind_default() {
-        // Measured on a current host (`.workbuddy/probe_proc_node_modes.c`):
+        // Measured on a current host (`docs/notes/probes/probe_proc_node_modes.c`):
         // `/sys` is `0555` while every directory under it is `0755`, a
         // read-only attribute is `0444`, and the two attributes that can be
         // written - a device's `uevent` and a function's `config` - are `0644`.
@@ -2199,7 +2193,7 @@ mod tests {
 
     /// The two directories a device manager probes that used to be absent.
     ///
-    /// Measured on this host (7.2.11, `build/scratch/sysprobe`): `/sys/module`
+    /// Measured on this host (7.2.11, the sysprobe probe): `/sys/module`
     /// exists and is empty on a kernel with no loadable modules, and
     /// `/sys/devices/pci0000:00/uevent` is a `0644` file of zero bytes. `/sys/
     /// subsystem`, the third probe, is **absent** on the same host, so it stays

@@ -14,7 +14,7 @@
 //!   the register carries, so a caller passing `0x1_0000_0003` was refused,
 //!   while Linux reads the low 32 bits and sees `POSIX_FADV_NORMAL`.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/advice/{f,g,h,i,j}.c`):
+//! Measured on Linux 7.2.14 (the f.c/g.c/h.c/i.c/j.c probes):
 //!
 //! | call | answer |
 //! |---|---|

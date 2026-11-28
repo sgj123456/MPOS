@@ -10,7 +10,7 @@
 //! `procs_running` or `procs_blocked` line at all, so a reader did arithmetic on
 //! a number that was not a counter.
 //!
-//! Measured on a current host (`build/scratch/stat/s.c`, `§6.100`) so the shape
+//! Measured on a current host (the s.c probe, `§6.100`) so the shape
 //! here is Linux's and not a convenient one:
 //!
 //! * `processes` counts **threads as well as processes** - three `fork`s and

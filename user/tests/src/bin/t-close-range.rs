@@ -1,7 +1,7 @@
 //! t-close-range - `close_range(2)`: a span of descriptors, closed or marked.
 //!
 //! Pinned here is the shape measured on Linux 7.2.11
-//! (`build/scratch/closerange/probe.c`, `probe2.c`): a span closes exactly the
+//! (the probe.c probe, `probe2.c`): a span closes exactly the
 //! numbers it covers and leaves the neighbours alone, `first > last` is
 //! `EINVAL`, `~0` as the last number means "to the end of the table",
 //! `CLOSE_RANGE_CLOEXEC` marks a span without closing it, and

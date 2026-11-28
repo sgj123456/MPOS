@@ -101,7 +101,7 @@ fn main() {
     //
     // A target is a whole path, so its limit is `PATH_MAX - 1` (4095), not the
     // 255 a single path *component* is capped at. Measured on Linux 7.3.4
-    // (`build/scratch/symcap/t.c`): 4095 is created and reads back at 4095,
+    // (the t.c probe): 4095 is created and reads back at 4095,
     // while 4096 and 4097 are `ENAMETOOLONG` (36).
     //
     // This pair is the claim a `PATH_MAX` version and a `MAX_PATH` version each

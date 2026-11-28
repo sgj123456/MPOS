@@ -61,14 +61,14 @@ pub const CAP_FULL: u64 = if CAP_LAST_CAP == 63 {
 pub const CAP_SYS_PTRACE: u32 = 19;
 /// `CAP_CHOWN`, which a `chown` that names **another** owner asks - and which
 /// is a *different* bit from the uid `0` that used to stand for it: measured on
-/// a current host (`.workbuddy/probe_capable_scope.sh own`), a root caller that
+/// a current host (the probe_capable_scope.sh own probe), a root caller that
 /// dropped this one bit is refused `chown` to a uid while one that dropped
 /// `CAP_FOWNER` instead is served.
 pub const CAP_CHOWN: u32 = 0;
 /// `CAP_DAC_OVERRIDE`, which the permission checks offer the triads they
 /// refuse - and which grants a **read or write on a non-directory whatever the
 /// bits are**, the clause that once required some triad to carry one having
-/// gone from Linux (measured, `.workbuddy/probe_capable_scope.sh dac`).
+/// gone from Linux (measured, the probe_capable_scope.sh dac probe).
 pub const CAP_DAC_OVERRIDE: u32 = 1;
 /// `CAP_DAC_READ_SEARCH`, the read-and-search half of the same override: it
 /// grants a read on its own, and everything on a directory but a write.
@@ -89,7 +89,7 @@ pub const CAP_FSETID: u32 = 4;
 /// Linux's `kill_ok_by_cred` is the uid half of the same rule and lives here
 /// beside this bit: the two are one question - [kill_ok] answers the uids, and
 /// the caller asks `CAP_KILL` of the **target's** user namespace when it
-/// answers false. Measured on a current host (`.workbuddy/probe_killperm.c`):
+/// answers false. Measured on a current host (the probe_killperm.c probe):
 /// uid 1000's `kill(1, 0)` is `EPERM` while `kill(self, 0)` and
 /// `kill(child, 0)` are 0.
 pub const CAP_KILL: u32 = 5;
@@ -107,7 +107,7 @@ pub const CAP_LINUX_IMMUTABLE: u32 = 9;
 /// `CAP_IPC_OWNER`, which the System V IPC permission checks offer when the
 /// permission triads refuse: Linux's `ipcperms` lets a caller holding it do
 /// anything to an object in the IPC namespace, which is why root may `shmat` a
-/// segment owned by uid 1000 (measured, `.workbuddy/probe_shm_perm.c`).
+/// segment owned by uid 1000 (measured, `docs/notes/probes/probe_shm_perm.c`).
 pub const CAP_IPC_OWNER: u32 = 14;
 /// `CAP_IPC_LOCK`, which `shmctl(SHM_LOCK)` asks on the man page's account - and
 /// which this host's kernel does **not** ask: measured on Linux 7.2.11, an
@@ -117,7 +117,7 @@ pub const CAP_IPC_OWNER: u32 = 14;
 pub const CAP_IPC_LOCK: u32 = 15;
 /// `CAP_SYS_RESOURCE`, which raising a message queue's `msg_qbytes` past the
 /// boot default asks (measured on a current host: without it the raise is
-/// `EPERM`, `.workbuddy/probe_sysv_msg_qbytes.c`, `docs/notes/` §6.15).
+/// `EPERM`, `docs/notes/probes/probe_sysv_msg_qbytes.c`, `docs/notes/` §6.15).
 pub const CAP_SYS_RESOURCE: u32 = 12;
 /// `CAP_SYS_CHROOT`, which `chroot(2)` requires.
 pub const CAP_SYS_CHROOT: u32 = 18;
@@ -130,7 +130,7 @@ pub const CAP_SYS_BOOT: u32 = 22;
 /// call has beyond "may I look at it". The gate is Linux's and it is measured
 /// on a current host: an unprivileged caller advising a same-uid child gets
 /// `EPERM` for exactly the four advices that may cross a process boundary
-/// (`.workbuddy/probe_process_madvise.c`, `docs/notes/` §6.10), while every
+/// (`docs/notes/probes/probe_process_madvise.c`, `docs/notes/` §6.10), while every
 /// other advice is refused by the vocabulary gate first and therefore answers
 /// `EINVAL`. A caller that *does* hold it needs no other credential.
 pub const CAP_SYS_NICE: u32 = 23;
@@ -140,7 +140,7 @@ pub const CAP_SYS_TTY_CONFIG: u32 = 26;
 /// device node's: `S_IFREG`, `S_IFIFO` and `S_IFSOCK` nodes are served to a
 /// caller holding nothing, as is a character node whose `dev` is `0` (the
 /// whiteout shape). Measured unprivileged rather than recalled
-/// (`.workbuddy/probe_mknod_cap.c`); `mknod_needs_capability` in the kernel's
+/// (`docs/notes/probes/probe_mknod_cap.c`); `mknod_needs_capability` in the kernel's
 /// ABI module is the question this bit answers.
 pub const CAP_MKNOD: u32 = 27;
 /// `CAP_SYSLOG`, which every `syslog(2)` type requires - the gate Linux
@@ -150,7 +150,7 @@ pub const CAP_SYSLOG: u32 = 34;
 /// `CAP_NET_RAW`, which every raw socket requires - `AF_PACKET` and `AF_INET`'s
 /// `SOCK_RAW` alike, whatever protocol the caller names. Linux asks for it
 /// *before* it looks at the protocol: measured on the host
-/// (`.workbuddy/probe_rawip.c`, a caller that dropped to an unprivileged id),
+/// (`docs/notes/probes/probe_rawip.c`, a caller that dropped to an unprivileged id),
 /// `SOCK_RAW` with ICMP, with `IPPROTO_RAW`, with TCP and with a protocol number
 /// nothing has are **all** `EPERM`, so the gate is not visible in one refusal's
 /// errno.
@@ -182,7 +182,7 @@ pub const SUID_DUMP_ROOT: u8 = 2;
 /// `pid_ns` says which pid namespace the number was minted in, so a reader can
 /// answer the way `pid_vnr` does: the number itself when it is in that
 /// namespace, `0` when it is not (a peer in an ancestor namespace is not a
-/// member of the reader's: `.workbuddy/probe-ucredpid.c`, `docs/notes/` §6.3).
+/// member of the reader's: `docs/notes/probes/probe-ucredpid.c`, `docs/notes/` §6.3).
 /// The ids are kernel ids, mapped through the reader's **user** namespace at
 /// the same render.
 ///
@@ -238,7 +238,7 @@ impl Ids {
 /// **the target's real or saved-set uid** - not the target's effective uid,
 /// which is the one field of the four a setuid program's privilege lives in
 /// and is deliberately not on the list. Measured on a current host
-/// (`.workbuddy/probe_killperm.c`): uid 1000's `kill(1, 0)` is `EPERM`, while
+/// (the probe_killperm.c probe): uid 1000's `kill(1, 0)` is `EPERM`, while
 /// its `kill(self, 0)` and `kill(child, 0)` are 0.
 ///
 /// ```
@@ -281,7 +281,7 @@ pub struct Credentials {
     /// what most checks here want - `unshare`'s `CAP_SYS_ADMIN`, `chroot`'s
     /// `CAP_SYS_CHROOT`), and [`capable`](Credentials::capable) is
     /// `capable(cap)`, true only for a credential that never left the initial
-    /// one. Measured on a current host (`.workbuddy/probe_capable_scope.{c,sh}`):
+    /// one. Measured on a current host (`docs/notes/probes/probe_capable_scope.c, docs/notes/probes/probe_capable_scope.sh`):
     /// a user-namespace root - uid 0 in it, `CapEff` `0x1ffffffffff` - is
     /// **served** `chroot` and `unshare(CLONE_NEWNS)` and **refused**
     /// `mknod(c 1 3)`, `reboot`, `syslog` and `FS_IOC_SETFLAGS`, so those four
@@ -409,7 +409,7 @@ impl Credentials {
     /// that is what lets an unprivileged program mount, map ids and configure a
     /// network it owns.
     ///
-    /// Measured on this host's Linux (7.2.9, `.workbuddy/probe-userns7.c`, run
+    /// Measured on this host's Linux (7.2.9, `docs/notes/probes/probe-userns7.c`, run
     /// as root and as an unprivileged caller), all four doors into a namespace:
     /// a caller that cleared its sets with `capset(0,0,0)` reads
     /// `CapEff=CapPrm=0x1ffffffffff` the moment it has unshared, and a
@@ -553,7 +553,7 @@ pub fn ptrace_may_access(
 
 /// Linux's `task_dump_owner`: who owns a procfs node that describes a process.
 ///
-/// Measured on a current host (`build/scratch/attr2/powner.c`/`powner2.c`,
+/// Measured on a current host (the powner.c probe/`powner2.c`,
 /// Linux 7.2.11): a plain process's nodes carry its `euid`/`egid`; a process
 /// that made itself un-dumpable (a child that changed its ids) still has its
 /// own *directory* entry, and everything else it describes answers root's.
@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn the_two_capability_questions_are_the_initial_namespace_and_the_callers_own() {
-        // Measured on a current host (`.workbuddy/probe_capable_scope.sh`, one
+        // Measured on a current host (`docs/notes/probes/probe_capable_scope.sh`, one
         // call per namespace): a user-namespace root - uid 0 in it, `CapEff`
         // `0x1ffffffffff` read back - is *served* `chroot` and
         // `unshare(CLONE_NEWNS)` and *refused* `mknod(c 1 3)`, `reboot`,

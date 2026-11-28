@@ -57,14 +57,14 @@ use crate::mm::vm::{MapFlags, PAGE_SIZE};
 /// "the object is shorter than this page" and is Linux's `SIGBUS`/`BUS_ADRERR`.
 /// An `Option` collapsed them, and the measured consequence was a page wholly
 /// past the end of a mapped file reading **zeros with no fault at all** on this
-/// kernel where Linux raises `SIGBUS` (`build/scratch/bus/g.c` against
+/// kernel where Linux raises `SIGBUS` (the g.c probe against
 /// `g-host`).
 ///
 /// Which of the two an object answers is the object's own business and it is
 /// per kind: a regular file knows its length and answers `BeyondEnd`; a System V
 /// segment, an `io_uring` ring and the framebuffer keep today's answers because
 /// Linux's for those kinds is different - a segment's past-end page reads zeros
-/// and a write to it is `SIGSEGV` (`build/scratch/bus/scope.c`).
+/// and a write to it is `SIGSEGV` (the scope.c probe).
 ///
 /// A `memfd` is measured as `SIGBUS` too, and is deliberately **not** moved yet:
 /// this kernel's `Memfd::ensure_page` grows the buffer on any fault, so a shared
@@ -125,7 +125,7 @@ pub trait MappedObject {
     /// answer.
     ///
     /// The split is Linux's and it is per object kind, measured
-    /// (`build/scratch/bus/scope.c`, Linux 7.2.11): a page wholly past EOF of a
+    /// (the scope.c probe, Linux 7.2.11): a page wholly past EOF of a
     /// regular file - private or shared - and of a `memfd` raises `SIGBUS`
     /// `BUS_ADRERR`; a System V segment's past-end page reads zeros and refuses
     /// a write with `SIGSEGV`; an `io_uring` ring's pages outside its three
@@ -333,12 +333,12 @@ pub struct MappedRange {
     /// On both descriptions for the reason `sealed` gives, and it has to be
     /// stored rather than derived from "was `mlock` called": the accounting is
     /// per *page*, so a second `mlock` of an already-locked range must add
-    /// nothing (`build/scratch/mlk/edge.c`), `munlock` of a sub-range must take
+    /// nothing (the edge.c probe), `munlock` of a sub-range must take
     /// off exactly that sub-range (`munlock(base+2P, 3P)` on an 8-page lock
-    /// reads `VmLck 32 -> 20`, `build/scratch/mlk/acct2.c`), and three callers
+    /// reads `VmLck 32 -> 20`, the acct2.c probe), and three callers
     /// other than the two that set it read the bit: `VmLck` counts it, `smaps`
     /// prints it per mapping, and a destructive `madvise` on it is `EINVAL`
-    /// (`build/scratch/mlk/dont.c`).
+    /// (the dont.c probe).
     pub locked: bool,
 }
 
@@ -574,7 +574,7 @@ impl Vma {
 /// the heap grows and `env_end` does not move as the program scribbles on its
 /// stack. That is Linux's own shape - `fs/binfmt_elf.c` writes these into the
 /// `mm` once per `exec`, and `fs/proc/task_mmu.c` prints them back. Measured,
-/// `build/scratch/stataddr/a.c`: a `malloc(1 MiB)` and an 8 KiB local leave
+/// the a.c probe: a `malloc(1 MiB)` and an 8 KiB local leave
 /// all of them unchanged.
 ///
 /// What each means, and the measurement behind each, is
@@ -665,7 +665,7 @@ pub struct ArgBounds {
 /// and it is named `[stack]` in the range table - which is what this reads.
 /// `MAP_STACK` is accepted and changes nothing here, which is Linux's answer
 /// too: a `MAP_STACK` anonymous mapping measured on Linux 7.2.14 moved
-/// `VmData` and left `VmStk` alone (`build/scratch/vmlines/c.c`).
+/// `VmData` and left `VmStk` alone (the c.c probe).
 ///
 /// `shared` is [`VmaKind::Frames`]'s bit for a VMA, and always `false` for a
 /// [`MappedRange`] - those are the loader's and a `MAP_PRIVATE` file copy's,
@@ -714,7 +714,7 @@ fn same_name(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
 /// The most descriptions one process's table may hold: Linux's own default
 /// `/proc/sys/vm/max_map_count`, 65 530.
 ///
-/// Measured on Linux 7.2.11 (`build/scratch/mmapcount/p1.c`): with the count at
+/// Measured on Linux 7.2.11 (the p1.c probe): with the count at
 /// the limit, one more `mmap` of a page answers `ENOMEM` (errno 12); `munmap`
 /// one and the next `mmap` succeeds. The count, not memory, is the gate - which
 /// is why the limit belongs to the table and not to the frame allocator.
@@ -729,7 +729,7 @@ pub const DEFAULT_MAX_MAP_COUNT: usize = 65_530;
 
 /// The live ceiling: `/proc/sys/vm/max_map_count`.
 ///
-/// Measured on Linux 7.2.11 first (`build/scratch/sysctl/p2.c`, as root, the
+/// Measured on Linux 7.2.11 first (the p2.c probe, as root, the
 /// host's sysctl restored afterwards): a write of `1000` was accepted and the
 /// next `mmap` past 1 000 descriptions answered `ENOMEM`; a write of `10`
 /// *below* the count already held was accepted too and the mappings already
@@ -884,7 +884,7 @@ impl VmaTable {
 
     /// `mseal(2)`: mark everything inside `[start, end)` sealed.
     ///
-    /// Measured on Linux 7.2.11 (`build/scratch/mseal/probe4.c`), because the
+    /// Measured on Linux 7.2.11 (the probe4.c probe), because the
     /// two edge answers are not the ones a reader guesses:
     ///
     /// * a span that is **not fully mapped** is `ENOMEM` - `mseal` refuses to
@@ -973,7 +973,7 @@ impl VmaTable {
     /// `mprotect`'s so that locking one page of four leaves three unlocked.
     ///
     /// The bit is what `munlock` of a *sub*-range subtracts from: measured on
-    /// a current host (`build/scratch/mlk/acct2.c`), 8 pages locked read
+    /// a current host (the acct2.c probe), 8 pages locked read
     /// `VmLck 32 kB` and `munlock(base + 2 pages, 3 pages)` leaves exactly
     /// `20 kB` - so the accounting is a count of marked pages, never a running
     /// total the caller hands in.
@@ -1004,7 +1004,7 @@ impl VmaTable {
     /// The subtraction `do_mlock` makes before it compares against
     /// `RLIMIT_MEMLOCK`: a range already locked is not re-charged, which is why
     /// locking the same 8 pages twice reads `VmLck 32 kB` both times
-    /// (`build/scratch/mlk/acct.c`).
+    /// (the acct.c probe).
     pub fn locked_pages_within(&self, start: usize, end: usize) -> usize {
         self.vmas
             .values()
@@ -1038,7 +1038,7 @@ impl VmaTable {
     /// `PR_SET_VMA_ANON_NAME`: give every anonymous mapping in `[start, end)`
     /// this name, or take theirs away with `None`.
     ///
-    /// Measured on a current host (`.workbuddy/probe_vma_name.c`), because
+    /// Measured on a current host (`docs/notes/probes/probe_vma_name.c`), because
     /// every half of the shape is a decision:
     ///
     /// * the range is **split** at its ends like `mprotect`'s, so naming one page
@@ -1737,7 +1737,7 @@ mod tests {
     }
     /// `mseal(2)` on a span that is fully mapped: the covered pages become
     /// sealed and the mapping splits so the pages outside stay usable -
-    /// measured on Linux 7.2.11 (`build/scratch/mseal/probe7.c`): a four-page
+    /// measured on Linux 7.2.11 (the probe7.c probe): a four-page
     /// mapping whose first page is sealed still gives up pages 1..4 to
     /// `munmap`, and a `munmap` that touches the sealed page is `EPERM`.
     #[test]
@@ -1762,7 +1762,7 @@ mod tests {
     /// A span with a hole in it is refused in full: `mseal` may not promise
     /// anything about an address nothing owns, because a later `mmap` there
     /// would inherit a seal nobody asked for. The measured answer is `ENOMEM`
-    /// (`build/scratch/mseal/probe4.c`), the same one an unmapped address gives.
+    /// (the probe4.c probe), the same one an unmapped address gives.
     #[test]
     fn a_seal_over_a_hole_is_enomem_and_changes_nothing() {
         let mut table = VmaTable::new();
@@ -1900,14 +1900,14 @@ mod tests {
     }
 
     /// The three books `status` counts into, against the mapping shapes Linux
-    /// was measured on (`build/scratch/vmlines/b.c`, `c.c`, `f.c`).
+    /// was measured on (the b.c probe, `c.c`, `f.c`).
     #[test]
     /// The pin is a bit on the description, and the count is recounted from
     /// the bits - so locking a range twice charges it once, and a `munlock` of
     /// a sub-range takes off exactly that sub-range's pages.
     ///
     /// The numbers are Linux's, measured on 7.2.14 with a 32-page limit
-    /// (`build/scratch/mlk/acct2.c`): 8 locked pages read `VmLck 32 kB`, a
+    /// (the acct2.c probe): 8 locked pages read `VmLck 32 kB`, a
     /// `munlock` of pages 2..5 takes it to `20 kB`, and the same `munlock`
     /// again leaves it at `20`.
     #[test]
@@ -1971,7 +1971,7 @@ mod tests {
         // A shared mapping is in neither data nor exec: `VmData` wants private,
         // and the measurements moved `RssShmem` instead. `VmExe`/`VmLib` have
         // no shared rule at all - a shared `r-x` mapping of a memfd moved
-        // `VmLib` (`build/scratch/vmlines/b.c`), which is what the exec
+        // `VmLib` (the b.c probe), which is what the exec
         // predicate's mask (`EXEC|WRITE|STACK`) says by omitting `SHARED`.
         assert_eq!(vm_book(rw, true, None), VmBook::Other);
         assert_eq!(vm_book(rx, true, None), VmBook::Exec);

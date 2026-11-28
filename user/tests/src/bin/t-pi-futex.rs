@@ -2,7 +2,7 @@
 //!
 //! The words a libc uses once a program asks a mutex for priority-inheritance
 //! attributes. Everything here is Linux's own answer, measured on a current
-//! host first (`build/scratch/pifutex/probe.c`): the word carries the owner's
+//! host first (the probe.c probe): the word carries the owner's
 //! task id in its low thirty bits with `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`
 //! above it, the owner's own repeat is `EDEADLK`, a stranger's unlock is
 //! `EPERM`, a contended trylock is `EAGAIN` and leaves the waiters bit set,

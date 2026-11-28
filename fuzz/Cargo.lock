@@ -231,6 +231,7 @@ dependencies = [
  "mpos-date",
  "mpos-err",
  "mpos-evdev",
+ "mpos-ext4",
  "mpos-fdt",
  "mpos-gpu",
  "mpos-link",
@@ -315,6 +316,10 @@ name = "mpos-evdev"
 version = "0.1.0"
 
 [[package]]
+name = "mpos-ext4"
+version = "0.1.0"
+
+[[package]]
 name = "mpos-fdt"
 version = "0.1.0"
 
@@ -326,6 +331,7 @@ dependencies = [
  "libfuzzer-sys",
  "mpos",
  "mpos-acpi",
+ "mpos-ext4",
 ]
 
 [[package]]

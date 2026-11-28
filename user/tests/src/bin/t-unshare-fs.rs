@@ -11,7 +11,7 @@
 //! promise nothing kept.
 //!
 //! Measured on a current host (7.2.9), thread and process in the same program,
-//! one child per flag (`.workbuddy/probe_unshare_flags.c`):
+//! one child per flag (`docs/notes/probes/probe_unshare_flags.c`):
 //!
 //! * after a thread `chdir`s to `/tmp` the creating thread's own `getcwd`
 //!   answers `/tmp`; after the same thread calls `unshare(CLONE_FS)` first, it

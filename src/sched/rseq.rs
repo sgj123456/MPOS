@@ -11,7 +11,7 @@
 //!
 //! # What this kernel serves, and what it measured
 //!
-//! Measured on Linux 7.2.11 (`build/scratch/rseq/`, every probe a fresh
+//! Measured on Linux 7.2.11 (the  probe, every probe a fresh
 //! `musl-gcc -static` task, because a glibc binary's own startup registers a
 //! 33-byte area before `main` runs and every later call in that thread then
 //! answers `EINVAL`):
@@ -84,7 +84,7 @@ use crate::sched::TaskId;
 pub(crate) const AREA_LEN: usize = 32;
 
 /// The v2 area's minimum length: `offsetof(struct rseq, end)` from the uapi
-/// header. Measured on Linux 7.2.11 (`build/scratch/rseq2/probe.c`): lengths
+/// header. Measured on Linux 7.2.11 (the probe.c probe): lengths
 /// 33, 34, 40, 63, 64, 65 and 96 are accepted with a 64-byte aligned area, and
 /// a length between 32 and 33 names neither shape (`EINVAL`).
 #[cfg(any(test, target_os = "none"))]
@@ -349,7 +349,7 @@ pub(crate) fn tick(ip: usize) -> Tick {
     // span of every caller whose linker happened to place the descriptor
     // elsewhere - the one failure a restartable sequence cannot detect, since
     // it looks exactly like "the span ran unbroken". Measured on Linux 7.3.6
-    // (`build/probe/rq2.c`): descriptors at offsets 0, 8, 16 and 24 of a
+    // (the rq2.c probe): descriptors at offsets 0, 8, 16 and 24 of a
     // 64-byte buffer are all honoured. This gate used to require
     // `cs.is_multiple_of(CS_LEN)`, and the 2026-11-27 toolchain's linker put
     // `t-rseq`'s descriptor at `0x46d350` (`% 32 == 16`) - which turned that

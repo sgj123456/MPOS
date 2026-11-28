@@ -2,7 +2,7 @@
 //!
 //! `cat` on a directory used to answer `EOPNOTSUPP` here, and that is a
 //! different sentence from Linux's. Measured on a current host first
-//! (`.workbuddy/probe_dir_io.c`, Linux 7.2.9, one line per door — the whole
+//! (`docs/notes/probes/probe_dir_io.c`, Linux 7.2.9, one line per door — the whole
 //! table, because the two cases `docs/uapi/` §5.2 carried were slices of it):
 //!
 //!   * `read(dir, buf, 16)` is **`EISDIR`** (21), and so are `read(dir, buf, 0)`,

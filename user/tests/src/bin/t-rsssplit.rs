@@ -2,7 +2,7 @@
 //! - and `/proc/<pid>/statm`'s third field, the same two numbers in pages.
 //!
 //! The rule this holds the kernel to is Linux's own, measured on 7.2.14
-//! (`build/scratch/rsssplit/{q,s}.c`): the three `Rss*` lines sum to `VmRSS`
+//! (the q.c/s.c probes): the three `Rss*` lines sum to `VmRSS`
 //! exactly; `statm`'s `shared` is `RssFile + RssShmem` in pages (and `resident`
 //! is `VmRSS/4`); touching a private anonymous mapping moves `RssAnon` by
 //! exactly its pages and touches neither of the other two; a
@@ -13,7 +13,7 @@
 //! is a movement or a relation read from one pair of reads, never an absolute
 //! constant: opening a proc file allocates, so the first reading in a process
 //! differs from the next by tens of pages even when nothing else happened
-//! (`build/scratch/rsssplit/r.c`). A relation is the counterfactual - an
+//! (the r.c probe). A relation is the counterfactual - an
 //! implementation that prints the resident set twice, or a zero, fails the
 //! sum, the movement and the `statm` agreement at once.
 //!

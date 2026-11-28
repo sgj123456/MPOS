@@ -47,7 +47,7 @@ const PAGE_SIZE: usize = 4096;
 /// userspace `-1` arrived as `0xffff_ffff` or `0xffff_ffff_ffff_ffff` and the
 /// `pid < 0` check in the old `live_thread` was dead code, so every negative
 /// pid fell through to `ESRCH`. Linux answers `EINVAL` for all seven
-/// (`build/scratch/rrinterval/neg.c`, `shapes.c`, `schedattr/p.c` on 7.2.14).
+/// (the neg.c probe, `shapes.c`, `schedattr/p.c` on 7.2.14).
 /// Resolve a pid that one of the `*_pid_verdict` functions has already
 /// vetted: `0` is the caller, a positive number is looked up in the caller's
 /// own pid namespace and a miss is `ESRCH`. The split exists because the two
@@ -132,7 +132,7 @@ pub fn handle_setuid(args: [usize; ARG_COUNT]) -> isize {
 ///
 /// Linux's `setresuid`/`setuid`/`setreuid` (and the group spellings) reset the
 /// **filesystem** id to the new effective one *unconditionally* - measured on a
-/// current host (`.workbuddy/probe_fsuid.c`, Linux 7.2.11): `setresuid(0,0,0)`
+/// current host (the probe_fsuid.c probe, Linux 7.2.11): `setresuid(0,0,0)`
 /// with an euid that never moved still carried a `65534` fsuid back to `0`.
 /// `setgroups` deliberately does not come through here: it changes no id, and
 /// Linux's `setgroups` leaves fsuid alone.
@@ -358,7 +358,7 @@ fn identity_words(args: [usize; ARG_COUNT], from_user: bool, uid: bool) -> isize
     let ptrs = [args[0], args[1], args[2]];
     // One `uid_t`/`gid_t` per pointer - Linux's `put_user` of a `kuid_t` is a
     // **four-byte** store, and this kernel used to write eight. Measured on a
-    // current host (`build/scratch/resid/k.c`, 7.2.14): a canary word placed
+    // current host (the k.c probe, 7.2.14): a canary word placed
     // immediately after each `uid_t` survives the call, so the write is exactly
     // the id and nothing more. The eight-byte store was not harmless: glibc's
     // `getresuid(&r, &e, &s)` declares three four-byte locals, so each call
@@ -387,7 +387,7 @@ fn identity_words(args: [usize; ARG_COUNT], from_user: bool, uid: bool) -> isize
 ///
 /// The man page's own observation is that the call answers with the *previous*
 /// fsuid whether or not it took, and that is the shape measured on a current
-/// host (`.workbuddy/probe_fsuid.c`, Linux 7.2.11): an unprivileged caller's
+/// host (the probe_fsuid.c probe, Linux 7.2.11): an unprivileged caller's
 /// `setfsuid(0)` returns its own 65534 and leaves the id at 65534 - no
 /// `EPERM`. Only `CAP_SETUID` (in the initial namespace, as
 /// [`crate::cred::Credentials::capable`] asks it) moves it.
@@ -592,7 +592,7 @@ pub fn handle_sched_getparam(args: [usize; ARG_COUNT], from_user: bool) -> isize
 /// which policy that is; the priority is then judged against that policy's
 /// band, and only then does the question of support arise. All three steps
 /// are [`abi::sched_setscheduler_verdict`]'s, whose doc carries the
-/// `build/scratch/statpolicy/d.c` measurements: this scheduler serves
+/// the d.c probe measurements: this scheduler serves
 /// `SCHED_OTHER` alone, so `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_EXT` and every
 /// `RESET|*` word answer `EOPNOTSUPP` ("present, cannot do that") rather than
 /// `EINVAL` ("that is not a policy"), while a priority outside the policy's
@@ -632,7 +632,7 @@ pub fn handle_sched_getscheduler(args: [usize; ARG_COUNT]) -> isize {
 /// the end of a policy's band, in the table Linux spells: SCHED_OTHER, its
 /// batch, idle and ext relatives and SCHED_DEADLINE all answer 0, the two
 /// real-time policies span 1..99. This door reads the word raw, unlike
-/// `sched_setscheduler`: `build/scratch/statpolicy/f.c` measured
+/// `sched_setscheduler`: the f.c probe measured
 /// `priority_max(RESET|SCHED_OTHER)` as `EINVAL`, so a flag that makes a
 /// policy word at the other door makes a bad word here.
 pub fn handle_sched_get_priority_max(args: [usize; ARG_COUNT]) -> isize {
@@ -646,7 +646,7 @@ pub fn handle_sched_get_priority_min(args: [usize; ARG_COUNT]) -> isize {
 /// `sched_rr_get_interval(pid, tp)` — the round-robin slice, as the
 /// timespec the caller filled, or **all zeros when the target cannot run**.
 ///
-/// This door looks like a constant and is not one. `build/scratch/rrslice/`
+/// This door looks like a constant and is not one. the  probe
 /// measured the shapes on 7.2.14 before this kernel was touched: a child
 /// blocked in `read()` (`d.c`), a child held at a `SIGSTOP` (`e.c`) and a
 /// zombie not yet reaped (`d.c`) all answer `tv_nsec = 0`, while the caller
@@ -692,7 +692,7 @@ pub fn handle_sched_rr_get_interval(args: [usize; ARG_COUNT], from_user: bool) -
 /// `sched_setattr(pid, attr, flags)` — the extensible scheduling
 /// attributes. The struct is negotiated by its own `size` field the way
 /// `openat2`'s is, but the guards are Linux's and their *order* is part of
-/// the answer (`build/scratch/schedattrorder/{q,r,s}.c`, 7.2.14, §6.116):
+/// the answer (the q.c/r.c/s.c probes, 7.2.14, §6.116):
 ///
 /// 1. the shared NULL-buffer/pid guard, before any lookup (§6.115);
 /// 2. `flags` as a 32-bit word — non-zero is `EINVAL`, and this guard wins
@@ -744,7 +744,7 @@ pub fn handle_sched_setattr(args: [usize; ARG_COUNT], from_user: bool) -> isize 
         Err(e) => return e,
     };
     // The in-struct policy field and priority are judged as Linux judges them
-    // - raw policy number, band before support (`build/scratch/statpolicy/g.c`
+    // - raw policy number, band before support (the g.c probe
     // measured `OTHER`/`BATCH`/`IDLE`/`EXT` at priority 1, `RR` at 0 and
     // `FIFO` at 100 as `EINVAL`, and `f.c` measured that this door does not
     // mask `SCHED_RESET_ON_FORK` out of the field). SCHED_OTHER then applies
@@ -772,7 +772,7 @@ pub fn handle_sched_setattr(args: [usize; ARG_COUNT], from_user: bool) -> isize 
 /// nice, priority zero, no flags.
 ///
 /// The guards are Linux's and their order is part of the answer
-/// (`build/scratch/schedattrorder/{q,r,s,order}.c`, 7.2.14, §6.116):
+/// (the q.c/r.c/s.c/order.c probes, 7.2.14, §6.116):
 ///
 /// 1. the shared NULL-buffer/pid guard, before any lookup (§6.115);
 /// 2. `size` as a 32-bit word — below 48 bytes or above `PAGE_SIZE` is
@@ -1005,7 +1005,7 @@ fn nice_may_raise(target: crate::sched::TaskId, prio: i32) -> bool {
 ///
 /// The word is `(class << 13) | data`: three bits of class, thirteen of
 /// per-class data. Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/{iop,iop2,iop3,iop5}.c`):
+/// (the iop.c/iop2.c/iop3.c/iop5.c probes):
 ///
 /// * `which` is one of three values — `0` is `IOPRIO_WHO_PROCESS`, `1`
 ///   `IOPRIO_WHO_PGRP`, `2` `IOPRIO_WHO_USER` — and **anything else is
@@ -1023,7 +1023,7 @@ fn nice_may_raise(target: crate::sched::TaskId, prio: i32) -> bool {
 /// `setpriority` puts the value third. Both match their own man pages.
 pub fn handle_ioprio_get(args: [usize; ARG_COUNT]) -> isize {
     // The `IOPRIO_WHO_*` values are **1, 2, 3**, not 0, 1, 2 - measured on Linux
-    // 7.3.4 (`build/scratch/opathmmap/iop6.c`): `which=0` is `EINVAL`, `1` is the
+    // 7.3.4 (the iop6.c probe): `which=0` is `EINVAL`, `1` is the
     // process, `2` the group and `3` the user. A first draft wrote them
     // 0-based and would have answered `EINVAL` for every real caller.
     const WHO_PROCESS: usize = 1;
@@ -1074,7 +1074,7 @@ pub fn handle_ioprio_get(args: [usize; ARG_COUNT]) -> isize {
 
 /// `ioprio_set(which, who, ioprio)` — record a block-I/O priority word.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opathmmap/{iop,iop2,iop4}.c`):
+/// Measured on Linux 7.3.4 (the iop.c/iop2.c/iop4.c probes):
 ///
 /// * an unknown `which` is `EINVAL`, and a `who` naming nothing is `ESRCH`;
 /// * the **class** must be one of `NONE`(0), `RT`(1), `BE`(2), `IDLE`(3), and
@@ -1108,7 +1108,7 @@ pub fn handle_ioprio_set(args: [usize; ARG_COUNT]) -> isize {
 
     let (which, who, word) = (args[0], args[1] as isize, args[2]);
     // **The word is truncated to sixteen bits, not refused above them.**
-    // Measured on Linux 7.3.4 (`build/scratch/opathmmap/iop6.c`, `iop7.c`):
+    // Measured on Linux 7.3.4 (the iop6.c probe, `iop7.c`):
     // `ioprio_set(…, 1 << 16)` through `1 << 19` are all **served**, and
     // `0x1_4000` stores as `0x4000` - the class and data of the low word, with
     // everything above dropped. (The example matters: `0x1c000` truncates to
@@ -1195,7 +1195,7 @@ pub fn handle_ioprio_set(args: [usize; ARG_COUNT]) -> isize {
 /// The same question `setpriority` asks and by the same rule - the target is the
 /// caller's own, or `kill_ok` says the caller may reach it, or the caller holds
 /// `CAP_SYS_NICE` - because both calls move a task's position in a scheduler's
-/// ordering. Measured on Linux 7.3.4 (`build/scratch/opathmmap/iop4.c`): an
+/// ordering. Measured on Linux 7.3.4 (the iop4.c probe): an
 /// unprivileged caller retargets a **same-uid** child (served) and a task of
 /// another user is `EPERM`.
 fn ioprio_may_retarget(target: crate::sched::TaskId) -> bool {
@@ -1367,7 +1367,7 @@ pub fn handle_mincore(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 
 /// `mlock(addr, len)` — pin a range into memory.
 ///
-/// Measured against a current host (`build/scratch/mlk/*.c`, Linux 7.2.14)
+/// Measured against a current host (the *.c probe, Linux 7.2.14)
 /// because almost none of the shape is guessable:
 ///
 /// * an **unaligned** `addr` is not refused - Linux rounds the range out to
@@ -1628,12 +1628,12 @@ pub fn handle_vhangup(_args: [usize; ARG_COUNT]) -> isize {
 /// runs on. One core, so both answers are the number zero; `tcache` is the
 /// parameter the man page retires, and Linux never reads it (`tcache` at
 /// address `1` answers `0` both when the two output pointers are readable and
-/// when they are NULL: `build/scratch/getcpu/p.c`).
+/// when they are NULL: the p.c probe).
 ///
 /// **The two output pointers are two separate `put_user`s, and the errors are
 /// or'ed together** — a bad `node` does not stop the kernel writing `cpu`, and
 /// a bad `cpu` does not stop it writing `node`. Measured on the host
-/// (`build/scratch/getcpu/r.c`, both buffers reset to a sentinel before the
+/// (the r.c probe, both buffers reset to a sentinel before the
 /// call):
 ///
 /// ```text
@@ -1761,7 +1761,7 @@ pub fn handle_clock_settime(args: [usize; ARG_COUNT], from_user: bool) -> isize 
 /// the word and can leave a caller halfway with nothing saying so.
 ///
 /// The thread-group flags are Linux's now, measured rather than recalled
-/// (`.workbuddy/probe_unshare_flags.c`, host 7.2.9, one child per flag). For a
+/// (`docs/notes/probes/probe_unshare_flags.c`, host 7.2.9, one child per flag). For a
 /// caller with no other thread to split from all six answer `0`, and two of them
 /// *split* the caller's slot: `CLONE_FS` copies the process's filesystem context
 /// (Linux's `copy_fs_struct`, so a `chdir` from here moves only this task) and
@@ -1909,7 +1909,7 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
 /// on. That is the whole difference from `unshare`, which copies.
 ///
 /// The order of the questions is the one a real kernel answers in, measured
-/// (the probe is `.workbuddy/probe_setns.c`, host 7.2.9):
+/// (the probe is `docs/notes/probes/probe_setns.c`, host 7.2.9):
 ///
 /// 1. a number that names no descriptor is `EBADF`;
 /// 2. a descriptor that is not a namespace — a pipe, a plain file, a directory
@@ -1942,7 +1942,7 @@ pub fn handle_setns(args: [usize; ARG_COUNT]) -> isize {
     }
     // `ns_capable(ns->user_ns, CAP_SYS_ADMIN)`: the namespace being **joined**,
     // not the caller's own. Measured on a current host
-    // (`.workbuddy/probe_ns_owner.c`): a caller inside a bare user namespace is
+    // (`docs/notes/probes/probe_ns_owner.c`): a caller inside a bare user namespace is
     // `EPERM` joining the mount namespace it is standing in - which is the shape
     // that pins the order, since the same call from the machine's own namespace
     // is the no-op `0` - and served joining one made inside its own.
@@ -2120,7 +2120,7 @@ pub fn handle_rt_sigpending(args: [usize; ARG_COUNT], from_user: bool) -> isize 
 /// bare slot: a dead leader's number still names its group (Linux answers 0 and
 /// delivers nothing), while a dead worker's number is nobody's - measured on a
 /// current host before this was written
-/// (`.workbuddy/probe_kill_leaderless.c`, Linux 7.2.11, `docs/notes/` §6.77e).
+/// (`docs/notes/probes/probe_kill_leaderless.c`, Linux 7.2.11, `docs/notes/` §6.77e).
 pub fn handle_tgkill(args: [usize; ARG_COUNT]) -> isize {
     let (tgid, tid, sig) = (args[0] as isize, args[1] as isize, args[2]);
     if sig > crate::sched::signal::MAX_SIGNAL as usize {
@@ -2152,7 +2152,7 @@ pub fn handle_tgkill(args: [usize; ARG_COUNT]) -> isize {
         crate::sched::Named::Thread(target) => {
             // `SI_TKILL`, not `SI_USER`: the code names which door raised the
             // signal, and a receiver reads it. Measured on 7.3.4
-            // (`build/scratch/sfdaddr2/t4.c`): `tgkill(self)` and `tkill(self)`
+            // (the t4.c probe): `tgkill(self)` and `tkill(self)`
             // arrive as -6 while `kill(self)` is 0. This kernel answered 0 for
             // all of them, so a receiver could not tell the doors apart.
             if crate::sched::send_signal_tkill(target, sig as u8) {
@@ -2171,7 +2171,7 @@ pub fn handle_tgkill(args: [usize; ARG_COUNT]) -> isize {
 /// `SI_TKILL` is the one negative code reserved the same way; both are
 /// `EPERM`. Every other negative code is the caller's own and travels
 /// verbatim, together with the record's `si_pid`/`si_uid`/`si_errno` and its
-/// `si_value` word — measured on a current host, `.workbuddy/probe_qinfo.c`,
+/// `si_value` word — measured on a current host, the probe_qinfo.c probe,
 /// where `-1`, `-2`, `-7`, `-8` and `-100` all arrive unchanged and the two
 /// identity words the caller wrote are not overwritten.
 ///
@@ -2197,7 +2197,7 @@ pub fn handle_rt_sigqueueinfo(args: [usize; ARG_COUNT], from_user: bool) -> isiz
     // `si_code` at or above zero is the kernel's own ground, and `SI_TKILL` is
     // the one negative code a caller may not forge either: both are `EPERM`
     // when the target is somebody else. Measured on a current host
-    // (`.workbuddy/probe_qinfo.c`, Linux 7.2.11): -1, -2, -7, -8 and -100 are
+    // (the probe_qinfo.c probe, Linux 7.2.11): -1, -2, -7, -8 and -100 are
     // accepted; 0, +1 and -6 are `EPERM`.
     if target.map(crate::sched::Named::slot) != Some(crate::sched::current_tgid())
         && (si_code >= 0 || si_code == crate::sched::signal::SI_TKILL)
@@ -2229,7 +2229,7 @@ pub fn handle_rt_sigqueueinfo(args: [usize; ARG_COUNT], from_user: bool) -> isiz
     };
     // The caller's record is the contract, not the sender's identity: Linux
     // copies `si_pid`, `si_uid`, `si_errno` and `si_value` verbatim (measured,
-    // `.workbuddy/probe_qinfo.c`: 4242/4242 and the value arrive unchanged, and
+    // the probe_qinfo.c probe: 4242/4242 and the value arrive unchanged, and
     // every accepted code keeps its own number). The old door overwrote the
     // first two with the sender and collapsed every non-`SI_QUEUE` code to
     // `SI_USER`, which is a different record than the one the caller wrote.
@@ -2246,7 +2246,7 @@ pub fn handle_rt_sigqueueinfo(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         // Linux's `send_sigqueue` answer when the target's queued-signal
         // budget (`RLIMIT_SIGPENDING`) is full. This is the door that reports
         // it; `kill`/`tgkill` drop the copy and answer 0 (measured,
-        // `.workbuddy/probe_sigpending.c`).
+        // `docs/notes/probes/probe_sigpending.c`).
         crate::sched::Sent::QueueFull => err::EAGAIN,
         crate::sched::Sent::Taken => 0,
     }
@@ -2258,7 +2258,7 @@ pub fn handle_rt_sigqueueinfo(args: [usize; ARG_COUNT], from_user: bool) -> isiz
 /// The sibling of [`handle_rt_sigqueueinfo`], and the pair is why both exist:
 /// that door names a **process** and lets the group pick a thread that may take
 /// the copy, this one names the thread and nobody else may. Measured on Linux
-/// 7.3.4 (`build/scratch/opathmmap/{tgsq,tgsq2,tgsq3,tgsq4,tgsq5}.c`):
+/// 7.3.4 (the tgsq.c/tgsq2.c/tgsq3.c/tgsq4.c/tgsq5.c probes):
 ///
 /// * the target pair is **checked against itself**: `tgid` must be `tid`'s own
 ///   thread-group, and a pair from two groups is `ESRCH` - even when both

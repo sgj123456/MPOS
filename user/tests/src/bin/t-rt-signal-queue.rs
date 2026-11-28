@@ -18,7 +18,7 @@
 //!
 //! A fourth pins where the queue *stops*: the bound is the target user's
 //! `RLIMIT_SIGPENDING`, and `sigqueue` is the door that reports `EAGAIN` at it.
-//! Measured on Linux 7.2 (`.workbuddy/probe_sigpending{1,7,9,10}.c`) before it
+//! Measured on Linux 7.2 (the probe_sigpending1.c/probe_sigpending7.c/probe_sigpending9.c/probe_sigpending10.c probes) before it
 //! was written: with the soft limit at N, N `sigqueue`s are taken and the N+1th
 //! is `EAGAIN`; the quantity is the **user's** total (a sibling process of the
 //! same uid that queued nothing is refused while this one holds the quota, and

@@ -1755,7 +1755,7 @@ fn check_cpu() {
             // measured it wrong: `idle` enables interrupts *before* it waits,
             // so a periodic tick that was already pending in the distributor is
             // served at that enable and the count moves before `wfi` is even
-            // reached. Measured 2026-11-07 (`build/test-lane-aarch64-0/serial.log`
+            // reached. Measured 2026-11-07 (the serial.log probe
             // of `build/gate-identity.log`): `(66 -> 67)` on a park whose
             // one-shot had fired, from a lane that then halted on the old
             // wording and cost a whole 900 s timeout. The count is reported as

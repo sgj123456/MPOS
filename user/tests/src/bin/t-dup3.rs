@@ -96,7 +96,7 @@ fn main() {
     // this program was missing, and the reason a defect lived here: it checked
     // that `O_CLOEXEC` was a legal argument and never that the descriptor came
     // back close-on-exec. Measured on Linux 7.3.4
-    // (`build/scratch/dupclox/t.c`): `dup3(a, 200, O_CLOEXEC)` leaves
+    // (the t.c probe): `dup3(a, 200, O_CLOEXEC)` leaves
     // `F_GETFD(200) = 0x1` (`FD_CLOEXEC`), `dup3(a, 201, 0)` leaves `0x0`, and
     // `dup2` clears it. This kernel answered `0x0` for the first.
     //

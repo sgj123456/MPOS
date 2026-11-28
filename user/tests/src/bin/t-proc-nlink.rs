@@ -283,7 +283,7 @@ fn main() {
     // implemented no `nlink`, so `/tmp`, `/run` and `/dev/shm` answered the
     // flat `2` whatever they held (`docs/notes/` §4aa). The same Linux rule
     // applies - measured on tmpfs and on ext4 alike, rename and rmdir walked
-    // one at a time (`build/scratch/nlkt`) - so it is claimed here rather than
+    // one at a time (the nlkt probe) - so it is claimed here rather than
     // in a program of its own: it is one rule in two filesystems.
     let scratch = format!("/tmp/nlink-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&scratch);

@@ -1,7 +1,7 @@
 //! t-fsuid - `setfsuid(2)` really moves the id a **file** operation acts as,
 //! and a caller that may not move it is told the old value rather than refused.
 //!
-//! Measured on a current host first (`.workbuddy/probe_fsuid.c`, Linux 7.2.11,
+//! Measured on a current host first (the probe_fsuid.c probe, Linux 7.2.11,
 //! a container's root so the drop is reachable):
 //!
 //! * root `setfsuid(65534)` returns `0` and moves the id; the root caller keeps

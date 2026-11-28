@@ -9,7 +9,7 @@
 //! "unhappen".
 //!
 //! Measured on Linux 7.2.14 before any claim was written
-//! (`build/scratch/vmfields/u.c`, `docs/notes/` §6.109):
+//! (the u.c probe, `docs/notes/` §6.109):
 //!
 //! ```text
 //! baseline                     VmPeak=248    VmSize=248    VmHWM=88     VmRSS=88
@@ -205,7 +205,7 @@ fn main() {
     // all four fell back together and neither peak existed.
     //
     // Linux's `VmHWM` is a *synced* record (`mm->hiwater_rss`), not
-    // `max(VmRSS)` sampled at every instant: `build/scratch/vmfields/w.c`
+    // `max(VmRSS)` sampled at every instant: the w.c probe
     // measured it dip 4188 -> 4112 kB across a `munmap` while `ru_maxrss`
     // stayed at 4112 kB. So the claim is that the high water still records a
     // set much larger than the current one, not that it is byte-for-byte the

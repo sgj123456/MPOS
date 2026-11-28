@@ -1,7 +1,7 @@
 //! t-sigpipe - a write to a broken channel answers `EPIPE` and raises
 //! `SIGPIPE`, and the two measured exemptions stay silent.
 //!
-//! Measured whole on a current host first (`.workbuddy/probe_sigpipe{,2,3,4}.c`,
+//! Measured whole on a current host first (`docs/notes/probes/probe_sigpipe.c, docs/notes/probes/probe_sigpipe2.c, docs/notes/probes/probe_sigpipe3.c, docs/notes/probes/probe_sigpipe4.c`,
 //! Linux 7.2.11):
 //!
 //! * a pipe with no reader, a `SOCK_STREAM` pair whose peer closed, a reset

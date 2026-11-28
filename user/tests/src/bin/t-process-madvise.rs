@@ -3,7 +3,7 @@
 //!
 //! The call is the pidfd family's fourth door and the last one that was
 //! `ENOSYS` here. Its shape was measured on the host before the kernel's side
-//! was written (`.workbuddy/probe_process_madvise.c`, `probe3.c` through
+//! was written (`docs/notes/probes/probe_process_madvise.c`, `probe3.c` through
 //! `probe8.c`, Linux 7.2.11), and the claims below are those measurements -
 //! not the man page's summary of them:
 //!

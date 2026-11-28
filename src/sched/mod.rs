@@ -580,7 +580,7 @@ pub fn descriptor_file_of(_pid: usize, _fd: usize) -> Option<alloc::sync::Arc<cr
 ///
 /// It is the half of `/proc/<pid>/fdinfo`'s `flags:` line that `F_GETFL` does
 /// not report, `dup` does not copy, and `F_SETFD(0)` can take back out -
-/// measured on Linux 7.2.14 (`build/scratch/fdinfo/cloexec.c`).
+/// measured on Linux 7.2.14 (the cloexec.c probe).
 #[cfg(not(target_os = "none"))]
 pub fn descriptor_flags_of(_pid: usize, _fd: usize) -> Option<u32> {
     None

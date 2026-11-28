@@ -1,7 +1,7 @@
 //! t-statmount - `statmount(2)` and `listmount(2)`: the mount table describing
 //! itself, in the two structs the modern mount family reads.
 //!
-//! Measured on Linux 7.2.11 first (`build/scratch/mountstat/probe{,2}.c`, under
+//! Measured on Linux 7.2.11 first (the probe.c/probe2.c probes, under
 //! `unshare -Urm --map-root-user` because both calls want mount-namespace
 //! authority). The facts the claims below encode:
 //!

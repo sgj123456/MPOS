@@ -592,7 +592,7 @@ pub unsafe fn dispatch(
         // **drifted**: the `at` form emitted the `IN_CREATE` event a watch
         // expects and this door did not, so a daemon watching a directory heard
         // about a node made by `mknodat` and nothing about the same node made by
-        // `mknod` (measured on 7.3.4, `build/scratch/doorpair/t.c`: Linux
+        // `mknod` (measured on 7.3.4, the t.c probe: Linux
         // answers `mask=0x100` for both doors). Two bodies for one rule is the
         // shape §6.173 records; delegating is what makes it unspellable.
         nr::MKNOD => fs::handle_mknodat(

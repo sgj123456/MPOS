@@ -753,7 +753,7 @@ owns, so a probe run from a shell could not separate "the lock stopped it" from
 "the release was never answered". The reference was taken instead from **this
 host's own kernel booted in QEMU as the guest** — `/boot/vmlinuz-linux`
 7.2.11-arch1-1 with a throwaway initramfs whose `/init` is a static probe
-(`build/scratch/vt3/init*.c`, `-kernel`/`-initrd`, `-vga std`, `-display none`,
+(`init*.c`, `-kernel`/`-initrd`, `-vga std`, `-display none`,
 `console=ttyS0`): real VTs, no compositor, `/init` as root. The probes needed
 one correction of their own — `/dev/console` is the *last* `console=` in the
 list, so a first round lost its output to the VGA; printing on an explicitly
@@ -816,9 +816,9 @@ Measured on that kernel (values are the ioctl returns, `EINVAL` = −22,
 `t-seat` is the pin (both machines; host makes no claim — §7.1d's reason).
 Green tree: x86_64 `pass=229 fail=0 (229 built)`, aarch64 `pass=228 fail=0
 (228 built)`, `mpos-kunit 34 passed, 0 failed` on all lanes, host stage
-`1178 tests, 0 failed` (`build/scratch/vtlock-gate1.log`,
-`build/scratch/vtlock-gate-a1.log`). **Counterfactual**, kernel side reverted and
-the corrected pin kept (`build/scratch/vtlock-cf.log`): `CF-EXIT=1`,
+`1178 tests, 0 failed` (`vtlock-gate1.log`,
+`vtlock-gate-a1.log`). **Counterfactual**, kernel side reverted and
+the corrected pin kept (`vtlock-cf.log`): `CF-EXIT=1`,
 `pass=228 fail=1 (229 built)`, `t-seat` the one red program, exactly the claims
 the gap describes —
 
@@ -856,7 +856,7 @@ a console back got the same answer whether it had one to give or not, which is
 the shape this repository treats as the worst thing it can do (§3's rule 2).
 
 The measurement was on Linux 7.2.11, run as the host's own kernel in QEMU with a
-static `/init` (`build/scratch/vt3/init{6,7,8}.c`, serials `serial{6,7,8}.log`;
+static `/init` (`init6.c/init7.c/init8.c`, serials `serial{6,7,8}.log`;
 the instrument is §7.1e's). Six consoles, tty2 and tty4 opened and closed by the
 probe, its own tty1 the screen:
 
@@ -919,11 +919,11 @@ cross-program coupling a pin has to be written against.
 
 **Gates and counterfactual.** `cargo xtask test --arch x86_64` →
 `all 230 user tests passed` (15 not run), `mpos-kunit 34 passed, 0 failed`,
-stage 1 1185 tests, `EXIT=0` (`build/scratch/vtalloc-gate3.log`);
+stage 1 1185 tests, `EXIT=0` (`vtalloc-gate3.log`);
 `--arch aarch64` → `all 229 user tests passed` (16 not run), kunit 34,
-`EXIT=0` (`build/scratch/vtalloc-gate-a3.log`). Counterfactual
-(`build/scratch/vtalloc-cf.log`, the three kernel edits reverted from
-`build/scratch/vtalloc-kernel.diff` (130 lines), pin kept): `CF-EXIT=1`,
+`EXIT=0` (`vtalloc-gate-a3.log`). Counterfactual
+(`vtalloc-cf.log`, the three kernel edits reverted from
+`vtalloc-kernel.diff` (130 lines), pin kept): `CF-EXIT=1`,
 `pass=229 fail=1 (230 built)`, the one red program `t-seat`, five claims:
 `FAIL:  VT_DISALLOCATE on the console on the screen is EBUSY (got 0, want -16)`,
 `FAIL:  VT_DISALLOCATE on a console this machine does not have is EBUSY (got 0, want -16)`,
@@ -2453,7 +2453,7 @@ correction above had to land first.
 
 **The cursor queue is used whenever the device has one; the blend is only for a card without it — and the measurement that settled it is the GL card's.** `host_cursor_live` was briefly narrowed to require `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` on the reasoning that a client which cannot name its hotspot has no honest placement for its image. That was wrong, and the GL card showed why: with the predicate narrowed, weston posted **no** `UPDATE_CURSOR` at all and the pointer vanished completely, where before it at least appeared. The hotspot is a *placement* question — the kernel sends position minus hotspot, which is the identity when no hotspot was set — not a reason to abandon the queue. The predicate is `card().cursor_q` again - one accessor, `host_cursor_live`, read from both the locked and the unlocked call sites.
 
-**What the queue path was then measured to carry, and where the pointer actually goes missing.** With the predicate restored, on `virtio-gpu-gl-pci` (`virgl=1 context_init=1 cursorq=1`), weston binds its cursor plane through an atomic commit (`mpos-dbg: show_cursor want=show 64x64 at 639,399`) and the kernel posts it — but the image in the guest's own pages is **empty**: `cursor show 64x64 entries=4 guest nonzero=0` for every show, and QEMU re-sends a 64x64 all-transparent cursor over VNC (`CursorWithAlpha`, −239). The control that clears the card and the kernel of blame is a client of this repository's own (`.workbuddy/cursorprobe.c`): it fills a 64x64 ARGB buffer itself, calls `MODE_CURSOR`, and the same accounting reads `guest nonzero=2048 rows=[1024,1024,0,…] cols=[0,0,512,512,512,512,0,0]` — a 32×32 block at (16,16), exactly what it drew — reaching the host as 1024 non-transparent pixels. So the device, the resource backing, the transfer, the cursor queue and the read-back are all sound on the GL card, and **what is empty is weston's own cursor drawing**.
+**What the queue path was then measured to carry, and where the pointer actually goes missing.** With the predicate restored, on `virtio-gpu-gl-pci` (`virgl=1 context_init=1 cursorq=1`), weston binds its cursor plane through an atomic commit (`mpos-dbg: show_cursor want=show 64x64 at 639,399`) and the kernel posts it — but the image in the guest's own pages is **empty**: `cursor show 64x64 entries=4 guest nonzero=0` for every show, and QEMU re-sends a 64x64 all-transparent cursor over VNC (`CursorWithAlpha`, −239). The control that clears the card and the kernel of blame is a client of this repository's own (`cursorprobe.c`): it fills a 64x64 ARGB buffer itself, calls `MODE_CURSOR`, and the same accounting reads `guest nonzero=2048 rows=[1024,1024,0,…] cols=[0,0,512,512,512,512,0,0]` — a 32×32 block at (16,16), exactly what it drew — reaching the host as 1024 non-transparent pixels. So the device, the resource backing, the transfer, the cursor queue and the read-back are all sound on the GL card, and **what is empty is weston's own cursor drawing**.
 
 **The theme is not a switch between hardware and software cursors — it selects the
 *artwork*, and weston's fallback artwork is a 2×2 white square.** Both halves measured on
@@ -2477,7 +2477,7 @@ path posts `MOVE_CURSOR` again — and what settled it is a probe that needs no 
 The move path did post `MOVE_CURSOR` alone, and the theory was that a hardware-cursor
 plane scans its buffer live, so a compositor whose fill lands *between* posts would keep
 repositioning an empty image (weston's first bind does come before its first repaint).
-The re-post was made, then tested by `.workbuddy/curprobe.c` — one process that owns
+The re-post was made, then tested by `docs/notes/probes/curprobe.c` — one process that owns
 the card, fills a 64x64 dumb buffer itself and walks four phases, read back through
 VNC's `CursorWithAlpha` pseudo-encoding:
 
@@ -2502,7 +2502,7 @@ client's own pixel format carrying no alpha, not the image).
 
 **Where the pointer is actually lost: weston's cursor image is empty before it
 reaches the card.** Kernel accounting over a whole weston session with pointer
-moves (`.workbuddy/wcur.py`): weston makes exactly two 64x64 buffers, and they
+moves (`wcur.py`): weston makes exactly two 64x64 buffers, and they
 are the only buffers in the session that arrive through `CREATE_DUMB` rather
 than `VIRTGPU_RESOURCE_CREATE` — Mesa's `gbm_dri_bo_create` falls back to a dumb
 buffer for anything asked with `GBM_BO_USE_WRITE`. Both are `ADDFB2`'d (fb 100,
@@ -2577,7 +2577,7 @@ diagnostic sequence completes.
 
 **Fork is innocent, measured with its own repro.** The suspicion that fork's copy-on-write
 diverted the compositor's post-fork writes to a private copy died on a direct test: a
-guest probe (`.workbuddy/gbmprobe.c`) maps and touches its cursor buffer **before** a
+guest probe (`gbmprobe.c`) maps and touches its cursor buffer **before** a
 fork, the parent writes a second pattern through the same GBM BO **after** it, and the
 child — a fresh \`MAP_DUMB\` read of the same handle — reports the parent's post-fork
 pattern (\`child sees first8: bb 00 00 ff\`). Post-fork GBM writes land. The divergence is
@@ -3330,7 +3330,7 @@ dissolved once the rule was measured: Linux's size is the **device's** answer, a
 that asks it uses whichever mechanism is in use. A port-only machine therefore answers 256
 for every function, exactly as a machine with no window should.
 
-**Measured on a current host first** (`.workbuddy/probe_pci_ext.c`, Linux 7.2.11). Of the
+**Measured on a current host first** (`docs/notes/probes/probe_pci_ext.c`, Linux 7.2.11). Of the
 host's functions, `/sys/bus/pci/devices/*/config` was 4096 bytes for every PCIe function and
 every host bridge (class `0x0600`), and 256 for the IOMMU, the SMBus controller and the LPC
 bridge - the three that are neither. As root, the 4096-byte files answered at 0x100, 0xfff
@@ -3452,7 +3452,7 @@ byte-for-byte (`diff -q`) and the final aarch64 run repeats `pass=188 fail=0`.
 
 **Gap closed — weston's EL0 write fault, and the cursor it was hiding.** With a runtime dir weston used to reach `Compositor capabilities:`, create `wayland-1`, load `desktop-shell.so` and launch both helper processes, then take a genuine EL0 **write** fault one page above its stack pointer (`ESR 0x92000047`, a level-3 translation fault with `WnR` set) that the resolver refused for want of a VMA (§15.36's last note). The desktop now comes up whole: the fault is resolved by `resolve_stack_growth` on the aarch64 EL0 data-abort path (`arch/src/arch/aarch64/vectors.rs`, alongside the COW and anon resolvers), so the push past the stack boundary grows the stack instead of ending the task. What that boot then showed was the pointer never appearing even though the desktop rendered — and two causes were behind it, both now fixed. First, this card's cursor plane had failed to publish the rectangles weston names unconditionally; §7.4 carries the measurement and the fix (the plane publishes `SRC_*`/`CRTC_W`/`CRTC_H` and honours them as identity-or-refuse). Second, and the reason a *correctly bound* plane still drew nothing on a virtualized display: the card refused `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` while still enumerating the cursor plane, so weston reported `cursor planes: yes`, bound the plane through atomic, and the host - which only draws a virtualized cursor handed a hotspot-correct image over the virtio-gpu cursor queue - showed nothing. The card drove its own software blend into the scanout and never configured the device's cursor queue at all. The fix routes the pointer to the host: the cursor queue is configured when the device has one (probed at bring-up, published as `Card::cursor_q`), the hotspot cap is accepted and `HOTSPOT_X`/`HOTSPOT_Y` are published per-client, and binding or moving the plane posts `UPDATE_CURSOR`/`MOVE_CURSOR` on the cursor queue (`Job::SetCursor`/`MoveCursor`) so the host composites the pointer over whatever frame the guest presents; the software blend remains only as the fallback for a device with no second queue. Pins: `t-drm-props` proves the cap + hotspot enumeration gating, `t-drm` proves an `RMFB` of the cursor's framebuffer takes the plane's binding down (no dangling host resource). **Window confirmation is the remaining step:** the kernel path is complete and gated green on the host and both bare-metal builds, but reading the pointer back on the QEMU window after a `cargo xtask run --mode gui` weston boot is what closes this gap for real, and the no-cursorq fallback branch cannot be exercised on either configured machine (§7.4 names that as a gap).
 
-**Gap closed - niri comes up on the GL machine, and the four answers that stood between `virtio-gpu-gl-pci` and a picture.** Measured 2026-10-14, on the same host, by driving the guest's own shell (`.workbuddy/guest-probe7.py` and `-9`: the script the guest runs is a *file* it reads off the 9p share, because a long command line typed into a serial console is delivered only halfway once a compositor takes the console into `KD_GRAPHICS`; its output is written to the guest's own root and read back out of the image with `qemu-nbd` + `debugfs`, because nothing written through 9p has survived a power-off). Every one of the four was found by asking the guest rather than by reading Mesa, and none was where the symptom appeared:
+**Gap closed - niri comes up on the GL machine, and the four answers that stood between `virtio-gpu-gl-pci` and a picture.** Measured 2026-10-14, on the same host, by driving the guest's own shell (`guest-probe7.py` and `-9`: the script the guest runs is a *file* it reads off the 9p share, because a long command line typed into a serial console is delivered only halfway once a compositor takes the console into `KD_GRAPHICS`; its output is written to the guest's own root and read back out of the image with `qemu-nbd` + `debugfs`, because nothing written through 9p has survived a power-off). Every one of the four was found by asking the guest rather than by reading Mesa, and none was where the symptom appeared:
 
 1. **`VERSION` answered `4.0.0`, and Mesa's virgl winsys refuses any major but 0** - `virgl_drm_get_version` returns `-EINVAL` for `version_major != 0`, so the whole virgl path went down before the card's identity was ever asked, Mesa fell back to `llvmpipe`, and a compositor that refuses a software EGL device had no renderer at all. It answers `0.0.0` now, and the minor being 0 is the same honesty: it is the fence-fd feature version, and this kernel's `EXECBUFFER` refuses `VIRTGPU_EXECBUF_FENCE_FD_OUT`, so a card that said 1 there would promise the one thing it then answers `EINVAL` on. Linux answers 0.1.0 because its execbuffer has the fence.
 2. **A resource id and the GEM handle were two numbers.** A resource id is a field the guest's *command stream* spells, and it spells it with the handle `RESOURCE_CREATE` answered - but ids came from a `next_res_id` counter that only went up while handles went back into the table, so the two drifted apart at the first released handle and the stream named resources the device had never been told about. `vrend` answered `Illegal resource <n>` and Mesa's render process stopped: no picture, for a reason three layers away from the number that caused it. One number now - the slot `RESOURCE_CREATE` claims *is* the id it puts on the wire, claimed inside one critical section because the device is talked to outside every lock - and the driver's own two resources moved out of the clients' range entirely (`RESOURCE_FB` was **1**, the bottom of the handle table).
@@ -3485,14 +3485,14 @@ This card had one of those three ways wired: `Job::Create3d` attaches, and it is
 
 After all three, the same niri boot that printed three `Illegal resource` lines prints **none** - renderer initialised, connector found, mode picked, `putting output Virtual-1 at x=0 y=0`, `wayland-1` and `X11 socket: :0` listening: the same words as before, with the batch that used to die under them intact. Pins: `t-virtgpu`'s three claims, red on the kernel that had the bug (each with QEMU's line beside it) and green on this one. The control (the file that *made* the resource) is deliberately one of them - "a pin that cannot go red is not a pin" cuts both ways here, because without it a red cross-file claim could not be told apart from a resource that does not exist.
 
-**Gap closed — a framebuffer is the description's object, and it has no properties.** The fifth object this walk asked about turned out to be two facts, and the empty list above was the wrong half of both. Measured whole on a current host first (`.workbuddy/probe_drm_fb_owner.c` and `probe_fb_props.c`, Linux 7.2.11):
+**Gap closed — a framebuffer is the description's object, and it has no properties.** The fifth object this walk asked about turned out to be two facts, and the empty list above was the wrong half of both. Measured whole on a current host first (`docs/notes/probes/probe_drm_fb_owner.c` and `probe_fb_props.c`, Linux 7.2.11):
 
 * **`GETRESOURCES`'s framebuffer list is the open file description's.** A child that made fb 464 read `count_fbs=1` and `ids=464` — its own — while the parent holding a second description read `count_fbs=0`; after the parent made fb 465 its own list read `1`/`465` and the child's stayed `464`. The reason is the kernel's own list: `drm_mode_getresources` walks `file_priv->fbs`, while the crtc/connector/encoder lists are the card's (with the lease filter). This card had walked `st.fbs` device-wide.
 * **An fb has no property list, so `OBJ_GETPROPERTIES` on one is `EINVAL`.** The description's own fb, another description's fb, and the same id under `OBJECT_ANY` all answered `errno 22` on the host. A framebuffer's `base.properties` is null, and the mode-object door refuses an object without one. The `width`, `height`, `format` and `modifier` this section once called fb properties are `struct drm_framebuffer` fields; `GETFB2` is the request that reports them.
 
 Served by `get_resources` filtering `st.fbs` on `Framebuffer::owner` — the open file description `ADDFB`/`ADDFB2` already record, and the release path already prunes, so the visibility and the lifetime are one fact — and by deleting the `(OBJECT_FB, _)` arm from `obj_get_properties`, which leaves the `_ => None` that answers `EINVAL`. The niri failure the empty list worked around was the *first* fact, not the second: niri walked the ids `GETRESOURCES` gave it and found **kmscube's** fb 100, an object it may not name; on Linux that id is not in its list at all. The empty list had kept the walk alive by answering for an object that should never have been handed over. Pin: `t-drm`'s four claims — the list answers, the description sees the fb it made, a second description does not, and `OBJ_GETPROPERTIES` on an fb is `EINVAL` — each red on the rule it pins (`docs/uapi/` §5.1 item 68).
 
-**And what is left of niri is niri's own: it commits a framebuffer it never drew into.** Every kernel-side answer it needs is now right — it loads its card, reads properties, picks a mode, creates resources, commits and flips, and the kernel scans out *its own* resource (`virtio-gpu: scanning out the compositor's resource 4`) — and the screen is still black because **that resource has no pixels in it**: `.workbuddy/probe-fb-pixels` reads its device copy back through a `TRANSFER3D` and counts zero of 4096000 bytes, in every run. What the instrumented boot then shows, in order of how it was found:
+**And what is left of niri is niri's own: it commits a framebuffer it never drew into.** Every kernel-side answer it needs is now right — it loads its card, reads properties, picks a mode, creates resources, commits and flips, and the kernel scans out *its own* resource (`virtio-gpu: scanning out the compositor's resource 4`) — and the screen is still black because **that resource has no pixels in it**: `probe-fb-pixels` reads its device copy back through a `TRANSFER3D` and counts zero of 4096000 bytes, in every run. What the instrumented boot then shows, in order of how it was found:
 
 - **Its renderer is on `card0`, not the render node it asked for.** niri's own words are `using as the render node: "/dev/dri/renderD128"`, and smithay's are `Initializing OpenGL ES Renderer native="/dev/dri/card0" platform="PLATFORM_GBM_KHR"` with `GL Renderer: "virgl (AMD Radeon 780M …)"` — a choice on smithay's side (it resolved the render node and then built the renderer on the primary device), and one that still renders through the host's GPU.
 - **Its submissions name the wrong resources.** With a per-submission line in `virtgpu_execbuffer` (`ofd`, the resource ids its `bo_handles` named, and the framebuffer the CRTC was on), its only large batch — 11736 bytes, before the CRTC was bound — names resources **1 and 2**, and later ones name 3/5/6; the framebuffer it commits (id 100, resource 4, a client resource the card's own predicate agrees is device-rendered) is named by **one 56-byte `TRANSFER3D` that reads it back from the host** and by nothing that writes to it.
@@ -3506,7 +3506,7 @@ So the last step is *niri's* side of the device rather than this kernel's, and t
 
 **Gap closed - and the frame itself, which took three answers and two mistakes of my own.** With the batches surviving, niri came up, took `Virtual-1`, listened on both sockets - and the window stayed black. What followed was measured at each step rather than reasoned about, and every one of the three real causes was somewhere other than where the symptom was.
 
-**First: the frame was never the guest's to copy.** `.workbuddy/probe-fb-pixels` walks the card's own doors (`GETRESOURCES` -> `GETFB` -> `VIRTGPU_MAP` -> `mmap`) and counts what a framebuffer has in guest memory. Before niri, `count_fbs=0` (the kernel's scanout is not a framebuffer - the control); while niri was drawing into its committed 1280x800 framebuffer, that buffer's **4096000 bytes were all zero**. They were never written: Mesa's virgl winsys draws into the device's own copy of the resource (its texture) and its export path hands the guest a handle and *no readback* (`virgl_drm_winsys_resource_get_handle` - flink, KMS handle or PRIME fd, and nothing else). This kernel's presentation was `copy_to_scanout`: the framebuffer's **guest pages copied onto its own scanout resource**, which for every compositor on this card carried black. Linux never copies - `virtio_gpu_cmd_set_scanout` names the framebuffer's own `hw_res_handle` and `virtio_gpu_cmd_resource_flush` repaints it - so now `drivers/drm.rs`'s `client_scanout` answers "whose frame belongs on the screen", the render task presents it with `Gpu::scan_out_client` (SET_SCANOUT + RESOURCE_FLUSH of that resource, **no transfer**: the device already has the pixels), and `flush` gained the hand-back that points the scanout at `RESOURCE_FB` again when the kernel's own frame is the one going up (a compositor's exit leaves the console its screen instead of its last frame). The predicate is the resource's **origin**, not its target or format: `Resource::host_pixels`, true for a resource a client made through this card's 3D-ioctl family on a card that negotiated 3D (the driver behind that call is Mesa's virgl, which draws into the device's copy), false for a dumb buffer (a software rasteriser maps it and stores into the pages) and for an imported dma-buf. `copy_to_scanout` keeps its `fb_fits` check and answers "accepted" without copying for a device-held frame, so every caller that used its answer to accept a flip still does.
+**First: the frame was never the guest's to copy.** `probe-fb-pixels` walks the card's own doors (`GETRESOURCES` -> `GETFB` -> `VIRTGPU_MAP` -> `mmap`) and counts what a framebuffer has in guest memory. Before niri, `count_fbs=0` (the kernel's scanout is not a framebuffer - the control); while niri was drawing into its committed 1280x800 framebuffer, that buffer's **4096000 bytes were all zero**. They were never written: Mesa's virgl winsys draws into the device's own copy of the resource (its texture) and its export path hands the guest a handle and *no readback* (`virgl_drm_winsys_resource_get_handle` - flink, KMS handle or PRIME fd, and nothing else). This kernel's presentation was `copy_to_scanout`: the framebuffer's **guest pages copied onto its own scanout resource**, which for every compositor on this card carried black. Linux never copies - `virtio_gpu_cmd_set_scanout` names the framebuffer's own `hw_res_handle` and `virtio_gpu_cmd_resource_flush` repaints it - so now `drivers/drm.rs`'s `client_scanout` answers "whose frame belongs on the screen", the render task presents it with `Gpu::scan_out_client` (SET_SCANOUT + RESOURCE_FLUSH of that resource, **no transfer**: the device already has the pixels), and `flush` gained the hand-back that points the scanout at `RESOURCE_FB` again when the kernel's own frame is the one going up (a compositor's exit leaves the console its screen instead of its last frame). The predicate is the resource's **origin**, not its target or format: `Resource::host_pixels`, true for a resource a client made through this card's 3D-ioctl family on a card that negotiated 3D (the driver behind that call is Mesa's virgl, which draws into the device's copy), false for a dumb buffer (a software rasteriser maps it and stores into the pages) and for an imported dma-buf. `copy_to_scanout` keeps its `fb_fits` check and answers "accepted" without copying for a device-held frame, so every caller that used its answer to accept a flip still does.
 
 **Second: nothing was being drawn at all, and the create command was why.** kmscube - the smallest possible client, one resource and a cube - printed its EGL/GL banner and then, in among its frame counter:
 
@@ -3561,7 +3561,7 @@ What is therefore still open, and now stated as open: whether the 20 client `set
 
 The same subsection carries the two `mpos-dbg` lines the diagnostics added: the presentation refusal (`presenting scanout {resource} refused: {error}`) and the console paint gate (`console paint gate sink={sink} claimed={claimed} mux_painted={mux_painted}`), both of which are what told the two halves apart — on the probe boots the refusal count was 0 in every run and the gate line read `sink=true claimed=false mux_painted=true`, i.e. the compositor owned the card by `master_held()` but the text console could still paint, which is the divergence from Linux named in the commit `956319d`.
 
-**One thing this work paid for that is not about the picture: the console's own input.** Every measurement above was driven by typing one short line into the guest's serial console, and *two of those lines arrived as their first seven characters* - `sh /mnt/share/pin.sh` became `sh /mnt` twice, and the run then did nothing at all while the harness waited for a marker that could not come. What was measured on the way is the shape of it: the same line sent **in one write** arrives whole and runs, while the same line sent two characters at a time with a pause between (a pace *slower* than a person's) is truncated at the same place. A console that drops bytes for being typed slowly is a console bug rather than a probe bug, and it is not this section's: it belongs to the serial line's receive path (§7.1's console work) and is recorded here because this is where it was found, with both logs (`.workbuddy/pin-*-session.log`) as the measurement.
+**One thing this work paid for that is not about the picture: the console's own input.** Every measurement above was driven by typing one short line into the guest's serial console, and *two of those lines arrived as their first seven characters* - `sh /mnt/share/pin.sh` became `sh /mnt` twice, and the run then did nothing at all while the harness waited for a marker that could not come. What was measured on the way is the shape of it: the same line sent **in one write** arrives whole and runs, while the same line sent two characters at a time with a pause between (a pace *slower* than a person's) is truncated at the same place. A console that drops bytes for being typed slowly is a console bug rather than a probe bug, and it is not this section's: it belongs to the serial line's receive path (§7.1's console work) and is recorded here because this is where it was found, with both logs (`pin-*-session.log`) as the measurement.
 
 What is *not* measured here is still the picture itself: that is the window's, and it is the one step a headless run cannot take. What a headless run *can* say - and now does - is that the device holds a drawn frame for the client, that the scanout names that client's own resource, and that no batch is dropped on the way.
 
@@ -3580,7 +3580,7 @@ What is *not* measured here is still the picture itself: that is the window's, a
 
 The fix is that resolution, in both object-property doors (`obj_get_properties`, `obj_set_property`): `object_kind(st, id)` answers what an id *is* - the four fixed ids, plus the framebuffers whose ids are the caller's own to allocate - and an id nothing holds is still `EINVAL`, so the tag is a lookup and not a licence.
 
-Pins (`t-drm-props`), each held against the kernel that had the bug: every object read through both doors and compared (`the CRTC/connector/encoder/primary plane/cursor plane answers DRM_MODE_OBJECT_ANY, with its own kind's list`), the `type` **value** read the way Aquamarine reads it, and the two refusals that keep the tag honest - an id no object holds, and a plane's id under the connector's kind. On the kernel before the change **six of the eight were red** (`FAIL: the CRTC answers DRM_MODE_OBJECT_ANY, with its own kind's list`, and its four siblings plus the `type` value; serial log `.workbuddy/serial-prefix.log`), and the two refusals were green on both - which is the control: what was missing was a resolution, not a door.
+Pins (`t-drm-props`), each held against the kernel that had the bug: every object read through both doors and compared (`the CRTC/connector/encoder/primary plane/cursor plane answers DRM_MODE_OBJECT_ANY, with its own kind's list`), the `type` **value** read the way Aquamarine reads it, and the two refusals that keep the tag honest - an id no object holds, and a plane's id under the connector's kind. On the kernel before the change **six of the eight were red** (`FAIL: the CRTC answers DRM_MODE_OBJECT_ANY, with its own kind's list`, and its four siblings plus the `type` value; serial log `serial-prefix.log`), and the two refusals were green on both - which is the control: what was missing was a resolution, not a door.
 
 **Gap closed - a framebuffer holds its buffer, so a compositor may release the handle it bound.** Measured 2026-10-14 on the GL machine, with Hyprland past the plane-property gap above and its commits still refused. Its own console said only that something was refused, four times:
 
@@ -3600,7 +3600,7 @@ Why the handle was gone is a fact about the idiom, not about Hyprland: Mesa's GB
 
 The fix makes the two questions different ones. The handle is the client's **name**; the buffer is the object. `Dumb` grows `fb_refs` (one per framebuffer, taken in `insert_fb` and given back by `drop_fb_hold` - on `RMFB` and on the description closing, the two doors a framebuffer leaves by) and `handle_closed` (the name is gone, the buffer is not). Every request that takes a *handle* now asks `handle_names_buffer` and refuses a released name - `MAP`, `WAIT`, `RESOURCE_INFO`, both transfers, a submit's `bo_handles`, `PRIME_HANDLE_TO_FD` - which is Linux's answer for a handle its file no longer has, while the framebuffer keeps reading the buffer straight out of the table. The device's teardown (`CTX_DETACH` mirror, then `Unref`) moved with the buffer to its **last** holder, through `take_buffer`/`tell_buffer_gone`, because a resource the host is still scanning out must not be unref'd while the name goes - and the host cursor's own teardown is deliberately *not* taken down by the release: the binding belongs to the framebuffer, which is still there, and its own release is what takes it down.
 
-Pins (`t-drm`), each held against the kernel that had the bug - and the claims run **before** the magic handshake, which is itself a measurement (see below): a dumb buffer and a `RESOURCE_CREATE`d one are both bound, their handles released, and then the framebuffer is *driven* (`the framebuffer is still driven - the buffer outlived its name`, `and it still flips` and its completion, `the resource-backed framebuffer drives as well`); the name being gone is the other half (`GEM_CLOSE refuses the name it has already released`, `VIRTGPU_MAP refuses the released name`); and the hold is visible through the one request that can see it, because `RESOURCE_CREATE` lands on the **lowest free handle** (`and it does not take the name the framebuffer is holding`, and then, after `RMFB`, `and it lands on the name the framebuffer was holding`). On the kernel before the change **five of them were red** - every drive claim with `(got -22, want 0)`, and both slot claims (`got 3, want 2`) - while the controls stayed green on both: `GETFB still answers for it`, the released name refused twice, and no map for it (serial log `.workbuddy/serial-held-reverse.log`). With the fix: 170/170, kunit 30/30, exit 33.
+Pins (`t-drm`), each held against the kernel that had the bug - and the claims run **before** the magic handshake, which is itself a measurement (see below): a dumb buffer and a `RESOURCE_CREATE`d one are both bound, their handles released, and then the framebuffer is *driven* (`the framebuffer is still driven - the buffer outlived its name`, `and it still flips` and its completion, `the resource-backed framebuffer drives as well`); the name being gone is the other half (`GEM_CLOSE refuses the name it has already released`, `VIRTGPU_MAP refuses the released name`); and the hold is visible through the one request that can see it, because `RESOURCE_CREATE` lands on the **lowest free handle** (`and it does not take the name the framebuffer is holding`, and then, after `RMFB`, `and it lands on the name the framebuffer was holding`). On the kernel before the change **five of them were red** - every drive claim with `(got -22, want 0)`, and both slot claims (`got 3, want 2`) - while the controls stayed green on both: `GETFB still answers for it`, the released name refused twice, and no map for it (serial log `serial-held-reverse.log`). With the fix: 170/170, kunit 30/30, exit 33.
 
 **And one thing the new claims measured by landing in the wrong place, recorded rather than chased.** Written where they were first written - after the file's `SET_MASTER` - every *presentation* claim came back `EACCES`, while `GETFB`, `GEM_CLOSE`, `CREATE_DUMB` and the whole `VIRTGPU_*` family were served: the card had been **revoked**, and the branch is `master_ok`'s second one (`!vcmux::holds_screen(vc)` → `revoke()`), not a missing authorisation - `is_authorized` already accepts the master itself (`is_master(ofd) || AUTH_OFD.contains(ofd)`). In a headless sweep there is no virtual console on the screen, so a holder that takes the master with `SET_MASTER` locks *itself* out of presenting; on Linux the master is allowed by `drm_is_current_master` regardless. Nothing on the compositor path hits it (Hyprland's commits reached the framebuffer check, i.e. past this gate), and no claim in this file presented after `SET_MASTER` before now - so it is named here with the measurement and left alone rather than changed without one. The claims moved above the handshake, where an unbound card serves its holder, which is the state the rest of the file's KMS claims already relied on.
 
@@ -3620,7 +3620,7 @@ The lie was in `get_crtc` alone - it answered `advertised_mode_dims()` where eve
 
 **The pin is a boot self-test, and it is the only shape that can carry this claim.** No user program can reach the state: `desired` - the size the host is asking for - has exactly one writer, the display event, and no ioctl spells it. Nor can the gate's own boot reach it: the two sizes are read from `GET_DISPLAY_INFO` in the same call at boot (`VirtioGpuDev::install`), so they start equal, and they come apart only when a **host window** changes shape underneath a running machine - which the sweep and every probe in this file have no way to do, because a test boot is windowless (`-display none`) and no event is ever raised. So the kernel carries it: `src/drivers/drm/kunit.rs`, a suite whose case writes the asked-for size into the field the display event writes, calls the door, and asks which size came back. It needed one thing of the harness - a phase that says "the display card is open and its render task is running", because the card's owner is a *task* and the card is therefore up a step after `Phase::Vfs` rather than with the other devices - and `Phase::Display` is that step, fired in `flow.rs` where the card is spawned, whether or not a card was found (a machine with no card reaches the same step, and its case reports rather than passing silently, which is the shape the block suite already uses for a clock that cannot see a masked window).
 
-Held against the kernel that had the bug: the switch to `advertised_mode_dims()` in that one line makes the case report **`GETCRTC reported 1910x1135: the scanout is driving 1280x800 while the host is asking for 1910x1135`** and the boot's tally go from `30 passed, 0 failed` to `30 passed, 1 failed` - with all 170 user tests still green, so the red is this case and nothing else (serial log `.workbuddy/serial-crtc-reverse.log`). With the fix: 170/170, kunit 31/31, exit 33.
+Held against the kernel that had the bug: the switch to `advertised_mode_dims()` in that one line makes the case report **`GETCRTC reported 1910x1135: the scanout is driving 1280x800 while the host is asking for 1910x1135`** and the boot's tally go from `30 passed, 0 failed` to `30 passed, 1 failed` - with all 170 user tests still green, so the red is this case and nothing else (serial log `serial-crtc-reverse.log`). With the fix: 170/170, kunit 31/31, exit 33.
 
 **Left unmeasured, and named so the next round starts here: the vrend object errors in that same run.** After the refusals, the same console carried
 
@@ -3887,7 +3887,7 @@ renderer measures nothing about it.
 > `sway/ipc-server.c:196` accepts two clients (`fd 23`, `fd 27`) which disconnect at shutdown - the
 > log is 867 lines and ends with `Shutting down sway` when the probe's timeout ends it. So the
 > `Unable to bind IPC socket` line was a shape of that session, not of the IPC socket: the same
-> boot's own probe (`build/scratch/ipc/ipc.c`) binds an abstract `sway-ipc.<pid>.<uid>.sock` name,
+> boot's own probe (`ipc.c`) binds an abstract `sway-ipc.<pid>.<uid>.sock` name,
 > a filesystem path, and the blocking variant of each - `0` on all three, exactly as Linux 7.2.11
 > answers them.
 >
@@ -3898,7 +3898,7 @@ renderer measures nothing about it.
 
 > **Re-measured 2026-11-01 (item 178), after a private file mapping became fault-backed
 > (§10.15, item 177): the DRM backend starts.** The same probe shape, same image, same QEMU line
-> (`build/scratch/swayd/aa-sway2.start`, `XDG_RUNTIME_DIR=/run/xdg`, `WLR_BACKENDS=drm
+> (`aa-sway2.start`, `XDG_RUNTIME_DIR=/run/xdg`, `WLR_BACKENDS=drm
 > WLR_RENDERER=gles2`, 40 s timeout): the log is **960 lines** and the session gets all the way to a
 > live compositor - `Sway version 1.12` / `wlroots 0.20.1`, EGL opened on `/dev/dri/card0`, `ADDFB2
 > modifiers supported` (`backend/drm/drm.c:133`), a GBM buffer allocated `1280x800 XR24 modifier
@@ -3993,7 +3993,7 @@ sleep 4
 # both children are still `{sh}`, state S, /tmp/y1 and /tmp/y2 never appear
 ```
 
-The readings, one variable apart (`.workbuddy` scripts are the session's own
+The readings, one variable apart (the probe scripts are the session's own
 `/tmp`-style probes and were not kept; the runs are `build/run-diag{4,5,6,7}.log`):
 
 | shape | result |
@@ -5098,7 +5098,7 @@ section has been chasing).
 **`t-epoll-socket` is read, and the wake was never broken: the fixture asked an
 address the emulated wire cannot answer (measured).** The reading came from the
 gate log's own per-claim lines rather than any new instrument, once a run was
-allowed to keep its lane logs (`build/test-lane-5/serial.log`, the x86_64 arm at
+allowed to keep its lane logs (`serial.log`, the x86_64 arm at
 `f83c948`, repeated on a clean worktree to the same verdict - so it is
 reproducible, not a flake):
 
@@ -5234,7 +5234,7 @@ a *later* reader finds on that descriptor.
 
 Measured: **15/15 on the guest, 15/15 on the host**, `=== PASS t-fd-restore`. Read
 with the two host probes
-(`.workbuddy/probe_fd_restore.c`, `.workbuddy/probe_pipe_ino.c`): a `for f in *;
+(`probe_fd_restore.c`, `probe_pipe_ino.c`): a `for f in *;
 do read a b c <"$f"; done` loop on a current Linux restores fd 0 to the shell's own
 description after every iteration, and reads a different file each time - the
 kernel here does the same, so **neither the restore nor a file's readiness at
@@ -6572,7 +6572,7 @@ Both were rewritten in one shape, for both transports: the wait peeks the ring u
 
 and the abandoned token was popped **later**, by an unrelated transfer (`mpos: blk drain: token=0 submitter=0 drained=1`). So on this device the later-submitted read completed *first*: the used ring carried our token at the head while the earlier submission's entry had not arrived yet. That is **out-of-order completion**, and it makes "a foreign head in front of mine" unreachable by construction — the state the loop exists for is not the state this machine produces. The loop was reverted rather than landed: a rewrite whose counterfactual cannot be built has no pin, and an unproven change does not land here (AGENTS.md §3's rule 4). The two defects stay named above with their code lines, so the next reader starts from the reading rather than from the fix.
 
-**What did land: the gate's first concurrent reader of the disk.** R.9's reproduction is four children that each `exec` a binary off the ext4 root; the record says why the gate cannot see it ("the first machine's root is an initramfs... and no test forked concurrent readers"). `user/tests/src/bin/t-exec-concurrent.rs` is that reader: four children forked behind a pipe barrier, released together by one write, each `execve`ing `/bin/t-getpid` from the machine's own program directory, reaped inside a 5 s bound. A wedge answers the bound (the claims name the parked child) rather than the lane's budget. Both arms pass it at this commit — x86_64 `all 238 user tests passed` (`build/scratch/execc-gate2.log`), aarch64 `all 237` (`build/scratch/execc-gate-a2.log`), `mpos-kunit 34 passed` on both — so **R.9's reproduction does not reproduce at HEAD**: the four children draw their programs at once and finish.
+**What did land: the gate's first concurrent reader of the disk.** R.9's reproduction is four children that each `exec` a binary off the ext4 root; the record says why the gate cannot see it ("the first machine's root is an initramfs... and no test forked concurrent readers"). `user/tests/src/bin/t-exec-concurrent.rs` is that reader: four children forked behind a pipe barrier, released together by one write, each `execve`ing `/bin/t-getpid` from the machine's own program directory, reaped inside a 5 s bound. A wedge answers the bound (the claims name the parked child) rather than the lane's budget. Both arms pass it at this commit — x86_64 `all 238 user tests passed` (`execc-gate2.log`), aarch64 `all 237` (`execc-gate-a2.log`), `mpos-kunit 34 passed` on both — so **R.9's reproduction does not reproduce at HEAD**: the four children draw their programs at once and finish.
 
 Its counterfactual is honest to name: only the deadlock's return makes the program red, and no constructed failure exists today. It is a regression instrument, not a fix's pin — this note says so rather than implying a fix landed with it.
 
@@ -6584,9 +6584,9 @@ One correction for the record: the aarch64 arm was run **twice in one tree at on
 
 A stall with the two numbers one apart for a boot's worth of beats is a transfer the device accepted and nobody finished — the shape R.9 left open — and the pair tells that apart from "the submit never happened" without a hung boot to inspect.
 
-The pin is the movement itself, read across one ordinary read in the boot's drain suite (`blk-drain.a_transfer_is_counted_when_it_is_submitted_and_when_it_is_retired`): submits rises, retires rises, and retires never overtakes submits. Its gate line is `count: submits 3 -> 4, retires 3 -> 4` on both machines (PCI on the first, MMIO on the second), `mpos-kunit 35 passed` on both arms with the case in. The counterfactual is direct: with the PCI retirement's `note_count_retire()` removed the case answers `FAILED: the retires counter did not move across a device read` (`build/scratch/blkcnt-cf.log`, `34 passed, 1 failed`), so the claim is the counter's and not the read's.
+The pin is the movement itself, read across one ordinary read in the boot's drain suite (`blk-drain.a_transfer_is_counted_when_it_is_submitted_and_when_it_is_retired`): submits rises, retires rises, and retires never overtakes submits. Its gate line is `count: submits 3 -> 4, retires 3 -> 4` on both machines (PCI on the first, MMIO on the second), `mpos-kunit 35 passed` on both arms with the case in. The counterfactual is direct: with the PCI retirement's `note_count_retire()` removed the case answers `FAILED: the retires counter did not move across a device read` (`blkcnt-cf.log`, `34 passed, 1 failed`), so the claim is the counter's and not the read's.
 
-**Gate, this instrument.** x86_64 `X-EXIT=0` (`build/scratch/blkcnt-gate1.log`, `blk submits=76 retires=76` in a lane's heartbeat), aarch64 `A-EXIT=0` (`build/scratch/blkcnt-gate-a1.log`), `mpos-kunit 35 passed, 0 failed` on both, and the user suites unchanged (238 / 237 built).
+**Gate, this instrument.** x86_64 `X-EXIT=0` (`blkcnt-gate1.log`, `blk submits=76 retires=76` in a lane's heartbeat), aarch64 `A-EXIT=0` (`blkcnt-gate-a1.log`), `mpos-kunit 35 passed, 0 failed` on both, and the user suites unchanged (238 / 237 built).
 
 ### 7.9b A desktop boot: the pair and the mailbox agree, and the boot's own wait is `udev-settle` (2026-10-31)
 
@@ -6596,7 +6596,7 @@ Measured: **115 heartbeats across the three boots** (`HEARTBEAT_NS` = 5 s), and 
 
     mpos: heartbeat age=0ms fill-owner=slot 20/pid 20 alive=true exited=false run-owner=none fill-busy=true run-busy=false blk-busy=true blk-waiter=slot 20 blk submits=85929 retires=85928 -- live slots:
 
-— (also 24022/24021 and 25635/25634; `build/scratch/desk2-serial.log`, `desk3-serial.log`) and in each of those `blk-busy=true` with `blk-waiter` naming the same slot that holds the ext4 fill claim (`fill-owner=slot 20 … fill-busy=true`). So the two independent instruments agree: the mailbox reports a transfer in flight exactly when the counters report one submit not yet retired, the delta is one (the mailbox's one-at-a-time rule), and no transfer was submitted-and-never-retired in any of the 115 readings. The pair at the end of a boot: 13 576/13 576 (bare boot), 26 146/26 146 (session died early), **138 845/138 845 (session up)** — a niri session's startup (fonts, icons, shaders) is roughly ten times a bare boot's disk traffic.
+— (also 24022/24021 and 25635/25634; `desk2-serial.log`, `desk3-serial.log`) and in each of those `blk-busy=true` with `blk-waiter` naming the same slot that holds the ext4 fill claim (`fill-owner=slot 20 … fill-busy=true`). So the two independent instruments agree: the mailbox reports a transfer in flight exactly when the counters report one submit not yet retired, the delta is one (the mailbox's one-at-a-time rule), and no transfer was submitted-and-never-retired in any of the 115 readings. The pair at the end of a boot: 13 576/13 576 (bare boot), 26 146/26 146 (session died early), **138 845/138 845 (session up)** — a niri session's startup (fonts, icons, shaders) is roughly ten times a bare boot's disk traffic.
 
 Two findings recorded beside the numbers, both for later items:
 
@@ -6730,9 +6730,9 @@ The reference run against real Linux 7.2.11 answers the first two and skips the
 last two with the sweep's own note (this host has no `/sys/dev/char/226:0`, so
 its announcements cannot be named).
 
-**Gates**: x86_64 `pass=241 fail=0` (`build/scratch/seqnum-gate1.log`),
-aarch64 `A-EXIT=0` (`build/scratch/seqnum-gate-a1.log`, 47.47 s), both
-`mpos-kunit 35 passed`. Counterfactual (`build/scratch/seqnum-cf.log`, the node
+**Gates**: x86_64 `pass=241 fail=0` (`seqnum-gate1.log`),
+aarch64 `A-EXIT=0` (`seqnum-gate-a1.log`, 47.47 s), both
+`mpos-kunit 35 passed`. Counterfactual (`seqnum-cf.log`, the node
 not registered): `1 of 241`, exactly the four new claims red.
 
 #### 7.9d `poll`'s deadline is a wait, and the boot's settle is udevd's queue file — **DONE (2026-10-31)**
@@ -6755,7 +6755,7 @@ the uevent netlink socket answers its deadline) was written and run.
 
 **Measured**: on real Linux 7.2.11 (the reference run) all 13 `ok:`, `PASS`;
 on the guest all 13 `ok:`, `=== PASS t-poll-wait`; x86_64 gate `pass=242
-fail=0` (`build/scratch/pollwait-gate1.log`). So the deadline and the wake are
+fail=0` (`pollwait-gate1.log`). So the deadline and the wake are
 both honoured — `poll` is not what the boot waited in.
 
 **What it is**: this image's eudev tests emptiness by the **queue file**, not by
@@ -7076,7 +7076,7 @@ quiet (this table).
 §7.9j counted the announcements. §7.9i pinned delivery. Both are discharged, so the
 instrument went to the daemon's own side: a temporary print in
 `syscall::linux::dispatch` named every call whose answer was a refusal, for the pids
-`udevd` runs as (9-40), on one desktop-image boot (`build/scratch/udevdiag2.txt`,
+`udevd` runs as (9-40), on one desktop-image boot (`udevdiag2.txt`,
 443 lines; the instrument is removed). The decisive ones:
 
 | call | path | answer |
@@ -7154,7 +7154,7 @@ rotation is right, not a convenience).
 boot's `udevadm settle` still waits its 120 s default. That is the next measurement, on
 the refreshed image.
 
-**What the refreshed image did** (one 150 s boot, `build/scratch/sysdev-boot.txt`): the
+**What the refreshed image did** (one 150 s boot, `sysdev-boot.txt`): the
 workers wake now - `/sbin/udevd` pids 18 and 19 park **42** and **32** times, against
 `parks=1` in §7.9f's table - so the events the daemon had been handed are being
 processed. Its main loop still answers `clock_nanosleep` (parks 6 571), which the
@@ -7171,7 +7171,7 @@ when the queue is empty.
 ### §7.9m The partition's announcement was a level too shallow
 
 §7.9l's tree change made `vda`'s own home readable, and one boot later the refusal
-table had moved rather than gone (`build/scratch/diag3.txt`): `vda` was gone, but
+table had moved rather than gone (`diag3.txt`): `vda` was gone, but
 
 ```
 open(2) /sys/devices/virtio/block/vda1/uevent -> ENOENT   (twelve times)
@@ -7182,7 +7182,7 @@ stayed. The tree files a partition **inside** its disk (`.../vda/vda1`), Linux's
 but the announcement still appended the partition's name to the *disk's* path
 (`.../vda1`): the `uevent` attribute's stored `DEVPATH` was built from
 `entry.devpath` + the name, and a partition entry's `devpath` is its disk's. Measured
-after the change (`build/scratch/diag4.txt`): no `/sys/devices/.../vda*` refusal left,
+after the change (`diag4.txt`): no `/sys/devices/.../vda*` refusal left,
 only `/sys/module/compression`, `/sys/subsystem`, `/sys/class/net/lo|eth0` and two
 probe-shaped `pci` reads - `sources` this tree does not have, not paths it fumbles.
 
@@ -7208,9 +7208,9 @@ fail=0`, kunit 35 (its first run died on the documented EL0 dump - `ESR_EL1
 ### §7.9n The daemon's own view: one record, an empty queue file, and a syspath it cannot find
 
 The tree half is closed (§7.9l/m), so the next measurement is udevd's own account, taken
-from a probe that runs after the boot (`aa-queue.start`, `build/scratch/queue-boot.log`)
+from a probe that runs after the boot (`aa-queue.start`, `queue-boot.log`)
 and from an earlier one that asks the daemon to trigger (`aa-udevdbg2.start`,
-`build/scratch/udevdbg2-boot.log`):
+`udevdbg2-boot.log`):
 
 ```
 kernel seqnum at local.d time:        25
@@ -7253,7 +7253,7 @@ open(2) /sys/class/net/lo -> ENOENT     (pid 20, udevadm)
 open(2) /sys/class/net/eth0 -> ENOENT
 ```
 
-**Measured on Linux first** (host 7.2.11, `build/scratch/netmon3.txt` and
+**Measured on Linux first** (host 7.2.11, `netmon3.txt` and
 `netmon4.txt`; a dummy link created, renamed, brought up, given a new mtu and deleted
 while `udevadm monitor --kernel --property` ran):
 
@@ -7319,7 +7319,7 @@ open(2) /sys/module/compression -> ENOENT         (pid 9, udevd)
 open(2) /sys/devices/pci0000:00/uevent -> ENOENT  (pid 18)
 ```
 
-**Measured on this host first** (`build/scratch/sysprobe`, 7.2.11):
+**Measured on this host first** (`sysprobe`, 7.2.11):
 
 | path | answer on Linux |
 |---|---|
@@ -7369,7 +7369,7 @@ aarch64 arm spends longer than that on the matrix under TCG, so
 Two boots of the same image (the tree of §7.9o/§7.9p in both), differing only in
 whether QEMU was given `-device virtio-net-pci`:
 
-| | no NIC (`build/scratch/nc-boot.log`) | with a NIC (`build/scratch/nc2-boot.log`) |
+| | no NIC (`nc-boot.log`) | with a NIC (`nc2-boot.log`) |
 |---|---|---|
 | `/run/udev/data` at local.d time | **1** record (`b254:0`) | **5** (`b254:0/1/2`, `c226:0`, `c226:128`) |
 | an explicit `udevadm trigger --action=add` | lists 12 syspaths, still 1 record | lists 14 (the two links included), still 5 |
@@ -7390,7 +7390,7 @@ mechanism inside udevd is still unread.
 The bus was handed a socket whose `recvmsg(2)` worked and whose `read(2)` and
 `recv(2)` answered `EBADF`. Both facts are measured, on both sides of the seam.
 
-**Linux first** (`build/scratch/uevdoor/doors.c`, 7.2.11, root, publishing by
+**Linux first** (`doors.c`, 7.2.11, root, publishing by
 writing `add` to `/sys/devices/virtual/mem/null/uevent`):
 
 | door | empty queue | after an event |
@@ -7403,7 +7403,7 @@ writing `add` to `/sys/devices/virtual/mem/null/uevent`):
 So the family is one contract on every door, and the empty queue's answer is
 `EAGAIN`.
 
-**The same program inside the guest** (a NIC-less image, `build/scratch/nonic/`,
+**The same program inside the guest** (a NIC-less image, ``,
 `/root/doors.txt`), on a descriptor just bound:
 
 ```
@@ -7471,7 +7471,7 @@ is the shape this repository treats as the worst answer it can give. It was foun
 by asking a freshly bound socket the questions a socket-api shim asks.
 
 Measured first, on Linux 7.2.11, as root **and** unprivileged (the two tables
-agree; `build/scratch/opt/{wide,set,set2,tv,trunc,pc}.c`):
+agree; `wide.c/set.c/set2.c/tv.c/trunc.c/pc.c`):
 
 | the question | Linux's answer |
 |---|---|
@@ -7526,7 +7526,7 @@ green. Gates: x86_64 `pass=246`, aarch64 `pass=245`, `mpos-kunit 35`, host lib
 `SO_RCVTIMEO` was one of the options §7.9s taught the socket to *answer*: it
 stored a value, read it back, and steered nothing. A blocking receive on an
 empty queue therefore waited forever however small the timeout was, which is
-not Linux: measured on the host (`build/scratch/rt/rt`, Linux 7.2.11, HZ=100)
+not Linux: measured on the host (`rt`, Linux 7.2.11, HZ=100)
 a socket given 200 ms answers **`EAGAIN` at 202-208 ms** on `recv(2)`,
 `recvmsg(2)` and `read(2)` alike, and an event announced at 150 ms inside that
 window is returned instead (156 bytes). `MSG_DONTWAIT` answers at once whatever
@@ -7538,13 +7538,13 @@ had to honour:
 - **The value is 16 bytes, not 8.** `struct timeval` on this host is two 64-bit
   fields, so `get` answers `optlen = min(cap, 16)` at every cap from 0 to 20 and
   `set` refuses every length 0..15 with `EINVAL` while accepting 16 and longer
-  (`build/scratch/rt/tv2`). Cap 0 copies nothing and reports 0.
+  (`tv2`). Cap 0 copies nothing and reports 0.
 - **`tv_usec` is range-checked and the value is quantised to the tick.**
   Outside `0..=999_999` the answer is `EDOM` (`{0,1000000}`, `{0,-1}`, `{-5,-5}`
   all refused); inside it, the microseconds are **rounded up to the next whole
   millisecond with a carry into the seconds** — `{0,1}` reads back
   `{0,1000}`, `{0,4999}` → `{0,5000}`, `{0,5001}` → `{0,6000}`, `{0,999999}` →
-  `{1,0}`, `{2,500000}` unchanged (`build/scratch/rt/tv4`). A negative pair alone
+  `{1,0}`, `{2,500000}` unchanged (`tv4`). A negative pair alone
   (`{-1,0}`) stores `{0,0}`.
 
 Served: `crates/err`'s missing `EDOM = -33`; `uevent::normalise_timeval` (the
@@ -7612,7 +7612,7 @@ unreachable there. Reverting the fix leaves `t-uevent-multi` **green**, and that
 green is the measurement of exactly this blind spot: the lane cannot see the
 class. The distinguishing evidence is therefore the NIC-less boot table above,
 reproduced on `fac5a41` and on the fixed kernel with the same image and the same
-probe (`build/scratch/noudev/`, `build/scratch/qmove/`). `t-uevent-multi`
+probe (``, ``). `t-uevent-multi`
 remains the pin that the wake *works*, and it would go red if the new door were
 wired wrong — the lane's absence is a limitation of the instrument, recorded
 here rather than hidden behind a green run.
@@ -7633,7 +7633,7 @@ a wire whose other recurring entries were `mpos: ioctl` (8) and `mpos: syscall`
 
 | boot, same 12 s idle `/init` | instrument lines |
 |---|---|
-| `--features heartbeat` (`build/probe/oneshot/serial-heartbeat.log`) | **20** (two beats, ten lines each) |
+| `--features heartbeat` (`serial-heartbeat.log`) | **20** (two beats, ten lines each) |
 | the same kernel built without it (`.../serial-quiet3.log`) | **0** |
 
 Both boots are 93 and 73 serial lines, so the difference is exactly the
@@ -7651,7 +7651,7 @@ feature, off in every ordinary build, beside `selftest` and argued the same way
 carries an instrument is the build's to say).
 
 `heartbeat()` now opens with `if !cfg!(feature = "heartbeat") { return; }` -
-measured with rustc (`build/scratch/cfgstr.rs`) that the optimiser drops the
+measured with rustc (`cfgstr.rs`) that the optimiser drops the
 format string from both a debug and an `-O` binary in this shape, which is what
 makes a byte scan of the artifact a fair reading. The two real artifacts of both
 machines carry none of it:
@@ -7660,7 +7660,7 @@ machines carry none of it:
 |---|---|
 | `target/x86_64-unknown-none/release/mpos` | 0 |
 | `target/aarch64-unknown-none/release/mpos` | 0 |
-| the same kernel with `--features heartbeat` (`build/scratch/mpos-heartbeat.elf`) | 1 (the positive control) |
+| the same kernel with `--features heartbeat` (`mpos-heartbeat.elf`) | 1 (the positive control) |
 
 **The gate now says so, per arm** (`xtask/src/gates.rs`'s
 `hang_instrument_offset`, called from `selftest.rs`'s `check_hang_instrument`
@@ -7731,7 +7731,7 @@ if (ret != 0) { wlr_log_errno(WLR_ERROR, "Failed to close FB"); }
 
 This card answers `-25` for `0xD0` (the request is not in the dispatch `match`), and `strerror(25)`
 is "Not a tty" - the two `[backend/drm/fb.c:223] Failed to close FB: Not a tty` lines at
-`00:00:38.80` in `build/scratch/swayd/sway.log`. `<drm.h>`'s own documentation of the request is
+`00:00:38.80` in `sway.log`. `<drm.h>`'s own documentation of the request is
 what makes it worth serving rather than tolerating: `CLOSEFB` closes the framebuffer *without*
 disabling planes and keeps it alive while a plane still names it, which is precisely what a
 flicker-free transition needs. Work list item 179 carries the next measurement (Linux's answers for
@@ -7744,7 +7744,7 @@ attribution fix land in the same round rather than a second boot.
 ### 7.4e Master is not the variable: card-node EGL stays uninitialized — **MEASUREMENT**
 
 §7.4d left two shapes: `drmSetMaster` before `eglInitialize` on the card node, and the card-node
-path with `prime_handle_to_fd` instrumented. The first was measured (`build/scratch/swayd/`, source
+path with `prime_handle_to_fd` instrumented. The first was measured (``, source
 `eglprobe2.c`, one boot, `-I/usr/include/libdrm` because Alpine's `libdrm-dev` keeps `drm.h` in a
 subdirectory):
 
@@ -7776,7 +7776,7 @@ back with the value it already had, and this kernel refused it.
 
 Linux's answer was measured before anything was changed, because "the value did not change" is the
 kind of rule a reader invents. Host kernel 7.2.11 + `vkms`, booted as root holding master
-(`build/scratch/imm/probe.c` - a static `/init` that mounts devtmpfs, `finit_module`s a decompressed
+(`probe.c` - a static `/init` that mounts devtmpfs, `finit_module`s a decompressed
 `vkms.ko`, then drives the card):
 
 | request | Linux | this kernel, before |
@@ -7802,7 +7802,7 @@ that is indistinguishable from the immutable refusal the probe was asking about.
 catches it is an empty atomic commit, which must answer 0.
 
 Which is how the *next* defect was found, by writing the pin rather than by reading: **this card refused
-an empty commit.** Measured on the same vkms boot (`build/scratch/imm/probe4..6.c`; `errno` captured
+an empty commit.** Measured on the same vkms boot (`probe4..6.c`; `errno` captured
 inside the call, not through `printf`'s argument order):
 
 | shape | Linux | this kernel, before | now |
@@ -7839,7 +7839,7 @@ re-run green both times.
 ### 7.4d The export doors answer; EGL on the card node does not initialize — **MEASUREMENT**
 
 §7.4c named the next instrument: a guest probe that exports a GBM buffer through both spellings.
-It was built from the image §7.4a used (`build/scratch/swayd/`, source `gbm.c` and `eglprobe.c`;
+It was built from the image §7.4a used (``, source `gbm.c` and `eglprobe.c`;
 `apk add gcc musl-dev mesa-dev` inside the guest), and it answers more than the question:
 
 | probe | result |
@@ -7864,7 +7864,7 @@ card0 (sway holds master, this probe did not), and run the card-node EGL path ag
 
 §7.4a localized the failure to `wlr_buffer_get_dmabuf` and cleared the kernel's prime door. The
 question left was *which* buffer fails to answer. One boot answered it by varying what wlroots'
-DRM backend is allowed to use (`build/scratch/swayd/aa-sway4.start`, image `sway4.img`, both runs
+DRM backend is allowed to use (`aa-sway4.start`, image `sway4.img`, both runs
 `WLR_BACKENDS=drm WLR_RENDERER=gles2`, 20 s each, logs `/root/sw-nomod.log`, `/root/sw-noat.log`):
 
 | variant | `Failed to get DMA-BUF from buffer` | `Failed to import buffer for scan-out` |
@@ -7897,7 +7897,7 @@ answered `sequence_refused()`'s `-25`, which `strerror` prints as "Not a tty" �
 falls back to `drmModeRmFB` when the call answers `EINVAL`, so a compositor here could not release a
 framebuffer it closed.
 
-Linux's answers (7.2.11, the host's own `/dev/dri/card1`; `build/scratch/cfb/{cfb,q,unk,pad}.c`):
+Linux's answers (7.2.11, the host's own `/dev/dri/card1`; `cfb.c/q.c/unk.c/pad.c`):
 the first close `0`; a second close `ENOENT`; a close from a second descriptor `ENOENT`; `GETFB`,
 `GETFB2` and `RMFB` of the closed id `ENOENT`; `CLOSEFB`/`GETFB`/`GETFB2`/`RMFB` of an id nobody
 made `ENOENT`; a nonzero `pad` `EINVAL` with the framebuffer untouched. The "still used by a plane"
@@ -7972,7 +7972,7 @@ compositor's own shutdown path, which is a separate round.
 `§7.4g` ended on an open line: weston logged `caught signal 15` and stayed alive. `§6.76`'s pin
 (`t-signal-park`) then removed the cheapest explanation — a caught signal **does** end a parked
 `epoll_wait(-1)` and a parked pipe `read(2)` with `-1`/`EINTR` on this machine — so the next question
-was when the kill lands. Measured twice on the same image (`build/scratch/wsig2/`, boot line
+was when the kill lands. Measured twice on the same image (``, boot line
 `-device virtio-gpu-gl-pci -vga none -display egl-headless,gl=on`), with the script polling weston's
 own log for `Output 'Virtual-1' enabled` before killing it:
 
@@ -8035,10 +8035,10 @@ Logged in the work list as item 193; the ROADMAP's display row points here.
 
 ### §7.4h, second half: the group is not what stalls, and the wait's loop body never runs
 
-Two follow-ups measured on the same image (`build/scratch/wsig2/`, `build/scratch/exfg/`), both
+Two follow-ups measured on the same image (``, ``), both
 narrowing §7.4h's two candidates:
 
-1. **A group does die with a thread mid-block-transfer.** `build/scratch/exfg/p.c` forks a child whose
+1. **A group does die with a thread mid-block-transfer.** `p.c` forks a child whose
    thread `pread`s a 189 MiB file in a tight loop while the main thread calls `_exit(0)` 150 ms later;
    the parent reaps with `WNOHANG` in a 5 s bound. Twice, on two different files:
 
@@ -8207,9 +8207,9 @@ pinned by `t-kill-ends-group`'s self-kill fixture.
 process-directed signal is not a message to one task: Linux hands it to a thread that may take it, so a
 leader whose mask blocks `SIGTERM` does not keep the copy while the only thread that would take it
 sleeps on a futex. Measured on Linux 7.2.11 with a leader that blocks before forking its worker and a
-worker that unblocks and parks (`build/scratch/futexsig/p2.c`): `handler ran=1 (on tid 9)`, and
+worker that unblocks and parks (`p2.c`): `handler ran=1 (on tid 9)`, and
 `worker futex returned ret=-1 errno=4 (Interrupted system call)`. Measured here before the fix
-(`build/scratch/futexsig/t-futexsig.c`): `handler ran=0 on tid=0 (main is 5)`, `park is STILL there
+(`t-futexsig.c`): `handler ran=0 on tid=0 (main is 5)`, `park is STILL there
 after 3 s`, with the park dump showing both threads at `syscall 202`. So a `SIGTERM` to weston's group
 did reach a futex door's *neighbourhood* and not the door itself: the copy was on the wrong thread.
 `sched::process_signal_target` now picks the member Linux would pick, pinned by `t-signal-park`'s third

@@ -8,7 +8,7 @@
 //! that thread led the group, whose number is the group's own and outlives it.
 //!
 //! Measured on a current host before these claims were written
-//! (`build/scratch/zombiekill/p{,2,3,4,6}.c`, Linux 7.2.11):
+//! (the p.c/p2.c/p3.c/p4.c/p6.c probes, Linux 7.2.11):
 //!
 //! ```text
 //! kill(<leaderless group>)   = 0, and SIGKILL reaps it

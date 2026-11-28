@@ -18,7 +18,7 @@
 //!
 //! # What this kernel serves, and what it refuses by name
 //!
-//! Measured on Linux 7.2.11 as real root (`build/scratch/uffd/probe.c`,
+//! Measured on Linux 7.2.11 as real root (the probe.c probe,
 //! `probe3.c`; the call is `EPERM` for an unprivileged user, so there is no
 //! cheaper source), the record is `docs/notes/06-process-management.md` §6.33.
 //! Served: `UFFDIO_API`, `UFFDIO_REGISTER` in `MODE_MISSING`,

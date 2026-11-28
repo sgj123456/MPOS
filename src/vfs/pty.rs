@@ -165,7 +165,7 @@ impl Pty {
         // The master's read side moved: this is the one direction a pty counts
         // exactly like a pipe, because it *is* a pipe - bytes landed in the
         // queue a reader takes from. One bump per push, not per byte: measured,
-        // two bytes in one `write` are one arrival (`build/scratch/pty/y.c`,
+        // two bytes in one `write` are one arrival (the y.c probe,
         // `slave write 'x' -> mIN=1` and `slave write 'y' -> mIN=1`).
         if !bytes.is_empty() {
             self.slave
@@ -332,7 +332,7 @@ impl Pty {
 
     /// The bytes `FIONREAD` reports on a pty **master**: what the slave has
     /// printed and this end has not read - the `to_master` queue. Measured on
-    /// the host (`.workbuddy/probe_ttyinq.c`, Linux 7.2.9): three bytes written
+    /// the host (`docs/notes/probes/probe_ttyinq.c`, Linux 7.2.9): three bytes written
     /// to the slave answer 3 on the master.
     pub fn master_buffered(&self) -> usize {
         critical_section::with(|cs| self.state.borrow(cs).borrow().to_master.len())
@@ -351,7 +351,7 @@ impl Pty {
         // The **slave's** write side, not the master's: the master reading is
         // the peer taking what the slave printed, and on a pty that is an
         // arrival for the writer - measured, `master read all -> sOUT=1`
-        // (`build/scratch/pty/y.c`), the rule a pipe deliberately does *not*
+        // (the y.c probe), the rule a pipe deliberately does *not*
         // follow (`p.c`: `[pipe] write (still writable) -> n=0`).
         if taken.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
             self.slave
@@ -405,7 +405,7 @@ impl Pty {
     fn write_slave(&self, bytes: &[u8]) {
         // The master's own write is its write side's arrival, whether or not it
         // was already writable - measured, `master write 'a' -> mOUT=1` on a
-        // queue that had room all along (`build/scratch/pty/y.c`), where the
+        // queue that had room all along (the y.c probe), where the
         // same shape on a pipe answers `n=0` (`p.c`). Bumped before the bytes
         // are fed, so the count and the arrival are one event.
         if !bytes.is_empty() {
@@ -492,7 +492,7 @@ pub(crate) struct DevPtsOptions {
 
 impl DevPtsOptions {
     /// Measured on Linux 7.2.11 with no options
-    /// (`build/scratch/devpts-probe/probe.py`): a slave is born `0600`, owned
+    /// (the probe.py probe): a slave is born `0600`, owned
     /// by the minting euid, group 0. The `0620 root:tty` an init script's
     /// `/etc/fstab` names is the *mount's* `mode=`/`gid=`, not the default.
     pub(crate) const DEFAULT: DevPtsOptions = DevPtsOptions {
@@ -517,7 +517,7 @@ pub(crate) fn devpts_options() -> DevPtsOptions {
 
 /// The uid a pair is born with when its devpts mount named none: the id the
 /// minting process creates files as, which is what Linux measured
-/// (`build/scratch/devpts-probe/probe3.py`: a uid-1 creator's slave is
+/// (the probe3.py probe: a uid-1 creator's slave is
 /// `uid=1`, and its own gid is ignored because the mount's `gid=` wins). This
 /// is the filesystem uid the VFS already judges the process's writes by - the
 /// same id every other node it creates is stamped with - rather than a second
@@ -572,7 +572,7 @@ pub fn allocate_dynamic() -> VfsResult<Arc<Pty>> {
     // The numbers every pair minted from here is born with: the devpts mount
     // published them (`mode=`, `uid=`, `gid=`), and the owner is the minting
     // process's euid when the mount named none. Both are measured, not
-    // invented (`build/scratch/devpts-probe/probe{3,4}.py`, Linux 7.2.11).
+    // invented (the probe3.py/probe4.py probes, Linux 7.2.11).
     let options = devpts_options();
     let uid = options.uid.unwrap_or_else(minting_uid);
     // A plain increment, retried on collision: two opens in a row on one CPU
@@ -762,7 +762,7 @@ impl Inode for PtyMaster {
     }
 
     /// `FIONREAD` on a pty master reports what the slave has printed and this
-    /// end has not read - measured on the host (`.workbuddy/probe_ttyinq.c`:
+    /// end has not read - measured on the host (`docs/notes/probes/probe_ttyinq.c`:
     /// three bytes written to the slave answer 3 here). Not the slave's input
     /// queue, which is what the master's `as_tty` face would otherwise lend it.
     fn fionread(&self) -> Option<VfsResult<usize>> {
@@ -806,7 +806,7 @@ impl Inode for PtyMaster {
     ///   fills, and the queue is `TO_MASTER_MAX` bytes deep, so a
     ///   full-to-not-full test would report almost nothing. Measured: `master
     ///   write 'a' -> mOUT=1`, `slave read all -> mOUT=1`, `slave write 'x' ->
-    ///   mOUT=0` (`build/scratch/pty/y.c`).
+    ///   mOUT=0` (the y.c probe).
     fn poll_arrivals(&self) -> Option<Arrivals> {
         let shared = self.pty.slave().arrivals();
         Some(Arrivals {

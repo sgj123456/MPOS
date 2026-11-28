@@ -8,7 +8,7 @@
 //! "yes, running" forever.
 //!
 //! Measured at the raw-syscall level on a host Linux before this kernel was
-//! touched (`build/scratch/rrslice/{a,b,c,d,e,f,g,h}.c`, 7.2.14):
+//! touched (the a.c/b.c/c.c/d.c/e.c/f.c/g.c/h.c probes, 7.2.14):
 //!
 //! * `d.c` is the decisive one, and it varies only the *state* of the target:
 //!   a child blocked in `read()` answers `tv_nsec = 0`, the parent (running)
@@ -203,7 +203,7 @@ fn main() {
 
     // The blocked child is a **machine** claim, not a host one, and §6.132 is
     // the measurement that says why. The host's answer here is not stable
-    // enough to pin: `build/scratch/rrstate/r.c` read `S` both before *and
+    // enough to pin: the r.c probe read `S` both before *and
     // after* the call and still got the 2 ms slice in 689 to 5586 of 30000
     // samples, and whole 200-sample runs here landed anywhere from 0 to 200
     // zeros depending on what else was running. Two reads of one moving record
@@ -211,8 +211,7 @@ fn main() {
     //
     // This kernel's answer *is* stable, and structurally so: it asks
     // `task_state` once, inside the same table lock that decides the answer, so
-    // there is no window between the letter and the number. `build/scratch/
-    // rrstate/m.c` read 1500 of 1500 zeros on the machine. So the claim is
+    // there is no window between the letter and the number. the m.c probe read 1500 of 1500 zeros on the machine. So the claim is
     // held where it means something — and the paired runnable line below is
     // the control that keeps a kernel answering one constant to everything
     // from passing it.
@@ -362,7 +361,7 @@ fn main() {
     // Let it die without collecting it: the slot stays, the task does not run.
     unsafe { libc::usleep(150_000) };
 
-    // Another machine claim, for the same reason: `build/scratch/rrstate/z.c`
+    // Another machine claim, for the same reason: the z.c probe
     // sampled a zombie 200 times per round on the reference host and read
     // anywhere from 0 to 200 zeros across rounds of the same program. The
     // host's zombie is on a runqueue transiently as it is reaped; this

@@ -2,7 +2,7 @@
 //! calls park in, and answer `EAGAIN` when they run out.
 //!
 //! Pinned here, against Linux 7.2.11 measured on the host
-//! (`build/scratch/rcvt/`, `docs/notes/` §4.7):
+//! (the  probe, `docs/notes/` §4.7):
 //!
 //! * `SO_RCVTIMEO` bounds **every** blocking receive door: `recv`, `read`,
 //!   `recvfrom` and `recvmsg` all answer `EAGAIN` at the option's expiry

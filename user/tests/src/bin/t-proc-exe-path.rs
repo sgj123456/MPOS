@@ -4,10 +4,10 @@
 //! a program that locates its resources with `dirname(readlink("/proc/self/exe"))`
 //! looks in the wrong directory when the link is a *relative* name.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/rex.c`, invoked as `./rexprobe` from
+//! Measured on Linux 7.3.4 (the rex.c probe, invoked as `./rexprobe` from
 //! `/tmp`): `readlink(/proc/self/exe)` answers `/tmp/rexprobe` - **absolute** -
 //! and the same path when invoked absolutely. Measured in this kernel before the
-//! fix (`build/probe/rel/serial.log`): exec'd as `./probe-exepath` from `/bin`,
+//! fix (the serial.log probe): exec'd as `./probe-exepath` from `/bin`,
 //! `/proc/self/exe` answered `./probe-exepath`.
 //!
 //! **`argv[0]` is not the same question** and stays as the caller wrote it.
@@ -129,7 +129,7 @@ fn main() {
     // downstream reads it: `comm`, and a resource loader's
     // `dirname(readlink("/proc/self/exe"))`.
     //
-    // Measured on Linux 7.3.4 (`build/scratch/selfexec/t.c`): the re-exec'd
+    // Measured on Linux 7.3.4 (the t.c probe): the re-exec'd
     // child reads its own absolute path back and its `comm` is the file's name.
     // Measured here before the fix (`probe-selfexec`): the child read
     // `/proc/self/exe` back **as its own path** - a self-reference that never

@@ -164,7 +164,7 @@ pub(crate) fn write_user_of_at(root: usize, virt: usize, bytes: &[u8], populate:
 /// answered, and that is the whole of `FOLL_FORCE`'s meaning. A `PROT_NONE`
 /// page is the case that shows the difference: it has a present frame and no
 /// `USER` bit, and Linux serves both a read and a write of it through
-/// `/proc/<pid>/mem` (measured, `build/scratch/pmem/n.c`). [`resolve_page_of`]
+/// `/proc/<pid>/mem` (measured, the n.c probe). [`resolve_page_of`]
 /// asks for `USER` - right for the copies that claim to *be* the process's own
 /// access, `process_vm_readv` and a tracer's `PTRACE_PEEKDATA` - and so answers
 /// `None` there.
@@ -299,7 +299,7 @@ pub fn exit(code: isize) -> ! {
         // about the process only then - a thread that is not last leaves no
         // corpse, no record and no signal, and a leader that is not last is the
         // process's zombie, unreapable until the group ends. Measured whole on
-        // a current host (`.workbuddy/probe_exit_group_thread.c`): a worker's
+        // a current host (`docs/notes/probes/probe_exit_group_thread.c`): a worker's
         // `exit_group(7)` makes the parent reap the *leader* with `7` (A), the
         // control's leader does the same (B), a leader that leaves on
         // `pthread_exit` first is reaped only when the group dies and with the
@@ -335,7 +335,7 @@ pub fn exit(code: isize) -> ! {
         // fact about the *dying* process's own `dumpable` flag, which
         // `release_exited` below takes away: Linux's `WCOREDUMP`/`CLD_DUMPED`
         // is the signal's default action (`crate::abi::signal_dumps_core`)
-        // **and** that flag - `.workbuddy/probe_wcore_dumpable.c` measures the
+        // **and** that flag - `docs/notes/probes/probe_wcore_dumpable.c` measures the
         // second half, a `SIGSEGV` death being `CLD_DUMPED` at dumpable 1 or 2
         // and `CLD_KILLED` at `PR_SET_DUMPABLE 0`. Derived once and carried on
         // both records, so a `wait4` reader and a `waitid` reader cannot
@@ -357,12 +357,12 @@ pub fn exit(code: isize) -> ! {
         // Its `ru_maxrss` folds the same way and for the same reason: a
         // `wait4`/`waitid` `struct rusage` carries the child's peak, which is
         // the group's own high water MAX the peaks of the children it reaped
-        // (Linux's `RUSAGE_BOTH`, `build/scratch/maxrss/r.c`/`u.c`). The `mm`
+        // (Linux's `RUSAGE_BOTH`, the r.c probe/`u.c`). The `mm`
         // is still the live group's here; read once and carry it.
         let maxrss = t.task(id).mm.maxrss_both();
         // Its `ru_minflt` folds exactly like the CPU and the peak: own plus its
         // reaped children's, read here while the `mm` is still the group's
-        // (`build/scratch/statflags/l.c` measured one book behind both
+        // (the l.c probe measured one book behind both
         // `/proc`'s `cminflt` and `RUSAGE_CHILDREN`).
         let minflt = t.task(id).mm.minor_faults_both();
 
@@ -434,10 +434,10 @@ pub fn exit(code: isize) -> ! {
         // a question:
         //
         // * a task one namespace down died with its ancestor's init
-        //   (`.workbuddy/probe_pid1_nested.c`), so this is `covers`;
+        //   (`docs/notes/probes/probe_pid1_nested.c`), so this is `covers`;
         // * the task that *unshared* the namespace - whose own children would go
         //   into it, but which is itself outside - **survived**
-        //   (`.workbuddy/probe_pid1_zap.c`), so this is deliberately *not*
+        //   (`docs/notes/probes/probe_pid1_zap.c`), so this is deliberately *not*
         //   extended to `pid_ns_children`. Adding that clause would kill the
         //   shell of an `unshare -fp`, which Linux does not.
         //
@@ -455,7 +455,7 @@ pub fn exit(code: isize) -> ! {
             // And the namespace is **sealed** as it is emptied: its init is gone
             // and Linux lets nothing be created in it again (a `fork` by a task
             // whose children go there is `ENOMEM`, measured -
-            // `.workbuddy/probe_fork_after_init.c`). Sealing here rather than at
+            // the probe_fork_after_init.c probe). Sealing here rather than at
             // the init's *reap* is what keeps a window from existing at all: the
             // same moment that ends the tasks is the one that closes the door.
             ns.seal();
@@ -500,9 +500,9 @@ pub fn exit(code: isize) -> ! {
         // would announce every worker's exit as a child's; Linux gates the
         // announcement on `group_dead` (measured: a `fork` child's death
         // queues `SIGCHLD`, a thread's queues nothing -
-        // `.workbuddy/probe_children_owner.c`), and the process's own death is
+        // `docs/notes/probes/probe_children_owner.c`), and the process's own death is
         // announced with the leader's pid even when a worker was the last to
-        // leave (`.workbuddy/probe_exit_group_thread.c` A and C).
+        // leave (`docs/notes/probes/probe_exit_group_thread.c` A and C).
         let parent = if group_dead {
             t.task(tgid).parent
         } else {
@@ -522,7 +522,7 @@ pub fn exit(code: isize) -> ! {
             // `SIGCHLD` and a `clone(SIGTERM)` death announced the wrong
             // signal. [`notify_parent_of_death`] now asks the parent's own
             // disposition and mask; its doc carries the rule and the
-            // measurement (`.workbuddy/probe_exitsig.c`). The **wake** above is
+            // measurement (`docs/notes/probes/probe_exitsig.c`). The **wake** above is
             // unconditional and stays so: a parent parked in `wait4(__WCLONE)`
             // for a `clone(0)` child - which no signal will ever reach - is
             // woken by nothing else.
@@ -556,7 +556,7 @@ pub fn exit(code: isize) -> ! {
             // `Arc` outlives `release_exited` above - only its frames are freed
             // - and a task with `exited` set is never scheduled again, so no
             // further tick is charged and the number read here is final.
-            // Measured with `.workbuddy/probe_sigchld_cputime.c` (Linux 7.2.9):
+            // Measured with `docs/notes/probes/probe_sigchld_cputime.c` (Linux 7.2.9):
             // ~100 ms of CPU is `si_utime` 9, a child that only exits is
             // `0`/`0`, and the same pair comes back through a handler frame and
             // a `signalfd` read.
@@ -568,7 +568,7 @@ pub fn exit(code: isize) -> ! {
             // announces nothing, and the process's byte is the one it was
             // forked with. Measured with a `clone(SIGUSR1)` group whose worker
             // ends it - the parent holds a SIGUSR1, not a SIGCHLD
-            // (`.workbuddy/probe_exit_group_thread.c`, D).
+            // (`docs/notes/probes/probe_exit_group_thread.c`, D).
             let sig = t.task(tgid).exit_signal;
             notify_parent_of_death(
                 t.task_mut(parent),
@@ -591,10 +591,10 @@ pub fn exit(code: isize) -> ! {
         // nor wait for anyone. Linux's `forget_original_parent` hands them to
         // an **alive task of the dying task's group** when one is left, and to
         // init otherwise; both halves are measured on a current host.
-        // `.workbuddy/probe_children_owner.c` has a thread exit with its child
+        // `docs/notes/probes/probe_children_owner.c` has a thread exit with its child
         // still running: the child moved onto the leader's `children` list and
         // its three parent doors went on naming the group.
-        // `.workbuddy/probe_leader_exit.c` is the mirror - a leader leaves on
+        // `docs/notes/probes/probe_leader_exit.c` is the mirror - a leader leaves on
         // `pthread_exit` while its worker still runs, and the child moves onto
         // the *worker's* list, its `PPid` still reading the group because that
         // is the worker's `tgid`. Init is the last resort, and init itself is
@@ -786,7 +786,7 @@ pub fn exit_code(id: TaskId) -> Option<isize> {
 /// `code`/`dumped` pair the death path recorded (`crate::abi::wait_status`).
 /// `None` means no death has been recorded for this id since its slot was last
 /// reused, which is a live task and a leader whose group has not died yet -
-/// both read `0` in the file, as Linux does (`build/scratch/statmore/r.c`).
+/// both read `0` in the file, as Linux does (the r.c probe).
 ///
 /// This is deliberately a read, not a consume: a zombie's status must stay
 /// available while a parent has not collected it, and `wait` is what removes
@@ -1058,7 +1058,7 @@ pub struct CloneRequest {
     /// same reason [`Self::net_ns`] is: making one means naming the identity
     /// layer, and `sched` decides nothing about what a flag word means.
     ///
-    /// Measured on a current host (`.workbuddy/probe_clone_ipc.c`, as root
+    /// Measured on a current host (`docs/notes/probes/probe_clone_ipc.c`, as root
     /// inside a user namespace): the **child** moves into the fresh namespace
     /// and the parent keeps its own - the parent's key still resolves to the
     /// parent's queue while the child finds the key absent and numbers its first
@@ -1075,7 +1075,7 @@ pub struct CloneRequest {
     /// window in which the child reads the parent's group.
     ///
     /// Measured on a current host before it was built
-    /// (`.workbuddy/probe_clone3_cgroup*.c`, Linux 7.2.11): the child and its
+    /// (the probe_clone3_cgroup*.c probe, Linux 7.2.11): the child and its
     /// own fork both read the target group in `/proc/<pid>/cgroup`, the
     /// caller's own line does not move, and a `CLONE_NEWCGROUP` beside the
     /// flag roots the new namespace at the **child's** group (the target),
@@ -1294,7 +1294,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         // table empty: measured, its own `getuid` reads the overflow id until a
         // map is written, and either the parent (in the namespace's parent) or
         // the child itself may write it (`t-ns-user`'s child-side claims, the
-        // observation in `.workbuddy/probe-userns9.c`). Without the flag the
+        // observation in `docs/notes/probes/probe-userns9.c`). Without the flag the
         // reference is handed on, as every fork since the beginning did.
         let child_user_ns = if request.flags & crate::abi::CLONE_NEWUSER != 0 {
             // The parent's namespace is the one being *left*, so it is the
@@ -1352,7 +1352,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         // so a forked child mapped its parent's file pages *shared* and had its
         // writes land in the parent's memory - `MAP_PRIVATE` semantics broken
         // by the very mechanism meant to keep sharing. Measured on the machine
-        // (`build/scratch/frk/f.img`): a `MAP_PRIVATE` file mapping filled with
+        // (the f.img probe): a `MAP_PRIVATE` file mapping filled with
         // 'A', forked, the child overwriting it with 'C', read back 'C' in the
         // parent - where Linux 7.2.11 reads 'A'.
         let shared: Vec<(usize, usize)> = parent_vmas
@@ -1468,15 +1468,15 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
                 // `copy_mm` takes `start_code`, `end_code` and `start_stack`
                 // with the rest of the `mm`, and a forked child that has not
                 // exec'd reads its parent's three values byte for byte
-                // (`build/scratch/statcode/inherit2.c`).
+                // (the inherit2.c probe).
                 mm.set_image_bounds(t.task(parent_id).mm.image_bounds());
                 // A child inherits the mappings, not the pinning: Linux's
                 // `dup_mmap` clears `VMA_LOCKED_MASK` on every copied VMA and
                 // `mm_init` starts the new `mm` with `locked_vm = 0` and a
                 // fresh `def_vma_flags`, so a `mlock`ed parent's child reads
-                // `VmLck 0` (`build/scratch/mlk/fork4.c`) and its own `mmap`
+                // `VmLck 0` (the fork4.c probe) and its own `mmap`
                 // is not pinned under the parent's `MCL_FUTURE`
-                // (`build/scratch/mlk/futfork.c`).
+                // (the futfork.c probe).
                 mm.clear_locks();
                 // The credentials come along, as Linux's `copy_creds` shares
                 // them: a process that had dropped a bounding capability or
@@ -1495,7 +1495,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
                 // doors make (`Credentials::on_enter_user_ns`), so the three
                 // cannot drift. Measured: the child reads the full set the
                 // instant it exists, before any map is written
-                // (`.workbuddy/probe-userns9.c`).
+                // (`docs/notes/probes/probe-userns9.c`).
                 if request.flags & crate::abi::CLONE_NEWUSER != 0 {
                     mm.with_credentials(|c| c.on_enter_user_ns());
                 }
@@ -1515,7 +1515,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // itself.
             blocked: t.task(parent_id).blocked,
             // The dispositions are inherited too, which is Linux's `copy_sig`
-            // (measured on a current host, `.workbuddy/probe_sig_inherit.c`):
+            // (measured on a current host, `docs/notes/probes/probe_sig_inherit.c`):
             // a handler installed before a `fork` runs in the child, and a
             // `SIG_IGN` stays ignored. `clone3`'s `CLONE_CLEAR_SIGHAND` asks
             // for the table an `exec` would leave instead - every slot at
@@ -1534,7 +1534,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             },
             // The alternate signal stack crosses a `fork`/`clone` too: Linux's
             // child reads the same `ss_sp` and size the parent set, measured
-            // on a current host (`.workbuddy/probe_altstack_fork.c`: both
+            // on a current host (`docs/notes/probes/probe_altstack_fork.c`: both
             // processes reported the parent's pointer). `exec` is the door
             // that drops it, not the fork.
             alt_stack: t.task(parent_id).alt_stack,
@@ -1821,7 +1821,7 @@ pub fn exec_replace(
         let id = t.current;
         // Linux's `de_thread`: an `exec` from any thread ends the group's other
         // threads before the image changes. Measured on Linux 7.2.11
-        // (`build/scratch/execthr/`, kernel 7.2.14): a worker's `execv` leaves
+        // (the  probe, kernel 7.2.14): a worker's `execv` leaves
         // `Threads: 1`, a sibling parked in a futex never runs again, and every
         // number the process had is unchanged - `Tgid` is still the number the
         // group leader was born with, not the execing thread's tid.
@@ -1829,7 +1829,7 @@ pub fn exec_replace(
         // Leaving them running is what made the teardown below fatal: the old
         // image's pages went back to the allocator while a sibling was still
         // executing on them. Measured on the machine
-        // (`build/scratch/execthr/s.log`): the sibling died with
+        // (the s.log probe): the sibling died with
         // `t-s[17]: segfault at 40715c ip 000000000040715c sp ... error 14` -
         // error 14 is an instruction fetch, at an address inside the *old*
         // image's `.text`, a page that had already been handed to a new owner.
@@ -2157,7 +2157,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
         let no_new_privs = parent.no_new_privs;
         // `CLONE_FS` is what every `pthread_create` sets: a thread that
         // `chdir`s moves its process, which is Linux's answer (measured -
-        // `.workbuddy/probe_unshare_flags.c`). A raw `clone(CLONE_THREAD)`
+        // `docs/notes/probes/probe_unshare_flags.c`). A raw `clone(CLONE_THREAD)`
         // that did not name it gets a handle of its own.
         let fs = if request.flags & crate::abi::CLONE_FS != 0 {
             alloc::sync::Arc::clone(&parent.fs)
@@ -2288,7 +2288,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             // parent". The link answers the `PPid`-shaped doors - and only
             // those, because a thread is on no `children` list and its death
             // notifies nobody (`wait`'s rule asks `task.tgid == id`).
-            // Measured on a current host (`.workbuddy/probe_children_owner.c`):
+            // Measured on a current host (`docs/notes/probes/probe_children_owner.c`):
             // a worker thread read its *group's* parent through `getppid`,
             // `status` and `stat` while its own tid was the one it ran as.
             parent: inherited_parent,
@@ -2417,12 +2417,12 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
 /// The caller need not be the group's leader, and the parent's answer does not
 /// depend on which thread it was: the group's death is announced from the
 /// caller's `exit` as the **leader's**, with the caller's code, exactly once
-/// (`.workbuddy/probe_exit_group_thread.c` A: a worker's `exit_group(7)` is
+/// (`docs/notes/probes/probe_exit_group_thread.c` A: a worker's `exit_group(7)` is
 /// reaped as the leader with `7`). What the caller's own exit cannot do is
 /// reparent a *sibling's* children - a thread ended here never runs the exit
 /// path - so that walk is done here, before the group's last task leaves: no
 /// task of the group will be alive to adopt them, which is why they go to init
-/// (scenario E of `.workbuddy/probe_exit_group_thread.c` measured the rule on a
+/// (scenario E of `docs/notes/probes/probe_exit_group_thread.c` measured the rule on a
 /// current host for the caller's own child; `t-exit-group` pins the sibling's
 /// case, which is the one that needs this walk).
 pub fn exit_group(code: isize) -> ! {
@@ -2599,7 +2599,7 @@ pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: T
     // slot is gone is collected by no `wait` - the parentage test reads
     // through that slot - so they go to init, the nearest thing this
     // kernel has to Linux's child subreaper (scenario E of
-    // `.workbuddy/probe_exit_group_thread.c`, and `t-exit-group`'s
+    // `docs/notes/probes/probe_exit_group_thread.c`, and `t-exit-group`'s
     // sibling fixture for the case this walk alone covers).
     let mut adopted = false;
     for task in t.tasks.iter_mut().flatten() {
@@ -2618,7 +2618,7 @@ pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: T
 /// The running task's `clear_child_tid` word, or 0 when `clone` never gave it
 /// one - `PR_GET_TID_ADDRESS`'s whole answer.
 ///
-/// Measured on a current host (`.workbuddy/probe_tidaddr.c`): a `clone` child
+/// Measured on a current host (`docs/notes/probes/probe_tidaddr.c`): a `clone` child
 /// with `CLONE_CHILD_CLEARTID` reads back exactly the address its creator passed
 /// as `child_tid`, a plain process answers 0 (a libc may have set one for its own
 /// bookkeeping, which is why the value is a *report* and not a constant), and the
@@ -2693,7 +2693,7 @@ pub(crate) extern "C" fn task_entry(slot: usize) -> ! {
         // The number is the child's **own namespace's**: Linux stores
         // `task_pid_vnr(p)`, so a `CLONE_NEWPID` child reads `1` while its
         // parent's `CLONE_PARENT_SETTID` word and `fork` answer carry the
-        // parent's number for it (measured, `.workbuddy/probe_pid_numbers.c`,
+        // parent's number for it (measured, `docs/notes/probes/probe_pid_numbers.c`,
         // Linux 7.2.11: word `1`, parent's word and wait `8`).
         if child_tid != 0 {
             let mine = crate::sched::own_pid_number(TaskId(slot));
@@ -2767,7 +2767,7 @@ fn scan_child_event(
     // `exited` is the caller's `WEXITED`: a wait that asked only for stops or
     // resumes must not be answered about a dead child, and Linux answers
     // `ECHILD` for one rather than "nothing yet" (measured,
-    // `.workbuddy/probe_waitid_classes.c` and `probe_pidfd6.c`: `P_PID` and
+    // `docs/notes/probes/probe_waitid_classes.c` and `probe_pidfd6.c`: `P_PID` and
     // `P_PIDFD` both answer `ECHILD` for a zombie under `WSTOPPED` alone).
     if !exited {
         return None;
@@ -3019,7 +3019,7 @@ fn child_event_in(
     let task = t.tasks.get(id.0).and_then(Option::as_ref)?;
     // The named door asks the kind here rather than at its caller: a "clone"
     // child is not something a wait without `__WCLONE` may be answered about,
-    // stop or death alike (measured, `.workbuddy/probe_wclone.c` B2/B3).
+    // stop or death alike (measured, `docs/notes/probes/probe_wclone.c` B2/B3).
     if !kind_visible(task, me, kind) {
         return None;
     }

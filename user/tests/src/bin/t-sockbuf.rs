@@ -9,7 +9,7 @@
 //! and read that back, which no caller's arithmetic survives.
 //!
 //! Measured on a current host before anything was written
-//! (`.workbuddy/probe_sockbuf.c`, Linux 7.2.11, `net.core.wmem_max` and
+//! (`docs/notes/probes/probe_sockbuf.c`, Linux 7.2.11, `net.core.wmem_max` and
 //! `rmem_max` both 4194304):
 //!
 //! * `setsockopt` stores **twice** the ask - 2304 reads back 4608, 10000 reads
@@ -283,7 +283,7 @@ fn main() {
     //    clones the listener's `sk_rcvbuf` onto the accepted socket
     //    (`inet_csk_clone_lock`), whether the option was set before or after
     //    `listen` - measured on a current host with
-    //    `.workbuddy/probe_tcp_rcvbuf.c` (Linux 7.2.11): ask 2048 -> accepted
+    //    `docs/notes/probes/probe_tcp_rcvbuf.c` (Linux 7.2.11): ask 2048 -> accepted
     //    4096, ask 32768 -> 65536, ask 262144 -> 524288.
     match unread_pair(2048, false) {
         Some((listener, server, client)) => {

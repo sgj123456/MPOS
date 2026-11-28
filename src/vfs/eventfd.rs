@@ -32,7 +32,7 @@ pub struct EventFd {
     /// `EFD_SEMAPHORE`: a read takes **one** rather than the whole counter, so
     /// the descriptor counts available slots and each `read` claims one.
     ///
-    /// Measured on Linux 7.3.4 (`build/scratch/flagsw/sem.c`): a semaphore with
+    /// Measured on Linux 7.3.4 (the sem.c probe): a semaphore with
     /// 3 reads `1`, `1`, `1` and then `EAGAIN` (non-blocking); a plain eventfd
     /// with 3 reads `3` and is then empty. The flag also changes the write
     /// ceiling: a plain eventfd saturates at `0xfffffffffffffffe`, while a
@@ -45,7 +45,7 @@ pub struct EventFd {
     /// An eventfd's two sides move independently, and each is an arrival on the
     /// call that is *not* the obvious one - which is why there are two counters
     /// here and not one (`docs/notes/` §3.44, measured on Linux 7.3.6,
-    /// `build/scratch/etfd/`):
+    /// the  probe):
     ///
     /// * a **write** makes the read side ready, and it is an arrival **every**
     ///   time: `a.c` reports `EPOLLIN` for `w2` and `w3` with the counter never
@@ -128,7 +128,7 @@ impl Inode for EventFd {
     /// Linux's name for the descriptor in `/proc/<pid>/fd`: an eventfd is an
     /// `anon_inode`, and `readlink` reports that spelling rather than this
     /// kernel's `anon:[ino]` fallback (measured on a current host,
-    /// `.workbuddy/probe_anon_fd_stat.c`).
+    /// `docs/notes/probes/probe_anon_fd_stat.c`).
     fn fd_name(&self) -> Option<alloc::string::String> {
         Some(alloc::string::String::from("anon_inode:[eventfd]"))
     }
@@ -136,7 +136,7 @@ impl Inode for EventFd {
     /// The `eventfd` block Linux's `show_fdinfo` adds: the counter, an
     /// identifier, and whether the semaphore shape is on.
     ///
-    /// Measured whole on Linux 7.2.14 (`build/scratch/fdinfo/{pertype,radix2}.c`):
+    /// Measured whole on Linux 7.2.14 (the pertype.c/radix2.c probes):
     ///
     /// ```text
     /// eventfd-count:                5
@@ -152,7 +152,7 @@ impl Inode for EventFd {
     ///
     /// `eventfd-semaphore` is the creation **mode**, not the current count, so
     /// it stays `1` for a semaphore however many reads have taken from it -
-    /// measured (`build/scratch/fdinfo/pertype.c`: the word is `0` or `1` and
+    /// measured (the pertype.c probe: the word is `0` or `1` and
     /// does not follow the counter). It reports
     /// [`EventFd::is_semaphore`], which this item made reachable: before it,
     /// `eventfd2(EFD_SEMAPHORE)` answered `EOPNOTSUPP` and the field could only
@@ -200,7 +200,7 @@ impl Inode for EventFd {
                 buf[..8].copy_from_slice(&value.to_ne_bytes());
                 // The write side's edge: Linux wakes a poller on **every** read
                 // here, not only on the one that empties the counter
-                // (`build/scratch/etfd/m.c`: a semaphore read 3 -> 2 -> 1 -> 0
+                // (the m.c probe: a semaphore read 3 -> 2 -> 1 -> 0
                 // reports `EPOLLOUT` each time). The wake is the counter's; this
                 // is the same fact recorded where `EPOLLET` can compare it.
                 self.arrivals_write.fetch_add(1, Ordering::Relaxed);
@@ -228,7 +228,7 @@ impl Inode for EventFd {
             let mut counter = self.counter.borrow(cs).borrow_mut();
             // `EVENTFD_MAX` is `0xfffffffffffffffe`, the largest count a plain
             // eventfd holds. Two shapes answer an overflow differently, and
-            // both are measured (`build/scratch/flagsw/sem2.c`): a plain
+            // both are measured (the sem2.c probe): a plain
             // eventfd **saturates**, while a semaphore write that would pass
             // the maximum is `EAGAIN` - a semaphore stands for available slots,
             // and a saturated count would tell a caller it may take one more
@@ -237,7 +237,7 @@ impl Inode for EventFd {
             // **Both shapes refuse**, which is the reading this item had to
             // correct: the first version saturated a plain eventfd, following
             // the comment that had been there, and the measurement says Linux
-            // answers `EAGAIN` for one too (`build/scratch/flagsw/ovf.c`:
+            // answers `EAGAIN` for one too (the ovf.c probe:
             // `plain: write MAX -> 8, then 1 more -> -1 errno=11`). A count
             // that saturated would tell a caller its previous writes were all
             // accepted when the last one was not.
@@ -255,7 +255,7 @@ impl Inode for EventFd {
         // The read side's edge, and it is an arrival **every** time: Linux's
         // `eventfd_write` signals the wait queue whether or not the counter was
         // already non-zero, so `epoll_wait` reports `EPOLLIN` for each write
-        // (`build/scratch/etfd/a.c`). Comparing scans of the level instead is
+        // (the a.c probe). Comparing scans of the level instead is
         // what lost every write after the first, which is the hang this closes
         // (`docs/notes/` §3.44).
         self.arrivals_read.fetch_add(1, Ordering::Relaxed);
@@ -367,7 +367,7 @@ mod tests {
     /// write past the ceiling is `EAGAIN` in **both** shapes rather than
     /// saturating.
     ///
-    /// Measured on Linux 7.3.4 (`build/scratch/flagsw/{sem,sem2,ovf}.c`,
+    /// Measured on Linux 7.3.4 (the sem.c/sem2.c/ovf.c probes,
     /// `docs/notes/` §6.176). The saturation half is a corrected reading: this
     /// kernel's comment said "saturating, as Linux's counter is", and Linux
     /// answers `EAGAIN` - so a claim that saturated would have been pinning the
@@ -446,7 +446,7 @@ mod tests {
 
     /// The `eventfd` block is Linux's measured bytes, in Linux's radixes.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/fdinfo/radix2.c`): a counter of
+    /// Measured on Linux 7.2.14 (the radix2.c probe): a counter of
     /// 5, 255 and 4660 answered `eventfd-count:                5`,
     /// `...               ff` and `...             1234` - sixteen-wide,
     /// right-aligned, **hex** - which is why this compares whole lines rather
@@ -482,7 +482,7 @@ mod tests {
 
         // The ceiling is `0xfffffffffffffffe`, **not** `u64::MAX`, and a write
         // past it is `EAGAIN` rather than a saturation - both measured on Linux
-        // 7.3.4 (`build/scratch/flagsw/ovf.c`: `write MAX -> 8`, `write 1 more
+        // 7.3.4 (the ovf.c probe: `write MAX -> 8`, `write 1 more
         // -> -1 EAGAIN`). This test used to assert that two `u64::MAX` writes
         // left `u64::MAX` ("no wrap"), which pinned the *comment* beside the
         // counter ("saturating, as Linux's counter is") rather than Linux: the

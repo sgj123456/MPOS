@@ -59,10 +59,10 @@
 //!
 //! ## What each kernel prints
 //!
-//! Linux (measured, `build/scratch/timerclock/iret.c`, and this program on that
+//! Linux (measured, the iret.c probe, and this program on that
 //! host): `loop left by THE SIGNAL after N iteration(s)` with N far below the
 //! limit. This kernel on aarch64: the same shape - measured 11 337 551 of
-//! 400 000 000 (`build/test-lane-aarch64-4/serial.log`, 2026-11-12). This kernel
+//! 400 000 000 (the serial.log probe, 2026-11-12). This kernel
 //! on x86_64 after the stub: the same shape again - measured 18 913 221 of
 //! 400 000 000 (`build/boot-iret-x86.log`, 2026-11-13), with the pre-stub
 //! reading `count exhaustion` and the timer already expired.

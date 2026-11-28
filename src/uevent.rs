@@ -16,7 +16,7 @@
 //! way every other id this kernel shows is rendered (`net::socket`'s
 //! `observed_event_cred`), so a listener that recognises the kernel by `uid 0`
 //! is in the machine namespace. Measured, and Linux's own rule
-//! (`.workbuddy/probe-nluevent.c`; `docs/notes/` §6.3).
+//! (`docs/notes/probes/probe-nluevent.c`; `docs/notes/` §6.3).
 //!
 //! **And userland sends on it too, which is the other half of udev.** The
 //! device manager hands each event to one of its workers with a *unicast* to
@@ -185,7 +185,7 @@ pub fn seqnum() -> u64 {
 ///
 /// Linux's `SOCK_DGRAM` sysctl pair, measured at 212 992 (`net.core.rmem_default`
 /// / `wmem_default`) and re-read off a `NETLINK_KOBJECT_UEVENT` socket itself
-/// (`build/scratch/opt/wide`). It is repeated here rather than borrowed from
+/// (the wide probe). It is repeated here rather than borrowed from
 /// `net::SockOpts`, which holds the same pair for its own sockets: this module
 /// is compiled for the host and `net` is not, and a netlink socket's buffers
 /// have no transport behind them to steer anyway.
@@ -198,7 +198,7 @@ pub const DEFAULT_SNDBUF: u32 = 212_992;
 ///
 /// One row per option Linux's `setsockopt` accepts on a
 /// `NETLINK_KOBJECT_UEVENT` socket and `getsockopt` reads back (measured:
-/// `build/scratch/opt/set2`, `wide`, `tv` on 7.2.11, as both root and
+/// the set2 probe, `wide`, `tv` on 7.2.11, as both root and
 /// unprivileged - the two agree). The names Linux *refuses* are not rows
 /// here: `SO_SNDLOWAT` is `ENOPROTOOPT`, and so are `SO_TYPE`, `SO_PROTOCOL`,
 /// `SO_DOMAIN`, `SO_ERROR`, `SO_ACCEPTCONN` and any unknown name, while
@@ -595,7 +595,7 @@ impl Named {
     /// (measured, `docs/notes/` §7.9s/§7.9t): a plain `int`, a `struct linger`
     /// of two `int`s, and a `struct timeval`, which on this ABI is **two
     /// 64-bit fields** - Linux answers 16 bytes for it at every cap and
-    /// refuses a `set` shorter than 16 (`build/scratch/rt/tv2`).
+    /// refuses a `set` shorter than 16 (the tv2 probe).
     pub fn width(&self) -> usize {
         match self.layout {
             Layout::Int => 4,
@@ -662,7 +662,7 @@ pub fn pair_second_of(first: Opt) -> Option<Opt> {
 /// Normalise a `struct timeval` the way Linux stores it, and refuse the one
 /// range it refuses.
 ///
-/// Measured (`build/scratch/rt/tv4`, `docs/notes/` §7.9t): `tv_usec` outside
+/// Measured (the tv4 probe, `docs/notes/` §7.9t): `tv_usec` outside
 /// `0..=999_999` is `EDOM`; inside it, the microseconds are **rounded up to
 /// the next whole millisecond** and a carry moves into the seconds, so
 /// `{0, 1}` reads back `{0, 1000}`, `{0, 5001}` reads back `{0, 6000}` and

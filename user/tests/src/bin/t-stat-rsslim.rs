@@ -1,7 +1,7 @@
 //! `/proc/<pid>/stat`'s `rsslim` (field 25) - the task's `RLIMIT_RSS` soft
 //! limit, printed as the bare `u64` word Linux prints.
 //!
-//! Measured on a current host (`build/scratch/rsslim/q.c`, Linux 7.2.14):
+//! Measured on a current host (the q.c probe, Linux 7.2.14):
 //! an ordinary process reads `18446744073709551615` (the full `u64::MAX`,
 //! *not* `-1`), lowering the soft limit to 4 MiB reads `4194304`, and restoring
 //! it reads the infinity word again. A first probe that parsed the token with

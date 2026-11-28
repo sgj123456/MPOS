@@ -458,7 +458,7 @@ fn seccomp_stop_reaches_a_tracer(r: &mut Report) {
 /// ordinary entry stop and `seccomp_stop_reaches_a_tracer` makes here to
 /// redirect, with the one value that means "do not run this call at all".
 /// Measured on this developer's Linux first (kernel 7.2,
-/// `.workbuddy/probe-seccomp-cancel.c`): the seccomp event still arrives with
+/// `docs/notes/probes/probe-seccomp-cancel.c`): the seccomp event still arrives with
 /// the judged number in the slot, and after the tracer writes `-1` the tracee's
 /// `getpid` answers `-1` with `ENOSYS` - the call did not run, which for a
 /// `getpid` is visible because a call that *did* run answers a positive pid.
@@ -690,7 +690,7 @@ fn claim_a_stop_survives_a_queued_signal(r: &mut Report) {
 ///
 /// Linux (host, measured): `Ok(0)`. A stopped task's timer expiry does not
 /// release the stop; the signal stays pending and the task is still a task the
-/// tracer may write to (`.workbuddy/probe_stoptimer.c`). This machine answered
+/// tracer may write to (the probe_stoptimer.c probe). This machine answered
 /// `ESRCH` before `trace::park` stopped returning on the first wake of any kind
 /// (`docs/notes/` §6.86, §6.88).
 ///

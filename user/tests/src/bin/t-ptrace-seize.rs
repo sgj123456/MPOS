@@ -12,7 +12,7 @@
 //! [crashpad] thread ID 719 not found in process
 //! ```
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/seize/s.c`) before any claim:
+//! Measured on Linux 7.3.4 (the s.c probe) before any claim:
 //!
 //! | what | Linux |
 //! |---|---|
@@ -28,7 +28,7 @@
 //! | `INTERRUPT` a seized, running tracee | `status >> 8 == 0x8005` - `SIGTRAP` + `PTRACE_EVENT_STOP` |
 //!
 //! The last two rows are the second measurement pass
-//! (`build/scratch/seize2/{p,q,r,t,v}.c`, same host): the refusals are two
+//! (the p.c/q.c/r.c/t.c/v.c probes, same host): the refusals are two
 //! different questions, and the interrupt stop is an *event* stop. The
 //! `ATTACH`-era alternative is measured too - a child auto-attached from an
 //! `ATTACH`ed tracee reports plain `SIGSTOP` (`0x13`), while the child of a
@@ -56,7 +56,7 @@ const PTRACE_CONT: u32 = 7;
 const PTRACE_O_TRACESYSGOOD: usize = 1;
 /// The event an interrupt stop carries in bits 23:16, and the word a tracer
 /// compares `status >> 8` against - Linux's own discrimination of this stop
-/// from a bare `SIGTRAP` (measured, `build/scratch/seize2/p.c`: `0x8005`).
+/// from a bare `SIGTRAP` (measured, the p.c probe: `0x8005`).
 const PTRACE_EVENT_STOP: i32 = 128;
 
 fn ptrace(request: u32, pid: libc::pid_t, addr: usize, data: usize) -> isize {
@@ -185,7 +185,7 @@ fn main() {
     //
     // A bit the kernel does not know is `EIO` at `SEIZE`, not `SETOPTIONS`'
     // `EINVAL`: Linux judges the *request* before the options table (measured,
-    // `build/scratch/seize2/p.c`). `0x200` is a word no `PTRACE_O_*` names.
+    // the p.c probe). `0x200` is a word no `PTRACE_O_*` names.
     if let Some(unknown) = busy_child() {
         std::thread::sleep(std::time::Duration::from_millis(120));
         r.check(
@@ -207,7 +207,7 @@ fn main() {
 
     // `ATTACH` then `INTERRUPT` is `EIO` on Linux: the request only means
     // something for a tracee seized with `SEIZE` (measured,
-    // `build/scratch/seize2/p.c`). The untraced case above is `ESRCH`, so the
+    // the p.c probe). The untraced case above is `ESRCH`, so the
     // two refusals are distinct questions and the pin holds both.
     if let Some(attached) = busy_child() {
         std::thread::sleep(std::time::Duration::from_millis(120));
@@ -261,7 +261,7 @@ fn main() {
 
     // === PTRACE_LISTEN: the third door of the seized group =================
     //
-    // Measured on Linux 7.3.4 (`build/scratch/listen/l{1,2,3}.c`). A tracee
+    // Measured on Linux 7.3.4 (the l1.c/l2.c/l3.c probes). A tracee
     // reaches a *group stop* only by being sent a stop signal and having its
     // tracer pass it on: the signal-delivery stop comes first (`WSTOPSIG` 19,
     // `0x13`), the tracer resumes with `SIGSTOP` named as the signal, and the
@@ -277,7 +277,7 @@ fn main() {
         );
         if seized_ok {
             // Running, not stopped: LISTEN has nothing to listen from, and
-            // Linux's refusal for that is `ESRCH` (`build/scratch/listen/l8.c`),
+            // Linux's refusal for that is `ESRCH` (the l8.c probe),
             // not the `EIO` an attached tracee gets.
             r.check(
                 "LISTEN of a running seized tracee is ESRCH",
@@ -328,7 +328,7 @@ fn main() {
                 listened == 0,
             );
             // A stop signal arriving while listening is **held**, not
-            // reported: measured on Linux 7.3.4 (`build/scratch/listen/l10.c`),
+            // reported: measured on Linux 7.3.4 (the l10.c probe),
             // a `SIGSTOP` leaves `waitpid(WNOHANG)` at 0 with the tracee still
             // `t`. The listen is not a stop of its own, so there is nothing to
             // report - the tracee simply stays stopped.
