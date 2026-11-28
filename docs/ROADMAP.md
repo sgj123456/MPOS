@@ -4501,6 +4501,32 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 387** (2026-11-28). **The driver's own write-back batch is one journal
+transaction.** Item 386 could consume a journal somebody else wrote; the crash
+window §3.53 measured was still this driver's, because its metadata edits reached
+the device in cache-scan order. `flush_dirty`/`flush_blocking` now hand a claimed
+batch to the writer: descriptor, the batch as the log's data blocks, commit,
+then the journal superblock names the transaction (`s_start`, `s_sequence`), the
+home blocks are written, and only then is the log checkpointed clean. The
+journal inode's shape is cached at mount, because the batch's own claims can
+include the inode-table block that carries the journal's record - re-reading it
+inside the write path would park on a claim only the writer can release. Measured
+on the fixture: a clean 8-block journal reads `s_sequence 1, s_start 0`; one
+`setxattr` + `flush_all` leaves `s_start 0, s_sequence 2` (disabling the writer
+leaves 1 - the log never opened). Measured on a real `mke2fs -O ea_inode` image
+(journal + checksums on): the driver's writes leave `user.big (300)`,
+`user.ea (2055)` byte-exact under `ea_get`, `logdump` says `Journal starts at
+block 0, transaction 10`, and `e2fsck -fn` is clean. Pins: the fixture
+`a_write_on_a_journaled_volume_goes_through_its_log`, the two crash sweeps
+`a_crash_on_a_journaled_write_leaves_the_old_or_new_state` and
+`a_crash_on_a_journaled_create_leaves_it_absent_or_complete`, and the env writer
+refereed by `e2fsck -fn`. Gate `GATE_LOG`: NUMBERS. Named: a batch larger than
+the log's free range falls back to direct writes (the §3.53 window returns for
+that batch; splitting is not written), the writer does not set `RECOVER` while
+in flight, journal checksums/64-bit tags are refused, space is not reserved
+ahead of a replay start, and orphan cleanup / atomic rename / deep htree /
+crypto / inode-checksum verification remain.
+
 **item 386** (2026-11-28). **A committed journal is replayed before the mount
 hands the volume out, and a journaled volume then mounts writable.** Item 385
 parsed the journal's blocks and named the replay pass; this item writes it.
