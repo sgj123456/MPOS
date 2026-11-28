@@ -126,6 +126,12 @@ impl Averages {
     }
 }
 
+impl Default for Averages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The kernel's one `avenrun`, the value both `/proc/loadavg` and
 /// `sysinfo.loads` report.
 pub static AVENRUN: Averages = Averages::new();
@@ -141,7 +147,7 @@ static SINCE_SAMPLE: AtomicU64 = AtomicU64::new(0);
 pub fn sample_tick(tick_hz: u32) -> bool {
     let period = LOAD_FREQ_SECS * tick_hz as u64;
     let seen = SINCE_SAMPLE.fetch_add(1, Ordering::Relaxed) + 1;
-    if period != 0 && seen % period == 0 {
+    if period != 0 && seen.is_multiple_of(period) {
         SINCE_SAMPLE.store(0, Ordering::Relaxed);
         true
     } else {

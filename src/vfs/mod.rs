@@ -58,6 +58,9 @@ pub mod fanotify;
 /// `/proc/<pid>/fdinfo/<n>`: the four lines every descriptor has, rendered in
 /// Linux's radixes. The per-kind lines after them are each node's own
 /// (`Inode::fdinfo_lines`), because that is where the state lives.
+// The tab stops in `fdinfo`'s docs are the `/proc` file's own layout - what a
+// reader compares its output against - so they stay literal.
+#[allow(clippy::tabs_in_doc_comments)]
 pub mod fdinfo;
 pub mod file;
 /// The descriptor `open_tree(2)` hands out: a mount rather than a file, so
@@ -1855,6 +1858,9 @@ impl MappedInode {
     /// `dev` is the filesystem device the caller already knows - the `File`'s
     /// own answer, which is what `fstat` reports and therefore what `maps` must
     /// agree with. `None` for an object with no file behind it.
+    // A factory, for the same reason as `FilePages::new`: the object is handed
+    // back erased, because which page source answers is this module's business.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(inode: Arc<dyn Inode>, dev: Option<u64>) -> Arc<dyn crate::mm::vma::MappedObject> {
         Arc::new(MappedInode { inode, dev })
     }

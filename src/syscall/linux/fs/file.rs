@@ -2663,10 +2663,10 @@ pub fn readlinkat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     // The name first, then this door's descriptor - only *whether* it is open,
     // not what it names - and then the empty name's own answer.
     if path.is_empty() {
-        if args[0] as i32 != abi::AT_FDCWD {
-            if let Err(e) = crate::sched::current_fds().clone_at(args[0] as i32) {
-                return err_of(e);
-            }
+        if args[0] as i32 != abi::AT_FDCWD
+            && let Err(e) = crate::sched::current_fds().clone_at(args[0] as i32)
+        {
+            return err_of(e);
         }
         return err::ENOENT;
     }
@@ -3078,6 +3078,10 @@ fn fd_inode(dirfd: i32) -> Result<Arc<dyn Inode>, isize> {
 /// mount's root as the descriptor's subject, and `move_mount(2)` must meet the
 /// directory the name stands for so its "already carries a mount" check asks
 /// the right inode.
+// The return is a *pair* of inode handles - the mount's root and the directory
+// the name stands for - and a `type` alias would hide which is which at every
+// call site, which is the whole question this function answers.
+#[allow(clippy::type_complexity)]
 fn mountpoint_of_path(
     dirfd: i32,
     path: &str,
@@ -7509,8 +7513,10 @@ fn epoll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>, from_user: bool) 
     // waiting on a `timerfd` slept through the expiration it was waiting for
     // (`docs/notes/` §3.13).
     let needs_tick = instance.needs_tick();
-    let mut answer = crate::sched::WaitEnd::Condition;
-    loop {
+    // The park's answer is the loop's value: every path either breaks with it
+    // or parks again, so there is no initial value to write - a placeholder
+    // would be a value a reader has to check is impossible.
+    let answer = loop {
         let tick = crate::hal::since_boot_nanos().saturating_add(crate::hal::ns_per_tick());
         let park = match (needs_tick, deadline) {
             (true, Some(end)) => end.min(tick),
@@ -7518,7 +7524,7 @@ fn epoll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>, from_user: bool) 
             (false, Some(end)) => end,
             (false, None) => u64::MAX,
         };
-        answer = crate::sched::block_until_nanos(
+        let answer = crate::sched::block_until_nanos(
             || {
                 let mut out = out_cell.borrow_mut();
                 instance.collect(&fds, &mut out);
@@ -7527,13 +7533,13 @@ fn epoll_wait(args: [usize; ARG_COUNT], deadline: Option<u64>, from_user: bool) 
             park,
         );
         if !matches!(answer, crate::sched::WaitEnd::Deadline) {
-            break;
+            break answer;
         }
         // A floor tick that found nothing is not the caller's timeout.
         if deadline.is_some_and(|end| crate::hal::since_boot_nanos() >= end) {
-            break;
+            break answer;
         }
-    }
+    };
     instance.unsubscribe_waits(me);
     let out = out_cell.into_inner();
 
@@ -9691,7 +9697,6 @@ pub fn handle_readahead(args: [usize; ARG_COUNT]) -> isize {
 ///   wraps an `i64` - `(2^62, 2^62)` is refused while `(0, i64::MAX)` and
 ///   `(i64::MAX, 0)` are served. That is the one place this call is stricter
 ///   than `readahead`, which accepts a wrapping sum.
-
 ///
 /// A read-only descriptor is served, not refused: `sync_file_range` on an
 /// `O_RDONLY` file answers 0, so nothing here asks about the mode. An **`O_PATH`**
@@ -9766,7 +9771,7 @@ pub fn handle_sync_file_range(args: [usize; ARG_COUNT]) -> isize {
 /// the truth the tool already knows how to handle — this filesystem cannot
 /// name handles, so fall back to walking paths. The two answers lead the same
 /// caller down different roads.
-pub fn handle_name_to_handle_at(args: [usize; ARG_COUNT], from_user: bool) -> isize {
+pub fn handle_name_to_handle_at(args: [usize; ARG_COUNT], _from_user: bool) -> isize {
     let (dirfd, path_ptr, handle, mount_id, flags) =
         (args[0] as i32, args[1], args[2], args[3], args[4]);
     if let Err(e) = abi::name_to_handle_at_flags_verdict(flags) {

@@ -11,6 +11,7 @@ use crate::sched::policy::TaskId;
 use crate::sched::signal;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 pub fn current_cwd() -> Arc<dyn crate::vfs::Inode> {
     with_table(|t| match t.task(t.current).fs.cwd() {
@@ -813,7 +814,7 @@ pub(crate) fn lines_of(task: &Task) -> alloc::vec::Vec<crate::abi::TimerLine> {
             }
         })
         .collect();
-    lines.sort_by(|a, b| b.id.cmp(&a.id));
+    lines.sort_by_key(|line| Reverse(line.id));
     lines
 }
 

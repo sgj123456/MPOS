@@ -203,6 +203,7 @@ pub(super) fn note_count_retire() {
 }
 
 /// The boot's submit/retire pair, for the pin that reads it across a device call.
+#[allow(dead_code)]
 pub(crate) fn blk_counts() -> (u64, u64) {
     (
         BLK_SUBMITS.load(core::sync::atomic::Ordering::Relaxed),
@@ -246,7 +247,7 @@ pub(super) fn drain_abandoned<H: virtio_drivers::Hal, T: Transport>(
 ) -> usize {
     use virtio_drivers::device::blk::{BlkReq, BlkResp};
 
-    let mut req = BlkReq::default();
+    let req = BlkReq::default();
     let mut resp = BlkResp::default();
     // Any nonzero multiple of a sector: the crate never checks a returned
     // buffer's length against its descriptor, and our `unshare` copies
@@ -500,7 +501,7 @@ pub trait EntropySource: Send + Sync {
 /// into, and the parameters that shape them.
 ///
 /// The same split as the console port and for the same reason. The family is one
-/// - virtio-sound - and everything above the transport is one copy already: the
+/// Virtio-sound - and everything above the transport is one copy already: the
 /// OSS parameter ioctls, the period-sized staging buffer, the blocking hand-off
 /// to the device. What a machine supplies is the transport the crate's driver is
 /// built over, so the card's own type is erased here and the devfs node, the

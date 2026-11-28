@@ -59,16 +59,6 @@ pub fn root_ns() -> Arc<PidNs> {
     })
 }
 
-/// The namespace the running task's own numbers come from - what `getpid`
-/// answers in, and what every answer *about* this task is expressed in when it
-/// is read by somebody in the same namespace.
-#[cfg(target_os = "none")]
-
-/// The namespace the running task's *children* are created in: its own until an
-/// `unshare(CLONE_NEWPID)` or a `setns` moved it, which is the fact that makes
-/// both calls renumber children rather than the caller.
-#[cfg(target_os = "none")]
-
 /// The number the running task is known by where it stands: `getpid(2)` and
 /// `gettid(2)`'s answer.
 ///
@@ -94,11 +84,6 @@ pub fn current_pid_number() -> u32 {
 pub fn pid_number_of(slot: TaskId) -> Option<u32> {
     with_table(|t| t.task(t.current).pid_ns.number_of(slot.0))
 }
-
-/// The number *one named task* has in one named namespace, for the answers that
-/// are about somebody else: `/proc/<pid>/stat`'s first field, and the id a
-/// parent reads out of a wait.
-#[cfg(target_os = "none")]
 
 /// The number `slot` has at **every level of its own chain**, each with the
 /// identity of the namespace that gives it, outermost first.
@@ -299,6 +284,6 @@ pub fn setns_pid(ns: Arc<PidNs>) {
 
 /// Forget a reaped task's numbers at every level. Called from `Table::reap` with
 /// the task's own namespace, before the slot is freed.
-pub fn release_pid(task: &Task, slot: usize) {
+pub(crate) fn release_pid(task: &Task, slot: usize) {
     task.pid_ns.release(slot);
 }

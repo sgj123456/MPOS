@@ -151,6 +151,10 @@ pub fn partition_window(disk: &str, minor: u32) -> Option<Arc<dyn BlockDev>> {
     })
 }
 
+// A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+// state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+// is the one thing a reader of a `static` must not have to go and look up.
+#[allow(clippy::type_complexity)]
 /// Every partition's counter, in registration order: `(disk, major, minor,
 /// counted)`.
 static PARTITIONS: Mutex<RefCell<Vec<(String, u32, u32, Arc<Counted>)>>> =
@@ -234,7 +238,7 @@ pub fn stats() -> Vec<DeviceStats> {
 /// Sectors in a transfer: the block layer's unit is 512 bytes, and a partial
 /// tail counts as one (Linux's `bio_sectors` rounds up too).
 fn sectors_of(bytes: usize) -> u64 {
-    ((bytes as u64) + 511) / 512
+    (bytes as u64).div_ceil(512)
 }
 
 /// The disks the kernel has, for the callers that name them to userland: the

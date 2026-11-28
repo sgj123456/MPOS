@@ -1041,6 +1041,17 @@ One-glance status of the whole roadmap.
 
 In the order that keeps each step verifiable on its own:
 
+**A named non-goal, so it is not lost with the plan document it lived in:** the kernel
+could become the loader's second caller, and does not. `mpos_boot::run()` (a library,
+`boot/src/lib.rs`) already takes the loader sequence and a thin `#[entry]` calls it, so a kernel could call the same sequence and
+skip `mpos.elf` entirely. It is *not* being done because the three costs are real and
+unpaid: one allocator serving two firmware phases, the `x18` clash that makes a
+`none` and a `uefi` build unable to be simultaneously correct, and the loss of the
+`-kernel` bare-metal path a debugger needs (`docs/notes/14-arch-crate.md` §14.8 and
+its §5.7-era record). The shape that landed instead is the **visible** half - one
+artifact and no `mpos.elf` - which is §15's `run()` and costs none of the three
+(`docs/notes/15-boot-flow.md`, "What it deliberately does not do").
+
 1. **namespaces** (§6.3) — **complete** (2026-10-25): all eight kinds of `namespaces(7)` are served, each with its pin, CGROUP last with the tree it views (§6.25). What remains in the family is parity work, not kinds — the mount's re-rooting inside a cgroup namespace, controllers behind the tree if a caller ever needs one. The original text follows for the record of how each rung landed: UTS, MNT, PID, NET and TIME are landed, and the ladder's remaining work  
    is named per rung: a **wire that can move** into a namespace has landed (2026-10-16) -  
    `ip link set eth0 netns N` moves the device, and it arrives **down and unconfigured** because  

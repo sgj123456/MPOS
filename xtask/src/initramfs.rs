@@ -19,7 +19,7 @@
 //!
 //! The module was two files until this became one: `aarch64_initramfs.rs` was
 //! the second machine's copy of this pipeline, and the two shapes are the same
-//! one written twice (`TEST-AND-BOOT-REFACTOR.md` §2's third target). The single
+//! one written twice (the third target of the plan that became `sweep.rs`). The single
 //! exception to "the machine is data" is the applet farm, and it is a real
 //! machine fact rather than a preference: see [`Farm`].
 

@@ -115,6 +115,7 @@ const LEN: u16 = 0x80;
 /// `BPF_MSH` - the packet-header walk. Deliberately not implemented: there is
 /// no packet, so a program naming it is refused rather than quietly doing
 /// something else.
+#[allow(dead_code)]
 const MSH: u16 = 0xa0;
 
 const OP_MASK: u16 = 0x00f0;
@@ -207,6 +208,10 @@ impl Program {
             return Err(Invalid::TooLong);
         }
         let mut insns = Vec::with_capacity(count);
+        // `chunks_exact` and not `as_chunks`: the remainder matters here - a byte
+        // string whose length is not a whole number of words must still have its
+        // body consumed, and `as_chunks` would drop it silently.
+        #[allow(clippy::chunks_exact_to_as_chunks)]
         for chunk in bytes.chunks_exact(8) {
             insns.push(Insn {
                 code: u16::from_le_bytes([chunk[0], chunk[1]]),

@@ -258,9 +258,10 @@ pub fn peek(handle: usize) -> Option<Vec<u8>> {
 /// queue has nothing to answer either, but the answer is cloned and the
 /// queue keeps it.
 pub fn recv_blocking(handle: usize, look: bool) -> crate::vfs::VfsResult<Option<Vec<u8>>> {
-    match crate::sched::block_until_interruptible(|| ready(handle)) {
-        crate::sched::WaitEnd::Interrupted => return Err(crate::vfs::VfsError::Interrupted),
-        _ => {}
+    if let crate::sched::WaitEnd::Interrupted =
+        crate::sched::block_until_interruptible(|| ready(handle))
+    {
+        return Err(crate::vfs::VfsError::Interrupted);
     }
     Ok(if look { peek(handle) } else { recv(handle) })
 }

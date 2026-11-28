@@ -450,10 +450,11 @@ pub fn handle_capget(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // The number is the caller's namespace's: the caller's own is recognized by
     // resolving it, and any other must name a live task *there* - which is what
     // replaces the old "the number is a slot" test.
-    if pid != 0 && super::proc::pid_task(pid as isize) != Some(crate::sched::current_tgid()) {
-        if super::proc::pid_task(pid as isize).is_none() {
-            return err::ESRCH;
-        }
+    if pid != 0
+        && super::proc::pid_task(pid as isize) != Some(crate::sched::current_tgid())
+        && super::proc::pid_task(pid as isize).is_none()
+    {
+        return err::ESRCH;
     }
     let record_bytes = match version {
         CAP_V1 => 12,

@@ -196,6 +196,6 @@ sequence itself is stated as prose at the top of `boot/src/lib.rs` and as the bo
 diagram in docs/ARCHITECTURE.md §4 — link, do not copy. The one ordering rule that keeps
 being load-bearing (allocate everything before `exit_boot_services`; leave boot services
 once) is the loader's whole design, and the second caller that would reuse `run` in-process
-is item 5 of docs/TEST-AND-BOOT-REFACTOR.md, tracked from docs/ROADMAP.md. The handoff
+is a named non-goal in docs/ROADMAP.md ("Suggested next moves"). The handoff
 record and the command line userspace comes to depend on are `docs/modules/boot.md`'s
 subject, not this page's.

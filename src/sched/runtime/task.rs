@@ -61,7 +61,7 @@ pub static PARK_SITE: [AtomicU8; MAX_TASKS] = [const { AtomicU8::new(0) }; MAX_T
 /// from a machine and a host unit test checks it, and a second copy here would
 /// be the drift that module exists to prevent. `/proc/<pid>/stat`'s field 35
 /// still carries the *number*, because Linux's field is one.
-
+///
 /// The park site a slot last slept in, `0` for never - `wchan`'s answer.
 pub fn park_site(slot: usize) -> u8 {
     PARK_SITE
@@ -220,7 +220,7 @@ pub fn note_blk_mailbox(busy: bool, waiter: Option<usize>) {
 /// The ext4 cache's two scratch flags, mirrored here for the heartbeat: the
 /// cache owns them, and a boot that stalls on one has to be readable from the
 /// wire without the scheduler reaching into the filesystem (`docs/notes/` §7 R.9
-/// - the reading that made this necessary was a waiter asleep at
+/// The reading that made this necessary was a waiter asleep at
 /// `ext4_scratch_wait` while the owners said none, which only a *flag* answer can
 /// settle).
 pub static EXT4_FILL_BUSY: core::sync::atomic::AtomicBool =
@@ -496,7 +496,7 @@ pub(crate) fn new_layout(image: &Image<'_>, interp: Option<&Image<'_>>) -> Layou
     // `elf::parse` has already refused the ones that reach into the kernel half.
     let bias = if image.pie {
         ceiling -= random_pages(ASLR_REGION_PAGES);
-        ceiling.checked_sub(span_of(image)).unwrap_or(0)
+        ceiling.saturating_sub(span_of(image))
     } else {
         0
     };
@@ -2788,11 +2788,11 @@ impl Table {
         // through `queue_signal`, so the pending bit and its `siginfo_t` are
         // set together the way every other raise site sets them.
         for (target, signo, info) in deliver {
-            if let Some(task) = self.tasks.get_mut(target.0).and_then(Option::as_mut) {
-                if !task.exited {
-                    queue_signal(task, signo, info);
-                    self.sched.wake(target);
-                }
+            if let Some(task) = self.tasks.get_mut(target.0).and_then(Option::as_mut)
+                && !task.exited
+            {
+                queue_signal(task, signo, info);
+                self.sched.wake(target);
             }
         }
         // The overrun counts collected in step 2, written into the record that
@@ -3376,7 +3376,7 @@ impl Table {
         // owners of the address space, and a leader that left on the thread door
         // leaves the space named by nobody).
         let mut group_runs = [false; MAX_TASKS];
-        for (slot, task) in self
+        for (_slot, task) in self
             .tasks
             .iter()
             .enumerate()
@@ -3403,6 +3403,10 @@ impl Table {
                 group_runs[task.tgid.0] = true;
             }
         }
+        // A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+        // state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+        // is the one thing a reader of a `static` must not have to go and look up.
+        #[allow(clippy::type_complexity)]
         let mut folds: alloc::vec::Vec<(
             TaskId,
             (u64, u64, u64, u64),
@@ -4979,7 +4983,7 @@ fn heartbeat() {
         EXT4_RUN_BUSY.load(Ordering::Relaxed),
         BLK_BUSY.load(Ordering::Relaxed),
         match BLK_WAITER.load(Ordering::Relaxed) {
-            slot if slot == usize::MAX => alloc::format!("none"),
+            slot if slot == usize::MAX => alloc::string::String::from("none"),
             slot => alloc::format!("slot {slot}"),
         },
         BLK_SUBMITS.load(Ordering::Relaxed),
@@ -5006,7 +5010,7 @@ fn heartbeat() {
         FILL_ENDS.load(Ordering::Relaxed),
         FILL_BEGINS.load(Ordering::Relaxed) as i64 - FILL_ENDS.load(Ordering::Relaxed) as i64,
         match FILL_OUT_AT_NS.load(Ordering::Relaxed) {
-            0 => alloc::format!("none"),
+            0 => alloc::string::String::from("none"),
             at => {
                 let age = hal::since_boot_nanos().saturating_sub(at) / 1_000_000;
                 let slot = FILL_OUT_SLOT.load(Ordering::Relaxed);

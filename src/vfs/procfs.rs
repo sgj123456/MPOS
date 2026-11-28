@@ -2906,14 +2906,14 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
         // by subtracting the field from the boot time it read elsewhere. Printing
         // `0` claimed every process started with the machine, which is the shape
         // `docs/notes/` §6.104 records.
-        Cow::Owned(alloc::format!("{}", starttime_ticks(&task))),
+        Cow::Owned(alloc::format!("{}", starttime_ticks(task))),
         // vsize: the pages the address space has *mapped*, in bytes. Not the
         // resident set - a mapping nobody has touched still holds addresses,
         // which is what this field is a claim about. Measured on a current
         // host (the p.c probe, Linux 7.2.14): mapping 4 MiB and
         // touching none of it moved `vsize` from `258048` to `4452352` while
         // the resident count stayed at 24 pages (`docs/notes/` §6.103).
-        Cow::Owned(alloc::format!("{}", vsize_bytes(&task))),
+        Cow::Owned(alloc::format!("{}", vsize_bytes(task))),
         Cow::Owned(alloc::format!("{}", task.rss_pages)), // rss
         // rsslim (field 25): the task's `RLIMIT_RSS` soft limit as Linux's bare
         // `u64` word. Measured (the q.c probe, Linux 7.2.14):
@@ -3790,7 +3790,7 @@ fn push_escaped_path(out: &mut Body, path: &str) -> VfsResult<()> {
 /// ---p 00000000 00:00 0` and then `[rollup]` in the name column, at the same
 /// column a `maps` line names its mapping (73, measured). It exists because
 /// `smaps` costs a walk of every mapping and a reader that only wants the total
-/// - Android's low-memory killer, a compositor asking what its clients hold -
+/// Android's low-memory killer, a compositor asking what its clients hold -
 /// was reading the whole file to add it up.
 ///
 /// Its field list is `smaps`' with three taken out and three put in (measured on
@@ -5687,7 +5687,7 @@ struct Descriptors {
 /// It is the one proc directory whose own mode and size are about its contents:
 /// measured on a current host (`docs/notes/probes/probe_proclink_mode.c`), `lstat`
 /// answers `S_IFDIR | 0500` - not the `0555` every other proc directory carries
-/// - and a size that is the number of descriptors it lists, so opening another
+/// And a size that is the number of descriptors it lists, so opening another
 /// descriptor moves it by one and closing one moves it back. A listing tool
 /// that filters or colours by the mode reads that `0500`, and a `du`-shaped
 /// reader of `st_size` reads the count.

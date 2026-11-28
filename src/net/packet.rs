@@ -126,9 +126,10 @@ impl PacketSock {
     /// receive back), and a wait that slept through the alarm would hold the
     /// client until the reply it is waiting for happened to arrive.
     pub(crate) fn recv_blocking(&self) -> VfsResult<Frame> {
-        match crate::sched::block_until_interruptible(|| self.holds()) {
-            crate::sched::WaitEnd::Interrupted => return Err(VfsError::Interrupted),
-            _ => {}
+        if let crate::sched::WaitEnd::Interrupted =
+            crate::sched::block_until_interruptible(|| self.holds())
+        {
+            return Err(VfsError::Interrupted);
         }
         Ok(critical_section::with(|cs| {
             let mut q = self.rx.borrow(cs).borrow_mut();
@@ -146,9 +147,10 @@ impl PacketSock {
     /// frame for the receive that follows. The park is the receive's: a look
     /// at an empty ring waits for a frame just as a take would.
     pub(crate) fn peek_blocking(&self) -> VfsResult<Frame> {
-        match crate::sched::block_until_interruptible(|| self.holds()) {
-            crate::sched::WaitEnd::Interrupted => return Err(VfsError::Interrupted),
-            _ => {}
+        if let crate::sched::WaitEnd::Interrupted =
+            crate::sched::block_until_interruptible(|| self.holds())
+        {
+            return Err(VfsError::Interrupted);
         }
         Ok(critical_section::with(|cs| {
             self.rx.borrow(cs).borrow().peek().unwrap_or_default()

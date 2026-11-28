@@ -600,8 +600,7 @@ pub(crate) fn virtgpu_execbuffer(arg: usize, ofd: u64) -> isize {
         }
     }
 
-    let mut stream = Vec::new();
-    stream.resize(size as usize, 0);
+    let mut stream = alloc::vec![0u8; size as usize];
     if size > 0 {
         // SAFETY: `buffer_ok` has just checked `size` bytes at `command` are
         // mapped readable in the caller, and `stream` is `size` bytes of local.
@@ -1017,10 +1016,7 @@ pub(crate) fn back_dumb_with_a_resource(handle: usize) -> Result<(u32, u64), isi
             .collect();
         Ok(Some((d.width, d.height, entries, d.size())))
     });
-    let Some((width, height, entries, size)) = (match prepared {
-        Ok(found) => found,
-        Err(errno) => return Err(errno),
-    }) else {
+    let Some((width, height, entries, size)) = prepared? else {
         // The race above: whoever won has recorded the resource, so its id is
         // there to answer with.
         return back_dumb_with_a_resource(handle);

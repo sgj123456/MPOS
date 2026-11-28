@@ -671,7 +671,7 @@ pub fn pair_second_of(first: Opt) -> Option<Opt> {
 ///
 /// Returns the pair to store, or `EDOM`.
 pub fn normalise_timeval(secs: i64, usecs: i64) -> Result<(i32, i32), isize> {
-    if usecs < 0 || usecs >= 1_000_000 {
+    if !(0..1_000_000).contains(&usecs) {
         return Err(crate::err::EDOM);
     }
     if secs < 0 {
@@ -876,7 +876,7 @@ pub fn send(id: usize, dest: Option<(u32, u32)>, data: &[u8], cred: Cred) -> isi
             // 8). Every daemon here sets one bit, and matching the artifact
             // costs nothing while a divergence would be one more thing to know.
             Some((0, mask)) => {
-                let group = mask & mask.wrapping_neg();
+                let group = mask.isolate_lowest_one();
                 for sub in subs.iter_mut() {
                     if sub.id == id || !sub.bound || sub.groups & group == 0 {
                         continue;

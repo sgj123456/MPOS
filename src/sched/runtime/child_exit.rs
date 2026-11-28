@@ -2320,7 +2320,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             // A thread is its process: the same stack, by reference - the rule
             // `CLONE_THREAD` follows for every namespace above it (and why the
             // verdict refuses a thread with a namespace of its own).
-            net_ns: net_ns.clone(),
+            net_ns,
             // A thread is its process here too: one set of tables.
             ipc_ns,
             cgroup_ns,

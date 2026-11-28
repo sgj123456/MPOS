@@ -1010,10 +1010,10 @@ impl VmaTable {
             .values()
             .filter(|vma| vma.locked)
             .map(|vma| {
-                (vma.end
+                vma.end
                     .min(end)
                     .saturating_sub(vma.start.max(start))
-                    .div_ceil(PAGE_SIZE))
+                    .div_ceil(PAGE_SIZE)
             })
             .filter(|pages| *pages > 0)
             .sum()

@@ -296,8 +296,8 @@ the loader is `{x86_64,aarch64}-unknown-uefi`. Putting `early` inside that tree 
 gating most of `arch/mod.rs`'s re-exports on the target's operating system, which is a larger and
 more fragile change than the one this stage is. So the loader's machine code is a sibling tree -
 `arch/src/early/` beside `arch/src/{arch,hal}/` - and `arch/src/lib.rs` gains the crate's only
-`#[cfg(target_os = "uefi")]`. When the kernel becomes a UEFI stub itself (item 5 of
-`docs/TEST-AND-BOOT-REFACTOR.md`) that gate widens to `any(…)` and nothing else moves.
+`#[cfg(target_os = "uefi")]`. When the kernel becomes a UEFI stub itself (a named non-goal, `docs/ROADMAP.md`
+"Suggested next moves") that gate widens to `any(…)` and nothing else moves.
 
 **`Frames`: who decides what.** The loader decides where frames come from - one contiguous
 `LOADER_DATA` allocation, sized from RAM before the first frame is taken, never returned - and
@@ -352,7 +352,7 @@ Two smaller things landed before §14.8, and both are prerequisites of it.
 `boot/` became a **library plus a thin `#[entry]` binary**: `boot/src/lib.rs` holds the whole
 sequence as `mpos_boot::run()` and `boot/src/main.rs` is fifteen lines that call it. That is the
 shape a second caller needs - and the kernel is the intended second caller (§14.8's successor is
-item 5 of `docs/TEST-AND-BOOT-REFACTOR.md`, where the kernel takes the loader's place).
+the loader's place taken by the kernel, recorded as a named non-goal in `docs/ROADMAP.md`).
 
 `boot/src/handoff.rs` was **deleted**. The loader now depends on the `mpos-bootinfo` leaf and reads
 the same `Handoff` the kernel does, which closes risk **V-10** (`docs/ARCHITECTURE.md`): the two

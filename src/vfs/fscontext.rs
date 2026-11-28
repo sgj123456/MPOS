@@ -57,7 +57,6 @@ pub const FSMOUNT_NAMESPACE: u32 = 0x2;
 
 /// One context's state, under the lock the whole kernel shares.
 struct State {
-    fstype: String,
     /// What the type's `source` option named, when it took one. An empty
     /// string is a type whose source is not a path ("tmpfs", "proc").
     source: String,
@@ -85,7 +84,6 @@ impl FsContext {
         Arc::new(FsContext {
             fstype: fstype.clone(),
             state: critical_section::Mutex::new(RefCell::new(State {
-                fstype,
                 source: String::new(),
                 options: Vec::new(),
                 created: None,
@@ -126,16 +124,14 @@ impl FsContext {
     /// none today, which is why no caller reaches this with a key that means
     /// something; it refuses the way Linux refuses an option its type does not
     /// know (`EINVAL`, measured on a tmpfs context).
-    pub fn set_flag(&self, key: &str) -> VfsResult<()> {
+    pub fn set_flag(&self, _key: &str) -> VfsResult<()> {
         self.with(|state| {
             if state.created.is_some() {
                 return Err(VfsError::Busy);
             }
-            match key {
-                // Linux's own answer for a flag-shaped option: it is not one
-                // this kernel's filesystems read.
-                _ => Err(VfsError::Invalid),
-            }
+            // Linux's own answer for a flag-shaped option: it is not one
+            // this kernel's filesystems read.
+            Err(VfsError::Invalid)
         })
     }
 

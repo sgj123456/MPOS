@@ -990,6 +990,10 @@ impl FilePages {
     /// for it if it knows a mapping exists. `Drop` gives the claim back, and
     /// that is the only place it is given back - a `fork` shares this whole
     /// `Arc`, so five processes mapping one file still pin once.
+    // A factory, not a constructor: the concrete page source is private to
+    // this module, so the caller receives it erased. `Self` would have to name
+    // the struct the whole point of this function is not to expose.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(inode: Arc<dyn crate::vfs::Inode>) -> Arc<dyn crate::mm::vma::MappedObject> {
         inode.hold_number();
         Arc::new(FilePages { inode })
@@ -1611,10 +1615,11 @@ pub fn mapping_span_at(addr: usize) -> Option<(alloc::string::String, usize, usi
         // `PROT_EXEC` file is the loader's own pattern), so the named one is
         // the answer.
         for range in mm.eager_ranges() {
-            if page >= range.start && page < range.end {
-                if let Some(name) = range.name.as_deref() {
-                    return Some((alloc::string::String::from(name), range.start, range.end));
-                }
+            if page >= range.start
+                && page < range.end
+                && let Some(name) = range.name.as_deref()
+            {
+                return Some((alloc::string::String::from(name), range.start, range.end));
             }
         }
         mm.vma_at(page).and_then(|vma| {
@@ -2058,6 +2063,10 @@ pub fn resolve_cow_fault(virt: usize) -> bool {
             return false;
         };
         let split = split_cow(space, &mm, virt);
+        // End the `t.tasks[owner]` borrow before `charge_thread_minor_fault`
+        // takes the table again under this `with_table`; the borrow spans the
+        // whole task slot, not just `space`.
+        #[allow(dropping_references)]
         drop(space);
         if split {
             charge_thread_minor_fault(t, t.current);
@@ -2541,9 +2550,14 @@ impl Mm {
         let page = crate::mm::pframe::PAGE_SIZE;
         let eager_pages: usize = eager
             .iter()
-            .map(|range| (range.end.saturating_sub(range.start) + page - 1) / page)
+            .map(|range| range.end.saturating_sub(range.start).div_ceil(page))
             .sum();
         let held_frames = frames.len();
+        // An `Mm` is shared by every thread of a process by design. Its fields
+        // are the kernel's own `Mutex<RefCell<..>>` records, which live under
+        // the single critical section - `Send`/`Sync` is the machine's rule
+        // here, not the standard library's.
+        #[allow(clippy::arc_with_non_send_sync)]
         Arc::new(Mm {
             live: core::sync::atomic::AtomicUsize::new(1),
             root_value: root,
@@ -3102,6 +3116,7 @@ impl Mm {
         critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().remove_range(start, end));
     }
 
+    #[allow(dead_code)]
     fn vma_take_range(&self, start: usize, end: usize) -> Vec<Vma> {
         critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().take_range(start, end))
     }
@@ -3211,6 +3226,11 @@ impl Mm {
     /// Store the `PR_SET_NAME` name: copy the caller's bytes up to the first
     /// NUL or the 16th, zero-filling the tail, so the stored array is always a
     /// NUL-terminated name within `TASK_COMM_LEN`.
+    // The loop walks the *fixed* sixteen-byte window, not the caller's slice:
+    // a short name must still zero the tail, and `name.get(i)` past the end is
+    // how the padding is reached. An iterator over `name` would stop early and
+    // leave the previous name's bytes behind.
+    #[allow(clippy::needless_range_loop)]
     pub(crate) fn set_comm_name(&self, name: &[u8]) {
         for i in 0..16 {
             let byte = match name.get(i).copied() {
@@ -3277,7 +3297,7 @@ impl Mm {
     /// (`docs/notes/` §6.103).
     pub(crate) fn mapped_pages(&self) -> usize {
         let page = pframe::PAGE_SIZE;
-        let round = |len: usize| -> usize { (len + page - 1) / page };
+        let round = |len: usize| -> usize { len.div_ceil(page) };
         let mut pages = 0;
         // One critical section for both tables: an interrupt between them must
         // not be able to see half a sum, and neither table's borrow is held
@@ -3313,7 +3333,7 @@ impl Mm {
     pub(crate) fn vm_books(&self) -> (usize, usize, usize) {
         use crate::mm::vma::VmBook;
         let page = pframe::PAGE_SIZE;
-        let round = |len: usize| -> usize { (len + page - 1) / page };
+        let round = |len: usize| -> usize { len.div_ceil(page) };
         let mut books = (0, 0, 0);
         critical_section::with(|cs| {
             for vma in self.vmas.borrow(cs).borrow().iter() {
@@ -3495,6 +3515,7 @@ impl Mm {
     /// Whether this address space's group has a reaped child's switches to fold
     /// into - the guard the reap path asks before taking the group's books: a
     /// group that never lost a child never pays for the four loads.
+    #[allow(dead_code)]
     pub(crate) fn has_child_switches(&self) -> bool {
         let (_, _, children_v, children_iv) = self.switches_all();
         children_v != 0 || children_iv != 0
@@ -3567,6 +3588,7 @@ impl Mm {
     /// Whether this group has a reaped child's faults to fold into - the guard
     /// the reap path asks before taking the group's books, the shape
     /// [`Self::has_child_switches`] has.
+    #[allow(dead_code)]
     pub(crate) fn has_child_faults(&self) -> bool {
         self.cminflt.load(core::sync::atomic::Ordering::Relaxed) != 0
             || self.minflt.load(core::sync::atomic::Ordering::Relaxed) != 0

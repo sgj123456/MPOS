@@ -366,10 +366,10 @@ pub(crate) fn clone_target(inode: &Arc<dyn Inode>) -> VfsResult<Arc<CgDir>> {
         Some(live) if live.ino == named.ino => live,
         _ => return Err(VfsError::NoEntry),
     };
-    if let Some(view) = current_view() {
-        if !under(&live.path(), &view) {
-            return Err(VfsError::NoEntry);
-        }
+    if let Some(view) = current_view()
+        && !under(&live.path(), &view)
+    {
+        return Err(VfsError::NoEntry);
     }
     may_attach(&live)?;
     Ok(live)
@@ -623,11 +623,10 @@ impl FileKind {
                     // The **number**, not the slot: a membership file is a list
                     // of pids a program compares against `getpid()` and feeds
                     // back into `cgroup.procs` (`docs/notes/` §6.121).
-                    if pid == tid {
-                        if let Some(number) = crate::sched::pid_number_of(crate::sched::TaskId(pid))
-                        {
-                            out.push_str(&format!("{number}\n"));
-                        }
+                    if pid == tid
+                        && let Some(number) = crate::sched::pid_number_of(crate::sched::TaskId(pid))
+                    {
+                        out.push_str(&format!("{number}\n"));
                     }
                 }
                 out

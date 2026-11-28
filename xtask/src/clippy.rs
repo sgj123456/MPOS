@@ -73,91 +73,15 @@ pub const ARMS: &[Arm] = &[
     Arm {
         name: "mpos (x86_64-unknown-none)",
         args: &["--release", "--target", "x86_64-unknown-none"],
-        baseline: &[
-            ("clippy::arc_with_non_send_sync", 1),
-            ("clippy::chunks_exact_to_as_chunks", 3),
-            ("clippy::clone_on_copy", 1),
-            ("clippy::collapsible_if", 13),
-            ("clippy::doc_lazy_continuation", 36),
-            ("clippy::empty_line_after_doc_comments", 4),
-            ("clippy::empty_line_after_outer_attr", 2),
-            ("clippy::let_and_return", 2),
-            ("clippy::manual_div_ceil", 4),
-            ("clippy::manual_is_multiple_of", 1),
-            ("clippy::manual_isolate_lowest_one", 1),
-            ("clippy::manual_range_contains", 2),
-            ("clippy::manual_saturating_arithmetic", 1),
-            ("clippy::match_single_binding", 1),
-            ("clippy::missing_safety_doc", 5),
-            ("clippy::needless_borrow", 3),
-            ("clippy::needless_range_loop", 4),
-            ("clippy::needless_return", 1),
-            ("clippy::new_ret_no_self", 2),
-            ("clippy::new_without_default", 2),
-            ("clippy::question_mark", 3),
-            ("clippy::result_unit_err", 1),
-            ("clippy::single_match", 3),
-            ("clippy::slow_vector_initialization", 2),
-            ("clippy::tabs_in_doc_comments", 4),
-            ("clippy::too_many_arguments", 8),
-            ("clippy::type_complexity", 9),
-            ("clippy::unnecessary_cast", 4),
-            ("clippy::unnecessary_sort_by", 1),
-            ("clippy::unnecessary_unwrap", 1),
-            ("clippy::useless_format", 2),
-            ("dead_code", 21),
-            ("dropping_references", 1),
-            ("private_interfaces", 4),
-            ("unused_assignments", 1),
-            ("unused_imports", 2),
-            ("unused_mut", 2),
-            ("unused_parens", 1),
-            ("unused_variables", 2),
-        ],
+        baseline: &[],
     },
     Arm {
         name: "mpos (aarch64-unknown-none)",
         args: &["--release", "--target", "aarch64-unknown-none"],
         baseline: &[
-            ("clippy::arc_with_non_send_sync", 1),
-            ("clippy::chunks_exact_to_as_chunks", 3),
-            ("clippy::clone_on_copy", 1),
-            ("clippy::collapsible_if", 13),
-            ("clippy::doc_lazy_continuation", 36),
-            ("clippy::empty_line_after_doc_comments", 4),
-            ("clippy::empty_line_after_outer_attr", 2),
-            ("clippy::let_and_return", 2),
-            ("clippy::manual_div_ceil", 5),
-            ("clippy::manual_is_multiple_of", 1),
-            ("clippy::manual_isolate_lowest_one", 1),
-            ("clippy::manual_range_contains", 2),
-            ("clippy::manual_saturating_arithmetic", 1),
-            ("clippy::match_single_binding", 1),
-            ("clippy::missing_safety_doc", 1),
-            ("clippy::needless_borrow", 3),
-            ("clippy::needless_range_loop", 4),
-            ("clippy::needless_return", 1),
-            ("clippy::new_ret_no_self", 2),
-            ("clippy::new_without_default", 2),
-            ("clippy::question_mark", 3),
-            ("clippy::result_unit_err", 1),
-            ("clippy::single_match", 3),
-            ("clippy::slow_vector_initialization", 2),
-            ("clippy::tabs_in_doc_comments", 4),
-            ("clippy::too_many_arguments", 8),
-            ("clippy::type_complexity", 9),
-            ("clippy::unnecessary_cast", 4),
-            ("clippy::unnecessary_sort_by", 1),
-            ("clippy::unnecessary_unwrap", 1),
-            ("clippy::useless_format", 2),
-            ("dead_code", 30),
-            ("dropping_references", 1),
-            ("private_interfaces", 4),
-            ("unused_assignments", 1),
-            ("unused_imports", 2),
-            ("unused_mut", 2),
-            ("unused_parens", 1),
-            ("unused_variables", 2),
+            ("clippy::chunks_exact_to_as_chunks", 1),
+            ("clippy::manual_div_ceil", 1),
+            ("dead_code", 9),
         ],
     },
     Arm {
@@ -165,7 +89,7 @@ pub const ARMS: &[Arm] = &[
         // `--target` invocation: a bare host `cargo clippy` also builds
         // `src/main.rs` and `src/board/`, which are `target_os = "none"`-only
         // and fail `E0432: unresolved import mpos::boot::handoff` (measured).
-        // Its 340 `dead_code` diagnostics are the host's own shape - a caller
+        // Its 335 `dead_code` diagnostics are the host's own shape - a caller
         // behind `target_os = "none"` does not exist here - not a debt. The
         // count moved 336 -> 340 on 2026-11-16 with four `fcntl` command
         // constants (`F_GETOWN`, `F_SETOWN`, `F_GETPIPE_SZ`, `F_SETPIPE_SZ`):
@@ -175,7 +99,9 @@ pub const ARMS: &[Arm] = &[
         // already counted here (`F_GETLK`, `F_DUPFD` and `AT_EMPTY_PATH` are
         // all in this count today), which is why raising the baseline is the
         // honest answer rather than four site-level allows: a constant whose
-        // value is tested is not dead, it is host-unreachable.
+        // value is tested is not dead, it is host-unreachable. It fell to
+        // 335 on 2026-11-27 when the machine-only warning cleanup removed
+        // five unused `FsContext`/`UnixSock` fields.
         name: "mpos --lib (x86_64-unknown-linux-gnu)",
         args: &[
             "-p",
@@ -185,30 +111,11 @@ pub const ARMS: &[Arm] = &[
             "x86_64-unknown-linux-gnu",
         ],
         baseline: &[
-            ("clippy::chunks_exact_to_as_chunks", 3),
-            ("clippy::collapsible_if", 2),
-            ("clippy::doc_lazy_continuation", 13),
-            ("clippy::let_and_return", 1),
-            ("clippy::manual_div_ceil", 1),
-            ("clippy::manual_is_multiple_of", 1),
-            ("clippy::manual_isolate_lowest_one", 1),
-            ("clippy::manual_range_contains", 2),
-            ("clippy::match_single_binding", 1),
-            ("clippy::needless_borrow", 2),
             ("clippy::needless_range_loop", 1),
             ("clippy::needless_return", 1),
-            ("clippy::new_ret_no_self", 1),
-            ("clippy::new_without_default", 2),
-            ("clippy::result_unit_err", 1),
-            ("clippy::tabs_in_doc_comments", 4),
-            ("clippy::too_many_arguments", 3),
-            ("clippy::type_complexity", 3),
-            ("clippy::unnecessary_cast", 1),
-            ("clippy::unnecessary_unwrap", 1),
-            ("dead_code", 340),
+            ("dead_code", 335),
             ("unused_imports", 1),
             ("unused_must_use", 1),
-            ("unused_parens", 1),
             ("unused_variables", 3),
         ],
     },
@@ -259,7 +166,6 @@ pub const ARMS: &[Arm] = &[
             ("clippy::useless_conversion", 3),
             ("clippy::useless_format", 1),
             ("clippy::useless_vec", 1),
-            ("clippy::while_let_loop", 1),
             ("clippy::zero_ptr", 5),
             ("dead_code", 9),
             ("deprecated", 1),
@@ -728,11 +634,10 @@ mod tests {
                 "{} names a lint twice",
                 arm.name
             );
-            assert!(
-                !arm.baseline.is_empty(),
-                "{} has no baseline, so every diagnostic in it would be a new lint",
-                arm.name
-            );
+            // An empty baseline is legal once an arm reaches zero: `verdicts`
+            // then names every diagnostic as a never-seen lint, which is the
+            // strictest possible ratchet (measured 2026-11-27, when the
+            // x86_64 machine arm went to zero warnings).
         }
     }
 
@@ -783,6 +688,33 @@ mod tests {
         );
         assert!(
             violations[1].contains("up from the recorded 2"),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn a_clean_arm_tolerates_no_diagnostic_at_all() {
+        // Once an arm reaches zero, its baseline is empty and `verdicts` names
+        // any diagnostic a never-seen lint - strict, not permissive. This is
+        // the x86_64 machine arm's shape since 2026-11-27 (§1.6a).
+        let arm = ARMS
+            .iter()
+            .position(|a| a.name == "mpos (x86_64-unknown-none)")
+            .expect("the clean machine arm is recorded");
+        assert!(
+            ARMS[arm].baseline.is_empty(),
+            "the clean arm has a baseline"
+        );
+        let mut counts = BTreeMap::new();
+        counts.insert("clippy::anything".to_string(), 1);
+        let (violations, _) = verdicts(&[Measurement {
+            arm,
+            counts,
+            errors: Vec::new(),
+        }]);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations[0].contains("never had that lint"),
             "{violations:?}"
         );
     }

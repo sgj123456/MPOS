@@ -7,7 +7,7 @@
 //! and stays where it is - the boot mechanism is the machine's.
 //!
 //! What is *not* the machine's is everything around it, and it was written twice
-//! (`TEST-AND-BOOT-REFACTOR.md` §2, which measured the copy at ~90 lines plus
+//! (the shared-sweep plan, which measured the copy at ~90 lines plus
 //! the verdict parser):
 //!
 //! * what `tests.toml` means - which programs a run boots, which it leaves out,

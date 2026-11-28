@@ -336,6 +336,10 @@ pub(crate) fn leased(lease: Option<&LeaseSet>, id: u32) -> bool {
     lease.is_none_or(|l| l.holds(id))
 }
 
+// A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+// state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+// is the one thing a reader of a `static` must not have to go and look up.
+#[allow(clippy::type_complexity)]
 /// The lessee ids `MODE_CREATE_LEASE` has handed out, and the lease each one
 /// names.
 ///
@@ -849,7 +853,7 @@ pub fn revoked() -> bool {
 /// the caller allocated the former, and because a check that only covered the
 /// fields in use would let a request whose later fields are read by a future
 /// version of this file go unvalidated again.
-
+///
 /// The object ids one lease descriptor may drive, and the flags it was made
 /// with.
 ///

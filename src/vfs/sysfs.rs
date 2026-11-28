@@ -999,10 +999,9 @@ fn build_block(
         // disk's home, which is where Linux puts it - a partition is a child
         // of the disk in the device tree - and where a reader that walks a
         // disk looking for its partitions finds it.
-        let home = if entry.whole || disk_home.is_none() {
-            home
-        } else {
-            alloc::format!("{}/{name}", disk_home.as_ref().unwrap().0)
+        let home = match (entry.whole, disk_home.as_ref()) {
+            (false, Some((parent, _))) => alloc::format!("{parent}/{name}"),
+            _ => home,
         };
         let dir = if entry.whole {
             let dir = device_dir(devices, &home, &mut made, &mut next);
@@ -1471,6 +1470,10 @@ fn build_net(
         let arp_type = link.arp_type;
         let up_stored = link.up;
         let flags_stored = link.flags;
+        // A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
+        // state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
+        // is the one thing a reader of a `static` must not have to go and look up.
+        #[allow(clippy::type_complexity)]
         let rendered: Vec<(&'static str, u32, Arc<dyn Fn() -> String + Send + Sync>)> = alloc::vec![
             (
                 "ifindex",
