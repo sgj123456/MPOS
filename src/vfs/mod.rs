@@ -1731,7 +1731,13 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// Linux allows `user.*` on (a file, a directory, a socket) and `None` from
     /// the rest, which the caller turns into Linux's per-kind answer rather
     /// than into "unsupported".
-    fn xattr_vault(&self) -> Option<&crate::vfs::xattr::Vault> {
+    ///
+    /// The store is an enum rather than a `&Vault` because a disk filesystem
+    /// cannot lend out a heap-backed vault: its attributes live in the inode
+    /// and every edit has to write them with the record and its checksum. Both
+    /// halves answer the same [`crate::vfs::xattr::XattrOps`] questions, so the
+    /// caller asks one interface whichever medium answered (`docs/notes/` §3.52).
+    fn xattr_store(&self) -> Option<crate::vfs::xattr::XattrStore<'_>> {
         None
     }
 

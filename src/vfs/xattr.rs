@@ -356,6 +356,80 @@ impl Default for Vault {
     }
 }
 
+/// The four operations every attribute store answers, whatever medium keeps
+/// the bytes. Both the in-memory [`Vault`] and a disk-backed filesystem speak
+/// this one interface, so the syscall layer asks a node for its store and
+/// never branches on which kind of filesystem answered. The rules that decide
+/// *whether* a name may be asked (`classify`, the flags, the kind) live here in
+/// `vfs::xattr` and stay the same for both stores (`docs/notes/` §3.15).
+///
+/// `buf` is the caller's optional buffer: `None` is the length probe, which
+/// must not touch memory; `Some` is a fill, and too short is [`Error::Range`].
+pub trait XattrOps {
+    /// The value's length, or a copy into `buf` when one is given.
+    fn get(&self, name: &str, buf: Option<&mut [u8]>) -> Result<usize, Error>;
+    /// Set a value, applying `XATTR_CREATE`/`XATTR_REPLACE`.
+    fn set(&self, name: &str, value: &[u8], flags: u32) -> Result<(), Error>;
+    /// Remove one attribute; a name nobody set is [`Error::NoData`].
+    fn remove(&self, name: &str) -> Result<(), Error>;
+    /// The NUL-separated list of names, or a copy of it into `buf`.
+    fn list(&self, buf: Option<&mut [u8]>) -> Result<usize, Error>;
+}
+
+impl XattrOps for Vault {
+    fn get(&self, name: &str, buf: Option<&mut [u8]>) -> Result<usize, Error> {
+        Vault::get(self, name, buf)
+    }
+    fn set(&self, name: &str, value: &[u8], flags: u32) -> Result<(), Error> {
+        Vault::set(self, name, value, flags)
+    }
+    fn remove(&self, name: &str) -> Result<(), Error> {
+        Vault::remove(self, name)
+    }
+    fn list(&self, buf: Option<&mut [u8]>) -> Result<usize, Error> {
+        Vault::list(self, buf)
+    }
+}
+
+/// Where a node keeps its attributes. One enum so `Inode` answers one
+/// question and the syscall layer dispatches once: the memory half is what
+/// ramfs and tmpfs hold, the disk half is what a filesystem that persists an
+/// inode implements. A node with neither answers `None` and gets Linux's
+/// `EOPNOTSUPP` for a filesystem with no store.
+pub enum XattrStore<'a> {
+    /// A store kept on the kernel heap, charged to the mount's room.
+    Memory(&'a Vault),
+    /// A store kept on a device, written back with the inode it belongs to.
+    Disk(&'a dyn XattrOps),
+}
+
+impl XattrOps for XattrStore<'_> {
+    fn get(&self, name: &str, buf: Option<&mut [u8]>) -> Result<usize, Error> {
+        match self {
+            XattrStore::Memory(v) => v.get(name, buf),
+            XattrStore::Disk(d) => d.get(name, buf),
+        }
+    }
+    fn set(&self, name: &str, value: &[u8], flags: u32) -> Result<(), Error> {
+        match self {
+            XattrStore::Memory(v) => v.set(name, value, flags),
+            XattrStore::Disk(d) => d.set(name, value, flags),
+        }
+    }
+    fn remove(&self, name: &str) -> Result<(), Error> {
+        match self {
+            XattrStore::Memory(v) => v.remove(name),
+            XattrStore::Disk(d) => d.remove(name),
+        }
+    }
+    fn list(&self, buf: Option<&mut [u8]>) -> Result<usize, Error> {
+        match self {
+            XattrStore::Memory(v) => v.list(buf),
+            XattrStore::Disk(d) => d.list(buf),
+        }
+    }
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;

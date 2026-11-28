@@ -36,7 +36,7 @@
 //! of a failed one: an image worth reading is worth reading.
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -482,6 +482,10 @@ impl Core {
                 inodes.remove(&key);
             }
             let inode = Arc::new(Ext4Ino {
+                xattrs: Ext4Xattrs {
+                    fs: self.clone(),
+                    ino,
+                },
                 fs: self.clone(),
                 ino,
                 generation,
@@ -1414,6 +1418,50 @@ impl Core {
         });
     }
 
+    /// Edit one inode's in-inode xattr area under one block update, recomputing
+    /// the inode checksum from the resulting record. `edit` is handed the full
+    /// on-disk record (including the extra area) and answers whether the edit
+    /// fit; a false answer leaves the block untouched.
+    fn edit_inode_xattrs(&self, ino: u32, edit: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        let Some((block, off)) = self.inode_pos(ino) else {
+            return false;
+        };
+        let isize_ = self.sb.inode_size as usize;
+        if isize_ <= INODE_PARSED {
+            // A 128-byte inode has no extra area to hold attributes.
+            return false;
+        }
+        let meta = self.sb.has_metadata_csum;
+        let seed = self.sb.csum_seed;
+        self.update_block(block, |page| {
+            if off + isize_ > page.len() {
+                return false;
+            }
+            let ok = edit(&mut page[off..off + isize_]);
+            if ok && meta {
+                let rec = &mut page[off..off + isize_];
+                let (lo, hi) = csum::inode_csum(seed, ino, le32(rec, 100), rec);
+                set16(rec, 124, lo);
+                if le16(rec, 128) >= 4 {
+                    set16(rec, 130, hi);
+                }
+            }
+            ok
+        })
+    }
+
+    /// Read one inode's full on-disk record, including its xattr area.
+    fn inode_record(&self, ino: u32) -> Option<alloc::vec::Vec<u8>> {
+        let (block, off) = self.inode_pos(ino)?;
+        let isize_ = self.sb.inode_size as usize;
+        if off + isize_ > self.block_size() {
+            return None;
+        }
+        let mut record = alloc::vec![0u8; isize_];
+        self.read_bytes(block, off, &mut record);
+        Some(record)
+    }
+
     /// Whether any metadata checksum bookkeeping applies to this mount.
     fn csums_active(&self) -> bool {
         self.sb.has_metadata_csum || self.sb.has_gdt_csum
@@ -1764,6 +1812,9 @@ impl Ext4Fs {
 /// "answer about somebody else's file" into an honest refusal (`ESTALE`, the
 /// answer Linux gives a handle it can no longer vouch for).
 pub struct Ext4Ino {
+    /// The disk-backed attribute store, borrowing nothing beyond this inode's
+    /// own `Arc<Core>` so `xattr_store()` can lend it for the caller's lifetime.
+    xattrs: Ext4Xattrs,
     fs: Arc<Core>,
     ino: u32,
     generation: u32,
@@ -1812,6 +1863,106 @@ impl Ext4Ino {
             Ok(())
         } else {
             Err(VfsError::NotDir)
+        }
+    }
+}
+
+/// A disk-backed attribute store: the inode whose extra area holds the
+/// attributes, and the filesystem that writes that area back. Implemented here
+/// rather than on [`Ext4Ino`] so the four operations can mutate the record
+/// through `Core`'s one-block edit and recompute its checksum in the same
+/// update (`docs/notes/` §3.52).
+struct Ext4Xattrs {
+    fs: Arc<Core>,
+    ino: u32,
+}
+
+impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
+    fn get(&self, name: &str, buf: Option<&mut [u8]>) -> Result<usize, crate::vfs::xattr::Error> {
+        use crate::vfs::xattr::Error;
+        let record = self.fs.inode_record(self.ino).ok_or(Error::NoData)?;
+        let suffix = name.strip_prefix("user.").unwrap_or(name);
+        let (_, value) = mpos_ext4::xattr::find(&record, suffix.as_bytes()).ok_or(Error::NoData)?;
+        match buf {
+            None => Ok(value.len()),
+            Some(buf) if buf.len() < value.len() => Err(Error::Range),
+            Some(buf) => {
+                buf[..value.len()].copy_from_slice(value);
+                Ok(value.len())
+            }
+        }
+    }
+
+    fn set(&self, name: &str, value: &[u8], flags: u32) -> Result<(), crate::vfs::xattr::Error> {
+        use crate::vfs::xattr::{Error, XATTR_CREATE, XATTR_REPLACE};
+        if value.len() > crate::vfs::xattr::VALUE_MAX {
+            return Err(Error::TooBig);
+        }
+        crate::vfs::xattr::check_flags(flags)?;
+        let record = self.fs.inode_record(self.ino).ok_or(Error::NoSpace)?;
+        let mut attrs = mpos_ext4::xattr::Attributes::from_record(&record);
+        let at = attrs.entries.iter().position(|(n, _)| n == name);
+        if at.is_some() && flags & XATTR_CREATE != 0 {
+            return Err(Error::Exists);
+        }
+        if at.is_none() && flags & XATTR_REPLACE != 0 {
+            return Err(Error::NoData);
+        }
+        match at {
+            Some(i) => attrs.entries[i].1 = value.to_vec(),
+            None => attrs.entries.push((name.to_string(), value.to_vec())),
+        }
+        let written = self
+            .fs
+            .edit_inode_xattrs(self.ino, |rec| attrs.store_into(rec));
+        if written {
+            Ok(())
+        } else {
+            // No room in the inode's extra area: an external xattr block would
+            // be needed, which this filesystem does not write yet.
+            Err(Error::NoSpace)
+        }
+    }
+
+    fn remove(&self, name: &str) -> Result<(), crate::vfs::xattr::Error> {
+        use crate::vfs::xattr::Error;
+        let record = self.fs.inode_record(self.ino).ok_or(Error::NoData)?;
+        let mut attrs = mpos_ext4::xattr::Attributes::from_record(&record);
+        let Some(at) = attrs.entries.iter().position(|(n, _)| n == name) else {
+            return Err(Error::NoData);
+        };
+        attrs.entries.remove(at);
+        if self
+            .fs
+            .edit_inode_xattrs(self.ino, |rec| attrs.store_into(rec))
+        {
+            Ok(())
+        } else {
+            Err(Error::NoData)
+        }
+    }
+
+    fn list(&self, buf: Option<&mut [u8]>) -> Result<usize, crate::vfs::xattr::Error> {
+        use crate::vfs::xattr::Error;
+        let record = self.fs.inode_record(self.ino).ok_or(Error::NoData)?;
+        let attrs = mpos_ext4::xattr::Attributes::from_record(&record);
+        let mut total = 0usize;
+        for (name, _) in &attrs.entries {
+            total += name.len() + 1;
+        }
+        match buf {
+            None => Ok(total),
+            Some(buf) if buf.len() < total => Err(Error::Range),
+            Some(buf) => {
+                let mut at = 0;
+                for (name, _) in &attrs.entries {
+                    let end = at + name.len();
+                    buf[at..end].copy_from_slice(name.as_bytes());
+                    buf[end] = 0;
+                    at = end + 1;
+                }
+                Ok(total)
+            }
         }
     }
 }
@@ -1867,6 +2018,17 @@ impl Inode for Ext4Ino {
 
     fn mode(&self) -> u32 {
         (self.data_or_empty().mode as u32) & 0o7777
+    }
+
+    fn xattr_store(&self) -> Option<crate::vfs::xattr::XattrStore<'_>> {
+        // Only an inode with an extra area can keep in-inode attributes; a
+        // node that cannot holds none answers `None` and gets EOPNOTSUPP.
+        if self.fs.sb.inode_size as usize <= INODE_PARSED {
+            return None;
+        }
+        // The store lives on this inode and borrows its own `Arc<Core>`; each
+        // operation re-reads the record and writes it back in one block update.
+        Some(crate::vfs::xattr::XattrStore::Disk(&self.xattrs))
     }
 
     /// A device node's number, as `st_rdev` reports it. The format decodes it
@@ -2752,7 +2914,7 @@ impl Inode for Ext4Ino {
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
-    use alloc::string::String;
+    use alloc::string::{String, ToString};
     use alloc::vec;
     // The host test build links std, which the kernel itself never sees.
     extern crate std;
@@ -3950,6 +4112,64 @@ mod tests {
         assert_eq!(
             link.read_at(0, &mut [0u8; 4]).err(),
             Some(VfsError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_user_attribute_survives_a_set_get_list_remove_and_remount() {
+        use crate::vfs::xattr::XattrOps;
+        let dev = Arc::new(format_ext4());
+        let fs = mounted(dev.clone());
+        let file = {
+            let root = fs.root();
+            root.create("attr", NodeKind::File, None).expect("create")
+        };
+        let store = file.xattr_store().expect("a 256-byte inode keeps a store");
+        // The protocol the generic layer measured: a size probe touches no
+        // buffer, a short buffer is ERANGE, and a set round-trips.
+        assert_eq!(
+            store.get("user.test", None),
+            Err(crate::vfs::xattr::Error::NoData)
+        );
+        assert_eq!(store.set("user.test", b"hello", 0), Ok(()));
+        assert_eq!(store.get("user.test", None), Ok(5));
+        let mut buf = [0u8; 8];
+        assert_eq!(store.get("user.test", Some(&mut buf)), Ok(5));
+        assert_eq!(&buf[..5], b"hello");
+        let mut small = [0u8; 2];
+        assert_eq!(
+            store.get("user.test", Some(&mut small)),
+            Err(crate::vfs::xattr::Error::Range)
+        );
+        assert_eq!(store.list(None), Ok("user.test".len() + 1));
+        // CREATE on an existing name and REPLACE on a missing one keep the
+        // same rules a memory store answers.
+        assert_eq!(
+            store.set("user.test", b"x", crate::vfs::xattr::XATTR_CREATE),
+            Err(crate::vfs::xattr::Error::Exists)
+        );
+        assert_eq!(
+            store.set("user.other", b"x", crate::vfs::xattr::XATTR_REPLACE),
+            Err(crate::vfs::xattr::Error::NoData)
+        );
+
+        fs.flush_all();
+        drop(store);
+        drop(file);
+        drop(fs);
+
+        // A fresh mount reads the bytes off the disk: a store that only kept
+        // them in memory would answer ENODATA here.
+        let fs2 = mounted(dev);
+        let file2 = fs2.root().lookup("attr").expect("the file survived");
+        let store2 = file2.xattr_store().expect("the store survived");
+        let mut back = [0u8; 8];
+        assert_eq!(store2.get("user.test", Some(&mut back)), Ok(5));
+        assert_eq!(&back[..5], b"hello");
+        assert_eq!(store2.remove("user.test"), Ok(()));
+        assert_eq!(
+            store2.get("user.test", None),
+            Err(crate::vfs::xattr::Error::NoData)
         );
     }
 

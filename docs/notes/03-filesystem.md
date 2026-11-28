@@ -3961,3 +3961,43 @@ xattr block with its own magic and refcount), the `metadata_csum` interaction
 (the inode checksum covers the extra area), and the trait redesign are all
 work this measurement sets up but does not perform. This section is the
 design record that lets that work start without guessing the bytes.
+
+### §3.52a And the store that writes it (item 373)
+
+The measurement in §3.52 is now a working store. The one-interface change it
+called for landed first: `Inode::xattr_vault() -> Option<&Vault>` became
+`Inode::xattr_store() -> Option<XattrStore>`, an enum over the in-memory `Vault`
+(ramfs, tmpfs) and a disk-backed `XattrOps` (ext4). Both halves answer the same
+four operations, so `syscall/linux/fs/file.rs` still applies the generic name,
+flag and kind rules once and never branches on filesystem; the design boundary
+was recorded in `docs/ARCHITECTURE.md` §3 before the code moved.
+
+The format work sits in the new `crates/ext4::xattr`: a reader that walks the
+measured magic and 16-byte entries, and a writer that re-packs values from the
+inode's tail (a set cannot append) and refuses when they no longer fit. The
+driver's `Ext4Xattrs` re-reads the whole record on every operation and writes it
+back in one `edit_inode_xattrs` block update that recomputes the inode checksum
+from the resulting bytes — the reason a borrowed heap `Vault` could never
+serve a disk inode. `i_extra_isize` is claimed on the first set the way Linux
+claims a 256-byte inode's 32-byte extra area.
+
+**Pins.** Five format tests pin the measured record and the writer's
+round-trip, including a refused oversized value. One driver test sets, probes,
+buffers, lists, removes and then remounts — a store that only kept bytes in
+memory answers `ENODATA` after the remount. `t-xattr` gained a section whose
+fixture lives at `/` rather than `/tmp`: ramfs on the first sweep, ext4 on the
+second, so the pre-fix ext4 reddens while everything else stays green.
+
+**Counterfactual.** Before the store, every ext4 xattr call answered
+`EOPNOTSUPP`; the new `/`-rooted claims fail there with `EOPNOTSUPP` on set and
+`ENODATA` on get. The remount test fails a memory-only implementation.
+
+**Gate:** `build/gate-xattr4.log` exit 0 — stage 1 **1427 tests, 0 failed**;
+x86_64 `pass=362 fail=0`, kunit 50/0; aarch64 `pass=356 fail=0`, kunit 49/0;
+clippy within the ratchet, depgraph 8/8, both fmt workspaces clean.
+
+**Named, not approximated:** values too large for the inode's extra area
+answer `ENOSPC` rather than writing an external xattr block; xattrs on a
+checksummed volume recompute the inode checksum but the external block's own
+checksum family is unimplemented; the journal, deep htree, encryption,
+casefold, verity, bigalloc and compression gaps from item 372 stand unchanged.

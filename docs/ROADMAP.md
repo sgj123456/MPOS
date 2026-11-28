@@ -4295,7 +4295,27 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   sees `SIGSEGV`/`SEGV_MAPERR` and the parent reads what it recorded. Linux 7.2.11 and the
   guest agree; a thread with no alternate stack gets `SIGSEGV` on both (`docs/notes/` §8.0.9).
 
-**item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, xattrs, deep htree, whiteout, and the refused feature bits remain (`docs/notes/` §3.51).
+**item 373** (2026-11-28). **ext4 keeps `user.*` attributes in the inode.** The
+`Inode` trait used to hand the syscall layer a `&Vault`, an in-memory store that
+a disk filesystem cannot lend: an ext4 attribute lives in the inode's extra
+area and every edit must rewrite the record and its inode checksum together.
+Measured first (`docs/notes/probes/probe-ext4-xattr.sh`, §3.52): a 256-byte
+inode's `i_extra_isize=32`, area magic `0xea020000`, a 16-byte entry
+`name_len=4/name_index=1/value_offs=0x54/value_size=5`, value packed near the
+tail. `Inode::xattr_store()` now returns an enum over the memory store and a
+disk-backed `XattrOps` (one interface, so the syscall layer's generic rules are
+unchanged); `crates/ext4::xattr` walks and re-packs the measured format and
+`Ext4Xattrs` writes it back in one block update with the checksum recomputed.
+Pins: five format tests, one driver test that sets/get/lists/removes and
+remounts (a memory-only store fails the remount), and a `t-xattr` fixture at
+`/` — ramfs on one machine, ext4 on the other — where the pre-fix ext4 answers
+`EOPNOTSUPP`. Gate `build/gate-xattr4.log` exit 0: stage 1 1427/0, x86_64
+362/0 (kunit 50/0), aarch64 356/0 (kunit 49/0), clippy/depgraph/fmt clean.
+Named: an attribute too large for the extra area is `ENOSPC` (no external
+xattr block yet), and the journal/deep-htree/crypto gaps stand.
+(§3.52, §3.52a)
+
+**item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 
 **item 371** (2026-11-28). **The contracts' syntax is the third-party
 crate's; the crate is not - and the first answer here was wrong.** The first

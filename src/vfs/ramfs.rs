@@ -583,8 +583,8 @@ impl Inode for RamFile {
         self.flags.set(flags)
     }
 
-    fn xattr_vault(&self) -> Option<&Vault> {
-        Some(&self.xattrs)
+    fn xattr_store(&self) -> Option<crate::vfs::xattr::XattrStore<'_>> {
+        Some(crate::vfs::xattr::XattrStore::Memory(&self.xattrs))
     }
 
     fn metadata(&self) -> Metadata {
@@ -971,8 +971,8 @@ impl Inode for RamSocket {
         self.flags.set(flags)
     }
 
-    fn xattr_vault(&self) -> Option<&Vault> {
-        Some(&self.xattrs)
+    fn xattr_store(&self) -> Option<crate::vfs::xattr::XattrStore<'_>> {
+        Some(crate::vfs::xattr::XattrStore::Memory(&self.xattrs))
     }
 
     fn metadata(&self) -> Metadata {
@@ -1181,8 +1181,8 @@ impl Inode for RamDir {
         self.flags.set(flags)
     }
 
-    fn xattr_vault(&self) -> Option<&Vault> {
-        Some(&self.xattrs)
+    fn xattr_store(&self) -> Option<crate::vfs::xattr::XattrStore<'_>> {
+        Some(crate::vfs::xattr::XattrStore::Memory(&self.xattrs))
     }
 
     fn metadata(&self) -> Metadata {
@@ -2098,7 +2098,8 @@ mod tests {
     fn a_mounts_room_covers_the_attributes_its_inodes_keep() {
         let fs = RamFs::with_usage(Usage::with_limit(64 * 1024));
         let root = fs.root();
-        let vault = root.xattr_vault().expect("a memory node keeps a store");
+        let vault = root.xattr_store().expect("a memory node keeps a store");
+        use crate::vfs::xattr::XattrOps;
         // Each of these is 22 KiB of value plus a 6-byte name, so two fit in
         // the mount's 64 KiB and the third does not.
         let big = vec![0u8; 22 * 1024];

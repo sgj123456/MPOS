@@ -61,5 +61,6 @@ pub mod hash;
 pub mod inode;
 pub mod superblock;
 pub mod util;
+pub mod xattr;
 
 pub use inode::Clock;
