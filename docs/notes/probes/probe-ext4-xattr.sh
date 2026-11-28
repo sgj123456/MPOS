@@ -20,8 +20,11 @@
 # Section H: h_blocks is a count of one - libext2fs answers EXT2_ET_EA_NO_SPACE
 #            when a set outgrows its block, and e2fsck rejects h_blocks = 2, so
 #            "multi-block xattr" is not a format (and ENOSPC is Linux's answer).
+# Section I: the crash window: storage written but unnamed (e2fsck's repair
+#            loses space) versus a name for storage that is not there (its
+#            repair loses the attribute) - the shape the store's order rules out.
 #
-# Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d/§3.52e
+# Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d/§3.52e/§3.53
 # comes from this script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) -
 # no root, no loop device, no mount: files and attributes are written through
 # debugfs, which edits the image file directly.
@@ -557,6 +560,119 @@ PY
     e2fsck -fn "$H.two" >/dev/null 2>&1 \
         && echo "  e2fsck -fn on h_blocks = 2: accepted (wrong)" \
         || echo "  e2fsck -fn on h_blocks = 2: refuses it (h_blocks > 1 is not a format)"
+else
+    echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
+fi
+
+# === I: the crash window - what e2fsck makes of a half-done metadata write
+#
+# The driver writes a new xattr block, then makes the inode name it, and only
+# then releases the old storage. A crash between the two leaves one of the two
+# states this section manufactures by hand: storage allocated but unnamed (a
+# leak), or a name the free-space bookkeeping disagrees with (a dangling
+# pointer). Both are e2fsck-visible damage; only the second is what a reversed
+# write order would leave, and the driver's order never produces it.
+echo
+echo "=== I: the crash window - what e2fsck makes of a half-done metadata write"
+mkdir -p "$DIR/I"
+IB=$DIR/I/blk.img
+IE=$DIR/I/ea.img
+truncate -s 16M "$IB"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum "$IB"
+debugfs -w -R "write $DIR/f.txt f" "$IB" >/dev/null 2>&1
+python3 - "$P" <<'PY'
+import sys
+open(sys.argv[1], 'wb').write(bytes([0x3c]) * 300)
+PY
+debugfs -w -R "ea_set -f $P f user.small" "$IB" >/dev/null 2>&1
+truncate -s 32M "$IE"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum,ea_inode "$IE"
+cat >"$DIR/I/setx.c" <<'C'
+#include <ext2fs/ext2fs.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    ext2_filsys fs;
+    struct ext2_xattr_handle *h;
+    size_t len = (size_t)atoi(argv[3]);
+    char *v = malloc(len);
+    memset(v, 0x5a, len);
+    if (ext2fs_open(argv[1], EXT2_FLAG_RW | EXT2_FLAG_64BITS, 0, 0,
+                    unix_io_manager, &fs)) return 1;
+    if (ext2fs_read_bitmaps(fs)) return 2;
+    if (ext2fs_xattrs_open(fs, (ext2_ino_t)atoi(argv[2]), &h)) return 3;
+    if (ext2fs_xattrs_read(h)) return 4;
+    if (ext2fs_xattr_set(h, "user.huge", v, len)) return 5;
+    if (ext2fs_xattrs_write(h)) return 6;
+    if (ext2fs_xattrs_close(&h)) return 7;
+    if (ext2fs_flush(fs)) return 8;
+    ext2fs_close_free(&fs);
+    return 0;
+}
+C
+if [ -f /usr/include/ext2fs/ext2fs.h ]; then
+    gcc -O1 -o "$DIR/I/setx" "$DIR/I/setx.c" -I/usr/include -L/usr/lib -lext2fs -lcom_err 2>/dev/null
+    printf 'hi\n' >"$DIR/I/g.txt"
+    debugfs -w -R "write $DIR/I/g.txt g" "$IE" >/dev/null 2>&1
+    "$DIR/I/setx" "$IE" 12 60000 || echo "  libext2fs could not write the hidden inode"
+    python3 - "$IB" "$IE" <<'PY'
+import struct, sys
+bs, isz, sb, gd = 1024, 256, 1024, 2048
+def load(p):
+    d = bytearray(open(p, 'rb').read())
+    it = struct.unpack_from('<I', d, gd + 8)[0]
+    return d, it
+def ioff(it, ino): return it * bs + (ino - 1) * isz
+d, it = load(sys.argv[1])
+p = ioff(it, 12)
+acl = struct.unpack_from('<I', d, p + 104)[0]
+print(f'  block shape: file_acl {acl}, i_blocks {struct.unpack_from("<I", d, p + 28)[0]}')
+L = bytearray(d); struct.pack_into('<I', L, p + 104, 0); struct.pack_into('<I', L, p + 28, 2)
+open(sys.argv[1] + '.leak', 'wb').write(L)
+D = bytearray(d); struct.pack_into('<I', D, p + 104, 1300)
+open(sys.argv[1] + '.dangle', 'wb').write(D)
+print('  made .leak (block allocated, inode no longer names it) and .dangle (a name for a free block)')
+e, it = load(sys.argv[2])
+p = ioff(it, 12)
+extra = struct.unpack_from('<H', e, p + 128)[0]
+ifirst = 128 + extra
+inum = struct.unpack_from('<I', e, p + ifirst + 4 + 4)[0]
+struct.pack_into('<I', e, p + 28, 120)          # charge the parent (libext2fs does not)
+open(sys.argv[2] + '.charged', 'wb').write(e)
+print(f'  inode shape: entry names hidden inode {inum}; parent charged 120 -> .charged')
+L = bytearray(e); struct.pack_into('<I', L, p + ifirst + 4 + 4, 0)
+open(sys.argv[2] + '.leak', 'wb').write(L)
+# dangling: free the hidden inode and its data blocks, keep the entry naming it
+D = bytearray(e)
+ib = struct.unpack_from('<I', D, gd + 4)[0]
+idx = inum - 1
+D[ib * bs + idx // 8] &= ~(1 << (idx % 8))
+struct.pack_into('<H', D, gd + 14, struct.unpack_from('<H', D, gd + 14)[0] + 1)
+struct.pack_into('<I', D, sb + 16, struct.unpack_from('<I', D, sb + 16)[0] + 1)
+o = ioff(it, inum); r = D[o:o + isz]
+root = 40
+depth = r[root + 6]
+if depth == 0:
+    entries, = struct.unpack_from('<H', r, root + 2)
+    for i in range(entries):
+        at = root + 12 + 12 * i
+        blk = struct.unpack_from('<I', r, at)[0]
+        n, = struct.unpack_from('<H', r, at + 4)
+        bm = struct.unpack_from('<I', D, gd)[0]
+        first = 0
+        for b in range(blk, blk + n):
+            D[bm * bs + (b - first) // 8] &= ~(1 << ((b - first) % 8))
+D[o:o + isz] = b'\0' * isz
+open(sys.argv[2] + '.dangle', 'wb').write(D)
+print('  made .leak (entry forgets the inode) and .dangle (entry names a freed inode with freed data)')
+PY
+    for f in "$IB.leak" "$IB.dangle" "$IE.charged" "$IE.leak" "$IE.dangle"; do
+        echo "  $(basename "$f") e2fsck -fn:"
+        e2fsck -fn "$f" 2>&1 | grep -vE '^e2fsck|^第.*遍|^$' | head -4 | sed 's/^/    /'
+        e2fsck -fn "$f" >/dev/null 2>&1 && echo "    clean" || echo "    rc=$?"
+    done
+    echo "  e2fsck -fn on $DIR/I/ea.img itself (uncharged parent, library shape):"
+    e2fsck -fn "$IE" 2>&1 | grep -vE '^e2fsck|^第.*遍|^$' | head -2 | sed 's/^/    /'
 else
     echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
 fi
