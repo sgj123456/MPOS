@@ -4282,6 +4282,28 @@ end of the §8.0.6 thread that began at `allocation failed: 1245184`.
   sees `SIGSEGV`/`SEGV_MAPERR` and the parent reads what it recorded. Linux 7.2.11 and the
   guest agree; a thread with no alternate stack gets `SIGSEGV` on both (`docs/notes/` §8.0.9).
 
+**item 370** (2026-11-28). **Contracts at the trust boundaries, compiled out
+of the shipping build - DONE, pinned.** A bug that surfaces as a wrong answer
+twenty frames from its cause costs a session and a bisect; caught where it
+entered it costs a line number. `mpos-contracts` is the crate for that, and its
+scope is the interesting part: **"a contract on every function"** is the shape
+that would have made this kernel worse, because it is `panic = "abort"` and a
+disk sector the driver could not read is exactly the input a broad `assert!`
+policy turns into a stopped machine where Linux answers `EIO`. So a contract
+lives only where data the kernel did not produce becomes data it acts on - a
+syscall argument, a userland pointer, a byte off a disk, a length a peer chose
+- and past that point the 819 host tests state the behaviour, which an
+assertion cannot. Three shapes (`pre!`/`inv!`/`post!`), each taking a sentence
+saying what was required; `Range` for the boundary shape that dominates here,
+which **answers `Option` rather than asserting** because a length the caller got
+wrong is `EINVAL` to the program. Every door is `debug_assert!`-shaped, so
+`--release` removes it and the shipping property is the one measured. Pin:
+`a_truncated_inode_record_trips_its_precondition` (`#[should_panic]` on the
+message naming `INODE_PARSED`) plus its converse; without the door `parse`
+panics with "range end index 112 out of range for slice of length 8", which is
+true and says nothing about which caller got what wrong.
+`docs/notes/12-abi-truthfulness.md` §12.9.
+
 **item 369** (2026-11-28). **The evidence library cited its instruments by
 path into a gitignored directory - REPAIRED, gated.** `src/` cited 613 distinct
 probe paths under the session scratch directories, and **430 of them existed

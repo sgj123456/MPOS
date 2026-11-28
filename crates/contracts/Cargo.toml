@@ -1,0 +1,31 @@
+# The contracts a function declares, and the doors that check them.
+#
+# A leaf of assertions rather than of behaviour: every item here is a
+# precondition, an invariant or a result check, and what the crate buys is that
+# a violated contract stops at the function that broke it instead of surfacing
+# three layers away as a wrong answer. See its module docs for why it is narrow
+# and why the checks are compiled out of the shipping build.
+[package]
+name = "mpos-contracts"
+version = "0.1.0"
+edition = "2024"
+
+description = "Precondition, invariant and result contracts for a kernel, compiled out of the shipping build"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mpos-project/mpos"
+keywords = ["contracts", "debug-assertions", "no_std", "kernel"]
+categories = ["no-std", "development-tools::debugging"]
+readme = "README.md"
+
+[dependencies]
+
+[features]
+default = []
+# Fail the contract *and* carry on, instead of halting. Off by default: the
+# whole point is that a violated contract stops the machine before the wrong
+# answer travels. A session that wants to survey every violation in one boot
+# instead of one per boot turns this on deliberately.
+count-only = []
+
+[lints]
+workspace = true
