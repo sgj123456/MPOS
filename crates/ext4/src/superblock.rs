@@ -125,7 +125,7 @@ pub const COMPAT_DIR_INDEX: u32 = 1 << 5;
 pub const COMPAT_ORPHAN_FILE: u32 = 1 << 12;
 /// The compat bits this driver can see and still honour: prealloc and attr
 /// and dir-index and resize are writes it simply does not make use of;
-/// `has_journal` is read-only until the journal milestone lands. `imagic`
+/// a journal's own blocks are read by the mount's replay (§3.60, §3.61). `imagic`
 /// redefines what the reserved inodes *are*, so it joins the refused set
 /// below rather than this one.
 pub const COMPAT_SUPPORTED: u32 = COMPAT_DIR_PREALLOC
@@ -198,9 +198,18 @@ pub struct Super {
     /// is worth reading.
     pub must_read_only: bool,
     /// Whether this filesystem carries a journal at all. Read here so the
-    /// mount can say out loud what it will not be maintaining, and so the
-    /// journal milestone has one place to grow from.
+    /// mount can replay a committed log before it hands the volume out.
     pub has_journal: bool,
+    /// Whether the journal (or the volume, in the journal's absence) says a
+    /// transaction may be unapplied: `RECOVER`, or a volume that never
+    /// recorded a clean unmount. The mount replays when this is set and keeps
+    /// the volume read-only when the log cannot be read (§3.61).
+    pub needs_recovery: bool,
+    /// Whether the superblock's own checksum is the one its bytes produce.
+    /// A stale one keeps the volume read-only even after a journal replay:
+    /// the replay does not repair a volume that arrived disagreeing with
+    /// itself (§3.61).
+    pub metadata_csum_ok: bool,
     /// `metadata_csum`: every structure's checksum is the CRC-32C chain
     /// below. `GDT_CSUM` (`uninit_bg`): the same idea in the older, weaker
     /// CRC-16 spelling. The write paths branch on these constantly.
@@ -299,32 +308,33 @@ impl Super {
             },
             &uuid,
         );
-        // A dirty volume is one a write would finish corrupting, not one we
-        // choose to spare: a journal nobody maintains leaves tomorrow's
-        // Linux replay to scribble over today's bypassing writes, and a
-        // volume that never recorded a clean unmount may be mid-repair.
-        // Both answer read-only. (The checksummed forms of the same
-        // warning - `uninit_bg` and `metadata_csum` - retired from this
-        // list the day the driver started recomputing what it writes.)
+        // A dirty volume is one a write would finish corrupting: a volume
+        // that never recorded a clean unmount may be mid-repair, and a
+        // journal with unapplied transactions is a log the mount must read
+        // before it may write (§3.60, §3.61). Both answer read-only. A
+        // volume carrying a journal that is clean is writable: this driver
+        // replays the log's committed prefix at mount today, and its own
+        // writes are still unjournaled, which is the named gap.
         let has_journal = compat & COMPAT_HAS_JOURNAL != 0;
         let state = le16(bytes, 58);
+        let needs_recovery = incompat & INCOMPAT_RECOVER != 0 || state & STATE_VALID_FS == 0;
         let has_inline_data = incompat & INCOMPAT_INLINE_DATA != 0;
-        let must_read_only = incompat & INCOMPAT_RECOVER != 0
-            || state & STATE_VALID_FS == 0
-            || has_journal
+        let metadata_csum_ok = ro_compat & ROCOMPAT_METADATA_CSUM == 0
+            || le32(bytes, 1020) == crate::csum::sb_csum(&bytes[..1020]);
+        let must_read_only = needs_recovery
             // An inline body has a ceiling - the inode record's own room - and
             // crossing it converts the inode to extent mapping. This driver
             // reads the bodies but has no such conversion, so every write that
             // made a file or directory grow would leave a half-converted inode;
             // the honest mount is read-only (§3.59).
             || has_inline_data
+            || !metadata_csum_ok
             // The superblock carries a crc32c of its own first 1020 bytes,
             // from a raw all-ones start rather than the volume's seed. A
             // stale one means those bytes already disagree with whoever
             // wrote them; the recompute-on-write that makes fresh writes
             // honest is no reason to trust a volume that arrived lying.
-            || (ro_compat & ROCOMPAT_METADATA_CSUM != 0
-                && le32(bytes, 1020) != crate::csum::sb_csum(&bytes[..1020]));
+            ;
         let (inode_size, first_ino) = match le32(bytes, 76) {
             0 => (128, 11),
             _ => (le16(bytes, 88) as usize, le32(bytes, 84)),
@@ -386,6 +396,8 @@ impl Super {
             has_inline_data,
             must_read_only,
             has_journal,
+            needs_recovery,
+            metadata_csum_ok,
             has_metadata_csum: ro_compat & ROCOMPAT_METADATA_CSUM != 0,
             has_gdt_csum: ro_compat & ROCOMPAT_GDT_CSUM != 0,
             uuid,
@@ -582,21 +594,29 @@ mod tests {
         assert!(!sb.must_read_only, "an honest checksum keeps it writable");
     }
 
-    /// A volume that was not unmounted cleanly, or that carries a journal
-    /// this driver will not maintain, is read-only rather than refused: an
-    /// image worth reading is worth reading.
+    /// A volume that was not unmounted cleanly is read-only until a mount
+    /// replays it; a volume whose journal is clean is writable, because the
+    /// replay pass runs before the volume is handed out (§3.61).
     #[test]
-    fn a_dirty_or_journalled_volume_mounts_read_only() {
+    fn a_dirty_volume_waits_for_replay_and_a_clean_journal_does_not() {
         let mut bytes = minimal();
         set16(&mut bytes, 58, 0); // no EXT2_VALID_FS
         let sb = Super::parse(&bytes).expect("a dirty ext2 still parses");
+        assert!(sb.needs_recovery, "not cleanly unmounted");
         assert!(sb.must_read_only, "not cleanly unmounted");
 
         let mut bytes = minimal();
         set32(&mut bytes, 92, COMPAT_HAS_JOURNAL);
         let sb = Super::parse(&bytes).expect("a journalled ext2 still parses");
         assert!(sb.has_journal);
-        assert!(sb.must_read_only, "no journal is maintained here");
+        assert!(!sb.needs_recovery, "the journal is clean");
+        assert!(!sb.must_read_only, "a clean journal volume is writable now");
+
+        let mut bytes = minimal();
+        set32(&mut bytes, 96, INCOMPAT_RECOVER);
+        let sb = Super::parse(&bytes).expect("a pending log still parses");
+        assert!(sb.needs_recovery, "a transaction is waiting to be replayed");
+        assert!(sb.must_read_only);
     }
 
     /// A stale `s_checksum` means the first 1020 bytes already disagree with

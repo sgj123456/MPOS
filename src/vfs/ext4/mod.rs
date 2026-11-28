@@ -138,7 +138,7 @@ pub(crate) use mpos_ext4::inode::{
     INODE_HUGE_FILE_FL, INODE_INDEX_FL, INODE_PARSED, InodeData, S_IFBLK, S_IFCHR, S_IFDIR,
     S_IFLNK, S_IFMT, S_IFREG,
 };
-pub(crate) use mpos_ext4::superblock::{Group, Super};
+pub(crate) use mpos_ext4::superblock::{Group, INCOMPAT_RECOVER, Super};
 pub(crate) use mpos_ext4::util::{le16, le32, set16, set32};
 
 /// The wall clock, in unix seconds - what an inode timestamp is written in.
@@ -434,6 +434,13 @@ struct Core {
     /// is a property of the mount and not of a file - and because it has to be
     /// the same answer for every path into it.
     read_only: core::sync::atomic::AtomicBool,
+    /// Whether the mount found a journal it could not replay.
+    ///
+    /// That answer is not `Super::must_read_only`: the superblock is the
+    /// disk's claim, and this is what *this* mount found when it opened the
+    /// log. It has to outlive a `remount,rw`, because the log is still the
+    /// one nobody applied - only a fresh mount retries it (§3.61).
+    recovery_failed: core::sync::atomic::AtomicBool,
 }
 
 impl Core {
@@ -657,9 +664,20 @@ impl Core {
     fn set_read_only(&self, read_only: bool) {
         // A filesystem that must be read-only stays that way however it was
         // mounted: `mount -o remount,rw` cannot promise what the on-disk
-        // format cannot keep.
+        // format cannot keep - and a log this mount could not replay is the
+        // same promise, for this mount's lifetime.
+        // A successful replay retires the `needs_recovery` half of the
+        // format's claim, so the mode recomputes from what a write can no
+        // longer fix: the inline-data conversion this driver does not write,
+        // a superblock checksum it cannot trust, and a log this mount could
+        // not replay (§3.61).
         self.read_only.store(
-            read_only || self.sb.must_read_only,
+            read_only
+                || self.sb.has_inline_data
+                || !self.sb.metadata_csum_ok
+                || self
+                    .recovery_failed
+                    .load(core::sync::atomic::Ordering::Relaxed),
             core::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -677,17 +695,10 @@ impl Core {
         let mut bytes = [0u8; SUPERBLOCK_BYTES];
         dev.read_at(SUPERBLOCK_AT, &mut bytes);
         let sb = Super::parse(&bytes)?;
-        // The format has just decided the mount's mode; say which half of
-        // that decision the caller did not ask for. A journal this driver
-        // does not maintain, and a volume whose clean-unmount marker never
-        // arrived, are both readable - and writing either is what tomorrow's
-        // fsck would have to undo.
-        #[cfg(target_os = "none")]
-        if sb.has_journal {
-            crate::console::print_args(format_args!(
-                "ext4: volume has a journal; mounted read-only until the journal is maintained\n"
-            ));
-        }
+        // The format has just decided the mount's mode; if the journal is
+        // dirty the mount below replays it before the volume is handed out.
+        // A journal this driver could not replay stays read-only, and says so
+        // there - the mode the caller asked for is decided after the attempt.
         let block_size = 1024usize << sb.log_block_size;
         // The device decides how large a filesystem may be. `s_blocks_count` is
         // disk data, and it is the bound every later block number is believed
@@ -719,6 +730,7 @@ impl Core {
             // read-write gets told no by the first write rather than by a
             // mount that refuses to see the disk.
             read_only: core::sync::atomic::AtomicBool::new(sb.must_read_only),
+            recovery_failed: core::sync::atomic::AtomicBool::new(false),
             dev,
             sb,
             groups,
@@ -739,7 +751,137 @@ impl Core {
         if core.sb.has_metadata_csum || core.sb.has_gdt_csum {
             core.verify_group_descriptors()?;
         }
+        // A journal whose `s_start` is not zero holds committed transactions
+        // the volume's owner asked to survive a crash. Replay runs before the
+        // mount is handed out: a volume that needs it is only writable once
+        // it has been done, and a replay this driver cannot read leaves the
+        // volume readonly - answering EROFS is honest; writing over a log
+        // nobody applied is not (§3.61).
+        if core.sb.has_journal {
+            match core.replay_journal() {
+                Ok(()) => {
+                    let writable = !core.sb.has_inline_data && core.sb.metadata_csum_ok;
+                    core.read_only
+                        .store(!writable, core::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_reason) => {
+                    core.recovery_failed
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    core.read_only
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    #[cfg(target_os = "none")]
+                    crate::console::print_args(format_args!(
+                        "ext4: journal replay failed; mounted read-only\n"
+                    ));
+                }
+            }
+        }
         Ok(core)
+    }
+
+    /// The journal's bytes, read through inode 8's extent tree (§3.61).
+    ///
+    /// The journal is an ordinary extent-mapped file: its blocks are found
+    /// exactly the way a program's are, and the block cache serves them.
+    /// The size is capped because a corrupted `i_size` must not make the
+    /// mount allocate until the allocator panics (AGENTS.md's worst-case
+    /// rule), and the whole file is read here because replay needs the log in
+    /// order, not the blocks in whatever order a cursor visits them.
+    fn read_journal(&self) -> Result<(alloc::vec::Vec<u8>, InodeData), &'static str> {
+        const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
+        let record = self
+            .inode_record(8)
+            .ok_or("the journal inode is not on the volume")?;
+        let data = InodeData::parse(&record);
+        if data.size == 0 || data.size > MAX_JOURNAL {
+            return Err("the journal's size is outside what this driver replays");
+        }
+        if data.flags & INODE_EXTENTS_FL == 0 {
+            return Err("the journal inode is not extent-mapped");
+        }
+        let block_size = self.block_size();
+        let size = usize::try_from(data.size).map_err(|_| "the journal is too large")?;
+        if size % block_size != 0 {
+            return Err("the journal's size is not whole blocks");
+        }
+        let mut bytes = alloc::vec![0u8; size];
+        for logical in 0..(size / block_size) as u64 {
+            let physical = self
+                .extent_lookup(&data, logical)
+                .ok_or("the journal has a hole")?;
+            if !self.block_is_live(physical) {
+                return Err("the journal names a block outside the filesystem");
+            }
+            let at = logical as usize * block_size;
+            self.read_bytes(physical, 0, &mut bytes[at..at + block_size]);
+        }
+        Ok((bytes, data))
+    }
+
+    /// Replay the journal's committed transactions, then checkpoint it.
+    ///
+    /// The order is the one the crash rule asks for (§3.53): each write is
+    /// applied to its block, the batch reaches the device (`flush_all` plus
+    /// the device's own flush), and only then is the journal's `s_start`
+    /// cleared - so a crash between the writes and the checkpoint replays the
+    /// same committed transactions again, which is idempotent, instead of
+    /// losing them. The next `s_sequence` is the measured `+2` (what e2fsck
+    /// writes; the derivation is not measured and is named, §3.60).
+    fn replay_journal(&self) -> Result<(), &'static str> {
+        let (bytes, data) = self.read_journal()?;
+        let block_size = self.block_size();
+        let blocks: alloc::vec::Vec<&[u8]> = bytes.chunks_exact(block_size).collect();
+        let superblock = mpos_ext4::journal::Super::parse(blocks[0])
+            .ok_or("the journal's superblock does not parse")?;
+        if superblock.start == 0 {
+            return Ok(());
+        }
+        let plan = mpos_ext4::journal::plan(&blocks, &superblock, &self.sb.uuid, self.sb.has_64bit)
+            .ok_or("the journal is not a log this driver can replay")?;
+        let mut scratch = alloc::vec![0u8; block_size];
+        let applied = mpos_ext4::journal::apply(&plan, &mut scratch, |block, data| {
+            if data.len() > block_size || !self.block_is_live(block) {
+                return false;
+            }
+            self.update_block(block, |page| {
+                page[..data.len()].copy_from_slice(data);
+                true
+            })
+        });
+        if !applied {
+            return Err("a journal write could not be applied");
+        }
+        self.flush_all();
+        let start_block = self
+            .extent_lookup(&data, 0)
+            .ok_or("the journal has no first block")?;
+        let next = superblock.sequence.wrapping_add(2);
+        self.update_block(start_block, |page| {
+            page[24..28].copy_from_slice(&next.to_be_bytes());
+            page[28..32].copy_from_slice(&0u32.to_be_bytes());
+            true
+        });
+        // The filesystem's own superblock says whether a transaction may be
+        // unapplied. It is cleared in the same batch as the checkpoint, and
+        // its checksum is recomputed by the same path a write takes.
+        self.update_block(self.sb.sb_block, |page| {
+            let at = self.sb.sb_off;
+            if at + 96 + 4 > page.len() {
+                return false;
+            }
+            let incompat = le32(page, at + 96);
+            if incompat & INCOMPAT_RECOVER != 0 {
+                set32(page, at + 96, incompat & !INCOMPAT_RECOVER);
+                if self.sb.has_metadata_csum {
+                    let csum = csum::sb_csum(&page[at..at + 1020]);
+                    set32(page, at + 1020, csum);
+                }
+            }
+            true
+        });
+        self.flush_all();
+        let _ = self.dev.flush();
+        Ok(())
     }
 
     fn block_size(&self) -> usize {
@@ -6886,16 +7028,59 @@ mod tests {
         );
     }
 
+    /// Write a journal into a fixture: inode 8 maps blocks 100.. to `log`, its
+    /// first block being the jbd2 superblock. Returns the filesystem's uuid.
+    fn install_journal(dev: &MemDev, log: &[[u8; 1024]]) -> [u8; 16] {
+        let first = 100u64;
+        let count = log.len() as u64;
+        let mut data = InodeData::EMPTY;
+        data.mode = S_IFREG | 0o600;
+        data.size = count * 1024;
+        data.links = 1;
+        data.blocks = (count as u32) * 2;
+        data.flags = INODE_EXTENTS_FL;
+        data.file_acl = 0;
+        let mut root = [0u8; 60];
+        mpos_ext4::extent::ext_init_header(&mut root, 0);
+        mpos_ext4::extent::ext_write_leaf(&mut root, 0, 0, count as u16, first);
+        mpos_ext4::extent::ext_set_entries(&mut root, 1);
+        mpos_ext4::extent::ext_put_root(&mut data, &root);
+        let mut uuid = [0u8; 16];
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let at = ext4_inode_at(8);
+            disk[at..at + EXT4_INODE_SIZE].fill(0);
+            let mut record = [0u8; INODE_PARSED];
+            data.store(&mut record);
+            disk[at..at + INODE_PARSED].copy_from_slice(&record);
+            for (i, block) in log.iter().enumerate() {
+                let at = (first as usize + i) * 1024;
+                disk[at..at + 1024].copy_from_slice(block);
+            }
+            let compat = le32(&disk, 1024 + 92);
+            set32(&mut disk, 1024 + 92, compat | COMPAT_HAS_JOURNAL);
+            uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
+        });
+        uuid
+    }
+
+    fn journal_header(kind: u32, sequence: u32) -> [u8; 1024] {
+        let mut block = [0u8; 1024];
+        block[0..4].copy_from_slice(&mpos_ext4::journal::MAGIC.to_be_bytes());
+        block[4..8].copy_from_slice(&kind.to_be_bytes());
+        block[8..12].copy_from_slice(&sequence.to_be_bytes());
+        block
+    }
+
     #[test]
-    fn a_volume_with_a_journal_mounts_read_only_and_stays_that_way() {
-        // `has_journal` is a *compat* bit - the old table never even read
-        // word 92 - and a journal nobody maintains means today's bypassing
-        // write is what tomorrow's Linux replay scribbles over. Read-only
-        // until the journal milestone is the honest answer.
+    fn a_journal_whose_log_cannot_be_replayed_stays_read_only() {
+        // The feature bit says a journal exists, inode 8 is empty: nothing can
+        // be replayed, so the honest mode is the old one - and `remount,rw`
+        // cannot promise what this mount could not read (§3.61).
         let dev = format_ext4();
         ext4_feature(&dev, 1024 + 92, COMPAT_HAS_JOURNAL);
         let fs = mounted(Arc::new(dev));
-        assert!(fs.read_only(), "a journaled volume is not ours to write");
+        assert!(fs.read_only(), "a journal this mount could not read");
         fs.set_read_only(false);
         assert!(fs.read_only(), "and the refusal does not wash off");
         assert_eq!(
@@ -6903,6 +7088,59 @@ mod tests {
             b"hello world".to_vec(),
             "a volume worth reading is read"
         );
+    }
+
+    #[test]
+    fn a_committed_journal_is_replayed_when_the_volume_mounts() {
+        // One transaction §3.58 measured: descriptor, its data block, commit.
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 4];
+        log[0][0..4].copy_from_slice(&mpos_ext4::journal::MAGIC.to_be_bytes());
+        log[0][4..8].copy_from_slice(&mpos_ext4::journal::SUPERBLOCK_V2.to_be_bytes());
+        log[0][16..20].copy_from_slice(&4u32.to_be_bytes()); // s_maxlen
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes()); // s_first
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes()); // s_sequence
+        log[0][28..32].copy_from_slice(&1u32.to_be_bytes()); // s_start
+        log[1] = journal_header(mpos_ext4::journal::DESCRIPTOR, 1);
+        let mut tag = [0u8; 8];
+        tag[0..4].copy_from_slice(&EXT4_HELLO_BLOCK.to_be_bytes());
+        tag[6..8].copy_from_slice(&mpos_ext4::journal::TAG_LAST.to_be_bytes());
+        log[1][12..20].copy_from_slice(&tag);
+        log[2][..12].copy_from_slice(b"replayed!!!\n");
+        log[3] = journal_header(mpos_ext4::journal::COMMIT, 1);
+        let uuid = install_journal(&dev, &log);
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let descriptor = 101 * 1024 + 20;
+            disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
+        });
+        ext4_feature(&dev, 1024 + 96, INCOMPAT_RECOVER);
+        let fs = mounted(dev.clone());
+        assert!(!fs.read_only(), "a replayed journal means writes");
+        assert_eq!(
+            read_all(&*fs.root().lookup("hello").expect("hello"), 11),
+            b"replayed!!!".to_vec(),
+            "the committed write landed before the mount was handed out"
+        );
+        let (journal, _) = fs.core.read_journal().expect("the journal");
+        assert_eq!(
+            u32::from_be_bytes([journal[24], journal[25], journal[26], journal[27]]),
+            3
+        );
+        assert_eq!(
+            u32::from_be_bytes([journal[28], journal[29], journal[30], journal[31]]),
+            0
+        );
+        critical_section::with(|cs| {
+            let disk = dev.bytes.borrow(cs).borrow();
+            assert_eq!(
+                le32(&disk, 1024 + 96) & INCOMPAT_RECOVER,
+                0,
+                "RECOVER cleared"
+            );
+        });
+        fs.set_read_only(false);
+        assert!(!fs.read_only(), "a replayed volume remounts read-write");
     }
 
     #[test]
@@ -7402,6 +7640,45 @@ mod tests {
     /// `system.data`) and an inline directory whose body has no dots. The env
     /// var is the image; the writer side does not exist, so the volume must
     /// answer read-only.
+    /// A volume whose journal holds one committed transaction: `mke2fs` made
+    /// the filesystem and the log, and the transaction was written with the
+    /// shapes §3.58 measured. The mount replays it before handing the volume
+    /// out, so `g` must read the bytes the log carried and the volume must be
+    /// writable - and the journal superblock's checkpoint must have moved.
+    #[test]
+    fn a_dirty_journal_image_is_replayed_at_mount() {
+        let Ok(path) = std::env::var("MPOS_EXT4_JOURNAL_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the journal image");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let fs = mounted(Arc::new(FileDev { file, sectors }));
+        assert!(!fs.read_only(), "a replayed journal means writes");
+        let g = fs.root().lookup("g").expect("g");
+        assert_eq!(
+            read_all(&*g, 12),
+            b"REPLAYED-BY-".to_vec(),
+            "the committed write landed before the mount was handed out"
+        );
+        let (journal, _) = fs.core.read_journal().expect("the journal");
+        let be = |at: usize| {
+            u32::from_be_bytes([
+                journal[at],
+                journal[at + 1],
+                journal[at + 2],
+                journal[at + 3],
+            ])
+        };
+        assert_eq!(be(28), 0, "s_start is checkpointed");
+        assert_eq!(be(24), 3, "s_sequence 1 + the measured 2");
+        fs.set_read_only(false);
+        assert!(!fs.read_only(), "a replayed volume remounts read-write");
+    }
+
     #[test]
     fn an_inline_data_image_reads_through_the_record() {
         let Ok(path) = std::env::var("MPOS_EXT4_INLINE_IMG") else {
