@@ -59,14 +59,20 @@ use mpos_ext4::inode::NodeKind as InodeKind;
 /// every caller above this driver speaks. A `From` impl would say the
 /// conversion is total and obvious; it is neither, so it is a named function
 /// and the `Other` arm is written out where a reader can see what it decides.
-fn vfs_kind(kind: InodeKind) -> NodeKind {
-    match kind {
+///
+/// It is asked of the whole record, not just [`InodeKind`], because the format
+/// folds a character and a block device into one `Other`: the distinction is
+/// in the mode's type bits, and a caller that only saw `Other` would describe
+/// a block device as a character one.
+fn vfs_kind(data: &InodeData) -> NodeKind {
+    match data.kind() {
         InodeKind::File => NodeKind::File,
         InodeKind::Dir => NodeKind::Dir,
         InodeKind::Symlink => NodeKind::Symlink,
-        // A character device is the one `Other` this driver can produce -
-        // `i_mode` names it and nothing else does here.
-        InodeKind::Other => NodeKind::CharDev,
+        InodeKind::Other => match data.mode & S_IFMT {
+            S_IFBLK => NodeKind::BlockDev,
+            _ => NodeKind::CharDev,
+        },
     }
 }
 
@@ -129,7 +135,8 @@ pub(crate) use mpos_ext4::extent::{
 pub(crate) use mpos_ext4::hash::dx_hash_name;
 pub(crate) use mpos_ext4::inode::{
     DIRECT_BLOCKS, FAST_SYMLINK_MAX, FT_CHRDEV, FT_DIR, FT_REG, FT_SYMLINK, INODE_EXTENTS_FL,
-    INODE_HUGE_FILE_FL, INODE_INDEX_FL, INODE_PARSED, InodeData, S_IFDIR, S_IFLNK, S_IFREG,
+    INODE_HUGE_FILE_FL, INODE_INDEX_FL, INODE_PARSED, InodeData, S_IFBLK, S_IFCHR, S_IFDIR,
+    S_IFLNK, S_IFMT, S_IFREG,
 };
 pub(crate) use mpos_ext4::superblock::{Group, Super};
 pub(crate) use mpos_ext4::util::{le16, le32, set16, set32};
@@ -1801,7 +1808,7 @@ impl Ext4Ino {
     }
 
     fn require_dir(&self) -> VfsResult<()> {
-        if vfs_kind(self.data()?.kind()) == NodeKind::Dir {
+        if vfs_kind(&self.data()?) == NodeKind::Dir {
             Ok(())
         } else {
             Err(VfsError::NotDir)
@@ -1814,15 +1821,12 @@ impl Inode for Ext4Ino {
     /// directory is not, and Linux answers `mmap` of one with `ENODEV` - the
     /// kind, not the filesystem, is the question (measured, the `mmapdir` probe).
     fn mappable(&self) -> bool {
-        matches!(
-            self.data().map(|data| vfs_kind(data.kind())),
-            Ok(NodeKind::File)
-        )
+        matches!(self.data().map(|data| vfs_kind(&data)), Ok(NodeKind::File))
     }
 
     fn metadata(&self) -> Metadata {
         let data = self.data_or_empty();
-        let kind = vfs_kind(data.kind());
+        let kind = vfs_kind(&data);
         Metadata {
             ino: self.ino as Ino,
             kind,
@@ -1863,6 +1867,15 @@ impl Inode for Ext4Ino {
 
     fn mode(&self) -> u32 {
         (self.data_or_empty().mode as u32) & 0o7777
+    }
+
+    /// A device node's number, as `st_rdev` reports it. The format decodes it
+    /// from `i_block[0]`/`i_block[1]` in whichever of the two encodings the
+    /// number needed; every other inode answers `None`, so a regular file whose
+    /// first block pointer happens to look like a device number is not
+    /// described as one.
+    fn rdev(&self) -> Option<(u32, u32)> {
+        self.data_or_empty().rdev
     }
 
     /// Every ext4 inode carries a mode, so a zero here is `chmod 000` rather
@@ -2040,7 +2053,7 @@ impl Inode for Ext4Ino {
     fn create_tmpfile(&self) -> VfsResult<Arc<dyn Inode>> {
         self.fs.writable()?;
         self.require_dir()?;
-        let child = self.fs.new_inode(NodeKind::File, self.ino)?;
+        let child = self.fs.new_inode(NodeKind::File, self.ino, None)?;
         let mut data = self.fs.read_inode(child);
         data.links = 0;
         self.fs.write_inode(child, &data);
@@ -2049,11 +2062,12 @@ impl Inode for Ext4Ino {
 
     /// Create a name in this directory.
     ///
-    /// A device node is refused, and with it the number [`Inode::create`]
-    /// carries: this layout keeps no `i_rdev`, so a device node made here would
-    /// be a number this filesystem has nowhere to put rather than a device with
-    /// one. `docs/uapi/` §5.1 item 71 names that as the honest half - the nodes
-    /// a memory filesystem makes carry the pair, and this one makes none.
+    /// A device node's number lives in the inode's block-pointer area, in the
+    /// old or new encoding Linux's `mke2fs` uses (measured in the `i_rdev`
+    /// probe; `crates/ext4`'s `inode::device_tests` pins both words). A link is
+    /// made from a target and a socket needs an on-disk type this layout does
+    /// not carry, so those two remain refused here - the sockets this kernel
+    /// serves live on tmpfs.
     fn create(
         &self,
         name: &str,
@@ -2061,32 +2075,27 @@ impl Inode for Ext4Ino {
         rdev: Option<(u32, u32)>,
     ) -> VfsResult<Arc<dyn Inode>> {
         self.fs.writable()?;
-        if rdev.is_some() {
+        if matches!(kind, NodeKind::Symlink | NodeKind::Socket) {
+            // A link is made of a target rather than a kind, and a socket's
+            // S_IFSOCK is not an inode type this filesystem writes.
             return Err(VfsError::Unsupported);
         }
-        if matches!(
-            kind,
-            NodeKind::CharDev | NodeKind::Symlink | NodeKind::Socket
-        ) {
-            // A character device is a driver's business, a link is made of a
-            // target rather than a kind, and a socket's S_IFSOCK needs an
-            // on-disk inode type this layout does not carry - none of them
-            // are files this filesystem can invent from a name alone. The
-            // sockets this kernel serves live on tmpfs, where `bind` has a
-            // node kind to plant.
-            return Err(VfsError::Unsupported);
+        if matches!(kind, NodeKind::CharDev | NodeKind::BlockDev) && rdev.is_none() {
+            // A device node without a number would make `st_rdev` name a
+            // device nobody asked for; the door that made it must supply one.
+            return Err(VfsError::Invalid);
         }
         self.require_dir()?;
         let mut dir = self.data()?;
         if self.fs.dir_lookup(&dir, name)?.is_some() {
             return Err(VfsError::Exists);
         }
-        let ftype = if kind == NodeKind::Dir {
-            FT_DIR
-        } else {
-            FT_REG
+        let ftype = match kind {
+            NodeKind::Dir => FT_DIR,
+            NodeKind::CharDev | NodeKind::BlockDev => FT_CHRDEV,
+            _ => FT_REG,
         };
-        let child = self.fs.new_inode(kind, self.ino)?;
+        let child = self.fs.new_inode(kind, self.ino, rdev)?;
 
         if kind == NodeKind::Dir {
             // The child's ".." is a link to us, on top of its own ".".
@@ -2117,7 +2126,7 @@ impl Inode for Ext4Ino {
         // directory exactly as it was.
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         let mut data = self.fs.read_inode(child);
-        if vfs_kind(data.kind()) == NodeKind::Dir {
+        if vfs_kind(&data) == NodeKind::Dir {
             return Err(VfsError::IsDir);
         }
         // A directory entry naming an inode whose link count is already zero is
@@ -2290,7 +2299,7 @@ impl Inode for Ext4Ino {
         let mut dir = self.data()?;
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         let data = self.fs.read_inode(child);
-        if vfs_kind(data.kind()) != NodeKind::Dir {
+        if vfs_kind(&data) != NodeKind::Dir {
             return Err(VfsError::NotDir);
         }
         let dst = to
@@ -2322,7 +2331,7 @@ impl Inode for Ext4Ino {
         let mut dir = self.data()?;
         let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
         let data = self.fs.read_inode(child);
-        if vfs_kind(data.kind()) != NodeKind::Dir {
+        if vfs_kind(&data) != NodeKind::Dir {
             return Err(VfsError::NotDir);
         }
         // `.` and `..` are entries of every directory and are not contents.
@@ -2371,7 +2380,7 @@ impl Inode for Ext4Ino {
         if self.fs.dir_lookup(&dir, name)?.is_some() {
             return Err(VfsError::Exists);
         }
-        let child = self.fs.new_inode(NodeKind::Symlink, self.ino)?;
+        let child = self.fs.new_inode(NodeKind::Symlink, self.ino, None)?;
         let mut data = self.fs.read_inode(child);
         let bytes = target.as_bytes();
         if bytes.len() as u32 <= FAST_SYMLINK_MAX {
@@ -2414,7 +2423,7 @@ impl Inode for Ext4Ino {
         }
         let child = target.metadata().ino as u32;
         let mut data = self.fs.read_inode(child);
-        if vfs_kind(data.kind()) == NodeKind::Dir {
+        if vfs_kind(&data) == NodeKind::Dir {
             return Err(VfsError::Invalid);
         }
         // The record's `d_type` is the *format's* classification, so it is read
@@ -2468,7 +2477,7 @@ impl Inode for Ext4Ino {
     /// loader. Resolution is what follows them; this is what says where.
     fn readlink(&self) -> VfsResult<String> {
         let data = self.data()?;
-        if vfs_kind(data.kind()) != NodeKind::Symlink {
+        if vfs_kind(&data) != NodeKind::Symlink {
             return Err(VfsError::Invalid);
         }
         // An inode's `size` is a field **on disk**, so it is the filesystem's
@@ -2519,7 +2528,7 @@ impl Inode for Ext4Ino {
         // end), and nothing else here touches the inode.
         let data = self.data()?;
         let kind = data.kind();
-        let vfs = vfs_kind(kind);
+        let vfs = vfs_kind(&data);
         if kind != InodeKind::File {
             // A directory is a directory; a link is a name, and reading
             // through one is a caller that skipped resolution. Neither may
@@ -2600,7 +2609,7 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         let mut data = self.data()?;
         let kind = data.kind();
-        let vfs = vfs_kind(kind);
+        let vfs = vfs_kind(&data);
         if kind != InodeKind::File {
             // The same refusal as a read, for the same reason: a link's block
             // pointers are its target, and writing "data" there would rewrite
@@ -3942,6 +3951,51 @@ mod tests {
             link.read_at(0, &mut [0u8; 4]).err(),
             Some(VfsError::Invalid)
         );
+    }
+
+    #[test]
+    fn a_device_node_keeps_its_number_in_both_encodings() {
+        // The measured rows from a real mke2fs image (crates/ext4's
+        // `device_tests` pin the words): a pair under 256 uses the old form;
+        // a wide minor or major uses the full 32-bit word. The point here is
+        // the whole door: create through the VFS, read back through `rdev`,
+        // remount, and read it again from the disk rather than the cache.
+        let dev = Arc::new(format());
+        let fs = mounted(dev.clone());
+        {
+            let root = fs.root();
+            root.create("null", NodeKind::CharDev, Some((1, 3)))
+                .expect("an old-encoded character node");
+            root.create("pts300", NodeKind::CharDev, Some((136, 300)))
+                .expect("a new-encoded character node");
+            root.create("sda1", NodeKind::BlockDev, Some((8, 1)))
+                .expect("an old-encoded block node");
+            root.create("wide", NodeKind::BlockDev, Some((4095, 1_048_575)))
+                .expect("a new-encoded block node");
+
+            for (name, pair, kind) in [
+                ("null", (1, 3), NodeKind::CharDev),
+                ("pts300", (136, 300), NodeKind::CharDev),
+                ("sda1", (8, 1), NodeKind::BlockDev),
+                ("wide", (4095, 1_048_575), NodeKind::BlockDev),
+            ] {
+                let node = root.lookup(name).expect("the node is on the disk");
+                assert_eq!(node.rdev(), Some(pair), "{name} carries its number");
+                assert_eq!(node.metadata().kind, kind, "{name} keeps its kind");
+            }
+        }
+        fs.flush_all();
+
+        // A fresh mount reads the number from the inode's block-pointer area,
+        // so a driver that stored it only in memory would answer `None` here.
+        let fs2 = mounted(dev);
+        let root = fs2.root();
+        let pts = root.lookup("pts300").expect("the node survived a remount");
+        assert_eq!(pts.rdev(), Some((136, 300)));
+        assert_eq!(pts.metadata().kind, NodeKind::CharDev);
+        let wide = root.lookup("wide").expect("the block node survived");
+        assert_eq!(wide.rdev(), Some((4095, 1_048_575)));
+        assert_eq!(wide.metadata().kind, NodeKind::BlockDev);
     }
 
     #[test]

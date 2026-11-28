@@ -539,7 +539,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   the pair, the kind and the mode - identical on both machines - and the kernel's own
   `ENXIO` is pinned where it is made, in `vfs::ramfs`'s host tests. Survivors, named:
   a number still reaches no driver, so this kernel's devices remain objects published
-  under a name; and the filesystems that cannot keep a number (ext4, 9p, devfs) refuse
+  under a name; and the filesystems that cannot keep a number (9p, devfs) refuse
   a device node as they did before rather than inventing one.
 
 - **A descriptor's second name now denotes the file behind it — and what that leaves.** **Landed

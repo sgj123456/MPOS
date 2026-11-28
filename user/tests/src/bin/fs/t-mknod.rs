@@ -608,6 +608,69 @@ fn main() {
         ordinary == Some(0),
     );
 
+    // ---- a device node on the root filesystem, not on tmpfs -----------------
+    //
+    // Every claim above lives in `/tmp`, which is a ramfs where a device node
+    // has always kept its number. The ext4 root - the second machine's sweep
+    // root, and the first machine's disk root in a session - used to refuse a
+    // device node outright because its inode carried no `i_rdev`. The two
+    // encodings are the ones measured against a real mke2fs image (the `i_rdev`
+    // probe and `crates/ext4`'s `device_tests`): a pair under 256 in the first
+    // word, a wide minor in the second. A kernel that answered `EOPNOTSUPP`
+    // here, or reported `0:0`, fails all four rows on ext4 while staying green
+    // on the ramfs root - which is why the path is `/` and not `/tmp`.
+    const ROOT_CHR: &str = "/t-mknod-root-chr";
+    const ROOT_WIDE: &str = "/t-mknod-root-wide";
+    const ROOT_BLK: &str = "/t-mknod-root-blk";
+    for path in [ROOT_CHR, ROOT_WIDE, ROOT_BLK] {
+        let _ = unlinkat(CWD, path, AtFlags::empty());
+    }
+    if was_root {
+        for (path, mode, dev, pair, kind) in [
+            (
+                ROOT_CHR,
+                S_IFCHR | 0o666,
+                0x0103u64,
+                encode(1, 3),
+                FileType::CharacterDevice,
+            ),
+            (
+                ROOT_WIDE,
+                S_IFCHR | 0o666,
+                encode(136, 300),
+                encode(136, 300),
+                FileType::CharacterDevice,
+            ),
+            (
+                ROOT_BLK,
+                S_IFBLK | 0o660,
+                encode(8, 1),
+                encode(8, 1),
+                FileType::BlockDevice,
+            ),
+        ] {
+            let (made, e) = mknodat(mode, dev, path);
+            let number = rdev_of(path);
+            r.check(
+                &format!("a device node on the root filesystem is served at {path} (got {made}, errno {e})"),
+                made == 0,
+            );
+            r.check(
+                &format!(
+                    "{path} carries the number it was made with (got {number:?}, want {pair:#x})"
+                ),
+                number == Some(pair),
+            );
+            r.check(
+                &format!("{path} keeps the kind it was asked for"),
+                kind_of(path) == Some(kind),
+            );
+        }
+    }
+    for path in [ROOT_CHR, ROOT_WIDE, ROOT_BLK] {
+        let _ = unlinkat(CWD, path, AtFlags::empty());
+    }
+
     clear();
     r.finish()
 }
