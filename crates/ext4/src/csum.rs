@@ -142,6 +142,24 @@ pub fn sb_csum(head: &[u8]) -> u32 {
     crc32c(!0, head)
 }
 
+/// An external xattr block's checksum: the volume seed, the block number as a
+/// **64-bit** little-endian word, then the whole block with its own
+/// `h_checksum` word (bytes 16..20) zeroed. Measured against e2fsprogs 1.47.4's
+/// own block (probe B, `docs/notes/` §3.52b): seed `0xd6490f44`, block 1173
+/// gives `0xacd7c138`. The block number is a `u64` on purpose - a 32-bit fold
+/// does not reproduce the reference.
+pub fn xattr_block_csum(seed: u32, block_nr: u64, block: &mut [u8]) -> u32 {
+    if block.len() < 20 {
+        return 0;
+    }
+    let saved = [block[16], block[17], block[18], block[19]];
+    block[16..20].fill(0);
+    let s = crc32c(seed, &block_nr.to_le_bytes());
+    let crc = crc32c(s, block);
+    block[16..20].copy_from_slice(&saved);
+    crc
+}
+
 /// The leaf directory block's trailer checksum: seed, the directory's inode
 /// number and generation, then every octet up to the 12-byte fake entry
 /// that hosts the result - the tail's own front (`det_reserved_zero1`) is
@@ -183,10 +201,19 @@ pub fn dx_csum(
 /// zero alike.
 pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) {
     let (lo0, lo1, lo2, lo3) = (rec[124], rec[125], rec[126], rec[127]);
-    let (h0, h1) = (rec[130], rec[131]);
+    // A 128-byte inode ends where the extra area would begin: its checksum is
+    // the low half alone, and the bytes at 130 belong to the next record.
+    let has_high = rec.len() >= 130;
+    let (h0, h1) = if has_high {
+        (rec[130], rec[131])
+    } else {
+        (0, 0)
+    };
     rec[124..128].fill(0);
-    rec[130] = 0;
-    rec[131] = 0;
+    if has_high {
+        rec[130] = 0;
+        rec[131] = 0;
+    }
     let s = crc32c(seed, &ino.to_le_bytes());
     let s = crc32c(s, &gen_.to_le_bytes());
     let c = crc32c(s, rec);
@@ -194,8 +221,10 @@ pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) 
     rec[125] = lo1;
     rec[126] = lo2;
     rec[127] = lo3;
-    rec[130] = h0;
-    rec[131] = h1;
+    if has_high {
+        rec[130] = h0;
+        rec[131] = h1;
+    }
     ((c & 0xFFFF) as u16, (c >> 16) as u16)
 }
 
@@ -211,7 +240,49 @@ pub fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
-    use super::{bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_csum, gdt_csum, inode_csum};
+    use super::{
+        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_csum, gdt_csum, inode_csum,
+        xattr_block_csum,
+    };
+
+    /// The external xattr block probe B wrote, rebuilt byte for byte from the
+    /// debugfs dump (`docs/notes/` §3.52b): two `user.*` values packed from the
+    /// block's tail, `e_hash` as e2fsprogs filled it, and the stored checksum
+    /// word. The 64-bit block number is load-bearing - a 32-bit fold gives a
+    /// different number, which this pin would catch.
+    #[test]
+    fn an_xattr_blocks_checksum_matches_the_one_e2fsprogs_wrote() {
+        let mut block = [0u8; 1024];
+        let put32 =
+            |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put16 =
+            |b: &mut [u8], at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        put32(&mut block, 0, 0xea02_0000); // h_magic
+        put32(&mut block, 4, 1); // h_refcount
+        put32(&mut block, 8, 1); // h_blocks
+        put32(&mut block, 16, 0xacd7_c138); // h_checksum, as written
+        // entry 'a' at 32: value_offs 0x39c, size 100, hash as e2fsprogs left it
+        block[32] = 1;
+        block[33] = 1;
+        put16(&mut block, 34, 0x39c);
+        put32(&mut block, 40, 100);
+        put32(&mut block, 44, 0x4120_4141);
+        block[48] = b'a';
+        // entry 'b' at 52: value_offs 0x324, size 120
+        block[52] = 1;
+        block[53] = 1;
+        put16(&mut block, 54, 0x324);
+        put32(&mut block, 60, 120);
+        put32(&mut block, 64, 0x62);
+        block[68] = b'b';
+        // values: b's 120 bytes at 804..924, a's 100 bytes at 924..1024
+        block[804..924].fill(b'B');
+        block[924..1024].fill(b'A');
+        let got = xattr_block_csum(0xd649_0f44, 1173, &mut block);
+        assert_eq!(got, 0xacd7_c138);
+        // The borrow-and-restore leaves the word it found in place.
+        assert_eq!(&block[16..20], &0xacd7_c138u32.to_le_bytes());
+    }
 
     /// The primitive is the streaming fold; the RFC's value is what its
     /// framing of that fold produces. Pinning both keeps a future "fix"

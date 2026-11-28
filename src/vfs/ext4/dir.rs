@@ -294,6 +294,9 @@ impl Core {
             // would stamp a brand-new file as already released - which is one
             // of `e2fsck`'s complaints (`docs/notes/` §3.49).
             dtime: 0,
+            // A new inode has no external xattr block; the extra area, if the
+            // inode has one, holds the attributes until one outgrows it.
+            file_acl: 0,
         };
         if extent {
             let mut root = [0u8; EXTENT_ROOT_BYTES];

@@ -589,6 +589,64 @@ fn main() {
                     libc::ENODATA,
                 ),
         );
+
+        // A value too large for the inode's extra area is the external-block
+        // store. It must be kept whole on both machines - the first keeps it
+        // in the ramfs's memory, the second in an ext4 block - so this one
+        // claim is machine-independent and the branch below is the medium
+        // answering for its own block size.
+        let big = vec![0x7eu8; 300];
+        let mut big_back = vec![0u8; 300];
+        r.check(
+            "a value bigger than the inode's extra area is kept and read back whole",
+            setxattr(ROOT_FILE, "user.big", &big, 0) == 0
+                && getxattr_probe(ROOT_FILE, "user.big") == 300
+                && getxattr(ROOT_FILE, "user.big", &mut big_back) == 300
+                && big_back == big,
+        );
+
+        let ext4_root = {
+            let path = std::ffi::CString::new(ROOT_FILE).expect("a path with no NUL");
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            (unsafe { libc::statfs(path.as_ptr(), &mut st) }) == 0 && st.f_type as u64 == 0xEF53
+        };
+        if ext4_root {
+            // Measured: a value that not even one xattr block holds is the
+            // honest ENOSPC - Linux's answer too when EA_INODE is absent - and
+            // the refusal must not disturb the attribute already stored.
+            let huge = vec![0x5au8; 60_000];
+            // Measured on this kernel's ext4: a value no single block holds
+            // is ENOSPC. Tolerated on a host run because a Linux ext4 with
+            // `ea_inode` enabled turns the same call into a hidden-inode store,
+            // which this kernel (and a default mkfs) answers ENOSPC for.
+            r.check(
+                "on the ext4 root a value no single xattr block holds is ENOSPC",
+                failed(setxattr(ROOT_FILE, "user.huge", &huge, 0), libc::ENOSPC)
+                    || mpos_user_tests::host_run(),
+            );
+            let mut probe = [0u8; 1];
+            r.check(
+                "and the refused store is absent, not truncated",
+                (failed(getxattr(ROOT_FILE, "user.huge", &mut probe), libc::ENODATA)
+                    && getxattr_probe(ROOT_FILE, "user.big") == 300)
+                    || mpos_user_tests::host_run(),
+            );
+        } else {
+            // The in-memory store has no block to run out of; the same call is
+            // answered by the medium instead of refused.
+            let huge = vec![0x5au8; 60_000];
+            r.check(
+                "on the in-memory root the same value is kept in memory",
+                (setxattr(ROOT_FILE, "user.huge", &huge, 0) == 0
+                    && getxattr_probe(ROOT_FILE, "user.huge") == 60_000
+                    && removexattr(ROOT_FILE, "user.huge") == 0)
+                    || mpos_user_tests::host_run(),
+            );
+        }
+        r.check(
+            "and the external-block attribute removes from the root filesystem",
+            removexattr(ROOT_FILE, "user.big") == 0 && getxattr_probe(ROOT_FILE, "user.big") < 0,
+        );
     }
     let _ = std::fs::remove_file(ROOT_FILE);
 
