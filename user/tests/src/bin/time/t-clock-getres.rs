@@ -194,26 +194,36 @@ fn main() {
 
     // The alarm clocks read like the clock they alarm from, not like the wall
     // clock: measured on the host, `BOOTTIME_ALARM` was `752 ns` from
-    // `BOOTTIME` and `REALTIME_ALARM` `1313 ns` from `REALTIME`. The bound is a
-    // millisecond - far under the ~1.8e18 ns that separates wall time from
-    // boot time.
+    // `BOOTTIME` and `REALTIME_ALARM` `1313 ns` from `REALTIME`. The bound is
+    // the interval the reads themselves spanned, plus a millisecond - the same
+    // bracket the `CLOCK_TAI` claim below uses, and for the same measured
+    // reason: a fixed millisecond here reddened a two-arm gate under six-lane
+    // load with `CLOCK_BOOTTIME_ALARM reads with CLOCK_BOOTTIME ...` at
+    // `1438656 ns apart`, which is the gap between two emulated syscalls, not
+    // anything about the clock (§6.97). A wrong clock would still miss by
+    // ~1.8e18 ns.
     let boot = gettime(CLOCK_BOOTTIME).unwrap_or(i64::MIN);
     let boot_alarm = gettime(CLOCK_BOOTTIME_ALARM).unwrap_or(i64::MIN);
+    let boot_after = gettime(CLOCK_BOOTTIME).unwrap_or(i64::MIN);
+    let realtime_before = gettime(CLOCK_REALTIME).unwrap_or(i64::MIN);
     let realtime = gettime(CLOCK_REALTIME).unwrap_or(i64::MIN);
     let realtime_alarm = gettime(CLOCK_REALTIME_ALARM).unwrap_or(i64::MIN);
+    let realtime_after = gettime(CLOCK_REALTIME).unwrap_or(i64::MIN);
+    let boot_skew = (boot_alarm - boot).abs();
+    let boot_spanned = (boot_after - boot).max(0);
     r.check(
         &format!(
-            "CLOCK_BOOTTIME_ALARM reads with CLOCK_BOOTTIME, not with the wall clock ({} ns apart)",
-            boot_alarm - boot
+            "CLOCK_BOOTTIME_ALARM reads with CLOCK_BOOTTIME, not with the wall clock ({boot_skew} ns apart over a {boot_spanned} ns read)"
         ),
-        (boot_alarm - boot).abs() < 1_000_000,
+        boot_skew <= boot_spanned + 1_000_000,
     );
+    let realtime_skew = (realtime_alarm - realtime).abs();
+    let realtime_spanned = (realtime_after - realtime_before).max(0);
     r.check(
         &format!(
-            "CLOCK_REALTIME_ALARM reads with CLOCK_REALTIME ({} ns apart)",
-            realtime_alarm - realtime
+            "CLOCK_REALTIME_ALARM reads with CLOCK_REALTIME ({realtime_skew} ns apart over a {realtime_spanned} ns read)"
         ),
-        (realtime_alarm - realtime).abs() < 1_000_000,
+        realtime_skew <= realtime_spanned + 1_000_000,
     );
 
     // CLOCK_TAI is the wall clock here: this machine has no leap-second table,
