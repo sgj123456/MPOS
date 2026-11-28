@@ -772,6 +772,22 @@ impl Core {
         }
     }
 
+    /// Move an inode's `i_blocks` (at 28) by a signed count in the inode's own
+    /// unit, refusing rather than underflowing. Every charge the xattr paths
+    /// make - a block, a hidden inode's sectors - goes through here so the
+    /// arithmetic has one shape.
+    fn net_blocks(rec: &mut [u8], delta: i64) -> bool {
+        let before = le32(rec, 28) as i64;
+        let Some(after) = before.checked_add(delta) else {
+            return false;
+        };
+        if after < 0 || after > u32::MAX as i64 {
+            return false;
+        }
+        set32(rec, 28, after as u32);
+        true
+    }
+
     /// Whether an inode maps its data with an extent tree. It is the inode's
     /// own flag, not the filesystem's feature: an image converted from ext2
     /// can hold both shapes side by side, and the inode is the only thing
@@ -1421,19 +1437,19 @@ impl Core {
         });
     }
 
-    /// Edit one inode's in-inode xattr area under one block update, recomputing
-    /// the inode checksum from the resulting record. `edit` is handed the full
-    /// on-disk record (including the extra area) and answers whether the edit
-    /// fit; a false answer leaves the block untouched.
-    fn edit_inode_xattrs(&self, ino: u32, edit: impl FnOnce(&mut [u8]) -> bool) -> bool {
+    /// Edit one inode's on-disk record under one block update, recomputing the
+    /// inode checksum from the resulting record. `edit` is handed the full
+    /// record (header plus whatever of the extra area the inode claims) and
+    /// answers whether the edit fit; a false answer leaves the block untouched.
+    ///
+    /// The generic door exists for a hidden attribute inode: its atime, ctime
+    /// and version word are part of the attribute format, and they live in the
+    /// header, so the edit must not require an xattr area.
+    fn edit_inode_record(&self, ino: u32, edit: impl FnOnce(&mut [u8]) -> bool) -> bool {
         let Some((block, off)) = self.inode_pos(ino) else {
             return false;
         };
         let isize_ = self.sb.inode_size as usize;
-        if isize_ <= INODE_PARSED {
-            // A 128-byte inode has no extra area to hold attributes.
-            return false;
-        }
         let meta = self.sb.has_metadata_csum;
         let seed = self.sb.csum_seed;
         self.update_block(block, |page| {
@@ -1454,6 +1470,18 @@ impl Core {
             }
             ok
         })
+    }
+
+    /// Edit one inode's in-inode xattr area under one block update, recomputing
+    /// the inode checksum from the resulting record. `edit` is handed the full
+    /// on-disk record (including the extra area) and answers whether the edit
+    /// fit; a false answer leaves the block untouched.
+    fn edit_inode_xattrs(&self, ino: u32, edit: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        if self.sb.inode_size as usize <= INODE_PARSED {
+            // A 128-byte inode has no extra area to hold attributes.
+            return false;
+        }
+        self.edit_inode_record(ino, edit)
     }
 
     /// Read one inode's full on-disk record, including its xattr area.
@@ -1493,14 +1521,174 @@ impl Core {
         Some(bytes)
     }
 
+    /// Read a hidden attribute inode's value, against the two facts that make
+    /// it the value the parent's entry names: the size the entry stores and
+    /// the CRC the hidden inode carries in its `i_atime` (`docs/notes/` §3.52c).
+    /// A record that does not answer both is refused as absent - the same
+    /// treatment a damaged xattr block gets - so a value is never read from
+    /// bytes that are not the value.
+    fn read_ea_inode(
+        self: &Arc<Self>,
+        ino: u32,
+        value_len: usize,
+    ) -> Option<(alloc::vec::Vec<u8>, u32)> {
+        if ino == 0 || value_len > crate::vfs::xattr::VALUE_MAX {
+            return None;
+        }
+        let record = self.inode_record(ino)?;
+        let data = InodeData::parse(&record);
+        if !matches!(vfs_kind(&data), NodeKind::File)
+            || data.flags & crate::vfs::FS_EA_INODE_FL == 0
+            || data.size != value_len as u64
+        {
+            return None;
+        }
+        let mut value = alloc::vec![0u8; value_len];
+        // The bytes come through the inode's own read path, so an EA inode
+        // that grew holes or an extent tree answers the same way any file
+        // would - and the atime door is not this one: `read_at` here moves no
+        // timestamps (the vfs's read door does that), so the hash survives.
+        let node = self.handle(ino);
+        if node.read_at(0, &mut value).ok()? != value_len {
+            return None;
+        }
+        let hash = le32(&record, 8);
+        if hash != csum::ea_inode_hash(self.sb.csum_seed, &value) {
+            return None;
+        }
+        Some((value, hash))
+    }
+
+    /// Create a hidden inode holding one attribute's value: the format's
+    /// `EXT4_EA_INODE_FL` inode, extent-mapped, mode `0100600`, one link, its
+    /// `i_version` at 1, its hash in `i_atime` and its ctime at zero. Measured
+    /// against libext2fs' own writer and accepted by e2fsck (`docs/notes/`
+    /// §3.52c); the caller charges its data sectors into the parent.
+    fn create_ea_inode(self: &Arc<Self>, value: &[u8]) -> VfsResult<(u32, u32)> {
+        let ino = self.alloc_inode()?;
+        let (uid, gid) = crate::sched::current_fs_owner();
+        let hash = csum::ea_inode_hash(self.sb.csum_seed, value);
+        let mut data = InodeData {
+            uid: uid as u16,
+            gid: gid as u16,
+            mode: S_IFREG | 0o600,
+            flags: INODE_EXTENTS_FL | crate::vfs::FS_EA_INODE_FL,
+            size: 0,
+            dir_acl: 0,
+            links: 1,
+            blocks: 0,
+            block: [0; 15],
+            rdev: None,
+            // The attribute format's own words: the value's hash is the
+            // inode's atime, ctime starts at zero, and `i_version` (the
+            // format's refcount read by `ext2fs_get_ea_inode_ref`) at one.
+            // The write path below is what fills in size, extents and the
+            // real mtime.
+            atime: hash,
+            ctime: 0,
+            mtime: now(),
+            dtime: 0,
+            generation: 0,
+            file_acl: 0,
+        };
+        // The fifteen block pointers a fresh inode starts with are zeroes, and
+        // a zeroed extent root is not an empty tree - it is the shape an inode
+        // whose tree was never born has, and the first `bmap_ensure` refuses
+        // it as corrupt. A created file gets this header from `new_inode`; a
+        // hidden attribute inode is made here, so it asks for the same
+        // initialization before any write.
+        self.reset_mapping(&mut data);
+        self.write_new_inode(ino, &data);
+        let node = self.handle(ino);
+        let mut done = 0;
+        while done < value.len() {
+            match node.write_at(done as u64, &value[done..]) {
+                Ok(0) => {
+                    self.free_inode(ino);
+                    return Err(VfsError::Corrupt);
+                }
+                Ok(n) => done += n,
+                Err(e) => {
+                    self.free_inode(ino);
+                    return Err(e);
+                }
+            }
+        }
+        // `write_at` stamped atime/ctime as an ordinary write does; put the
+        // attribute-inode metadata back, in the one edit that also claims the
+        // extra area so the checksum's high half has its home on a
+        // checksummed volume.
+        let ok = self.edit_inode_record(ino, |rec| {
+            if rec.len() > 128 && le16(rec, 128) == 0 {
+                let room = (rec.len() - 128).min(32);
+                if room >= 4 {
+                    set16(rec, 128, room as u16);
+                }
+            }
+            set32(rec, 8, hash);
+            set32(rec, 12, 0);
+            set32(rec, 36, 1);
+            true
+        });
+        if !ok {
+            self.free_inode(ino);
+            return Err(VfsError::Corrupt);
+        }
+        Ok((ino, hash))
+    }
+
+    /// Release a hidden attribute inode: its data blocks and its own number.
+    /// A number the record named that has been reused for something else is
+    /// left alone - only an inode still carrying the attribute flag is ours.
+    fn free_ea_inode(&self, ino: u32) {
+        if ino == 0 || !self.inode_is_live(ino) {
+            return;
+        }
+        let data = self.read_inode(ino);
+        if data.flags & crate::vfs::FS_EA_INODE_FL == 0 {
+            return;
+        }
+        self.free_inode(ino);
+    }
+
+    /// Lay the attribute set out with `external[i]` entries' values held
+    /// outside the layout (in hidden inodes): those entries take a header and
+    /// an inode number instead of a value slot. Placeholder numbers are enough
+    /// for the fit question this answers - `store_into` and
+    /// `store_into_block` decide their layout from lengths alone, and the real
+    /// numbers are stamped by the final pass.
+    fn layout_attrs(
+        attrs: &mpos_ext4::xattr::Attributes,
+        external: &[bool],
+    ) -> mpos_ext4::xattr::Attributes {
+        let mut out = mpos_ext4::xattr::Attributes::default();
+        for (a, &ext) in attrs.entries.iter().zip(external) {
+            if ext {
+                out.entries.push(mpos_ext4::xattr::Attr {
+                    name: a.name.clone(),
+                    value: alloc::vec::Vec::new(),
+                    inode: Some(a.inode.unwrap_or(0)),
+                    inode_hash: a.inode_hash,
+                    value_len: a.value_len.max(a.value.len()),
+                });
+            } else {
+                out.entries
+                    .push(mpos_ext4::xattr::Attr::new(a.name.clone(), a.value.clone()));
+            }
+        }
+        out
+    }
+
     /// Write an inode's whole `user.*` attribute set, placing it in the inode's
-    /// extra area when it fits and in one external xattr block otherwise. This
-    /// is the one door both the inode layout and the block layout pass through,
-    /// so the two never disagree about which holds the truth. `i_file_acl`,
-    /// `i_file_acl_high` and the inode's `i_blocks` all move together with the
-    /// choice; the block's own checksum is stamped after its number is known.
+    /// extra area when it fits, in one external xattr block otherwise, and in
+    /// hidden attribute inodes for the values neither can hold. This is the
+    /// one door every layout passes through, so the shapes never disagree
+    /// about which holds the truth. `i_file_acl`, `i_file_acl_high`, the
+    /// parent's `i_blocks` (which includes the hidden inodes' data sectors,
+    /// because e2fsck checks it) and the block's own checksum all move
+    /// together with the choice (`docs/notes/` §3.52c).
     fn store_xattrs(
-        &self,
+        self: &Arc<Self>,
         ino: u32,
         attrs: &mpos_ext4::xattr::Attributes,
     ) -> Result<(), crate::vfs::xattr::Error> {
@@ -1508,20 +1696,150 @@ impl Core {
         let record = self.inode_record(ino).ok_or(Error::NoSpace)?;
         let data = InodeData::parse(&record);
         let old_acl = data.file_acl as u64;
-        // i_blocks counts in 512-byte sectors for an ordinary inode and in
-        // filesystem blocks for one carrying INODE_HUGE_FILE_FL; the same
-        // helper the data path uses keeps the xattr block's charge in the
-        // inode's own unit.
-        let sectors = self.block_units(data.flags);
+        let block_size = self.block_size();
+        // What the record names today, read back from the disk rather than
+        // from `attrs`: a caller that replaced a value has already forgotten
+        // which hidden inode held it, and only the on-disk entries say which
+        // inodes this write is responsible for releasing.
+        let mut old_attrs = mpos_ext4::xattr::Attributes::from_record(&record);
+        if old_acl != 0
+            && let Some(block) = self.xattr_block(old_acl)
+        {
+            old_attrs
+                .entries
+                .extend(mpos_ext4::xattr::Attributes::from_block(&block).entries);
+        }
+        let old_inodes: alloc::vec::Vec<u32> =
+            old_attrs.entries.iter().filter_map(|a| a.inode).collect();
+        let old_hidden: u32 = old_inodes.iter().map(|&i| self.read_inode(i).blocks).sum();
 
-        // Does the whole set fit the inode's extra area? Try it on a copy so a
-        // "yes" here and a "yes" in the real edit are the same question.
-        let mut scratch = record.clone();
-        let in_inode = attrs.store_into(&mut scratch);
+        // Which values cannot sit inline at all? A value larger than one block
+        // never fits beside the others, and one the caller hands over already
+        // inode-backed keeps its home when it still matches.
+        let mut external: alloc::vec::Vec<bool> = attrs
+            .entries
+            .iter()
+            .map(|a| a.inode.is_some() || a.value.len() > block_size)
+            .collect();
+        if !self.sb.has_ea_inode && external.iter().any(|&e| e) {
+            return Err(Error::NoSpace);
+        }
+
+        // Choose the layout the set fits: the inode's extra area first, then
+        // one external block. If neither holds the inline part, move one more
+        // value into an inode of its own - largest first - and ask again. A
+        // real libext2fs image does exactly this: an attribute moves out of
+        // the block when the set stops fitting it (`docs/notes/` §3.52c).
+        let in_inode = loop {
+            let trial = Self::layout_attrs(attrs, &external);
+            if trial.store_into(&mut record.clone()) {
+                break true;
+            }
+            if trial.store_into_block(&mut alloc::vec![0u8; block_size]) {
+                break false;
+            }
+            if !self.sb.has_ea_inode {
+                return Err(Error::NoSpace);
+            }
+            let next = attrs
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| !external[*i] && !a.value.is_empty())
+                .max_by_key(|(_, a)| a.value.len())
+                .map(|(i, _)| i);
+            let Some(i) = next else {
+                return Err(Error::NoSpace);
+            };
+            external[i] = true;
+        };
+
+        // Give every external entry the inode that holds its value: reuse the
+        // one it already had when the bytes and their hash still match, create
+        // one otherwise. A failure here undoes the inodes this call made and
+        // leaves the record as it was.
+        let seed = self.sb.csum_seed;
+        let mut final_attrs = mpos_ext4::xattr::Attributes::default();
+        let mut created: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        for (i, a) in attrs.entries.iter().enumerate() {
+            if external[i] {
+                // An entry the caller did not touch arrives with no bytes and
+                // its inode still named (`attrs()` loads no values): keep that
+                // inode, and take the hash the record cannot carry from the
+                // inode itself so the rewritten entry is not left hashless.
+                if let Some(ea) = a.inode
+                    && a.value.is_empty()
+                {
+                    final_attrs.entries.push(mpos_ext4::xattr::Attr {
+                        name: a.name.clone(),
+                        value: Vec::new(),
+                        inode: Some(ea),
+                        inode_hash: self.read_inode(ea).atime,
+                        value_len: a.value_len,
+                    });
+                    continue;
+                }
+                let len = a.value.len();
+                let hash = csum::ea_inode_hash(seed, &a.value);
+                let reuse = a
+                    .inode
+                    .filter(|&ea| ea != 0 && len == a.value_len && hash == a.inode_hash);
+                let (ea, hash) = match reuse {
+                    Some(ea) => (ea, hash),
+                    None => match self.create_ea_inode(&a.value) {
+                        Ok((ea, hash)) => {
+                            created.push(ea);
+                            (ea, hash)
+                        }
+                        Err(_) => {
+                            for ea in created.drain(..) {
+                                self.free_ea_inode(ea);
+                            }
+                            return Err(Error::NoSpace);
+                        }
+                    },
+                };
+                final_attrs.entries.push(mpos_ext4::xattr::Attr {
+                    name: a.name.clone(),
+                    value: alloc::vec::Vec::new(),
+                    inode: Some(ea),
+                    inode_hash: hash,
+                    value_len: len,
+                });
+            } else {
+                final_attrs
+                    .entries
+                    .push(mpos_ext4::xattr::Attr::new(a.name.clone(), a.value.clone()));
+            }
+        }
+
+        // The parent's `i_blocks` counts sectors itself, so a hidden inode's
+        // own `i_blocks` adds directly; a `huge_file` parent counts filesystem
+        // blocks and the sectors are divided by the block's sector count. The
+        // sector count of one hidden block, in either unit, is what the delta
+        // below is expressed in.
+        let sectors_per_block = self.block_units(0);
+        let parent_huge = data.flags & INODE_HUGE_FILE_FL != 0;
+        let hidden_units = |sectors: u32| -> u32 {
+            if parent_huge {
+                sectors / sectors_per_block
+            } else {
+                sectors
+            }
+        };
+        let new_hidden: u32 = final_attrs
+            .entries
+            .iter()
+            .filter_map(|a| a.inode)
+            .map(|ea| self.read_inode(ea).blocks)
+            .sum();
+        let hidden_delta = hidden_units(new_hidden) as i64 - hidden_units(old_hidden) as i64;
+        let block_charge = self.block_units(data.flags) as i64;
+
+        let freed_block = old_acl != 0;
         if in_inode {
-            let freed = old_acl != 0;
             let ok = self.edit_inode_xattrs(ino, |rec| {
-                if !attrs.store_into(rec) {
+                if !final_attrs.store_into(rec) {
                     return false;
                 }
                 // No external block any more.
@@ -1529,72 +1847,89 @@ impl Core {
                 if rec.len() > 118 {
                     set32(rec, 118, 0);
                 }
-                if freed {
-                    let left = le32(rec, 28).saturating_sub(sectors);
-                    set32(rec, 28, left);
-                }
-                true
+                Self::net_blocks(
+                    rec,
+                    hidden_delta - if freed_block { block_charge } else { 0 },
+                )
             });
             if !ok {
+                for ea in created.drain(..) {
+                    self.free_ea_inode(ea);
+                }
                 return Err(Error::NoSpace);
             }
-            // The inode no longer names the block, so it is now unreferenced.
-            // Free it only after the new record is on disk: a crash between
-            // the two leaves a block leaked, never an inode pointing at freed
-            // space.
-            if freed {
-                self.free_block(old_acl);
+        } else {
+            let mut block = alloc::vec![0u8; block_size];
+            if !final_attrs.store_into_block(&mut block) {
+                for ea in created.drain(..) {
+                    self.free_ea_inode(ea);
+                }
+                return Err(Error::NoSpace);
             }
-            return Ok(());
+            let (block_no, fresh) = if old_acl != 0 {
+                (old_acl, false)
+            } else {
+                match self.alloc_block() {
+                    Ok(no) => (no, true),
+                    Err(_) => {
+                        for ea in created.drain(..) {
+                            self.free_ea_inode(ea);
+                        }
+                        return Err(Error::NoSpace);
+                    }
+                }
+            };
+            if self.sb.has_metadata_csum {
+                let c = csum::xattr_block_csum(seed, block_no, &mut block);
+                set32(&mut block, 16, c);
+            }
+            self.write_bytes(block_no, 0, &block);
+            let charge = if fresh { block_charge } else { 0 };
+            let ok = self.edit_inode_xattrs(ino, |rec| {
+                // Claim the standard extra area if the inode had none, so the
+                // inode checksum's high half has its home (and the inode looks
+                // like every other 256-byte inode e2fsprogs writes).
+                if rec.len() > 128 && le16(rec, 128) == 0 {
+                    let room = (rec.len() - 128).min(32);
+                    if room >= 4 {
+                        set16(rec, 128, room as u16);
+                    }
+                }
+                // The attributes are in the block now: empty the in-inode area
+                // so a reader does not see stale entries beside the block's.
+                if let Some(at) = mpos_ext4::xattr::area_start(rec) {
+                    set32(rec, at, 0);
+                }
+                set32(rec, 104, block_no as u32);
+                if rec.len() > 118 {
+                    set32(rec, 118, (block_no >> 32) as u32);
+                }
+                Self::net_blocks(rec, charge + hidden_delta)
+            });
+            if !ok {
+                if fresh {
+                    self.free_block(block_no);
+                }
+                for ea in created.drain(..) {
+                    self.free_ea_inode(ea);
+                }
+                return Err(Error::NoSpace);
+            }
         }
 
-        // The set does not fit the inode: one external block holds all of it.
-        let mut block = alloc::vec![0u8; self.block_size()];
-        if !attrs.store_into_block(&mut block) {
-            // Even a whole block cannot hold it. Linux answers ENOSPC for a
-            // value that fits `XATTR_SIZE_MAX` but not the block.
-            return Err(Error::NoSpace);
+        // The record no longer names these inodes, so they are unreferenced
+        // now. Free them only after the new record is on disk: a crash between
+        // the two leaves storage leaked, never an inode pointing at freed
+        // space - the same order the external block's own release keeps.
+        let kept: alloc::vec::Vec<u32> =
+            final_attrs.entries.iter().filter_map(|a| a.inode).collect();
+        for ea in old_inodes {
+            if !kept.contains(&ea) {
+                self.free_ea_inode(ea);
+            }
         }
-        let (block_no, fresh) = if old_acl != 0 {
-            (old_acl, false)
-        } else {
-            (self.alloc_block().map_err(|_| Error::NoSpace)?, true)
-        };
-        if self.sb.has_metadata_csum {
-            let c = csum::xattr_block_csum(self.sb.csum_seed, block_no, &mut block);
-            set32(&mut block, 16, c);
-        }
-        self.write_bytes(block_no, 0, &block);
-        let ok = self.edit_inode_xattrs(ino, |rec| {
-            // Claim the standard extra area if the inode had none, so the
-            // inode checksum's high half has its home (and the inode looks
-            // like every other 256-byte inode e2fsprogs writes).
-            if rec.len() > 128 && le16(rec, 128) == 0 {
-                let room = (rec.len() - 128).min(32);
-                if room >= 4 {
-                    set16(rec, 128, room as u16);
-                }
-            }
-            // The attributes are in the block now: empty the in-inode area so
-            // a reader does not see stale entries beside the block's.
-            if let Some(at) = mpos_ext4::xattr::area_start(rec) {
-                set32(rec, at, 0);
-            }
-            set32(rec, 104, block_no as u32);
-            if rec.len() > 118 {
-                set32(rec, 118, (block_no >> 32) as u32);
-            }
-            if fresh {
-                let now = le32(rec, 28).saturating_add(sectors);
-                set32(rec, 28, now);
-            }
-            true
-        });
-        if !ok {
-            if fresh {
-                self.free_block(block_no);
-            }
-            return Err(Error::NoSpace);
+        if freed_block && in_inode {
+            self.free_block(old_acl);
         }
         Ok(())
     }
@@ -2015,12 +2350,19 @@ struct Ext4Xattrs {
 }
 
 impl Ext4Xattrs {
-    /// Every attribute this inode has: the ones in its extra area plus, when
-    /// `i_file_acl` names one, the ones in its external block. The two are one
-    /// namespace - a `user.*` name is either in one place or the other - so the
-    /// protocol questions are answered over the union, and `store_xattrs`
-    /// decides afresh which place the whole set goes.
-    fn merged(&self) -> Option<mpos_ext4::xattr::Attributes> {
+    /// Every attribute this inode has: the ones in its extra area, the ones in
+    /// its external block, and the entries that name a hidden attribute inode.
+    /// The three are one namespace - a `user.*` name is in exactly one place -
+    /// so the protocol questions are answered over the union, and
+    /// `store_xattrs` decides afresh which place the whole set goes.
+    ///
+    /// The values that live in hidden inodes are **not** loaded here: a caller
+    /// that wants one reads it in [`Self::entry_value`], so a `get` costs one
+    /// entry's bytes and a `list` costs none, however many large values the set
+    /// holds. A reference whose inode or hash does not answer is refused as
+    /// absent there, the same treatment a damaged xattr block gets
+    /// (`docs/notes/` §3.52b, §3.52c).
+    fn attrs(&self) -> Option<mpos_ext4::xattr::Attributes> {
         let record = self.fs.inode_record(self.ino)?;
         let mut attrs = mpos_ext4::xattr::Attributes::from_record(&record);
         let data = InodeData::parse(&record);
@@ -2033,23 +2375,46 @@ impl Ext4Xattrs {
         }
         Some(attrs)
     }
+
+    /// The bytes of one attribute: the inline ones are already in the record,
+    /// an inode-backed value is read through its hidden inode and its CRC is
+    /// checked against the one the entry carries. `None` is the absent answer a
+    /// missing inode or a mismatched hash gets.
+    fn entry_value(&self, a: &mpos_ext4::xattr::Attr) -> Option<Vec<u8>> {
+        match a.inode {
+            None => Some(a.value.clone()),
+            Some(ea) => self.fs.read_ea_inode(ea, a.value_len).map(|(v, _)| v),
+        }
+    }
 }
 
 impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
     fn get(&self, name: &str, buf: Option<&mut [u8]>) -> Result<usize, crate::vfs::xattr::Error> {
         use crate::vfs::xattr::Error;
-        let attrs = self.merged().ok_or(Error::NoData)?;
-        let (_, value) = attrs
+        let attrs = self.attrs().ok_or(Error::NoData)?;
+        let a = attrs
             .entries
             .iter()
-            .find(|(n, _)| n == name)
+            .find(|a| a.name == name)
             .ok_or(Error::NoData)?;
+        // `Attr::new` keeps `value_len` equal to the inline bytes; an entry read
+        // off disk carries the on-disk `e_value_size` instead. The size probe
+        // needs only that number, never the hidden inode's bytes.
+        let len = if a.inode.is_some() {
+            a.value_len
+        } else {
+            a.value.len()
+        };
         match buf {
-            None => Ok(value.len()),
-            Some(buf) if buf.len() < value.len() => Err(Error::Range),
+            None => Ok(len),
+            Some(buf) if buf.len() < len => Err(Error::Range),
             Some(buf) => {
-                buf[..value.len()].copy_from_slice(value);
-                Ok(value.len())
+                let value = self.entry_value(a).ok_or(Error::NoData)?;
+                if value.len() != len {
+                    return Err(Error::NoData);
+                }
+                buf[..len].copy_from_slice(&value);
+                Ok(len)
             }
         }
     }
@@ -2060,8 +2425,8 @@ impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
             return Err(Error::TooBig);
         }
         crate::vfs::xattr::check_flags(flags)?;
-        let mut attrs = self.merged().ok_or(Error::NoSpace)?;
-        let at = attrs.entries.iter().position(|(n, _)| n == name);
+        let mut attrs = self.attrs().ok_or(Error::NoSpace)?;
+        let at = attrs.entries.iter().position(|a| a.name == name);
         if at.is_some() && flags & XATTR_CREATE != 0 {
             return Err(Error::Exists);
         }
@@ -2069,16 +2434,33 @@ impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
             return Err(Error::NoData);
         }
         match at {
-            Some(i) => attrs.entries[i].1 = value.to_vec(),
-            None => attrs.entries.push((name.to_string(), value.to_vec())),
+            Some(i) => {
+                // An inode-backed value was not loaded with the namespace: read
+                // the one entry a replacing `set` is about, so an identical set
+                // stays a no-op rather than moving 64 KiB through a new inode.
+                let same = match attrs.entries[i].inode {
+                    Some(_) => self
+                        .entry_value(&attrs.entries[i])
+                        .is_some_and(|old| old == value),
+                    None => attrs.entries[i].value == value,
+                };
+                if same {
+                    return Ok(());
+                }
+                attrs.entries[i] = mpos_ext4::xattr::Attr::new(name.to_string(), value.to_vec());
+            }
+            None => attrs.entries.push(mpos_ext4::xattr::Attr::new(
+                name.to_string(),
+                value.to_vec(),
+            )),
         }
         self.fs.store_xattrs(self.ino, &attrs)
     }
 
     fn remove(&self, name: &str) -> Result<(), crate::vfs::xattr::Error> {
         use crate::vfs::xattr::Error;
-        let mut attrs = self.merged().ok_or(Error::NoData)?;
-        let Some(at) = attrs.entries.iter().position(|(n, _)| n == name) else {
+        let mut attrs = self.attrs().ok_or(Error::NoData)?;
+        let Some(at) = attrs.entries.iter().position(|a| a.name == name) else {
             return Err(Error::NoData);
         };
         attrs.entries.remove(at);
@@ -2087,19 +2469,19 @@ impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
 
     fn list(&self, buf: Option<&mut [u8]>) -> Result<usize, crate::vfs::xattr::Error> {
         use crate::vfs::xattr::Error;
-        let attrs = self.merged().ok_or(Error::NoData)?;
+        let attrs = self.attrs().ok_or(Error::NoData)?;
         let mut total = 0usize;
-        for (name, _) in &attrs.entries {
-            total += name.len() + 1;
+        for a in &attrs.entries {
+            total += a.name.len() + 1;
         }
         match buf {
             None => Ok(total),
             Some(buf) if buf.len() < total => Err(Error::Range),
             Some(buf) => {
                 let mut at = 0;
-                for (name, _) in &attrs.entries {
-                    let end = at + name.len();
-                    buf[at..end].copy_from_slice(name.as_bytes());
+                for a in &attrs.entries {
+                    let end = at + a.name.len();
+                    buf[at..end].copy_from_slice(a.name.as_bytes());
                     buf[end] = 0;
                     at = end + 1;
                 }
@@ -2166,8 +2548,8 @@ impl Inode for Ext4Ino {
         // An inode smaller than the parsed header has no `i_file_acl` word to
         // name a block with, so it cannot hold attributes at all; a node that
         // cannot answers `None` and gets EOPNOTSUPP. A 128-byte inode lacks the
-        // extra area but still has `i_file_acl`, so it keeps its attributes in
-        // an external block.
+        // extra area but still has `i_file_acl` and, on an `ea_inode` volume,
+        // the hidden-inode form for a value no block holds.
         if self.fs.sb.inode_size as usize <= INODE_PARSED {
             return None;
         }
@@ -4261,6 +4643,157 @@ mod tests {
     }
 
     #[test]
+    fn a_value_no_block_holds_lives_in_a_hidden_inode_and_moves_back() {
+        use crate::vfs::xattr::XattrOps;
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 96, mpos_ext4::superblock::INCOMPAT_EA_INODE);
+        let fs = mounted(dev.clone());
+        let file = {
+            let root = fs.root();
+            root.create("huge", NodeKind::File, None).expect("create")
+        };
+        let store = file.xattr_store().expect("a 256-byte inode keeps a store");
+        let ino = file.number() as u32;
+
+        // 2000 bytes are two 1 KiB blocks: no block can hold them beside the
+        // entry, so the value gets an inode of its own and the parent's record
+        // carries only the reference.
+        let big = vec![0x5au8; 2000];
+        assert_eq!(store.set("user.huge", &big, 0), Ok(()));
+        let data = InodeData::parse(&fs.core.inode_record(ino).expect("the record"));
+        assert_eq!(data.file_acl, 0, "an all-inode set names no block");
+        assert_eq!(
+            data.blocks, 4,
+            "the parent is charged the hidden inode's data sectors"
+        );
+        let attrs = mpos_ext4::xattr::Attributes::from_record(
+            &fs.core.inode_record(ino).expect("the record"),
+        );
+        let ea = attrs.entries[0].inode.expect("an inode-backed entry");
+        let hidden = fs.core.read_inode(ea);
+        assert_ne!(
+            hidden.flags & crate::vfs::FS_EA_INODE_FL,
+            0,
+            "the attribute flag"
+        );
+        assert_eq!(hidden.size, 2000);
+        assert_eq!(hidden.blocks, 4);
+        assert_eq!(
+            le32(&fs.core.inode_record(ea).expect("the hidden record"), 8),
+            csum::ea_inode_hash(fs.core.sb.csum_seed, &big),
+            "the value's CRC is the hidden inode's atime"
+        );
+
+        // Setting the same value again is a no-op the lazy namespace can still
+        // tell: the entry's bytes are read only when a set is about to replace
+        // them, so the hidden inode and the parent's charge stay put. A set
+        // that mistook the entry for empty would move the value through a fresh
+        // inode and leave the old one to be freed.
+        assert_eq!(store.set("user.huge", &big, 0), Ok(()));
+        let again = InodeData::parse(&fs.core.inode_record(ino).expect("the record"));
+        assert_eq!(again.blocks, 4, "an identical set moves nothing");
+        let still = mpos_ext4::xattr::Attributes::from_record(
+            &fs.core.inode_record(ino).expect("the record"),
+        );
+        assert_eq!(still.entries[0].inode, Some(ea), "the same hidden inode");
+
+        // A different value of the same length is a real replacement: it gets a
+        // hidden inode of its own and the one it replaced is released.
+        let changed = vec![0x6du8; 2000];
+        assert_eq!(store.set("user.huge", &changed, 0), Ok(()));
+        let replaced = mpos_ext4::xattr::Attributes::from_record(
+            &fs.core.inode_record(ino).expect("the record"),
+        );
+        let new_ea = replaced.entries[0].inode.expect("an inode-backed entry");
+        assert_ne!(new_ea, ea, "the replacement lives somewhere else");
+        let old = fs.core.read_inode(ea);
+        assert_eq!(
+            (old.size, old.links, old.blocks),
+            (0, 0, 0),
+            "the inode the replacement left behind is free"
+        );
+        let mut changed_back = vec![0u8; 2000];
+        assert_eq!(store.get("user.huge", Some(&mut changed_back)), Ok(2000));
+        assert_eq!(changed_back, changed);
+
+        // A third attribute no single block's spare room could hold joins the
+        // parent's record; the set now needs both an external block and a
+        // hidden inode, and the blocks count carries both charges.
+        let mid = vec![0x3cu8; 300];
+        assert_eq!(store.set("user.mid", &mid, 0), Ok(()));
+        let data = InodeData::parse(&fs.core.inode_record(ino).expect("the record"));
+        assert_ne!(data.file_acl, 0, "the inline value needs a block");
+        assert_eq!(data.blocks, 6, "the block plus the hidden inode's sectors");
+
+        // Both layouts together answer the protocol, byte for byte.
+        assert_eq!(store.get("user.huge", None), Ok(2000));
+        let mut back = vec![0u8; 2000];
+        assert_eq!(store.get("user.huge", Some(&mut back)), Ok(2000));
+        assert_eq!(back, changed);
+        assert_eq!(store.get("user.mid", None), Ok(300));
+
+        fs.flush_all();
+        drop(store);
+        drop(file);
+        drop(fs);
+
+        // A fresh mount reads a value out of a hidden inode and one out of the
+        // block: a reader that did not follow e_value_inum would answer short.
+        let fs2 = mounted(dev.clone());
+        let file2 = fs2.root().lookup("huge").expect("the file survived");
+        let store2 = file2.xattr_store().expect("the store survived");
+        let mut back = vec![0u8; 2000];
+        assert_eq!(store2.get("user.huge", Some(&mut back)), Ok(2000));
+        assert_eq!(back, changed);
+        let mut mid_back = vec![0u8; 300];
+        assert_eq!(store2.get("user.mid", Some(&mut mid_back)), Ok(300));
+        assert_eq!(mid_back, mid);
+
+        // Shrinking the value stops it needing an inode: the hidden inode is
+        // released and its sectors leave the parent's count, while the block
+        // that the medium value still needs stays.
+        assert_eq!(store2.set("user.huge", b"tiny", 0), Ok(()));
+        let data = InodeData::parse(
+            &fs2.core
+                .inode_record(file2.number() as u32)
+                .expect("record"),
+        );
+        assert_ne!(data.file_acl, 0, "the medium value still needs its block");
+        assert_eq!(data.blocks, 2, "only the block's sectors are charged");
+        let gone = fs2.core.read_inode(ea);
+        assert_eq!(
+            (gone.size, gone.links, gone.blocks),
+            (0, 0, 0),
+            "the hidden inode was released"
+        );
+        assert_eq!(store2.get("user.huge", None), Ok(4));
+
+        // Removing the medium value lets the small one fit the inode again:
+        // the block is freed and the pointer cleared.
+        assert_eq!(store2.remove("user.mid"), Ok(()));
+        let data = InodeData::parse(
+            &fs2.core
+                .inode_record(file2.number() as u32)
+                .expect("record"),
+        );
+        assert_eq!(data.file_acl, 0);
+        assert_eq!(data.blocks, 0);
+        fs2.flush_all();
+        drop(store2);
+        drop(file2);
+        drop(fs2);
+
+        let fs3 = mounted(dev);
+        let file3 = fs3.root().lookup("huge").expect("the file survived");
+        let store3 = file3.xattr_store().expect("the store survived");
+        let mut tail = [0u8; 4];
+        assert_eq!(store3.get("user.huge", Some(&mut tail)), Ok(4));
+        assert_eq!(&tail, b"tiny");
+        assert_eq!(store3.remove("user.huge"), Ok(()));
+        assert_eq!(store3.list(None), Ok(0));
+    }
+
+    #[test]
     fn a_user_attribute_survives_a_set_get_list_remove_and_remount() {
         use crate::vfs::xattr::XattrOps;
         let dev = Arc::new(format_ext4());
@@ -5960,6 +6493,38 @@ mod tests {
         assert_eq!(store.list(None), Ok(b"user.small\0user.big\0".len()));
     }
 
+    /// Read a value out of a hidden attribute inode that libext2fs wrote
+    /// (`ext2fs_xattr_set` on a `mke2fs -O ea_inode` image): the reference
+    /// library externalizes a 60000-byte value, so this pins the inode-backed
+    /// decode - entry reference, hidden inode's size, and the value's CRC in
+    /// its atime - against the reference writer, not against our own.
+    /// Skipped unless `MPOS_EXT4_EA_IMG` names such an image ("f" carries
+    /// `user.huge` = 60000 bytes of 0x5a).
+    #[test]
+    fn an_ea_inode_attribute_from_a_real_image_reads_back() {
+        use crate::vfs::xattr::XattrOps;
+        let Ok(path) = std::env::var("MPOS_EXT4_EA_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let f = fs.root().lookup("f").expect("the file libext2fs made");
+        let store = f.xattr_store().expect("a store");
+        assert_eq!(store.get("user.huge", None), Ok(60_000), "the size probe");
+        let mut back = vec![0u8; 60_000];
+        assert_eq!(store.get("user.huge", Some(&mut back)), Ok(60_000));
+        assert!(
+            back.iter().all(|&b| b == 0x5a),
+            "the bytes libext2fs stored"
+        );
+    }
+
     /// Write an external xattr block through the driver, for the host's
     /// `debugfs` to read back (`ea_get f user.big`) - the referee that says the
     /// bytes this kernel writes are the format's, not a private dialect.
@@ -5983,6 +6548,20 @@ mod tests {
             .expect("create");
         let store = f.xattr_store().expect("a store");
         assert_eq!(store.set("user.big", &vec![0x7eu8; 300], 0), Ok(()));
+        // One value larger than a whole block: on an `ea_inode` image the
+        // store gives it a hidden inode, which is the half `debugfs` and
+        // `e2fsck` have to accept from the reference side.
+        let ea_len = 2 * fs.core.block_size() + 7;
+        let ea_value: Vec<u8> = (0..ea_len).map(|i| (i % 251) as u8).collect();
+        let ea_file = fs
+            .root()
+            .create("xea", NodeKind::File, None)
+            .expect("create xea");
+        let ea_store = ea_file.xattr_store().expect("a store");
+        assert_eq!(ea_store.set("user.ea", &ea_value, 0), Ok(()));
+        let ea_data =
+            InodeData::parse(&fs.core.inode_record(ea_file.number() as u32).expect("rec"));
+        assert_eq!(ea_data.file_acl, 0, "the hidden-inode form names no block");
         // The same image also carries one attribute that fits the inode's extra
         // area, so the reference tools check both stores in one pass.
         let small = fs

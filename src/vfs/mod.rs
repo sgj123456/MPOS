@@ -2275,8 +2275,10 @@ pub const FS_NOTAIL_FL: u32 = 0x0000_8000;
 pub const FS_TOPDIR_FL: u32 = 0x0002_0000;
 /// The file is protected by fs-verity. Refused: there is no Merkle tree here.
 pub const FS_VERITY_FL: u32 = 0x0010_0000;
-/// The inode's extended attributes are shared between inodes. Refused: there is
-/// no extended-attribute storage.
+/// Set on a hidden inode that holds one oversized attribute value
+/// (`EXT4_EA_INODE_FL`). Written and read by the ext4 store, which gives a
+/// large value an inode of its own (item 375); a user cannot set this flag,
+/// and no inode here shares attributes - one value, one inode, refcount 1.
 pub const FS_EA_INODE_FL: u32 = 0x0020_0000;
 /// The file's last block is known to be sparse. Refused: the driver tracks
 /// holes its own way.

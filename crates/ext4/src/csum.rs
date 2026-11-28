@@ -58,6 +58,16 @@ const fn build_crc32c_table() -> [u32; 256] {
     table
 }
 
+/// The hash a hidden attribute inode carries in its `i_atime` (`EA_INODE`
+/// layout): the filesystem's checksum seed streamed over the whole value with
+/// the same raw CRC-32C primitive every other checksum uses. Measured on the
+/// libext2fs image (`docs/notes/` §3.52c): seed 0x05a0b900 over 60000 bytes of
+/// `0x5a` answers the stored `0x7986f58c`, and seed 0x0f9d2ab7 over 1000 bytes
+/// of the same byte answers `0x7714d392`.
+pub fn ea_inode_hash(seed: u32, value: &[u8]) -> u32 {
+    crc32c(seed, value)
+}
+
 /// e2fsprogs' `crc16()`: the reflected `0xA001` (0x8005 un-reflected, the
 /// polynomial of the old CRC-16-IBM), seeded by the caller's running value
 /// and without final XOR. Group descriptors under `GDT_CSUM` fold the
