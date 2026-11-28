@@ -1330,7 +1330,7 @@ later ones the granted size. `read_dir` builds its own `Tread` and parses the
 entries in place, so listing a directory allocates no per-reply chunk and
 copies no answer.
 
-**Measured** — `user/tests/src/bin/t-p9read.rs`, the `slow` group's 9P
+**Measured** — `user/tests/src/bin/fs/t-p9read.rs`, the `slow` group's 9P
 round-trip instrument (20 000 `read`s of one 39-byte line through the boot's
 share mount, timed with `rustix::time::clock_gettime(CLOCK_MONOTONIC)`, one
 sample per run, the kernel rebuilt between shapes):
@@ -1436,7 +1436,7 @@ like every other metadata, as a mount's xattrs and a directory's entries are).
 shape could not finish inside its budget. The pin then hands out all of the
 65 530 descriptions in about a third of a second.
 
-**Pin**: `user/tests/src/bin/t-mmap-count.rs` — a program maps one-page regions
+**Pin**: `user/tests/src/bin/mm/t-mmap-count.rs` — a program maps one-page regions
 (alternating permissions so nothing merges) until refused, and claims: the
 refusal is `ENOMEM`; the number handed out is Linux's default less the
 descriptions it started with (65 529 here, and the claim allows a small
@@ -1493,7 +1493,7 @@ where it is refused), and `chmod` on such a node answers 0 where Linux answers
 is a per-filesystem "attributes refused" answer; a blanket rule would have to
 contradict the pipe and socket rows measured above).
 
-**Pin**: `user/tests/src/bin/t-map-count-sysctl.rs`, eight claims, both machines': the
+**Pin**: `user/tests/src/bin/mm/t-map-count-sysctl.rs`, eight claims, both machines': the
 file reads 65 530; an unprivileged writer cannot move the number (`EACCES`, value
 still 65 530); root may lower it and the *next* `mmap` is answered against the lowered
 number (refused with 12 after ~1 020 mappings, asserted as a band); three malformed
@@ -1634,7 +1634,7 @@ and a rejected entry unsubscribes the descriptors already registered; the node
 list is `Vec::new()` and grows with the entries that pass, so its size follows
 the work done rather than the number asked for.
 
-**Pin and counterfactual.** `user/tests/src/bin/t-poll-wait.rs` gained four
+**Pin and counterfactual.** `user/tests/src/bin/ipc/t-poll-wait.rs` gained four
 claims — the machine answers its limit, a count past it is `EINVAL`, a count at
 it over an array that large is served, a wait wider than one copy window is
 still served — plus the existing fourteen. Host run: 18/18 `ok`. Gates:
@@ -1691,7 +1691,7 @@ negative field, and **saturates** rather than wrapping an unreachable deadline;
 `write_time_left(tvp, deadline, timespec)` converts the remainder to the
 caller's unit and is called both on the normal path and on `EINTR`.
 
-**Pin.** `user/tests/src/bin/t-select.rs`, 22 claims. It is a new program
+**Pin.** `user/tests/src/bin/ipc/t-select.rs`, 22 claims. It is a new program
 because nothing in the suite exercised `select` at all, and it rides raw sets
 (libc's `fd_set` is 1024 bits, too small to state any of the interesting
 counts). Host run: 22/22 `ok`. Gates: x86_64 `pass=247 fail=0`, aarch64
@@ -1778,7 +1778,7 @@ The call is now a statement about addresses at any size, and the I/O is paid per
 that needs it - which is also why a program that maps 190 MB and touches 10 MB of it now reads
 10 MB. Read throughput is unchanged (the touch column is the same ~55 MB/s per page).
 
-The pin is behavioural, not a stopwatch (`user/tests/src/bin/t-mmap-file-lazy.rs`): a file the
+The pin is behavioural, not a stopwatch (`user/tests/src/bin/mm/t-mmap-file-lazy.rs`): a file the
 program creates, `fsync` + `posix_fadvise(POSIX_FADV_DONTNEED)` so its pages are cold, then
 `mincore` **before** any touch answers "not resident", after two reads only those pages (and
 Linux's fault-around window, measured with the same program on 7.2.11: up to 16 pages per fault,

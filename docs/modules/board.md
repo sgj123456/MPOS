@@ -116,7 +116,7 @@ marker a reader cannot tell from a mechanism is worse than a sentence (`docs/not
 
 No `t-*` program pins this module directly: grepping `user/` for `\bboard\b` finds nothing (the
 earlier substring matches are all `keyboard`). The closest adjacent pin - and it pins
-`steps::mount_share`, not the module - is `user/tests/src/bin/t-9p.rs`, whose header says it reads the
+`steps::mount_share`, not the module - is `user/tests/src/bin/misc/t-9p.rs`, whose header says it reads the
 boot's mount (`/mnt/share/mpos-9p-probe`) that `steps::mount_share` hangs. The handoff's programs
 cover the *result* of the wiring on both machines indirectly, which is the shape `AGENTS.md` §3.6
 warns about: the milestone checks are what actually exercises `board`.

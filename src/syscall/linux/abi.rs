@@ -133,7 +133,7 @@ pub(super) const O_RDWR: usize = 2;
 /// `Error loading shared library libcap.so.2: Symbolic link loop` - the loader
 /// opening a *versioned symlink* (`libcap.so.2 -> libcap.so.2.78`), which is a
 /// `stat`-visible regular file's link and nothing anyone would call a loop. The
-/// values are pinned on both machines by `user/tests/src/bin/t-open-flags.rs`,
+/// values are pinned on both machines by `user/tests/src/bin/fs/t-open-flags.rs`,
 /// which drives `libc`'s own constants through this kernel: before this split it
 /// failed on aarch64 and passed on x86_64.
 ///

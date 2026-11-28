@@ -1184,7 +1184,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   musl's `open()` adds `O_LARGEFILE` to every open - so a kernel carrying one table answered
   `ELOOP` to every `open()` of a symbolic link on aarch64, which is what stopped `openrc`
   starting its syslog service (the loader opening `libcap.so.2 -> libcap.so.2.78`). Pinned by
-  `user/tests/src/bin/t-open-flags.rs` on both machines. `O_LARGEFILE` is deliberately
+  `user/tests/src/bin/fs/t-open-flags.rs` on both machines. `O_LARGEFILE` is deliberately
   undefined in the kernel: it is ignored, as Linux ignores it, and what matters is that
   ignoring it does not mean mistaking it for another flag.
 - **The `DRM_VIRTGPU_*` family (`0x41..=0x4b`) is served, 2D and 3D both.** All eleven

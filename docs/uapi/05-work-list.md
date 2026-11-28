@@ -7005,7 +7005,7 @@ signal the record waits on the one it chose. `CLOCK_PROCESS_CPUTIME_ID` and
 is `EINVAL` (one clock, no absolute domain), and a `SIGEV_THREAD_ID` number that
 names no live task of the group is `EINVAL`, all as Linux's own gates measured.
 
-**Pin**: `user/tests/src/bin/t-timer-create.rs`'s "a timer belongs to the thread
+**Pin**: `user/tests/src/bin/time/t-timer-create.rs`'s "a timer belongs to the thread
 group" family — 14 claims, run first against a real host
 (`MPOS_ON_HOST=1`, 14/14 `ok`) and then on both machines.
 
@@ -7035,7 +7035,7 @@ is always private, `mnt_attr` carries `MOUNT_ATTR_RDONLY` only when the mount
 records it, and a foreign `mnt_ns_id` is `EOPNOTSUPP` instead of the caller's own
 table's id.
 
-**Pin**: `user/tests/src/bin/t-statmount.rs` (~40 claims; skips on the host where
+**Pin**: `user/tests/src/bin/fs/t-statmount.rs` (~40 claims; skips on the host where
 these calls are `EPERM`). x86_64 `pass=230 fail=0`, aarch64 `pass=229 fail=0`,
 `mpos-kunit 34 passed` both; counterfactual (both dispatch arms removed) leaves
 only `t-statmount` red. `docs/notes/` §3.14 carries the measured table and the
@@ -7066,7 +7066,7 @@ can have that console given back where Linux answers `EBUSY` (the pin does not
 claim that shape); and `VT_OPENQRY`'s `ENXIO` on an exhausted machine is this
 kernel's reading of Linux's row rather than a measured one.
 
-**Pin**: `user/tests/src/bin/t-seat.rs` — `OPENQRY` names a free console; `0` is
+**Pin**: `user/tests/src/bin/ns/t-seat.rs` — `OPENQRY` names a free console; `0` is
 a no-op; the screen is `EBUSY`; 63 is `EBUSY`; 600 is `ENXIO`; and a forked child
 taking a console (`setsid`, `TIOCSCTTY`, `TIOCNOTTY`, exit) is `EBUSY` while it
 holds it, then `0` once it has left, then `EBUSY` again. The "nothing ever
@@ -7103,7 +7103,7 @@ descriptor are gone, and refuse every kernel path that would have reached it
 through the identity map), plus `SECRETMEM` accounting in `/proc/meminfo`, the
 fixed-once size rule, shared-only mappings, no-exec and the coredump exclusion.
 
-**Pin**: `user/tests/src/bin/t-secretmem.rs` — the guest claims are the refusal
+**Pin**: `user/tests/src/bin/mm/t-secretmem.rs` — the guest claims are the refusal
 and its flag nuance (`1` and `0x8000_0000` are `ENOSYS`, an absent call takes no
 flags); the host branch carries the measured shape (ten claims) so a kernel that
 one day grows the property measures Linux's answers instead of a special case.
@@ -7158,7 +7158,7 @@ more divergences are named in §3.15: `open(O_PATH)` is not a descriptor shape
 this kernel makes (so Linux's `EBADF`-over-`O_PATH` rule catches nothing), and
 attributes are uncharged to a mount's usage, like `RamFs`'s directory entries.
 
-**Pin**: `user/tests/src/bin/t-xattr.rs`, rewritten from the refusal pin it used
+**Pin**: `user/tests/src/bin/fs/t-xattr.rs`, rewritten from the refusal pin it used
 to be (44 claims), with the same claims run against real Linux on the host
 where the three named divergences are accepted. x86_64 `all 231 user tests passed`, aarch64 `all 230`, `mpos-kunit 34 passed` both;
 counterfactual (`xattr_vault` answering `None` for every inode) is `pass=230
@@ -7214,7 +7214,7 @@ the fault's `try_map`; aarch64's `Tables::frame` `expect`, which only the
 kernel's own plan reaches; and the global allocator's `Vec` growth, which still
 panics - this closes demand paging's half of `ENOMEM`, not R.8.
 
-**Pin**: `user/tests/src/bin/t-oom-kill.rs` (6 claims). Two re-executed fixtures
+**Pin**: `user/tests/src/bin/mm/t-oom-kill.rs` (6 claims). Two re-executed fixtures
 touch fresh 128 MiB chunks until death - one on its own thread, one on a thread
 of a process whose leader sleeps 22 s - and the parent claims `WIFSIGNALED`/
 `WTERMSIG == SIGKILL` for both, then maps and touches 16 MiB to show the frames
@@ -7306,7 +7306,7 @@ answered before the descriptor could. Linux answers `EBADF`, measured for both
 the `fsmount` descriptor and the `open_tree` clone this kernel already served;
 `Inode` gained `refuses_file_io()` and the read door asks it before the kind.
 
-**Pin**: `user/tests/src/bin/t-fsmount.rs` (21 claims; its claims were run as a
+**Pin**: `user/tests/src/bin/fs/t-fsmount.rs` (21 claims; its claims were run as a
 reference against real Linux as root before the guest ran them, and all agreed
 except the deliberate `size=` refusal). `t-mount-api`'s quartet claim changed
 with the behaviour: the trio is served, `fspick` still `ENOSYS`.
@@ -7353,7 +7353,7 @@ MAX_MAP_COUNT` in `src/sched/runtime/child_mm.rs:892`.
 default is compiled in — a roadmap gap); the descriptions' own kernel bytes are
 uncharged, like every other metadata store here.
 
-**Pin**: `user/tests/src/bin/t-mmap-count.rs` (4 guest claims: `ENOMEM` at the
+**Pin**: `user/tests/src/bin/mm/t-mmap-count.rs` (4 guest claims: `ENOMEM` at the
 ceiling; 65 529 descriptions handed out, allowing the starting ones; 64 given
 back are 64 more; a forked process still gets a page). **Gates**:
 x86_64 `all 235 user tests passed` / `mpos-kunit 34 passed` (`mmapcount-gate3.log`); aarch64 `all 234 user tests passed` / `mpos-kunit 34 passed` (`mmapcount-gate-a2.log`); the first aarch64 attempt failed on stage 1 alone — the documented host-suite load flake, 1200 tests in the same command being green standalone — and the re-run quoted above. **Counterfactual**: the ceiling check disabled (`if false && crate::sched::vma_count_reached()`) → `t-mmap-count` alone red, `pass=234 fail=1` of 235 built, with exactly its first two claims red — `FAIL: the ceiling refuses with ENOMEM (errno 0)` and `FAIL: the process holds Linux's default 65530 descriptions … (65563 were handed out)` — while the relieved and forked claims stayed green (`mmapcount-cf.log`). The tree's own before/after is the 20 480-mapping number above: 120 s budget exhausted before, 24 ms after. Record: `docs/notes/` §10.11.
@@ -7399,7 +7399,7 @@ write, not at the open), and `chmod` on such a node answers 0 where Linux answer
 `EPERM` — the offered fix is a per-filesystem "attributes refused" answer, named in
 `docs/ROADMAP.md`, because a blanket rule would contradict the pipe/socket rows.
 
-**Pin**: `user/tests/src/bin/t-map-count-sysctl.rs` — eight claims on both machines:
+**Pin**: `user/tests/src/bin/mm/t-map-count-sysctl.rs` — eight claims on both machines:
 the file reads 65 530; an unprivileged writer cannot move the number and the value is
 unchanged; root may lower it and the next `mmap` is answered against the lowered
 number (band-asserted); three malformed words are `EINVAL` and move nothing; a mapping
@@ -7669,7 +7669,7 @@ also gives it Linux's attribute refusals from item 138. `status`'s `Uid:`/`Gid:`
 lines print the real, effective, saved and filesystem ids now instead of four
 zeroes.
 
-**Pin.** `user/tests/src/bin/t-proc-owner.rs` (7 claims): the child that drops
+**Pin.** `user/tests/src/bin/proc/t-proc-owner.rs` (7 claims): the child that drops
 its ids, the two directory claims, the two dumpable claims, the `status` line,
 and a root process's directory as the control. Its reference run is against real
 Linux as root - all seven `ok:` there, because the claims are portable (the
@@ -7807,7 +7807,7 @@ still has no node), so their verdicts were moot; (3)
 `/proc/<pid>/environ` is refused by its already-policed `0400` word rather than
 by this rule (same errno, a different door).
 
-**Pin**: `user/tests/src/bin/t-proc-access.rs` — 8 claims: another uid is
+**Pin**: `user/tests/src/bin/proc/t-proc-access.rs` — 8 claims: another uid is
 refused `maps`, allowed `status`/`cmdline`/`stat`, refused the `fd` directory
 and its entries, `exe` and `ns/net`; root reads `maps` and lists `fd`. Host
 branch prints the reference verdicts for a root process and a dropped child.
@@ -7925,7 +7925,7 @@ counterfactual is the reported failure.
 Served and pinned (2026-10-31, `docs/notes/` §7.9e). Item 151's premise - that
 the kernel's bus serves one listener - is measured **false**: `publish` queues
 the event for every bound kernel-grouped subscriber and `wake_waiters()` ends
-each one's park. `user/tests/src/bin/t-uevent-multi.rs` binds two listeners and
+each one's park. `user/tests/src/bin/drm/t-uevent-multi.rs` binds two listeners and
 announces once: the second in-process listener holds the event, a listener in a
 second process holds it, a listener parked in `poll(2)` is woken with `POLLIN`,
 and one parked in `epoll_wait(2)` likewise. Counterfactual (`publish` narrowed
@@ -7943,7 +7943,7 @@ group mask (`getsockname`) instead of asking the kernel.
 Served and pinned (2026-10-31, `docs/notes/` §7.9e). `udevadm settle` waits on
 `/run/udev/queue` with `inotify`, and the image's second `settle` returned while
 the queue file was still there, so the wake was the suspect:
-`user/tests/src/bin/t-inotify-wake.rs` parks one watcher in `poll(2)` and another
+`user/tests/src/bin/fs/t-inotify-wake.rs` parks one watcher in `poll(2)` and another
 in `epoll_wait(2)` while a **child process** changes the file - both are woken
 with `POLLIN`, and the third claim has the watcher in the other process and the
 writer here. Twelve claims, both arms green (`244`/`243`).
@@ -8327,7 +8327,7 @@ bound (the bound decides a *wait*, not an answer that already exists); and
 `SO_RCVTIMEO` on a raw ICMP socket is not claimed — it needs `CAP_NET_RAW`,
 which the host reference could not exercise either.
 
-Pin `t-sock-timeout` (25 claims, `user/tests/src/bin/t-sock-timeout.rs`); the
+Pin `t-sock-timeout` (25 claims, `user/tests/src/bin/net/t-sock-timeout.rs`); the
 distinguishing waits run in a bounded child so a regression answers within a
 second instead of being killed at the program's 120 s budget. Gates x86_64
 `pass=248` / aarch64 `pass=247`, kunit 35 both; the counterfactual reddens
@@ -8364,7 +8364,7 @@ for the real names it failed to list (`SO_TIMESTAMP`, `SO_RCVLOWAT`,
 stops a program's setup. The read door is strict, so a name accepted there is
 never read back as a stored value.
 
-Pin `t-sockopt-names` (23 claims, `user/tests/src/bin/t-sockopt-names.rs`).
+Pin `t-sockopt-names` (23 claims, `user/tests/src/bin/net/t-sockopt-names.rs`).
 Gates x86_64 `pass=249` / aarch64 `pass=248`, kunit 35 both; the counterfactual
 (identity rows back to zero, tail back to `_ => 0`) reddens exactly the seven
 distinguishing claims and leaves the modelled-name claim green.
@@ -8497,7 +8497,7 @@ old `Mm`.
 | a sibling parked in a futex | never runs again | executes the old image's recycled pages | ended |
 | frames of the old image | freed once the last thread is gone | freed immediately | freed once the last thread is gone |
 
-Pin `user/tests/src/bin/t-exec-threads.rs` (7 claims, host reference green on Linux first; the
+Pin `user/tests/src/bin/sched/t-exec-threads.rs` (7 claims, host reference green on Linux first; the
 environment is inherited across the exec because a first draft that handed over only `MPOS_ET_PHASE`
 also dropped `MPOS_TEST_DIR`). Counterfactual (sibling end removed, frames freed unconditionally):
 exactly `and the group has one thread afterwards` red. Recorded honestly in §6.74: the sibling
@@ -8533,7 +8533,7 @@ passes the fault status code, so the pin claims the column's presence there, not
 SIGTRAP, an undefined instruction SIGILL). Both are `#[cfg]`-scoped in the pin, with the reason at the
 claim site.
 
-Pin: `user/tests/src/bin/t-fault-report.rs` (7 claims on x86_64, 5 on aarch64). Counterfactual: the
+Pin: `user/tests/src/bin/misc/t-fault-report.rs` (7 claims on x86_64, 5 on aarch64). Counterfactual: the
 slot-shaped identity reddens exactly four claims. Gates: x86_64 `pass=253 fail=0`, aarch64
 `pass=252 fail=0`, `mpos-kunit 35 passed`. Measured and recorded in `docs/notes/06-process-management.md`
 §6.73.
@@ -8642,7 +8642,7 @@ one still on a plane, and `RMFB` after `CLOSEFB`) on a Linux guest with virtio-g
 reuse only when the plane no longer names the fb, defer the release otherwise - and pin it at the
 decode level in a host test, since no sweep lane runs a compositor.
 
-**Landed** (`src/drivers/drm/{abi,fb,ioctl,flip,state}.rs`, pin `user/tests/src/bin/t-closedfb.rs`).
+**Landed** (`src/drivers/drm/{abi,fb,ioctl,flip,state}.rs`, pin `user/tests/src/bin/drm/t-closedfb.rs`).
 Linux 7.2.11 was measured against a real card rather than a guest (the host's `/dev/dri/card1`;
 dumb buffers and `ADDFB2` are not master-gated, `SETCRTC` is `EACCES` there, so the "still on a
 plane" branch could not be measured unprivileged and follows `<drm.h>`'s sentence instead):
@@ -8743,7 +8743,7 @@ the I/O moved to the fault: first touch of every page 22.2 ms/1 MiB up to
 actually uses are read. A compositor's ~500 MB of shared objects no longer
 costs ~15 s inside `mmap`.
 
-Pin `user/tests/src/bin/t-mmap-file-lazy.rs` (16 claims, behavioural, not a
+Pin `user/tests/src/bin/mm/t-mmap-file-lazy.rs` (16 claims, behavioural, not a
 stopwatch): a file it creates, `fsync` + `posix_fadvise(POSIX_FADV_DONTNEED)`
 to make it cold, `mincore` before any touch says nothing is resident, after two
 reads the pages read are resident and under half the mapping is (Linux's
@@ -8796,7 +8796,7 @@ therefore pins the asymmetry as Linux's shape; a `smaps` that grew those three l
 *less* like Linux, not more. Counterfactual 2 (the `Pss_Anon` line added to `format_smaps`): `pass=251
 fail=2` - that asymmetry claim and `t-smaps`' field-order claim, nothing else.
 
-**Pin**: `user/tests/src/bin/t-smaps-rollup.rs` — 10 claims, green on a current host and on both
+**Pin**: `user/tests/src/bin/proc/t-smaps-rollup.rs` — 10 claims, green on a current host and on both
 machines. **Gate**: x86_64 `pass=252 fail=0`, aarch64 `pass=251 fail=0`. **Counterfactual** (a
 `Size:` line put back into the rollup): `pass=251 fail=2`, exactly the two claims named above.
 
@@ -8984,7 +8984,7 @@ which is why the thread rule had nowhere to live. `resolve_pid` keeps its own us
 right answer for `ptrace`, `process_vm_*` and the priority/affinity pairs, and this item is about
 what a *name* means.
 
-**Pin**: `user/tests/src/bin/t-kill-numbers.rs`, 12 claims over four shapes (a leaderless group, a
+**Pin**: `user/tests/src/bin/signal/t-kill-numbers.rs`, 12 claims over four shapes (a leaderless group, a
 zombie, a reaped number, a dead worker's tid published through a pipe). Both machines. Counterfactual
 measured: with the four doors reverted the new claims go red with the four `errno=3` lines above and
 the run then hangs on an unbounded `waitpid` — which is why the pin's every `wait` is a bounded
@@ -9007,7 +9007,7 @@ until it is killed - while `KILL_PROCESS` reaps the whole group. Both with **`SI
 `exit(-(SIGSYS))` (one thread's death, the group outlives it), and an unrecognised action ends the
 process as before - the man page's "treated as `KILL_PROCESS`", measured in §8.2.
 
-**Pin**: `user/tests/src/bin/t-seccomp.rs`, `a_child_with_a_parked_thread(action)` - one child per
+**Pin**: `user/tests/src/bin/ns/t-seccomp.rs`, `a_child_with_a_parked_thread(action)` - one child per
 action with a private futex word and a parked worker, plus a `WNOHANG` poll so a `KILL_THREAD`
 survivor is reaped and does not leak into the sweep. Claims: "KILL_THREAD kills the caller with
 SIGSYS", "KILL_PROCESS reaps a process whose other thread is parked in a futex", "KILL_THREAD leaves
@@ -9255,7 +9255,7 @@ is empty precisely *because* the record outlived its task.
 Landing: `Retired` gained `parent: Option<TaskId>` - the owning **group**, written when the death is recorded,
 retargeted to the adopter's group when the reparenting walk moves the corpse. `take_retired_for`,
 `any_child_code`, `scan_child_event` and `has_matching_children` all compare it instead of the table, and
-`handle_wait` no longer takes the record before it asks `is_child`. Pin: `user/tests/src/bin/t-steal.rs`, six
+`handle_wait` no longer takes the record before it asks `is_child`. Pin: `user/tests/src/bin/sched/t-steal.rs`, six
 claims, counterfactually red without the fix (two `FAIL:` lines, `exit=1`) and green with it (six `ok:`,
 `PASS`) - on this machine and on `MPOS_ON_HOST=1`.
 
@@ -9291,7 +9291,7 @@ handlers), and `handle_setpriority`'s `PRIO_PROCESS` arm. Landing: each resolves
 alone are the two that are *already* slots and must stay slots: `current_tgid().0` written into a lock record,
 and `TaskId(child as usize)` for a task this kernel just created.
 
-Pin: `user/tests/src/bin/t-nsnumbers.rs` - a user and pid namespace entered without privilege (the layout is
+Pin: `user/tests/src/bin/sched/t-nsnumbers.rs` - a user and pid namespace entered without privilege (the layout is
 Linux's: `unshare(CLONE_NEWPID)` renumbers the caller's *children*, so the unsharing process forks the
 namespace's init), the child gives itself a distinctive `RLIMIT_NOFILE` of `123/456` and a nice of 7, and the
 init asks about it by the number it has **there**. Counterfactually red without the fix
@@ -9332,7 +9332,7 @@ way round, and a non-empty mask is copied before either.
 
 - Owner: `src/syscall/linux/abi.rs` (`affinity_target`, `handle_sched_getaffinity`,
   `handle_sched_setaffinity`), with the number resolved through `crate::sched::resolve_pid` (§6.91).
-- Pin: `user/tests/src/bin/t-affinity-rules.rs`, 15 claims - nine red on the unfixed kernel, fifteen `ok:` with
+- Pin: `user/tests/src/bin/sched/t-affinity-rules.rs`, 15 claims - nine red on the unfixed kernel, fifteen `ok:` with
   it, and the same fifteen on `MPOS_ON_HOST=1`. Measurements and the five probe iterations:
   `docs/notes/` §6.92.
 - **Authority** (landed with the same item, second commit): the setter needs `CAP_SYS_NICE` only when the target
@@ -9383,7 +9383,7 @@ Measured on the host (`y.c/g2.c/s2.c/w.c/x2.c`; uid 1000, empty `CapEff`, `RLIMI
   first refused member and leaves the earlier ones changed; that extent is the task list's iteration order,
   not a promise, so this refuses without writing.
 - Owner: `src/syscall/linux/posix.rs` (`nice_may_retarget`, `nice_may_raise`, `handle_setpriority`).
-- Pin: `user/tests/src/bin/t-nice-authority.rs`, 4 claims - two red on the unfixed kernel (`raise` and the roof
+- Pin: `user/tests/src/bin/sched/t-nice-authority.rs`, 4 claims - two red on the unfixed kernel (`raise` and the roof
   parent's `EPERM`), four `ok:` with it, and four `ok:` on `MPOS_ON_HOST=1`. The fixture drops a child to
   `nobody`, the shape `t-affinity-rules` established; the payload runs as root, so the drop lands in a guest
   and fails on the host, where the same-uid branch reads the allowed side of the same rule.
@@ -9419,7 +9419,7 @@ raised hard limit when the caller is not root, and the payload is root - which i
 
 **Landed.** `crates/abi/src/lib.rs`'s `default_rlimits()` sets rows 13 and 14 to `Rlimit { cur: 0, max: 0 }`
 and its doc comment no longer argues they are absent; `crates/abi/src/lib.rs`'s host test pins both rows.
-Pin: `user/tests/src/bin/t-prlimit64.rs` gained two claims, `RLIMIT_NICE reads 0/0, the row Linux answers`
+Pin: `user/tests/src/bin/sched/t-prlimit64.rs` gained two claims, `RLIMIT_NICE reads 0/0, the row Linux answers`
 and `RLIMIT_RTPRIO reads 0/0, the row Linux answers` - both red on the unfixed kernel
 (`build/boot-rlim-cf1.log`, `=== t-prlimit64 exit=1`) and green with it (`build/boot-rlim-fix1.log`,
 `exit=0`), kernel and loader both rebuilt between the two.
@@ -9455,7 +9455,7 @@ group's increment (interrupt context: allocation-free, bounded, two atomics);
 accessor. Owner: `src/sched/runtime/task.rs`, `src/sched/runtime/child_signal.rs`,
 `src/syscall/linux/proc.rs`.
 
-Pin: `user/tests/src/bin/t-times.rs`, four claims - `getrusage(RUSAGE_THREAD) succeeds`, `a spinner
+Pin: `user/tests/src/bin/sched/t-times.rs`, four claims - `getrusage(RUSAGE_THREAD) succeeds`, `a spinner
 thread's CPU lands in RUSAGE_SELF`, `and is not charged to this thread's own RUSAGE_THREAD`, and
 `this thread's own record grows when this thread burns CPU` (the fourth because a kernel answering
 zero forever would satisfy the third). Both thread claims are red on the unfixed kernel
@@ -9489,7 +9489,7 @@ and not the reading thread's `RUSAGE_THREAD` (`0.030 s`).
 `cpu_fields` picks the pair and `user_hz_ticks` scales `ticks * 100 / TICK_HZ` (100 is the ABI's
 `USER_HZ`, `TICK_HZ` is 250). Owner: `src/vfs/procfs.rs`, `src/sched/runtime/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-times.rs` - `/proc/self/stat`'s utime against `RUSAGE_SELF`, its cutime
+Pin: `user/tests/src/bin/sched/t-times.rs` - `/proc/self/stat`'s utime against `RUSAGE_SELF`, its cutime
 against the reaped child's folded CPU, and the `task/<tid>` spelling against the group's (machine-only:
 this host's procfs hides thread directories). Red on the unfixed kernel
 (`build/boot-procstat-cf.log`, `0 us against 40000 us`, `=== t-times exit=1`), green with it
@@ -9521,7 +9521,7 @@ same `{0..=9, 11}` `clock_gettime` does and answers the counter's quantum for th
 (`ticks() * ns_per_tick()`) and puts `CLOCK_BOOTTIME_ALARM` in the boot-relative family. Owner:
 `src/syscall/linux/proc.rs`, `arch/src/hal/mod.rs`, both `arch/src/arch/*/timer.rs` and `mod.rs`.
 
-Pin: `user/tests/src/bin/t-clock-getres.rs`, 31 claims (machine-only where the number is this kernel's
+Pin: `user/tests/src/bin/time/t-clock-getres.rs`, 31 claims (machine-only where the number is this kernel's
 tick). Red on the unfixed kernel - six failures, including `CLOCK_MONOTONIC resolves finer than a tick
 (4000000 ns)` and `a coarse reading is a whole number of its ticks (2000 fractions in 2000)`
 (`build/boot-clkres-cf1.log`, `=== t-clock-getres exit=1`), green with it (`build/boot-clkres-fix2.log`,
@@ -9554,7 +9554,7 @@ counts threads for the fourth field, and `handle_sysinfo` writes `avenrun << (16
 Owner: `src/sched/loadavg.rs`, `src/sched/policy.rs`, `src/sched/runtime/child_signal.rs`,
 `src/vfs/procfs.rs`, `src/syscall/linux/proc.rs`.
 
-Pin: `user/tests/src/bin/t-loadavg.rs`, 5 claims (the two doors agree; the fourth field counts three
+Pin: `user/tests/src/bin/proc/t-loadavg.rs`, 5 claims (the two doors agree; the fourth field counts three
 spinners as ready; a sample lifts both doors off zero; the averages hold steady between samples). Red on
 the unfixed kernel - `FAIL: one sample lifts the one-minute average off zero (0 hundredths)`,
 `FAIL: and sysinfo carries the same lift (loads[0] = 0, which is 0 hundredths)` and the fourth field
@@ -9583,7 +9583,7 @@ thread clock reads `current_thread_cpu_ticks()`, and both scale by `ns_per_tick(
 answers `ns_per_tick()` for these two ids, the way §6.97 already made it answer the tick for the coarse
 pair. Owner: `src/syscall/linux/proc.rs`.
 
-Pin: `user/tests/src/bin/t-cpuclock.rs`, 5 claims (agrees with `RUSAGE_SELF` within two ticks; stands
+Pin: `user/tests/src/bin/time/t-cpuclock.rs`, 5 claims (agrees with `RUSAGE_SELF` within two ticks; stands
 still across a 300 ms sleep; moves across a burn; a sibling's CPU is the process's and not this
 thread's; the resolution is the granularity the counter moves in). Red on the unfixed kernel - four of
 the five, including `(grew 300276 us over a 300 ms sleep)`
@@ -9631,7 +9631,7 @@ interrupted; Linux times handlers separately), and the `intr` line is **absent**
 is no per-vector count, and a zero would claim the machine never took an interrupt. Both are recorded in
 `docs/ROADMAP.md` with what each would need.
 
-Pin: `user/tests/src/bin/t-procstat.rs`, nine claims (ten columns; user+system grow across a burn; idle
+Pin: `user/tests/src/bin/proc/t-procstat.rs`, nine claims (ten columns; user+system grow across a burn; idle
 grows across a sleep; `btime` against `now - uptime` within two seconds; `processes` grows on a fork;
 `ctxt` grows across a sleep; `procs_running` reaches two beside a spinner; `procs_blocked` reads zero;
 aggregate equals `cpu0` on this one CPU). Red on the unfixed kernel - seven of nine, including
@@ -9654,7 +9654,7 @@ Mechanism and the full reading: `docs/notes/` §6.100.
 (`src/vfs/procfs.rs:1698`) formats the pair. Owner: `src/sched/runtime/procfs.rs`,
 `src/vfs/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-priority.rs` - `proc stat's priority is 20 + its nice (reads 23/3)` (both
+Pin: `user/tests/src/bin/sched/t-priority.rs` - `proc stat's priority is 20 + its nice (reads 23/3)` (both
 machines) and `proc stat reports the nice setpriority stored (reads 23/3)` (machine-only: this host
 starts every process at nice 19 and `RLIMIT_NICE` is `0/0`, so the host cannot move the value the
 claim is about). Red on the unfixed kernel (`build/boot-nicefield-cf1.log`, `20/0`, `=== t-priority
@@ -9679,7 +9679,7 @@ exit=1`), green with it (`build/boot-nicefield2.log`, `23/3`, `exit=0`). Reading
 `SignalHand::snapshot()`, and `stat_line` (`src/vfs/procfs.rs:1727`) formats the four words. Owner:
 `src/sched/runtime/procfs.rs`, `src/vfs/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-stat-signal-fields.rs`, nine claims, each a movement against what the
+Pin: `user/tests/src/bin/proc/t-stat-signal-fields.rs`, nine claims, each a movement against what the
 process did to itself (the baseline word is not zero on either machine - both ignore `SIGPIPE`).
 Red on the unfixed kernel (`build/boot-sigfield-cf1.log`, four claims `0 -> 0`, `=== t-stat-signal-
 fields exit=1`), green with it (`build/boot-sigfield2.log`, nine ok, `exit=0`). Reading and rule:
@@ -9715,7 +9715,7 @@ same `RssFile + RssShmem` pages `status` prints. `library`, `data`'s finer parts
 named gap: an honest zero is stated here and in `docs/ROADMAP.md` rather than formatted from the
 nearest number. `data` once printed the resident count, which is a different question.
 
-Pin: `user/tests/src/bin/t-statm.rs` (eleven claims; the two files are read as a bracket because
+Pin: `user/tests/src/bin/proc/t-statm.rs` (eleven claims; the two files are read as a bracket because
 they are two reads of a moving address space), plus the host unit test
 `vfs::procfs::tests::vsize_counts_address_space_and_rss_counts_what_is_behind_it`. Red on the
 unfixed kernel (`build/boot-statm-cf1.log`: `mapping 4 MiB ... (121 -> 123 pages)` and `and leaves
@@ -9740,7 +9740,7 @@ the fact exists - and `TaskSnapshot`/`Process` mirror it. Owner: `src/sched/runt
 `src/sched/runtime/procfs.rs`, `src/vfs/procfs.rs`. The rendering truncates to centiseconds, which is
 Linux's `nsec_to_clock_t`.
 
-Pin: `user/tests/src/bin/t-starttime.rs` (six claims: nonzero, the two paths agree, no movement,
+Pin: `user/tests/src/bin/proc/t-starttime.rs` (six claims: nonzero, the two paths agree, no movement,
 a later child a later count, the difference equal to the wait, and an age younger than the machine),
 plus the host unit test `vfs::procfs::tests::starttime_is_the_creation_instant_in_user_hz_ticks`.
 Red on the unfixed kernel (`build/boot-starttime-cf1.log`: `Some(0)`, `Some(0) ticks`, and an age of
@@ -9770,7 +9770,7 @@ pair so a `wait` can report the child's numbers after its slot is gone; `write_r
 offsets 128 and 136. Owners: `src/sched/runtime/task.rs`, `src/sched/runtime/child_mm.rs`,
 `src/sched/runtime/child_signal.rs`, `src/syscall/linux/proc.rs`.
 
-Pin: `user/tests/src/bin/t-rusage-switch.rs` — seven claims, all movements (a host's own switch count
+Pin: `user/tests/src/bin/sched/t-rusage-switch.rs` — seven claims, all movements (a host's own switch count
 at start is not the test's number). Red on the unfixed kernel (`build/boot-switch-cf1.log`: `0 -> 0`
 on four movements), green with it (`build/boot-switch1.log`, `=== t-rusage-switch exit=0`). Mechanism
 and the full reading: `docs/notes/` §6.105.
@@ -9794,7 +9794,7 @@ words, §6.105's thread pair) through `mask_word`, which is `{mask:016x}` becaus
 sixteen lowercase hex digits. Owner: `src/vfs/procfs.rs`, with the pair's source in
 `src/sched/runtime/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-status-masks.rs` — eleven claims (movements, plus `status`'s blocked word
+Pin: `user/tests/src/bin/proc/t-status-masks.rs` — eleven claims (movements, plus `status`'s blocked word
 against `stat`'s field 32). Red on the unfixed kernel (`build/boot-status-cf1.log`: seven reds),
 green with it (`build/boot-status2.log`, `=== PASS`). Host unit test
 `vfs::procfs::tests::a_signal_mask_is_sixteen_lowercase_hex_digits` pins the notation, and the
@@ -9818,7 +9818,7 @@ reading: `docs/notes/` §6.106.
 cap_permitted, cap_effective, cap_bounding}`, `mask_word`, `umask_word`, `tracer_number`. Owner:
 `src/vfs/procfs.rs`, `src/sched/runtime/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-status-identity.rs` - ten claims, including a **dropped-identity child**
+Pin: `user/tests/src/bin/proc/t-status-identity.rs` - ten claims, including a **dropped-identity child**
 whose `CapEff`/`CapPrm` must be empty in both `status` and `capget(2)` (a root payload cannot tell a
 constant from a fact). Red on the unfixed kernel (`build/boot-identity-cf2.log`: five reds), green
 with it (`build/boot-identity3.log`, `=== PASS`). Host unit tests
@@ -9837,7 +9837,7 @@ the full reading: `docs/notes/` §6.107.
 **Landed.** `TaskSnapshot::groups` (a clone of `Identity::groups`), `groups_line`. Owner:
 `src/vfs/procfs.rs`, `src/sched/runtime/procfs.rs`.
 
-Pin: three claims in `user/tests/src/bin/t-status-identity.rs` (machine-only: `setgroups` needs
+Pin: three claims in `user/tests/src/bin/proc/t-status-identity.rs` (machine-only: `setgroups` needs
 privilege): clear, list in order, and `getgroups` agreeing. Red on the unfixed kernel
 (`build/boot-groups-cf1.log`: `FAIL: setgroups(10, 20, 30) lists them in that order (Some([]))`),
 green with it (`build/boot-groups2.log`, thirteen `ok:` lines). Host test
@@ -9863,7 +9863,7 @@ full reading: `docs/notes/` §6.108.
 `VmFacts`/`vm_lines`/`vm_kilobytes` in `src/vfs/procfs.rs`. Owner: `src/sched/runtime/child_mm.rs`,
 `src/sched/runtime/procfs.rs`, `src/vfs/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-vmstatus.rs` (14 claims; five red on the unfixed kernel —
+Pin: `user/tests/src/bin/proc/t-vmstatus.rs` (14 claims; five red on the unfixed kernel —
 `build/boot-vmstatus-cf1.log` — green with it, `build/boot-vmstatus3.log`), and host test
 `vfs::procfs::tests::the_four_vm_lines_are_four_different_books`. The other `Vm*` lines stay a
 named gap: Linux's `VmData` counts private *writable* mappings, and this kernel's VMA table can
@@ -9888,7 +9888,7 @@ host-testable `fd_size(slots)` and `sigq_line(queued, limit)` (the host build's 
 `None`, so `status_of` itself cannot be unit-tested). Owner: `src/sched/runtime/child_signal.rs`,
 `src/sched/runtime/procfs.rs`, `src/vfs/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-status-counts.rs` (9 claims; eight red on the unfixed kernel —
+Pin: `user/tests/src/bin/proc/t-status-counts.rs` (9 claims; eight red on the unfixed kernel —
 `build/boot-counts-cf1.log` — green with it, `build/boot-counts1.log`/`build/boot-counts2.log`), and
 host test `vfs::procfs::tests::fd_size_grows_by_the_slot_high_water_and_sigq_keeps_two_books`.
 Linux's `SigQ` numerator has a baseline of 1 that this kernel does not have, so the pin asserts
@@ -9911,7 +9911,7 @@ remaining `Vm*` lines stay a named gap (item 222). Mechanism and all six Linux r
 renders it through the host-testable `rsslim_word(limit) -> String`. Owner:
 `crates/abi/src/lib.rs`, `src/sched/runtime/procfs.rs`, `src/vfs/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-stat-rsslim.rs` (6 claims; five red on the unfixed kernel —
+Pin: `user/tests/src/bin/proc/t-stat-rsslim.rs` (6 claims; five red on the unfixed kernel —
 `build/boot-rsslim-cf1.log` — green with it, `build/boot-rsslim1.log`/`build/boot-rsslim2.log`),
 and host test `vfs::procfs::tests::rsslim_is_the_u64_row_not_a_literal_zero`. The field is parsed
 as `u64` — an `i64` reader cannot hold the infinity word, which is how the first probe's `-1`
@@ -9944,7 +9944,7 @@ leaf downward, and `vfs → syscall` is *not* introduced (that would have been t
 place to call `wait_status`). Owner: `crates/abi/src/lib.rs`, `src/syscall/linux/abi.rs`,
 `src/sched/runtime/child_exit.rs`, `src/sched/runtime/procfs.rs`, `src/vfs/procfs.rs`.
 
-Pin: `user/tests/src/bin/t-stat-exitcode.rs` (11 claims; eight red on the unfixed kernel —
+Pin: `user/tests/src/bin/proc/t-stat-exitcode.rs` (11 claims; eight red on the unfixed kernel —
 `build/boot-exitcode-cf1.log` — green with it, `build/boot-exitcode1.log`/`build/boot-exitcode2.log`),
 plus `mpos_abi::tests::wait_status_is_the_word_stat_and_waitpid_agree_on` and
 `vfs::procfs::tests::exit_code_is_the_encoded_status_not_a_literal_zero`. Each death asserts the
@@ -9981,7 +9981,7 @@ folds it into the parent as a MAX beside the CPU/switch pairs' sums.
 `src/sched/runtime/child_signal.rs`, `src/sched/mod.rs`,
 `src/syscall/linux/abi.rs`, `src/syscall/linux/proc.rs`.
 
-Pin: `user/tests/src/bin/t-rusage-maxrss.rs` (10 claims; four red on the
+Pin: `user/tests/src/bin/sched/t-rusage-maxrss.rs` (10 claims; four red on the
 unfixed kernel — `build/boot-maxrss-cf1.log`/`cf2.log` — green with it,
 `build/boot-maxrss1.log`/`boot-maxrss2.log`), plus
 `mpos_abi::tests::rusage_maxrss_keeps_three_readers_and_two_books_apart`.
@@ -10022,7 +10022,7 @@ answers). All seven handlers call it with the raw word; their existing
 buffer/policy check order is unchanged. Owner: `src/syscall/linux/abi.rs`,
 `src/syscall/linux/posix.rs`.
 
-Pin: `user/tests/src/bin/t-sched-pid.rs` (6 claims, one per pid word, all seven
+Pin: `user/tests/src/bin/sched/t-sched-pid.rs` (6 claims, one per pid word, all seven
 doors each) — host 6/6 `PASS`, machine `build/boot-schedpid1.log` 6/6 `PASS`,
 counterfactual `build/boot-schedpid-cf1.log` three red rows (`[3 * 7]` for the
 negative words) / `FAILED` / `exit=1`, restored `build/boot-schedpid2.log`
@@ -10066,7 +10066,7 @@ five handlers open with it; their existing `buffer_ok`/`size`/`flags` checks
 stay in their old order. Owner: `src/syscall/linux/abi.rs`,
 `src/syscall/linux/posix.rs`.
 
-Pin: `user/tests/src/bin/t-sched-order.rs` (8 claims) — host 8/8 `PASS`,
+Pin: `user/tests/src/bin/sched/t-sched-order.rs` (8 claims) — host 8/8 `PASS`,
 machine `build/boot-schedorder1.log` 8/8 `PASS`, counterfactual
 `build/boot-schedorder-cf1.log` three red (`[14 × 5]`, `[3 × 5]`,
 `[14, 95, 95, 22]`) / `FAILED` / `exit=1`, restored
@@ -10108,7 +10108,7 @@ flags → buffer; `setattr` = NULL/pid → flags → buffer → in-struct size �
 lookup → policy. Owner: `src/syscall/linux/abi.rs`,
 `src/syscall/linux/posix.rs`.
 
-Pin: `user/tests/src/bin/t-sched-attr.rs` (12 claims) — host 12/12 `PASS`,
+Pin: `user/tests/src/bin/sched/t-sched-attr.rs` (12 claims) — host 12/12 `PASS`,
 machine `build/boot-schedattr1.log` 12/12 `PASS`, counterfactual
 `build/boot-schedattr-cf1.log` 8 red / `FAILED` / `exit=1`, restored
 `build/boot-schedattr2.log` 12/12 `PASS`. Host unit tests: three new in
@@ -10251,7 +10251,7 @@ stack frame reads `310 == 51 + 259` as `VmStk` moves and `VmData` does not).
 
 **Landed.** `src/vfs/procfs.rs`: `text_span_pages` (the one expression both
 readers share) and `statm_text` rewritten; `text_and_lib_kb` now clamps that
-span rather than recomputing it. **Pins:** `user/tests/src/bin/t-statm.rs`, 9
+span rather than recomputing it. **Pins:** `user/tests/src/bin/proc/t-statm.rs`, 9
 claims — counterfactually **5 red** with the file stashed and both kernel and
 loader rebuilt (`build/boot-statm-cf1.log`), green on host and machine
 (`build/boot-statm1.log`, `build/boot-statm2.log`). Measurement and reasoning:
@@ -10314,7 +10314,7 @@ account for.
 (`MAP_LOCKED`, `MCL_FUTURE`'s auto-pin, `MADV_DONTNEED`/`MADV_FREE` on a
 pinned range), `src/sched/runtime/child_exit.rs` (fork clears the bits),
 `src/sched/runtime/procfs.rs` + `src/vfs/procfs.rs` (`VmLck`, `smaps`
-`Locked:`). **Pins:** `user/tests/src/bin/t-mlock.rs`, 25 claims, counter-
+`Locked:`). **Pins:** `user/tests/src/bin/mm/t-mlock.rs`, 25 claims, counter-
 factually **13 red** (`build/boot-mlock-cf1.log`), green on host and machine.
 Measurement and reasoning: `docs/notes/` §6.119.
 
@@ -10353,7 +10353,7 @@ which these four numbers can be right.
 program-header walk, and `write_arg_block`'s upward layout returning the four
 bounds), `src/sched/runtime/child_mm.rs` (`Mm::image` as one locked record in
 place of three atomics), `src/vfs/procfs.rs` (fields 45-51 render from it).
-**Pin:** `user/tests/src/bin/t-stat-image.rs`, 11 claims, counterfactually
+**Pin:** `user/tests/src/bin/fs/t-stat-image.rs`, 11 claims, counterfactually
 **6 red** (`build/boot-statimage-cf1.log`), green on host and machine.
 Measurement and reasoning: `docs/notes/` §6.120.
 
@@ -10416,7 +10416,7 @@ halves), `crates/cred/src/lib.rs` (`UCred` with `pid_ns`), `src/net/unix.rs`
 (`self_cred` captures the number), `src/net/socket.rs` (`observed_cred` answers
 `pid_vnr`), `src/vfs/pipe.rs` (a pair's peer is a `UCred`).
 
-**Pins.** `user/tests/src/bin/t-stale-pid.rs` (new, 8 claims - the old
+**Pins.** `user/tests/src/bin/sched/t-stale-pid.rs` (new, 8 claims - the old
 `t-kslot.rs` diagnostic, now a real check), 6 of 8 red counterfactually
 (`build/boot-stalepid-cf1.log`) with the allocator half reverted. The door half
 is witnessed by the existing pins it broke and then fixed: `t-signal-frame`
@@ -10475,7 +10475,7 @@ its `sched_flags` word. Three doors, three readings of one bit, each measured
 `src/syscall/linux/posix.rs`: `handle_sched_setscheduler` reads the param's
 priority and asks the verdict; `handle_sched_setattr` reads the struct's
 `priority` at offset 20 and judges band then nice; the two `priority_bound`
-doors delegate to the table. Pin `user/tests/src/bin/t-sched-policy.rs` (21
+doors delegate to the table. Pin `user/tests/src/bin/sched/t-sched-policy.rs` (21
 claims, host 21/21, machine 21/21, counterfactually 9 red).
 
 **Named gaps this does not close.** `SCHED_RESET_ON_FORK` is recognised and
@@ -10527,7 +10527,7 @@ argument, `timer_arm`'s `value_ticks`, `timer_state`'s per-clock remaining, and
 `check_posix_timers` reading the leader's `Mm::cpu_all()` once per pass.
 `src/syscall/linux/proc.rs`: clock 2 → `TimerClock::Process`, clock 3 still
 `EOPNOTSUPP` with the reason moved (not deleted), and `handle_timer_settime`
-handing the value over. Pin `user/tests/src/bin/t-timer-cpuclock.rs` (16 claims,
+handing the value over. Pin `user/tests/src/bin/time/t-timer-cpuclock.rs` (16 claims,
 host 16/16, machine 16/16, counterfactually 7 red); `t-timer-create`'s old
 divergence claim became an agreement on both arms.
 
@@ -10580,7 +10580,7 @@ the sigevent at the top, then judges clock, content and out last;
 `handle_timer_settime` runs the verdict after the new pointer but before any
 arm, then `timespec_ticks` -> `timer_arm` -> old pointer -> `write_itimerspec`;
 `handle_timer_gettime` calls `timer_state(id)` before the buffer check. Pin
-`user/tests/src/bin/t-timer-order.rs` (23 claims, host 23/23 and machine 23/23,
+`user/tests/src/bin/time/t-timer-order.rs` (23 claims, host 23/23 and machine 23/23,
 counterfactually 11 red on `build/boot-timerorder-cf1.log`).
 
 **Named gaps this does not close.** `TIMER_ABSTIME` stays `EINVAL` (one
@@ -10616,7 +10616,7 @@ were corrected: CPU time *is* charged (§6.95/§6.99/§6.123), but `check_itimer
 
 **Landed.** `src/syscall/linux/abi.rs` (verdict + test), `src/syscall/linux/proc.rs` (two handlers),
 `src/sched/runtime/task.rs` and `src/sched/runtime/mod.rs` (honest gap docs), pin
-`user/tests/src/bin/t-itimer-order.rs` (27 claims: host 27/27, machine 27/27,
+`user/tests/src/bin/time/t-itimer-order.rs` (27 claims: host 27/27, machine 27/27,
 counterfactually 8 red on `build/boot-itimer-cf1.log`, restored green on `build/boot-itimer2.log`),
 §6.125. AGENTS.md got no new §5 row — it is over the 65536-byte workspace budget (§6.104).
 
@@ -10646,7 +10646,7 @@ green on the fixed kernel (`build/boot-uptime3.log`, 8/8). Both arms of `build/g
 ran the pin green (`GATE EXIT=0`, x86_64 `pass=290 fail=0`, aarch64 `pass=289 fail=0`).
 
 **Landed.** `src/vfs/procfs.rs` (four-word `uptime`, pure `uptime_line`, host test, generator),
-`user/tests/src/bin/t-uptime-shape.rs` (8 claims), §6.126. **Correction:** §6.108's "180 ms fork
+`user/tests/src/bin/proc/t-uptime-shape.rs` (8 claims), §6.126. **Correction:** §6.108's "180 ms fork
 latency" and the §6.125 ledger's "single-core TCG contention, not a regression" were misdiagnoses
 of this bug; both are corrected in those sections and in `docs/notes/12-abi-truthfulness.md`'s
 latest-gate block. AGENTS.md got no new §5 row — it is over the 65536-byte workspace budget (§6.104).
@@ -10685,7 +10685,7 @@ host 12/12, machine 12/12 (`build/boot-rr1.log`), counterfactually **3 red**
 
 **Landed.** `src/sched/runtime/procfs.rs` (`state_of`, `task_state`), `src/sched/mod.rs` (export),
 `src/syscall/linux/abi.rs` (`rr_interval_nanos` + host test), `src/syscall/linux/posix.rs` (handler
-and doc), `user/tests/src/bin/t-rr-interval.rs`, §6.127. **Correction:** §6.122's "both are this
+and doc), `user/tests/src/bin/sched/t-rr-interval.rs`, §6.127. **Correction:** §6.122's "both are this
 machine's round-robin timeslice, and the host's value is tuned, not fixed" described the *number* and
 missed the *shape*; it is corrected there. Host unit tests `761 → 762`.
 
@@ -10724,7 +10724,7 @@ red** (`build/boot-getcpu-cf1.log`) — the two "and the good … was written an
 green in `build/gate-getcpu.log`.
 
 **Landed.** `src/syscall/linux/posix.rs` (`handle_getcpu`: one loop, Linux's order, accumulated
-errors, doc carrying the measured table), `user/tests/src/bin/t-getcpu.rs`, §6.128. **No pure
+errors, doc carrying the measured table), `user/tests/src/bin/sched/t-getcpu.rs`, §6.128. **No pure
 function** — `buffer_ok` answers `true` for every pointer on the host (`src/uaccess.rs:118`), so this
 rule has no host-testable half and the machine is its only witness. Host unit tests unchanged at
 `762`.
@@ -10776,7 +10776,7 @@ green in `build/gate-stattty2.log`.
 
 **Landed.** `crates/abi/src/lib.rs` (`tty_nr` + host test), `src/sched/runtime/procfs.rs`
 (`TaskSnapshot::tty_nr` / `terminal_foreground`), `src/vfs/procfs.rs` (three fields + host test),
-`user/tests/src/bin/t-stat-tty.rs`, §6.129. Host unit tests `762 -> 763`.
+`user/tests/src/bin/proc/t-stat-tty.rs`, §6.129. Host unit tests `762 -> 763`.
 
 **Named gaps this does not close.** A terminal with no foreground group reads `-1`, the same word a
 terminal-less task prints, so the two cases cannot be told apart from the file. Linux's field 8 is an
@@ -10827,7 +10827,7 @@ sites), `src/sched/runtime/task.rs` (`Task::minflt`, `Retired::minflt`, `WaitEve
 the reap fold), `src/sched/runtime/child_exit.rs`, `src/sched/runtime/child_signal.rs`
 (`current_faults`, `minflt_of`), `src/sched/mod.rs`, `src/sched/runtime/procfs.rs` (three snapshot
 fields), `src/vfs/procfs.rs` (two fields + a host test), `src/syscall/linux/proc.rs` (`write_rusage`'s
-two words + the three-way split), `user/tests/src/bin/t-stat-faults.rs`, §6.130. Host unit tests
+two words + the three-way split), `user/tests/src/bin/proc/t-stat-faults.rs`, §6.130. Host unit tests
 `763 -> 764`.
 
 **Named gaps this does not close.** `majflt`/`cmajflt`/`ru_majflt` stay `0` because nothing on this
@@ -10893,7 +10893,7 @@ runnable child is never answered zero, and the blocked child's counts print in t
 **Measurement:** `p.c/q.c/r.c/s.c/z.c/w.c/m.c`, host 7.2.14, `build/boot-rr3.log` on the
 machine (13 claims, `PASS`), twelve consecutive host runs green.
 
-**Landed:** `user/tests/src/bin/t-rr-interval.rs`. **Named gap:** none — this is a pin correction, and
+**Landed:** `user/tests/src/bin/sched/t-rr-interval.rs`. **Named gap:** none — this is a pin correction, and
 the kernel behaviour it guards was already landed by §6.127.
 
 ### Item 247 — `read`/`write` answer about the descriptor before they answer about the buffer
@@ -10926,7 +10926,7 @@ mode, then count (`abi::iov_count_verdict`, host-tested: the register is a `usiz
 asks the mode after the offset.
 
 **Measurement:** `o.c/z.c/p.c/v.c/w.c/x.c/y.c/z2.c/copy.c/copy2.c`, host 7.2.14, every call at the
-raw-syscall level. **Pin:** `user/tests/src/bin/t-rw-precedence.rs`, eleven `(errno, value)` claims;
+raw-syscall level. **Pin:** `user/tests/src/bin/fs/t-rw-precedence.rs`, eleven `(errno, value)` claims;
 `PASS` on the machine (`build/boot-rworder2.log`) and on the host; **4 of 11 red** counterfactually with
 the four source files reverted (`build/boot-rworder-cf1.log`), every red reading `(14, -1)` where Linux
 answers `(9, -1)` or `(21, -1)`.
@@ -10959,7 +10959,7 @@ the eight-row table in §6.134, plus the side-by-side pair that settles the stal
 
 **Landed:** `src/sched/wchan.rs` (new: `Wait`, `wchan_word`, and the park-site table moved out of
 `src/sched/runtime/task.rs`), `task_wait` in `src/sched/runtime/procfs.rs`, the file at both
-spellings in `src/vfs/procfs.rs`, pin `user/tests/src/bin/t-wchan.rs` (12 claims, 7 red
+spellings in `src/vfs/procfs.rs`, pin `user/tests/src/bin/sched/t-wchan.rs` (12 claims, 7 red
 counterfactually). The gate's own second finding is `xtask/src/disk.rs`'s root sizing - see §6.134.
 
 **Named gaps:** the names are this kernel's park vocabulary and not Linux's symbol table; a task
@@ -10997,7 +10997,7 @@ the seven-line reading, the charge table, and the storage-column behaviour in §
 **Landed:** `Task`'s and `Mm`'s four counters (`src/sched/runtime/{task,child_mm,child_signal}.rs`),
 the charge in the seven byte-moving doors (`src/syscall/linux/fs/file.rs`), `io_text`/`io_body`/
 `owner_file` in `src/vfs/procfs.rs` and the node at both spellings, host tests for the seven lines and
-the `0400` word, pin `user/tests/src/bin/t-proc-io.rs` (13 claims, 10 red counterfactually).
+the `0400` word, pin `user/tests/src/bin/proc/t-proc-io.rs` (13 claims, 10 red counterfactually).
 
 **Named gaps:** the three device-layer lines print zero (nothing counts device-layer bytes per task -
 `crates/blk`'s counters are per-device, and the ext4 cache knows a fill from a hit but not its cost);
@@ -11035,7 +11035,7 @@ the partial reads, `st_size` 0, `0400`, a zombie's `ESRCH`, and `/proc/1/auxv`'s
 **Landed:** `auxv()` recording its own bytes into `Loaded::auxv` and `Mm::saved_auxv`
 (`src/sched/runtime/{load,child_mm,child_exit,procfs}.rs`), the byte-carrying `ProcFile` and
 `owner_bytes_file` with the two nodes (`src/vfs/procfs.rs`), host tests for the node's byte serving
-and `772` host tests green, pin `user/tests/src/bin/t-proc-auxv.rs` (16 claims, 15 red
+and `772` host tests green, pin `user/tests/src/bin/proc/t-proc-auxv.rs` (16 claims, 15 red
 counterfactually; the two greens are the honest boundaries §6.136 names).
 
 **Named gaps:** this kernel's vector is sixteen entries where Linux's is twenty-three - the file
@@ -11080,7 +11080,7 @@ spelling, and the zombie's empty file.
 (`src/sched/runtime/task.rs`); `TimerLine`/`TIMER_NOTIFY_*` in `crates/abi`; `lines_of`/`timer_lines`
 (`src/sched/runtime/procfs.rs`); `timer_clock_word` (`src/syscall/linux/abi.rs`); the renderer and the
 node (`src/vfs/procfs.rs`); host tests for the render and the clock word, `774` host tests green; pin
-`user/tests/src/bin/t-proc-timers.rs` (18 claims, 15 red counterfactually).
+`user/tests/src/bin/proc/t-proc-timers.rs` (18 claims, 15 red counterfactually).
 
 **Named gaps:** the eight-slot table is this kernel's own bound - Linux's is bounded by
 `RLIMIT_SIGPENDING`, so a ninth timer answers `EAGAIN` here where Linux would create one (§6.125's
@@ -11128,7 +11128,7 @@ variable arguments, so the register held `0x0000_0000_ffff_ffff` rather than `-1
 (`src/syscall/linux/abi.rs`); `handle_readahead` rewritten and `handle_sync_file_range` added
 (`src/syscall/linux/fs/file.rs`), both with the `as_pipe()`/`as_duplex()` guard `fsync` already
 carried; `SYNC_FILE_RANGE` = `277`/`84` in the two number tables and its `nr.rs` assertion; the
-dispatch arm. Pin: `user/tests/src/bin/t-range-advice.rs`, 22 claims, 19 of them red against the
+dispatch arm. Pin: `user/tests/src/bin/mm/t-range-advice.rs`, 22 claims, 19 of them red against the
 kernel without the change.
 
 **Named gaps:** no `MAX_READAHEAD` window (nothing is read lazily to fill one) and no deferred
@@ -11165,7 +11165,7 @@ its width, the signed range with a wrapping sum accepted, the pipe-only `ESPIPE`
 witnesses.
 
 **Landed:** `fadvise_range_verdict`/`fadvise_advice_verdict` (`src/syscall/linux/abi.rs`);
-`handle_fadvise64` rewritten (`src/syscall/linux/fs/file.rs`). Pin: `user/tests/src/bin/t-fadvise.rs`,
+`handle_fadvise64` rewritten (`src/syscall/linux/fs/file.rs`). Pin: `user/tests/src/bin/fs/t-fadvise.rs`,
 18 claims, **5 of 18 red** against the kernel without the change.
 
 **Named gaps:** every recognised advice is accepted and does nothing (nothing is cached evictably,
@@ -11199,7 +11199,7 @@ without it), then the mount descriptor.
 (0x200 is `AT_HANDLE_FID` here and `AT_REMOVEDIR` elsewhere - a per-call vocabulary, not a shared
 mask); `fs::handle_name_to_handle_at` and `fs::handle_open_by_handle_at`; the dispatch arms.
 
-**Pin:** `user/tests/src/bin/t-handle-at.rs`, 18 claims, host and machine 18/18, counterfactual
+**Pin:** `user/tests/src/bin/fs/t-handle-at.rs`, 18 claims, host and machine 18/18, counterfactual
 17/18 red (all `ENOSYS`).
 
 **Named gaps:** `AT_HANDLE_FID` builds a fid on Linux for any inode and is `EOPNOTSUPP` here (it
@@ -11253,7 +11253,7 @@ pid-dir builders; `Inode::fdinfo_lines` and `Inode::as_signalfd`;
 `eventfd.rs`, `signalfd.rs`, `timerfd.rs` (plus `TimerState::settime_flags`),
 `epoll.rs` and `inotify.rs`.
 
-**Pin:** `user/tests/src/bin/t-fdinfo.rs`, 24 claims, green on the host first -
+**Pin:** `user/tests/src/bin/fs/t-fdinfo.rs`, 24 claims, green on the host first -
 the four relations, the `FD_CLOEXEC` round trip, `dup`-shares/`open`-does-not,
 the mountinfo correlation, six refused spellings, the two modes, and the per-kind
 values. Host unit tests cover every renderer against whole measured lines.
@@ -11307,7 +11307,7 @@ refuses a write-open for root too) applied to the whole generated half of the
 tree - the guest caught the old shape answering `EOPNOTSUPP` on the write where
 Linux answers `EACCES` at the open.
 
-**Pin:** `user/tests/src/bin/t-proc-words.rs`, 19 claims, host and guest green;
+**Pin:** `user/tests/src/bin/proc/t-proc-words.rs`, 19 claims, host and guest green;
 the conversion claims are relations between the two files, never constants.
 Notes: `§6.142`.
 
@@ -11343,7 +11343,7 @@ user_rsp` on x86_64, `UserFrameOps::sp` on aarch64), not a whole `UserFrame` cop
 (else a fresh program would answer with the `execve` it was born from for ever);
 `exit` gets no clear, because a dead task answers the zombie form.
 
-**Pin:** `user/tests/src/bin/t-proc-syscall.rs`, 14 claims, whose strongest are
+**Pin:** `user/tests/src/bin/proc/t-proc-syscall.rs`, 14 claims, whose strongest are
 relations rather than numbers: the file is read by a `read(2)` of the test's own
 and reports *that* call's number and descriptor, and a child parked on a pipe's
 read end reports `read` and that pipe end. Green on the host first and in the
@@ -11383,7 +11383,7 @@ no page-table term, a different managed-frame total). So the implemented
 arithmetic is the documented formula on this machine's own numbers, and the pin
 claims only the relations both machines keep. Notes: `§6.145`.
 
-**Pin:** `user/tests/src/bin/t-oom-score.rs`, 13 claims, green on the host first
+**Pin:** `user/tests/src/bin/mm/t-oom-score.rs`, 13 claims, green on the host first
 and in the guest; counterfactually 10/13 red without the file. Full gate green on
 both arms.
 
@@ -11642,14 +11642,14 @@ regression back up to it; lowering it is a commit with a measurement in it.
 
 **The four fixes, each a false claim rather than a style preference.**
 
-- `clippy::mut_from_ref`, `user/tests/src/bin/t-io-uring.rs:232` - the tree's only **error**. A
+- `clippy::mut_from_ref`, `user/tests/src/bin/ipc/t-io-uring.rs:232` - the tree's only **error**. A
   hand-built io_uring `fn push(&self) -> &mut Sqe` handed a caller a mutable borrow of memory it held
   only shared; the test binds its ring immutably and then mutates through it. Fixed by the honest
   `&mut self` chain (`push`, `one`, and the two `let ring`/`let tiny` bindings).
-- `clippy::erasing_op`, `user/tests/src/bin/t-iret.rs:135` - `let managed = i + (x as i64 & 0)`, an
+- `clippy::erasing_op`, `user/tests/src/bin/misc/t-iret.rs:135` - `let managed = i + (x as i64 & 0)`, an
   anti-optimisation `& 0` folds away entirely, i.e. a barrier that had never been one. Now
   `core::hint::black_box(x)`.
-- `clippy::absurd_extreme_comparisons`, `user/tests/src/bin/t-diskstats.rs:158` - `after.field(3) >=
+- `clippy::absurd_extreme_comparisons`, `user/tests/src/bin/drivers/t-diskstats.rs:158` - `after.field(3) >=
   0` where the field is a `u64`: the vacuous half of a claim, removed; the half that can fail stays.
 - `clippy::never_loop`, `src/net/socket.rs:500` - above.
 
@@ -11784,7 +11784,7 @@ resident pages"), both recorded. A shared dma-buf/fb mapping counts as
 `RssFile` (its object is not shmem), served from a private copy rather than a
 shared page - the same model boundary, not a new gap.
 
-**Pins.** `user/tests/src/bin/t-rsssplit.rs` - 13 claims, ungrouped (default
+**Pins.** `user/tests/src/bin/mm/t-rsssplit.rs` - 13 claims, ungrouped (default
 sweep, both machines): the sum, `statm.shared`, `RssFile > 0` for an untouched
 program's image (old kernel: 0), private-anon touch moves `RssAnon` ~1024
 pages and nothing else, shared-anon touch moves `RssShmem` and **leaves
@@ -11858,7 +11858,7 @@ reported without teeth. The authority check is the pure, host-tested
 `setfl_fresh_noatime(arg, old_flags)` (`src/vfs/file.rs:119`), asked by the
 `F_SETFL` arm before `set_status` so a refusal stores nothing.
 
-**Pins.** `user/tests/src/bin/t-setfl.rs` (new, 9 claims): the word's set and
+**Pins.** `user/tests/src/bin/fs/t-setfl.rs` (new, 9 claims): the word's set and
 clear in both directions, the atime teeth with the clock forced to
 `1000000000`, the two-bit word, the narrow `O_ASYNC` claim (reported from the
 open's word, not a status bit), and the stranger's `EPERM` - guest-only, since a
@@ -12049,7 +12049,7 @@ open `ENOENT(2)`. `t.c` adds `smaps_rollup` `ESRCH`, `numa_maps` open-and-0, `pa
   those nodes, while every other generated file keeps the re-render-at-zero rule. `memory_file`
   carries the `TaskMemory` nodes; `memory_text_file` the one whose text procfs writes.
 
-**Pins.** `user/tests/src/bin/t-proc-dead.rs`, 17 claims - green on both machines and under
+**Pins.** `user/tests/src/bin/proc/t-proc-dead.rs`, 17 claims - green on both machines and under
 `MPOS_ON_HOST=1` on Linux 7.2.14. Host unit test
 `a_memory_files_open_carries_the_two_refusals_and_the_body` pins the pure half (the two errnos, a
 captured body read from zero and from its end, and a second open re-capturing, which is the
@@ -12111,7 +12111,7 @@ open order is Linux's and is the reason the node declares `describes_task`: the
 ptrace question (EACCES) answers before the address space is asked about
 (ESRCH/ENOENT), because a stranger is `EACCES` even against a root-owned zombie.
 
-**Pins.** `user/tests/src/bin/t-pagemap.rs`, 17 claims - `MPOS_ON_HOST=1` answers
+**Pins.** `user/tests/src/bin/proc/t-pagemap.rs`, 17 claims - `MPOS_ON_HOST=1` answers
 16 `ok:` plus the stranger's `note:` on Linux 7.2.14, the guest answers all 17.
 Two host unit tests pin the arithmetic (`a_pagemap_read_is_whole_words_or_refused`,
 `a_pagemap_word_names_the_facts_it_can_answer`). Counterfactuals, each a kernel
@@ -12171,7 +12171,7 @@ store - `write_user_forced_of` does not do that on its own, because `strace` onl
 
 ### Pins and counterfactuals
 
-`user/tests/src/bin/t-proc-mem.rs`, 17 claims: the whole measured table above, plus the
+`user/tests/src/bin/proc/t-proc-mem.rs`, 17 claims: the whole measured table above, plus the
 refusal ladder. `MPOS_ON_HOST=1` runs 15 and skips two with a `note:` (both need to drop
 ids or capabilities a non-root host cannot). Counterfactuals redden exactly what they
 remove: ignoring `force` aborts the guest at `write into a read-only page: 5`; removing
@@ -12278,7 +12278,7 @@ segments the ELF headers name, reading each page when it is wanted.
 | script path read the whole file | a script's *prefix* goes to `resolve_script`; the interpreter's image is read where the resolver reads it |
 | allocation failure → `ENOSPC` | `VfsError::NoMemory` → `ENOMEM`; `NoSpace` stays the filesystem's number |
 
-Pins (`user/tests/src/bin/t-exec-big.rs`, 5 claims): a `/bin/sh` copy padded to **96 MiB** loads and
+Pins (`user/tests/src/bin/sched/t-exec-big.rs`, 5 claims): a `/bin/sh` copy padded to **96 MiB** loads and
 answers its own exit code; a 96 MiB non-program answers `ENOEXEC`; a 96 MiB script runs; a program of
 ordinary size is the control; and the non-program's answer is asserted **not** to be `ENOSPC`.
 `MPOS_ON_HOST=1` PASS on Linux 7.2.14, guest one-shot `5/5 ok:`, `=== t-exec-big exit=0`.
@@ -12380,7 +12380,7 @@ Measured on the host first (`r.c`, Linux 7.2.14): the mode and the `EACCES`-at-o
 ordering, the three `EINVAL` shapes, `0` as a legal count, and both ceilings biting. The parse is the
 same `sysctl_count` `/proc/sys/vm/max_map_count` uses, now factored out.
 
-Pin `user/tests/src/bin/t-inotify-limits.rs`, 14 claims (6 on a host run, where the claim is the
+Pin `user/tests/src/bin/fs/t-inotify-limits.rs`, 14 claims (6 on a host run, where the claim is the
 refusal an unprivileged writer sees); counterfactual with the accessors answered from the constants
 and the setters made no-ops: exactly four red - the two bites, "root can lower", and "the queue
 ceiling can be moved and put back" - while the three reads and the two `EINVAL`s stayed green.
@@ -12730,7 +12730,7 @@ by zero → `SIGFPE`/1/`si_addr` = the faulting `rip`. A frame rebuilt from one
 template for all seven would either loop on `int3` or skip an instruction after
 `ud2`.
 
-**Pins.** `user/tests/src/bin/t-trap-at-trap.rs` — eight forked children per
+**Pins.** `user/tests/src/bin/misc/t-trap-at-trap.rs` — eight forked children per
 vector, each claiming (a) the handler ran once, (b) `si_code` is the vector's
 own, (c) `si_addr` is zero for `#BP` and the saved `rip` for the other two, (d)
 the instruction after the trap ran (the saved-`rip` claim: a frame off by one
@@ -12777,7 +12777,7 @@ ABI because neither is a signal a program can handle; chromium is not unblocked
 | **Before** | `arch/src/arch/aarch64/vectors.rs`'s `el0_sync` resolved what it could and then died on anything left: `report_user_fault(...)` + `die_of_fatal_signal(11)` — one hardcoded `SIGSEGV`, no `siginfo_t` record, no handler entry. Four pins sat in `[aarch64] gaps` and printed "skipped". The seam could not have helped: `Kernel::send_fault_signal` took an **x86_64 vector number** and its whole policy was `vector == 14`, so a class aarch64 names from `ESR_EL1` fell to `fault_record`'s `_` arm. |
 | **Now** | One machine-neutral vocabulary in the leaf crate — `mpos_vm::FaultKind { Divide, Breakpoint, InvalidOpcode, Page, Alignment, Other }` — reachable from both `sched::signal` (host-compiled) and `hal::kernel`. The machine answers the *class*; the kernel keeps the ABI table. `el0_sync` queues the record and hands it over through §2.13's `deliver_at_trap` door via a new `deliver_or_die`, so a `SIGSEGV` handler runs **at the trap** on that machine. `EC_DATA_ABORT_EL0`/`EC_INSTR_ABORT_EL0` → SIGSEGV with `SEGV_ACCERR`/`SEGV_MAPERR` from the same `vma_prot_at` question x86_64 asks and `si_addr = FAR_EL1`; `EC_SYS64`'s unhandled register → SIGILL/`ILL_ILLOPN` with `si_addr` the instruction, not stale `FAR_EL1`; anything else → `Other`. |
 | **Seam** | `Kernel::signal_for_trap(u8)` → `signal_for_kind(FaultKind)`; `send_fault_signal(vector, addr, rip)` → `send_fault_signal(kind, addr, rip)`; new `fault_kind_of_vector(u8)`. `src/sched/signal.rs` gained `signal_for_kind`/`fault_kind_of_vector` and a re-keyed `fault_record(kind, …)`; the vector spellings survive as `fault_record_of_vector`/`signal_for_trap` for x86_64's own doors. |
-| **Pins** | `user/tests/src/bin/t-fault-sicode.rs` lost all 19 `#[cfg(target_arch = "x86_64")]` items and its skipped `main` — it names no vector, so nothing kept it off the second machine. 9 claims on each: `PROT_NONE` read → `SEGV_ACCERR` + `si_addr` is the page; write a `PROT_READ` page → `SEGV_ACCERR` + `si_addr`; read `0x1000` → `SEGV_MAPERR` + the address; read the hole between two mappings → `SEGV_MAPERR` + the hole. The unchanged x86_64 claims all still pass. |
+| **Pins** | `user/tests/src/bin/misc/t-fault-sicode.rs` lost all 19 `#[cfg(target_arch = "x86_64")]` items and its skipped `main` — it names no vector, so nothing kept it off the second machine. 9 claims on each: `PROT_NONE` read → `SEGV_ACCERR` + `si_addr` is the page; write a `PROT_READ` page → `SEGV_ACCERR` + `si_addr`; read `0x1000` → `SEGV_MAPERR` + the address; read the hole between two mappings → `SEGV_MAPERR` + the hole. The unchanged x86_64 claims all still pass. |
 | **Counterfactual** | The pre-item aarch64 `vectors.rs` restored (three `die_of_fatal_signal` sites back), kernel **and** loader rebuilt → `Error: self-test failed on: aarch64`, and the lane log reads `FAIL: PROT_NONE read: the handler ran (not a default death)` ×4 classes → `=== FAIL t-fault-sicode exit=1`. **No handler ran at all**, so not even a `si_code` claim was reached. Restored from `` with `sha256sum -c` on all nine files; rebuilt; arm green again. |
 | **Gate** | `build/gate-item284.log` exit 0: stage 1 **1330** tests 0 failed (52.13 s); x86_64 `verdict pass=321 fail=0`; aarch64 `verdict pass=317 fail=0` (**one more than the previous green** — the newly-open pin); `mpos-kunit 41 passed, 0 failed` per arm; 19 of 336 user tests left out on each. fmt both workspaces, host lib **812** / xtask **162**, six-arm clippy ratchet `162/168/389/273/3/1` unchanged ("no lint has appeared and no count has grown"), bare metal both arches clean. |
 
@@ -12810,7 +12810,7 @@ is an intentional `__builtin_trap()`).
 | **Before** | The `mmap` door answered `ENODEV` for every character device: `Inode::mappable()` defaults to false and nothing overrode it, so `/dev/zero` — the one memory stream POSIX promises a program it may map — was refused beside `/dev/null`. Named residual of §5.6/item 271 as "it needs a zero-page mapping operation, named rather than faked". **And there was no descriptor-access check anywhere in the door** (`grep -rn "may_write()\|ACC_RDONLY" src/syscall/linux/proc.rs` → no hits), so `MAP_SHARED|PROT_WRITE` of a read-only descriptor was accepted where Linux answers `EACCES`. |
 | **Now** | A third `Inode` question beside `mappable()` and `frame_backed()`: `maps_as_anonymous()`, defaulted false, carried on `CharDevice` (Linux asks the driver through `f_op->mmap`), forwarded by `DevNode` from its driver, answered `true` by `ZeroDev`. The door routes that node into the arms `MAP_ANONYMOUS` already has — `map_anon_named` (new; the name cannot be inferred from `VmaKind::Anon`) privately, the unnamed `Memfd` object the shared-anonymous arm builds, shared. Deliberately not a `VmaKind` variant: the memory *is* `Anon`, and a variant would have touched 24 match sites. The measured descriptor rule went into the backing resolution: `O_WRONLY` → `EACCES` for every prot including `PROT_NONE`, and a write prot on a non-writable descriptor under `MAP_SHARED` → `EACCES` while the same request privately is served. Order preserved: `EINVAL` → descriptor access → the node's answer. |
 | **Measured first** | Linux 7.2.14, `z.c/w.c/v.c/mat.c/n.c`: `/dev/zero` maps both ways while `/dev/null`/`full`/`random`/`urandom` are `ENODEV` both ways; **two shared mappings of one page do not alias** (`a[0]=0xabc`, `b[0]=0`); `MAP_PRIVATE` is independent; an offset a thousand pages in and `len 2^46` are accepted (no extent); smaps says `Anonymous: 4 kB` for a private page and `0 kB` for a shared one; `maps` prints `/dev/zero` privately and `/dev/zero (deleted)` shared — the same shape it prints for `MAP_SHARED\|MAP_ANONYMOUS`. The access table (`mat.c`, same for a read-only file, so not a device rule): `O_RDONLY` + private + write prot **ok**, `O_RDONLY` + shared + write prot **`EACCES`**, `O_WRONLY` **`EACCES`** for every prot, `O_RDWR` ok. |
-| **Pins** | `user/tests/src/bin/t-dev-zero-mmap.rs` (new, both machines, **17 claims**). `MPOS_ON_HOST=1` **17/17 ok, PASS, exit 0**; guest **17/17 ok, PASS, exit 0**. `/dev/null` still `ENODEV` both ways is the half a "map every char device" fix breaks; `/dev/zero` maps both ways, reads zero, keeps a written byte; two shared mappings are separate memory; offset `4096*1000` accepted; a write-only descriptor `EACCES` for `PROT_READ`/`PROT_READ\|PROT_WRITE`/`PROT_NONE`; a read-only descriptor refuses a shared write `EACCES` **and serves the same write privately** (the neighbour that makes the claim about the shared half rather than about read-only fds); the private mapping is named `/dev/zero` in maps; the mapping outlives its descriptor. Host unit test in `src/vfs/devfs.rs` (`the_node_answers_a_mapping_question_the_way_its_driver_does`) pins that `maps_as_anonymous` and `mappable` are different questions — host lib **813**. |
+| **Pins** | `user/tests/src/bin/mm/t-dev-zero-mmap.rs` (new, both machines, **17 claims**). `MPOS_ON_HOST=1` **17/17 ok, PASS, exit 0**; guest **17/17 ok, PASS, exit 0**. `/dev/null` still `ENODEV` both ways is the half a "map every char device" fix breaks; `/dev/zero` maps both ways, reads zero, keeps a written byte; two shared mappings are separate memory; offset `4096*1000` accepted; a write-only descriptor `EACCES` for `PROT_READ`/`PROT_READ\|PROT_WRITE`/`PROT_NONE`; a read-only descriptor refuses a shared write `EACCES` **and serves the same write privately** (the neighbour that makes the claim about the shared half rather than about read-only fds); the private mapping is named `/dev/zero` in maps; the mapping outlives its descriptor. Host unit test in `src/vfs/devfs.rs` (`the_node_answers_a_mapping_question_the_way_its_driver_does`) pins that `maps_as_anonymous` and `mappable` are different questions — host lib **813**. |
 | **Counterfactual** | The kernel half stashed (`git stash push` of the six files), kernel and loader rebuilt, pin run in the guest → the two `/dev/null` claims stay green and **all fifteen `/dev/zero` claims redden**, every one answering errno 19 (`ENODEV`) — including the three `EACCES` rows, which is the reading that proves the descriptor rule is new rather than a side effect. `guest-cf.log`, `=== t-dev-zero-mmap exit=1`. Restored with `git stash pop` + `sha256sum -c` over the eight saved hashes (all eight 成功), rebuilt, 17/17 green. |
 | **Gate** | `build/gate-devzero2.log`, `GATE_EXIT=0`: stage 1 **1331** tests 0 failed (29.56 s); x86_64 `verdict pass=322 fail=0`; aarch64 `verdict pass=318 fail=0` (each one more than the previous green — the newly-open pin); `mpos-kunit 41 passed, 0 failed` per arm; fmt both workspaces, host lib 813 / xtask 162, six-arm clippy ratchet `162/168/389/273/3/1` unchanged ("no lint has appeared and no count has grown"), bare metal both arches clean. |
 | **The first gate was red, on a pin that predates this item** | `t-fbdev` opened `/dev/fb0` **`O_RDONLY`** and then mapped it `MAP_SHARED\|PROT_WRITE`, so the new descriptor rule answered `EACCES` and `FAIL: the framebuffer maps`. Measured on the host's own card as root (`sudo -n ./zeromap-fb`): `open RDONLY /dev/fb0 = 3`, `RDONLY + SHARED\|RW = EACCES`, `RDONLY + PRIVATE\|RW = ok` — Linux refuses it too, so the *test* was asking for a mapping no kernel hands out. Fixed by opening the card `O_RDWR` (what a compositor does) with the measurement in the comment; that is the rule "when the gate goes red, the code changes, not the test" being *answered* rather than followed — the counter-evidence was that Linux's answer for the test's own call is the `EACCES` the kernel now gives. |
@@ -12832,7 +12832,7 @@ remains `ENODEV` — only `zero` answers the new predicate.
 | **Before** | `siginfo_t`'s `SI_TIMER` arm is `{ int _tid; int _overrun; sigval_t _sigval; }` — three facts — and this kernel wrote only the payload. `hal::SignalInfo::to_wire` wrote `{si_pid, si_uid}` at bytes 16/20 for **every** record, so a `timer_create` expiry delivered `si_timerid` 0 and `si_overrun` 0 where Linux puts the handle and the miss count. `signalfd` was worse: it filled five scalars and the `sigval`, so the flat struct's `ssi_tid` (byte 24), `ssi_overrun` (32) and `ssi_int` (44) were all zero — including `ssi_int`, so even a `sigqueue`'s payload read as 0 through the `int` view. And `setitimer`'s `ITIMER_REAL` expiry was queued as `SI_TIMER`, telling a caller it had a `timer_create` handle it never had. |
 | **Now** | `SigInfo` carries `tid` and `overrun`, and `SigInfo::timer(sig, tid, overrun, value)` sets the whole `_timer` member. `SignalInfo::to_wire` picks the union arm by the record's **class** (`timer_union()` = `!fault && code == SI_TIMER`), so a timer writes `{si_timerid, si_overrun}` at 16/20 where a sender writes `{si_pid, si_uid}`. `vfs::signalfd`'s writer became one host-testable `write_record` that fills `ssi_tid`, `ssi_overrun` and `ssi_int` (the payload's low word, beside `ssi_ptr`'s eight bytes — one field, two views). `setitimer`'s expiry is `SigInfo::kernel` (`SI_KERNEL`) now. The counters split into two, because Linux keeps two: `PosixTimer::overrun` is the live count the *record* carries, `last_overrun` is what `timer_getoverrun` answers (`it_overrun_last` — 0 while a record is pending, the delivered count after a read, reset by arm/disarm). The expiry scan's bump reaches **both** signal classes (`RtQueue::bump_overrun` raises a queued record in place), and delivery moves `last_overrun` through `Task::note_timer_delivered`. |
 | **Measured first** | Linux 7.3.4-arch1-1, `dump.c/all.c/gov.c/sem3.c/life2.c/frozen3.c/last.c/it2.c/rearm.c/first.c`, every reading taken for `SIGALRM` (14) **and** `SIGRTMIN+3`. *Wire*: handler's raw words `[0..6] = 37 0 -2 0 1 0` — `si_timerid` = word 4 (byte 16), `si_overrun` = word 5 (byte 20), payload word 6 (24), and word 3 (12) is padding, not `si_pid`; `signalfd_siginfo` is flat, so `ssi_tid` 24, `ssi_overrun` 32, `ssi_int` 44, `ssi_ptr` 48, `ssi_addr` 72; `sigqueue(0x77441122deadbeef)` reads `ssi_int` `-559038737` **and** `ssi_ptr` `0x77441122deadbeef`. *`si_overrun` is live*: a 20 ms timer left unread 100 ms then 400 ms more delivered a record reading **24** while `timer_getoverrun` answered **0** at four asks taken along the way, then 24 after the read — so the record accumulates and the door reports the last *delivery*. *Lifecycle*: delivered 9 → door 9; three more unread → still 9; next record 2 → door 2; disarm → 0; never armed → 0; one-shot record → 0. *Coalescing*: one pending record per timer, ever (`records available: 1` after ten expiries). *`setitimer`*: `code=128` (`SI_KERNEL`), both `_timer` words 0. |
-| **Pins** | `user/tests/src/bin/t-sfd-timer-record.rs` (new, **54 claims**, both machines): the signalfd record's `ssi_code`/`ssi_tid`/`ssi_overrun`/`ssi_int`/`ssi_ptr` for a **real-time**-armed timer (musl's `SIGEV_THREAD` shape), the handler's `si_timerid` at byte 16 with the `si_pid` slot asserted to be padding, `si_overrun` at byte 20 (on the *second* delivery, because a handler's first necessarily carries 0 - its expiries have not been missed yet), the payload at byte 24, `timer_getoverrun`'s two moments and the disarm reset, the `setitimer` class, and a one-shot's zero. Host unit tests: `sched::signal`'s `a_queued_records_overrun_is_raised_in_place` (a bump adds no record and leaves a neighbour alone), the record-shape test in `src/vfs/signalfd.rs` (the flat offsets, with the sender slots asserted *not* used), and `a_setitimer_expiry_is_not_a_si_timer_record` in `src/sched/signal.rs` — host lib **818**. |
+| **Pins** | `user/tests/src/bin/time/t-sfd-timer-record.rs` (new, **54 claims**, both machines): the signalfd record's `ssi_code`/`ssi_tid`/`ssi_overrun`/`ssi_int`/`ssi_ptr` for a **real-time**-armed timer (musl's `SIGEV_THREAD` shape), the handler's `si_timerid` at byte 16 with the `si_pid` slot asserted to be padding, `si_overrun` at byte 20 (on the *second* delivery, because a handler's first necessarily carries 0 - its expiries have not been missed yet), the payload at byte 24, `timer_getoverrun`'s two moments and the disarm reset, the `setitimer` class, and a one-shot's zero. Host unit tests: `sched::signal`'s `a_queued_records_overrun_is_raised_in_place` (a bump adds no record and leaves a neighbour alone), the record-shape test in `src/vfs/signalfd.rs` (the flat offsets, with the sender slots asserted *not* used), and `a_setitimer_expiry_is_not_a_si_timer_record` in `src/sched/signal.rs` — host lib **818**. |
 | **Counterfactual** | The kernel half stashed (six files), kernel and loader rebuilt, the pin run in the guest: **9 claims red**, `=== FAIL t-sfd-timer-record exit=1` (`guest-pin-cf.log`) — `si_timerid … got 0`, `si_overrun … got 0`, `ssi_code is SI_KERNEL (128), not SI_TIMER (-2), got -2`, `ssi_tid is the one-shot's handle`. Restored from `*.rs`, `sha256sum -c good.sha` 成功 on all six, rebuilt, `=== PASS`. An earlier hand-run probe of the pre-fix kernel (`mprobe.c`) had already shown the two doors wrong in **opposite directions** (`getoverrun while pending = 9` where Linux answers 0, `right after = 0` where Linux answers 9) and the real-time record frozen at 0. | |
 | **Gate** | `build/gate-item286b.log`: stage 1 **1336** host tests 0 failed (lib **818**); x86_64 `pass=323 fail=0`, `mpos-kunit 41/0`, exit 33; aarch64 `pass=319 fail=0`, `mpos-kunit 41/0` (its own arm, `build/gate-item286-arm.log` exit 0, because this sandbox's `/var/tmp` went read-only mid-session and QEMU hardcodes it for `snapshot=on` — every lane refused before running a program, which is why the previous green gate at 15:42 has no such line); clippy ratchet unchanged `162/168/389/273/3/1`; both workspaces formatted. |
 

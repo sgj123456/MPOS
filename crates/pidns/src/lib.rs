@@ -44,7 +44,7 @@
 //! the caller had just collected, and `kill(<collected>, SIGTERM)` ended a
 //! process it had never had anything to do with
 //! (the  probe's `kslot.c`; `docs/notes/` §6.89, §6.121; the pin
-//! is `user/tests/src/bin/t-stale-pid.rs`).
+//! is `user/tests/src/bin/sched/t-stale-pid.rs`).
 //!
 //! That could not be fixed in the readers. `kill`, `tgkill` and `/proc/<n>` each
 //! resolve a number to a slot and then ask whether the number means that task -

@@ -804,7 +804,7 @@ Measured on that kernel (values are the ioctl returns, `EINVAL` = −22,
   it, and only 0/past-63 is `ENXIO`); `VT_WAITACTIVE` gets the same range check
   (was: parked forever on 0). The `size` word derivation the §7.1d fix left
   unused is gone, with the reason it is unused written where it stood.
-* `user/tests/src/bin/t-seat.rs`: the three `VT_WAITUNTIL` claims are gone; the
+* `user/tests/src/bin/ns/t-seat.rs`: the three `VT_WAITUNTIL` claims are gone; the
   lock, the drop-on-unlock, the switch-after-unlock and the acquire ack are
   claims, all encoded with Linux's numbers. The lock/switch claims run while the
   console is still `VT_AUTO` on purpose — a `VT_PROCESS` console being asked to
@@ -904,7 +904,7 @@ machine does not have is `EBUSY`, the screen is `EBUSY`, a held console is
   so that arm is this kernel's honest reading of the row above, not a measured
   one.
 
-**Pin** `user/tests/src/bin/t-seat.rs`: `VT_OPENQRY` names a console of the
+**Pin** `user/tests/src/bin/ns/t-seat.rs`: `VT_OPENQRY` names a console of the
 machine and the state mask leaves it free; `VT_DISALLOCATE(0)` is a no-op that
 changes no console's state; the screen is `EBUSY`; console 63 is `EBUSY`; 600 is
 `ENXIO`; then a forked child takes a console that is neither active nor in use
@@ -6572,7 +6572,7 @@ Both were rewritten in one shape, for both transports: the wait peeks the ring u
 
 and the abandoned token was popped **later**, by an unrelated transfer (`mpos: blk drain: token=0 submitter=0 drained=1`). So on this device the later-submitted read completed *first*: the used ring carried our token at the head while the earlier submission's entry had not arrived yet. That is **out-of-order completion**, and it makes "a foreign head in front of mine" unreachable by construction — the state the loop exists for is not the state this machine produces. The loop was reverted rather than landed: a rewrite whose counterfactual cannot be built has no pin, and an unproven change does not land here (AGENTS.md §3's rule 4). The two defects stay named above with their code lines, so the next reader starts from the reading rather than from the fix.
 
-**What did land: the gate's first concurrent reader of the disk.** R.9's reproduction is four children that each `exec` a binary off the ext4 root; the record says why the gate cannot see it ("the first machine's root is an initramfs... and no test forked concurrent readers"). `user/tests/src/bin/t-exec-concurrent.rs` is that reader: four children forked behind a pipe barrier, released together by one write, each `execve`ing `/bin/t-getpid` from the machine's own program directory, reaped inside a 5 s bound. A wedge answers the bound (the claims name the parked child) rather than the lane's budget. Both arms pass it at this commit — x86_64 `all 238 user tests passed` (`execc-gate2.log`), aarch64 `all 237` (`execc-gate-a2.log`), `mpos-kunit 34 passed` on both — so **R.9's reproduction does not reproduce at HEAD**: the four children draw their programs at once and finish.
+**What did land: the gate's first concurrent reader of the disk.** R.9's reproduction is four children that each `exec` a binary off the ext4 root; the record says why the gate cannot see it ("the first machine's root is an initramfs... and no test forked concurrent readers"). `user/tests/src/bin/sched/t-exec-concurrent.rs` is that reader: four children forked behind a pipe barrier, released together by one write, each `execve`ing `/bin/t-getpid` from the machine's own program directory, reaped inside a 5 s bound. A wedge answers the bound (the claims name the parked child) rather than the lane's budget. Both arms pass it at this commit — x86_64 `all 238 user tests passed` (`execc-gate2.log`), aarch64 `all 237` (`execc-gate-a2.log`), `mpos-kunit 34 passed` on both — so **R.9's reproduction does not reproduce at HEAD**: the four children draw their programs at once and finish.
 
 Its counterfactual is honest to name: only the deadlock's return makes the program red, and no constructed failure exists today. It is a regression instrument, not a fix's pin — this note says so rather than implying a fix landed with it.
 
@@ -6662,7 +6662,7 @@ bytes and the 20-field count), `mpos-blk`'s
 `a_transfer_moves_the_numbers_diskstats_prints` (sectors, in-flight at rest,
 flushes, and the milliseconds from a stepping clock),
 `mpos-blk`'s `a_partitions_transfer_is_the_disks_transfer_too` (the partition
-law above), and `user/tests/src/bin/t-diskstats.rs` on the guest — which reads
+law above), and `user/tests/src/bin/drivers/t-diskstats.rs` on the guest — which reads
 the disk device itself and requires *that* row's counters to move, so a counter
 at the wrong layer fails.
 
@@ -6724,7 +6724,7 @@ to udevd's own pending queue — an event whose worker never retires — and not
 `udev_settle_timeout=5` in the image would hide the symptom and is *not* a
 kernel answer.
 
-**Pin**: `user/tests/src/bin/t-uevent.rs` gained four claims — the file is a
+**Pin**: `user/tests/src/bin/drm/t-uevent.rs` gained four claims — the file is a
 decimal file, it is `0444`, an announcement moves it, and it never moves back.
 The reference run against real Linux 7.2.11 answers the first two and skips the
 last two with the sweep's own note (this host has no `/sys/dev/char/226:0`, so
@@ -6747,7 +6747,7 @@ mpos:   slot 9 pid 9 name=/sbin/udevd park 2 (block_until_nanos) syscall 281 par
 ```
 
 syscall 7 is `poll`, 281 is `epoll_pwait` — and the third line says the daemon
-is **idle**, not busy. So the new pin `user/tests/src/bin/t-poll-wait.rs`
+is **idle**, not busy. So the new pin `user/tests/src/bin/ipc/t-poll-wait.rs`
 (13 claims: no-descriptor and quiet-descriptor deadlines sleep the timeout and
 not longer, a zero timeout answers at once, `ppoll`'s `timespec` does the same,
 a ready descriptor ends an **infinite** wait with `revents` set, and a poll on
@@ -6813,7 +6813,7 @@ subscriber with `GROUP_KERNEL` in its groups and queues a copy, then calls
 `net::Stack::waiters` (`poll_subscribe`), one list for all of them. So the
 instrument was a measurement rather than another reading.
 
-**Measured (2026-10-31, `user/tests/src/bin/t-uevent-multi.rs`, one
+**Measured (2026-10-31, `user/tests/src/bin/drm/t-uevent-multi.rs`, one
 announcement, every claim green on both arms):** two listeners bound in one
 process both hold the event; a listener in a second process holds it too; a
 listener parked in `poll(2)` is woken and reports `POLLIN`; a listener parked
@@ -7298,7 +7298,7 @@ Three consequences were written into the tree, and one into the stack:
    down rather than "fixed", because a listener on that bus has the same blind spot
    on Linux.
 
-**Pin**: `user/tests/src/bin/t-uevent.rs` gained ten claims (the class exists, the
+**Pin**: `user/tests/src/bin/drm/t-uevent.rs` gained ten claims (the class exists, the
 entry is a link into the device tree, `ifindex`/`mtu`/`address`/`type`/`flags`/
 `operstate` read, no `dev` node, and the `uevent` file's two lines), each the shape
 measured above; a host test
@@ -7346,7 +7346,7 @@ Two of the three are this tree's problem and one is not:
    one here would be *more* Linux-like than Linux; the pin asserts its absence, so a
    later "fix" that adds it goes red.
 
-**Pin**: three claims in `user/tests/src/bin/t-uevent.rs` (the module directory
+**Pin**: three claims in `user/tests/src/bin/drm/t-uevent.rs` (the module directory
 exists and is empty, `/sys/subsystem` stays absent, the root bus's `uevent` reads as
 an empty file) and a host test
 (`the_module_directory_exists_and_is_empty_and_the_root_bus_answers_uevent`) pinning
@@ -7358,7 +7358,7 @@ aarch64 EL0 flake (`EXCEPTION: synchronous ESR_EL1 0x96000047`, the lane hung at
 report; killing that lane's QEMU and re-running was green).
 
 **A pin defect these runs exposed** (fixed in the same turn,
-`user/tests/src/bin/t-proc-access.rs`): that pin's two fixtures slept 20 s and the
+`user/tests/src/bin/proc/t-proc-access.rs`): that pin's two fixtures slept 20 s and the
 aarch64 arm spends longer than that on the matrix under TCG, so
 `the dropped process's entry still names it` went red because the fixture had
 *exited* - a race the machine's speed decided, not a behaviour. Both fixtures sleep
@@ -7452,7 +7452,7 @@ counterfactual stays green is not a fix (AGENTS.md's counterfactual criterion). 
 namespace weakness is real in the code and named as a divergence instead; the pin
 went to the defect the same probe had actually found.
 
-Pin: `user/tests/src/bin/t-uevent-doors.rs` — 11 claims, the three non-blocking
+Pin: `user/tests/src/bin/drm/t-uevent-doors.rs` — 11 claims, the three non-blocking
 doors on an empty queue, `read`/`recv`/`recvfrom` answering an announcement, the
 `recvfrom` source being the kernel's port 0 on group 1, and a blocking `recv(2)`
 holding an event announced 300 ms away. Counterfactual (`uevent_handle_of_fd`'s
@@ -7509,7 +7509,7 @@ attached for it; `SO_BUSY_POLL`/`SO_INCOMING_CPU` are pure state. `SO_RCVBUF`
 does not size the bus's queue — that is `QUEUE_MAX`, which is the bus's own
 policy and measured in §7.9g.
 
-Pin: `user/tests/src/bin/t-uevent-opts.rs`, 22 claims. Host runs claim nothing:
+Pin: `user/tests/src/bin/drm/t-uevent-opts.rs`, 22 claims. Host runs claim nothing:
 Linux refuses two rows of this very table by permission on a host
 (`SO_REUSEPORT` sets, `SO_PRIORITY`/`SO_MARK` are `EPERM` only unprivileged), so
 the reference is the table above rather than a claim made there. Counterfactual
@@ -7823,7 +7823,7 @@ means nothing is read and NULL is fine. `src/drivers/drm/props.rs::mode_atomic` 
 nonzero `reserved`, serves `count_objs == 0`, guards the two per-object arrays only for a nonzero count,
 and skips the `props`/`values` check when the total is zero.
 
-Pinned in `user/tests/src/bin/t-drm-props.rs` (four claims, this card's own fd): empty commit served, one
+Pinned in `user/tests/src/bin/drm/t-drm-props.rs` (four claims, this card's own fd): empty commit served, one
 object with no properties served, nonzero `reserved` refused `EINVAL`, a null object array refused
 `EFAULT`. The `reserved` claim names an object with no properties so that the word is the only thing
 wrong with the request - the first version sent `count_objs` 0, and a counterfactual that restored only
@@ -7915,7 +7915,7 @@ Shape served: `Framebuffer::closed` marks the slot; `close_fb` answers `0` and k
 critical sections call `drop_closed_fbs` after the new scan-out is installed, so a closed framebuffer
 stays alive exactly as long as a plane names it; `RMFB`, `GETFB` and `GETFB2` answer `ENOENT` for it.
 
-Instrument: `user/tests/src/bin/t-closedfb.rs` (16 claims; libc ioctls because rustix has no DRM
+Instrument: `user/tests/src/bin/drm/t-closedfb.rs` (16 claims; libc ioctls because rustix has no DRM
 wrapper — the crate's allowed third case; `MPOS_DRM_CARD` selects the card for the host reference).
 Three uapi traps cost a rebuild cycle each and are recorded in the pin's comments: `struct
 drm_mode_create_dumb` puts **height before width**; `DRM_FORMAT_XRGB8888` is `0x3432_5258` ('XR24'

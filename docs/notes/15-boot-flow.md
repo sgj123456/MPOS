@@ -684,3 +684,31 @@ was downstream, which is why the drain at the end matters as much as the discard
 
 Recorded because the earlier note in `pl011.rs` says the window is *closed*, and it is — for the
 interrupt. Two writers, one register, and only one of them was masked is the shape to look for.
+
+## §15.39 The test suite's sources are grouped by subsystem (2026-11-28)
+
+`user/tests/src/bin/` held 377 `t-*.rs` files in one flat directory. The suite
+is now twelve subsystem directories under it — `fs` (76), `sched` (56), `proc`
+(44), `net` (35), `mm` (33), `ipc` (26), `misc` (24), `signal` (22), `drivers`
+(17), `drm` (17), `ns` (15), `time` (12) — with one explicit `[[bin]]` per
+program in `user/tests/Cargo.toml`. Cargo does not auto-discover nested
+`src/bin/*.rs` (measured on this toolchain: a nested `t-nested.rs` produced no
+target until it was named in the manifest), so the manifest is the price of
+navigation; `xtask`'s `collect_user_tests` already recursed, which is why the
+runner needed no change beyond its doc comment.
+
+**What did not move:** the binary names. The test `/init` runs `/bin/t-*`, the
+`=== PASS t-<name>` lines and every `tests.toml` group key on that name, so a
+source changing group is invisible to the guest and to the verdict reader. One
+source did need a content edit: `t-busybox-farm`'s `include_str!` of the applet
+list gained a `../` for its new depth.
+
+**Path citations** naming a live test were rewritten to the grouped path
+(21 files across `docs/`, `AGENTS.md`, `src/` and `crates/`); two historical
+citations to *deleted* programs (`t-kslot`, `t-cpuacct-probe`) were left alone
+because they describe a file that no longer exists, not a current path.
+
+**Gate:** `build/gate-regroup.log` exit 0 — stage 1 1416 tests, 0 failed;
+x86_64 `pass=362 fail=0` with kunit 50/0; aarch64 `pass=356 fail=0` with kunit
+49/0; `cargo xtask clippy` within the ratchet (270/270 on the user arm);
+`cargo fmt --check` and both workspace checks clean.

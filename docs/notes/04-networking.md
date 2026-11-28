@@ -1653,7 +1653,7 @@ was then **dropped in silence** by smoltcp's no-fragmentation path (`net_debug!`
 and `Ok(())` — the sender's buffer had accepted it, the receiver saw nothing);
 both devices now give the frame budget as the reported MTU plus that header.
 
-**Pin.** `user/tests/src/bin/t-dgram-size.rs`, 15 claims: 65 507 out and back on
+**Pin.** `user/tests/src/bin/net/t-dgram-size.rs`, 15 claims: 65 507 out and back on
 the loopback (bytes compared at both ends), 65 508 and 70 000 `EMSGSIZE`, a small
 send buffer still sending the maximum, a small datagram still going afterwards,
 `lo`'s MTU read as 65 536, set to 1 500 (`SIOCSIFMTU`) with `eth0`'s number left
@@ -1784,7 +1784,7 @@ bound decides a wait, not an answer that already exists.
 
 ### Pin, gates, counterfactual
 
-`user/tests/src/bin/t-sock-timeout.rs` — 25 claims: the fresh default, the
+`user/tests/src/bin/net/t-sock-timeout.rs` — 25 claims: the fresh default, the
 sub-millisecond set and its read-back, four explicit-bounded receives with a
 `150..1100 ms` window (`EAGAIN`, the timing, a datagram inside the window, the
 second wait), the 4-byte refusal, the truncated get with `len == 8`,
@@ -1872,7 +1872,7 @@ written at the claim site.
 
 ### Pin, gates, counterfactual
 
-`user/tests/src/bin/t-sockopt-names.rs` (23 claims) — the identity rows on both
+`user/tests/src/bin/net/t-sockopt-names.rs` (23 claims) — the identity rows on both
 socket types, the two refusal classes on both doors, a modelled name still
 answering, and a stream socket's own transport level refusing an unknown name.
 Host run 23/23 `ok` against Linux 7.2.11.

@@ -108,27 +108,1519 @@ rustix = { version = "1", default-features = false, features = [
 ] }
 libc = "0.2"
 
-# The binaries are named `t-<syscall>`, one per syscall family, so the test
-# run's output says which one is missing.
+# The binaries are named `t-<subject>`, one per claim family, so the test
+# run's output says which one is missing. Sources are grouped by subsystem
+# under `src/bin/`; Cargo does not auto-discover nested bins, so each one has
+# an explicit `[[bin]]` here. The binary name is the contract - the runner's
+# `/bin/t-*` glob and every `=== PASS t-...` line key on it - so moving a
+# source between groups changes no guest-visible name.
 [lints]
 workspace = true
 
 [[bin]]
-name = "t-exec-rdx"
-path = "src/bin/t-exec-rdx.rs"
+name = "t-9p"
+path = "src/bin/misc/t-9p.rs"
 
 [[bin]]
-name = "t-ptrace-fault-stop"
-path = "src/bin/t-ptrace-fault-stop.rs"
+name = "t-aa-ptyprobe"
+path = "src/bin/drivers/t-aa-ptyprobe.rs"
 
 [[bin]]
-name = "t-leader-exit"
-path = "src/bin/t-leader-exit.rs"
+name = "t-access"
+path = "src/bin/fs/t-access.rs"
 
 [[bin]]
-name = "t-poll-idle"
-path = "src/bin/t-poll-idle.rs"
+name = "t-affinity-rules"
+path = "src/bin/sched/t-affinity-rules.rs"
+
+[[bin]]
+name = "t-ahci"
+path = "src/bin/drivers/t-ahci.rs"
+
+[[bin]]
+name = "t-aio"
+path = "src/bin/ipc/t-aio.rs"
+
+[[bin]]
+name = "t-anon-fd"
+path = "src/bin/fs/t-anon-fd.rs"
+
+[[bin]]
+name = "t-arch-prctl"
+path = "src/bin/misc/t-arch-prctl.rs"
+
+[[bin]]
+name = "t-aslr"
+path = "src/bin/misc/t-aslr.rs"
+
+[[bin]]
+name = "t-at-empty-name"
+path = "src/bin/misc/t-at-empty-name.rs"
+
+[[bin]]
+name = "t-atime"
+path = "src/bin/fs/t-atime.rs"
+
+[[bin]]
+name = "t-blk-sleep"
+path = "src/bin/drivers/t-blk-sleep.rs"
+
+[[bin]]
+name = "t-brk"
+path = "src/bin/mm/t-brk.rs"
+
+[[bin]]
+name = "t-busybox-farm"
+path = "src/bin/drivers/t-busybox-farm.rs"
+
+[[bin]]
+name = "t-caller-paths"
+path = "src/bin/proc/t-caller-paths.rs"
+
+[[bin]]
+name = "t-caps"
+path = "src/bin/ns/t-caps.rs"
+
+[[bin]]
+name = "t-cgroupfs"
+path = "src/bin/ns/t-cgroupfs.rs"
+
+[[bin]]
+name = "t-chdir"
+path = "src/bin/fs/t-chdir.rs"
+
+[[bin]]
+name = "t-chroot"
+path = "src/bin/ns/t-chroot.rs"
+
+[[bin]]
+name = "t-clock-getres"
+path = "src/bin/time/t-clock-getres.rs"
+
+[[bin]]
+name = "t-clock-gettime"
+path = "src/bin/time/t-clock-gettime.rs"
+
+[[bin]]
+name = "t-clone"
+path = "src/bin/sched/t-clone.rs"
+
+[[bin]]
+name = "t-clone-exit"
+path = "src/bin/sched/t-clone-exit.rs"
+
+[[bin]]
+name = "t-clone3"
+path = "src/bin/sched/t-clone3.rs"
+
+[[bin]]
+name = "t-close-range"
+path = "src/bin/fs/t-close-range.rs"
+
+[[bin]]
+name = "t-closedfb"
+path = "src/bin/drm/t-closedfb.rs"
+
+[[bin]]
+name = "t-connect-ready"
+path = "src/bin/net/t-connect-ready.rs"
+
+[[bin]]
+name = "t-copy-file-range"
+path = "src/bin/fs/t-copy-file-range.rs"
+
+[[bin]]
+name = "t-cpuclock"
+path = "src/bin/time/t-cpuclock.rs"
+
+[[bin]]
+name = "t-cpuinfo"
+path = "src/bin/proc/t-cpuinfo.rs"
+
+[[bin]]
+name = "t-dev-birth"
+path = "src/bin/drm/t-dev-birth.rs"
+
+[[bin]]
+name = "t-dev-zero-mmap"
+path = "src/bin/mm/t-dev-zero-mmap.rs"
+
+[[bin]]
+name = "t-devpts"
+path = "src/bin/drivers/t-devpts.rs"
+
+[[bin]]
+name = "t-devtmpfs"
+path = "src/bin/fs/t-devtmpfs.rs"
+
+[[bin]]
+name = "t-dgram-size"
+path = "src/bin/net/t-dgram-size.rs"
+
+[[bin]]
+name = "t-dhcp"
+path = "src/bin/net/t-dhcp.rs"
+
+[[bin]]
+name = "t-dir-io"
+path = "src/bin/fs/t-dir-io.rs"
+
+[[bin]]
+name = "t-diskbench"
+path = "src/bin/drivers/t-diskbench.rs"
+
+[[bin]]
+name = "t-diskstats"
+path = "src/bin/drivers/t-diskstats.rs"
+
+[[bin]]
+name = "t-dns"
+path = "src/bin/net/t-dns.rs"
+
+[[bin]]
+name = "t-drm"
+path = "src/bin/drm/t-drm.rs"
+
+[[bin]]
+name = "t-drm-args"
+path = "src/bin/drm/t-drm-args.rs"
+
+[[bin]]
+name = "t-drm-lease"
+path = "src/bin/drm/t-drm-lease.rs"
+
+[[bin]]
+name = "t-drm-props"
+path = "src/bin/drm/t-drm-props.rs"
+
+[[bin]]
+name = "t-drm-sync"
+path = "src/bin/drm/t-drm-sync.rs"
+
+[[bin]]
+name = "t-dsp"
+path = "src/bin/drivers/t-dsp.rs"
+
+[[bin]]
+name = "t-dup"
+path = "src/bin/fs/t-dup.rs"
+
+[[bin]]
+name = "t-dup2"
+path = "src/bin/fs/t-dup2.rs"
+
+[[bin]]
+name = "t-dup3"
+path = "src/bin/fs/t-dup3.rs"
+
+[[bin]]
+name = "t-el0-sysreg"
+path = "src/bin/misc/t-el0-sysreg.rs"
+
+[[bin]]
+name = "t-enosys"
+path = "src/bin/misc/t-enosys.rs"
+
+[[bin]]
+name = "t-epoll"
+path = "src/bin/ipc/t-epoll.rs"
+
+[[bin]]
+name = "t-epoll-socket"
+path = "src/bin/ipc/t-epoll-socket.rs"
 
 [[bin]]
 name = "t-epoll-thread-wake"
-path = "src/bin/t-epoll-thread-wake.rs"
+path = "src/bin/ipc/t-epoll-thread-wake.rs"
+
+[[bin]]
+name = "t-evdev"
+path = "src/bin/drivers/t-evdev.rs"
+
+[[bin]]
+name = "t-eventfd"
+path = "src/bin/ipc/t-eventfd.rs"
+
+[[bin]]
+name = "t-exec-big"
+path = "src/bin/sched/t-exec-big.rs"
+
+[[bin]]
+name = "t-exec-concurrent"
+path = "src/bin/sched/t-exec-concurrent.rs"
+
+[[bin]]
+name = "t-exec-rdx"
+path = "src/bin/sched/t-exec-rdx.rs"
+
+[[bin]]
+name = "t-exec-threads"
+path = "src/bin/sched/t-exec-threads.rs"
+
+[[bin]]
+name = "t-execve"
+path = "src/bin/sched/t-execve.rs"
+
+[[bin]]
+name = "t-execveat"
+path = "src/bin/sched/t-execveat.rs"
+
+[[bin]]
+name = "t-exit-files"
+path = "src/bin/sched/t-exit-files.rs"
+
+[[bin]]
+name = "t-exit-group"
+path = "src/bin/sched/t-exit-group.rs"
+
+[[bin]]
+name = "t-ext4-mount"
+path = "src/bin/drivers/t-ext4-mount.rs"
+
+[[bin]]
+name = "t-faccessat"
+path = "src/bin/fs/t-faccessat.rs"
+
+[[bin]]
+name = "t-faccessat2"
+path = "src/bin/fs/t-faccessat2.rs"
+
+[[bin]]
+name = "t-fadvise"
+path = "src/bin/fs/t-fadvise.rs"
+
+[[bin]]
+name = "t-fallocate"
+path = "src/bin/fs/t-fallocate.rs"
+
+[[bin]]
+name = "t-fanotify"
+path = "src/bin/fs/t-fanotify.rs"
+
+[[bin]]
+name = "t-fault-at-trap"
+path = "src/bin/misc/t-fault-at-trap.rs"
+
+[[bin]]
+name = "t-fault-report"
+path = "src/bin/misc/t-fault-report.rs"
+
+[[bin]]
+name = "t-fault-sicode"
+path = "src/bin/misc/t-fault-sicode.rs"
+
+[[bin]]
+name = "t-fbdev"
+path = "src/bin/drm/t-fbdev.rs"
+
+[[bin]]
+name = "t-fchmodat2"
+path = "src/bin/fs/t-fchmodat2.rs"
+
+[[bin]]
+name = "t-fcntl"
+path = "src/bin/fs/t-fcntl.rs"
+
+[[bin]]
+name = "t-fd-list"
+path = "src/bin/fs/t-fd-list.rs"
+
+[[bin]]
+name = "t-fd-name"
+path = "src/bin/fs/t-fd-name.rs"
+
+[[bin]]
+name = "t-fd-restore"
+path = "src/bin/fs/t-fd-restore.rs"
+
+[[bin]]
+name = "t-fdinfo"
+path = "src/bin/fs/t-fdinfo.rs"
+
+[[bin]]
+name = "t-fifo"
+path = "src/bin/fs/t-fifo.rs"
+
+[[bin]]
+name = "t-filelock"
+path = "src/bin/fs/t-filelock.rs"
+
+[[bin]]
+name = "t-fill-ramfs"
+path = "src/bin/mm/t-fill-ramfs.rs"
+
+[[bin]]
+name = "t-fionbio"
+path = "src/bin/fs/t-fionbio.rs"
+
+[[bin]]
+name = "t-fork"
+path = "src/bin/mm/t-fork.rs"
+
+[[bin]]
+name = "t-fork-limit"
+path = "src/bin/mm/t-fork-limit.rs"
+
+[[bin]]
+name = "t-forkcost"
+path = "src/bin/mm/t-forkcost.rs"
+
+[[bin]]
+name = "t-fpu-across-switch"
+path = "src/bin/sched/t-fpu-across-switch.rs"
+
+[[bin]]
+name = "t-fsflags"
+path = "src/bin/fs/t-fsflags.rs"
+
+[[bin]]
+name = "t-fsmount"
+path = "src/bin/fs/t-fsmount.rs"
+
+[[bin]]
+name = "t-fstat"
+path = "src/bin/fs/t-fstat.rs"
+
+[[bin]]
+name = "t-fsuid"
+path = "src/bin/fs/t-fsuid.rs"
+
+[[bin]]
+name = "t-futex"
+path = "src/bin/ipc/t-futex.rs"
+
+[[bin]]
+name = "t-futex-requeue"
+path = "src/bin/ipc/t-futex-requeue.rs"
+
+[[bin]]
+name = "t-futex-waitv"
+path = "src/bin/ipc/t-futex-waitv.rs"
+
+[[bin]]
+name = "t-futex2"
+path = "src/bin/ipc/t-futex2.rs"
+
+[[bin]]
+name = "t-getcpu"
+path = "src/bin/sched/t-getcpu.rs"
+
+[[bin]]
+name = "t-getcwd"
+path = "src/bin/fs/t-getcwd.rs"
+
+[[bin]]
+name = "t-getdents"
+path = "src/bin/fs/t-getdents.rs"
+
+[[bin]]
+name = "t-getdents64"
+path = "src/bin/fs/t-getdents64.rs"
+
+[[bin]]
+name = "t-getpid"
+path = "src/bin/sched/t-getpid.rs"
+
+[[bin]]
+name = "t-getrandom"
+path = "src/bin/misc/t-getrandom.rs"
+
+[[bin]]
+name = "t-getuid"
+path = "src/bin/sched/t-getuid.rs"
+
+[[bin]]
+name = "t-handle-at"
+path = "src/bin/fs/t-handle-at.rs"
+
+[[bin]]
+name = "t-hwbreakpoint"
+path = "src/bin/sched/t-hwbreakpoint.rs"
+
+[[bin]]
+name = "t-ifreq"
+path = "src/bin/net/t-ifreq.rs"
+
+[[bin]]
+name = "t-inotify"
+path = "src/bin/fs/t-inotify.rs"
+
+[[bin]]
+name = "t-inotify-limits"
+path = "src/bin/fs/t-inotify-limits.rs"
+
+[[bin]]
+name = "t-inotify-wake"
+path = "src/bin/fs/t-inotify-wake.rs"
+
+[[bin]]
+name = "t-io-uring"
+path = "src/bin/ipc/t-io-uring.rs"
+
+[[bin]]
+name = "t-ioctl"
+path = "src/bin/misc/t-ioctl.rs"
+
+[[bin]]
+name = "t-ioprio"
+path = "src/bin/misc/t-ioprio.rs"
+
+[[bin]]
+name = "t-iret"
+path = "src/bin/misc/t-iret.rs"
+
+[[bin]]
+name = "t-itimer-order"
+path = "src/bin/time/t-itimer-order.rs"
+
+[[bin]]
+name = "t-kcmp"
+path = "src/bin/net/t-kcmp.rs"
+
+[[bin]]
+name = "t-keyctl"
+path = "src/bin/net/t-keyctl.rs"
+
+[[bin]]
+name = "t-kill"
+path = "src/bin/signal/t-kill.rs"
+
+[[bin]]
+name = "t-kill-all"
+path = "src/bin/signal/t-kill-all.rs"
+
+[[bin]]
+name = "t-kill-ends-group"
+path = "src/bin/signal/t-kill-ends-group.rs"
+
+[[bin]]
+name = "t-kill-numbers"
+path = "src/bin/signal/t-kill-numbers.rs"
+
+[[bin]]
+name = "t-lazy-buffer"
+path = "src/bin/mm/t-lazy-buffer.rs"
+
+[[bin]]
+name = "t-leader-exit"
+path = "src/bin/sched/t-leader-exit.rs"
+
+[[bin]]
+name = "t-leader-outlived"
+path = "src/bin/sched/t-leader-outlived.rs"
+
+[[bin]]
+name = "t-legacy-fds"
+path = "src/bin/fs/t-legacy-fds.rs"
+
+[[bin]]
+name = "t-link"
+path = "src/bin/fs/t-link.rs"
+
+[[bin]]
+name = "t-loadavg"
+path = "src/bin/proc/t-loadavg.rs"
+
+[[bin]]
+name = "t-localtime"
+path = "src/bin/time/t-localtime.rs"
+
+[[bin]]
+name = "t-lseek"
+path = "src/bin/fs/t-lseek.rs"
+
+[[bin]]
+name = "t-madvise"
+path = "src/bin/mm/t-madvise.rs"
+
+[[bin]]
+name = "t-map-count-sysctl"
+path = "src/bin/mm/t-map-count-sysctl.rs"
+
+[[bin]]
+name = "t-maps"
+path = "src/bin/proc/t-maps.rs"
+
+[[bin]]
+name = "t-maps-identity"
+path = "src/bin/proc/t-maps-identity.rs"
+
+[[bin]]
+name = "t-maps-self"
+path = "src/bin/proc/t-maps-self.rs"
+
+[[bin]]
+name = "t-memfd-shm"
+path = "src/bin/mm/t-memfd-shm.rs"
+
+[[bin]]
+name = "t-meminfo"
+path = "src/bin/proc/t-meminfo.rs"
+
+[[bin]]
+name = "t-mkdirat"
+path = "src/bin/fs/t-mkdirat.rs"
+
+[[bin]]
+name = "t-mknod"
+path = "src/bin/fs/t-mknod.rs"
+
+[[bin]]
+name = "t-mlock"
+path = "src/bin/mm/t-mlock.rs"
+
+[[bin]]
+name = "t-mmap"
+path = "src/bin/mm/t-mmap.rs"
+
+[[bin]]
+name = "t-mmap-count"
+path = "src/bin/mm/t-mmap-count.rs"
+
+[[bin]]
+name = "t-mmap-demand"
+path = "src/bin/mm/t-mmap-demand.rs"
+
+[[bin]]
+name = "t-mmap-file-lazy"
+path = "src/bin/mm/t-mmap-file-lazy.rs"
+
+[[bin]]
+name = "t-mmap-hint"
+path = "src/bin/mm/t-mmap-hint.rs"
+
+[[bin]]
+name = "t-mmap-memfd-private"
+path = "src/bin/mm/t-mmap-memfd-private.rs"
+
+[[bin]]
+name = "t-mmap-refuse"
+path = "src/bin/mm/t-mmap-refuse.rs"
+
+[[bin]]
+name = "t-mmap-reserve-commit"
+path = "src/bin/mm/t-mmap-reserve-commit.rs"
+
+[[bin]]
+name = "t-mmap-shared-fork"
+path = "src/bin/mm/t-mmap-shared-fork.rs"
+
+[[bin]]
+name = "t-mount"
+path = "src/bin/fs/t-mount.rs"
+
+[[bin]]
+name = "t-mount-api"
+path = "src/bin/fs/t-mount-api.rs"
+
+[[bin]]
+name = "t-mountinfo"
+path = "src/bin/fs/t-mountinfo.rs"
+
+[[bin]]
+name = "t-mountpoint"
+path = "src/bin/fs/t-mountpoint.rs"
+
+[[bin]]
+name = "t-mprotect"
+path = "src/bin/mm/t-mprotect.rs"
+
+[[bin]]
+name = "t-mqueue"
+path = "src/bin/ipc/t-mqueue.rs"
+
+[[bin]]
+name = "t-mremap"
+path = "src/bin/mm/t-mremap.rs"
+
+[[bin]]
+name = "t-mremap-eager"
+path = "src/bin/mm/t-mremap-eager.rs"
+
+[[bin]]
+name = "t-mseal"
+path = "src/bin/mm/t-mseal.rs"
+
+[[bin]]
+name = "t-msg-peek"
+path = "src/bin/ipc/t-msg-peek.rs"
+
+[[bin]]
+name = "t-munmap"
+path = "src/bin/mm/t-munmap.rs"
+
+[[bin]]
+name = "t-nanosleep"
+path = "src/bin/time/t-nanosleep.rs"
+
+[[bin]]
+name = "t-netlat"
+path = "src/bin/net/t-netlat.rs"
+
+[[bin]]
+name = "t-netlink"
+path = "src/bin/net/t-netlink.rs"
+
+[[bin]]
+name = "t-netstats"
+path = "src/bin/net/t-netstats.rs"
+
+[[bin]]
+name = "t-newfstatat"
+path = "src/bin/fs/t-newfstatat.rs"
+
+[[bin]]
+name = "t-nice-authority"
+path = "src/bin/sched/t-nice-authority.rs"
+
+[[bin]]
+name = "t-ns-cgroup"
+path = "src/bin/ns/t-ns-cgroup.rs"
+
+[[bin]]
+name = "t-ns-ipc"
+path = "src/bin/ns/t-ns-ipc.rs"
+
+[[bin]]
+name = "t-ns-mnt"
+path = "src/bin/ns/t-ns-mnt.rs"
+
+[[bin]]
+name = "t-ns-net"
+path = "src/bin/ns/t-ns-net.rs"
+
+[[bin]]
+name = "t-ns-pid"
+path = "src/bin/ns/t-ns-pid.rs"
+
+[[bin]]
+name = "t-ns-setns"
+path = "src/bin/ns/t-ns-setns.rs"
+
+[[bin]]
+name = "t-ns-time"
+path = "src/bin/ns/t-ns-time.rs"
+
+[[bin]]
+name = "t-ns-user"
+path = "src/bin/ns/t-ns-user.rs"
+
+[[bin]]
+name = "t-ns-uts"
+path = "src/bin/ns/t-ns-uts.rs"
+
+[[bin]]
+name = "t-nsnumbers"
+path = "src/bin/sched/t-nsnumbers.rs"
+
+[[bin]]
+name = "t-numamaps"
+path = "src/bin/proc/t-numamaps.rs"
+
+[[bin]]
+name = "t-oom-kill"
+path = "src/bin/mm/t-oom-kill.rs"
+
+[[bin]]
+name = "t-oom-score"
+path = "src/bin/mm/t-oom-score.rs"
+
+[[bin]]
+name = "t-open-flags"
+path = "src/bin/fs/t-open-flags.rs"
+
+[[bin]]
+name = "t-open-path"
+path = "src/bin/fs/t-open-path.rs"
+
+[[bin]]
+name = "t-openat"
+path = "src/bin/fs/t-openat.rs"
+
+[[bin]]
+name = "t-openat2"
+path = "src/bin/fs/t-openat2.rs"
+
+[[bin]]
+name = "t-p9read"
+path = "src/bin/fs/t-p9read.rs"
+
+[[bin]]
+name = "t-pagemap"
+path = "src/bin/proc/t-pagemap.rs"
+
+[[bin]]
+name = "t-pci"
+path = "src/bin/drivers/t-pci.rs"
+
+[[bin]]
+name = "t-pi-futex"
+path = "src/bin/sched/t-pi-futex.rs"
+
+[[bin]]
+name = "t-pid-numbers"
+path = "src/bin/proc/t-pid-numbers.rs"
+
+[[bin]]
+name = "t-pidfd"
+path = "src/bin/proc/t-pidfd.rs"
+
+[[bin]]
+name = "t-pipe2"
+path = "src/bin/ipc/t-pipe2.rs"
+
+[[bin]]
+name = "t-pipecost"
+path = "src/bin/ipc/t-pipecost.rs"
+
+[[bin]]
+name = "t-poll"
+path = "src/bin/ipc/t-poll.rs"
+
+[[bin]]
+name = "t-poll-idle"
+path = "src/bin/ipc/t-poll-idle.rs"
+
+[[bin]]
+name = "t-poll-signal"
+path = "src/bin/ipc/t-poll-signal.rs"
+
+[[bin]]
+name = "t-poll-wait"
+path = "src/bin/ipc/t-poll-wait.rs"
+
+[[bin]]
+name = "t-posix"
+path = "src/bin/misc/t-posix.rs"
+
+[[bin]]
+name = "t-prctl"
+path = "src/bin/misc/t-prctl.rs"
+
+[[bin]]
+name = "t-preadv2"
+path = "src/bin/fs/t-preadv2.rs"
+
+[[bin]]
+name = "t-prime"
+path = "src/bin/drm/t-prime.rs"
+
+[[bin]]
+name = "t-priority"
+path = "src/bin/sched/t-priority.rs"
+
+[[bin]]
+name = "t-prlimit64"
+path = "src/bin/sched/t-prlimit64.rs"
+
+[[bin]]
+name = "t-proc-access"
+path = "src/bin/proc/t-proc-access.rs"
+
+[[bin]]
+name = "t-proc-auxv"
+path = "src/bin/proc/t-proc-auxv.rs"
+
+[[bin]]
+name = "t-proc-dead"
+path = "src/bin/proc/t-proc-dead.rs"
+
+[[bin]]
+name = "t-proc-exe-path"
+path = "src/bin/proc/t-proc-exe-path.rs"
+
+[[bin]]
+name = "t-proc-io"
+path = "src/bin/proc/t-proc-io.rs"
+
+[[bin]]
+name = "t-proc-mem"
+path = "src/bin/proc/t-proc-mem.rs"
+
+[[bin]]
+name = "t-proc-modes"
+path = "src/bin/proc/t-proc-modes.rs"
+
+[[bin]]
+name = "t-proc-nlink"
+path = "src/bin/proc/t-proc-nlink.rs"
+
+[[bin]]
+name = "t-proc-owner"
+path = "src/bin/proc/t-proc-owner.rs"
+
+[[bin]]
+name = "t-proc-syscall"
+path = "src/bin/proc/t-proc-syscall.rs"
+
+[[bin]]
+name = "t-proc-timers"
+path = "src/bin/proc/t-proc-timers.rs"
+
+[[bin]]
+name = "t-proc-words"
+path = "src/bin/proc/t-proc-words.rs"
+
+[[bin]]
+name = "t-process-madvise"
+path = "src/bin/mm/t-process-madvise.rs"
+
+[[bin]]
+name = "t-process-vm-libc"
+path = "src/bin/sched/t-process-vm-libc.rs"
+
+[[bin]]
+name = "t-procstat"
+path = "src/bin/proc/t-procstat.rs"
+
+[[bin]]
+name = "t-ptrace"
+path = "src/bin/sched/t-ptrace.rs"
+
+[[bin]]
+name = "t-ptrace-attach"
+path = "src/bin/sched/t-ptrace-attach.rs"
+
+[[bin]]
+name = "t-ptrace-exec"
+path = "src/bin/sched/t-ptrace-exec.rs"
+
+[[bin]]
+name = "t-ptrace-fault-stop"
+path = "src/bin/sched/t-ptrace-fault-stop.rs"
+
+[[bin]]
+name = "t-ptrace-fpregset"
+path = "src/bin/sched/t-ptrace-fpregset.rs"
+
+[[bin]]
+name = "t-ptrace-poketext"
+path = "src/bin/sched/t-ptrace-poketext.rs"
+
+[[bin]]
+name = "t-ptrace-seize"
+path = "src/bin/sched/t-ptrace-seize.rs"
+
+[[bin]]
+name = "t-ptrace-stops"
+path = "src/bin/sched/t-ptrace-stops.rs"
+
+[[bin]]
+name = "t-pty"
+path = "src/bin/drivers/t-pty.rs"
+
+[[bin]]
+name = "t-range-advice"
+path = "src/bin/mm/t-range-advice.rs"
+
+[[bin]]
+name = "t-raw-recvmsg"
+path = "src/bin/net/t-raw-recvmsg.rs"
+
+[[bin]]
+name = "t-rawicmp"
+path = "src/bin/net/t-rawicmp.rs"
+
+[[bin]]
+name = "t-read"
+path = "src/bin/fs/t-read.rs"
+
+[[bin]]
+name = "t-readdir-delete"
+path = "src/bin/fs/t-readdir-delete.rs"
+
+[[bin]]
+name = "t-readlink"
+path = "src/bin/fs/t-readlink.rs"
+
+[[bin]]
+name = "t-readv"
+path = "src/bin/fs/t-readv.rs"
+
+[[bin]]
+name = "t-reboot-libc"
+path = "src/bin/misc/t-reboot-libc.rs"
+
+[[bin]]
+name = "t-recvmsg-iov"
+path = "src/bin/net/t-recvmsg-iov.rs"
+
+[[bin]]
+name = "t-regs-across-syscall"
+path = "src/bin/misc/t-regs-across-syscall.rs"
+
+[[bin]]
+name = "t-rename"
+path = "src/bin/fs/t-rename.rs"
+
+[[bin]]
+name = "t-rename-big"
+path = "src/bin/fs/t-rename-big.rs"
+
+[[bin]]
+name = "t-renameat2"
+path = "src/bin/fs/t-renameat2.rs"
+
+[[bin]]
+name = "t-rmdir"
+path = "src/bin/fs/t-rmdir.rs"
+
+[[bin]]
+name = "t-rmtree"
+path = "src/bin/fs/t-rmtree.rs"
+
+[[bin]]
+name = "t-rr-interval"
+path = "src/bin/sched/t-rr-interval.rs"
+
+[[bin]]
+name = "t-rseq"
+path = "src/bin/sched/t-rseq.rs"
+
+[[bin]]
+name = "t-rsssplit"
+path = "src/bin/mm/t-rsssplit.rs"
+
+[[bin]]
+name = "t-rt-sigaction"
+path = "src/bin/signal/t-rt-sigaction.rs"
+
+[[bin]]
+name = "t-rt-signal-queue"
+path = "src/bin/signal/t-rt-signal-queue.rs"
+
+[[bin]]
+name = "t-rt-sigprocmask"
+path = "src/bin/signal/t-rt-sigprocmask.rs"
+
+[[bin]]
+name = "t-rt-sigtimedwait"
+path = "src/bin/signal/t-rt-sigtimedwait.rs"
+
+[[bin]]
+name = "t-rt-tgsigqueueinfo"
+path = "src/bin/signal/t-rt-tgsigqueueinfo.rs"
+
+[[bin]]
+name = "t-rtc"
+path = "src/bin/signal/t-rtc.rs"
+
+[[bin]]
+name = "t-rusage-maxrss"
+path = "src/bin/sched/t-rusage-maxrss.rs"
+
+[[bin]]
+name = "t-rusage-switch"
+path = "src/bin/sched/t-rusage-switch.rs"
+
+[[bin]]
+name = "t-rw-precedence"
+path = "src/bin/fs/t-rw-precedence.rs"
+
+[[bin]]
+name = "t-sa-restart"
+path = "src/bin/signal/t-sa-restart.rs"
+
+[[bin]]
+name = "t-sched-attr"
+path = "src/bin/sched/t-sched-attr.rs"
+
+[[bin]]
+name = "t-sched-getaffinity"
+path = "src/bin/sched/t-sched-getaffinity.rs"
+
+[[bin]]
+name = "t-sched-order"
+path = "src/bin/sched/t-sched-order.rs"
+
+[[bin]]
+name = "t-sched-pid"
+path = "src/bin/sched/t-sched-pid.rs"
+
+[[bin]]
+name = "t-sched-policy"
+path = "src/bin/sched/t-sched-policy.rs"
+
+[[bin]]
+name = "t-seat"
+path = "src/bin/ns/t-seat.rs"
+
+[[bin]]
+name = "t-seccomp"
+path = "src/bin/ns/t-seccomp.rs"
+
+[[bin]]
+name = "t-secretmem"
+path = "src/bin/mm/t-secretmem.rs"
+
+[[bin]]
+name = "t-segv"
+path = "src/bin/misc/t-segv.rs"
+
+[[bin]]
+name = "t-select"
+path = "src/bin/ipc/t-select.rs"
+
+[[bin]]
+name = "t-set-robust-list"
+path = "src/bin/sched/t-set-robust-list.rs"
+
+[[bin]]
+name = "t-set-tid-address"
+path = "src/bin/sched/t-set-tid-address.rs"
+
+[[bin]]
+name = "t-setfl"
+path = "src/bin/fs/t-setfl.rs"
+
+[[bin]]
+name = "t-sfd-timer-record"
+path = "src/bin/time/t-sfd-timer-record.rs"
+
+[[bin]]
+name = "t-sh"
+path = "src/bin/misc/t-sh.rs"
+
+[[bin]]
+name = "t-sigaltstack"
+path = "src/bin/signal/t-sigaltstack.rs"
+
+[[bin]]
+name = "t-signal-delivery"
+path = "src/bin/signal/t-signal-delivery.rs"
+
+[[bin]]
+name = "t-signal-frame"
+path = "src/bin/signal/t-signal-frame.rs"
+
+[[bin]]
+name = "t-signal-inherit"
+path = "src/bin/signal/t-signal-inherit.rs"
+
+[[bin]]
+name = "t-signal-no-altstack"
+path = "src/bin/signal/t-signal-no-altstack.rs"
+
+[[bin]]
+name = "t-signal-park"
+path = "src/bin/signal/t-signal-park.rs"
+
+[[bin]]
+name = "t-signal-permission"
+path = "src/bin/signal/t-signal-permission.rs"
+
+[[bin]]
+name = "t-signal-trap-door"
+path = "src/bin/signal/t-signal-trap-door.rs"
+
+[[bin]]
+name = "t-signalfd"
+path = "src/bin/signal/t-signalfd.rs"
+
+[[bin]]
+name = "t-sigpipe"
+path = "src/bin/signal/t-sigpipe.rs"
+
+[[bin]]
+name = "t-sigreturn"
+path = "src/bin/signal/t-sigreturn.rs"
+
+[[bin]]
+name = "t-single-step"
+path = "src/bin/sched/t-single-step.rs"
+
+[[bin]]
+name = "t-sleep-subtick"
+path = "src/bin/time/t-sleep-subtick.rs"
+
+[[bin]]
+name = "t-smaps"
+path = "src/bin/proc/t-smaps.rs"
+
+[[bin]]
+name = "t-smaps-rollup"
+path = "src/bin/proc/t-smaps-rollup.rs"
+
+[[bin]]
+name = "t-sock-flags"
+path = "src/bin/net/t-sock-flags.rs"
+
+[[bin]]
+name = "t-sock-timeout"
+path = "src/bin/net/t-sock-timeout.rs"
+
+[[bin]]
+name = "t-sockbuf"
+path = "src/bin/net/t-sockbuf.rs"
+
+[[bin]]
+name = "t-socket"
+path = "src/bin/net/t-socket.rs"
+
+[[bin]]
+name = "t-socketpair"
+path = "src/bin/net/t-socketpair.rs"
+
+[[bin]]
+name = "t-sockmsg"
+path = "src/bin/net/t-sockmsg.rs"
+
+[[bin]]
+name = "t-sockopt"
+path = "src/bin/net/t-sockopt.rs"
+
+[[bin]]
+name = "t-sockopt-names"
+path = "src/bin/net/t-sockopt-names.rs"
+
+[[bin]]
+name = "t-splice"
+path = "src/bin/ipc/t-splice.rs"
+
+[[bin]]
+name = "t-stack-overflow"
+path = "src/bin/misc/t-stack-overflow.rs"
+
+[[bin]]
+name = "t-stale-pid"
+path = "src/bin/sched/t-stale-pid.rs"
+
+[[bin]]
+name = "t-starttime"
+path = "src/bin/proc/t-starttime.rs"
+
+[[bin]]
+name = "t-stat-bounds"
+path = "src/bin/proc/t-stat-bounds.rs"
+
+[[bin]]
+name = "t-stat-buffer"
+path = "src/bin/proc/t-stat-buffer.rs"
+
+[[bin]]
+name = "t-stat-consistency"
+path = "src/bin/proc/t-stat-consistency.rs"
+
+[[bin]]
+name = "t-stat-exitcode"
+path = "src/bin/proc/t-stat-exitcode.rs"
+
+[[bin]]
+name = "t-stat-faults"
+path = "src/bin/proc/t-stat-faults.rs"
+
+[[bin]]
+name = "t-stat-flags"
+path = "src/bin/proc/t-stat-flags.rs"
+
+[[bin]]
+name = "t-stat-image"
+path = "src/bin/fs/t-stat-image.rs"
+
+[[bin]]
+name = "t-stat-rsslim"
+path = "src/bin/proc/t-stat-rsslim.rs"
+
+[[bin]]
+name = "t-stat-signal-fields"
+path = "src/bin/proc/t-stat-signal-fields.rs"
+
+[[bin]]
+name = "t-stat-tty"
+path = "src/bin/proc/t-stat-tty.rs"
+
+[[bin]]
+name = "t-statfs"
+path = "src/bin/fs/t-statfs.rs"
+
+[[bin]]
+name = "t-statm"
+path = "src/bin/proc/t-statm.rs"
+
+[[bin]]
+name = "t-statmount"
+path = "src/bin/fs/t-statmount.rs"
+
+[[bin]]
+name = "t-status-counts"
+path = "src/bin/proc/t-status-counts.rs"
+
+[[bin]]
+name = "t-status-identity"
+path = "src/bin/proc/t-status-identity.rs"
+
+[[bin]]
+name = "t-status-masks"
+path = "src/bin/proc/t-status-masks.rs"
+
+[[bin]]
+name = "t-status-vm"
+path = "src/bin/proc/t-status-vm.rs"
+
+[[bin]]
+name = "t-statx"
+path = "src/bin/fs/t-statx.rs"
+
+[[bin]]
+name = "t-statx-agree"
+path = "src/bin/fs/t-statx-agree.rs"
+
+[[bin]]
+name = "t-stdargs"
+path = "src/bin/misc/t-stdargs.rs"
+
+[[bin]]
+name = "t-stdresolve"
+path = "src/bin/net/t-stdresolve.rs"
+
+[[bin]]
+name = "t-stdspawn"
+path = "src/bin/sched/t-stdspawn.rs"
+
+[[bin]]
+name = "t-steal"
+path = "src/bin/sched/t-steal.rs"
+
+[[bin]]
+name = "t-sync"
+path = "src/bin/fs/t-sync.rs"
+
+[[bin]]
+name = "t-sysfs-cpu"
+path = "src/bin/drivers/t-sysfs-cpu.rs"
+
+[[bin]]
+name = "t-sysfs-drm"
+path = "src/bin/drm/t-sysfs-drm.rs"
+
+[[bin]]
+name = "t-syslog"
+path = "src/bin/ipc/t-syslog.rs"
+
+[[bin]]
+name = "t-sysv-msg"
+path = "src/bin/ipc/t-sysv-msg.rs"
+
+[[bin]]
+name = "t-sysv-sem"
+path = "src/bin/ipc/t-sysv-sem.rs"
+
+[[bin]]
+name = "t-sysv-shm"
+path = "src/bin/ipc/t-sysv-shm.rs"
+
+[[bin]]
+name = "t-tcp"
+path = "src/bin/net/t-tcp.rs"
+
+[[bin]]
+name = "t-tcp-close"
+path = "src/bin/net/t-tcp-close.rs"
+
+[[bin]]
+name = "t-tcp-listen"
+path = "src/bin/net/t-tcp-listen.rs"
+
+[[bin]]
+name = "t-tee"
+path = "src/bin/ipc/t-tee.rs"
+
+[[bin]]
+name = "t-thread-join"
+path = "src/bin/sched/t-thread-join.rs"
+
+[[bin]]
+name = "t-thread-sighand"
+path = "src/bin/sched/t-thread-sighand.rs"
+
+[[bin]]
+name = "t-tid-dir"
+path = "src/bin/proc/t-tid-dir.rs"
+
+[[bin]]
+name = "t-timer-cpuclock"
+path = "src/bin/time/t-timer-cpuclock.rs"
+
+[[bin]]
+name = "t-timer-create"
+path = "src/bin/time/t-timer-create.rs"
+
+[[bin]]
+name = "t-timer-order"
+path = "src/bin/time/t-timer-order.rs"
+
+[[bin]]
+name = "t-timerfd"
+path = "src/bin/time/t-timerfd.rs"
+
+[[bin]]
+name = "t-times"
+path = "src/bin/sched/t-times.rs"
+
+[[bin]]
+name = "t-tmpfile-link"
+path = "src/bin/fs/t-tmpfile-link.rs"
+
+[[bin]]
+name = "t-tmpfs-limits"
+path = "src/bin/mm/t-tmpfs-limits.rs"
+
+[[bin]]
+name = "t-trap-at-trap"
+path = "src/bin/misc/t-trap-at-trap.rs"
+
+[[bin]]
+name = "t-trap-signal"
+path = "src/bin/misc/t-trap-signal.rs"
+
+[[bin]]
+name = "t-truncate"
+path = "src/bin/fs/t-truncate.rs"
+
+[[bin]]
+name = "t-tty-eintr"
+path = "src/bin/drivers/t-tty-eintr.rs"
+
+[[bin]]
+name = "t-tty-nonblock"
+path = "src/bin/drivers/t-tty-nonblock.rs"
+
+[[bin]]
+name = "t-tty-query"
+path = "src/bin/drivers/t-tty-query.rs"
+
+[[bin]]
+name = "t-tty-vtime"
+path = "src/bin/drivers/t-tty-vtime.rs"
+
+[[bin]]
+name = "t-udev-worker"
+path = "src/bin/drm/t-udev-worker.rs"
+
+[[bin]]
+name = "t-udp"
+path = "src/bin/net/t-udp.rs"
+
+[[bin]]
+name = "t-udp-loopback"
+path = "src/bin/net/t-udp-loopback.rs"
+
+[[bin]]
+name = "t-udpblock"
+path = "src/bin/net/t-udpblock.rs"
+
+[[bin]]
+name = "t-uevent"
+path = "src/bin/drm/t-uevent.rs"
+
+[[bin]]
+name = "t-uevent-doors"
+path = "src/bin/drm/t-uevent-doors.rs"
+
+[[bin]]
+name = "t-uevent-multi"
+path = "src/bin/drm/t-uevent-multi.rs"
+
+[[bin]]
+name = "t-uevent-opts"
+path = "src/bin/drm/t-uevent-opts.rs"
+
+[[bin]]
+name = "t-umask"
+path = "src/bin/fs/t-umask.rs"
+
+[[bin]]
+name = "t-uname"
+path = "src/bin/misc/t-uname.rs"
+
+[[bin]]
+name = "t-unix"
+path = "src/bin/net/t-unix.rs"
+
+[[bin]]
+name = "t-unix-close"
+path = "src/bin/net/t-unix-close.rs"
+
+[[bin]]
+name = "t-unix-dgram"
+path = "src/bin/net/t-unix-dgram.rs"
+
+[[bin]]
+name = "t-unix-peek"
+path = "src/bin/net/t-unix-peek.rs"
+
+[[bin]]
+name = "t-unix-rustix"
+path = "src/bin/net/t-unix-rustix.rs"
+
+[[bin]]
+name = "t-unix-scm"
+path = "src/bin/net/t-unix-scm.rs"
+
+[[bin]]
+name = "t-unix-seqpacket"
+path = "src/bin/net/t-unix-seqpacket.rs"
+
+[[bin]]
+name = "t-unlinkat"
+path = "src/bin/fs/t-unlinkat.rs"
+
+[[bin]]
+name = "t-unshare-fs"
+path = "src/bin/ns/t-unshare-fs.rs"
+
+[[bin]]
+name = "t-uptime-shape"
+path = "src/bin/proc/t-uptime-shape.rs"
+
+[[bin]]
+name = "t-userfaultfd"
+path = "src/bin/mm/t-userfaultfd.rs"
+
+[[bin]]
+name = "t-virtgpu"
+path = "src/bin/drm/t-virtgpu.rs"
+
+[[bin]]
+name = "t-vmsplice"
+path = "src/bin/ipc/t-vmsplice.rs"
+
+[[bin]]
+name = "t-vmstatus"
+path = "src/bin/proc/t-vmstatus.rs"
+
+[[bin]]
+name = "t-vt"
+path = "src/bin/drm/t-vt.rs"
+
+[[bin]]
+name = "t-wait-eintr"
+path = "src/bin/sched/t-wait-eintr.rs"
+
+[[bin]]
+name = "t-wait-many"
+path = "src/bin/sched/t-wait-many.rs"
+
+[[bin]]
+name = "t-wait4"
+path = "src/bin/sched/t-wait4.rs"
+
+[[bin]]
+name = "t-waitid"
+path = "src/bin/sched/t-waitid.rs"
+
+[[bin]]
+name = "t-wchan"
+path = "src/bin/sched/t-wchan.rs"
+
+[[bin]]
+name = "t-write"
+path = "src/bin/fs/t-write.rs"
+
+[[bin]]
+name = "t-writev"
+path = "src/bin/fs/t-writev.rs"
+
+[[bin]]
+name = "t-xattr"
+path = "src/bin/fs/t-xattr.rs"

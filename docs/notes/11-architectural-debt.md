@@ -277,7 +277,7 @@ which is true of the rest of `net` and was false of this file.
 **Settled by Step F, and the reading that settled it was of what the three tests pinned rather than
 of how to make them run.** They were `send`/`recv` on a `socketpair`, the `sendmsg`/`recvmsg` shapes on
 the same channel, and its two refusals (`EISCONN` for a destination, `EAGAIN` for `MSG_DONTWAIT` on an
-empty one) — every one pinned, line for line and in more detail, by `user/tests/src/bin/t-sockmsg.rs`,
+empty one) — every one pinned, line for line and in more detail, by `user/tests/src/bin/net/t-sockmsg.rs`,
 a program the sweep *does* boot (its header names the caller it exists for: sudo's monitor channel).
 The module is deleted, the pins are where they always were, and the criterion and its mechanical
 check are §11.2 Step F's.
@@ -704,7 +704,7 @@ effort. Making `net` host-compilable means a device seam for `drivers::virtio::n
 clock seam for `arch::timer` (10 machine references across `net/mod.rs`, `net/socket.rs` and
 `net/vsock.rs`, plus `smoltcp` moved out from under the `target_os = "none"` dependency) — real
 Phase-11 B work, not Step F work. The three tests, read instead of assumed, turned out to be
-`t-sockmsg`'s subject: `user/tests/src/bin/t-sockmsg.rs` pins `send`/`recv` both ways, the
+`t-sockmsg`'s subject: `user/tests/src/bin/net/t-sockmsg.rs` pins `send`/`recv` both ways, the
 `sendmsg`/`recvmsg` gather and its "no address, no control data, no flags" answer, `MSG_DONTWAIT` on an
 empty pair as `EAGAIN`, and a destination on a connected pair as `EISCONN` — the same four claims, in a
 program that boots. The module is deleted and §11.1.10 records where its coverage lives; a comment at

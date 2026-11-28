@@ -5716,7 +5716,7 @@ fn close_one(fd: i32) -> isize {
         // closes, so closing one of several `dup`s leaves them in force
         // (measured on a current host: `flock(a, LOCK_EX)`, `close(dup_of_a)`,
         // then a fresh `open()` still answers `EWOULDBLOCK` - `docs/notes/`
-        // §15.16, `user/tests/src/bin/t-filelock.rs`). Asked after the close,
+        // §15.16, `user/tests/src/bin/fs/t-filelock.rs`). Asked after the close,
         // where "last" is knowable, exactly like the evdev read position and
         // the DRM master above.
         let inode = file.inode();

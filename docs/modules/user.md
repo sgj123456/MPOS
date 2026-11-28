@@ -10,7 +10,7 @@ between them is *what a program needs to be a program*:
 | Path | What it is | Built for |
 |---|---|---|
 | `src/` (`mpos-user`) | ordinary `std` programs that ship in the system image; `src/bin/hello.rs` is the one there today | `x86_64-unknown-linux-musl`, static |
-| `tests/` (`mpos-user-tests`) | the test suite: flat, auto-discovered `src/bin/t-*.rs`, each a `fn main` that takes its verdict from the crate's own `Report` | `x86_64-unknown-linux-musl`, static; runs on **both** machines |
+| `tests/` (`mpos-user-tests`) | the test suite: `src/bin/<group>/t-*.rs` grouped by subsystem (one explicit `[[bin]]` per program in `tests/Cargo.toml`), each a `fn main` that takes its verdict from the crate's own `Report` | `x86_64-unknown-linux-musl`, static; runs on **both** machines |
 
 One suite, and its shape is the end of a migration rather than a preference. It
 used to be two: a `no_std` raw-syscall conformance crate (`user/abitest`, built
@@ -42,7 +42,7 @@ builds, stages and reads the verdicts), the kernel-side pins (those are host
 | `src/bin/hello.rs` | the one shipped program |
 | `tests/Cargo.toml` | the test crate and the **`rustix`-first / `libc`-clauses rule** in its header |
 | `tests/src/lib.rs` | the shared verdict protocol: `Report::check`/`Report::finish`, and `host_run()` (the `MPOS_ON_HOST` gate) |
-| `tests/src/bin/t-*.rs` | one flat, auto-discovered file per claim family; the name keeps its `t-` prefix because the test `/init` globs `/bin/t-*` |
+| `tests/src/bin/<group>/t-*.rs` | one file per claim family, grouped by subsystem (`fs`, `proc`, `mm`, `signal`, `sched`, `ipc`, `net`, `ns`, `time`, `drm`, `drivers`, `misc`); the name keeps its `t-` prefix because the test `/init` globs `/bin/t-*`, and each has an explicit `[[bin]]` because Cargo does not auto-discover nested `src/bin` |
 | `../tests.toml` | which programs the default sweep runs, and its groups — written in the three sections every config file here uses, so `[default]` binds both machines and a machine's own `gaps` is that machine's alone |
 | `../xtask/src/selftest.rs` | the runner: builds the crate, stages the selection, writes the test `/init` (`TEST_INIT`) and reads `=== RUN/PASS/FAIL/SUMMARY/END` |
 

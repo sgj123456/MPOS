@@ -1032,9 +1032,10 @@ fn build_user_tests(arch: Arch) -> Result<Vec<UserTest>> {
 /// Find every test program under `src_dir`, recursing into subdirectories,
 /// and answer the one binary per source the build must have produced.
 ///
-/// The walk covers subdirectories because the suite used to be split by what
-/// a test needs, and the binary keeps the file's name either way: that is
-/// what a `/bin/t-*` run and the verdict line are keyed on.
+/// The walk covers subdirectories because the suite is grouped by subsystem
+/// under `src/bin/` (one explicit `[[bin]]` per program), and the binary keeps
+/// the file's name either way: that is what a `/bin/t-*` run and the verdict
+/// line are keyed on.
 pub(crate) fn collect_user_tests(
     src_dir: &Path,
     out_dir: &Path,

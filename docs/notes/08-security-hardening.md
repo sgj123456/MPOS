@@ -137,7 +137,7 @@ process's fault. (3) The kernel heap's `Vec` growth still reaches
 `handle_alloc_error` and panics: this item ends *demand paging's* half of
 `ENOMEM`, not the allocator's. R.8 now says exactly that.
 
-**The pin** is `user/tests/src/bin/t-oom-kill.rs`: two re-executed fixtures touch
+**The pin** is `user/tests/src/bin/mm/t-oom-kill.rs`: two re-executed fixtures touch
 a 1900 MiB anonymous mapping - one on its own thread, one on a *thread of* a
 process whose leader sleeps 22 s - and the parent claims `WIFSIGNALED`/
 `WTERMSIG == SIGKILL` for both, then maps and touches 16 MiB to show the frames
@@ -467,7 +467,7 @@ identity map to reach it — plus the `SECRETMEM` accounting line in
 no-exec rule and the coredump exclusion. None of that exists, and none of it is a
 stub: each piece is what makes the property real.
 
-**Pin** `user/tests/src/bin/t-secretmem.rs` (the gap gets its pin, per rule 6).
+**Pin** `user/tests/src/bin/mm/t-secretmem.rs` (the gap gets its pin, per rule 6).
 On the guest the claims are the refusal: `memfd_secret(2)` is absent and says
 `ENOSYS`, and the absence is not a flag question (`1` and `0x8000_0000` are
 `ENOSYS` too, because a missing call takes no flags). If a future kernel grows
@@ -1476,7 +1476,7 @@ path — `sigaltstack` (the per-thread record), `SA_ONSTACK` (`on_alt` in
 `src/syscall/linux/proc.rs:128`), `deliver_at_trap` — is right for the shape a crash handler
 depends on.
 
-Pinned by `user/tests/src/bin/t-stack-overflow.rs`: the child recurses 4 KiB frames past
+Pinned by `user/tests/src/bin/misc/t-stack-overflow.rs`: the child recurses 4 KiB frames past
 1900 deep (8 MiB), the handler encodes `si_code`/address/depth in its exit word, and the
 parent asserts every part. Green on the host and on both arms (`=== RUN t-stack-overflow` →
 `=== PASS t-stack-overflow`, x86_64 345 user tests, aarch64 340).
@@ -2150,7 +2150,7 @@ Linux's own `MAP_PRIVATE` costs on the write.
 
 ### The pins
 
-`user/tests/src/bin/t-mmap-memfd-private.rs` asserts the fourth probe's claims
+`user/tests/src/bin/mm/t-mmap-memfd-private.rs` asserts the fourth probe's claims
 through the descriptor (`pread`) as well as through the two mappings, so the
 object's own bytes are read by a door no mapping shares. It is in the default
 sweep on both machines.

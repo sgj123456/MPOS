@@ -316,7 +316,7 @@ are not restated in the phase sections above.
         the four `ifreq` link ioctls (`fs/ioctl.rs` 22 → 18) and the unix-socket half of
         `fs/mod.rs`'s nonblocking push (4 → 2, both of the remainder the input driver's, which
         is a real absence) had been gated when `net` was the first machine's alone, so §13.4
-        made their gates **stale** - a deletion, not a flag. `user/tests/src/bin/t-ifreq.rs`
+        made their gates **stale** - a deletion, not a flag. `user/tests/src/bin/net/t-ifreq.rs`
         now drives all six requests on both machines, which is what keeps a gate from going
         stale there unnoticed again (a read arm and a write arm of one family disagreeing is
         exactly what it catches). And the register-ABI relocation's first stage landed:
@@ -565,7 +565,7 @@ are not restated in the phase sections above.
         `O_LARGEFILE`. `O_DIRECTORY` and `O_NOFOLLOW` are now per-machine (and
         `O_DIRECT`, `O_LARGEFILE` documented as the other two arm64 overrides;
         `O_LARGEFILE` stays undefined because the kernel ignores it, which is what
-        matters). Pinned by `user/tests/src/bin/t-open-flags.rs` on **both** machines -
+        matters). Pinned by `user/tests/src/bin/fs/t-open-flags.rs` on **both** machines -
         it drives `libc`'s own constants through this kernel and fails on three checks
         on the old table (`open(symlink, O_RDONLY|O_CLOEXEC)` is `ELOOP` instead of
         opening, `open(file, O_DIRECTORY)` succeeds instead of `ENOTDIR`, and
@@ -581,7 +581,7 @@ are not restated in the phase sections above.
         its 26-byte buffer, and "36812-02-20 00:36:16" is 26 characters. Fixed by
         restoring the anchor (and checking the restore), with the reason written into the
         check: a check must leave the machine as it found it. Pinned by
-        `user/tests/src/bin/t-localtime.rs` on **both** machines - the first test either
+        `user/tests/src/bin/time/t-localtime.rs` on **both** machines - the first test either
         suite has had for `localtime`/`asctime` - which reads the anchor back as
         `CLOCK_REALTIME - CLOCK_MONOTONIC`, ranges every `struct tm` field, and fails on
         the old kernel at `the year is a live one (got 36812)` before dying in
@@ -597,7 +597,7 @@ are not restated in the phase sections above.
         and the PL031 underneath it was wrongly believed to be a read-only counter. Both
         closed; the Alpine boot's runlevel output is now `[ ok ]` on every line, with no
         `[ !! ]` and no `modprobe` warning at all. Pinned by
-        `user/tests/src/bin/t-rtc.rs` on **both** machines. Measured after: aarch64 sweep
+        `user/tests/src/bin/signal/t-rtc.rs` on **both** machines. Measured after: aarch64 sweep
         `pass=24 fail=0`, x86 gate `pass=154 fail=0 (154 built)`, `alpine-aarch64` exit 0
         with `Setting system clock using the hardware clock [UTC] ... [ ok ]` and
         `Loading modules ... [ ok ]`, `boot-aarch64` green, host 512, xtask 55,
@@ -620,7 +620,7 @@ are not restated in the phase sections above.
         `Tty::{vt,kd}_ioctl` un-gated to `target_os = "none"`; `pl011::drain_input` calls
         `vcmux::route_input` instead of the console tty (the 16550's handler's exact shape); and
         `vcmux::init()` goes up before the console interrupt is armed, the order x86_64's boot uses.
-        Both kernels and the loader build; fmt clean. Pinned by `user/tests/src/bin/t-vt.rs` on both
+        Both kernels and the loader build; fmt clean. Pinned by `user/tests/src/bin/drm/t-vt.rs` on both
         machines: the ioctl words are read out of the shipped headers, the mode and keyboard-mode
         families are round trips over `/dev/tty1`, the `VT_*` family runs over `/dev/tty0` (a serial
         tty answers `ENOTTY` to it, which is what the harness hands the program), the switch is
@@ -715,7 +715,7 @@ are not restated in the phase sections above.
         (`src/vfs/tty.rs`) writes `term::vc::active()` into `v_active`, leaves `v_signal` untouched, and
         writes `vcmux::state_mask()` into `v_state` — measured on Linux 7.2.8 with all three shorts
         pre-filled `0xAAAA`: `v_signal` came back `0xAAAA`, `v_active` 1, `v_state` 67. Both pins now
-        assert the shape rather than describe it: `user/tests/src/bin/t-vt.rs` takes the sentinel route
+        assert the shape rather than describe it: `user/tests/src/bin/drm/t-vt.rs` takes the sentinel route
         (`[0xAAAAu16; 3]`, so "never written" is observable) and checks `v_active` names a console,
         `v_state` carries `/dev/tty0`'s always-open bit, and `v_signal` reads back the sentinel;
         `t-seat` (std side) asserts the same three claims through `[0xAAu8; 6]`, which is the fill that
@@ -1310,7 +1310,7 @@ are not restated in the phase sections above.
         exit status. The fix is a `Gate` operation that asks the question the slot actually poses
         (`syscall_entry_result_slot`): the number on x86_64, where `syscall` left it in `rax`, and
         the frame's own `x0` on aarch64.
-        **Pin.** `user/tests/src/bin/t-ptrace.rs`, on **both** machines - `TRACEME` and the stop it
+        **Pin.** `user/tests/src/bin/sched/t-ptrace.rs`, on **both** machines - `TRACEME` and the stop it
         produces, `GET_SYSCALL_INFO` at a signal stop (`NONE`, the machine's `arch`, the tracee's own
         `ip`/`sp`, which is what `strace`'s startup probe reads and rejects the whole structure over),
         `SETOPTIONS` and its refusal of an unknown bit, `GETREGSET`/`NT_PRSTATUS` with the `iovec`'s
@@ -1494,7 +1494,7 @@ are not restated in the phase sections above.
         `CAD_ON`, `ENABLE_CAD` and `HALT_SYSTEM` - so busybox `init`'s shutdown half and `halt -f`
         were among the callers being refused, on x86_64 too, since the handler was written.
         `abi::reboot_command` now reads the three words as `u32`.
-        **Pins.** `user/tests/src/bin/t-reboot-libc.rs` on both machines: it drives `libc::reboot`
+        **Pins.** `user/tests/src/bin/misc/t-reboot-libc.rs` on both machines: it drives `libc::reboot`
         (the entry point a C program reaches, with musl supplying the magics), asserts both policy
         words are served, and asserts an unknown command is `EINVAL` rather than `ENOSYS` - the
         difference between "no such word" and "no such call". It never touches a stop word, and it
@@ -1529,7 +1529,7 @@ are not restated in the phase sections above.
         `linkat(AT_FDCWD, "/proc/self/fd/N", cache_fd, "…tmp.PID", AT_SYMLINK_FOLLOW)`, then
         `renameat` into place - and the `EXDEV` is the kernel's answer to step 3, about an inode born
         in the very directory it was being linked into.
-        **How it was localised, in three runs.** (1) `user/tests/src/bin/t-tmpfile-link.rs` drives
+        **How it was localised, in three runs.** (1) `user/tests/src/bin/fs/t-tmpfile-link.rs` drives
         those four steps as a program; its first aarch64 run was red with **errno 2** - not the bug,
         but the *harness*: the aarch64 sweep's runner mounts only `/tmp`, so `/proc/self/fd/N` did not
         resolve (the x86_64 harness's `/init` mounts `/proc` with busybox, and a real boot has one

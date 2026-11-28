@@ -2520,7 +2520,7 @@ Four supporting pieces, each of them load-bearing:
   a second fault.
 
 **The pin** gained the handler shape as its last two claims
-(`user/tests/src/bin/t-ptrace-fault-stop.rs`): a third child maps a page, starts
+(`user/tests/src/bin/sched/t-ptrace-fault-stop.rs`): a third child maps a page, starts
 unmapping it inside its handler, and on one `PTRACE_CONT` with `SIGSEGV` must print
 neither stop nor death but reach its own `_exit(7)` -
 `ok: and one resume runs the program's own handler (…, code 7)`. Counterfactual:
@@ -2718,7 +2718,7 @@ still 0 bytes, and the failure is now a hang rather than a crash.
   subdirectory must; `/proc/sys` must stay `1` beside an identically-shaped
   ordinary directory that answers `3`; the root must answer `0` rather than a
   number it invented).
-- Guest: `user/tests/src/bin/t-proc-nlink.rs` - `task/` is `3`, two threads make
+- Guest: `user/tests/src/bin/proc/t-proc-nlink.rs` - `task/` is `3`, two threads make
   it `5`, joining brings it back to `3`; the same process's `fd/` stays `2`
   throughout (a `2 + entries` implementation counts files and answers tens); the
   `/proc/sys` subtree is `1` while `/proc/bus` is not; `fstatat(dirfd, "task/")`
@@ -2908,7 +2908,7 @@ named a word clears it. Nothing else about the teardown order moved -
 why clearing for a group that is being torn down is harmless.
 
 **The pin, and the three shapes that were rejected before it** (AGENTS.md: a pin
-that passes with *and* without the change pins nothing). `user/tests/src/bin/t-thread-join.rs`:
+that passes with *and* without the change pins nothing). `user/tests/src/bin/sched/t-thread-join.rs`:
 
 1. `std::thread::spawn` + `join` - passed on a kernel carrying the defect. Rust's
    join does not wait on the word this flag clears for a plain worker.

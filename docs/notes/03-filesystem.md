@@ -838,7 +838,7 @@ records read-only is one its filesystem honours), propagation is always
 peer group), and a foreign `mnt_ns_id` is `EOPNOTSUPP` - a namespace id this
 caller cannot name rather than a lie about the caller's own table.
 
-**Pin**: `user/tests/src/bin/t-statmount.rs` - the request versions, the mask
+**Pin**: `user/tests/src/bin/fs/t-statmount.rs` - the request versions, the mask
 the kernel writes, the string offsets (including the empty root), the unique id
 and its parent, the tmpfs magic, the stable nonzero namespace id, the
 unknown-bit answer, truncation vs `EOVERFLOW` vs zero-length, the id/flags
@@ -924,7 +924,7 @@ value pointer with a size of 0 is not read — the empty value is stored, so a
 answered its own refusal. (4) Nothing here charges an attribute to a mount's
 usage: the precedent is `RamFs`'s directory entries, which are uncharged too.
 
-**Pin**: `user/tests/src/bin/t-xattr.rs`, rewritten from the refusal pin to the
+**Pin**: `user/tests/src/bin/fs/t-xattr.rs`, rewritten from the refusal pin to the
 new contract (44 claims): the store and its probes, both flags bits and their
 measured non-`EINVAL` combination, the 64 KiB edge, every name refusal and its
 precedence over the walk, the list encoding, the per-kind refusals, the fd
@@ -941,7 +941,7 @@ green, which is the shape the old pin had.
 
 Files: `crates/err` (`ENODATA`), `src/vfs/xattr.rs` (new), `src/vfs/mod.rs`
 (`xattr_vault`), `src/vfs/ramfs.rs` (three stores), `src/syscall/linux/fs/file.rs`
-(the handlers), `user/tests/src/bin/t-xattr.rs`, and the uapi/roadmap rows.
+(the handlers), `user/tests/src/bin/fs/t-xattr.rs`, and the uapi/roadmap rows.
 ### 3.16 The mount API's superblock half — **DONE (2026-10-30)**
 
 The mount family landed in two halves. The *attachment* half (`open_tree`,
@@ -1023,7 +1023,7 @@ descriptor and the `open_tree` clone this kernel already served), so `Inode`
 gained `refuses_file_io()` and the read door asks it before the kind. The same
 answer now comes from both descriptors.
 
-**Pin**: `user/tests/src/bin/t-fsmount.rs` (21 claims - the context's shape, the
+**Pin**: `user/tests/src/bin/fs/t-fsmount.rs` (21 claims - the context's shape, the
 state machine's refusals, the descriptor's directory/`EBADF` shape, the attach
 and the device the attached name answers). Its claims were first run *as a
 reference against real Linux as root* (`sudo -n`, no `MPOS_ON_HOST`): every
@@ -1051,7 +1051,7 @@ no-byte-stream door), `src/vfs/file.rs` (the read door asks it first),
 `src/vfs/mod.rs` (`NoData`, `as_fs_context`, `refuses_file_io`), `src/uaccess.rs`
 (`ENODATA`), `src/syscall/linux/fs/file.rs` (`build_filesystem` extracted, three
 handlers, `move_mount`'s fresh branch), both `nr_*.rs` (430-432),
-`user/tests/src/bin/t-fsmount.rs` (new pin), `user/tests/src/bin/t-mount-api.rs`
+`user/tests/src/bin/fs/t-fsmount.rs` (new pin), `user/tests/src/bin/fs/t-mount-api.rs`
 (the quartet claim), and the uapi/roadmap rows.
 
 ### 3.17 A node with no attributes refuses the change, it does not accept it — **DONE** (2026-10-30)
@@ -1246,7 +1246,7 @@ of `may_as`'s "not policed", which is what makes an ordinary user's `0444` answe
 `EACCES` rather than `0`. `may_setattr` needed no change - it asks ownership, and the
 reported owner is root's.
 
-**Pin**: `user/tests/src/bin/t-proc-modes.rs` grew an `owner_and_time_doors` half - the
+**Pin**: `user/tests/src/bin/proc/t-proc-modes.rs` grew an `owner_and_time_doors` half - the
 sysctl's three time shapes and its refused `chown`, the pid directory's four `EPERM`s, a
 proc file's accepted `chown`, and six claims from a child that dropped to uid 65534
 (its `EACCES`/`EPERM` split on the sysctl, its device-node pair). The whole program was
@@ -1314,7 +1314,7 @@ Pins: `src/vfs/xattr.rs`'s three host tests (a counting room: charge, replacemen
 difference, drop releasing) and `src/vfs/ramfs.rs`'s
 `a_mounts_room_covers_the_attributes_its_inodes_keep` (a 64 KiB mount holds two
 22 KiB attributes, refuses the third, and takes the third after one is given
-back). `user/tests/src/bin/t-xattr.rs` carries the same claims on the guest
+back). `user/tests/src/bin/fs/t-xattr.rs` carries the same claims on the guest
 (`a size=64k mount holds two 22 KiB attributes`, `a mount's size= covers the
 attributes it keeps, so the third is ENOSPC`, `an attribute given back is room
 for the next one`); a host run skips them because Linux accepts all three, which
@@ -1413,7 +1413,7 @@ refusals item 138 gave the pid directory. `status` prints its `Uid:`/`Gid:`
 lines from the task's identity (real, effective, saved, filesystem) instead of
 four zeroes.
 
-**Pin**: `user/tests/src/bin/t-proc-owner.rs`, seven claims, with the child
+**Pin**: `user/tests/src/bin/proc/t-proc-owner.rs`, seven claims, with the child
 fixture staying alive on its stdin while the parent inspects `/proc/<pid>`. Its
 first version had the child exit before the parent looked, and every ownership
 claim failed against Linux for the trivial reason that the pid was gone - the
@@ -1599,7 +1599,7 @@ uses it:
   (`t-ns-time` went red on exactly that claim) — the difference between "the
   machine refuses" and "the machine has nothing to ask".
 
-**The pin** is `user/tests/src/bin/t-proc-access.rs`, 8 claims: another uid
+**The pin** is `user/tests/src/bin/proc/t-proc-access.rs`, 8 claims: another uid
 reader is refused `maps` (`EACCES`), is *allowed* `status`/`cmdline`/`stat`,
 is refused the `fd` directory and its entries, `exe` and `ns/net` (readlink),
 while root reads `maps` and lists `fd`. Its host branch prints the reference
@@ -1857,7 +1857,7 @@ last mount is gone **and it has no children**, so a child keeps the group visibl
 kernel is not wrong here; the program's tail comment was. It said "leave the tree as it was found" and
 did half of it.
 
-**The fix** is in `user/tests/src/bin/t-ns-cgroup.rs`'s tail: after moving itself back to the root,
+**The fix** is in `user/tests/src/bin/ns/t-ns-cgroup.rs`'s tail: after moving itself back to the root,
 `std::fs::remove_dir` the two groups it made, then assert the **state** the kernel reports rather than the
 two calls' returns —
 
@@ -2004,7 +2004,7 @@ raises it for every descriptor, and a lane's earlier programs may already hold w
 one lowers it - which is why the pin's claim says "at most two taken, then `ENOSPC`" rather than
 "exactly two".
 
-**The pin.** `user/tests/src/bin/t-inotify-limits.rs`, 14 claims: on both machines each file answers a
+**The pin.** `user/tests/src/bin/fs/t-inotify-limits.rs`, 14 claims: on both machines each file answers a
 positive count; on the host an unprivileged write is `EACCES` even for a good number (the open is
 refused before any parse); on the machine `abc`/`-1` are `EINVAL` with the value untouched, the watch
 ceiling can be lowered to 2 so that exactly two watches are taken and the third is `ENOSPC`, the
@@ -2061,7 +2061,7 @@ is the one running. The shape is a list, so a reader that parses one is ready fo
 ever ran more.
 
 **Pins**: a host unit test walks the built tree (`the_cpu_class_names_the_one_cpu_this_machine_runs`)
-and asserts the directory, the four contents and the `0444` word; `user/tests/src/bin/t-sysfs-cpu.rs`
+and asserts the directory, the four contents and the `0444` word; `user/tests/src/bin/drivers/t-sysfs-cpu.rs`
 (14 claims) checks the same **in the guest**, plus that `/proc/stat`'s `cpu0` line agrees with the
 list - the two doors are the same fact read twice. `MPOS_ON_HOST=1` runs the shape claims against
 the host's own list (a parseable non-empty list, `0444`, every online CPU also present and
