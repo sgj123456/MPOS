@@ -399,6 +399,11 @@ impl Core {
             return;
         }
 
+        // The attribute storage is named by the record this call is about to
+        // zero (an external block in `i_file_acl`, hidden inodes in its
+        // entries), so capture the pointers first and release the storage
+        // after the record no longer names it.
+        let (xattr_inodes, xattr_block) = self.xattr_storage_of(ino);
         let mut data = self.read_inode(ino);
         self.free_blocks_of(&data);
         // What a released inode says about itself: no size, no links, no
@@ -410,6 +415,18 @@ impl Core {
         data.block = [0; 15];
         data.dtime = now();
         self.write_inode(ino, &data);
+
+        // A hidden inode or a shared block only has its reference count
+        // dropped; a private one is freed. Both come after the record write,
+        // so a crash between the two leaks storage rather than leaving an
+        // inode that names freed storage - the order §3.52d states and the
+        // xattr store itself keeps.
+        for ea in xattr_inodes {
+            self.release_ea_inode(ea);
+        }
+        if xattr_block != 0 {
+            self.release_xattr_block(xattr_block);
+        }
 
         let g = (ino - 1) / self.sb.inodes_per_group;
         let index = (ino - 1) % self.sb.inodes_per_group;

@@ -4390,6 +4390,51 @@ Named: shared EA inodes (`h_refcount > 1`), `h_blocks > 1`, and journaling of
 the three updates (a crash may leak a block or an inode, never a stale
 pointer); the deep-htree/crypto gaps stand. (§3.52c)
 
+**item 376** (2026-11-28). **An inode's xattr storage goes back with it, and
+shared storage goes back by its count.** Two holes found in code review after
+item 375: `free_inode` freed only an inode's data blocks, so deleting a file
+that named an external xattr block or a hidden attribute inode leaked them;
+and `store_xattrs` freed the old block and the old EA inodes outright, so on a
+Linux-made image where such storage is shared (`h_refcount > 1`, EA-inode
+count > 1) a set/remove/delete freed storage another inode still names.
+Measured first (no root, no loop): the EA inode's count is two words -
+`i_ctime`@12 high and `i_version`@36 low - recovered from
+`ext2fs_get_ea_inode_ref`@0x1e350; a fresh hidden inode is count 1; an xattr
+block's is `h_refcount`@4. Two shared images were manufactured (free one
+copy's inode/blocks/counts, retarget the other's entry, set the kept count to
+2) and `e2fsck -fn` accepts both: a block named by two inodes at refcount 2,
+and a hidden inode named by two entries at count 2, with each parent still
+charged the shared block's sectors in its own `i_blocks`. `crates/ext4` gained
+`inode_ref`/`set_inode_ref`/`block_refcount`/`set_block_refcount`; the driver
+gained `release_ea_inode` (count > 1 decrements in one record edit with the
+checksum, count == 1 frees), `release_xattr_block` (count > 1 decrements and
+re-checksums the block, count == 1 frees) and `xattr_storage_of` (the inums an
+inode names through its record and its block, deduped); `free_inode` captures
+that storage before zeroing the record, then releases it after the zeroed
+record is written and before the bitmap bit is cleared (a crash leaks, never
+leaves a dangling name); `store_xattrs` rewrites the old block in place only
+when its count is 1, else allocates a fresh one and releases the old after the
+commit, and releases old hidden inodes by count. Read paths ignore counts (a
+shared reference already reads). Pins: the crate count vectors (fresh 1, the
+split `0x1_0000_0002`, the block word); a driver test that deletes a file
+holding a block and a hidden inode and sees the block, the inode, its two data
+blocks and three inodes returned through the free counts; two env-gated tests
+on the manufactured shared images (remove one reference -> the other still
+reads and the count drops, the last -> storage freed; a store on a shared file
+allocates fresh and the other file is unaffected); the writer env test now
+unlinks a block-carrying file before flushing, so e2fsprogs checks the
+bitmaps, counts and descriptor. Counterfactuals: freeing a count-2 inode
+unconditionally fails the shared test `left: 0, right: 1`; removing the
+release loop from `free_inode` leaves the delete test at `(109, 18)` against
+`(110, 18)`. Probe script section G manufactures both shared shapes. Gate
+`build/gate-xattr9.log`
+exit 0: stage 1 1445/0 (56.1 s), x86_64 `pass=362 fail=0` (kunit 50/0),
+aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, depgraph
+unmoved, both fmt workspaces clean, the fuzz workspace builds.
+Named: sharing is released, not created - no de-duplicating on write;
+`h_blocks > 1`, journaling (a crash between the releases leaks storage, never
+a dangling pointer), the deep-htree/crypto gaps stand. (§3.52d)
+
 **item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 
 **item 371** (2026-11-28). **The contracts' syntax is the third-party

@@ -1637,10 +1637,16 @@ impl Core {
         Ok((ino, hash))
     }
 
-    /// Release a hidden attribute inode: its data blocks and its own number.
-    /// A number the record named that has been reused for something else is
-    /// left alone - only an inode still carrying the attribute flag is ours.
-    fn free_ea_inode(&self, ino: u32) {
+    /// Release one reference to a hidden attribute inode.
+    ///
+    /// A count above one means another inode's attribute still names this
+    /// inode, so only the count moves; at one the inode (data blocks
+    /// included) is freed. A number the record named that has been reused for
+    /// something else is left alone: only an inode still carrying the
+    /// attribute flag is ours. A count of zero is not a reference this kernel
+    /// ever wrote, so it is left as a leak rather than trusted into a free
+    /// (`docs/notes/` §3.52d).
+    pub(crate) fn release_ea_inode(&self, ino: u32) {
         if ino == 0 || !self.inode_is_live(ino) {
             return;
         }
@@ -1648,7 +1654,82 @@ impl Core {
         if data.flags & crate::vfs::FS_EA_INODE_FL == 0 {
             return;
         }
-        self.free_inode(ino);
+        let refs = match self.inode_record(ino) {
+            Some(record) => mpos_ext4::xattr::inode_ref(&record),
+            None => return,
+        };
+        if refs > 1 {
+            self.edit_inode_record(ino, |rec| {
+                mpos_ext4::xattr::set_inode_ref(rec, refs - 1);
+                true
+            });
+        } else if refs == 1 {
+            self.free_inode(ino);
+        }
+    }
+
+    /// Release one reference to an external xattr block.
+    ///
+    /// A shared block's count drops by one; a private one is freed. Rewriting
+    /// a block another inode's `i_file_acl` names would change that inode's
+    /// attributes, so only the count moves - and a checksummed volume has the
+    /// block's own checksum recomputed in the same update. A block that no
+    /// longer carries the magic is not ours to free (`docs/notes/` §3.52d).
+    pub(crate) fn release_xattr_block(&self, block: u64) {
+        if block == 0 || !self.block_is_live(block) {
+            return;
+        }
+        let mut bytes = alloc::vec![0u8; self.block_size()];
+        self.read_bytes(block, 0, &mut bytes);
+        if !mpos_ext4::xattr::has_block(&bytes) {
+            return;
+        }
+        let refs = mpos_ext4::xattr::block_refcount(&bytes);
+        if refs > 1 {
+            mpos_ext4::xattr::set_block_refcount(&mut bytes, refs - 1);
+            if self.sb.has_metadata_csum {
+                let seed = self.sb.csum_seed;
+                let c = csum::xattr_block_csum(seed, block, &mut bytes);
+                set32(&mut bytes, 16, c);
+            }
+            self.write_bytes(block, 0, &bytes);
+        } else if refs == 1 {
+            self.free_block(block);
+        }
+    }
+
+    /// The attribute storage an inode names: the hidden inodes its entries
+    /// reference (in the in-inode area and in its external block, deduplicated)
+    /// and the block itself. Read while the record still holds the pointers -
+    /// `free_inode` zeroes them - and the inode's own number is filtered out,
+    /// so a corrupt record naming itself cannot recurse the release
+    /// (`docs/notes/` §3.52d).
+    pub(crate) fn xattr_storage_of(&self, ino: u32) -> (alloc::vec::Vec<u32>, u64) {
+        let mut inodes = alloc::vec::Vec::new();
+        let record = match self.inode_record(ino) {
+            Some(record) => record,
+            None => return (inodes, 0),
+        };
+        for attr in mpos_ext4::xattr::Attributes::from_record(&record).entries {
+            if let Some(ea) = attr.inode {
+                inodes.push(ea);
+            }
+        }
+        let data = InodeData::parse(&record);
+        let block = u64::from(data.file_acl);
+        if block != 0
+            && let Some(bytes) = self.xattr_block(block)
+        {
+            for attr in mpos_ext4::xattr::Attributes::from_block(&bytes).entries {
+                if let Some(ea) = attr.inode {
+                    inodes.push(ea);
+                }
+            }
+        }
+        inodes.retain(|&ea| ea != ino);
+        inodes.sort_unstable();
+        inodes.dedup();
+        (inodes, block)
     }
 
     /// Lay the attribute set out with `external[i]` entries' values held
@@ -1701,16 +1782,27 @@ impl Core {
         // from `attrs`: a caller that replaced a value has already forgotten
         // which hidden inode held it, and only the on-disk entries say which
         // inodes this write is responsible for releasing.
+        let old_block = if old_acl != 0 {
+            self.xattr_block(old_acl)
+        } else {
+            None
+        };
+        // A block more than one inode names may not be rewritten in place:
+        // the bytes belong to the other inode too. It is handed back after the
+        // record stops naming it, and a fresh block carries this set.
+        let old_block_shared = old_block
+            .as_ref()
+            .is_some_and(|block| mpos_ext4::xattr::block_refcount(block) > 1);
         let mut old_attrs = mpos_ext4::xattr::Attributes::from_record(&record);
-        if old_acl != 0
-            && let Some(block) = self.xattr_block(old_acl)
-        {
+        if let Some(block) = &old_block {
             old_attrs
                 .entries
-                .extend(mpos_ext4::xattr::Attributes::from_block(&block).entries);
+                .extend(mpos_ext4::xattr::Attributes::from_block(block).entries);
         }
-        let old_inodes: alloc::vec::Vec<u32> =
+        let mut old_inodes: alloc::vec::Vec<u32> =
             old_attrs.entries.iter().filter_map(|a| a.inode).collect();
+        old_inodes.sort_unstable();
+        old_inodes.dedup();
         let old_hidden: u32 = old_inodes.iter().map(|&i| self.read_inode(i).blocks).sum();
 
         // Which values cannot sit inline at all? A value larger than one block
@@ -1793,7 +1885,7 @@ impl Core {
                         }
                         Err(_) => {
                             for ea in created.drain(..) {
-                                self.free_ea_inode(ea);
+                                self.release_ea_inode(ea);
                             }
                             return Err(Error::NoSpace);
                         }
@@ -1854,7 +1946,7 @@ impl Core {
             });
             if !ok {
                 for ea in created.drain(..) {
-                    self.free_ea_inode(ea);
+                    self.release_ea_inode(ea);
                 }
                 return Err(Error::NoSpace);
             }
@@ -1862,18 +1954,18 @@ impl Core {
             let mut block = alloc::vec![0u8; block_size];
             if !final_attrs.store_into_block(&mut block) {
                 for ea in created.drain(..) {
-                    self.free_ea_inode(ea);
+                    self.release_ea_inode(ea);
                 }
                 return Err(Error::NoSpace);
             }
-            let (block_no, fresh) = if old_acl != 0 {
+            let (block_no, fresh) = if old_acl != 0 && !old_block_shared {
                 (old_acl, false)
             } else {
                 match self.alloc_block() {
                     Ok(no) => (no, true),
                     Err(_) => {
                         for ea in created.drain(..) {
-                            self.free_ea_inode(ea);
+                            self.release_ea_inode(ea);
                         }
                         return Err(Error::NoSpace);
                     }
@@ -1884,7 +1976,11 @@ impl Core {
                 set32(&mut block, 16, c);
             }
             self.write_bytes(block_no, 0, &block);
-            let charge = if fresh { block_charge } else { 0 };
+            // The parent was already charged for the old block, so only a
+            // block that did not exist before adds sectors: a reused block
+            // keeps the old charge and a replacement swaps one charge for
+            // another (a shared old block is released after this edit).
+            let charge = if old_acl == 0 { block_charge } else { 0 };
             let ok = self.edit_inode_xattrs(ino, |rec| {
                 // Claim the standard extra area if the inode had none, so the
                 // inode checksum's high half has its home (and the inode looks
@@ -1911,7 +2007,7 @@ impl Core {
                     self.free_block(block_no);
                 }
                 for ea in created.drain(..) {
-                    self.free_ea_inode(ea);
+                    self.release_ea_inode(ea);
                 }
                 return Err(Error::NoSpace);
             }
@@ -1925,11 +2021,14 @@ impl Core {
             final_attrs.entries.iter().filter_map(|a| a.inode).collect();
         for ea in old_inodes {
             if !kept.contains(&ea) {
-                self.free_ea_inode(ea);
+                self.release_ea_inode(ea);
             }
         }
-        if freed_block && in_inode {
-            self.free_block(old_acl);
+        // The inode form names no block any more, and a shared block was
+        // replaced rather than rewritten. Either way this inode's reference
+        // goes last, once the record that named it is on disk.
+        if old_acl != 0 && (in_inode || old_block_shared) {
+            self.release_xattr_block(old_acl);
         }
         Ok(())
     }
@@ -5203,6 +5302,20 @@ mod tests {
         free_counts(dev)
     }
 
+    /// Whether the image's block bitmap still marks `block` used. The
+    /// fixtures are one group with the descriptor at block 2, so the bitmap is
+    /// its first word and the bit counts from the first data block.
+    fn block_used(dev: &MemDev, block: u64) -> bool {
+        critical_section::with(|cs| {
+            let disk = dev.bytes.borrow(cs).borrow();
+            let bs = 1024usize;
+            let bitmap = le32(&disk, bs * 2) as usize;
+            let first = u64::from(le32(&disk, 1024 + 20));
+            let bit = (block - first) as usize;
+            disk[bitmap * bs + bit / 8] & (1 << (bit % 8)) != 0
+        })
+    }
+
     /// The image's own free counts, as the superblock reports them.
     fn free_counts(dev: &MemDev) -> (u32, u32) {
         critical_section::with(|cs| {
@@ -6525,6 +6638,203 @@ mod tests {
         );
     }
 
+    /// Deleting a file releases the storage its attributes name: the external
+    /// block and the hidden inodes are named by the record the delete zeroes,
+    /// so the delete is the only door that can give them back.
+    #[test]
+    fn deleting_a_file_gives_its_attribute_storage_back() {
+        use crate::vfs::xattr::XattrOps;
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 96, mpos_ext4::superblock::INCOMPAT_EA_INODE);
+        let before = free_counts(&dev);
+        let fs = mounted(dev.clone());
+
+        let (ino_a, block_a, ea) = {
+            let root = fs.root();
+            let a = root.create("a", NodeKind::File, None).expect("create a");
+            let ino_a = a.number() as u32;
+            let store_a = a.xattr_store().expect("a store");
+            // 300 bytes leave the extra area: the set moves to a block.
+            assert_eq!(store_a.set("user.block", &vec![0x3cu8; 300], 0), Ok(()));
+            let data_a = InodeData::parse(&fs.core.inode_record(ino_a).expect("record"));
+            assert_ne!(data_a.file_acl, 0, "the block form names a block");
+
+            let b = root.create("b", NodeKind::File, None).expect("create b");
+            let ino_b = b.number() as u32;
+            let store_b = b.xattr_store().expect("a store");
+            // 2000 bytes are two 1 KiB blocks: only a hidden inode holds them.
+            assert_eq!(store_b.set("user.hidden", &vec![0x5au8; 2000], 0), Ok(()));
+            let attrs = mpos_ext4::xattr::Attributes::from_record(
+                &fs.core.inode_record(ino_b).expect("record"),
+            );
+            let ea = attrs.entries[0].inode.expect("an inode-backed entry");
+            (ino_a, data_a.file_acl as u64, ea)
+        };
+        // Before the deletes: a's block, b's hidden inode and b's two data
+        // blocks are allocated, and the two files plus the hidden inode took
+        // three inode numbers.
+        assert_eq!(
+            flushed_counts(&fs, &dev),
+            (before.0 - 3, before.1 - 3),
+            "one block, one hidden inode, two hidden data blocks, three inodes"
+        );
+
+        let root = fs.root();
+        root.unlink("a").expect("unlink a");
+        assert_eq!(
+            flushed_counts(&fs, &dev),
+            (before.0 - 2, before.1 - 2),
+            "a's block and inode went back"
+        );
+        assert!(!block_used(&dev, block_a), "a's block is free again");
+
+        root.unlink("b").expect("unlink b");
+        assert_eq!(
+            flushed_counts(&fs, &dev),
+            before,
+            "b's hidden inode and its data blocks went back"
+        );
+        let gone = InodeData::parse(&fs.core.inode_record(ea).expect("the record"));
+        assert_eq!(
+            (gone.size, gone.links, gone.blocks),
+            (0, 0, 0),
+            "the hidden inode was released, not leaked"
+        );
+        assert_eq!(
+            free_counts(&dev),
+            before,
+            "the disk's own counts end where they started"
+        );
+    }
+
+    /// One hidden inode named by two files' entries (the manufactured shared
+    /// image): removing the attribute from one file only drops its reference;
+    /// the other keeps reading the value, and only the second removal frees the
+    /// inode. Run the image through `e2fsck -fn` after the test.
+    #[test]
+    fn a_shared_hidden_inode_is_released_by_its_count() {
+        use crate::vfs::xattr::XattrOps;
+        let Ok(path) = std::env::var("MPOS_EXT4_SHARED_EA") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let root = fs.root();
+        let f = root.lookup("f").expect("f");
+        let g = root.lookup("g").expect("g");
+        let ino_f = f.number() as u32;
+        let f_store = f.xattr_store().expect("a store");
+        let g_store = g.xattr_store().expect("a store");
+
+        let ea = mpos_ext4::xattr::Attributes::from_record(
+            &fs.core.inode_record(ino_f).expect("f's record"),
+        )
+        .entries[0]
+            .inode
+            .expect("f names the hidden inode");
+        assert_eq!(
+            mpos_ext4::xattr::inode_ref(&fs.core.inode_record(ea).expect("the hidden record")),
+            2,
+            "the manufactured image carries two references"
+        );
+
+        assert_eq!(g_store.remove("user.huge"), Ok(()));
+        assert_eq!(
+            mpos_ext4::xattr::inode_ref(&fs.core.inode_record(ea).expect("the hidden record")),
+            1,
+            "one reference went with g's entry"
+        );
+        assert_eq!(f_store.get("user.huge", None), Ok(60_000), "f still reads");
+        let mut back = vec![0u8; 60_000];
+        assert_eq!(f_store.get("user.huge", Some(&mut back)), Ok(60_000));
+        assert!(back.iter().all(|&b| b == 0x5a));
+
+        assert_eq!(f_store.remove("user.huge"), Ok(()));
+        let last = InodeData::parse(&fs.core.inode_record(ea).expect("the record"));
+        assert_eq!(
+            (last.size, last.links, last.blocks),
+            (0, 0, 0),
+            "the last reference frees the inode"
+        );
+        fs.flush_all();
+    }
+
+    /// One xattr block named by two files' `i_file_acl` (the manufactured
+    /// shared image): a set on the shared block must not write through the
+    /// other file - it gets a fresh block and merely drops its reference to the
+    /// old one. Run the image through `e2fsck -fn` after the test.
+    #[test]
+    fn a_shared_block_is_released_by_its_count() {
+        use crate::vfs::xattr::XattrOps;
+        let Ok(path) = std::env::var("MPOS_EXT4_SHARED_BLK") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let root = fs.root();
+        let f = root.lookup("f").expect("f");
+        let g = root.lookup("g").expect("g");
+        let f_ino = f.number() as u32;
+        let g_ino = g.number() as u32;
+        let f_store = f.xattr_store().expect("a store");
+        let g_store = g.xattr_store().expect("a store");
+
+        let shared =
+            u64::from(InodeData::parse(&fs.core.inode_record(f_ino).expect("f's record")).file_acl);
+        assert_ne!(shared, 0, "the manufactured image shares one block");
+        assert_eq!(
+            InodeData::parse(&fs.core.inode_record(g_ino).expect("g's record")).file_acl as u64,
+            shared
+        );
+        let block = fs.core.xattr_block(shared).expect("the shared block reads");
+        assert_eq!(
+            mpos_ext4::xattr::block_refcount(&block),
+            2,
+            "two inodes name the block"
+        );
+
+        let fresh = vec![0x11u8; 300];
+        assert_eq!(g_store.set("user.small", &fresh, 0), Ok(()));
+        let g_data = InodeData::parse(&fs.core.inode_record(g_ino).expect("g's record"));
+        assert_ne!(
+            u64::from(g_data.file_acl),
+            shared,
+            "a shared block is replaced, not rewritten"
+        );
+        let mut g_back = vec![0u8; 300];
+        assert_eq!(g_store.get("user.small", Some(&mut g_back)), Ok(300));
+        assert_eq!(g_back, fresh);
+        let mut f_back = vec![0u8; 300];
+        assert_eq!(f_store.get("user.small", Some(&mut f_back)), Ok(300));
+        assert_eq!(f_back, vec![0x3cu8; 300], "the other file is untouched");
+        let old = fs
+            .core
+            .xattr_block(shared)
+            .expect("the old block still reads");
+        assert_eq!(mpos_ext4::xattr::block_refcount(&old), 1);
+
+        let before = fs.statfs().expect("statfs").bfree;
+        assert_eq!(f_store.remove("user.small"), Ok(()));
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            before + 1,
+            "the last reference frees the shared block"
+        );
+        fs.flush_all();
+    }
+
     /// Write an external xattr block through the driver, for the host's
     /// `debugfs` to read back (`ea_get f user.big`) - the referee that says the
     /// bytes this kernel writes are the format's, not a private dialect.
@@ -6570,6 +6880,22 @@ mod tests {
             .expect("create");
         let small_store = small.xattr_store().expect("a store");
         assert_eq!(small_store.set("user.small", b"ok", 0), Ok(()));
+        // A file whose attributes are released by the delete itself: the
+        // reference tools check that the block and inode bitmaps, the
+        // superblock's free counts and the group descriptor agree after it.
+        let doomed = fs
+            .root()
+            .create("xdel", NodeKind::File, None)
+            .expect("create xdel");
+        let doomed_store = doomed.xattr_store().expect("a store");
+        assert_eq!(doomed_store.set("user.del", &vec![0x42u8; 300], 0), Ok(()));
+        drop(doomed_store);
+        fs.root().unlink("xdel").expect("unlink xdel");
+        assert_eq!(
+            fs.root().lookup("xdel").err(),
+            Some(VfsError::NoEntry),
+            "the name left"
+        );
         fs.flush_all();
     }
 

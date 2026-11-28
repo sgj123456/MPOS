@@ -4219,3 +4219,116 @@ reference-counted from several inodes) are not written: every large value gets
 its own inode at refcount 1. `h_blocks > 1`, journaling of the parent, block
 and inode updates (a crash between them may leak a block or a hidden inode,
 never a stale pointer), and the deep-htree/crypto gaps stand.
+
+## §3.52d Shared xattr storage, and giving storage back on delete
+
+Items 373-375 built the three places an ext4 inode may keep `user.*` bytes:
+the extra area, one external block named by `i_file_acl`, and a hidden
+`EA_INODE` inode for a value no block holds. Two holes survived that work, and
+this item closes both. Both were found by review and then measured, not
+designed from a sentence:
+
+1. **Deleting the inode leaked its attribute storage.** `free_inode`
+   (`src/vfs/ext4/alloc.rs`) freed the data blocks `free_blocks_of` knows
+   about, zeroed `i_size`/`i_blocks` and cleared the inode bitmap bit. The
+   external block and the hidden inodes are named by fields
+   (`i_file_acl`, an entry's `e_value_inum`) that `free_blocks_of` never
+   visits, so a delete left them allocated with nothing naming them.
+2. **A shared block or inode was freed unconditionally.** `store_xattrs`
+   rewrote the old block in place and released old hidden inodes without
+   reading their reference counts. On an image another ext4 made, a block or
+   an EA inode can be shared, and freeing it would take storage still
+   referenced by a live inode.
+
+Neither is visible in this kernel's own images: this kernel only ever writes
+count 1. Both need a writer to read a count it did not write, which is why the
+measurement is a manufactured image and not a comment.
+
+**Where the two counts live** (measured by disassembling libext2fs 1.47.4,
+then confirmed by `e2fsck -fn`). A hidden attribute inode's count is 64 bits in
+two words that are timestamps on an ordinary inode:
+`ext2fs_get_ea_inode_ref` @`0x1e350` is
+`mov 0xc(%rdi),%eax; mov 0x24(%rdi),%edx; shl $0x20,%rax; or %rdx,%rax` -
+`((u32)i_ctime << 32) | (u32)osd1/i_version`, with the setter writing those
+same halves. A freshly written EA inode therefore reads 1 (`i_ctime` 0,
+`i_version` 1, which is what item 375 writes). An xattr block's count is the
+`u32` at block offset 4 (`h_refcount`), after the magic.
+
+**The manufactured images** (probe script section G; it needs only libext2fs,
+no root, no loop device). libext2fs itself does **not** share: two files set to
+the same 60000-byte value get two hidden inodes (14 and 15, both
+`e_hash=0xc7b815da`), and two files set to the same 300-byte value get two
+blocks (1174 and 1175). So the script manufactures each share by hand: free
+the second inode (its data block bitmap bits, its inode bit, the group and
+superblock counts; zero the record), retarget the second file's entry to the
+first inode and set the first inode's count to 2 (`i_ctime` 0, `i_version` 2),
+and charge both parents 120 sectors; for the block shape, retarget the second
+file's `i_file_acl` and set the shared header's `h_refcount` to 2. `e2fsck -fn`
+then accepts **both** images cleanly: a count of 2 with exactly two entries is
+the format's sharing, and `e2fsck` counts a shared block in **each** inode's
+`i_blocks` - sharing does not exempt the charge.
+
+**What was built.** The crate owns the words: `xattr::inode_ref` /
+`set_inode_ref` (the two halves) and `xattr::block_refcount` /
+`set_block_refcount` (`h_refcount`), each with the measured vectors in its
+tests. The driver owns the decision:
+
+- `release_ea_inode(ino)` drops one count (`set_inode_ref`, one record update,
+  checksum included), and frees the inode only at count 1; a count of 0 is not
+  a state this kernel writes, so it is left as a leak rather than trusted into
+  a free.
+- `release_xattr_block(block)` decrements `h_refcount` in place (recomputing
+  the block checksum on a checksummed volume) and frees the block only at
+  count 1.
+- `xattr_storage_of(ino)` reads the storage an inode names from its record and
+  its block (both entry lists, deduplicated, filtered to exclude the inode
+  itself). `free_inode` captures that **before** zeroing the record and
+  releases it **after** the zeroed record is written: a crash between the two
+  leaks storage, it never leaves an inode naming freed storage - the order
+  items 374/375 already keep.
+- `store_xattrs` releases old storage through those doors instead of freeing
+  it. A block whose count is above 1 is **not** rewritten in place: the set
+  gets a fresh block, the parent's charge stays the same (it counted the old
+  block before and the new one after), and the old block is handed back after
+  the record no longer names it. Moving a set back into the inode decays the
+  old block's charge and releases it the same way. Failure paths still free
+  only storage the call created.
+- Read paths do not consult counts at all: a shared block or EA inode reads
+  exactly like a private one, which is why a Linux image was readable before
+  this item and still is.
+
+**Pins.** Crate: the measured count words (fresh 1, shared 2, a count past
+2^32 split across both halves, a block's `h_refcount`). Driver:
+`deleting_a_file_gives_its_attribute_storage_back` (delete gives the block,
+the hidden inode and its data blocks back to the bitmaps, and the disk's own
+free counts end where they started),
+`a_shared_hidden_inode_is_released_by_its_count` (remove from one file ->
+count 1, the other still reads 60000 bytes; remove from the last -> inode
+free) and `a_shared_block_is_released_by_its_count` (set on a shared block
+allocates a fresh block, the other file still reads its 300 bytes, the old
+count drops to 1, the last remove frees the block) - the last two env-gated on
+fresh copies of the manufactured images, refereed by `e2fsck -fn` (rc 0 after
+the driver's edits). The writer referee test now also creates a file, sets a
+300-byte attribute on it and unlinks it, so the reference tools check the
+bitmaps, counts and descriptor after a delete.
+
+**Gate** `build/gate-xattr9.log` exit 0: stage 1 1445/0 (56.1 s), x86_64
+`pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, ended on
+`=== END`), clippy within ratchet (every arm recorded, none grown), depgraph
+unmoved, both fmt workspaces clean, the fuzz workspace builds. The aarch64 arm
+needs `TMPDIR` in the tree for the reason §3.52c records.
+
+**Counterfactual.** Both holes were measured by reverting one branch each:
+freeing a shared hidden inode unconditionally makes
+`a_shared_hidden_inode_is_released_by_its_count` fail with `left: 0, right: 1`
+(the inode is gone, its record reads count 0); dropping the release from
+`free_inode` makes `deleting_a_file_gives_its_attribute_storage_back` fail with
+`left: (109, 18), right: (110, 18)` - the block never came back. On the
+`e2fsck` side the first image stayed un-flushed in the failing test, so the
+pin is the assertion, and the passing path's referee is `e2fsck -fn` rc 0.
+
+**Named, not approximated.** Sharing is *read and released*, not *created*:
+this kernel never deduplicates two equal values into one block or inode, so it
+only ever writes count 1. `h_blocks > 1` (a set spanning several blocks), the
+journal, deep htree and the crypto gaps stand; a crash between the record
+write and the releases leaks storage rather than corrupting the tree.
