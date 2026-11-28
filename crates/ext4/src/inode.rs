@@ -1,6 +1,7 @@
 //! An inode record: parse, store and classify the 128 bytes that describe one node.
 
 use crate::util::{le16, le32, set16, set32};
+use alloc::vec::Vec;
 use mpos_contracts::debug_requires;
 /// How many blocks an inode names directly: the first twelve of `i_block`.
 pub const DIRECT_BLOCKS: usize = 12;
@@ -388,6 +389,63 @@ impl InodeData {
     }
 }
 
+// ---- inline-data bodies, measured on `mke2fs -O inline_data` (§3.59) ----
+
+/// Where the 60 bytes an inline inode keeps in `i_block` begin: right after
+/// the 40 bytes of mode, size, times, links, block count and flags.
+pub const INLINE_BODY_OFFSET: usize = 40;
+/// How many bytes `i_block` gives an inline body: the fifteen block pointers,
+/// which an inline inode reads as raw bytes instead.
+pub const INLINE_BODY_LEN: usize = 60;
+
+/// The `i_block` bytes of an inline inode.
+pub fn inline_body(record: &[u8]) -> Option<&[u8]> {
+    if record.len() < INLINE_BODY_OFFSET + INLINE_BODY_LEN {
+        return None;
+    }
+    Some(&record[INLINE_BODY_OFFSET..INLINE_BODY_OFFSET + INLINE_BODY_LEN])
+}
+
+/// The body of an inline regular file or symbolic link of `size` bytes: the
+/// first 60 are `i_block`, and a tail beyond that is the value of the inode's
+/// `system.data` entry (measured: 70 = 60 + 10, 100 = 60 + 40, 120 = 60 + 60).
+///
+/// `None` is a record that does not carry the tail it promises - the honest
+/// answer to a corrupt inline inode, since the bytes to return would otherwise
+/// have to be invented.
+pub fn inline_data(record: &[u8], size: usize) -> Option<Vec<u8>> {
+    let body = inline_body(record)?;
+    if size <= INLINE_BODY_LEN {
+        return Some(body[..size].to_vec());
+    }
+    let tail_len = size - INLINE_BODY_LEN;
+    let tail = crate::xattr::system_data(record)?;
+    if tail.len() != tail_len {
+        return None;
+    }
+    let mut value = body.to_vec();
+    value.extend_from_slice(tail);
+    Some(value)
+}
+
+/// The parent inode number an inline directory keeps in its first four bytes.
+pub fn inline_dir_parent(record: &[u8]) -> Option<u32> {
+    let body = inline_body(record)?;
+    Some(le32(body, 0))
+}
+
+/// The entries an inline directory holds: the bytes after its four-byte parent
+/// word, through `size`. There are no `.`/`..` entries on disk (measured: a
+/// two-entry directory's body is exactly the parent word then the two real
+/// entries), so the reader supplies those itself.
+pub fn inline_dir_body(record: &[u8], size: usize) -> Option<&[u8]> {
+    let body = inline_body(record)?;
+    if !(4..=INLINE_BODY_LEN).contains(&size) {
+        return None;
+    }
+    Some(&body[4..size])
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;
@@ -471,5 +529,81 @@ mod device_tests {
             );
             assert_eq!(decode_rdev(&bytes, S_IFCHR), Some(pair));
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    //! The inline bodies, against the exact records a measured
+    //! `mke2fs -O inline_data` image holds (§3.59). The bytes are embedded
+    //! rather than rebuilt from the format because they are the measurement: a
+    //! constructor here would only test this module's reading of itself.
+
+    use super::*;
+    use crate::dirent::dir_walk_at;
+    use alloc::vec;
+
+    const F_3_BYTES: &str = "a481000003000000d2e40a6bd2e40a6bd2e40a6b0000000000000100000000000000001000000000696e6c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000d2e40a6b000000000000000000000000000002ea04075c0000000000000000000000000064617461000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    const V_70_BYTES: &str = "a48100004600000012e50a6b12e50a6b12e50a6b00000000000001000000000000000010000000004b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b000000000000000000000000000000000000000000000000000000002000000000000000000000000000000012e50a6b000000000000000000000000000002ea04075000000000000a00000000000000646174610000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004b4b4b4b4b4b4b4b4b4b0000";
+    const DIR_A_B: &str = "ed4100003c000000d2e40a6bd2e40a6bd2e40a6b0000000000000200000000000000001000000000020000000f0000000c00010161000000100000002c0001016200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000d2e40a6b000000000000000000000000000002ea04075c0000000000000000000000000064617461000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+    fn record(hex: &str) -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("measured hex"))
+            .collect()
+    }
+
+    /// Three bytes fit entirely in `i_block`; the `system.data` marker is there
+    /// with `value_size= 0`.
+    #[test]
+    fn a_three_byte_file_is_its_iblock_bytes() {
+        let rec = record(F_3_BYTES);
+        assert_eq!(inline_data(&rec, 3), Some(b"inl".to_vec()));
+        assert_eq!(
+            crate::xattr::system_data(&rec),
+            Some(&b""[..]),
+            "the marker has no tail"
+        );
+    }
+
+    /// Seventy bytes: the first sixty are `i_block`, the other ten are the
+    /// `system.data` value measured at `IFIRST + 0x50`.
+    #[test]
+    fn a_seventy_byte_file_splits_at_sixty() {
+        let rec = record(V_70_BYTES);
+        let tail = crate::xattr::system_data(&rec).expect("system.data");
+        assert_eq!(tail.len(), 10);
+        assert_eq!(tail, &[0x4b; 10]);
+        assert_eq!(inline_data(&rec, 70), Some(vec![0x4b; 70]));
+        // The record describes 70 bytes; asking for more is a record whose
+        // tail does not match, not a longer body.
+        assert_eq!(inline_data(&rec, 150), None);
+    }
+
+    /// A directory's body is its parent's number and then the real entries;
+    /// there are no `.`/`..` entries to find on disk.
+    #[test]
+    fn an_inline_directory_stores_no_dot_entries() {
+        let rec = record(DIR_A_B);
+        assert_eq!(inline_dir_parent(&rec), Some(2));
+        let body = inline_dir_body(&rec, 60).expect("60-byte directory body");
+        assert_eq!(body.len(), 56);
+        assert_eq!(crate::dirent::dir_find(body, "a"), Some(15));
+        assert_eq!(crate::dirent::dir_find(body, "b"), Some(16));
+        assert_eq!(crate::dirent::dir_find(body, "."), None);
+        let mut walked = Vec::new();
+        dir_walk_at(body, |at, ino, ftype, name| {
+            walked.push((at, ino, ftype, name.to_vec()));
+            true
+        });
+        assert_eq!(
+            walked,
+            vec![
+                (0, 15, FT_REG, b"a".to_vec()),
+                (12, 16, FT_REG, b"b".to_vec()),
+            ]
+        );
+        assert_eq!(inline_dir_body(&rec, 61), None, "past the i_block room");
+        assert_eq!(inline_dir_body(&rec, 3), None, "below the parent word");
     }
 }

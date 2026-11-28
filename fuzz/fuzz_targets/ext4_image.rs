@@ -72,6 +72,9 @@ fn read_inodes(fs: &Ext4Fs, inodes: &[u32], asked: &[String]) {
         assert_eq!(meta.ino, ino as u64, "inode {ino} answered as another");
         let _ = inode.mode();
         let _ = inode.readlink();
+        // A listing reaches the inline-directory body walk when the record
+        // says inline, so the new parser has the same door as the block walk.
+        let _ = inode.read_dir();
         for offset in OFFSETS {
             if let Ok(n) = inode.read_at(offset, &mut buf) {
                 assert!(n <= buf.len(), "read_at returned {n} of {}", buf.len());

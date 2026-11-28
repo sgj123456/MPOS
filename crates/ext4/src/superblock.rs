@@ -42,6 +42,14 @@ pub const INCOMPAT_LARGEDIR: u32 = 1 << 14;
 /// link count is its number of owners, so sharing one value between inodes is
 /// a separate promise this driver does not make.
 pub const INCOMPAT_EA_INODE: u32 = 1 << 10;
+/// A small enough file or directory keeps its bytes inside the inode record
+/// itself: a regular file's first 60 bytes are the raw `i_block` area and any
+/// tail is the value of a `system.data` attribute; a directory starts with its
+/// parent's inode number followed by the entries, and carries no `.`/`..`
+/// entries at all (the reader has to supply those). The bodies are read here;
+/// growing one past its room converts it to an extent-mapped inode, which this
+/// driver does not write - so the volume mounts read-only (§3.59).
+pub const INCOMPAT_INLINE_DATA: u32 = 1 << 15;
 /// The incompatible features this driver understands and can honour.
 pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_RECOVER
@@ -50,17 +58,19 @@ pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_FLEX_BG
     | INCOMPAT_CSUM_SEED
     | INCOMPAT_LARGEDIR
-    | INCOMPAT_EA_INODE;
+    | INCOMPAT_EA_INODE
+    | INCOMPAT_INLINE_DATA;
 /// The ones it understands well enough to refuse: each of them redefines what
-/// a block or an inode *means* - compressed, encrypted, inline - so reading
-/// past the refusal would hand back the wrong bytes, and refusing costs one
-/// error at mount.
+/// a block or an inode *means* - compressed, encrypted - so reading past the
+/// refusal would hand back the wrong bytes, and refusing costs one error at
+/// mount. (Inline bodies left this list when this driver learned to read them:
+/// an inline volume now mounts read-only, because growing an inline body into
+/// an extent-mapped one is the write this driver does not have.)
 pub const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
     | (1 << 3)                            // JOURNAL_DEV
     | (1 << 4)                            // META_BG
     | (1 << 8)                            // MMP
     | (1 << 12)                           // DIRDATA
-    | (1 << 15)                           // INLINE_DATA
     | (1 << 16)                           // ENCRYPT
     | (1 << 17); // CASEFOLD
 /// Everything this driver can at least read unchanged: directory indexes,
@@ -175,6 +185,11 @@ pub struct Super {
     /// only moved there when it is set; otherwise the honest answer is
     /// `ENOSPC`.
     pub has_ea_inode: bool,
+    /// Inline data is allowed: a regular file or a directory small enough keeps
+    /// its body in the inode record instead of in blocks, and a directory's
+    /// body carries no `.`/`..` entries. Read here so the mount can serve the
+    /// bodies and refuse the writes that would grow one (§3.59).
+    pub has_inline_data: bool,
     /// Whether this filesystem must stay read-only however it was mounted.
     /// Checksums this driver cannot recompute, or a journal with unapplied
     /// transactions, make every write a corruption - so the mount that asked
@@ -293,9 +308,16 @@ impl Super {
         // list the day the driver started recomputing what it writes.)
         let has_journal = compat & COMPAT_HAS_JOURNAL != 0;
         let state = le16(bytes, 58);
+        let has_inline_data = incompat & INCOMPAT_INLINE_DATA != 0;
         let must_read_only = incompat & INCOMPAT_RECOVER != 0
             || state & STATE_VALID_FS == 0
             || has_journal
+            // An inline body has a ceiling - the inode record's own room - and
+            // crossing it converts the inode to extent mapping. This driver
+            // reads the bodies but has no such conversion, so every write that
+            // made a file or directory grow would leave a half-converted inode;
+            // the honest mount is read-only (§3.59).
+            || has_inline_data
             // The superblock carries a crc32c of its own first 1020 bytes,
             // from a raw all-ones start rather than the volume's seed. A
             // stale one means those bytes already disagree with whoever
@@ -361,6 +383,7 @@ impl Super {
             has_extents: incompat & INCOMPAT_EXTENTS != 0,
             has_64bit,
             has_ea_inode: incompat & INCOMPAT_EA_INODE != 0,
+            has_inline_data,
             must_read_only,
             has_journal,
             has_metadata_csum: ro_compat & ROCOMPAT_METADATA_CSUM != 0,

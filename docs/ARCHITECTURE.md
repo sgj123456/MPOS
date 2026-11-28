@@ -332,6 +332,16 @@ still neither replays nor writes a journal, so a `has_journal` volume remains
 read-only, but the transaction format the missing code must speak is now measured
 rather than assumed (§3.58).
 
+**Inline bodies are read from the inode record, measured (§3.59).** A volume
+carrying `inline_data` now mounts, read-only. A small regular file keeps its
+bytes in the inode itself - the first 60 in `i_block`, the tail in a
+`system.data` entry - and a small directory is a `be32` parent inode number then
+its dirents, with no `.`/`..` on disk. The driver serves the body from the
+record (no block map), synthesizes the two dot entries for a listing (cookies 0
+and 1, real entries at `4 + byte offset`), and refuses the write that would grow
+past the body's room, because that write converts the inode to extents and this
+driver does not convert (§3.59).
+
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
 draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test
 too) re-extracts every `crate::` reference and fails when an edge appears that was not recorded the

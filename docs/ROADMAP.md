@@ -4501,6 +4501,40 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 384** (2026-11-28). **An inline-data volume mounts, read-only, and its
+bodies are served from the inode record.** `inline_data` was a refused incompat
+bit, so a volume carrying it did not mount at all. Measured first with
+e2fsprogs (`debugfs` plus a raw decode; the shapes are `docs/notes/` §3.59): a
+small regular file keeps the first 60 bytes in `i_block` and any tail in a
+`system.data` entry (sizes 3/30/70/100/120 measured, 150 converts to extents),
+and a small directory is a `be32` parent inode number then its dirents - with
+**no `.`/`..` on disk**, so a reader must synthesize both. `crates/ext4` accepts
+the bit and carries `has_inline_data`, serves an inline file from the record
+(`inline_data`) and a directory body (`inline_dir_parent`/`inline_dir_body`,
+`xattr::system_data` for the tail); the driver's `read_at` reads the record
+instead of the block map, `lookup` answers `.`/`..`/real entries from the body,
+and `read_dir_positioned` synthesizes the two dot entries (cookies 0 and 1, real
+entries at `4 + byte offset`). The write that would grow a body past its room
+converts the inode to extents, which this driver does not do - so the feature's
+volumes mount **read-only** (`must_read_only` includes it) rather than approve a
+rewrite that cannot happen. Pins: the three measured records as crate vectors
+(3-byte file, 70-byte split, directory without dot entries), a driver test that
+patches the fixture into an inline file + directory and reads/lists/looks up
+through a read-only mount, and an env test against a real
+`mke2fs -O inline_data` image (`f`=inl, `v70`/`v120` split across `i_block` and
+`system.data`, the inline dir, the block-backed dir still walking). Gate
+`build/gate-xattr19.log` exit 0: stage 1 1455/0 (50.2 s), x86_64 `pass=362
+fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, ended on `=== END`),
+clippy every arm at its recorded count, depgraph ratchet test ok, both fmt
+workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). Named: inline write paths (file/dir conversion,
+freeing the `system.data` entry) are absent, so the volumes are read-only; an
+inline-flagged symlink is unmeasured; an external-block or inum-backed
+`system.data` is refused; the readdir cookies are this driver's
+(0/1/4+offset), not Linux's `d_off` values; journal writer/replay, orphan
+cleanup, atomic rename, deep htree growth, encryption/casefold/verity/bigalloc/
+compression, inode-checksum verification on read and on-write EA de-duplication
+still stand.
+
 **item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 
 **item 371** (2026-11-28). **The contracts' syntax is the third-party

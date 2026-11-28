@@ -267,6 +267,28 @@ pub fn value_of<'a>(record: &'a [u8], entry: &EntryView) -> Option<&'a [u8]> {
     Some(&record[at..end])
 }
 
+/// The `system.*` namespace word: `.data` holds an inline file's tail beyond
+/// its inode's 60-byte `i_block` body, and nothing else this driver reads.
+pub const NAME_INDEX_SYSTEM: u8 = 7;
+
+/// The value of the `system.data` entry an inline file carries, borrowed from
+/// the record. Empty when the whole body fits in `i_block` (measured: a size-30
+/// file's marker has `value_size=0`; a size-70 one's value is the 10 bytes at
+/// `IFIRST + 0x50`). `None` means the entry is absent or names an inode, which
+/// this driver has no inline shape for.
+pub fn system_data(record: &[u8]) -> Option<&[u8]> {
+    let mut found = None;
+    walk(record, |entry| {
+        if found.is_none()
+            && entry.name_index == NAME_INDEX_SYSTEM
+            && name_of(record, &entry) == b"data"
+        {
+            found = value_of(record, &entry);
+        }
+    });
+    found
+}
+
 /// The name fold both hashes start from: five bits at a time over the on-disk
 /// name (`user.` stripped), from `ext2fs_ext_attr_hash_entry`.
 fn name_hash(name: &[u8]) -> u32 {
