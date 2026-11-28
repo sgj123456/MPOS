@@ -4839,3 +4839,62 @@ Pins: three measured records as crate test vectors (the 3-byte file, the 70-byte
 **Gate** `build/gate-xattr19.log` exit 0: stage 1 1455/0 (50.19 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, lanes ended on `=== END`), clippy every arm at its recorded count, depgraph ratchet test ok, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 
 **Named, not approximated.** The inline write paths (grow an inline file past its room => convert to extents; grow an inline directory past 60 bytes => convert to an extents directory; freeing the `system.data` entry) are absent, so the feature's volumes mount read-only. An inline-flagged symlink is unmeasured. An inline body whose tail lives in an external xattr block (`e_value_block` non-zero) was never produced by `mke2fs` and is refused (`system_data` returns `None`), as is an inum-backed marker. The directory readdir cookies for inline bodies are this driver's choice (0, 1, 4+offset), not Linux's `d_off` values; they are stable within this kernel. Journal writer/replay (§3.58's shapes), orphan cleanup, atomic rename, deep htree growth, encryption/casefold/verity/bigalloc/compression, inode-checksum verification on read, and on-write EA de-duplication still stand.
+
+## 3.60 The journal's blocks parse, and the replay pass is still absent
+
+§3.58 measured what a transaction *is*: a descriptor whose 8-byte tags name the
+filesystem blocks, the data blocks that follow in tag order, an optional revoke
+table before the commit, and a commit block whose transaction number is the
+promise that the writes above it may land. This section records the first half
+of the reader - `crates/ext4/src/journal.rs`, a format module with no device in
+it.
+
+* **`Super::parse`** reads the journal superblock's big-endian words:
+  `s_maxlen`@16, `s_first`@20, `s_sequence`@24, `s_start`@28,
+  `s_feature_incompat`@40 and `s_checksum_type`@80. `s_start` is the first block
+  to replay, and `s_sequence` the transaction replay expects next; both are what
+  a checkpoint advances, and the measured replay of a one-transaction log leaves
+  `s_start = 0` with `s_sequence` two ahead of the value written with the
+  transaction (§3.58: `1 -> 3`). The `+2` is measured, not derived, so the
+  driver will stamp the journal from what it did and the rule is named.
+* **`descriptor`** walks the measured narrow tag - `t_blocknr` be32,
+  `t_checksum` be16, `t_flags` be16 - and the 16-byte uuid that follows unless
+  the tag sets `SAME_UUID` (0x2); it stops after `LAST_TAG` (0x8) and exposes
+  `ESCAPE` (0x1) as `Tag::escaped()` for the replay pass, which must write the
+  magic word back into an escaped data block. A tag naming block 0, one that
+  runs past the block, a wrong magic/type and a tag carrying another volume's
+  uuid are all refused.
+* **`commit`** returns the transaction number a commit block names (replay may
+  only apply a transaction whose commit was found - the crash window §3.53
+  measured is exactly the descriptor/data-without-commit case); **`revoke`**
+  reads the table's byte count at offset 12 and its records from offset 16, in
+  the width the *filesystem's* 64BIT feature dictates (8 bytes wide, 4 narrow -
+  measured through `logdump`: the same table read the other way folded two block
+  numbers into one).
+* **`kind`** answers the (type, transaction) pair every jbd2 block starts with,
+  and **`Mount`** reads the filesystem's own little-endian compat/incompat words
+  so the mount can tell `has_journal` from `RECOVER`.
+* **Refused, not guessed:** a journal superblock declaring `INCOMPAT_64BIT`
+  (12-byte tags) or the checksum features, impossible bounds (`s_first` or
+  `s_start` past `s_maxlen`), a malformed revoke count. Both are named as
+  unmeasured rather than approximated.
+
+**Pins.** Twelve unit tests in `crates/ext4/src/journal.rs` hold the measured
+shapes (single and two-tag descriptors, `SAME_UUID`, `ESCAPE`/`LAST_TAG`,
+descriptor-from-another-volume, malformed revoke widths, journal superblock
+bounds and unmeasured features). The `ext4_image` fuzz target now feeds the
+first eight kilobytes of an arbitrary image through `Super::parse`, `kind`,
+`commit`, `descriptor` and both revoke widths before it attempts a mount, so
+these parsers have the same untrusted-bytes door as every other format reader.
+
+**Gate** `build/gate-xattr20.log` exit 0: stage 1 1467/0 (62.05 s), x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The replay pass itself - walking the log, applying
+only committed transactions, suppressing blocks a revoke table names, restoring
+escaped blocks, and checkpointing `s_start`/`s_sequence` - is not written, and
+until it is, a `has_journal` volume still mounts read-only (the
+`ext4: volume has a journal; mounted read-only until the journal is maintained`
+notice in `Core::mount`). The writer side, 64-bit-tag and checksummed journals, the orphan
+file, with its cleanup, atomic rename, deep htree growth, encryption/casefold/
+verity/bigalloc/compression, inode-checksum verification on read and on-write EA
+de-duplication all still stand.

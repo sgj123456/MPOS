@@ -1,0 +1,534 @@
+//! The journal's transaction format: the read side of jbd2's log.
+//!
+//! ext4 keeps its metadata changes in a transaction log (`jbd2`) so that a
+//! crash between two metadata updates replays to a consistent midpoint instead
+//! of leaving the record naming storage that never landed
+//! (`docs/notes/03-filesystem.md` §3.53). This module is the **format** half of
+//! reading that log: the journal superblock, a descriptor block and its tags, a
+//! commit block, a revoke table. It holds no journal in memory, allocates only
+//! what one block can carry (a descriptor's tags are bounded by the block
+//! size), and knows nothing about a device or a mount - the caller feeds it
+//! blocks, the same line this crate draws everywhere.
+//!
+//! # The shapes are measured, not read off a header
+//!
+//! A mounted Linux is not available to this project, so the shapes here were
+//! manufactured and replayed by e2fsprogs itself: a hand-built transaction
+//! (descriptor, data, commit) is accepted by `e2fsck -fy`, `debugfs
+//! logdump -a` walks it, and the journal superblock's `s_start` names the first
+//! block to replay. The one- and two-tag descriptors, the `SAME_UUID` and
+//! `LAST_TAG` flags, `ESCAPE` and the revoke table that `logdump` parses are
+//! `docs/notes/03-filesystem.md` §3.58; the probes that manufacture them are
+//! `docs/notes/probes/probe-ext4-journal.sh`.
+//!
+//! # What is not here
+//!
+//! The **replay pass** (order, sequence matching, revoke-before-apply, wrapping
+//! and the checkpoint that ends it), and the **writer**. Both are the driver's
+//! work on top of these parsers; naming them here keeps the format honest
+//! about how much of the journal it understands. `s_maxlen`/`s_first` bound the
+//! log, and a journal that declares a feature this module has not measured
+//! (`64BIT` tags, journal checksums) is refused rather than guessed at.
+
+use alloc::vec::Vec;
+
+use crate::util::le32;
+
+/// The magic every jbd2 block starts with (`0xc03b3998`), measured at the head
+/// of the journal superblock, a descriptor, a commit and a revoke table.
+pub const MAGIC: u32 = 0xc03b_3998;
+
+/// Block type of the journal superblock. A `v2` superblock is `4`; `mke2fs`
+/// and every kernel that carries `has_journal` write the v2 shape.
+pub const SUPERBLOCK_V2: u32 = 4;
+
+/// Block type of a descriptor block: the list of filesystem blocks whose new
+/// contents follow it.
+pub const DESCRIPTOR: u32 = 1;
+
+/// Block type of a commit block: the transaction is complete through here, and
+/// replay only applies transactions whose commit block was found.
+pub const COMMIT: u32 = 2;
+
+/// Block type of a revoke table: blocks the transaction invalidated from an
+/// earlier one. Its records are applied *before* any replay writes, which is
+/// why the table sits before its commit block.
+pub const REVOKE: u32 = 5;
+
+/// A tag whose data block is stored escaped: on replay the magic word is
+/// written back as the block's first word (measured: a payload whose first
+/// word is zero comes back as `magic`, and one that already held `magic` comes
+/// back with it restored).
+pub const TAG_ESCAPE: u16 = 0x1;
+
+/// A tag whose filesystem uuid is the same as the previous one's, so the
+/// 16-byte uuid word is omitted.
+pub const TAG_SAME_UUID: u16 = 0x2;
+
+/// The last tag in a descriptor block.
+pub const TAG_LAST: u16 = 0x8;
+
+/// A big-endian 16-bit field: the journal's blocks are big-endian on disk, in
+/// contrast to the filesystem's own little-endian words.
+fn be16(bytes: &[u8], at: usize) -> u16 {
+    if at + 2 > bytes.len() {
+        return 0;
+    }
+    u16::from_be_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// A big-endian 32-bit field.
+fn be32(bytes: &[u8], at: usize) -> u32 {
+    if at + 4 > bytes.len() {
+        return 0;
+    }
+    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// The journal superblock, as `mke2fs` leaves it and as `e2fsck` updates it.
+///
+/// `start` is the first journal block to replay (`0` means the log is empty and
+/// a mount has nothing to do); `sequence` is the transaction number replay
+/// expects next. Both are advanced by a checkpoint: the measured replay of a
+/// one-transaction log leaves `start 0` and `sequence` two ahead of the value
+/// written with the transaction (the +2 is measured, §3.58; the rule behind it
+/// is not derived here, so the driver stamps the journal from what it did).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Super {
+    /// Number of journal blocks, including this superblock (`s_maxlen`).
+    pub maxlen: u32,
+    /// The first block of the log (`s_first`, normally 1: block 0 is the
+    /// superblock itself).
+    pub first: u32,
+    /// The transaction number replay expects next (`s_sequence`).
+    pub sequence: u32,
+    /// The first block to replay (`s_start`); `0` is `s_start = 0`, the log is
+    /// empty.
+    pub start: u32,
+    /// The journal's own incompat word (`s_feature_incompat`); `0` is the
+    /// narrow-tag journal `mke2fs` makes.
+    pub incompat: u32,
+    /// The journal's checksum type (`s_checksum_type`, offset 80); `0` is no
+    /// journal checksum, which is what `mke2fs` leaves even with the
+    /// filesystem's `metadata_csum` on.
+    pub checksum_type: u32,
+}
+
+/// The journal's `64BIT` feature (`s_feature_incompat` bit 3), which widens a
+/// tag from 8 to 12 bytes. Not measured: the e2fsprogs here calls a journal
+/// superblock that declares it corrupt (`docs/notes/03-filesystem.md` §3.58).
+pub const INCOMPAT_64BIT: u32 = 1 << 3;
+
+/// The journal's checksum features (`s_feature_incompat` bits 1 and 2): a
+/// checksummed journal stores a per-block checksum this crate has not measured.
+pub const INCOMPAT_CHECKSUM_V2: u32 = 1 << 1;
+/// See [`INCOMPAT_CHECKSUM_V2`].
+pub const INCOMPAT_CHECKSUM_V3: u32 = 1 << 2;
+
+impl Super {
+    /// Read a journal superblock from the log's first block.
+    ///
+    /// Returns `None` for a block that is not a v2 superblock, or one whose
+    /// bounds do not agree (`first` past `maxlen`, `start` past `maxlen`). A
+    /// journal that declares a tag-width or checksum feature this crate has not
+    /// measured is also `None`: replaying it would be a guess.
+    pub fn parse(block: &[u8]) -> Option<Self> {
+        if block.len() < 84 || be32(block, 0) != MAGIC || be32(block, 4) != SUPERBLOCK_V2 {
+            return None;
+        }
+        let maxlen = be32(block, 16);
+        let first = be32(block, 20);
+        let sequence = be32(block, 24);
+        let start = be32(block, 28);
+        let incompat = be32(block, 40);
+        let checksum_type = be32(block, 80);
+        if maxlen == 0 || first == 0 || first > maxlen || start > maxlen {
+            return None;
+        }
+        if incompat & (INCOMPAT_64BIT | INCOMPAT_CHECKSUM_V2 | INCOMPAT_CHECKSUM_V3) != 0 {
+            return None;
+        }
+        Some(Self {
+            maxlen,
+            first,
+            sequence,
+            start,
+            incompat,
+            checksum_type,
+        })
+    }
+}
+
+/// One tag of a descriptor block: the filesystem block and the journal block
+/// that follows the descriptor and holds its new contents.
+///
+/// The journal block is positional (the caller counts it while walking the
+/// descriptor's data), so it is not repeated here; `escaped` says the replay
+/// must restore the magic word in the first four bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag {
+    /// The filesystem block this tag logs.
+    pub block: u64,
+    /// The tag's raw flags word (`SAME_UUID`/`LAST_TAG`/`ESCAPE` and the
+    /// unwritten bits).
+    pub flags: u16,
+}
+
+impl Tag {
+    /// Whether replay restores the magic word in this block's first word.
+    pub fn escaped(&self) -> bool {
+        self.flags & TAG_ESCAPE != 0
+    }
+
+    /// The last tag of its descriptor.
+    pub fn last(&self) -> bool {
+        self.flags & TAG_LAST != 0
+    }
+}
+
+/// A descriptor block: the tags that list one transaction's logged blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    /// The transaction number this descriptor belongs to (`h_sequence`).
+    pub sequence: u32,
+    /// The tags in the order replay reads their data blocks.
+    pub tags: Vec<Tag>,
+}
+
+/// Read a descriptor block, resolved against the filesystem uuid.
+///
+/// The tag is 8 bytes (`t_blocknr` be32, `t_checksum` be16, `t_flags` be16);
+/// a 16-byte uuid follows unless the tag sets [`TAG_SAME_UUID`]. `uuid` is the
+/// filesystem's uuid: a tag that carries a different one names a journal from a
+/// different volume, so the descriptor is refused rather than replayed. The
+/// walk stops after a [`TAG_LAST`] tag (the measured shape has the last tag
+/// carry it) and refuses a tag that runs past the block or names block 0.
+pub fn descriptor(block: &[u8], uuid: &[u8; 16]) -> Option<Descriptor> {
+    if block.len() < 12 || be32(block, 0) != MAGIC || be32(block, 4) != DESCRIPTOR {
+        return None;
+    }
+    let sequence = be32(block, 8);
+    let mut tags = Vec::new();
+    let mut at = 12;
+    loop {
+        if at + 8 > block.len() {
+            return None;
+        }
+        let blocknr = be32(block, at);
+        let flags = be16(block, at + 6);
+        if blocknr == 0 {
+            return None;
+        }
+        tags.push(Tag {
+            block: u64::from(blocknr),
+            flags,
+        });
+        at += 8;
+        if flags & TAG_SAME_UUID == 0 {
+            if at + 16 > block.len() || block[at..at + 16] != uuid[..] {
+                return None;
+            }
+            at += 16;
+        }
+        if flags & TAG_LAST != 0 {
+            return Some(Descriptor { sequence, tags });
+        }
+        if tags.len() > block.len() / 8 {
+            // Unreachable given the bound above, kept as the explicit refusal
+            // the loop's termination does not depend on.
+            return None;
+        }
+    }
+}
+
+/// A commit block's transaction number, if the block is one.
+///
+/// Replay applies a transaction only when its commit block was found: the
+/// descriptor's writes and data may be present while the commit was never
+/// issued, and those are the writes that must not land (§3.53).
+pub fn commit(block: &[u8]) -> Option<u32> {
+    if block.len() < 12 || be32(block, 0) != MAGIC || be32(block, 4) != COMMIT {
+        return None;
+    }
+    Some(be32(block, 8))
+}
+
+/// A revoke table: the transaction number and the filesystem blocks it revoked.
+///
+/// `r_count` at offset 12 is the number of bytes used after the 12-byte header
+/// (records included). On a filesystem with the `64BIT` feature each record is
+/// two big-endian words (`high`, `low`) making a 64-bit block number; on a
+/// 32-bit filesystem it is one. `wide` says which shape the filesystem uses,
+/// because the record width follows the *filesystem's* feature word, measured
+/// with `debugfs logdump` (§3.58): the same table read the other way produced
+/// `Revoke FS block 10127532886327` (two words folded into one) instead of
+/// `2358` and `2359`.
+///
+/// Returns `None` for a block that is not a revoke table, a table whose byte
+/// count is malformed, or one whose records run past the block.
+pub fn revoke(block: &[u8], wide: bool) -> Option<(u32, Vec<u64>)> {
+    if block.len() < 16 || be32(block, 0) != MAGIC || be32(block, 4) != REVOKE {
+        return None;
+    }
+    let sequence = be32(block, 8);
+    let used = be32(block, 12) as usize;
+    if used < 16 || used > block.len() {
+        return None;
+    }
+    let width = if wide { 8 } else { 4 };
+    if !(used - 16).is_multiple_of(width) {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity((used - 16) / width);
+    let mut at = 16;
+    while at < used {
+        let value = if wide {
+            (u64::from(be32(block, at)) << 32) | u64::from(be32(block, at + 4))
+        } else {
+            u64::from(be32(block, at))
+        };
+        if value == 0 {
+            return None;
+        }
+        blocks.push(value);
+        at += width;
+    }
+    Some((sequence, blocks))
+}
+
+/// The type and transaction number of any jbd2 block with a heap-allocated
+/// block body - the one question replay asks before it decides what a block is.
+pub fn kind(block: &[u8]) -> Option<(u32, u32)> {
+    if block.len() < 12 || be32(block, 0) != MAGIC {
+        return None;
+    }
+    Some((be32(block, 4), be32(block, 8)))
+}
+
+/// The filesystem superblock's journal fields the mount needs: where the
+/// journal inode is, and whether the filesystem was left needing recovery.
+///
+/// The journal inode number is not stored; ext4 reserves inode 8, which is the
+/// measured shape every `mke2fs` image has (§3.56). The `RECOVER` bit in the
+/// filesystem's incompat word says the journal has not been replayed since the
+/// last unclean unmount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mount {
+    /// The filesystem's incompat word (`s_feature_incompat`, offset 96).
+    pub incompat: u32,
+    /// The filesystem's compat word (`s_feature_compat`, offset 92).
+    pub compat: u32,
+}
+
+impl Mount {
+    /// Read the fields a replay decision needs out of the filesystem
+    /// superblock (the 1024-byte block at byte 1024 of the volume).
+    pub fn parse(block: &[u8]) -> Option<Self> {
+        if block.len() < 256 {
+            return None;
+        }
+        Some(Self {
+            incompat: le32(block, 96),
+            compat: le32(block, 92),
+        })
+    }
+
+    /// Whether the filesystem was left needing journal recovery (`RECOVER`).
+    pub fn needs_recovery(&self) -> bool {
+        self.incompat & (1 << 2) != 0
+    }
+
+    /// Whether the filesystem carries `has_journal` (`COMPAT_HAS_JOURNAL`).
+    pub fn has_journal(&self) -> bool {
+        self.compat & (1 << 2) != 0
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const UUID: [u8; 16] = [
+        0xbb, 0x59, 0xd0, 0x23, 0x31, 0xfd, 0x49, 0x28, 0xb5, 0x69, 0x54, 0x7b, 0xff, 0xa5, 0x5c,
+        0x55,
+    ];
+
+    fn header(kind: u32, sequence: u32) -> [u8; 1024] {
+        let mut block = [0u8; 1024];
+        block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+        block[4..8].copy_from_slice(&kind.to_be_bytes());
+        block[8..12].copy_from_slice(&sequence.to_be_bytes());
+        block
+    }
+
+    fn tag(block: u32, flags: u16) -> [u8; 8] {
+        let mut word = [0u8; 8];
+        word[0..4].copy_from_slice(&block.to_be_bytes());
+        word[4..6].copy_from_slice(&0u16.to_be_bytes());
+        word[6..8].copy_from_slice(&flags.to_be_bytes());
+        word
+    }
+
+    #[test]
+    fn a_measured_descriptor_reads_its_tags_and_uuid() {
+        // The shape §3.58 measured: block 4417 with LAST_TAG and the volume's
+        // uuid after the tag, then a second tag with SAME_UUID and no uuid.
+        let mut block = header(DESCRIPTOR, 7);
+        block[12..20].copy_from_slice(&tag(4417, TAG_SAME_UUID | TAG_ESCAPE | TAG_LAST));
+        block[20..36].copy_from_slice(&UUID);
+        let read = descriptor(&block[..], &UUID).expect("a descriptor");
+        assert_eq!(read.sequence, 7);
+        assert_eq!(read.tags.len(), 1);
+        assert_eq!(read.tags[0].block, 4417);
+        assert!(read.tags[0].escaped());
+        assert!(read.tags[0].last());
+
+        let mut block = header(DESCRIPTOR, 7);
+        block[12..20].copy_from_slice(&tag(4417, 0));
+        block[20..36].copy_from_slice(&UUID);
+        block[36..44].copy_from_slice(&tag(4418, TAG_SAME_UUID | TAG_LAST));
+        let read = descriptor(&block[..], &UUID).expect("a descriptor");
+        assert_eq!(read.tags[0].block, 4417);
+        assert_eq!(read.tags[1].block, 4418);
+        assert!(!read.tags[1].escaped());
+    }
+
+    #[test]
+    fn a_descriptor_from_another_volume_is_refused() {
+        let mut block = header(DESCRIPTOR, 1);
+        block[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        let mut other = UUID;
+        other[0] ^= 1;
+        block[20..36].copy_from_slice(&other);
+        assert_eq!(descriptor(&block[..], &UUID), None);
+    }
+
+    #[test]
+    fn a_truncated_descriptor_is_refused() {
+        let mut block = header(DESCRIPTOR, 1);
+        block[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        assert_eq!(descriptor(&block[..32], &UUID), None, "uuid past the end");
+        assert_eq!(descriptor(&block[..16], &UUID), None, "tag runs past");
+        assert_eq!(
+            descriptor(&header(COMMIT, 1)[..], &UUID),
+            None,
+            "not a descriptor"
+        );
+    }
+
+    #[test]
+    fn a_zero_block_tag_is_refused() {
+        let mut block = header(DESCRIPTOR, 1);
+        block[12..20].copy_from_slice(&tag(0, TAG_LAST));
+        assert_eq!(descriptor(&block[..], &UUID), None);
+    }
+
+    #[test]
+    fn a_commit_block_names_its_transaction() {
+        let block = header(COMMIT, 9);
+        assert_eq!(commit(&block[..]), Some(9));
+        assert_eq!(commit(&header(DESCRIPTOR, 9)[..]), None);
+    }
+
+    #[test]
+    fn a_measured_revoke_table_reads_wide_and_narrow_records() {
+        let mut block = header(REVOKE, 3);
+        block[12..16].copy_from_slice(&(16u32 + 8).to_be_bytes());
+        block[16..20].copy_from_slice(&0u32.to_be_bytes());
+        block[20..24].copy_from_slice(&2358u32.to_be_bytes());
+        assert_eq!(revoke(&block[..], true), Some((3, vec![2358])));
+
+        let mut block = header(REVOKE, 3);
+        block[12..16].copy_from_slice(&(16u32 + 8).to_be_bytes());
+        block[16..20].copy_from_slice(&2358u32.to_be_bytes());
+        block[20..24].copy_from_slice(&2359u32.to_be_bytes());
+        assert_eq!(revoke(&block[..], false), Some((3, vec![2358, 2359])));
+        assert_eq!(
+            revoke(&block[..], true),
+            Some((3, vec![(2358 << 32) | 2359]))
+        );
+    }
+
+    #[test]
+    fn a_malformed_revoke_table_is_refused() {
+        let mut block = header(REVOKE, 3);
+        block[12..16].copy_from_slice(&16u32.to_be_bytes());
+        assert_eq!(revoke(&block[..], true), Some((3, vec![])), "a header only");
+        block[12..16].copy_from_slice(&2000u32.to_be_bytes());
+        assert_eq!(revoke(&block[..], true), None, "past the block");
+        block[12..16].copy_from_slice(&(16u32 + 6).to_be_bytes());
+        block[16..22].copy_from_slice(&[0, 0, 0, 0, 9, 0]);
+        assert_eq!(revoke(&block[..], true), None, "not a whole record");
+    }
+
+    #[test]
+    fn a_journal_superblock_reads_the_measured_words() {
+        let mut block = [0u8; 1024];
+        block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+        block[4..8].copy_from_slice(&SUPERBLOCK_V2.to_be_bytes());
+        block[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        block[20..24].copy_from_slice(&1u32.to_be_bytes());
+        block[24..28].copy_from_slice(&1u32.to_be_bytes());
+        block[28..32].copy_from_slice(&1u32.to_be_bytes());
+        let superblock = Super::parse(&block[..]).expect("a journal superblock");
+        assert_eq!(superblock.maxlen, 4096);
+        assert_eq!(superblock.first, 1);
+        assert_eq!(superblock.sequence, 1);
+        assert_eq!(superblock.start, 1);
+        assert_eq!(superblock.incompat, 0);
+        assert_eq!(superblock.checksum_type, 0);
+    }
+
+    #[test]
+    fn an_unmeasured_journal_feature_is_refused() {
+        let mut block = [0u8; 1024];
+        block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+        block[4..8].copy_from_slice(&SUPERBLOCK_V2.to_be_bytes());
+        block[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        block[20..24].copy_from_slice(&1u32.to_be_bytes());
+        block[40..44].copy_from_slice(&INCOMPAT_64BIT.to_be_bytes());
+        assert_eq!(Super::parse(&block[..]), None, "64-bit tags are unmeasured");
+        block[40..44].copy_from_slice(&INCOMPAT_CHECKSUM_V2.to_be_bytes());
+        assert_eq!(
+            Super::parse(&block[..]),
+            None,
+            "journal checksums are unmeasured"
+        );
+    }
+
+    #[test]
+    fn a_journal_superblock_with_impossible_bounds_is_refused() {
+        let mut block = [0u8; 1024];
+        block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+        block[4..8].copy_from_slice(&SUPERBLOCK_V2.to_be_bytes());
+        block[16..20].copy_from_slice(&4u32.to_be_bytes());
+        block[20..24].copy_from_slice(&5u32.to_be_bytes());
+        assert_eq!(Super::parse(&block[..]), None, "first past the log");
+        block[20..24].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(Super::parse(&block[..]), None, "first is 0");
+        block[20..24].copy_from_slice(&1u32.to_be_bytes());
+        block[28..32].copy_from_slice(&9u32.to_be_bytes());
+        assert_eq!(Super::parse(&block[..]), None, "start past the log");
+    }
+
+    #[test]
+    fn the_mount_words_say_whether_recovery_is_needed() {
+        let mut block = [0u8; 1024];
+        block[92..96].copy_from_slice(&4u32.to_le_bytes());
+        block[96..100].copy_from_slice(&4u32.to_le_bytes());
+        let mount = Mount::parse(&block[..]).expect("a superblock");
+        assert!(mount.has_journal());
+        assert!(mount.needs_recovery());
+        block[96..100].copy_from_slice(&0u32.to_le_bytes());
+        let mount = Mount::parse(&block[..]).expect("a superblock");
+        assert!(!mount.needs_recovery());
+    }
+
+    #[test]
+    fn the_kind_question_costs_one_magic_check() {
+        assert_eq!(kind(&header(DESCRIPTOR, 4)[..]), Some((DESCRIPTOR, 4)));
+        assert_eq!(kind(b"not a journal"), None);
+        assert_eq!(kind(&[0u8; 11]), None);
+    }
+}
