@@ -5010,6 +5010,58 @@ mod tests {
         assert_eq!(store2.list(None), Ok(0));
     }
 
+    /// The measure behind §3.52e: `h_blocks` is a count of one. A set that
+    /// does not fit one block is answered `ENOSPC` - that is exactly what
+    /// Linux and libext2fs do when the volume carries no `ea_inode` (measured:
+    /// `EXT2_ET_EA_NO_SPACE`, and `e2fsck` rejects a block whose `h_blocks` is
+    /// 2), so no chain is written and the refused set leaves the stored one
+    /// alone.
+    #[test]
+    fn a_set_no_single_block_holds_is_refused_rather_than_chained() {
+        use crate::vfs::xattr::{Error, XattrOps};
+        let dev = Arc::new(format_ext4());
+        let fs = mounted(dev.clone());
+        let file = {
+            let root = fs.root();
+            root.create("fill", NodeKind::File, None).expect("create")
+        };
+        let store = file.xattr_store().expect("a 256-byte inode keeps a store");
+        let value = vec![0x5au8; 300];
+        for name in ["user.a", "user.b", "user.c"] {
+            assert_eq!(store.set(name, &value, 0), Ok(()), "{name}");
+        }
+        let ino = file.number() as u32;
+        let data = InodeData::parse(&fs.core.inode_record(ino).expect("the record"));
+        let block = fs
+            .core
+            .xattr_block(u64::from(data.file_acl))
+            .expect("the block");
+        assert_eq!(le32(&block, 8), 1, "h_blocks is the number of blocks: one");
+
+        // A fourth 300-byte value fits neither the block's left-over space nor
+        // the inode, and this fixture does not advertise `ea_inode`.
+        assert_eq!(store.set("user.d", &value, 0), Err(Error::NoSpace));
+        assert_eq!(
+            store.get("user.a", None),
+            Ok(300),
+            "the refusal changed nothing"
+        );
+        assert_eq!(store.get("user.d", None), Err(Error::NoData));
+        assert_eq!(store.list(None), Ok(3 * ("user.a".len() + 1)));
+        assert_eq!(
+            le32(
+                &fs.core
+                    .xattr_block(u64::from(
+                        InodeData::parse(&fs.core.inode_record(ino).expect("the record")).file_acl
+                    ))
+                    .expect("the block"),
+                8
+            ),
+            1,
+            "a refused set did not grow a second block"
+        );
+    }
+
     #[test]
     fn a_device_node_keeps_its_number_in_both_encodings() {
         // The measured rows from a real mke2fs image (crates/ext4's

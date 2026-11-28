@@ -4112,10 +4112,12 @@ reader that uses the entry base (second value comes back empty); a zero
 previously wrote the high checksum into the neighbouring record.
 
 **Named, not approximated:** an attribute set that does not fit **one** block
-(`h_blocks > 1`), large values stored in a hidden inode (`EA_INODE`,
-`e_value_inum` - such entries are read as "not bytes here", never guessed), and
-shared blocks (`h_refcount > 1`, whose `h_hash` would matter) all answer
-`ENOSPC` today. The two block updates (block bytes, then the inode) are not
+answers `ENOSPC` - and that is Linux's own answer, not a shortcut:
+`h_blocks > 1` is not a valid format (§3.52e). Large values stored in a hidden
+inode were `ENOSPC` here when this section was written and landed in item 375
+(§3.52c); a shared block (`h_refcount > 1`) is read (the reader ignores
+`h_hash`, only a writer must respect the count) and released by its count in
+item 376 (§3.52d). The two block updates (block bytes, then the inode) are not
 journaled; the journal, deep htree, encryption, casefold, verity, bigalloc and
 compression gaps from item 372 stand unchanged.
 
@@ -4216,9 +4218,10 @@ inverted CRC fails the `e2fsck` referee.
 
 **Named, not approximated.** Shared EA inodes and `h_refcount > 1` (one value
 reference-counted from several inodes) are not written: every large value gets
-its own inode at refcount 1. `h_blocks > 1`, journaling of the parent, block
-and inode updates (a crash between them may leak a block or a hidden inode,
-never a stale pointer), and the deep-htree/crypto gaps stand.
+its own inode at refcount 1. `h_blocks > 1` is not a format to implement
+(§3.52e); journaling of the parent, block and inode updates (a crash between
+them may leak a block or a hidden inode, never a stale pointer), and the
+deep-htree/crypto gaps stand.
 
 ## §3.52d Shared xattr storage, and giving storage back on delete
 
@@ -4329,6 +4332,50 @@ pin is the assertion, and the passing path's referee is `e2fsck -fn` rc 0.
 
 **Named, not approximated.** Sharing is *read and released*, not *created*:
 this kernel never deduplicates two equal values into one block or inode, so it
-only ever writes count 1. `h_blocks > 1` (a set spanning several blocks), the
-journal, deep htree and the crypto gaps stand; a crash between the record
-write and the releases leaks storage rather than corrupting the tree.
+only ever writes count 1. `h_blocks > 1` is not a format to implement
+(§3.52e); the journal, deep htree and the crypto gaps stand; a crash between
+the record write and the releases leaks storage rather than corrupting the
+tree.
+
+## §3.52e `h_blocks` is a count of one: escaping a block is `ENOSPC`
+
+Items 374, 375 and 376 each named "`h_blocks > 1`" as a gap, as if a set
+spanning several xattr blocks were a format still to write. It is not a
+format, and the measurement came before the (non-)work - probe script section
+H, e2fsprogs only, no root and no loop device:
+
+- On `truncate -s 64M` + `mke2fs -q -t ext4 -b 1024 -I 256 -O
+  ^has_journal,^metadata_csum`, file `f` = inode 12: libext2fs'
+  `ext2fs_xattr_set` accepts three `300`-byte attributes (block `4386`,
+  header magic `0xea020000`, refcount 1, **`h_blocks` 1**, `e2fsck -fn`
+  clean) and refuses the fourth with **`EXT2_ET_EA_NO_SPACE`
+  (errcode 2133571491)**. It does not grow a second block; its other answer,
+  on a volume with `ea_inode`, is the hidden inode of §3.52c.
+- A copy with the header's `h_blocks` patched to `2` is rejected by
+  `e2fsck -fn`: `扩展属性块 4386 的 h_blocks > 1。清除？否` ("xattr block 4386
+  has `h_blocks > 1`"), rc 4. The only valid value is one - `h_blocks` is the
+  format's "number of blocks used by this xattr", and for as long as Linux
+  and e2fsprogs have written it, it is always one.
+
+So the honest answer for a set that does not fit one block is `ENOSPC`, which
+this kernel already gives (and `t-xattr`'s ext4-root branch pins for 60000
+bytes); the named gap described a format Linux does not have, not work left.
+Nothing in the writer changed.
+
+**Pins.** The driver test
+`a_set_no_single_block_holds_is_refused_rather_than_chained`: three 300-byte
+attributes fill the block (`h_blocks == 1`), the fourth set is `ENOSPC`, the
+stored set still reads but the refused name is `ENODATA`, the list is
+unchanged, and the block header still says one (no chain appeared). The
+crate's external-block round trip already asserts the written header's
+`h_blocks` is one, and the probe's section H is the measurement behind this
+section.
+
+**Gate** `build/gate-xattr10.log` exit 0: stage 1 1446/0 (51.8 s), x86_64
+`pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, ended on
+`=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces
+clean. The aarch64 arm needs `TMPDIR` in the tree for the reason §3.52c
+records.
+
+**Named, not approximated.** Nothing new: `EA_INODE` sharing/deduplication,
+the journal, deep htree and the crypto gaps stand untouched by this section.
