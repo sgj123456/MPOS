@@ -4350,10 +4350,12 @@ still keeps. Gate `build/gate-xattr6.log` exit 0: stage 1 1435/0, x86_64 `pass=3
 clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23
 targets (the aarch64 arm needs `TMPDIR` in the tree - its sweep medium's
 `snapshot=on` overlay otherwise lands on the sandbox's read-only `/var/tmp`).
-Named: a set that does not fit **one** block (`h_blocks > 1`), `EA_INODE`
-(hidden-inode values), shared blocks (`h_refcount > 1`), and the two block
-updates being unjournaled (a crash can leak the block, never a stale pointer)
-- the journal/deep-htree/crypto gaps stand. (§3.52b)
+Named: a set that does not fit **one** block answers `ENOSPC` (measured:
+`h_blocks > 1` is not a format, §3.52e), `EA_INODE` (hidden-inode values; item
+375) and shared blocks (`h_refcount > 1`; read and released by count in item
+376) were the other gaps, and the two block updates are unjournaled (a crash
+can leak the block, never a stale pointer) - the journal/deep-htree/crypto
+gaps stand. (§3.52b)
 
 **item 375** (2026-11-28). **An ext4 attribute larger than a block lives in
 an inode of its own.** Item 374 named `EA_INODE` as a gap: a value no single
@@ -4386,9 +4388,10 @@ tests against real images (our reader on the library's, our writer refereed by
 `e2fsck -fn` and `debugfs ea_get`). Gate `build/gate-xattr8.log` exit 0: stage 1 1441/0, x86_64 `pass=362 fail=0`
 (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet,
 depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
-Named: shared EA inodes (`h_refcount > 1`), `h_blocks > 1`, and journaling of
-the three updates (a crash may leak a block or an inode, never a stale
-pointer); the deep-htree/crypto gaps stand. (§3.52c)
+Named: shared EA inodes (`h_refcount > 1`) and journaling of the three
+updates (a crash may leak a block or an inode, never a stale pointer);
+`h_blocks > 1` is not a format to implement (§3.52e); the deep-htree/crypto
+gaps stand. (§3.52c)
 
 **item 376** (2026-11-28). **An inode's xattr storage goes back with it, and
 shared storage goes back by its count.** Two holes found in code review after
@@ -4432,8 +4435,35 @@ exit 0: stage 1 1445/0 (56.1 s), x86_64 `pass=362 fail=0` (kunit 50/0),
 aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, depgraph
 unmoved, both fmt workspaces clean, the fuzz workspace builds.
 Named: sharing is released, not created - no de-duplicating on write;
-`h_blocks > 1`, journaling (a crash between the releases leaks storage, never
-a dangling pointer), the deep-htree/crypto gaps stand. (§3.52d)
+journaling (a crash between the releases leaks storage, never a dangling
+pointer), the deep-htree/crypto gaps stand; `h_blocks > 1` is not a format
+(§3.52e). (§3.52d)
+
+**item 377** (2026-11-28). **`h_blocks` is a count of one: escaping a block is
+`ENOSPC`, and that is Linux's own answer.** Items 374-376 each named
+"`h_blocks > 1`" as a gap, as if a set spanning several xattr blocks were a
+format still to write. Measured first (probe section H, e2fsprogs only, no
+root/loop): on a `-b 1024 -I 256 -O ^has_journal,^metadata_csum` image,
+libext2fs' `ext2fs_xattr_set` accepts three 300-byte attributes (block 4386,
+header `h_blocks` 1, `e2fsck -fn` clean) and refuses the fourth with
+`EXT2_ET_EA_NO_SPACE` (errcode 2133571491) - it never grows a second block
+(its other answer, with `ea_inode`, is the hidden inode of item 375). A copy
+whose header was patched to `h_blocks = 2` is rejected by `e2fsck -fn`
+(`扩展属性块 4386 的 h_blocks > 1。清除？否`, rc 4): the only valid value is
+one. So the honest answer for a set that does not fit one block is `ENOSPC`,
+which this kernel already gives; the "gap" named a format Linux does not
+have, not work left, and nothing in the writer changed. Pin: the driver test
+`a_set_no_single_block_holds_is_refused_rather_than_chained` - three 300-byte
+attributes fill the block (header `h_blocks == 1`), the fourth set is
+`ENOSPC`, the stored set still reads but the refused name is `ENODATA`, the
+list is unchanged, and no second block appears; the crate's external-block
+round trip already asserts the written `h_blocks` is one, and `t-xattr`'s
+ext4-root branch pins the honest `ENOSPC` for 60000 bytes. Gate
+`build/gate-xattr10.log` exit 0: stage 1 1446/0 (51.8 s), x86_64 `pass=362
+fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within
+ratchet, depgraph unmoved, both fmt workspaces clean.
+Named: nothing new; `EA_INODE` sharing/deduplication, the journal, deep htree
+and the crypto gaps stand (§3.52e).
 
 **item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 

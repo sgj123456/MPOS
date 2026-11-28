@@ -17,11 +17,14 @@
 # Section G: shared storage: one xattr block or one hidden inode named by two
 #            inodes, its reference count 2 - manufactured from a library-made
 #            image, and e2fsck accepts both shapes.
+# Section H: h_blocks is a count of one - libext2fs answers EXT2_ET_EA_NO_SPACE
+#            when a set outgrows its block, and e2fsck rejects h_blocks = 2, so
+#            "multi-block xattr" is not a format (and ENOSPC is Linux's answer).
 #
-# Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d comes
-# from this script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) - no root, no loop
-# device, no mount: files and attributes are written through debugfs, which
-# edits the image file directly.
+# Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d/§3.52e
+# comes from this script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) -
+# no root, no loop device, no mount: files and attributes are written through
+# debugfs, which edits the image file directly.
 set -eu
 DIR=${1:-build/xattr-probe}
 REFEREE=${2:-}
@@ -480,6 +483,80 @@ PY
             && echo "  e2fsck -fn $i: clean" \
             || echo "  e2fsck -fn $i: FOUND ERRORS (the parent is uncharged)"
     done
+else
+    echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
+fi
+
+echo ''
+echo '=== H: h_blocks is a count of one - no multi-block xattr is a format'
+if [ -f /usr/include/ext2fs/ext2fs.h ]; then
+    H=$DIR/hblocks.img
+    mkimg "$H" 64M 256 '^has_journal,^metadata_csum'
+    cat >"$DIR/setmany.c" <<'CEOF'
+#include <ext2fs/ext2fs.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    ext2_filsys fs;
+    struct ext2_xattr_handle *h;
+    errcode_t err;
+    unsigned long ino = strtoul(argv[2], NULL, 0);
+    size_t len = strtoul(argv[3], NULL, 0);
+    err = ext2fs_open(argv[1], EXT2_FLAG_RW | EXT2_FLAG_64BITS, 0, 0,
+                      unix_io_manager, &fs);
+    if (err) { fprintf(stderr, "open: %s\n", error_message(err)); return 1; }
+    err = ext2fs_read_bitmaps(fs);
+    if (err) { fprintf(stderr, "bitmaps: %s\n", error_message(err)); return 1; }
+    err = ext2fs_xattrs_open(fs, ino, &h);
+    if (err) { fprintf(stderr, "xattrs_open: %s\n", error_message(err)); return 1; }
+    char *v = malloc(len);
+    memset(v, 0x5a, len);
+    char name[64];
+    for (int i = 0;; i++) {
+        snprintf(name, sizeof name, "user.a%03d", i);
+        err = ext2fs_xattr_set(h, name, v, len);
+        if (err) {
+            printf("  libext2fs set %d attributes of %zu bytes, then refused %s:"
+                   " errcode %ld (EXT2_ET_EA_NO_SPACE)\n", i, len, name, (long)err);
+            break;
+        }
+    }
+    err = ext2fs_xattrs_write(h);
+    if (err) { fprintf(stderr, "xattrs_write: %s\n", error_message(err)); return 1; }
+    ext2fs_xattrs_close(&h);
+    ext2fs_flush(fs);
+    ext2fs_close_free(&fs);
+    return 0;
+}
+CEOF
+    cc -O1 -o "$DIR/setmany" "$DIR/setmany.c" -I/usr/include -L/usr/lib -lext2fs -lcom_err
+    "$DIR/setmany" "$H" 12 300
+    python3 - "$H" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+bs = 1024
+sb = d[1024:2048]
+gd = d[2048:3072]
+it = struct.unpack_from('<I', gd, 8)[0]
+isz = struct.unpack_from('<H', sb, 88)[0]
+rec = d[it * bs + 11 * isz: it * bs + 12 * isz]
+acl = struct.unpack_from('<I', rec, 104)[0]
+b = acl * bs
+print(f'  file_acl = {acl}')
+print(f'  header: magic 0x{struct.unpack_from("<I", d, b)[0]:08x}'
+      f'  refcount {struct.unpack_from("<I", d, b + 4)[0]}'
+      f'  h_blocks {struct.unpack_from("<I", d, b + 8)[0]}')
+struct.pack_into('<I', d, b + 8, 2)
+open(sys.argv[1] + '.two', 'wb').write(d)
+print('  patched a copy to h_blocks = 2')
+PY
+    e2fsck -fn "$H" >/dev/null 2>&1 \
+        && echo "  e2fsck -fn: clean" \
+        || echo "  e2fsck -fn: FOUND ERRORS"
+    e2fsck -fn "$H.two" >/dev/null 2>&1 \
+        && echo "  e2fsck -fn on h_blocks = 2: accepted (wrong)" \
+        || echo "  e2fsck -fn on h_blocks = 2: refuses it (h_blocks > 1 is not a format)"
 else
     echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
 fi
