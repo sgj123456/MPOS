@@ -879,3 +879,96 @@ mod tests {
         assert_eq!(plan.next_sequence, 2);
     }
 }
+
+/// Lay out one descriptor block naming `entries`' blocks: the header, then one
+/// 8-byte tag per block, with the volume's uuid after the first tag and
+/// `SAME_UUID` on the rest (what e2fsprogs' own writer emits, §3.58).
+///
+/// `escaped` is the caller's answer from the block's own first word: a data
+/// word equal to [`MAGIC`] must be stored escaped or the replay would read the
+/// payload as a header.
+pub fn descriptor_block(
+    sequence: u32,
+    uuid: &[u8; 16],
+    entries: &[(u64, bool)],
+    block: &mut [u8],
+) -> bool {
+    if entries.is_empty() || entries.len() > (block.len().saturating_sub(20)) / 8 {
+        return false;
+    }
+    block.fill(0);
+    block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+    block[4..8].copy_from_slice(&DESCRIPTOR.to_be_bytes());
+    block[8..12].copy_from_slice(&sequence.to_be_bytes());
+    let mut at = 12;
+    for (index, (number, escaped)) in entries.iter().enumerate() {
+        let Some(number) = u32::try_from(*number).ok() else {
+            return false;
+        };
+        let mut flags = 0u16;
+        if *escaped {
+            flags |= TAG_ESCAPE;
+        }
+        if index > 0 {
+            flags |= TAG_SAME_UUID;
+        }
+        if index + 1 == entries.len() {
+            flags |= TAG_LAST;
+        }
+        block[at..at + 4].copy_from_slice(&number.to_be_bytes());
+        block[at + 4..at + 6].copy_from_slice(&0u16.to_be_bytes());
+        block[at + 6..at + 8].copy_from_slice(&flags.to_be_bytes());
+        at += 8;
+        if index == 0 {
+            block[at..at + 16].copy_from_slice(uuid);
+            at += 16;
+        }
+    }
+    true
+}
+
+/// One transaction's commit block: the header nothing follows (§3.58).
+pub fn commit_block(sequence: u32, block: &mut [u8]) {
+    block.fill(0);
+    block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+    block[4..8].copy_from_slice(&COMMIT.to_be_bytes());
+    block[8..12].copy_from_slice(&sequence.to_be_bytes());
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod writer_tests {
+    use super::*;
+
+    const UUID: [u8; 16] = [
+        0xbb, 0x59, 0xd0, 0x23, 0x31, 0xfd, 0x49, 0x28, 0xb5, 0x69, 0x54, 0x7b, 0xff, 0xa5, 0x5c,
+        0x55,
+    ];
+
+    #[test]
+    fn a_descriptor_the_writer_lays_out_reads_back() {
+        // The writer half of the measured shape: tags, the uuid after the
+        // first, SAME_UUID after it, LAST on the last, ESCAPE where the
+        // payload's first word is the journal's magic.
+        let mut block = [0u8; 1024];
+        assert!(descriptor_block(
+            7,
+            &UUID,
+            &[(4417, false), (4418, true)],
+            &mut block
+        ));
+        let read = descriptor(&block[..], &UUID).expect("its own descriptor");
+        assert_eq!(read.sequence, 7);
+        assert_eq!(read.tags.len(), 2);
+        assert_eq!(read.tags[0].block, 4417);
+        assert!(!read.tags[0].escaped());
+        assert!(!read.tags[0].last());
+        assert_eq!(read.tags[1].block, 4418);
+        assert!(read.tags[1].escaped());
+        assert!(read.tags[1].last());
+
+        let mut commit_bytes = [0u8; 1024];
+        commit_block(7, &mut commit_bytes);
+        assert_eq!(commit(&commit_bytes[..]), Some(7));
+        assert!(!descriptor_block(7, &UUID, &[], &mut block));
+    }
+}

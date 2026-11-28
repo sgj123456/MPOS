@@ -4966,3 +4966,54 @@ crash atomicity), deep htree growth, encryption/casefold/verity/bigalloc/
 compression, inode-checksum verification on read and on-write EA de-duplication
 stand.
 
+## 3.62 The write-back batch is one journal transaction (item 387)
+
+**Instrument.** `Core::flush_dirty`/`flush_blocking` hand their claimed batch to
+`write_back`; with a journal and not inside the journal's own path, the batch
+becomes one committed transaction: `journal::descriptor_block` lays out the
+descriptor, the batch's blocks are the log's data blocks, `journal::commit_block`
+follows, the journal superblock then names the transaction (`s_start = s_first`,
+`s_sequence`), and only after that do the home blocks reach the device. The log
+is declared clean only once they have. The journal inode's shape is read once at
+mount (`journal_meta`) because the batch's own claims can include the inode-table
+block that carries that record - re-reading it inside the write path would park
+on a claim only the writing task can end.
+
+**Measured on the fixture.** A clean eight-block journal at inode 8 reads
+`s_sequence 1, s_start 0`; one `setxattr` + `flush_all` leaves `s_start 0` and
+`s_sequence 2` - one transaction, checkpointed. Disabling the writer (forcing
+the direct path) leaves `s_sequence 1`: the log was never opened.
+
+**Measured on a real image** (`mke2fs -q -F -t ext4 -b 1024 -I 256 -O ea_inode`,
+so journal + `ea_inode` + `metadata_csum` are all on): the driver's environment
+test creates `xbig`/`xsmall`/`xea`/`xdel`, sets a 300-byte attribute, a
+2055-byte one (hidden inode), and unlinks `xdel`. Afterwards `debugfs -R
+"ea_list xbig"` is `user.big (300)`, `ea_list xea` is `user.ea (2055)`,
+`ea_get` answers the 2055-byte `i % 251` pattern byte for byte, `debugfs -R
+"logdump -a"` prints `Journal starts at block 0, transaction 10`, and
+`e2fsck -fn` exits **0** clean - so the reference tools accept both the journal
+the writer left and every home block it applied.
+
+**Crash pins.** `a_crash_on_a_journaled_write_leaves_the_old_or_new_state`
+sweeps every device-write count of a journaled `setxattr` (old or new value, no
+unreadable state). `a_crash_on_a_journaled_create_leaves_it_absent_or_complete`
+does the same for a create + set: the name is either absent (the log was not
+committed) or present with a readable inode, and the later attribute set is
+either there or the old (absent) value - because it is its own transaction. Both
+are pins of the order, not of a tuned count: the sweep derives the count from a
+clean run.
+
+**Gate** `GATE_LOG`: NUMBERS.
+
+**Named, not approximated.** A batch that does not fit the log's free range
+(`count + 2 > maxlen - first`) falls back to direct writes - the crash window
+§3.53 measures returns for that batch, and a writer that splits a batch across
+transactions is not written. The writer does not set the filesystem's `RECOVER`
+bit while a transaction is in flight (a crash leaves a clean superblock with a
+dirty journal, which this mount still replays - what a foreign consumer of these
+images would do is unmeasured). Journal checksums and 64-bit-tag journals are
+refused §3.60; journal space is not reserved against a replay start (every
+transaction is checkpointed before the next opens, so the log is empty at the
+start of each); the orphan file, atomic rename, deep htree growth, the crypto
+family and inode-checksum verification on read stand.
+

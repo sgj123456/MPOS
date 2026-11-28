@@ -441,6 +441,22 @@ struct Core {
     /// log. It has to outlive a `remount,rw`, because the log is still the
     /// one nobody applied - only a fresh mount retries it (§3.61).
     recovery_failed: core::sync::atomic::AtomicBool,
+    /// Whether this task is inside the journal's own write path.
+    ///
+    /// A transaction's blocks are written through [`Core::update_block`], which
+    /// marks them dirty and can itself ask for a write-back flush - and that
+    /// flush must not open a second transaction over the first one's blocks.
+    /// Replay sets it too: applying a committed log with the journal on would
+    /// log the log (§3.62).
+    journaling: core::sync::atomic::AtomicBool,
+    /// The journal inode's parsed shape and its first block, read once at mount.
+    ///
+    /// The writer asks for it from inside a write-back batch, where the batch's
+    /// own claims may include the inode-table block that carries the record:
+    /// re-reading it there would park on a claim only this task can end. The
+    /// driver never writes the journal inode, so its shape is the mount's
+    /// constant (§3.62).
+    journal_meta: Mutex<RefCell<Option<(InodeData, u64)>>>,
 }
 
 impl Core {
@@ -731,6 +747,8 @@ impl Core {
             // mount that refuses to see the disk.
             read_only: core::sync::atomic::AtomicBool::new(sb.must_read_only),
             recovery_failed: core::sync::atomic::AtomicBool::new(false),
+            journaling: core::sync::atomic::AtomicBool::new(false),
+            journal_meta: Mutex::new(RefCell::new(None)),
             dev,
             sb,
             groups,
@@ -758,7 +776,23 @@ impl Core {
         // volume readonly - answering EROFS is honest; writing over a log
         // nobody applied is not (§3.61).
         if core.sb.has_journal {
-            match core.replay_journal() {
+            if let Some(record) = core.inode_record(8) {
+                let data = InodeData::parse(&record);
+                if data.size > 0
+                    && data.flags & INODE_EXTENTS_FL != 0
+                    && let Some(first) = core.extent_lookup(&data, 0)
+                {
+                    critical_section::with(|cs| {
+                        *core.journal_meta.borrow(cs).borrow_mut() = Some((data, first));
+                    });
+                }
+            }
+            core.journaling
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+            let replayed = core.replay_journal();
+            core.journaling
+                .store(false, core::sync::atomic::Ordering::Relaxed);
+            match replayed {
                 Ok(()) => {
                     let writable = !core.sb.has_inline_data && core.sb.metadata_csum_ok;
                     core.read_only
@@ -1399,6 +1433,200 @@ impl Core {
     /// takes; each slot is claimed while its bytes travel (`Cache::take_dirty`),
     /// so a concurrent fill or eviction cannot reuse it and a reader of the
     /// block waits for the write instead of seeing the disk's older copy.
+    /// The journal inode's shape and its superblock, served by the cache.
+    fn journal_shape(&self) -> Result<(InodeData, mpos_ext4::journal::Super), &'static str> {
+        const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
+        let cached = critical_section::with(|cs| *self.journal_meta.borrow(cs).borrow());
+        let (data, physical) = match cached {
+            Some(shape) => shape,
+            None => return Err("this mount did not read the journal's shape"),
+        };
+        if data.size == 0 || data.size > MAX_JOURNAL {
+            return Err("the journal's size is outside what this driver writes");
+        }
+        if data.flags & INODE_EXTENTS_FL == 0 {
+            return Err("the journal inode is not extent-mapped");
+        }
+        if !self.block_is_live(physical) {
+            return Err("the journal names a block outside the filesystem");
+        }
+        let block_size = self.block_size();
+        let mut page = alloc::vec![0u8; block_size];
+        self.read_bytes(physical, 0, &mut page);
+        let superblock = mpos_ext4::journal::Super::parse(&page)
+            .ok_or("the journal's superblock does not parse")?;
+        Ok((data, superblock))
+    }
+
+    /// Write one committed transaction naming `claims`, apply them, then
+    /// checkpoint it.
+    ///
+    /// The order is the crash rule (§3.53, §3.62): the descriptor, its data
+    /// blocks and the commit block go into the log; the log's own superblock
+    /// then names the transaction (`s_start`, `s_sequence`), and that is the
+    /// commit point - before it, a crash leaves the log clean and the home
+    /// blocks untouched, after it a replay finishes the transaction; the home
+    /// blocks are written only then, and the log is declared clean only once
+    /// they have reached the medium.
+    fn journal_claims(&self, claims: &[(usize, u64, alloc::vec::Vec<u8>)]) -> bool {
+        // Set before the journal's own shape is read: reading it can need a
+        // fill, and a fill can flush - which must take the direct path, not
+        // open a second transaction from inside this one (§3.62).
+        self.journaling
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+        let Ok((data, superblock)) = self.journal_shape() else {
+            self.journaling
+                .store(false, core::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        let block_size = self.block_size();
+        let count = claims.len();
+        let first = superblock.first as usize;
+        let maxlen = superblock.maxlen as usize;
+        // descriptor, data blocks, commit, laid out consecutively in the log.
+        if count + 2 > maxlen.saturating_sub(first) {
+            self.journaling
+                .store(false, core::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        let physical = |logical: usize| -> Option<u64> {
+            let block = self.extent_lookup(&data, logical as u64)?;
+            if self.block_is_live(block) {
+                Some(block)
+            } else {
+                None
+            }
+        };
+        let magic = mpos_ext4::journal::MAGIC.to_be_bytes();
+        let entries: alloc::vec::Vec<(u64, bool)> = claims
+            .iter()
+            .map(|(_, block, bytes)| (*block, bytes.len() >= 4 && bytes[..4] == magic))
+            .collect();
+        let sequence = superblock.sequence;
+        let mut descriptor = alloc::vec![0u8; block_size];
+        let mut commit = alloc::vec![0u8; block_size];
+        mpos_ext4::journal::commit_block(sequence, &mut commit);
+        let mut wrote = mpos_ext4::journal::descriptor_block(
+            sequence,
+            &self.sb.uuid,
+            &entries,
+            &mut descriptor,
+        );
+        if wrote {
+            for (index, (_, _, bytes)) in claims.iter().enumerate() {
+                let Some(at) = physical(first + 1 + index) else {
+                    wrote = false;
+                    break;
+                };
+                wrote = self.update_block(at, |page| {
+                    page[..bytes.len()].copy_from_slice(bytes);
+                    true
+                });
+                if !wrote {
+                    break;
+                }
+            }
+        }
+        if wrote {
+            match physical(first) {
+                Some(at) => {
+                    wrote = self.update_block(at, |page| {
+                        page[..descriptor.len()].copy_from_slice(&descriptor);
+                        true
+                    });
+                }
+                None => wrote = false,
+            }
+        }
+        if wrote {
+            match physical(first + 1 + count) {
+                Some(at) => {
+                    wrote = self.update_block(at, |page| {
+                        page[..commit.len()].copy_from_slice(&commit);
+                        true
+                    });
+                }
+                None => wrote = false,
+            }
+        }
+        // The log now names the transaction - this is the commit point.
+        if wrote {
+            match physical(0) {
+                Some(at) => {
+                    wrote = self.update_block(at, |page| {
+                        page[24..28].copy_from_slice(&sequence.to_be_bytes());
+                        page[28..32].copy_from_slice(&(first as u32).to_be_bytes());
+                        true
+                    });
+                }
+                None => wrote = false,
+            }
+        }
+        if wrote {
+            // The log's blocks reach the device before anything is applied.
+            while self.flush_dirty(DIRTY_WATERMARK) > 0 {}
+            self.dev.flush();
+        }
+        if wrote {
+            self.write_claims(claims);
+            self.dev.flush();
+        }
+        if wrote {
+            // The home blocks are on the medium: the log can be declared clean.
+            match physical(0) {
+                Some(at) => {
+                    let next = sequence.wrapping_add(1);
+                    wrote = self.update_block(at, |page| {
+                        page[24..28].copy_from_slice(&next.to_be_bytes());
+                        page[28..32].copy_from_slice(&0u32.to_be_bytes());
+                        true
+                    });
+                }
+                None => wrote = false,
+            }
+        }
+        if wrote {
+            while self.flush_dirty(DIRTY_WATERMARK) > 0 {}
+            self.dev.flush();
+        }
+        self.journaling
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+        wrote
+    }
+
+    /// A claimed batch to the medium: through the journal when this mount has
+    /// one and is not itself inside the journal's own write path, otherwise
+    /// straight to the device (§3.62).
+    fn write_back(&self, claims: &[(usize, u64, alloc::vec::Vec<u8>)]) -> usize {
+        if self.sb.has_journal
+            && !self.journaling.load(core::sync::atomic::Ordering::Relaxed)
+            && self.journal_claims(claims)
+        {
+            return claims.len();
+        }
+        self.write_claims(claims)
+    }
+
+    /// Write claims straight to the device and release their cache claims.
+    fn write_claims(&self, claims: &[(usize, u64, alloc::vec::Vec<u8>)]) -> usize {
+        let block_size = self.block_size();
+        let mut places = Vec::with_capacity(claims.len());
+        for (at, block, bytes) in claims {
+            self.dev.write_at(block * block_size as u64, bytes);
+            places.push(*at);
+        }
+        let woken = critical_section::with(|cs| {
+            let mut cache = self.cache.borrow(cs).borrow_mut();
+            let mut woken = Vec::new();
+            for at in places {
+                woken.extend(cache.end_flush(at));
+            }
+            woken
+        });
+        claim_park::wake(woken);
+        claims.len()
+    }
+
     fn flush_dirty(&self, limit: usize) -> usize {
         let mut released = Vec::new();
         let claims = critical_section::with(|cs| {
@@ -1413,22 +1641,7 @@ impl Core {
         if claims.is_empty() {
             return 0;
         }
-        let block_size = self.block_size();
-        let mut places = Vec::with_capacity(claims.len());
-        for (at, block, bytes) in &claims {
-            self.dev.write_at(block * block_size as u64, bytes);
-            places.push(*at);
-        }
-        let woken = critical_section::with(|cs| {
-            let mut cache = self.cache.borrow(cs).borrow_mut();
-            let mut woken = Vec::new();
-            for at in places {
-                woken.extend(cache.end_flush(at));
-            }
-            woken
-        });
-        claim_park::wake(woken);
-        claims.len()
+        self.write_back(&claims)
     }
 
     /// Flush the dirty blocks that stand between a caller and the
@@ -1454,22 +1667,7 @@ impl Core {
         if claims.is_empty() {
             return 0;
         }
-        let block_size = self.block_size();
-        let mut places = Vec::with_capacity(claims.len());
-        for (at, block, bytes) in &claims {
-            self.dev.write_at(block * block_size as u64, bytes);
-            places.push(*at);
-        }
-        let woken = critical_section::with(|cs| {
-            let mut cache = self.cache.borrow(cs).borrow_mut();
-            let mut woken = Vec::new();
-            for at in places {
-                woken.extend(cache.end_flush(at));
-            }
-            woken
-        });
-        claim_park::wake(woken);
-        claims.len()
+        self.write_back(&claims)
     }
 
     /// Everything dirty, on the device: the `fsync` half of the write-back
@@ -6550,6 +6748,150 @@ mod tests {
         assert_eq!(positioned[1].0, 1, ".. is the second");
     }
 
+    /// A fixture volume with a clean, empty eight-block journal at inode 8.
+    fn journaled_volume() -> Arc<MemDev> {
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 8];
+        log[0] = journal_header(mpos_ext4::journal::SUPERBLOCK_V2, 1);
+        log[0][16..20].copy_from_slice(&8u32.to_be_bytes());
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes());
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes());
+        install_journal(&dev, &log);
+        dev
+    }
+
+    /// The journal superblock's `(s_sequence, s_start)`, off the medium.
+    fn journal_super(dev: &MemDev) -> (u32, u32) {
+        critical_section::with(|cs| {
+            let bytes = dev.bytes.borrow(cs).borrow();
+            let at = 100 * 1024;
+            let be = |o: usize| {
+                u32::from_be_bytes([
+                    bytes[at + o],
+                    bytes[at + o + 1],
+                    bytes[at + o + 2],
+                    bytes[at + o + 3],
+                ])
+            };
+            (be(24), be(28))
+        })
+    }
+
+    #[test]
+    fn a_write_on_a_journaled_volume_goes_through_its_log() {
+        use crate::vfs::xattr::XattrOps;
+
+        // The whole point of the writer: a write-back batch is one committed
+        // transaction, checkpointed before the home blocks land (§3.62). The
+        // log's own sequence is the observable - a direct write leaves it 1.
+        let dev = journaled_volume();
+        assert_eq!(journal_super(&dev), (1, 0), "a fresh log");
+        let fs = mounted(dev.clone());
+        assert!(
+            fs.core.writable().is_ok(),
+            "a clean log leaves the volume writable"
+        );
+        let file = {
+            fs.root()
+                .create("jf", NodeKind::File, None)
+                .expect("create")
+        };
+        let store = file.xattr_store().expect("a store");
+        assert_eq!(store.set("user.a", b"one", 0), Ok(()));
+        fs.flush_all();
+        let (sequence, start) = journal_super(&dev);
+        assert_eq!(start, 0, "the writer checkpoints what it committed");
+        assert_eq!(sequence, 2, "one transaction advanced the log by one");
+        drop(fs);
+        let again = mounted(dev);
+        let survived = again.root().lookup("jf").expect("the file");
+        let store = survived.xattr_store().expect("a store");
+        let mut buf = [0u8; 8];
+        assert_eq!(store.get("user.a", Some(&mut buf)), Ok(3));
+        assert_eq!(&buf[..3], b"one");
+    }
+
+    #[test]
+    fn a_crash_on_a_journaled_write_leaves_the_old_or_new_state() {
+        use crate::vfs::xattr::XattrOps;
+        use core::sync::atomic::Ordering;
+
+        // A durable baseline on a journaled volume: the file and its old value
+        // are on the medium, the log is clean.
+        fn baseline() -> Arc<MemDev> {
+            let dev = journaled_volume();
+            let fs = mounted(dev.clone());
+            let file = { fs.root().create("f", NodeKind::File, None).expect("create") };
+            assert_eq!(
+                file.xattr_store()
+                    .expect("store")
+                    .set("user.small", b"old", 0),
+                Ok(())
+            );
+            fs.flush_all();
+            drop(fs);
+            dev
+        }
+
+        fn frozen_read(dev: Arc<MemDev>) -> Vec<u8> {
+            let fs = mounted(dev);
+            let file = fs.root().lookup("f").expect("the file survived the crash");
+            let store = file.xattr_store().expect("store");
+            let mut buf = vec![0u8; 64];
+            let n = store
+                .get("user.small", Some(&mut buf))
+                .expect("a value survives the crash");
+            buf.truncate(n);
+            buf
+        }
+
+        // Count a clean run's device writes first.
+        let image = baseline();
+        let crashing = Arc::new(CrashingDev {
+            inner: image.clone(),
+            writes: AtomicUsize::new(0),
+            crash_after: usize::MAX,
+        });
+        let fs = mounted(crashing.clone());
+        let file = fs.root().lookup("f").expect("the file");
+        assert_eq!(
+            file.xattr_store()
+                .expect("store")
+                .set("user.small", b"new", 0),
+            Ok(())
+        );
+        fs.flush_all();
+        let count = crashing.writes.load(Ordering::SeqCst);
+        drop(fs);
+        assert_eq!(frozen_read(image), b"new");
+
+        // Every crash point: the medium holds the old or the new value, never
+        // a state a reader cannot interpret.
+        for crash_after in 0..=count {
+            let image = baseline();
+            let crashing = Arc::new(CrashingDev {
+                inner: image.clone(),
+                writes: AtomicUsize::new(0),
+                crash_after,
+            });
+            let fs = mounted(crashing.clone());
+            let file = fs.root().lookup("f").expect("the file");
+            assert_eq!(
+                file.xattr_store()
+                    .expect("store")
+                    .set("user.small", b"new", 0),
+                Ok(())
+            );
+            fs.flush_all();
+            drop(fs);
+            let value = frozen_read(image);
+            assert!(
+                value == b"old" || value == b"new",
+                "crash after {crash_after} of {count} writes left {value:?}"
+            );
+        }
+    }
+
     fn format_ext4() -> MemDev {
         let total_blocks = 128usize;
         let dev = MemDev::new(total_blocks);
@@ -7580,6 +7922,13 @@ mod tests {
         let sectors = file.metadata().expect("metadata").len() / 512;
         let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
         let fs = mounted(dev);
+        // The host harness can register a test twice, so a referee image left
+        // from the first registration must not make the second an `EEXIST`
+        // reading instead of a journal-writer one.
+        for name in ["xbig", "xsmall", "xea", "xdel"] {
+            let _ = fs.root().unlink(name);
+        }
+        fs.flush_all();
         let f = fs
             .root()
             .create("xbig", NodeKind::File, None)

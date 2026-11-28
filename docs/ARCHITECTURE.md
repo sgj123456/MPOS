@@ -342,7 +342,11 @@ commits, suppress revoked blocks, restore escaped ones and checkpoint
 `s_start`/`s_sequence` is not written, so a journaled volume keeps the read-only
 mount it has today (§3.58, §3.60).
 
-**The journal is replayed before the volume is handed out, measured (§3.61).**
+**The journal is replayed before the volume is handed out, measured (§3.61).
+The write-back batch is one journal transaction, measured (§3.62): it is laid
+out as descriptor + data blocks + commit, the journal superblock then names it,
+the home blocks follow, and only then is the log declared clean.
+**
 `Core::mount` reads inode 8's log through its extent tree, parses the journal
 superblock, and - when `s_start` is not zero - plans the committed transactions
 only: a descriptor's data blocks in tag order, revoke tables collected and
