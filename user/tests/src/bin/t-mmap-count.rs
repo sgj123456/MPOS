@@ -1,7 +1,7 @@
 //! A process may hold `max_map_count` mappings and no more: Linux's default
 //! ceiling is 65 530 descriptions and the answer past it is `ENOMEM`.
 //!
-//! Measured on Linux 7.2.11 (`build/scratch/mmapcount/p1.c`): one-page
+//! Measured on Linux 7.2.11 (the p1.c probe): one-page
 //! `PROT_NONE`/`PROT_READ` regions map until the kernel refuses with `ENOMEM`
 //! (errno 12) at the sysctl's value; `munmap` one and the next `mmap`
 //! succeeds; a `MAP_FIXED` over an existing mapping does not change the count.

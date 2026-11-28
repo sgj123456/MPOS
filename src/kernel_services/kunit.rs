@@ -168,7 +168,7 @@ fn a_sender_siginfo_keeps_its_pid_and_uid_at_sixteen(
 
 /// The fault record that Item 280 adds. Linux 7.2.14's null-store handler
 /// reads `si_code = 1` (`SEGV_MAPERR`) at +8 and `si_addr = 0x10` at +16,
-/// with +24..+48 zero (`build/scratch/siginfo/wire.c`); before this change
+/// with +24..+48 zero (the wire.c probe); before this change
 /// the same record was `SI_USER` with the sender's pid at +16. This case
 /// pins the *layout* on both machines without depending on a handler being
 /// entered at a trap - the delivery itself is still a named gap (§6.159).

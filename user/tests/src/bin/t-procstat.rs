@@ -15,7 +15,7 @@
 //! machine had spent, and every monitor that wanted the boot instant or the task
 //! count hit a missing line.
 //!
-//! Measured on a current host (`build/scratch/stat/s.c`, `§6.100`) so the claims
+//! Measured on a current host (the s.c probe, `§6.100`) so the claims
 //! are Linux's: the `cpu` line has ten columns; `processes` counts **threads as
 //! well as processes** (three `fork`s then three `pthread_create`s moved it `+3`
 //! and `+3`); `ctxt` counts switches (`+12` for that run); `btime` is

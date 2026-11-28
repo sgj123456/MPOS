@@ -10,7 +10,7 @@
 //! watches a *store* does not.
 //!
 //! Everything below was measured on Linux 7.3.4 first
-//! (`build/scratch/dr/dr.c`, `dr2.c`):
+//! (the dr.c probe, `dr2.c`):
 //!
 //! | step | Linux 7.3.4 |
 //! |---|---|
@@ -78,7 +78,7 @@ fn errno() -> i32 {
 /// there, and the wrapper hands that word back. So the fourth argument this
 /// test passes is ignored on both machines, and passing a pointer here would
 /// read a variable nobody wrote (measured on Linux 7.3.4 and in the guest with
-/// the same static binary, `build/scratch/peek/p.c`).
+/// the same static binary, the p.c probe).
 fn peek_user(pid: libc::pid_t, offset: usize) -> Option<usize> {
     let answered = ptrace(PTRACE_PEEKUSER, pid, offset, 0);
     if answered == -1 && errno() != 0 {

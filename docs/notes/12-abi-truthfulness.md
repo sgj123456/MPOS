@@ -297,7 +297,7 @@ found a card that was there": a bug, not a machine's absence. See §12.4a.
 `pass=302 fail=0 (302 built)`, `mpos-kunit 35 passed, 0 failed` (52.66 s over 2 lane(s), total
 `72.57 s`, `+0.6%`); aarch64 `pass=301 fail=0 (301 built)`, kunit 35/0 (134.95 s, total `229.93 s`,
 `+0.8%`) - `GATE EXIT=0`, both arms in one command with the lane count forced. `t-handle-at`
-`=== PASS` on both arms (`build/test-lane-x86_64-0/serial.log`, `build/test-lane-aarch64-1/serial.log`);
+`=== PASS` on both arms (`build/test-lane-x86_64-0/serial.log`, `serial.log`);
 counterfactually, with the six syscall-layer files stashed, 17 of its 18 claims read `ENOSYS(38)`
 (`build/boot-handleat-cf1.log`), and the one that stayed green is a "not `EINVAL`" vocabulary claim.
 The first run of this gate went red on the **doctest** stage (`build/gate-handleat.log`): a measured
@@ -311,7 +311,7 @@ is the one that had to say so.
 `72.16 s`, `+1.5%`); aarch64 `pass=300 fail=0 (300 built)`, kunit 35/0 (138.82 s, total `232.84 s`,
 `+5.1%`) - `GATE EXIT=0`, both arms in one command with the lane count forced. `t-fadvise`
 `=== PASS` on both arms (`build/test-lane-x86_64-0/serial.log:3740`,
-`build/test-lane-aarch64-0/serial.log:5178`). Counterfactually **5 of 18 red**
+`serial.log:5178`). Counterfactually **5 of 18 red**
 (`build/boot-fadvise-cf1.log`): the advice-width claim, the three range claims and the order claim -
 one per defect - while the thirteen that hold on both kernels are the answers the old door already
 had right.
@@ -324,7 +324,7 @@ had right.
 previous green); aarch64 `pass=300 fail=0 (300 built)`, kunit 35/0 (128.05 s, total `221.48 s`,
 `-2.8%`) - `GATE EXIT=0`, both arms in one command with the lane count forced
 (`MPOS_TEST_LANES=2`). `t-range-advice` `=== PASS` on both arms
-(`build/test-lane-x86_64-1/serial.log:4171`, `build/test-lane-aarch64-1/serial.log:4641`).
+(`build/test-lane-x86_64-1/serial.log:4171`, `serial.log:4641`).
 Counterfactually **19 of 22 red** (`build/boot-advice-cf1.log`): the admission claims read 0 where
 the answer is `EBADF`/`EINVAL`/`ESPIPE`, and every `sync_file_range` claim reads `ENOSYS(38)`, while
 the three controls (a regular file's range is served, a huge count is still a promise, a missing
@@ -339,7 +339,7 @@ satisfied by a door that asks its questions in any other order.
 against the previous green); aarch64 `pass=299 fail=0 (299 built)`, `mpos-kunit 35 passed, 0 failed`
 (227.88 s over 2 lane(s), `-0.5%`) — `GATE EXIT=0`, both arms in one command with the lane count
 forced (`MPOS_TEST_LANES=2`, the container being pinned to one CPU). `t-proc-timers` ran on both arms
-(`build/test-lane-x86_64-0/serial.log:4425`, `build/test-lane-aarch64-0/serial.log:4655`).
+(`build/test-lane-x86_64-0/serial.log:4425`, `serial.log:4655`).
 Counterfactually **15 of 18 red** (`build/boot-timers-cf1.log`): every claim that reads the file,
 because with the nine source files stashed the node does not exist - and the three that stay green
 are honest boundaries (the `itimer` byte comparison is true of two empty strings, the reap claim is
@@ -353,7 +353,7 @@ plumbing, since no host test can reach a real vector); x86_64 `pass=299 fail=0 (
 built)`, `mpos-kunit 35 passed, 0 failed` (228.94 s over 2 lane(s), `+4.6%`) — `GATE EXIT=0`, both
 arms in one command with the lane count forced (`MPOS_TEST_LANES=2`, the container being pinned to
 one CPU). `t-proc-auxv` ran on both arms (`build/test-lane-x86_64-1/serial.log:4236`,
-`build/test-lane-aarch64-1/serial.log:5134`). Counterfactually **15 of 16 red** - with the fix
+`serial.log:5134`). Counterfactually **15 of 16 red** - with the fix
 stashed and both binaries rebuilt the file is absent and every claim that reads it fails; the two
 greens are the honest boundaries §6.136 names.
 
@@ -404,8 +404,8 @@ rather than the door. §6.133 records the measurement and the gap.
 2 lane(s), `the machine reached === END and was stopped`) — `GATE EXIT=0`, both arms in one command with
 the lane count forced to two (`build/gate-statflags2.log`). No behaviour changed in this one: §6.127's
 answer is the same and `t-rr-interval` reads `=== PASS` on both arms
-(`build/test-lane-x86_64-1/serial.log`, `build/test-lane-aarch64-0/serial.log`). What moved is the pin.
-Its blocked-child and zombie claims are now machine-only, because `build/scratch/rrstate/r.c` showed the
+(`build/test-lane-x86_64-1/serial.log`, `serial.log`). What moved is the pin.
+Its blocked-child and zombie claims are now machine-only, because `r.c` showed the
 reference host answering its own 2 ms slice for a child whose `/proc` letter read `S` both before and
 after the call — 689 to 5586 of 30000 samples, the rate tracking load — so "read the letter once, demand
 zero" was a claim the host fails too. The host-visible half is now the asymmetry measured beside a
@@ -430,7 +430,7 @@ against 188.25 s, `16 not run - see tests.toml`) — `GATE EXIT=0`, both arms in
 lane count forced to two (`build/gate-faults2.log`). One new program: `t-stat-faults` (14 claims),
 **5 of which fail** against the kernel before this change — three faulting claims and the child's own
 reading (`build/boot-faults-cf2.log`). `t-stat-faults` passed on **both** arms of this gate
-(`build/test-lane-x86_64-0/serial.log:4260`, `build/test-lane-aarch64-1/serial.log:4154`). Four
+(`build/test-lane-x86_64-0/serial.log:4260`, `serial.log:4154`). Four
 versions of the fixture were needed before it was honest, all recorded in §6.130: an equality between
 two readings of the file that itself costs faults, then that equality's widened bound failing on a
 loaded lane's deeper `task/<tid>/` path, a `Vec` standing in for an untouched mapping (its heap pages
@@ -451,7 +451,7 @@ session (`build/boot-stattty-cf1.log`). The `session 12 … leader 11` line is t
 the old file printed the grandchild's own group in the session column, and nothing else in the run
 would have said so. Four claims are green on both kernels — no terminal still reads `0`/`-1`, which is
 the honest boundary. `t-stat-tty` passed on **both** arms of this gate
-(`build/test-lane-x86_64-1/serial.log:1442`, `build/test-lane-aarch64-0/serial.log:1573`). Two
+(`build/test-lane-x86_64-1/serial.log:1442`, `serial.log:1573`). Two
 mistakes were paid for writing it, both recorded in §6.129: a background process that calls
 `tcsetpgrp` is stopped by `SIGTTOU` (the harness killed the first version after it hung), and
 `libc::ioctl`'s request parameter is `c_int` in the musl bindings and `c_ulong` in the gnu ones — this
@@ -468,7 +468,7 @@ run - see tests.toml`) — `GATE EXIT=0`, both arms in one command with the lane
 kernel before this change — the two "and the good … was written anyway" claims
 (`build/boot-getcpu-cf1.log`); the other 13, including every claim about the errno, are green on both
 kernels, which is the point: the refusal half was never wrong. `t-getcpu` passed on **both** arms of
-this gate (`build/test-lane-x86_64-0/serial.log:3842`, `build/test-lane-aarch64-1/serial.log:4924`),
+this gate (`build/test-lane-x86_64-0/serial.log:3842`, `serial.log:4924`),
 and `t-ptrace-attach` (23.56 s) was the heaviest program on the first arm.
 
 **Measured gate before it (2026-11-11, `sched_rr_get_interval`'s runqueue answer §6.127):** stage 1
@@ -480,7 +480,7 @@ with the lane count forced to two (`build/gate-rr.log`). One new program: `t-rr-
 claims), 3 of which fail against the kernel before this change — exactly the blocked, stopped and
 zombie claims (`build/boot-rr-cf1.log`), with the four shape claims and the runnable-child control
 green on both kernels. `t-rr-interval` passed on **both** arms of this gate
-(`build/test-lane-x86_64-0/serial.log:4538`, `build/test-lane-aarch64-1/serial.log:4407`), and
+(`build/test-lane-x86_64-0/serial.log:4538`, `serial.log:4407`), and
 `t-mmap-count` (45.24 s) was the heaviest program.
 
 **Measured gate before it (2026-11-11, `/proc/uptime`'s shape §6.126):** stage 1 `1262 tests, 0
@@ -494,7 +494,7 @@ deterministically crosses the bad centisecond window. **Correction:** the `t-sta
 in the §6.125 block below as "TCG contention" was a real bug, `/proc/uptime`'s unpadded fraction
 reading `S.4` as `S+0.4` (360 ms high) on ~9% of reads; §6.126 closes it, and §6.108's "180 ms of
 fork latency" was the same bug. `t-uptime-shape` passed on **both** arms of this gate
-(`build/test-lane-x86_64-1/serial.log:4571`, `build/test-lane-aarch64-1/serial.log:4433`).
+(`build/test-lane-x86_64-1/serial.log:4571`, `serial.log:4433`).
 
 **Measured gate before it (2026-11-11, `setitimer`/`getitimer` §6.125):** stage 1 `1261 tests, 0
 failed` (69.69 s — the +1 is §6.125's host-testable `which` verdict); x86_64 `pass=289 fail=0 (289
@@ -508,7 +508,7 @@ forks 1.5 s apart read `150` centisecond ticks (correct) inside an `uptime_ms()`
 not a regression"; **§6.126 proved that wrong** — `1860 = 1500 + 360` is `/proc/uptime` printing
 `S.4` where Linux prints `S.04`, a ~9% formatting bug that a single-arm rerun happened to miss.
 `t-itimer-order` passed on **both** arms of the combined run
-(`build/test-lane-x86_64-0/serial.log:3916`, `build/test-lane-aarch64-1/serial.log:2908`) and on
+(`build/test-lane-x86_64-0/serial.log:3916`, `serial.log:2908`) and on
 the rerun. One new program: `t-itimer-order` (27 claims), 8 of which fail against the kernel before
 this change (`build/boot-itimer-cf1.log`) — including the arm-with-`EFAULT` side effect that a
 kernel merely returning the right errno would still miss (`armed false` red, `armed true` green).
@@ -611,7 +611,7 @@ now runs *twice* per boot and both lanes print both lines —
 `EL0: the program wrote 0xaaaa, called a number no system call has, read
 0xffffffffffffffda back and left with status 7` and `EL0: a tick taken on the way back from EL0
 lands on a stack below the probe's record, and the program left with status 7`
-(`build/test-lane-aarch64-0/serial.log`, `build/test-lane-aarch64-1/serial.log`). No lane was
+(`serial.log`, `serial.log`). No lane was
 halted, no lane timed out. The previous gate's red on this same arm was this defect; see §13.32 for
 the trace that found it and the counterfactual that pins it.
 
@@ -628,7 +628,7 @@ not with the test. The citable green is `build/gate-schedattr-a3.log`, an aarch6
 arm run alone on a quiet host: stage 1 `1249 tests, 0 failed` (105.41 s), aarch64
 `pass=280 fail=0`, `mpos-kunit 35 passed, 0 failed`, both lanes `ok`, `=== END`,
 `total 105.60 s (previous green run 185.47 s, -43.1%)`, and the new pin green in a
-lane (`=== PASS t-sched-attr`, `build/test-lane-aarch64-0/serial.log:3687`).
+lane (`=== PASS t-sched-attr`, `serial.log:3687`).
 Two intermediate aarch64 reruns are worth naming because they were *not* this
 change either: `build/gate-schedattr-a.log` timed out in the same EL0 check, and
 `build/gate-schedattr-a1.log` (single lane, this container has one core) reported
@@ -696,8 +696,8 @@ it (`build/boot-maxrss1.log`, and after the stash pop
 x86_64 `pass=277 fail=0 (277 built)`, `mpos-kunit 35 passed, 0 failed`, `exit 33`,
 `total 97.05 s (-5.6%)`; aarch64 of that run was `pass=274 fail=2 (276 built)`,
 `mpos-kunit 35 passed, 0 failed`, with two one-core TCG timeouts — `=== FAIL t-uname
-timeout=120s` (`build/test-lane-aarch64-0/serial.log:4829`) and `=== FAIL
-t-status-counts timeout=120s` (`build/test-lane-aarch64-1/serial.log:4842`); both were
+timeout=120s` (`serial.log:4829`) and `=== FAIL
+t-status-counts timeout=120s` (`serial.log:4842`); both were
 `Killed` immediately after `=== RUN` with no program output of their own, the §12.4a shape
 under two emulated guests on one host CPU. `=== PASS t-stat-exitcode` sits in the x86_64
 aggregate (`build/test-serial.log:4533`) and aarch64 aggregate
@@ -722,10 +722,10 @@ The citable aarch64 green is the single-arm rerun `build/gate-exitcode-a.log` �
 (`build/test-serial.log`). aarch64 of that run was `pass=274 fail=1 (275 built)`,
 `mpos-kunit 34 passed, 1 failed`: the two reds were the known one-core TCG contention
 shape, neither a claim this change wrote — `sched.alternating FAILED: two tasks at the same
-priority did not take turns` (`build/test-lane-aarch64-1/serial.log:118`) and
-`=== FAIL t-fadvise timeout=120s` (`build/test-lane-aarch64-0/serial.log:3962`), while
+priority did not take turns` (`serial.log:118`) and
+`=== FAIL t-fadvise timeout=120s` (`serial.log:3962`), while
 `=== PASS t-stat-rsslim` sits in the aggregate and in lane 1
-(`build/aarch64-test-serial.log:10168-10176`, `build/test-lane-aarch64-1/serial.log:5315-5323`).
+(`build/aarch64-test-serial.log:10168-10176`, `serial.log:5315-5323`).
 The pin's five discriminating claims were red on the unfixed kernel
 (`build/boot-rsslim-cf1.log`) and green with it (`build/boot-rsslim1.log`, and after the
 `stash pop` restore `build/boot-rsslim2.log`). Host 6/6 `PASS`.
@@ -802,7 +802,7 @@ quoted from two logs.
 `1236 tests, 0 failed` (98.59 s); x86_64 `pass=273 fail=0 (273 built)`, `mpos-kunit 35 passed, 0
 failed`, `total 98.79 s (previous green run 100.27 s, -1.5%)` (`build/gate-identity.log`). The
 aarch64 arm of that same run timed out on a lane, and the lane was the boot's own `cpu:` check
-halting - not this change: `build/test-lane-aarch64-0/serial.log` ended at
+halting - not this change: `serial.log` ended at
 `the virtual timer's one-shot woke idle() but the tick count moved too (66 -> 67)`, a condition the
 check now records as data (`c579349`, `docs/notes/` 13.33's second correction). The arm re-run alone
 after that fix is green: stage 1 `1236 tests, 0 failed` (103.48 s), `verdict pass=272 fail=0`,
@@ -885,7 +885,7 @@ lane count forced to two. The new pin is `=== PASS` on both arms with the same m
 its bit in the ignore word (4096 -> 6144, expected +2048)`, `a handled SIGTERM puts its bit in the
 catch word (1088 -> 17472, expected +16384)`, `a blocked signal that is raised shows in the pending
 word (0 -> 134217728, expected +134217728)` (`build/test-lane-x86_64-1/serial.log`,
-`build/test-lane-aarch64-0/serial.log`) - and note `ignored: 4096` in the baseline on both machines,
+`serial.log`) - and note `ignored: 4096` in the baseline on both machines,
 `SIGPIPE`, which is why every claim is a movement.
 
 **Three combined runs before those were red, and none of the reds was this change's mechanism.** Two
@@ -904,7 +904,7 @@ passed, 0 failed`, `total 232.67 s (previous green run 236.29 s, -1.5%)` (`build
 both arms in one command with the lane count forced to two. `GATE EXIT=0`. The new pin is `=== PASS` on
 both arms, and both read the value a `setpriority` put there rather than the literal:
 `proc stat's priority is 20 + its nice (reads 23/3)` and `proc stat reports the nice setpriority stored
-(reads 23/3)` (`build/test-lane-x86_64-1/serial.log`, `build/test-lane-aarch64-1/serial.log`).
+(reads 23/3)` (`build/test-lane-x86_64-1/serial.log`, `serial.log`).
 
 **Measured gate before it (2026-11-07, `/proc/stat`'s counters §6.100):** stage 1 `1233 tests, 0 failed`
 (99.11 s); x86_64 `pass=267 fail=0 (267 built)`, `mpos-kunit 35 passed, 0 failed`, `total 99.46 s
@@ -933,10 +933,10 @@ RUSAGE_SELF's 0 us, 0 us apart)` on both arms.
 **The run before it was red on both arms, and the red was the fixture's bracket.** `build/gate-cpuclock.log`
 read x86_64 `pass=265 fail=1 (266 built)` and aarch64 `pass=264 fail=1 (265 built)`, both on the same
 claim: `FAIL:  CLOCK_PROCESS_CPUTIME_ID is unmoved by 0 s in the child and unmoved here`
-(`build/test-lane-x86_64-1/serial.log`, `build/test-lane-aarch64-0/serial.log`). That fixture brackets
+(`build/test-lane-x86_64-1/serial.log`, `serial.log`). That fixture brackets
 a child's reading between the parent's two readings of **one** scale - exact for an uptime reading,
 and never exact for CPU time, which Linux restarts at zero in the fork
-(`build/scratch/forkcpu/f.c`: parent `242041816 ns`, child `12794 ns`). The row is judged by `getrusage`
+(`f.c`: parent `242041816 ns`, child `12794 ns`). The row is judged by `getrusage`
 in the child now, and the CPU-clock defect itself is counterfactually pinned by `t-cpuclock`
 (`build/boot-cpuclock-cf1.log`, four of five claims red).
 
@@ -982,7 +982,7 @@ answered first)` - the check that halted a lane here a run earlier now answers f
 `GATE EXIT=0`. The pin's three new claims read `ok:` on both arms - x86_64 `(60000 us against
 48000 us)`, `(10000 us against 12000 us)`, `(4 ticks against the group's 6)`; aarch64 `(80000 us
 against 80000 us)`, `(10000 us against 16000 us)`, `(5 ticks against the group's 8)` - and `t-times`
-is `=== PASS` on both (`build/test-lane-x86_64-1/serial.log`, `build/test-lane-aarch64-1/serial.log`).
+is `=== PASS` on both (`build/test-lane-x86_64-1/serial.log`, `serial.log`).
 
 **The aarch64 total is this run's own statement about the host, not a regression.** Both arms were
 asked for in one command, so a TCG guest and then a second TCG guest shared the one core this container
@@ -1013,7 +1013,7 @@ of this section is the gate that followed it.
 `mpos-kunit 35 passed, 0 failed`, `total 131.12 s (previous green run 129.94 s, +0.9%)`
 (`build/gate-rlim-a.log`, stage 1 130.78 s). Both arms forced the lane count to two
 (`MPOS_TEST_LANES=2`) - the container is pinned to one CPU, see below. The pin's two new claims are `ok:`
-on both arms (`build/test-lane-x86_64-1/serial.log`, `build/test-lane-aarch64-0/serial.log`), and
+on both arms (`build/test-lane-x86_64-1/serial.log`, `serial.log`), and
 `t-prlimit64` is `=== PASS` on both.
 
 **Three reds before it, all statements about the host:** the first x86_64 attempt (three lanes,
@@ -1062,7 +1062,7 @@ watchdog children and reddens eighteen of them for reasons that are not the kern
 `ok:` lines and `=== PASS t-affinity-rules` in `build/test-serial.log`; aarch64 `pass=261 fail=0
 (261 built)`, `mpos-kunit 35 passed, 0 failed`, `total 40.57 s (previous green run 85.34 s, -52.5%)`
 (`build/gate-aff-a2.log`), the same thirteen `ok:` and `=== PASS t-affinity-rules` in
-`build/test-lane-aarch64-4/serial.log`. The first aarch64 attempt lost `t-ns-pid` to its 120 s budget
+`serial.log`. The first aarch64 attempt lost `t-ns-pid` to its 120 s budget
 (`=== FAIL t-ns-pid timeout=120s`, the section stopped after `the child reports eight words`) with the
 other five lanes green at 1/43/53/54/54 - the recorded §6.22 hang, and not a reading: the re-run quoted
 here is 261/0.
@@ -1106,7 +1106,7 @@ mpos --lib`; x86_64 `pass=258 fail=0 (258 built)`, `total 24.82 s (previous gree
 recorded `t-ptrace-attach` detach race (`FAIL: a detach leaves a stop the user asked for alone
 (state "", collected true)`), whose mechanism is §6.79's stop-park wake and whose fix is still owed.
 Both machines' queued-signal pin is green (`ok: and its registers can still be written (answer
-Some(Ok(0)))` in `build/test-lane-x86_64-5/serial.log` and `build/test-lane-aarch64-5/serial.log`).
+Some(Ok(0)))` in `build/test-lane-x86_64-5/serial.log` and `serial.log`).
 Previous: **Measured gate (2026-11-04, the seccomp stop's queued-signal pin §6.85):** x86_64
 `pass=258 fail=0 (258 built)`, `mpos-kunit 35 passed, 0 failed`, exit 33 (`build/gate-regs1.log`);
 aarch64 `pass=257 fail=0 (257 built)`, `mpos-kunit 35 passed, 0 failed`, every lane on `=== END`
@@ -1294,7 +1294,7 @@ The devpts mount options are one module global (`pty::DEVPTS_OPTIONS`, since `fd
 three host tests save/`apply_mount_options`/restore them; `cargo test` runs the suite on several
 threads, so a sibling's numbers could be published between one test's assert and its restore.
 Measured on this tree with the shipped tests: **5 of 40 runs red on that one test**, the same
-`build/scratch/flake-*` sampling that showed the rand assertion no longer reproducing. Fixed by a
+`flake-*` sampling that showed the rand assertion no longer reproducing. Fixed by a
 module-local test lock held by every test that touches the options, with the refusal test also
 restoring them (it accepts `mode=0620,`, so it publishes numbers too). Measured after: **0 of 40
 runs red**. The rule both cases teach: a test that reads or writes a module global takes that

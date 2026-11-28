@@ -11,7 +11,7 @@
 //! maximum is 65507 bytes (65535 less the 20-byte IPv4 and 8-byte UDP headers),
 //! and a socket's `SO_SNDBUF` does not bound a single datagram at all.
 //!
-//! Measured on a current host first (Linux 7.2.11, `.workbuddy/probe_dgram*.c`):
+//! Measured on a current host first (Linux 7.2.11, the probe_dgram*.c probe):
 //!
 //! * on the loopback, `sendto` of **65507** bytes returns 65507 and the
 //!   receiver reads 65507 back, while **65508** and 70000 answer `EMSGSIZE`;

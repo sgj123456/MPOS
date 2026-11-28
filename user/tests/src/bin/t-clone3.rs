@@ -10,7 +10,7 @@
 //! coming back and a later `pidfd_open` in which that number could be reused.
 //!
 //! Every rule below was measured on a current host first
-//! (`.workbuddy/probe_clone3{,b,c,d,e,f,g}.c`, Linux 7.2.11), one call per case,
+//! (the probe_clone3.c/probe_clone3b.c/probe_clone3c.c/probe_clone3d.c/probe_clone3e.c/probe_clone3f.c/probe_clone3g.c probes, Linux 7.2.11), one call per case,
 //! because `clone3` is not `clone` with a struct:
 //!
 //! * **the size decides everything else.** A `size` below
@@ -37,7 +37,7 @@
 //! * **the child's signal table is the parent's, and `CLONE_CLEAR_SIGHAND`
 //!   asks for `SIG_DFL` instead**: a `SIGUSR1` handler installed before the
 //!   call is visible in a plain child and gone in the flagged one (measured on
-//!   a current host, `.workbuddy/probe_sig_inherit.c`). The bit is `EINVAL`
+//!   a current host, `docs/notes/probes/probe_sig_inherit.c`). The bit is `EINVAL`
 //!   beside `CLONE_SIGHAND` - clearing and sharing one table are opposite
 //!   requests - which also refuses it beside `CLONE_THREAD`, whose dependency
 //!   chain requires `CLONE_SIGHAND`.

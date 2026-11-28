@@ -150,7 +150,7 @@ pub(crate) const TCP_RX_MAX: usize = 2 * TCP_RX_BYTES;
 /// convention, `sock_buffer_size`), and per-`skb` overhead takes about half of
 /// it back: measured on a current host, an accepted socket reading 65536
 /// absorbed 47104 bytes from an 8192-byte client send buffer, and one reading
-/// 524288 absorbed 212886 (`.workbuddy/probe_tcp_rcvbuf.c`, Linux 7.2.11). So
+/// 524288 absorbed 212886 (`docs/notes/probes/probe_tcp_rcvbuf.c`, Linux 7.2.11). So
 /// the ring is half the stored number, capped at [`TCP_RX_MAX`]. The floor is
 /// the option's own: the smallest stored figure is 2304, which buys a
 /// 1152-byte window - smaller than an MSS, and legal TCP.
@@ -160,7 +160,7 @@ pub(crate) fn tcp_rx_bytes(stored: u32) -> usize {
 
 /// The receive ring a datagram socket's stored `SO_RCVBUF` buys.
 ///
-/// The measured shape (`build/scratch/udprcv/probe.c`, Linux 7.2.11, 1400-byte
+/// The measured shape (the probe.c probe, Linux 7.2.11, 1400-byte
 /// datagrams on loopback): the depth a socket queues before a non-blocking
 /// receive answers `EAGAIN` is the *stored memory figure*, charged per datagram
 /// at about its size plus an `skb`'s overhead — `SO_RCVBUF` asked 1024 stored
@@ -223,7 +223,7 @@ const UDP_PAYLOAD_BYTES: usize = 16 * 1024;
 
 /// The largest datagram an IPv4 socket can carry: the IP packet's 65 535 bytes
 /// less its 20-byte header and UDP's 8. Linux's own line, measured: 65 507
-/// leaves, 65 508 is `EMSGSIZE` (`docs/notes/` §4.6, `.workbuddy/probe_dgram*.c`).
+/// leaves, 65 508 is `EMSGSIZE` (`docs/notes/` §4.6, the probe_dgram*.c probe).
 pub(crate) const MAX_UDP_DGRAM: usize = 65535 - 20 - 8;
 
 /// The send ring one datagram socket owns.
@@ -257,7 +257,7 @@ pub(crate) enum Channel {
         /// It exists for one question a read has to answer: a socket whose
         /// connection was **reset** must report `ECONNRESET`, while one that
         /// was never connected reports `ENOTCONN` (both measured on this
-        /// host's kernel, `.workbuddy/probe-linger.c`). smoltcp cannot tell
+        /// host's kernel, `docs/notes/probes/probe-linger.c`). smoltcp cannot tell
         /// them apart at that point - an incoming `RST` moves the socket to
         /// `Closed` *and clears its tuple*, so `remote_endpoint()` is `None`
         /// exactly as it is on a socket that never connected, and
@@ -284,7 +284,7 @@ pub(crate) enum Channel {
         ///
         /// **Two** numbers, because Linux's edge is per direction and this used
         /// to be one (`docs/notes/` §3.44). Measured on Linux 7.3.6
-        /// (`build/scratch/etfd/`): a peer draining its send window moves the
+        /// (the  probe): a peer draining its send window moves the
         /// *write* side only, and `EPOLLIN|EPOLLET` must not report for it
         /// (`l.c`: `n=0`), while data arriving moves the read side only and
         /// `EPOLLOUT|EPOLLET` must not report for that (`g.c`: `n=0`). The old
@@ -477,7 +477,7 @@ pub(crate) struct SockOpts {
 /// These are Linux's own defaults rather than this kernel's taste, because the
 /// number is the caller's *expectation*: `net.core.wmem_default` and
 /// `rmem_default` (212992 on the host this was measured against,
-/// `.workbuddy/probe_sockbuf.c`, Linux 7.2.11) for a datagram socket, and
+/// `docs/notes/probes/probe_sockbuf.c`, Linux 7.2.11) for a datagram socket, and
 /// `net.ipv4.tcp_wmem`/`tcp_rmem`'s first entries - 16384 and 131072 - for a
 /// stream. A caller that reads one back and computes `buf / 2` for a datagram
 /// size gets the number Linux gives it.
@@ -1095,7 +1095,7 @@ impl Stack {
     /// The connections still in the queue are **reset**, which is Linux's
     /// answer to closing a listening socket with an unaccepted connection
     /// sitting on it: the client's next read is `ECONNRESET` and its next
-    /// write `EPIPE` (measured, `.workbuddy/probe-linger.c`). smoltcp's
+    /// write `EPIPE` (measured, `docs/notes/probes/probe-linger.c`). smoltcp's
     /// `abort()` is what sends that `RST` - it leaves the socket `Closed`
     /// with its endpoint named, and the poll turns that into the reset (see
     /// `free_entry`, which makes the same call for `SO_LINGER{on, 0}`). The
@@ -2560,7 +2560,7 @@ const MOVE: &str = "move";
 /// Announce an interface, the way the kernel announces one when `ip link` changes
 /// it.
 ///
-/// Measured on this host (`build/scratch/netmon3.txt`/`netmon4.txt`): creating a
+/// Measured on this host (the netmon3.txt probe/`netmon4.txt`): creating a
 /// link announces `add` at `/devices/virtual/net/<name>` with `SUBSYSTEM=net`,
 /// `INTERFACE=` and `IFINDEX=`; renaming it announces `move` at the *new* path;
 /// deleting it announces `remove`; and neither an up/down nor an mtu change
@@ -2678,7 +2678,7 @@ pub(crate) fn set_mtu(index: u32, mtu: u32) -> Result<(), isize> {
         _ => Err(crate::err::ENODEV),
     })
     .unwrap_or(Err(crate::err::ENODEV));
-    // Measured (`build/scratch/netmon3.txt`, host 7.2.11): a rename announces
+    // Measured (the netmon3.txt probe, host 7.2.11): a rename announces
     // `move`, a link arriving or leaving announces `add`/`remove`, and neither an
     // mtu change nor a link going up/down announces **anything** - netdev's own
     // notifier does not reach the event bus for those two, which is why
@@ -2750,7 +2750,7 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
                 // connection - a client that has registered its interest and
                 // has not called `connect` yet - and Linux answers that one
                 // writable-and-hung-up, `EPOLLOUT|EPOLLHUP` (measured:
-                // `build/scratch/ep/ep7.c`, `fresh: epoll n=1 ev=0x14`). The
+                // the ep7.c probe, `fresh: epoll n=1 ev=0x14`). The
                 // other had a connection that ended (a peer reset, or a
                 // completed close), and that one is readable at its end.
                 //
@@ -2832,7 +2832,7 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
 /// A TCP socket is hung up in one state: `Closed`. That state is two different
 /// sockets, and Linux answers both with `EPOLLHUP`, so this answers `true` for
 /// both: one that **never carried a connection** (Linux: `EPOLLOUT|EPOLLHUP`,
-/// measured - `build/scratch/ep/ep7.c`, `fresh: epoll n=1 ev=0x14`) and one
+/// measured - the ep7.c probe, `fresh: epoll n=1 ev=0x14`) and one
 /// whose connection has **ended** (a peer reset, or a completed close). The
 /// first is why this exists at all rather than being folded into the readiness
 /// answer: a client registers writability on the socket it is about to
@@ -2859,7 +2859,7 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
 /// The **write** side is `can_send` alone. It used to be folded into the read
 /// number above, which made a peer draining its send window report an
 /// `EPOLLIN|EPOLLET` edge that never happened - measured on Linux 7.3.6
-/// (`build/scratch/etfd/l.c`: 5 unread bytes, peer drains 128 KB, `n=0`), and
+/// (the l.c probe: 5 unread bytes, peer drains 128 KB, `n=0`), and
 /// the same fold in reverse made data arriving report `EPOLLOUT|EPOLLET`
 /// (`g.c`: `n=0`). The two directions are therefore two numbers (`docs/notes/`
 /// §3.44).
@@ -2973,7 +2973,7 @@ pub(crate) fn socket_hup(handle: usize) -> bool {
 /// socket (`tcp::Socket`) reports the bytes queued in its receive buffer
 /// (`recv_queue`), a **datagram** one reports the length of its **first**
 /// pending datagram (`peek`, not the whole queue) - both measured on the host
-/// (`.workbuddy/probe_netinq.c`, Linux 7.2.9: 5 then 9 sent to a UDP socket
+/// (`docs/notes/probes/probe_netinq.c`, Linux 7.2.9: 5 then 9 sent to a UDP socket
 /// answers 5; a TCP connection answers its whole readable stream, 10 then 6
 /// after a 4-byte read). A **listening** stream socket has no connection of its
 /// own and Linux refuses with `EINVAL`, not a count (measured). `None` is a
@@ -3303,7 +3303,7 @@ fn all_homes() -> Vec<(u64, Option<u64>, usize)> {
 /// CAP_NET_RAW)` - the *network* namespace's owner - which is why a bare user
 /// namespace is refused a packet socket (its net namespace is still the
 /// machine's) and one that made its own is served (measured,
-/// `.workbuddy/probe_ns_owner.c`).
+/// `docs/notes/probes/probe_ns_owner.c`).
 pub fn mint_namespace(owner: Arc<crate::userns::UserNs>) -> u64 {
     let id = crate::vfs::ns::mint_owned(owner);
     critical_section::with(|cs| {

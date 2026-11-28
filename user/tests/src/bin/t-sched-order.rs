@@ -1,7 +1,7 @@
 //! Linux's five buffered `sched_*` doors share one first guard, and it runs
 //! **before** the pid is looked up.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/schedorder/matrix.c`, `edges.c`,
+//! Measured on Linux 7.2.14 (the matrix.c probe, `edges.c`,
 //! `ambig.c`, `sizes.c`, musl static, raw `syscall()` so no userspace wrapper
 //! truncates the pid or pre-validates the buffer). The five doors are
 //! `sched_getparam`, `sched_setparam`, `sched_setscheduler`, `sched_getattr`,

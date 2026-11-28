@@ -31,7 +31,7 @@
 //! one file is refused `EACCES` and the other `EPERM` - and a `chown` naming
 //! the ids a node *already holds* is still a `chown` rather than a no-op a
 //! stranger may make. Both were measured on a current host
-//! (`.workbuddy/probe_capable_scope.sh own`, the owner-shaped table).
+//! (the probe_capable_scope.sh own probe, the owner-shaped table).
 //!
 //! # The two calls this program does not make through `rustix`
 //!
@@ -198,7 +198,7 @@ fn main() {
 
     // A mode no one is granted at all. What root gets there is **two**
     // capabilities and not an exception: measured on a current host
-    // (`.workbuddy/probe_capable_scope.sh dac`), `CAP_DAC_OVERRIDE` grants a
+    // (the probe_capable_scope.sh dac probe), `CAP_DAC_OVERRIDE` grants a
     // read and a write on a file whatever its bits are and
     // `CAP_DAC_READ_SEARCH` grants a read on its own - so `R_OK` alone and
     // `R_OK|W_OK` are `Ok` for root where the compound mask including `X_OK` is
@@ -285,7 +285,7 @@ fn main() {
     // The owner-shaped family, on the same side of the drop: `chmod`, `chown`
     // and the timestamps all ask whether the caller owns the node, and the
     // answer is not always the shape the triads give. Measured on a current
-    // host (`.workbuddy/probe_capable_scope.sh own`):
+    // host (the probe_capable_scope.sh own probe):
     //
     // ```text
     //                                       another's 0600  another's 0666

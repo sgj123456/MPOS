@@ -3,7 +3,7 @@
 //! Both flags were refused on this path with `EOPNOTSUPP` (the honest answer
 //! while peek-preserving delivery did not exist), and `t-sock-flags` pinned
 //! that refusal. The contract below is measured on a current host first
-//! (`.workbuddy/probe_msg_peek{,2,3,4}.c`, Linux 7.2.x), one claim per answer:
+//! (the probe_msg_peek.c/probe_msg_peek2.c/probe_msg_peek3.c/probe_msg_peek4.c probes, Linux 7.2.x), one claim per answer:
 //!
 //! * a **datagram** peek does not consume. A short buffer copies what fitted
 //!   and leaves the whole message queued - the next full peek still reads

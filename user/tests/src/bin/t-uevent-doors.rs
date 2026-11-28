@@ -14,7 +14,7 @@
 //! workers and many small initramfs listeners read the bus that way: which
 //! door a listener happens to pick must not decide whether it hears anything
 //! at all. Linux answers the family on all three (measured, root,
-//! `build/scratch/uevdoor/`: 156 bytes from `read`, `recv` and `recvmsg`
+//! the  probe: 156 bytes from `read`, `recv` and `recvmsg`
 //! alike, `EAGAIN` when the queue is empty and the caller asked not to wait,
 //! and a blocking door woken by an event 300 ms later).
 //!
@@ -303,7 +303,7 @@ fn main() {
 
     // ---- the receive timeout, which bounds a door that waits ----
     //
-    // Linux's contract, measured (`build/scratch/rt/rt`, `docs/notes/` §7.9t):
+    // Linux's contract, measured (the rt probe, `docs/notes/` §7.9t):
     // `SO_RCVTIMEO` of 200 ms on a blocking receive over an empty queue answers
     // `EAGAIN` at 202-208 ms on `recv(2)`, `read(2)` and `recvmsg(2)` alike;
     // the event wins when it arrives inside the window (156 bytes at 150 ms);

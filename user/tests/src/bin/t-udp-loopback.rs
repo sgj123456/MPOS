@@ -175,7 +175,7 @@ fn main() {
     // FIONREAD on a datagram socket reports the length of the **first** pending
     // datagram, not the sum: a datagram socket is a queue of whole messages, and
     // Linux reports the one `recv` would hand back. Measured on the host first
-    // (`.workbuddy/probe_netinq.c`, Linux 7.2.9: 5 then 9 queued answers 5, and
+    // (`docs/notes/probes/probe_netinq.c`, Linux 7.2.9: 5 then 9 queued answers 5, and
     // an empty queue answers 0).
     r.check(
         "a 5-byte datagram is sent",

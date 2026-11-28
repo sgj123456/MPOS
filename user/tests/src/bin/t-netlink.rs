@@ -528,7 +528,7 @@ fn main() {
     // front answer whatever `MSG_PEEK` said and returned `min(len, message)`
     // whatever `MSG_TRUNC` said, and `recvmsg` did the same behind its iovec
     // chain. Measured whole on a current host first
-    // (`.workbuddy/probe_netlink_peek.c`, Linux 7.2.11, over a `RTM_GETLINK`
+    // (`docs/notes/probes/probe_netlink_peek.c`, Linux 7.2.11, over a `RTM_GETLINK`
     // dump, where "was the front taken?" is answered by *which* interface the
     // next answer names rather than by an empty-queue `EAGAIN` alone):
     //

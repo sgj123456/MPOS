@@ -1,7 +1,7 @@
 //! t-trap-signal - a synchronous x86_64 CPU exception ends the process with
 //! **its vector's own signal**, not one signal for the whole trap door.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/trapsig/w.c`, `g.c`, `ac.c`), one
+//! Measured on Linux 7.2.14 (the w.c probe, `g.c`, `ac.c`), one
 //! instruction in a forked child at a time, read back through `WTERMSIG`:
 //!
 //! | instruction | vector | signal |

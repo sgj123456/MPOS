@@ -11,7 +11,7 @@
 //!
 //! # What was measured first
 //!
-//! `.workbuddy/probe_ipcns.c`, as root inside a user namespace (the only way an
+//! `docs/notes/probes/probe_ipcns.c`, as root inside a user namespace (the only way an
 //! unprivileged caller may make one on this host), recorded in `docs/notes/`
 //! §6.16 - and every claim below was run against a real kernel before it was
 //! pointed at this one, which is what caught three of them:
@@ -385,7 +385,7 @@ fn main() {
     // Linux's `ipc_update_perm` maps the uid and gid an `IPC_SET` record names
     // through the **caller's** user namespace and refuses an uncovered one with
     // `EINVAL` - measured on a host first, with a one-id map
-    // (`.workbuddy/probe_ipc_set_map.c`), which is the map this child makes:
+    // (`docs/notes/probes/probe_ipc_set_map.c`), which is the map this child makes:
     // `0` is mapped, `1`, `9` and `65534` are not, and 65534 is an ordinary id
     // rather than a sentinel. A child does it, so the parent's namespaces above
     // are untouched.

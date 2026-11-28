@@ -11,7 +11,7 @@
 //! statement that nothing has wanted the CPU since boot, which is the one thing
 //! a load average exists to contradict.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/loadavg/p.c`): an idle host printed
+//! Measured on Linux 7.2.14 (the p.c probe): an idle host printed
 //! `1.85 2.04 2.21 3/1312`, and forty reads 100 ms apart saw the averages change
 //! only at **5-second** boundaries (`1.85 2.04 2.21` -> `1.94 2.05 2.22` ->
 //! `2.27 2.12 2.24`) while the runnable/threads field changed between reads.

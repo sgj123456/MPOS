@@ -231,7 +231,7 @@ fn main() {
     // The one door that gives a file with **no name of its own** one, which is
     // what `apk` does with the repository index it wrote through `O_TMPFILE`
     // and what `shm_open`-style callers do. Measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/{p,q2,gaps}.c`):
+    // (the p.c/q2.c/gaps.c probes):
     //
     //   * served for an **`O_PATH`** descriptor and for an ordinary one;
     //   * a **non-empty** name beside the flag is `ENOTDIR` (20) - the flag says

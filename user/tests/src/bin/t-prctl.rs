@@ -18,7 +18,7 @@
 //! whose state the **exit path** reads: the signal is delivered to a child when
 //! the task it named as its parent dies, which is why the claims below include a
 //! real delivery and not only the round-trip. Measured on a current host
-//! (`.workbuddy/probe_pdeathsig.c`): 0 clears, anything up to `_NSIG` is
+//! (`docs/notes/probes/probe_pdeathsig.c`): 0 clears, anything up to `_NSIG` is
 //! accepted (`SIGKILL` and `SIGSTOP` included), an out-of-range or negative
 //! value is `EINVAL` with the previous one kept, a null getter pointer is
 //! `EFAULT`, **`fork` clears it** and **`exec` keeps it**.
@@ -198,7 +198,7 @@ fn main() {
     // === seccomp, the answers that leave the caller alive ====================
     // `PR_GET_SECCOMP`: a fresh process is unconfined. The one door here that
     // needs a caveat in a host run: a harness that supervises its children with a
-    // seccomp filter of its own makes `PR_GET_SECCOMP` answer 2 (`.workbuddy`'s
+    // seccomp filter of its own makes `PR_GET_SECCOMP` answer 2 (this harness's
     // probe host measured exactly that), which is the harness's confinement and
     // not the kernel's answer to this claim. The claim is the guest's; a host run
     // prints what it found instead.
@@ -535,7 +535,7 @@ fn main() {
     // === where the clear-tid word lives ======================================
     // `PR_GET_TID_ADDRESS` reports the address `clone(CLONE_CHILD_CLEARTID)` was
     // given, which is state this kernel already keeps for the clear itself.
-    // Measured on a current host (`.workbuddy/probe_tidaddr.c`): a clone child
+    // Measured on a current host (`docs/notes/probes/probe_tidaddr.c`): a clone child
     // reads back exactly the `child_tid` its creator passed, a pointer that
     // cannot be written is `EFAULT`, and arguments past the second are ignored.
     // The plain-process value is *not* claimed: a libc may set one for its own
@@ -620,7 +620,7 @@ fn main() {
     // === no new privileges ===================================================
     // One-way, and the flag a confinement leans on: with it set, a caller that
     // is not root may install a seccomp filter (the pair is walked in
-    // `t-seccomp`). Measured on a current host (`.workbuddy/probe_nnp.c`): the
+    // `t-seccomp`). Measured on a current host (`docs/notes/probes/probe_nnp.c`): the
     // setter takes exactly `(1, 0, 0, 0)` - `2`, a non-zero later argument and a
     // clearing `0` are `EINVAL` - and the getter refuses a call whose unused
     // arguments are not zero, which is why every call below spells all five out.
@@ -680,7 +680,7 @@ fn main() {
 
     // === the child subreaper =================================================
     // Whether an orphaned *descendant* is reparented to this process rather than
-    // to init. Measured on a current host (`.workbuddy/probe_subreaper.c`): the
+    // to init. Measured on a current host (`docs/notes/probes/probe_subreaper.c`): the
     // setter takes any `int` and stores a boolean (`7` reads back as `1`), a
     // null getter pointer is `EFAULT`, and `fork` does **not** inherit it.
     let mut sub = 0xffff_ffffu32;

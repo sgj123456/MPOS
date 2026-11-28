@@ -6,7 +6,7 @@
 //! `struct iocb` per request, and a `struct io_event` per completion. All four
 //! were undeclared, so a libaio caller heard `ENOSYS` from the first of them.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{aio,aio2,aio3}.c`) before
+//! Measured on Linux 7.3.4 (the aio.c/aio2.c/aio3.c probes) before
 //! any claim:
 //!
 //! | what | Linux |
@@ -227,7 +227,7 @@ fn main() {
         // a call the reference kernel refuses.
         // **`PREADV` is not in this list**, and that is a correction: Linux
         // *serves* it when `aio_buf` points at a real `struct iovec`
-        // (`build/scratch/opathmmap/aio4.c`: submit 1, `res` 4, buffer filled).
+        // (the aio4.c probe: submit 1, `res` 4, buffer filled).
         // The first draft expected `EINVAL` from the header's field order rather
         // than from a measurement. This door does not import the `iov` array, so
         // it refuses `PREADV` - which is a **named gap** in the module header,

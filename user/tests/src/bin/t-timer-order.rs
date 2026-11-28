@@ -11,12 +11,12 @@
 //! exist must answer `EINVAL` even when the `old_value` pointer is broken -
 //! Linux arms the timer *before* copying the old state out, measured as
 //! `remaining=3599.999944756` seconds surviving a call that answered `EFAULT`
-//! (`build/scratch/timerorder/oldarm.c`, host 7.2.14). A probe that checks the
+//! (the oldarm.c probe, host 7.2.14). A probe that checks the
 //! output buffer first both answers the wrong errno and refuses to arm a timer
 //! the host would have left running.
 //!
 //! All of it was measured at the raw-syscall level on a host Linux
-//! (`build/scratch/timerorder/{final,truth,gaps,both,oldarm,abstime,edges}.c`,
+//! (the final.c/truth.c/gaps.c/both.c/oldarm.c/abstime.c/edges.c probes,
 //! 7.2.14) before this kernel was touched, because a man page does not say
 //! which half of a refusal the caller branches on:
 //!

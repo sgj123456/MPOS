@@ -67,7 +67,7 @@
 //! and raises the namespaces it needs itself.
 //!
 //! A host run makes no claim: `CLONE_NEWPID` needs `CAP_SYS_ADMIN`, which this
-//! container's own capabilities do not hold (measured: `.workbuddy/probe_pidns.c`
+//! container's own capabilities do not hold (measured: `docs/notes/probes/probe_pidns.c`
 //! gets `EPERM`, and `unshare --pid` fails the same way). That is a measurement
 //! of *that* call and not of the host, though - `unshare -Ur` creates the
 //! namespace fine, which is how every rule below was measured before it was
@@ -312,7 +312,7 @@ fn wait_for_eof(ro: &OwnedFd) -> bool {
 ///
 /// Forked by `main` **before** it unshares, and for a measured reason: a pid
 /// namespace whose init has exited is a namespace nothing can be created in
-/// again (`fork` there answers `ENOMEM`, `.workbuddy/probe_fork_after_init.c`),
+/// again (`fork` there answers `ENOMEM`, the probe_fork_after_init.c probe),
 /// so the task that raises this section's init has to be created while its own
 /// namespace is still the machine's. It makes its own namespace, raises an init
 /// in it, lets that init's own worker try to kill it, then kills it from here -
@@ -633,7 +633,7 @@ fn main() {
     // other, which is what makes this a disposition test rather than a blanket
     // refusal - while its own death takes the whole namespace with it, nested
     // namespaces included. All of it measured on the host rather than read off a
-    // page (`.workbuddy/probe_pid1*.c`; `docs/notes/` §6.3).
+    // page (the probe_pid1*.c probe; `docs/notes/` §6.3).
     //
     // Forked **here**, before this process unshares, and that order is itself a
     // measured rule: a pid namespace whose init has exited is a namespace
@@ -755,7 +755,7 @@ fn main() {
         // after the fork, names a task *inside* and reads the number that
         // namespace gives it (1). Both are `SO_PEERCRED`'s pid field, which
         // Linux renders with `pid_vnr` in the reader's active pid namespace
-        // (`.workbuddy/probe-ucredpid.c`; `docs/notes/` §6.3).
+        // (`docs/notes/probes/probe-ucredpid.c`; `docs/notes/` §6.3).
         let outer_sv = socketpair();
         r.check("the outer socketpair is made", outer_sv.is_some());
         let outer = outer_sv.unwrap_or([-1, -1]);
@@ -874,8 +874,8 @@ fn main() {
     // into: Linux's `copy_pid_ns` asks that the caller's **own** pid namespace be
     // the one its children would go to, so the call that makes one can only
     // succeed while that holds - and after it has, it does not. Everything here
-    // is measured on the host (`.workbuddy/probe_pid_ns_again.c`,
-    // `.workbuddy/probe_fork_after_init.c`; `docs/notes/` §6.3), and the state
+    // is measured on the host (the probe_pid_ns_again.c probe,
+    // the probe_fork_after_init.c probe; `docs/notes/` §6.3), and the state
     // this section asks from is the one the section above leaves behind: this
     // task's children went to a namespace whose init has since exited.
     //

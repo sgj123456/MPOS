@@ -36,7 +36,7 @@ const SYMLINK_HOPS: usize = 40;
 /// flag (the crossing is part of *stepping into* the name, before anything
 /// looks at whether the thing stepped into is a link), so a name a mount
 /// covers answers the mounted root to `lstat` exactly as it does to `stat` -
-/// measured on a current host, `.workbuddy/probe_mountpoint_doors.c`: a tmpfs
+/// measured on a current host, `docs/notes/probes/probe_mountpoint_doors.c`: a tmpfs
 /// over a `0755` directory answers its own root to `lstat`, `stat`, `statx`
 /// with and without `AT_SYMLINK_NOFOLLOW`, `newfstatat`, `open` and `access`.
 /// The two questions are therefore two arguments rather than one, and the
@@ -646,7 +646,7 @@ impl MountTable {
     /// file *inside* a mount is not that mount's root inode, so the identity
     /// matches below cannot find it - a plain file in `/proc` used to report
     /// the root filesystem while `statfs` on the same path reported procfs.
-    /// Measured on a current host (`.workbuddy/probe_fstatfs.c`, Linux
+    /// Measured on a current host (`docs/notes/probes/probe_fstatfs.c`, Linux
     /// 7.2.11): `fstatfs` on a descriptor for a file inside `/dev/shm` or
     /// `/proc` names that mount's magic, exactly as `statfs` on the same path
     /// does, and the two agree on every shape.
@@ -1429,7 +1429,7 @@ impl MountTable {
     /// A walk rather than a parent-and-lookup, and the mount crossing is why:
     /// `lstat` of a name a mount covers answers the mounted root (Linux crosses
     /// the mount under `LOOKUP_NOFOLLOW` exactly as under `LOOKUP_FOLLOW`,
-    /// measured in `.workbuddy/probe_mountpoint_doors.c`), and *where* the
+    /// measured in `docs/notes/probes/probe_mountpoint_doors.c`), and *where* the
     /// crossing applies depends on where the walk has been - a plain bind clones
     /// no submounts, so the same name reached through an alias answers the
     /// covered directory. Only the walk knows that ([`LastLink`] says the rest).
@@ -1657,7 +1657,7 @@ impl MountTable {
                             // - `/proc/<pid>/fd/N`, and the `/dev/std*` links
                             // into it - denotes the file the descriptor holds,
                             // and that is Linux's own resolution: measured on a
-                            // current host (`.workbuddy/probe_fdlink.c`),
+                            // current host (`docs/notes/probes/probe_fdlink.c`),
                             // `stat` of such a name reports the file where
                             // `lstat` reports the link, `truncate`/`chmod`/
                             // `utimensat`/`access` act on the file, a name
@@ -1682,7 +1682,7 @@ impl MountTable {
                             // This is Linux's own split between the two doors:
                             // `lstat`/`readlink` stop at the procfs link and keep
                             // answering live, while `stat` and `open` see the
-                            // nsfs file (measured, `.workbuddy/probe_ns_fd_stat.c`).
+                            // nsfs file (measured, `docs/notes/probes/probe_ns_fd_stat.c`).
                             if let Some(fd) = child.as_fd() {
                                 let denoted = crate::vfs::file::descriptor_inode(fd)?;
                                 stack.push(denoted);
@@ -2067,7 +2067,7 @@ impl MountTable {
     /// flag says about links: a tmpfs mounted over a directory answers its own
     /// root to `lstat`, `stat`, `statx` with and without
     /// `AT_SYMLINK_NOFOLLOW`, `newfstatat`, `open` and `access` alike (measured,
-    /// `.workbuddy/probe_mountpoint_doors.c`).
+    /// `docs/notes/probes/probe_mountpoint_doors.c`).
     ///
     /// `.` and `..` are the two names that are not entries of the directory
     /// they appear in - `.` *is* that directory, and neither can be a link -
@@ -2136,7 +2136,7 @@ impl MountTable {
     /// Asked of the node rather than of a position in the walk, deliberately:
     /// the refusal is `EBUSY` in an alias view too, where the *crossing* does
     /// not happen and the reading doors answer the covered directory
-    /// (measured, `.workbuddy/probe_mountpoint_doors.c` §8).
+    /// (measured, `docs/notes/probes/probe_mountpoint_doors.c` §8).
     /// Whether this inode is a mount's point *or* one: a descriptor's own file
     /// holds what the name covered, so an `AT_EMPTY_PATH` target arrives as
     /// the mounted root where the path form arrives as the mountpoint. The two
@@ -2375,7 +2375,7 @@ pub fn fs_stats_of_inode(inode: &Arc<dyn Inode>) -> Option<super::FsStats> {
 /// The space accounting of the filesystem a descriptor was opened on, keyed by
 /// the device number the open recorded: the question `fstatfs(2)` asks and the
 /// one an inode cannot answer, because a file *inside* a mount is not the
-/// mount's root (measured on a current host, `.workbuddy/probe_fstatfs.c`).
+/// mount's root (measured on a current host, `docs/notes/probes/probe_fstatfs.c`).
 pub fn fs_stats_of_dev(dev: u64) -> Option<super::FsStats> {
     caller_table().fs_of_dev(dev).0.and_then(|fs| fs.statfs())
 }
@@ -2539,7 +2539,7 @@ pub fn resolve_entry_at(path: &str, start: Arc<dyn Inode>) -> VfsResult<Arc<dyn 
 /// rather than an approximation of it: the refusal is `EBUSY` for `rmdir`,
 /// `unlink` and `rename` of a mount point *including* inside a plain bind alias,
 /// where the reading doors answer the covered directory and there is no mount in
-/// that view at all (measured, `.workbuddy/probe_mountpoint_doors.c` §8: a
+/// that view at all (measured, `docs/notes/probes/probe_mountpoint_doors.c` §8: a
 /// second tree's `rmdir(alias2/e)` is `EBUSY` while `lstat(alias2/e)` there
 /// answers the covered directory). So the walk's bind state, which the crossing
 /// *does* need, is not needed here.
@@ -2659,7 +2659,7 @@ mod tests {
         // `statfs(path)` resolves forward and `fstatfs(fd)` resolves backward
         // through the device number the open recorded, and the two claim the
         // same mount even for a file that is *not* the mount's root inode.
-        // Measured on a current host (`.workbuddy/probe_fstatfs.c`): Linux
+        // Measured on a current host (`docs/notes/probes/probe_fstatfs.c`): Linux
         // answers both doors from the vfsmount the open took, so they agree on
         // every shape.
         let vfs = tree_with_root();
@@ -2865,7 +2865,7 @@ mod tests {
     /// *name* does not. That difference is the whole of what separates the two
     /// helpers, and it is what makes `lstat` and `open(..., O_NOFOLLOW)` agree
     /// with `stat` about a mount point (measured on a current host,
-    /// `.workbuddy/probe_mountpoint_doors.c`) while `mkdir` still answers
+    /// `docs/notes/probes/probe_mountpoint_doors.c`) while `mkdir` still answers
     /// `EEXIST` for the covered directory.
     #[test]
     fn a_no_follow_walk_crosses_a_mount_where_the_entry_door_does_not() {
@@ -2920,7 +2920,7 @@ mod tests {
     /// the node rather than of the view: `rmdir` of the same name inside a bind
     /// alias is refused even though the reading door there answers the covered
     /// directory, which is Linux's own `d_mountpoint` (measured,
-    /// `.workbuddy/probe_mountpoint_doors.c` §8).
+    /// `docs/notes/probes/probe_mountpoint_doors.c` §8).
     ///
     /// The refusal itself is `may_remove`'s, and that is a *syscall-side* claim:
     /// `may_remove` asks the caller's table, so only a guest program can show the

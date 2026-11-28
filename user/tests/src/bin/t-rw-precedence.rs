@@ -5,7 +5,7 @@
 //! which errno a caller branches on. These four doors each have two things that
 //! can be wrong at once - the descriptor and the caller's buffer - and Linux
 //! does not judge them together. Measured at the raw-syscall level on a host
-//! Linux (`build/scratch/rworder/o.c`, 7.2.14), one `BAD = (void *)1`:
+//! Linux (the o.c probe, 7.2.14), one `BAD = (void *)1`:
 //!
 //! ```text
 //! read(-1, BAD, 8)      = -1 errno=9   (EBADF)
@@ -33,7 +33,7 @@
 //!
 //! The bad pointer is the unmapped address `1`, never the address of a stack
 //! variable: a local is readable, and every `EFAULT` claim written against one
-//! turns into a green `rc = 0` (the lesson `build/scratch/itimer/order.c` paid
+//! turns into a green `rc = 0` (the lesson the order.c probe paid
 //! for).
 
 use std::io::Error;

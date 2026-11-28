@@ -396,7 +396,7 @@ fn main() {
     }
 
     // The look and the length word, before the read that takes the frame.
-    // Measured on a current host first (`.workbuddy/probe_packet_peek.c`,
+    // Measured on a current host first (`docs/notes/probes/probe_packet_peek.c`,
     // Linux 7.2.11): `MSG_PEEK` copies the frame's front and leaves it for the
     // next receive, and `MSG_TRUNC` makes the return that frame's *own* length
     // even through an 8-byte room - while the same 8-byte room without the
@@ -524,7 +524,7 @@ fn main() {
     // `socket(AF_INET, SOCK_RAW, IPPROTO_RAW)` - measured on the machine, because
     // §4.5's boot stopped exactly there - and the packet it sends carries its
     // *own* IP header. The kernel's half is Linux's, measured on the host with
-    // `.workbuddy/probe_rawip.c`: the total length becomes the sent length, the
+    // `docs/notes/probes/probe_rawip.c`: the total length becomes the sent length, the
     // header checksum is recomputed, the source is filled in when the caller left
     // it zero, the identification is assigned when the caller left it zero, and
     // the *header's* destination is the packet's (the argument is required all the
@@ -612,7 +612,7 @@ fn main() {
         // `MSG_TRUNC` through 8 bytes answers the frame's own length with the
         // cut named in `msg_flags`, and the read after it is the same frame -
         // measured with the `recvfrom` claims above
-        // (`.workbuddy/probe_packet_peek.c`, Linux 7.2.11).
+        // (`docs/notes/probes/probe_packet_peek.c`, Linux 7.2.11).
         let mut look = [0u8; 8];
         let mut look_iov = [libc::iovec {
             iov_base: look.as_mut_ptr().cast::<c_void>(),

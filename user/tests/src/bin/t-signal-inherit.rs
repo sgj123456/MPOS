@@ -1,13 +1,13 @@
 //! t-signal-inherit - a child is born with its parent's dispositions, and an
 //! `exec` resets only the caught ones.
 //!
-//! Measured whole on a current host first (`.workbuddy/probe_sig_inherit.c`,
+//! Measured whole on a current host first (`docs/notes/probes/probe_sig_inherit.c`,
 //! Linux 7.2.11):
 //!
 //! * **`fork` copies the table.** A `SIGUSR1` handler, a `SIGUSR2` `SIG_IGN`
 //!   and the blocked mask all cross to the child; so does the **alternate
 //!   signal stack**, whose `ss_sp` and size the child reads back unchanged
-//!   (`.workbuddy/probe_altstack_fork.c`).
+//!   (`docs/notes/probes/probe_altstack_fork.c`).
 //! * **`exec` resets caught dispositions and keeps ignored ones.** After the
 //!   exec the handler read back `SIG_DFL`, the `SIG_IGN` stayed, and the
 //!   blocked mask crossed. A signal that was pending and blocked before the

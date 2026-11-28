@@ -15,7 +15,7 @@
 //!
 //! Linux renders it from `seq_file`: four generic lines every kind has, then
 //! whatever the node's own `show_fdinfo` adds. Measured on Linux 7.2.14
-//! (`build/scratch/fdinfo/{raw,pertype,radix,cloexec,inorel,mnt}.c`):
+//! (the raw.c/pertype.c/radix.c/cloexec.c/inorel.c/mnt.c probes):
 //!
 //! ```text
 //! pos:	<decimal>
@@ -76,7 +76,7 @@ use super::file::File;
 /// The mount id Linux reports for the `anon_inodefs` descriptors - `epoll`,
 /// `eventfd`, `signalfd`, `timerfd` and `inotify`.
 ///
-/// Measured on Linux 7.2.14 (`build/scratch/fdinfo/rel.c`): all five of the
+/// Measured on Linux 7.2.14 (the rel.c probe): all five of the
 /// `anon_inode:[...]` kinds answer the same id because they share the one
 /// anonymous filesystem, and a `memfd` answers a **different** number (see
 /// [`MEMFD_MNT_ID`]) because it is `shmem` and not `anon_inodefs`.
@@ -121,7 +121,7 @@ pub const MEMFD_MNT_ID: u64 = 0;
 /// word as `00` rather than as `2` and `0` - a renderer that used `%o` alone
 /// would print a different line for every value whose octal form has no leading
 /// zero, which is most of them. Both forms are measured
-/// (`build/scratch/fdinfo/raw.c`: a pipe end's `flags:\t00\n`, a socket's
+/// (the raw.c probe: a pipe end's `flags:\t00\n`, a socket's
 /// `flags:\t02\n`, a regular file's `flags:\t0100000\n`).
 ///
 /// A function of its arguments alone so a host test can spell a table of
@@ -163,7 +163,7 @@ pub fn pseudo_mount_id(file: &File) -> Option<u64> {
     // A `pipe()` end is `pipefs`; a `socketpair(2)` end is **`sockfs`**, and the
     // two are different node types here even though both are two-way channels:
     // `pipe()` mints a `PipeEnd` and `socketpair(AF_UNIX, SOCK_STREAM)` mints a
-    // `DuplexEnd`. Measured on Linux 7.2.14 (`build/scratch/fdinfo/rel.c`): a
+    // `DuplexEnd`. Measured on Linux 7.2.14 (the rel.c probe): a
     // pipe end answered `mnt_id: 18` and a socketpair end `12`, so grouping the
     // two under one number is wrong for whichever loses. This was a live bug the
     // guest pin caught - the classifier put `as_duplex` in with `as_pipe` and
@@ -212,7 +212,7 @@ mod tests {
 
     /// The four lines, byte for byte, in Linux's radixes.
     ///
-    /// The measured table (`build/scratch/fdinfo/raw.c`) for a regular file
+    /// The measured table (the raw.c probe) for a regular file
     /// seeked to 7: `pos:\t7\nflags:\t0100000\nmnt_id:\t634\nino:\t27001799\n`.
     /// The octal `flags` and the decimal `pos` are the two a wrong `format!`
     /// would swap, so the claim is made on the whole string rather than on a
@@ -229,7 +229,7 @@ mod tests {
     /// `flags:` is `F_GETFL` **or** `O_CLOEXEC`, and the bit comes from
     /// `FD_CLOEXEC` rather than from the open's word.
     ///
-    /// Measured (`build/scratch/fdinfo/cloexec.c`): `open(O_RDONLY|O_CLOEXEC)`
+    /// Measured (the cloexec.c probe): `open(O_RDONLY|O_CLOEXEC)`
     /// answers `02100000` where `F_GETFL` answers `0100000`, and a later
     /// `F_SETFD(0)` takes the bit back out. A renderer that printed `F_GETFL`
     /// alone loses the half that tells a tool the descriptor will not survive
@@ -256,7 +256,7 @@ mod tests {
     /// A `pipe()` end and a `socketpair()` end report **different** pseudo
     /// ids, and they are different node types here.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/fdinfo/rel.c`): a pipe end
+    /// Measured on Linux 7.2.14 (the rel.c probe): a pipe end
     /// answers `mnt_id: 18` (`pipefs`) and a socketpair end `12` (`sockfs`),
     /// because they are different filesystems and not two spellings of one
     /// channel. This kernel mints a `PipeEnd` for `pipe()` and a `DuplexEnd`

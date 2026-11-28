@@ -231,7 +231,7 @@ pub struct TaskSnapshot {
     /// Not the forking task's own id, and the difference is measurable rather
     /// than a nicety: a child forked by a *non-leader thread* is named to that
     /// thread's **group** on Linux, while the link names the thread. Measured
-    /// on a current host (`.workbuddy/probe_children_owner.c`, Linux 7.2.11):
+    /// on a current host (`docs/notes/probes/probe_children_owner.c`, Linux 7.2.11):
     /// the child of a thread read `getppid`, `status`'s `PPid` and `stat`'s
     /// field 4 as `42093`, the group's number, where the thread that forked it
     /// was `42096`.
@@ -284,7 +284,7 @@ pub struct TaskSnapshot {
     ///
     /// The high-water marks: Linux's `VmPeak` (largest address space ever) and
     /// `VmHWM` (largest resident set ever), in pages. Measured on Linux 7.2.14
-    /// (`build/scratch/vmfields/p.c`): mapping 4 MiB and unmapping it again
+    /// (the p.c probe): mapping 4 MiB and unmapping it again
     /// leaves `VmPeak: 4324 kB` and `VmRSS: 72 kB` - the peak is a fact about
     /// the past that no current count can answer, so it is recorded where the
     /// tables grow ([`crate::sched::Mm`]'s `record_peak`/`own`), not derived.
@@ -299,7 +299,7 @@ pub struct TaskSnapshot {
     /// number `/proc/<pid>/stat`'s field 19 prints and its field 18 prints as
     /// `20 + nice`.
     ///
-    /// Measured on a current host (`build/scratch/psig/n.c`, Linux 7.2.14):
+    /// Measured on a current host (the n.c probe, Linux 7.2.14):
     /// with the process at nice 19 the two fields read `39` and `19`, so the
     /// pair is one number twice, and a kernel that printed `20`/`0` there was
     /// reporting the defaults rather than the value `setpriority` had stored
@@ -317,7 +317,7 @@ pub struct TaskSnapshot {
     /// `(utime, stime, cutime, cstime)` - the same four numbers
     /// `getrusage(RUSAGE_SELF)` and `times()` report.
     ///
-    /// Measured on a current host (`build/scratch/batch/s8.c`, Linux 7.2.14):
+    /// Measured on a current host (the s8.c probe, Linux 7.2.14):
     /// `/proc/<pid>/stat`'s field 14 tracked `RUSAGE_SELF`'s user time while a
     /// second thread spun (`66` USER_HZ ticks = `0.667 s`), and not the
     /// reading thread's own (`0.030 s`) - which is Linux's `whole` flag, set
@@ -331,7 +331,7 @@ pub struct TaskSnapshot {
     /// involuntary)` - the two `/proc/<pid>/status` lines, which Linux answers
     /// from the thread and not from the group.
     ///
-    /// Measured on a current host (`build/scratch/status/u.c`, Linux 7.2.14): a
+    /// Measured on a current host (the u.c probe, Linux 7.2.14): a
     /// worker that slept fifty times read `voluntary_ctxt_switches: 50` in the
     /// worker's own `/proc/<pid>/task/<tid>/status` while the main thread read
     /// `16` - and `getrusage(RUSAGE_SELF)` answered `106` for the same process,
@@ -353,7 +353,7 @@ pub struct TaskSnapshot {
     /// The supplementary groups, in the order `setgroups(2)` gave them -
     /// `/proc/<pid>/status`'s `Groups:` line, which is also what
     /// `getgroups(2)` reports. Measured on Linux 7.2.14
-    /// (`build/scratch/status2/g.c`): `Groups:\t953 966 992 998 1000 ` - one
+    /// (the g.c probe): `Groups:\t953 966 992 998 1000 ` - one
     /// space after every number, the last one included, and an empty line part
     /// after the tab when the list is empty.
     pub groups: alloc::vec::Vec<u32>,
@@ -370,7 +370,7 @@ pub struct TaskSnapshot {
     /// `/proc/<pid>/stat`'s field 22 (`starttime`) renders as `USER_HZ` ticks
     /// since boot.
     ///
-    /// Measured on a current host (`build/scratch/starttime/p.c`, Linux 7.2.14):
+    /// Measured on a current host (the p.c probe, Linux 7.2.14):
     /// two children created a second apart read `6343185` and `6343194`, so the
     /// field is the creation instant in centiseconds, and `ps` turns it into an
     /// age by subtracting it from the boot time it read separately (`docs/notes/`
@@ -379,7 +379,7 @@ pub struct TaskSnapshot {
     /// Signals pending on **this task**, in the [`signal::Pending`] layout -
     /// `/proc/<pid>/stat`'s field 31.
     ///
-    /// Measured on a current host (`build/scratch/sigfield/p.c`, Linux 7.2.14):
+    /// Measured on a current host (the p.c probe, Linux 7.2.14):
     /// a `SIGWINCH` (28) raised while blocked read the field as `134217728` =
     /// `1 << 27`, i.e. signal *n* in bit *n-1*, and unblocking the default
     /// action (ignore) cleared it again.
@@ -405,19 +405,19 @@ pub struct TaskSnapshot {
     /// (§6.110). It never shrinks: `close` frees a slot without truncating the
     /// vector, so a table that once named fd 200 still reports a 256-slot
     /// capacity after every descriptor is gone. Measured on Linux 7.2.14
-    /// (`build/scratch/fdq/formula.c`, `boundary2.c`): 64 slots -> 64, 65 ->
+    /// (the formula.c probe, `boundary2.c`): 64 slots -> 64, 65 ->
     /// 128, 129 -> 256, 257 -> 512, 513 -> 1024, and a `dup2` to 1000 -> 1024.
     pub fd_slots: usize,
     /// Real-time records queued for this task's **user**, across every one of
     /// that user's tasks and all signal numbers. `status`'s `SigQ:` numerator;
     /// the same count `RLIMIT_SIGPENDING` bounds in `send_signal_info`
     /// (`child_signal::queued_for_user`). Measured on Linux 7.2.14
-    /// (`build/scratch/fdq/sigq3.c`): a child's two extra records raised the
+    /// (the sigq3.c probe): a child's two extra records raised the
     /// parent's numerator too, so the count is the user's and not the task's.
     pub sig_queued: u64,
     /// This task's `RLIMIT_SIGPENDING` soft limit - `SigQ:`'s denominator, which
     /// belongs to the task being read even though the numerator is shared.
-    /// Measured (`build/scratch/fdq/sigq.c`): `setrlimit(3, 3)` moved
+    /// Measured (the sigq.c probe): `setrlimit(3, 3)` moved
     /// `SigQ` from `6/125239` to `6/3`, and the numerator is allowed to exceed
     /// the limit when the limit is lowered underneath already-queued signals.
     pub sig_pending_limit: u64,
@@ -425,13 +425,13 @@ pub struct TaskSnapshot {
     /// `rsslim`, printed as the bare `u64` row. The row starts at
     /// `RLIM_INFINITY`, so an ordinary process's field reads the full twenty
     /// digits of `u64::MAX`; lowering the soft limit to 4 MiB moves it to
-    /// `4194304`, and restoring it moves it back (`build/scratch/rsslim/q.c`,
+    /// `4194304`, and restoring it moves it back (the q.c probe,
     /// Linux 7.2.14). A literal `0` claimed no process had ever been given a
     /// ceiling, which is the shape §6.111 records.
     pub rsslim: u64,
     /// `/proc/<pid>/stat`'s field 52, `exit_code`: the encoded `wait(2)` status
     /// of this task's death, or `0` while no death has been recorded. Measured
-    /// on a current host (`build/scratch/statmore/q.c`, Linux 7.2.14): a zombie
+    /// on a current host (the q.c probe, Linux 7.2.14): a zombie
     /// whose child called `exit(42)` reads `10752`, `SIGTERM` reads `15`,
     /// `SIGKILL` `9` and a core-dumping `SIGSEGV` `139`, each the same word
     /// `waitpid` answers; a live task and a leader whose group has not died yet
@@ -443,7 +443,7 @@ pub struct TaskSnapshot {
     /// own half of `getrusage`'s `ru_minflt`.
     ///
     /// Own plus collected children, one book behind both doors for `utime`'s
-    /// reason: Linux 7.2.14 (`build/scratch/statflags/o.c`) read `minflt=5230`
+    /// reason: Linux 7.2.14 (the o.c probe) read `minflt=5230`
     /// from `/proc/<pid>/stat` while `RUSAGE_SELF` answered `5227`, the same
     /// counter a few faults later, and `o.c`'s offsets put `ru_minflt` at
     /// `wire[64..72]`. A process that faulted nothing reads `0`, so this is
@@ -454,7 +454,7 @@ pub struct TaskSnapshot {
     pub minflt: u64,
     /// The minor faults of the children this group has collected - field 11,
     /// `cminflt`, `ru_minflt`'s `RUSAGE_CHILDREN` half. Folds at the reap
-    /// (`build/scratch/statflags/l.c`: a child reporting `minflt=99` moved the
+    /// (the l.c probe: a child reporting `minflt=99` moved the
     /// parent's `cminflt` `4312 -> 4411`, the same number
     /// `RUSAGE_CHILDREN.ru_minflt` then read).
     pub cminflt: u64,
@@ -471,7 +471,7 @@ pub struct TaskSnapshot {
     ///
     /// A zombie has no address space at all and reads zeros for all three:
     /// Linux answers `startcode`/`endcode`/`startstack` as `0` for an
-    /// uncollected zombie (`build/scratch/zombiev/z.c`).
+    /// uncollected zombie (the z.c probe).
     pub image: crate::mm::ImageBounds,
     /// The three page books `status` splits `VmExe`/`VmLib`/`VmData`/`VmStk`
     /// from, `(exec, stack, data)` - Linux's `exec_vm`, `stack_vm` and
@@ -493,7 +493,7 @@ pub struct TaskSnapshot {
     /// The device id has been on the task since `TIOCSCTTY` was first served
     /// (`Task::ctty`, which `/dev/tty` already resolves through); what was
     /// missing was the file's encoding of it. Measured on a current host
-    /// (`build/scratch/ttynr/b.c`, Linux 7.2.14): a child that did `setsid` +
+    /// (the b.c probe, Linux 7.2.14): a child that did `setsid` +
     /// `TIOCSCTTY` on `pts/1` reads `34817` - `st_rdev` `0x8801` recoded by
     /// `(minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)` - while the
     /// same process before acquiring reads `0`. The recoding lives in
@@ -514,7 +514,7 @@ pub struct TaskSnapshot {
     /// terminal.
     ///
     /// Deliberately **not** the task's own group: measured on the same host
-    /// (`build/scratch/ttynr/b.c`), a parent and its grandchild sharing one
+    /// (the b.c probe), a parent and its grandchild sharing one
     /// terminal read the *same* `tpgid` while their `pgrp` values differ, and
     /// after `tcsetpgrp` moved the foreground to the grandchild both files
     /// moved to the grandchild's group - so the field is the terminal's
@@ -532,7 +532,7 @@ pub struct TaskSnapshot {
     /// stored on the task.
     ///
     /// The field was a literal `0`, and no live process reads `0` on Linux
-    /// (`build/scratch/statflags2/flags2.c`, 7.2.14): a program the shell
+    /// (the flags2.c probe, 7.2.14): a program the shell
     /// `exec`ed reads `0x400000` and a `fork` child that has not `exec`ed
     /// reads `0x400040`. The four inputs are the task's own:
     /// `user_resume` is set by `fork`/`clone` and taken by `exec`, which is
@@ -619,7 +619,7 @@ pub fn task_state(id: TaskId) -> Option<char> {
 /// The wait `id` is in **right now**, for `/proc/<pid>/wchan`.
 ///
 /// This is not [`super::task::park_site`], and the difference is measured
-/// rather than argued (`build/scratch/wchan/{stale,f35}.c`, Linux 7.2.14): a
+/// rather than argued (the stale.c/f35.c probes, Linux 7.2.14): a
 /// task asleep in a pipe read prints `anon_pipe_read` from `wchan`, and the
 /// same task one moment after it woke prints `0` - while `stat`'s field 35
 /// still reads `1`, because that field is the *last* park a task took and is
@@ -629,18 +629,18 @@ pub fn task_state(id: TaskId) -> Option<char> {
 /// The four states, each from a measurement:
 ///
 /// * **Running, runnable or a zombie** - `Nothing`, which prints `0`
-///   (`build/scratch/wchan/w.c`: a running task, a zombie and a spinner all
+///   (the w.c probe: a running task, a zombie and a spinner all
 ///   read `0`).
 /// * **A task the caller may not inspect** - `Nothing` again, *not* a refusal:
 ///   Linux answers `0` for another user's task and for `pid 1`
-///   (`build/scratch/wchan/perm3.c`). The gate is the same
+///   (the perm3.c probe). The gate is the same
 ///   `ptrace_may_access` question `maps`/`smaps` ask, and the *answer* is the
 ///   difference: those refuse with `EACCES`, this one reports nothing.
 /// * **Parked in one of the scheduler's waits** - `Parked`, by the id
 ///   `park_site` holds.
 /// * **Held at a stop** - `TraceStop` when a tracer is attached and
 ///   `GroupStop` otherwise, which is Linux's own split between `ptrace_stop`
-///   and `do_signal_stop` (`build/scratch/wchan/{w,ptrace}.c`).
+///   and `do_signal_stop` (the w.c/ptrace.c probes).
 ///
 /// `None` when the number no longer names a live task, so the file can answer
 /// `ENOENT` for a collected one rather than inventing a word.
@@ -709,7 +709,7 @@ pub fn saved_auxv_of(id: TaskId) -> crate::sched::TaskMemory {
 /// is the same question without a body - a file whose text this side renders
 /// itself (`/proc/<pid>/smaps_rollup`) still refuses `ESRCH` for a dead task's
 /// address space and `ENOENT` for a number that names nothing, because that is
-/// what Linux's own `open` does (`build/scratch/zombiemm/t.c`: a zombie's
+/// what Linux's own `open` does (the t.c probe: a zombie's
 /// `smaps_rollup` open is `ESRCH(3)`; its `numa_maps` opens and reads nothing).
 /// `Bytes` with an empty vector means "there is a space, this door wanted no
 /// body from it".
@@ -733,7 +733,7 @@ pub fn address_space_of(id: TaskId) -> crate::sched::TaskMemory {
 /// Same three answers as [`saved_auxv_of`], and for the same reason: the block
 /// lives in the address space, so a zombie refuses with `ESRCH` rather than
 /// handing out the words it was started with - the divergence item 268 closed
-/// (`build/scratch/zombiemm/z.c`, and the guest probe that showed this kernel
+/// (the z.c probe, and the guest probe that showed this kernel
 /// serving a zombie's 14 bytes where Linux refused).
 #[cfg(target_os = "none")]
 pub fn environment_of(id: TaskId) -> crate::sched::TaskMemory {
@@ -755,7 +755,7 @@ pub fn environment_of(id: TaskId) -> crate::sched::TaskMemory {
 
 /// The timers of `id`'s thread group, newest number first - the order Linux
 /// lists them in (measured: ids 0..4 print `5, 4, 3, 2, 0` after the second was
-/// deleted, `build/scratch/ptimers/t.c`).
+/// deleted, the t.c probe).
 ///
 /// `None` is the file's own absence: a task that has exited has no timers to
 /// report and `/proc/<pid>/timers` is `ENOENT` there, as measured on the host.
@@ -763,7 +763,7 @@ pub fn timer_lines(id: TaskId) -> Option<alloc::vec::Vec<crate::abi::TimerLine>>
     with_table(|t| {
         let task = t.tasks.get(id.0).and_then(|entry| entry.as_ref())?;
         // A zombie's file exists and is **empty**, not absent: measured on the
-        // host (`build/scratch/ptimers/z.c`, 7.2.14) a killed-but-unreaped child
+        // host (the z.c probe, 7.2.14) a killed-but-unreaped child
         // reads `0 bytes` while the same number after the reap is `ENOENT`. The
         // timers themselves are gone by then - Linux tears them down at exit -
         // so the list is empty rather than the record's last state.
@@ -828,7 +828,7 @@ pub(crate) fn snapshot_of(t: &Table, id: TaskId, task: &Task) -> TaskSnapshot {
     // A zombie has no address space: `release_exited` drops the space, and the
     // `mm` left behind is the table's record of a group whose threads have all
     // ended. Linux reports no `Vm*` line and three zero addresses for one
-    // (`build/scratch/zombiev/z.c`), so the image's bounds are only read off a
+    // (the z.c probe), so the image's bounds are only read off a
     // task that still has an address space.
     let image = if task.exited {
         crate::mm::ImageBounds::default()
@@ -1077,7 +1077,7 @@ pub struct MapFacts {
     /// (`maps`, `smaps`, `numa_maps`) read **nothing** rather than describing a
     /// memory the process no longer has - measured: Linux reads 0 bytes from a
     /// zombie's `maps`, `smaps` and `cmdline` while their opens succeed
-    /// (`build/scratch/zombiemm/z.c`).
+    /// (the z.c probe).
     pub exited: bool,
 }
 

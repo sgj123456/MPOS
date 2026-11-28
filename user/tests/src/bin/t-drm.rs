@@ -922,7 +922,7 @@ fn main() {
 
     // The framebuffer list belongs to the open file description, and an fb has
     // no property list. Both are Linux's, measured on a current host
-    // (`.workbuddy/probe_drm_fb_owner.c`, Linux 7.2.11): a child that made fb
+    // (`docs/notes/probes/probe_drm_fb_owner.c`, Linux 7.2.11): a child that made fb
     // 464 read 1 fb - its own - while the parent on a second description read
     // 0; after the parent made 465 its own list became 1 and the child's
     // stayed 464. The device-wide list was what niri walked into: it found
@@ -1173,7 +1173,7 @@ fn main() {
     );
 
     // A framebuffer id the card never made: `ENOENT`, the answer the legacy
-    // GETFB gives too - measured on Linux 7.2.11 (`build/scratch/cfb/unk.c`,
+    // GETFB gives too - measured on Linux 7.2.11 (the unk.c probe,
     // both calls `errno=2`). This claim said `EINVAL` until MODE_CLOSEFB's
     // measurement showed the two questions have one answer, not two.
     let mut g4 = FbCmd2 {

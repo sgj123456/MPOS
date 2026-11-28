@@ -1,7 +1,7 @@
 //! `/proc/<pid>/stat`'s `starttime` (field 22) - when the task came into being,
 //! in the `USER_HZ` ticks the `btime` beside it is counted in.
 //!
-//! Measured on a current host (`build/scratch/starttime/p.c`, Linux 7.2.14):
+//! Measured on a current host (the p.c probe, Linux 7.2.14):
 //! two children forked a second apart read field 22 one hundred ticks apart,
 //! and the reading process's own field put its age at `0.090 s` against an
 //! `uptime` of `63431.94 s` - so the field is the *creation* instant in

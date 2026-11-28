@@ -83,7 +83,7 @@ const DIALECT: &str = "9P2000.u";
 /// a 64 MiB read through the host share under TCG: 8192 chunks moved it in
 /// 0.255 s (250.6 MB/s) and produced the warning; this ask moved it in
 /// 0.065-0.071 s (897-986 MB/s) across two boots with no warning, the server
-/// granting 131072 (`.workbuddy/p9bench-boot.sh`, `docs/notes/` §10.9). The
+/// granting 131072 (`docs/notes/probes/p9bench-boot.sh`, `docs/notes/` §10.9). The
 /// per-request buffer is allocated at this size, which is why the ask does
 /// not climb further.
 pub(crate) const PROPOSED_MSIZE: u32 = 128 * 1024;
@@ -915,7 +915,7 @@ mod device {
     impl Inode for P9Inode {
         /// The share's regular files are storage the server serves a page at a
         /// time; its directories are not mappable and are refused like any
-        /// other (measured `build/scratch/mmapdir/p.c` on the same question).
+        /// other (measured the p.c probe on the same question).
         fn mappable(&self) -> bool {
             matches!(self.kind, NodeKind::File)
         }

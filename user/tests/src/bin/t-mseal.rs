@@ -2,7 +2,7 @@
 //! protection changes.
 //!
 //! Pinned here is the shape measured on Linux 7.2.11
-//! (`build/scratch/mseal/probe4.c`, `probe5.c`, `probe6.c`, `probe7.c`), which
+//! (the probe4.c probe, `probe5.c`, `probe6.c`, `probe7.c`), which
 //! is not the shape a reader guesses from the man page:
 //!
 //! - `flags` must be zero and the start must be page-aligned (`EINVAL`); a

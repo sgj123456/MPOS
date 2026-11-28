@@ -213,7 +213,7 @@ pub enum NodeKind {
     /// The carried word is those permission bits, because Linux's own family
     /// does not share one: `eventfd`, `timerfd`, `signalfd`, `epoll` and
     /// `inotify` answer `0600`, while a pidfd answers `0700` - all measured on
-    /// a current host (`.workbuddy/probe_anon_fd_stat.c`). The type bits are
+    /// a current host (`docs/notes/probes/probe_anon_fd_stat.c`). The type bits are
     /// zero in every row, which is why this is one kind and not a `CharDev`
     /// with a mode.
     Anon {
@@ -254,7 +254,7 @@ impl Ready {
 ///
 /// Two counters rather than one because Linux's edge is **per direction**, and
 /// every part of that is measured on Linux 7.3.6 rather than reasoned from the
-/// code (`build/scratch/etfd/`):
+/// code (the  probe):
 ///
 /// * a **read** edge is the data arriving, and it fires on **every** write -
 ///   even one that lands beside bytes nobody has taken yet (`c.c`: `'a'`
@@ -308,7 +308,7 @@ pub struct Metadata {
 /// somewhere to put them.
 ///
 /// Which nodes have somewhere is not a matter of taste, and it was measured
-/// rather than decided (`.workbuddy/utimensat_host.c`, run on a Linux host):
+/// rather than decided (`docs/notes/probes/utimensat_host.c`, run on a Linux host):
 /// a pipe, a socket, a `memfd`, `/dev/null`, a directory and a `/proc` file all
 /// report a real `st_mtime` afterwards, and the only ones that refuse are the
 /// *anonymous-inode* descriptors - `eventfd`, `epoll`, `timerfd`, `signalfd`
@@ -428,7 +428,7 @@ pub enum VfsError {
     /// EIO: the address does not name a mapped page of the address space it
     /// was asked about - `/proc/<pid>/mem`'s answer for a page no VMA covers
     /// (measured: a read or write `EIO(5)` at a hole, at `vaddr 0`, and at the
-    /// user limit, `build/scratch/pmem/n.c`). Linux shares the word with a
+    /// user limit, the n.c probe). Linux shares the word with a
     /// damage report, so this and [`Self::Corrupt`] both answer `EIO`; the two
     /// are kept apart because a caller reading them means two different things.
     Unmapped,
@@ -478,7 +478,7 @@ pub enum VfsError {
     /// ECONNREFUSED: a **datagram** connection's peer is gone. Linux answers
     /// the first send that finds it so with `ECONNREFUSED` and forgets the
     /// connection, so the next call is [`Self::NotConnected`] (measured,
-    /// `.workbuddy/probe_sigpipe2.c`, Linux 7.2.11). A sequenced-packet
+    /// `docs/notes/probes/probe_sigpipe2.c`, Linux 7.2.11). A sequenced-packet
     /// connection's dead peer is [`Self::BrokenPipe`] instead and is not
     /// forgotten; an unconnected socket is [`Self::NotConnected`] from the
     /// start.
@@ -629,7 +629,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// The caller has already asked everything that does not need the nodes:
     /// the directory's own name edges, both directories' permissions, the
     /// destination's emptiness and the "into its own subtree" refusal (measured,
-    /// `build/scratch/opathmmap/rename_dir2.c`). What is left for this method is
+    /// the rename_dir2.c probe). What is left for this method is
     /// the accounting only the filesystem can do.
     ///
     /// The default refuses, which is the honest answer for a node whose
@@ -653,7 +653,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     ///
     /// `RENAME_EXCHANGE` has a rule the other shapes do not: **both names must
     /// exist**. Measured on Linux 7.3.4
-    /// (`build/scratch/opathmmap/rex.c`), `renameat2(a, missing, EXCHANGE)` is
+    /// (the rex.c probe), `renameat2(a, missing, EXCHANGE)` is
     /// `ENOENT` and nothing moves - where a plain rename would create the
     /// missing one. So the caller has both nodes in hand already, and the
     /// mismatch is refused before this is reached.
@@ -670,7 +670,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// gives up a name and takes a foreign inode, `other` does the mirror.
     ///
     /// No parent is rewritten and no subtree follows - measured on Linux 7.3.4
-    /// (`build/scratch/opathmmap/rex5.c`), an exchanged directory keeps the
+    /// (the rex5.c probe), an exchanged directory keeps the
     /// `..` it had, because **both names stay where they are** and only the
     /// inode behind each changes. That is the whole difference from a rename.
     fn exchange_with(&self, a: &str, other: &Arc<dyn Inode>, b: &str) -> VfsResult<()> {
@@ -683,7 +683,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     ///
     /// A whiteout is a character device with device number `0`, which is what
     /// overlayfs uses to record "this name was deleted from the lower layer".
-    /// Measured on Linux 7.3.4 (`build/scratch/opathmmap/wout2.c`): the node
+    /// Measured on Linux 7.3.4 (the wout2.c probe): the node
     /// left behind reads `mode 0000`, `S_ISCHR`, `rdev 0`; the move itself is
     /// an ordinary rename (the target is replaced, or created if missing); a
     /// directory may be whited out and its tree travels to the new name.
@@ -812,7 +812,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// (`mm_access`), which is why a zombie's is `ESRCH` - and a stranger's is
     /// `EACCES` first, from the `0400` word: a root-owned zombie opened by
     /// uid 65534 answers `EACCES`, its owner `ESRCH`
-    /// (`build/scratch/zombiemm/s.c`, Linux 7.2.14, under `sudo`). A refusal
+    /// (the s.c probe, Linux 7.2.14, under `sudo`). A refusal
     /// riding [`Self::open_replacement`] would run before the permission
     /// check and answer `ESRCH` where Linux answers `EACCES`.
     ///
@@ -857,7 +857,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// [`Inode::as_eventfd`] has, for the same reason: `/proc/<pid>/fdinfo`'s
     /// `mnt_id` line names the *filesystem* a descriptor is on, and a
     /// `signalfd` lives on `anon_inodefs` like the four kinds beside it
-    /// (`build/scratch/fdinfo/rel.c`: all five answer `mnt_id: 19`).
+    /// (the rel.c probe: all five answer `mnt_id: 19`).
     fn as_signalfd(&self) -> Option<&crate::vfs::signalfd::SignalFd> {
         None
     }
@@ -906,7 +906,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// is the semaphore shape, a `timerfd` its clock and the arm it holds, an
     /// `epoll` one line per watched description, an `unix` stream how many
     /// descriptors are queued to be received. Measured whole on Linux 7.2.14
-    /// (`build/scratch/fdinfo/pertype.c`): each kind's block is a fixed set of
+    /// (the pertype.c probe): each kind's block is a fixed set of
     /// lines and each line has its own radix - `eventfd-count` is hex with a
     /// 16-wide right-aligned field, `eventfd-id`/`eventfd-semaphore` decimal,
     /// `timerfd`'s `it_value`/`it_interval` decimal pairs, `signalfd`'s
@@ -943,7 +943,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// something in the caller's own table - so it answers for the caller's own
     /// group and nobody else's. But `/proc/<pid>/fd/<N>` is a magic link for
     /// any caller: `stat` of it names the file that process holds, and Linux
-    /// follows it there (measured, `build/scratch/fdns/p2.c`, `docs/notes/`
+    /// follows it there (measured, the p2.c probe, `docs/notes/`
     /// §3.22). That second answer is an inode rather than a number, and the
     /// walk follows it the same way (`crate::vfs::mount`).
     fn as_fd_inode(&self) -> Option<Arc<dyn Inode>> {
@@ -959,7 +959,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// the rule. Linux's procfs says yes for the nodes under `/proc/<pid>`: an
     /// `0400` `maps`/`environ` refuses another user's read with `EACCES` and
     /// an `0500` `fd` directory refuses its listing, while a `0444` `status`
-    /// answers everyone (measured, `build/scratch/ptraceacc/p.c`, uid 1000 and
+    /// answers everyone (measured, the p.c probe, uid 1000 and
     /// root over a plain and a dropped child). Naming it separately keeps the
     /// refusal doors this tree already answers by name: `chmod` is `EPERM`
     /// because the node has no attributes, `chown` of `0` because it accepts
@@ -972,7 +972,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     ///
     /// Linux's `do_dentry_open` asks the *method*, not the word: a sysfs
     /// attribute kernfs has no writer for refuses `open(O_WRONLY)` with
-    /// `EACCES` **for root too** (measured, `build/scratch/wopen/q.c`: root's
+    /// `EACCES` **for root too** (measured, the q.c probe: root's
     /// `open("/sys/kernel/uevent_seqnum", O_WRONLY)` is `EACCES`, while root's
     /// write-open of a writable attribute - `net/lo/mtu` - is a descriptor, and
     /// of a `0444` *regular* file is a descriptor too). The word is a
@@ -1005,7 +1005,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// *now*; and the namespace-shaped file the walk hands on for a followed
     /// name (`crate::vfs::ns::NsFile`) answers with the object it pinned when
     /// it was resolved, so a descriptor keeps naming the namespace it was
-    /// opened in. That split is Linux's own, measured (`.workbuddy/probe_ns_fd_stat.c`).
+    /// opened in. That split is Linux's own, measured (`docs/notes/probes/probe_ns_fd_stat.c`).
     fn as_namespace(&self) -> Option<crate::vfs::ns::Namespace> {
         None
     }
@@ -1115,7 +1115,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// answers `ENODEV`: a directory, a FIFO, a socket, a character device with
     /// no mmap operation, and the generated files of `procfs`/`sysfs`, whose
     /// bytes are produced per read rather than stored. Measured on Linux 7.2.14
-    /// (`build/scratch/mmapdir/{p,q,r}.c`): every one of those is `-1 ENODEV`,
+    /// (the p.c/q.c/r.c probes): every one of those is `-1 ENODEV`,
     /// while `/etc/hostname` maps and reads `a` from its first byte.
     ///
     /// The default is **false**, and that direction is the whole point. A node
@@ -1178,7 +1178,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// thing an `MAP_ANONYMOUS` request gets, which is why it is not served by
     /// the copy arms and not by `ENODEV` either.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/zeromap/{w,v,mat,n}.c`), and
+    /// Measured on Linux 7.2.14 (the w.c/v.c/mat.c/n.c probes), and
     /// the measurements are what force the shape rather than a "device that
     /// maps" abstraction: two `MAP_SHARED` mappings of `/dev/zero` are *not*
     /// aliased (`a[0] = 0xabc` leaves `b[0] = 0`), a `MAP_PRIVATE` one is
@@ -1329,7 +1329,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     ///
     /// Linux answers the request per node kind rather than with one rule, and
     /// the whole zoo was measured on a current host before any of it was
-    /// written (`.workbuddy/probe_fionread.c`, `probe_fionread2.c`,
+    /// written (`docs/notes/probes/probe_fionread.c`, `probe_fionread2.c`,
     /// `probe_ttyinq.c`, `probe_netinq.c`): a regular file reports `size -
     /// pos`, a pipe reports its buffered bytes on both ends, a **stream**
     /// channel (a `SOCK_STREAM` socketpair end, a connected unix stream, TCP)
@@ -1621,7 +1621,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// Linux's answer for such a node is `EPERM` whatever the caller holds:
     /// procfs's inodes carry no `setattr` operation at all, so a `chmod` there
     /// is `EPERM` for root as well as for an ordinary user (measured,
-    /// `build/scratch/attrrefuse/p1.c`, 2026-10-30 - the same probe read `0` on
+    /// the p1.c probe, 2026-10-30 - the same probe read `0` on
     /// a sysfs directory as root, which is why this is not the mode-less
     /// filesystem's question but the "this node has no attributes" one).
     fn refuses_mode_change(&self) -> bool {
@@ -1631,7 +1631,7 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// Whether this node refuses a change of **owner**, whoever asks - the
     /// question the `chown` family asks before it asks who the caller is.
     ///
-    /// Measured on Linux 7.2.11 (`build/scratch/attr2/p1.c`, 2026-10-30, uid
+    /// Measured on Linux 7.2.11 (the p1.c probe, 2026-10-30, uid
     /// 1000 and root): `chown(2)` on a `/proc/sys` file and on a `/proc/<pid>`
     /// directory is `EPERM` for **root too**, because those inodes carry no
     /// `setattr` operation; `chown(2)` on a sysfs directory, on `/proc/<pid>/
@@ -2180,7 +2180,7 @@ pub const S_ISGID: u32 = 0o2000;
 /// as this group", and with this one absent the set-group-id bit is only
 /// mandatory locking, which no rule about authority has anything to take away.
 /// Measured - a `chown` on `06644` leaves `02644`, where one on `06755` leaves
-/// `00755` (`.workbuddy/probe_chown_bits.c`).
+/// `00755` (`docs/notes/probes/probe_chown_bits.c`).
 pub const S_IXGRP: u32 = 0o010;
 
 // ---------------------------------------------------------------------------
@@ -2572,7 +2572,7 @@ pub fn effective_mode(inode: &Arc<dyn Inode>) -> u32 {
 /// Whether the caller's capabilities override the triads for `want` on `node`.
 ///
 /// Linux's `generic_permission` after the triad comparison failed, measured
-/// whole on a current host (`.workbuddy/probe_capable_scope.sh dac`, which
+/// whole on a current host (the probe_capable_scope.sh dac probe, which
 /// drops each capability from a root caller's effective set and makes the same
 /// calls against mode `0000` and `0444` fixtures):
 ///
@@ -2678,8 +2678,7 @@ pub fn may_by_mode(caller: Caller, mode: u32, owner: (u32, u32), want: u32) -> V
 /// or one clock of its timestamps.
 ///
 /// Linux's `inode_owner_or_capable`, and the question is not "is the caller
-/// root". Measured whole on a current host (`.workbuddy/probe_capable_scope.sh
-/// own`, which drops one bit at a time from a root caller against fixtures that
+/// root". Measured whole on a current host (the probe_capable_scope.shown probe, which drops one bit at a time from a root caller against fixtures that
 /// belong to uid 1000, so no row can pass on the id arm):
 ///
 /// ```text
@@ -2760,8 +2759,8 @@ pub fn in_group_or_capable(caller: Caller, gid: u32) -> bool {
 /// Both doors that take them away take them the same way - a `chown` (item
 /// 40's `ATTR_KILL_SUID`/`ATTR_KILL_SGID`) and a change to the file's bytes
 /// (Linux's `should_remove_suid`) - and the rule is two clauses rather than
-/// one, measured on a current host (`.workbuddy/probe_chown_bits.c`,
-/// `.workbuddy/probe_suid_write.c`): the set-uid bit **always** goes, even off
+/// one, measured on a current host (`docs/notes/probes/probe_chown_bits.c`,
+/// `docs/notes/probes/probe_suid_write.c`): the set-uid bit **always** goes, even off
 /// a file that carries no execute bit at all (`4644` stores `0644`), while the
 /// set-group-id bit goes only where the group may execute (`6755` stores
 /// `0755`, `6644` keeps its `2644`) - because a set-group-id with no group
@@ -2782,7 +2781,7 @@ pub fn without_set_id(mode: u32) -> u32 {
 /// set-uid program cannot be handed to somebody by being edited in place: the
 /// file's authority belongs to whoever owned it when the bytes were written,
 /// and a caller that rewrites them has not been granted it. Measured whole on a
-/// current host (`.workbuddy/probe_suid_write.c`, a root caller with one
+/// current host (`docs/notes/probes/probe_suid_write.c`, a root caller with one
 /// capability dropped, fixtures carrying both bits):
 ///
 /// ```text
@@ -2960,7 +2959,7 @@ pub fn may_remove(parent: &Arc<dyn Inode>, target: &Arc<dyn Inode>) -> VfsResult
     // current host, an unprivileged caller in a `0555` directory holding a
     // mount point reads `EACCES` for `rmdir`, `unlink` and `rename` alike, and
     // `EBUSY` only once the permission half has passed
-    // (`.workbuddy/probe_mountpoint_doors.c` §9). Without this the name goes and
+    // (`docs/notes/probes/probe_mountpoint_doors.c` §9). Without this the name goes and
     // the mount table keeps an entry whose mount point no longer has one - the
     // ghost a `rename` onto a mount point used to leave.
     if crate::vfs::is_mount_point(target) {
@@ -3387,7 +3386,7 @@ mod tests {
     /// The DAC override is **two capabilities** asked of the node's
     /// filesystem's namespace, and never "is the caller root".
     ///
-    /// Measured on a current host with `.workbuddy/probe_capable_scope.sh dac`
+    /// Measured on a current host with the probe_capable_scope.sh dac probe
     /// (root, each capability dropped from the effective set in turn, against
     /// mode `0000` and `0444` fixtures): `CAP_DAC_OVERRIDE` grants a read and a
     /// write on a non-directory **whatever the bits are** - the clause that
@@ -3516,7 +3515,7 @@ mod tests {
     /// The owner-shaped questions are a capability and the node's own uid, and
     /// the two timestamps forms are two different questions.
     ///
-    /// Measured on a current host with `.workbuddy/probe_capable_scope.sh own`
+    /// Measured on a current host with the probe_capable_scope.sh own probe
     /// (root, each capability dropped in turn, against fixtures owned by uid
     /// 1000): `CAP_FOWNER` - not the uid `0` - is what stands in for owning a
     /// node, `CAP_FSETID` - not the uid `0` - is what stands in for being in
@@ -3603,7 +3602,7 @@ mod tests {
     /// A change to a file's **bytes** costs it the set-id bits, and `CAP_FSETID`
     /// is the only thing that spares them.
     ///
-    /// Measured on a current host with `.workbuddy/probe_suid_write.c` (root,
+    /// Measured on a current host with `docs/notes/probes/probe_suid_write.c` (root,
     /// the one capability dropped, fixtures carrying both bits): a one-byte
     /// write to `04755` stores `0755` and the same write with the bit held
     /// stores `04755`; a write that wrote *nothing* costs nothing; and the

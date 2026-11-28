@@ -2,7 +2,7 @@
 //! where its break started, and where its argument and environment strings
 //! are.
 //!
-//! Measured on a current host (Linux 7.2.14, probes in `build/scratch/stataddr/`):
+//! Measured on a current host (Linux 7.2.14, probes in the  probe):
 //!
 //! * `start_data` is the **highest** `p_vaddr` over every `PT_LOAD`, `end_data`
 //!   the highest `p_vaddr + p_filesz`, and `start_brk` the page-aligned highest

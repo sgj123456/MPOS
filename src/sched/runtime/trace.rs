@@ -77,7 +77,7 @@ pub fn tracer_of(id: TaskId) -> Option<TaskId> {
 /// half, run by the tracee where it can park itself.
 ///
 /// The `SIGTRAP` that the resulting stop reports is Linux's own choice for an
-/// interrupt (measured, `build/scratch/seize/s.c`: `WSTOPSIG` 5), and it is how a
+/// interrupt (measured, the s.c probe: `WSTOPSIG` 5), and it is how a
 /// tracer tells "I asked you to pause" from the `SIGSTOP` of an `ATTACH`.
 pub fn request_interrupt(id: TaskId) -> bool {
     with_table(|t| match t.tasks.get_mut(id.0).and_then(Option::as_mut) {
@@ -474,14 +474,14 @@ pub(crate) fn unreported_stop(
 /// The third thing is the **kind** (`ChildKind`): `wait`'s `__WCLONE`/`__WALL`
 /// bits narrow a caller to one kind of child, and a child of the other kind does
 /// not count as "no event yet" but as "no child at all" (`ECHILD`, measured in
-/// `.workbuddy/probe_wclone.c` G1/G2). It rides here rather than in each scan
+/// `docs/notes/probes/probe_wclone.c` G1/G2). It rides here rather than in each scan
 /// for the same reason the tracer rule does.
 ///
 /// "Being `me`'s child" is a question about `me`'s **group**, not its slot, and
 /// the fourth thing is that only a group leader is a child at all. Both halves
 /// are Linux's and both are measured: `do_wait` walks every thread of the
 /// caller's group (`while (tsk != current->group_leader)`), so a child forked
-/// on a worker thread is the leader's to collect - `.workbuddy/probe_children_owner.c`
+/// on a worker thread is the leader's to collect - `docs/notes/probes/probe_children_owner.c`
 /// read the leader's `waitpid(child, WNOHANG)` as `0` and then collected the
 /// child outright - while a `CLONE_THREAD` task is on no `children` list and its
 /// death notifies nobody (`probe_children_owner.c`: a thread's death queues no
@@ -505,7 +505,7 @@ fn group_of(t: &Table, id: TaskId) -> Option<TaskId> {
 /// is what makes a leader's own exit not the process's: Linux's `group_dead` is
 /// the group's last thread leaving, and everything a parent can see waits for
 /// that moment. Measured on a current host
-/// (`.workbuddy/probe_exit_group_thread.c`):
+/// (`docs/notes/probes/probe_exit_group_thread.c`):
 ///
 /// * a leader that leaves on `pthread_exit` while a worker runs is a zombie in
 ///   `/proc` (`Z`) but **not reapable** - `waitpid(leader, WNOHANG)` answers
@@ -551,7 +551,7 @@ pub(crate) fn kind_visible(task: &Task, me: TaskId, kind: ChildKind) -> bool {
 /// Whether a wait with these options may be answered about `id` at all - what
 /// `wait4`'s named form asks before it looks at a record, since a record is read
 /// before any scan runs and a "clone" child's death must be `ECHILD` to a caller
-/// that did not name `__WCLONE` (measured: `.workbuddy/probe_wclone.c` B2/B3).
+/// that did not name `__WCLONE` (measured: `docs/notes/probes/probe_wclone.c` B2/B3).
 pub fn child_visible_to(id: TaskId, kind: ChildKind) -> bool {
     with_table(|t| {
         t.tasks[id.0]
@@ -569,7 +569,7 @@ pub fn is_child(id: TaskId, parent: TaskId, kind: ChildKind) -> bool {
             // the process's zombie: not reportable yet, but still a child a
             // wait may park on - Linux's `waitpid(leader, WNOHANG)` answers
             // `0` there, and the blocking form waits for the group's last
-            // thread (`.workbuddy/probe_exit_group_thread.c`, C/C2). A thread
+            // thread (`docs/notes/probes/probe_exit_group_thread.c`, C/C2). A thread
             // that exited is nothing at all, and stays invisible.
             (!task.exited || (task.tgid == id && group_has_live_task(t, task.tgid)))
                 && waitable(t, id, parent, kind)
@@ -653,7 +653,7 @@ pub(crate) fn park(regs: &mut AbiRegs, stop: Stop) {
         // it, and Linux says so plainly: measured on a host, `SIGTERM` to a
         // stopped process leaves it `state=T` with the signal still pending
         // (`waitpid -> 0`), while `SIGKILL` takes it at once (`waitpid` reports
-        // `signaled=1 sig=9`) - `.workbuddy/probe_stopterm.c`. Everything else
+        // `signaled=1 sig=9`) - the probe_stopterm.c probe. Everything else
         // a stopped task is sent stays pending until the `SIGCONT` that ends
         // the stop; that is the rule the park loop below holds to by ignoring
         // every other wake. A hold that ignored this one too would be a task
@@ -716,7 +716,7 @@ pub(crate) fn park(regs: &mut AbiRegs, stop: Stop) {
 ///
 /// At the trap itself `PTRACE_GET_SYSCALL_INFO` answers
 /// `PTRACE_SYSCALL_INFO_NONE`, not the in-flight entry: measured on Linux
-/// (`build/scratch/ptrace-exec/probe.c`, `probe_legacy.c`) the event stop's op
+/// (the probe.c probe, `probe_legacy.c`) the event stop's op
 /// is `NONE` in both shapes, and the event's `PTRACE_GETEVENTMSG` is the former
 /// tid.
 pub fn exec_trap(regs: &mut AbiRegs) {
@@ -725,7 +725,7 @@ pub fn exec_trap(regs: &mut AbiRegs) {
     // The event's message is the **former tid**, and the stop answers no
     // syscall: Linux reports `PTRACE_SYSCALL_INFO_NONE` at an exec event (the
     // call is in flight but the stop is not a syscall boundary), measured
-    // beside the entry/exit pair (`build/scratch/ptrace-exec/probe.c`). A
+    // beside the entry/exit pair (the probe.c probe). A
     // tracer that finds an entry record here decodes the *old* image's argv
     // out of the *new* address space and prints raw pointers.
     let former = crate::sched::pid_number_of(id).unwrap_or(0) as u64;
@@ -851,7 +851,7 @@ pub(crate) fn attach_new_child(t: &mut Table, parent: TaskId, child: TaskId, eve
     // Which door attached the *parent* decides what the new child's first stop
     // looks like, and both shapes were measured (Linux 7.3.4): a child of a
     // seized tracee is born stopped with `status >> 8 == 0x8005` - `SIGTRAP`
-    // carrying `PTRACE_EVENT_STOP` (`build/scratch/seize2/t.c`) - while a child
+    // carrying `PTRACE_EVENT_STOP` (the t.c probe) - while a child
     // of an `ATTACH`ed one reports plain `SIGSTOP`, `0x13` (`seize2/v.c`).
     // Copying the flag is not enough on its own; the stop's signal and event
     // follow from it.
@@ -988,7 +988,7 @@ pub fn stop_at_syscall(
     // `armed` test: an interrupt is a request to stop now, and it does not need
     // the tracer to have asked for syscall boundaries. Taken once
     // (`take_interrupt_request`), and the stop reports `SIGTRAP` - the signal
-    // Linux gives an interrupt (`build/scratch/seize/s.c`: `WSTOPSIG` 5), which
+    // Linux gives an interrupt (the s.c probe: `WSTOPSIG` 5), which
     // is how a tracer tells it from the `SIGSTOP` of an `ATTACH`.
     if take_interrupt_request(id) {
         park(
@@ -998,7 +998,7 @@ pub fn stop_at_syscall(
                 // Not `NONE`: Linux reports this pair as an *event* stop, and
                 // the event is what tells a tracer "you asked for this pause"
                 // rather than "the tracee happened to raise SIGTRAP". Measured
-                // (`build/scratch/seize2/p.c`): `status >> 8 == 0x8005` on
+                // (the p.c probe): `status >> 8 == 0x8005` on
                 // Linux, i.e. `SIGTRAP | (PTRACE_EVENT_STOP << 8)`.
                 event: PTRACE_EVENT_STOP,
                 traced: true,
@@ -1112,7 +1112,7 @@ pub fn trace_signal_stop(regs: &mut AbiRegs) {
     with_table(|t| t.task_mut(id).trace.syscall = None);
     // The stop that *reports* a stop signal is a plain signal-delivery stop, on
     // a seized tracee as much as on an attached one: measured on Linux 7.3.4
-    // (`build/scratch/listen/l6.c`), the first `SIGSTOP` reads `0x13` for both,
+    // (the l6.c probe), the first `SIGSTOP` reads `0x13` for both,
     // and only the **group stop that follows** - after the tracer passes the
     // signal on - reads `0x8013` for the seized pair. Marking this one as an
     // event stop would tell a tracer "you asked for this pause" about a pause
@@ -1189,7 +1189,7 @@ pub fn fault_stop(regs: &mut AbiRegs, sig: u8) -> bool {
     // is how a tracee came to stop for ever at one address. This is not a stale
     // decision but the live one: answer "not mine" without parking, and let the
     // fault path's delivery door run the program's own handler, which is what
-    // Linux does at exactly this moment (measured, `build/scratch/fsp2` shape
+    // Linux does at exactly this moment (measured, the fsp2 probe shape
     // B). The record is left standing for that door to spend.
     let already_released = with_table(|t| t.task(id).trace.passed_on == Some(sig));
     if already_released {
@@ -1240,7 +1240,7 @@ pub fn fault_stop(regs: &mut AbiRegs, sig: u8) -> bool {
 /// task faults, the tracer is shown the fault's signal as a signal-delivery
 /// stop, and a `PTRACE_CONT` naming that signal releases it - so the *program's
 /// own handler* runs, immediately, exactly as it would with no tracer involved
-/// (measured on Linux 7.3.4, `build/scratch/fsp2` shape B: the handler prints and
+/// (measured on Linux 7.3.4, the fsp2 probe shape B: the handler prints and
 /// the child reaches its own `_exit` on the first resume; the earlier note that
 /// said Linux never runs a handler under a tracer was a probe that only tested a
 /// handler that could not repair the page).
@@ -1277,7 +1277,7 @@ pub fn clear_released_fault() {
 /// Linux reports it as a `SIGTRAP` stop whose record names the reason and the
 /// instruction: `si_code` is `TRAP_HWBKPT` (4) and `si_addr` is the instruction
 /// that touched the watched data, with `rip` on the instruction *after* the
-/// store (`build/scratch/dr/dr2.c`; an execution breakpoint fires before its
+/// store (the dr2.c probe; an execution breakpoint fires before its
 /// instruction instead, which is the one half still unmeasured and so not
 /// claimed here).
 ///
@@ -1358,7 +1358,7 @@ pub fn step_trap(regs: &mut AbiRegs) -> bool {
 /// stop signal arriving later is reported to the tracer as a fresh stop instead
 /// of being swallowed by the group stop the tracee is already in.
 ///
-/// Linux's three refusals are measured (`build/scratch/listen/l{1,2,3}.c`):
+/// Linux's three refusals are measured (the l1.c/l2.c/l3.c probes):
 /// a tracee that is not in a group stop (a running one, or one held at an
 /// `INTERRUPT` stop) is `EIO`, and so is one that was `ATTACH`ed rather than
 /// seized. The caller answers them, because the questions are about the two
@@ -1371,18 +1371,18 @@ pub fn listen_traced(id: TaskId) -> Result<(), isize> {
         };
         if !task.trace.seized {
             // Attached, not seized: `EIO`, measured
-            // (`build/scratch/listen/l7.c`: an `ATTACH` stop is `EIO`).
+            // (the l7.c probe: an `ATTACH` stop is `EIO`).
             return Err(crate::err::EIO);
         }
         let Some(stop) = task.trace.stop.as_mut() else {
             // Running, so there is no stop to listen from - and Linux's answer
-            // is `ESRCH`, not `EIO` (`build/scratch/listen/l8.c`:
+            // is `ESRCH`, not `EIO` (the l8.c probe:
             // `LISTEN` of a running seized tracee reads `ESRCH` 3).
             return Err(crate::err::ESRCH);
         };
         // Both of a seized tracee's stops are listenable - the interrupt stop
         // (`0x8005`) and the group stop (`0x8013`) alike
-        // (`build/scratch/listen/l7.c`: both answer `0`). The earlier note here
+        // (the l7.c probe: both answer `0`). The earlier note here
         // said only the group stop was, which was wrong.
         stop.listening = true;
         Ok(())
@@ -1392,7 +1392,7 @@ pub fn listen_traced(id: TaskId) -> Result<(), isize> {
 /// Whether a stop signal may still stop `id`: false while it is **listening**,
 /// and the first such signal is what the tracer is told about instead
 /// (`PTRACE_EVENT_STOP`, `status >> 8 == 0x8013` for `SIGSTOP` - measured,
-/// `build/scratch/listen/l2.c`).
+/// the l2.c probe).
 pub fn listening(id: TaskId) -> bool {
     with_table(|t| {
         t.tasks
@@ -1426,7 +1426,7 @@ pub fn group_stop(regs: &mut AbiRegs, sig: u8) {
             signal: sig,
             // A seized tracee's group stop is an **event** stop, like every
             // other stop that pair produces: measured on Linux 7.3.4
-            // (`build/scratch/listen/l6.c`), the group stop that follows a
+            // (the l6.c probe), the group stop that follows a
             // passed-on `SIGSTOP` reads `status >> 8 == 0x8013` while an
             // `ATTACH`ed tracee's reads a plain `0x13`. The distinction is the
             // same one `PTRACE_EVENT_STOP` draws everywhere: the tracer asked

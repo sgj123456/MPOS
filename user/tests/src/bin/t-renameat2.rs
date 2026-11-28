@@ -109,7 +109,7 @@ fn main() {
 
     // === RENAME_EXCHANGE: the two names swap what they reach ===============
     //
-    // Measured on Linux 7.3.4 (`build/scratch/opathmmap/{rex,rex3,rex5}.c`):
+    // Measured on Linux 7.3.4 (the rex.c/rex3.c/rex5.c probes):
     // both names **must exist** (`ENOENT` onto a missing one, where a plain
     // rename would create it); the two may be **different kinds** (a file and
     // a directory swap, each subtree following its new parent's name); the two
@@ -265,7 +265,7 @@ fn main() {
     //
     // A whiteout is a **character device with device number 0**, which is how
     // overlayfs records "this name was deleted from the lower layer". Measured
-    // on Linux 7.3.4 (`build/scratch/opathmmap/wout2.c`, `wflags.c`): the node
+    // on Linux 7.3.4 (the wout2.c probe, `wflags.c`): the node
     // reads `mode 0000`, `S_ISCHR`, `rdev 0`; the move is an ordinary rename
     // otherwise (a taken target is replaced, a missing one created); a
     // **directory** may be whited out and its tree travels; and

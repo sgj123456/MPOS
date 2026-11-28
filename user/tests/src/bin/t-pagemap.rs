@@ -1,7 +1,7 @@
 //! `/proc/<pid>/pagemap`: one 64-bit word per page of a task's address space,
 //! saying what the page tables have behind that page.
 //!
-//! Measured on a current host first (Linux 7.2.14, `build/scratch/pmap/`,
+//! Measured on a current host first (Linux 7.2.14, the  probe,
 //! `gcc -O1`), uid 1000, against this process's own mappings:
 //!
 //! ```text

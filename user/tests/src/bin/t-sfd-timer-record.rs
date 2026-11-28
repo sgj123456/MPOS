@@ -11,8 +11,7 @@
 //! wanted to know *which* timer fired (or how far behind it is) is told `0`.
 //!
 //! That is item 286's subject, measured on Linux 7.3.4 before any code was
-//! written (`build/scratch/sfdhost/{dump,gov,sem3,life2,frozen3,it2,rearm,
-//! first}.c`; the contract they produced is that directory's `CONTRACT.md`,
+//! written (the dump.c/gov.c/sem3.c/life2.c/frozen3.c/it2.c/rearm.c/first.c probes; the contract they produced is that directory's `CONTRACT.md`,
 //! and the lesson is `docs/notes/` §6.166). The measurements this pin encodes:
 //!
 //!   * a `timer_create` expiry's record carries `si_code` **-2** (`SI_TIMER`),
@@ -60,7 +59,7 @@
 //! Two things sit beside this record and are pinned elsewhere on purpose:
 //! whether a **deleted** timer's already-queued record survives its timer (a
 //! named divergence, `t-timer-create`) and what `timer_getoverrun` answers
-//! after a *disarm* (`build/scratch/sfdhost/rearm.c` measured 0; that is the
+//! after a *disarm* (the rearm.c probe measured 0; that is the
 //! timer's own lifecycle, and pinning it here would mix two subjects).
 
 use mpos_user_tests::Report;
@@ -91,7 +90,7 @@ const RECORD_DEADLINE_MS: i64 = 3000;
 /// decides what those bytes mean. `signalfd_siginfo` is flat, so the descriptor
 /// puts `ssi_tid` at 24 and `ssi_overrun` at 32 (and the handler frame's
 /// measured words 4 and 5 are the same facts at 16 and 20:
-/// `CONTRACT.md` §1, `build/scratch/sfdhost/dump.c`).
+/// `CONTRACT.md` §1, the dump.c probe).
 const SI_TIMERID_AT: usize = 16;
 const SI_OVERRUN_AT: usize = 20;
 /// The `sigval` in a handler's frame: `_timer`'s third word, byte 24.
@@ -465,7 +464,7 @@ unsafe fn word_at(info: *const libc::siginfo_t, at: usize) -> u32 {
 /// count (0), not the pile-up this claim is about. The guest run caught exactly
 /// that: `got 0` where the first delivery had carried 6, on a machine slow enough
 /// for a second expiry to land first. Linux's own first delivery is the one that
-/// carries the count (measured: `build/scratch/sfdhost/gprobe2.c` reads
+/// carries the count (measured: the gprobe2.c probe reads
 /// `[4]=1 [5]=6 [6]=4242` on run 1 and `[5]=6` again on run 2, both
 /// `sival_int` 4242).
 ///
@@ -663,7 +662,7 @@ fn main() {
                     // machine's speed and not the kernel's shape. On the
                     // aarch64 arm that claim read `drained 2` and failed, and
                     // the claim was the wrong side - measured on Linux 7.3.4,
-                    // `build/scratch/sfdhost/coalesce.c` finds **one** record
+                    // the coalesce.c probe finds **one** record
                     // with `si_overrun` 2 after three unread intervals, because
                     // it disarms before draining. The count is the property that
                     // is true on every machine: a queueing kernel would leave a
@@ -713,7 +712,7 @@ fn main() {
     // The signal is **blocked while the record accumulates** and unblocked to
     // let the handler run: that is how a handler sees a non-zero `si_overrun`
     // at all (a promptly-delivered signal has missed nothing, which is what
-    // `build/scratch/sfdhost/dump.c` measured at a 1 ms interval - words
+    // the dump.c probe measured at a 1 ms interval - words
     // `[4]=1 [5]=0`). The count in the record is live while it waits, so the
     // unblock delivers the accumulated number, the same reading
     // `CONTRACT.md` §2 took through the descriptor.
@@ -818,7 +817,7 @@ fn main() {
     //
     // `setitimer` has no `timer_create` handle and no overrun counter, and
     // Linux says so in the record's own code: 128 (`SI_KERNEL`) with both
-    // `_timer` words zero (`CONTRACT.md` §4, `build/scratch/sfdhost/it2.c`).
+    // `_timer` words zero (`CONTRACT.md` §4, the it2.c probe).
     // Read through a descriptor with `SIGALRM` blocked so no default action
     // can run - the default action of `SIGALRM` is to end this process.
     let itimer_blocked = block(&[libc::SIGALRM]).is_ok();

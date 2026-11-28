@@ -5,7 +5,7 @@
 //! the pagefault queue, the parking) is [`crate::sched::userfault`], because
 //! the fault path calls it and `sched` may not reach up into `vfs`.
 //!
-//! Every shape below is Linux's, measured as real root (`build/scratch/uffd/`
+//! Every shape below is Linux's, measured as real root (the  probe
 //! probes; the record is `docs/notes/06-process-management.md` §6.33), and the
 //! arithmetic that decides it lives in [`crate::vfs::userfaultfd_abi`], where a
 //! host test holds it to the measurement.

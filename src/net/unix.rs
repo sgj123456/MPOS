@@ -40,7 +40,7 @@
 //! directions. And what keys the abstract half is the *socket's* namespace
 //! rather than the calling task's, so a socket made before an `unshare` goes
 //! on binding and dialling where it was made. Measured, not read off a page:
-//! `.workbuddy/probe_unix_netns{,2,3}.c`, whose transcript is `docs/notes/`
+//! the probe_unix_netns.c/probe_unix_netns2.c/probe_unix_netns3.c probes, whose transcript is `docs/notes/`
 //! §6.3. `by_name` carries the namespace; `by_node` deliberately does not.
 //!
 //! Deliberate departures from Linux, each visible from userland:
@@ -54,14 +54,14 @@
 //!   refused until `xwayland-satellite` - which binds
 //!   `@/tmp/.X11-unix/X0` - reached for it, which is the measurement that
 //!   retired the old reason ("no target daemon reaches for it"); the rules
-//!   come from `.workbuddy/probe_unix_abstract.c` rather than from a man
+//!   come from `docs/notes/probes/probe_unix_abstract.c` rather than from a man
 //!   page. One narrow rule remains this kernel's own: the name is
 //!   `String`-free bytes for the abstract case but a `String` for a path,
 //!   so the *path* half still refuses non-UTF-8.
 //! * a bound *stream* socket that was never `listen`ed answers
 //!   `ECONNREFUSED`, and that is **not** a divergence: unix(7)'s "implicit
 //!   rendezvous" is a shape no current kernel has (measured -
-//!   `.workbuddy/probe_unix_unlistened{,2}.c`: `SO_ACCEPTCONN` 0 and `connect`
+//!   the probe_unix_unlistened.c/probe_unix_unlistened2.c probes: `SO_ACCEPTCONN` 0 and `connect`
 //!   111 for a stream socket and a sequenced-packet one, and the same name
 //!   connects the moment `listen` runs). A `listen` with a *zero* backlog is
 //!   a different thing and is modelled: Linux's admission test is
@@ -170,7 +170,7 @@ pub struct UnixSock {
     /// reads.
     ///
     /// Which table is a measurement rather than a reading of the man page, and
-    /// the two halves of the family differ (`.workbuddy/probe_unix_netns{,2,3}.c`;
+    /// the two halves of the family differ (the probe_unix_netns.c/probe_unix_netns2.c/probe_unix_netns3.c probes;
     /// §6.3):
     ///
     /// * an **abstract** name belongs to the namespace of the socket that holds
@@ -440,7 +440,7 @@ impl UnixSock {
     /// True of a sequenced-packet connection and nothing else. Linux's
     /// `unix_seqpacket_sendmsg` returns `EPIPE` for a dead peer with no
     /// `send_sig` behind it, so a handler installed for `SIGPIPE` never runs -
-    /// measured on a current host (`.workbuddy/probe_sigpipe2.c`, Linux
+    /// measured on a current host (`docs/notes/probes/probe_sigpipe2.c`, Linux
     /// 7.2.11), while the same close on a `SOCK_STREAM` pair raises it twice
     /// in a row. The syscall doors ask this before they raise.
     pub fn silent_broken_pipe(&self) -> bool {
@@ -527,7 +527,7 @@ impl UnixSock {
     /// The peer a message send aims at with no name given, with Linux's three
     /// answers for a connection that has no live peer.
     ///
-    /// Measured on a current host (`.workbuddy/probe_sigpipe2.c`, Linux
+    /// Measured on a current host (`docs/notes/probes/probe_sigpipe2.c`, Linux
     /// 7.2.11), for both `send` and `write` and on a `socketpair` and a named
     /// pair alike:
     ///
@@ -576,7 +576,7 @@ impl UnixSock {
     /// Only a sequenced-packet connection treats that as end-of-stream. A
     /// datagram sender may dial again, and Linux reports its dead peer as "the
     /// send fails", not as a hang-up - measured on a current host
-    /// (`.workbuddy/probe_unix_close.c`, Linux 7.2.11): after the peer closes,
+    /// (`docs/notes/probes/probe_unix_close.c`, Linux 7.2.11): after the peer closes,
     /// a `SOCK_SEQPACKET` end answers `poll` `POLLIN|POLLHUP`, `recv` 0 and
     /// `send` `EPIPE`, while a `SOCK_DGRAM` end answers `POLLOUT` alone,
     /// `recv` `EAGAIN` and `send` `ECONNREFUSED`. Reporting the datagram's
@@ -652,7 +652,7 @@ impl UnixSock {
     /// still reports the message's own length under `MSG_TRUNC` and sets
     /// `MSG_TRUNC` in a `recvmsg`'s `msg_flags` without being asked, exactly
     /// as a consuming receive does (measured on a current host,
-    /// `.workbuddy/probe_unix_peek{,2}.c`). The wait is the take's wait, so a
+    /// the probe_unix_peek.c/probe_unix_peek2.c probes). The wait is the take's wait, so a
     /// peek of an empty queue parks and a signal ends it the same way, and a
     /// peek at a dead `SOCK_SEQPACKET` peer answers the same end-of-file a
     /// take does - peeking does not postpone the news (Linux answers 0 there
@@ -982,7 +982,7 @@ impl Inode for UnixSock {
     /// directly and the named one names this wrapper. Measured in the guest
     /// before the forward existed (`unixcloseprobe.c`): the pair's end
     /// answered `revents=0x011`, the named end `0x001`, and Linux answers
-    /// `0x011` for both (`.workbuddy/probe_unix_close.c`).
+    /// `0x011` for both (`docs/notes/probes/probe_unix_close.c`).
     ///
     /// A **datagram** socket never answers true here, whatever became of the
     /// peer it last dialled: `message_peer_gone` is the measurement.
@@ -1209,7 +1209,7 @@ pub(crate) fn bind(sock: &Arc<UnixSock>, _node: Arc<dyn Inode>, path: String, ke
 /// the binding is this module's table plus the socket's own record of what it
 /// answers `getsockname` with.
 ///
-/// Linux's rules, measured (`.workbuddy/probe_unix_abstract.c`): a name already
+/// Linux's rules, measured (`docs/notes/probes/probe_unix_abstract.c`): a name already
 /// held **by the same socket type** is `EADDRINUSE` - a datagram socket may hold
 /// the name a stream socket holds, because the two keys are different entries -
 /// and a socket that already has a name answers `EINVAL` whatever the second
@@ -1217,7 +1217,7 @@ pub(crate) fn bind(sock: &Arc<UnixSock>, _node: Arc<dyn Inode>, path: String, ke
 ///
 /// The table is the **socket's** namespace's, not the caller's: a socket made in
 /// one namespace and carried into another binds its name at home (measured -
-/// `.workbuddy/probe_unix_netns3.c` bound on a socket carried across an
+/// `docs/notes/probes/probe_unix_netns3.c` bound on a socket carried across an
 /// `unshare` and a socket of the new namespace could not see the name, while a
 /// second socket of the old one could).
 pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
@@ -1381,7 +1381,7 @@ impl Drop for UnixSock {
             // connection, and Linux wakes the client with `POLLIN|POLLHUP`
             // where this kernel let it sleep out the whole 120-second
             // timeout (measured in the guest and against a current host:
-            // `.workbuddy/probe_unix_close.c`).
+            // `docs/notes/probes/probe_unix_close.c`).
             let peer_waiters = match (self.typ, peer.and_then(|w| w.upgrade())) {
                 (SOCK_SEQPACKET, Some(peer)) => {
                     let mut pst = peer.state.borrow(cs).borrow_mut();
@@ -1908,7 +1908,7 @@ pub(crate) enum UnixAddr {
 /// length arithmetic).
 ///
 /// The rules, each measured on the host rather than read off a page
-/// (`.workbuddy/probe_unix_abstract.c`):
+/// (`docs/notes/probes/probe_unix_abstract.c`):
 ///
 /// * fewer than the two family bytes, or more than the struct, is `EINVAL`, and
 ///   the family must be `AF_UNIX`;
@@ -1924,7 +1924,7 @@ pub(crate) enum UnixAddr {
 ///
 /// A path's bytes *after* its terminator are ignored, because Linux's
 /// `unix_mkname` takes `strnlen` and stops there: they are the caller's
-/// storage, not part of the name. Measured (`.workbuddy/probe_unix_path_tail.c`,
+/// storage, not part of the name. Measured (`docs/notes/probes/probe_unix_path_tail.c`,
 /// Linux 7.2.11): binding `"abc\0XYZ"` succeeds and `getsockname` answers the
 /// six bytes `family + "abc" + NUL`, while a 108-byte field with no NUL is
 /// taken whole and echoed as 111 bytes.
@@ -1991,7 +1991,7 @@ pub(crate) fn write_no_source(len_ptr: usize) -> isize {
 /// bytes, where a `bind` of the empty path reports three (measured on a
 /// current host, both shapes). A *delivery* from an unbound sender is a
 /// different answer again - `addrlen` zero and the caller's storage untouched
-/// (`.workbuddy/probe_unix_noname_bytes.c`) - so that door does not come here.
+/// (the probe_unix_noname_bytes.c probe) - so that door does not come here.
 fn write_no_name(addr_ptr: usize, len_ptr: usize) -> isize {
     if len_ptr == 0 {
         return err::EFAULT;
@@ -2185,7 +2185,7 @@ pub(crate) fn write_addr(addr: Option<&UnixAddr>, addr_ptr: usize, len_ptr: usiz
     // answers with one absence: an unnamed socket's `getsockname` is the bare
     // family (two bytes, measured), while a delivery from a sender with no
     // name is `addrlen` **zero** and not one byte of the caller's storage
-    // touched (also measured - `.workbuddy/probe_unix_noname_bytes.c`). The
+    // touched (also measured - the probe_unix_noname_bytes.c probe). The
     // caller that knows which question it is asking says so.
     if addr.is_none() {
         return write_no_name(addr_ptr, len_ptr);
@@ -2458,7 +2458,7 @@ pub(crate) fn by_id(id: usize) -> Option<Arc<UnixSock>> {
 /// Linux reports - the peer of the connection the caller has just been handed,
 /// not the listener it came in on.
 ///
-/// Measured on a current host (`.workbuddy/probe_unix_accept3.c`, Linux
+/// Measured on a current host (the probe_unix_accept3.c probe, Linux
 /// 7.2.11): a client that bound nothing produces `addrlen` 2 - the bare
 /// family, the same unnamed answer `getsockname` gives it - and a client that
 /// bound a path produces that path with its own length. This kernel wrote the

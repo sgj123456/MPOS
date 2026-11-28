@@ -514,7 +514,7 @@ fn main() {
     // own length. Both were ignored here until this landing: a `MSG_PEEK`
     // consumed the event it was asked to look at, and the return was always
     // the copy's. Measured on a current host first
-    // (`.workbuddy/probe_netlink_peek.c`, Linux 7.2.11, over a `NETLINK_ROUTE`
+    // (`docs/notes/probes/probe_netlink_peek.c`, Linux 7.2.11, over a `NETLINK_ROUTE`
     // dump - the flag word is the socket layer's, so one measurement answers
     // both netlink families): a peek answers the message's length and leaves
     // it, a zero-length peek answers 0 and leaves it, a short room answers the
@@ -635,7 +635,7 @@ fn main() {
     // stored `0` to `7` is told `7` for a peer's message and for the kernel's
     // own zero record alike, so a listener that recognises kernel origin by
     // `uid 0` is in the machine namespace, exactly as on Linux
-    // (`.workbuddy/probe-nlcred.c`, `.workbuddy/probe-nluevent.c`; §6.3).
+    // (`docs/notes/probes/probe-nlcred.c`, `docs/notes/probes/probe-nluevent.c`; §6.3).
     //
     // The reader is a child, because `unshare(CLONE_NEWUSER)` moves the
     // *caller* and it is the machine-namespace root that announces the device.
@@ -774,9 +774,9 @@ fn main() {
     // given comes from the same number (`netlink_autobind`'s
     // `task_tgid_vnr`). A sender inside a pid namespace is named there by the
     // number it knows itself by, and the port id its own bind is given is that
-    // number too (`.workbuddy/probe-nlpid.c`; §6.3). The *reader's* namespace
+    // number too (`docs/notes/probes/probe-nlpid.c`; §6.3). The *reader's* namespace
     // does not move it: a peer in an ancestor namespace reads the sender's own
-    // number and not `0` (`.workbuddy/probe-nlcred.c`).
+    // number and not `0` (`docs/notes/probes/probe-nlcred.c`).
     //
     // A pid namespace renumbers children, so the sender has to be the
     // namespace's init: the test moves its children in, and the init - pid 1 -
@@ -861,7 +861,7 @@ fn main() {
     // ---------------------------------------------------------------------
     // The `net` class, and the announcements an interface's own changes make.
     //
-    // Measured on Linux (host 7.2.11, `build/scratch/netmon3.txt` and
+    // Measured on Linux (host 7.2.11, the netmon3.txt probe and
     // `netmon4.txt`, a dummy link created, renamed, brought up, given a new mtu
     // and deleted while `udevadm monitor --kernel --property` ran):
     //
@@ -876,7 +876,7 @@ fn main() {
     // * Bringing it up, down, or changing its mtu announces **nothing**.
     //
     // This tree had no `class` of the kind at all, so a device manager was told
-    // the machine has no network device (`build/scratch/info-boot.log`).
+    // the machine has no network device (the info-boot.log probe).
     // ---------------------------------------------------------------------
     let class_net = std::path::Path::new("/sys/class/net");
     r.check("the machine has a /sys/class/net", class_net.is_dir());
@@ -945,7 +945,7 @@ fn main() {
     // is not a uevent.
     // `/sys/module` and the root bus's `uevent`: measured on Linux (7.2.11) as
     // an empty directory and a zero-byte file, and absent here until now - the
-    // device manager asked for both (`build/scratch/info-boot.log`).
+    // device manager asked for both (the info-boot.log probe).
     r.check(
         "the kernel's module directory exists and is empty",
         std::fs::read_dir("/sys/module")

@@ -11,7 +11,7 @@
 //! undo list - so there is no exit hook, unlike its siblings.
 //!
 //! The contract is Linux's, measured before any of it was written (Linux
-//! 7.2.11, `.workbuddy/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`; the record
+//! 7.2.11, `docs/notes/probes/probe_sysv_msg.c`, `probe_sysv_msg_qbytes.c`; the record
 //! is `docs/notes/` §6.15). The facts that shaped this file:
 //!
 //! * the queue is **FIFO**: messages leave in arrival order (a `type 0`
@@ -36,7 +36,7 @@
 //!
 //! **The table is per IPC namespace**, one *slot space* each, because the number a
 //! queue is known by restarts at 0 in a fresh namespace (measured,
-//! `.workbuddy/probe_ipcns.c`: the first queue inside a new namespace is `0`
+//! `docs/notes/probes/probe_ipcns.c`: the first queue inside a new namespace is `0`
 //! while the machine's are in the `65581` generation). Every table read takes the
 //! caller's namespace key - `None` for the machine's own, `Some(n)` for one
 //! `unshare(CLONE_NEWIPC)`/`setns` made - and a number from another namespace is

@@ -10,7 +10,7 @@
 //! `EINVAL` (Linux is `EPERM` - it is the *privilege* word, not the argument
 //! word), `S_IFSOCK` was `EINVAL` (Linux makes a socket node, unprivileged),
 //! and `S_IFIFO` made a **regular file**. Measured on a current host through
-//! `syscall(2)` (`.workbuddy/probe_mknod.c`, Linux 7.2.9) before any of it was
+//! `syscall(2)` (`docs/notes/probes/probe_mknod.c`, Linux 7.2.9) before any of it was
 //! written, and the whole vocabulary is claimed here.
 //!
 //! Two answers *beside* the type field, both measured the same way:
@@ -46,7 +46,7 @@
 //! contract - the `open`-time park, `ENXIO`, `EAGAIN`, `EPIPE`, the buffer
 //! discarded when both counts reach zero, and `S_IFIFO` at an *opened*
 //! description - is the node's own subject and is pinned in `t-fifo`; the whole
-//! measured shape is `docs/uapi/` §5.2 (`.workbuddy/probe_fifo.c`).
+//! measured shape is `docs/uapi/` §5.2 (`docs/notes/probes/probe_fifo.c`).
 //!
 //! # The number the node carries
 //!
@@ -57,7 +57,7 @@
 //! it out - which is the same word for a pair whose minor fits in eight bits and
 //! a *different* one for a pair whose minor does not, so the row worth claiming
 //! is a wide minor. Measured before it was written
-//! (`.workbuddy/probe_mknod_rdev.c`, Linux 7.2.11, a tmpfs and an ext4 agreeing
+//! (`docs/notes/probes/probe_mknod_rdev.c`, Linux 7.2.11, a tmpfs and an ext4 agreeing
 //! on every row): `makedev(136, 300)` reports `0x0010882c` and decodes back to
 //! `136:300`; a *block* node keeps its own number (`makedev(254, 70000)` →
 //! `0x1110fe70`) **and** reports a block node, which this kernel did not - every
@@ -78,7 +78,7 @@
 //!
 //! `mknod` asks for exactly one capability, and asks it for exactly one kind of
 //! node: **`CAP_MKNOD` for a device node**. Measured on a current host through
-//! `syscall(2)` as an **unprivileged** caller (`.workbuddy/probe_mknod_cap.c`,
+//! `syscall(2)` as an **unprivileged** caller (`docs/notes/probes/probe_mknod_cap.c`,
 //! Linux 7.2.9): `S_IFCHR` and `S_IFBLK` are `EPERM`, and every other creatable
 //! type is served to a caller holding nothing - `S_IFREG`, `S_IFIFO` and
 //! `S_IFSOCK` make their node. One device node is excepted and it is the
@@ -199,7 +199,7 @@ fn rdev_of(path: &str) -> Option<u64> {
 /// This program hands `mknodat` the word rather than a pair because that is what
 /// the uapi does (`dev` is `unsigned`), and reads the same word back - which is
 /// the round trip the claims are about. The rows themselves are measured on a
-/// host (`.workbuddy/probe_mknod_rdev.c`) rather than derived from this sum.
+/// host (`docs/notes/probes/probe_mknod_rdev.c`) rather than derived from this sum.
 fn encode(major: u32, minor: u32) -> u64 {
     ((minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12)) as u64
 }
@@ -539,7 +539,7 @@ fn main() {
         // are where keeping the argument's **word** instead of the pair names
         // another device, and where reporting one kind for both devices shows.
         // Measured on a current host first, on a tmpfs and an ext4 agreeing
-        // (`.workbuddy/probe_mknod_rdev.c`, Linux 7.2.11).
+        // (`docs/notes/probes/probe_mknod_rdev.c`, Linux 7.2.11).
         let (wide, ew2) = mknodat(S_IFCHR | 0o666, encode(136, 300), CHR_WIDE);
         let wide_number = rdev_of(CHR_WIDE);
         r.check(
@@ -586,7 +586,7 @@ fn main() {
     // a caller that has entered a user namespace of its own, which holds the
     // whole capability set *in it* (the rung's own measured grant, §6.3) and is
     // still refused a device node on a directory the parent namespace owns.
-    // Measured on a current host first (`.workbuddy/probe_capable_scope.sh`),
+    // Measured on a current host first (`docs/notes/probes/probe_capable_scope.sh`),
     // and the ordinary file in the same directory is the control that keeps the
     // refusal on the capability rather than on the namespace's own ids: the
     // child reads uid 65534 (an empty map) and may still make a plain name in a

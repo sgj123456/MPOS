@@ -12,8 +12,8 @@
 //! investigation (`docs/notes/07-chromium-analysis.md` §4u names the gap, §4v
 //! the fix); this is the contract that fix has to keep.
 //!
-//! Measured on Linux 7.3.4 before any claim here (`.workbuddy/probe_faultstop.c`,
-//! and the same shape in `build/scratch/zprobe/live3.c` on this kernel):
+//! Measured on Linux 7.3.4 before any claim here (the probe_faultstop.c probe,
+//! and the same shape in the live3.c probe on this kernel):
 //!
 //! | what | Linux |
 //! |---|---|
@@ -33,7 +33,7 @@
 //! it - so the first version of this file measured a different experiment from
 //! the C probe its table cites, and its last claim read `signaled false` on a
 //! kernel that was doing the right thing. Re-measured on the host
-//! (`build/scratch/fsp`, same fixture, Linux 7.3.4):
+//! (the fsp probe, same fixture, Linux 7.3.4):
 //!
 //! | child's `SIGSEGV` disposition | `PTRACE_CONT` with `SIGSEGV` |
 //! |---|---|
@@ -43,7 +43,7 @@
 //! So a tracer *can* hand its subject a handler: the pass-on releases the signal
 //! to the program's own, which runs at once, and what a handler that returns
 //! without repairing the page shows is the same fault arriving again - a second
-//! fault, not a second stop (probe `build/scratch/fsp2`, both shapes).
+//! fault, not a second stop (probe the fsp2 probe, both shapes).
 //! The child below asks for `SIG_DFL` explicitly so the claim and the table
 //! describe one experiment; the last section measures the hand-off itself.
 //!
@@ -297,7 +297,7 @@ fn main() {
     // signal to the program's own handler, which runs **at the faulting
     // instruction** on the tracer's very next resume - measured on 7.3.4 with a
     // handler that repairs the page and returns: `HANDLER`, then the child
-    // reaches its own `_exit` (`build/scratch/fsp2`, shape B). A kernel that
+    // reaches its own `_exit` (the fsp2 probe, shape B). A kernel that
     // refuses a traced task the delivery door leaves it neither handler nor
     // death, and that gap is `docs/notes/07-chromium-analysis.md` §4z.
     //

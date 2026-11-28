@@ -22,7 +22,7 @@
 //! "returning success for something not implemented" in a file's clothing.
 //!
 //! Measured on the host before this kernel was touched
-//! (`build/scratch/uptime/{shape,probe}.c`, 7.2.14): 1200 consecutive reads
+//! (the shape.c/probe.c probes, 7.2.14): 1200 consecutive reads
 //! never produced a one-digit fraction, the idle column grows across a one
 //! second sleep (304616.14 -> 304630.73), and it can exceed uptime because
 //! Linux sums idle across CPUs.

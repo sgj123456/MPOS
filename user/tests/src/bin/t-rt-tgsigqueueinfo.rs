@@ -6,8 +6,7 @@
 //! dispatch answered `ENOSYS` - and a program that wants one specific thread to
 //! hear a payload has no other door.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{tgsq,tgsq2,tgsq3,tgsq4,
-//! tgsq5}.c`) before any claim:
+//! Measured on Linux 7.3.4 (the tgsq.c/tgsq2.c/tgsq3.c/tgsq4.c/tgsq5.c probes) before any claim:
 //!
 //! | what | Linux |
 //! |---|---|

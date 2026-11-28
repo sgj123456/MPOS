@@ -21,7 +21,7 @@
 //!   all: `CR4.PKE` is never set, no PTE carries a protection-key field, and
 //!   there is no per-task `PKRU`. The measurement that makes this a refusal
 //!   rather than an omission: **the protection is real on a host that has it**.
-//!   `build/scratch/opathmmap/pkey4.c` allocates a `PKEY_DISABLE_ACCESS` key,
+//!   the pkey4.c probe allocates a `PKEY_DISABLE_ACCESS` key,
 //!   maps memory under it, and the child that touches it dies of `SIGSEGV`.
 //!   Serving the calls while keys enforce nothing would hand a caller a zero for
 //!   a boundary that is not there, which is the one thing `AGENTS.md` §3.2

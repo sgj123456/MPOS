@@ -100,7 +100,7 @@ pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 // two are named refusals rather than silent no-ops - see `clone3_verdict`.
 /// Hand the caller a pidfd for the new child, written through the argument
 /// struct's `pidfd` field. Measured on Linux 7.2.11
-/// (`.workbuddy/probe_clone3*.c`): the field is required (`pidfd = 0` is
+/// (the probe_clone3*.c probe): the field is required (`pidfd = 0` is
 /// `EFAULT`, because the write is attempted), and combining the bit with
 /// `CLONE_PARENT_SETTID` is `EINVAL`.
 pub const CLONE_PIDFD: usize = 0x0000_1000;
@@ -199,7 +199,7 @@ pub const PTRACE_EVENT_EXEC: u32 = 4;
 
 /// The seccomp event: raised on entry to a syscall a `SECCOMP_RET_TRACE` filter
 /// selected, before the call is made. `PTRACE_GETEVENTMSG` answers the action's
-/// **data half** here (measured, `.workbuddy/probe-eventmsg-harness2.py`: a
+/// **data half** here (measured, `docs/notes/probes/probe-eventmsg-harness2.py`: a
 /// `RET_TRACE|0x1234` on `gettid` reported `0x1234`), which is the number a
 /// supervisor uses to route the call.
 pub const PTRACE_EVENT_SECCOMP: u32 = 7;
@@ -211,7 +211,7 @@ pub const PTRACE_EVENT_SECCOMP: u32 = 7;
 /// It is not a `PTRACE_O_*` request and no tracer opts into it; a tracer reads
 /// it to tell "I asked you to pause" from an ordinary `SIGTRAP`, which is what
 /// crashpad does. Measured on Linux 7.3.4
-/// (`build/scratch/seize2/p.c`): a seized tracee interrupted while running
+/// (the p.c probe): a seized tracee interrupted while running
 /// reports `status >> 8 == 0x8005`, i.e. `SIGTRAP | (PTRACE_EVENT_STOP << 8)`,
 /// where this kernel used to report a bare `0x0005`; `seize2/t.c` measures the
 /// auto-attached child's first stop the same way. A seized tracee's *group*
@@ -257,7 +257,7 @@ pub const RLIMIT_SIGPENDING: usize = 11;
 /// `RLIMIT_RSS` (5 in `asm-generic/resource.h`): the process's resident-set
 /// ceiling. Linux prints this row's `rlim_cur` as `/proc/<pid>/stat`'s field 25
 /// (`rsslim`) as a bare `u64` — infinity is the decimal `18446744073709551615`,
-/// not `-1` — and the field moves with `setrlimit` (`build/scratch/rsslim/q.c`,
+/// not `-1` — and the field moves with `setrlimit` (the q.c probe,
 /// Linux 7.2.14: baseline `18446744073709551615`, a 4 MiB soft limit reads
 /// `4194304`, restoring it reads the infinity word again). It is a named row
 /// because `stat`'s 25th field is a promise about which of the sixteen limits
@@ -349,7 +349,7 @@ pub fn default_rlimits() -> [Rlimit; RLIM_NLIMITS] {
     // account for - the row is what holds that family to a bound the way
     // RLIMIT_MSGQUEUE holds the message queues (§8.0's worst-case rule). 8 MiB
     // is Linux's own default and the number a caller reads back from
-    // `getrlimit` on a current host (`build/scratch/mlock/m.c`, Linux 7.2.14).
+    // `getrlimit` on a current host (the m.c probe, Linux 7.2.14).
     t[8] = Rlimit {
         cur: 8 * 1024 * 1024,
         max: 8 * 1024 * 1024,
@@ -439,7 +439,7 @@ pub fn rlimit_admit(old: Rlimit, new: Rlimit, is_root: bool) -> Result<Rlimit, i
 ///
 /// The capability gate is two rules, and the split is measured. A word
 /// **without** `CLONE_NEWUSER` asks for its kinds against the caller's own
-/// namespace, so an unprivileged caller is `EPERM` (`.workbuddy/probe-userns10.c`:
+/// namespace, so an unprivileged caller is `EPERM` (`docs/notes/probes/probe-userns10.c`:
 /// `CLONE_NEWUTS` and `CLONE_NEWNS` alone are, and so is every other kind
 /// alone). A word **carrying** `CLONE_NEWUSER` asks against the fresh namespace
 /// the child is already in — and making a user namespace *is* the grant, so
@@ -497,7 +497,7 @@ pub fn clone_namespace_verdict(flags: usize, privileged: bool) -> Result<(), isi
     // here, before the privilege question: this is the request being
     // impossible, not the caller lacking a capability. (The rule is *documented*
     // rather than measured here: creating a pid namespace needs `CAP_SYS_ADMIN`,
-    // which this sandbox does not have - `.workbuddy/probe_pidns.c` gets `EPERM`
+    // which this sandbox does not have - `docs/notes/probes/probe_pidns.c` gets `EPERM`
     // - so a maintainer with the capability can upgrade this to an observation.)
     if asked & CLONE_NEWPID != 0 && flags & (CLONE_THREAD | CLONE_PARENT) != 0 {
         return Err(mpos_err::EINVAL);
@@ -508,7 +508,7 @@ pub fn clone_namespace_verdict(flags: usize, privileged: bool) -> Result<(), isi
     // in that fresh namespace, holding the full set there, the *other* kinds in
     // the same word are checked against the new namespace too: measured,
     // `clone(CLONE_NEWUSER|CLONE_NEWUTS)` succeeds unprivileged while
-    // `clone(CLONE_NEWUTS)` alone is `EPERM` (`.workbuddy/probe-userns10.c`).
+    // `clone(CLONE_NEWUTS)` alone is `EPERM` (`docs/notes/probes/probe-userns10.c`).
     // So the gate applies only to a word that does *not* carry `CLONE_NEWUSER`.
     let gated = asked & !CLONE_NEWUSER;
     if asked & CLONE_NEWUSER == 0 && gated != 0 && !privileged {
@@ -518,14 +518,13 @@ pub fn clone_namespace_verdict(flags: usize, privileged: bool) -> Result<(), isi
     // reach the refusal by different routes. Through `clone(2)` a caller cannot
     // name it at all: its bit is `0x80`, entirely inside the `CSIGNAL` byte, so
     // the call reads it as an exit signal and this kernel's own signal
-    // validation answers `EINVAL` - measured, `.workbuddy/probe-clone-timens.c`
+    // validation answers `EINVAL` - measured, `docs/notes/probes/probe-clone-timens.c`
     // (`clone(SIGCHLD|CLONE_NEWTIME)` = `0x91` is `EINVAL` while
     // `clone(SIGCHLD|CLONE_NEWNET)` succeeds, and `clone(0x80)` alone is
     // `EINVAL` too, which fixes the explanation as the signal number rather
     // than the namespace). Through `clone3(2)` - which carries the exit signal
     // in a field of its own and so *can* spell the bit - the flag arrives and
-    // is refused here: Linux creates a task for it (`.workbuddy/probe-clone3-
-    // timens.c`), and this kernel has no way to give the child a clock
+    // is refused here: Linux creates a task for it (the probe-clone3-timens.c probe), and this kernel has no way to give the child a clock
     // namespace of its own through `clone`, so it is `EOPNOTSUPP` for a
     // privileged caller and `EPERM` for one without `CAP_SYS_ADMIN` - the
     // unserved-kind and capability rules below, in their own order. `unshare`
@@ -582,13 +581,13 @@ pub const CLD_CONTINUED: i32 = 6;
 /// The other half is the dying process's own `dumpable` flag, so this predicate
 /// alone does not answer the question a death record does; it is one input to
 /// [`exit_chld`]'s `dumped`, which the death path computes from this *and* the
-/// child's `dumpable` (see `.workbuddy/probe_wcore_dumpable.c` beside
+/// child's `dumpable` (see `docs/notes/probes/probe_wcore_dumpable.c` beside
 /// [`exit_chld`]).
 ///
 /// This is Linux's `sig_kernel_coredump()` set, and the ten signals below are
 /// the number measured rather than the man page's summary. Two probes back it
-/// (`.workbuddy/probe_signalfd_chld.c`, `.workbuddy/probe_coredump_signals.c`,
-/// Linux 7.2.9), and `.workbuddy/probe_coredump_signals.c` walks *every* signal
+/// (`docs/notes/probes/probe_signalfd_chld.c`, `docs/notes/probes/probe_coredump_signals.c`,
+/// Linux 7.2.9), and `docs/notes/probes/probe_coredump_signals.c` walks *every* signal
 /// whose default action terminates a task and reads back both the status word's
 /// `WCOREDUMP` bit and `waitid`'s `si_code`:
 ///
@@ -633,7 +632,7 @@ pub fn signal_dumps_core(sig: i32) -> bool {
 /// not a fact about the signal alone.** Two things make it true, and only the
 /// first lives here: the signal's default action must dump core
 /// ([`signal_dumps_core`]'s set, measured there), **and** the dying process's own
-/// `dumpable` flag must be non-zero. `.workbuddy/probe_wcore_dumpable.c`
+/// `dumpable` flag must be non-zero. `docs/notes/probes/probe_wcore_dumpable.c`
 /// (Linux 7.2.9, `RLIMIT_CORE` 0) measures the second half: the same `SIGSEGV`
 /// death is `CLD_DUMPED` at `dumpable` 1 and `CLD_KILLED` at 0 - a
 /// `PR_SET_DUMPABLE 0` makes `do_coredump()` bail at its first check, before it
@@ -676,12 +675,12 @@ pub fn exit_chld(code: isize, dumped: bool) -> (i32, i32) {
 ///
 /// This is `/proc/<pid>/stat`'s field 52 (`exit_code`) as well as the word
 /// `wait4`/`waitid` write into `*status`: measured on a current host
-/// (`build/scratch/statmore/q.c`, Linux 7.2.14), a zombie whose child called
+/// (the q.c probe, Linux 7.2.14), a zombie whose child called
 /// `exit(42)` reads `10752` in the file and `waitpid` answers the same `10752`;
 /// `SIGTERM` reads `15` in both, `SIGKILL` `9`, and a core-dumping `SIGSEGV`
 /// `139` (the `0x80` bit set), again the same word in both places. A live task
 /// reads `0`, and so does a leader whose group has not died yet
-/// (`build/scratch/statmore/r.c`), so "no death recorded" and "exited 0" are
+/// (the r.c probe), so "no death recorded" and "exited 0" are
 /// deliberately the same answer.
 ///
 /// The kernel records a death by signal as the **negated** signal number,
@@ -689,9 +688,9 @@ pub fn exit_chld(code: isize, dumped: bool) -> (i32, i32) {
 /// reports is different, so the sign is what carries the distinction here.
 /// `dumped` is the death path's classification, not a statement that a core
 /// file was written: measured with `RLIMIT_CORE` set to zero
-/// (`.workbuddy/probe_signalfd_chld.c`, Linux 7.2.9), a child killed by
+/// (`docs/notes/probes/probe_signalfd_chld.c`, Linux 7.2.9), a child killed by
 /// `SIGSEGV` still reports `WCOREDUMP`, and the bit follows the signal *and*
-/// the child's `dumpable` flag (`.workbuddy/probe_wcore_dumpable.c`).
+/// the child's `dumpable` flag (`docs/notes/probes/probe_wcore_dumpable.c`).
 /// [`exit_chld`] reads the same `dumped` value for `waitid`'s record, so a
 /// `wait` reader and a `waitid` reader cannot classify one death two ways.
 /// The strip is `& 0x7f` because the signal's number fits under the bit.
@@ -708,7 +707,7 @@ pub fn exit_chld(code: isize, dumped: bool) -> (i32, i32) {
 /// A pure function because the rule is arithmetic and policy, not a table
 /// lookup, and because the case that matters cannot be reached on a machine in
 /// a unit test: the creating thread has to die. Measured on Linux 7.3.4
-/// (`build/scratch/thrcpu/{t3,t4,disarm}.c`, `docs/notes/` §6.168):
+/// (the t3.c/t4.c/disarm.c probes, `docs/notes/` §6.168):
 ///
 /// * while the thread lives the clock is its own CPU counter - a creator that
 ///   burned ~60 ms fired a 30 ms timer once, and the process's own `RUSAGE_SELF`
@@ -737,7 +736,7 @@ pub fn thread_clock_reading(live: Option<u64>, latched: Option<u64>) -> Option<u
 
 /// The longest **symlink target** Linux accepts, in bytes: `PATH_MAX - 1`.
 ///
-/// Measured rather than read off a constant (`build/scratch/symcap/t.c`, Linux
+/// Measured rather than read off a constant (the t.c probe, Linux
 /// 7.3.4): a target of 4095 bytes is created and reads back at 4095, while 4096
 /// and 4097 are `ENAMETOOLONG` (36). Two things follow, and both need this one
 /// number: the door that *makes* a link may refuse a longer target, and a
@@ -763,7 +762,7 @@ pub fn wait_status(code: isize, dumped: bool) -> i32 {
 /// terminal, or `0` for a process that has acquired none.
 ///
 /// This is Linux's `new_encode_dev`, not the raw `st_rdev`. Measured on a
-/// current host (`build/scratch/ttynr/b.c`, Linux 7.2.14): a child that did
+/// current host (the b.c probe, Linux 7.2.14): a child that did
 /// `setsid` + `TIOCSCTTY` on `/dev/pts/1` - whose `st_rdev` is `0x8801`, that
 /// is major 136 and minor 1 - reads `tty_nr=34817`, and `34817` is exactly
 /// `(minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)`. A process that
@@ -800,7 +799,7 @@ pub const PF_RANDOMIZE: u32 = 0x0040_0000;
 
 /// The bits every corpse carries and no live task does.
 ///
-/// Measured, not looked up: `build/scratch/statflags2/flags4.c` under
+/// Measured, not looked up: the flags4.c probe under
 /// `setarch -R` (which clears `PF_RANDOMIZE` and isolates the rest) read a
 /// `fork` child that `_exit(0)`ed as `0x804c` while the same program running
 /// read `0x0`, and a child that `execl`ed before dying read `0x800c` - so the
@@ -825,7 +824,7 @@ pub const PF_DEAD: u32 = 0x0000_800c;
 /// answer for.
 ///
 /// The field was a literal `0`, and no live process reads `0` on Linux
-/// (`build/scratch/statflags2/flags2.c`, 7.2.14): a program the shell `exec`ed
+/// (the flags2.c probe, 7.2.14): a program the shell `exec`ed
 /// reads `0x400000`, a `fork` child that has not `exec`ed reads `0x400040`, and
 /// a corpse that died of `SIGSEGV` reads `0x40864c`. Under `setarch -R` -
 /// `ADDR_NO_RANDOMIZE`, which this kernel's `personality` refuses - the same
@@ -884,7 +883,7 @@ pub const fn stat_flags(
 /// Which `ru_maxrss` a `struct rusage` reports for a process, in KB.
 ///
 /// There are two books and three readers, measured on Linux 7.2.14
-/// (`build/scratch/maxrss/`): `RUSAGE_SELF` and `RUSAGE_THREAD` read the
+/// (the  probe): `RUSAGE_SELF` and `RUSAGE_THREAD` read the
 /// process's own resident-set peak (`q.c`: they are equal, because the peak
 /// lives on the shared signal struct and a thread has no separate one), while
 /// `RUSAGE_CHILDREN` reads the **largest** peak among the children this
@@ -902,7 +901,7 @@ pub const fn rusage_maxrss(own: u64, reaped_children: u64, children: bool) -> u6
 /// The `RUSAGE_BOTH` peak a `wait` reports: the greater of a group's own
 /// resident high water and the MAX of the children it reaped. A peak is a
 /// record of the past, so this is `max`, never a sum and never the current
-/// resident set (`build/scratch/maxrss/t.c`: `ru_maxrss` stays 7900 after a
+/// resident set (the t.c probe: `ru_maxrss` stays 7900 after a
 /// `munmap` while `/proc`'s `VmHWM` dips).
 pub const fn rusage_both(own: u64, reaped_children: u64) -> u64 {
     if own > reaped_children {
@@ -914,7 +913,7 @@ pub const fn rusage_both(own: u64, reaped_children: u64) -> u64 {
 
 /// Fold one reaped child's `RUSAGE_BOTH` peak into `RUSAGE_CHILDREN`. It is a
 /// MAX: reporting the largest child is Linux's answer, and a later smaller one
-/// must not lower it (`build/scratch/maxrss/u.c`).
+/// must not lower it (the u.c probe).
 pub const fn fold_child_maxrss(current: u64, child: u64) -> u64 {
     if child > current { child } else { current }
 }
@@ -1036,7 +1035,7 @@ mod tests {
         assert_eq!(CLONE_UNTRACED, 0x0080_0000);
         assert_eq!(CLONE_CHILD_SETTID, 0x0100_0000);
         // The three `clone3(2)` bits, measured on Linux 7.2.11 by calling
-        // `clone3` with each alone (`.workbuddy/probe_clone3d.c`).
+        // `clone3` with each alone (`docs/notes/probes/probe_clone3d.c`).
         assert_eq!(CLONE_PIDFD, 0x0000_1000);
         assert_eq!(CLONE_CLEAR_SIGHAND, 0x0001_0000_0000);
         assert_eq!(CLONE_INTO_CGROUP, 0x0002_0000_0000);
@@ -1140,7 +1139,7 @@ mod tests {
         // `CLONE_NEWUSER` has its other kinds checked against the fresh
         // namespace, so they are served to an unprivileged caller; the same kind
         // *alone* is gated on the caller's own `CAP_SYS_ADMIN`.
-        // `.workbuddy/probe-userns10.c` is the observation.
+        // `docs/notes/probes/probe-userns10.c` is the observation.
         for kind in [CLONE_NEWUTS, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET] {
             assert_eq!(
                 clone_namespace_verdict(CLONE_NEWUSER | kind, false),
@@ -1155,7 +1154,7 @@ mod tests {
         }
         // IPC is served too now: `clone(CLONE_NEWIPC)` moves the *child* into a
         // fresh namespace and leaves the parent's alone (measured,
-        // `.workbuddy/probe_clone_ipc.c`, and `t-ns-ipc` pins it), so the word
+        // `docs/notes/probes/probe_clone_ipc.c`, and `t-ns-ipc` pins it), so the word
         // that used to be the unserved witness here is a legal pair.
         assert_eq!(
             clone_namespace_verdict(CLONE_NEWUTS | CLONE_NEWIPC, true),
@@ -1285,7 +1284,7 @@ mod tests {
 
     #[test]
     fn a_childs_death_is_the_cld_pair_linux_reports() {
-        // Measured with `.workbuddy/probe_signalfd_chld.c` on a current host:
+        // Measured with `docs/notes/probes/probe_signalfd_chld.c` on a current host:
         // a child that exits 7 is `CLD_EXITED` with `si_status` 7 through the
         // signalfd, through a handler's `siginfo_t` and through `sigtimedwait`
         // alike, and a child killed by `SIGKILL` is `CLD_KILLED` with
@@ -1303,7 +1302,7 @@ mod tests {
 
     #[test]
     fn a_core_dumping_signal_is_cld_dumped_not_cld_killed() {
-        // The exact set, measured with `.workbuddy/probe_coredump_signals.c` on
+        // The exact set, measured with `docs/notes/probes/probe_coredump_signals.c` on
         // a current host (Linux 7.2.9) - every signal whose default action ends
         // a task, walked one at a time through both `wait4`'s `WCOREDUMP` bit
         // and `waitid`'s `si_code`, RLIMIT_CORE at 0 throughout. The table below
@@ -1341,7 +1340,7 @@ mod tests {
     #[test]
     fn wait_status_is_the_word_stat_and_waitpid_agree_on() {
         // §6.112: field 52 and `waitpid`'s status are one word. Every pair
-        // below is a Linux 7.2.14 reading from `build/scratch/statmore/q.c`.
+        // below is a Linux 7.2.14 reading from the q.c probe.
         assert_eq!(wait_status(42, false), 10752); // exit(42): WEXITSTATUS 42
         assert_eq!(wait_status(-15, false), 15); // SIGTERM: WTERMSIG 15
         assert_eq!(wait_status(-9, false), 9); // SIGKILL
@@ -1361,7 +1360,7 @@ mod tests {
     #[test]
     fn tty_nr_is_the_encoded_dev_and_zero_without_a_terminal() {
         // §6.129: field 7 is Linux's `new_encode_dev`, and every number below
-        // is a Linux 7.2.14 reading from `build/scratch/ttynr/b.c`.
+        // is a Linux 7.2.14 reading from the b.c probe.
         assert_eq!(tty_nr(None), 0); // no controlling terminal
         assert_eq!(tty_nr(Some((136, 1))), 34817); // /dev/pts/1, st_rdev 0x8801
         // The console both machines boot with, `(4, 64)`: major 4, minor 64
@@ -1377,7 +1376,7 @@ mod tests {
     #[test]
     fn stat_flags_reproduces_every_word_the_host_printed() {
         // §6.131: each constant below is a Linux 7.2.14 reading from
-        // `build/scratch/statflags2/flags2.c` and `flags3.c`, ASLR on and off.
+        // the flags2.c probe and `flags3.c`, ASLR on and off.
         // A live, exec'd, single-threaded process: `0x400000` with ASLR,
         // `0x0` without, because the only bit is PF_RANDOMIZE.
         assert_eq!(stat_flags(false, false, false, false, true), 0x40_0000);
@@ -1429,7 +1428,7 @@ mod tests {
 
     #[test]
     fn rusage_maxrss_keeps_three_readers_and_two_books_apart() {
-        // The Linux readings this encodes (`build/scratch/maxrss/q.c`, `u.c`):
+        // The Linux readings this encodes (the q.c probe, `u.c`):
         // a fresh 8 MiB child's own peak is 8204 KB; a later 0-peak child does
         // not lower `RUSAGE_CHILDREN`; a reaper with a 1 MiB own peak and an
         // 8 MiB grandchild is reported 8204 by its parent's `wait4`.
@@ -1536,7 +1535,7 @@ mod tests {
     ///
     /// The absent case is the one that matters. A zero would be a reading a
     /// deadline can satisfy, so a timer whose clock has ended would fire; Linux
-    /// disarms such a timer instead (`build/scratch/thrcpu/disarm.c`: value and
+    /// disarms such a timer instead (the disarm.c probe: value and
     /// interval both 0, `timer_settime` answering `ESRCH`), and the caller needs
     /// `None` to know that is what it is looking at.
     #[test]

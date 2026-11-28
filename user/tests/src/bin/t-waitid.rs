@@ -10,7 +10,7 @@
 //! not define - is refused, with those same six words written as zeros.
 //!
 //! Every one of those is Linux's answer measured on a current host before it was
-//! written down (`.workbuddy/probe_waitid.c`), and this program carries the
+//! written down (`docs/notes/probes/probe_waitid.c`), and this program carries the
 //! claims that tell the shapes apart rather than the ones that agree by
 //! accident. Three of them are worth naming, because each was a divergence this
 //! kernel had until 2026-10-16 (`docs/uapi/` §5.2 carried all three):
@@ -44,7 +44,7 @@
 //! §5.1 item 23): the kernel carries it on `Retired`, because a death outlives
 //! the task's slot, and asks the live identity for a stop or a resume, which are
 //! reported while the child is still in the table. Measured on a current host
-//! before the claims were written (`.workbuddy/probe_waitid.c`): `CLD_EXITED`,
+//! before the claims were written (`docs/notes/probes/probe_waitid.c`): `CLD_EXITED`,
 //! `CLD_TRACED`, `CLD_STOPPED` and `CLD_CONTINUED` all report the child's uid,
 //! while a call that faces no event at all is a cleared record instead.
 //!
@@ -89,7 +89,7 @@
 //! `EFAULT` outranking whatever the wait said. A null record is legal, and a
 //! record whose tail is unmapped is still served when the six words land inside
 //! the mapped part. Measured on a current host first
-//! (`.workbuddy/probe_waitid_record.c`, Linux 7.2.9: scenarios P-Z and AA-AH).
+//! (`docs/notes/probes/probe_waitid_record.c`, Linux 7.2.9: scenarios P-Z and AA-AH).
 //!
 //! # The migration
 //!
@@ -329,7 +329,7 @@ fn main() {
     // `t-pidfd`, so the claim here is the idtype's own doors: a descriptor
     // number that names nothing is `EBADF` (errno 9), and a negative id is
     // `EINVAL` (errno 22) before any lookup. Measured on a current host first
-    // (`.workbuddy/probe_pidfd6.c`). A caller with no children at all asking
+    // (`docs/notes/probes/probe_pidfd6.c`). A caller with no children at all asking
     // for its own group (`P_PGID`, id 0) is `ECHILD` (errno 10), and an idtype
     // outside the four is a request Linux refuses too.
     let mut info = poisoned();
@@ -770,7 +770,7 @@ fn main() {
     // bad pointer: its wrapper copies the `struct rusage` **before** it writes
     // the six-word record, so an unwritable `rusage` is `EFAULT` with the info
     // record still the caller's own - where `wait4` has by then already written
-    // `*status`. Measured, `.workbuddy/probe_wait4_rusage.c` scenarios E, H, I,
+    // `*status`. Measured, `docs/notes/probes/probe_wait4_rusage.c` scenarios E, H, I,
     // K, M and O, Linux 7.2.9. (Only the fill and the no-report half are pinned
     // here; `t-wait4` carries the CPU value and the pointer-refusal claims for
     // the shape both doors share, and the stop/resume records are above.)
@@ -832,7 +832,7 @@ fn main() {
     //
     // Linux documents `si_uid` as "the real user ID of the process" and fills
     // it for every event class - measured on a current host with
-    // `.workbuddy/probe_waitid.c`: `CLD_EXITED`, `CLD_TRACED`, `CLD_STOPPED`
+    // `docs/notes/probes/probe_waitid.c`: `CLD_EXITED`, `CLD_TRACED`, `CLD_STOPPED`
     // and `CLD_CONTINUED` all carry the child's uid, while a call that faces no
     // event at all is a cleared record instead. The three checks above read it
     // off a child that changed nothing, which a record left at zero would also
@@ -931,7 +931,7 @@ fn main() {
     // the way `wait4` does - a "clone" child (born to report nothing or something
     // other than `SIGCHLD`) is `ECHILD` to a call that did not ask for that kind,
     // and for the kinds it *does* ask about the record is written exactly as
-    // before. Measured on a current host first (`.workbuddy/probe_wclone.c`,
+    // before. Measured on a current host first (`docs/notes/probes/probe_wclone.c`,
     // Linux 7.2.9: scenarios A and B are these four claims).
     const WCLONE: i32 = 0x8000_0000u32 as i32;
     const WALL: i32 = 0x4000_0000u32 as i32;
@@ -1015,7 +1015,7 @@ fn main() {
     // report, and writes the six-word record **last** - on every path, refusal
     // included, with the copy's own `EFAULT` outranking whatever the wait said.
     // Measured whole on a current host before these claims were written
-    // (`.workbuddy/probe_waitid_record.c`, Linux 7.2.9, scenarios P-Z, AA-AG),
+    // (`docs/notes/probes/probe_waitid_record.c`, Linux 7.2.9, scenarios P-Z, AA-AG),
     // because a success path cannot see any of it.
 
     /// [`waitid_rusage`] with the record spelled as a raw address, so a claim can

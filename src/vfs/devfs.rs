@@ -73,7 +73,7 @@ pub trait CharDevice: Send + Sync {
     /// Linux asks this of the driver as `f_op->mmap`, and exactly one of the
     /// memory streams has one: `/dev/zero`. What it hands a mapping is fresh
     /// private zero pages - measured on Linux 7.2.14
-    /// (`build/scratch/zeromap/{w,v,mat,n}.c`) a `MAP_SHARED` mapping of it is
+    /// (the w.c/v.c/mat.c/n.c probes) a `MAP_SHARED` mapping of it is
     /// not aliased by a second one, a `MAP_PRIVATE` one is independent, an
     /// offset a thousand pages past any size is accepted, and `smaps` calls
     /// the page `Anonymous`. So this is not "map the device's bytes": there are
@@ -486,7 +486,7 @@ fn window_for(offset: u64, len: u64, end: u64) -> (u64, u64) {
 /// One function for the two directories an `rmdir` can name - `/dev` itself and
 /// a directory under it - because the answers are the same at either level,
 /// and they are Linux's: measured on a host whose `/dev` is a devtmpfs
-/// (`.workbuddy/probe_devfs_doors.c`), a populated directory is `ENOTEMPTY`
+/// (`docs/notes/probes/probe_devfs_doors.c`), a populated directory is `ENOTEMPTY`
 /// (39) whether it is the root's child or a child's, and a device node, a
 /// regular file, and a symlink are all `ENOTDIR` (20), since `rmdir` does not
 /// follow the last name. Emptiness is asked *before* the name is dropped, which
@@ -526,7 +526,7 @@ impl Inode for DevRoot {
     }
 
     /// `utimensat`: kept, on the shape Linux measures for a `/dev` directory,
-    /// a device node's symlink and a socket (`.workbuddy/utimensat_host.c`) -
+    /// a device node's symlink and a socket (`docs/notes/probes/utimensat_host.c`) -
     /// a node that answers `EOPNOTSUPP` here is a node `touch` cannot use.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
         self.clocks.set(atime, mtime);
@@ -634,7 +634,7 @@ impl Inode for DevRoot {
     /// name whose contents are bytes, and a directory's contents are its
     /// children, so this is the door [`Self::rmdir`] exists to be told no.
     /// Measured on a host whose `/dev` *is* a devtmpfs
-    /// (`.workbuddy/probe_devfs_doors.c`): `unlink` of a device node, a regular
+    /// (`docs/notes/probes/probe_devfs_doors.c`): `unlink` of a device node, a regular
     /// file or a symlink is served, and `unlink` of a directory - a mount point
     /// among them - answers `EISDIR` (21).
     fn unlink(&self, name: &str) -> VfsResult<()> {
@@ -660,7 +660,7 @@ impl Inode for DevRoot {
     /// EOPNOTSUPP`, leaving that directory reachable only if the kernel itself
     /// had published it (`docs/uapi/` §5.2). `create` makes one and this takes
     /// it back, and the questions between them are Linux's, measured on a host
-    /// whose `/dev` is a devtmpfs (`.workbuddy/probe_devfs_doors.c`): a name
+    /// whose `/dev` is a devtmpfs (`docs/notes/probes/probe_devfs_doors.c`): a name
     /// that is not a directory is `ENOTDIR` (20) whatever it is instead, one
     /// that still holds something is `ENOTEMPTY` (39), and a name nothing
     /// answers to is `ENOENT` (2). Both questions are asked *before* the name
@@ -704,7 +704,7 @@ impl Inode for DevSymlinkNode {
     }
 
     /// `utimensat`: kept, on the shape Linux measures for a `/dev` directory,
-    /// a device node's symlink and a socket (`.workbuddy/utimensat_host.c`) -
+    /// a device node's symlink and a socket (`docs/notes/probes/utimensat_host.c`) -
     /// a node that answers `EOPNOTSUPP` here is a node `touch` cannot use.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
         self.clocks.set(atime, mtime);
@@ -745,7 +745,7 @@ impl Inode for DevSocketNode {
     }
 
     /// `utimensat`: kept, on the shape Linux measures for a `/dev` directory,
-    /// a device node's symlink and a socket (`.workbuddy/utimensat_host.c`) -
+    /// a device node's symlink and a socket (`docs/notes/probes/utimensat_host.c`) -
     /// a node that answers `EOPNOTSUPP` here is a node `touch` cannot use.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
         self.clocks.set(atime, mtime);
@@ -810,7 +810,7 @@ impl Inode for DevDirNode {
     }
 
     /// `utimensat`: kept, on the shape Linux measures for a `/dev` directory,
-    /// a device node's symlink and a socket (`.workbuddy/utimensat_host.c`) -
+    /// a device node's symlink and a socket (`docs/notes/probes/utimensat_host.c`) -
     /// a node that answers `EOPNOTSUPP` here is a node `touch` cannot use.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
         self.clocks.set(atime, mtime);
@@ -897,7 +897,7 @@ impl Inode for DevDirNode {
     /// Drop the child called `name`, with the same refusal its `create` above
     /// is the other half of: a *directory* is `EISDIR` here, because a name
     /// whose contents are children is removed by [`Self::rmdir`] and by nothing
-    /// else (`docs/uapi/` §5.2; `.workbuddy/probe_devfs_doors.c` measured the
+    /// else (`docs/uapi/` §5.2; `docs/notes/probes/probe_devfs_doors.c` measured the
     /// word on a host).
     fn unlink(&self, name: &str) -> VfsResult<()> {
         critical_section::with(|cs| {
@@ -1432,7 +1432,7 @@ mod tests {
         // (`EOPNOTSUPP` on the wire, once per boot), so the directory was
         // reachable only if the kernel itself had published it - the gap
         // `docs/uapi/` §5.2 carried. The claims below follow the host's table
-        // (`.workbuddy/probe_devfs_doors.c`, a `/dev` that is a devtmpfs):
+        // (`docs/notes/probes/probe_devfs_doors.c`, a `/dev` that is a devtmpfs):
         // both calls answer 0, the second `mkdir` of one name is EEXIST, and
         // the *other* removal door refuses the kind.
         let fs = DevFs::new();

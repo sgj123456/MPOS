@@ -8,7 +8,7 @@
 //! the sleepers moved.
 //!
 //! Every claim here is a measurement taken on Linux 7.2.11 with a
-//! `musl-gcc -static` probe (`build/scratch/futex-req/probe.c`), and the same
+//! `musl-gcc -static` probe (the probe.c probe), and the same
 //! binary runs under `MPOS_ON_HOST=1` against Linux - the reference direction.
 //! The two facts that shape the call:
 //!

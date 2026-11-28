@@ -5,7 +5,7 @@
 //! - and the words after the policy are counts: `anon=`, `dirty=`, `mapped=`,
 //! `mapmax=`, `active=`, one `N<node>=` per node, and the frame size. Every one
 //! of those was measured on a current host before this file existed
-//! (`.workbuddy/probe_numamaps.c`, `probe_numamaps2.c`, Linux 7.2.11, one node),
+//! (`docs/notes/probes/probe_numamaps.c`, `probe_numamaps2.c`, Linux 7.2.11, one node),
 //! and the measurements worth carrying are:
 //!
 //! * **the policy word is `default`** for every mapping here, because

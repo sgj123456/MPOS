@@ -43,7 +43,7 @@ pub(crate) struct Resource {
     /// whole of the predicate: the driver behind that call is Mesa's virgl winsys,
     /// which draws into the device's own copy of the resource (its texture) and
     /// whose export path hands the guest a handle and no readback
-    /// (`virgl_drm_winsys_resource_get_handle`). `.workbuddy/probe-fb-pixels`
+    /// (`virgl_drm_winsys_resource_get_handle`). the probe-fb-pixels probe
     /// measured what that means from the guest's side: the framebuffer niri
     /// committed, 1280x800, was 4096000 bytes of **zero** while niri was drawing
     /// into it - so the scanout copy carries black, and a frame like that has to

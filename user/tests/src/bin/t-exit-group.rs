@@ -36,7 +36,7 @@
 //! code, and the signal is the leader's `clone` byte - and a leader that leaves
 //! first on the thread door is a zombie the parent cannot reap until its group
 //! ends. All four shapes are measured on a current host first
-//! (`.workbuddy/probe_exit_group_thread.c`, five scenarios) and pinned below:
+//! (`docs/notes/probes/probe_exit_group_thread.c`, five scenarios) and pinned below:
 //! a worker's `exit_group(7)` reaped as the leader with 7; the leader's
 //! `WNOHANG` over a zombie leader answering 0 while the worker runs; a
 //! `clone(SIGUSR1)` group invisible to a plain wait and delivering SIGUSR1; and
@@ -444,7 +444,7 @@ fn main() {
     // Linux's `do_group_exit` ends every thread of the group, and the parent
     // hears about the **process** - the leader's pid, the last thread's code,
     // the leader's exit byte - when the group's last thread leaves. Measured
-    // whole on a current host first (`.workbuddy/probe_exit_group_thread.c`,
+    // whole on a current host first (`docs/notes/probes/probe_exit_group_thread.c`,
     // five scenarios); each fixture below is one of its shapes.
 
     // A. a worker's `exit_group(7)` is the process's death, and the worker's

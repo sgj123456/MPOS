@@ -56,7 +56,7 @@
 //! task's group as the terminal's foreground - so a program that read a
 //! terminal it never claimed received the typed signals and read as the
 //! owner through `tcgetpgrp`. It is Linux's answer now
-//! (`.workbuddy/probe_tty_fg.c`, `probe_tty_fg2.c`), and the claim that a
+//! (`docs/notes/probes/probe_tty_fg.c`, `probe_tty_fg2.c`), and the claim that a
 //! parked reader does not move the group is the one that failed before.
 //!
 //! What stays outside this program: Linux also refuses `TIOCSPGRP` from a
@@ -206,7 +206,7 @@ fn fionread(fd: BorrowedFd<'_>) -> (libc::c_long, i32, i32) {
 /// On the host a pty *master*'s write reaches the slave's line discipline
 /// through a flip buffer that is processed asynchronously, so an immediate
 /// query outruns it - measured: `slave=0` right after the write, `3` after
-/// 30 ms (`.workbuddy/probe_ttyasync.c`). The guest is synchronous, so this
+/// 30 ms (`docs/notes/probes/probe_ttyasync.c`). The guest is synchronous, so this
 /// answers at once there and retries only on the host; a caller that wants a
 /// *zero* must prove delivery another way (the echo, below).
 fn fionread_want(fd: BorrowedFd<'_>, want: i32) -> i32 {
@@ -831,7 +831,7 @@ fn notty_leader(master: BorrowedFd<'_>, path: &std::ffi::CStr) -> NottyLeader {
                     // job left on a line being taken away hears the hangup and
                     // a resume - and not their order: measured on a current
                     // host, the pair arrives as `SIGCONT` and then `SIGHUP`,
-                    // both from the one call (`.workbuddy/probe_tty_notty.c`'s
+                    // both from the one call (`docs/notes/probes/probe_tty_notty.c`'s
                     // sixth scenario, where the group was already in front so
                     // no `tcsetpgrp` could have sent the `SIGCONT`). Bounded,
                     // so a kernel that sends neither fails instead of hanging.
@@ -1205,7 +1205,7 @@ fn main() {
     // The foreground group is *session state*, and these are its two halves.
     //
     // First, a pair nobody holds: it has no foreground to report and none to
-    // hand anywhere. Measured on a current host (`.workbuddy/probe_tty_fg.c`,
+    // hand anywhere. Measured on a current host (`docs/notes/probes/probe_tty_fg.c`,
     // Linux 7.2.11), the *slave* answers `ENOTTY` while the *master* answers
     // `0` - Linux asks the controlling-terminal question of the slave end only,
     // because a supervisor that holds nothing but the master has no other way
@@ -1408,7 +1408,7 @@ fn main() {
 
     // FIONREAD on a pty. A pair is one terminal and the request answers the
     // *input* queue of whichever end it is asked of, measured on the host
-    // (`.workbuddy/probe_ttyinq.c`, Linux 7.2.9) - which corrects a claim this
+    // (`docs/notes/probes/probe_ttyinq.c`, Linux 7.2.9) - which corrects a claim this
     // tree carried that a terminal answers `0`. On the **slave** a *completed*
     // canonical line counts and the line still being typed does not, while in
     // raw mode every byte counts; on the **master** it is what the slave has

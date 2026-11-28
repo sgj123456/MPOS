@@ -4,7 +4,7 @@
 //! A pid is a number a process can lose and somebody else can inherit; a pidfd
 //! is the descriptor that names the task itself. This program pins the shape
 //! Linux gives that descriptor, measured on a current host before the kernel's
-//! side was written (`.workbuddy/probe_pidfd{,2,3,5,6,7}.c`,
+//! side was written (the probe_pidfd.c/probe_pidfd2.c/probe_pidfd3.c/probe_pidfd5.c/probe_pidfd6.c/probe_pidfd7.c probes,
 //! `probe_waitid_pidfd_zombie.c`, `probe_pidfd_getfd{,2}.c`, Linux 7.2.11):
 //!
 //! * **the descriptor**: `F_GETFL` is `O_RDWR` (`0x2`), `FD_CLOEXEC` is set

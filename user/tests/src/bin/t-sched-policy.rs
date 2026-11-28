@@ -10,7 +10,7 @@
 //! spelled it wrong", which is why AGENTS.md §3 makes answering `EINVAL` for
 //! something that exists one of the two worst things this kernel can do.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/statpolicy/d.c`, `e.c`, `r.c`, one
+//! Measured on Linux 7.2.14 (the d.c probe, `e.c`, `r.c`, one
 //! `fork` per case so no case inherits the previous one's policy):
 //!
 //! ```text
@@ -58,7 +58,7 @@ const EOPNOTSUPP: i32 = 95;
 /// Runs one case in a forked child and answers the errno it failed with (0 for
 /// success). The policy doors are sticky - a successful `SCHED_BATCH` makes the
 /// rest of the run batch - so every case gets a fresh process, exactly as
-/// Linux's own probe did (`build/scratch/statpolicy/d.c`).
+/// Linux's own probe did (the d.c probe).
 fn in_child<F: FnOnce() -> i32>(f: F) -> i32 {
     let pid = unsafe { libc::fork() };
     if pid < 0 {

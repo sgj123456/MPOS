@@ -71,8 +71,8 @@ the finding because the obvious one lies on this host:
 
     systemd-run --user --scope -q -p MemoryMax=64M -p MemorySwapMax=0 <command>
 
-(The two fixtures are `.workbuddy/probe_oom.c` - a child that touches a growing
-anonymous mapping - and `.workbuddy/probe_oom_tmpfs.c` - the same for a
+(The two fixtures are `probe_oom.c` - a child that touches a growing
+anonymous mapping - and `probe_oom_tmpfs.c` - the same for a
 `/dev/shm` write and a `MAP_SHARED` touch -, both `gcc -O1 -static`.)
 
 A cgroup whose `memory.max` is set but whose swap is not capped is not a memory
@@ -80,10 +80,10 @@ limit at all here: this host carries 4095 MB of swap, and with `MemoryMax=64M`
 alone a child touched 512 MB and survived. With `MemorySwapMax=0` as well, Linux
 7.2.11 answers:
 
-    $ systemd-run --user --scope -q -p MemoryMax=64M -p MemorySwapMax=0 build/scratch/oom/oom
+    $ systemd-run --user --scope -q -p MemoryMax=64M -p MemorySwapMax=0 ./probe_oom
     parent: child killed by signal 9 (Killed)
     parent-after: touched 4 MB
-    $ systemd-run --user --scope -q -p MemoryMax=64M -p MemorySwapMax=0 build/scratch/oom/shm
+    $ systemd-run --user --scope -q -p MemoryMax=64M -p MemorySwapMax=0 ./probe_oom_shm
     writer: 48 MB
     writer: 56 MB
     parent: child killed by 9 (Killed)
@@ -94,7 +94,7 @@ missing here: a **memory** that has run out ends the process that asked
 mapping 4 MB afterwards), while a **mount's size** running out is `ENOSPC` -
 which this kernel's `Usage` budget already answered. The tmpfs probes show the
 memory limit arriving as the killer rather than as a refusal, in the writer and
-in a `MAP_SHARED` touch alike (`build/scratch/oom/map.out`: `mapper: 56 MB`, then
+in a `MAP_SHARED` touch alike (`map.out`: `mapper: 56 MB`, then
 `parent: child killed by 9`), which is why the fault path is where this landed
 rather than the filesystem's write path.
 
@@ -330,7 +330,7 @@ answers normally — caught each in turn.
       the signal delivery's restart question are about the call that runs rather
       than the one that was asked for.
       Linux honours this at that stop, measured on this developer's kernel first
-      (7.2, `.workbuddy/probe-ptrace-nr.c`): a judged `getpid` stopped with
+      (7.2, `probe-ptrace-nr.c`): a judged `getpid` stopped with
       `orig_rax = 39`, rewriting it to 110 made the tracee's call answer its
       parent's pid (16190) rather than its own (16155), and the stop after it
       read the *new* number back out of the same slot (`orig_rax = 110`). One
@@ -351,7 +351,7 @@ answers normally — caught each in turn.
       tracer at the *ordinary* entry stop still redirects it, and the filter
       judges the number the tracer **wrote**, not the one the program asked for.
       Measured on this developer's kernel first (7.2,
-      `.workbuddy/probe-seccomp-order.c`, three modes): a filter on `getpid` with
+      `probe-seccomp-order.c`, three modes): a filter on `getpid` with
       a rewrite to `getppid` ran `getppid` (the answer was a parent's pid); the
       *same* rewrite under a filter on `getppid` was refused `EPERM`; and no
       rewrite under the `getpid` filter was refused `EPERM`. The second mode is
@@ -369,7 +369,7 @@ answers normally — caught each in turn.
         dispatching. What landed here is the *measurement* and the pin, not a
         handler.
         Measured on this developer's Linux first (kernel 7.2,
-        `.workbuddy/probe-ptrace-cancel.c` and `probe-seccomp-cancel.c`), four
+        `docs/notes/probes/probe-ptrace-cancel.c` and `probe-seccomp-cancel.c`), four
         shapes:
 
         | the stop | the write | the answer |
@@ -426,8 +426,7 @@ than a measured one: the row said "secret memory: the pages must be absent from
 the kernel's own direct map" without ever writing down what Linux's call does,
 so a reader could not tell a prerequisite from a guess.
 
-**Measured first, on Linux 7.2.11 as an ordinary user** (`build/scratch/secretmem/
-probe{,2,3}.c`):
+**Measured first, on Linux 7.2.11 as an ordinary user** (`probe.c/probe2.c/probe3.c`):
 
 | call | answer |
 |---|---|
@@ -481,8 +480,8 @@ that answered success would fail them — measured (see the counterfactual below
 
 **Gates and counterfactual.** x86_64 `all 231 user tests passed` (15 not run),
 aarch64 `all 230` (16 not run), `mpos-kunit 34 passed, 0 failed` both, stage 1
-1185 tests (`build/scratch/secretmem-gate1.log`,
-`build/scratch/secretmem-gate-a1.log`). Counterfactual: a temporary dispatch arm
+1185 tests (`secretmem-gate1.log`,
+`secretmem-gate-a1.log`). Counterfactual: a temporary dispatch arm
 `447 => 0` (the stub this repository's rules exist to forbid) — `CF-EXIT=1`,
 `pass=229 fail=2 (231 built)`. `t-enosys` went red on its two claims
 (`FAIL:  memfd_secret answers ENOSYS`, `FAIL:  memfd_secret asked a second time
@@ -490,8 +489,8 @@ still answers ENOSYS`), and `t-secretmem` fell into its *serving* branch because
 `0` return reads as "descriptor 0" (the descriptor is stdin), so its shape claims
 went red (`FAIL:  the flags word is not a union of useful bits: 1 and 2 are
 refused`, `FAIL:  the size is fixed once: the first ftruncate takes, the second is
-EINVAL`). The arm was restored from `build/scratch/mod-secretmem.bak` in the same
-job (`docs/uapi/` item 131; log `build/scratch/secretmem-cf.log`).
+EINVAL`). The arm was restored from `mod-secretmem.bak` in the same
+job (`docs/uapi/` item 131; log `secretmem-cf.log`).
 
 ### R.8 (moved from ROADMAP's status board) — the allocator failure path, still open
 
@@ -506,7 +505,7 @@ the process with Linux's OOM `SIGKILL`. The other half — "the global allocator
 still panics" — is where R.8 stays open, and this note records the measurement
 that decided what to do about it, and the one thing landed (a legible death).
 
-**Measured on Linux 7.2.11 first** (`build/scratch/allocfail/`):
+**Measured on Linux 7.2.11 first** (``):
 
 | Shape | Linux's answer |
 |---|---|
@@ -582,9 +581,9 @@ grows `KernelHeap` needs a frame from the same pool userspace pages come out of,
 so **a program does not have to ask for the allocation — it only has to hold the
 memory**. Nothing in the closed list bounds that.
 
-Three probes say what it is not, each its own boot (`build/imgcmd/disk-flood.img`):
+Three probes say what it is not, each its own boot (`disk-flood.img`):
 
-- **a repeating fault does not eat frames** - `build/scratch/flood/flood2.c` ran a
+- **a repeating fault does not eat frames** - `flood2.c` ran a
   `SIGSEGV` handler that returns without repairing the page for 150 s, under a
   heartbeat: `hb 1..30 alive=yes`, no refusal, no panic. The 1 210 946-fault storm
   in §4af's boot is where the pressure was *noticed*, not where it came from. The
@@ -593,7 +592,7 @@ Three probes say what it is not, each its own boot (`build/imgcmd/disk-flood.img
   silent because the shell was waiting on a foreground child. That is the second
   time in these notes silence was read as death; the heartbeat is the instrument
   that settles it.)
-- **an exited process returns its frames** - `build/scratch/flood/leak.c` forks a
+- **an exited process returns its frames** - `leak.c` forks a
   child that touches 200 MiB, waits for it, touches 200 MiB itself, and repeats:
   twelve rounds, 4.8 GiB through the reaper, not one refusal. So it is not a leak;
   it is **simultaneous** pressure.
@@ -769,8 +768,8 @@ known: a fault that cannot get a frame goes to `sched::out_of_memory` and takes
 Linux's OOM answer (§8.0.1, pinned). This handler cannot know that context, so it
 does the one thing that is always safe.
 
-**The measurement that shows it firing** (`build/imgcmd/squeeze5.sh`, 1 GiB
-machine, `MEM=1024`, probe `build/scratch/allocfail2/squeeze.c`: four children
+**The measurement that shows it firing** (`squeeze5.sh`, 1 GiB
+machine, `MEM=1024`, probe `squeeze.c`: four children
 holding 225 MiB resident each, then 20 000 small mappings, 60 000 descriptors
 with `RLIMIT_NOFILE` raised — the default stops it at 1021 — and eight passes of
 reading `/proc/self/maps` into a growing megabyte buffer):
@@ -846,7 +845,7 @@ the machine if the body really were that big:
    which is two more allocations per line.
 
 The last round's boot says the identity was a coincidence, and this section keeps
-the correction rather than the story. `build/scratch/allocfail2/squeeze.c` makes
+the correction rather than the story. `squeeze.c` makes
 **20 000 `mmap` calls** and then reads `/proc/self/maps`: the read answered **626
 bytes** in every round ("maps round bytes: 626", then 675). Twenty thousand
 single-page `MAP_ANONYMOUS` calls merge, because `VmaTable::merge_at`
@@ -951,7 +950,7 @@ its own piece of work rather than a line.
 - `maps`, `smaps`, `numa_maps` and `smaps_rollup` are wired to it, and the two
   constructors they were using (`task_file`, `memory_text_file`, whose bodies
   were `Option<String>`) are **deleted**; their measured gate rationale (Linux's
-  `ESRCH`/`ENOENT` split for a zombie's `smaps_rollup`, `build/scratch/zombiemm/t.c`)
+  `ESRCH`/`ENOENT` split for a zombie's `smaps_rollup`, `t.c`)
   moved into the fallible twins' docs rather than being lost with them.
 
 **Pins** (host, in `vfs::procfs::tests`):
@@ -1069,7 +1068,7 @@ failure the caller can see, and not in the map.
 Not yet written: the probe itself (`critical_section::with`, a raw
 `alloc::alloc::alloc` of 1024 bytes, kept across the insert, then freed) and its
 pin. The counterfactual is already built: the named-mapping probe
-(`build/scratch/allocfail2/squeeze.c`) stops today's kernel at the door's insert.
+(`squeeze.c`) stops today's kernel at the door's insert.
 
 **The room is taken before the insert (2026-11-20).** `mm::description_room()`
 (`src/mm/heap.rs`) takes 1024 bytes with a raw `alloc::alloc::alloc` and answers
@@ -1084,7 +1083,7 @@ What this does **not** yet cover, and must before the item closes: `brk`,
 `vma_lift_range`'s split-and-reinsert, and `map_frames` (the eager exec/stack
 placement) still insert descriptions after admission, so a program that grows the
 table through those doors reaches the same insert. The measurement that closes it
-is the named-mapping probe already built (`build/scratch/allocfail2/squeeze.c`):
+is the named-mapping probe already built (`squeeze.c`):
 today it stops the kernel at the insert, and the item is done when the same probe
 gets `ENOMEM` from `mmap` and the machine stays up.
 
@@ -1108,7 +1107,7 @@ measured on the kernel *before* the `Arc<str>` name change, so the image carried
 older loader payload: §7.9v's trap ("a booted measurement was taken with a kernel
 the loader does not carry") in its usual shape. The rule this run earns: every
 image built by hand must name the loader
-(`bash build/imgcmd/esp-refresh.sh $IMG <loader>`) and the boot must show the
+(the ESP refresh script: `$IMG` over the loader) and the boot must show the
 kernel-side line that proves which build it is, before any number from it is
 written down. The door's `-ENOMEM` therefore still has no machine-level reading;
 the probe and the image recipe are ready for the next attempt, and the numbers
@@ -1317,7 +1316,7 @@ measured reason, so a refactor has to satisfy all of them:
 - `slot_count` - the high-water mark, which `close_range(2)` needs as a bound;
 - `select_clamp` - `slot_count().next_power_of_two().max(64)`, **never shrinking**,
   because Linux measured it not shrinking as descriptors close
-  (`build/scratch/sel/`);
+  (``);
 - `duplicate` - same numbering, same shared descriptions, same flags, copied whole;
 - `open_files` - open entries only, in number order (`/proc/<pid>/fd`).
 
@@ -1469,7 +1468,7 @@ A guest report ended in `error 6` at `sp - 8` with `sp` on a page boundary, 8.24
 once the stack is gone, does the fault reach the `SA_ONSTACK` handler the program installed
 on a `sigaltstack` buffer?
 
-Measured on Linux 7.2.11 (`build/scratch/overflow/o.c`, `ulimit -s 8192`):
+Measured on Linux 7.2.11 (`o.c`, `ulimit -s 8192`):
 `HANDLER sig=11 code=1 addr=0x7ffda16229ec depth=2021`, exit word 42 — the handler runs on
 the alternate stack, `si_code` 1 (`SEGV_MAPERR`). The same probe in a guest reproduced it
 (`HANDLER sig=11 code=1 addr=0x3f3dcf5c depth=2022`, `OVERFLOW_RC=42`), so the delivery
@@ -1654,7 +1653,7 @@ with one `debugfs -R "rdump /usr/lib …"` (the image's `/lib -> usr/lib` symlin
 resolves, so no per-library chasing) and the host has a musl loader at
 `/lib/ld-musl-x86_64.so.1`. Same binary, same musl, same `RLIMIT_STACK`:
 
-    $ build/scratch/alac/host-run.sh          # headless weston + the guest's alacritty
+    $ ./host-run.sh                           # headless weston + the guest's alacritty
     app running (pid …), sending SIGINT
     exit status 0
 
@@ -1825,10 +1824,10 @@ run-length folded, printed once per crash to `die_of_fatal_signal`) is **kept**
 as a bounded, allocation-free instrument because the next reading needs it;
 every other ad-hoc print from §8.0.12's round is gone. The in-guest tracer is a
 probe, not shipped code, so it lives beside the claim it measured as
-`.workbuddy/gtrace.c` with `.workbuddy/gtrace-guest-alacritty.sh` and
-`.workbuddy/gtrace-host-alacritty.sh` (rebuild: `musl-gcc -static -O1 -o gtrace
-gtrace.c`), and the clock probes as `.workbuddy/clockjump.c` with
-`.workbuddy/alac-steady.sh` and `.workbuddy/alac-delay.sh`. Exercising
+`gtrace.c` with `gtrace-guest-alacritty.sh` and
+`gtrace-host-alacritty.sh` (rebuild: `musl-gcc -static -O1 -o gtrace
+gtrace.c`), and the clock probes as `clockjump.c` with
+`alac-steady.sh` and `alac-delay.sh`. Exercising
 `PTRACE_SYSCALL`/`PTRACE_GET_SYSCALL_INFO` with a real tracer is itself the
 first proof that those calls are served — §8.0.12 could only read the dispatch
 arms. What is pinned today is the two-kernel equivalence §8.0.12 already pinned
@@ -1904,8 +1903,8 @@ narrowed item 333 further, neither a diagnosis.
 
 *The protocol stream.* `WAYLAND_DEBUG=1` on the app's own stderr, the same
 binary and the same `-e /bin/true`, real Linux under a headless weston and the
-guest under its own compositor (`build/imgcmd/alac-wd2.sh`, log
-`build/scratch/alac/wd-host.log` for the host side). A line-for-line diff is
+guest under its own compositor (`alac-wd2.sh`, log
+`wd-host.log` for the host side). A line-for-line diff is
 **not available**: the two compositors advertise different global sets and the
 streams diverge at line 13 - the guest receives 125 `global` events against the
 host's 105, because weston 16 in the image also advertises
@@ -2062,7 +2061,7 @@ machines are the ones the kernel owns: the request is accepted, stops arrive, th
 tracee completes, and the machine is still running to print it.
 
 Instrument lessons this round re-taught, all of them in the tracer
-(`.workbuddy/gtrace.c`): a hex printer that "skips leading zeros" skips **every**
+(`gtrace.c`): a hex printer that "skips leading zeros" skips **every**
 zero nibble, so `0x3f288000` printed as `0x3f2880` — every earlier `sp`/`rip`
 reading was suspect; the ELF base is the mapping whose **file offset is 0**, not
 the `r-xp` mapping (which starts `0x5000` in); and a `0xcc` written at the exec
@@ -2082,7 +2081,7 @@ and `esp-refresh` is what puts it in an image):
       MPOS_KERNEL_ELF=$PWD/target/x86_64-unknown-none/release/mpos \
       cargo build -p mpos-boot --release --target x86_64-unknown-uefi
     cp build/mpos-uefi-x86_64.img <img>
-    bash build/imgcmd/esp-refresh.sh <img> \
+    bash esp-refresh.sh <img> \
       build/uefi-target/x86_64-unknown-uefi/release/mpos-boot.efi
 
 ### 8.0.15 A private mapping of a frame-backed object was a second name for it (2026-11-22, item 335)
@@ -2090,7 +2089,7 @@ and `esp-refresh` is what puts it in an image):
 Item 333's remaining reading was "the app's object graph is silently corrupted
 into a cycle", and the sharpest way a kernel corrupts one is **aliasing**: two
 mappings that should be independent sharing physical memory. The probe written
-for it (`build/scratch/alias/a.c`, `ALIAS` lines) makes four claims, each a form
+for it (`a.c`, `ALIAS` lines) makes four claims, each a form
 of "two things that are not the same must not behave as one":
 
 1. two live 16 MiB anonymous mappings filled `0x11` / `0x22` and read back page
@@ -2157,7 +2156,7 @@ object's own bytes are read by a door no mapping shares. It is in the default
 sweep on both machines.
 
 The counterfactual is measured, not argued: the same test binary on the
-**pre-fix** kernel (`build/imgcmd/disk-privold.img`) printed
+**pre-fix** kernel (`disk-privold.img`) printed
 
     ok:    a private write does not reach the object ...  ->  FAIL: (object 0x66)
     ok:    a shared write does not reach the private copy ->  FAIL: (private 0x77)
@@ -2223,7 +2222,7 @@ than the *write*:
 
 - **x86_64 rewound the tracer's `rip` by one.** The `#BP` door carried a comment
   saying "Linux's tracer rewinds it by one before reporting", and did it. It does
-  not. Measured on Linux 7.3.4 (`build/scratch/pk/pk.c`): a tracer that writes
+  not. Measured on Linux 7.3.4 (`pk.c`): a tracer that writes
   `0xcc` over a live function's first byte and resumes reads `PTRACE_GETREGS`
   `rip = addr + 1` at the stop - the CPU pushes the *following* instruction, and
   the **debugger** subtracts the one because only the debugger knows what it
@@ -2274,7 +2273,7 @@ so every debug-register offset answered `EIO`.
 `docs/ROADMAP.md` item 338 named the gap; this section is the measurement that
 closes the x86_64 half.
 
-**Linux's contract, measured on 7.3.4** (`build/scratch/dr/dr2.c`, and the shape
+**Linux's contract, measured on 7.3.4** (`dr2.c`, and the shape
 in `dr3.c` for the stop): `offsetof(struct user, u_debugreg) = 848`,
 `sizeof(struct user) = 912`. DR0-DR3 are at 848/856/864/872, DR6 at 896, DR7 at
 904. **DR4 and DR5 (880/888) do not exist**: a `POKEUSER` there answers `-1`
@@ -2329,7 +2328,7 @@ exit status (1) proves the store ran once. The refusals are claims too: DR4/DR5
 | after disarm + resume (signal suppressed) | store ran once | - | store ran once |
 
 The pre-fix column is the pin's own counterfactual, measured in the guest on an
-image built from the tree before the change (`build/imgcmd/disk-hwold.img`:
+image built from the tree before the change (`disk-hwold.img`:
 `FAIL: POKEUSER writes DR0 (Err(5))` … `FAILED`, exit 1). AArch64 leaves the
 program out by name - `t-hwbreakpoint` is in that machine's `gaps` group, because
 the machine has no debug-register area to give it.
@@ -2397,9 +2396,9 @@ thirteen `ok:` lines and `PASS`. The pin has since grown to twenty-two claims -
 the two shapes above and the parked-waiter join are three runs' findings, each
 added with its counterfactual instead of being folded into a neighbour.
 
-A note on the environment: the 4 GiB image rebuild removed `build/imgcmd/`, so
+A note on the environment: the 4 GiB image rebuild removed ``, so
 this round's harness copies and probe images were rebuilt from scratch
-(`.workbuddy/img-command-boot-2d.sh`, `.workbuddy/esp-replace.py` for the loader)
+(`img-command-boot-2d.sh`, `esp-replace.py` for the loader)
 rather than reused.
 
 **The second and third defects: a never-connected socket is not readable, and
@@ -2411,7 +2410,7 @@ our zero window. Three readings closed it:
 1. A socket that has **never connected** is in `tcp::State::Closed`, which was in
    `closing`, so it reported `read: true` and `epoll` published `EPOLLIN` for a
    socket nobody could read yet. Linux answers that state
-   `EPOLLOUT|EPOLLHUP` (`0x14`), measured with `build/scratch/ep/ep7.c`:
+   `EPOLLOUT|EPOLLHUP` (`0x14`), measured with `ep7.c`:
    `fresh: epoll n=1 ev=0x14 | poll=1 rev=0x14`, `synsent: ev=0x4`,
    `connected: ev=0x4`. Fixed by separating the two meanings of `Closed` (the
    `connected` bit already recorded which one it is), answering a never-connected
@@ -2531,7 +2530,7 @@ was parked in **`block_until_uninterruptible`** (park-site 4) after **`execve`
 (59)** - blocked on block-device I/O inside `execve`, uninterruptibly, for
 longer than rustup's own patience (the SIGKILL then lands at a trap, which is
 why the kill succeeded at all). A probe that measures that cost without rustup
-(`build/scratch/exechang/e.c`: four concurrent `execv`s of the guest's 21 753 664
+(`e.c`: four concurrent `execv`s of the guest's 21 753 664
 -byte static `rustup` per round, three rounds) shows each round completing but
 taking **15.5 s, 16.6 s and 16.4 s** against sub-second `exec` of the same file
 on the host. So the remaining gap is what `execve` costs on this disk - demand-
@@ -2562,7 +2561,7 @@ still stands from it is the shape of the failure: the proxy child is killed
 because the parent waits with its own timeout, and the item that keeps the
 acceptance red is the **broken resume** the next paragraph measures, not I/O.
 **The `execve` cost measured against size, and against the host (2026-11-23).** A
-probe (`build/scratch/exechang/e.c`) times `execv` of a binary and its own exit,
+probe (`e.c`) times `execv` of a binary and its own exit,
 one child per round, three sizes in one boot: `/bin/true` (busybox, ~1 MB)
 **32 ms / 21 ms**, `/bin/sh` (same busybox) **36 ms / 29 ms**, and the guest's
 21 753 664-byte static `rustup` **11 623 ms / 11 777 ms**. The same `rustup`
@@ -3162,7 +3161,7 @@ narrowed the site to `preempt_at`'s inlined body at `critical_section::with`).
 #### The `rm -rf` pair, measured in the guest (2026-11-24, same day)
 
 The two lines the report carried were re-run as a probe
-(`build/scratch/rmerr/{r,s}.c`) on the image's own copy of that tree, and one of
+(`r.c/s.c`) on the image's own copy of that tree, and one of
 them is now explained - differently from the first reading:
 
 ```
@@ -3194,10 +3193,10 @@ modified the block before the later step failed, a subsequent record can be fram
 from changed bytes, the caller builds a path out of a malformed name, and the
 `stat` of that path is where `EFAULT` comes from. That is a hypothesis with a
 cheap test: after a failed `unlink` in a directory, `readdir` it again and check
-every record's `d_reclen`/name against what was there before (`build/scratch/rmerr`
+every record's `d_reclen`/name against what was there before (`rmerr`
 is the harness). It is not assumed here.
 
-**That hypothesis is now measured and excluded** (`build/scratch/rmerr/d.c`: raw
+**That hypothesis is now measured and excluded** (`d.c`: raw
 `getdents64` before and after the refused `unlink`, hashed byte for byte):
 
 ```
@@ -3251,7 +3250,7 @@ remedy in item 342 (metadata write-back and ordering) rather than in `unlink`,
 `stat` or `rm`.
 
 **The painted window has been run**, and its two numbers are both readings
-(`build/imgcmd/paint.img`: `rust_timer` paints `sp-0x40..sp-0x600` with `0x5a` at
+(`paint.img`: `rust_timer` paints `sp-0x40..sp-0x600` with `0x5a` at
 every entry; the kernel-`#PF` report counts the zeros at the fault and looks for the
 first surviving pattern):
 

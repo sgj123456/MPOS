@@ -56,7 +56,7 @@ Linux numbers the open-file-description twins `36..=38`, straight after
 their owner is the open file description rather than the thread group, so two
 independent `open()`s of one file inside one process contend while a `dup`
 shares. Every clause was measured on the host before the shape was written
-(`.workbuddy/probe_ofd.c`): the independent second `open()` answers
+(`docs/notes/probes/probe_ofd.c`): the independent second `open()` answers
 `EWOULDBLOCK`, the `dup` takes it, a POSIX lock through the second description is
 refused by the OFD holder, and `F_OFD_GETLK` reports `l_pid = -1` - there is no
 process to name, which is exactly why Linux's `locks_translate_pid` returns `-1`
@@ -69,7 +69,7 @@ machines.
 The `F_OFD_*` lock shares the `flock`'s release rule rather than needing one of
 its own: both are the description's, so both go with the **last** descriptor
 (`drop_with_description`, the same call the close path makes for the `flock`) -
-case D of `.workbuddy/probe_ofd.c` is the measurement (an OFD lock survives
+case D of `docs/notes/probes/probe_ofd.c` is the measurement (an OFD lock survives
 `close(dup)` on a real host), and `t-filelock` pins it beside the `flock`'s.
 
 **Gate.** x86_64 `=== SUMMARY pass=173 fail=0 (173 built)` with `mpos-kunit 32
@@ -113,7 +113,7 @@ three set.
 **The access clock landed on 2026-10-27**, closing this section's last named
 "not bumped" gap. It took three facts that a single "update atime on read" would
 have got wrong, and each was measured on a current host first
-(`.workbuddy/probe_atime.c`, Linux 7.2.11; the uid-drop half in a container's
+(`docs/notes/probes/probe_atime.c`, Linux 7.2.11; the uid-drop half in a container's
 root):
 
 * **`relatime` compares `<=`, not `<`, and it asks mtime as well as ctime.** A
@@ -278,7 +278,7 @@ hands back the instance and the type from that one record so `f_blocks` and
 socket, an anonymous inode - keep the inode-identity fallback, which really is
 the root filesystem.
 
-**Measured on a current host first** (`.workbuddy/probe_fstatfs.c`, Linux
+**Measured on a current host first** (`docs/notes/probes/probe_fstatfs.c`, Linux
 7.2.11): `/` and `/etc/hostname` both answer the host's ext4, `/proc` and
 `/proc/self/status` both answer procfs, `/dev/shm` and a file written inside it
 both answer tmpfs, and `fstatfs(fd) == statfs(path)` in every row - Linux asks
@@ -305,7 +305,7 @@ two ext4 mounts look identical under it; `f_fsid` is the per-*instance* answer
 Linux's man page offers for exactly that comparison, and zeroing it made every
 filesystem look like the same filesystem to anything that compared them.
 
-**Measured whole on a current host first** (`.workbuddy/probe_fsid.c`, Linux
+**Measured whole on a current host first** (`docs/notes/probes/probe_fsid.c`, Linux
 7.2.11): `sizeof(struct statfs)` is 120 with `f_fsid` at offset 56, and every
 row is non-zero; `fstatfs(fd)` equals `statfs(path)` in every row. The values
 split two ways, and that split is the whole design constraint: `/proc` answers
@@ -316,7 +316,7 @@ pinned is the structure every row shares.
 
 **The landing** gives the field one source rather than a second identity:
 `abi::encode_fsid` spells `new_encode_dev` (`include/linux/kdev_t.h`, verified
-against a C program before being trusted — `.workbuddy/check_encode.c`), and
+against a C program before being trusted — `check_encode.c`), and
 both doors feed it the device number they *already* report as `st_dev` — the
 descriptor's recorded `File::dev` for `fstatfs`, `mount::dev_of_path` for
 `statfs`. So `f_fsid` and `st_dev` cannot disagree about which filesystem
@@ -359,7 +359,7 @@ Full record: `docs/uapi/` §5.1 item 90.
 plausible face, and the hand-over could not narrow it.
 
 **Measured first** — Linux 7.2.11, probes under `unshare -Urm` with two ids
-mapped (`build/scratch/devpts-probe/probe{,2,3,4}.py`):
+mapped (`probe.py/probe2.py/probe3.py/probe4.py`):
 
 | mount | slave `stat` |
 |---|---|
@@ -547,7 +547,7 @@ does the loop in the kernel where the range can be validated once and the
 teardown can happen under one walk. The call had no dispatch arm, so it fell
 to `_ => ENOSYS` and every caller took the fallback loop.
 
-**Measured first**, on Linux 7.2.11 (`build/scratch/closerange/probe.c`,
+**Measured first**, on Linux 7.2.11 (`probe.c`,
 `probe2.c`; no root needed - unlike `fanotify_init` and `userfaultfd`, this
 call asks no capability):
 
@@ -613,7 +613,7 @@ path (a container runtime copying a root, a service adjusting its own mount)
 had no move.
 
 **Measured on Linux 7.2.11 first**, as uid 0 inside a user+mount namespace
-(`build/scratch/mountapi/probe{2,3,4}.c`; musl's headers carry none of these
+(`probe2.c/probe3.c/probe4.c`; musl's headers carry none of these
 constants, so the probe writes them down):
 
 `open_tree`: `0` and `OPEN_TREE_CLONE` both give an fd whose `fstat` says
@@ -688,7 +688,7 @@ when a signal interrupted its wait (the user's "Ctrl-C 时界面先正常出现"
 kernel's own presentation path had been measured correct; the missing piece was
 that a wake never reached the parked task.
 
-**Measured in the guest first** (`build/scratch/gpu/wakeup.c`, a musl-static
+**Measured in the guest first** (`wakeup.c`, a musl-static
 probe, two threads): one thread writes `1` to an `eventfd` after 300 ms while the
 main thread sits in an `epoll_wait` with no timeout of its own; the wait returned
 at its **3000 ms timeout**, not at the write. The same shape on a pipe answered
@@ -725,7 +725,7 @@ stage 1 `1178 tests, 0 failed`).
 
 **The survey this fix left open, and its measurement**: `timerfd` and
 `signalfd` also keep no `poll_subscribe` list, so the question was whether a
-park on one of them has a door. Measured with `build/scratch/gpu/tickwake.c`
+park on one of them has a door. Measured with `tickwake.c`
 (two cases in one guest probe): a `timerfd` armed for 150 ms and watched by
 `epoll_wait(…, 3000)` answered at **3000 ms** — the timeout, not the
 expiration — while a `signalfd` with a blocked `SIGUSR1` queued 100 ms in
@@ -741,7 +741,7 @@ reason). `epoll_wait` did not: it parked to the caller's deadline alone, so a
 wait whose only watched descriptor was a `timerfd` slept through the expiration
 it was waiting for.
 
-**Measured** (`build/scratch/gpu/tickwake.c`, musl-static, two cases in one
+**Measured** (`tickwake.c`, musl-static, two cases in one
 guest boot): a `timerfd_create(CLOCK_MONOTONIC)` armed for 150 ms and watched by
 `epoll_wait(ep, &ev, 1, 3000)` reported `epoll_wait=1 events=0x1` after
 **3000 ms** on the kernel before this change — the wait ended at its timeout and
@@ -782,7 +782,7 @@ had no way to read this kernel's table - the very table the mount family was
 already reading through paths.
 
 **Measured on Linux 7.2.11 first**, as uid 0 inside a user+mount namespace
-(`build/scratch/mountstat/probe.c`, `probe2.c`; both calls want `CAP_SYS_ADMIN`,
+(`probe.c`, `probe2.c`; both calls want `CAP_SYS_ADMIN`,
 an ordinary user gets `EPERM`):
 
 `listmount`: `LSMT_ROOT` (`u64::MAX`) walks the namespace in tree order, root
@@ -864,8 +864,8 @@ actually keeps in memory: `ramfs`/`tmpfs` are where Linux stores `user.*`
 attributes, so a caller asking a tmpfs for an attribute must be told whether the
 name is set, not that the medium cannot hold one.
 
-**Measured on Linux 7.2.11 first** (`build/scratch/xattr/probe*.c`, copied to
-`.workbuddy/probe_xattr*.c`; uid 1000, a tmpfs file under `/dev/shm`, with an
+**Measured on Linux 7.2.11 first** (`probe*.c`, copied to
+`probe_xattr*.c`; uid 1000, a tmpfs file under `/dev/shm`, with an
 ext4 file beside it for the comparison):
 
 | question | measured answer |
@@ -958,11 +958,11 @@ already builds the object and hangs it on a target in one function
 for was the middle state - a filesystem that exists and is attached nowhere. So
 the item is the same model with the two ends cut apart, not a second model.
 
-**Measured on Linux 7.2.11 first** (`build/scratch/mntapi/p{1,2,3,4,5}.c`, built
+**Measured on Linux 7.2.11 first** (`p1.c/p2.c/p3.c/p4.c/p5.c`, built
 `gcc -O1 -static`, run through `sudo -n unshare -m --propagation private`:
 `fsopen` wants `CAP_SYS_ADMIN`, so an ordinary user's first answer is `EPERM`
 and the reference needs the mount namespace; the probes are archived as
-`.workbuddy/probe_mntapi*.c`):
+`probe_mntapi*.c`):
 
 | call | Linux's answer |
 |---|---|
@@ -1034,16 +1034,16 @@ the trio is served and `fspick` is still `ENOSYS`.
 
 **Gates**: x86_64 `all 234 user tests passed`, `mpos-kunit 34 passed, 0 failed`;
 aarch64 `all 233 user tests passed`, `mpos-kunit 34 passed, 0 failed`
-(`build/scratch/fsmount-gate4.log`, `fsmount-gate-a1.log`). **Counterfactual**, two of them, and the first attempt is worth recording:
+(`fsmount-gate4.log`, `fsmount-gate-a1.log`). **Counterfactual**, two of them, and the first attempt is worth recording:
 disabling `move_mount`'s fresh-attach branch (`fresh.filter(|_| false)`, which
 falls back to the bind path) left the whole sweep **green** - a bind of the new
 filesystem through an empty source name also resolves, so that branch is not
 what the attach claim measures. The two stubs that do discriminate:
 (1) the three dispatch arms put back to `ENOSYS` → `t-mount-api`'s `fsopen`
 claim and `t-fsmount`'s first claims red, and the sweep reports 2 of 234
-(`build/scratch/fsmount-cf2.log`); (2) `refuses_file_io()` skipped in the read
+(`fsmount-cf2.log`); (2) `refuses_file_io()` skipped in the read
 door → exactly one claim red, `read(2) on a mount descriptor is EBADF (is
--21)`, everything else green (`build/scratch/fsmount-cfb.log`) - the fix half
+-21)`, everything else green (`fsmount-cfb.log`) - the fix half
 is pinned as sharply as the feature half.
 
 Files: `src/vfs/fscontext.rs` (new), `src/vfs/mountfd.rs` (`FreshMount`, the
@@ -1061,7 +1061,7 @@ a procfs node answered `0` here where Linux answers `EPERM`. The tempting rule �
 filesystem that keeps no modes refuses `chmod`" — fails its own measurement, because
 sysfs keeps no modes either and answers differently depending on who asks.
 
-**Measured first** (Linux 7.2.11, `build/scratch/attrrefuse/p1.c`, once as uid 1000
+**Measured first** (Linux 7.2.11, `p1.c`, once as uid 1000
 and once as root; every door in the `chmod` family, then `chown` and `utimensat`):
 
 | target | uid 1000 | root |
@@ -1098,9 +1098,9 @@ refusal fails this program rather than passing it. All green on a current host f
 (`MPOS_ON_HOST=1` against Linux 7.2.11), then on both machines.
 
 **Gates**: x86_64 `all 236 user tests passed` / `mpos-kunit 34 passed, 0 failed`
-(verdict `pass=236 fail=0`, `X-EXIT=0`, `build/scratch/attr-gate2.log`); aarch64 `all 235 user tests passed` / `mpos-kunit 34 passed` (`A-EXIT=0`, total 31.71 s, `build/scratch/attr-gate-a4.log`; the first two aarch64 attempts failed on stage 1 alone - the documented host-suite load flake, 706 tests green standalone - and one more on the documented console-RX kunit flake, `arch.console_receive` + `ipc.tty`; the re-run quoted above).
+(verdict `pass=236 fail=0`, `X-EXIT=0`, `attr-gate2.log`); aarch64 `all 235 user tests passed` / `mpos-kunit 34 passed` (`A-EXIT=0`, total 31.71 s, `attr-gate-a4.log`; the first two aarch64 attempts failed on stage 1 alone - the documented host-suite load flake, 706 tests green standalone - and one more on the documented console-RX kunit flake, `arch.console_receive` + `ipc.tty`; the re-run quoted above).
 
-**Counterfactual**: the funnel's answer disabled (`if false && inode.refuses_mode_change()`) -> `t-proc-modes` alone red, `pass=235 fail=1` of 236, with exactly the four `EPERM` claims red - `chmod on /proc/self/status is EPERM … (got 0)`, `chmod on /proc/sys/vm/max_map_count is EPERM … (got 0)`, `fchmod on a proc file's descriptor is EPERM (got 0)`, `the AT_EMPTY_PATH spelling is EPERM too (got 0)` - while the two word claims and the tmpfs control stayed green, which is the point of claiming the control (`build/scratch/attr-cf.log`).
+**Counterfactual**: the funnel's answer disabled (`if false && inode.refuses_mode_change()`) -> `t-proc-modes` alone red, `pass=235 fail=1` of 236, with exactly the four `EPERM` claims red - `chmod on /proc/self/status is EPERM … (got 0)`, `chmod on /proc/sys/vm/max_map_count is EPERM … (got 0)`, `fchmod on a proc file's descriptor is EPERM (got 0)`, `the AT_EMPTY_PATH spelling is EPERM too (got 0)` - while the two word claims and the tmpfs control stayed green, which is the point of claiming the control (`attr-cf.log`).
 
 **What stayed named here** (closed by §3.19, item 140): `chown` and `utimensat` on a
 procfs node answered `0` at this point; the two doors' refusals are the node's answer
@@ -1113,7 +1113,7 @@ matrix included `chmod("/tmp", 0640)`. It did what it was told: the development 
 `/tmp` lost its sticky bit and its `1777` for the length of a turn, and every command
 the harness spawned failed in its own temporary directory before it could start. An
 instrument that changes the machine it runs on is aimed at a path it created under
-`build/scratch/`, never at a directory the machine shares with everything else.
+``, never at a directory the machine shares with everything else.
 
 ### 3.18 A memory filesystem's room is a number in its option string — **DONE** (2026-10-30)
 
@@ -1181,9 +1181,9 @@ on a host run without privilege.
 holds root plus three, `ENOSPC` on the fourth, `unlink` frees one, a hard link is
 *not* charged — another name for the same inode).
 
-**Gates**: x86_64 `all 237 user tests passed` / `mpos-kunit 34 passed, 0 failed` (verdict `pass=237 fail=0`, `X-EXIT=0`, `build/scratch/tmpfs-gate4.log`); aarch64 `all 236 user tests passed` / `mpos-kunit 34 passed` (`A-EXIT=0`, `build/scratch/tmpfs-gate-a1.log`).
+**Gates**: x86_64 `all 237 user tests passed` / `mpos-kunit 34 passed, 0 failed` (verdict `pass=237 fail=0`, `X-EXIT=0`, `tmpfs-gate4.log`); aarch64 `all 236 user tests passed` / `mpos-kunit 34 passed` (`A-EXIT=0`, `tmpfs-gate-a1.log`).
 
-**Counterfactual**: the tmpfs arm back to `RamFs::new()` (the option string ignored, as it was before this item) -> `t-tmpfs-limits` alone red, `1 of 237`, with exactly its five discriminating claims red - `a size=64k mount takes exactly its 64 KiB and then answers ENOSPC`, `an nr_inodes=8 mount holds its root plus seven names, then ENOSPC`, and the three `mount refuses … with EINVAL` claims (an ignored option is accepted by definition) - while the control claims stayed green (`build/scratch/tmpfs-cf.log`).
+**Counterfactual**: the tmpfs arm back to `RamFs::new()` (the option string ignored, as it was before this item) -> `t-tmpfs-limits` alone red, `1 of 237`, with exactly its five discriminating claims red - `a size=64k mount takes exactly its 64 KiB and then answers ENOSPC`, `an nr_inodes=8 mount holds its root plus seven names, then ENOSPC`, and the three `mount refuses … with EINVAL` claims (an ignored option is accepted by definition) - while the control claims stayed green (`tmpfs-cf.log`).
 
 **What the item does not claim.** The default *byte* ceiling is still a quarter of
 memory rather than Linux's half, for the reason `Usage`'s doc gives (no swap, and the
@@ -1200,7 +1200,7 @@ and `utimensat(2)` answered `0` everywhere, because this tree keeps no owner and
 timestamps to write. Linux has three different answers there, and which one a node
 gives is a property of the node rather than of the caller.
 
-**Measured on Linux 7.2.11 first** (`build/scratch/attr2/p1.c` for `chown`, `p2.c` for
+**Measured on Linux 7.2.11 first** (`p1.c` for `chown`, `p2.c` for
 the three `utimensat` shapes; run twice, as uid 1000 and as root; `status` = `EPERM`,
 `denied` = `EACCES`):
 
@@ -1252,7 +1252,7 @@ proc file's accepted `chown`, and six claims from a child that dropped to uid 65
 (its `EACCES`/`EPERM` split on the sysctl, its device-node pair). The whole program was
 run as root against real Linux first and answered every claim `ok:`.
 
-**Gates**: x86_64 `pass=237 fail=0` / `mpos-kunit 34 passed` (`build/scratch/attr2-gate2.log`, `X-EXIT=0`); aarch64 `all 236 user tests passed` / kunit 34 (`verdict pass=236 fail=0`, `A-EXIT=0`, `build/scratch/attr2-gate-a1.log`).
+**Gates**: x86_64 `pass=237 fail=0` / `mpos-kunit 34 passed` (`attr2-gate2.log`, `X-EXIT=0`); aarch64 `all 236 user tests passed` / kunit 34 (`verdict pass=236 fail=0`, `A-EXIT=0`, `attr2-gate-a1.log`).
 
 **Counterfactuals**, both run on x86_64:
 
@@ -1260,11 +1260,11 @@ run as root against real Linux first and answered every claim `ok:`.
   exactly three claims red (`chown on a /proc/sys file is EPERM even for root (got 0)`,
   `the pid directory refuses the three timestamps shapes with EPERM (got 0/0/0)`,
   `and it refuses chown with EPERM for root too (got 0)`), the drops staying green
-  (`build/scratch/attr2-cfa.log`);
+  (`attr2-cfa.log`);
 * `may_touch` back to the mode-less "not policed" answer - exactly two claims red, the
   child's "now" and null shapes on the `0444` sysctl (`bits 3a`), while its explicit-pair
   and `chown` claims stayed green because those are the ownership arm's
-  (`build/scratch/attr2-cfb.log`).
+  (`attr2-cfb.log`).
 
 **What stays named.** Per-process ownership: Linux's `/proc/<pid>` nodes are owned by
 the process they describe, so a non-root caller's `chown(self)`/`utimensat` on
@@ -1283,7 +1283,7 @@ attribute is kernel heap (a `String` name and a `Vec` value per attribute), so a
 caller who set attributes in a loop grew the kernel heap with no mount budget in
 the way — a `size=64k` tmpfs could hold a gigabyte of `user.*` values.
 
-**Measured on Linux 7.2.11 first** (`build/scratch/xcharge/p.c`, uid 0, a tmpfs
+**Measured on Linux 7.2.11 first** (`p.c`, uid 0, a tmpfs
 mounted `size=1M`): forty 64 KiB attributes (**2 621 440 bytes**) all answered
 `0` on the same file, and one 64 KiB *data* write on that file still fit. So a
 tmpfs's `size=` is a page-cache budget: attributes are the filesystem's metadata
@@ -1333,7 +1333,7 @@ mount's.
 creating names in a loop could grow the heap past any `size=` — the same
 worst-case shape as the attributes, one door over.
 
-**Measured on Linux 7.2.11 first** (`build/scratch/namecharge/p.c`, root, a tmpfs
+**Measured on Linux 7.2.11 first** (`p.c`, root, a tmpfs
 mounted `size=65536`): ten thousand empty files with ten-byte names — about
 100 kB of name bytes on a mount whose number is 64 kB — were all created, and
 the mount still worked. A tmpfs's `size=` is page cache; names are dentries and
@@ -1373,7 +1373,7 @@ The pid tree reported root's ownership for every node it made, which is what a
 `stat /proc/<pid>` of any program's directory answered. Linux does not: the
 nodes describing a process belong to that process.
 
-**Measured first** (Linux 7.2.11, `build/scratch/attr2/powner.c`, `powner2.c`
+**Measured first** (Linux 7.2.11, `powner.c`, `powner2.c`
 and `powner3.c`, as uid 1000 and as root). A plain process (uid 1000, dumpable
 1) hands its ids to everything; a child that changed its ids (`setuid(65534)`,
 which clears the dumpable flag) keeps them **only on the names**:
@@ -1441,7 +1441,7 @@ directory that mirrors a process") and pins the measured table.
 The ownership rule above stops at names; this section is what came after it,
 and it found two shapes missing rather than two rules wrong.
 
-**Measured first** (`build/scratch/fdns/p2.c`, Linux 7.2.11, run as uid 1000
+**Measured first** (`p2.c`, Linux 7.2.11, run as uid 1000
 and as root; `lstat` and `stat` asked separately). A plain process owns
 everything in its own entry — `/proc/<pid>` `0555`, `fd` `0500`, `fd/0` link
 `0500`, `ns` `0511`, `ns/net` `0777`, `exe` `0777`, `status` `0444`, all
@@ -1464,7 +1464,7 @@ The second finding is a following question rather than an ownership one:
 link door is [`Inode::as_fd`], whose answer is a descriptor **number** — only
 meaningful in the caller's own table, so it refuses another process's link.
 Linux follows that link to the very file the process holds
-(`build/scratch/fdns/p2.c`: `stat` reports the pipe's `S_IFIFO`, `lstat` the
+(`p2.c`: `stat` reports the pipe's `S_IFIFO`, `lstat` the
 link). The fix adds the second payload door, [`Inode::as_fd_inode`] — the link
 answers with the **inode** for a foreign descriptor (from
 `sched::descriptor_inode_of`, the sibling of the `descriptor_access` that
@@ -1499,7 +1499,7 @@ a directory answered `0` and left the rendering to the stat door, and
 reached a write descriptor on a `0444` attribute while a root `chmod` answered
 `0` and stored nothing.
 
-**Measured first** (Linux 7.2.11, `build/scratch/sysfsattr/p.c`, `p2.c`, `p3.c`,
+**Measured first** (Linux 7.2.11, `p.c`, `p2.c`, `p3.c`,
 as uid 1000 *and* root): `/sys` is `0555`, a directory under it `0755`, a
 read-only attribute `0444` and a writable one `0644`. Root's
 `chmod 0700 /sys/kernel` answers `0` and `stat` then reports `0700` - the word is
@@ -1551,7 +1551,7 @@ user's. That is not a contradiction in Linux's file mode; it is a second rule on
 top of it, and the mode is not the one that decides. Measured first, because the
 answer looks like a permission verdict and is not one.
 
-**Linux 7.2.11** (`build/scratch/ptraceacc/p.c`, a reader at uid 1000 over a
+**Linux 7.2.11** (`p.c`, a reader at uid 1000 over a
 plain root child and over a child that dropped to uid 65 534; and the same
 probe run as root):
 
@@ -1616,8 +1616,8 @@ word, which this tree already policed, not by the ptrace rule — same errno, a
 different door.
 
 **Gates.** x86_64 `verdict pass=241 fail=0`, `mpos-kunit 35 passed`
-(`build/scratch/access-gate1.log`, `X-EXIT=0`); aarch64 `verdict pass=240
-fail=0`, `mpos-kunit 35 passed` (`build/scratch/access-gate-a3.log`,
+(`access-gate1.log`, `X-EXIT=0`); aarch64 `verdict pass=240
+fail=0`, `mpos-kunit 35 passed` (`access-gate-a3.log`,
 `A-EXIT=0`) — after two runs whose lane 1 hit the documented EL0 flake onset
 (`EXCEPTION: synchronous ESR_EL1 0x96000047` at `FAR_EL1
 0xffffffff802ff000`, before any user program, with the lane then hanging at the
@@ -1641,7 +1641,7 @@ everyone equally, root's permission override passes it, and Linux still says
 `EACCES`. The rule is Linux's `do_dentry_open`: a write-mode open asks whether
 the node **has** a write method, and kernfs's read-only attributes do not.
 
-**Measured first** (`build/scratch/wopen/q.c`, Linux 7.2.11, uid 1000 and root):
+**Measured first** (`q.c`, Linux 7.2.11, uid 1000 and root):
 
 | node | word | `O_WRONLY` as uid 1000 | `O_WRONLY` as root |
 |---|---|---|---|
@@ -1681,9 +1681,9 @@ descriptor, so the claim is about the method and not the mode. Reference run
 against real Linux as root (`sudo -n`): all four `ok:`, `PASS`.
 
 **Gates**: x86_64 `verdict pass=241 fail=0`, `mpos-kunit 35 passed`
-(`build/scratch/wopen-gate1.log`, `X-EXIT=0`); aarch64
+(`wopen-gate1.log`, `X-EXIT=0`); aarch64
 `verdict pass=240 fail=0`, `mpos-kunit 35 passed`
-(`build/scratch/wopen-gate-a1.log`, `A-EXIT=0`).
+(`wopen-gate-a1.log`, `A-EXIT=0`).
 
 **Counterfactual**: the refusal's condition made permanently false (the
 pre-item behaviour) -> `1 of 241`, `t-proc-modes` alone, red on exactly
@@ -1769,8 +1769,8 @@ AGENTS.md §5 had carried this as an **observed flake, not a diagnosis**: `cargo
 `t-cgroupfs`'s `mkdir grp: Os { code: 17, kind: AlreadyExists }` (`=== FAIL t-cgroupfs exit=134`), twice,
 both times re-running green. The isolated shape was fine — `t-cgroupfs` alone on a fresh boot passed three
 times over — which is exactly the reading that kept it a flake. What settled it was running the program
-**twice in one boot** (`build/scratch/cg-boot.sh` boots the same OVMF/QEMU wiring as
-`.workbuddy/one-test-boot.sh` with an `/init` that runs `/bin/t-cgroupfs` twice, `build/scratch/cg-init.sh`):
+**twice in one boot** (`cg-boot.sh` boots the same OVMF/QEMU wiring as
+`one-test-boot.sh` with an `/init` that runs `/bin/t-cgroupfs` twice, `cg-init.sh`):
 
 ```
 === first exit=0
@@ -1834,7 +1834,7 @@ place them next to each other, and then `t-cgroupfs` died of `mkdir grp: Os { co
 AlreadyExists }` with its first six claims green — a shape that reads like a stale dentry in the kernel
 and was recorded as one in `AGENTS.md` §5 for two days.
 
-**Measured, in the order that fails.** `build/scratch/ns-then-cg-init.sh` boots once and runs
+**Measured, in the order that fails.** `ns-then-cg-init.sh` boots once and runs
 `/bin/t-ns-cgroup` then `/bin/t-cgroupfs`, which is what a lane does when the two land together:
 
 ```
@@ -1948,7 +1948,7 @@ reused because it was nearer.
 
 **Counterfactuals, both directions, both measured.** With the fix, the saved crashing corpus runs
 clean 6/6 (and 3/3 from a cold `CARGO_TARGET_DIR`, with the binary's mtime confirmed newer than the
-source it came from). Without it — the file restored byte-identically from `build/scratch/` — 2/2
+source it came from). Without it — the file restored byte-identically from `` — 2/2
 runs exit 77 with `ext2 block 1869902697 is past`. The pin
 `an_indirect_block_past_the_volume_reads_as_a_hole` (src/vfs/ext4/mod.rs, `mod tests`) seeds inode 11
 with `i_block[12] = 5000` on a 128-block image and asserts a 1 KiB read at offset 12 KiB answers 1024
@@ -1974,7 +1974,7 @@ host suite is 793 passed / 0 failed.
 /proc/sys/fs/inotify/max_user_watches` and carried on; the path did not exist. Linux answers three
 files there, and programs read them before deciding how many watches they may afford.
 
-**Measured on the host first** (`build/scratch/inoctl/r.c`, Linux 7.2.14):
+**Measured on the host first** (`r.c`, Linux 7.2.14):
 
 | probe | answer |
 |---|---|
@@ -2010,9 +2010,9 @@ refused before any parse); on the machine `abc`/`-1` are `EINVAL` with the value
 ceiling can be lowered to 2 so that exactly two watches are taken and the third is `ENOSPC`, the
 queue ceiling moves to 32 and back, and `max_user_instances = 1` makes the next `inotify_init1`
 `EMFILE` - each ceiling restored at the end. Host `MPOS_ON_HOST=1`: 6/6 PASS. Guest:
-14/14 PASS (`build/probe/oneshot/serial.log`).
+14/14 PASS (`serial.log`).
 
-**Counterfactual** (`build/scratch/oneshot-inolimits-cf.log`): with the accessors answered from the
+**Counterfactual** (`oneshot-inolimits-cf.log`): with the accessors answered from the
 constants and the setters made no-ops - i.e. stubs - exactly four red: `root can lower the watch
 ceiling`, `the lowered ceiling bites: two watches taken, the third is ENOSPC`, `the lowered instance
 ceiling bites: the second descriptor is EMFILE`, and `the queue ceiling can be moved and put back`.
@@ -2027,7 +2027,7 @@ built; `t-inotify-limits` 0 ms on x86_64 and 203 ms on aarch64. The sweep before
 two watches taken, the third is ENOSPC" - because the cap is whole-system and that lane's earlier
 programs already held watches, so the *first* add was the refused one. The claim now says "at most
 two taken, then `ENOSPC`", which holds either way and still separates a ceiling that bites from a
-stub (`build/scratch/oneshot-inolimits-cf.log`'s four reds are unchanged).
+stub (`oneshot-inolimits-cf.log`'s four reds are unchanged).
 
 **What this does not do.** `max_queued_events`' cap is enforced per descriptor, which is Linux's own
 shape; nothing else under `/proc/sys/fs/inotify` exists in Linux either. The per-user watch
@@ -2442,7 +2442,7 @@ the scatter.
 **Control measurements (the same night).** Two boots were run from a rebuilt
 *pristine* p2 (`build/clean.img` = the image's own root partition, shadow's
 inode 379 at block 311982, the same 392 MiB free), through the same
-`build/bench/bench2.sh`, each ending in a hard `quit` with no final `sync`.
+`bench2.sh`, each ending in a hard `quit` with no final `sync`.
 The **write-through** kernel (the reverted tree rebuilt, with the §3.36 getdents
 fix) came through with `/etc/shadow` intact, inode 379 byte-identical to the
 pristine image (ctime 16:51, extent `(0):311982`), `debugfs -R "testb 311982"`
@@ -2477,7 +2477,7 @@ rolled-back count is that shape. Pin:
 (without the guard the run takes a victim way for the flushing block and the
 test's `places()[1] == NO_WAY` fails). The corridor that produced the original
 damage - the durability probe with `sync`, a hard `quit`, a reboot,
-`build/bench/bench2.sh` and `build/bench/race.sh` (a writer loop, a reader loop
+`bench2.sh` and `race.sh` (a writer loop, a reader loop
 over the same file and a `tar cf | tar xf` pipeline), then a hard `quit` - now
 comes through with `/etc/shadow` valid, inode 379 byte-identical to the pristine
 image (ctime 16:51, `(0):311982`), block 311982 *marked in use* and its first
@@ -2506,7 +2506,7 @@ rolled-back count is that shape. Pin:
 (without the guard the run takes a victim way for the flushing block and the
 test's `places()[1] == NO_WAY` fails). The corridor that produced the original
 damage - the durability probe with `sync`, a hard `quit`, a reboot,
-`build/bench/bench2.sh` and `build/bench/race.sh` (a writer loop, a reader loop
+`bench2.sh` and `race.sh` (a writer loop, a reader loop
 over the same file and a `tar cf | tar xf` pipeline), then a hard `quit` - now
 comes through with `/etc/shadow` valid, inode 379 byte-identical to the pristine
 image (ctime 16:51, `(0):311982`), block 311982 *marked in use* and its first
@@ -2529,7 +2529,7 @@ block still allocated - it said after the pressure.
 
 The write-back cache made the write benchmark 2.6-5x faster, but the *concurrent*
 workload it exists for - a writer rewriting a tree while a reader walks it back,
-which is `rustup`'s unpack-then-read shape - stayed slow: `build/bench/race2.sh`
+which is `rustup`'s unpack-then-read shape - stayed slow: `race2.sh`
 (60 rounds of a 64-block rewrite, two reads of it, and a `tar cf | tar xf` of 40
 files) did not finish within a ten-minute window on either build, while the
 write-only benchmark takes 18-20 s.
@@ -2699,7 +2699,7 @@ answered `File /var/lib/seedrng/seed.credit has 1 multiply-claimed block(s),
 shared with /root/.rustup/tmp/…/cargo/bin/cargo` → `UNEXPECTED INCONSISTENCY;
 RUN fsck MANUALLY` → `rc: Aborting!` and the runlevel never finished. A copy of
 the image was kept (`build/tmp/image-before-fsck.img`) and `e2fsck -fy` on the
-root partition repaired **21** things (`build/probe/fsck-before.out`): the one
+root partition repaired **21** things (`fsck-before.out`): the one
 duplicate claim was cloned, one `i_blocks` count, ~17 narrower extent trees and
 the group/inode counters. That is the §3.38 family showing on a live image, and
 it is why the first probes ran against a machine that never reached its
@@ -2721,7 +2721,7 @@ table prints every five seconds. The script is the probe's own mouth: the first
 attempt ran without the `exec` line and its `MPOS-PROBE` markers never reached
 the wire, which left the heartbeat as the only voice.
 
-**The freeze, twice, in the same shape** (`build/probe/serial-stall1.log`,
+**The freeze, twice, in the same shape** (`serial-stall1.log`,
 `serial-stall2.log`/`-stall3.log`): within one to three minutes of `rustup
 default stable` the log **stops dead** while QEMU stays at 99.7 % of a core. The
 last table before the silence reads
@@ -2804,7 +2804,7 @@ width is the door's argument, and the pin is a test of the door.
   the heartbeat table never missing a beat and every counter balanced -
   `blk submits=962838 retires=962838`, `claim registrations=41243
   handed-back=41243`, `fill=470741/470741(out=0)`, `run=8411/8411(out=0)`
-  (`build/probe/serial-fixed-25min.log`) - where the two pre-fix boots stopped at
+  (`serial-fixed-25min.log`) - where the two pre-fix boots stopped at
   65 777 and ≈41 000 transfers.
 
 **What the fixed run then showed is a different stall, and it is not the freeze.**
@@ -2832,9 +2832,9 @@ the next reading". It has now been read four times, and the honest answer is the
 opposite of the one the first reading expected - **the guest is not the slow
 part**.
 
-**Probe 2** (`build/probe/serial-probe2.start`, the §3.41 recipe plus
+**Probe 2** (`serial-probe2.start`, the §3.41 recipe plus
 `RUSTUP_LOG=debug`): a `wget` of one component, then `rustup default stable`.
-Measured (`build/probe/serial-probe2.log`, 266 heartbeats, never missing a beat):
+Measured (`serial-probe2.log`, 266 heartbeats, never missing a beat):
 the transfer took `real 4m 29.97s` for 110 MB ≈ **0.41 MB/s**; 23 091 h2 `Data`
 frames and 430 `WindowUpdate`s (~27.5 MB drained) over eighteen minutes; and every
 counter the freeze investigation built is **balanced** - `submits=971148
@@ -2847,7 +2847,7 @@ retires=971148`, `claim registrations=30521 handed-back=30521`,
 look 15× worse (110 MB in **11m 58s** ≈ 0.15 MB/s through a pipe, against
 **47.89 s** ≈ 2.3 MB/s to `/dev/null`). That reading suggested a pipe/copy cost in
 this kernel. The control that settled it is the same two shapes **in the reverse
-order** on the same image, minutes later (`build/probe/serial.log`, `MPOS-ORD`):
+order** on the same image, minutes later (`serial.log`, `MPOS-ORD`):
 
 | run | shape | 110 MB in | MB/s |
 |---|---|---|---|
@@ -3129,7 +3129,7 @@ was **one number for both directions**, so the write side's edge and the read
 side's edge were the same number, and a node that moved it for one side
 fabricated an edge on the other.
 
-**The measurements.** Linux 7.3.6-arch1-1, `build/scratch/etfd/`, one program per
+**The measurements.** Linux 7.3.6-arch1-1, ``, one program per
 question, each reporting the `epoll_wait` return count for a named event mask:
 
 | program | shape | Linux's answer |
@@ -3231,7 +3231,7 @@ syscall 61 parks=211` (waiting for its child) becomes `syscall 271 parks=212`
 prints `STILLBACK-2`. Under the old rule that same shell stayed in `wait4` for
 ever, which is the report this whole thread of work started from.
 
-### §3.44a A terminal's arrival rule, measured (`build/scratch/pty/`, item 358)
+### §3.44a A terminal's arrival rule, measured (``, item 358)
 
 §3.44 left `pty` and `tty` answering `None`, because no measurement said what a
 terminal's arrival was. It has now been asked, on Linux 7.3.6-arch1-1, with a
@@ -3419,7 +3419,7 @@ second in the guest, and the program was not frozen - `Ctrl+C` interrupted it at
 once. Two probes ruled out the wire and the concurrency before this one was
 written: `two.c` moved 200 MiB per connection at 27 MB/s and `many.c` moved
 1.2 GB over six connections at 66 MB/s, both through `poll(2)`, both with zero
-stalls, both against a **host-local** server (`build/probe/serve.py` on
+stalls, both against a **host-local** server (`serve.py` on
 `10.0.2.2:8000`, chosen because the mirror moved 0.15 -> 10.8 MB/s between runs
 and a rate that falls could not then be attributed to the guest).
 
@@ -3479,7 +3479,7 @@ missed one is harmless, because the caller retries a write it knows it wants.
 `EPOLLIN`'s is fatal: the caller never learns data is there. `can_send()` stays a
 sample.
 
-**Machine counterfactual, decisive.** The same probe (`build/probe/et.c`, six
+**Machine counterfactual, decisive.** The same probe (`et.c`, six
 connections, three threads, `EPOLLET`, keep-alive), before and after:
 
 | | before | after |
@@ -3628,7 +3628,7 @@ others. That refusal used to fall out of the static's own reference happening to
 keep the `Arc` count above one, which is a rule enforced by accident.
 
 **Machine counterfactual, decisive.** The same installed image, the same program
-(`build/probe/share/t-exit-files`, statically linked against musl), two kernels
+(`t-exit-files`, statically linked against musl), two kernels
 differing only in this gate:
 
 | | unfixed | fixed |
@@ -3667,7 +3667,7 @@ That is a shape Linux does not have, and the reason is the orphan list. When a
 file's last name goes, `ext4_unlink` does not free the inode if `i_count > 0`: it
 puts the inode on the superblock's orphan list, `ext4_orphan_add`, and
 `ext4_free_inode` waits for the last open description to close. Measured on this
-host, real ext4 (`build/scratch/orphan2/p.c`): a victim `ino=4855984`, opened,
+host, real ext4 (`p.c`): a victim `ino=4855984`, opened,
 then `unlink`ed, was **not** handed out through 5000 subsequent `create`s, and the
 descriptor still read its 4 bytes and wrote 10 more with `errno=0`.
 
@@ -3752,7 +3752,7 @@ record nothing could reach still claimed it too, and a check walks the **inode
 table**, not the reachable tree.
 
 Linux's `ext4_free_inode` writes the record, measured here on real ext4
-(`build/scratch/freeino`, `debugfs stat` plus a raw 128-byte read via `dd` before
+(`freeino`, `debugfs stat` plus a raw 128-byte read via `dd` before
 and after `unlink`, inode 4855994): `i_size` 5000 -> 0, `i_links_count` 1 -> 0,
 `i_blocks` 10 -> 0, the extent tree zeroed (`eh_entries` -> 0), `i_dtime` stamped
 with the release; mode (`0x81a4`), uid/gid, flags and `atime`/`mtime` **kept**.

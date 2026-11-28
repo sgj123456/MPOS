@@ -1,6 +1,6 @@
 //! Who may **read** another process's `/proc/<pid>` tree.
 //!
-//! Measured on a current host first (`build/scratch/ptraceacc/p.c`, Linux
+//! Measured on a current host first (the p.c probe, Linux
 //! 7.2.11): the tree answers access by two different rules, and the split is
 //! visible the moment a caller is neither the process nor root.
 //!

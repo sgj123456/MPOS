@@ -2,7 +2,7 @@
 //! machine.
 //!
 //! Every claim here is one measured on a current host first (Linux 7.2.11,
-//! `.workbuddy/probe_mqueue{,2}.c`; the evidence and the decisions are
+//! `docs/notes/probes/probe_mqueue.c, docs/notes/probes/probe_mqueue2.c`; the evidence and the decisions are
 //! `docs/notes/` §6.12) and then pinned against this kernel, which had no
 //! message queues at all before the change this program ships with:
 //!
@@ -137,7 +137,7 @@ fn main() {
     // --- the name rules: three questions, three answers -------------------
     //
     // The wrapper and the syscall want different spellings, and the difference
-    // is measured (`.workbuddy/probe_mqueue_names.c`, raw syscalls): both libcs
+    // is measured (`docs/notes/probes/probe_mqueue_names.c`, raw syscalls): both libcs
     // strip the leading `/` and reject a name that has none, so the *kernel*
     // takes a bare name in which **any** slash is a path - `EACCES` - and the
     // empty name is `ENOENT`. These claims stand on what a program on this image

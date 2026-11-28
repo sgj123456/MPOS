@@ -684,7 +684,7 @@ fn main() {
     // orderly `FIN`, and a listener's `close` resets the connections still
     // sitting in its accept queue. This stack can send both, so the peer sees
     // Linux's answer rather than the orderly substitute it used to get.
-    // Measured on this host's kernel first (`.workbuddy/probe-linger.c`): the
+    // Measured on this host's kernel first (`docs/notes/probes/probe-linger.c`): the
     // peer of such a close reads `ECONNRESET` and its next write is `EPIPE`,
     // where an ordinary close is `0` (end-of-stream) and the write succeeds;
     // and a read on a socket that never carried a connection is `ENOTCONN`,
@@ -795,7 +795,7 @@ fn main() {
     // A TCP socket answers the bytes ready in its receive queue - the whole
     // readable stream, not the first write - and a **listener** refuses with
     // `EINVAL`, because it carries no connection of its own. Both measured on
-    // this host's kernel first (`.workbuddy/probe_netinq.c`, Linux 7.2.9).
+    // this host's kernel first (`docs/notes/probes/probe_netinq.c`, Linux 7.2.9).
     let (server, client, conn) = connected_pair();
     r.check(
         "FIONREAD on a fresh connection reports 0",

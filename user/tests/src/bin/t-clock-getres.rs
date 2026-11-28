@@ -8,7 +8,7 @@
 //! be - and that is the half a kernel can get quietly wrong, because a caller
 //! reads it to decide how coarse its own loop must be.
 //!
-//! Measured on the host (`build/scratch/batch/g.c`, `k.c`): the clocks that
+//! Measured on the host (the g.c probe, `k.c`): the clocks that
 //! read the free-running counter resolve to `1 ns` (`REALTIME`, `MONOTONIC`,
 //! the two cputime clocks, `MONOTONIC_RAW`, `BOOTTIME`, `TAI` and the two
 //! alarm clocks), and the two *coarse* clocks resolve to the tick (`1 ms`

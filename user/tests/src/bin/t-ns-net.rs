@@ -44,7 +44,7 @@
 //! The last section asks **whose** capability a packet socket is: `AF_PACKET`'s
 //! `CAP_NET_RAW` is asked of the *network namespace's* owner, not of the
 //! caller's own standing - measured on a current host
-//! (`.workbuddy/probe_ns_owner.c`), where a caller holding the whole set inside
+//! (`docs/notes/probes/probe_ns_owner.c`), where a caller holding the whole set inside
 //! a bare user namespace is still `EPERM` in the machine's network namespace
 //! and served in one it made itself. That is the same walk `setns` asks about
 //! the namespace being joined, and `t-ns-setns` pins that half.
@@ -64,7 +64,7 @@
 //!
 //! A host run makes no claim: `unshare(CLONE_NEWNET)` needs `CAP_SYS_ADMIN`,
 //! which this container's own capabilities do not hold (measured:
-//! `.workbuddy/probe_netns.c` gets `EPERM`, and `unshare --net` fails the same
+//! the probe_netns.c probe gets `EPERM`, and `unshare --net` fails the same
 //! way). That measurement is about *that* call and not about the host, though,
 //! and the difference cost this rung a false "cannot be measured here" for two
 //! steps: `unshare -Urn` (a user namespace first) creates the network namespace
@@ -358,7 +358,7 @@ fn abstract_addr(name: &[u8]) -> rustix::net::SocketAddrUnix {
 /// The machine's wire can be moved into a namespace, and comes back.
 ///
 /// Linux's shape, measured on the host before any of this was written
-/// (`.workbuddy/probe-netns-move.sh` and `.workbuddy/probe-netns-errno2.py`,
+/// (`docs/notes/probes/probe-netns-move.sh` and `docs/notes/probes/probe-netns-errno2.py`,
 /// transcript in `docs/notes/` §6.3): the device keeps its name, its MTU, its
 /// hardware address and its interface index, and it arrives **down** and **with
 /// nothing configured on it** - an address belongs to the namespace that holds
@@ -833,7 +833,7 @@ fn main() {
             // `ip link set X netns N` is served now - the round trip below walks
             // a whole one - but two shapes of it are refusals, and both are
             // Linux's own answers, measured on the host with
-            // `.workbuddy/probe-netns-errno2.py`:
+            // `docs/notes/probes/probe-netns-errno2.py`:
             //
             //   * `lo` is netns-local: `EINVAL` (-22) whatever it is aimed at;
             //   * a pid that names no task is `ESRCH` (-3), which is what
@@ -1085,7 +1085,7 @@ fn main() {
     //
     // The unix family's two kinds of name are not namespaced the same way, and
     // neither is namespaced by the *task*: measured on the host with the three
-    // probes beside this rung's plan (`.workbuddy/probe_unix_netns{,2,3}.c`,
+    // probes beside this rung's plan (the probe_unix_netns.c/probe_unix_netns2.c/probe_unix_netns3.c probes,
     // transcript in `docs/notes/` §6.3). An abstract name is the namespace's of
     // the socket that holds it - a name planted in one is `ECONNREFUSED` from a
     // socket in another, the same name binds again there, and a socket carried
@@ -1253,7 +1253,7 @@ fn main() {
     // caller privileged over the **network namespace it is standing in**" -
     // Linux's `ns_capable(sock_net(sk)->user_ns, CAP_NET_RAW)` for both.
     // Measured on a current host, one probe per door in the same three
-    // positions (`.workbuddy/probe_ns_owner.c`, `.workbuddy/probe_rawip_ns.c`,
+    // positions (`docs/notes/probes/probe_ns_owner.c`, `docs/notes/probes/probe_rawip_ns.c`,
     // Linux 7.2.9): a caller inside a bare user namespace - holding the whole
     // set *in that namespace* - is still `EPERM` for both, because the network
     // namespace it is in is the machine's, and served for both the moment it has

@@ -7,8 +7,7 @@
 //! and no mapping of them can be made executable. That property is the syscall;
 //! the descriptor is bookkeeping around it.
 //!
-//! Measured on Linux 7.2.11 first, as an ordinary user (`build/scratch/secretmem/
-//! probe{,2,3}.c`): `memfd_secret(0)` returns a descriptor, `memfd_secret(1)` and
+//! Measured on Linux 7.2.11 first, as an ordinary user (the probe.c/probe2.c/probe3.c probes): `memfd_secret(0)` returns a descriptor, `memfd_secret(1)` and
 //! `(2)` are `EINVAL`; the descriptor is an `O_RDWR` file with mode `0600` whose
 //! `/proc/self/fd` link reads `/secretmem (deleted)`, and it does **not** carry
 //! `FD_CLOEXEC` - a caller sets that itself. `ftruncate` fixes the size once

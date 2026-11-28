@@ -7,7 +7,7 @@
 //! into ignored and handled), `ShdPnd` (the group's pending set), and
 //! `voluntary_ctxt_switches`/`nonvoluntary_ctxt_switches`.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/status/s.c`, `t.c`, `u.c`, musl
+//! Measured on Linux 7.2.14 (the s.c probe, `t.c`, `u.c`, musl
 //! static):
 //!
 //! ```text

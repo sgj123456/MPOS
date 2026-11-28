@@ -10,7 +10,7 @@
 //! answers the next generation's number, so the stale one is `EINVAL` rather
 //! than a silent window onto a stranger's segment.
 //!
-//! Measured on a current host (Linux 7.2.11, `.workbuddy/probe_shm_ids.c`): the
+//! Measured on a current host (Linux 7.2.11, `docs/notes/probes/probe_shm_ids.c`): the
 //! first segment of a fresh boot is `0` with `seq` 0; after that slot has been
 //! removed and made again the number is `32768` and the `shm_perm.seq` field
 //! reads 1, the next two slots following as `32769`, `32770` - so the generation

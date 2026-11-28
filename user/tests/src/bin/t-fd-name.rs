@@ -9,7 +9,7 @@
 //! directory descriptor is walked into.
 //!
 //! Pinned here, all of it measured on a current host through `syscall(2)`
-//! (`.workbuddy/probe_fdlink.c`, Linux 7.2.9 — through the raw call because
+//! (`docs/notes/probes/probe_fdlink.c`, Linux 7.2.9 — through the raw call because
 //! glibc's `stat` reaches for `statx` and its `open` rewrites, either of which
 //! would measure the libc rather than the kernel):
 //!
@@ -243,7 +243,7 @@ fn main() {
             // `stat` above cannot see: Linux gives a descriptor's second name
             // the direction its descriptor was opened in, as two bits (this
             // fixture is `O_RDWR`, so both), and 64 bytes whatever the target's
-            // text is. Both measured (`.workbuddy/probe_proclink_mode.c`).
+            // text is. Both measured (`docs/notes/probes/probe_proclink_mode.c`).
             r.check(
                 "and its own mode is the direction the descriptor was opened in",
                 st.st_mode & 0o7777 == 0o700,
@@ -540,7 +540,7 @@ fn main() {
     // Linux's `getcwd` walks the dentry chain, so a `chdir` through a symlink
     // reads back the target's canonical path, and a `..` taken afterwards climbs
     // from the *target's* parent - not the link's. Measured whole on the host
-    // (`.workbuddy/probe_getcwd.c`, Linux 7.2.9) before any of it was made. The
+    // (`docs/notes/probes/probe_getcwd.c`, Linux 7.2.9) before any of it was made. The
     // shapes below are the two that separate the models: a symlink at the end of
     // the argument, and one that crosses to a *different* parent (where a cwd
     // that kept the argument lands a later `..` in the wrong directory).

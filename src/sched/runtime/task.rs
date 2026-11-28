@@ -26,7 +26,7 @@ use super::child_signal::{queue_signal, table_has_deliverable, take_fatal_signal
 /// forks a *watchdog* child that sleeps until the budget expires and then kills
 /// the program's group - so it outlives the program, by design, whenever the
 /// program finishes early. Measured on the first machine with 12 wrappers and a
-/// 5 s budget (`build/scratch/watchdog-init.sh`): every wrapper returned 0, and
+/// 5 s budget (the watchdog-init.sh probe): every wrapper returned 0, and
 /// a `busybox timeout` child sat as its own session leader, reparented to init,
 /// for the whole budget - still there 3 s after the program ended and gone 8 s
 /// after a 5 s deadline. With the shipped 120 s budgets that is one held slot
@@ -396,7 +396,7 @@ pub struct Identity {
     /// The filesystem user id: who a **file operation** acts as. Usually equal
     /// to [`Identity::euid`] - `setresuid`/`setuid`/`setreuid` reset it to the
     /// new effective id unconditionally, measured on a current host
-    /// (`.workbuddy/probe_fsuid.c`, Linux 7.2.11: `setresuid(0,0,0)` with an
+    /// (the probe_fsuid.c probe, Linux 7.2.11: `setresuid(0,0,0)` with an
     /// unchanged euid still moved a `65534` fsuid back to `0`) - and moved on
     /// its own only by `setfsuid(2)`, which is the one door a program uses to
     /// look at a file as somebody else without changing its privileges.
@@ -663,7 +663,7 @@ pub enum SpawnError {
     /// The task table is full. Linux answers its own task limit the same way -
     /// `EAGAIN`, measured on a current host: a process forked 196 children
     /// before it was refused with errno 11, and after reaping them a fork
-    /// answered again (`.build/scratch/forklimit/p.c`), because the limit is a
+    /// answered again (the forklimit probe), because the limit is a
     /// live count rather than a permanent exhaustion.
     NoSlot,
     /// The machine has no frame left to place a page of the image in.
@@ -695,7 +695,7 @@ pub(crate) struct Retired {
     /// a `wait` must answer the number **the reader's** namespace gives - a
     /// parent one level out and a parent at the root read two different
     /// numbers for the same child. Measured on a current host inside a fresh
-    /// pid namespace (`.workbuddy/probe_pid_numbers.c`): `fork` answers `2`,
+    /// pid namespace (`docs/notes/probes/probe_pid_numbers.c`): `fork` answers `2`,
     /// `wait4(-1)` reports `2`, and a `CLONE_NEWPID` child reads `1` to itself
     /// while its parent's `wait` reports the parent's number.
     pub(crate) numbers: alloc::vec::Vec<(u64, u32)>,
@@ -732,7 +732,7 @@ pub(crate) struct Retired {
     /// not a fact about the exit code alone: it is the signal's default action
     /// **and** the dying process's own `dumpable` flag, and the flag is gone by
     /// the time a `wait` reads the record (the task is). See
-    /// `crate::abi::exit_chld`, and `.workbuddy/probe_wcore_dumpable.c` beside
+    /// `crate::abi::exit_chld`, and `docs/notes/probes/probe_wcore_dumpable.c` beside
     /// it for the second half.
     pub(crate) dumped: bool,
     /// The CPU the dying group had used by the time it died, in internal clock
@@ -741,7 +741,7 @@ pub(crate) struct Retired {
     ///
     /// That sum is what Linux's `getrusage(p, RUSAGE_BOTH, ...)` reports for a
     /// child, which is what a `wait4`/`waitid` caller's `struct rusage` carries
-    /// (measured, `.workbuddy/probe_wait4_rusage.c` scenario D, Linux 7.2.9: a
+    /// (measured, `docs/notes/probes/probe_wait4_rusage.c` scenario D, Linux 7.2.9: a
     /// grandchild's 200 ms lands in the reaping child's `ru_utime`, not only in
     /// the grandchild's own). Carried on the record for `uid`'s reason: the
     /// slot is free by the time a `wait` reads it, and the group's counters go
@@ -763,14 +763,14 @@ pub(crate) struct Retired {
     /// `struct rusage` carries. Read off the `mm` at the death for `utime`'s
     /// reason: the slot is free by the time a `wait` reads the record, and the
     /// high-water book lives on the group's `Mm` which goes with the slot.
-    /// Measured on Linux 7.2.14 (`build/scratch/maxrss/r.c`): a child with a
+    /// Measured on Linux 7.2.14 (the r.c probe): a child with a
     /// ~2060 KB own peak that reaped an 8 MiB grandchild is reported `8204`.
     pub(crate) maxrss: u64,
     /// The dying group's minor faults, its own **plus** its reaped children's -
     /// what a `wait4`/`waitid` caller's `struct rusage` carries in `ru_minflt`.
     /// Off the `mm` at the death for `utime`'s reason: the counters go with the
     /// slot, and the wait reads the record afterwards
-    /// (`build/scratch/statflags/l.c`: a child reporting `minflt=99` moved the
+    /// (the l.c probe: a child reporting `minflt=99` moved the
     /// parent's `cminflt` by 99 and `RUSAGE_CHILDREN.ru_minflt` read the same).
     pub(crate) minflt: u64,
     /// The tracer this task died under, if any. A traced task's death is the
@@ -816,7 +816,7 @@ pub(crate) struct Retired {
 /// every death this machine can owe at once, and a record dropped before that
 /// point is a death nobody can collect: `wait` for it answers `ECHILD` for ever,
 /// and a caller already parked on it sleeps for ever. Measured before the cap
-/// was raised (`.build/scratch/retired/t-retired.c`, 40 children exited while
+/// was raised (the retired probe: 40 children exited while
 /// the parent slept, then one `waitpid` each): this kernel heard `32 of 40
 /// deaths`, Linux `40 of 40`, and the eight it had forgotten were exactly the
 /// ones evicted (`docs/notes/` §6.81).
@@ -990,7 +990,7 @@ pub struct PosixTimer {
     ///
     /// It is not the number `timer_getoverrun` answers, which is
     /// [`last_overrun`](Self::last_overrun): Linux keeps two counters and this
-    /// struct needs both. Measured on 7.3.4 (`build/scratch/sfdhost/last.c`):
+    /// struct needs both. Measured on 7.3.4 (the last.c probe):
     /// a 20 ms timer left unread for 400 ms delivered a record carrying
     /// `si_overrun` 19 while `timer_getoverrun` answered **0** at every one of
     /// four asks taken along the way, and answered 19 only *after* the record
@@ -1000,7 +1000,7 @@ pub struct PosixTimer {
     /// `it_overrun_last`: the count the last **delivered** record carried,
     /// which is what `timer_getoverrun` answers. Zero while a record is still
     /// pending and zero again after an arm or a disarm, because Linux resets
-    /// it there (`build/scratch/sfdhost/{life2,rearm,first}.c`).
+    /// it there (the life2.c/rearm.c/first.c probes).
     ///
     /// The split matters more than it looks: a caller that armed a timer and
     /// asks `timer_getoverrun` before reading its first record must be told
@@ -1020,7 +1020,7 @@ pub struct PosixTimer {
     /// hands these out from a per-process counter that only ever moves
     /// forward, so a deleted timer's number is never given to the next one
     /// (measured: ids 0..4, delete 1, next create answers **5**;
-    /// `build/scratch/ptimers/t.c`). That is why this is not the slot index:
+    /// the t.c probe). That is why this is not the slot index:
     /// reusing the lowest free slot would hand a caller a number it has
     /// already deleted, and the handle in its hand would start naming a
     /// different timer.
@@ -1068,7 +1068,7 @@ pub enum TimerNotify {
 /// not time in the tick sense are the CPU-time ones. `CLOCK_PROCESS_CPUTIME_ID`
 /// counts the CPU the machine charged to the timer's own thread group: a timer
 /// armed on it counts down while the process runs and stands still while it
-/// sleeps. Measured on the host (`build/scratch/timerclock/fire.c`, 7.2.14) - a
+/// sleeps. Measured on the host (the fire.c probe, 7.2.14) - a
 /// 30 ms CPU-time timer had fired **0** times after 200 ms of `usleep` and once
 /// after a CPU burn, and its `timer_gettime` remaining did not move across the
 /// sleep at all. That is the whole distinction this enum carries: a wall timer's
@@ -1089,7 +1089,7 @@ pub enum TimerClock {
     /// `CLOCK_THREAD_CPUTIME_ID` - and it is the **creating** thread's, not the
     /// reader's, because the timer outlives its creator.
     ///
-    /// Measured on Linux 7.3.4 (`build/scratch/thrcpu/t4.c`): a creator thread
+    /// Measured on Linux 7.3.4 (the t4.c probe): a creator thread
     /// that burned ~60 ms of CPU with a 30 ms repeating timer produced **1**
     /// expiry, the process's own `RUSAGE_SELF` was irrelevant to it, and - the
     /// decisive reading - 300 ms of *main-thread* CPU after `pthread_join`
@@ -1209,7 +1209,7 @@ pub(crate) struct Task {
     /// and `times()` are the process's and a group's CPU is the sum of its
     /// threads'. Linux keeps both numbers, and they part company the moment a
     /// process has a second thread: measured on Linux 7.2.14
-    /// (`build/scratch/batch/b.c`), a spinner thread moved `RUSAGE_SELF`'s
+    /// (the b.c probe), a spinner thread moved `RUSAGE_SELF`'s
     /// `ru_utime` 0.033 s -> 0.046 s while `RUSAGE_THREAD` inside the joined,
     /// idle main thread stayed at 0.031 s.
     ///
@@ -1230,7 +1230,7 @@ pub(crate) struct Task {
     /// `prev->state` test, and it is what the two names mean to every reader:
     /// `nvcsw` counts the times a program said "not now", `nivcsw` the times
     /// the machine said "not you". Measured on Linux 7.2.14
-    /// (`build/scratch/rusage/switch.c`, musl static): 200 `nanosleep(1ms)`
+    /// (the switch.c probe, musl static): 200 `nanosleep(1ms)`
     /// moved `ru_nvcsw` by exactly +200 and `ru_nivcsw` by +0, while 200
     /// `sched_yield` moved them +0/+1 - the yield returns to the same task, so
     /// it is one switch, and it is the *involuntary* column because the task
@@ -1238,7 +1238,7 @@ pub(crate) struct Task {
     ///
     /// A group's totals are `mm`'s (`Mm::switches_all`), for the same reason
     /// its CPU is: `RUSAGE_SELF` is the process's and a group's switches are
-    /// its threads'. Measured (`build/scratch/rusage/threadsw.c`): a worker
+    /// its threads'. Measured (the threadsw.c probe): a worker
     /// that slept a hundred times moved the main thread's `RUSAGE_SELF` pair
     /// 0/0 -> 101/1 while its own `RUSAGE_THREAD` read 100/0.
     ///
@@ -1253,7 +1253,7 @@ pub(crate) struct Task {
     /// field 10, the thread half of [`super::child_mm::Mm::minflt`].
     ///
     /// Kept on the task for `nvcsw`'s reason and with the same measured split:
-    /// on Linux 7.2.14 (`build/scratch/statflags/r.c`) one worker faulting 400
+    /// on Linux 7.2.14 (the r.c probe) one worker faulting 400
     /// pages left the leader's `/proc/<pid>/stat` reading the group's 400 above
     /// its own zero, while that worker's `task/<tid>` spelling read 403 - its
     /// own. A group's figure is `Mm::minflt`; this is the per-thread one, and
@@ -1266,7 +1266,7 @@ pub(crate) struct Task {
     /// `rchar`/`wchar` are the **bytes returned to (or taken from) the caller**,
     /// and `syscr`/`syscw` are the **calls**, counted once per system call
     /// whatever the vector's length. Measured on a current host (Linux 7.2.14,
-    /// `build/scratch/pidio/charge3.c`, a child performing one call per round
+    /// the charge3.c probe, a child performing one call per round
     /// while its parent reads `/proc/<pid>/io` around it):
     ///
     /// ```text
@@ -1303,7 +1303,7 @@ pub(crate) struct Task {
     /// nothing else knows it: a child forked late in a boot starts late, and
     /// `ps` computes a process's age as `now - btime - starttime/USER_HZ`, so a
     /// kernel that prints `0` there tells every reader its processes are as old
-    /// as the machine. Measured on a current host (`build/scratch/starttime/p.c`,
+    /// as the machine. Measured on a current host (the p.c probe,
     /// Linux 7.2.14): two children created a second apart read field 22 `6343185`
     /// and `6343194`, i.e. one `USER_HZ` tick per centisecond of difference, and
     /// the unit is `sysconf(_SC_CLK_TCK)` = 100 - not this kernel's `TICK_HZ`
@@ -1408,7 +1408,7 @@ pub(crate) struct Task {
     /// thread's `chdir` moved only that thread, where Linux's moves its whole
     /// process. Measured on a current host (7.2.9): a thread that `chdir`s to
     /// `/tmp` takes the creating thread's own `getcwd` with it, and only
-    /// `unshare(CLONE_FS)` splits the two (`.workbuddy/probe_unshare_flags.c`).
+    /// `unshare(CLONE_FS)` splits the two (`docs/notes/probes/probe_unshare_flags.c`).
     /// `crate::sched::fs` holds the object and the rule; this field is whose it
     /// is. The mount namespace is *not* in here - Linux keeps `fs_struct` and
     /// `nsproxy` apart, and so does the `fs_ns` slot below.
@@ -1436,7 +1436,7 @@ pub(crate) struct Task {
     /// ([`ChildKind`]). Kept as the byte the caller passed rather than as a
     /// boolean because the byte is also what Linux *delivers* on the death
     /// (measured: `clone(SIGTERM)` puts a `SIGTERM` with `si_code` 2 and the
-    /// child's pid in the parent's queue, `.workbuddy/probe_wclone.c` C2) - that
+    /// child's pid in the parent's queue, `docs/notes/probes/probe_wclone.c` C2) - that
     /// half is still named in `docs/uapi/` §5.2, and this field is its first
     /// half.
     ///
@@ -1535,7 +1535,7 @@ pub(crate) struct Task {
     /// seccomp filter without `CAP_SYS_ADMIN`.
     ///
     /// Per thread, **inherited** by `fork`/`clone`, preserved by `exec`, and
-    /// **one-way**: measured on a current host (`.workbuddy/probe_nnp.c`), the
+    /// **one-way**: measured on a current host (`docs/notes/probes/probe_nnp.c`), the
     /// setter takes exactly `(1, 0, 0, 0)` - `2`, a non-zero later argument and
     /// a clearing `0` are all `EINVAL` - and the getter refuses a call whose
     /// unused arguments are not zero (a C caller that wrote `prctl(39)` and let
@@ -1548,7 +1548,7 @@ pub(crate) struct Task {
     /// Per **process**, not per thread: `prctl` writes the group leader's slot
     /// and reads it back from there, which is Linux's `signal_struct` field in
     /// this kernel's vocabulary. Measured on a current host
-    /// (`.workbuddy/probe_subreaper.c`): the value is a boolean (7 is stored as
+    /// (`docs/notes/probes/probe_subreaper.c`): the value is a boolean (7 is stored as
     /// 1), it is **not inherited by `fork`**, it survives `exec`, and the
     /// behaviour it buys is that a grandchild whose own parent dies is reaped by
     /// the marked ancestor instead of by init.
@@ -1556,7 +1556,7 @@ pub(crate) struct Task {
     /// `PR_SET_PDEATHSIG`: the signal the kernel sends to this task when its
     /// parent dies, or 0 for none.
     ///
-    /// Measured on a current host (`.workbuddy/probe_pdeathsig.c`): the value
+    /// Measured on a current host (`docs/notes/probes/probe_pdeathsig.c`): the value
     /// survives `execve` (a process may inherit one from the chain that started
     /// it - this sandbox's shell carries `SIGKILL`), is **cleared for the child
     /// of a `fork`**, accepts any value `0..=_NSIG` (`SIGKILL` and `SIGSTOP`
@@ -1588,7 +1588,7 @@ pub(crate) struct Task {
     /// the namespace it was already in, and only the children it makes
     /// afterwards wake up in the new one. The measured shape is that a caller's
     /// own `CLOCK_MONOTONIC` never moves, whatever it sets the offsets to
-    /// (§6.3, and `.workbuddy/probe-timens*.c`).
+    /// (§6.3, and the probe-timens*.c probe).
     pub(crate) time_ns: Arc<crate::timens::TimeNs>,
     /// The time namespace this task's **children** are created in - Linux's
     /// `nsproxy->time_ns_for_children`.
@@ -1674,7 +1674,7 @@ pub(crate) struct Task {
     /// against, so the word has no effect here (a named sub-gap) - but a program
     /// that set it and read it back must see what it set. Inherited across
     /// `fork` and kept across `exec`, as Linux keeps it: measured on Linux 7.3.4
-    /// (`build/scratch/opathmmap/iop3.c`), a child reads its parent's word after
+    /// (the iop3.c probe), a child reads its parent's word after
     /// a `fork`.
     ///
     /// `0` is the default and means `IOPRIO_CLASS_NONE`: a task nobody has
@@ -1797,7 +1797,7 @@ pub(crate) struct Tracing {
     /// or `PTRACE_TRACEME`.
     ///
     /// The difference is not bookkeeping: Linux refuses `PTRACE_INTERRUPT` on a
-    /// tracee that was merely attached (`EIO`, measured - `build/scratch/seize2/p.c`)
+    /// tracee that was merely attached (`EIO`, measured - the p.c probe)
     /// and reports that pair's stop as `PTRACE_EVENT_STOP` rather than a bare
     /// `SIGTRAP`. A tracee born to a seized parent inherits the flag with the
     /// options, because that is how Linux attaches the child.
@@ -1854,7 +1854,7 @@ pub(crate) struct Tracing {
     /// A legacy exec trap is owed **after** this `execve`'s exit stop.
     ///
     /// With `PTRACE_O_TRACEEXEC` clear, Linux's measured order is entry, exit,
-    /// then a plain `SIGTRAP` (`build/scratch/ptrace-exec/probe_legacy.c`), so
+    /// then a plain `SIGTRAP` (the probe_legacy.c probe), so
     /// the trap cannot be taken where the exec happens - the exit stop has to
     /// go first. The exec path records the debt here and
     /// [`super::trace::legacy_exec_trap`] takes it when the syscall-exit
@@ -1973,7 +1973,7 @@ pub struct Stop {
     /// is not the *pending* group stop any more: Linux reports a later stop
     /// signal as a fresh `PTRACE_EVENT_STOP` rather than treating it as still
     /// being in the one it is in
-    /// (`build/scratch/listen/l2.c` — the second `SIGSTOP` while listening is
+    /// (the l2.c probe — the second `SIGSTOP` while listening is
     /// reported again, with `status >> 8 == 0x8013`). Without the bit a
     /// listening tracee would be indistinguishable from one merely resting in
     /// its group stop, and `SIGCONT` would have nothing to tell the tracer.
@@ -2015,7 +2015,7 @@ impl Task {
     /// `timer_getoverrun` answers ([`PosixTimer::last_overrun`]), and the live
     /// accumulator starts again from zero.
     ///
-    /// Measured on 7.3.4 (`build/scratch/sfdhost/life2.c`): a record delivered
+    /// Measured on 7.3.4 (the life2.c probe): a record delivered
     /// with `si_overrun` 9 leaves `timer_getoverrun` answering 9, three further
     /// unread expiries leave it at 9 (it does not track the accumulation), and
     /// after that record is read the next one delivers 2. So the number this
@@ -2466,7 +2466,7 @@ impl Table {
     /// task is counted in neither - it never runs again, and a zombie's
     /// `RUSAGE_SELF` is read by its parent through the child's own record,
     /// where the last switch it took was the one into the body it already
-    /// charged. Measured rule (`build/scratch/rusage/switch.c`, Linux 7.2.14):
+    /// charged. Measured rule (the switch.c probe, Linux 7.2.14):
     /// a sleep is voluntary, a yield is involuntary - the task was runnable
     /// when it gave the CPU up - and 200 of the former gave `+200/+0`.
     fn charge_switch(&mut self) {
@@ -2528,7 +2528,7 @@ impl Table {
             // for this class says so - measured on 7.2.14, an `ITIMER_REAL`
             // expiry arrived at a handler with `si_code` 128 and both words 0,
             // while a `timer_create` expiry of the same signal arrived with
-            // `si_code` -2 and its handle (`build/scratch/sfdhost/it2.c`
+            // `si_code` -2 and its handle (the it2.c probe
             // against `h2.c`).
             queue_signal(
                 task,
@@ -2745,7 +2745,7 @@ impl Table {
                 // `siginfo`, so the two paths differ only in where the bump
                 // lands - not in whether there is one. Measured on 7.3.4 with
                 // `SIGALRM` and `SIGRTMIN+3` side by side: identical records,
-                // identical counts (`build/scratch/sfdhost/life2.c`). The
+                // identical counts (the life2.c probe). The
                 // real-time half matters because `SIGRTMIN` is exactly the
                 // signal musl's `SIGEV_THREAD` helper arms its timer with.
                 let pending_there = targets
@@ -2765,7 +2765,7 @@ impl Table {
                     // point would take `timer_getoverrun` back to 0 in the
                     // window between the read and the caller's ask. Linux keeps
                     // the last *delivered* number until the next delivery
-                    // (`build/scratch/sfdhost/life2.c`: read 9, then three more
+                    // (the life2.c probe: read 9, then three more
                     // unread expiries, door still 9 - which is what an
                     // implementation that reset here answered 0 to). The value
                     // moves in `Task::note_timer_delivered`, at the delivery.
@@ -2776,7 +2776,7 @@ impl Table {
                     // and a handler sees `si_timerid`/`si_overrun` at wire
                     // offsets 16 and 20, which is why the fields ride on the
                     // record rather than being fetched at the read
-                    // (`build/scratch/sfdhost/{dump,life2}.c`).
+                    // (the dump.c/life2.c probes).
                     let info =
                         signal::SigInfo::timer(timer.signo, timer.id, timer.overrun, timer.value);
                     fresh.push((target_id, timer.signo));
@@ -3467,12 +3467,11 @@ impl Table {
             {
                 // Its `ru_maxrss` folds as a MAX, beside the CPU and switch
                 // pairs' sums: Linux's `RUSAGE_CHILDREN` reports the largest
-                // reaped child's peak, not their total (`build/scratch/maxrss/
-                // u.c`). Read while the child's `mm` is still reachable.
+                // reaped child's peak, not their total (the u.c probe). Read while the child's `mm` is still reachable.
                 // Its minor faults fold beside them for the same reason:
                 // Linux accumulates `cminflt` on `wait` beside `cutime`, and
                 // `RUSAGE_CHILDREN`'s `ru_minflt` reports it - measured as one
-                // book with `/proc`'s field 11 (`build/scratch/statflags/l.c`).
+                // book with `/proc`'s field 11 (the l.c probe).
                 // Own-plus-children, so a grandchild reaches the grandparent
                 // through the child that collected it.
                 folds.push((
@@ -3731,9 +3730,9 @@ impl WaitFor {
 /// or something else is a "clone" child, and `wait`'s option word picks which of
 /// the two it can hear (`wait(2)`: `__WCLONE` is clone children only, `__WALL`
 /// is both, neither is non-clone children only). Measured on a current host
-/// (`.workbuddy/probe_wclone.c`, Linux 7.2.9) - and the byte is what decides,
+/// (`docs/notes/probes/probe_wclone.c`, Linux 7.2.9) - and the byte is what decides,
 /// not the flag word alone: `clone(SIGTERM)` is a clone child too
-/// (`.workbuddy/probe_wclone.c` C1).
+/// (`docs/notes/probes/probe_wclone.c` C1).
 ///
 /// The narrowing is not a hint. A wait that cannot see a child is answered
 /// `ECHILD` — the same word as having no child at all, blocking or not
@@ -3769,7 +3768,7 @@ impl ChildKind {
 /// because `wait4` and `waitid` both fill their `struct rusage` argument on
 /// *every* event they report and not only on a death: Linux copies it from the
 /// same `getrusage(p, RUSAGE_BOTH, ...)` call on the stop and the resume paths
-/// (measured, `.workbuddy/probe_wait4_rusage.c` scenarios C, H and I, Linux
+/// (measured, `docs/notes/probes/probe_wait4_rusage.c` scenarios C, H and I, Linux
 /// 7.2.9 - a stop, a `waitid(WSTOPPED)` and a resume each fill it). A death
 /// carries it off the record, where the group is gone; a stop or a resume reads
 /// the still-live group.
@@ -4121,7 +4120,7 @@ pub fn block_until_interruptible(cond: impl Fn() -> bool) -> WaitEnd {
 /// count so the peer it is waiting for can see it, and gives the count back on
 /// every way out except the one where the task is ended mid-wait — the shape
 /// that was named in `docs/uapi/` §5.2 and is served now (`docs/uapi/` §5.1 item
-/// 28; `.workbuddy/probe_fifo_park.c` is the measurement).
+/// 28; `docs/notes/probes/probe_fifo_park.c` is the measurement).
 ///
 /// So a fatal signal **ends this wait** and is left pending, exactly as a
 /// catchable one is, and the death happens where Linux's does: the syscall gate
@@ -4364,7 +4363,7 @@ pub fn itimer_snapshot(which: usize) -> Option<ItimerSnapshot> {
 /// counter value, never a slot that has been handed out before, because Linux
 /// never gives a deleted timer's number to the next one (measured: five
 /// creates answer 0..4, delete 1, the sixth answers **5** -
-/// `build/scratch/ptimers/t.c`). The two used to be the same number, which made
+/// the t.c probe). The two used to be the same number, which made
 /// a deleted timer's handle start naming whichever timer took its slot.
 ///
 /// `clock` is the clock the timer is *on*, and it is part of the record rather
@@ -4467,7 +4466,7 @@ pub enum TimerArm {
     /// The timer exists, but the thread its clock counts has exited, so it
     /// cannot be armed again - Linux's **`ESRCH`**.
     ///
-    /// Measured on 7.3.4 (`build/scratch/thrcpu/disarm.c`): after the creating
+    /// Measured on 7.3.4 (the disarm.c probe): after the creating
     /// thread of a `CLOCK_THREAD_CPUTIME_ID` timer exits, `timer_gettime`
     /// still answers 0/0 (so the timer was *disarmed*, not deleted),
     /// `timer_getoverrun` answers 0, `timer_delete` answers 0 - and
@@ -4507,7 +4506,7 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
             None => None,
         };
         // A thread clock whose thread has gone cannot be armed again: Linux
-        // answers `ESRCH`, measured (`build/scratch/thrcpu/disarm.c`).
+        // answers `ESRCH`, measured (the disarm.c probe).
         if clock.thread().is_some() && thread_now.is_none() {
             return TimerArm::ClockGone;
         }
@@ -4529,7 +4528,7 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
         // Arming is what resets `it_overrun_last`, and a disarm resets it too:
         // measured on 7.3.4, a timer read once with 2 overruns answered 0 as
         // soon as it was disarmed, and re-arming answered 0 as well
-        // (`build/scratch/sfdhost/{rearm,first}.c`). Linux sets
+        // (the rearm.c/first.c probes). Linux sets
         // `it_overrun_last = 0` in `do_timer_settime`, which is the same place
         // this assignment sits - the table's own arm/disarm door.
         timer.last_overrun = 0;
@@ -4547,7 +4546,7 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
 /// refuses and this call makes unnecessary for the ordinary case.
 ///
 /// Linux's own answer is that a `CLOCK_THREAD_CPUTIME_ID` timer's clock freezes
-/// when its thread exits, measured on 7.3.4 (`build/scratch/thrcpu/t4.c`: 300 ms
+/// when its thread exits, measured on 7.3.4 (the t4.c probe: 300 ms
 /// of main-thread CPU produced 0 further expiries), and `timer_gettime` reads
 /// `0.000000000` on the frozen clock (`t3.c`). Latched, a timer armed 10 s on a
 /// dead thread therefore stays armed and silent rather than firing on a
@@ -4575,7 +4574,7 @@ pub fn latch_thread_clocks(t: &mut Table, id: TaskId) {
     // that is measured rather than read: after `pthread_join`, `timer_gettime`
     // succeeds with `value = interval = 0`, `timer_getoverrun` is 0,
     // `timer_settime` answers **`ESRCH`**, and `timer_delete` still answers 0
-    // (`build/scratch/thrcpu/disarm.c` on 7.3.4). So the timer keeps existing
+    // (the disarm.c probe on 7.3.4). So the timer keeps existing
     // and stops counting - not a frozen reading, which is what the note this
     // replaces had assumed, and not a deletion, which would make `delete`
     // answer `EINVAL`. Disarming is also the shape that cannot lie: a deadline
@@ -4625,7 +4624,7 @@ pub fn timer_state(id: usize) -> Option<(u64, u64)> {
 /// timer left unread for 400 ms delivered a record carrying `si_overrun` 19
 /// while this door answered **0** at each of four asks taken along the way,
 /// and answered 19 only after the record was read; a disarm took it back to 0
-/// (`build/scratch/sfdhost/{last,life2,rearm,first}.c`). A caller asking here
+/// (the last.c/life2.c/rearm.c/first.c probes). A caller asking here
 /// before it reads its first record must be told 0 - the record it has not
 /// read is the door that carries the accumulation.
 pub fn timer_overrun(id: usize) -> Option<u32> {
@@ -4653,7 +4652,7 @@ pub fn timer_remove(id: usize) -> bool {
         };
         // Deleting a timer whose expiry is still unread frees its `sigqueue`
         // while leaving the pending **bit** set - Linux's own shape, measured on
-        // 7.3.4 (`build/scratch/timerdel/{del,del2,del3,del4}.c`): after the
+        // 7.3.4 (the del.c/del2.c/del3.c/del4.c probes): after the
         // delete the bit is still in `sigpending`, but a take answers `EAGAIN`,
         // a blocking `sigtimedwait` parks its whole timeout and then answers
         // `EAGAIN`, unblocking runs no handler, and a `signalfd` read is
@@ -4937,7 +4936,7 @@ fn heartbeat() {
     // ordinary boot pays nothing for the instrument existing. An early return
     // rather than `#[cfg]`d bodies keeps every static this reads a *reader*,
     // which is what stops a quiet build's dead-code report naming
-    // `LAST_BEAT_NS`; measured with rustc (`build/scratch/cfgstr.rs`) that the
+    // `LAST_BEAT_NS`; measured with rustc (the cfgstr.rs probe) that the
     // optimiser still drops the format string from both a debug and an `-O`
     // binary in this shape, which is what the gate's byte scan of the image
     // reads.

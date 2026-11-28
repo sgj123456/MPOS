@@ -231,7 +231,7 @@ fn main() {
     // here is 2^44, above every flag either kernel defines.
     //
     // This is a *designed divergence*, not Linux's answer: measured on this
-    // host (7.2.9, `.workbuddy/probe_clone_unknown.c`), Linux has no unknown-bit
+    // host (7.2.9, `docs/notes/probes/probe_clone_unknown.c`), Linux has no unknown-bit
     // check at all - 2^32, 2^44 and `CLONE_PTRACE` each start a child - so a
     // host run's child is accepted and the difference is printed rather than
     // hidden.
@@ -249,7 +249,7 @@ fn main() {
     // `CLONE_INTO_CGROUP` is `clone3`'s bit: `clone(2)` has no descriptor
     // argument to pass with it, and Linux accepts the word and starts an
     // ordinary child, placed where its parent is grouped - measured on a
-    // current host (`.workbuddy/probe_clone3_cgroup.c`, Linux 7.2.11): the
+    // current host (`docs/notes/probes/probe_clone3_cgroup.c`, Linux 7.2.11): the
     // bit is known and ignored rather than an `EINVAL` Linux never answers.
     // The child is process-shaped (no stack), so it leaves at once.
     let into = probe(0x0002_0000_0000);

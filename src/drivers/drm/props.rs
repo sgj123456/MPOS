@@ -203,7 +203,7 @@ pub(crate) fn get_resources(arg: usize, ofd: u64) -> isize {
             // `drm_mode_getresources` walks `file_priv->fbs`, and every other
             // list in the reply is device-wide (the three below are, with the
             // lease filter). Measured on a current host
-            // (`.workbuddy/probe_drm_fb_owner.c`, Linux 7.2.11): a child that
+            // (`docs/notes/probes/probe_drm_fb_owner.c`, Linux 7.2.11): a child that
             // made fb 464 read 1 fb - its own - while the parent holding a
             // second description answered 0; after the parent made fb 465 its
             // own answer became 1 and the child's remained 464. The
@@ -2489,7 +2489,7 @@ pub(crate) fn obj_get_properties(arg: usize, ofd: u64) -> isize {
             // no property list: Linux's `drm_mode_obj_get_properties_ioctl`
             // resolves the id and then refuses an object whose
             // `base.properties` is null, which every framebuffer's is. Measured
-            // on a current host (`.workbuddy/probe_fb_props.c` and
+            // on a current host (`docs/notes/probes/probe_fb_props.c` and
             // `probe_drm_fb_owner.c`, Linux 7.2.11): an fb this description
             // made, an fb another description made, and the same id under
             // `OBJECT_ANY` all answer **`EINVAL`** - the reply this card used

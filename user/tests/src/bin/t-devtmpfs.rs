@@ -49,7 +49,7 @@
 //! EOPNOTSUPP` on the wire) until the door existed - which left that directory
 //! reachable only if the kernel itself had published it. The words the section
 //! below claims are a host's, measured as root on a machine whose `/dev` *is* a
-//! devtmpfs (`.workbuddy/probe_devfs_doors.c`, Linux 7.2.9): `mkdir` and
+//! devtmpfs (`docs/notes/probes/probe_devfs_doors.c`, Linux 7.2.9): `mkdir` and
 //! `rmdir` of one name both answer 0, a directory that still holds something is
 //! `ENOTEMPTY`, a device node is `ENOTDIR` from this door and served by the
 //! other, and `unlink` of a directory is `EISDIR`.
@@ -177,7 +177,7 @@ fn claim(r: &mut Report, path: &str) {
 /// `EOPNOTSUPP` here until the filesystem's directory node gained the door, and
 /// so did a `cat` on a directory's earlier gap; the words around it are a
 /// host's, measured as root on a machine whose `/dev` *is* a devtmpfs
-/// (`.workbuddy/probe_devfs_doors.c`, Linux 7.2.9).
+/// (`docs/notes/probes/probe_devfs_doors.c`, Linux 7.2.9).
 fn removal(r: &mut Report) {
     // A first-run claim should be about the call rather than about the last
     // run's leftovers, and this program may be run twice on one machine.

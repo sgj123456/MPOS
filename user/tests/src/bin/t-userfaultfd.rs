@@ -1,7 +1,7 @@
 //! `userfaultfd(2)`: the measured shape, claimed.
 //!
 //! Every number here comes from Linux 7.2.11 measured as **real root**
-//! (`build/scratch/uffd/probe.c`, `probe3.c`; the call is `EPERM` for an
+//! (the probe.c probe, `probe3.c`; the call is `EPERM` for an
 //! unprivileged user, so there is no cheaper source), and the record is
 //! `docs/notes/06-process-management.md` §6.33. This program is the pin: it
 //! asserts what that measurement says, so a kernel that answers something else

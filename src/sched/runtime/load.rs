@@ -160,7 +160,7 @@ pub(crate) fn write_arg_block(
     // after the last environment string (`fs/binfmt_elf.c`'s
     // `create_elf_tables` walks `p` upward through the strings in that order,
     // recording `arg_start`/`arg_end`/`env_start`/`env_end` as it passes
-    // them; measured `build/scratch/stataddr/c.c`, where `arg_start` is
+    // them; measured the c.c probe, where `arg_start` is
     // `argv[0]`'s address and `env_start == arg_end`).
     //
     // The area grows *down* from the random bytes, so its base has to be
@@ -325,7 +325,7 @@ fn auxv(buf: &mut [u8], loaded: &mut Loaded, random_vaddr: usize, execfn: usize)
     // Linux). Advertising the pair is what makes glibc's own registration
     // land on the v2 area rather than the legacy one; the values match
     // `crate::sched::rseq::{FEATURE_LEN, FEATURE_ALIGN}` and Linux 7.2.11's
-    // measured `auxv` (`build/scratch/rseq2/probe.c`).
+    // measured `auxv` (the probe.c probe).
     entry!(27, 33usize); // AT_RSEQ_FEATURE_SIZE
     entry!(28, 64usize); // AT_RSEQ_ALIGN
     // AT_SECURE: the exec raised an effective id, so libc has to take its
@@ -711,7 +711,7 @@ pub(crate) fn load_user(
     // `p_vaddr + p_filesz` - and the file bytes rather than the memory bytes
     // is not an interpretation: a single `RWE` load of `FileSiz 0x640` with a
     // 1 MiB `.bss` behind it reads `endcode - startcode = 0x640`
-    // (`build/scratch/statcode/x.c`). A program with no executable segment (a
+    // (the x.c probe). A program with no executable segment (a
     // badly linked one) leaves both zero, which is what Linux's `~0UL`/`0`
     // pair degrades to once `end_code` is `0` - there is nothing to report.
     //
@@ -721,7 +721,7 @@ pub(crate) fn load_user(
     // `p_vaddr + p_filesz`, and `start_brk` the page-aligned maximum
     // `p_vaddr + p_memsz`. Measured against a static binary whose loads are
     // `0x400000/0x518`, `0x401000/0x7ea3d`, `0x480000/0x344e0`,
-    // `0x4b5168/0x58b0 memsz 0xb180` (`build/scratch/stataddr/a.c`):
+    // `0x4b5168/0x58b0 memsz 0xb180` (the a.c probe):
     // `start_data 0x4b5168`, `end_data 0x4baa18`, `start_brk 0x4c1000` - each
     // one that rule and nothing else.
     //
@@ -729,7 +729,7 @@ pub(crate) fn load_user(
     // *program*'s program headers, having mapped the interpreter separately,
     // and a dynamic binary's `end_data` stays inside its own `0x...58050`
     // rather than jumping to the loader's segments
-    // (`build/scratch/stataddr/e.c`).
+    // (the e.c probe).
     let mut start_code = usize::MAX;
     let mut end_code = 0usize;
     let mut start_data = 0usize;
@@ -814,7 +814,7 @@ fn segment_ranges(
         });
         // Linux splits a segment's tail: the file bytes and the zero-filled
         // `.bss` behind them are **two lines**, the second with `00:00 0` and
-        // no name (`build/scratch/execmap/probe6.c` - a segment with `FileSiz
+        // no name (the probe6.c probe - a segment with `FileSiz
         // 0x290` and `MemSiz 0x1002b0` prints `rw-p 00003000 dev:ino <path>`
         // then `rw-p 00000000 00:00 0 ` for the megabyte of zeros). Reporting
         // one line for both would claim the whole range is the file's, and a

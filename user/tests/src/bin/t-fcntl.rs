@@ -37,7 +37,7 @@
 //! is exactly the half of the word Linux's `F_SETFL` may *not* change, so the
 //! claim could not have caught the divergence it was standing on. What it took
 //! was a measurement, which this program now carries
-//! (`.workbuddy/probe_getfl.c`, on a current host, every call through
+//! (`docs/notes/probes/probe_getfl.c`, on a current host, every call through
 //! `syscall(2)` so no libc's rewrite is mistaken for the kernel's rule):
 //!
 //! ```text
@@ -439,7 +439,7 @@ fn main() {
     //
     // The state is the **description's**, and what it stores is what
     // `F_GETOWN` reports rather than the argument. Measured on Linux 7.3.4
-    // (`build/scratch/opathmmap/gaps2.c`): a fresh descriptor reads 0; setting
+    // (the gaps2.c probe): a fresh descriptor reads 0; setting
     // a pid reads that pid back; setting a **negative** number (a process
     // group) reads back 0; `0` and `-1` read 0; and a number naming no process
     // is `ESRCH`, whichever sign it carried.
@@ -518,7 +518,7 @@ fn main() {
 
     // === `F_GETPIPE_SZ`/`F_SETPIPE_SZ`: a pipe's buffer ceiling =============
     //
-    // Measured on Linux 7.3.4 (`build/scratch/opathmmap/gaps2.c`): the default
+    // Measured on Linux 7.3.4 (the gaps2.c probe): the default
     // is 65536, a request below a page rounds **up** to 4096, `4097` reads back
     // `8192`, a shrink is honoured, and a request past `pipe-max-size` (1 MiB)
     // is `EPERM`. Anything that is not a pipe - a regular file, an `O_PATH`
@@ -566,7 +566,7 @@ fn main() {
             );
             // A shrink **below what is already buffered** is `EBUSY`, and the
             // capacity stays where it was: measured on Linux 7.3.4
-            // (`build/scratch/opathmmap/shrink.c`), a pipe holding 32768 bytes
+            // (the shrink.c probe), a pipe holding 32768 bytes
             // refused `F_SETPIPE_SZ(4096)` with `EBUSY` and still reported
             // 65536 afterwards, and the reader then drained all 32768. Linux's
             // own `pipe_set_size` has the same guard.

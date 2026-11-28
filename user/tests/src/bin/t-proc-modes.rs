@@ -10,7 +10,7 @@
 //! descriptor's second name the direction its descriptor was opened in.
 //!
 //! The classification was measured on a current host first - every path this
-//! kernel's two trees build - with `.workbuddy/probe_proc_node_modes.c`
+//! kernel's two trees build - with `docs/notes/probes/probe_proc_node_modes.c`
 //! (`lstat` through `syscall(2)`, so no libc's idea of a mode stands in for the
 //! kernel's). What it says, and what this program pins:
 //!
@@ -54,7 +54,7 @@
 //! One thing the word cannot be talked out of, and it is claimed at the end of
 //! this file: **the bits cannot be changed at all.** A node with no attributes
 //! answers `EPERM` to `chmod`, `fchmod` and `fchmodat`, root included - measured
-//! on a current host as both uid 1000 and root (`build/scratch/attrrefuse/p1.c`);
+//! on a current host as both uid 1000 and root (the p1.c probe);
 //! the same call on a tmpfs file is `0`, which is the control. The bit *report*
 //! and the bit *mutation* are two different promises, and a filesystem can keep
 //! the first and refuse the second (`docs/notes/` §3.17, item 138).
@@ -105,7 +105,7 @@ fn claims(r: &mut Report, path: &str, kind: FileType, mode: u32) {
 /// `stat` follows the path into the mounted filesystem, and `lstat` *crosses*
 /// the mount without following a link: a mount is stepped into whatever
 /// `LOOKUP_NOFOLLOW` says about links (measured on a current host,
-/// `.workbuddy/probe_mountpoint_doors.c`). This pair used to be the program's
+/// `docs/notes/probes/probe_mountpoint_doors.c`). This pair used to be the program's
 /// one exception - the no-follow door answered the covered directory here, so
 /// only `stat` was claimed (`docs/uapi/` §5.2 named the divergence) - and the
 /// crossing is in the no-follow walk now, which is what makes two claims where
@@ -319,7 +319,7 @@ fn main() {
     // `/proc/self`, `/proc/thread-self` and `/proc/mounts` are `0777` links on
     // Linux, where this kernel answered a directory (a mirror of the reading
     // process, and a mount table) for all three. Measured whole on a current
-    // host (`.workbuddy/probe_proc_self_links.c`): `lstat` is `0777` for each of
+    // host (`docs/notes/probes/probe_proc_self_links.c`): `lstat` is `0777` for each of
     // them, the target text is the reader's own number, `<pid>/task/<tid>` and
     // `self/mounts`, `stat` follows them to a directory, a directory and a
     // regular file, and a directory listing labels all three `DT_LNK`. The
@@ -404,7 +404,7 @@ fn main() {
 /// The three `chmod` doors against a node that cannot carry attributes, and the
 /// control that shows the refusal is the node's rather than the caller's.
 ///
-/// Measured on a current host first (`build/scratch/attrrefuse/p1.c`, Linux
+/// Measured on a current host first (the p1.c probe, Linux
 /// 7.2.11, uid 1000 *and* root): `chmod`, `fchmod` by descriptor and
 /// `fchmodat(fd, "", AT_EMPTY_PATH)` answer **`EPERM` (1)** on
 /// `/proc/self/status` and `/proc/sys/vm/max_map_count` for both callers -
@@ -483,7 +483,7 @@ fn chmod_doors(r: &mut Report) {
 /// The other two attribute doors (`chown`/`utimensat`) against a node that
 /// keeps no owner and no timestamps.
 ///
-/// Measured on a current host first (`build/scratch/attr2/p1.c` and `p2.c`,
+/// Measured on a current host first (the p1.c probe and `p2.c`,
 /// Linux 7.2.11, uid 1000 *and* root), and the shape is not one rule: a
 /// `/proc/sys` file **drops** the timestamps (all three `utimensat` shapes
 /// answer `0` to root) but **refuses** the owner (`chown` is `EPERM` even for
@@ -673,7 +673,7 @@ fn owner_and_time_doors(r: &mut Report) {
 /// sysfs's word is the node's too: root's `chmod` is stored, an ordinary
 /// user's is `EPERM`, and a read-only attribute refuses a write descriptor.
 ///
-/// Measured on a current host first (`build/scratch/sysfsattr/p.c`, `p2.c`,
+/// Measured on a current host first (the p.c probe, `p2.c`,
 /// Linux 7.2.11, uid 1000 *and* root): `chmod 0700 /sys/kernel` answers `0` for
 /// root and `stat` then reports `0700` - kernfs keeps the word on the inode, so
 /// the *same* word the next process sees - while an ordinary user's call is
@@ -723,7 +723,7 @@ fn sysfs_modes(r: &mut Report) {
     // writing asks whether the node *has* a write method, and this one does
     // not. Linux answers `EACCES` for root on a `0444` attribute and hands a
     // descriptor for a *writable* one (`net/lo/mtu`) and for a `0444` regular
-    // file - measured, `build/scratch/wopen/q.c`, `docs/notes/` §3.25.
+    // file - measured, the q.c probe, `docs/notes/` §3.25.
     if let Some(name) = cstring(file) {
         let fd = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
         let got = errno();

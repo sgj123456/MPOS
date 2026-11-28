@@ -212,7 +212,7 @@ pub(crate) fn get_fb(arg: usize) -> isize {
             .filter_map(|f| f.as_ref())
             .find(|f| f.id == id)
         else {
-            // An id nobody made is `ENOENT` on Linux too (`build/scratch/cfb/unk.c`),
+            // An id nobody made is `ENOENT` on Linux too (the unk.c probe),
             // not the `EINVAL` this door said for years.
             return -2; // ENOENT
         };

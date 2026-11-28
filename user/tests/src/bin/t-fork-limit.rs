@@ -3,7 +3,7 @@
 //!
 //! Linux answers `EAGAIN` at its own task limit, and answers *again* once the
 //! children are gone: measured on a current host before this was written
-//! (`build/scratch/forklimit/p.c`, `gcc -O1`), `forked 196 children before it
+//! (the p.c probe, `gcc -O1`), `forked 196 children before it
 //! refused: errno=11 (Resource temporarily unavailable)` and `after reaping them
 //! all, fork answers 208`. The count is live, so the refusal is a statement
 //! about right now rather than a permanent exhaustion.

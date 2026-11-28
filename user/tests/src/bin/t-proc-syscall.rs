@@ -13,7 +13,7 @@
 //! * a zombie (waited for by its state letter, not by a sleep) reports Linux's
 //!   three-field form `-1 0x0 0x0`.
 //!
-//! Measured on Linux 7.2.14 first (`build/scratch/procsyscall/p.c`).
+//! Measured on Linux 7.2.14 first (the p.c probe).
 
 use mpos_user_tests::Report;
 

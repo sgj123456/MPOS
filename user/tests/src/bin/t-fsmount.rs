@@ -1,7 +1,7 @@
 //! t-fsmount - `fsopen(2)`, `fsconfig(2)`, `fsmount(2)`: a filesystem built
 //! before it has a place to stand.
 //!
-//! Measured on Linux 7.2.11 first (`build/scratch/mntapi/p{1,2,3,4,5}.c`, run
+//! Measured on Linux 7.2.11 first (the p1.c/p2.c/p3.c/p4.c/p5.c probes, run
 //! through `sudo -n unshare -m --propagation private ./pN` because the calls
 //! want mount-namespace authority). The facts the claims encode:
 //!

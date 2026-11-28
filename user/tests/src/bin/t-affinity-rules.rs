@@ -1,5 +1,5 @@
 //! t-affinity-rules - the two affinity calls, against the rules Linux actually
-//! answers with, measured on the host (`build/scratch/aff/q2.c`, `r2.c`,
+//! answers with, measured on the host (the q2.c probe, `r2.c`,
 //! `r4.c`, musl static, 16-CPU host).
 //!
 //! The shape this pins is not "which CPUs" - one CPU, bit 0 - but every rule
@@ -24,7 +24,7 @@
 //!
 //! The permission half **is** claimed, by a fixture: a child that drops to
 //! `nobody` and asks the two calls about its own root parent. Measured on the
-//! host (`build/scratch/affperm/s.c`, `t.c`, `v.c`, as uid 1000 with an empty
+//! host (the s.c probe, `t.c`, `v.c`, as uid 1000 with an empty
 //! `CapEff`):
 //!
 //! * the setter for another user's task is `EPERM` - pid 1, and this file's

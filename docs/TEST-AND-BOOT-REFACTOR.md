@@ -386,7 +386,7 @@ leaf，与内核共读**同一份** `Handoff` 定义（`boot/Cargo.toml` 加 `mp
   `arch`/`hal` 合并——必须一起发生，没有中间态。
 
 分期试过、回退干净后树仍全绿（x86_64 `pass=155 fail=0`；aarch64 全 marker + `INIT_EXITED`；宿主 `mpos`
-511、xtask 65；`depgraph` 8/8；fmt 干净）。两个脚本留在 `.workbuddy/{sweep,unwiden}_machine_cfg.py`，
+511、xtask 65；`depgraph` 8/8；fmt 干净）。两个脚本留在 `sweep_machine_cfg.py/unwiden_machine_cfg.py`，
 真要原子翻转时那一刀仍是机械的（402 处）。
 
 **动手前必须先定两件事**（不是改代码顺手能解决的口味问题）：
@@ -410,7 +410,7 @@ leaf，与内核共读**同一份** `Handoff` 定义（`boot/Cargo.toml` 加 `mp
 
 | 未知量 | 测量 | 结论 |
 |---|---|---|
-| 加宽机器门之后两台构建还成立吗 | 跑 `.workbuddy/sweep_machine_cfg.py --apply`（63 文件 412 处），再补上 Rust sweep 覆盖不到的 **7 个 `Cargo.toml`** 目标依赖块（新脚本 `.workbuddy/sweep_cargo_cfg.py`，与它配成一对），然后 `cargo check -p mpos --target x86_64-unknown-uefi` | **`mpos-arch` 与内核在 uefi 目标下 check 全绿，内核一行源码都不用改** —— 它本来就是"不假设操作系统"写的。加宽本身不是障碍 |
+| 加宽机器门之后两台构建还成立吗 | 跑 `sweep_machine_cfg.py --apply`（63 文件 412 处），再补上 Rust sweep 覆盖不到的 **7 个 `Cargo.toml`** 目标依赖块（新脚本 `sweep_cargo_cfg.py`，与它配成一对），然后 `cargo check -p mpos --target x86_64-unknown-uefi` | **`mpos-arch` 与内核在 uefi 目标下 check 全绿，内核一行源码都不用改** —— 它本来就是"不假设操作系统"写的。加宽本身不是障碍 |
 | §5.6 的 47 个错到底从哪来 | 加宽后 `cargo build -p mpos-boot --target x86_64-unknown-uefi` | `mpos-arch` 只余 4 个错（aarch64 8 个），全部是 `mpos_serial_ring`/`mpos_qemu_debug_exit`/`mpos_console_input`/`mpos_msi` 这些**能力 flags 在 uefi 目标下无处定义** —— 加宽让 `arch`/`hal` 也进 uefi 构建，而这两个块只存在于 `[target.*-unknown-none]`。补上两个 `[target.*-unknown-uefi]` 块后 x86_64 loader 构建通过。**注意这两个块故意不带** 链接脚本、`-pie`、`-ztext`：现在是固件重定位一个 PE 应用，没有脚本可依、没有固定地址要钉 |
 | PE 下段边界（W^X 用）从哪来 | `RUSTFLAGS="-C link-arg=--defsym=__text_start=0x1000" cargo build -p mpos-boot --target x86_64-unknown-uefi` | rust-lld 的 COFF 写器**忽略**它（原文 `ignoring unknown argument '--defsym=…'`）。所以段边界改从**镜像自己的 PE 头**取：固件阶段用 loaded-image 协议拿 `ImageBase`，节表给 text/rodata/data 三段范围，写进启动记录。aarch64 linker.ld 里那四个 `mpos_*` ASSERT 随脚本一起消失，不用另找地方放 |
 
@@ -563,7 +563,7 @@ ESP 承载的字节数因此**变小**（原来是 64 KB loader + 2.4 MB kernel�
 | aarch64 启动 | `cargo xtask boot-aarch64` | 26 个 marker，含 `INIT_EXITED` |
 | x86_64 自检 | `cargo xtask test` | `=== SUMMARY pass=155 fail=0` |
 | aarch64 自检 | `cargo xtask test --arch aarch64` | `=== SUMMARY pass=25 fail=0`（#1 落地后应等于 x86_64 减去 `tests.toml` 的 `aarch64` 缺口） |
-| 格式 | `python3 .workbuddy/fmt-touched.py && cargo fmt -p mpos -p mpos-arch -p mpos-xtask -- --check` | 无差异（**不要**用 `cargo fmt -p mpos`：本工作区并发，会格式化别人的文件） |
+| 格式 | `cargo fmt -p mpos -p mpos-arch -p mpos-xtask -- --check` (and `cargo fmt` on each touched file separately) | 无差异（**不要**用 `cargo fmt -p mpos`：本工作区并发，会格式化别人的文件） |
 
 **"多架构一致"在这份方案里的确切含义**（避免把三件事混为一谈）：
 1. **同一份源码**：`src/**`、`mpos-arch/src/**` 里没有 `target_arch` 条件（`src/hal`+`src/arch` 今天已经是 0；#4/#6 把它扩到 `main` 与 `boot`）。

@@ -38,7 +38,7 @@
 //! **The shared anonymous object's name diverged, and the probe is why.**
 //! This kernel names the shared anonymous mapping `/memfd: (deleted)` - the
 //! tmpfs-style spelling - where the host's Linux names the very same
-//! mapping `/dev/zero (deleted)` (measured, `.workbuddy/probe_maps.c`; both
+//! mapping `/dev/zero (deleted)` (measured, `docs/notes/probes/probe_maps.c`; both
 //! kernels agree it *is* a named shared object with a nonzero inode, and
 //! the host's `dev` is its tmpfs rather than `00:00`). Linux's own history
 //! moved this name once already, so the pin keeps the property - a shared
@@ -55,7 +55,7 @@ use rustix::mm::{MapFlags, MprotectFlags, ProtFlags, mmap, mmap_anonymous, mprot
 use std::os::fd::IntoRawFd;
 
 /// Where the name column starts, measured on Linux 7.2.7 and re-measured on
-/// this sandbox's host (`.workbuddy/probe_maps.c`).
+/// this sandbox's host (`docs/notes/probes/probe_maps.c`).
 const NAME_COLUMN: usize = 73;
 
 /// One parsed line, borrowing from the buffer the file was read into.
@@ -300,7 +300,7 @@ fn main() {
     // --- a mapping nobody may touch ---
     //
     // `PROT_NONE` is what a reservation and a guard page are, and Linux prints
-    // `---p` for it (measured, `.workbuddy/probe_maps_prot.c`: a two-page
+    // `---p` for it (measured, the probe_maps_prot.c probe: a two-page
     // reservation, and a `PROT_NONE`/`rw-p`/`PROT_NONE` span). This kernel's VMA
     // keeps its "the range is present" fact in the same `READ` bit a grant would
     // use, so the column has to be the *grant*: read off the internal bit, this
@@ -368,7 +368,7 @@ fn main() {
                     // The shared anonymous object is *named* and has an inode.
                     // The name itself is the one divergence the host measured:
                     // this kernel spells it the tmpfs way, the host's Linux
-                    // the `/dev/zero` way (`.workbuddy/probe_maps.c`), and a
+                    // the `/dev/zero` way (`docs/notes/probes/probe_maps.c`), and a
                     // host run accepts the host's beside this kernel's.
                     r.check(
                         "and the shared object is named and has an inode",
@@ -739,7 +739,7 @@ fn main() {
     }
 
     // --- `PR_SET_VMA_ANON_NAME`, the name a profiler reads ---
-    // Measured on a host first (`.workbuddy/probe_vma_name.c`): the range is
+    // Measured on a host first (`docs/notes/probes/probe_vma_name.c`): the range is
     // split at its ends like `mprotect`'s, clearing folds the pieces back, and
     // the four refusals are `EINVAL` for a misaligned start or a name of eighty
     // bytes, `ENOMEM` for a range with nothing in it and **`EBADF`** for one a

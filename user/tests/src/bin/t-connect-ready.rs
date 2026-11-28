@@ -302,7 +302,7 @@ fn main() {
 
     // --- 6. A socket that never connected is writable-and-hung-up ------------
     //
-    // Linux's answer, measured on the host (`build/scratch/ep/ep7.c`, the
+    // Linux's answer, measured on the host (the ep7.c probe, the
     // `fresh:` line): `EPOLLOUT|EPOLLHUP`, and **not** `EPOLLIN`. A client
     // registers its interest on the socket *before* it connects - that is the
     // shape `tokio` produces - so this answer is read by a caller that has not
@@ -342,7 +342,7 @@ fn main() {
     // leave the read bit latched as its last-seen edge state, so the transition
     // the waiter was actually waiting for was never reported: the reactor slept
     // and the ClientHello was never written, exactly the rustup symptom. The
-    // claim is the cross-thread shape `build/scratch/ep/ep6.c` measured
+    // claim is the cross-thread shape the ep6.c probe measured
     // (`waiter: n=1 events=0x4` on Linux, `0x1` before the fix).
     static SEEN: AtomicU32 = AtomicU32::new(0);
     static WAITS: AtomicI32 = AtomicI32::new(0);

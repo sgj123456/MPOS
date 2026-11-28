@@ -6,7 +6,7 @@
 //! one byte of header and the `d_type` field, which is the kind of difference
 //! that reads as a wrong *name* rather than a wrong call.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{gd,gd2}.c`) before any
+//! Measured on Linux 7.3.4 (the gd.c/gd2.c probes) before any
 //! claim:
 //!
 //! | what | Linux |
@@ -235,7 +235,7 @@ fn main() {
             unsafe { libc::close(fd) };
         }
         // **A regular file is `ENOTDIR`, not `EBADF`** - measured on the host
-        // (`build/scratch/opathmmap/gd3.c`: `rc=-1 errno=20`), and
+        // (the gd3.c probe: `rc=-1 errno=20`), and
         // `getdents64` answers the same. A first draft wrote `EBADF` by analogy
         // with the `O_PATH` case, which *is* `EBADF` — two refusals about
         // different things, and the mode is not the question here.

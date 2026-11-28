@@ -88,7 +88,7 @@ layout went the same way behind `mpos_signal_frame` (`proc.rs` 7 → 3,
 **The slice after Stage 4 (2026-10-27)** took three caller-side classes without changing any
 behaviour. `vfs/epoll.rs`'s `struct epoll_event` layout (6 sites) became `hal::Contexts`'s
 `EPOLL_EVENT_BYTES`/`EPOLL_EVENT_DATA` — 12/4 on x86_64, measured on the host
-(`.workbuddy/probe_epoll_event.c`, Linux 7.2.11), and 16/8 on aarch64, pinned on that machine by
+(`docs/notes/probes/probe_epoll_event.c`, Linux 7.2.11), and 16/8 on aarch64, pinned on that machine by
 `t-epoll`'s own record — so the event code above the machine no longer names an architecture.
 `clone`'s last two argument slots (Linux's `CLONE_BACKWARDS`) and `preadv2`'s position/advice shape
 moved from `syscall/linux/mod.rs` and `fs/file.rs` into `syscall/linux/abi.rs`, which is the layer

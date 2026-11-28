@@ -443,7 +443,7 @@ fn main() {
     // ------------------------------------------------------------------
     // A rename that replaces a name retires the replaced inode's watch.
     //
-    // Measured on a current host first (`build/scratch/inotify2/c.c`,
+    // Measured on a current host first (the c.c probe,
     // Linux 7.2.14): `rename(source, victim)` over a name that already
     // exists tells the watched directory `IN_MOVED_FROM` + `IN_MOVED_TO`
     // on one cookie and *nothing else* - a replace is one move, so there is
@@ -532,7 +532,7 @@ fn main() {
     // IN_ACCESS - the record a read of a watched file produces.
     //
     // Measured whole on a current host first
-    // (`.workbuddy/probe_inotify_access.c`, Linux 7.2.11): one IN_ACCESS per
+    // (`docs/notes/probes/probe_inotify_access.c`, Linux 7.2.11): one IN_ACCESS per
     // successful read-family or copy call that moved bytes, with an empty
     // name; nothing for a read that moved none (a read at EOF, a zero count),
     // a read that failed, a directory read (`EISDIR`), or a mapping's page
@@ -694,7 +694,7 @@ fn main() {
     // IN_MODIFY - the record a write of a watched file produces, one per
     // call however many pieces the call took.
     //
-    // Measured on a current host first (`.workbuddy/probe_inotify_modify.c`,
+    // Measured on a current host first (`docs/notes/probes/probe_inotify_modify.c`,
     // Linux 7.2.11): a scalar write, a two-iovec
     // writev/pwritev/pwritev2, a 10 KB sendfile (three chunks), a 10 KB
     // copy_file_range and a pipe-to-file splice each answer exactly one
@@ -837,7 +837,7 @@ fn main() {
     //
     // `si_code`-shaped lesson one layer up: a creation has a *pair* of doors
     // (`mknod`/`mknodat`, `symlink`/`symlinkat`) and a watch must hear about
-    // both. Measured on Linux 7.3.4 (`build/scratch/doorpair/t.c`): each of the
+    // both. Measured on Linux 7.3.4 (the t.c probe): each of the
     // four doors answers `mask=0x100` (`IN_CREATE`) naming the entry it made.
     //
     // This kernel's `mknod` kept its own body beside `mknodat` and the two had

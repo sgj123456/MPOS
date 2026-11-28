@@ -273,7 +273,7 @@ pub fn set_vt_mode(vc: u32, mode: VtMode, pid: u32) -> Result<(), Option<vtmode:
 /// "hold the screen still" flag.
 ///
 /// **Measured on Linux 7.2.11** (host kernel in an isolated initramfs,
-/// `build/scratch/vt3/init4.c`): the flag is one for the whole machine - a lock
+/// the init4.c probe): the flag is one for the whole machine - a lock
 /// taken through a descriptor on console 2 stopped a switch asked from console 0 -
 /// `VT_ACTIVATE` still answers 0 and moves nothing, and a request made while locked
 /// is *dropped*, not replayed on unlock (the screen stayed on console 1 through
@@ -659,7 +659,7 @@ fn begin_activate(to: u32) {
 /// whose grid lives in the terminal, so there is no screen memory to allocate or
 /// free - but the *bookkeeping* is what the call answers about, and it is kept
 /// here because the answers depend on it: measured on Linux 7.2.11
-/// (`build/scratch/vt3/init{6,7,8}.c`), a console that was opened and then closed
+/// (the init6.c/init7.c/init8.c probes), a console that was opened and then closed
 /// answers 0 the first time and `EBUSY` the second, while a console nothing ever
 /// opened is `EBUSY` at once. Bit `vc` says console `vc` has held a session (or
 /// had a switch land on it); it stays set after the session leaves until the
@@ -682,7 +682,7 @@ fn allocated(vc: u32) -> bool {
 /// `VT_DISALLOCATE`: give a console back. Answers `true` when this was the call
 /// that freed an idle allocated console, `false` when it is `EBUSY`.
 ///
-/// The measured rules, in Linux's own order (`build/scratch/vt3/init{6,7,8}.c`):
+/// The measured rules, in Linux's own order (the init6.c/init7.c/init8.c probes):
 /// the console on the screen is busy (it is being drawn on), a console a session
 /// holds is busy, and one nothing ever opened is busy too - freeing what was
 /// never allocated is not the same request, and Linux answers `EBUSY` rather

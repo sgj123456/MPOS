@@ -38,7 +38,7 @@ pub const O_NONBLOCK: u32 = 0o4000;
 /// they meet is `/proc/<pid>/fdinfo`'s `flags:` line: Linux prints
 /// `f_flags`, and `f_flags` carries `O_CLOEXEC` when the open asked for it or
 /// a later `F_SETFD` set `FD_CLOEXEC` - measured on Linux 7.2.14
-/// (`build/scratch/fdinfo/cloexec.c`): `open(O_RDONLY|O_CLOEXEC)` reports
+/// (the cloexec.c probe): `open(O_RDONLY|O_CLOEXEC)` reports
 /// `02100000` where `F_GETFL` answers `0100000`, and `F_SETFD(0)` takes the
 /// bit back out. So the line is `F_GETFL | (FD_CLOEXEC ? O_CLOEXEC : 0)` and
 /// neither half alone answers it.
@@ -50,14 +50,14 @@ pub const O_CLOEXEC: u32 = 0o200_0000;
 
 /// The `O_NOATIME` open flag: a read through this description does not move
 /// the file's access clock. Measured on a current host
-/// (`.workbuddy/probe_atime.c`, Linux 7.2.11): a description opened with it
+/// (`docs/notes/probes/probe_atime.c`, Linux 7.2.11): a description opened with it
 /// leaves `st_atime` where the last read left the *plain* description's, and a
 /// caller that is neither the file's owner nor holds `CAP_FOWNER` may not ask
 /// for it (`EPERM` at the open, before any read).
 ///
 /// It is a member of [`SETFL_MASK`], so `fcntl(F_SETFL)` may set and clear it on
 /// a description that did not open with it. The same guard applies at that door
-/// (`build/scratch/setfl/r.c`, `t.c`, `u.c`, Linux 7.2.14): a *fresh* 0->1 set
+/// (the r.c probe, `t.c`, `u.c`, Linux 7.2.14): a *fresh* 0->1 set
 /// by a stranger is `EPERM`, while re-affirming an already-set bit (1->1) and
 /// clearing it (1->0) are both served, and a refusal stores none of the word.
 /// What governs a read's access clock is therefore the *effective* word
@@ -82,7 +82,7 @@ pub const O_APPEND: u32 = 0o2000;
 
 /// The bits `fcntl(F_SETFL)` may replace. Linux's own `SETFL_MASK` has five
 /// members (`O_APPEND`, `O_NONBLOCK`, `O_ASYNC`, `O_DIRECT`, `O_NOATIME`,
-/// measured `build/scratch/setfl/q.c` on Linux 7.2.14); this one carries the
+/// measured the q.c probe on Linux 7.2.14); this one carries the
 /// three this kernel can serve honestly: [`O_APPEND`], [`O_NONBLOCK`] and
 /// [`O_NOATIME`].
 ///
@@ -111,7 +111,7 @@ pub const SETFL_MASK: u32 = O_APPEND | O_NONBLOCK | O_NOATIME;
 ///
 /// Pure so the syscall layer, which is `#[cfg(target_os = "none")]` and has no
 /// host tests, can ask the same question the host pins. Measured on Linux 7.2.14
-/// (`build/scratch/setfl/{r,t,u}.c`): a stranger's fresh set is `EPERM` and
+/// (the r.c/t.c/u.c probes): a stranger's fresh set is `EPERM` and
 /// stores none of the word; re-affirming an already-set bit (1->1) and clearing
 /// it (1->0, or `O_APPEND` without it) are both served. Linux's own shape is
 /// `arg & O_NOATIME && !(old_flags & O_NOATIME)`, and `old_flags` here is the
@@ -133,7 +133,7 @@ pub const O_ACCMODE: u32 = 0o3;
 /// is the door that reports it.
 ///
 /// What is *not* here is the measured half of the rule, and it is the reason
-/// this constant exists at all. On a current host (`.workbuddy/probe_getfl.c`,
+/// this constant exists at all. On a current host (`docs/notes/probes/probe_getfl.c`,
 /// every call through `syscall(2)`) every one of these is absent from the word
 /// an open reports, while everything else the caller asked for comes back:
 /// `O_DIRECTORY` (`0x18000` for a directory opened `O_RDONLY|O_DIRECTORY`),
@@ -155,7 +155,7 @@ pub const SPENT_AT_OPEN: u32 = O_ACCMODE
 /// `read(2)`/`write(2)` answer `EBADF` while `fstat`, `fcntl(F_GETFL)` and the
 /// `*at` family (as a dirfd) all work.
 ///
-/// Measured on Linux 7.3.4 (`build/scratch/opath/t.c`): a regular file opened
+/// Measured on Linux 7.3.4 (the t.c probe): a regular file opened
 /// `O_PATH` answers `EBADF` from both `read` and `write`, `fstat` reports the
 /// real size, `F_GETFL` carries the bit, `F_DUPFD` works, an `O_PATH` open does
 /// not move `atime`, and `O_PATH|O_NOFOLLOW` on a symlink gives the **link**.
@@ -249,7 +249,7 @@ pub struct File {
     /// It belongs to the **description** and not to the file or the process:
     /// Linux keeps it in `file->f_owner` (a `struct fown_struct`), so a `dup`
     /// shares it while a second `open` of the same file has its own - measured
-    /// on Linux 7.3.4 (`build/scratch/opathmmap/gaps2.c`): `F_SETOWN(fd,
+    /// on Linux 7.3.4 (the gaps2.c probe): `F_SETOWN(fd,
     /// getpid())` then `F_GETOWN` on a `dup` reads the pid, and on a fresh
     /// `open` reads 0.
     ///
@@ -329,7 +329,7 @@ impl File {
     /// reports. A negative `arg` names a process group; this kernel has no
     /// group-directed `SIGIO` delivery to store one for, so it records the 0
     /// `F_GETOWN` answers - which is what Linux answers for the same shape on
-    /// this machine (measured, `build/scratch/opathmmap/gaps2.c`).
+    /// this machine (measured, the gaps2.c probe).
     pub fn set_f_owner(&self, arg: i32) {
         self.f_owner
             .store(if arg > 0 { arg } else { 0 }, Ordering::Relaxed);
@@ -454,7 +454,7 @@ impl File {
     /// spelling of it is how a door gets forgotten - this kernel enforced
     /// `O_PATH` on `read`/`write` only, so `fchmod(O_PATH_fd)` **changed the
     /// file's mode** and `getdents64(O_PATH_fd)` **listed the directory** where
-    /// Linux answers `EBADF` from both (measured, `build/scratch/opathfd/t.c`,
+    /// Linux answers `EBADF` from both (measured, the t.c probe,
     /// `docs/notes/` §6.178).
     pub fn is_path_only(&self) -> bool {
         self.born.load(Ordering::Relaxed) & O_PATH != 0
@@ -520,7 +520,7 @@ impl File {
         self.pre_read()?;
         // Then the kind, and still before the buffer: a directory is not a byte
         // stream, and Linux asks *which kind* before it asks how many bytes -
-        // measured on a current host (`.workbuddy/probe_dir_io.c`, Linux 7.2.9),
+        // measured on a current host (`docs/notes/probes/probe_dir_io.c`, Linux 7.2.9),
         // `read(dir, buf, 0)` answers `EISDIR` (21) exactly as `read(dir, buf,
         // 16)` does, where the same zero count on a file is `0`. The rule is
         // Linux's directory `f_op`'s own reader (`read = generic_read_dir`,
@@ -549,7 +549,7 @@ impl File {
         // The anonymous-inode family is the exception, and it is measured
         // rather than reasoned: Linux's pidfd has no read method at all, so
         // `read(pidfd, buf, 0)` is `EINVAL` where the same call on a regular
-        // file is 0 (`.workbuddy/probe_zero.c`). Answering 0 here would tell a
+        // file is 0 (the probe_zero.c probe). Answering 0 here would tell a
         // caller its zero-length read was fine on a descriptor that cannot
         // read one byte.
         if buf.is_empty() && !matches!(self.inode.metadata().kind, NodeKind::Anon { .. }) {
@@ -574,8 +574,7 @@ impl File {
         // may add it to a description that never opened with it or take it back
         // from one that did. Consult `born()` here and a `F_SETFL(O_NOATIME)`
         // would report the bit yet still move the clock - the success-without-
-        // teeth this kernel refuses to answer. Measured (`build/scratch/setfl/
-        // r.c`, Linux 7.2.14): with atime forced to 1000000000, a plain read
+        // teeth this kernel refuses to answer. Measured (the r.c probe, Linux 7.2.14): with atime forced to 1000000000, a plain read
         // moves it, `F_SETFL(O_NOATIME)` + read leaves it, and clearing the bit
         // moves it again.
         if n > 0 && self.open_flags() & O_NOATIME == 0 {
@@ -633,7 +632,7 @@ impl File {
     /// This exists because the buffer is judged by the syscall layer - it is
     /// the layer that holds the user pointer - while the descriptor and the
     /// node are judged here, and Linux asks them in this order. Measured on a
-    /// current host (Linux 7.2.14, `build/scratch/rworder/{o,z,x}.c`):
+    /// current host (Linux 7.2.14, the o.c/z.c/x.c probes):
     /// `read(-1, BAD, 8)` is `EBADF`, `read(dir, BAD, 8)` is `EISDIR`, and
     /// only a describable, readable, non-directory node goes on to answer
     /// `EFAULT` for a buffer the caller cannot write. A door that validated
@@ -649,7 +648,7 @@ impl File {
         // before every other check, because the access-mode one would answer
         // `EBADF` for a different reason and a directory one `EISDIR`.
         //
-        // Measured on Linux 7.3.4 (`build/scratch/opath/t.c`): a regular file
+        // Measured on Linux 7.3.4 (the t.c probe): a regular file
         // opened `O_PATH` answers `EBADF` from `read(2)` **and** from
         // `write(2)`, while `fstat` works and reports the real size. This kernel
         // recorded the flag for `F_GETFL` and never acted on it, so a `read` on
@@ -711,7 +710,7 @@ impl File {
         // An `O_PATH` descriptor writes nothing, whatever access bits the open
         // was spelled with: Linux sets `acc_mode = 0` for it, so `f_mode` has
         // no `FMODE_WRITE`. Measured on Linux 7.3.4
-        // (`build/scratch/opathmmap/matrix.c`): `fallocate`, `ftruncate`,
+        // (the matrix.c probe): `fallocate`, `ftruncate`,
         // `copy_file_range` into it and `splice` into it are all `EBADF` on an
         // `O_PATH|O_WRONLY` descriptor. Without this clause that spelling
         // carried `ACC_WRONLY` here and `fallocate` **grew the file from 10
@@ -742,7 +741,7 @@ impl File {
     /// The vectored and copy doors write their whole call through this and say
     /// the one event themselves, because Linux's `fsnotify_modify` is once per
     /// *call* however many iovecs or chunks it wrote - measured on a current
-    /// host (`.workbuddy/probe_inotify_modify.c`): a two-iovec `writev`/
+    /// host (`docs/notes/probes/probe_inotify_modify.c`): a two-iovec `writev`/
     /// `pwritev`/`pwritev2`, a 10 KB `copy_file_range` (three chunks),
     /// `sendfile` and a pipe-to-file `splice` each answer exactly one record,
     /// where the same kernel reports one *per* iovec when the pieces are
@@ -784,7 +783,7 @@ impl File {
             // program cannot be handed over by being edited in place. A write
             // that wrote *nothing* costs nothing, which is why this sits inside
             // the `n > 0`: measured on a current host
-            // (`.workbuddy/probe_suid_write.c`), a zero-length write leaves
+            // (`docs/notes/probes/probe_suid_write.c`), a zero-length write leaves
             // `4755` where a one-byte one stores `0755`.
             crate::vfs::remove_privs(&self.inode);
             if report {
@@ -1197,7 +1196,7 @@ impl FdTable {
     /// the high-water mark of the slot vector rounded up to a power of two,
     /// floored at one machine word's worth of bits. Measured on 7.2.11 by
     /// hunting for the smallest mapped `fd_set` that still succeeds
-    /// (`build/scratch/sel/`): with three descriptors open the clamp is 64,
+    /// (the  probe): with three descriptors open the clamp is 64,
     /// and it doubles as descriptors are handed out - 65 fds → 128, 253 → 256,
     /// 1003 → 1024, 3003 → 4096.
     ///
@@ -1386,7 +1385,7 @@ pub fn open_inode(inode: Arc<dyn Inode>) -> VfsResult<RawFd> {
 /// `lstat` reports the link, `truncate`/`chmod`/`utimensat` change the file, and
 /// a name *inside* a path (`/proc/self/fd/<dirfd>/<name>`) is a directory the
 /// walk continues through. Measured on a current host through `syscall(2)`
-/// (`.workbuddy/probe_fdlink.c`); the one door that answers differently is
+/// (`docs/notes/probes/probe_fdlink.c`); the one door that answers differently is
 /// `open` itself, and it differs in *which* thing it makes rather than in what
 /// it acts on - see [`open_opt`].
 ///
@@ -1422,7 +1421,7 @@ pub fn open_opt(path: &str, start: Option<Arc<dyn Inode>>, flags: usize) -> VfsR
     // descriptor's (`O_WRONLY` on a name whose descriptor is
     // `O_RDWR|O_APPEND` answers `0x8001`). So it is a second open of the file
     // and not a `dup`: no position and no status flags are shared
-    // (`.workbuddy/probe_fdlink.c`).
+    // (`docs/notes/probes/probe_fdlink.c`).
     //
     // This used to clone the descriptor instead - position, flags and all -
     // on the reading that `> /dev/stdout` "is fd 1". A shell's `> /dev/stdout`
@@ -1447,7 +1446,7 @@ pub fn open_opt(path: &str, start: Option<Arc<dyn Inode>>, flags: usize) -> VfsR
 /// The syscall layer holds the user pointer, so it is the layer that judges the
 /// buffer - but it can only judge it in Linux's order if it can ask these three
 /// questions first. Measured on a current host (Linux 7.2.14,
-/// `build/scratch/rworder/o.c`): `read(-1, BAD, 8)` is `EBADF` and
+/// the o.c probe): `read(-1, BAD, 8)` is `EBADF` and
 /// `read(dir, BAD, 8)` is `EISDIR`, where a door that validated the buffer first
 /// answers `EFAULT` to both. `docs/notes/` §6.133.
 pub fn pre_read(fd: RawFd) -> VfsResult<()> {
@@ -1464,7 +1463,7 @@ pub fn pre_write(fd: RawFd) -> VfsResult<()> {
 /// descriptor and the `iovcnt` before the *node's kind*, because Linux imports
 /// the iovec array first and only meets the kind inside the transfer it drives
 /// (`readv(dir, BAD, 1)` is `EFAULT`, `readv(dir, one, 1)` is `EISDIR`;
-/// `build/scratch/rworder/{z,x}.c`).
+/// the z.c/x.c probes).
 pub fn pre_read_mode(fd: RawFd) -> VfsResult<()> {
     current_table().get(fd)?.check_readable()
 }
@@ -1558,7 +1557,7 @@ mod tests {
 
     /// A directory is not a byte stream, and the question is its *kind* before
     /// it is the buffer: measured on a current host
-    /// (`.workbuddy/probe_dir_io.c`, Linux 7.2.9), `read(dir, buf, 0)` answers
+    /// (`docs/notes/probes/probe_dir_io.c`, Linux 7.2.9), `read(dir, buf, 0)` answers
     /// `EISDIR` exactly as `read(dir, buf, 16)` does, where the same zero count
     /// on a file is `0`. Linux's own reader for the kind is
     /// `generic_read_dir` - `read = generic_read_dir` in the directory `f_op` -
@@ -1656,7 +1655,7 @@ mod tests {
 
     /// Linux's `setfl` guards the fresh 0->1 edge of `O_NOATIME` only. This is
     /// the pure predicate the bare-metal `F_SETFL` arm asks, pinned here so the
-    /// guard cannot drift from the measurements (`build/scratch/setfl/`).
+    /// guard cannot drift from the measurements (the  probe).
     #[test]
     fn the_noatime_guard_asks_only_for_a_fresh_set() {
         use super::{O_APPEND, O_NOATIME, O_NONBLOCK, setfl_fresh_noatime};
@@ -1674,7 +1673,7 @@ mod tests {
     /// `F_SETFL(O_NOATIME)` has teeth: a read through a description whose
     /// status carries the bit leaves the inode's access clock alone, and
     /// clearing the bit makes the next read move it again (measured
-    /// `build/scratch/setfl/r.c`, Linux 7.2.14, with atime forced to
+    /// the r.c probe, Linux 7.2.14, with atime forced to
     /// 1000000000). The counterfactual is [`File::read`] consulting
     /// [`File::born`] - the flags the *open* carried - instead of the effective
     /// [`File::open_flags`]: these descriptions opened plain, so born() never
@@ -1921,7 +1920,7 @@ mod tests {
     /// back, minus the bits the open spends, and a later `F_SETFL` cannot reach
     /// it.
     ///
-    /// The table this walks is a host's (`.workbuddy/probe_getfl.c`, Linux
+    /// The table this walks is a host's (`docs/notes/probes/probe_getfl.c`, Linux
     /// 7.2.11, every call through `syscall(2)`):
     ///
     /// ```text

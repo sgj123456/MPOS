@@ -4,7 +4,7 @@
 //! than claimed, because the host that contract was measured on holds no
 //! `CAP_NET_RAW`: a **zero-length** data room answered `EINVAL`, and
 //! `MSG_PEEK` answered `EOPNOTSUPP`. Both were measured here first
-//! (`.workbuddy/probe_raw_recvmsg.c`, a host that opens the door inside a user
+//! (`docs/notes/probes/probe_raw_recvmsg.c`, a host that opens the door inside a user
 //! namespace of its own, ICMP echo replies on the loopback), and the answers
 //! are a datagram family's - the same ones `t-recvmsg-iov` pinned for UDP:
 //!

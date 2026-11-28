@@ -71,7 +71,7 @@ it.
 The lane log was **not preserved before the re-run** (`build/test-lane-x86_64-2`
 was overwritten by the second gate), which is the exact mistake the next section
 records; the dump above survives only because it was read and quoted first. A
-third occurrence should copy the lane's `serial.log` to `build/probe/` *before*
+third occurrence should copy the lane's `serial.log` to `` *before*
 anything else.
 
 Recorded as an **observation, not a diagnosis** — the same standing this
@@ -95,7 +95,7 @@ Two things would have been cheaper than the five re-runs that followed:
 
 1. **Preserve the log before re-running.** The lane's serial log is overwritten by
    the next run, so the only record of the failing boot is the excerpt quoted in
-   a transcript. `build/probe/fail-<n>.log` is where it should have gone.
+   a transcript. `fail-<n>.log` is where it should have gone.
 2. **Check whether an identical signature is already known.** It was one `grep`
    away — `06-process-management.md` records an `INIT_EXITED` whose cause was a
    guard that could panic, and `src/syscall/linux/fs/ioctl.rs` carries the
@@ -131,7 +131,7 @@ line by line against the fault. Each is **not** the cause:
 
 3. **`AT_PHDR` is the program's, not the interpreter's.**
    `at_phdr = layout.bias + image.phdr_addr`, and Linux measured the same shape
-   (`build/scratch/auxv/a.c`: `AT_PHDR` outside the loader's `AT_BASE`,
+   (`a.c`: `AT_PHDR` outside the loader's `AT_BASE`,
    `AT_PHENT` 0x38, `AT_PHNUM` 15). This is exactly what `ld-musl` needs to find
    the program it is about to run.
 
@@ -161,7 +161,7 @@ loader case rather than a hole; a recurrence should be read with that in mind.
 ## Second occurrence, 2026-11-17 — and this time the log was kept
 
 A later full gate stalled `x86_64` lane 5 at 900 s. The lane's serial log
-(`build/probe/lane5-timeout-*.log`) ends:
+(`lane5-timeout-*.log`) ends:
 
 ```
 === PASS t-seat
@@ -270,8 +270,8 @@ t-wait-eintr t-drm t-sfd-timer-record t-uevent-multi t-futex-waitv t-seat
 t-exit-group
 ```
 
-`.workbuddy/replay-lane5.sh` boots one guest whose `/init` runs exactly that list
-with the same 120 s budgets, and `.workbuddy/parallel-replay.sh` runs N of them
+`replay-lane5.sh` boots one guest whose `/init` runs exactly that list
+with the same 120 s budgets, and `parallel-replay.sh` runs N of them
 concurrently with separate ESP directories.
 
 **Three serial replays: 14/14 programs each, no `INIT_EXITED`.**

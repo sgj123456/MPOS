@@ -1,6 +1,6 @@
 //! `/proc/sys/fs/inotify`: the three ceilings `inotify` enforces.
 //!
-//! Measured on a current host first (`build/scratch/inoctl/r.c`, Linux
+//! Measured on a current host first (the r.c probe, Linux
 //! 7.2.14): the files are `0644` - root writes them, anyone else gets
 //! `EACCES`; `abc`, `-1` and `2147483648` are each `EINVAL` with the value
 //! untouched; and the numbers are *policy*: with `max_user_watches = 3` the

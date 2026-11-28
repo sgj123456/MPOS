@@ -13,7 +13,7 @@
 //! errno while leaving the machine in a different state.
 //!
 //! All of it was measured at the raw-syscall level on a host Linux
-//! (`build/scratch/itimer/{width,final,side,nullvalue,order3}.c`, 7.2.14)
+//! (the width.c/final.c/side.c/nullvalue.c/order3.c probes, 7.2.14)
 //! before this kernel was touched, because a man page does not say which half
 //! of a refusal the caller branches on:
 //!

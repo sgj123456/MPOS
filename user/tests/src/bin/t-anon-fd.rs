@@ -5,8 +5,8 @@
 //! `pidfd`: descriptors that name no file and live in no tree. Linux gives all
 //! six the same shape - `st_mode` has **no** `S_IF*` bits - and then parts ways
 //! on two details, both measured on a current host first
-//! (`.workbuddy/probe_anon_fd_stat.c`, `.workbuddy/probe_anon_read0.c`,
-//! `.workbuddy/probe_inotify0*.c`):
+//! (`docs/notes/probes/probe_anon_fd_stat.c`, `docs/notes/probes/probe_anon_read0.c`,
+//! the probe_inotify0*.c probe):
 //!
 //! * the permission bits are `0600` for the five descriptor families and `0700`
 //!   for a pidfd;

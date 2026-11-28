@@ -328,7 +328,7 @@ pub fn drop_on_close(locks: &mut Vec<Lock>, dev: u64, ino: u64, pid: u32) {
 /// force - measured on a current host, where `flock(a, LOCK_EX)`,
 /// `close(dup_of_a)` and then a fresh `open()` of the file still answers
 /// `EWOULDBLOCK`, and the same measurement holds for an `F_OFD_SETLK`
-/// (`.workbuddy/probe_ofd.c`, case D). *Which* close is the last one is the
+/// (`docs/notes/probes/probe_ofd.c`, case D). *Which* close is the last one is the
 /// caller's question and not this function's: the close path answers it from
 /// the description's reference count after the descriptor is gone, the same
 /// test its evdev read position and its DRM master already use.

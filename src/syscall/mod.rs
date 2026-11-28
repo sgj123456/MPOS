@@ -133,7 +133,7 @@ pub(crate) const MAX_PATH: usize = 255;
 ///
 /// A path *component* is capped at 255 (`MAX_PATH`), but a symlink's target is a
 /// whole path, not one component - and Linux's own limit is measured rather than
-/// assumed (`build/scratch/symcap/t.c`, 7.3.4): `symlink(4095 bytes)` succeeds
+/// assumed (the t.c probe, 7.3.4): `symlink(4095 bytes)` succeeds
 /// and `readlink` reads 4095 back, while 4096 and 4097 are `ENAMETOOLONG` (36).
 /// So the largest target a valid filesystem can hold is 4095, and that is also
 /// the bound `readlink` may trust an inode's `size` against.

@@ -2,7 +2,7 @@
 //! and the `/proc/sysvipc/shm` row that describes what they made.
 //!
 //! Every claim is one measured on a current host first (Linux 7.2.11,
-//! `.workbuddy/probe_sysv_shm.c`, `probe_shm_perm.c`, `probe_shm_rmid.c`,
+//! `docs/notes/probes/probe_sysv_shm.c`, `probe_shm_perm.c`, `probe_shm_rmid.c`,
 //! `probe_shm_ids.c`; the evidence and the decisions are `docs/notes/` §6.13)
 //! and then pinned against this kernel, which had no System V objects at all
 //! before the change this program ships with:
@@ -479,7 +479,7 @@ fn main() {
         let stat_denied = shmctl_raw(other, IPC_STAT, 0) == -1 && errno() == libc::EACCES;
         // A **valid** buffer: `IPC_SET` reads its record before it asks who is
         // calling, so a null one is `EFAULT` and never reaches the permission
-        // check (measured, `.workbuddy/probe_ipc_order.c`). The first draft of
+        // check (measured, `docs/notes/probes/probe_ipc_order.c`). The first draft of
         // this claim passed 0 and read the `EFAULT` as the claim failing.
         let mut record: ShmidDs = unsafe { std::mem::zeroed() };
         let set_denied = shmctl_raw(other, IPC_SET, &mut record as *mut ShmidDs as usize) == -1

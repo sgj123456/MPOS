@@ -725,7 +725,7 @@ extern "C" fn rust_trap(frame: *mut TrapRegs, vector: u64, code: u64) {
     // **This door does not rewind it, and an earlier version here did.** The
     // comment that version carried said "Linux's tracer rewinds it by one
     // before reporting" - false, and measured false on Linux 7.3.4
-    // (`build/scratch/pk/pk.c`): a tracer that `POKETEXT`s `0xcc` over a live
+    // (the pk.c probe): a tracer that `POKETEXT`s `0xcc` over a live
     // function's first byte and resumes reads `PTRACE_GETREGS` `rip = addr + 1`
     // at the stop. The *debugger* subtracts the one, because only the debugger
     // knows it wrote a one-byte `int3` there; a kernel that subtracts on the

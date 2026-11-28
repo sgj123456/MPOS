@@ -389,7 +389,7 @@ impl Core {
     /// legitimately claims the block while a record nothing can reach claims it
     /// too - and `e2fsck` walks the inode *table*, not the reachable tree, so it
     /// reports two inodes sharing a block. Measured on real ext4
-    /// (`build/scratch/freeino`, inode 4855994): Linux's `ext4_free_inode` sets
+    /// (the `freeino` probe, inode 4855994): Linux's `ext4_free_inode` sets
     /// `i_size`, `i_links_count` and `i_blocks` to zero, zeroes the extent tree,
     /// stamps `i_dtime`, and **keeps** mode, owner, flags and the timestamps -
     /// a check still names the record by them, so this is not a memset.

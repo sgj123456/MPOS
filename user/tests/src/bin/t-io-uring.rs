@@ -8,7 +8,7 @@
 //! stands between the claim and the syscall.
 //!
 //! Every answer asserted here was measured on Linux 7.2.11 first
-//! (`build/scratch/iouring/probe4.c`, `probe5.c`): a ring of `entries=8` comes
+//! (the probe4.c probe, `probe5.c`): a ring of `entries=8` comes
 //! back with `sq_entries=8`, `cq_entries=16`, `sq_off.array=320`, `cq_off.cqes=64`;
 //! `io_uring_enter` answers the count of SQEs it consumed; a `NOP` completes with
 //! `res=0` and the caller's `user_data`; `READ`/`WRITE`/`READV`/`WRITEV` complete

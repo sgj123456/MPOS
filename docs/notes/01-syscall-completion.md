@@ -272,10 +272,10 @@ a child note is not a second diagnostic, an uncoded warning counts under its own
 baseline is sorted and unique, every arm names a target and no two arms share arguments, a grown
 count and a never-seen lint are both violations, and a falling count is an improvement rather than a
 failure. The end-to-end pins were three deliberate breaks, each reverted: lowering `mpos-xtask`'s
-`too_many_arguments` from 2 to 1 reddened with *"is at 2, up from the recorded 1"* (`build/scratch/cf-count.log`,
+`too_many_arguments` from 2 to 1 reddened with *"is at 2, up from the recorded 1"* (`cf-count.log`,
 exit 1); a `fn clippy_probe_new_lint(x: u32) -> bool { if x > 3 { true } else { false } }` appended to
 `src/vfs/fdinfo.rs` reddened three arms with *"`clippy::needless_bool` is at 1, and the tree has never
-had that lint"* (`build/scratch/cf-newlint3.log`); and a blank line in `fuzz/fuzz_targets/ext4_image.rs`
+had that lint"* (`cf-newlint3.log`); and a blank line in `fuzz/fuzz_targets/ext4_image.rs`
 made `cargo fmt --check` on that workspace exit 1 with the diff naming the file. Raising the constant
 to 5 instead printed `fell from 5 to 2 - lower the constant` and passed, which is the half that keeps
 the ratchet honest rather than merely strict.

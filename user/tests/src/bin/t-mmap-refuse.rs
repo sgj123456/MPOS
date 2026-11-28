@@ -9,7 +9,7 @@
 //! it walks the entries of whatever directory it is given and maps the ones
 //! that open, and the mapped `/root/.local` killed it on the first read.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/mmapdir/{p,q,r}.c`): `mmap` of a
+//! Measured on Linux 7.2.14 (the p.c/q.c/r.c probes): `mmap` of a
 //! directory, a FIFO, a socket, a character device with no mmap operation and
 //! every `procfs`/`sysfs` file answers `-1 ENODEV`; a regular file's bytes map
 //! and read back. The refusals come in a measured order too: a zero length or

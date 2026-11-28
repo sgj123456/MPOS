@@ -155,7 +155,7 @@ struct TimerState {
     /// rather than as booleans because the field is a word: a reader compares
     /// the printed number against the flags it passed and against the header's
     /// constants, and two round-trips through `bool` would be a second spelling
-    /// of it. Measured on Linux 7.2.14 (`build/scratch/fdinfo/pertype.c`): a
+    /// of it. Measured on Linux 7.2.14 (the pertype.c probe): a
     /// plain arm answers `settime flags: 00`, an `ABSTIME` one `01`.
     settime_flags: usize,
 }
@@ -423,7 +423,7 @@ impl Inode for TimerFd {
     }
 
     /// Linux's name for the descriptor in `/proc/<pid>/fd` (measured,
-    /// `.workbuddy/probe_anon_fd_stat.c`).
+    /// `docs/notes/probes/probe_anon_fd_stat.c`).
     fn fd_name(&self) -> Option<alloc::string::String> {
         Some(alloc::string::String::from("anon_inode:[timerfd]"))
     }
@@ -431,7 +431,7 @@ impl Inode for TimerFd {
     /// The `timerfd` block Linux's `show_fdinfo` adds: the clock, the ticks
     /// waiting to be read, the last arm's flag word, and the two `timespec`s.
     ///
-    /// Measured whole on Linux 7.2.14 (`build/scratch/fdinfo/pertype.c`):
+    /// Measured whole on Linux 7.2.14 (the pertype.c probe):
     ///
     /// ```text
     /// clockid: 1
@@ -620,7 +620,7 @@ mod tests {
 
     /// The `timerfd` block is Linux's measured lines, in Linux's radixes.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/fdinfo/pertype.c`): a disarmed
+    /// Measured on Linux 7.2.14 (the pertype.c probe): a disarmed
     /// timer on `CLOCK_MONOTONIC` answered `clockid: 1`, `ticks: 0`,
     /// `settime flags: 00`, `it_value: (0, 0)`, `it_interval: (0, 0)`; an armed
     /// one read back the time **remaining** in `it_value` (a 100 s arm answered

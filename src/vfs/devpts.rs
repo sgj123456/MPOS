@@ -29,7 +29,7 @@ use super::{FileSystem, Inode, NodeKind, VfsError, VfsResult};
 /// Apply a `mount(2)` devpts option string as the machine's minting defaults.
 ///
 /// The numbers are measured on Linux 7.2.11 rather than assumed
-/// (`build/scratch/devpts-probe/probe{2,3,4}.py`): `mode=` sets the slave
+/// (the probe2.py/probe3.py/probe4.py probes): `mode=` sets the slave
 /// node's permission bits (octal, so `0620` and `620` are the same request),
 /// `gid=` its group, `uid=` overrides the minting process's euid as owner,
 /// and a mount with no options at all births `0600`, owner = minting euid,

@@ -4,7 +4,7 @@
 //! The kernel used to serve a named seqpacket connection as the byte stream
 //! `SOCK_STREAM` carries, so two sends could be read as one blob and a short
 //! read silently merged the rest of a message into the next one. Measured
-//! whole on a current host first (`.workbuddy/probe_unix_seqpacket{,2}.c`,
+//! whole on a current host first (the probe_unix_seqpacket.c/probe_unix_seqpacket2.c probes,
 //! Linux 7.2.11, over abstract names):
 //!
 //! * **One send is one message.** 3 then 5 bytes read back as 3 then 5, a
@@ -532,7 +532,7 @@ fn main() {
     // `SCM_RIGHTS` rides the message: a take installs the record's
     // descriptor, a peek installs its own set and leaves the record for the
     // take, and a zero-length data room still receives the control data.
-    // Measured on a current host (`.workbuddy/probe_unix_seqpacket3.c`).
+    // Measured on a current host (`docs/notes/probes/probe_unix_seqpacket3.c`).
     // ---------------------------------------------------------------------
     {
         let (c, s) = pair(&mut r, LISTEN);
@@ -689,7 +689,7 @@ fn main() {
     // ---------------------------------------------------------------------
     // A seqpacket socket with no peer: every send is ENOTCONN, and the name
     // is not looked at. Linux 7.2.11 measured the whole table
-    // (`.workbuddy/probe_unix_seqpacket_unconnected{,_msg}.c`): `write`, a
+    // (the probe_unix_seqpacket_unconnected.c/probe_unix_seqpacket_unconnected_msg.c probes): `write`, a
     // named send and a send with no name alike answer 107 for a live name, a
     // dead name, a regular file and a family-only address, while `sendto`
     // still refuses 129 bytes (EINVAL) and a bad pointer (EFAULT), and

@@ -123,7 +123,7 @@ impl CharDevice for ZeroDev {
     /// what it maps is fresh anonymous memory - not this device's bytes, which
     /// do not exist.
     ///
-    /// Measured on Linux 7.2.14 (`build/scratch/zeromap/{w,v,mat,n}.c`): two
+    /// Measured on Linux 7.2.14 (the w.c/v.c/mat.c/n.c probes): two
     /// `MAP_SHARED` mappings are **not** aliased (`a[0] = 0xabc` leaves
     /// `b[0] = 0`), a `MAP_PRIVATE` one is independent of both, a page-aligned
     /// offset a thousand pages past any file size is accepted, a 1 GiB length

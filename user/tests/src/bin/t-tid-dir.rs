@@ -13,7 +13,7 @@
 //!
 //! Which of the two names a *program* uses was §5.2's open question, and it is
 //! measured rather than guessed, on a current host under `strace`
-//! (`.workbuddy/probe_tid_dir.c`): `ps -eLf` walks the group - 306 opens of the
+//! (`docs/notes/probes/probe_tid_dir.c`): `ps -eLf` walks the group - 306 opens of the
 //! *relative* name `task`, beside not one absolute `/proc/<pid>/task/<tid>`
 //! path - while `gdb -p <tid>` opens **`/proc/<tid>/status`** outright. So the
 //! `task/` spelling is `procps`'s and the tid's own is a debugger's, which is
@@ -22,7 +22,7 @@
 //!
 //! # The measurement, whole
 //!
-//! One probe, a live thread of a live group (`.workbuddy/probe_tid_dir.c`,
+//! One probe, a live thread of a live group (`docs/notes/probes/probe_tid_dir.c`,
 //! Linux 7.2.11):
 //!
 //!   * `/proc/<tid>` is a `0555` directory whose **name set is the leader's
@@ -60,7 +60,7 @@
 //! not, which makes it the second half of what this program is about: it is
 //! reached through the group, it answers for **one task**, and the records it
 //! sits beside name a parent differently from its own list. Measured in the same
-//! session on the same fixture shape (`.workbuddy/probe_children_owner.c`,
+//! session on the same fixture shape (`docs/notes/probes/probe_children_owner.c`,
 //! Linux 7.2.11): the leader's child is listed under the leader alone and a
 //! **thread's** child under that thread alone; `/proc/<pid>/children` and
 //! `/proc/<tid>/children` are both `ENOENT`; the text is `<pid> ` per child and
@@ -75,7 +75,7 @@
 //! its creator's parent on Linux - `kernel_clone` turns `CLONE_THREAD` into
 //! `CLONE_PARENT`, so "threads share the parent" - where this kernel's thread
 //! carried **no** link at all, so all three doors read `0`. Measured in the
-//! same session (`.workbuddy/probe_children_owner.c`, Linux 7.2.11, the leader
+//! same session (`docs/notes/probes/probe_children_owner.c`, Linux 7.2.11, the leader
 //! `87096` whose own parent was `87094`): the worker thread `87099` read
 //! `getppid`, `status`'s `PPid` and `stat`'s field 4 as `87094` - its *group's*
 //! parent, not the tid that created it.
@@ -88,7 +88,7 @@
 //!   * a dying task **hands its children to an alive task of its group** before
 //!     init - the thread's child moved onto the leader's `children` list the
 //!     moment the thread exited, and the mirror is measured too
-//!     (`.workbuddy/probe_leader_exit.c`: a leader that leaves on `pthread_exit`
+//!     (`docs/notes/probes/probe_leader_exit.c`: a leader that leaves on `pthread_exit`
 //!     while its worker runs gives the *worker* its child, whose `PPid` still
 //!     reads the group because that is the worker's `tgid`);
 //!   * and **`wait` walks every thread of the caller's group** - with the
@@ -326,7 +326,7 @@ fn main() {
     // its creator's parent - the same number the leader reads - and the three
     // doors are one rule. Measured: the worker `87099` read `87094` through all
     // three while the leader `87096`'s own parent was `87094`
-    // (`.workbuddy/probe_children_owner.c`).
+    // (`docs/notes/probes/probe_children_owner.c`).
     let leader_ppid = status_line(&format!("/proc/{pid}/status"), "PPid")
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or(-1);
@@ -551,7 +551,7 @@ fn main() {
     // A wait is the group's, not the forking thread's: `do_wait` walks every
     // thread of the caller's group, so the leader sees a child its worker
     // forked - and `WNOHANG` answers "not yet" (`0`), not `ECHILD`, because
-    // the child exists. Measured: `.workbuddy/probe_children_owner.c` read the
+    // the child exists. Measured: `docs/notes/probes/probe_children_owner.c` read the
     // leader's `waitpid(child B, WNOHANG)` as `0`.
     let mut probe_status = 0;
     let probe = unsafe { libc::waitpid(child_b, &mut probe_status, libc::WNOHANG) };
@@ -594,7 +594,7 @@ fn main() {
     // `forget_original_parent` hands a dying task's children to an alive task
     // of its group before init - measured: the thread's child moved onto the
     // leader's `children` list (`probe_children_owner.c`). The mirror is
-    // measured too (`.workbuddy/probe_leader_exit.c`): a leader that leaves on
+    // measured too (`docs/notes/probes/probe_leader_exit.c`): a leader that leaves on
     // `pthread_exit` under a live worker gives the *worker* its child.
     //
     // A dead thread also takes its tid with it: Linux unhooks a task from the
@@ -694,7 +694,7 @@ fn main() {
     // (`do_notify_parent`'s `thread_group_leader` clause). Measured with the
     // signal *blocked*, which is the only way a record that was never queued
     // can be told from one that was delivered: a `fork` child's death queues
-    // one, a thread's queues nothing (`.workbuddy/probe_children_owner.c`).
+    // one, a thread's queues nothing (`docs/notes/probes/probe_children_owner.c`).
     //
     // The observer must be the group's **parent**, not the group: a thread's
     // `parent` link is the parent of its process, so the record a missing
@@ -706,7 +706,7 @@ fn main() {
     //
     // Blocked is the only way to tell "never queued" from "delivered": the
     // probe measured a `fork` child's death as one queued record and a thread's
-    // as none (`.workbuddy/probe_children_owner.c`), and it had to do the same
+    // as none (`docs/notes/probes/probe_children_owner.c`), and it had to do the same
     // scenario in a child of its own for the same reason.
     let quiet = in_child(|| {
         let mut chld: libc::sigset_t = unsafe { core::mem::zeroed() };

@@ -2,7 +2,7 @@
 //!
 //! An empty name is answered by the **name**: `ENOENT`, before the descriptor is
 //! asked anything about it - neither whether it is open nor what kind it is.
-//! Measured on a current host before this landed (`.workbuddy/probe_at_dirfd.c`,
+//! Measured on a current host before this landed (`docs/notes/probes/probe_at_dirfd.c`,
 //! Linux 7.2.9, every call through `syscall(2)`): `newfstatat(1000, "", &st, 0)`
 //! with `1000` not open answers `ENOENT`, and so does the same call through a
 //! dirfd open on a regular file - where the *relative* name beside it answers
@@ -87,7 +87,7 @@ fn c(p: &str) -> CString {
 /// `libc::syscall` speaks the *libc* protocol rather than the kernel's: it
 /// answers -1 with `errno` set, so the number is read back here rather than
 /// taken from the return value (`t-fchmodat2`'s helper negates its own `errno`
-/// for the same reason, and the C probe in `.workbuddy/` prints it beside each
+/// for the same reason, and the C probe in the  probe prints it beside each
 /// call).
 fn refused(value: i64) -> Option<i32> {
     if value >= 0 {

@@ -13,7 +13,7 @@
 //!     aliasing its low 256 bytes (`pci_ext_cfg_is_aliased`);
 //!   * everything else publishes 256 without a question.
 //!
-//! Measured on a current host first (`.workbuddy/probe_pci_ext.c`, as root):
+//! Measured on a current host first (`docs/notes/probes/probe_pci_ext.c`, as root):
 //! the file's size is 4096 for PCIe functions and host bridges and 256 for an
 //! IOMMU, an SMBus controller and an LPC bridge; a 4096-byte file answers at
 //! 0x100, 0xfff and 0xff8 (short at the end), and 0x1000 is EOF; a 256-byte

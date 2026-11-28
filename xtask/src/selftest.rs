@@ -223,6 +223,8 @@ pub fn run(
     check_target_gates()?;
     check_boot_openings()?;
     check_syscall_inventory()?;
+    check_citations()?;
+    check_doc_budget()?;
     check_fuzz_targets_declared()?;
 
     // Stage 1 starts here and is *joined* at the first arm's report. The two
@@ -546,6 +548,61 @@ fn check_boot_openings() -> Result<()> {
     );
 }
 
+/// The fifth structural check: the documentation library has a ceiling.
+///
+/// A document library that only grows stops being read, and nothing in the
+/// toolchain ever notices a `§N.M` section being appended to forever. The gate
+/// and its reasoning are [`crate::gates::doc_budget`]'s; this is only the
+/// report, which has to say what to *do* - an over-budget library with no named
+/// exit is a rule people learn to work around.
+fn check_doc_budget() -> Result<()> {
+    println!("Target gates: the documentation library is within its budget");
+    let over = crate::gates::doc_budget(&utils::project_root()?)?;
+    if over.is_empty() {
+        return Ok(());
+    }
+    for row in &over {
+        eprintln!(
+            "  {}: {} lines (ceiling {})",
+            row.file, row.lines, row.ceiling
+        );
+    }
+    bail!(
+        "documentation is over budget; the honest answers are to cut a section that \
+         repeats itself or records a measurement the code no longer has, to move a \
+         superseded one to docs/notes/archive/, or to split a file that has outgrown \
+         its phase (AGENTS.md \u{a7}7, `cargo xtask test`)"
+    );
+}
+
+/// The fourth structural check, and the one this repository paid the most for:
+/// a citation that names a directory git does not carry.
+///
+/// Measured 2026-11-28 before the repair: 613 distinct probe paths cited from
+/// `src/`, `arch/`, `crates/`, `xtask/` and `user/`, and **430 of them no
+/// longer existed on any disk** — `build/scratch/` was empty and 947 citations
+/// named it. A comment reading "measured, see `build/scratch/bus/g.c`" is not
+/// stale documentation; it is a sentence shaped like evidence that a reader
+/// cannot tell from evidence, which is why the repair was to *keep* the probes
+/// (`docs/notes/probes/`) rather than to delete the citations.
+fn check_citations() -> Result<()> {
+    println!("Target gates: every citation names a file the repository carries");
+    let dangling = crate::gates::dangling_citations(&utils::project_root()?)?;
+    if dangling.is_empty() {
+        return Ok(());
+    }
+    for c in &dangling {
+        eprintln!("  {}:{} cites `{}`", c.file, c.line, c.cited);
+    }
+    bail!(
+        "{} citation(s) point into a directory git ignores - a probe that still \
+         measures something is kept in docs/notes/probes/ and cited there, and one \
+         whose number is already written down is cited by its `§N.M` section \
+         (docs/notes/probes/README.md)",
+        dangling.len()
+    );
+}
+
 /// The third structural check, and the same species as the two above: a claim
 /// in a document that nothing re-measures. `docs/uapi/` states the inventory's
 /// invariant as "what matters is *arms = rows*: a syscall landing without a row
@@ -643,6 +700,8 @@ const LEAF_CRATES: &[&str] = &[
     "mpos-fdt",
     "mpos-acpi",
     "mpos-link",
+    "mpos-ext4",
+    "mpos-contracts",
 ];
 
 fn run_unit_tests() -> Result<String> {

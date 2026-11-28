@@ -8,7 +8,7 @@
 //! not exist yet.
 //!
 //! The descriptor's own shape was measured on Linux 7.2.11 before it was
-//! written (`.workbuddy/probe_mntapi*.c`; the table is `docs/notes/` §3.16):
+//! written (the probe_mntapi*.c probe; the table is `docs/notes/` §3.16):
 //! `fstat` reports a 0-byte regular file with mode `0600`, `read(2)` answers
 //! `ENODATA` (the context has nothing to read back and says so - the same
 //! `ENODATA` an extended attribute's absence answers), `write(2)` is `EINVAL`,

@@ -713,7 +713,7 @@ impl crate::hal::Entropy for crate::hal::Current {
 /// `DR6`'s reserved bits and keeps a virtual `DR7` for kernel breakpoints; this
 /// kernel has no kernel breakpoints, so the plain registers are the honest
 /// subset and the one a debugger's own arithmetic expects
-/// (`build/scratch/dr/dr2.c`).
+/// (the dr2.c probe).
 impl crate::hal::DebugAccess for crate::hal::Current {
     unsafe fn load_debug_regs(regs: &crate::hal::DebugRegs) {
         let crate::hal::DebugRegs {

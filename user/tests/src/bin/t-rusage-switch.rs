@@ -8,15 +8,14 @@
 //! CPU pair it had been counting for years, so a program that asked "did I block
 //! or was I preempted" was told "neither, ever".
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/rusage/switch.c`, musl static):
+//! Measured on Linux 7.2.14 (the switch.c probe, musl static):
 //! 200 `nanosleep(1ms)` calls moved `ru_nvcsw` by exactly +200 and `ru_nivcsw`
 //! by +0, while 200 `sched_yield` calls moved them +0/+1 - the yield returns to
 //! the same task, so it is one switch, and it lands in the *involuntary* column
 //! because the task was runnable when it gave the CPU up. A hundred sleeps in a
 //! joined thread moved the process's `RUSAGE_SELF` pair 0/0 -> 101/1 while that
-//! thread's own `RUSAGE_THREAD` read 100/0 (`.workbuddy` sibling
-//! `build/scratch/rusage/threadsw.c`), which is why the group has the totals and
-//! the thread has its own.
+//! thread's own `RUSAGE_THREAD` read 100/0 (the `threadsw.c` probe), which is why
+//! the group has the totals and the thread has its own.
 //!
 //! Every claim here is a **movement**, never a constant: a host's own switch
 //! count at program start is nonzero (this container reads 0/0, but a shell's

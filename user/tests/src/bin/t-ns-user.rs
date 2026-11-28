@@ -373,7 +373,7 @@ fn main() {
     //
     // This runs before the `unshare` below so both sides are in the machine
     // namespace and the map line names the machine's stored id, exactly as the
-    // probe measured (`.workbuddy/probe-userns9.c`). Two pipes carry the
+    // probe measured (`docs/notes/probes/probe-userns9.c`). Two pipes carry the
     // handshake: the child reports its "before" view, the parent writes the maps
     // and releases the child, the child reports its "after" view.
     //
@@ -383,7 +383,7 @@ fn main() {
     // starts with everything and the grant would otherwise be invisible. The
     // maps here must be written by a caller that still holds what it takes - a
     // root caller that has emptied its own sets may not write a uid map at all
-    // (measured, `.workbuddy/probe-userns13.c`), so the drop cannot live in
+    // (measured, `docs/notes/probes/probe-userns13.c`), so the drop cannot live in
     // this process.
     if let Ok((ready_r, ready_w)) = rustix::pipe::pipe() {
         if let Ok((go_r, go_w)) = rustix::pipe::pipe() {
@@ -486,7 +486,7 @@ fn main() {
     // child it makes must still read the full set, and would read the empty one
     // it inherited without the grant. No map is written here on purpose - a root
     // caller that has emptied its sets may not write a uid map at all (measured,
-    // `.workbuddy/probe-userns13.c`), so the claim is the child's own view and
+    // `docs/notes/probes/probe-userns13.c`), so the claim is the child's own view and
     // nothing else.
     if let Ok((grant_r, grant_w)) = rustix::pipe::pipe() {
         let helper = unsafe { libc::fork() };

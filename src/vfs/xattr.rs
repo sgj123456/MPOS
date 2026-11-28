@@ -12,7 +12,7 @@
 //!
 //! Measured on Linux 7.2.11 first (uid 1000, `/dev/shm` a tmpfs), and the
 //! numbers below are that run rather than a reading of the man page
-//! (`.workbuddy/probe_xattr{2,3,4,5,6}.c`, 2026-10-30):
+//! (the probe_xattr2.c/probe_xattr3.c/probe_xattr4.c/probe_xattr5.c/probe_xattr6.c probes, 2026-10-30):
 //!
 //! - `setxattr("user.a","v1",2,0)` answers 0; `getxattr(..., buf, 0)` answers 2
 //!   - the length the caller needs, with the buffer pointer never touched - and

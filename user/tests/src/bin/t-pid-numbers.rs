@@ -4,7 +4,7 @@
 //!
 //! All of them answer the child's number in some namespace, and which one is
 //! not a matter of taste - it was measured on a current host first
-//! (`.workbuddy/probe_pid_numbers.c`, Linux 7.2.11, the probe standing as pid 1
+//! (`docs/notes/probes/probe_pid_numbers.c`, Linux 7.2.11, the probe standing as pid 1
 //! of a fresh pid namespace so every number is small enough to read):
 //!
 //! * `fork` answers the child's number **in the caller's namespace** (`2` for a

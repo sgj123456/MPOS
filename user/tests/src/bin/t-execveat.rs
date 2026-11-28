@@ -7,7 +7,7 @@
 //! file-action path reaches it, and a program that execs an already-verified
 //! descriptor has no fallback.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/exat.c`) before any claim:
+//! Measured on Linux 7.3.4 (the exat.c probe) before any claim:
 //!
 //! | what | Linux |
 //! |---|---|

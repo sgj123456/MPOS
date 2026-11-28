@@ -8,7 +8,7 @@
 //! is worse than one refused, because the caller has been told it holds
 //! something it does not.
 //!
-//! Measured whole on Linux 7.3.4 (`build/scratch/opath/{t,combos}.c`,
+//! Measured whole on Linux 7.3.4 (the t.c/combos.c probes,
 //! `docs/notes/` §6.177) before any claim was written:
 //!
 //! | what | Linux |
@@ -38,7 +38,7 @@
 //! them. `mmap`, `readahead`, `sync_file_range`, `fsync`, `fdatasync`,
 //! `sendfile`, `copy_file_range`, `splice`, `flock` and `fallocate` are all
 //! **`EBADF`** on Linux for an `O_PATH` descriptor
-//! (`build/scratch/opathmmap/`, eight probes) - and the refusals are
+//! (the  probe, eight probes) - and the refusals are
 //! **authority**, not tidiness: `open(path, O_PATH)` asks no permission on the
 //! file, so a descriptor can name a file the caller cannot open. This kernel
 //! served six of them, copied 16 bytes through one, and *grew a file* through
@@ -128,7 +128,7 @@ fn main() {
             // O_PATH` for an `O_PATH` open and sets `acc_mode = 0`, so the
             // access bits, `O_APPEND`, `O_NONBLOCK`, `O_SYNC`, `O_TRUNC` and
             // `O_CREAT` are all dropped: measured on Linux 7.3.4
-            // (`build/scratch/opathmmap/fold.c`), opening one file with
+            // (the fold.c probe), opening one file with
             // `O_PATH|O_APPEND|O_NONBLOCK|O_SYNC|O_TRUNC|O_NOFOLLOW` reports
             // `F_GETFL = 0x220000` - `O_PATH|O_NOFOLLOW` alone. This kernel
             // reported the whole word *plus* the access bits (`0x208001` for
@@ -243,7 +243,7 @@ fn main() {
     // A descriptor opened `O_PATH` on a **directory** is exactly what an `*at`
     // door wants as its dirfd: it names the directory without opening it. All
     // of them are served through one - measured on Linux 7.3.4
-    // (`build/scratch/opathfd/{t,fin}.c`, `docs/notes/` §6.178) - and the
+    // (the t.c/fin.c probes, `docs/notes/` §6.178) - and the
     // *reverse* holds too: the doors that would touch the subject's contents
     // refuse it (`fchmod`, `getdents64`, `read`).
     //
@@ -304,7 +304,7 @@ fn main() {
     //
     // Linux refuses **all** of them for an `O_PATH` descriptor, and each with
     // `EBADF` rather than whatever the door would say about its own arguments.
-    // Measured raw on 7.3.4 (`build/scratch/opathrest/t.c`): `fchown`, the four
+    // Measured raw on 7.3.4 (the t.c probe): `fchown`, the four
     // `f*xattr` doors, `ftruncate`, `fallocate`, `fadvise64` and `ioctl` are all
     // `EBADF`, while `fstat` and `fchdir` are served. This kernel served seven of
     // the nine - including `fchown`, which *changed the owner*, and `fadvise64`,
@@ -384,7 +384,7 @@ fn main() {
         // *what this descriptor is* are **served** (`F_GETFD`, `F_GETFL`,
         // `F_SETFD`, `F_DUPFD*`), and the ones that would act on the file
         // behind it are `EBADF` (`F_SETFL` and the six lock commands).
-        // Measured raw on Linux 7.3.4 (`build/scratch/fcntl/t.c`). This
+        // Measured raw on Linux 7.3.4 (the t.c probe). This
         // kernel served `F_SETFL` - which stored a status word on a descriptor
         // that has no open file to carry one - and answered the lock commands
         // from the lock table.
@@ -430,8 +430,7 @@ fn main() {
         // passing `File::pre_read`/`pre_write`, which is the one place item 297
         // put the `O_PATH` predicate - so each owed its own line and none had
         // one. Measured whole on Linux 7.3.4
-        // (`build/scratch/opathmmap/{matrix,sweep,order6,order7,order9,
-        // order10,sf,fa2}.c`): **all nine answer `EBADF`**, and the wrong access
+        // (the matrix.c/sweep.c/order6.c/order7.c/order9.c/order10.c/sf.c/fa2.c probes): **all nine answer `EBADF`**, and the wrong access
         // *mode* is `EBADF` too (`readahead` on a write-only descriptor,
         // `splice` from one) - the same two questions `read`/`write` ask.
         //
@@ -521,7 +520,7 @@ fn main() {
         // *named it* `ENOSYS`, which was wrong: the call has been dispatched all
         // along and only the `O_PATH` check was missing. Its rule is this
         // family's rather than "regular files only": measured on Linux 7.3.4
-        // (`build/scratch/opathmmap/gaps.c`), `syncfs(O_PATH)` is `EBADF` while
+        // (the gaps.c probe), `syncfs(O_PATH)` is `EBADF` while
         // **`syncfs(pipe)` is served with 0** - Linux asks the file's
         // *superblock*, and a pipe's file has one. So the refusal is the
         // `O_PATH` question, and the pipe neighbour below is what proves it.
@@ -605,7 +604,7 @@ fn main() {
         }
         // And the access-mode half, which is the same predicate asked a
         // different way: `readahead` on a **write-only** descriptor is `EBADF`
-        // on Linux (`build/scratch/opathmmap/mode2.c`), because the question is
+        // on Linux (the mode2.c probe), because the question is
         // "may this descriptor be read", not "is this word `O_PATH`".
         if let Ok(wr) = rustix::fs::open(FILE, OFlags::WRONLY, Mode::empty()) {
             let wr_raw = std::os::fd::AsRawFd::as_raw_fd(&wr);
@@ -634,7 +633,7 @@ fn main() {
     // The half of the flag that makes every refusal above load-bearing rather
     // than tidy: `open(path, O_PATH)` **asks nothing of the file's own mode**,
     // which is why the descriptor must then be refused by every contents door.
-    // Measured on Linux 7.3.4 (`build/scratch/opathmmap/{opening2,shadow}.c`):
+    // Measured on Linux 7.3.4 (the opening2.c/shadow.c probes):
     // as uid 1000, a file the caller owns opened `0000` refuses `O_RDONLY` with
     // `EACCES` and **serves `O_PATH`**; `/etc/shadow` does the same (`0600`,
     // owner `nobody`). The *parent directory's* search bit is still asked and
@@ -697,7 +696,7 @@ fn main() {
                 // The parent's **search** bit is still required, which is the
                 // half of the rule that survives the file's own mode being
                 // ignored: measured on Linux 7.3.4
-                // (`build/scratch/opathmmap/opening2.c`), a path inside a `0000`
+                // (the opening2.c probe), a path inside a `0000`
                 // directory is `EACCES` under `O_PATH` too. The directory is
                 // made `0000` by the parent before the fork (see below), so the
                 // child never has to change a mode it no longer owns.

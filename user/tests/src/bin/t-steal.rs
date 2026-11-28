@@ -20,8 +20,7 @@
 //! parent of it: waitpid(7) = -1 errno=10 status=0x0
 //! ```
 //!
-//! and on Linux, for the same sequence (`.workbuddy`-style probe `steal.c`,
-//! reproduced in `build/scratch/reapwait/`):
+//! and on Linux, for the same sequence (the `steal.c` probe):
 //!
 //! ```text
 //! MY waitpid(<the helper's child>, WNOHANG) = -1 errno=10 (ECHILD)

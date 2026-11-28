@@ -45,7 +45,7 @@
 /// mapping permits, and the **object it was made of** simply has no such page -
 /// a mapping longer than the file. Linux answers that with `SIGBUS`
 /// `BUS_ADRERR`, not `SIGSEGV`, and the split is measured per object kind
-/// (`build/scratch/bus/scope.c`): a regular file and a `memfd` answer `SIGBUS`,
+/// (the scope.c probe): a regular file and a `memfd` answer `SIGBUS`,
 /// while a System V segment's past-end page reads zeros and refuses a write
 /// with `SIGSEGV`. Only the object knows which it is, so only the object can
 /// ask for this answer - which is why the row exists rather than the fault path

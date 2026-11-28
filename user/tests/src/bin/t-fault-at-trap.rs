@@ -1,7 +1,7 @@
 //! t-fault-at-trap - a handled `#PF` enters its handler *at the fault*, fixes
 //! the mapping, and resumes the same instruction with every register intact.
 //!
-//! Measured on Linux 7.2.14 (`build/scratch/pfdeliver/rel.c`, `resume.c`,
+//! Measured on Linux 7.2.14 (the rel.c probe, `resume.c`,
 //! `resume8.c`), a `PROT_NONE` page whose handler calls `mprotect` and returns:
 //! the handler runs on **every** child (16/16), `si_addr` names the page, and
 //! the store whose fault started all this completes with a live value in

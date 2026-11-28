@@ -1,7 +1,7 @@
 //! `/proc/<pid>/stat`'s minor-fault columns are counters, not literals.
 //!
 //! Fields 10 and 11 were two borrowed `"0"`s. What Linux answers, measured on
-//! a current host (Linux 7.2.14, `build/scratch/statflags/`):
+//! a current host (Linux 7.2.14, the  probe):
 //!
 //! * `j.c` - mapping 3 MiB and touching nothing moves field 10 not at all;
 //!   writing pages moves it. The kernel allocates in batches, so the *count* is

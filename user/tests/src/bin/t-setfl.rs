@@ -2,7 +2,7 @@
 //! teeth: a read through a description whose *status* carries it leaves the
 //! file's access clock alone.
 //!
-//! Measured on a current host first (`build/scratch/setfl/{p,q,r,t,u}.c`, Linux
+//! Measured on a current host first (the p.c/q.c/r.c/t.c/u.c probes, Linux
 //! 7.2.14, `gcc -O1`):
 //!
 //! * a plain description's `F_GETFL` has no `O_NOATIME` (`0x8002`), and
@@ -246,7 +246,7 @@ fn main() {
 
     // ---- the bit this kernel does not carry, claimed narrowly. Linux reports
     // ---- an O_ASYNC the open asked for and *cannot clear it* through F_SETFL:
-    // ---- measured (`build/scratch/setfl/q.c`), `F_GETFL=0xa002` before and
+    // ---- measured (the q.c probe), `F_GETFL=0xa002` before and
     // ---- after `F_SETFL(0)`. It is the open's own word, not a status bit - the
     // ---- same split as O_NOFOLLOW. What this kernel does not do is *set* it
     // ---- from F_SETFL, which needs fasync/SIGIO plumbing; that is §5.2's named

@@ -19,7 +19,7 @@
 //! The first version of this program expected the shell's `waitpid` to answer
 //! the leader while the workers still ran. A leader that leaves on the thread
 //! door is a **zombie**, not a corpse: measured on a current host
-//! (`.workbuddy/probe_exit_group_thread.c`, C/C2), `/proc/<leader>/stat` says
+//! (`docs/notes/probes/probe_exit_group_thread.c`, C/C2), `/proc/<leader>/stat` says
 //! `Z`, `waitpid(leader, WNOHANG)` answers `0` (not `ECHILD`), and the parent
 //! reaps it only when the group's last thread leaves - with that thread's code.
 //! So the claims below are Linux's two halves: the threads run while the leader

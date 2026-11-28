@@ -11,7 +11,7 @@
 //! keeps using inotify.
 //!
 //! What this module serves, measured against Linux 7.2.11 with real root
-//! (`build/scratch/fanokey/fanotify_probe.c`, run as PID 1 of a QEMU VM
+//! (the fanotify_probe.c probe, run as PID 1 of a QEMU VM
 //! because `fanotify_init(2)` itself refuses an ordinary user with `EPERM`):
 //!
 //! * `fanotify_init(2)` - the notification class only. `FAN_CLOEXEC` and

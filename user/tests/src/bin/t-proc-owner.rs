@@ -2,7 +2,7 @@
 //! so: the directory that carries the name, and everything under it, is owned
 //! by that process's ids rather than by root.
 //!
-//! Measured on a current host first (`build/scratch/attr2/powner*.c`, Linux
+//! Measured on a current host first (the powner*.c probe, Linux
 //! 7.2.11). The two halves are separate rules, which is why this pin walks
 //! both:
 //!
@@ -181,7 +181,7 @@ fn main() {
     );
 
     // The links and directories under it follow the same rule - the
-    // measurement that added these (`build/scratch/fdns/p2.c`) asked `lstat`
+    // measurement that added these (the p2.c probe) asked `lstat`
     // of each, because a descriptor's *target* has its own owner and the
     // question here is the link's.
     r.check(

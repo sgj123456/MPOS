@@ -9,7 +9,7 @@
 //! else's slot, so the child it named kept its old nice and the caller was told
 //! the write succeeded. Linux wrote the child, and read 7 back.
 //!
-//! Measured on a current host first (`build/scratch/nsnum/{p,q,r}.c`, Linux
+//! Measured on a current host first (the p.c/q.c/r.c probes, Linux
 //! 7.2.11), where the namespace's second task has `RLIMIT_NOFILE` 123/456:
 //!
 //! ```text

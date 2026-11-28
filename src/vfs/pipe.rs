@@ -41,7 +41,7 @@ pub const PIPE_BUF: usize = 4096;
 /// It is the *default* rather than the capacity: `F_SETPIPE_SZ` changes a
 /// pipe's own, and Linux's `pipe-max-size` (1 MiB) is the ceiling a caller
 /// without `CAP_SYS_RESOURCE` may not pass. Measured on Linux 7.3.4
-/// (`build/scratch/opathmmap/gaps2.c`): the default is 65536, a request below a
+/// (the gaps2.c probe): the default is 65536, a request below a
 /// page reads back 4096, `4097` reads back `8192`, `1 << 20` is accepted, and
 /// `1 << 30` is `EPERM` - so requests round **up** to a page and the ceiling is
 /// the sysctl's number, not the socket's.
@@ -136,7 +136,7 @@ impl Ring {
     /// caller asked to see, across send boundaries, while the descriptors a
     /// send carried stay queued for the read that consumes their bytes
     /// (Linux's `MSG_PEEK` reads across skbs and attaches the first one's
-    /// control data; measured in `.workbuddy/probe_unix_peek.c`).
+    /// control data; measured in `docs/notes/probes/probe_unix_peek.c`).
     fn peek(&self, buf: &mut [u8], want: usize) -> usize {
         let n = want.min(buf.len()).min(self.len());
         buf[..n].copy_from_slice(&self.bytes[self.start..self.start + n]);
@@ -205,7 +205,7 @@ struct PipeState {
     /// the caller drains the node between them (`docs/notes/` §3.44).
     ///
     /// A pipe's two sides do not arrive alike, and that is measured on Linux
-    /// 7.3.6 (`build/scratch/etfd/`):
+    /// 7.3.6 (the  probe):
     ///
     /// * the **read** side arrives on **every** write, even one that lands
     ///   beside bytes nobody has taken - `c.c` writes `'b'` with `'a'` still
@@ -225,7 +225,7 @@ impl PipeState {
     /// Forget the buffer, as closing the last end of a FIFO does: the bytes a
     /// gone pipeline left behind do not belong to whoever opens the name next.
     /// Linux discards a FIFO's buffer when both its read and write counts reach
-    /// zero (measured, `.workbuddy/probe_fifo.c`), and the two offsets go with
+    /// zero (measured, `docs/notes/probes/probe_fifo.c`), and the two offsets go with
     /// it so a queued SCM_RIGHTS record cannot survive either.
     fn discard_buffer(&mut self) {
         self.data.clear();
@@ -327,7 +327,7 @@ pub fn pair() -> (Arc<PipeEnd>, Arc<PipeEnd>) {
 /// (`SOCK_STREAM` socketpair and AF_UNIX stream): Linux raises the signal for
 /// the pipe's partial write and returns the count, but a stream's partial
 /// send returns the count silently. Measured on a current host
-/// (`.workbuddy/probe_sigpipe4.c`, Linux 7.2.11): a 200000-byte write into a
+/// (`docs/notes/probes/probe_sigpipe4.c`, Linux 7.2.11): a 200000-byte write into a
 /// pipe with 5536 bytes free whose reader closes mid-call answers 57344 with
 /// a handler flag set, while the same race on a `SOCK_STREAM` pair answers
 /// 219264 with no signal. The zero-byte case raises for both, and that raise
@@ -407,7 +407,7 @@ impl Channel {
 
     /// Open one end of the FIFO, running Linux's rendezvous.
     ///
-    /// Measured on a current host through `syscall(2)` (`.workbuddy/probe_fifo.c`,
+    /// Measured on a current host through `syscall(2)` (`docs/notes/probes/probe_fifo.c`,
     /// Linux 7.2.9), and the whole shape is in `docs/uapi/` §5.2:
     /// `open(O_RDONLY)` with no writer and `open(O_WRONLY)` with no reader both
     /// **park** until a peer opens the other end; `open(O_RDWR)` does not park
@@ -489,7 +489,7 @@ impl Channel {
     /// own order, where `fifo_open`'s `err_rd:` label is reached because
     /// `wait_event_interruptible` answers `-ERESTARTSYS` for `SIGKILL` as well.
     /// Measured on a current host before it was built
-    /// (`.workbuddy/probe_fifo_park.c`, Linux 7.2.9): a reader parked in
+    /// (`docs/notes/probes/probe_fifo_park.c`, Linux 7.2.9): a reader parked in
     /// `open(O_RDONLY)` and killed inside the park leaves `open(O_WRONLY|
     /// O_NONBLOCK)` answering `ENXIO` (errno 6) rather than a success off a
     /// reader that is gone, and a parked *writer*'s death leaves a reader
@@ -667,7 +667,7 @@ impl PipeEnd {
                 st.consumed += n as u64;
                 // The write side's edge, and it is **not** every read: Linux's
                 // `pipe_read` only wakes writers when it began on a *full*
-                // pipe (`build/scratch/etfd/j.c`: 4096 freed from a full pipe
+                // pipe (the j.c probe: 4096 freed from a full pipe
                 // reports `EPOLLOUT`, the next 4096 reports nothing, and the
                 // pipe must be refilled before a read reports again). Counting
                 // every read here would wake a writer on each drain, which is
@@ -737,7 +737,7 @@ impl PipeEnd {
             st.data.put(buf, n, capacity);
             st.written += n as u64;
             // The read side's edge: every write is one, whether or not the
-            // pipe already held bytes (`build/scratch/etfd/c.c`).
+            // pipe already held bytes (the c.c probe).
             st.arrivals_read += 1;
             Ok(Some(n))
         })
@@ -841,11 +841,11 @@ impl PipeEnd {
     /// when the request is outside what a caller without `CAP_SYS_RESOURCE` may
     /// ask for. Linux rounds **up** to a page, refuses below a page, and refuses
     /// above `pipe-max-size` with `EPERM`; the rounding and the two bounds are
-    /// measured (`build/scratch/opathmmap/gaps2.c`: `4097` -> `8192`, `0`/`1` ->
+    /// measured (the gaps2.c probe: `4097` -> `8192`, `0`/`1` ->
     /// `4096`, `1 << 20` accepted, `1 << 30` -> `EPERM`).
     ///
     /// A shrink is honoured **only down to what is already buffered**: measured
-    /// on Linux 7.3.4 (`build/scratch/opathmmap/shrink.c`), a pipe holding
+    /// on Linux 7.3.4 (the shrink.c probe), a pipe holding
     /// 32768 bytes refused `F_SETPIPE_SZ(4096)` with **`EBUSY`** and kept
     /// `65536`, and the reader then drained all 32768. That is `pipe_set_size`'s
     /// own rule (`if (size < pipe->nrbufs) return -EBUSY`), and it is why this
@@ -1003,7 +1003,7 @@ impl Inode for PipeEnd {
 
     /// `FIONREAD` on a pipe reports its queued bytes, and it is the *same*
     /// buffer both ends count: a write end answers what its peer could read,
-    /// measured on the host (`.workbuddy/probe_fionread.c`, Linux 7.2.9).
+    /// measured on the host (`docs/notes/probes/probe_fionread.c`, Linux 7.2.9).
     fn fionread(&self) -> Option<VfsResult<usize>> {
         Some(Ok(self.buffered()))
     }
@@ -1374,7 +1374,7 @@ impl Inode for DuplexEnd {
     /// links, so this end's *read* count lives in its read half and its
     /// *write* count in its write half. Folding them into one number is what
     /// let a peer draining its send window report an `EPOLLIN` edge that never
-    /// happened (`build/scratch/etfd/l.c`, `docs/notes/` §3.44).
+    /// happened (the l.c probe, `docs/notes/` §3.44).
     fn poll_arrivals(&self) -> Option<Arrivals> {
         let read = self.read.poll_arrivals()?;
         let write = self.write.poll_arrivals()?;
@@ -1777,7 +1777,7 @@ mod tests {
     /// blocking: the *non-blocking* doors. A non-blocking writer with no reader
     /// is refused (`ENXIO`) rather than parked, and a non-blocking reader with
     /// no writer opens (its reads will see end-of-stream) - both measured on a
-    /// current host in `.workbuddy/probe_fifo.c`, and the shape the whole
+    /// current host in `docs/notes/probes/probe_fifo.c`, and the shape the whole
     /// rendezvous turns on.
     #[test]
     fn a_fifo_channel_refuses_a_lonely_nonblocking_writer() {

@@ -4,7 +4,7 @@
 //! Linux keeps one `sighand_struct` per thread group (`CLONE_SIGHAND`, implied
 //! by `CLONE_THREAD`), so a handler installed by any thread is the handler the
 //! leader reads back. Measured on a current host first
-//! (`.workbuddy/probe_thread_sighand.c`, Linux 7.2.11): a `pthread` that
+//! (`docs/notes/probes/probe_thread_sighand.c`, Linux 7.2.11): a `pthread` that
 //! installs `SIGUSR1` leaves the main thread reading that same address, a
 //! disposition the leader sets is what a later thread reads, and a `fork` child
 //! holds its own copy - a change the parent makes after the fork does not move

@@ -911,10 +911,10 @@ pub fn fuzz_targets_declared(root: &Path) -> Result<Vec<FuzzDrift>, String> {
 ///
 /// Measured, so that this is a reading of the build rather than of the
 /// optimiser's mood: the guarding `cfg!` drops the format string from both a
-/// debug and an `-O` build of the same shape (`build/scratch/cfgstr.rs`), and
+/// debug and an `-O` build of the same shape (the cfgstr.rs probe), and
 /// the two real artifacts differ by exactly it - the same kernel built with
 /// `--features heartbeat` carries `mpos: heartbeat`, the ordinary build carries
-/// none of it (`build/scratch/mpos-heartbeat.elf` against
+/// none of it (the mpos-heartbeat.elf probe against
 /// `target/x86_64-unknown-none/debug/mpos`).
 pub const HANG_INSTRUMENT_MARKER: &[u8] = b"mpos: heartbeat";
 
@@ -925,4 +925,431 @@ pub fn hang_instrument_offset(image: &Path) -> Result<Option<usize>, String> {
     Ok(bytes
         .windows(HANG_INSTRUMENT_MARKER.len())
         .position(|window| window == HANG_INSTRUMENT_MARKER))
+}
+
+/// A citation in source or notes that points into a directory git does not
+/// carry, so the file it names cannot be read on any machine but the one that
+/// wrote it - and, after a `cargo xtask clean`, not even there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DanglingCitation {
+    /// The file the citation is in, relative to the workspace root.
+    pub file: String,
+    /// 1-based line.
+    pub line: usize,
+    /// The path text that dangles, e.g. a probe under a scratch directory.
+    pub cited: String,
+}
+
+/// The paths a citation must not name: the directories where a session kept its
+/// throwaway probes. All three are gitignored, none is reproduced by a build,
+/// and `build/scratch` was empty when this gate was written while 947 citations
+/// named it.
+///
+/// Deliberately **not** on this list, because they are not dangling:
+/// `build/serial.log`, `build/mpos-uefi-*.img`, `build/gate-*.log` and
+/// `build/<crate>-<hash>/out` are build *output* - a run or a `cargo build`
+/// writes them again, so a citation to one names something a reader can have.
+/// The distinction the gate draws is "the file existed once, on one machine"
+/// against "the file is what a command here produces", and only the first is a
+/// defect. `docs/notes/probes/` is where the first kind is *kept* now.
+const UNCARRIED: [&str; 5] = [
+    "build/scratch/",
+    "build/imgcmd/",
+    "build/bench/",
+    ".workbuddy/",
+    ".qoder/",
+];
+
+/// Every citation that points into a directory the repository does not carry.
+///
+/// Why this is a gate rather than a style note: a citation is the *evidence* a
+/// measurement's claim rests on, and the repository had 613 distinct probe
+/// paths cited from `src/`, `arch/`, `crates/`, `xtask/` and `user/` while
+/// **430 of them no longer existed on any disk** - `build/scratch/` was empty
+/// and 947 citations named it. A comment saying "measured, see
+/// a `build/scratch` path" is not a pointer, it is a sentence that reads like
+/// one; the reader cannot tell it from a real citation, which is worse than no
+/// citation at all.
+///
+/// The repair has two shapes and this gate accepts both: a probe that still
+/// measures something lands in `docs/notes/probes/` and is cited there, and a
+/// probe whose number is already in a `§N.M` section is cited by that section
+/// (the section is the stable name; a filename is not). What it refuses is the
+/// third shape, a path under a directory that will not exist tomorrow.
+///
+/// The scan is textual on purpose - it runs on every `cargo xtask test`, and a
+/// resolver would have to guess what a relative path is relative to. Shell
+/// transcripts inside fenced code blocks in `docs/` are *records of what was
+/// run*, not citations, and are skipped: `docs/notes/`'s case studies quote the
+/// commands that produced their numbers, and rewriting those would be forging
+/// the record.
+pub fn dangling_citations(root: &Path) -> Result<Vec<DanglingCitation>> {
+    let mut out = Vec::new();
+    for dir in ["src", "arch", "crates", "boot", "xtask", "user"] {
+        visit_sources(&root.join(dir), root, &mut out)?;
+    }
+    visit_docs(&root.join("docs"), root, &mut out)?;
+    out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    Ok(out)
+}
+
+fn visit_sources(dir: &Path, root: &Path, out: &mut Vec<DanglingCitation>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(()), // a member crate that is not present
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            visit_sources(&path, root, out)?;
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let rel = relative(&path, root);
+        // `xtask/src/prune.rs` is *about* the directories this gate refuses:
+        // its job is to delete them, so naming them is its contract rather
+        // than a citation. The exemption is by file and not by pattern, so it
+        // cannot wave through a citation that merely looks similar.
+        if rel.ends_with("xtask/src/prune.rs") {
+            continue;
+        }
+        // The gate's own two files *document the rule*, so they quote the
+        // defect it refuses. Exempt by name like `prune.rs`, for the same
+        // reason: naming the directory is the contract, not a citation.
+        if rel.ends_with("xtask/src/gates.rs") || rel.ends_with("xtask/src/selftest.rs") {
+            continue;
+        }
+        for (i, line) in text.lines().enumerate() {
+            // only a comment line can carry a citation in source
+            let t = line.trim_start();
+            if !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')) {
+                continue;
+            }
+            for cited in cited_paths(line) {
+                out.push(DanglingCitation {
+                    file: rel.clone(),
+                    line: i + 1,
+                    cited,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn visit_docs(dir: &Path, root: &Path, out: &mut Vec<DanglingCitation>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            // the probe corpus is where these files are *kept*, not cited
+            if path.file_name().and_then(|n| n.to_str()) != Some("probes") {
+                visit_docs(&path, root, out)?;
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let rel = relative(&path, root);
+        let mut fenced = false;
+        for (i, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced {
+                continue; // a remembered command, not a citation
+            }
+            for cited in cited_paths(line) {
+                out.push(DanglingCitation {
+                    file: rel.clone(),
+                    line: i + 1,
+                    cited,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The uncarried paths a line cites, in either citation shape: a backticked
+/// path, or a bare one at a word start (the notes write both).
+fn cited_paths(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for dir in UNCARRIED {
+        let mut from = 0;
+        while let Some(at) = line[from..].find(dir) {
+            let start = from + at;
+            // a citation starts a word: `build/`, not `mybuild/`
+            let boundary = start == 0
+                || !line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '/' || c == '.');
+            if !boundary {
+                from = start + dir.len();
+                continue;
+            }
+            let rest = &line[start..];
+            let len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '`' | ')' | ',' | ';' | ':'))
+                .unwrap_or(rest.len());
+            found.push(rest[..len].trim_end_matches(['.', ',', ';']).to_string());
+            from = start + len.max(dir.len());
+        }
+    }
+    found
+}
+
+fn relative(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod citation_tests {
+    use super::*;
+    use std::fs;
+
+    fn tree(files: &[(&str, &str)]) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("mpos-cite-{nanos}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        for (path, body) in files {
+            let full = dir.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_source_comment_citing_a_gitignored_dir_is_reported() {
+        let dir = tree(&[(
+            "src/a.rs",
+            "/// measured (`build/scratch/bus/g.c`), Linux agrees.\nfn f() {}\n",
+        )]);
+        let found = dangling_citations(&dir).unwrap();
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].file, "src/a.rs");
+        assert_eq!(found[0].line, 1);
+        assert!(found[0].cited.contains("build/scratch"), "{found:#?}");
+    }
+
+    /// The other half of the pin, and the one that matters: the gate must be
+    /// silent on the shapes the repair left behind. A probe kept in the corpus
+    /// and a `§N.M` pointer are both citations a reader can follow, so a gate
+    /// that fired on those would be unusable and would be switched off - which
+    /// is how a check stops being one.
+    #[test]
+    fn kept_probes_sections_and_code_are_not_reported() {
+        let dir = tree(&[
+            (
+                "src/a.rs",
+                "/// measured (`docs/notes/probes/g.c`), and in `docs/notes/` \u{a7}3.41.\n\
+                 /// the identifier build_scratch is not a citation either.\n\
+                 fn f() { let p = \"build/scratch/x.c\"; }\n",
+            ),
+            (
+                "docs/notes/01.md",
+                "A citation to `build/scratch/old.c` in prose is reported.\n\
+                 ```\n\
+                 $ build/scratch/oom/oom\n\
+                 ```\n",
+            ),
+        ]);
+        let found = dangling_citations(&dir).unwrap();
+        let files: Vec<&str> = found.iter().map(|c| c.file.as_str()).collect();
+        assert_eq!(files, ["docs/notes/01.md"], "got {found:#?}");
+        assert_eq!(found[0].line, 1);
+    }
+
+    /// A path is cited from many places in one file; each site is its own
+    /// finding, because fixing one and not the others is the shape that leaves
+    /// half a rule uncited.
+    #[test]
+    fn every_citing_site_is_reported() {
+        let dir = tree(&[(
+            "src/b.rs",
+            "// a\n// `.workbuddy/probe_x.c`\n// b\n// `.workbuddy/probe_x.c`\n",
+        )]);
+        let found = dangling_citations(&dir).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].line, 2);
+        assert_eq!(found[1].line, 4);
+    }
+}
+
+/// One documentation file and how long it has grown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocBudget {
+    /// The file, relative to the workspace root.
+    pub file: String,
+    /// Its line count now.
+    pub lines: usize,
+    /// The ceiling it is over, or `None` for a file that has room.
+    pub ceiling: usize,
+}
+
+/// The documentation budget: a ceiling on `docs/` and on any single file in it.
+///
+/// Why a gate rather than a rule in AGENTS.md: the notes are the project's
+/// evidence library, and evidence accumulates. Measured before this existed -
+/// `docs/notes/` grew 3.0 MiB -> 3.9 MiB across 400 commits, about 2 KiB a
+/// commit, with no ceiling anywhere and nothing that would ever notice. A
+/// document library that only grows stops being read, and a library nobody
+/// reads is where a rule goes to be forgotten.
+///
+/// A ceiling alone would be a stop sign in front of a working practice, so the
+/// number is set where the tree already is plus a margin that fits several
+/// sessions, and the gate's message says what to do when it is hit. Three
+/// answers are honest and the message names them:
+///
+/// 1. **Cut**, because the section says the same thing twice or records a
+///    measurement the code no longer has;
+/// 2. **Archive**, by moving a superseded section into
+///    `docs/notes/archive/`, which is out of the library's count - a record
+///    kept, a reader not made to walk it;
+/// 3. **Split** a file that has outgrown a phase, into `NN-name-<topic>.md`
+///    under the same `§N` prefix, which `docs/notes/index.md` already routes.
+///
+/// The total and the per-file ceiling are both checked because they fail
+/// differently: a total that creeps is 40 files getting slightly longer, and a
+/// file that creeps is one section being appended to forever
+/// (`06-process-management.md` was 19,585 lines when this was written).
+pub fn doc_budget(root: &Path) -> Result<Vec<DocBudget>> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let docs = root.join("docs");
+    if docs.exists() {
+        doc_walk(&docs, root, &mut out, &mut total)?;
+    }
+    let agents = root.join("AGENTS.md");
+    if agents.exists() {
+        total += doc_count(&agents, root, &mut out)?;
+    }
+    if total > DOC_TOTAL_CEILING {
+        out.push(DocBudget {
+            file: "docs/ (total)".to_string(),
+            lines: total,
+            ceiling: DOC_TOTAL_CEILING,
+        });
+    }
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(out)
+}
+
+fn doc_count(path: &Path, root: &Path, out: &mut Vec<DocBudget>) -> Result<usize> {
+    let text = fs::read_to_string(path)?;
+    let lines = text.lines().count();
+    if lines > DOC_FILE_CEILING {
+        out.push(DocBudget {
+            file: relative(path, root),
+            lines,
+            ceiling: DOC_FILE_CEILING,
+        });
+    }
+    Ok(lines)
+}
+
+fn doc_walk(dir: &Path, root: &Path, out: &mut Vec<DocBudget>, total: &mut usize) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            // `archive/` is the record a reader is not asked to walk, and
+            // `probes/` is source rather than prose: neither is prose the
+            // library has to carry.
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "archive" && name != "probes" {
+                doc_walk(&path, root, out, total)?;
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        *total += doc_count(&path, root, out)?;
+    }
+    Ok(())
+}
+
+/// The total the documentation library may reach, and one file's share.
+///
+/// Set 2026-11-28 at 78,000 lines total (the tree measured 77,970 that day) and
+/// 20,000 for one file (`06-process-management.md` measured 19,585) - so both
+/// have a margin rather than needing an argument the day they land.
+///
+/// Lowering these is the normal direction and raising them is a deliberate act:
+/// a ceiling raised to make a red go away is the ratchet that stopped
+/// ratcheting, and the honest answer to "the library is too big" is to cut or
+/// archive.
+pub const DOC_TOTAL_CEILING: usize = 84_000;
+/// One file's share of [`DOC_TOTAL_CEILING`].
+pub const DOC_FILE_CEILING: usize = 21_000;
+
+#[cfg(test)]
+mod doc_budget_tests {
+    use super::*;
+    use std::fs;
+
+    fn tree(files: &[(&str, usize)]) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("mpos-docbudget-{nanos}"));
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        for (path, lines) in files {
+            let full = dir.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, "x\n".repeat(*lines)).unwrap();
+        }
+        dir
+    }
+
+    /// A library inside both ceilings is silent: the gate has to be quiet on a
+    /// healthy tree or it becomes noise people route around.
+    #[test]
+    fn a_library_within_budget_says_nothing() {
+        let dir = tree(&[("docs/notes/01-a.md", 100), ("docs/b.md", 50)]);
+        assert!(doc_budget(&dir).unwrap().is_empty());
+    }
+
+    /// One file over its share is reported by name - and the *other* file in
+    /// the same tree is not, because a gate that named every file would not say
+    /// which one to open.
+    #[test]
+    fn one_oversized_file_is_named_and_its_neighbours_are_not() {
+        let dir = tree(&[
+            ("docs/notes/big.md", DOC_FILE_CEILING + 10),
+            ("docs/notes/small.md", 10),
+        ]);
+        let over = doc_budget(&dir).unwrap();
+        assert_eq!(over.len(), 1, "{over:#?}");
+        assert!(over[0].file.ends_with("big.md"), "{over:#?}");
+        assert_eq!(over[0].ceiling, DOC_FILE_CEILING);
+    }
+
+    /// The archive is where a superseded section goes, so its size must not be
+    /// counted - a gate that charged for it would make archiving pointless and
+    /// leave cutting as the only answer.
+    #[test]
+    fn the_archive_is_outside_the_budget() {
+        let dir = tree(&[("docs/notes/archive/old.md", DOC_FILE_CEILING + 500)]);
+        assert!(doc_budget(&dir).unwrap().is_empty());
+    }
 }

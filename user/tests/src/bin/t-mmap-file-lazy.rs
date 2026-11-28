@@ -320,7 +320,7 @@ fn main() {
 
     // --- past the end of the file: two different answers, both Linux's ---
     //
-    // Measured on 7.2.11 (`build/scratch/bus/{p,g,scope}.c`), and the pair is
+    // Measured on 7.2.11 (the p.c/g.c/scope.c probes), and the pair is
     // what the kernel has to keep apart:
     //
     //  * a page lying **wholly** past the end of the file raises `SIGBUS` with

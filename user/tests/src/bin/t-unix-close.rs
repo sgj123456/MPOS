@@ -10,7 +10,7 @@
 //! was the trait's `false`, the client's wait was never woken, and the settle
 //! sat out its whole 120-second default before the boot went on. Measured in
 //! the guest on the way in (`unixcloseprobe.c`) and against a current host
-//! (`.workbuddy/probe_unix_close.c`, Linux 7.2.11).
+//! (`docs/notes/probes/probe_unix_close.c`, Linux 7.2.11).
 //!
 //! What a current host answers, and what is pinned here:
 //!

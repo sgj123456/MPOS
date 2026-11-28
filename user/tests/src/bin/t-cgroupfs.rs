@@ -35,7 +35,7 @@
 //! The last claims here are the ones §6.10 deferred and the tree made
 //! buildable: a child born in a group the caller names by descriptor rather
 //! than where its parent is grouped. Every answer was measured on a current
-//! host first (`.workbuddy/probe_clone3_cgroup*.c`, Linux 7.2.11): the child
+//! host first (the probe_clone3_cgroup*.c probe, Linux 7.2.11): the child
 //! and its own fork read the target's path while the caller's line stays
 //! put, the door accepts an `O_PATH` descriptor and refuses a plain file, a
 //! directory on another filesystem, a cgroup *attribute* file and an fd that

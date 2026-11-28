@@ -1,7 +1,7 @@
 //! `/proc/<pid>/stat`'s field 9 is a task-state bitmask, not a literal zero.
 //!
 //! The field was a borrowed `"0"`. What Linux answers, measured on a current
-//! host (Linux 7.2.14, `build/scratch/statflags2/`), read twice - once with
+//! host (Linux 7.2.14, the  probe), read twice - once with
 //! address randomisation on and once under `setarch -R`, which is the only way
 //! to tell a bit that describes the machine from a bit that describes the task:
 //!
@@ -255,7 +255,7 @@ fn main() {
     // `core_pattern` - a `systemd-coredump` pipe here, which took longer than
     // this binary's whole budget and read as a hang.
     //
-    // `build/scratch/statflags2/nolimit.c` measured the bit does not depend on
+    // the nolimit.c probe measured the bit does not depend on
     // that limit: `SIGSEGV` with `RLIMIT_CORE` unlimited and with `0` both read
     // `0x40864c` and both report `WCOREDUMP`, so the bit describes the signal's
     // dumpability and not whether a file was written - the same rule field 52
@@ -268,7 +268,7 @@ fn main() {
     // returned, and the child went back to `pause()` - alive, so `zombie_word`
     // polled its budget out and the `waitpid` after it blocked forever. A
     // fixture that wants the default death has to ask for it explicitly.
-    // `build/scratch/statflags2/inherit.c` reproduces both halves: with the
+    // the inherit.c probe reproduces both halves: with the
     // inherited handler the child survives, with `SIG_DFL` restored it dies of
     // signal 11 with `WCOREDUMP`.
     let segv = {

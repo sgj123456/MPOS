@@ -159,7 +159,7 @@ fn main() {
     // filesystem's own `rename_dir_into` does the accounting - two map edits on
     // ramfs, an add/`..`-rewrite/remove on ext4 (`docs/notes/` §6.186).
     //
-    // Measured on Linux 7.3.4 (`build/scratch/opathmmap/rename_dir2.c`): a
+    // Measured on Linux 7.3.4 (the rename_dir2.c probe): a
     // populated subtree moves whole, the moved directory keeps its mode and
     // contents, an empty target directory is **replaced**, a non-empty one is
     // `ENOTEMPTY` with nothing moved, a directory onto a file is `ENOTDIR`, a

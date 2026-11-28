@@ -56,7 +56,7 @@ use crate::vfs::{Arrivals, Inode, Metadata, NodeKind, Ready, VfsError};
 /// the `ucred` pid, and `netlink_autobind`'s `task_tgid_vnr(current)` for the
 /// port id a zero-`nl_pid` bind prefers. Measured: a sender inside a fresh pid
 /// namespace reads its number *there* (`1`) in a peer's `ucred`, and the port
-/// id its own bind is given is that same `1` (`.workbuddy/probe-nlpid.c`;
+/// id its own bind is given is that same `1` (`docs/notes/probes/probe-nlpid.c`;
 /// `docs/notes/` §6.3). The machine namespace numbers a task by its slot, so
 /// only a sender that has unshared sees a difference.
 fn task_identity() -> (crate::uevent::Cred, u32) {
@@ -322,7 +322,7 @@ const SOL_IP: usize = 0;
 /// count is `IP_RECVTTL` (12). The record that answers is named by a
 /// different word: Linux's `ip_cmsg_recv_ttl` writes `put_cmsg(msg, SOL_IP,
 /// IP_TTL, ...)`, so the control message's `cmsg_type` is `IP_TTL` (2) -
-/// measured on the host (`.workbuddy/probe_raw_recvmsg.c`: `level=0 type=2`),
+/// measured on the host (`docs/notes/probes/probe_raw_recvmsg.c`: `level=0 type=2`),
 /// and the same word `cmsg(3)`'s own example checks for.
 const IP_RECVTTL: usize = 12;
 const IP_TTL: usize = 2;
@@ -398,7 +398,7 @@ const MSGHDR_CONTROLLEN: usize = 40;
 /// of data, the total padded to word size. The header's own `cmsg_len` is the
 /// *unpadded* `CMSG_LEN(4)` (20), which is what Linux writes and what musl's
 /// `CMSG_NEXT` walks by; conflating the two words wrote 24 into both until the
-/// host measurement caught it (`.workbuddy/probe_raw_recvmsg.c`: a 36-byte
+/// host measurement caught it (`docs/notes/probes/probe_raw_recvmsg.c`: a 36-byte
 /// packet through a 4-byte segment answered `controllen=24 cmsg_len=20`).
 const CMSG_RECVTTL_LEN: usize = 24;
 
@@ -446,7 +446,7 @@ const MSG_DONTWAIT: usize = 0x40;
 /// `send(2)`'s "answer `EPIPE` without raising `SIGPIPE`" flag:
 /// `MSG_NOSIGNAL` is `0x4000` on both machines. It suppresses the signal a
 /// broken channel owes and nothing else - the send still fails with `EPIPE`
-/// (measured, `.workbuddy/probe_sigpipe.c`, Linux 7.2.11).
+/// (measured, `docs/notes/probes/probe_sigpipe.c`, Linux 7.2.11).
 const MSG_NOSIGNAL: usize = 0x4000;
 /// `recv(2)`'s "look without taking" flag.
 const MSG_PEEK: usize = 0x02;
@@ -533,7 +533,7 @@ fn channel_recv_deadline(file: &Arc<crate::vfs::File>) -> Option<u64> {
 /// not the count-only rule a TCP stream follows: a 4-byte room over 10 queued
 /// bytes with `MSG_TRUNC` copies the same four bytes, answers 4 and takes four,
 /// which is exactly what the same receive without the flag does (measured on a
-/// current host, `.workbuddy/probe_unix_peek3.c` and `probe_unix_peek5.c`; on
+/// current host, `docs/notes/probes/probe_unix_peek3.c` and `probe_unix_peek5.c`; on
 /// this kernel's TCP stream the same call copies nothing). A caller that passes
 /// the flag therefore reaches the ordinary read path and gets the answer it
 /// would have without it.
@@ -542,7 +542,7 @@ fn channel_recv_deadline(file: &Arc<crate::vfs::File>) -> Option<u64> {
 /// report, and Linux does not treat it as readable either: a zero-byte
 /// `sendmsg` that carried an fd leaves `recv`/`recvfrom` answering `EAGAIN`
 /// until bytes arrive, while `recvmsg` with control room is the door that
-/// receives it (measured, `.workbuddy/probe_unix_peek6.c`).
+/// receives it (measured, `docs/notes/probes/probe_unix_peek6.c`).
 fn channel_peek(
     file: &Arc<crate::vfs::File>,
     out: &mut [u8],
@@ -629,7 +629,7 @@ unsafe fn collect_scm_rights(
 /// [`crate::userns::NO_MAP_ID`] for an id its table does not cover. Measured
 /// with a reader that reads once before it unshares and again after: both
 /// surfaces move `0 -> 7` while nothing about the peer changes
-/// (`.workbuddy/probe-userns8.c`; `docs/notes/` §6.3).
+/// (`docs/notes/probes/probe-userns8.c`; `docs/notes/` §6.3).
 ///
 /// The `pid` is a *pid* namespace's question, and Linux answers it the same
 /// way: `SO_PEERCRED` fills it with `pid_vnr(u->peer_pid)` and the
@@ -638,7 +638,7 @@ unsafe fn collect_scm_rights(
 /// and `0` when the peer is not a member of that namespace (it sits in an
 /// ancestor, which is `pid_vnr`'s own answer). Measured with a reader inside a
 /// fresh pid namespace: a peer in the same namespace reads `1`, a peer in the
-/// ancestor reads `0` (`.workbuddy/probe-ucredpid.c`; `docs/notes/` §6.3). A
+/// ancestor reads `0` (`docs/notes/probes/probe-ucredpid.c`; `docs/notes/` §6.3). A
 /// task that never unshares reads the stored number back, because the machine's
 /// namespace numbers a task by its own slot.
 fn observed_cred(c: crate::net::unix::UCred) -> crate::net::unix::UCred {
@@ -667,8 +667,8 @@ fn observed_cred(c: crate::net::unix::UCred) -> crate::net::unix::UCred {
 /// ([`observed_cred`]): stored once as kernel ids, mapped through the reader's
 /// table at the read. Measured with a reader in a user namespace that maps the
 /// stored uid to another id - a peer's ids and the **kernel's own zero ids**
-/// both move to the reader's number (`.workbuddy/probe-nlcred.c`,
-/// `.workbuddy/probe-nluevent.c`; `docs/notes/` §6.3). That is why a listener
+/// both move to the reader's number (`docs/notes/probes/probe-nlcred.c`,
+/// `docs/notes/probes/probe-nluevent.c`; `docs/notes/` §6.3). That is why a listener
 /// that recognises kernel origin by `uid 0` is in the machine namespace,
 /// exactly as on Linux: the zero is the *stored* id, and a reader whose table
 /// does not cover it is told [`crate::userns::NO_MAP_ID`].
@@ -882,7 +882,7 @@ impl Inode for SocketInode {
     /// caller is owed (`super::socket_arrivals`).
     ///
     /// Two counts and not one, measured: a peer draining its send window must
-    /// not report `EPOLLIN|EPOLLET` (`build/scratch/etfd/l.c`) and data
+    /// not report `EPOLLIN|EPOLLET` (the l.c probe) and data
     /// arriving must not report `EPOLLOUT|EPOLLET` (`g.c`); the single number
     /// this used to be folded `can_send` into the read count and did both
     /// (`docs/notes/` §3.44).
@@ -1394,7 +1394,7 @@ fn validate_source_slot(src: Option<(usize, usize)>) -> Result<(), isize> {
 /// whose owner is the initial one - and the same caller is served the moment it
 /// has made a network namespace of its own, because then the owner is the
 /// namespace it stands in. Measured for both doors, in the same three positions
-/// (`.workbuddy/probe_ns_owner.c` for `AF_PACKET`, `.workbuddy/probe_rawip_ns.c`
+/// (`docs/notes/probes/probe_ns_owner.c` for `AF_PACKET`, `docs/notes/probes/probe_rawip_ns.c`
 /// for `AF_INET`'s `SOCK_RAW`): served in the machine's namespaces, `EPERM` in a
 /// bare user namespace, served again in one that made its own.
 ///
@@ -1552,7 +1552,7 @@ pub(crate) fn handle_socket(args: [usize; 6], _from_user: bool) -> isize {
         //
         // Asked of the **network namespace's** owner, not the caller's own:
         // Linux's `ns_capable(sock_net(sk)->user_ns, CAP_NET_RAW)`, measured
-        // (`.workbuddy/probe_ns_owner.c`) - a caller inside a *bare* user
+        // (`docs/notes/probes/probe_ns_owner.c`) - a caller inside a *bare* user
         // namespace is refused, because the network namespace it is in is still
         // the machine's, while one that made a network namespace of its own is
         // served, because that one's owner is the caller.
@@ -1595,7 +1595,7 @@ pub(crate) fn handle_socket(args: [usize; 6], _from_user: bool) -> isize {
     let protocol = args[2] as u32;
 
     // A raw socket needs `CAP_NET_RAW`, and Linux asks for it *before* it looks
-    // at the protocol: measured on the host (`.workbuddy/probe_rawip.c`, a
+    // at the protocol: measured on the host (`docs/notes/probes/probe_rawip.c`, a
     // caller that has dropped to an unprivileged id), ICMP, TCP and a protocol
     // number nothing has are *all* `EPERM`. So the gate is not something a caller
     // can read off one refusal's errno.
@@ -1605,7 +1605,7 @@ pub(crate) fn handle_socket(args: [usize; 6], _from_user: bool) -> isize {
     // `ns_capable(sock_net(sk)->user_ns, CAP_NET_RAW)` - where this door asked
     // the caller's own effective set until 2026-10-18. The two answers differ
     // exactly where the namespace does: measured in the same three positions for
-    // this door (`.workbuddy/probe_rawip_ns.c`, Linux 7.2.9), the machine's root
+    // this door (`docs/notes/probes/probe_rawip_ns.c`, Linux 7.2.9), the machine's root
     // is served, a caller inside a *bare* user namespace holding the whole set
     // *in it* is `EPERM`, and the same caller is served once it has made a
     // network namespace of its own.
@@ -2151,7 +2151,7 @@ pub(crate) fn handle_sendto(args: [usize; 6], from_user: bool) -> isize {
             Err(crate::vfs::VfsError::BrokenPipe) => {
                 // A stream whose peer is gone: `EPIPE`, and the `SIGPIPE`
                 // Unix raises inside the send unless `MSG_NOSIGNAL` asked it
-                // not to (measured, `.workbuddy/probe_sigpipe2.c`).
+                // not to (measured, `docs/notes/probes/probe_sigpipe2.c`).
                 raise_send_sigpipe(args[3]);
                 err::EPIPE
             }
@@ -2447,7 +2447,7 @@ enum SendStep {
 /// A send door answered `EPIPE`: raise the `SIGPIPE` Linux raises **inside**
 /// the send, unless the caller suppressed it with `MSG_NOSIGNAL`.
 ///
-/// Measured on a current host (`.workbuddy/probe_sigpipe.c` and
+/// Measured on a current host (`docs/notes/probes/probe_sigpipe.c` and
 /// `probe_sigpipe3.c`, Linux 7.2.11): a broken stream pair, a reset stream and
 /// a send on a listener all answer `EPIPE` with the handler run, and
 /// `MSG_NOSIGNAL` turns the signal off without changing the errno. A
@@ -2620,7 +2620,7 @@ fn tcp_send(handle: usize, data: &[u8], nonblock: bool) -> isize {
 ///   in and the fourth *blocking* send sleeps 3072-3098 ms until the neighbour
 ///   gives up and releases it, then returns the datagram; the non-blocking
 ///   send at the same point is `EAGAIN`
-///   (`.workbuddy/probe-udpblock*.c`, Linux 7.2.9).
+///   (the probe-udpblock*.c probe, Linux 7.2.9).
 ///
 /// The park is what this kernel used to refuse to do, and the reason it gave
 /// was that there is nothing to wait *on*: the buffer drains into the device's
@@ -2654,7 +2654,7 @@ fn tcp_send(handle: usize, data: &[u8], nonblock: bool) -> isize {
 /// The bound is Linux's own neighbour resolution: measured on a current host, a
 /// datagram queued behind a neighbour that never answers ARP is released
 /// 3072-3098 ms later, when the neighbour goes FAILED and drops the queue
-/// (`.workbuddy/probe-udpblock*.c`). This kernel cannot release a datagram that
+/// (the probe-udpblock*.c probe). This kernel cannot release a datagram that
 /// way, because smoltcp keeps one its egress could not dispatch in the socket's
 /// buffer; so a sender whose egress never drains would sleep forever, and the
 /// wait gives up after the same window Linux resolves in. See
@@ -2901,7 +2901,7 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
         // wants an answer only if one is queued; `MSG_PEEK` leaves the answer
         // where it is, and `MSG_TRUNC` makes the return the answer's own
         // length rather than the part that fitted. Measured on a current
-        // host (`.workbuddy/probe_netlink_peek.c`).
+        // host (`docs/notes/probes/probe_netlink_peek.c`).
         let peek = args[3] & MSG_PEEK != 0;
         let truncate = args[3] & MSG_TRUNC as usize != 0;
         let msg = match rtnl_answer(handle, args[3], fd, peek) {
@@ -2930,7 +2930,7 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
     // handles and `recv(2)`/`read(2)` did not, so both of those fell through
     // to the IP registry - which does not know a uevent handle - and answered
     // `EBADF` on a descriptor the process had bound a moment earlier. Linux
-    // answers the event on all three doors (measured, `build/scratch/uevdoor/`:
+    // answers the event on all three doors (measured, the  probe:
     // 156 bytes from each), and `udevd`'s older workers read the family without
     // `recvmsg`, so the door a listener happens to pick must not decide whether
     // it hears anything.
@@ -2964,7 +2964,7 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
         // `MSG_PEEK` looks at the front frame without taking it, and
         // `MSG_TRUNC` makes the return the frame's own length. Both were
         // refused or ignored until this landing; measured on a current host
-        // (`.workbuddy/probe_packet_peek.c`).
+        // (`docs/notes/probes/probe_packet_peek.c`).
         let peek = args[3] & MSG_PEEK != 0;
         let truncate = args[3] & MSG_TRUNC as usize != 0;
         let frame = if dontwait(fd, args[3]) {
@@ -3014,7 +3014,7 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
     // message truncates it, discarding the rest, as unix datagrams do; the
     // *return* is the message's own length when `MSG_TRUNC` asked for it, and
     // `MSG_PEEK` copies without discarding anything (both measured on a
-    // current host: `.workbuddy/probe_unix_peek.c`).
+    // current host: `docs/notes/probes/probe_unix_peek.c`).
     if let Ok(file) = crate::sched::current_fds().clone_at(fd)
         && let Some(sock) = file.inode().as_any().downcast_ref::<UnixSock>()
         && sock.carries_messages()
@@ -3062,7 +3062,7 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
     // The read side of a connected pair's end. `MSG_PEEK` looks at the front
     // without taking it; `MSG_TRUNC` is ignored on this family and the call
     // reaches the read it would have been without the flag (measured on a
-    // current host, `.workbuddy/probe_unix_peek3.c` and `probe_unix_peek5.c`:
+    // current host, `docs/notes/probes/probe_unix_peek3.c` and `probe_unix_peek5.c`:
     // 4 of 10 with the flag answers 4, copies the same four bytes and takes
     // them, while the same peek leaves all ten - a TCP stream's `MSG_TRUNC` is
     // the count-only rule and this family does not share it).
@@ -3184,7 +3184,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
         // wants an answer only if one is queued; `MSG_PEEK` leaves the answer
         // in the queue, and `MSG_TRUNC` makes the return the answer's own
         // length. Measured on a current host
-        // (`.workbuddy/probe_netlink_peek.c`).
+        // (`docs/notes/probes/probe_netlink_peek.c`).
         let peek = args[2] & MSG_PEEK != 0;
         let truncate = args[2] & MSG_TRUNC as usize != 0;
         let msg = match rtnl_answer(handle, args[2], fd, peek) {
@@ -3243,7 +3243,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
         // The same flag word as every other receive door: `MSG_PEEK` looks at
         // the front frame without taking it, and `MSG_TRUNC` makes the return
         // the frame's own length. Measured on a current host
-        // (`.workbuddy/probe_packet_peek.c`).
+        // (`docs/notes/probes/probe_packet_peek.c`).
         let peek = args[2] & MSG_PEEK != 0;
         let truncate = args[2] & MSG_TRUNC as usize != 0;
         let frame = if dontwait(fd, args[2]) {
@@ -3418,7 +3418,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
         // `4+unreadable` answered `EFAULT` and the next receive still read
         // all 12), so the room is checked whole before the read - and a peek
         // is no different: Linux validates the buffer even when the call is
-        // one that leaves the stream alone (`.workbuddy/probe_unix_peek4.c`).
+        // one that leaves the stream alone (`docs/notes/probes/probe_unix_peek4.c`).
         if let Err(e) = room.validate() {
             return e;
         }
@@ -3478,7 +3478,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
         // decide whether the peer's credentials ride along. A peek reports the
         // same record without taking it - Linux installs the descriptors a
         // peeked `SCM_RIGHTS` carried and delivers them again to the read that
-        // consumes the bytes (measured: `.workbuddy/probe_unix_peek.c`, both
+        // consumes the bytes (measured: `docs/notes/probes/probe_unix_peek.c`, both
         // fds live). A handover that crossed a network namespace is delivered
         // like any other: the descriptor's socket resolves against the stack
         // *it* was made in (`net`'s `HOMES`), so the receiver gets a working
@@ -3654,7 +3654,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
     // The gate is the **packet's** length, not the copy's: the hop count is
     // read off the packet's own header (below, in `raw_recv`), so a caller
     // whose buffer cut the header short still gets the record. Measured on a
-    // current host (`.workbuddy/probe_raw_recvmsg.c`, `IP_RECVTTL` with a
+    // current host (`docs/notes/probes/probe_raw_recvmsg.c`, `IP_RECVTTL` with a
     // 4-byte segment against a 36-byte packet: `controllen=24 cmsg_len=20
     // level=0 type=2 ttl=64`) - which is the same reason `RecvAnswer::ttl`
     // exists at all. Gating on the copy instead answered `controllen 0` for
@@ -3683,7 +3683,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
     }
     // `msg_flags` reports a datagram the buffer cut with `MSG_TRUNC`; a stream
     // has no message boundary to cut, and its own length is the copy's, so the
-    // bit stays clear there (measured on both families, `.workbuddy/`
+    // bit stays clear there (measured on both families, the  probe
     // `probe_msg_peek4.c`).
     let cut = answer.full > answer.copied;
     unsafe {
@@ -3761,7 +3761,7 @@ fn recv_common(
     }
     // A raw socket's receive is a datagram door like a UDP socket's, and its
     // `MSG_PEEK` is served here for the same reason: measured on a host that
-    // holds `CAP_NET_RAW` (`.workbuddy/probe_raw_recvmsg.c`, run inside a user
+    // holds `CAP_NET_RAW` (`docs/notes/probes/probe_raw_recvmsg.c`, run inside a user
     // namespace of its own), a peek copies without dequeuing - through a
     // full-size segment and through a zero-length one alike.
     let answer = match typ {
@@ -3806,7 +3806,7 @@ fn dequeue_stream(sock: &mut tcp::Socket, mut n: usize) {
 /// `peek` is `MSG_PEEK`: look at the front of the buffer without dequeuing it.
 /// `truncate` is `MSG_TRUNC`, whose meaning on a stream is not the datagram's
 /// - measured on a current host, a stream's `MSG_TRUNC` receives answer the
-/// number of bytes they *would* have copied and copy nothing (`.workbuddy/`
+/// number of bytes they *would* have copied and copy nothing (the  probe
 /// `probe_msg_peek4.c`: 3 of 10 answers 3, 100 of 10 answers 10, and the
 /// caller's buffer is untouched in both).
 fn tcp_recv(
@@ -3887,7 +3887,7 @@ fn tcp_recv(
                 // same answer: a connection that was **reset** reports
                 // `ECONNRESET`, while one that never carried a connection
                 // reports `ENOTCONN` (both measured on this host's kernel,
-                // `.workbuddy/probe-linger.c`). smoltcp spells both
+                // `docs/notes/probes/probe-linger.c`). smoltcp spells both
                 // `InvalidState` - an `RST` clears the tuple, so the socket is
                 // indistinguishable from a fresh one - which is why the
                 // `connected` record has to decide it.
@@ -4281,7 +4281,7 @@ fn raw_emit_through_stack(handle: usize, data: &[u8], target: IpEndpoint) -> isi
 /// how a stable peer's replies came to print a ttl that wandered the whole
 /// 0..=255 range).
 /// One packet off a raw socket's queue, in the four answers Linux's door was
-/// measured to give (`.workbuddy/probe_raw_recvmsg.c`, a host holding
+/// measured to give (`docs/notes/probes/probe_raw_recvmsg.c`, a host holding
 /// `CAP_NET_RAW` through a user namespace of its own, ICMP echo replies on the
 /// loopback):
 ///
@@ -4891,10 +4891,10 @@ fn accept_common(fd: i32, addr_ptr: usize, len_ptr: usize, flags: usize) -> isiz
     // The caller's `addr`/`addrlen`: Linux writes the **connector's** name
     // there, not the listener's - an unbound client is the bare family and a
     // bound one is the path it bound (measured on a current host,
-    // `.workbuddy/probe_unix_accept3.c`).
+    // the probe_unix_accept3.c probe).
     //
     // The two pointers are asked about separately, which is Linux's own shape
-    // (measured, `.workbuddy/probe_unix_accept4.c`): a NULL `addr` is "I do
+    // (measured, the probe_unix_accept4.c probe): a NULL `addr` is "I do
     // not want the name" and the call serves it - with `addrlen` left exactly
     // as the caller left it - while a NULL `addrlen` beside a real `addr` is
     // the caller breaking their own word, `EFAULT` (14). The old condition
@@ -5653,7 +5653,7 @@ pub(crate) fn handle_shutdown(args: [usize; 6], _from_user: bool) -> isize {
         // `unix_shutdown` sets it on the socket and returns 0 without ever
         // asking whether there is a peer, so an unconnected stream socket, a
         // listener and a datagram socket all answer 0 (measured on a current
-        // host - `.workbuddy/probe_unix_shutdown.c`, every type, every
+        // host - the probe_unix_shutdown.c probe, every type, every
         // direction, and `how` outside `0..=2` the only refusal). Only the
         // channel, when there is one, has a half to close.
         if let Some(end) = file.inode().unix_end() {
@@ -5772,7 +5772,7 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
             Err(e) => return e,
         };
         // Linux wants the whole value: a 4-byte `struct linger` and a 4-byte
-        // `struct timeval` are `EINVAL`, measured (`build/scratch/opt/set`,
+        // `struct timeval` are `EINVAL`, measured (the set probe,
         // `rt/tv2`), while the whole width is accepted.
         let width = named.width();
         if optlen < width || !crate::uaccess::buffer_ok(optval, width, false, from_user) {
@@ -6179,7 +6179,7 @@ pub(crate) fn handle_getsockopt(args: [usize; 6], from_user: bool) -> isize {
         };
         // Linux truncates rather than refusing a short buffer: it copies the
         // bytes that fit and answers the *full* width in `optlen`. Measured
-        // with a 2-byte buffer on `SO_RCVBUF` (`build/scratch/opt/trunc`), and
+        // with a 2-byte buffer on `SO_RCVBUF` (the trunc probe), and
         // with `0`, which copies nothing and answers `0`.
         let width = named.width();
         // At most four words: a `struct timeval` is 16 bytes. The row's own
@@ -6195,7 +6195,7 @@ pub(crate) fn handle_getsockopt(args: [usize; 6], from_user: bool) -> isize {
         // ...and it answers `min(cap, width)`, not always `width`: a 4-byte
         // buffer on `SO_LINGER` copies the first word and reports 4, a 1-byte
         // buffer copies one byte and reports 1. Measured at every cap from 0
-        // to 8 in `build/scratch/opt/trunc`.
+        // to 8 in the trunc probe.
         let copy = cap.min(width);
         if copy != 0 && !crate::uaccess::buffer_ok(optval, copy, true, from_user) {
             return err::EFAULT;

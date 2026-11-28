@@ -3,7 +3,7 @@
 //!
 //! A **name is the IPC namespace's**: `unshare(CLONE_NEWIPC)` hides every queue
 //! opened before it and lets the same name be made again inside, as measured on
-//! a current host (`.workbuddy/probe_ipcns.c`, `docs/notes/` §6.16). The
+//! a current host (`docs/notes/probes/probe_ipcns.c`, `docs/notes/` §6.16). The
 //! registry below therefore records each queue's namespace beside it, while the
 //! byte *budget* (`USAGE`) stays machine-wide - Linux charges
 //! `RLIMIT_MSGQUEUE` per user, not per namespace.
@@ -69,7 +69,7 @@ pub const MSGSIZE_MAX: u64 = 8192;
 /// The name the kernel sees has no leading slash - both libcs strip the one the
 /// caller wrote, which is why `mq_open("/x")` and the syscall's `"x"` name the
 /// same queue. Measured with raw syscalls on a current host
-/// (`.workbuddy/probe_mqueue_names.c`): 255 bytes is accepted and 256 is
+/// (`docs/notes/probes/probe_mqueue_names.c`): 255 bytes is accepted and 256 is
 /// `ENAMETOOLONG`, and any slash at all - leading or inner - is `EACCES`.
 pub const NAME_MAX: usize = 255;
 
@@ -310,7 +310,7 @@ fn owner_alive(_owner: usize) -> bool {
 ///
 /// A name is namespace-scoped on Linux - measured: a queue opened before
 /// `unshare(CLONE_NEWIPC)` is `ENOENT` inside, and the same name made inside is a
-/// second object (`.workbuddy/probe_ipcns.c`, §6.16) - so the registry is a list
+/// second object (`docs/notes/probes/probe_ipcns.c`, §6.16) - so the registry is a list
 /// of `(namespace, queue)` rather than a name→queue map. The `USAGE` table below
 /// is *not* per namespace: Linux charges `RLIMIT_MSGQUEUE` per user across the
 /// machine (`user->mq_bytes`), and a namespace does not give a user a second

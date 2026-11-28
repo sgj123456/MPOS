@@ -309,7 +309,7 @@ fn main() {
 
     // VT_LOCKSWITCH / VT_UNLOCKSWITCH: Linux's `vt_dont_switch`, and it is
     // machine-wide rather than per console. Measured on Linux 7.2.11 (host kernel
-    // in an isolated initramfs, `build/scratch/vt3/init4.c`): a lock answers
+    // in an isolated initramfs, the init4.c probe): a lock answers
     // `VT_ACTIVATE` 0 and moves nothing, a request made while locked is *dropped*
     // rather than replayed on unlock, and both ioctls need `CAP_SYS_TTY_CONFIG`
     // (`EPERM` as uid 1000, 0 as root). CI runs this as root, so the door opens; a
@@ -530,7 +530,7 @@ fn main() {
     let spare =
         (1..=6u32).find(|vc| *vc != u32::from(active) && mask_now(tty) & (1isize << vc) == 0);
 
-    // VT_DISALLOCATE: measured on Linux 7.2.11 (`build/scratch/vt3/init{6,7,8}.c`).
+    // VT_DISALLOCATE: measured on Linux 7.2.11 (the init6.c/init7.c/init8.c probes).
     // 0 is a no-op that leaves the mask alone; a legal number with no console
     // behind it and the console on the screen are `EBUSY`; a number above
     // `MAX_NR_CONSOLES` is `ENXIO`. The arm used to answer 0 to every one of them.
@@ -704,7 +704,7 @@ fn main() {
     let r0 = unsafe { ioctl(tty, io(VT, NR_VT_ACTIVATE), 0 as *mut c_void) };
     check_eq(&mut r, "VT_ACTIVATE 0 is ENXIO", r0, ENXIO);
     // `VT_WAITACTIVE`'s range check is Linux's too, and measured: 0 is `ENXIO`
-    // at once (`build/scratch/vt3/init3.c`/`init4.c`), while a legal number with
+    // at once (the init3.c probe/`init4.c`), while a legal number with
     // no console behind it parks - which is why only the zero is claimed here.
     let r0 = unsafe { ioctl(tty, io(VT, NR_VT_WAITACTIVE), 0 as *mut c_void) };
     check_eq(&mut r, "VT_WAITACTIVE 0 is ENXIO", r0, ENXIO);

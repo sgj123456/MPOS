@@ -5,7 +5,7 @@
 //! by their modern siblings (`eventfd2` 290, `inotify_init1` 294), so nothing
 //! visibly broke until a binary built against an older glibc asked for them.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{legacy,legacy2}.c`):
+//! Measured on Linux 7.3.4 (the legacy.c/legacy2.c probes):
 //!
 //! | call | Linux |
 //! |---|---|

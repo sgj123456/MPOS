@@ -6,7 +6,7 @@
 //! to `splice` - a program that wants one stream both read locally and forwarded
 //! reaches for this rather than reading and writing.
 //!
-//! Measured on Linux 7.3.4 (`build/scratch/opathmmap/{tee1,tee2,tee3}.c`) before
+//! Measured on Linux 7.3.4 (the tee1.c/tee2.c/tee3.c probes) before
 //! any claim:
 //!
 //! | what | Linux |

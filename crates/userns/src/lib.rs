@@ -242,7 +242,7 @@ impl UserNs {
     /// (`IPC_SET`'s, for one) must not inherit that confusion: Linux's own
     /// `ipc_update_perm` refuses an uncovered id with `EINVAL` and stores 65534
     /// like any other, and the measurement that pinned it found exactly that
-    /// (`.workbuddy/probe_ipc_set_map.c`, `docs/notes/` §6.15).
+    /// (`docs/notes/probes/probe_ipc_set_map.c`, `docs/notes/` §6.15).
     pub fn uid_is_mapped(&self, id: u32) -> bool {
         self.uid_snapshot()
             .iter()
@@ -378,7 +378,7 @@ pub struct Caller {
 impl Caller {
     /// `ns_capable(target, cap)`: is this caller privileged over `target`?
     ///
-    /// Measured on a current host (`.workbuddy/probe_ns_owner.c`, Linux 7.2.9,
+    /// Measured on a current host (`docs/notes/probes/probe_ns_owner.c`, Linux 7.2.9,
     /// a root caller in each of four places) before any of this was written:
     ///
     /// | the caller | the namespace being asked about | answer |

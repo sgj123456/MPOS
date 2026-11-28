@@ -35,7 +35,7 @@
 //! the syscall layer instead, so a two-iovec `writev` or a three-chunk
 //! `copy_file_range` is one record and not two or three - Linux's
 //! `fsnotify_modify`, once per call (measured,
-//! `.workbuddy/probe_inotify_modify.c`).
+//! `docs/notes/probes/probe_inotify_modify.c`).
 //!
 //! The deliberate departures from Linux that remain, each visible from
 //! userland: `IN_UNMOUNT` is not emitted (unmount does not track watches; a
@@ -49,7 +49,7 @@
 //! `IN_MOVED_TO` pair on one cookie, and *no* `IN_DELETE` for the name that
 //! went, because a replace is one move and not a delete plus a create - and
 //! the replaced inode's own watch is retired the same way a delete retires
-//! it (measured against Linux 7.2.14: `.workbuddy/probe_inotify_rename.c`).
+//! it (measured against Linux 7.2.14: `docs/notes/probes/probe_inotify_rename.c`).
 //! `IN_EXCL_UNLINK` is honoured at the unlink boundary itself - the one
 //! moment the question has an answer without hunting the tree for names.
 
@@ -142,7 +142,7 @@ pub const DEFAULT_MAX_WATCHES: usize = 8192;
 /// reads it - the queue's cap in `push`, the instance cap in `try_new`, the
 /// watch cap in `add`. A `set` to zero is Linux's own "none at all": the
 /// next allocation is refused (measured on a current host,
-/// `build/scratch/inoctl/r.c`: `max_user_watches` set to 3 makes the first
+/// the r.c probe: `max_user_watches` set to 3 makes the first
 /// `inotify_add_watch` answer `ENOSPC`, and `max_user_instances` set to 1
 /// makes the next `inotify_init1` answer `EMFILE`). Linux counts these per
 /// **user**; this kernel counts them whole-system, which is the same figure
@@ -459,7 +459,7 @@ impl Inode for InotifyInstance {
     }
 
     /// Linux's name for the descriptor in `/proc/<pid>/fd` (measured,
-    /// `.workbuddy/probe_anon_fd_stat.c`). Unlike the rest of the family this
+    /// `docs/notes/probes/probe_anon_fd_stat.c`). Unlike the rest of the family this
     /// one has **no** brackets around its name.
     fn fd_name(&self) -> Option<alloc::string::String> {
         Some(alloc::string::String::from("anon_inode:inotify"))
@@ -470,7 +470,7 @@ impl Inode for InotifyInstance {
     ///
     /// Linux prints one line per watch (`fs/notify/fdinfo.c`'s
     /// `inotify_fdinfo`), measured whole on Linux 7.2.14
-    /// (`build/scratch/fdinfo/pertype.c`, a watch on the host's tmpfs `/tmp` -
+    /// (the pertype.c probe, a watch on the host's tmpfs `/tmp` -
     /// inode 1, a filesystem root):
     ///
     /// ```text
@@ -539,7 +539,7 @@ impl Inode for InotifyInstance {
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         // A zero-length read is the queue's question first and the count's
         // second, which is the order Linux answers it in (measured,
-        // `.workbuddy/probe_inotify0*.c`): with nothing queued a non-blocking
+        // the probe_inotify0*.c probe): with nothing queued a non-blocking
         // call is `EAGAIN` and a blocking one waits; with a record queued the
         // zero count is `EINVAL`. The header check below is the same refusal
         // for a small non-zero buffer.
@@ -937,7 +937,7 @@ pub fn emit_child(dir: &Arc<dyn Inode>, mask: u32, name: &str, child_is_dir: boo
 /// it from `File::write`, which has the inode in hand; the vectored and copy
 /// doors call it once per *call* from the syscall layer's `notice_modify`,
 /// because Linux reports one `fsnotify_modify` per call and not per iovec or
-/// chunk (measured, `.workbuddy/probe_inotify_modify.c`).
+/// chunk (measured, `docs/notes/probes/probe_inotify_modify.c`).
 pub fn emit_write(inode: &Arc<dyn Inode>) {
     emit(inode, IN_MODIFY, "");
 }
@@ -947,7 +947,7 @@ pub fn emit_write(inode: &Arc<dyn Inode>) {
 /// as [`emit_write`]; what differs is only where the calls sit, which is the
 /// syscall layer: a read is news to a watcher once per *call*, however many
 /// chunks a vectored or copy door cuts it into (measured,
-/// `.workbuddy/probe_inotify_access.c`, scenario L: a two-iovec `readv` is
+/// `docs/notes/probes/probe_inotify_access.c`, scenario L: a two-iovec `readv` is
 /// one `IN_ACCESS`), and a read the kernel makes for itself is no news at
 /// all.
 pub fn emit_access(inode: &Arc<dyn Inode>) {
@@ -1668,7 +1668,7 @@ mod tests {
     /// `/proc/<pid>/fdinfo/<inotify fd>` adds **nothing** after the generic
     /// four lines, and this pins that refusal.
     ///
-    /// The measured line is the ground truth (`build/scratch/fdinfo/pertype.c`,
+    /// The measured line is the ground truth (the pertype.c probe,
     /// a watch on the host's tmpfs `/tmp`, Linux 7.2.14):
     ///
     /// ```text

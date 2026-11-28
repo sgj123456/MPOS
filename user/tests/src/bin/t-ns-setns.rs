@@ -13,7 +13,7 @@
 //!
 //! # What was measured before any of it was written
 //!
-//! `.workbuddy/probe_setns.c`, host 7.2.9 — every claim below that pins *Linux's*
+//! `docs/notes/probes/probe_setns.c`, host 7.2.9 — every claim below that pins *Linux's*
 //! answer comes from there rather than from a memory of the man page:
 //!
 //! * `/proc/self/ns` holds ten names on that host (`net`, `uts`, `ipc`, `pid`,
@@ -39,7 +39,7 @@
 //!   own namespace (`EPERM`) — so the success this kernel answers is this
 //!   kernel's own shape, named here rather than pinned as Linux's;
 //! * **whose** capability it is was measured separately
-//!   (`.workbuddy/probe_ns_owner.c`, a root caller in four places): Linux's
+//!   (`docs/notes/probes/probe_ns_owner.c`, a root caller in four places): Linux's
 //!   `ns_capable(ns->user_ns, CAP_SYS_ADMIN)` asks the namespace being joined
 //!   about its *owner*, so a caller inside a bare user namespace is `EPERM`
 //!   joining the mount namespace it is standing in — the no-op every other kind
@@ -237,7 +237,7 @@ fn main() {
     //
     // The name is a procfs symlink; what a caller holds after opening it is a
     // namespace *file* - Linux serves one from `nsfs` - and that file is what
-    // `setns` joins. Measured on a current host (`.workbuddy/probe_ns_fd_stat.c`,
+    // `setns` joins. Measured on a current host (`docs/notes/probes/probe_ns_fd_stat.c`,
     // Linux 7.2.9, as root and as an unprivileged caller): `lstat` reports the
     // link (`0777`), `stat` and `fstat` report a regular `0444` file of size 0
     // whose `st_ino` is the namespace's *own* number - the one the link's text

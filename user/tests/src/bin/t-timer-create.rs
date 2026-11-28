@@ -10,7 +10,7 @@
 //! waits for the expiry with `rt_sigtimedwait`, exactly as musl's helper does.
 //!
 //! Pinned here, each shape measured on a host Linux at the **raw-syscall** level
-//! (`.workbuddy/probe_timer_raw.c`): the libc wrappers answer different
+//! (`docs/notes/probes/probe_timer_raw.c`): the libc wrappers answer different
 //! questions, because glibc emulates `SIGEV_THREAD` in userspace, so its
 //! `timer_create` accepts a value the kernel refuses.
 //!
@@ -586,8 +586,7 @@ fn main() {
 
         // === a deleted timer's queued record is freed, and the bit stays =====
         //
-        // Linux's shape, measured on 7.3.4 (`build/scratch/timerdel/
-        // {del,del2,del3,del4}.c`) and stranger than the divergence this
+        // Linux's shape, measured on 7.3.4 (the del.c/del2.c/del3.c/del4.c probes) and stranger than the divergence this
         // replaces: deleting a timer whose expiry already queued a signal frees
         // the `sigqueue` but **leaves the pending bit set**, so
         //   * `sigpending` still shows the number,
@@ -887,7 +886,7 @@ fn main() {
 
     // === a timer belongs to the thread group ===============================
     //
-    // Measured on Linux 7.2.11 (`build/scratch/timerown/probe.c`): a worker
+    // Measured on Linux 7.2.11 (the probe.c probe): a worker
     // thread creates a periodic `SIGEV_SIGNAL` timer and exits; the process
     // keeps it (`timer_gettime` answers 0 with the interval still there), every
     // thread of the group may arm/read/delete it, the expiry is queued for the

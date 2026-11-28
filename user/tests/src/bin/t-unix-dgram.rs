@@ -32,7 +32,7 @@
 //! This program is the first batch whose claims the no-std suite had only ever
 //! measured against this kernel - it ran on one machine, so "pinned, per
 //! unix(7)" was an assertion and not a measurement. Running it against a host
-//! Linux (`.workbuddy/probe_unix_dgram.c` is the raw-syscall probe that settled
+//! Linux (`docs/notes/probes/probe_unix_dgram.c` is the raw-syscall probe that settled
 //! each one) split the claims in two, and recorded a third that is served now:
 //!
 //!   * **The `SEQPACKET` listen.** Linux refuses `listen` on a *unbound*

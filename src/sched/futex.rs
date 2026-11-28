@@ -448,7 +448,7 @@ pub fn wake_all(address: usize) -> usize {
 //   FUTEX_TRYLOCK_PI  take it if it is free, else say who has it
 //   FUTEX_UNLOCK_PI   give it up, handing it to the first waiter
 //
-// Measured on Linux 7.2.14 (`build/scratch/pifutex/probe.c`, gcc -O1) before
+// Measured on Linux 7.2.14 (the probe.c probe, gcc -O1) before
 // any of this was written: a free word is taken and reads back the taker's
 // id; the taker's own second LOCK_PI and TRYLOCK_PI are both EDEADLK; an
 // UNLOCK_PI by anyone else is EPERM; TRYLOCK_PI under contention is EAGAIN

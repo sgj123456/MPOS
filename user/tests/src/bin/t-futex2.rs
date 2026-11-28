@@ -8,7 +8,7 @@
 //!
 //! # The shape, measured before it was written
 //!
-//! Measured on the host (Linux 7.2.11) with `build/scratch/futex2/probe*.c`, and
+//! Measured on the host (Linux 7.2.11) with the probe*.c probe, and
 //! pinned here as the caller-visible contract:
 //!
 //! * the call's `flags` word names the word's shape: `FUTEX2_SIZE_U32` (`0x02`)

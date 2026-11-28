@@ -4,7 +4,7 @@
 //! The old answer here was the caller's own process group, which is a different
 //! set entirely: a sibling that made itself a group leader of its own was
 //! never reached. Every answer below was measured on a current host first
-//! (`.workbuddy/probe_kill_neg1.c`, `.workbuddy/probe_kill_pgrp.c`, Linux
+//! (`docs/notes/probes/probe_kill_neg1.c`, `docs/notes/probes/probe_kill_pgrp.c`, Linux
 //! 7.2.11), with the probe standing as pid 1 of its own fresh pid namespace so
 //! that "every process" could mean something small enough to observe:
 //!
