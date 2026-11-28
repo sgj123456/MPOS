@@ -4311,9 +4311,49 @@ remounts (a memory-only store fails the remount), and a `t-xattr` fixture at
 `/` — ramfs on one machine, ext4 on the other — where the pre-fix ext4 answers
 `EOPNOTSUPP`. Gate `build/gate-xattr4.log` exit 0: stage 1 1427/0, x86_64
 362/0 (kunit 50/0), aarch64 356/0 (kunit 49/0), clippy/depgraph/fmt clean.
-Named: an attribute too large for the extra area is `ENOSPC` (no external
-xattr block yet), and the journal/deep-htree/crypto gaps stand.
-(§3.52, §3.52a)
+Named: an attribute too large for the extra area was `ENOSPC` until item
+374 wrote the external block; the journal/deep-htree/crypto gaps stand.
+(§3.52, §3.52a, §3.52b)
+
+**item 374** (2026-11-28). **An ext4 attribute too big for the inode moves to
+a block of its own.** Item 373's store answered `ENOSPC` for a value that did
+not fit the 32-byte extra area; ext4's other home for it is a block named by
+`i_file_acl`. Measured first with `docs/notes/probes/probe-ext4-xattr.sh`
+(now `mke2fs` + `debugfs -w -R "write"/"ea_set"` only, no root or loop
+device): the block header is magic `0xea020000`, refcount 1, blocks 1, a
+32-byte `h_checksum` at 16; entries start at 32; values pack backwards from
+the block's end and their `e_value_offs` is relative to **block offset 0**
+(measured `0x2d4` for a 300-byte value at 724), while in an inode the same
+field is relative to **IFIRST** - the probe caught the old reader/writer using
+the entry's own start, which decoded a real `debugfs`-written inode wrongly
+from its second attribute onward. The block checksum seeds on the block
+number as a **64-bit** LE value (measured seed `0x730e2250`, block 1173 ->
+`0x6d3e2ee6`), and `e2fsck` rejects an external block whose entries carry a
+zero `e_hash` (a `debugfs`-built control carries `0x41204141` and `0x62`) -
+the formula, recovered from `libext2fs.so`'s `ext2fs_ext_attr_hash_entry`, is
+`rol5` over the name bytes then `rol16 ^ word` over the value's LE u32 words,
+with `h_hash = rol16(h_hash) ^ e_hash` only while every entry has a hash.
+`crates/ext4::xattr` now writes and reads the block, `i_file_acl` is carried
+in `InodeData` (low half@104, high@118) and counted in `i_blocks`, and a
+128-byte inode - no extra area at all, and only a low inode checksum - keeps
+every attribute in one block. Pins: the measured two-entry inode record (old
+base reads the second value empty), an external-block round trip carrying both
+measured `e_hash` values, a rebuild of the measured block checksum, a store
+too large for one block refused, an entry naming an inode block not decoded,
+a driver test that moves a 300-byte value to a block then frees it when the
+attributes shrink and remounts, two env-gated tests against real `mke2fs`
+images (our reader on a `debugfs` block, our writer refereed by `e2fsck -fn`
+and `debugfs ea_get`), and `t-xattr`'s `/`-rooted 300-byte claim plus a
+60000-byte `ENOSPC` on an ext4 root (`statfs` magic) that the in-memory root
+still keeps. Gate `build/gate-xattr6.log` exit 0: stage 1 1435/0, x86_64 `pass=362 fail=0`
+(kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0, ended on `=== END`),
+clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23
+targets (the aarch64 arm needs `TMPDIR` in the tree - its sweep medium's
+`snapshot=on` overlay otherwise lands on the sandbox's read-only `/var/tmp`).
+Named: a set that does not fit **one** block (`h_blocks > 1`), `EA_INODE`
+(hidden-inode values), shared blocks (`h_refcount > 1`), and the two block
+updates being unjournaled (a crash can leak the block, never a stale pointer)
+- the journal/deep-htree/crypto gaps stand. (§3.52b)
 
 **item 372** (2026-11-28). **An ext4 device node keeps its number, in both encodings.** The ext4 half of `mknod` used to answer `EOPNOTSUPP`: `InodeData` carried no `i_rdev`, so a `/dev`-shaped tree could not live on the second machine's ext4 root. Measured against a real `mke2fs` image (`debugfs` plus the raw inode bytes, and `docs/notes/probes/probe_mknod_rdev.c` on Linux 7.2.11): ext4 puts the old eight-plus-eight pair in `i_block[0]` (`c 1 3` → `0x0103`, `b 8 1` → `0x0801`) and the full 32-bit `new_encode_dev` word in `i_block[1]` when either half is wider (`c 136 300` → `0x0010882c`, `c 4095 1048575` → `0xffffffff`). `InodeData` now carries `rdev`, decodes/stores both shapes, `create` accepts `CharDev`/`BlockDev` with a number, `rdev()` answers it, and `vfs_kind` separates `S_IFBLK` from `S_IFCHR` (both were `Other`). Pins: three format tests on the measured words, one driver test that creates four nodes and remounts, and a `t-mknod` section whose nodes live on `/` — ramfs on the first machine, ext4 on the second — so the pre-fix ext4 reddens while ramfs stays green. Gate `build/gate-rdev2.log` exit 0: stage 1 1420/0, x86_64 `pass=362 fail=0` (kunit 50/0), aarch64 `pass=356 fail=0` (kunit 49/0), clippy within ratchet, both fmt workspaces clean. Named: this is a *number*, not a driver — `open` of an unregistered device still answers `ENXIO` (§15.87); journal, deep htree, whiteout, and the refused feature bits remain; xattrs landed in item 373 (`docs/notes/` §3.51, §3.52a).
 

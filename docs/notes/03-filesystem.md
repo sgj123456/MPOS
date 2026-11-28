@@ -3997,7 +3997,124 @@ x86_64 `pass=362 fail=0`, kunit 50/0; aarch64 `pass=356 fail=0`, kunit 49/0;
 clippy within the ratchet, depgraph 8/8, both fmt workspaces clean.
 
 **Named, not approximated:** values too large for the inode's extra area
-answer `ENOSPC` rather than writing an external xattr block; xattrs on a
-checksummed volume recompute the inode checksum but the external block's own
-checksum family is unimplemented; the journal, deep htree, encryption,
-casefold, verity, bigalloc and compression gaps from item 372 stand unchanged.
+answered `ENOSPC` until §3.52b wrote the external block (and its checksum and
+entry hashes); the journal, deep htree, encryption, casefold, verity,
+bigalloc and compression gaps from item 372 stand unchanged.
+
+### §3.52b The external xattr block, and the base a value is stored against
+(item 374)
+
+A value that no longer fits the inode's extra area has one more place to live:
+a block of its own, named by `i_file_acl` (inode offset 104, high half at 118 -
+one word past `INODE_PARSED = 112`, so it survives a record rewrite only if the
+record carries it). The instrument is
+`docs/notes/probes/probe-ext4-xattr.sh`, rewritten to need **no root, no loop
+device and no mount**: `mke2fs` makes the image, `debugfs -w -R "write ..."` and
+`-R "ea_set -f ..."` put the file and attribute on it, and a python helper walks
+superblock -> group descriptor -> inode table to print the bytes. Section A
+measures the in-inode area, B the block, C a 128-byte inode, D referees all
+three with `e2fsck -fn`, and the optional second argument referees an image the
+kernel driver wrote.
+
+**The base was wrong, and the probe found it.** `e_value_offs` in an inode is
+relative to `IFIRST` - the first entry, `128 + i_extra_isize + 4` - **not** to
+the entry's own start. Measured on an 8 MiB, 256-byte-inode image with
+`user.hello=hello` and `user.second=longervalue`: `i_extra_isize=32`,
+`h_magic=0xea020000`, IFIRST=164; entry@164 (`hello`, len 5) has
+`value_offs=0x54` and its value is at `164+0x54=248`; entry@188 (`second`,
+len 6) has `value_offs=0x48` and its value is at `164+0x48=236` - while
+`188+0x48=260` is past the 256-byte record, i.e. empty. The pre-fix reader and
+writer both used the entry base, so the store round-tripped its own bytes and
+decoded a real `debugfs`-written inode wrongly from the second entry onward; a
+round-trip test alone could never have caught it. That is why the pin is a
+**measured record** (two entries, the measured `0x54`/`0x48` and the bytes each
+base resolves to), not a round trip.
+
+**The block.** 1024-byte block, measured on a 16 MiB image whose 300-byte
+`user.big` was written by `debugfs`: header is 32 bytes - magic `0xea020000`@0,
+`h_refcount`@4=1, `h_blocks`@8=1, `h_hash`@12=0, `h_checksum`@16, three
+reserved words after it; entries begin at 32 with the same 16-byte
+`ext4_xattr_entry` and a four-zero-byte terminator; values are packed from the
+**end of the block backwards** in 4-byte-rounded slots, and `e_value_offs` is
+relative to **offset 0 of the block** (measured: the 300-byte value at 724,
+`0x2d4`, in a 1024-byte block). So the same field has two bases, and which one
+applies is decided by whether the entry sits in an inode or in a block - a
+constant in neither.
+
+**Two integrity fields the Linux read path ignores and `e2fsck` does not.**
+- `h_checksum` is a block checksum with **the block number as a 64-bit LE
+  value** in the seed: `crc32c(crc32c(csum_seed, block_nr_u64), block)` over
+  the whole block with `h_checksum` zeroed (then restored), where `csum_seed`
+  is `s_checksum_seed` (sb+624) or `crc32c_of(uuid)`. Measured: seed
+  `0x730e2250`, block 1173 -> `0x6d3e2ee6`, which the probe reproduces. A
+  32-bit block number does not match - the field is the `ext4_fsblk_t` width,
+  not the on-disk u32.
+- `e_hash`: an in-inode entry may carry 0 (what `debugfs` writes and `e2fsck`
+  accepts), but in an **external block** `e2fsck -fn` rejects a zero - our
+  first driver-written image read perfectly through `debugfs` and still failed
+  the referee with `Inode 12 中的扩展属性含有一个无效的 hash (0)`. `debugfs`-
+  written control blocks carry `0x41204141` for a 100-byte value of `'A'` and
+  `0x62` for a 30-word value of `'B'`. No searched formula matched, so the
+  answer came out of the library: `ext2fs_ext_attr_hash_entry` at `0x1e1d0` of
+  `/usr/lib/libext2fs.so` is `h = rol(h,5) ^ name_byte` for each of
+  `e_name_len` unsigned bytes, then `h = rol(h,16) ^ word` for each LE u32 of
+  the value (the tail zero-padded; and it returns the name-only hash when the
+  entry names an inode block). `ext2fs_ext_attr_block_rehash` at `0x1e2e0`
+  folds `h_hash = rol(h_hash,16) ^ e_hash` but stores 0 the moment any entry's
+  hash is 0 - which is why a refcount-1 block leaves `h_hash` 0. Arithmetic
+  check: `rol16(0x61) ^ 0x41414141 = 0x41204141`; the 30 even `'B'` words
+  rotate back to `0x62`.
+
+**128-byte inodes.** The smallest inode has no `i_extra_isize` field at all,
+and its checksum is the **low half only** (`i_checksum_lo`@124): bytes 130..132
+of the record are the next inode's checksum. The inode checksum helper now
+guards on `rec.len() >= 130` before touching the high half, the extra-isize
+claim is guarded by `len > 128`, and the same guard protects the high-half
+restore. Such an inode can still carry `user.*`: the store fits nothing in it,
+so every attribute goes to one block - measured on a `-I 128` image, both
+`user.big` (300) and `user.small` (2) in block 661, `e2fsck -fn` clean.
+
+**Accounting.** `i_blocks`@28 counts filesystem blocks in 512-byte sectors; the
+external block is part of the file. Allocating it adds
+`block_size / 512` sectors, and moving the attributes back into the inode
+subtracts that many and frees the block **after** the inode edit, so a crash
+between the two leaves a leaked block, never a stale `i_file_acl`.
+
+**Pins.** `crates/ext4/src/xattr.rs`: the measured in-inode record (the
+`0x54`/`0x48` claim above), an external-block round trip that also pins both
+measured `e_hash` values, a store too large for one block refused, and an
+entry naming an inode block not decoded as bytes. `crates/ext4/src/csum.rs`: a
+rebuild of the measured block reproducing `0xacd7c138` for the probe-B vector.
+Driver: `an_attribute_too_large_for_the_inode_moves_to_a_block_and_survives_remount`
+(checks `file_acl != 0`, a second in-inode attribute joining the block, and
+shrinking freeing it - then remounts), plus two env-gated tests that take a
+real `mke2fs` image: the reader against a `debugfs`-written one, and the writer
+whose output `e2fsck -fn` and `debugfs ea_list`/`ea_get` referee. `t-xattr`'s
+`/`-rooted section now sets a 300-byte `user.big` (external block on ext4,
+`Vault` on ramfs), and on an ext4 root - decided by `statfs`'s magic, 0xEF53 -
+claims a 60000-byte `user.huge` is `ENOSPC` and reads `ENODATA`, while the
+in-memory root keeps it.
+
+**Gate** `build/gate-xattr6.log` exit 0 (run with `TMPDIR` inside the
+workspace: the aarch64 sweep medium's QEMU `snapshot=on` overlay defaults to
+this sandbox's read-only `/var/tmp`): stage 1 **1435** host tests, 0 failed
+(56.05 s); x86_64 `pass=362 fail=0` with `mpos-kunit 50 passed, 0 failed`;
+aarch64 `pass=356 fail=0` with `mpos-kunit 49 passed, 0 failed` (that arm ends
+on `=== END` rather than the debug exit); lint ratcheted, dependency graph
+unmoved, formatting clean in both workspaces, fuzz workspace 23 targets built;
+`t-xattr` green on both arms, its ext4-root branch running the external-block
+and `ENOSPC` claims where only ramfs served before.
+
+**Counterfactual.** Before this item a 300-byte set was `ENOSPC`, so the driver
+test and the `t-xattr` ext4 branch redden; the measured-record pin reddens a
+reader that uses the entry base (second value comes back empty); a zero
+`e_hash` passes `debugfs` and reddens `e2fsck`; the 128-byte-inode cases
+previously wrote the high checksum into the neighbouring record.
+
+**Named, not approximated:** an attribute set that does not fit **one** block
+(`h_blocks > 1`), large values stored in a hidden inode (`EA_INODE`,
+`e_value_inum` - such entries are read as "not bytes here", never guessed), and
+shared blocks (`h_refcount > 1`, whose `h_hash` would matter) all answer
+`ENOSPC` today. The two block updates (block bytes, then the inode) are not
+journaled; the journal, deep htree, encryption, casefold, verity, bigalloc and
+compression gaps from item 372 stand unchanged.

@@ -156,6 +156,7 @@ impl InodeData {
         ctime: 0,
         dtime: 0,
         generation: 0,
+        file_acl: 0,
     };
 }
 
@@ -221,6 +222,15 @@ pub struct InodeData {
     /// history. Carried and written back so a metadata edit neither zeroes
     /// it nor invalidates the checksum folded from it.
     pub generation: u32,
+    /// `i_file_acl`, the word at 104: the block holding this inode's external
+    /// xattr block, or zero when every attribute fits the inode's extra area.
+    /// Carried because `store` rewrites the parsed bytes on every metadata
+    /// edit - a word the struct does not carry is one every write erases, and
+    /// erasing this one would orphan the external block (leak) or turn the
+    /// inode's attributes into ENOENT. The high half of the 48-bit number is
+    /// at 118, outside [`INODE_PARSED`]; the driver writes it beside this one
+    /// when it allocates or frees an external block.
+    pub file_acl: u32,
 }
 
 /// The wall clock, in unix seconds - what an inode timestamp is written in.
@@ -308,6 +318,7 @@ impl InodeData {
             mtime: le32(bytes, 16),
             dtime: le32(bytes, 20),
             generation: le32(bytes, 100),
+            file_acl: le32(bytes, 104),
         }
     }
 
@@ -341,6 +352,7 @@ impl InodeData {
         set32(bytes, 16, self.mtime);
         set32(bytes, 20, self.dtime);
         set32(bytes, 100, self.generation);
+        set32(bytes, 104, self.file_acl);
         for (i, value) in self.block.iter().enumerate() {
             set32(bytes, 40 + 4 * i, *value);
         }

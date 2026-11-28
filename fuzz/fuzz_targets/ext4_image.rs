@@ -16,6 +16,7 @@ mod support;
 
 use libfuzzer_sys::fuzz_target;
 use mpos::vfs::ext4::Ext4Fs;
+use mpos::vfs::xattr::XattrOps;
 
 use support::MemDev;
 
@@ -74,6 +75,16 @@ fn read_inodes(fs: &Ext4Fs, inodes: &[u32], asked: &[String]) {
         for offset in OFFSETS {
             if let Ok(n) = inode.read_at(offset, &mut buf) {
                 assert!(n <= buf.len(), "read_at returned {n} of {}", buf.len());
+            }
+        }
+        // The two xattr readers: the inode's extra area and, when
+        // `i_file_acl` names a live block, the external block whose header,
+        // checksum and entry hashes are all the image's bytes.
+        if let Some(store) = inode.xattr_store() {
+            let _ = store.list(None);
+            for name in ["user.x", "user.a", "user.a-longer-name"] {
+                let _ = store.get(name, None);
+                let _ = store.get(name, Some(&mut buf));
             }
         }
         for name in NAMES
