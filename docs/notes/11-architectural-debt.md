@@ -974,3 +974,76 @@ two README trees, and the ~20 source comments that named `drivers/drm.rs` or `sc
 as the home of a symbol. `docs/notes/`'s own citations were deliberately left alone — they record
 what was measured when, which is the precedent Step E's `fs.rs` split set and the reason a
 `§N.M` pointer is a routing address rather than a file path.
+
+## §11.3 A document library with no ceiling, and the two gates that now hold one (items 368, 369)
+
+`docs/` is this project's evidence library: every measurement, every gate run,
+every trap that cost a session. That is the right thing for it to be, and it is
+also a library that only grows - nothing in the toolchain ever noticed a `§N.M`
+section being appended to forever.
+
+**Measured 2026-11-28**: 77,970 lines over 53 files, 6.0 MiB. The growth is not
+bursty, it is steady - `docs/notes/` went 3,045 KiB at `HEAD~400` to 3,902 KiB
+at `HEAD`, about **2 KiB per commit** across the last 400. One file,
+`06-process-management.md`, was **19,585 lines**; `05-work-list.md` was 13,421.
+Neither was a mistake, and neither had a ceiling.
+
+### The gate, and the three exits it names
+
+`gates::doc_budget` (item 368) holds two numbers - a total (84,000 lines) and
+one file's share (21,000) - set with a margin above where the tree measured, so
+the gate lands without an argument the day it is written. A red names the file,
+its length and its ceiling, and the message states the three honest exits
+because an over-budget library with no named way out is a rule people learn to
+route around:
+
+1. **Cut** a section that repeats itself, or records a measurement the code no
+   longer has. The 400-commit history contains several of these: an item whose
+   behaviour was replaced and whose section was left standing.
+2. **Archive**: `docs/notes/archive/` is outside the count. A superseded
+   section is a record that stays but that no reader is asked to walk.
+3. **Split** a file that has outgrown its phase into `NN-name-<topic>.md` under
+   the same `§N` prefix, which `docs/notes/index.md` already routes by number.
+   The two oversized sections in `06` (`§6.109` at 986 lines, `§6.76` at 803)
+   are the shapes this is for.
+
+Why both a total and a per-file number: they fail differently. A total that
+creeps is forty files each a little longer - nobody's problem, everybody's. A
+file that creeps is one section appended to forever, and past a few thousand
+lines it stops being navigable however good the search is.
+
+### The citation gate, and what it found
+
+The same session found the mirror-image defect next door (item 369): the
+library cited its instruments by path into a directory git does not carry.
+**613 distinct probe paths** were cited from `src/`, `arch/`, `crates/`, `xtask/`
+and `user/`, and **430 of them existed on no disk at all** - the largest of those
+directories was empty, and 947 citations named it. A comment reading "measured,
+see a path under a scratch directory" is not stale documentation; it is a sentence shaped
+like evidence that a reader cannot tell from evidence.
+
+The repair had two halves, and the order matters:
+
+1. **Keep the probes.** The 167 that still existed moved to
+   `docs/notes/probes/`, which is in the repository, with a README stating the
+   rule. Their numbers were already in the `§N.M` sections - what was missing
+   was the program, and a measurement is only reproducible if its instrument
+   survives.
+2. **Cite what can be followed.** A shipped probe is cited by its new path; a
+   probe whose number is already written down is cited by that number. What is
+   refused is the third shape, a path into a directory that will not exist
+   tomorrow.
+
+`gates::dangling_citations` then makes the rule enforced rather than remembered,
+and it draws one line deliberately: **build output is not a dangling
+citation.** `build/serial.log`, `build/mpos-uefi-*.img` and `build/gate-*.log`
+are written again by a run or a build, so a citation to one names something a
+reader can have. Only the session scratch directories (the probe trees a
+session ran from, listed in `gates::UNCARRIED`) are refused - and a
+first version of the gate that refused all of `build/` reported 941 findings of
+which most were legitimate, which is exactly the over-broad check that gets
+switched off.
+
+Shell transcripts inside fenced code blocks are exempt: `docs/notes/`'s case
+studies quote the commands that produced their numbers, and rewriting those
+would be forging the record.

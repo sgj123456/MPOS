@@ -1589,11 +1589,7 @@ impl Core {
         } else {
             (
                 u32::from(csum::bitmap_csum16(&self.sb.uuid, group, &blk)),
-                u32::from(csum::bitmap_csum16(
-                    &self.sb.uuid,
-                    group,
-                    &inob[..ino_len],
-                )),
+                u32::from(csum::bitmap_csum16(&self.sb.uuid, group, &inob[..ino_len])),
             )
         };
         let desc_size = self.sb.desc_size as usize;
@@ -1814,7 +1810,10 @@ impl Inode for Ext4Ino {
     /// directory is not, and Linux answers `mmap` of one with `ENODEV` - the
     /// kind, not the filesystem, is the question (measured, the `mmapdir` probe).
     fn mappable(&self) -> bool {
-        matches!(self.data().map(|data| vfs_kind(data.kind())), Ok(NodeKind::File))
+        matches!(
+            self.data().map(|data| vfs_kind(data.kind())),
+            Ok(NodeKind::File)
+        )
     }
 
     fn metadata(&self) -> Metadata {
