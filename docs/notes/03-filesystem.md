@@ -6135,3 +6135,66 @@ batches (their crash windows are not wrapped - the same §3.80 shape), and an
 operation larger than the log's free range is refused rather than split.
 Journal wraparound, 64-bit/checksummed journals, bigalloc writes, deep htree
 growth and the crypto family remain.
+
+
+### 3.83 A hard link and an unlink are each one journal transaction (item 408)
+
+**Two-place edits.** A hard link writes two metadata places - the directory
+block naming the inode and the inode's own `i_links_count` - and an unlink
+writes the same two in the other direction (and, for the last name, the inode
+bitmap, the block bitmap, the group descriptor and the superblock as well,
+through `free_inode`). Item 407 wrapped a rename's edits in one operation;
+this item wraps these calls the same way, and the measurement is what argues
+for it: with the operation off, a `link` or `unlink` returns having written
+**zero** journal transactions - the log stays at `(sequence 2, start 0)` - and
+the later write-back pass commits whatever slots its scan order finds, so a
+name and its count can reach the medium in different transactions. With the
+operation on, `(sequence, start)` advances by exactly one before the call
+returns and is checkpointed to `start = 0`.
+
+**What those two places promise.** A crash sweep (`CrashingDev`, every device
+write point) is run over three cases and each is asserted as an invariant of
+the frozen image:
+
+- a link: the new name is present **iff** the count is two - never a name
+  whose count is still one, never a count of two with the name missing;
+- removing one of two names: the surviving name's count is one **iff** the
+  removed name is gone - never a surviving name carrying the removed name's
+  count (the `e2fsck` shape `引用计数为 2，应为 1`);
+- removing the last name: the name is gone and the record is released
+  (no links, no blocks) or the name is still there with its bytes - never a
+  name for an inode the allocator has already handed back.
+
+**The fixture's log had to grow.** The eight-block fixture log holds five
+payload blocks; a last-name unlink touches seven (directory block, the parent's
+record, the child's record, the inode bitmap, the block bitmap, the group
+descriptor, the superblock), so `roomy_journaled_volume` uses a twenty-block
+log at the same first block. A log too small for an operation still completes
+- `end_operation` hands its claims back and the ordinary write-back path
+applies the edits - so the guarantee is per-operation only for operations the
+log can hold; that is the named limit, not a silent split.
+
+**Pins and counterfactuals.** Driver tests
+`a_hard_link_is_one_journal_transaction`, `an_unlink_is_one_journal_transaction`
+and `a_last_name_unlink_is_one_journal_transaction` assert the sequence
+advance and the resulting names/counts across a remount; the three crash sweeps
+assert the invariants above. The discriminating counterfactual is measured by
+leaving the operation calls out: the sequence assertions fail with
+`before (2, 0), after (2, 0)` - the call returned before any transaction
+existed. The crash sweeps pass with the operation off as well (the operation's
+deferral keeps the edits in one write-back pass; the operation's actual promise
+is the *order* and the single sequence), so they are consistency pins, not the
+counterfactual.
+
+**Gate.** `build/gate-xattr47.log` exit 0: stage 1 1537/0 (55.88 s), x86_64
+pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets
+(11 corpus, 12 smoke).
+
+**Named, not approximated.** `create`, `rmdir` and `create_tmpfile` are not
+operations yet (a create's name, inode record and bitmap still reach the medium
+in separate batches), the syscall-level file rename is a copy+link+unlink
+sequence rather than one filesystem operation, and an operation larger than the
+log's free range falls back to the ordinary batch. Journal wraparound,
+64-bit/checksummed journals, bigalloc writes, deep htree growth and the crypto
+family remain.
