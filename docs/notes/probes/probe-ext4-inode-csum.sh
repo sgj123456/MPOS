@@ -363,4 +363,51 @@ PY
 # one the referee has not touched.
 cp "$ORPH" "$DIR/orphan-driver.img"
 echo "driver pin: MPOS_EXT4_ORPHAN_IMG=$DIR/orphan-driver.img"
+echo "== the classic orphan list (s_last_orphan @232), released by the mount =="
+LAST="$DIR/last-orphan.img"
+truncate -s 16M "$LAST"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum,^orphan_file "$LAST"
+debugfs -w -R "write $DIR/f.txt h" "$LAST" >/dev/null 2>&1
+python3 - "$LAST" <<'PY'
+import struct, sys
+path = sys.argv[1]
+d = bytearray(open(path, 'rb').read()); sb = 1024; gd = 2048
+itab = struct.unpack_from('<I', d, gd + 8)[0]
+ibmap = struct.unpack_from('<I', d, gd + 4)[0]
+def inode_off(ino): return itab * 1024 + (ino - 1) * 256
+# Two inodes whose last name went while they were open: mode kept, links 0,
+# and i_dtime carries the next orphan (0 ends the list).
+for ino, nxt in ((13, 14), (14, 0)):
+    at = inode_off(ino)
+    d[at:at + 256] = b'\x00' * 256
+    struct.pack_into('<H', d, at, 0o100644)
+    struct.pack_into('<H', d, at + 26, 0)
+    struct.pack_into('<I', d, at + 20, nxt)
+b = bytearray(d[ibmap * 1024:ibmap * 1024 + 1024])
+for ino in (13, 14):
+    bit = ino - 1; b[bit // 8] |= 1 << (bit % 8)
+d[ibmap * 1024:ibmap * 1024 + 1024] = b
+struct.pack_into('<H', d, gd + 14, struct.unpack_from('<H', d, gd + 14)[0] - 2)
+struct.pack_into('<I', d, sb + 16, struct.unpack_from('<I', d, sb + 16)[0] - 2)
+struct.pack_into('<I', d, sb + 232, 13)  # s_last_orphan, right after journal_dev
+open(path, 'wb').write(d)
+print('crafted: s_last_orphan=13, 13.dtime=14, 14.dtime=0')
+PY
+rm -f "$DIR/last-orphanfy.img"
+cp "$LAST" "$DIR/last-orphanfy.img"
+if e2fsck -fy "$DIR/last-orphanfy.img" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+echo "-- e2fsck -fy on the crafted volume: rc=$rc"
+python3 - "$DIR/last-orphanfy.img" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); sb = 1024
+itab = struct.unpack_from('<I', d, 2048 + 8)[0]
+print('after e2fsck: s_last_orphan %d' % struct.unpack_from('<I', d, sb + 232)[0])
+for ino in (13, 14):
+    r = itab * 1024 + (ino - 1) * 256
+    print('  inode %d: links %d, dtime %d'
+          % (ino, struct.unpack_from('<H', d, r + 26)[0], struct.unpack_from('<I', d, r + 20)[0]))
+PY
+cp "$LAST" "$DIR/last-orphan-driver.img"
+echo "driver pin: MPOS_EXT4_LAST_ORPHAN_IMG=$DIR/last-orphan-driver.img"
+
 echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img"

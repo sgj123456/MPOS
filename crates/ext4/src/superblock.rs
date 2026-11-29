@@ -255,6 +255,10 @@ pub struct Super {
     /// be used (`orphan_present`, ro_compat bit 16). The mount frees every
     /// inode the entries name, clears them and clears this bit (§3.70).
     pub orphan_present: bool,
+    /// The head of the classic orphan list (`s_last_orphan`, byte 232): an
+    /// inode whose `i_dtime` names the next orphan and zero ends the list.
+    /// The mount releases the chain before the volume is handed out (§3.71).
+    pub last_orphan: u32,
 }
 
 impl Super {
@@ -334,6 +338,7 @@ impl Super {
         let has_orphan_file = compat & COMPAT_ORPHAN_FILE != 0;
         let orphan_present = ro_compat & ROCOMPAT_ORPHAN_PRESENT != 0;
         let orphan_file_ino = le32(bytes, 640);
+        let last_orphan = le32(bytes, 232);
         if orphan_present && (!has_orphan_file || orphan_file_ino == 0) {
             return Err("ext4 says orphan_present without an orphan file");
         }
@@ -416,6 +421,7 @@ impl Super {
             has_journal,
             orphan_file_ino,
             orphan_present,
+            last_orphan,
             needs_recovery,
             metadata_csum_ok,
             has_metadata_csum: ro_compat & ROCOMPAT_METADATA_CSUM != 0,

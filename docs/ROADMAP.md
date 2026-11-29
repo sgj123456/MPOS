@@ -4515,6 +4515,36 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 396** (2026-11-29). **The classic orphan list is released at mount.**
+Item 395 released the orphan *file*; the older shape of the same job is one
+superblock word and a chain through the inodes. `s_last_orphan` sits at
+superblock byte 232 (right after `s_journal_dev`; a craft at 188 lands in
+`s_hash_seed` and makes e2fsck report a corrupted orphan list), each inode on
+the list keeps its mode and zero link count and stores the next orphan in
+`i_dtime`, and zero ends the chain. Measured with e2fsprogs on a 16M
+`mke2fs -b 1024 -I 256 -O ^has_journal,^metadata_csum,^orphan_file` image with
+two crafted entries (13 -> 14 -> 0): `e2fsck -fy` exits 0, prints
+`正在清除孤立的 inode 13 (...)` and `inode 14 (...)`, frees both (mode kept,
+links/size/blocks zero, dtime set), clears the head word, and a following
+`e2fsck -fn` exits 0; the same volume read-only exits 4 (`Inode 13 位于孤立的
+inode 列表中。已忽略.` / `已删除 inode 14 的删除时间为零`), which is why the
+referee is a `-fn` run after the mount. The mount now walks the chain after
+the orphan file, bounded by a visited set and the inode count, refuses a chain
+that loops, leaves the volume, names a live inode or a never-used one, frees
+each through `free_inode` (xattr storage too), clears the head word
+(recomputing the superblock checksum when `metadata_csum` is on) and barriers;
+a failed cleanup is sticky read-only through `orphan_failed`. Pins: `Super`
+gained `last_orphan`; a fixture test builds the two-inode chain in
+`format_ext4` and checks the cleared word plus both freed inodes (a second
+mount finds nothing); a real-image referee (`MPOS_EXT4_LAST_ORPHAN_IMG`, built
+by the probe script) whose mounted copy `e2fsck -fn` calls clean; the probe
+prints the `-fy` referee's two lines and the post-state. Counterfactual: skip
+the cleanup and the fixture dies `s_last_orphan is cleared  left: 9, right: 0`.
+Gate `build/gate-xattr34.log` exit 0: stage 1 1507/0 (37.88 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets; the first run (`build/gate-xattr33.log`) hit the documented `t-ns-pid` hang and the x86_64 arm alone was green (`build/gate-xattr33-x86.log`). Named: no per-inode
+orphan flag check beyond links/mode, the head word is not cross-checked
+against the orphan file's records, and operation boundaries/atomic rename,
+64-bit/checksummed journals, bigalloc, deep htree, the crypto family, EA
+sharing remain (§3.58, §3.70, §3.71).
 **item 395** (2026-11-29). **The orphan file is a cleanup job, not a
 refusal.** Items 392-394 taught the mount to verify metadata; the orphan file
 is the record a crash leaves *about inodes* - unlinked while still open - and

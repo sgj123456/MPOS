@@ -381,6 +381,8 @@ leaves a smaller true job rather than a volume that looks clean. An entry
 naming a live inode refuses the cleanup, not guesses; a cleanup that cannot
 finish keeps the volume read-only for this mount's lifetime.
 
+**The classic orphan list is released at mount, measured (§3.71).** `s_last_orphan` (superblock byte 232) names the first inode; each inode stores the next orphan in `i_dtime` and zero ends the chain. The mount frees each released-while-open inode (link count zero), refuses a chain that loops, leaves the volume or names a live inode, then clears the head word (recomputing the superblock checksum when `metadata_csum` is on) and barriers after the orphan file has been handled - a cleanup that cannot finish keeps the volume read-only through the same bit (§3.71).
+
 **The superblock's free totals are advisory, measured (§3.69).** The mount's
 descriptor walk vouches for the group descriptors (checksums since §3.67,
 counts against the bitmaps since §3.68); the superblock's own

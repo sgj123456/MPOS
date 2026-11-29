@@ -817,6 +817,26 @@ impl Core {
                 }
             }
         }
+        // The classic orphan list (`s_last_orphan`) is the older shape of the
+        // same job: one inode number in the superblock, each inode's `i_dtime`
+        // naming the next. Released after the orphan file, and a list that
+        // cannot be trusted keeps the volume read-only exactly as a failed
+        // file cleanup does (§3.71).
+        if core.sb.last_orphan != 0 {
+            match core.clean_orphan_list() {
+                Ok(()) => {}
+                Err(_reason) => {
+                    core.orphan_failed
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    core.read_only
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    #[cfg(target_os = "none")]
+                    crate::console::print_args(format_args!(
+                        "ext4: orphan-list cleanup failed; mounted read-only\n"
+                    ));
+                }
+            }
+        }
         // Orphan-file cleanup runs after any journal replay, the order Linux
         // mounts in: the log may be the transaction that left an inode on the
         // orphan file, and once it is applied every entry is releasable. A
@@ -839,6 +859,59 @@ impl Core {
             }
         }
         Ok(core)
+    }
+
+    /// Release the classic orphan list: `s_last_orphan` names an inode, that
+    /// inode's `i_dtime` names the next, and zero ends the list (§3.71).
+    ///
+    /// e2fsck's own repair is the referee: on a crafted chain naming two
+    /// unlinked inodes it prints `正在清除孤立的 inode 13 (...)` / `14 (...)`,
+    /// frees them (mode kept, links/size/blocks zero, deletion time set),
+    /// clears `s_last_orphan` and exits 0. The same two refusals the file
+    /// cleanup makes apply here - an entry that names a live inode, or a list
+    /// that loops or leaves the volume, is a contradiction rather than a
+    /// stale record, so the cleanup stops and the mount stays read-only.
+    fn clean_orphan_list(&self) -> Result<(), &'static str> {
+        let mut current = self.sb.last_orphan;
+        let mut visited = alloc::collections::BTreeSet::new();
+        while current != 0 {
+            if current >= self.sb.inodes_count {
+                return Err("the orphan list names an inode outside the volume");
+            }
+            if !visited.insert(current) {
+                return Err("the orphan list loops");
+            }
+            let rec = self
+                .inode_record(current)
+                .ok_or("the orphan list names an inode that is not on the volume")?;
+            let orphan = InodeData::parse(&rec);
+            if orphan.mode == 0 {
+                return Err("the orphan list names an inode that was never used");
+            }
+            if orphan.links != 0 {
+                return Err("the orphan list names an inode that is still linked");
+            }
+            let next = orphan.dtime;
+            self.free_inode(current);
+            current = next;
+        }
+        let (sb_block, sb_off) = (self.sb.sb_block, self.sb.sb_off);
+        let cleared = self.update_block(sb_block, |page| {
+            set32(page, sb_off + 232, 0);
+            if self.sb.has_metadata_csum {
+                set32(
+                    page,
+                    sb_off + 1020,
+                    csum::sb_csum(&page[sb_off..sb_off + 1020]),
+                );
+            }
+            true
+        });
+        if !cleared {
+            return Err("the orphan list's head word could not be cleared");
+        }
+        self.barrier();
+        Ok(())
     }
 
     /// Release the inodes the orphan file names, clear its entries and clear
@@ -8221,6 +8294,70 @@ mod tests {
         assert!(again.core.writable().is_ok());
         let record = again.core.inode_record(10).expect("inode 10 is readable");
         assert_eq!(InodeData::parse(&record).links, 0);
+    }
+
+    /// The classic orphan list is a chain through `i_dtime`: `s_last_orphan`
+    /// names the first unlinked-while-open inode, that inode's deletion field
+    /// names the next, and zero ends the list. The mount frees the chain and
+    /// clears the head word - e2fsck's own repair prints
+    /// `正在清除孤立的 inode 13 (...)` for exactly this shape (§3.71).
+    #[test]
+    fn a_classic_orphan_list_is_released_at_mount() {
+        let dev = Arc::new(format_ext4());
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            for (ino, next) in [(9u32, 10u32), (10, 0)] {
+                let at = ext4_inode_at(ino);
+                disk[at..at + EXT4_INODE_SIZE].fill(0);
+                put16(&mut disk, at, S_IFREG | 0o644);
+                put16(&mut disk, at + 26, 0); // links
+                put32(&mut disk, at + 20, next); // dtime: the next orphan
+            }
+            set32(&mut disk, 1024 + 232, 9);
+        });
+        let fs = mounted(dev.clone());
+        assert!(
+            fs.core.writable().is_ok(),
+            "a released orphan list keeps the volume writable"
+        );
+        critical_section::with(|cs| {
+            let disk = dev.bytes.borrow(cs).borrow();
+            assert_eq!(le32(&disk, 1024 + 232), 0, "s_last_orphan is cleared");
+            for ino in [9u32, 10] {
+                let at = ext4_inode_at(ino);
+                assert_eq!(le16(&disk, at + 26), 0, "the orphan is freed");
+                assert_eq!(le32(&disk, at + 4), 0, "its size is zeroed");
+                assert_ne!(le32(&disk, at + 20), 0, "free_inode stamps dtime");
+            }
+        });
+        // A second mount finds nothing to do.
+        let again = mounted(dev);
+        assert!(again.core.writable().is_ok());
+    }
+
+    /// The real-image referee for the classic list: a crafted
+    /// `mke2fs -O ^metadata_csum,^orphan_file` volume whose chain names
+    /// inodes 13 and 14 is handed out writable, the head word is zero and
+    /// both inodes are free - `e2fsck -fn` then exits 0 (§3.71).
+    #[test]
+    fn a_classic_orphan_list_is_released_at_mount_on_a_real_image() {
+        let Ok(path) = std::env::var("MPOS_EXT4_LAST_ORPHAN_IMG") else {
+            return;
+        };
+        let fs = probe_mount(&path);
+        assert!(fs.core.writable().is_ok());
+        let (sb_block, sb_off) = (fs.core.sb.sb_block, fs.core.sb.sb_off);
+        let mut sb = alloc::vec![0u8; 1024];
+        fs.core.read_bytes(sb_block, 0, &mut sb);
+        assert_eq!(le32(&sb, sb_off + 232), 0, "s_last_orphan is cleared");
+        for ino in [13u32, 14] {
+            let record = fs.core.inode_record(ino).expect("the inode is readable");
+            let freed = InodeData::parse(&record);
+            assert_eq!(freed.links, 0);
+            assert_eq!(freed.size, 0);
+            assert_eq!(freed.blocks, 0);
+            assert_ne!(freed.dtime, 0);
+        }
     }
 
     /// The real-image referee: a `mke2fs -O orphan_file` volume with one
