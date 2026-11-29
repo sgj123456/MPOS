@@ -5551,3 +5551,80 @@ rename, 64-bit/checksummed journals, bigalloc, deep htree, the crypto family,
 EA sharing - remain (§3.58, §3.70).
 
 **Gate** `build/gate-xattr34.log` exit 0: stage 1 1507/0 (37.88 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). The first full run (`build/gate-xattr33.log`) was red on one documented `t-ns-pid` hang (`timeout=120s` after `the first child is pid 1 to itself`, lane 5); the x86_64 arm alone then ran green (`build/gate-xattr33-x86.log`, pass=362/0, stage 1 1507/0), and the re-run of the whole gate was clean.
+
+## §3.72 A bigalloc volume mounts read-only, and its units are clusters (item 397)
+
+`bigalloc` is a `RO_COMPAT` feature (bit 9) that had been in the refused set
+since the first feature table: it changes what a block bitmap bit *is*. The
+measurement (`build/xprobe-bigalloc/`, and the probe script's new bigalloc
+section) on a 32M image made by
+`mke2fs -q -F -t ext4 -b 1024 -C 16384 -O bigalloc,^has_journal`:
+
+| field | value | unit |
+|---|---|---|
+| block size | 1024 | bytes |
+| cluster size | 16384 | bytes (`s_log_cluster_size` @28 = 4) |
+| blocks per group | 131072 | blocks |
+| clusters per group | 8192 | clusters |
+| `s_first_data_block` | **0** | blocks (clusters start at block 0) |
+| block bitmap block | 18 | one bit per **cluster** (1024 bytes = 8192 bits) |
+| descriptor `free_blocks` @12 | 2008 | **clusters** (the popcount's complement) |
+| superblock `free_blocks` @12 | 32128 | **blocks** (= 2008 x 16) |
+
+Two format facts followed from that and cost a mount each:
+
+- **The superblock's block does not come from `s_first_data_block`.** The
+  superblock is always at byte 1024, which is block 1 on a 1 KiB filesystem
+  and block 0 on the larger ones; a `bigalloc` 1 KiB volume reports
+  `s_first_data_block = 0` while its superblock is still in block 1 and its
+  group descriptors in block 2. Deriving the superblock's position from
+  `s_first_data_block` put the descriptor table on the superblock's own
+  bytes (read back as pointers like `562949953423360`), so `sb_block` and
+  `sb_off` are now `1024 / block_size` and `1024 % block_size`, and the
+  descriptor block is `sb_block + 1 + offset / block_size` in the three
+  places that read it (`Super::parse`, `Core::group`, the mount's verifier).
+- **The group's "eight units per KiB" rule is in units, not blocks.** The
+  standard group is 8 * block_size allocation units: blocks normally,
+  clusters here (131072 blocks = 8192 clusters x 16). The check now divides
+  by `blocks_per_cluster()` and refuses a group count that is not a whole
+  number of clusters with `ext4 clusters-per-group is not the standard
+  eight per KiB`.
+
+The feature is accepted (`ROCOMPAT_BIGALLOC` moved into the supported set),
+`Super` carries `log_cluster_size` and `blocks_per_cluster()`, and the mount
+is **read-only**: every allocation path here reserves blocks while this
+volume's bitmaps and descriptor counts are clusters, so a write would charge
+the wrong map. The file data itself is unaffected - extents name blocks and
+`block_is_live` compares block numbers - so files read through the extent
+tree exactly as on an ordinary volume. The verifier is cluster-aware: the
+bitmap's checksum folds `clusters_per_group / 8` bytes (smaller than the
+page), and the free-count cross-check counts valid clusters
+(`ceil(valid_blocks / ratio)`) against the descriptor's cluster count, with
+its own message. `statfs` multiplies the descriptor's cluster count by the
+ratio, so a report is in blocks - the unit `f_blocks`/`f_bfree` carry in
+both this kernel's door and the reference tools (measured: 2008 clusters on
+the descriptor and 32128 blocks in the superblock are the same free space).
+
+Pins: `a_bigalloc_volume_mounts_read_only_and_reports_blocks` converts the
+128-block fixture to two-block clusters (block bitmap rewritten as eight
+used clusters, descriptor 56 clusters, superblock 112 blocks, every
+`metadata_csum` field stamped) and asserts read-only, the seeded file's
+bytes, and `statfs` `bfree == 112`; its real-image half
+(`MPOS_EXT4_BIGALLOC_IMG`) does the same on the `mke2fs` image, with
+`bfree == 32128`. The probe script builds that image and prints the
+descriptor/bitmap/superblock units beside `e2fsck -fn: rc=0`, extending the
+pin line. Counterfactual: with the unit arithmetic forced back to blocks
+(`let ratio = 1`), both pins fail at mount with
+`ext4 block bitmap disagrees with the descriptor's free-block count` - the
+volume that reads today would have been refused, and the code that reads it
+is the cluster branch.
+
+Named, not approximated: writes on a bigalloc volume (a cluster allocator,
+one bitmap bit covering several blocks, and `i_blocks` accounting in
+clusters of the file's own unit); bigalloc on 4 KiB blocks and cluster sizes
+other than the measured 16 KiB; sparse/dense group edge cases beyond the
+measured last group; and the standing gaps (operation boundaries/atomic
+rename, 64-bit/checksummed journals, deep htree, the crypto family, EA
+sharing) remain (§3.71).
+
+**Gate** `build/gate-xattr35.log` exit 0: stage 1 1509/0 (58.59 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).

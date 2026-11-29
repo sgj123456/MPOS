@@ -73,6 +73,11 @@ pub const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
     | (1 << 12)                           // DIRDATA
     | (1 << 16)                           // ENCRYPT
     | (1 << 17); // CASEFOLD
+/// The volume allocates in clusters rather than blocks: a block bitmap bit is
+/// a cluster, the descriptor's free count is clusters, and the superblock's
+/// total is blocks. This driver reads such a volume, but its allocator is
+/// block-based, so the mount is read-only (§3.72).
+pub const ROCOMPAT_BIGALLOC: u32 = 1 << 9;
 /// Everything this driver can at least read unchanged: directory indexes,
 /// files past 2 GiB, directories past 65000 links, inodes with extra space.
 pub const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
@@ -85,12 +90,12 @@ pub const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
     | (1 << 8)                            // QUOTA
     | (1 << 10)                           // METADATA_CSUM
     | (1 << 13)                           // PROJECT
+    | ROCOMPAT_BIGALLOC
     | ROCOMPAT_ORPHAN_PRESENT;
 /// Read-only-compatible features that change the unit of allocation or the
 /// meaning of a file's contents, and so cannot be read correctly by a driver
 /// that does not implement them.
 pub const ROCOMPAT_REFUSED: u32 = (1 << 7)    // HAS_SNAPSHOT
-    | (1 << 9)                            // BIGALLOC
     | (1 << 11)                           // REPLICA
     | (1 << 15); // VERITY
 /// The volume has orphan-file entries a mount must release: inodes that were
@@ -165,6 +170,12 @@ pub struct Super {
     pub first_data_block: u32,
     /// `log2` of the block size, so block size is `1024 << this`.
     pub log_block_size: u32,
+    /// `log2` of the allocation cluster relative to 1024 bytes, present only
+    /// on a `bigalloc` volume: one bitmap bit and one allocation covers
+    /// `1 << (log_cluster_size - log_block_size)` blocks. Read here so the
+    /// group checks fold the right number of bits and `statfs` reports blocks
+    /// while the descriptor counts clusters (§3.72).
+    pub log_cluster_size: u32,
     /// Blocks in each block group.
     pub blocks_per_group: u32,
     /// Inodes in each block group.
@@ -270,6 +281,11 @@ impl Super {
         1024usize << self.log_block_size
     }
 
+    /// Blocks per allocation cluster: one on every volume without `bigalloc`.
+    pub fn blocks_per_cluster(&self) -> u32 {
+        1u32 << (self.log_cluster_size - self.log_block_size)
+    }
+
     /// Decode and validate a superblock.
     ///
     /// The error is a static string because its whole purpose is a boot log line
@@ -281,9 +297,6 @@ impl Super {
         let log_block_size = le32(bytes, 24);
         if log_block_size > 2 {
             return Err("ext2 block size above 4096 is unsupported");
-        }
-        if le32(bytes, 28) != log_block_size {
-            return Err("ext2 fragments are unsupported");
         }
         // Feature negotiation. Three answers instead of two: a feature this
         // driver cannot read is a refused mount, but one it can read and not
@@ -335,6 +348,22 @@ impl Super {
         let state = le16(bytes, 58);
         let needs_recovery = incompat & INCOMPAT_RECOVER != 0 || state & STATE_VALID_FS == 0;
         let has_inline_data = incompat & INCOMPAT_INLINE_DATA != 0;
+        let has_bigalloc = ro_compat & ROCOMPAT_BIGALLOC != 0;
+        if !has_bigalloc && le32(bytes, 28) != log_block_size {
+            return Err("ext2 fragments are unsupported");
+        }
+        // `s_log_cluster_size` reuses the low byte of the fragment word; the
+        // other three are the old fragment size and must stay zero when the
+        // feature is set, or the volume is describing two layouts at once.
+        let log_cluster_size = u32::from(bytes[28]);
+        if has_bigalloc {
+            if le32(bytes, 28) >> 8 != 0 {
+                return Err("ext4 cluster-size word carries a fragment size");
+            }
+            if log_cluster_size <= log_block_size || log_cluster_size > log_block_size + 8 {
+                return Err("ext4 carries a cluster size its block size cannot form");
+            }
+        }
         let has_orphan_file = compat & COMPAT_ORPHAN_FILE != 0;
         let orphan_present = ro_compat & ROCOMPAT_ORPHAN_PRESENT != 0;
         let orphan_file_ino = le32(bytes, 640);
@@ -351,6 +380,11 @@ impl Super {
             // made a file or directory grow would leave a half-converted inode;
             // the honest mount is read-only (§3.59).
             || has_inline_data
+            // A `bigalloc` volume's bitmap bits and descriptor counts are
+            // clusters, while every allocation path here reserves blocks. The
+            // file's own extents are still block numbers, so it reads; the
+            // honest mount is read-only (§3.72).
+            || has_bigalloc
             || !metadata_csum_ok
             // The superblock carries a crc32c of its own first 1020 bytes,
             // from a raw all-ones start rather than the volume's seed. A
@@ -408,6 +442,7 @@ impl Super {
                 },
             first_data_block,
             log_block_size,
+            log_cluster_size,
             blocks_per_group: le32(bytes, 32),
             inodes_per_group: le32(bytes, 40),
             first_ino,
@@ -435,11 +470,27 @@ impl Super {
                 le32(bytes, 248),
             ],
             hash_unsigned: le32(bytes, 352) & SB_FLAGS_UNSIGNED_HASH != 0,
-            sb_block: first_data_block as u64,
-            sb_off: SUPERBLOCK_AT as usize - first_data_block as usize * block_size,
+            // The superblock always sits at byte 1024: inside block 1 on a
+            // 1 KiB filesystem, inside block 0 on the larger ones. A
+            // `bigalloc` 1 KiB volume reports `s_first_data_block = 0`
+            // (clusters start at block 0) while its superblock is still in
+            // block 1, so the position comes from the block size, not from
+            // that word (§3.72).
+            sb_block: SUPERBLOCK_AT / block_size as u64,
+            sb_off: SUPERBLOCK_AT as usize % block_size,
         };
-        if sb.blocks_per_group != 8 * block_size as u32 {
-            return Err("ext2 blocks-per-group is not the standard eight per KiB");
+        // The standard group is eight units per KiB: blocks normally, but
+        // clusters on a `bigalloc` volume, where the block count is the
+        // cluster count times the ratio.
+        let units = sb.blocks_per_group / sb.blocks_per_cluster();
+        if !sb.blocks_per_group.is_multiple_of(sb.blocks_per_cluster())
+            || units != 8 * block_size as u32
+        {
+            return Err(if sb.blocks_per_cluster() > 1 {
+                "ext4 clusters-per-group is not the standard eight per KiB"
+            } else {
+                "ext2 blocks-per-group is not the standard eight per KiB"
+            });
         }
         if sb.inodes_per_group == 0 {
             return Err("ext2 superblock claims zero inodes per group");
@@ -513,8 +564,11 @@ mod tests {
         assert!(!sb.has_64bit);
         assert!(!sb.has_journal);
         assert!(!sb.must_read_only, "a clean ext2 is writable");
-        assert_eq!(sb.sb_block, 0);
-        assert_eq!(sb.sb_off, SUPERBLOCK_AT as usize);
+        // The superblock is at byte 1024, which on a 1 KiB filesystem is block
+        // 1's first byte - wherever `s_first_data_block` points (a `bigalloc`
+        // 1 KiB volume says 0, and its superblock is still in block 1).
+        assert_eq!(sb.sb_block, 1);
+        assert_eq!(sb.sb_off, 0);
     }
 
     /// The magic is the first word asked about: without it the bytes are not
