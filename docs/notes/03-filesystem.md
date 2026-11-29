@@ -5883,3 +5883,40 @@ fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 journal-at-4-K run above was a clean volume); a 64 KiB block size is rejected by e2fsprogs on this
 host and 8 KiB is refused by the parse; bigalloc **writes** and operation boundaries / atomic rename,
 64-bit or checksummed journals, deep htree growth, and the crypto family remain named gaps.
+
+**§3.78 A dirty journal on a 4 KiB-block volume is replayed at mount (item 403).** Item 401
+crossed the block size with a *clean* journal; this item crosses it with a log holding one committed
+transaction. The instrument is a hand-crafted image (`build/csum-probe12`, probe `=== L`): a 128 MiB
+`mke2fs -q -F -t ext4 -b 4096 -I 256 -O ^metadata_csum` volume, `debugfs write` of a **sixteen-byte**
+file onto inode 13 (mke2fs' `orphan_file` takes inode 12, so `f` is 13, and the first craft replayed
+into the orphan file's block before that was noticed), then a descriptor/data/commit transaction
+written at 4 KiB offsets: the journal inode's extents are `(0,10,23) (10,15,34) (25,4071,2098)`, its
+superblock is at physical block 23, and the transaction sits at log blocks 1/2/3 with `s_start = 1`
+and the filesystem's `RECOVER` bit set. e2fsprogs replays it (`e2fsck -fy` prints `正在恢复日志`, rc 0,
+the target block holds `REPLAYED-AT-4K!`).
+
+The driver then replays it at mount: `f` reads the sixteen replayed bytes, `s_start` is checkpointed
+to 0, `s_sequence` moves 1 -> 3 (the measured +2), the volume is writable, and `e2fsck -fn` on the
+same image after the mount is **rc 0**. The counterfactual (the replay call answered `Ok(())`
+without running) makes the env test panic with the old content still in place -
+`left: [79, 76, 68, ...] (OLD-CONTENT-4K!...) right: [82, 69, 80, ...] (REPLAYED-AT-4K!...)`.
+
+Two measurement bugs were paid for and are worth carrying: `debugfs write` leaves the image one byte
+short (`134217727` for a 128 MiB image) and at 4 KiB that reads as `设备的物理大小是 32767 块` - every
+craft now `truncate`s the image after the write; and a data payload pasted into a `bytearray[0:16]`
+slice that is only **fifteen** bytes shortens the whole image by one, which the first crafts did
+(the probe's original file was `hi\n`, three bytes, so the replay then changed only three bytes and
+the inode's size was never the replayed length - the craft now writes a sixteen-byte original and a
+sixteen-byte replay).
+
+Pins: `an_image_the_probe_crafted_replays_at_mount` is the env test
+`a_dirty_journal_on_a_four_kilobyte_volume_is_replayed_at_mount` (`MPOS_EXT4_JOURNAL4K_IMG`); the
+probe's `=== L` section prints the craft, `e2fsck -fy` on a copy, the replayed content and the pin,
+and the referee line to run after a mount. **Gate.** `build/gate-xattr42.log` exit 0: stage 1
+1519/0 (49.74 s), x86_64 pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0),
+clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus,
+12 smoke).
+
+**Named, not approximated.** The journal's own superblock is still 8-byte-tag/narrow; 64-bit and
+checksummed journals, bigalloc writings, operation boundaries / atomic rename, deep htree growth and
+the crypto family remain named gaps.
