@@ -388,15 +388,29 @@ pub struct Plan<'a> {
 /// that does not match, a block type it does not know, a truncated region -
 /// and the caller keeps the volume read-only rather than replaying a guess.
 pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) -> Option<Plan<'a>> {
+    // The log is a **ring** from `first` to `maxlen - 1`: a transaction whose
+    // blocks reach the end continues at `first` (measured with e2fsprogs: a
+    // descriptor on the last log block, its data on block 1 and its commit on
+    // block 2 replays; probe section O, §3.88). `at` therefore advances through
+    // `advance`, and the walk is bounded by one turn of the ring - a log can
+    // hold at most `maxlen - first` blocks, so a longer walk is a loop.
+    let first = sb.first as usize;
+    let maxlen = sb.maxlen as usize;
+    let advance = |at: usize| -> usize { if at + 1 >= maxlen { first } else { at + 1 } };
     let mut at = sb.start as usize;
-    if sb.start != 0 && (at < sb.first as usize || at >= blocks.len() || at >= sb.maxlen as usize) {
+    if sb.start != 0 && (at < first || at >= blocks.len() || at >= maxlen) {
         return None;
     }
+    let mut steps = 0usize;
     let mut expected = sb.sequence;
     let mut writes: Vec<Write<'a>> = Vec::new();
     let mut revoked: Vec<u64> = Vec::new();
     let mut transactions = 0u32;
-    'walk: while at < blocks.len() && at < sb.maxlen as usize {
+    'walk: loop {
+        steps += 1;
+        if at >= blocks.len() || at >= maxlen || steps > maxlen {
+            break;
+        }
         let Some((blocktype, sequence)) = kind(blocks[at]) else {
             break;
         };
@@ -412,7 +426,7 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                     // transaction this replay may apply (§3.82).
                     break 'walk;
                 }
-                at += 1;
+                at = advance(at);
                 let mut pending: Vec<Write<'a>> = Vec::with_capacity(read.tags.len());
                 for tag in &read.tags {
                     if at >= blocks.len() || at >= sb.maxlen as usize {
@@ -423,7 +437,7 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                         data: blocks[at],
                         escaped: tag.escaped(),
                     });
-                    at += 1;
+                    at = advance(at);
                 }
                 let mut tables: Vec<u64> = Vec::new();
                 loop {
@@ -437,7 +451,7 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                         (REVOKE, sequence) if sequence == expected => {
                             let (_, records) = revoke(blocks[at], wide)?;
                             tables.extend(records);
-                            at += 1;
+                            at = advance(at);
                         }
                         _ => break,
                     }
@@ -454,7 +468,7 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                     // pending writes are not committed and are dropped.
                     break 'walk;
                 }
-                at += 1;
+                at = advance(at);
                 writes.extend(pending);
                 revoked.extend(tables);
                 transactions += 1;
@@ -472,7 +486,7 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                     // ends here rather than calling the volume corrupt.
                     break 'walk;
                 }
-                at += 1;
+                at = advance(at);
                 transactions += 1;
                 expected = expected.wrapping_add(1);
             }
@@ -580,6 +594,47 @@ mod tests {
     /// the walk ends there instead of calling the volume corrupt. Measured by
     /// the rename crash pin, which without this rule could not replay at all.
     #[test]
+    fn a_transaction_that_wraps_past_the_logs_end_is_replayed() {
+        // Measured with e2fsprogs (probe section O): the descriptor sits on the
+        // last log block, its data on block 1 and its commit on block 2 - the
+        // ring continues at `first`, not at a truncated end.
+        let mut sb_block = header(SUPERBLOCK_V2, 0);
+        sb_block[16..20].copy_from_slice(&6u32.to_be_bytes());
+        sb_block[20..24].copy_from_slice(&1u32.to_be_bytes());
+        sb_block[24..28].copy_from_slice(&3u32.to_be_bytes());
+        sb_block[28..32].copy_from_slice(&5u32.to_be_bytes());
+        let mut descriptor = header(DESCRIPTOR, 3);
+        descriptor[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        descriptor[20..36].copy_from_slice(&UUID);
+        let mut data = [0u8; 1024];
+        data[..4].copy_from_slice(b"WRAP");
+        let blocks = [
+            sb_block,
+            data,
+            header(COMMIT, 3),
+            [0u8; 1024],
+            [0u8; 1024],
+            descriptor,
+            [0u8; 1024],
+            [0u8; 1024],
+        ];
+        let refs: Vec<&[u8]> = blocks.iter().map(|b| &b[..]).collect();
+        let sb = Super {
+            maxlen: 6,
+            first: 1,
+            sequence: 3,
+            start: 5,
+            incompat: 0,
+            checksum_type: 0,
+        };
+        let plan = plan(&refs, &sb, &UUID, false).expect("the wrapped transaction replays");
+        assert_eq!(plan.transactions, 1);
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].block, 4417);
+        assert_eq!(&plan.writes[0].data[..4], b"WRAP");
+        assert_eq!(plan.next_sequence, 4);
+    }
+
     fn a_stale_commit_beyond_the_committed_transaction_ends_the_walk() {
         let mut sb_block = header(SUPERBLOCK_V2, 1);
         sb_block[16..20].copy_from_slice(&8u32.to_be_bytes());

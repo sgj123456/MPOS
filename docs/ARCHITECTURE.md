@@ -855,3 +855,10 @@ bitmap bit for a record nobody wrote (`docs/notes/` §3.86, item 411).
 `symlink` closes the operation boundary over the link inode, its target bytes and
 the name: one transaction, with the fresh inode freed inside the pair on an error
 so a failed link leaves neither (`docs/notes/` §3.87, item 412).
+
+The journal is a ring: `journal::plan` walks from `s_start` through `first ..=
+maxlen - 1` and wraps to `first`, bounded by one turn of the ring. A transaction
+whose descriptor sits on the last log block and whose data continues at block 1
+replays - measured with e2fsprogs (`docs/notes/` §3.88, item 413). The driver's
+own writer never wraps (it checkpoints each batch to `s_start = 0`), which is
+named.

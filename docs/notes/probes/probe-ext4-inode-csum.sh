@@ -586,3 +586,47 @@ if e2fsck -fy "$DIR/orphan-bad-fy.img" > "$DIR/orphan-bad-fy.log" 2>&1; then rc=
 grep -E '校验和|孤立|终止' "$DIR/orphan-bad-fy.log" | sed 's/^/  /'
 echo "  e2fsck -fy on the damaged block: rc=$rc"
 echo "  driver pin: MPOS_EXT4_ORPHAN_BAD_IMG=$BAD"
+echo "== §O a transaction that wraps past the journal's end =="
+WO=$DIR/wrap
+rm -rf "$WO"; mkdir -p "$WO"
+truncate -s 32M "$WO/w.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^metadata_csum "$WO/w.img"
+printf "OLD-CONTENT-WRAP\n" > "$WO/f.txt"
+debugfs -w -R "write $WO/f.txt f" "$WO/w.img" >/dev/null 2>&1
+python3 - "$WO" <<'PY'
+import struct, sys
+d = sys.argv[1]
+img = bytearray(open(d + "/w.img", "rb").read())
+JSB = 16385 * 1024          # journal inode 8 starts here on this size
+MAXLEN, FIRST = 4096, 1
+def hdr(kind, seq):
+    return struct.pack(">III", 0xC03B3998, kind, seq) + b"\0" * 0
+uuid = bytes(img[1024 + 104:1024 + 120])
+def page(kind, seq):
+    body = bytearray(1024)
+    body[0:12] = struct.pack(">III", 0xC03B3998, kind, seq)
+    return body
+sb = page(4, 0)
+sb[12:16] = struct.pack(">I", 1024)
+sb[16:20] = struct.pack(">I", MAXLEN)
+sb[20:24] = struct.pack(">I", FIRST)
+sb[24:28] = struct.pack(">I", 3)              # sequence
+sb[28:32] = struct.pack(">I", MAXLEN - 1)     # start = last log block
+sb[48:64] = uuid
+sb[64:68] = struct.pack(">I", 1)
+img[JSB:JSB + 1024] = sb
+desc = page(1, 3)
+desc[12:20] = struct.pack(">IHH", 2360, 0, 0x8)   # FS block 2360, LAST_TAG
+desc[20:36] = uuid
+img[JSB + (MAXLEN - 1) * 1024:JSB + MAXLEN * 1024] = desc
+payload = b"NEW-WRAP-CONTENT\n"
+img[JSB + 1024:JSB + 1024 + len(payload)] = payload
+img[JSB + 2 * 1024:JSB + 3 * 1024] = page(2, 3)
+img[1024 + 96] |= 0x04                            # RECOVER
+open(d + "/wrap.img", "wb").write(img)
+print("crafted: start 4095, descriptor@log 4095, data@log 1, commit@log 2, target FS block 2360")
+PY
+cp "$WO/wrap.img" "$WO/wrap-fy.img"
+e2fsck -fy "$WO/wrap-fy.img" > "$WO/fy.log" 2>&1; echo "e2fsck -fy on wrapped log: rc=$?"
+debugfs -R "cat f" "$WO/wrap-fy.img" 2>/dev/null | head -1
+echo "MPOS_EXT4_WRAP_IMG=$WO/wrap.img"

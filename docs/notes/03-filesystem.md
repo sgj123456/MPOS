@@ -6381,3 +6381,53 @@ file rename is still copy+link+unlink rather than one filesystem operation; an
 operation the log cannot hold falls back to the ordinary batch; journal
 wraparound/64-bit/checksummed journals, bigalloc writes, deep htree growth and the
 crypto family remain.
+
+### 3.88 The journal is a ring, and a wrapped transaction replays (item 413)
+
+**Measured with e2fsprogs.** 32 MiB `mke2fs -q -F -t ext4 -b 1024 -I 256
+-O ^metadata_csum` (journal inode 8, 4096 log blocks at physical 16385), file `f`
+(inode 12) whose data block is 2360. One hand-built transaction with its
+descriptor on the **last** log block: `s_maxlen` 4096, `s_first` 1, `s_sequence`
+3, `s_start` **4095**, descriptor on log block 4095 naming FS block 2360, its data
+on log block **1**, its commit on log block **2**, fs `RECOVER` set. `e2fsck -fy`
+prints `正在恢复日志`, exits 0, and `debugfs cat f` reads
+`NEW-WRAP-CONTENT` - so the log is a ring from `first` to `maxlen - 1`, and a
+transaction's blocks continue at `first` after the end. A read-only `e2fsck -fn`
+on the same craft skips replay (the §3.70 rule), so the referee is `-fy` on a copy.
+
+**Measured against this driver.** Before the fix, `journal::plan` advanced `at`
+with `at += 1` and stopped at `maxlen`, so the wrapped log yielded no transaction:
+the mount answered `None` for a log that *did* hold a committed one and stayed
+read-only (`a replayed journal means writes` in the pin). With the ring walk the
+same fixture replays: the file reads the log's bytes, `s_start` is checkpointed to
+0 and `s_sequence` to `sequence + 2`, and `e2fsck -fn` on the mounted image is
+rc 0.
+
+**Implementation.** `journal::plan` now advances through a small ring cursor
+(`at + 1 >= maxlen -> first`) and bounds the walk by one turn of the ring
+(`steps > maxlen`), so a log can be read from any start without wrapping twice.
+Every block-kind step (descriptor, its data blocks, revoke tables, commit) uses
+the same cursor, so a transaction may wrap between any two of its blocks.
+
+**Pins.** Crate `a_transaction_that_wraps_past_the_logs_end_is_replayed` (maxlen 6,
+start 5, descriptor on block 5, data on 1, commit on 2 -> one transaction, one
+write, `next_sequence 4`); fixture
+`a_transaction_that_wraps_past_the_logs_end_is_replayed` (four-block fixture log,
+start 3, descriptor on 3, data on 1, commit on 2 -> `hello` reads
+`wrapped-log`, journal checkpointed); env
+`a_wrapped_transaction_on_a_real_image_is_replayed` (`MPOS_EXT4_WRAP_IMG` from
+probe section O: writable mount, `f` reads `NEW-WRAP-CONTENT`, start 0, then
+`e2fsck -fn` rc 0). Counterfactual: restoring the linear `at + 1` walk makes the
+fixture pin fail at `a replayed journal means writes` - the wrapped transaction is
+not found and the volume is mounted read-only.
+
+**Gate.** `build/gate-xattr52.log` exit 0: stage 1 1547/0 (52.24 s), x86_64 pass=362
+fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+
+**Named, not approximated.** The **writer** never wraps: each batch starts at
+`first`, is flushed and checkpointed to `s_start = 0` before the next, so it never
+reuses a log block around the end (the reader accepts what a Linux jbd2 leaves);
+a wrapped log whose sequence runs past `u32::MAX` is not measured; journal
+64-bit tags/checksums, bigalloc writes, deep htree growth and the crypto family
+remain.
