@@ -60,6 +60,7 @@ pub mod extent;
 pub mod hash;
 pub mod inode;
 pub mod journal;
+pub mod orphan;
 pub mod superblock;
 pub mod util;
 pub mod xattr;

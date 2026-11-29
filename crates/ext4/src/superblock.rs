@@ -84,15 +84,20 @@ pub const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
     | (1 << 6)                            // EXTRA_ISIZE
     | (1 << 8)                            // QUOTA
     | (1 << 10)                           // METADATA_CSUM
-    | (1 << 13); // PROJECT
+    | (1 << 13)                           // PROJECT
+    | ROCOMPAT_ORPHAN_PRESENT;
 /// Read-only-compatible features that change the unit of allocation or the
 /// meaning of a file's contents, and so cannot be read correctly by a driver
 /// that does not implement them.
 pub const ROCOMPAT_REFUSED: u32 = (1 << 7)    // HAS_SNAPSHOT
     | (1 << 9)                            // BIGALLOC
     | (1 << 11)                           // REPLICA
-    | (1 << 15)                           // VERITY
-    | (1 << 16); // ORPHAN_PRESENT
+    | (1 << 15); // VERITY
+/// The volume has orphan-file entries a mount must release: inodes that were
+/// unlinked while still open when the machine went down. The mount reads the
+/// file, frees every inode the entries name, clears them and clears this bit
+/// (§3.70) - so the feature is a cleanup job, not a refusal.
+pub const ROCOMPAT_ORPHAN_PRESENT: u32 = 1 << 16;
 /// Metadata carries checksums this driver neither verifies nor recomputes.
 /// Reading is fine - a checksum is not data - but every write would leave a
 /// stale one behind, and a Linux that later mounts the image would trust it.
@@ -243,6 +248,13 @@ pub struct Super {
     pub sb_block: u64,
     /// Where the superblock was found, relative to the filesystem's start.
     pub sb_off: usize,
+    /// The inode that holds the orphan file (`s_orphan_file_inum`, byte 640);
+    /// zero when the volume carries no orphan file.
+    pub orphan_file_ino: u32,
+    /// The orphan file has entries a mount must release before the volume may
+    /// be used (`orphan_present`, ro_compat bit 16). The mount frees every
+    /// inode the entries name, clears them and clears this bit (§3.70).
+    pub orphan_present: bool,
 }
 
 impl Super {
@@ -319,6 +331,12 @@ impl Super {
         let state = le16(bytes, 58);
         let needs_recovery = incompat & INCOMPAT_RECOVER != 0 || state & STATE_VALID_FS == 0;
         let has_inline_data = incompat & INCOMPAT_INLINE_DATA != 0;
+        let has_orphan_file = compat & COMPAT_ORPHAN_FILE != 0;
+        let orphan_present = ro_compat & ROCOMPAT_ORPHAN_PRESENT != 0;
+        let orphan_file_ino = le32(bytes, 640);
+        if orphan_present && (!has_orphan_file || orphan_file_ino == 0) {
+            return Err("ext4 says orphan_present without an orphan file");
+        }
         let metadata_csum_ok = ro_compat & ROCOMPAT_METADATA_CSUM == 0
             || le32(bytes, 1020) == crate::csum::sb_csum(&bytes[..1020]);
         let must_read_only = needs_recovery
@@ -396,6 +414,8 @@ impl Super {
             has_inline_data,
             must_read_only,
             has_journal,
+            orphan_file_ino,
+            orphan_present,
             needs_recovery,
             metadata_csum_ok,
             has_metadata_csum: ro_compat & ROCOMPAT_METADATA_CSUM != 0,

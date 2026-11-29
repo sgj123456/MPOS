@@ -4515,6 +4515,36 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 395** (2026-11-29). **The orphan file is a cleanup job, not a
+refusal.** Items 392-394 taught the mount to verify metadata; the orphan file
+is the record a crash leaves *about inodes* - unlinked while still open - and
+`orphan_present` sat in the refused set, so a volume `e2fsck` repairs in a
+second could not be mounted at all. Measured with e2fsprogs on a 16M
+`mke2fs -O orphan_file` image (1K blocks, 256-byte inodes, metadata_csum, seed
+`0x03ca0147`): inode 12 is a 32-block extent file; every block is 32-bit inode
+numbers plus an eight-byte tail (`magic 0x0b10ca04`, a CRC-32C over the volume
+seed, the orphan file's inode number, its generation, the block number as a
+LE u64, then the 1016 entry bytes - all-zero block `0xe1105af6`, one-entry
+block naming inode 13 `0x12124034`). `e2fsck -fy` on the crafted volume prints
+`正在清除孤立的 inode 13 (...)`, zeroes the entry, frees the inode (mode kept,
+links/size/blocks zero, deletion time set), clears `orphan_present`, and a
+following `e2fsck -fn` exits 0. The mount now does the same after any journal
+replay: reads each block through the extent tree, checks magic/CRC, frees each
+named inode through `free_inode` (its xattr storage too), refuses an entry
+naming a live inode, clears the entries with fresh tails, clears
+`orphan_present` last and barriers; a cleanup that cannot finish is sticky
+read-only (`orphan_failed`). Pins: measured crate vectors in
+`crates/ext4/src/orphan.rs`, a fixture test (writable mount, inode freed, entry
+and bit cleared), and a real-image referee whose mounted copy `e2fsck -fn`
+calls clean (`MPOS_EXT4_ORPHAN_IMG`, built by the probe script). Counterfactual
+(skip the cleanup): the fixture test dies `the entry is cleared  left: 10,
+right: 0`. Gate `build/gate-xattr32.log` exit 0: stage 1 1505/0 (54.74 s), x86_64
+`pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+Named: the classic `s_last_orphan` list is not processed; an inode still linked
+is a refusal; the orphan file is not truncated; operation boundaries,
+64-bit/checksummed journals, bigalloc, deep htree, crypto and EA sharing
+remain (§3.70).
 **item 394** (2026-11-29). **The superblock's own free totals are advisory.**
 Item 393 made a group descriptor's free counts a verdict; the superblock's
 `s_free_blocks_count` / `s_free_inodes_count` are the same question one level
