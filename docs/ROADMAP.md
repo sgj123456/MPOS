@@ -4515,6 +4515,35 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 389** (2026-11-29). **An inode whose checksum disagrees is refused,
+not described.** Item 382 fixed the *write* half of the inode checksum; this
+closes the read half it named. Measured first with
+`docs/notes/probes/probe-ext4-inode-csum.sh` (e2fsprogs only): on a 16 MiB
+metadata_csum volume with one 6-byte file, `e2fsck -fn` is clean, but flipping
+one bit of inode 12's `i_checksum_lo` (and of the first directory block's
+trailer checksum) makes it rc 4 with `Inode 12 通过检验，但其校验和与 inode
+不符。修复？否` (and `目录 inode 2，块 #0：目录通过了检查，但校验和错误。修复？
+否`). The driver used to parse a record whose bytes no longer matched its
+number, generation and seed as if the bytes were what the inode says. Now
+`crates/ext4` has `csum::inode_checksum_matches` (the high half only when the
+record is at least 130 bytes and `i_extra_isize >= 4`, so a 128-byte inode's
+low half is the whole checksum), the driver's `Core::read_inode_checked`
+answers `VfsError::Unclean`/`EUCLEAN` for a disagreement - §3.33's measured
+errno for an inode `ext4_iget` refuses, deliberately not `EIO` - and
+`Ext4Ino::data` plus `lookup`'s child checks go through it, while the writer
+paths keep the unchecked read. The fixture helper `stamp_inode_checksums` was
+needed because a volume given the feature after it was built now has to have
+honest records. Pins: the crate test that stamps a record then changes a
+covered byte / the inode number / the generation, and the env test
+`an_inode_whose_checksum_disagrees_is_refused` (`MPOS_EXT4_CSUM_OK_IMG` /
+`MPOS_EXT4_CSUM_BAD_IMG`, printed by the probe). Counterfactual: with the check
+removed the env test panics `a record whose checksum disagrees must not be
+served`. Gate `build/gate-xattr25.log` exit 0: stage 1 1486/0 (53.1 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). Named: directory-block, extent-block and
+bitmap checksums are still unverified (the dir verdict above is measured but
+not wired; the readers do not yet carry the directory's inode number), the
+guest roots do not carry metadata_csum (so the door is inert on a normal boot),
+and the journal's checksum feature stays refused (§3.60). `docs/notes/` §3.64.
+
 **item 388** (2026-11-29). **A write-back batch larger than the log is
 committed in chunks.** Item 387 named the gap: a batch whose claims exceeded the
 journal's free range fell back to direct writes, so §3.53's crash window was

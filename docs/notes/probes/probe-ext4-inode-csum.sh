@@ -99,3 +99,40 @@ for borrow in (False, True):
     print("%-8s fold %#010x -> e2fsck rc %d %s" %
           (name, c, res.returncode, ('|'.join(lines)) if lines else '(clean)'))
 PY
+echo "== a checksum that disagrees is refused =="
+BAD="$DIR/badinode.img"
+BADIR="$DIR/baddir.img"
+python3 - "$I" "$BAD" "$BADIR" <<'PY'
+import struct, sys
+
+img, badp, baddirp = sys.argv[1], sys.argv[2], sys.argv[3]
+bs = 1024
+d = bytearray(open(img, 'rb').read())
+sb = d[1024:2048]
+gd = d[2048:3072]
+it = struct.unpack_from('<I', gd, 8)[0]
+isz = struct.unpack_from('<H', sb, 88)[0]
+ino = 12
+off = it * bs + (ino - 1) * isz
+lo = struct.unpack_from('<H', d, off + 124)[0]
+bad = bytearray(d)
+bad[off + 124] ^= 1
+open(badp, 'wb').write(bad)
+
+# root inode 2's first extent names the first directory block
+o2 = it * bs + (2 - 1) * isz
+eb, elen, hi, lo_ext = struct.unpack_from('<IHHI', d, o2 + 40 + 12)
+blk = lo_ext | (hi << 32)
+csum = struct.unpack_from('<I', d, blk * bs + bs - 4)[0]
+baddir = bytearray(d)
+baddir[blk * bs + bs - 4] ^= 1
+open(baddirp, 'wb').write(baddir)
+print('inode %d record at %d: checksum_lo %#06x, one bit flipped' % (ino, off, lo))
+print('directory inode 2 block %d: trailer checksum %#010x, one bit flipped' % (blk, csum))
+PY
+for f in "$I" "$BAD" "$BADIR"; do
+    if e2fsck -fn "$f" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+    echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
+    e2fsck -fn "$f" 2>&1 | grep -E '校验和' || true
+done
+echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD"

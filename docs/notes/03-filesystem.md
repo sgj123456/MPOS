@@ -5069,3 +5069,74 @@ journal's free range, which is more than 4 MB of metadata on the 32 MiB test
 image, so the fixture journal is the instrument. The orphan file, atomic rename,
 deep htree growth, the crypto family and inode-checksum verification on read
 stand.
+
+### 3.64 An inode whose checksum disagrees is refused, not described (2026-11-29, item 389)
+
+§3.57 closed the write half of the inode checksum: the fold borrowed only its
+two checksum fields, so a metadata write on an inode with a nonzero
+`l_i_reserved` word produced the number e2fsprogs accepts. It left the read
+half named: **nothing in the driver verifies an inode checksum when it reads
+one**. A record whose bytes no longer match its number, generation and seed
+was parsed as if the bytes were what the inode says - the "nearest number"
+shape this driver's other defects had, except here the caller is handed a
+*file*.
+
+**Measured first**, with `docs/notes/probes/probe-ext4-inode-csum.sh` (e2fsprogs
+and python3, no root/loop/mount). A 16 MiB, 1 KiB-block, 256-byte-inode volume
+with metadata_csum (the default), one 6-byte file `f` in inode 12:
+`i_checksum_lo` at 124 = the low half of debugfs's `Inode checksum`, the extra
+area at 160 with `i_extra_isize = 32`, seed `0x48dea015` (this run's UUID).
+Two copies, one bit flipped in one field each:
+
+* inode 12's `i_checksum_lo` -> `e2fsck -fn` rc 4,
+  `Inode 12 通过检验，但其校验和与 inode 不符。修复？否`;
+* the first directory block's trailer checksum -> rc 4,
+  `目录 inode 2，块 #0：目录通过了检查，但校验和错误。修复？否`;
+* the untouched image -> rc 0.
+
+So the format's own checker treats both as damage. The error the kernel should
+answer was already measured: §3.33 records Linux answering
+`-1 EUCLEAN (Structure needs cleaning)` for an inode `ext4_iget` refuses, and
+argues EUCLEAN is deliberately not EIO (a caller reads the first as "run fsck",
+the second as a failed transfer). `VfsError::Corrupt` maps to EIO here
+(`src/uaccess.rs`); the refusal is `VfsError::Unclean` -> EUCLEAN.
+
+**Implementation.** `crates/ext4/src/csum.rs` gained
+`inode_checksum_matches(record, seed, ino)`: generation from offset 100, the
+fold recomputed over a copy with the checksum fields zeroed, compared to
+`i_checksum_lo` at 124 and - only when the record is at least 130 bytes and
+`i_extra_isize >= 4` - `i_checksum_hi` at 130. A 128-byte inode carries the low
+half only and has no `i_extra_isize` field, so the high half is never read
+there. The driver's `Core::read_inode_checked(ino)` answers the record's
+`InodeData` or `Unclean`, and the doors that describe a file to a caller go
+through it: `Ext4Ino::data()` (so `metadata`, `read_at`, `read_dir`, ...) and
+`lookup`'s two child checks (the `links == 0` refusals of §3.33, inline and
+block paths). The writer paths keep the unchecked `read_inode` - they own the
+record they are about to rewrite.
+
+**Pins.** The crate test `a_record_matches_its_own_checksum_until_a_covered_byte_changes`
+(stamped record accepted; a content byte, another inode number, another
+generation all disagree; a 128-byte record's low half alone). The env test
+`an_inode_whose_checksum_disagrees_is_refused`
+(`MPOS_EXT4_CSUM_OK_IMG` / `MPOS_EXT4_CSUM_BAD_IMG`, both printed by the probe
+script): the clean image's `f` reads `hi\n`, the one-bit copy's `lookup("f")`
+answers `Unclean`. A fixture that turns `metadata_csum` on after it was built
+must stamp its records (`stamp_inode_checksums` in the tests), because a fresh
+mount now verifies them; `a_checksummed_volume_writes_and_leaves_its_checksums_true`
+does that.
+
+**Counterfactual.** With `read_inode_checked`'s check removed (`if true { return
+Ok(self.read_inode(ino)); }`) the env test panics
+`a record whose checksum disagrees must not be served` at
+`src/vfs/ext4/mod.rs:8338` - the damaged record is described again.
+
+**Gate** `build/gate-xattr25.log` exit 0: stage 1 1486/0 (53.1 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The directory-block checksum is measured above but
+not yet verified on read (`dir_lookup`/`dir_entries_positioned` would need the
+directory's inode number, which they are not handed today); extent blocks, block
+bitmaps and the orphan file are likewise unverified; xattr blocks have been
+verified since item 374. The guest roots do not carry `metadata_csum`, so this
+door is inert on a normal boot. A read that disagrees refuses on the first
+visit rather than caching the refusal per inode. The journal's own checksum
+feature is still refused outright (§3.60).
