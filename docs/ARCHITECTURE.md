@@ -391,6 +391,13 @@ verifies every node on a checksummed volume, and `ext_ensure_node` inserts and s
 any level - so both directions of the tree are the same code path at any depth. The pin
 builds a 2 MiB, 1024-hole file whose root is depth 2 and reads it byte-for-byte, with the
 counterfactual `depth > 1 -> None` proving the second level is what is measured.
+**A full root splits and the tree grows to depth 2, measured (§3.74).** The only path that
+deepens an extent tree is `ext_grow_root`: the root's entries move into a fresh block and the
+root becomes an index over two children. A real allocator hands out adjacent blocks, and
+adjacent runs merge into one extent, so no real write sequence reaches the split cheaply; the
+pin crafts the precondition (a four-entry root over four full 84-entry leaves) and writes one
+block past the end, then checks the root's depth went 1 -> 2 with the new extent readable.
+The counterfactual `depth + 1 > 1 -> FileTooBig` refuses that same write.
 
 **The superblock's free totals are advisory, measured (§3.69).** The mount's
 descriptor walk vouches for the group descriptors (checksums since §3.67,

@@ -7479,6 +7479,87 @@ mod tests {
         assert_eq!(&buf, b"hello world", "the bytes come through the index");
     }
 
+    /// §3.74: a tree gets deeper only by splitting its root, and a root
+    /// splits only when every index entry is taken. The fixture is crafted
+    /// into that shape - one index entry per full leaf - so one more write
+    /// has to split a leaf, then the four-entry root, then grow it.
+    #[test]
+    fn a_full_root_splits_and_the_tree_grows_to_depth_two() {
+        let dev = Arc::new(format_ext4());
+        const LEAF_ENTRIES: u32 = 84;
+        critical_section::with(|cs| {
+            let mut guard = dev.bytes.borrow(cs).borrow_mut();
+            let disk = &mut *guard;
+            // Inode 13: a file whose root is a full index over four leaves.
+            let f = ext4_inode_at(13);
+            put16(disk, f, S_IFREG | 0o644);
+            put32(disk, f + 4, 0); // size: nothing written yet
+            put16(disk, f + 26, 1);
+            put32(disk, f + 32, INODE_EXTENTS_FL);
+            ext4_put_header(disk, 13, 4, 1);
+            for group in 0..4u32 {
+                let logical = group * LEAF_ENTRIES;
+                let leaf_block = 60 + group as usize; // 60..=63
+                let at = ext4_inode_at(13) + 40 + EXTENT_HEADER + group as usize * EXTENT_ENTRY;
+                put32(disk, at, logical);
+                put32(disk, at + 4, leaf_block as u32);
+                put16(disk, at + 8, 0);
+                put16(disk, at + 10, 0);
+                // The leaf: LEAF_ENTRIES one-block extents, full.
+                let l = leaf_block * 1024;
+                put16(disk, l, EXTENT_MAGIC);
+                put16(disk, l + 2, LEAF_ENTRIES as u16);
+                put16(disk, l + 4, LEAF_ENTRIES as u16);
+                put16(disk, l + 6, 0);
+                put32(disk, l + 8, 0);
+                for i in 0..LEAF_ENTRIES {
+                    let e = l + EXTENT_HEADER + i as usize * EXTENT_ENTRY;
+                    put32(disk, e, logical + i);
+                    put16(disk, e + 4, 1);
+                    put16(disk, e + 6, 0);
+                    put32(disk, e + 8, 17 + (i % 100));
+                }
+            }
+            // Inode 13 is taken, and the root names it.
+            disk[4 * 1024 + (13 - 1) / 8] |= 1 << ((13 - 1) % 8);
+            let base = EXT4_ROOT_BLOCK as usize * 1024;
+            write_dirent(disk, base + 2 * dirent_len(1), 11, 16, "hello", FT_REG);
+            write_dirent(
+                disk,
+                base + 2 * dirent_len(1) + 16,
+                13,
+                1000 - 16,
+                "frag",
+                FT_REG,
+            );
+        });
+        let fs = mounted(dev);
+        let frag = fs.root().lookup("frag").expect("inode 13 is named frag");
+        // Logical block 4*84 is just past the last leaf, whose 84 entries are
+        // all used: the insertion splits it, the root is already full, and the
+        // root has to grow.
+        let data = alloc::vec![0xab_u8; 1024];
+        frag.write_at(4 * LEAF_ENTRIES as u64 * 1024, &data)
+            .expect("the write that grows the tree");
+        let record = fs.core.inode_record(13).expect("inode 13's record");
+        let root = u16::from_le_bytes([record[46], record[47]]);
+        assert_eq!(root, 2, "the root is an index over two index nodes");
+        let entries = u16::from_le_bytes([record[42], record[43]]);
+        assert_eq!(entries, 2, "and it names both children");
+        let mut got = [0u8; 4];
+        assert_eq!(
+            u16::from_le_bytes([record[40], record[41]]),
+            EXTENT_MAGIC,
+            "the root still carries its header"
+        );
+        assert_eq!(
+            frag.read_at(4 * LEAF_ENTRIES as u64 * 1024, &mut got)
+                .expect("read"),
+            4
+        );
+        assert_eq!(got, [0xab; 4], "the new block is in the tree");
+    }
+
     fn format_ext4() -> MemDev {
         let total_blocks = 128usize;
         let dev = MemDev::new(total_blocks);
