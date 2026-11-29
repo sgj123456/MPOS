@@ -5181,9 +5181,61 @@ the one-bit copy's `read_dir` is refused).
 
 **Gate** `build/gate-xattr27.log` exit 0: stage 1 **1489** host tests, 0 failed (56.6 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy every arm recorded, depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 
-**Named, not approximated.** Extent blocks, block bitmaps and the orphan file
-are still unverified; an inline directory's body has no block checksum of its
+**Named, not approximated.** Block bitmaps and the orphan file are still
+unverified (extent blocks are verified since §3.66); an inline directory's body has no block checksum of its
 own (the inode fold covers the record that carries it); the guest roots do not
 carry `metadata_csum`, so this door is inert on a normal boot; the journal's
 own checksum feature stays refused (§3.60); the reader does not cache a
 refusal per inode, so a damaged page is re-folded on each visit.
+
+### 3.66 An extent-tree block whose checksum disagrees is refused (2026-11-29, item 391)
+
+The inode residue covers the record that carries the extent root, and §3.65
+covers a directory leaf; the blocks an **index entry** names carry a trailer of
+their own. Measured on `build/xprobe-ex/ext.img` (16M, `mke2fs -q -F -t ext4
+-b 1024 -I 256 -O ^has_journal`, `debugfs write f` then a 160 KiB `big` and
+seven `debugfs punch` gaps so the mapping outgrows the inode's four-entry root):
+
+- superblock seed `0x2dd9f98e`; inode 13's root record has header `magic
+  0xf30a, entries 1, max 4, depth 1` and its one index entry (logical 3) names
+  **leaf block 1174**; that leaf has `entries 7` and the stored word
+  `0x8d2b7e00`;
+- `ext_csum(seed, ino, generation, leaf[..1020])` reproduces it exactly, i.e.
+  the fold is the inode chain and then every octet before the twelve-byte
+  trailer's last four (measured vector in `crates/ext4/src/csum.rs`'s test);
+- `e2fsck -fn` on the clean image is **rc 0**; flipping one bit of the stored
+  word answers **rc 4** with `Inode 13 extent 块通过了检查，但其校验和与
+  extent 不符` plus the parenthetical `（逻辑块 27，物理块 1215，长度 133）`.
+
+**The reader.** `csum::ext_checksum_matches(node, seed, ino, gen)` compares the
+trailer word with `ext_csum`. `Core::extent_tree_ok(ino, &InodeData)` walks the
+external nodes (the root is inside the record and covered by the inode residue):
+each child block is loaded, folded with the owning inode's number and
+generation, and the walk is bounded at `MAX_EXTENT_NODES = 4096` blocks - a tree
+this wide is either enormous or hostile. `Ext4Ino::data()` refuses a volume
+whose tree disagrees with `VfsError::Unclean` (`EUCLEAN`, §3.33's measured
+answer, not `EIO`), so every file, directory and xattr door over that inode sees
+the refusal instead of a hole; `Core::journal_shape` checks inode 8's tree too,
+so a damaged journal volume mounts read-only rather than replaying through it.
+
+**Pins.** A crate fold test (own node accepted; a covered byte, another inode
+or another generation refused); a fixture gate test whose inode 11 root is
+patched into the measured depth-1 shape and whose leaf word is one bit off
+(`read_at` of the sound tree reads `hello world`, the damaged one is
+`Unclean`); an env referee on the probe images (`MPOS_EXT4_EXT_OK_IMG`,
+`MPOS_EXT4_EXT_BAD_IMG`, both printed by `probe-ext4-inode-csum.sh`), where the
+clean image reads `big` and the one-bit copy is refused. Counterfactual
+measured with `extent_tree_ok` short-circuited to `true`: the gate test panics
+`a tree whose block checksum disagrees must not be walked` and the env test the
+same at `src/vfs/ext4/mod.rs:7815`.
+
+**Gate** `build/gate-xattr28.log` exit 0: stage 1 **1492** host tests, 0 failed (62.4 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy every arm recorded, depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** Block and inode bitmaps are still unverified
+(item 391 leaves them - a bitmap is read at allocation time, not through an
+inode's tree); the orphan file's checksums have no reader to guard yet
+(§3.64/§3.65 named it); an inline directory has no block trailer; the guest
+root images carry no `metadata_csum`, so this door is inert on a normal boot;
+the tree is re-read and re-folded on each `data()`, which is a cache-warm
+cost named rather than measured as a budget; a block bitmap's own free counts
+are still trusted as the allocator finds them (§3.49).

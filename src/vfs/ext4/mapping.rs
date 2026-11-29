@@ -233,6 +233,59 @@ impl Core {
         }
     }
 
+    /// The largest number of extent-tree blocks one inode's verification
+    /// reads before it stops. A node holds at most a few hundred entries, so a
+    /// tree this wide is either enormous or hostile - the volume rule is a
+    /// bound on the walk, not a claim about filesystems.
+    pub(crate) const MAX_EXTENT_NODES: usize = 4096;
+
+    /// Whether every *external* block of this inode's extent tree carries the
+    /// tail checksum its bytes produce.
+    ///
+    /// The root node lives inside the inode record, covered by the inode's own
+    /// checksum; only a block an index entry names has the `ext_csum` trailer.
+    /// `e2fsck -fn` refuses a one-bit change in one with
+    /// `Inode 13 extent 块通过了检查，但其校验和与 extent 不符` while the image
+    /// it came from is clean (`docs/notes/` §3.66). A mismatch is damage, and
+    /// `EUCLEAN` - not `EIO` - is §3.33's measured answer for a tree
+    /// `ext4_iget` refuses.
+    pub(crate) fn extent_tree_ok(&self, ino: u32, d: &InodeData) -> bool {
+        if !self.sb.has_metadata_csum || d.flags & INODE_EXTENTS_FL == 0 {
+            return true;
+        }
+        let root = ext_root(d);
+        if !ext_ok(&root) {
+            // A root that is not a header at all is the mapping doors' to
+            // refuse; this function answers only about the blocks the root
+            // does name.
+            return true;
+        }
+        let mut stack = alloc::vec![(root.to_vec(), ext_depth(&root))];
+        let mut visited = 0usize;
+        while let Some((node, depth)) = stack.pop() {
+            if depth == 0 || depth > EXTENT_MAX_DEPTH {
+                continue;
+            }
+            for i in 0..ext_entries(&node) {
+                let (_first, child) = ext_index(&node, i);
+                let Ok(child_node) = self.ext_load(child) else {
+                    return false;
+                };
+                if !csum::ext_checksum_matches(&child_node, self.sb.csum_seed, ino, d.generation) {
+                    return false;
+                }
+                visited += 1;
+                if visited > Self::MAX_EXTENT_NODES {
+                    return false;
+                }
+                if depth > 1 {
+                    stack.push((child_node, depth - 1));
+                }
+            }
+        }
+        true
+    }
+
     /// Map logical block `l` of an extent-mapped inode, allocating what is
     /// missing - the data block, and any node it takes to hold the extent
     /// that names it.

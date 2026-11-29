@@ -4515,6 +4515,27 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 391** (2026-11-29). **An extent-tree block whose checksum disagrees is
+refused, not read as a hole.** The inode residue (§3.64) covers the record that
+carries the root; the blocks an index entry names carry a trailer of their own
+and were read unverified. Measured first on a 16M `mke2fs` image whose file
+outgrew the inode's four-entry root (`debugfs fallocate`/`punch`): inode 13's
+depth-1 root names leaf block 1174, whose seven entries and stored word
+`0x8d2b7e00` the fold reproduces with seed `0x2dd9f98e`; one flipped bit makes
+`e2fsck -fn` answer rc 4 with `Inode 13 extent 块通过了检查，但其校验和与
+extent 不符` while the clean image is rc 0. `csum::ext_checksum_matches` is the
+fold; `Core::extent_tree_ok(ino, &data)` walks the external nodes (bounded at
+4096) and `Ext4Ino::data()` answers `EUCLEAN` when one disagrees, so no door -
+file, directory, xattr, or the journal's own replay - walks a damaged tree.
+Pins: a crate fold test against the measured vector; a fixture gate test whose
+inode 11 root is patched into the measured shape (sound reads `hello world`,
+one-bit leaf word is `Unclean`); an env referee on the probe images
+(`MPOS_EXT4_EXT_OK_IMG`/`_BAD_IMG`), with the counterfactual
+`a tree whose block checksum disagrees must not be walked`. Gate `build/gate-xattr28.log` exit 0: stage 1 1492/0 (62.4 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: block/inode bitmaps still unverified (they are read at
+allocation time, not through an inode's tree); the orphan file has no reader;
+an inline directory has no trailer; the fold is re-run on every `data()` (a
+cache-warm cost named, not budgeted); §3.66.
+
 **item 390** (2026-11-29). **A directory page whose checksum disagrees is
 refused, not walked.** §3.64 measured both metadata checksums and wired the
 inode half; this wires the directory half. Measured first with

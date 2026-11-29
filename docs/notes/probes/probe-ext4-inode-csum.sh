@@ -135,4 +135,47 @@ for f in "$I" "$BAD" "$BADIR"; do
     echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
     e2fsck -fn "$f" 2>&1 | grep -E '校验和' || true
 done
-echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR"
+echo "== an extent block's tail checksum =="
+EX="$DIR/ext.img"
+truncate -s 16M "$EX"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal "$EX"
+debugfs -w -R "write $DIR/f.txt f" "$EX" >/dev/null 2>&1
+python3 -c "import sys; open('$DIR/big.bin','wb').write(bytes((i*7+3)%251 for i in range(163840)))"
+debugfs -w -R "write $DIR/big.bin big" "$EX" >/dev/null 2>&1
+# Punch holes so the file's mapping outgrows the inode's four-entry root and
+# needs an external leaf block - that block is the one with the trailer.
+for r in "0 2" "4 6" "8 10" "12 14" "16 18" "20 22" "24 26"; do
+    set -- $r
+    debugfs -w -R "punch big $1 $2" "$EX" >/dev/null 2>&1
+done
+EXBAD="$DIR/badext.img"
+python3 - "$EX" "$EXBAD" <<'PY'
+import struct, sys
+img, badp = sys.argv[1], sys.argv[2]
+bs = 1024
+d = bytearray(open(img, 'rb').read())
+sb = d[1024:2048]
+gd = d[2048:3072]
+it = struct.unpack_from('<I', gd, 8)[0]
+isz = struct.unpack_from('<H', sb, 88)[0]
+ino = 13
+off = it * bs + (ino - 1) * isz
+magic, entries, mx, depth = struct.unpack_from('<HHHH', d, off + 40)
+leaf = None
+if depth == 1 and entries:
+    lo = struct.unpack_from('<I', d, off + 40 + 12 + 4)[0]
+    hi = struct.unpack_from('<H', d, off + 40 + 12 + 8)[0]
+    leaf = lo | (hi << 32)
+stored = struct.unpack_from('<I', d, leaf * bs + bs - 4)[0]
+bad = bytearray(d)
+bad[leaf * bs + bs - 4] ^= 1
+open(badp, 'wb').write(bad)
+print('inode %d root depth %d names leaf block %d: tail checksum %#010x, one bit flipped'
+      % (ino, depth, leaf, stored))
+PY
+for f in "$EX" "$EXBAD"; do
+    if e2fsck -fn "$f" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+    echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
+    e2fsck -fn "$f" 2>&1 | grep -E 'extent' || true
+done
+echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD"

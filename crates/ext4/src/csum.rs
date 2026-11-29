@@ -304,6 +304,25 @@ pub fn dir_checksum_matches(page: &[u8], seed: u32, dir_ino: u32, dir_gen: u32) 
     dir_csum(seed, dir_ino, dir_gen, page) == stored
 }
 
+/// Whether an extent-tree block carries the tail checksum its bytes produce.
+///
+/// `ext_csum` folds the owning inode's number and generation, then every
+/// octet before the stored word at the block's end. The measured vector
+/// (`build/xprobe-ex/ex.img`, 1 KiB blocks, metadata_csum on, seed
+/// `0x2dd9f98e`): inode 13's leaf block 1174 carries seven entries and the
+/// stored word `0x8d2b7e00`, which the fold reproduces. `e2fsck -fn` refuses
+/// a one-bit change there with
+/// `Inode 13 extent 块通过了检查，但其校验和与 extent 不符（逻辑块 27，物理块
+/// 1215，长度 133）` while the image it was taken from is clean (§3.66).
+pub fn ext_checksum_matches(node: &[u8], seed: u32, ino: u32, gen_: u32) -> bool {
+    if node.len() < 8 {
+        return false;
+    }
+    let tail = node.len() - 4;
+    let stored = u32::from_le_bytes([node[tail], node[tail + 1], node[tail + 2], node[tail + 3]]);
+    ext_csum(seed, ino, gen_, &node[..tail]) == stored
+}
+
 /// An extent block's tail checksum: the same inode folds, then the header
 /// and live entries up to where the tail's checksum word goes. Where that
 /// end falls (twelve header bytes plus twelve per entry) is the caller's
@@ -317,8 +336,9 @@ pub fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::{
-        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_checksum_matches, dir_csum, gdt_csum,
-        inode_checksum_matches, inode_csum, xattr_block_csum,
+        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_checksum_matches, dir_csum,
+        ext_checksum_matches, ext_csum, gdt_csum, inode_checksum_matches, inode_csum,
+        xattr_block_csum,
     };
 
     /// A record the fold itself stamped is accepted until a byte it covers
@@ -387,6 +407,36 @@ mod tests {
         );
         assert!(
             !dir_checksum_matches(&page, seed, 2, 8),
+            "another generation disagrees"
+        );
+    }
+
+    /// An extent node the fold itself stamped is accepted until a byte it
+    /// covers changes; the stored word is the node's last four octets.
+    #[test]
+    fn an_extent_node_matches_its_own_tail_until_a_byte_changes() {
+        let seed = 0x2dd9_f98e;
+        let mut node = [0u8; 1024];
+        node[0..2].copy_from_slice(&0xf30a_u16.to_le_bytes());
+        node[2..4].copy_from_slice(&1_u16.to_le_bytes());
+        node[12..16].copy_from_slice(&0_u32.to_le_bytes());
+        node[16..20].copy_from_slice(&1172_u32.to_le_bytes());
+        let covered = 1020;
+        let c = ext_csum(seed, 13, 0, &node[..covered]);
+        node[covered..].copy_from_slice(&c.to_le_bytes());
+        assert!(ext_checksum_matches(&node, seed, 13, 0));
+        let mut bad = node;
+        bad[13] ^= 1;
+        assert!(
+            !ext_checksum_matches(&bad, seed, 13, 0),
+            "a covered byte disagrees"
+        );
+        assert!(
+            !ext_checksum_matches(&node, seed, 14, 0),
+            "another inode disagrees"
+        );
+        assert!(
+            !ext_checksum_matches(&node, seed, 13, 1),
             "another generation disagrees"
         );
     }
