@@ -5490,3 +5490,64 @@ sharing - remain (§3.58, §3.66, §3.69).
 
 **Gate** `build/gate-xattr32.log` exit 0: stage 1 1505/0 (54.74 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 
+
+## §3.71 The classic orphan list is released at mount (item 396)
+
+Item 395 released the *orphan file*; the older shape of the same job is one
+word in the superblock and a chain through the inodes themselves. `s_last_orphan`
+sits at superblock byte **232** (right after `s_journal_dev`; the header's
+`/*0e0*/ s_journal_inum` / `s_journal_dev` / `s_last_orphan` run is 4-byte
+aligned there, and a craft written at the wrong offset is what taught the
+offset: at 188 the word lands in `s_hash_seed`, e2fsck then reports
+`发现了曾属于损坏的孤立链表的 inode` and `-fy` cannot make a clean volume);
+each inode on the list keeps its mode, has `i_links_count` zero, and stores the
+**next** orphan's number in `i_dtime`; zero ends the chain.
+
+Measured with e2fsprogs on a 16M `mke2fs -b 1024 -I 256 -O
+^has_journal,^metadata_csum,^orphan_file` image (`build/xprobe-last/c3.img`):
+two hand-built entries (13 -> 14, 14 -> 0, both `0100644`, links 0, size 0) and
+`s_last_orphan = 13` make `e2fsck -fy` exit 0, printing
+
+```
+正在清除孤立的 inode 13 (uid=0, gid=0, mode=0100644, size=0)
+正在清除孤立的 inode 14 (uid=0, gid=0, mode=0100644, size=0)
+```
+
+after which `s_last_orphan` is 0 and both inodes are freed (mode kept, links /
+size / blocks zero, `i_dtime` set to the cleanup time); a following
+`e2fsck -fn` exits 0. A read-only `e2fsck -fn` on the same dirty volume exits 4
+with `Inode 13 位于孤立的 inode 列表中。已忽略.` and `已删除 inode 14 的删除
+时间为零` - read-only cannot fix the chain, so the referee for the driver is,
+as in §3.70, a `-fn` run **after** the mount.
+
+The mount now does the same, after the orphan file (the order Linux's own
+cleanup runs in): walk from `s_last_orphan`, bounded by a visited set and the
+volume's inode count, refuse a chain that loops, leaves the volume, names a
+live inode, or names a never-used inode, free each orphan through `free_inode`
+(its xattr storage too), then clear the superblock word (recomputing the
+superblock checksum when `metadata_csum` is on) and barrier. A cleanup that
+cannot finish is sticky read-only through the same `orphan_failed` bit item 395
+added.
+
+Pins: `Super` gained `last_orphan` (parsed at byte 232) with a fixture test
+that builds the two-inode chain in `format_ext4` and asserts the head word is
+cleared and both inodes freed (twice: a second mount finds nothing to do); a
+real-image referee (`MPOS_EXT4_LAST_ORPHAN_IMG`, crafted by
+`docs/notes/probes/probe-ext4-inode-csum.sh`) whose mounted copy `e2fsck -fn`
+calls clean; the probe prints the `-fy` referee's two cleanup lines, the
+post-state (`s_last_orphan 0`, both links 0 with dtime set) and the pin path.
+
+Counterfactual (skip the cleanup): the fixture test dies
+`s_last_orphan is cleared  left: 9, right: 0` at `src/vfs/ext4/mod.rs:8318`;
+the pre-fix shape is the reference tool's own read-only refusal, which is what
+a volume would keep saying instead of becoming usable again.
+
+Named, not approximated: an orphan chain crossing a `metadata_csum` volume is
+covered (the word and inode checksums are recomputed on the way out), but the
+chain is walked in one pass with no `EXT4_ORPHAN_LIST` per-inode flag check
+beyond links/mode, `s_last_orphan` is not validated against the orphan-file
+feature's own records, and the standing gaps - operation boundaries/atomic
+rename, 64-bit/checksummed journals, bigalloc, deep htree, the crypto family,
+EA sharing - remain (§3.58, §3.70).
+
+**Gate** `build/gate-xattr34.log` exit 0: stage 1 1507/0 (37.88 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). The first full run (`build/gate-xattr33.log`) was red on one documented `t-ns-pid` hang (`timeout=120s` after `the first child is pid 1 to itself`, lane 5); the x86_64 arm alone then ran green (`build/gate-xattr33-x86.log`, pass=362/0, stage 1 1507/0), and the re-run of the whole gate was clean.
