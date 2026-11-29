@@ -838,3 +838,11 @@ only durability mechanism and the old deferral stands - so the edit set reaches
 the log as one committed transaction exactly where atomicity exists to be kept
 (`docs/notes/` §3.84, item 409). `rmdir`/`create_tmpfile` remain named as the
 next operations.
+
+The same boundary covers `rmdir`: the parent's directory block and link count, the
+child's record, the child's own directory block and both bitmaps are one
+transaction, and the empty/kind validation stays before the pair so a refusal
+leaves the directory untouched. A crash inside the pair is replayed whole or not
+at all, which is what turns the two measured checker shapes - `未被连接的目录` and
+`含有已删除或未使用的 inode` - into states the volume cannot be left in
+(`docs/notes/` §3.85, item 410).

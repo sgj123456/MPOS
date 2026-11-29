@@ -4267,21 +4267,33 @@ impl Inode for Ext4Ino {
             return Err(VfsError::NotEmpty);
         }
 
-        self.fs.dir_remove(&mut dir, self.ino, name)?;
-        dir.links -= 1;
-        self.fs.write_inode(self.ino, &dir);
-        // The child's own two links - its name here and its `.` - went with
-        // it, so nothing is left to decrement. The number is held back for the
-        // same reason `unlink` holds a file's: a directory may be open (a
-        // descriptor from `open(O_DIRECTORY)`, or a working directory), and
-        // the next `create` handing the number out would make that reader
-        // answer `ESTALE` for a directory it still names (`docs/notes/` §3.48).
-        if self.fs.is_pinned(child) {
-            self.fs.mark_orphaned(child);
-        } else {
-            self.fs.free_inode(child);
-        }
-        Ok(())
+        // One operation (§3.85): the parent's directory block and count, the
+        // child's record and the child's own directory block and bitmaps are
+        // one journal transaction. Measured torn: without it, a crash between
+        // the parent's two edits leaves a checker-visible shape either way -
+        // the name gone and the child unreachable (`未被连接的目录 inode 12`),
+        // or the name alive naming a freed inode (`含有已删除或未使用的 inode`).
+        self.fs.begin_operation();
+        let removed = (|| -> VfsResult<()> {
+            self.fs.dir_remove(&mut dir, self.ino, name)?;
+            dir.links -= 1;
+            self.fs.write_inode(self.ino, &dir);
+            // The child's own two links - its name here and its `.` - went
+            // with it, so nothing is left to decrement. The number is held
+            // back for the same reason `unlink` holds a file's: a directory
+            // may be open (a descriptor from `open(O_DIRECTORY)`, or a
+            // working directory), and the next `create` handing the number
+            // out would make that reader answer `ESTALE` for a directory it
+            // still names (`docs/notes/` §3.48).
+            if self.fs.is_pinned(child) {
+                self.fs.mark_orphaned(child);
+            } else {
+                self.fs.free_inode(child);
+            }
+            Ok(())
+        })();
+        self.fs.end_operation();
+        removed
     }
 
     /// Make a symbolic link called `name` holding `target`.
@@ -8212,6 +8224,96 @@ mod tests {
                 panic!(
                     "crash after {n} writes left name={present} inode={allocated}: a create is one transaction"
                 );
+            }
+        }
+    }
+
+    /// §3.85: an rmdir takes the name, the parent's count, the child's record
+    /// and the child's own directory block and bitmaps apart in one
+    /// transaction. Measured torn states (checker `e2fsck -fn`): the name gone
+    /// with the child still allocated reads `未被连接的目录 inode 12（之前位于
+    /// /???）`, `... (12) 中的 ".." 为 / (2)，应为 <NULL inode> (0)。`,
+    /// `Inode 12 的引用计数为 2，应为 1。`; the name alive naming a freed
+    /// inode reads `位于 / (2) 的项 "d" 含有已删除或未使用的 inode 12` and
+    /// `Inode 2 的引用计数为 4，应为 3。`.
+    #[test]
+    fn an_rmdir_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let link_count = |fs: &Ext4Fs, ino: u32| fs.core.read_inode(ino).links;
+        let root_before = link_count(&fs, 2);
+        let dir = fs
+            .root()
+            .create("rd", NodeKind::Dir, None)
+            .expect("create rd");
+        fs.flush_all();
+        let ino = dir.metadata().ino as u32;
+        assert_eq!(link_count(&fs, 2), root_before + 1);
+        drop(dir);
+        let before = journal_super(&dev);
+        fs.root().rmdir("rd").expect("rmdir rd");
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "one transaction for the name, the count, the record and the bitmaps (before {before:?}, after {after:?})"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone());
+        assert_eq!(fs.root().lookup("rd").err(), Some(VfsError::NoEntry));
+        let record = InodeData::parse(&fs.core.inode_record(ino).expect("the record"));
+        assert_eq!(record.links, 0);
+        assert_eq!(link_count(&fs, 2), root_before);
+    }
+
+    /// §3.85: every device-write point of an rmdir, frozen and remounted: the
+    /// name is present iff inode 13 is an allocated record - the two shapes the
+    /// checker above names.
+    #[test]
+    fn a_crash_in_an_rmdir_leaves_the_name_and_the_inode_together() {
+        let clean = roomy_journaled_volume();
+        let fs = mounted(clean.clone() as Arc<dyn BlockDev>);
+        fs.root()
+            .create("rd", NodeKind::Dir, None)
+            .expect("create rd");
+        fs.flush_all();
+        drop(fs);
+        let crash_after = 24;
+        for n in 0..=crash_after {
+            let dev = Arc::new(CrashingDev {
+                inner: roomy_journaled_volume(),
+                writes: AtomicUsize::new(0),
+                crash_after: n,
+            });
+            let fs = mounted(dev.clone());
+            fs.root()
+                .create("rd", NodeKind::Dir, None)
+                .expect("create rd");
+            fs.flush_all();
+            fs.root().rmdir("rd").expect("rmdir rd");
+            fs.flush_all();
+            drop(fs);
+            let fs = mounted(dev.inner.clone() as Arc<dyn BlockDev>);
+            let present = fs.root().lookup("rd").is_ok();
+            let fresh = fs.core.read_inode(13);
+            let allocated = fresh.mode != 0 && fresh.links != 0;
+            if present != allocated {
+                panic!(
+                    "crash after {n} writes left name={present} inode={allocated}: an rmdir is one transaction"
+                );
+            }
+            if present {
+                let names: Vec<String> = fs
+                    .root()
+                    .lookup("rd")
+                    .expect("the name")
+                    .read_dir()
+                    .expect("read_dir")
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                assert_eq!(names, [".", ".."], "the survived name is still a directory");
             }
         }
     }

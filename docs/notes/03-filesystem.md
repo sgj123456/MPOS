@@ -6246,10 +6246,56 @@ incidentally), so it is recorded as a consistency pin, not the discriminator.
 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
 depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
 
-**Named, not approximated.** `rmdir` and `create_tmpfile` are not operations yet
+**Named, not approximated.** `create_tmpfile` is not an operation yet (and `rmdir` became one in §3.85)
 (the directory side of each is the same class: a dir entry, two parent records and
 an inode the unlink half frees); the syscall-level file rename is copy+link+unlink
 rather than one filesystem operation; an operation the log cannot hold falls back
 to the ordinary batch; journal wraparound/64-bit/checksummed journals, bigalloc
 writes, deep htree growth and the crypto family remain.
 
+### 3.85 An rmdir is one journal transaction (item 410)
+
+**Instrument.** `mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum`
+on 16 MiB, `debugfs -w -R "mkdir d"` (root directory block 1158, child inode 12,
+child block 1172), then two hand-built states of one device-write window of an
+rmdir; checker is `e2fsck -fn` on copies:
+
+| state | `e2fsck -fn` |
+|---|---|
+| name gone, child still allocated (parent count not moved) | rc 4 - `未被连接的目录 inode 12（之前位于 /???）`, `连接到 /lost+found？否`, `... (12) 中的 ".." 为 / (2)，应为 <NULL inode> (0)。`, `Inode 12 的引用计数为 2，应为 1。` |
+| name alive, child's record and bitmaps already freed | rc 4 - `位于 / (2) 的项 "d" 含有已删除或未使用的 inode 12`, `含有错误的文件类型（2，应为 0）。`, `Inode 2 的引用计数为 4，应为 3。`, block/bitmap and group free-count differences |
+
+**Measured ordering.** On `roomy_journaled_volume`, with the operation on,
+`rmdir("rd")` advances the journal once (`before (2,0)`, `after (3,0)`) and
+checkpoints; without the operation the call returns with the log still at
+`before (2,0)` - zero durable transactions, the parent's directory block, the
+parent's count, the child's record, the child's block and both bitmaps left for a
+later write-back pass.
+
+**Implementation.** `Ext4Ino::rmdir` wraps `dir_remove`, the parent's
+`links -= 1` + record write, and the child's release (`free_inode`, or
+`mark_orphaned` when a descriptor still names it) in
+`begin_operation()`/`end_operation()`. The validation (kind, emptiness) stays
+before the pair, so a refusal still leaves the directory exactly as it was; every
+edit after that point is a removal, and a crash inside the pair is replayed whole
+or not at all.
+
+**Pins.** `an_rmdir_is_one_journal_transaction` (sequence advance, the parent's
+count before/after, the child's record released, remount `NoEntry`) and
+`a_crash_in_an_rmdir_leaves_the_name_and_the_inode_together` (every device-write
+point: the name is present iff inode 13 is an allocated record, and a surviving
+name still lists exactly `.` and `..`). Counterfactual: with the operation removed
+the sequence assertion fails `before (2, 0), after (2, 0)`; the crash sweep passes
+either way (the cache pass groups one operation's slots incidentally), so it is a
+consistency pin, not the discriminator.
+
+**Gate.** `build/gate-xattr49.log` exit 0: stage 1 1541/0 (50.14 s), x86_64 pass=362 fail=0
+(kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+
+**Named, not approximated.** `create_tmpfile` is still not an operation (it makes
+an inode with no name by design, so its window is the inode and its bitmaps, not a
+directory entry); the syscall-level file rename is copy+link+unlink rather than
+one filesystem operation; an operation the log cannot hold falls back to the
+ordinary batch; journal wraparound/64-bit/checksummed journals, bigalloc writes,
+deep htree growth and the crypto family remain.
