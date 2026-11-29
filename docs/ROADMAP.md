@@ -4515,6 +4515,32 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 400** (2026-11-29). **One hidden attribute inode is shared between
+attributes.** Item 375 wrote one inode per oversized value; e2fsprogs accepts
+a hidden inode named by two entries at count 2 (§3.52d measured the count
+words and the per-parent `i_blocks` charge), and Linux's own writer keeps a
+value-hash -> inode cache in memory to do exactly that. This mount now keeps
+the same bounded cache (64 entries, `Core::ea_inodes`), learned from every
+verified `read_ea_inode` and every `create_ea_inode`; a value about to be
+created first asks it, and a candidate is used only when no entry in the call
+already names it, it still holds exactly those bytes (the inode's size and
+`i_atime` CRC are re-checked), and its count can be written. The entry then
+names that inode and `borrow_ea_inode` moves the count to two; the old entry's
+reference is given back after the commit when the inode was both borrowed and
+still named. Pins: a fixture test (two files, one 2000-byte value - one inode,
+count 2, equal `i_blocks`, remove one -> count 1 and the other reads whole,
+remove the last -> freed; counterfactual `left: 16 right: 15` with the index
+lookup disabled), the writer env test extended with `xs1`/`xs2` on a real
+`mke2fs -O ea_inode` image (`e2fsck -fn` clean, both `ea_list` lines print
+`user.same (2500)`, the probe's `=== E` shows the pair). Gate
+`build/gate-xattr39.log` exit 0: stage 1 1513/0 (54.9 s), x86_64 `pass=362
+fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within
+ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+Named: the index is per-mount and bounded, so a remount shares only after a
+read/list seeded it, and a duplicate inside one call is not shared with
+itself (§3.75); the standing gaps (operation boundaries/atomic rename,
+64-bit/checksummed journals, deep htree, the crypto family, bigalloc writes)
+remain.
 **item 399** (2026-11-29). **A full extent root splits, and the tree grows to
 depth 2.** Item 398 pinned reading a second level; this is the write side. A
 tree deepens only through `ext_grow_root`, when the root's entries are moved
@@ -4529,7 +4555,7 @@ splits the full leaf, then the full root, and the inode's root comes out depth
 (needs a hand-fragmented allocator and ~340 extents), trees past
 `EXTENT_MAX_DEPTH` are refused, and the standing gaps (operation
 boundaries/atomic rename, 64-bit/checksummed journals, deep htree, the crypto
-family, EA sharing) remain.
+family) remain; EA sharing landed in item 400 (§3.75).
 **item 398** (2026-11-29). **A depth-2 extent tree is read.** A file written in
 enough pieces gives its inode an index block above the leaves; the reader has
 always followed `eh_depth`, but no image had ever measured the second level.

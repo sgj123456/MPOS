@@ -5712,3 +5712,74 @@ that the root can fill; item 398's probe shows the read half of an unjournaled
 named gap. Trees past `EXTENT_MAX_DEPTH` (5) are refused with `FileTooBig`;
 the standing gaps (operation boundaries/atomic rename, 64-bit/checksummed
 journals, deep htree, the crypto family, EA sharing) remain (§3.73).
+
+
+## 3.75 Sharing one hidden inode between attributes (item 400)
+
+**What was measured, and why sharing is a cache question.** The *format* can
+carry one value in one inode named by two entries - §3.52d measured that
+shape: the inode's count lives in the two words `i_ctime` (high half) and
+`i_version` (low half), and an `e2fsck -fn` accepts a hidden inode named by
+two attributes at count 2, charging each parent the inode's data sectors in
+its own `i_blocks`. What the format does **not** carry is an index from a
+value's bytes to the inode that already holds them. Linux keeps that index in
+memory (the `s_ea_inode_cache` its policy comments name); a mount can only do
+the same. So this item is not "a new format field": it is the same policy the
+reference kernel has, over storage the format already had.
+
+**What the mount now does.** `Core::ea_inodes` is a bounded map from a
+value's CRC-32C to the number of a hidden inode this mount has seen. It is
+learned in two places that already compute that CRC: `read_ea_inode` (a
+verified read - the `attrs()` door reads every value it returns, so a list,
+a get or a read-modify-write of one file seeds the index) and
+`create_ea_inode` (the inode this mount made). When `store_xattrs` is about to
+create an inode for a value, it first asks the index; a candidate is used only
+if (a) no entry in this call already names it, (b) it still holds exactly
+these bytes (`read_ea_inode` re-checks the inode's size and its `i_atime` CRC,
+and the bytes are compared), and (c) its count can be written. A candidate
+that fails any test is skipped, and a fresh inode is made. The second entry's
+`e_value_inum` then names the first inode and its count moves to 2
+(`borrow_ea_inode` writes the count in the same single-record edit the other
+metadata writes use).
+
+**The old-reference transfer.** The tricky case is a value that moves from one
+attribute to another in the same call: the borrowed inode was also named by
+the record the commit is replacing. After the commit, an inode that is both
+still named and was borrowed in this call has one extra reference to give
+back, so it is released once there (`borrowed.contains(&ea)` in the old-inode
+release loop) - otherwise the old entry's reference would be leaked. This is
+why the count, not the byte comparison, is what the release side has to
+track.
+
+**Failure paths.** A borrowed inode is released (count decremented) on every
+failure path exactly like a created one is freed; a share never survives a
+failed commit, and a crash between the borrow and the commit leaves a count
+that is one too high - a leak e2fsck reports, never a dangling name (§3.52d).
+
+**Pins.** The fixture test `an_identical_value_is_shared_by_one_hidden_inode`
+sets one 2000-byte value on two files: the second entry names the first
+inode (not a new one), the count is 2, both parents carry the same `i_blocks`,
+removing one attribute leaves count 1 and the other value readable
+byte-for-byte, and removing the last frees the inode (`size/links/blocks ==
+0`). The writer env test extended with `xs1`/`xs2` writes the same shape on a
+real `mke2fs -O ea_inode` image, and the referee runs: `e2fsck -fn` clean,
+`debugfs ea_list xs1`/`xs2` both print `user.same (2500)`, the probe prints
+that pair in its `=== E` section. Counterfactual: with the index lookup
+replaced by `None::<u32>`, the fixture test fails
+`an identical value shares the hidden inode it already lives in  left: 16
+right: 15` - two inodes for one value.
+
+**Gate.** `build/gate-xattr39.log` exit 0: stage 1 1513/0 (54.89 s), x86_64
+`pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets
+(11 corpus, 12 smoke).
+
+**Named, not approximated.** The index is per-mount and bounded
+(`MAX_CACHED_EA_INODES` = 64): after a remount a duplicate value is shared only
+be if something read the first file's value (or listed it) first; a volume
+that is only written never shares beyond the inodes this mount made. There is
+no on-disk index to do better without inventing a field Linux does not have.
+A value that appears twice in one call is not shared with itself (the
+same-call exclusion above). The standing gaps (operation boundaries/atomic
+rename, 64-bit/checksummed journals, deep htree, the crypto family, bigalloc
+writes) remain (§3.73, §3.74).

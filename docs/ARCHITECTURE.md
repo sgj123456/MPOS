@@ -391,7 +391,10 @@ verifies every node on a checksummed volume, and `ext_ensure_node` inserts and s
 any level - so both directions of the tree are the same code path at any depth. The pin
 builds a 2 MiB, 1024-hole file whose root is depth 2 and reads it byte-for-byte, with the
 counterfactual `depth > 1 -> None` proving the second level is what is measured.
-**A full root splits and the tree grows to depth 2, measured (§3.74).** The only path that
+**A full root splits and the tree grows to depth 2, measured (§3.74).** A value two attributes share is not written twice: the mount keeps the
+same bounded value-hash -> hidden-inode index Linux keeps in memory, borrows
+the inode by moving its two count words, and hands the old entry's reference
+back after the commit - the count is the promise a release consults (§3.75). The only path that
 deepens an extent tree is `ext_grow_root`: the root's entries move into a fresh block and the
 root becomes an index over two children. A real allocator hands out adjacent blocks, and
 adjacent runs merge into one extent, so no real write sequence reaches the split cheaply; the
