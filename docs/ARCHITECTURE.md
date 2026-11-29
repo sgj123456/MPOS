@@ -805,3 +805,15 @@ counts and fails when either grows (§6, `docs/notes/` §11.2 Step G). A third r
 from the HAL work (`docs/notes/` §11.4): **no layer outside `arch`/`hal`/`main`/`lib` names
 `crate::arch::`** — an allow-list, now satisfied at zero; the S1–S4 stages behind it are §6's
 ledger.
+
+**A rename is one journal transaction, measured (§3.82).** A directory rename
+edits two directory blocks, the child's first block and two inode records; the
+driver records the blocks an operation touches (`Core::edits`), claims exactly
+those out of the write-back cache at the operation's end
+(`Cache::claim_dirty_blocks`) and writes them as one committed journal
+transaction, refusing the operation (and handing the claims back untouched) when
+the log cannot hold them. The pinned measurement found two reference-tool
+defects on the way: the dirent rewrite wrote the inode number over the name's
+first bytes, and the group's used-directory count never moved (descriptor offset
+16, covered by its own checksum); both are part of the same item. Only
+`rename_dir_into` is wrapped so far.

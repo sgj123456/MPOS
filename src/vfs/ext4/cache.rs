@@ -912,6 +912,47 @@ impl Cache {
         out
     }
 
+    /// Claim exactly these dirty blocks for one caller, in the caller's order.
+    ///
+    /// [`Cache::take_dirty`] answers "the first `limit` dirty slots" in cache
+    /// order, which is right for a write-back pass and wrong for an operation
+    /// whose edits must make up **one** journal transaction: the transaction's
+    /// block list is the descriptor's order, and a flush's order can put a
+    /// later edit in an earlier transaction. A block that is not dirty (already
+    /// sent) is simply not in the answer; the caller decides whether a short
+    /// answer means "not this time".
+    pub(crate) fn claim_dirty_blocks(
+        &mut self,
+        blocks: &[u64],
+        me: ClaimOwner,
+    ) -> Vec<(usize, u64, Vec<u8>)> {
+        let mut out = Vec::with_capacity(blocks.len());
+        for &block in blocks {
+            let found = self.set_of(block).find(|&at| {
+                let slot = &self.slots[at];
+                slot.block == block && slot.dirty && !slot.loading
+            });
+            let Some(at) = found else { continue };
+            let bytes = {
+                let slot = &mut self.slots[at];
+                slot.loading = true;
+                slot.bytes.clone()
+            };
+            self.write_claims.push((at, me));
+            out.push((at, block, bytes));
+        }
+        out
+    }
+
+    /// Hand a write claim back without the device having seen the bytes: the
+    /// slot keeps its dirty flag, so a later pass still sends it, and whoever
+    /// was parked on the claim is released. This is for a caller that collected
+    /// a claim set and then found the set cannot be used (a shape that does not
+    /// fit one transaction, a block that another pass already took).
+    pub(crate) fn give_back(&mut self, at: usize) -> Vec<TaskId> {
+        self.end_write(at)
+    }
+
     /// Claim the dirty slots that stand between a caller and a span: the ones
     /// whose blocks share a cache set with `first..first+width`. That is
     /// exactly what `begin_fill`/`begin_run` refused the span for, so flushing

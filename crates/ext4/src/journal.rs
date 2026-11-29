@@ -405,7 +405,12 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
             DESCRIPTOR => {
                 let read = descriptor(blocks[at], uuid)?;
                 if read.sequence != expected {
-                    return None;
+                    // A block left in the log by an earlier cycle. The log ends
+                    // here: a descriptor whose sequence is not the one the log
+                    // says comes next belongs to a transaction that was
+                    // already checkpointed, and the tail after it is not a
+                    // transaction this replay may apply (§3.82).
+                    break 'walk;
                 }
                 at += 1;
                 let mut pending: Vec<Write<'a>> = Vec::with_capacity(read.tags.len());
@@ -444,7 +449,10 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                     break 'walk;
                 };
                 if committed != expected {
-                    return None;
+                    // Same stale-leftover rule as the descriptor above: a
+                    // commit for another sequence ends the log, and the
+                    // pending writes are not committed and are dropped.
+                    break 'walk;
                 }
                 at += 1;
                 writes.extend(pending);
@@ -457,7 +465,12 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
             // a legal log entry that writes nothing, not a malformed block.
             COMMIT => {
                 if sequence != expected {
-                    return None;
+                    // A commit left by an earlier cycle, the one case §3.82
+                    // measured directly: a crash can leave the previous
+                    // transaction's commit block beyond the new one, and the
+                    // log it describes was already checkpointed - the walk
+                    // ends here rather than calling the volume corrupt.
+                    break 'walk;
                 }
                 at += 1;
                 transactions += 1;
@@ -559,6 +572,47 @@ mod tests {
         assert_eq!(read.tags[0].block, 4417);
         assert_eq!(read.tags[1].block, 4418);
         assert!(!read.tags[1].escaped());
+    }
+
+    /// §3.82: a crash inside a transaction leaves the previous transaction's
+    /// commit block beyond the new one. The log has one committed transaction;
+    /// the block after it belongs to a cycle that was already checkpointed, so
+    /// the walk ends there instead of calling the volume corrupt. Measured by
+    /// the rename crash pin, which without this rule could not replay at all.
+    #[test]
+    fn a_stale_commit_beyond_the_committed_transaction_ends_the_walk() {
+        let mut sb_block = header(SUPERBLOCK_V2, 1);
+        sb_block[16..20].copy_from_slice(&8u32.to_be_bytes());
+        sb_block[20..24].copy_from_slice(&1u32.to_be_bytes());
+        sb_block[24..28].copy_from_slice(&3u32.to_be_bytes());
+        sb_block[28..32].copy_from_slice(&1u32.to_be_bytes());
+        let mut descriptor = header(DESCRIPTOR, 3);
+        descriptor[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        descriptor[20..36].copy_from_slice(&UUID);
+        let mut data = [0u8; 1024];
+        data[..4].copy_from_slice(b"DATA");
+        let blocks = [
+            sb_block,
+            descriptor,
+            data,
+            header(COMMIT, 3),
+            header(COMMIT, 2),
+            [0u8; 1024],
+        ];
+        let refs: Vec<&[u8]> = blocks.iter().map(|b| &b[..]).collect();
+        let sb = Super {
+            maxlen: 8,
+            first: 1,
+            sequence: 3,
+            start: 1,
+            incompat: 0,
+            checksum_type: 0,
+        };
+        let plan = plan(&refs, &sb, &UUID, false).expect("the committed transaction replays");
+        assert_eq!(plan.transactions, 1);
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].block, 4417);
+        assert_eq!(plan.next_sequence, 4, "the stale tail is not a transaction");
     }
 
     #[test]

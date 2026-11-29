@@ -6052,5 +6052,86 @@ prints e2fsprogs' verdict; `build/csum-probe16` rc 0.
 (item 391) and its blocks are checksummed here; the classic list has no
 checksum by design (`i_dtime` chain, §3.71); a volume whose orphan file is
 not readable at all falls to the same read-only answer by construction.
-Operation boundaries (§3.80), 64-bit/checksummed journals, bigalloc writes,
-deep htree growth, crypto family remain.
+Operation boundaries (§3.80; the rename became one operation in §3.82, the
+other paths are still several batches), 64-bit/checksummed journals, bigalloc
+writes, deep htree growth, crypto family remain.
+
+
+### 3.82 A rename is one journal transaction, and what the pin found on the way (item 407)
+
+**What the operation is.** A cross-directory rename edits four metadata
+places: the new parent's directory block (the name appears), the child's first
+block (`..` moves), the old parent's directory block (the name leaves) and the
+two parents' inode records (links). Until this item each of those went through
+`update_block` and reached the device in whatever write-back pass came next, so
+§3.80's torn state was reachable. Now `Ext4Ino::rename_dir_into` opens an
+*operation*: `Core::begin_operation` starts recording the blocks metadata edits
+touch (`Core::edits`), `update_block` defers the watermark flush while an
+operation is open, and `Core::end_operation` claims exactly those blocks out of
+the cache (`Cache::claim_dirty_blocks`), writes them as **one** committed
+journal transaction (`journal_transaction`, the shape §3.58 measured) and gives
+the claims back with nothing changed if the log cannot hold them
+(`Self::journal_capacity`) - a failed operation is refused, not chunked. The
+crash sweep over the whole operation then finds exactly one of the two names at
+every one of the device's writes.
+
+**The pin found three defects, all measured against the reference tools.** The
+first crash sweep failed at write 8 of 12 with **both** names present. The
+journal held the committed transaction (`log(seq=3, start=1)`) and one home
+block had landed; the mount replayed nothing because `journal::plan` walked on
+past the transaction into a **stale commit block of the previous cycle**
+(sequence 2 where 4 was expected) and answered "this log cannot be replayed",
+so the volume stayed read-only with one home block applied - two names. A
+sequence that is not the expected one is the log's *end*, not corruption: the
+walk now stops there (`break` instead of `None`), the committed transaction
+replays, and the applied home block is rewritten idempotently. Crate pin
+`a_stale_commit_beyond_the_committed_transaction_ends_the_walk`: a log
+`[superblock(seq 3, start 1), descriptor(3, tag 4417), data, commit(3),
+commit(2)]` plans one transaction, one write, and `next_sequence = 4`.
+
+The real-image referee (a 32 MiB `mke2fs -O ea_inode` image, the driver
+creating `xd1`/`xd2`/`xs` and renaming `xs` into `xd2`) then had `e2fsck -fn`
+rc 4: `目录 inode 23 中的第二个项 "^V^@" (inode=21) 应为 ".."` - inode 23 is
+the moved child, 21 the old parent. `dirent::rewrite_dirent_inode` wrote the
+new number at **`at + 8`**, which is the name's first byte (a dirent is: inode
+u32 @0, rec_len u16 @4, name_len u8 @6, file_type u8 @7, name @8), so `..`
+kept its old number and its name became garbage. The writer is the only caller,
+which is why nothing else had caught it; the fixture's rename test only looked
+at the two parents. Fixed to `at`, pinned by
+`a_rewritten_number_lands_in_the_entry_not_on_its_name`.
+
+With the name fixed, the same referee still answered `组 #0 的目录计数错误 (2,
+counted=5)`: `bg_used_dirs_count` never moved when the driver created a
+directory. The field is the descriptor's u16 at **offset 16** (not the
+checksum/unused words at 24/26/28, whose nearby offsets are easy to confuse
+with it - writing the count there breaks the inode bitmap's checksum half), and
+its movement is covered by the descriptor's own checksum. `bump_used_dirs`
+moves it with `refresh_group_csums`, `new_inode` calls it `+1` for `Dir` and
+`free_inode` `-1` when the released record was a directory. After both fixes
+`e2fsck -fn` on the driver-renamed image is **rc 0**, and inode 23's `..`
+reads 22.
+
+**Counterfactuals.** The crash sweep with the operation disabled (the
+per-batch path of §3.63) puts both names back at write 8 of 12 - the state this
+item exists to make impossible. With `rewrite_dirent_inode` restored to
+`at + 8` the dirent pin fails on the name; with the direction-bump removed the
+suite's free path leaves the count one too high.
+
+**Pins.** crate: the stale-tail plan vector and the dirent offset vector;
+driver: `a_rename_is_one_journal_transaction` (the log advances one sequence
+for the whole rename, remount shows the new name and not the old) and
+`a_crash_in_a_rename_leaves_one_name_never_two` (every `CrashingDev` point);
+real image: the writer env test now renames a directory too, and the probe's
+`e2fsck` referee reads the moved child's `..`.
+
+**Gate.** `build/gate-xattr46.log` exit 0: stage 1 1532/0 (50.97 s), x86_64
+pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets
+(11 corpus, 12 smoke).
+
+**Named, not approximated.** Only `rename_dir_into` is an operation so far:
+file rename/link/unlink/truncate/create still reach the device in several
+batches (their crash windows are not wrapped - the same §3.80 shape), and an
+operation larger than the log's free range is refused rather than split.
+Journal wraparound, 64-bit/checksummed journals, bigalloc writes, deep htree
+growth and the crypto family remain.
