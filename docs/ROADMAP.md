@@ -4515,6 +4515,28 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 411** (2026-11-29). **An ext4 `O_TMPFILE` inode is one journal
+transaction.** Items 407-410 made rename, link/unlink, create and rmdir one
+transaction each; the unnamed-inode door still wrote the record, its bitmap bit
+and the group/superblock counts as separate slots. Measured shape: a half-made
+tmpfile is `独立的 inode 13` (a record the bitmaps do not know is taken) or the
+`含有已删除或未使用的 inode` shape (a bitmap bit for a record nobody wrote) -
+either way a checker cannot repair it to the caller's intent, so the allocation
+must move together. On the 20-block fixture log one `create_tmpfile` advances the
+sequence once and checkpoints; with the operation removed the call leaves the log
+at `before (1, 0)` (counterfactual). Pins: the sequence advance and the record's
+`links == 0` after remount, and the every-device-write crash sweep whose invariant
+is "the record is allocated iff the inode bitmap's bit is set" (and an allocated
+record keeps zero links). The crash sweep passes either way and is recorded as a
+consistency pin. Gate `build/gate-xattr50.log` exit 0: stage 1 1543/0 (50.94 s), x86_64
+`pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets
+(11 corpus, 12 smoke). Named: the syscall-level file rename is copy+link+unlink
+rather than one filesystem operation; the tmpfile inode is deliberately unnamed so
+a crash leaves a recoverable `独立的 inode` (Linux leaves the same shape); an
+operation the log cannot hold falls back to the ordinary batch; journal
+wraparound/64-bit/checksummed journals, bigalloc writes, deep htree growth and the
+crypto family remain.
 **item 410** (2026-11-29). **An ext4 `rmdir` is one journal transaction.**
 Item 409 made `create` one transaction; `rmdir` still took the parent's directory
 block, the parent's link count, the child's record and the child's own directory

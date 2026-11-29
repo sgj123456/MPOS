@@ -3918,11 +3918,21 @@ impl Inode for Ext4Ino {
     fn create_tmpfile(&self) -> VfsResult<Arc<dyn Inode>> {
         self.fs.writable()?;
         self.require_dir()?;
-        let child = self.fs.new_inode(NodeKind::File, self.ino, None)?;
-        let mut data = self.fs.read_inode(child);
-        data.links = 0;
-        self.fs.write_inode(child, &data);
-        Ok(self.wrap(child))
+        // One operation (§3.86): the record, its bitmap bit and the group and
+        // superblock counts are one transaction, so a crash leaves a whole
+        // unnamed inode or no allocation - never a bitmap bit for a record
+        // nobody wrote (the `独立的 inode` shape a checker cannot repair) or a
+        // record the allocator does not know is taken.
+        self.fs.begin_operation();
+        let created = (|| -> VfsResult<Arc<dyn Inode>> {
+            let child = self.fs.new_inode(NodeKind::File, self.ino, None)?;
+            let mut data = self.fs.read_inode(child);
+            data.links = 0;
+            self.fs.write_inode(child, &data);
+            Ok(self.wrap(child))
+        })();
+        self.fs.end_operation();
+        created
     }
 
     /// Create a name in this directory.
@@ -8224,6 +8234,81 @@ mod tests {
                 panic!(
                     "crash after {n} writes left name={present} inode={allocated}: a create is one transaction"
                 );
+            }
+        }
+    }
+
+    /// §3.86: an `O_TMPFILE` inode is born with no name; the record, its
+    /// bitmap bit and the group/superblock counts are one transaction, so a
+    /// crash leaves a whole unnamed inode or no allocation - the checker shape
+    /// `独立的 inode` is a record with a bitmap bit, and either both are there
+    /// or neither is.
+    #[test]
+    fn a_create_tmpfile_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let before = journal_super(&dev);
+        let tmp = fs.root().create_tmpfile().expect("tmpfile");
+        assert_eq!(tmp.metadata().ino, 13);
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "one transaction for the record, its bitmap bit and the counts (before {before:?}, after {after:?})"
+        );
+        drop(tmp);
+        fs.flush_all();
+        drop(fs);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let record = InodeData::parse(&fs.core.inode_record(13).expect("the record"));
+        assert_ne!(record.mode, 0);
+        assert_eq!(record.links, 0, "an unnamed inode lives by no name");
+    }
+
+    /// The inode bitmap's bit for `ino`, straight off the fixture's disk.
+    fn inode_bit(dev: &MemDev, ino: u32) -> bool {
+        critical_section::with(|cs| {
+            let guard = dev.bytes.borrow(cs).borrow();
+            let disk = &*guard;
+            let byte = u32::from_le_bytes([
+                disk[2048 + 4],
+                disk[2048 + 5],
+                disk[2048 + 6],
+                disk[2048 + 7],
+            ]) as u64;
+            let bitmap = byte * 1024;
+            let at = bitmap as usize + (ino as usize - 1) / 8;
+            disk[at] & (1 << ((ino - 1) % 8)) != 0
+        })
+    }
+
+    #[test]
+    fn a_crash_in_a_create_tmpfile_leaves_it_whole_or_absent() {
+        for n in 0..=12 {
+            let dev = Arc::new(CrashingDev {
+                inner: roomy_journaled_volume(),
+                writes: AtomicUsize::new(0),
+                crash_after: n,
+            });
+            let fs = mounted(dev.clone());
+            let tmp = fs.root().create_tmpfile().expect("tmpfile");
+            tmp.write_at(0, b"TMP").expect("write");
+            fs.flush_all();
+            drop(tmp);
+            drop(fs);
+            let inner: &MemDev = &dev.inner;
+            let fs = mounted(dev.inner.clone() as Arc<dyn BlockDev>);
+            let fresh = fs.core.read_inode(13);
+            let allocated = fresh.mode != 0;
+            let bit = inode_bit(inner, 13);
+            if allocated != bit {
+                panic!(
+                    "crash after {n} writes left record={allocated} bitmap={bit}: an O_TMPFILE inode is one transaction"
+                );
+            }
+            if allocated {
+                assert_eq!(fresh.links, 0, "a whole unnamed inode has no links");
             }
         }
     }
