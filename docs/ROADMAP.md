@@ -4515,6 +4515,28 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 401** (2026-11-29). **A block size is the superblock's word.** The
+driver already derived every position from `1024 << s_log_block_size`, but
+every test image in the sweep was 1 KiB, so one hardcoded `1024` anywhere
+would have gone unnoticed. Measured: a 64M `mke2fs -b 4096 -I 256 -O
+^has_journal,ea_inode` image has 4 KiB blocks with the superblock still at
+**byte 1024 inside block 0**; `e2fsck -fn` clean. Pins: a crate test that
+parses 4 KiB and 2 KiB superblocks (`block_size`, `blocks_per_cluster`,
+`sb_block`, `sb_off`) and refuses a log word past 2 (the 4 KiB group shape is
+32768 blocks per group), an env test under `MPOS_EXT4_B4K_IMG` (mount,
+`block_size() == 4096`, file `f` reads `hi\n`), and the probe's new `=== J`
+section that makes the image, prints its sizes and `log_block_size`, and runs
+`e2fsck -fn`; the writer env test also ran on that image (`e2fsck -fn` clean,
+`debugfs logdump` transaction 14 on a journal-on 4 KiB volume). Counterfactual:
+hardcoding `Super::block_size()` to 1024 fails `left: 1024 right: 4096`, and
+hardcoding `Core::block_size()` fails `the block size follows the superblock
+left: 1024 right: 4096`. Gate `build/gate-xattr40.log` exit 0: stage 1 1515/0
+(54.10 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0`
+(kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces
+clean, fuzz 23 targets. Named: the 4 KiB image is an env image (the sweep's
+fixtures stay 1 KiB), 2 KiB is parsed but not exercised, 8 KiB is refused and
+64 KiB is rejected by e2fsprogs on this host, and the 4 KiB volume was not
+exercised through inline_data, bigalloc or a dirty journal replay.
 **item 400** (2026-11-29). **One hidden attribute inode is shared between
 attributes.** Item 375 wrote one inode per oversized value; e2fsprogs accepts
 a hidden inode named by two entries at count 2 (§3.52d measured the count

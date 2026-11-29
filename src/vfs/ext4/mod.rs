@@ -9589,7 +9589,9 @@ mod tests {
         // Two files with one identical value share one hidden inode: the
         // reference side sees a single inode whose count words say two, and
         // `e2fsck -fn` accepts it (§3.52d measured that shape; §3.75 writes it).
-        let shared_value = alloc::vec![0x33u8; 2500];
+        // Larger than a block, so the hidden-inode form is what two entries share
+        // at any block size (a 4 KiB volume fits 2500 bytes in one block).
+        let shared_value = alloc::vec![0x33u8; 2 * fs.core.block_size() + 11];
         let mut shared_inums = Vec::new();
         for name in ["xs1", "xs2"] {
             let file = fs
@@ -9653,6 +9655,37 @@ mod tests {
     /// `system.data`) and an inline directory whose body has no dots. The env
     /// var is the image; the writer side does not exist, so the volume must
     /// answer read-only.
+    /// A volume made with 4 KiB blocks (`mke2fs -b 4096`): the block size is
+    /// `1024 << log_block_size`, so every position - inode table, journal
+    /// blocks, an external xattr block - moves with it. The image is the one
+    /// the probe script's `=== J` section writes (64M, `^has_journal,ea_inode`,
+    /// file `f` containing `hi\n`); handing the same image to
+    /// `MPOS_EXT4_XATTR_OUT` exercises the writer, journal and hidden-inode
+    /// paths at this block size (§3.76).
+    #[test]
+    fn a_four_kilobyte_volume_reads_its_file() {
+        let Ok(path) = std::env::var("MPOS_EXT4_B4K_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(
+            fs.core.block_size(),
+            4096,
+            "the block size follows the superblock"
+        );
+        let f = fs.root().lookup("f").expect("the probe's file");
+        let mut buf = [0u8; 8];
+        let n = f.read_at(0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"hi\n", "the file's bytes");
+    }
+
     /// A volume whose journal holds one committed transaction: `mke2fs` made
     /// the filesystem and the log, and the transaction was written with the
     /// shapes §3.58 measured. The mount replays it before handing the volume
