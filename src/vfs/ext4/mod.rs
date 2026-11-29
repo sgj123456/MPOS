@@ -8043,6 +8043,84 @@ mod tests {
         }
     }
 
+    /// The superblock's own free counts are advisory: e2fsprogs prints a
+    /// correction and exits zero for a volume whose totals are off by one
+    /// (measured, §3.69), because the group descriptors are the authority.
+    /// The report and the allocator here are the same authority - a wrong
+    /// total changes neither.
+    #[test]
+    fn a_superblock_total_that_disagrees_with_its_groups_does_not_change_the_report() {
+        let good = Arc::new(format_ext4());
+        let fs = mounted(good.clone());
+        let before = fs.statfs().expect("the fixture answers statfs");
+        let (sb_blocks, sb_inodes) = free_counts(&good);
+
+        // A volume whose superblock totals are one too high still mounts.
+        let bad = Arc::new(format_ext4());
+        critical_section::with(|cs| {
+            let mut disk = bad.bytes.borrow(cs).borrow_mut();
+            put32(&mut disk, 1024 + 12, sb_blocks + 1);
+            put32(&mut disk, 1024 + 16, sb_inodes + 1);
+        });
+        let fs = mounted(bad);
+        let after = fs
+            .statfs()
+            .expect("the corrupted total still answers statfs");
+        assert_eq!(
+            (after.bfree, after.ffree),
+            (u64::from(sb_blocks), u64::from(sb_inodes)),
+            "the report is the descriptors' sum, not the superblock's total"
+        );
+        assert_eq!(after.blocks, before.blocks, "the size is the superblock's");
+        assert_eq!(after.files, before.files);
+
+        // Allocation is the group counters too: one more inode is taken and
+        // the report's free-inode count falls by one, not to the wrong total.
+        fs.root()
+            .create("sf-total", NodeKind::File, None)
+            .expect("a file is created");
+        let taken = fs.statfs().expect("statfs after the create");
+        assert_eq!(taken.ffree, u64::from(sb_inodes) - 1);
+    }
+
+    /// The real-image half: each image whose superblock totals are off by one
+    /// mounts (`e2fsck -fn` exits zero on the same words, printed as an
+    /// advisory correction), and its report is the descriptors' sum, the
+    /// clean image's, not the wrong word on the superblock.
+    #[test]
+    fn a_superblock_total_that_disagrees_with_its_groups_does_not_change_the_report_on_a_real_image()
+     {
+        let (Ok(ok_path), Ok(ino_path), Ok(blk_path)) = (
+            std::env::var("MPOS_EXT4_TOTAL_OK_IMG"),
+            std::env::var("MPOS_EXT4_TOTAL_BAD_INO_IMG"),
+            std::env::var("MPOS_EXT4_TOTAL_BAD_BLK_IMG"),
+        ) else {
+            return;
+        };
+        let clean = probe_mount(&ok_path)
+            .statfs()
+            .expect("the clean image answers statfs");
+        for (path, what) in [(ino_path, "inode"), (blk_path, "block")] {
+            let fs = probe_mount(&path);
+            let report = fs
+                .statfs()
+                .expect("the image with a wrong total answers statfs");
+            assert_eq!(
+                (report.bfree, report.ffree),
+                (clean.bfree, clean.ffree),
+                "the {what} total on the superblock does not move the report"
+            );
+            let before = report.ffree;
+            fs.root()
+                .create("sf-total", NodeKind::File, None)
+                .expect("the byte the allocator takes is the group's");
+            assert_eq!(
+                fs.statfs().expect("statfs after the create").ffree,
+                before - 1
+            );
+        }
+    }
+
     /// Give a fixture's group descriptor the two bitmap checksum words a
     /// `metadata_csum` volume carries, so the mount's bitmap checksums and
     /// its free-count cross-check both have a promise to read (§3.68). The

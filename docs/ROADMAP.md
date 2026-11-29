@@ -4515,6 +4515,33 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 394** (2026-11-29). **The superblock's own free totals are advisory.**
+Item 393 made a group descriptor's free counts a verdict; the superblock's
+`s_free_blocks_count` / `s_free_inodes_count` are the same question one level
+up, and `e2fsprogs` treats them differently: on a metadata_csum image
+(16M/1K blocks/256-byte inodes, seed `0xe79226e6`, totals 15082/4084) a total
+patched one high - superblock checksum recomputed - prints
+`可用 inode 计数错误 (4085, counted=4084)。` / `可用块计数错误 (15083,
+counted=15082)。` and exits **0**, where a descriptor's count one high exits 4
+(item 393). A hundred-off inode total also exits 0, so the words are derived
+convenience, not a promise the format enforces. This driver already reads the
+authority: `Ext4Fs::statfs` sums the descriptors the mount has just
+cross-checked, and every allocation bumps a descriptor, so a wrong total
+changes nothing - the item lands as a measured non-gap with a pin against
+regression: a fixture test patches both totals and requires the same report
+then a one-inode fall on create, and a real-image half mounts the clean and
+both patched copies (`MPOS_EXT4_TOTAL_*`, built by the probe script) and
+requires one report from all three. Counterfactual, measured by reporting the
+superblock's words from `statfs`: the fixture test dies
+`left: (113, 21) right: (112, 20)` (`src/vfs/ext4/mod.rs:8066`), the real-image
+test `left: (15082, 4085) right: (15082, 4084)` (`:8100`).
+Gate `build/gate-xattr31.log` exit 0: stage 1 1499/0 (54.1 s), x86_64 `pass=362
+fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within
+ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+Named: the stored total is not repaired at mount; a volume with no checksum
+feature still gets no mount-time cross-check (§3.68); the totals are otherwise
+unconsumed; the journal, orphan file, operation boundaries, 64-bit journals,
+bigalloc, deep htree and the crypto family remain the standing gaps (§3.69).
 **item 393** (2026-11-29). **A descriptor's free counts are cross-checked
 against the bitmaps they count.** §3.67 left it named: the mount verified the
 two bitmap checksums but trusted the two free counts beside them. Measured on

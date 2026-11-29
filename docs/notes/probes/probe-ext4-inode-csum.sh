@@ -255,4 +255,38 @@ for f in "$COK" "$DIR/cbad_ino.img" "$DIR/cbad_blk.img"; do
     echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
     e2fsck -fn "$f" 2>&1 | grep -E '计数' || true
 done
-echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img"
+echo "== the superblock's own free totals are advisory =="
+# e2fsprogs prints a correction for these words and exits zero: the group
+# descriptors are the authority, and a driver that reported from the totals
+# would be the one lying. Measured on the same metadata_csum image.
+python3 - "$COK" "$DIR/sbad_ino.img" "$DIR/sbad_blk.img" <<'PY'
+import struct, sys
+def crc32c(c, data):
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+    return c
+src, ino_out, blk_out = sys.argv[1], sys.argv[2], sys.argv[3]
+d = bytearray(open(src, 'rb').read())
+sb = d[1024:2048]
+print('superblock says free_blocks %d, free_inodes %d (checksum %#010x)' % (
+    struct.unpack_from('<I', sb, 12)[0],
+    struct.unpack_from('<I', sb, 16)[0],
+    struct.unpack_from('<I', sb, 1020)[0]))
+for what, off, out in (('inode', 16, ino_out), ('block', 12, blk_out)):
+    e = bytearray(d)
+    v = struct.unpack_from('<I', e, 1024 + off)[0]
+    struct.pack_into('<I', e, 1024 + off, v + 1)
+    c = crc32c(0xFFFFFFFF, bytes(e[1024:1024 + 1020]))
+    struct.pack_into('<I', e, 1024 + 1020, c)
+    open(out, 'wb').write(e)
+    print('superblock free %s total %d -> %d (superblock checksum recomputed to %#010x)'
+          % (what, v, v + 1, c))
+PY
+for f in "$DIR/sbad_ino.img" "$DIR/sbad_blk.img"; do
+    if e2fsck -fn "$f" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+    echo "-- $(basename "$f"): e2fsck -fn rc=$rc (a correction printed, not a verdict)"
+    e2fsck -fn "$f" 2>&1 | grep -E '计数' || true
+done
+echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img"

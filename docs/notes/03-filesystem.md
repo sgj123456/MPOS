@@ -5366,3 +5366,59 @@ construction; bigalloc's cluster counts remain refused; the orphan file's own
 space accounting has no reader; and atomic rename/operation boundaries,
 64-bit/checksummed journals, deep htree and the crypto family remain the
 standing named gaps (§3.58, §3.66, §3.67).
+
+### 3.69 The superblock's own free totals are advisory (item 394)
+
+`e2fsprogs` prints a correction for the superblock's `s_free_blocks_count` /
+`s_free_inodes_count` and exits **zero**. On a 16M `mke2fs -b 1024 -I 256 -O
+^has_journal` metadata_csum image (seed `0xe79226e6`, superblock totals 15082
+blocks / 4084 inodes, superblock checksum `0x8c1e0d68`), patching either total
+one high and recomputing the superblock checksum gives
+
+    $ e2fsck -fn sbad_ino.img ; echo $?
+    可用 inode 计数错误 (4085, counted=4084)。
+    0
+
+    $ e2fsck -fn sbad_blk.img ; echo $?
+    可用块计数错误 (15083, counted=15082)。
+    0
+
+Even a hundred-off inode total (`4184` against `4084`) leaves rc 0. This is the
+opposite of a *group descriptor's* count, which is a verdict (item 393: rc 4,
+`组 #0 的可用 inode 计数错误`). The probe script prints all four images and
+their verdicts (`docs/notes/probes/probe-ext4-inode-csum.sh`, the section after
+"a group's free counts against its bitmaps").
+
+So the group descriptors are the authority and the superblock's totals are a
+derived convenience: a driver that reported from them, or refused the mount
+over them, would be stricter than the reference tools and would lie about a
+volume `e2fsck` calls clean. This driver already does the right thing on both
+halves - `Ext4Fs::statfs` sums `Group::free_blocks` / `Group::free_inodes`
+(each of which the mount has just cross-checked against its bitmap when that
+bitmap carries a checksum), and every allocation goes through `bump_free` on a
+descriptor - so the item lands as a **measured non-gap**, with a pin that
+would fail if the report ever started reading the totals:
+
+- the fixture test `a_superblock_total_that_disagrees_with_its_groups_does_not_change_the_report`
+  patches both totals one high and asserts `statfs` still reports the
+  descriptors' sum, then creates a file and asserts the report falls by one;
+- the real-image half `..._on_a_real_image` mounts the clean image and the two
+  patched copies (`MPOS_EXT4_TOTAL_OK_IMG`, `_BAD_INO_IMG`, `_BAD_BLK_IMG`,
+  all built by the probe script) and requires the same report from all three,
+  plus the same one-inode movement on a create.
+
+Counterfactual, measured by temporarily reporting the superblock's words from
+`statfs`: the fixture test panics `left: (113, 21) right: (112, 20)` at
+`src/vfs/ext4/mod.rs:8066`, and the real-image test `left: (15082, 4085) right:
+(15082, 4084)` at `:8100`.
+
+**Named, not approximated**: this driver does not *repair* a stored total (a
+mount is not a writer of the superblock's convenience words); a volume with no
+checksum feature still gets no mount-time bitmap/count cross-check at all
+(§3.68); the superblock's totals are otherwise unconsumed, so a wrong one has
+no effect beyond what this pin states; the journal, orphan file, operation
+boundaries, 64-bit journals, bigalloc, deep htree and the crypto family stand
+as named in the items above.
+
+**Gate** `build/gate-xattr31.log` exit 0: stage 1 **1499** host tests, 0 failed (54.1 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy within ratchet, depgraph unmoved, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
