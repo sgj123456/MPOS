@@ -5132,11 +5132,58 @@ Ok(self.read_inode(ino)); }`) the env test panics
 
 **Gate** `build/gate-xattr25.log` exit 0: stage 1 1486/0 (53.1 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 
-**Named, not approximated.** The directory-block checksum is measured above but
-not yet verified on read (`dir_lookup`/`dir_entries_positioned` would need the
-directory's inode number, which they are not handed today); extent blocks, block
-bitmaps and the orphan file are likewise unverified; xattr blocks have been
-verified since item 374. The guest roots do not carry `metadata_csum`, so this
+**Named, not approximated.** The directory block's checksum is verified since
+§3.65; extent blocks, block bitmaps and the orphan file are still unverified;
+xattr blocks have been verified since item 374. The guest roots do not carry `metadata_csum`, so this
 door is inert on a normal boot. A read that disagrees refuses on the first
 visit rather than caching the refusal per inode. The journal's own checksum
 feature is still refused outright (§3.60).
+
+### 3.65 The directory block's checksum is verified on read (2026-11-29, item 390)
+
+§3.64 measured both metadata checksums and wired only the inode half: flipping
+one bit of a leaf directory block's trailer checksum makes `e2fsck -fn` answer
+rc 4 with `目录 inode 2，块 #0：目录通过了检查，但校验和错误。修复？否`, while
+the untouched image is clean. The readers could not check it because
+`dir_lookup`/`dir_entries`/`dir_entries_positioned` walked blocks from an
+`InodeData` alone - the fold needs the directory's **inode number** and
+generation, which only the caller has.
+
+**Implementation.** `Core::dir_page(dir_ino, dir, block)` reads one leaf page
+and, on a `metadata_csum` volume, folds it with
+`csum::dir_checksum_matches(page, seed, dir_ino, dir.generation)` - the stored
+word is the trailer's last four octets, the covered bytes are everything
+before the twelve-byte fake entry (`dir_csum`) - and answers
+`VfsError::Unclean` when they disagree; `EUCLEAN` is §3.33's measured choice,
+not `EIO`. The three readers take `dir_ino` now and pass `self.ino` (or, in a
+cross-directory rename, `dst.ino`). A page whose trailing entries reach into
+the trailer is what a block without one looks like, so such a page is refused
+as a mismatch - on `metadata_csum` the format says the trailer is there.
+
+The fixture helper `stamp_inode_checksums` had to become honest about this too:
+for a volume given the feature after it was built, it now shortens the root
+leaf's last entry to end at `block_size - 12` and writes the twelve-byte tail
+with its fold, because `a_checksummed_volume_writes_and_leaves_its_checksums_true`
+verifies a fresh mount.
+
+**Pins.** Crate: `a_directory_page_matches_its_own_trailer_until_a_byte_changes`
+(stamped page accepted; a covered byte, another inode, another generation
+disagree). Driver: `a_directory_whose_checksum_disagrees_is_refused` on the
+fixture (one bit in the stored word - the entries still parse, so only the
+checksum door distinguishes it: `read_dir` and a `lookup` through the page both
+`Unclean`) and `a_directory_whose_checksum_disagrees_is_refused_on_a_real_image`
+(`MPOS_EXT4_CSUM_DIR_IMG`, printed by the probe: the clean image's root lists,
+the one-bit copy's `read_dir` is refused).
+
+**Counterfactual.** With the check disabled, both tests panic
+`a page whose checksum disagrees must not be walked`
+(`src/vfs/ext4/mod.rs:7651` and `:7693`).
+
+**Gate** `build/gate-xattr27.log` exit 0: stage 1 **1489** host tests, 0 failed (56.6 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy every arm recorded, depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** Extent blocks, block bitmaps and the orphan file
+are still unverified; an inline directory's body has no block checksum of its
+own (the inode fold covers the record that carries it); the guest roots do not
+carry `metadata_csum`, so this door is inert on a normal boot; the journal's
+own checksum feature stays refused (§3.60); the reader does not cache a
+refusal per inode, so a damaged page is re-folded on each visit.

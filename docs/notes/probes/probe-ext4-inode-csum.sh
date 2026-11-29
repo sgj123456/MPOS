@@ -135,4 +135,4 @@ for f in "$I" "$BAD" "$BADIR"; do
     echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
     e2fsck -fn "$f" 2>&1 | grep -E '校验和' || true
 done
-echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD"
+echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR"

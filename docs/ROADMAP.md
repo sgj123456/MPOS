@@ -4515,6 +4515,32 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 390** (2026-11-29). **A directory page whose checksum disagrees is
+refused, not walked.** §3.64 measured both metadata checksums and wired the
+inode half; this wires the directory half. Measured first with
+`docs/notes/probes/probe-ext4-inode-csum.sh`: one bit in a leaf directory
+block's trailer checksum makes `e2fsck -fn` rc 4 with `目录 inode 2，块 #0：
+目录通过了检查，但校验和错误。修复？否` while the untouched image is clean.
+The readers could not check it because `dir_lookup`/`dir_entries`/
+`dir_entries_positioned` walked pages from an `InodeData` alone, and the fold
+needs the directory's inode number and generation. Now `Core::dir_page`
+folds each page with `csum::dir_checksum_matches(page, seed, dir_ino, gen)` -
+the stored word is the trailer's last four octets - and answers
+`VfsError::Unclean`/`EUCLEAN` on a disagreement; the three readers take
+`dir_ino` and their callers pass `self.ino` (or `dst.ino` in a cross-directory
+rename). The fixture helper `stamp_inode_checksums` now also shortens the root
+leaf's last entry to end at `block_size - 12` and writes its trailer, because a
+fresh mount of a metadata_csum fixture verifies it. Pins: the crate page test
+(stamped page accepted; a covered byte / another inode / another generation
+disagree), the fixture test that flips only the stored word (entries still
+parse; `read_dir` and `lookup` both `Unclean`) and the env test on the probe's
+`baddir.img` (`MPOS_EXT4_CSUM_DIR_IMG`). Counterfactual: with the check
+disabled both panic `a page whose checksum disagrees must not be walked`.
+Gate `build/gate-xattr27.log` exit 0: stage 1 1489/0 (56.6 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: extent blocks, bitmaps and the orphan file
+stay unverified; an inline directory's body has no block checksum (the inode
+fold covers it); the guest roots do not carry metadata_csum. `docs/notes/`
+§3.65.
+
 **item 389** (2026-11-29). **An inode whose checksum disagrees is refused,
 not described.** Item 382 fixed the *write* half of the inode checksum; this
 closes the read half it named. Measured first with
