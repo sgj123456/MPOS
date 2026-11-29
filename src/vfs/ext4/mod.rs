@@ -8779,6 +8779,36 @@ mod tests {
         );
     }
 
+    /// A damaged orphan block terminates e2fsprogs' recovery
+    /// (`孤立文件 (inode 12) 块 0 含有错误的校验和。已终止孤立文件恢复。`) and the
+    /// driver answers the same way it answers any cleanup it cannot finish:
+    /// the volume mounts read-only, and the inodes the file named are left
+    /// untouched for e2fsprogs' `-fy` to release (measured, §3.81).
+    #[test]
+    fn a_damaged_orphan_file_mounts_read_only_and_leaves_its_inodes_alone() {
+        let Ok(path) = std::env::var("MPOS_EXT4_ORPHAN_BAD_IMG") else {
+            return;
+        };
+        let fs = probe_mount(&path);
+        assert!(
+            fs.read_only(),
+            "a cleanup that cannot finish is not a volume to write to"
+        );
+        let record = fs.core.inode_record(13).expect("inode 13 is readable");
+        let untouched = InodeData::parse(&record);
+        assert_eq!(
+            untouched.dtime, 0,
+            "the file that named this inode was not trusted, so it is left alone"
+        );
+        let mut block = alloc::vec![0u8; 1024];
+        fs.core.read_bytes(1172, 0, &mut block);
+        assert_ne!(
+            le32(&block, 0),
+            0,
+            "the damaged entry was not cleared piecemeal"
+        );
+    }
+
     /// The superblock's own free counts are advisory: e2progs prints a
     /// correction and exits zero for a volume whose totals are off by one
     /// (measured, §3.69), because the group descriptors are the authority.

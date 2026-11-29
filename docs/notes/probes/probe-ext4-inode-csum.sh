@@ -565,3 +565,24 @@ cp "$MROOT/lost.img" "$MROOT/lost-fn.img"
 echo "-- no name, one link count --"
 e2fsck -fn "$MROOT/lost-fn.img" 2>&1 | grep -E "独立|丢失|连接" || true
 echo "pin MPOS_EXT4_TORN_BOTH_IMG=$MROOT/both.img MPOS_EXT4_TORN_LOST_IMG=$MROOT/lost.img"
+echo "== a damaged orphan block terminates both e2fsck's recovery and the mount's =="
+# §N.  The checksum word is the only thing wrong: the entries are exactly the
+# ones the previous section wrote, so a reader that ignored the checksum would
+# find a perfectly good entry and release it. e2fsprogs refuses the block
+# ("含有错误的校验和。已终止孤立文件恢复。"), and so does this driver's mount.
+BAD="$DIR/orphan-bad.img"
+cp "$ORPH" "$BAD"
+python3 - "$BAD" <<'PY'
+import struct, sys
+p = sys.argv[1]
+d = bytearray(open(p, 'rb').read())
+block = 1172 * 1024
+d[block + 1020] ^= 1        # the tail's stored checksum, low byte
+open(p, 'wb').write(d)
+print('flipped the orphan block checksum low byte')
+PY
+cp "$BAD" "$DIR/orphan-bad-fy.img"
+if e2fsck -fy "$DIR/orphan-bad-fy.img" > "$DIR/orphan-bad-fy.log" 2>&1; then rc=0; else rc=$?; fi
+grep -E '校验和|孤立|终止' "$DIR/orphan-bad-fy.log" | sed 's/^/  /'
+echo "  e2fsck -fy on the damaged block: rc=$rc"
+echo "  driver pin: MPOS_EXT4_ORPHAN_BAD_IMG=$BAD"
