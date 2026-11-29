@@ -371,6 +371,15 @@ rather than to every batch the log cannot swallow whole. A chunk boundary is not
 an operation boundary, so atomic rename and whole-operation transactions remain
 named work.
 
+**The superblock's free totals are advisory, measured (§3.69).** The mount's
+descriptor walk vouches for the group descriptors (checksums since §3.67,
+counts against the bitmaps since §3.68); the superblock's own
+`s_free_blocks_count` / `s_free_inodes_count` are the derived sum beside them,
+which `e2fsprogs` corrects while still exiting zero. So nothing here reads
+them: `statfs` sums the descriptors and every allocation bumps one, and a
+fixture/real-image pin fails if the report ever starts answering from the
+superblock's word. A wrong total is left in place rather than repaired.
+
 **A record whose checksum disagrees is refused, measured (§3.64).** On a
 `metadata_csum` volume the inode fold is verified on the doors that describe a
 file: `Core::read_inode_checked` recomputes number + generation + seed over the
