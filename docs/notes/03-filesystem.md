@@ -5017,3 +5017,55 @@ transaction is checkpointed before the next opens, so the log is empty at the
 start of each); the orphan file, atomic rename, deep htree growth, the crypto
 family and inode-checksum verification on read stand.
 
+## 3.63 A write-back batch larger than the log is committed in chunks (item 388)
+
+§3.62 named the gap: a batch whose claims did not fit the journal's free range
+fell back to direct device writes, so §3.53's crash window returned for it. The
+fixture journal measures the shape: eight 1 KiB log blocks with `s_first = 1`
+give a capacity of `maxlen - first - 2 = 5` payload blocks per transaction (the
+descriptor and the commit take the other two).
+
+The writer now commits chunks. `Core::journal_claims` reads the (checkpointed)
+journal superblock afresh before each chunk, takes at most `journal_capacity`
+claims, and `journal_transaction` commits exactly those: descriptor, data
+blocks, commit, the log named with `s_start = first`/`s_sequence = sequence`, the
+cache drained and the device flushed (the commit point), the home blocks written
+and flushed again, then the checkpoint `s_start = 0`/`s_sequence = sequence + 1`.
+`write_back` sends only the remainder that no chunk could hold to
+`write_claims`, so the direct path now covers just the tail of an oversized
+batch.
+
+Measured on the fixture (`format_ext4()` + the eight-block log at inode 8, the
+inode's extent leaf pointing at physical 100..107): the existing small
+create+set batch already exceeds five blocks - it is three transactions, and
+the log's `s_sequence` goes `1 -> 4`. A 6000-byte `user.big` becomes a hidden
+inode with six data blocks plus its record, seven claims in one batch: the
+storage batch is committed as `5 + 2` payload blocks and the parent's own edit
+as a further transaction, measured `s_start = 0` and `s_sequence 4 -> 8` across
+the set. Counterfactual: restoring the one-shot writer makes the same test fail
+`a storage batch of seven blocks plus the parent's own transaction is committed
+in several chunks (before 2, after 3)` - the oversize batch went direct and only
+the parent's transaction opened.
+
+Pins: `a_batch_that_exceeds_one_transaction_is_committed_in_chunks` (the
+sequence and the whole 6000 bytes read back after a remount) and
+`a_crash_on_a_chunked_batch_leaves_the_old_or_new_value` (a `CrashingDev` sweep
+over every device write of the set: every remount yields either `b"old"` or the
+whole 6000-byte value, never a partial one - the hidden inode's size and CRC
+refuse data that did not all land). The pre-existing journaled-write test's
+`sequence == 2` assertion became `> 1` because that batch is chunked too.
+
+**Gate** `build/gate-xattr24.log` exit 0: stage 1 1484/0 (36.1 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). The first full run (`build/gate-xattr23.log`) was red only on `t-thread-join timeout=120s` (a 120 s stall in a six-lane sweep); the same arm re-run alone is green (`build/gate-xattr23-x86.log`: `pass=362 fail=0`) and this run is green.
+
+**Named, not approximated.** A chunk boundary is not an operation boundary: a
+crash between two chunks leaves the earlier chunks applied, which is the same
+class of state as a direct subset write (§3.53), so atomic rename and
+whole-operation transactions remain absent; the log is not enlarged, so an
+oversized batch's tail is still written direct; the journal's own checksum and
+64-bit tag features are still refused (§3.60); journal space is not reserved
+against a replay start (each chunk checkpoints before the next opens); and on a
+real image the split was not refereed - it needs a batch larger than the
+journal's free range, which is more than 4 MB of metadata on the 32 MiB test
+image, so the fixture journal is the instrument. The orphan file, atomic rename,
+deep htree growth, the crypto family and inode-checksum verification on read
+stand.

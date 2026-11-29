@@ -362,6 +362,15 @@ writable at all, except where `inline_data` or an untrusted superblock checksum
 still say otherwise. The writer side - journaling this driver's own metadata
 writes - is not written, so §3.53's crash window stands.
 
+**A write-back batch larger than the log is committed in chunks, measured
+(§3.63).** `journal_claims` commits at most one transaction's worth of claimed
+blocks at a time - reading the checkpointed journal superblock before each
+chunk - and checkpoints it before opening the next; only the remainder that no
+chunk can hold is written direct, so the §3.53 window is left to a batch's tail
+rather than to every batch the log cannot swallow whole. A chunk boundary is not
+an operation boundary, so atomic rename and whole-operation transactions remain
+named work.
+
 **Inline bodies are read from the inode record, measured (§3.59).** A volume
 carrying `inline_data` now mounts, read-only. A small regular file keeps its
 bytes in the inode itself - the first 60 in `i_block`, the tail in a
