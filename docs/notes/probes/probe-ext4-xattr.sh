@@ -177,6 +177,8 @@ if [ -n "$REFEREE" ]; then
     debugfs -R 'ea_list xbig' "$REFEREE" 2>&1 | tail -2
     debugfs -R 'ea_list xsmall' "$REFEREE" 2>&1 | tail -2
     debugfs -R 'ea_list xea' "$REFEREE" 2>&1 | tail -2
+    debugfs -R 'ea_list xs1' "$REFEREE" 2>&1 | tail -2
+    debugfs -R 'ea_list xs2' "$REFEREE" 2>&1 | tail -2
     debugfs -R "ea_get -f $DIR/back.bin xbig user.big" "$REFEREE" >/dev/null 2>&1
     debugfs -R "ea_get -f $DIR/ea_back.bin xea user.ea" "$REFEREE" >/dev/null 2>&1
     python3 - "$DIR/back.bin" "$DIR/ea_back.bin" <<'PY'

@@ -85,6 +85,14 @@ fn vfs_kind(data: &InodeData) -> NodeKind {
 /// number is `docs/notes/` §3.37.
 pub(crate) const DIRTY_WATERMARK: usize = 256;
 
+/// How many hidden attribute inodes one mount remembers for sharing.
+///
+/// Linux keeps the same index in memory (`s_ea_inode_cache`) and hands a
+/// second attribute the inode whose bytes it already holds; the format has no
+/// on-disk place for that index, and a user can steer how many values exist,
+/// so this list is bounded rather than grown to fit (`docs/notes/` §3.75).
+const MAX_CACHED_EA_INODES: usize = 64;
+
 /// The superblock magic a test writes; a reader takes it from the crate.
 #[cfg(test)]
 const MAGIC: u16 = mpos_ext4::inode::MAGIC;
@@ -405,6 +413,14 @@ struct Core {
     /// handle that outlived its name is refused instead of answering about its
     /// replacement.
     generations: Mutex<RefCell<BTreeMap<u32, u32>>>,
+    /// The hidden attribute inodes this mount has seen, by value hash.
+    ///
+    /// Sharing is a cache question, not a format one: the format can carry a
+    /// value in one inode named by two entries (`i_ctime`/`i_version` hold the
+    /// count, `docs/notes/` §3.52d) and `e2fsck -fn` accepts it, but nothing
+    /// on disk indexes those inodes by value. This is that index for one
+    /// mount, bounded by `MAX_CACHED_EA_INODES`.
+    ea_inodes: Mutex<RefCell<BTreeMap<u32, u32>>>,
     /// How many live mappings of each number exist, and which of those
     /// numbers have lost their last name while still being mapped.
     ///
@@ -760,6 +776,7 @@ impl Core {
             cache: Mutex::new(RefCell::new(Cache::new())),
             inodes: Mutex::new(RefCell::new(BTreeMap::new())),
             generations: Mutex::new(RefCell::new(BTreeMap::new())),
+            ea_inodes: Mutex::new(RefCell::new(BTreeMap::new())),
             pinned: Mutex::new(RefCell::new(BTreeMap::new())),
             orphaned: Mutex::new(RefCell::new(alloc::collections::BTreeSet::new())),
             ready: Mutex::new(RefCell::new(alloc::collections::BTreeSet::new())),
@@ -2157,6 +2174,66 @@ impl Core {
         Some(bytes)
     }
 
+    /// Remember a hidden inode by the CRC of the value it holds.
+    ///
+    /// The format has no on-disk index of "which inode already holds these
+    /// bytes", so sharing is something a mount can only remember while it
+    /// lives - Linux's `s_ea_inode_cache` is the same shape. The list is
+    /// bounded because a caller chooses how many values exist (`§3.75`).
+    fn cache_ea_inode(&self, hash: u32, ino: u32) {
+        critical_section::with(|cs| {
+            let mut cached = self.ea_inodes.borrow(cs).borrow_mut();
+            if cached.len() < MAX_CACHED_EA_INODES || cached.contains_key(&hash) {
+                cached.insert(hash, ino);
+            }
+        });
+    }
+
+    fn cached_ea_inode(&self, hash: u32) -> Option<u32> {
+        critical_section::with(|cs| self.ea_inodes.borrow(cs).borrow().get(&hash).copied())
+    }
+
+    fn uncache_ea_inode(&self, hash: u32, ino: u32) {
+        critical_section::with(|cs| {
+            let mut cached = self.ea_inodes.borrow(cs).borrow_mut();
+            if cached.get(&hash) == Some(&ino) {
+                cached.remove(&hash);
+            }
+        });
+    }
+
+    /// Does the hidden inode still hold exactly these bytes?
+    ///
+    /// The hash is a 32-bit filter, not the answer: reading through
+    /// `read_ea_inode` re-checks the inode's own size and CRC, and comparing
+    /// the bytes decides the rest. A number reused for something else fails
+    /// this and is forgotten by the caller.
+    fn ea_inode_holds(self: &Arc<Self>, ino: u32, value: &[u8]) -> bool {
+        match self.read_ea_inode(ino, value.len()) {
+            Some((bytes, _)) => bytes == value,
+            None => false,
+        }
+    }
+
+    /// Take one more reference to a hidden inode another entry already names.
+    ///
+    /// A count that cannot be written is a refusal rather than a name with no
+    /// reference: the other owner's release would otherwise free an inode this
+    /// entry still names (`docs/notes/` §3.52d).
+    fn borrow_ea_inode(&self, ino: u32) -> bool {
+        let Some(record) = self.inode_record(ino) else {
+            return false;
+        };
+        let refs = mpos_ext4::xattr::inode_ref(&record);
+        if refs == u64::MAX {
+            return false;
+        }
+        self.edit_inode_record(ino, |rec| {
+            mpos_ext4::xattr::set_inode_ref(rec, refs + 1);
+            true
+        })
+    }
+
     /// Read a hidden attribute inode's value, against the two facts that make
     /// it the value the parent's entry names: the size the entry stores and
     /// the CRC the hidden inode carries in its `i_atime` (`docs/notes/` §3.52c).
@@ -2192,6 +2269,9 @@ impl Core {
         if hash != csum::ea_inode_hash(self.sb.csum_seed, &value) {
             return None;
         }
+        // A verified read is the cheapest way to learn an inode's value hash,
+        // so it is also where the sharing index learns it.
+        self.cache_ea_inode(hash, ino);
         Some((value, hash))
     }
 
@@ -2270,6 +2350,7 @@ impl Core {
             self.free_inode(ino);
             return Err(VfsError::Corrupt);
         }
+        self.cache_ea_inode(hash, ino);
         Ok((ino, hash))
     }
 
@@ -2294,13 +2375,22 @@ impl Core {
             Some(record) => mpos_ext4::xattr::inode_ref(&record),
             None => return,
         };
+        let hash = self.inode_record(ino).map(|record| le32(&record, 8));
         if refs > 1 {
-            self.edit_inode_record(ino, |rec| {
+            let ok = self.edit_inode_record(ino, |rec| {
                 mpos_ext4::xattr::set_inode_ref(rec, refs - 1);
                 true
             });
+            // One owner left: the bytes are still there and another attribute
+            // may share them, so the index keeps the number.
+            if ok && refs - 1 == 1 {
+                self.cache_ea_inode(hash.unwrap_or(0), ino);
+            }
         } else if refs == 1 {
             self.free_inode(ino);
+            // The value is gone with its last reference; a hash still naming
+            // this number would be a stale hit for the next set.
+            self.uncache_ea_inode(hash.unwrap_or(0), ino);
         }
     }
 
@@ -2489,6 +2579,12 @@ impl Core {
         let seed = self.sb.csum_seed;
         let mut final_attrs = mpos_ext4::xattr::Attributes::default();
         let mut created: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        // A number this call already names must not be borrowed: the entry
+        // that keeps or reuses it is its owner, and lending it again would
+        // make two entries of one file the two references of one inode.
+        let mut named: alloc::vec::Vec<u32> =
+            attrs.entries.iter().filter_map(|a| a.inode).collect();
+        let mut borrowed: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
         for (i, a) in attrs.entries.iter().enumerate() {
             if external[i] {
                 // An entry the caller did not touch arrives with no bytes and
@@ -2514,18 +2610,39 @@ impl Core {
                     .filter(|&ea| ea != 0 && len == a.value_len && hash == a.inode_hash);
                 let (ea, hash) = match reuse {
                     Some(ea) => (ea, hash),
-                    None => match self.create_ea_inode(&a.value) {
-                        Ok((ea, hash)) => {
-                            created.push(ea);
-                            (ea, hash)
-                        }
-                        Err(_) => {
-                            for ea in created.drain(..) {
-                                self.release_ea_inode(ea);
+                    None => {
+                        // Same policy as Linux: a value another inode already
+                        // holds is shared, not copied. The candidate must still
+                        // hold these exact bytes and be able to take one more
+                        // reference; a stale or unreferenceable hit falls
+                        // through to a fresh inode (`docs/notes/` §3.75).
+                        let candidate = self.cached_ea_inode(hash).filter(|&ea| {
+                            ea != 0 && !named.contains(&ea) && self.ea_inode_holds(ea, &a.value)
+                        });
+                        match candidate.filter(|&ea| self.borrow_ea_inode(ea)) {
+                            Some(ea) => {
+                                borrowed.push(ea);
+                                named.push(ea);
+                                (ea, hash)
                             }
-                            return Err(Error::NoSpace);
+                            None => match self.create_ea_inode(&a.value) {
+                                Ok((ea, hash)) => {
+                                    created.push(ea);
+                                    named.push(ea);
+                                    (ea, hash)
+                                }
+                                Err(_) => {
+                                    for ea in created.drain(..) {
+                                        self.release_ea_inode(ea);
+                                    }
+                                    for ea in borrowed.drain(..) {
+                                        self.release_ea_inode(ea);
+                                    }
+                                    return Err(Error::NoSpace);
+                                }
+                            },
                         }
-                    },
+                    }
                 };
                 final_attrs.entries.push(mpos_ext4::xattr::Attr {
                     name: a.name.clone(),
@@ -2592,12 +2709,18 @@ impl Core {
                 for ea in created.drain(..) {
                     self.release_ea_inode(ea);
                 }
+                for ea in borrowed.drain(..) {
+                    self.release_ea_inode(ea);
+                }
                 return Err(Error::NoSpace);
             }
         } else {
             let mut block = alloc::vec![0u8; block_size];
             if !final_attrs.store_into_block(&mut block) {
                 for ea in created.drain(..) {
+                    self.release_ea_inode(ea);
+                }
+                for ea in borrowed.drain(..) {
                     self.release_ea_inode(ea);
                 }
                 return Err(Error::NoSpace);
@@ -2609,6 +2732,9 @@ impl Core {
                     Ok(no) => (no, true),
                     Err(_) => {
                         for ea in created.drain(..) {
+                            self.release_ea_inode(ea);
+                        }
+                        for ea in borrowed.drain(..) {
                             self.release_ea_inode(ea);
                         }
                         return Err(Error::NoSpace);
@@ -2657,6 +2783,9 @@ impl Core {
                 for ea in created.drain(..) {
                     self.release_ea_inode(ea);
                 }
+                for ea in borrowed.drain(..) {
+                    self.release_ea_inode(ea);
+                }
                 return Err(Error::NoSpace);
             }
         }
@@ -2674,6 +2803,11 @@ impl Core {
             final_attrs.entries.iter().filter_map(|a| a.inode).collect();
         for ea in old_inodes {
             if !kept.contains(&ea) {
+                self.release_ea_inode(ea);
+            } else if borrowed.contains(&ea) {
+                // This inode was borrowed for another entry and also loses the
+                // old name this set replaced: dropping the old reference now
+                // leaves exactly the one the new entry owns.
                 self.release_ea_inode(ea);
             }
         }
@@ -5700,6 +5834,101 @@ mod tests {
             link.read_at(0, &mut [0u8; 4]).err(),
             Some(VfsError::Invalid)
         );
+    }
+
+    /// The hidden inode one record's first attribute names.
+    fn hidden_inode_of(fs: &Ext4Fs, ino: u32) -> u32 {
+        let record = fs.core.inode_record(ino).expect("the inode's record");
+        mpos_ext4::xattr::Attributes::from_record(&record)
+            .entries
+            .into_iter()
+            .find_map(|a| a.inode)
+            .expect("an inode-backed attribute")
+    }
+
+    #[test]
+    fn an_identical_value_is_shared_by_one_hidden_inode() {
+        use crate::vfs::xattr::XattrOps;
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 96, mpos_ext4::superblock::INCOMPAT_EA_INODE);
+        let fs = mounted(dev.clone());
+        let root = fs.root();
+        root.create("a", NodeKind::File, None).expect("create a");
+        root.create("b", NodeKind::File, None).expect("create b");
+        let a = root.lookup("a").expect("a");
+        let b = root.lookup("b").expect("b");
+        let a_ino = u32::try_from(a.metadata().ino).expect("a's inode number");
+        let b_ino = u32::try_from(b.metadata().ino).expect("b's inode number");
+        let big = alloc::vec![0x5au8; 2000];
+        a.xattr_store()
+            .expect("a has a store")
+            .set("user.big", &big, 0)
+            .expect("a's value");
+        let ea = hidden_inode_of(&fs, a_ino);
+        b.xattr_store()
+            .expect("b has a store")
+            .set("user.big", &big, 0)
+            .expect("b's value");
+        assert_eq!(
+            hidden_inode_of(&fs, b_ino),
+            ea,
+            "an identical value shares the hidden inode it already lives in"
+        );
+        let record = fs.core.inode_record(ea).expect("the hidden inode");
+        assert_eq!(
+            mpos_ext4::xattr::inode_ref(&record),
+            2,
+            "the shared inode carries a reference from each entry"
+        );
+        assert_eq!(
+            b.xattr_store()
+                .unwrap()
+                .get("user.big", None)
+                .expect("b reads it"),
+            2000
+        );
+        // Both parents are charged the hidden inode's data sectors, as e2fsck
+        // counts a shared inode per referring parent (§3.52d).
+        assert_eq!(
+            InodeData::parse(&fs.core.inode_record(a_ino).unwrap()).blocks,
+            InodeData::parse(&fs.core.inode_record(b_ino).unwrap()).blocks,
+        );
+        // One reference goes with a's entry; b's value stays whole.
+        a.xattr_store()
+            .unwrap()
+            .remove("user.big")
+            .expect("remove a's");
+        let record = fs.core.inode_record(ea).expect("still alive");
+        assert_eq!(
+            mpos_ext4::xattr::inode_ref(&record),
+            1,
+            "one reference went with a's entry"
+        );
+        let mut buf = alloc::vec![0u8; 2000];
+        assert_eq!(
+            b.xattr_store()
+                .unwrap()
+                .get("user.big", Some(&mut buf))
+                .expect("b still reads"),
+            2000
+        );
+        assert_eq!(buf, big);
+        // The last reference frees it.
+        b.xattr_store()
+            .unwrap()
+            .remove("user.big")
+            .expect("remove b's");
+        let record = fs
+            .core
+            .inode_record(ea)
+            .expect("the slot still has a record");
+        let freed = InodeData::parse(&record);
+        assert_eq!(
+            (freed.size, freed.links, freed.blocks),
+            (0, 0, 0),
+            "the last reference freed it"
+        );
+        fs.flush_all();
     }
 
     #[test]
@@ -9333,7 +9562,7 @@ mod tests {
         // The host harness can register a test twice, so a referee image left
         // from the first registration must not make the second an `EEXIST`
         // reading instead of a journal-writer one.
-        for name in ["xbig", "xsmall", "xea", "xdel"] {
+        for name in ["xbig", "xsmall", "xea", "xdel", "xs1", "xs2"] {
             let _ = fs.root().unlink(name);
         }
         fs.flush_all();
@@ -9357,6 +9586,33 @@ mod tests {
         let ea_data =
             InodeData::parse(&fs.core.inode_record(ea_file.number() as u32).expect("rec"));
         assert_eq!(ea_data.file_acl, 0, "the hidden-inode form names no block");
+        // Two files with one identical value share one hidden inode: the
+        // reference side sees a single inode whose count words say two, and
+        // `e2fsck -fn` accepts it (§3.52d measured that shape; §3.75 writes it).
+        let shared_value = alloc::vec![0x33u8; 2500];
+        let mut shared_inums = Vec::new();
+        for name in ["xs1", "xs2"] {
+            let file = fs
+                .root()
+                .create(name, NodeKind::File, None)
+                .expect("create");
+            let store = file.xattr_store().expect("a store");
+            assert_eq!(store.set("user.same", &shared_value, 0), Ok(()));
+            shared_inums.push(hidden_inode_of(&fs, file.number() as u32));
+        }
+        assert_eq!(
+            shared_inums[0], shared_inums[1],
+            "an identical value shares the hidden inode it already lives in"
+        );
+        let shared = fs
+            .core
+            .inode_record(shared_inums[0])
+            .expect("the shared inode");
+        assert_eq!(
+            mpos_ext4::xattr::inode_ref(&shared),
+            2,
+            "each entry carries one reference to the shared inode"
+        );
         // The same image also carries one attribute that fits the inode's extra
         // area, so the reference tools check both stores in one pass.
         let small = fs
