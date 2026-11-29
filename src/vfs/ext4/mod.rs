@@ -4008,38 +4008,46 @@ impl Inode for Ext4Ino {
         if data.links == 0 {
             return Err(VfsError::Unclean);
         }
-        self.fs.dir_remove(&mut dir, self.ino, name)?;
-        self.fs.write_inode(self.ino, &dir);
+        // One operation (§3.83): the name's removal and the count it promised
+        // are one journal transaction, so no crash can take the name while
+        // leaving the count one too high.
+        self.fs.begin_operation();
+        let edited = (|| -> VfsResult<()> {
+            self.fs.dir_remove(&mut dir, self.ino, name)?;
+            self.fs.write_inode(self.ino, &dir);
 
-        data.links -= 1;
-        if data.links == 0 {
-            // The slot says "no names left" before the blocks go, and that
-            // write is what makes a descriptor that outlives the name able to
-            // say so: `name_is_gone()` reads this header, and a header still
-            // carrying `links = 1` is why `/proc/self/fd/<n>` used to print a
-            // bare path after the file was unlinked (§6.71). The file's block
-            // pointers are left in place, so an open description keeps reading
-            // its bytes until the number is recycled - which is the next
-            // section's subject (`alloc_inode` bumps the generation, and a
-            // handle from before then answers `ESTALE`).
-            self.fs.write_inode(child, &data);
-            // A number a live mapping still reads through may not be handed
-            // to the next `create`: the mapping is filled a page at a time, so
-            // it will ask this file for pages long after this returns, and a
-            // recycled number answers `ESTALE` from the incarnation check -
-            // `SIGSEGV` on a page Linux serves (see `Core::pinned`). The
-            // blocks stay where they are for the same reason, and the number
-            // leaves the bitmap when the last mapping goes and the allocator
-            // drains the list.
-            if self.fs.is_pinned(child) {
-                self.fs.mark_orphaned(child);
+            data.links -= 1;
+            if data.links == 0 {
+                // The slot says "no names left" before the blocks go, and that
+                // write is what makes a descriptor that outlives the name able to
+                // say so: `name_is_gone()` reads this header, and a header still
+                // carrying `links = 1` is why `/proc/self/fd/<n>` used to print a
+                // bare path after the file was unlinked (§6.71). The file's block
+                // pointers are left in place, so an open description keeps reading
+                // its bytes until the number is recycled - which is the next
+                // section's subject (`alloc_inode` bumps the generation, and a
+                // handle from before then answers `ESTALE`).
+                self.fs.write_inode(child, &data);
+                // A number a live mapping still reads through may not be handed
+                // to the next `create`: the mapping is filled a page at a time, so
+                // it will ask this file for pages long after this returns, and a
+                // recycled number answers `ESTALE` from the incarnation check -
+                // `SIGSEGV` on a page Linux serves (see `Core::pinned`). The
+                // blocks stay where they are for the same reason, and the number
+                // leaves the bitmap when the last mapping goes and the allocator
+                // drains the list.
+                if self.fs.is_pinned(child) {
+                    self.fs.mark_orphaned(child);
+                } else {
+                    self.fs.free_inode(child);
+                }
             } else {
-                self.fs.free_inode(child);
+                self.fs.write_inode(child, &data);
             }
-        } else {
-            self.fs.write_inode(child, &data);
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.fs.end_operation();
+        edited
     }
 
     /// Remove the empty directory `name`.
@@ -4326,10 +4334,18 @@ impl Inode for Ext4Ino {
             InodeKind::Dir => FT_DIR,
             InodeKind::Symlink => FT_SYMLINK,
         };
-        self.fs.dir_add(&mut dir, self.ino, name, child, ftype)?;
-        self.fs.write_inode(self.ino, &dir);
-        data.links += 1;
-        self.fs.write_inode(child, &data);
+        // One operation (§3.83): the name and the count it promises are one
+        // journal transaction, so a crash leaves "name and count" or neither.
+        self.fs.begin_operation();
+        let edited = (|| -> VfsResult<()> {
+            self.fs.dir_add(&mut dir, self.ino, name, child, ftype)?;
+            self.fs.write_inode(self.ino, &dir);
+            data.links += 1;
+            self.fs.write_inode(child, &data);
+            Ok(())
+        })();
+        self.fs.end_operation();
+        edited?;
         // A number that lost its last name while somebody held it is waiting
         // for its holder to go, so that its blocks can be freed. This call has
         // just given it a name back, so it must stop waiting: otherwise the
@@ -7878,6 +7894,224 @@ mod tests {
                  a rename is one transaction, so exactly one name must survive"
             );
         }
+    }
+
+    /// A journal big enough for a last-name unlink: the eight-block log's five
+    /// payload blocks cannot hold the inode, its bitmaps, the group descriptor
+    /// and the superblock that freeing one touches, so the sweep uses a
+    /// twenty-block log (blocks 100..=119 are free in this fixture).
+    fn roomy_journaled_volume() -> Arc<MemDev> {
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 20];
+        log[0] = journal_header(mpos_ext4::journal::SUPERBLOCK_V2, 1);
+        log[0][16..20].copy_from_slice(&20u32.to_be_bytes());
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes());
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes());
+        install_journal(&dev, &log);
+        dev
+    }
+
+    /// The inode record's link count, read the way a checker reads it.
+    fn inode_links(fs: &Ext4Fs, ino: u32) -> u16 {
+        InodeData::parse(&fs.core.inode_record(ino).expect("a record")).links
+    }
+
+    /// §3.83: a hard link adds a name and increments the count - two places
+    /// that must arrive together, or the volume is either missing a name or
+    /// carrying a count e2fsck calls too high.
+    #[test]
+    fn a_hard_link_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        let a = fs
+            .root()
+            .create("a", NodeKind::File, None)
+            .expect("create a");
+        fs.flush_all();
+        let before = journal_super(&dev);
+        fs.root().link("b", &a).expect("link b");
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0, "the operation is checkpointed");
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "a link is one transaction (before {before:?}, after {after:?})"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone());
+        let a = fs.root().lookup("a").expect("a");
+        let b = fs.root().lookup("b").expect("b");
+        assert_eq!(a.metadata().ino, b.metadata().ino, "one inode, two names");
+        assert_eq!(inode_links(&fs, a.metadata().ino as u32), 2);
+    }
+
+    #[test]
+    fn a_crash_in_a_link_never_leaves_a_count_behind() {
+        use core::sync::atomic::Ordering;
+
+        fn baseline() -> Arc<MemDev> {
+            let dev = roomy_journaled_volume();
+            let fs = mounted(dev.clone());
+            fs.root()
+                .create("a", NodeKind::File, None)
+                .expect("create a");
+            fs.flush_all();
+            drop(fs);
+            dev
+        }
+
+        let image = baseline();
+        let crashing = Arc::new(CrashingDev {
+            inner: image.clone(),
+            writes: AtomicUsize::new(0),
+            crash_after: usize::MAX,
+        });
+        let fs = mounted(crashing.clone());
+        let a = fs.root().lookup("a").expect("a");
+        fs.root().link("b", &a).expect("link b");
+        let count = crashing.writes.load(Ordering::SeqCst);
+        drop(fs);
+
+        for crash_after in 0..=count {
+            let image = baseline();
+            let crashing = Arc::new(CrashingDev {
+                inner: image.clone(),
+                writes: AtomicUsize::new(0),
+                crash_after,
+            });
+            let fs = mounted(crashing.clone());
+            let a = fs.root().lookup("a").expect("a");
+            fs.root().link("b", &a).expect("link b");
+            drop(fs);
+            let fs = mounted(image.clone());
+            let a = fs.root().lookup("a").expect("the old name is durable");
+            let ino = a.metadata().ino as u32;
+            let has_new = fs.root().lookup("b").is_ok();
+            let links = inode_links(&fs, ino);
+            assert_eq!(
+                has_new,
+                links == 2,
+                "crash after {crash_after} of {count} writes: name={has_new} links={links}"
+            );
+        }
+    }
+
+    /// §3.83: removing one of two names must take the count down in the same
+    /// transaction; a crash must never leave the surviving name with the count
+    /// the removed name held.
+    #[test]
+    fn an_unlink_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        let a = fs
+            .root()
+            .create("a", NodeKind::File, None)
+            .expect("create a");
+        fs.root().link("b", &a).expect("link b");
+        fs.flush_all();
+        let before = journal_super(&dev);
+        fs.root().unlink("a").expect("unlink a");
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "an unlink is one transaction (before {before:?}, after {after:?})"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone());
+        assert_eq!(
+            fs.root().lookup("a").err(),
+            Some(VfsError::NoEntry),
+            "the name went"
+        );
+        let b = fs.root().lookup("b").expect("b");
+        assert_eq!(inode_links(&fs, b.metadata().ino as u32), 1);
+    }
+
+    #[test]
+    fn a_crash_in_an_unlink_never_leaves_a_count_behind() {
+        use core::sync::atomic::Ordering;
+
+        fn baseline() -> Arc<MemDev> {
+            let dev = roomy_journaled_volume();
+            let fs = mounted(dev.clone());
+            let a = fs
+                .root()
+                .create("a", NodeKind::File, None)
+                .expect("create a");
+            fs.root().link("b", &a).expect("link b");
+            fs.flush_all();
+            drop(fs);
+            dev
+        }
+
+        let image = baseline();
+        let crashing = Arc::new(CrashingDev {
+            inner: image.clone(),
+            writes: AtomicUsize::new(0),
+            crash_after: usize::MAX,
+        });
+        let fs = mounted(crashing.clone());
+        fs.root().unlink("a").expect("unlink a");
+        let count = crashing.writes.load(Ordering::SeqCst);
+        drop(fs);
+
+        for crash_after in 0..=count {
+            let image = baseline();
+            let crashing = Arc::new(CrashingDev {
+                inner: image.clone(),
+                writes: AtomicUsize::new(0),
+                crash_after,
+            });
+            let fs = mounted(crashing.clone());
+            fs.root().unlink("a").expect("unlink a");
+            drop(fs);
+            let fs = mounted(image.clone());
+            let b = fs.root().lookup("b").expect("b survives");
+            let links = inode_links(&fs, b.metadata().ino as u32);
+            let still_named = fs.root().lookup("a").is_ok();
+            assert!(
+                still_named == (links == 2),
+                "crash after {crash_after} of {count} writes: a={still_named} links={links}"
+            );
+        }
+    }
+
+    /// The last name's unlink frees the inode - the inode bitmap, the block
+    /// bitmap, the group descriptor and the superblock all move, and they must
+    /// move in the same transaction as the name (§3.83).
+    #[test]
+    fn a_last_name_unlink_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        let f = fs
+            .root()
+            .create("c", NodeKind::File, None)
+            .expect("create c");
+        f.write_at(0, b"DATA").expect("write");
+        fs.flush_all();
+        let ino = f.metadata().ino as u32;
+        let before = journal_super(&dev);
+        fs.root().unlink("c").expect("unlink c");
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "one transaction for the name, the bitmap and the group (before {before:?}, after {after:?})"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone());
+        assert_eq!(
+            fs.root().lookup("c").err(),
+            Some(VfsError::NoEntry),
+            "the name went"
+        );
+        let record = fs.core.inode_record(ino).expect("the record");
+        let data = InodeData::parse(&record);
+        assert_eq!(data.links, 0);
+        assert!(data.blocks == 0 || data.size == 0);
     }
 
     /// §3.73: a file written many times can leave its tree with a second

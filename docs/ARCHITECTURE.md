@@ -817,3 +817,14 @@ defects on the way: the dirent rewrite wrote the inode number over the name's
 first bytes, and the group's used-directory count never moved (descriptor offset
 16, covered by its own checksum); both are part of the same item. Only
 `rename_dir_into` is wrapped so far.
+
+**A hard link and an unlink are each one journal transaction, measured
+(§3.83).** Both are two-place edits - a directory block and the inode's
+`i_links_count` (and, for the last name, the bitmaps/descriptor/superblock
+through `free_inode`) - and both now open/close a `Core` operation so their
+edits are claimed together and committed as one transaction. Without the
+operation the calls return before any transaction exists (the log stays at its
+old sequence) and a later write-back pass commits whatever slots the scan
+finds; a last-name unlink needs seven payload blocks, which is why the pin's
+fixture log is twenty blocks. `create`, `rmdir` and `create_tmpfile` are not
+operations yet.
