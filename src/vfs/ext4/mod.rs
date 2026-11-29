@@ -833,6 +833,9 @@ impl Core {
         if data.flags & INODE_EXTENTS_FL == 0 {
             return Err("the journal inode is not extent-mapped");
         }
+        if !self.extent_tree_ok(8, &data) {
+            return Err("the journal's extent tree does not match its checksums");
+        }
         let block_size = self.block_size();
         let size = usize::try_from(data.size).map_err(|_| "the journal is too large")?;
         if size % block_size != 0 {
@@ -2875,7 +2878,13 @@ impl Ext4Ino {
         // On a `metadata_csum` volume a record whose checksum disagrees is
         // damage the reference checker refuses too (§3.64); `EUCLEAN` is the
         // answer §3.33 measured for an inode `ext4_iget` refuses.
-        self.fs.read_inode_checked(self.ino)
+        let data = self.fs.read_inode_checked(self.ino)?;
+        // The inode's residue covers its own record; the blocks its index
+        // entries name have a trailer of their own (§3.66).
+        if !self.fs.extent_tree_ok(self.ino, &data) {
+            return Err(VfsError::Unclean);
+        }
+        Ok(data)
     }
 
     /// The same read, for the doors whose signature has no error to carry: the
@@ -7712,6 +7721,101 @@ mod tests {
             Err(VfsError::Unclean) => {}
             Err(other) => panic!("a directory checksum that disagrees is EUCLEAN, got {other:?}"),
             Ok(_) => panic!("a page whose checksum disagrees must not be walked"),
+        }
+    }
+
+    /// The measured shape of an extent tree that leaves the inode record: a
+    /// root index node in inode 11 naming block 100, whose leaf maps hello's
+    /// two blocks. `corrupt` flips one bit of the leaf's stored tail word.
+    fn extent_tree_volume(corrupt: bool) -> Arc<MemDev> {
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        critical_section::with(|cs| {
+            let mut guard = dev.bytes.borrow(cs).borrow_mut();
+            let disk = &mut *guard;
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
+            let seed = csum::csum_seed(None, &uuid);
+            let at = ext4_inode_at(11);
+            let gen_ = le32(disk, at + 100);
+            // The leaf: one two-block extent, and its tail word.
+            let b = 100 * 1024;
+            put16(disk, b, EXTENT_MAGIC);
+            put16(disk, b + 2, 1);
+            put16(disk, b + 4, 4);
+            put16(disk, b + 6, 0);
+            put32(disk, b + 8, 0);
+            put32(disk, b + 12, 0);
+            put16(disk, b + 16, 2);
+            put16(disk, b + 18, 0);
+            put32(disk, b + 20, EXT4_HELLO_BLOCK);
+            let c = csum::ext_csum(seed, 11, gen_, &disk[b..b + 1020]);
+            put32(disk, b + 1020, if corrupt { c ^ 1 } else { c });
+            // The root: header depth 1 with one index entry.
+            put16(disk, at + 40, EXTENT_MAGIC);
+            put16(disk, at + 42, 1);
+            put16(disk, at + 44, 4);
+            put16(disk, at + 46, 1);
+            put32(disk, at + 48, 0);
+            put32(disk, at + 52, 0);
+            put32(disk, at + 56, 100);
+            put16(disk, at + 60, 0);
+        });
+        stamp_inode_checksums(&dev);
+        dev
+    }
+
+    /// The measured referee (`build/xprobe-ex/badext.img`): an extent block
+    /// whose tail word is one bit off makes `e2fsck -fn` answer
+    /// `Inode 13 extent 块通过了检查，但其校验和与 extent 不符` (§3.66). The
+    /// reader refuses it the same way, `EUCLEAN`, rather than treating the
+    /// damaged node as a hole.
+    #[test]
+    fn an_extent_block_whose_checksum_disagrees_is_refused() {
+        let sound = mounted(extent_tree_volume(false));
+        let mut buf = [0u8; 16];
+        let hello = sound.root().lookup("hello").expect("the seeded file");
+        let n = hello.read_at(0, &mut buf).expect("a sound tree reads");
+        assert!(
+            n > 0 && buf[..n].starts_with(b"hello world"),
+            "a sound tree reads: {n}"
+        );
+        drop(sound);
+
+        let bad = mounted(extent_tree_volume(true));
+        let hello = bad.root().lookup("hello").expect("the name is in the root");
+        match hello.read_at(0, &mut buf) {
+            Err(VfsError::Unclean) => {}
+            Err(other) => panic!("an extent block that disagrees is EUCLEAN, got {other:?}"),
+            Ok(_) => panic!("a tree whose block checksum disagrees must not be walked"),
+        }
+    }
+
+    /// The real-image referee for the extent block's tail word: the clean
+    /// image reads `big`, and the copy whose external leaf block is one bit
+    /// off is refused with `EUCLEAN`. Both paths are printed by
+    /// `probe-ext4-inode-csum.sh` (`MPOS_EXT4_EXT_OK_IMG`, `..._BAD_IMG`).
+    #[test]
+    fn an_extent_block_whose_checksum_disagrees_is_refused_on_a_real_image() {
+        let (Ok(ok_path), Ok(bad_path)) = (
+            std::env::var("MPOS_EXT4_EXT_OK_IMG"),
+            std::env::var("MPOS_EXT4_EXT_BAD_IMG"),
+        ) else {
+            return;
+        };
+        let good = probe_mount(&ok_path);
+        let mut buf = [0u8; 32];
+        let big = good.root().lookup("big").expect("the clean image names it");
+        let n = big.read_at(0, &mut buf).expect("the clean tree reads");
+        assert!(n > 0);
+        drop(good);
+
+        let bad = probe_mount(&bad_path);
+        let big = bad.root().lookup("big").expect("the name is in the root");
+        match big.read_at(0, &mut buf) {
+            Err(VfsError::Unclean) => {}
+            Err(other) => panic!("an extent block that disagrees is EUCLEAN, got {other:?}"),
+            Ok(_) => panic!("a tree whose block checksum disagrees must not be walked"),
         }
     }
 

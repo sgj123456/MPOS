@@ -384,9 +384,11 @@ half is verified too, measured (§3.65): `Core::dir_page` folds each leaf page
 with the directory's number and generation before a walker sees its entries, so
 the three directory readers take `dir_ino`; a page that disagrees is `EUCLEAN`
 (the reference checker's `目录 inode 2，块 #0：目录通过了检查，但校验和错误。`).
-Extent blocks and bitmaps are still unverified, and xattr blocks have been
-since §3.52b. A 128-byte inode carries only the low half, and its high-half
-field is never read.
+Extent-tree blocks are verified too, measured (§3.66): every block an index
+entry names is folded with the owning inode's number and generation, and a
+volume whose tree disagrees is `EUCLEAN` before any door walks it (bitmaps are
+still unverified), and xattr blocks have been since §3.52b. A 128-byte inode
+carries only the low half, and its high-half field is never read.
 
 **Inline bodies are read from the inode record, measured (§3.59).** A volume
 carrying `inline_data` now mounts, read-only. A small regular file keeps its
