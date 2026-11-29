@@ -4515,6 +4515,20 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 403** (2026-11-29). **A dirty journal on a 4 KiB-block volume is replayed at mount.** Item
+401 crossed the block size with a clean journal; the last journal-at-4-K row was "a dirty replay is
+not exercised". The probe's `=== L` section now crafts one (`docs/notes/` §3.78): a 128 MiB
+`-b 4096 -I 256 -O ^metadata_csum` image with a sixteen-byte file, a descriptor/data/commit
+transaction at log blocks 1/2/3 of a journal whose superblock sits at physical block 23, `s_start = 1`
+and `RECOVER` set. e2fsprogs replays it (`正在恢复日志`, rc 0); the driver's mount replays it too -
+the file reads `REPLAYED-AT-4K!`, the journal checkpoints to `s_start 0 / s_sequence 3`, the volume is
+writable, and `e2fsck -fn` on the mounted image is clean. Two craft lessons: `debugfs write` leaves an
+image one byte short (a 4 KiB volume then reads 32767 blocks), and a fifteen-byte payload written
+into a sixteen-byte slice silently shortens the image. Pin
+`MPOS_EXT4_JOURNAL4K_IMG` (env test). Gate `build/gate-xattr42.log` exit 0: stage 1 1519/0
+(49.74 s), x86_64 pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: 64-bit/checksummed
+journals, bigalloc writes, operation boundaries/atomic rename, deep htree growth, crypto family.
 **item 402** (2026-11-29). **The other block sizes, and the features whose numbers move with
 them.** Item 401 pinned one 4 KiB volume and named the combinations it left: 2 KiB parsed but not
 exercised, and 4 KiB never crossed with `inline_data` or `bigalloc`. Measured with e2fsprogs alone

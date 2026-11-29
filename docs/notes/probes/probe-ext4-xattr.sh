@@ -739,3 +739,78 @@ echo "  pins: MPOS_EXT4_B2K_IMG=$B2"
 echo "        MPOS_EXT4_B4K_INLINE_IMG=$BI"
 echo "        MPOS_EXT4_B4K_BIGALLOC_IMG=$BB"
 echo "  writer referee: MPOS_EXT4_XATTR_OUT=$B2 or $BI (both have a file f to write on)"
+
+echo
+echo '=== L: a dirty journal on a 4 KiB-block volume is replayed at mount'
+LJ=$DIR/j4k.img
+rm -f "$LJ"
+truncate -s 134217728 "$LJ"
+mke2fs -q -F -t ext4 -b 4096 -I 256 -O ^metadata_csum "$LJ" 2>/dev/null
+printf 'OLD-CONTENT-4K!\n' >"$DIR/l4k.txt"
+debugfs -w -R "write $DIR/l4k.txt f" "$LJ" >/dev/null 2>&1
+truncate -s 134217728 "$LJ"
+python3 - "$LJ" "$DIR/j4k-dirty.img" <<'PY'
+import struct, sys
+src, out = sys.argv[1], sys.argv[2]
+D = bytearray(open(src, 'rb').read())
+SB = 1024
+bs = 1024 << struct.unpack_from('<I', D, SB + 24)[0]
+gd = (SB // bs + 1) * bs
+isz = struct.unpack_from('<H', D, SB + 88)[0]
+itab = struct.unpack_from('<I', D, gd + 8)[0]
+
+def extents(ino):
+    o = itab * bs + (ino - 1) * isz
+    r = D[o:o + isz]
+    assert struct.unpack_from('<H', r, 40)[0] == 0xf30a, f'inode {ino} is not extent mapped'
+    depth = r[46]
+    n, = struct.unpack_from('<H', r, 42)
+    out = []
+    at = 40 + 12
+    for _ in range(n):
+        lblk, ln, hi, lo = struct.unpack_from('<IHHI', r, at)
+        out.append((lblk, ln, (hi << 16) | lo))
+        at += 12
+    return depth, out
+
+def phys(ino, logical):
+    depth, ex = extents(ino)
+    assert depth == 0, f'inode {ino} has depth {depth}'
+    for lblk, ln, p in ex:
+        if lblk <= logical < lblk + ln:
+            return p + (logical - lblk)
+    raise SystemExit(f'logical {logical} not mapped')
+
+jfirst = phys(8, 0)
+fblock = phys(13, 0)
+uuid = bytes(D[SB + 104:SB + 120])
+J = jfirst * bs
+seq, = struct.unpack_from('>I', D, J + 24)
+desc = bytearray(bs)
+desc[0:12] = struct.pack('>III', 0xc03b3998, 1, seq)
+desc[12:20] = struct.pack('>IHH', fblock, 0, 0x8)
+desc[20:36] = uuid
+data = bytearray(bs)
+data[0:16] = b'REPLAYED-AT-4K!\n'
+commit = bytearray(bs)
+commit[0:12] = struct.pack('>III', 0xc03b3998, 2, seq)
+D[J + 1 * bs:J + 2 * bs] = desc
+D[J + 2 * bs:J + 3 * bs] = data
+D[J + 3 * bs:J + 4 * bs] = commit
+struct.pack_into('>I', D, J + 28, 1)
+inc, = struct.unpack_from('<I', D, SB + 96)
+struct.pack_into('<I', D, SB + 96, inc | 4)
+open(out, 'wb').write(D)
+print(f'  crafted one transaction: journal at FS block {jfirst}, '
+      f'descriptor/data/commit at log blocks 1/2/3, target FS block {fblock}')
+print(f'  s_start = 1, s_sequence = {seq}, RECOVER set')
+PY
+truncate -s 134217728 "$DIR/j4k-dirty.img"
+cp "$DIR/j4k-dirty.img" "$DIR/j4k-referee.img"
+e2fsck -fy "$DIR/j4k-referee.img" >"$DIR/L-fy.log" 2>&1
+LRC=$?
+grep -E '正在恢复日志' "$DIR/L-fy.log" | sed 's/^/  /'
+echo "  e2fsck -fy on a copy: rc=$LRC"
+debugfs -R "cat f" "$DIR/j4k-referee.img" 2>/dev/null | head -1 | sed 's/^/  replayed content: /'
+echo "  pin: MPOS_EXT4_JOURNAL4K_IMG=$DIR/j4k-dirty.img"
+echo "  mount referee: mount that pin, then e2fsck -fn on the same file must be clean"

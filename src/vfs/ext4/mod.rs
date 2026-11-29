@@ -9859,6 +9859,50 @@ mod tests {
         assert!(!fs.read_only(), "a replayed volume remounts read-write");
     }
 
+    /// The same committed-transaction replay on a **4 KiB-block** volume:
+    /// the journal's own superblock, its descriptor and its commit all sit at
+    /// four-kilobyte offsets, and the replayed file's data block is a 4 KiB
+    /// block - the geometry item 402's matrix did not cross with a dirty log.
+    /// The probe's `=== L` section makes the image.
+    #[test]
+    fn a_dirty_journal_on_a_four_kilobyte_volume_is_replayed_at_mount() {
+        let Ok(path) = std::env::var("MPOS_EXT4_JOURNAL4K_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the 4 KiB journal image");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let fs = mounted(Arc::new(FileDev { file, sectors }));
+        assert!(!fs.read_only(), "a replayed journal means writes");
+        assert_eq!(
+            fs.core.block_size(),
+            4096,
+            "the block size follows the superblock"
+        );
+        let f = fs.root().lookup("f").expect("f");
+        assert_eq!(
+            read_all(&*f, 16),
+            b"REPLAYED-AT-4K!\n".to_vec(),
+            "the committed write landed before the mount was handed out"
+        );
+        let (journal, _) = fs.core.read_journal().expect("the journal");
+        let be = |at: usize| {
+            u32::from_be_bytes([
+                journal[at],
+                journal[at + 1],
+                journal[at + 2],
+                journal[at + 3],
+            ])
+        };
+        assert_eq!(be(28), 0, "s_start is checkpointed");
+        assert_eq!(be(24), 3, "s_sequence 1 + the measured 2");
+        fs.set_read_only(false);
+        assert!(!fs.read_only(), "a replayed volume remounts read-write");
+    }
+
     #[test]
     fn a_deep_extent_tree_is_read() {
         let Ok(path) = std::env::var("MPOS_EXT4_D2_IMG") else {
