@@ -4515,6 +4515,33 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 410** (2026-11-29). **An ext4 `rmdir` is one journal transaction.**
+Item 409 made `create` one transaction; `rmdir` still took the parent's directory
+block, the parent's link count, the child's record and the child's own directory
+block and bitmaps apart one write-back batch at a time. Measured first with
+`e2fsck -fn` as the checker on hand-built states: the name gone with the child
+still allocated answers `未被连接的目录 inode 12（之前位于 /???）`,
+`... (12) 中的 ".." 为 / (2)，应为 <NULL inode> (0)。`,
+`Inode 12 的引用计数为 2，应为 1。`; the name alive naming a freed inode answers
+`位于 / (2) 的项 "d" 含有已删除或未使用的 inode 12`,
+`含有错误的文件类型（2，应为 0）。`, `Inode 2 的引用计数为 4，应为 3。` and the
+bitmap/free-count differences. With the operation on, `rmdir` advances the
+sequence once and checkpoints (`before (2,0)`, `after (3,0)`); without it the call
+leaves the log at `before (2,0)`. The kind/emptiness validation stays before the
+pair so a refusal leaves the directory untouched. Pins: the sequence advance with
+the parent's count and the child's record checked across a remount, and the
+every-device-write crash sweep whose invariant is "the name is present iff inode
+13 is an allocated record" (and a surviving name still lists exactly `.` and
+`..`). Counterfactual: with the operation removed the sequence assertion fails
+`before (2, 0), after (2, 0)`; the crash sweep passes either way and is recorded as
+a consistency pin. Gate `build/gate-xattr49.log` exit 0: stage 1 1541/0 (50.14 s),
+x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0),
+clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23
+targets (11 corpus, 12 smoke). Named: `create_tmpfile` is not an operation yet;
+the syscall-level file rename is copy+link+unlink rather than one filesystem
+operation; an operation the log cannot hold falls back to the ordinary batch;
+journal wraparound/64-bit/checksummed journals, bigalloc writes, deep htree
+growth and the crypto family remain.
 **item 409** (2026-11-29). **An ext4 `create` is one journal transaction.**
 Item 407 wrapped a rename's four metadata edits and item 408 the two-place
 link/unlink pair; a create still wrote the inode record, its bitmaps, the
