@@ -383,7 +383,8 @@ finish keeps the volume read-only for this mount's lifetime.
 
 **The classic orphan list is released at mount, measured (§3.71).** `s_last_orphan` (superblock byte 232) names the first inode; each inode stores the next orphan in `i_dtime` and zero ends the chain. The mount frees each released-while-open inode (link count zero), refuses a chain that loops, leaves the volume or names a live inode, then clears the head word (recomputing the superblock checksum when `metadata_csum` is on) and barriers after the orphan file has been handled - a cleanup that cannot finish keeps the volume read-only through the same bit (§3.71).
 
-**A `bigalloc` volume mounts read-only, measured (§3.72).**
+**A `bigalloc` volume mounted read-only when it was measured (§3.72); since
+§3.89 it takes writes, in clusters.**
 A committed transaction in a journal on a **4 KiB-block** volume replays the same way: the log's
 superblock, its descriptor and its commit are read at four-kilobyte offsets, the target block is one
 filesystem block, and the mount's checkpoint moves `s_start` to 0 and the sequence by the measured two
@@ -396,7 +397,11 @@ filesystem block, and the mount's checkpoint moves `s_start` to 0 and the sequen
 A legacy `uninit_bg` volume's descriptor fold stops before its checksum field (and covers a 64-byte
 descriptor's tail), and its `bg_itable_unused` promise moves whenever an inode is taken from the
 table's virgin tail - both measured (§3.79).
- The feature changes what a block bitmap bit is: one bit per cluster, descriptor free counts in clusters, superblock totals in blocks, and the superblock at byte 1024 rather than at `s_first_data_block` (a 1 KiB bigalloc volume reports that word as 0). The mount accepts the feature, verifies the bitmap's checksum over `clusters_per_group / 8` bytes and its count in valid clusters, multiplies the descriptor's count by the ratio in `statfs`, and keeps the volume read-only because every allocation path here reserves blocks. File data reads through the extent tree unchanged - extents name blocks - so the volume is readable, not refused.
+ The feature changes what a block bitmap bit is: one bit per cluster, descriptor free counts in clusters, superblock totals in blocks, and the superblock at byte 1024 rather than at `s_first_data_block` (a 1 KiB bigalloc volume reports that word as 0). The mount accepts the feature, verifies the bitmap's checksum over `clusters_per_group / 8` bytes and its count in valid clusters, multiplies the descriptor's count by the ratio in `statfs`, and kept the volume read-only because every allocation path here reserved
+blocks; §3.89 gave the allocator the cluster unit and the volume takes writes
+(1 KiB exercised there, 4 KiB in §3.91). File data reads through the extent tree
+unchanged - extents name blocks - so the volume was readable from the start,
+not refused.
 **A depth-2 extent tree is read through its index blocks, measured (§3.73).**
 A fragmented file's root can name an index block that names the leaves; `extent_lookup`
 follows `eh_depth` until depth 0 (bounded by `EXTENT_MAX_DEPTH`), `extent_tree_ok`
@@ -876,3 +881,10 @@ A `fallocate` run is allocated but unwritten, and the promise a reader holds is
 zeros; the writer keeps it by zeroing the block it initialises and splitting the
 run into what is still unwritten around it, so a write publishes only the bytes
 it covered (`docs/notes/` §3.90, item 415).
+
+A 4 KiB-block `bigalloc` volume takes the same write path: the unit words are
+read from the superblock, the bitmap bit covers 16 blocks of 4 KiB, the extent
+writer reuses blocks inside an allocated cluster and the journal's blocks are
+ordinary 4 KiB blocks, so a 70000-byte write commits transactions and takes two
+clusters, and a journaled volume's log checkpoints between them
+(`docs/notes/` §3.91, item 416).

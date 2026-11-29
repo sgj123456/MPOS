@@ -11044,8 +11044,10 @@ mod tests {
     /// `two-kilo blocks\n`), 4 KiB blocks with `inline_data`
     /// (`MPOS_EXT4_B4K_INLINE_IMG`: read-only, `small` and `tiny` live inline
     /// in their inode records, dir `d`), and 4 KiB blocks with `bigalloc`
-    /// (`MPOS_EXT4_B4K_BIGALLOC_IMG`: read-only, 16 blocks per cluster, so
-    /// `statfs` converts the descriptor's cluster count back to bytes). The
+    /// (`MPOS_EXT4_B4K_BIGALLOC_IMG`: 16 blocks per cluster and writable, so
+    /// `statfs` converts the descriptor's cluster count back to bytes; the
+    /// write path is `a_four_kilobyte_bigalloc_volume_writes_in_clusters`, and
+    /// the journaled variant is `MPOS_EXT4_B4K_BIGALLOC_J_IMG`). The
 
     /// A 2 KiB-block volume (log word 1): the same derivation as the 4 KiB
     /// test, one size down; the probe's `=== K` builds it with file `f`
@@ -11067,14 +11069,26 @@ mod tests {
     }
 
     /// 4 KiB blocks with `bigalloc`: the descriptor counts clusters while
-    /// everything a caller sees is in blocks, so the volume must mount
-    /// read-only and `statfs` must convert the count back. The probe's
-    /// `=== K` section makes the image (`-b 4096 -C 65536 -O bigalloc`).
+    /// everything a caller sees is in blocks, so `statfs` must convert the
+    /// count back - and since §3.89 the volume takes writes in clusters too.
+    /// The probe's `=== K` section makes the image (`-b 4096 -C 65536
+    /// -O bigalloc`): 32768 blocks of 4096 bytes, 32768 clusters per group,
+    /// 32528 free blocks (2033 clusters), file `f` = `two-kilo blocks\n`.
     #[test]
-    fn a_four_kilobyte_bigalloc_volume_mounts_read_only() {
-        let Some(fs) = matrix_image("MPOS_EXT4_B4K_BIGALLOC_IMG") else {
+    fn a_four_kilobyte_bigalloc_volume_writes_in_clusters() {
+        use crate::vfs::xattr::XattrOps;
+        let Some(path) = std::env::var("MPOS_EXT4_B4K_BIGALLOC_IMG").ok() else {
             return;
         };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the bigalloc image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let again_dev = dev.clone();
+        let fs = mounted(dev);
         assert_eq!(
             fs.core.block_size(),
             4096,
@@ -11086,19 +11100,199 @@ mod tests {
             "64 KiB clusters of 4 KiB blocks"
         );
         assert!(
-            fs.core.writable().is_err(),
-            "bigalloc keeps the volume read-only"
+            fs.core.writable().is_ok(),
+            "a bigalloc volume takes writes now (§3.89)"
         );
         let report = fs.statfs().expect("statfs");
         assert_eq!(report.bsize, 4096, "statfs answers bytes per block");
         assert_eq!(
             report.bfree, 32528,
-            "the descriptor's cluster count converted back to blocks"
+            "the descriptor's cluster count converted back to blocks \
+             (the probe's image has no journal; 2033 clusters x 16)"
         );
         let f = fs.root().lookup("f").expect("the probe's file");
         let mut buf = [0u8; 32];
         let n = f.read_at(0, &mut buf).expect("read");
         assert_eq!(&buf[..n], b"two-kilo blocks\n", "the file's bytes");
+        // 70000 bytes = 18 blocks: the first cluster is full at 16 blocks and
+        // the second takes two, so `i_blocks` charges two whole units
+        // (32 blocks x 8 sectors) and the report falls by 32 blocks.
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        let want = vec![0x5a; 70_000];
+        assert_eq!(grow.write_at(0, &want), Ok(70_000));
+        drop(grow);
+        let data = fs.core.read_inode(ino);
+        assert_eq!(
+            data.blocks, 256,
+            "two sixty-four-kibibyte clusters, in 512-byte sectors"
+        );
+        let first = fs.core.extent_lookup(&data, 0).expect("the extent");
+        assert_eq!(
+            first % 16,
+            0,
+            "an extent's start block is cluster-aligned on a bigalloc volume"
+        );
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            32528 - 32,
+            "two clusters of sixteen blocks each"
+        );
+        let again = fs.root().lookup("grow").expect("the file");
+        assert_eq!(
+            read_all(&*again, 70_000),
+            want,
+            "the bytes that were written"
+        );
+        // Removing the file gives both clusters back, one bitmap bit each.
+        fs.root().unlink("grow").expect("unlink");
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            32528,
+            "both clusters returned to the report"
+        );
+        // An external xattr block is a whole cluster at this block size; its
+        // value must survive a remount and leave the counts where they were.
+        let value = vec![0x37; 3000];
+        f.xattr_store()
+            .expect("f has a store")
+            .set("user.big4k", &value, 0)
+            .expect("the external block");
+        let mut back = vec![0u8; 3000];
+        assert_eq!(
+            f.xattr_store()
+                .expect("a store")
+                .get("user.big4k", Some(&mut back))
+                .expect("read back"),
+            3000,
+            "the value in the external block"
+        );
+        assert_eq!(back, value);
+        fs.flush_all();
+        drop(f);
+        drop(fs);
+        let fs = mounted(again_dev);
+        let f = fs.root().lookup("f").expect("f survived the remount");
+        let mut back = vec![0u8; 3000];
+        assert_eq!(
+            f.xattr_store()
+                .expect("a store")
+                .get("user.big4k", Some(&mut back))
+                .expect("read back after remount"),
+            3000,
+            "the external block survived"
+        );
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            32528 - 16,
+            "one cluster charged for the out-of-inode value"
+        );
+    }
+
+    /// A 4 KiB `bigalloc` volume **with a journal**: the two units meet here -
+    /// the log's transaction blocks are ordinary 4 KiB blocks, while a file's
+    /// data is charged as 64 KiB clusters. A write must therefore both commit
+    /// a transaction and move the descriptor by one cluster per unit; the
+    /// probe's `=== K` builds the image (`-b 4096 -C 65536 -O bigalloc`, the
+    /// default journal on), signed in by file `f`.
+    #[test]
+    fn a_four_kilobyte_bigalloc_journaled_volume_writes_in_clusters() {
+        use crate::vfs::xattr::XattrOps;
+        let Some(path) = std::env::var("MPOS_EXT4_B4K_BIGALLOC_J_IMG").ok() else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the journaled bigalloc image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let again_dev = dev.clone();
+        let fs = mounted(dev);
+        assert_eq!(
+            fs.core.block_size(),
+            4096,
+            "the block size follows the superblock"
+        );
+        assert_eq!(
+            fs.core.sb.blocks_per_cluster(),
+            16,
+            "64 KiB clusters of 4 KiB blocks"
+        );
+        assert!(
+            fs.core.writable().is_ok(),
+            "a journaled bigalloc volume takes writes"
+        );
+        let before = fs.statfs().expect("statfs").bfree;
+        let (_, log) = fs.core.journal_shape().expect("this mount cached the log");
+        assert_eq!(log.start, 0, "the probe left an empty log");
+        let sequence = log.sequence;
+        let f = fs.root().lookup("f").expect("the probe's file");
+        // 70000 bytes = 18 blocks = two clusters, through the journal.
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        let want = vec![0x6b; 70_000];
+        assert_eq!(grow.write_at(0, &want), Ok(70_000));
+        drop(grow);
+        let data = fs.core.read_inode(ino);
+        assert_eq!(data.blocks, 256, "two 64 KiB clusters, in 512-byte sectors");
+        let first = fs.core.extent_lookup(&data, 0).expect("the extent");
+        assert_eq!(
+            first % 16,
+            0,
+            "an extent's start block is cluster-aligned on a bigalloc volume"
+        );
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            before - 32,
+            "the report fell by the two clusters the file took"
+        );
+        let (_, log) = fs.core.journal_shape().expect("the log still parses");
+        assert_eq!(log.start, 0, "the batch was checkpointed");
+        assert!(
+            log.sequence > sequence,
+            "the write went through a committed transaction (before {sequence}, after {})",
+            log.sequence
+        );
+        let again = fs.root().lookup("grow").expect("the file");
+        assert_eq!(
+            read_all(&*again, 70_000),
+            want,
+            "the bytes that were written"
+        );
+        // An external value is one more cluster; it survives the remount.
+        let value = vec![0x6b; 3000];
+        f.xattr_store()
+            .expect("f has a store")
+            .set("user.j4kbig", &value, 0)
+            .expect("the external block");
+        fs.flush_all();
+        drop(f);
+        drop(fs);
+        let fs = mounted(again_dev);
+        let f = fs.root().lookup("f").expect("f survived the remount");
+        let mut back = vec![0u8; 3000];
+        assert_eq!(
+            f.xattr_store()
+                .expect("a store")
+                .get("user.j4kbig", Some(&mut back))
+                .expect("read back"),
+            3000,
+            "the external block survived"
+        );
+        assert_eq!(back, value);
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            before - 32 - 16,
+            "the out-of-inode value took one cluster"
+        );
     }
 
     /// A volume whose journal holds one committed transaction: `mke2fs` made
