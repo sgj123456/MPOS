@@ -29,7 +29,7 @@ impl Core {
         let block_size = self.block_size();
         let desc_size = self.sb.desc_size as usize;
         let at = g as usize * desc_size;
-        let block = self.sb.first_data_block as u64 + 1 + (at / block_size) as u64;
+        let block = self.sb.sb_block + 1 + (at / block_size) as u64;
         // Read only as much as the descriptor really is: a 32-byte one is not
         // followed by the high halves, and the bytes after it belong to the
         // next group.

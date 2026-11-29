@@ -410,4 +410,32 @@ PY
 cp "$LAST" "$DIR/last-orphan-driver.img"
 echo "driver pin: MPOS_EXT4_LAST_ORPHAN_IMG=$DIR/last-orphan-driver.img"
 
-echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img"
+echo
+echo "== bigalloc: the block bitmap's unit is a cluster"
+BA="$DIR/blk-bigalloc.img"
+truncate -s 32M "$BA"
+mke2fs -q -F -t ext4 -b 1024 -C 16384 -O bigalloc,^has_journal "$BA"
+printf 'hello bigalloc\n' > "$DIR/bigalloc.txt"
+debugfs -w -R "write $DIR/bigalloc.txt f" "$BA" >/dev/null 2>&1 || true
+dumpe2fs -h "$BA" 2>/dev/null | grep -E "Block size|Cluster size|Blocks per group|Clusters per group" | sed 's/^/-- /'
+python3 - "$BA" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); sb = 1024; gd = 2048
+bpg = struct.unpack_from('<I', d, sb + 32)[0]
+log_block = struct.unpack_from('<I', d, sb + 24)[0]
+log_cluster = d[sb + 28]
+ratio = 1 << (log_cluster - log_block)
+bb = struct.unpack_from('<I', d, gd)[0]
+print('-- first_data_block %d, block bitmap block %d, ratio %d, clusters/group %d'
+      % (struct.unpack_from('<I', d, sb + 20)[0], bb, ratio, bpg // ratio))
+bm = d[bb * 1024: bb * 1024 + (bpg // ratio) // 8]
+print('-- descriptor free count %d (clusters), bitmap free %d'
+      % (struct.unpack_from('<H', d, gd + 12)[0],
+         bpg // ratio - sum(bin(b).count('1') for b in bm)))
+print('-- superblock free count %d (blocks)' % struct.unpack_from('<I', d, sb + 12)[0])
+PYEOF
+if e2fsck -fn "$BA" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+echo "-- e2fsck -fn: rc=$rc"
+echo "driver pin: MPOS_EXT4_BIGALLOC_IMG=$BA"
+
+echo "driver pins: MPOS_EXT4_BIGALLOC_IMG=$BA MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img"

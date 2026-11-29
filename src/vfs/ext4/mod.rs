@@ -2788,7 +2788,7 @@ impl Core {
         let mut page = vec![0u8; bs];
         for g in 0..self.groups {
             let at = g as usize * desc_size;
-            let block = self.sb.first_data_block as u64 + 1 + (at / bs) as u64;
+            let block = self.sb.sb_block + 1 + (at / bs) as u64;
             let off = at % bs;
             if !self.block_is_live(block) {
                 // The descriptor table is longer than the volume it describes.
@@ -2833,32 +2833,47 @@ impl Core {
                 };
             if g0.block_bitmap != 0 && self.block_is_live(g0.block_bitmap) {
                 self.dev.read_at(g0.block_bitmap * bs as u64, &mut page);
+                // One bitmap bit is one allocation unit: a block, or - on a
+                // `bigalloc` volume - a cluster. The map is its group's unit
+                // count / 8 bytes, which is the page on the standard group
+                // sizes and smaller when clusters make the group's map.
+                let ratio = self.sb.blocks_per_cluster() as u64;
+                let group_units = if ratio > 1 {
+                    u64::from(self.sb.blocks_per_group) / ratio
+                } else {
+                    u64::from(self.sb.blocks_per_group)
+                };
+                let map_len = (group_units.div_ceil(8) as usize).min(bs);
                 if blk_sum != 0 {
                     let want = if self.sb.has_metadata_csum {
-                        csum::bitmap_csum(self.sb.csum_seed, &page)
+                        csum::bitmap_csum(self.sb.csum_seed, &page[..map_len])
                     } else {
-                        u32::from(csum::bitmap_csum16(&self.sb.uuid, g, &page))
+                        u32::from(csum::bitmap_csum16(&self.sb.uuid, g, &page[..map_len]))
                     };
                     if want != blk_sum {
                         return Err("ext4 block bitmap checksum does not match");
                     }
                 }
-                // Bit b is block first_data_block + g*bpg + b; a group's last
-                // one may reach past `blocks_count`, and those bits are not
-                // the desk's promise. The count is in valid blocks.
+                // Bit b is unit first_data_block + g*bpg + b (in blocks, then
+                // divided into clusters); a group's last one may reach past
+                // `blocks_count`, and those bits are not the map's promise. The
+                // count is in valid units - blocks, or clusters on bigalloc.
                 let first = self.sb.first_data_block as u64
                     + u64::from(g) * u64::from(self.sb.blocks_per_group);
-                let valid = self
-                    .sb
-                    .blocks_count
-                    .saturating_sub(first)
-                    .min(u64::from(self.sb.blocks_per_group)) as usize;
+                let valid_blocks =
+                    self.sb
+                        .blocks_count
+                        .saturating_sub(first)
+                        .min(u64::from(self.sb.blocks_per_group)) as usize;
+                let valid = valid_blocks.div_ceil(ratio.max(1) as usize);
                 if blk_sum != 0 {
-                    let used = bits_set(&page, valid);
+                    let used = bits_set(&page[..map_len], valid);
                     if u64::from(blk_free) != valid as u64 - u64::from(used) {
-                        return Err(
-                            "ext4 block bitmap disagrees with the descriptor's free-block count",
-                        );
+                        return Err(if ratio > 1 {
+                            "ext4 cluster bitmap disagrees with the descriptor's free-cluster count"
+                        } else {
+                            "ext4 block bitmap disagrees with the descriptor's free-block count"
+                        });
                     }
                 }
             }
@@ -2954,7 +2969,7 @@ impl Core {
         };
         let desc_size = self.sb.desc_size as usize;
         let at = group as usize * desc_size;
-        let desc_block = self.sb.first_data_block as u64 + 1 + (at / bs) as u64;
+        let desc_block = self.sb.sb_block + 1 + (at / bs) as u64;
         let desc_off = at % bs;
         let meta = self.sb.has_metadata_csum;
         let seed = self.sb.csum_seed;
@@ -3075,7 +3090,10 @@ impl FileSystem for Ext4Fs {
         let mut free_inodes = 0u64;
         for g in 0..self.core.groups {
             let desc = self.core.group(g);
-            free_blocks += desc.free_blocks as u64;
+            // A descriptor counts allocation units; the report is in blocks, so
+            // a bigalloc volume's cluster counts are multiplied out (§3.72).
+            free_blocks +=
+                u64::from(desc.free_blocks) * u64::from(self.core.sb.blocks_per_cluster());
             free_inodes += desc.free_inodes as u64;
         }
         Some(crate::vfs::FsStats {
@@ -8485,13 +8503,100 @@ mod tests {
             uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
             let seed = csum::csum_seed(None, &uuid);
             let ino_len = (le32(&disk, 1024 + 40) as usize).div_ceil(8);
-            let bsum = csum::bitmap_csum(seed, &disk[3 * 1024..4 * 1024]);
+            // A `bigalloc` volume maps allocation *clusters*, so its block
+            // bitmap is the group's cluster count over eight and its fold is
+            // that many bytes - smaller than the page (§3.72).
+            let log_block = le32(&disk, 1024 + 24);
+            let log_cluster = u32::from(disk[1024 + 28]);
+            let ratio = if le32(&disk, 1024 + 100) & 0x0200 != 0 && log_cluster > log_block {
+                1usize << (log_cluster - log_block)
+            } else {
+                1
+            };
+            let blk_len = ((le32(&disk, 1024 + 32) as usize / ratio).div_ceil(8)).min(1024);
+            let bsum = csum::bitmap_csum(seed, &disk[3 * 1024..3 * 1024 + blk_len]);
             let isum = csum::bitmap_csum(seed, &disk[4 * 1024..4 * 1024 + ino_len]);
             put16(&mut disk, 2 * 1024 + 24, bsum as u16);
             put16(&mut disk, 2 * 1024 + 26, isum as u16);
             put16(&mut disk, 2 * 1024 + 56, (bsum >> 16) as u16);
             put16(&mut disk, 2 * 1024 + 58, (isum >> 16) as u16);
         });
+    }
+
+    /// A `bigalloc` fixture: the standard 128-block image, converted to
+    /// 2-block clusters. The block bitmap's bits are clusters, the descriptor
+    /// counts clusters, the superblock counts blocks, and every checksum the
+    /// `metadata_csum` form carries is stamped so the mount's verifier is the
+    /// thing that accepts it (§3.72).
+    fn bigalloc_volume() -> Arc<MemDev> {
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 100, mpos_ext4::superblock::ROCOMPAT_BIGALLOC);
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            disk[1024 + 28] = 1; // cluster size = 1024 << 1 = two blocks
+            put32(&mut disk, 1024 + 32, 16384); // eight thousand clusters/group
+            put32(&mut disk, 1024 + 36, 16384);
+            disk[3 * 1024..4 * 1024].fill(0);
+            // Blocks 1..=13 and 15..=16 are in use; those are clusters 0..=7.
+            for cluster in 0..8u32 {
+                disk[3 * 1024 + (cluster / 8) as usize] |= 1 << (cluster % 8);
+            }
+            put16(&mut disk, 2 * 1024 + 12, 56); // 64 clusters - 8 in use
+            put32(&mut disk, 1024 + 12, 112); // the superblock counts blocks
+        });
+        ext4_feature(&dev, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        stamp_inode_checksums(&dev);
+        stamp_bitmap_sums(&dev);
+        dev
+    }
+
+    #[test]
+    fn a_bigalloc_volume_mounts_read_only_and_reports_blocks() {
+        // A cluster allocator is not this driver's: the volume is readable,
+        // its writes refused, and `statfs` multiplies the descriptor's
+        // cluster count back into blocks the way the reference tools do.
+        let fs = mounted(bigalloc_volume());
+        assert!(
+            fs.read_only(),
+            "a cluster allocator is not this driver's; the mount is read-only"
+        );
+        let hello = fs.root().lookup("hello").expect("hello is there");
+        assert_eq!(
+            read_all(&*hello, 11),
+            b"hello world".to_vec(),
+            "the data blocks are read through the extent tree unchanged"
+        );
+        let stats = fs.statfs().expect("statfs");
+        assert_eq!(stats.bsize, 1024, "block size");
+        assert_eq!(stats.blocks, 128, "blocks, not clusters, on the report");
+        assert_eq!(
+            stats.bfree, 112,
+            "56 free clusters are 112 free blocks on a two-block cluster"
+        );
+        assert_eq!(stats.files, 32, "inodes");
+        assert_eq!(stats.ffree, 20, "32 inodes less the twelve in use");
+    }
+
+    #[test]
+    fn a_bigalloc_image_mounts_read_only_and_reads_through_blocks() {
+        let Some(path) = std::env::var("MPOS_EXT4_BIGALLOC_IMG").ok() else {
+            return;
+        };
+        let fs = probe_mount(&path);
+        assert!(fs.read_only(), "a bigalloc volume mounts read-only");
+        let file = fs.root().lookup("f").expect("the host-written file");
+        assert_eq!(
+            read_all(&*file, 15),
+            b"hello bigalloc\n".to_vec(),
+            "a file on a bigalloc volume reads through its extents"
+        );
+        let stats = fs.statfs().expect("statfs");
+        assert_eq!(stats.bsize, 1024, "block size");
+        assert_eq!(stats.blocks, 32768, "block count from the superblock");
+        assert_eq!(
+            stats.bfree, 32_128,
+            "2008 free clusters at sixteen blocks each, on the report"
+        );
     }
 
     /// Give a fixture an orphan file: inode 9 is an extent-mapped one-block
