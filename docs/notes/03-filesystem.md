@@ -6342,3 +6342,42 @@ deliberately unnamed so a crash leaves a recoverable `独立的 inode` (Linux le
 the same shape for an unlinked-but-open file); an operation the log cannot hold
 falls back to the ordinary batch; journal wraparound/64-bit/checksummed journals,
 bigalloc writes, deep htree growth and the crypto family remain.
+
+### 3.87 A symlink is one journal transaction (item 412)
+
+**Measured shape.** A symlink writes the link inode's record (and, for a target
+too long for the block-pointer area, one data block) and the directory entry that
+names it. Its torn states are the two §3.84 classes: a record with no name reads
+`独立的零长度 inode 13` / `独立的 inode 13。连接到 /lost+found？否`, a name whose
+record was not written reads `含有已删除或未使用的 inode` - both checker-visible,
+neither repairable to the caller's intent.
+
+**Measured ordering.** On `roomy_journaled_volume`, with the operation on,
+`symlink("ln", "target/one")` advances the journal once (`before (1,0)`,
+`after (2,0)`) and checkpoints; with the operation calls removed the log stays at
+`before (1,0)` - zero durable transactions at the call.
+
+**Implementation.** `Ext4Ino::symlink` wraps `new_inode`, the target write (fast
+form in `i_block`, or `bmap_ensure` + `write_bytes` for a long target) and
+`dir_add` + the parent's record write in `begin_operation`/`end_operation`; an
+error inside frees the fresh inode before the pair closes, so a failed symlink
+leaves no name and no allocation.
+
+**Pins.** `a_symlink_is_one_journal_transaction` (sequence advance; remount's
+`readlink` answers the target) and
+`a_crash_in_a_symlink_leaves_the_name_and_its_inode_together` (every device-write
+point: the name is present iff inode 13 is an allocated record, and a present link
+still reads its target). Counterfactual: with the operation removed the sequence
+assertion fails `before (1, 0), after (1, 0)`; the crash sweep passes either way
+and is recorded as a consistency pin.
+
+**Gate.** `build/gate-xattr51.log` exit 0: stage 1 1545/0 (52.47 s), x86_64 pass=362
+fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+
+**Named, not approximated.** The operation boundary now covers `create`, `link`,
+`unlink`, `rmdir`, `rename`, `create_tmpfile` and `symlink`; the syscall-level
+file rename is still copy+link+unlink rather than one filesystem operation; an
+operation the log cannot hold falls back to the ordinary batch; journal
+wraparound/64-bit/checksummed journals, bigalloc writes, deep htree growth and the
+crypto family remain.

@@ -851,3 +851,7 @@ at all, which is what turns the two measured checker shapes - `未被连接的�
 unnamed inode's record, its bitmap bit and the group/superblock counts are one
 transaction, so a crash leaves the whole unnamed inode or no allocation - never a
 bitmap bit for a record nobody wrote (`docs/notes/` §3.86, item 411).
+
+`symlink` closes the operation boundary over the link inode, its target bytes and
+the name: one transaction, with the fresh inode freed inside the pair on an error
+so a failed link leaves neither (`docs/notes/` §3.87, item 412).

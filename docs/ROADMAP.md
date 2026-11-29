@@ -4515,6 +4515,25 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 412** (2026-11-29). **An ext4 `symlink` is one journal transaction.**
+The last name-making door outside the operation boundary wrote the link inode's
+record (and, for a long target, one data block) and the directory entry that
+names it as separate slots. Its torn states are the two §3.84 classes - a record
+with no name (`独立的零长度 inode 13`, `独立的 inode 13。连接到 /lost+found？否`)
+and a name whose record was not written (`含有已删除或未使用的 inode`). On the
+20-block fixture log one `symlink` advances the sequence once and checkpoints;
+with the operation removed the log stays at `before (1, 0)` (counterfactual).
+Pins: the sequence advance with `readlink` after remount, and the
+every-device-write crash sweep whose invariant is "the name is present iff inode
+13 is an allocated record, and a present link reads its target". The crash sweep
+passes either way and is recorded as a consistency pin. Gate
+`build/gate-xattr51.log` exit 0: stage 1 1545/0 (52.47 s), x86_64 `pass=362 fail=0`
+(kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12
+smoke). Named: the syscall-level file rename is copy+link+unlink rather than one
+filesystem operation; an operation the log cannot hold falls back to the ordinary
+batch; journal wraparound/64-bit/checksummed journals, bigalloc writes, deep
+htree growth and the crypto family remain.
 **item 411** (2026-11-29). **An ext4 `O_TMPFILE` inode is one journal
 transaction.** Items 407-410 made rename, link/unlink, create and rmdir one
 transaction each; the unnamed-inode door still wrote the record, its bitmap bit
