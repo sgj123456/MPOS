@@ -389,6 +389,8 @@ superblock, its descriptor and its commit are read at four-kilobyte offsets, the
 filesystem block, and the mount's checkpoint moves `s_start` to 0 and the sequence by the measured two
 (§3.78).
 
+**The crash between a rename's two directory writes, measured (§3.80).** A rename whose two directory-block edits land in different write-back batches leaves either both names for one inode or no name for an inode that keeps a link; both are e2fsck-visible states the volume still mounts. One transaction per syscall operation - a deferred send-off, the operation's own claim set, a refusal when the operation exceeds the log's free range - is the named next step, not a store change made here.
+
 A legacy `uninit_bg` volume's descriptor fold stops before its checksum field (and covers a 64-byte
 descriptor's tail), and its `bg_itable_unused` promise moves whenever an inode is taken from the
 table's virgin tail - both measured (§3.79).

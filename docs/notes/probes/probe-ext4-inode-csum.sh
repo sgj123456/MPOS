@@ -528,3 +528,40 @@ GBRC=$?
 grep -E '组描述符|个块组描述符' "$DIR/gdt-fn.log" | sed 's/^/  /'
 echo "  e2fsck -fn on the flipped descriptor: rc=$GBRC"
 echo "  driver pins: MPOS_EXT4_GDT_IMG=$G MPOS_EXT4_GDT_BAD_IMG=$GB"
+
+# ============================================================================
+# §M  A crash between a rename's two directory writes, measured (item 405)
+# ============================================================================
+# §M.1  The "both names are there, counts are not" shape: the new name landed
+# and the old one did not go, which is the state a crash after the new name's
+# directory block but before the old name's leaves. Two names for one inode
+# with i_links_count = 1 - e2fsck reports the count, it does not call the tree
+# corrupt.
+MROOT="$DIR/torn"
+mkdir -p "$MROOT"
+truncate -s 32M "$MROOT/both.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^metadata_csum,^has_journal,^64bit "$MROOT/both.img"
+: > "$MROOT/f.txt"
+printf 'hello\n' > "$MROOT/f.txt"
+debugfs -w -R "write $MROOT/f.txt f" "$MROOT/both.img" >/dev/null 2>&1
+debugfs -w -R "mkdir d1" "$MROOT/both.img" >/dev/null 2>&1
+debugfs -w -R "mkdir d2" "$MROOT/both.img" >/dev/null 2>&1
+debugfs -w -R "ln f d1/f" "$MROOT/both.img" >/dev/null 2>&1
+debugfs -w -R "ln f d2/f" "$MROOT/both.img" >/dev/null 2>&1
+debugfs -w -R "unlink f" "$MROOT/both.img" >/dev/null 2>&1
+cp "$MROOT/both.img" "$MROOT/both-fn.img"
+echo "-- both names, one link count --"
+e2fsck -fn "$MROOT/both-fn.img" 2>&1 | grep -E "引用计数|校验和|差异" || true
+
+# §M.2  The "name is gone, inode is not" shape: the old name's block landed and
+# the new name's did not. The inode is allocated, has one link, and nothing
+# names it - e2fsck's answer is lost+found, which is the recovery a journal
+# makes unnecessary.
+truncate -s 32M "$MROOT/lost.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^metadata_csum,^has_journal,^64bit "$MROOT/lost.img"
+debugfs -w -R "write $MROOT/f.txt f" "$MROOT/lost.img" >/dev/null 2>&1
+debugfs -w -R "unlink f" "$MROOT/lost.img" >/dev/null 2>&1
+cp "$MROOT/lost.img" "$MROOT/lost-fn.img"
+echo "-- no name, one link count --"
+e2fsck -fn "$MROOT/lost-fn.img" 2>&1 | grep -E "独立|丢失|连接" || true
+echo "pin MPOS_EXT4_TORN_BOTH_IMG=$MROOT/both.img MPOS_EXT4_TORN_LOST_IMG=$MROOT/lost.img"

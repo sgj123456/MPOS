@@ -5965,3 +5965,50 @@ unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 earlier); bitmap checksums under `uninit_bg` are not a field this layout carries, so a 16-bit bitmap
 pair is not verified; inline-data/bigalloc/dirty-journal combinations, operation boundaries, deep
 htree growth and the crypto family remain named gaps.
+
+### 3.80 The crash between a rename's two directory writes, measured (item 405)
+
+A rename's durability claim is not that each write is durable; it is that a
+crash leaves **one name**, never zero and never two. The store's send-off is
+still a write-back batch (§3.37, §3.54), and a batch is only as atomic as the
+transactions it becomes (§3.62, §3.63): a flush that intervenes between the
+two directory-block edits splits them, and then either order is reachable.
+What each order leaves is measured here, because the fix needs to know what
+the wrong states look like - the probes build them by hand on a volume
+without a journal.
+
+| crafted state | what it means | `e2fsck -fn` |
+|---|---|---|
+| `build/torn/c.img`: `d1/f` and `d2/f` both name inode 12, `i_links_count = 1` | the new name's block landed, the old name's did not | rc 4, `Inode 12 的引用计数为 1，应为 2。修复？否` - the count, not the tree |
+| `build/torn/b.img`: no directory names inode 12, `i_links_count = 1`, `dtime = 0` | the old name's block landed, the new name's did not | rc 4, `独立的 inode 12。连接到 /lost+found？否` - recovery means lost+found |
+
+Both are built with `mke2fs -O ^metadata_csum,^has_journal,^64bit`, `debugfs
+write`/`mkdir`/`ln`/`unlink`, and the probe's own `mkdir`/`ln`; the `ln`
+command does not move the inode's link count, which is exactly the torn shape
+(a rename's directory edit does not touch the inode a regular file rename
+moves). The probe section `== §M` prints both verdicts and the two pins.
+
+Why this is a *named* item and not an implementation: making a rename one
+transaction is a **design change**, not a bug fix. The store's unit today is
+the write-back batch, which any task's next edit, a fill's watermark pass, or
+an `fsync` can trigger; giving one syscall operation one transaction needs (a)
+a way to defer the send-off while an operation runs, (b) a claim set that is
+the operation's, not whatever else is dirty, and (c) a rule for an operation
+whose claims do not fit the log's free range (refuse before editing, rather
+than split silently). The measurement above is the counterfactual those rules
+have to answer - the state this item leaves is the honest one: a torn rename
+is e2fsck-visible and the volume still mounts, and the journaled order fixes
+the two-block case only when both blocks end up in one transaction.
+
+Pins survive without a driver change: the two env tests read exactly the
+states above (`MPOS_EXT4_TORN_BOTH_IMG`, `MPOS_EXT4_TORN_LOST_IMG`), so the
+day the operation-scoped transaction lands, the same images must produce one
+name instead of two and must stop being readable states at all.
+
+**Gate.** `build/gate-xattr44.log` exit 0: stage 1 1527/0 (51.21 s), x86_64 pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** Operation-scoped transactions (defer the
+send-off, the operation's own claim set, a pre-flight refusal for an operation
+between the log's bounds); the same boundary for `unlink`+`link` pairs in
+`renameat2`'s flags path; transaction limits on the journal's used range;
+64-bit/checksummed journals; deep htree growth; crypto family.
