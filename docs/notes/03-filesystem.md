@@ -5783,3 +5783,62 @@ A value that appears twice in one call is not shared with itself (the
 same-call exclusion above). The standing gaps (operation boundaries/atomic
 rename, 64-bit/checksummed journals, deep htree, the crypto family, bigalloc
 writes) remain (§3.73, §3.74).
+
+
+## 3.76 A block size is the superblock's word (item 401)
+
+**What was measured.** ext4 logs its block size at superblock byte 24 as
+`log2(blocksize / 1024)`: `0` for 1 KiB, `1` for 2 KiB, `2` for 4 KiB, and the
+twin fragment word at 28 must repeat it without bigalloc. A `mke2fs -q -F -t
+ext4 -b 4096 -I 256 -O ^has_journal,ea_inode` image on 64M therefore has
+`Block size: 4096`, `Inode size: 256`, its superblock still starting at **byte
+1024 inside block 0**, and every other position (group descriptor table,
+bitmaps, inode table, an external xattr block, the journal's blocks) measured
+in 4 KiB blocks. `e2fsck -fn` is clean.
+
+**Why this needed a pin rather than a fix.** The arithmetic was already
+derived: `Core::block_size()` is `1024 << sb.log_block_size`, `sb_block`/
+`sb_off` are derived from it (item 397 had to fix the group descriptor's
+position when that derivation was wrong), and `block_units` divides the
+block's sectors out of its unit. But nothing in the default sweep used a
+block size other than 1 KiB, so a future edit could hardcode `1024` in one
+place and pass every test. The pin closes that hole.
+
+**Pins.** Crate test `a_block_size_is_derived_from_the_superblock_word`: a
+minimal superblock with `log_block_size` 2 parses to `block_size() == 4096`,
+`blocks_per_cluster() == 1`, `sb_off == 1024`, `sb_block == 0`; 1 gives 2048;
+3 is refused with `ext2 block size above 4096 is unsupported` (the group's
+eight-units-per-KiB rule is set to match - 32768 blocks per group at 4 KiB).
+Env test `a_four_kilobyte_volume_reads_its_file` (`MPOS_EXT4_B4K_IMG`): the
+probe's 4 KiB image mounts, `block_size()` is 4096, and file `f` reads `hi\n`.
+The probe's new `=== J` section makes the image (64M, `^has_journal,ea_inode`),
+prints the block/inode sizes and the `log_block_size` word, and runs
+`e2fsck -fn` (clean) - and handing the same path to `MPOS_EXT4_XATTR_OUT`
+exercises the writer at this block size: the writer env test's external block,
+hidden inode, four-KiB-value and shared-value paths all ran, and `e2fsck -fn`
+stayed clean on the resulting image (`build/b4k/ref.img`); the probe's `=== E`
+referee on it rc 0.
+
+**Journal at 4 KiB.** A `mke2fs -b 4096 -O ea_inode` (journal on) image was
+driven through the same writer env test: `e2fsck -fn` rc 0 and `debugfs
+logdump -a` printed `Journal starts at block 0, transaction 14` - the writer's
+transaction, at this block size.
+
+**Counterfactuals.** Hardcoding `Super::block_size()` to 1024 fails the crate
+test with `left: 1024 right: 4096`; hardcoding `Core::block_size()` to 1024
+fails the env test with `the block size follows the superblock  left: 1024
+right: 4096` - the pins name the derivation, not the constant.
+
+**Gate.** `build/gate-xattr40.log` exit 0: stage 1 1515/0 (50.87 s), x86_64
+`pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy
+within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets
+(11 corpus, 12 smoke).
+
+**Named, not approximated.** The default sweep still builds 1 KiB fixtures and
+the 4 KiB volume is an env image; 2 KiB is parsed and its arithmetic pinned but
+no image is exercised; an 8 KiB log word is refused, and a 64 KiB block is
+rejected by e2fsprogs on this host before the driver sees it. The 4 KiB volume
+was not exercised through `inline_data`, bigalloc or a dirty journal replay -
+those features are separately gated and are recorded as standing gaps
+(operation boundaries/atomic rename, 64-bit/checksummed journals, deep htree,
+the crypto family, bigalloc writes).

@@ -394,7 +394,14 @@ counterfactual `depth > 1 -> None` proving the second level is what is measured.
 **A full root splits and the tree grows to depth 2, measured (§3.74).** A value two attributes share is not written twice: the mount keeps the
 same bounded value-hash -> hidden-inode index Linux keeps in memory, borrows
 the inode by moving its two count words, and hands the old entry's reference
-back after the commit - the count is the promise a release consults (§3.75). The only path that
+back after the commit - the count is the promise a release consults (§3.75).
+**A block size is the superblock's word, measured (§3.76).** The driver derives every position
+from `1024 << s_log_block_size` - inode table block, journal blocks, an external xattr block's
+length, the sector count of one block - so a 1 KiB guest image and a 4 KiB `mke2fs -b 4096` volume
+mount through the same arithmetic; only the superblock's own start stays at byte 1024 inside block
+0. The pin parses 4 KiB and 2 KiB superblocks (`block_size`, `sb_block`, `sb_off`) and refuses a log
+past 2, and an env test reads a 4 KiB image whose writer path the probe has e2fsck referee.
+The only path that
 deepens an extent tree is `ext_grow_root`: the root's entries move into a fresh block and the
 root becomes an index over two children. A real allocator hands out adjacent blocks, and
 adjacent runs merge into one extent, so no real write sequence reaches the split cheaply; the

@@ -549,6 +549,48 @@ mod tests {
         }
     }
 
+    /// The block size is a derived word, not an assumed one: ext4 logs it at
+    /// byte 24 and its twin (the fragment size) at 28, and a volume may use
+    /// 1, 2 or 4 KiB blocks - the driver's arithmetic (`bytes per block`,
+    /// `sectors per block`, the inode table's block positions) hangs off it.
+    /// The measured reason the word is read rather than assumed: e2fsprogs
+    /// happily makes a 4 KiB-block image, and a driver that answered 1024
+    /// would index every table and every journal block to the wrong place
+    /// (`docs/notes/` §3.76).
+    #[test]
+    fn a_block_size_is_derived_from_the_superblock_word() {
+        let mut bytes = minimal();
+        set32(&mut bytes, 24, 2); // 4 KiB
+        set32(&mut bytes, 28, 2);
+        set32(&mut bytes, 32, 32 * 1024); // blocks per group: eight per KiB
+        set32(&mut bytes, 36, 32 * 1024);
+        let sb = Super::parse(&bytes).expect("a 4 KiB-block superblock");
+        assert_eq!(sb.block_size(), 4096, "4 KiB blocks");
+        assert_eq!(sb.blocks_per_cluster(), 1, "no clusters without bigalloc");
+        assert_eq!(sb.sb_off, 1024, "the superblock still starts at byte 1024");
+        assert_eq!(sb.sb_block, 0, "4 KiB blocks put it in block 0");
+        set32(&mut bytes, 24, 1); // 2 KiB
+        set32(&mut bytes, 28, 1);
+        set32(&mut bytes, 32, 16 * 1024);
+        set32(&mut bytes, 36, 16 * 1024);
+        assert_eq!(
+            Super::parse(&bytes)
+                .expect("a 2 KiB-block superblock")
+                .block_size(),
+            2048,
+            "2 KiB blocks"
+        );
+        set32(&mut bytes, 24, 3); // 8 KiB
+        set32(&mut bytes, 28, 3);
+        set32(&mut bytes, 32, 64 * 1024);
+        set32(&mut bytes, 36, 64 * 1024);
+        assert_eq!(
+            refusal(&bytes),
+            "ext2 block size above 4096 is unsupported",
+            "a block size this machine's pages cannot carry is refused, not truncated"
+        );
+    }
+
     /// The buffer has to reach the `s_hash_flags` word the parse always reads
     /// (offset 352), which is why it is a whole superblock and not 60 bytes.
     #[test]

@@ -23,6 +23,11 @@
 # Section I: the crash window: storage written but unnamed (e2fsck's repair
 #            loses space) versus a name for storage that is not there (its
 #            repair loses the attribute) - the shape the store's order rules out.
+# Section J: a 4 KiB-block volume (log_block_size = 2): the superblock still
+#            starts at byte 1024 inside block 0, and every position - inode
+#            table, journal blocks, an external xattr block - moves with the
+#            block size. e2fsck -fn refs the image; handing the same image to
+#            MPOS_EXT4_XATTR_OUT exercises the driver's writer at this size.
 #
 # Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d/§3.52e/§3.53
 # comes from this script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) -
@@ -678,3 +683,21 @@ PY
 else
     echo '  skipped: /usr/include/ext2fs/ext2fs.h is not installed'
 fi
+
+echo
+echo '=== J: a 4 KiB-block volume (log_block_size = 2)'
+B4=$DIR/b4k.img
+rm -f "$B4"
+truncate -s 64M "$B4"
+mke2fs -q -F -t ext4 -b 4096 -I 256 -O ^has_journal,ea_inode "$B4"
+debugfs -w -R "write $DIR/f.txt f" "$B4" >/dev/null 2>&1
+dumpe2fs -h "$B4" 2>/dev/null | grep -E 'Block size|Inode size' | sed 's/^/  /'
+python3 - "$B4" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+log, = struct.unpack_from('<I', d[1024:], 24)
+print(f'  superblock at byte 1024 (block 0); log_block_size {log} -> {1024 << log} bytes')
+PY
+e2fsck -fn "$B4" >/dev/null 2>&1 && echo '  e2fsck -fn: clean' || echo '  e2fsck -fn: FOUND ERRORS'
+echo "  pin: MPOS_EXT4_B4K_IMG=$B4"
+echo "  writer referee: MPOS_EXT4_XATTR_OUT=$B4, then run this script again with $B4 as \$2"
