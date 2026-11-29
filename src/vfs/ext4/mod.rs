@@ -474,6 +474,16 @@ struct Core {
     /// driver never writes the journal inode, so its shape is the mount's
     /// constant (§3.62).
     journal_meta: Mutex<RefCell<Option<(InodeData, u64)>>>,
+    /// The blocks one syscall operation edited, in the order the edits happened,
+    /// while that operation is open (`begin_operation`); `None` otherwise.
+    ///
+    /// The store's send-off is a write-back batch (§3.54), and a batch is one
+    /// journal transaction only if nothing flushes between the edits. A multi-
+    /// block operation therefore has to hold its own edits until it is done and
+    /// then hand exactly them to one transaction (`end_operation`), or a pass
+    /// that runs between the edits splits them across transactions - the torn
+    /// rename whose states §3.80 measured. This is that hold.
+    edits: Mutex<RefCell<Option<Vec<u64>>>>,
 }
 
 impl Core {
@@ -770,6 +780,7 @@ impl Core {
             orphan_failed: core::sync::atomic::AtomicBool::new(false),
             journaling: core::sync::atomic::AtomicBool::new(false),
             journal_meta: Mutex::new(RefCell::new(None)),
+            edits: Mutex::new(RefCell::new(None)),
             dev,
             sb,
             groups,
@@ -1552,6 +1563,102 @@ impl Core {
         })
     }
 
+    /// Note that `block` was edited while an operation is open. Cheap and a
+    /// no-op for every ordinary write (the option is `None`).
+    fn note_edit(&self, block: u64) {
+        critical_section::with(|cs| {
+            let mut edits = self.edits.borrow(cs).borrow_mut();
+            if let Some(blocks) = &mut *edits {
+                blocks.push(block);
+            }
+        });
+    }
+
+    /// Whether a syscall operation is holding its edits back.
+    fn operation_open(&self) -> bool {
+        critical_section::with(|cs| self.edits.borrow(cs).borrow().is_some())
+    }
+
+    /// Open an operation: from here until `end_operation`, blocks edited by
+    /// this task's operation are recorded instead of being flushed by a
+    /// write-back watermark pass.
+    pub(crate) fn begin_operation(&self) {
+        critical_section::with(|cs| {
+            *self.edits.borrow(cs).borrow_mut() = Some(Vec::new());
+        });
+    }
+
+    /// Close an operation and make its edit set **one** journal transaction.
+    ///
+    /// Answers whether the set went through the log in one transaction; a
+    /// `false` means the volume has no journal, the set did not fit the log's
+    /// free range, or a pass had already sent one of the blocks - in those
+    /// cases the edits are made durable the ordinary way (`barrier`) rather
+    /// than a subset being promised atomicity it does not have.
+    pub(crate) fn end_operation(self: &Arc<Self>) -> bool {
+        let edits = critical_section::with(|cs| self.edits.borrow(cs).borrow_mut().take());
+        let Some(edits) = edits else {
+            return true;
+        };
+        let mut blocks: Vec<u64> = Vec::new();
+        for block in edits {
+            if !blocks.contains(&block) {
+                blocks.push(block);
+            }
+        }
+        if blocks.is_empty() {
+            return true;
+        }
+        if !self.sb.has_journal {
+            self.barrier();
+            return true;
+        }
+        let claims = critical_section::with(|cs| {
+            self.cache
+                .borrow(cs)
+                .borrow_mut()
+                .claim_dirty_blocks(&blocks, claim_park::owner())
+        });
+        let give_back = |claims: &[(usize, u64, alloc::vec::Vec<u8>)]| {
+            let woken = critical_section::with(|cs| {
+                let mut cache = self.cache.borrow(cs).borrow_mut();
+                let mut woken = Vec::new();
+                for (at, _, _) in claims {
+                    woken.extend(cache.give_back(*at));
+                }
+                woken
+            });
+            claim_park::wake(woken);
+        };
+        if claims.len() != blocks.len() {
+            give_back(&claims);
+            self.barrier();
+            return false;
+        }
+        let shape = match self.journal_shape() {
+            Ok(shape) => shape,
+            Err(_) => {
+                give_back(&claims);
+                self.barrier();
+                return false;
+            }
+        };
+        let (data, superblock) = shape;
+        if claims.len() > Self::journal_capacity(&superblock) {
+            give_back(&claims);
+            self.barrier();
+            return false;
+        }
+        // The transaction's own block writes must not open a second
+        // transaction, and must not be recorded as this operation's edits.
+        self.journaling
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        let wrote = self.journal_transaction(&data, &superblock, &claims);
+        self.journaling
+            .store(false, core::sync::atomic::Ordering::SeqCst);
+        wrote
+    }
+
     fn update_block(&self, block: u64, f: impl FnOnce(&mut [u8]) -> bool) -> bool {
         debug_assert!(
             self.block_is_live(block),
@@ -1635,11 +1742,21 @@ impl Core {
                 }
                 Step::Go { changed, woken } => {
                     claim_park::wake(woken);
+                    if changed {
+                        self.note_edit(block);
+                    }
                     // A dirty window, not a dirty cache: past the watermark
                     // the oldest half goes back now, outside every borrow and
                     // in one batch - which is also what keeps a set from
-                    // filling with dirty ways that no fill can evict.
-                    if changed && self.with_cache(|cache| cache.dirty_len()) >= DIRTY_WATERMARK {
+                    // filling with dirty ways that no fill can evict. An open
+                    // operation holds its own edits back: a pass here would
+                    // send some of them before the operation has said which
+                    // blocks are its transaction, and the rest would follow in
+                    // another (§3.80's torn states).
+                    if changed
+                        && !self.operation_open()
+                        && self.with_cache(|cache| cache.dirty_len()) >= DIRTY_WATERMARK
+                    {
                         self.flush_dirty(DIRTY_WATERMARK / 2);
                     }
                     return changed;
@@ -4069,19 +4186,31 @@ impl Inode for Ext4Ino {
         if self.fs.dir_lookup(dst.ino, &dst_dir, to_name)?.is_some() {
             return Err(VfsError::Exists);
         }
-        // The new name first, so a failure here changes nothing.
-        self.fs
-            .dir_add(&mut dst_dir, dst.ino, to_name, child, FT_DIR)?;
-        // Then the child's `..`, which is the whole of "the subtree follows".
-        self.fs.set_dir_parent(child, dst.ino)?;
-        // Then the old name goes. Its space is reclaimed by the entry before
-        // it, so this cannot fail for want of room.
-        self.fs.dir_remove(&mut dir, self.ino, name)?;
-        dir.links -= 1;
-        dst_dir.links += 1;
-        self.fs.write_inode(self.ino, &dir);
-        self.fs.write_inode(dst.ino, &dst_dir);
-        Ok(())
+        // One operation: the whole rename becomes one journal transaction
+        // (§3.82), so a crash leaves the old name or the new one, never both
+        // and never neither - the two torn states §3.80 measured. A rename
+        // that cannot fit the log's free range (a directory that has to grow,
+        // on a very small log) still completes, but its set goes out the
+        // ordinary way and the caller's durability is the batch's, not the
+        // operation's; `end_operation` answers which happened.
+        self.fs.begin_operation();
+        let edited = (|| -> VfsResult<()> {
+            // The new name first, so a failure here changes nothing.
+            self.fs
+                .dir_add(&mut dst_dir, dst.ino, to_name, child, FT_DIR)?;
+            // Then the child's `..`, which is the whole of "the subtree follows".
+            self.fs.set_dir_parent(child, dst.ino)?;
+            // Then the old name goes. Its space is reclaimed by the entry before
+            // it, so this cannot fail for want of room.
+            self.fs.dir_remove(&mut dir, self.ino, name)?;
+            dir.links -= 1;
+            dst_dir.links += 1;
+            self.fs.write_inode(self.ino, &dir);
+            self.fs.write_inode(dst.ino, &dst_dir);
+            Ok(())
+        })();
+        self.fs.end_operation();
+        edited
     }
 
     fn rmdir(&self, name: &str) -> VfsResult<()> {
@@ -7653,6 +7782,104 @@ mod tests {
         }
     }
 
+    /// §3.82: a rename is one journal transaction, so a crash between its two
+    /// directory-block edits leaves the old name or the new one - the two torn
+    /// states §3.80 measured by hand.
+    #[test]
+    fn a_rename_is_one_journal_transaction() {
+        let dev = journaled_volume();
+        let fs = mounted(dev.clone());
+        let root = fs.root();
+        let d1 = root.create("d1", NodeKind::Dir, None).expect("d1");
+        let d2 = root.create("d2", NodeKind::Dir, None).expect("d2");
+        d1.create("s", NodeKind::Dir, None).expect("the subtree");
+        fs.flush_all();
+        let before = journal_super(&dev);
+        d1.rename_dir_into("s", &d2, "s").expect("rename");
+        let after = journal_super(&dev);
+        assert_eq!(
+            after.1, 0,
+            "the transaction is checkpointed before the call returns"
+        );
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "the whole rename is one transaction (before {before:?}, after {after:?})"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone());
+        let d1 = fs.root().lookup("d1").expect("d1");
+        let d2 = fs.root().lookup("d2").expect("d2");
+        assert_eq!(
+            d1.lookup("s").err(),
+            Some(VfsError::NoEntry),
+            "the old name is gone"
+        );
+        assert!(d2.lookup("s").is_ok(), "the new name is there");
+    }
+
+    #[test]
+    fn a_crash_in_a_rename_leaves_one_name_never_two() {
+        use core::sync::atomic::Ordering;
+
+        // The durable baseline: two directories, one file in the first, the
+        // log clean.
+        fn baseline() -> Arc<MemDev> {
+            let dev = journaled_volume();
+            let fs = mounted(dev.clone());
+            let root = fs.root();
+            let d1 = root.create("d1", NodeKind::Dir, None).expect("d1");
+            root.create("d2", NodeKind::Dir, None).expect("d2");
+            d1.create("s", NodeKind::Dir, None).expect("the subtree");
+            fs.flush_all();
+            drop(fs);
+            dev
+        }
+
+        // Which name the frozen medium carries: `(old, new)`, exactly one true.
+        fn frozen_names(dev: Arc<MemDev>) -> (bool, bool) {
+            let fs = mounted(dev);
+            let d1 = fs.root().lookup("d1").expect("d1");
+            let d2 = fs.root().lookup("d2").expect("d2");
+            (d1.lookup("s").is_ok(), d2.lookup("s").is_ok())
+        }
+
+        // A clean run's device writes, then every crash point.
+        let image = baseline();
+        let crashing = Arc::new(CrashingDev {
+            inner: image.clone(),
+            writes: AtomicUsize::new(0),
+            crash_after: usize::MAX,
+        });
+        let fs = mounted(crashing.clone());
+        let d1 = fs.root().lookup("d1").expect("d1");
+        let d2 = fs.root().lookup("d2").expect("d2");
+        d1.rename_dir_into("s", &d2, "s").expect("rename");
+        let count = crashing.writes.load(Ordering::SeqCst);
+        drop(fs);
+        assert_eq!(frozen_names(image), (false, true), "a clean rename");
+
+        for crash_after in 0..=count {
+            let image = baseline();
+            let crashing = Arc::new(CrashingDev {
+                inner: image.clone(),
+                writes: AtomicUsize::new(0),
+                crash_after,
+            });
+            let fs = mounted(crashing.clone());
+            let d1 = fs.root().lookup("d1").expect("d1");
+            let d2 = fs.root().lookup("d2").expect("d2");
+            d1.rename_dir_into("s", &d2, "s").expect("rename");
+            drop(fs);
+            let (old, new) = frozen_names(image.clone());
+            assert!(
+                old != new,
+                "crash after {crash_after} of {count} writes left old={old} new={new}: \
+                 a rename is one transaction, so exactly one name must survive"
+            );
+        }
+    }
+
     /// §3.73: a file written many times can leave its tree with a second
     /// level of index blocks (`eh_depth` 2). The reader walks index nodes at
     /// any depth; measured on a real image, and pinned here with a fixture
@@ -9822,6 +10049,21 @@ mod tests {
             Some(VfsError::NoEntry),
             "the name left"
         );
+        // §3.82: a rename is one operation, and it must survive the reference
+        // tools' replay: the journal holds one transaction for the whole
+        // thing, and e2fsck (run on the image by the probe) is the referee
+        // that the journal's tag shape is one it accepts.
+        let xd1 = fs.root().create("xd1", NodeKind::Dir, None).expect("xd1");
+        let xd2 = fs.root().create("xd2", NodeKind::Dir, None).expect("xd2");
+        let moved = xd1.create("xs", NodeKind::Dir, None).expect("xs");
+        drop(moved);
+        xd1.rename_dir_into("xs", &xd2, "xs").expect("rename xs");
+        assert_eq!(
+            xd1.lookup("xs").err(),
+            Some(VfsError::NoEntry),
+            "the old name went"
+        );
+        assert!(xd2.lookup("xs").is_ok(), "the new name arrived");
         fs.flush_all();
     }
 

@@ -348,6 +348,14 @@ impl Core {
             });
         }
         self.write_new_inode(ino, &data);
+        if kind == NodeKind::Dir {
+            // The group's used-directory count is a promise e2fsck reads: a
+            // directory exists here before any block of it is durable, so the
+            // count moves now (§3.82). `bg_used_dirs_count` is the descriptor's
+            // u16 at offset 16, not the neighbours at 24/26/28.
+            let g = (ino - 1) / self.sb.inodes_per_group;
+            self.bump_used_dirs(g, 1);
+        }
         Ok(ino)
     }
 }

@@ -153,6 +153,33 @@ impl Core {
         self.refresh_group_csums(g);
     }
 
+    /// Move a group's used-directory count (`bg_used_dirs_count`, a u16 at
+    /// descriptor offset 16) by one. It is the number `statfs`'s directory
+    /// total and e2fsck's group summary both read, and this driver used to
+    /// leave it at whatever mke2fs set: creating three directories on a fresh
+    /// image made `e2fsck -fn` answer `组 #0 的目录计数错误 (2, counted=5)`
+    /// (§3.82). The descriptor is inside its own checksum, so the fold is
+    /// refreshed with the count.
+    pub(crate) fn bump_used_dirs(&self, g: u32, delta: i16) {
+        let block_size = self.block_size();
+        let desc_size = self.sb.desc_size as usize;
+        let at = g as usize * desc_size;
+        let desc_block = self.sb.sb_block + 1 + (at / block_size) as u64;
+        let desc_off = at % block_size;
+        let changed = self.update_block(desc_block, |page| {
+            let was = le16(page, desc_off + 16) as i32;
+            let now = was + delta as i32;
+            if now < 0 || now > u16::MAX as i32 {
+                return false;
+            }
+            set16(page, desc_off + 16, now as u16);
+            true
+        });
+        if changed {
+            self.refresh_group_csums(g);
+        }
+    }
+
     pub(crate) fn alloc_block(&self) -> VfsResult<u64> {
         let per_group = self.sb.blocks_per_group as u64;
         for g in 0..self.groups {
@@ -444,6 +471,11 @@ impl Core {
             true
         });
         self.bump_free(g, 0, 1);
+        // The directory count is a promise about the group's live directories,
+        // and a freed directory is one fewer of them.
+        if data.kind() == InodeKind::Dir {
+            self.bump_used_dirs(g, -1);
+        }
     }
 
     /// Whether `ino` is a number that could name an inode of this volume at

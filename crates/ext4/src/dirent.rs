@@ -197,11 +197,16 @@ pub fn rewrite_dirent_inode(page: &mut [u8], name: &str, new_ino: u32) -> bool {
         };
         let hit = entry_name(page, at, rec).eq_ignore_ascii_case(name.as_bytes());
         if hit {
-            let off = at + 8;
-            if off + 4 > page.len() {
+            // The number is the entry's first word - `i_block`'s own layout:
+            // inode u32 @0, rec_len u16 @4, name_len u8 @6, file_type u8 @7,
+            // name @8. Writing it at `at + 8` (where the name is) replaced the
+            // first four name bytes and left the old number in place: measured
+            // by e2fsck on a driver-renamed directory, which read the moved
+            // child's `..` as a garbage name naming its old parent (§3.82).
+            if at + 4 > page.len() {
                 return false;
             }
-            page[off..off + 4].copy_from_slice(&new_ino.to_le_bytes());
+            page[at..at + 4].copy_from_slice(&new_ino.to_le_bytes());
             return true;
         }
         if rec == 0 {
@@ -419,5 +424,25 @@ mod tests {
         assert_eq!(entry_rec(&page, 0, 64), Some(12));
         assert_eq!(entry_rec(&page, 12, 64), Some(52));
         assert_eq!(page[7], FT_DIR, "`.` is a directory");
+    }
+
+    /// §3.82: the number lives in the entry's first word. A rewrite that wrote
+    /// it at the name's offset replaced the first four name bytes and left the
+    /// old number - measured by e2fsck on a driver-renamed directory, whose
+    /// moved child's `..` read as a garbage name naming the old parent.
+    #[test]
+    fn a_rewritten_number_lands_in_the_entry_not_on_its_name() {
+        let mut page = fresh(128);
+        assert_eq!(dir_find(&page, ".."), Some(2), "the fixture's parent");
+        assert!(rewrite_dirent_inode(&mut page, "..", 23));
+        assert_eq!(dir_find(&page, ".."), Some(23), "the number moved");
+        assert_eq!(&page[8..9], b".", "`.`'s name did not move");
+        assert_eq!(&page[20..22], b"..", "the rewritten entry's name did not");
+        assert_eq!(dir_find(&page, "."), Some(2), "`.` untouched");
+        assert_eq!(
+            entry_rec(&page, 12, 128),
+            Some(116),
+            "the record is the same length"
+        );
     }
 }
