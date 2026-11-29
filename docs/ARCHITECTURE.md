@@ -388,6 +388,10 @@ A committed transaction in a journal on a **4 KiB-block** volume replays the sam
 superblock, its descriptor and its commit are read at four-kilobyte offsets, the target block is one
 filesystem block, and the mount's checkpoint moves `s_start` to 0 and the sequence by the measured two
 (§3.78).
+
+A legacy `uninit_bg` volume's descriptor fold stops before its checksum field (and covers a 64-byte
+descriptor's tail), and its `bg_itable_unused` promise moves whenever an inode is taken from the
+table's virgin tail - both measured (§3.79).
  The feature changes what a block bitmap bit is: one bit per cluster, descriptor free counts in clusters, superblock totals in blocks, and the superblock at byte 1024 rather than at `s_first_data_block` (a 1 KiB bigalloc volume reports that word as 0). The mount accepts the feature, verifies the bitmap's checksum over `clusters_per_group / 8` bytes and its count in valid clusters, multiplies the descriptor's count by the ratio in `statfs`, and keeps the volume read-only because every allocation path here reserves blocks. File data reads through the extent tree unchanged - extents name blocks - so the volume is readable, not refused.
 **A depth-2 extent tree is read through its index blocks, measured (§3.73).**
 A fragmented file's root can name an index block that names the leaves; `extent_lookup`

@@ -120,15 +120,23 @@ pub fn gdt_csum(seed: u32, group: u32, desc: &mut [u8]) -> u16 {
 /// CRC-16 over UUID, group number, and the first 32 bytes of the descriptor
 /// with its checksum field (offset 30 of that layout) zeroed.
 pub fn gdt_csum16(uuid: &[u8; 16], group: u32, desc: &mut [u8]) -> u16 {
-    let old = (desc[30], desc[31]);
-    desc[30] = 0;
-    desc[31] = 0;
-    let crc = crc16(
-        crc16(crc16(!0, uuid), &group.to_le_bytes()),
-        &desc[..desc.len().min(32)],
-    );
-    desc[30] = old.0;
-    desc[31] = old.1;
+    // The 16-bit fold stops *before* the checksum field: e2fsprogs'
+    // `ext2fs_group_desc_csum` folds `desc[..30]` and does not feed the two
+    // checksum octets in as zeros (measured: a clean `uninit_bg` image's
+    // group 0 descriptor answers `0x993e` for the prefix fold, while folding
+    // the zeroed field answers `0xad0` - the mount refused the clean image
+    // before this, `docs/notes/` §3.79). The 32-bit metadata_csum fold does
+    // the opposite (checksum bytes zeroed, not skipped), so the two paths
+    // keep their own shapes.
+    let cut = 30.min(desc.len());
+    let mut crc = crc16(crc16(crc16(!0, uuid), &group.to_le_bytes()), &desc[..cut]);
+    // A 64-byte descriptor's second half is folded too, after the checksum
+    // field: measured on a `-O uninit_bg,64bit,^metadata_csum` image, group 0
+    // answers `0x262b` for the prefix alone and `0xc576` - the word mke2fs
+    // wrote - once the tail from byte 32 is folded in (§3.79).
+    if desc.len() > 32 {
+        crc = crc16(crc, &desc[32..]);
+    }
     crc
 }
 
@@ -337,7 +345,7 @@ pub fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
 mod tests {
     use super::{
         bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_checksum_matches, dir_csum,
-        ext_checksum_matches, ext_csum, gdt_csum, inode_checksum_matches, inode_csum,
+        ext_checksum_matches, ext_csum, gdt_csum, gdt_csum16, inode_checksum_matches, inode_csum,
         xattr_block_csum,
     };
 
@@ -604,5 +612,73 @@ mod tests {
         let (lo, hi) = inode_csum(0xdc94_34b7, 12, 0, &mut rec);
         assert_eq!((lo, hi), (0x1285, 0x5e40));
         assert_eq!(&rec[126..128], &[0xa5, 0xa5], "and it survives the fold");
+    }
+
+    /// A clean `uninit_bg` volume's group descriptor answers the 16-bit fold
+    /// with the checksum octets left **out**, not folded in as zeros. The
+    /// vector is group 0 of a `mke2fs -q -F -t ext4 -b 1024 -I 256 -O
+    /// uninit_bg,^metadata_csum,^64bit` image (`docs/notes/` §3.79): uuid
+    /// `3f63bf46...`, descriptor `82000000...3e99`; folding the two checksum
+    /// octets as zeros answers `0x0ad0`, and a mount refused this clean image
+    /// with `ext4 group descriptor checksum does not match` until the fold
+    /// stopped before the field.
+    #[test]
+    fn a_sixteen_bit_descriptor_fold_skips_its_checksum_field() {
+        let uuid = [
+            0x3f, 0x63, 0xbf, 0x46, 0x95, 0x05, 0x45, 0xcb, 0x84, 0xfb, 0x59, 0xce, 0xee, 0x6d,
+            0x52, 0x96,
+        ];
+        let mut desc = [
+            0x82, 0x00, 0x00, 0x00, 0x86, 0x00, 0x00, 0x00, 0x8a, 0x00, 0x00, 0x00, 0x68, 0x17,
+            0xf4, 0x07, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xf4, 0x07, 0x3e, 0x99,
+        ];
+        let stored = u16::from(desc[30]) | (u16::from(desc[31]) << 8);
+        assert_eq!(stored, 0x993e, "the word mke2fs wrote");
+        assert_eq!(
+            gdt_csum16(&uuid, 0, &mut desc),
+            0x993e,
+            "the fold stops before the checksum field"
+        );
+        desc[30] = 0;
+        desc[31] = 0;
+        assert_eq!(
+            gdt_csum16(&uuid, 0, &mut desc),
+            0x993e,
+            "a zeroed field folds the same way - it is not read at all"
+        );
+    }
+
+    #[test]
+    fn a_64_byte_descriptor_fold_covers_its_tail() {
+        // Measured on a `-O uninit_bg,64bit,^metadata_csum` volume: the
+        // stored word is the prefix fold and then the tail (bytes 32..64),
+        // with the checksum field itself still skipped (§3.79).
+        let uuid = [
+            0x34, 0xa5, 0x8f, 0x59, 0x73, 0xb1, 0x48, 0xf1, 0x98, 0xbd, 0xed, 0x58, 0x6a, 0xf0,
+            0xc1, 0xd5,
+        ];
+        let mut desc = [
+            0x03, 0x01, 0x00, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x13, 0x01, 0x00, 0x00, 0xe0, 0x0e,
+            0xf5, 0x07, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xf5, 0x07, 0x76, 0xc5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            u16::from(desc[30]) | (u16::from(desc[31]) << 8),
+            0xc576,
+            "the word mke2fs wrote"
+        );
+        assert_eq!(
+            gdt_csum16(&uuid, 0, &mut desc),
+            0xc576,
+            "the tail is folded after the skipped field"
+        );
+        assert_eq!(
+            gdt_csum16(&uuid, 0, &mut desc[..32]),
+            0x262b,
+            "without the tail the prefix alone answers a different word"
+        );
     }
 }

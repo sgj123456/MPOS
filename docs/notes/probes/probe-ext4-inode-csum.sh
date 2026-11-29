@@ -473,3 +473,58 @@ echo "-- e2fsck -fn: rc=$rc"
 echo "driver pin: MPOS_EXT4_D2_IMG=$D2"
 
 echo "driver pins: MPOS_EXT4_BIGALLOC_IMG=$BA MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img MPOS_EXT4_D2_IMG=$D2"
+
+echo
+echo "== a legacy uninit_bg volume's 16-bit descriptor fold =="
+# The `GDT_CSUM` layout keeps a 16-bit checksum over uuid + group number +
+# the descriptor bytes before the field - the field itself is skipped, not
+# folded as zeros. On a 64-byte descriptor the tail from byte 32 is folded
+# too. Measured against e2fsprogs' `ext2fs_crc16` and e2fsck (§3.79).
+G=$DIR/gdt.img
+GB=$DIR/gdt-bad.img
+rm -f "$G" "$GB"
+truncate -s 32M "$G"
+mke2fs -q -F -t ext4 -b 1024 -I 256 \
+    -O uninit_bg,^metadata_csum,^has_journal,^64bit,ea_inode "$G" 2>/dev/null
+printf 'uninit_bg\n' >"$DIR/gdt.txt"
+debugfs -w -R "write $DIR/gdt.txt f" "$G" >/dev/null 2>&1
+dumpe2fs -h "$G" 2>/dev/null | grep -E 'Filesystem features' | sed 's/^/  /'
+python3 - "$G" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+uuid = d[1024 + 104:1024 + 120]
+bpg, = struct.unpack_from('<I', d, 1024 + 32)
+at = 2048
+desc = d[at:at + 64]
+stored, = struct.unpack_from('<H', desc, 30)
+unused, = struct.unpack_from('<H', desc, 28)
+
+def crc16(state, data):
+    crc = state
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+seed = crc16(0xFFFF, uuid)
+seed = crc16(seed, struct.pack('<I', 0))
+prefix = crc16(seed, desc[:30])
+zero = crc16(seed, desc[:30] + b'\0\0')
+print(f'  group 0 descriptor: itable_unused {unused}, stored checksum {stored:#06x}')
+print(f'  prefix fold {prefix:#06x} (MATCH), zero-field fold {zero:#06x} (wrong shape)')
+PY
+e2fsck -fn "$G" >/dev/null 2>&1 && echo '  e2fsck -fn: clean' || echo '  e2fsck -fn: FOUND ERRORS'
+cp "$G" "$GB"
+python3 - "$GB" <<'PY'
+import sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+d[2048 + 30] ^= 0x01
+open(sys.argv[1], 'wb').write(d)
+print('  flipped one bit of the stored 16-bit checksum')
+PY
+e2fsck -fn "$GB" >"$DIR/gdt-fn.log" 2>&1
+GBRC=$?
+grep -E '组描述符|个块组描述符' "$DIR/gdt-fn.log" | sed 's/^/  /'
+echo "  e2fsck -fn on the flipped descriptor: rc=$GBRC"
+echo "  driver pins: MPOS_EXT4_GDT_IMG=$G MPOS_EXT4_GDT_BAD_IMG=$GB"

@@ -197,7 +197,12 @@ impl Core {
     /// inside the used region. Lives only in the 64-byte descriptor, where
     /// the field sits at 28 with its high half at 50.
     fn push_itable_high_water(&self, g: u32, idx: u32) {
-        if !self.sb.has_64bit {
+        // The field exists whenever the descriptor layout is the `uninit_bg`
+        // one - `GDT_CSUM` or `metadata_csum` - not only on a 64-bit volume:
+        // a 32-byte descriptor carries it as a u16 at offset 28, and this
+        // volume's group 0 promised 2036 unused tail slots. Taking a slot
+        // without moving that promise is exactly what e2fsck names (§3.79).
+        if !(self.sb.has_64bit || self.sb.has_gdt_csum || self.sb.has_metadata_csum) {
             return;
         }
         let per = self.sb.inodes_per_group;
