@@ -4324,34 +4324,54 @@ impl Inode for Ext4Ino {
         if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
             return Err(VfsError::Exists);
         }
-        let child = self.fs.new_inode(NodeKind::Symlink, self.ino, None)?;
-        let mut data = self.fs.read_inode(child);
-        let bytes = target.as_bytes();
-        if bytes.len() as u32 <= FAST_SYMLINK_MAX {
-            // A fast link: the target *is* the block-pointer area, so no block
-            // is ever allocated and `i_blocks` stays zero - which is the very
-            // thing that says the target lives in the inode.
-            let mut raw = [0u8; FAST_SYMLINK_MAX as usize];
-            raw[..bytes.len()].copy_from_slice(bytes);
-            for (i, ptr) in data.block.iter_mut().enumerate() {
-                *ptr = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().expect("four bytes"));
+        // One operation (§3.87): the link inode's record and, for a long
+        // target, its data block, plus the parent's directory block and the
+        // entry that names it are one transaction - a symlink that exists is a
+        // symlink whose target reads back, and a crash leaves it whole or
+        // absent. The closure frees the fresh inode on an error so a failed
+        // link leaves no name and no allocation either.
+        self.fs.begin_operation();
+        let mut child = None;
+        let created = (|| -> VfsResult<Arc<dyn Inode>> {
+            let c = self.fs.new_inode(NodeKind::Symlink, self.ino, None)?;
+            child = Some(c);
+            let mut data = self.fs.read_inode(c);
+            let bytes = target.as_bytes();
+            if bytes.len() as u32 <= FAST_SYMLINK_MAX {
+                // A fast link: the target *is* the block-pointer area, so no block
+                // is ever allocated and `i_blocks` stays zero - which is the very
+                // thing that says the target lives in the inode.
+                let mut raw = [0u8; FAST_SYMLINK_MAX as usize];
+                raw[..bytes.len()].copy_from_slice(bytes);
+                for (i, ptr) in data.block.iter_mut().enumerate() {
+                    *ptr =
+                        u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().expect("four bytes"));
+                }
+            } else {
+                // Too long for the inode, so it reads like a file's contents - and
+                // `readlink` reads it back that way.
+                let (block, allocated) = self.fs.bmap_ensure(&mut data, c, 0)?;
+                if allocated {
+                    data.blocks += self.fs.block_units(data.flags);
+                }
+                self.fs.write_bytes(block, 0, bytes);
             }
-        } else {
-            // Too long for the inode, so it reads like a file's contents - and
-            // `readlink` reads it back that way.
-            let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, 0)?;
-            if allocated {
-                data.blocks += self.fs.block_units(data.flags);
-            }
-            self.fs.write_bytes(block, 0, bytes);
-        }
-        data.size = bytes.len() as u64;
-        self.fs.write_inode(child, &data);
+            data.size = bytes.len() as u64;
+            self.fs.write_inode(c, &data);
 
-        self.fs
-            .dir_add(&mut dir, self.ino, name, child, FT_SYMLINK)?;
-        self.fs.write_inode(self.ino, &dir);
-        Ok(self.wrap(child))
+            self.fs.dir_add(&mut dir, self.ino, name, c, FT_SYMLINK)?;
+            self.fs.write_inode(self.ino, &dir);
+            Ok(self.wrap(c))
+        })();
+        if let Err(error) = created.as_ref() {
+            if let Some(c) = child {
+                self.fs.free_inode(c);
+            }
+            self.fs.end_operation();
+            return Err(*error);
+        }
+        self.fs.end_operation();
+        created
     }
 
     /// Hard-link `target` under `name`: the directory gains an entry naming
@@ -8234,6 +8254,76 @@ mod tests {
                 panic!(
                     "crash after {n} writes left name={present} inode={allocated}: a create is one transaction"
                 );
+            }
+        }
+    }
+
+    /// §3.87: a symlink writes the link inode's record (and, for a long
+    /// target, its data block) and the directory entry that names it as one
+    /// transaction - measured torn shapes are the same two §3.84 classes
+    /// (`独立的 inode` for a record without a name, `含有已删除或未使用的
+    /// inode` for a name without a record).
+    #[test]
+    fn a_symlink_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let before = journal_super(&dev);
+        let link = fs.root().symlink("ln", "target/one").expect("symlink ln");
+        assert_eq!(link.metadata().ino, 13);
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "one transaction for the record and the name (before {before:?}, after {after:?})"
+        );
+        drop(link);
+        fs.flush_all();
+        drop(fs);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        assert_eq!(
+            fs.root()
+                .lookup("ln")
+                .expect("the name")
+                .readlink()
+                .expect("readlink"),
+            "target/one"
+        );
+    }
+
+    /// §3.87: every device-write point of a symlink, frozen and remounted: the
+    /// name is present iff inode 13 is an allocated record, and a present link
+    /// still reads its target.
+    #[test]
+    fn a_crash_in_a_symlink_leaves_the_name_and_its_inode_together() {
+        let clean = roomy_journaled_volume();
+        let fs = mounted(clean.clone() as Arc<dyn BlockDev>);
+        fs.root().symlink("ln", "target/one").expect("symlink ln");
+        fs.flush_all();
+        drop(fs);
+        for n in 0..=16 {
+            let dev = Arc::new(CrashingDev {
+                inner: roomy_journaled_volume(),
+                writes: AtomicUsize::new(0),
+                crash_after: n,
+            });
+            let fs = mounted(dev.clone());
+            fs.root().symlink("ln", "target/one").expect("symlink ln");
+            fs.flush_all();
+            drop(fs);
+            let fs = mounted(dev.inner.clone() as Arc<dyn BlockDev>);
+            let present = fs.root().lookup("ln");
+            let fresh = fs.core.read_inode(13);
+            let allocated = fresh.mode != 0 && fresh.links != 0;
+            match present {
+                Ok(link) => {
+                    assert!(allocated, "crash after {n}: a name that reads");
+                    assert_eq!(link.readlink().expect("readlink"), "target/one");
+                }
+                Err(VfsError::NoEntry) => {
+                    assert!(!allocated, "crash after {n}: no name, an allocation");
+                }
+                Err(other) => panic!("crash after {n}: unexpected {other:?}"),
             }
         }
     }
