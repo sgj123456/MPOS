@@ -28,6 +28,11 @@
 #            table, journal blocks, an external xattr block - moves with the
 #            block size. e2fsck -fn refs the image; handing the same image to
 #            MPOS_EXT4_XATTR_OUT exercises the driver's writer at this size.
+# Section K: the other block sizes and features whose numbers move with them:
+#            2 KiB blocks; 4 KiB blocks with inline_data (the body is still
+#            the record's 60 bytes, so no block size appears in that path);
+#            4 KiB blocks with bigalloc (the descriptor counts 64 KiB
+#            clusters, statfs answers blocks).
 #
 # Every number in docs/notes/03-filesystem.md §3.52/§3.52b/§3.52c/§3.52d/§3.52e/§3.53
 # comes from this script. It needs only e2fsprogs (mke2fs, debugfs, e2fsck) -
@@ -701,3 +706,36 @@ PY
 e2fsck -fn "$B4" >/dev/null 2>&1 && echo '  e2fsck -fn: clean' || echo '  e2fsck -fn: FOUND ERRORS'
 echo "  pin: MPOS_EXT4_B4K_IMG=$B4"
 echo "  writer referee: MPOS_EXT4_XATTR_OUT=$B4, then run this script again with $B4 as \$2"
+
+echo
+echo '=== K: the other block sizes, and the features whose numbers move with them'
+printf 'two-kilo blocks\n' >"$DIR/p2k.txt"
+printf 'inline on four-kilo\n' >"$DIR/pinl.txt"
+printf 'x' >"$DIR/pone.txt"
+B2=$DIR/b2k.img
+rm -f "$B2"
+truncate -s 64M "$B2"
+mke2fs -q -F -t ext4 -b 2048 -I 256 -O ^has_journal,ea_inode "$B2"
+debugfs -w -R "write $DIR/p2k.txt f" "$B2" >/dev/null 2>&1
+dumpe2fs -h "$B2" 2>/dev/null | grep -E 'Block size|Inode size' | sed 's/^/  2k /'
+e2fsck -fn "$B2" >/dev/null 2>&1 && echo '  2k e2fsck -fn: clean' || echo '  2k e2fsck -fn: FOUND ERRORS'
+BI=$DIR/b4k-inline.img
+rm -f "$BI"
+truncate -s 64M "$BI"
+mke2fs -q -F -t ext4 -b 4096 -I 256 -O inline_data,^has_journal,^metadata_csum "$BI" 2>/dev/null
+debugfs -w -R "write $DIR/pinl.txt small" "$BI" >/dev/null 2>&1
+debugfs -w -R "write $DIR/pone.txt tiny" "$BI" >/dev/null 2>&1
+debugfs -w -R "mkdir d" "$BI" >/dev/null 2>&1
+debugfs -R "stat small" "$BI" 2>/dev/null | grep -E 'Flags:|Size:' | sed 's/^/  4k-inline small /'
+e2fsck -fn "$BI" >/dev/null 2>&1 && echo '  4k-inline e2fsck -fn: clean' || echo '  4k-inline e2fsck -fn: FOUND ERRORS'
+BB=$DIR/b4k-bigalloc.img
+rm -f "$BB"
+truncate -s 128M "$BB"
+mke2fs -q -F -t ext4 -b 4096 -C 65536 -O bigalloc,^has_journal "$BB" 2>/dev/null
+debugfs -w -R "write $DIR/p2k.txt f" "$BB" >/dev/null 2>&1
+dumpe2fs -h "$BB" 2>/dev/null | grep -E 'Block size|Cluster size|Clusters per group|Free blocks' | sed 's/^/  4k-bigalloc /'
+e2fsck -fn "$BB" >/dev/null 2>&1 && echo '  4k-bigalloc e2fsck -fn: clean' || echo '  4k-bigalloc e2fsck -fn: FOUND ERRORS'
+echo "  pins: MPOS_EXT4_B2K_IMG=$B2"
+echo "        MPOS_EXT4_B4K_INLINE_IMG=$BI"
+echo "        MPOS_EXT4_B4K_BIGALLOC_IMG=$BB"
+echo "  writer referee: MPOS_EXT4_XATTR_OUT=$B2 or $BI (both have a file f to write on)"

@@ -4515,6 +4515,25 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 402** (2026-11-29). **The other block sizes, and the features whose numbers move with
+them.** Item 401 pinned one 4 KiB volume and named the combinations it left: 2 KiB parsed but not
+exercised, and 4 KiB never crossed with `inline_data` or `bigalloc`. Measured with e2fsprogs alone
+(probe `=== K`, `docs/notes/` §3.77): a `-b 2048` image (block size 2048, inode 256, `e2fsck -fn`
+clean); a `-b 4096 -O inline_data` image whose 20-byte `small` keeps flags `0x10000000` and
+`Size: 20` (the body is still the record's 60 bytes plus a `system.data` tail, so no block size
+appears in that path); a `-b 4096 -C 65536 -O bigalloc` image (cluster 65536, clusters per group
+32768 - eight units per KiB again - `Free blocks: 32528`, clean). Pins: three env tests
+(`MPOS_EXT4_B2K_IMG`, `MPOS_EXT4_B4K_INLINE_IMG`, `MPOS_EXT4_B4K_BIGALLOC_IMG`) asserting the
+superblock words, the read-only mounts, `statfs` in blocks and the bodies; the 4 KiB images are
+also driven through the writer (`MPOS_EXT4_XATTR_OUT`) with `e2fsck -fn` clean. The counterfactual
+disables the inline-record branch and the 4 KiB inline test panics `the inline body`, while the
+two derivation counterfactuals are item 401's and item 397's. Gate `build/gate-xattr41.log` exit 0:
+stage 1 1518/0 (49.84 s), x86_64 pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0),
+clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus,
+12 smoke). Named: fixtures stay 1 KiB; 4 KiB with a *dirty* journal replay is unexercised; 8 KiB is
+refused and 64 KiB is rejected by e2fsprogs here; bigalloc writes, operation boundaries / atomic
+rename, 64-bit or checksummed journals, deep htree growth, and the crypto family remain named gaps.
+
 **item 401** (2026-11-29). **A block size is the superblock's word.** The
 driver already derived every position from `1024 << s_log_block_size`, but
 every test image in the sweep was 1 KiB, so one hardcoded `1024` anywhere
