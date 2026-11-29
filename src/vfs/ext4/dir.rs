@@ -19,11 +19,40 @@ impl Core {
             .collect()
     }
 
-    pub(crate) fn dir_lookup(&self, dir: &InodeData, name: &str) -> VfsResult<Option<u32>> {
-        let block_size = self.block_size();
+    /// One leaf block of a directory, with the trailer check a
+    /// `metadata_csum` volume's format defines.
+    ///
+    /// The fold covers the directory's inode number and generation in place of
+    /// the fake entry's own fields, and the stored word is the trailer's last
+    /// four octets. A page whose bytes no longer match is damage: `e2fsck -fn`
+    /// refuses a one-bit change there with `目录 inode 2，块 #0：目录通过了
+    /// 检查，但校验和错误。` while the image it was taken from is clean
+    /// (`docs/notes/` §3.64, §3.65). The refusal is `EUCLEAN`, not `EIO` - the
+    /// choice §3.33 measured for an inode `ext4_iget` refuses.
+    fn dir_page(
+        &self,
+        dir_ino: u32,
+        dir: &InodeData,
+        block: u64,
+    ) -> VfsResult<alloc::vec::Vec<u8>> {
+        let mut page = alloc::vec![0u8; self.block_size()];
+        self.read_bytes(block, 0, &mut page);
+        if self.sb.has_metadata_csum
+            && !csum::dir_checksum_matches(&page, self.sb.csum_seed, dir_ino, dir.generation)
+        {
+            return Err(VfsError::Unclean);
+        }
+        Ok(page)
+    }
+
+    pub(crate) fn dir_lookup(
+        &self,
+        dir_ino: u32,
+        dir: &InodeData,
+        name: &str,
+    ) -> VfsResult<Option<u32>> {
         for block in self.dir_blocks(dir) {
-            let mut page = vec![0u8; block_size];
-            self.read_bytes(block, 0, &mut page);
+            let page = self.dir_page(dir_ino, dir, block)?;
             if let Some(ino) = dir_find(&page, name) {
                 return Ok(Some(ino));
             }
@@ -34,9 +63,13 @@ impl Core {
     /// Every entry of a directory, name and file type, in on-disk order.
     /// The readdir behind `ls`: same block walk as `dir_lookup`, but nothing
     /// stops early.
-    pub(crate) fn dir_entries(&self, dir: &InodeData) -> VfsResult<Vec<(String, NodeKind)>> {
+    pub(crate) fn dir_entries(
+        &self,
+        dir_ino: u32,
+        dir: &InodeData,
+    ) -> VfsResult<Vec<(String, NodeKind)>> {
         Ok(self
-            .dir_entries_positioned(dir)?
+            .dir_entries_positioned(dir_ino, dir)?
             .into_iter()
             .map(|(_at, name, kind)| (name, kind))
             .collect())
@@ -61,6 +94,7 @@ impl Core {
     /// the positions of the blocks that follow.
     pub(crate) fn dir_entries_positioned(
         &self,
+        dir_ino: u32,
         dir: &InodeData,
     ) -> VfsResult<Vec<(u64, String, NodeKind)>> {
         let block_size = self.block_size();
@@ -70,8 +104,7 @@ impl Core {
             let Some(block) = self.bmap_lookup(dir, logical) else {
                 continue;
             };
-            let mut page = vec![0u8; block_size];
-            self.read_bytes(block, 0, &mut page);
+            let page = self.dir_page(dir_ino, dir, block)?;
             dir_walk_at(&page, |at, _ino, ftype, name| {
                 // A name that is not text names nothing we can list; skip it
                 // rather than fail the whole readdir.

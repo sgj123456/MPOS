@@ -281,6 +281,29 @@ pub fn inode_checksum_matches(rec: &[u8], seed: u32, ino: u32) -> bool {
     true
 }
 
+/// Whether a leaf directory block carries the trailer checksum its bytes
+/// produce.
+///
+/// `dir_csum` folds the directory's inode number and generation, then every
+/// octet before the twelve-byte fake entry; the stored word is that fake
+/// entry's last four octets. A block whose bytes no longer match is damage -
+/// `e2fsck -fn` refuses a one-bit change there with
+/// `目录 inode 2，块 #0：目录通过了检查，但校验和错误。` while the image it was
+/// taken from is clean (`docs/notes/` §3.64, §3.65). The answer a caller gets
+/// is `EUCLEAN`, not `EIO` (measured precedent §3.33).
+pub fn dir_checksum_matches(page: &[u8], seed: u32, dir_ino: u32, dir_gen: u32) -> bool {
+    if page.len() < 12 {
+        return false;
+    }
+    let stored = u32::from_le_bytes([
+        page[page.len() - 4],
+        page[page.len() - 3],
+        page[page.len() - 2],
+        page[page.len() - 1],
+    ]);
+    dir_csum(seed, dir_ino, dir_gen, page) == stored
+}
+
 /// An extent block's tail checksum: the same inode folds, then the header
 /// and live entries up to where the tail's checksum word goes. Where that
 /// end falls (twelve header bytes plus twelve per entry) is the caller's
@@ -294,7 +317,7 @@ pub fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::{
-        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_csum, gdt_csum,
+        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_checksum_matches, dir_csum, gdt_csum,
         inode_checksum_matches, inode_csum, xattr_block_csum,
     };
 
@@ -340,6 +363,32 @@ mod tests {
         let (lo, _) = inode_csum(seed, ino, 0, &mut zeroed);
         small[124..126].copy_from_slice(&lo.to_le_bytes());
         assert!(inode_checksum_matches(&small, seed, ino));
+    }
+
+    /// A leaf page the fold itself stamped is accepted until a byte it covers
+    /// changes; the stored word lives in the trailer's last four octets.
+    #[test]
+    fn a_directory_page_matches_its_own_trailer_until_a_byte_changes() {
+        let seed = 0x48de_a015;
+        let mut page = [0u8; 1024];
+        page[0..8].copy_from_slice(&[2, 0, 0, 0, 12, 0, 1, 2]);
+        let c = dir_csum(seed, 2, 7, &page);
+        page[1020..1024].copy_from_slice(&c.to_le_bytes());
+        assert!(dir_checksum_matches(&page, seed, 2, 7));
+        let mut bad = page;
+        bad[1] ^= 1;
+        assert!(
+            !dir_checksum_matches(&bad, seed, 2, 7),
+            "a covered byte disagrees"
+        );
+        assert!(
+            !dir_checksum_matches(&page, seed, 3, 7),
+            "another inode disagrees"
+        );
+        assert!(
+            !dir_checksum_matches(&page, seed, 2, 8),
+            "another generation disagrees"
+        );
     }
 
     /// The external xattr block probe B wrote, rebuilt byte for byte from the

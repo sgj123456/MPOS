@@ -3332,7 +3332,10 @@ impl Inode for Ext4Ino {
             }
             return Ok(self.wrap(child));
         }
-        let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
+        let child = self
+            .fs
+            .dir_lookup(self.ino, &dir, name)?
+            .ok_or(VfsError::NoEntry)?;
         // A name that reaches an inode whose link count is already zero is a
         // **deleted inode still referenced** - a killed writer's leftover, and
         // damage this filesystem cannot repair. Linux's `ext4_iget` refuses
@@ -3389,7 +3392,7 @@ impl Inode for Ext4Ino {
         }
         self.require_dir()?;
         let mut dir = self.data()?;
-        if self.fs.dir_lookup(&dir, name)?.is_some() {
+        if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
             return Err(VfsError::Exists);
         }
         let ftype = match kind {
@@ -3426,7 +3429,10 @@ impl Inode for Ext4Ino {
         let mut dir = self.data()?;
         // Looked up before anything is touched, so a refusal leaves the
         // directory exactly as it was.
-        let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
+        let child = self
+            .fs
+            .dir_lookup(self.ino, &dir, name)?
+            .ok_or(VfsError::NoEntry)?;
         let mut data = self.fs.read_inode(child);
         if vfs_kind(&data) == NodeKind::Dir {
             return Err(VfsError::IsDir);
@@ -3511,8 +3517,14 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         self.require_dir()?;
         let mut dir = self.data()?;
-        let first = self.fs.dir_lookup(&dir, a)?.ok_or(VfsError::NoEntry)?;
-        let second = self.fs.dir_lookup(&dir, b)?.ok_or(VfsError::NoEntry)?;
+        let first = self
+            .fs
+            .dir_lookup(self.ino, &dir, a)?
+            .ok_or(VfsError::NoEntry)?;
+        let second = self
+            .fs
+            .dir_lookup(self.ino, &dir, b)?
+            .ok_or(VfsError::NoEntry)?;
         if first == second {
             return Ok(());
         }
@@ -3560,10 +3572,13 @@ impl Inode for Ext4Ino {
         }
         let mut dir = self.data()?;
         let mut other_dir = dst.data()?;
-        let mine = self.fs.dir_lookup(&dir, a)?.ok_or(VfsError::NoEntry)?;
+        let mine = self
+            .fs
+            .dir_lookup(self.ino, &dir, a)?
+            .ok_or(VfsError::NoEntry)?;
         let theirs = self
             .fs
-            .dir_lookup(&other_dir, b)?
+            .dir_lookup(dst.ino, &other_dir, b)?
             .ok_or(VfsError::NoEntry)?;
         self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
         self.fs.rewrite_entry(&mut other_dir, dst.ino, b, 0)?;
@@ -3599,7 +3614,10 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         self.require_dir()?;
         let mut dir = self.data()?;
-        let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
+        let child = self
+            .fs
+            .dir_lookup(self.ino, &dir, name)?
+            .ok_or(VfsError::NoEntry)?;
         let data = self.fs.read_inode(child);
         if vfs_kind(&data) != NodeKind::Dir {
             return Err(VfsError::NotDir);
@@ -3609,7 +3627,7 @@ impl Inode for Ext4Ino {
             .downcast_ref::<Ext4Ino>()
             .ok_or(VfsError::Unsupported)?;
         let mut dst_dir = dst.data()?;
-        if self.fs.dir_lookup(&dst_dir, to_name)?.is_some() {
+        if self.fs.dir_lookup(dst.ino, &dst_dir, to_name)?.is_some() {
             return Err(VfsError::Exists);
         }
         // The new name first, so a failure here changes nothing.
@@ -3631,7 +3649,10 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         self.require_dir()?;
         let mut dir = self.data()?;
-        let child = self.fs.dir_lookup(&dir, name)?.ok_or(VfsError::NoEntry)?;
+        let child = self
+            .fs
+            .dir_lookup(self.ino, &dir, name)?
+            .ok_or(VfsError::NoEntry)?;
         let data = self.fs.read_inode(child);
         if vfs_kind(&data) != NodeKind::Dir {
             return Err(VfsError::NotDir);
@@ -3640,7 +3661,7 @@ impl Inode for Ext4Ino {
         // Anything else is something to lose, so the call stops here.
         let holds_something = self
             .fs
-            .dir_entries(&data)?
+            .dir_entries(child, &data)?
             .iter()
             .any(|(entry, _)| entry != "." && entry != "..");
         if holds_something {
@@ -3679,7 +3700,7 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         self.require_dir()?;
         let mut dir = self.data()?;
-        if self.fs.dir_lookup(&dir, name)?.is_some() {
+        if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
             return Err(VfsError::Exists);
         }
         let child = self.fs.new_inode(NodeKind::Symlink, self.ino, None)?;
@@ -3720,7 +3741,7 @@ impl Inode for Ext4Ino {
         self.fs.writable()?;
         self.require_dir()?;
         let mut dir = self.data()?;
-        if self.fs.dir_lookup(&dir, name)?.is_some() {
+        if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
             return Err(VfsError::Exists);
         }
         let child = target.metadata().ino as u32;
@@ -3775,7 +3796,7 @@ impl Inode for Ext4Ino {
         if dir.flags & FS_INLINE_DATA_FL != 0 {
             return self.inline_dir_entries(&dir);
         }
-        self.fs.dir_entries_positioned(&dir)
+        self.fs.dir_entries_positioned(self.ino, &dir)
     }
 
     /// Where this link points, spelled exactly as the filesystem stored it.
@@ -7244,6 +7265,34 @@ mod tests {
                     put16(&mut disk, at + 130, hi);
                 }
             }
+            // The root directory's leaf block needs its trailer too, and its
+            // last entry must stop before the twelve bytes the trailer keeps.
+            // A page without one is what a `metadata_csum` reader now refuses.
+            let ino2 = ext4_inode_at(2);
+            let mut rec2 = disk[ino2..ino2 + EXT4_INODE_SIZE].to_vec();
+            let gen2 = le32(&rec2, 100);
+            let base = EXT4_ROOT_BLOCK as usize * 1024;
+            let limit = 1024 - 12;
+            let mut walk = 0usize;
+            let mut last = 0usize;
+            while walk + 8 <= limit {
+                let rec_len = le16(&disk, base + walk + 4) as usize;
+                if rec_len < 8 {
+                    break;
+                }
+                last = walk;
+                walk += rec_len;
+                if walk > limit {
+                    break;
+                }
+            }
+            put16(&mut disk, base + last + 4, (limit - last) as u16);
+            disk[base + limit..base + 1024].fill(0);
+            put16(&mut disk, base + limit + 4, 12);
+            put16(&mut disk, base + limit + 6, 0xDE00);
+            let page = disk[base..base + 1024].to_vec();
+            let c = csum::dir_csum(seed, 2, gen2, &page);
+            put32(&mut disk, base + limit + 8, c);
         });
     }
 
@@ -7600,6 +7649,70 @@ mod tests {
             b"checksum payload".to_vec(),
             "the file and its bookkeeping survive a remount"
         );
+    }
+
+    #[test]
+    fn a_directory_whose_checksum_disagrees_is_refused() {
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        stamp_inode_checksums(&dev);
+        // One bit of the root leaf's stored trailer checksum: the entries
+        // still parse, so only the checksum door can tell this page apart from
+        // a sound one.
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let at = EXT4_ROOT_BLOCK as usize * 1024 + 1024 - 4;
+            let was = le32(&disk, at);
+            put32(&mut disk, at, was ^ 1);
+        });
+        let fs = mounted(dev.clone());
+        match fs.root().read_dir() {
+            Err(VfsError::Unclean) => {}
+            Err(other) => panic!("a directory checksum that disagrees is EUCLEAN, got {other:?}"),
+            Ok(_) => panic!("a page whose checksum disagrees must not be walked"),
+        }
+        match fs.root().lookup("hello") {
+            Err(VfsError::Unclean) => {}
+            Err(other) => panic!("a lookup through the damaged page is EUCLEAN, got {other:?}"),
+            Ok(_) => panic!("a lookup through the damaged page must not resolve"),
+        }
+    }
+
+    /// Mount a probe image read-write: the probes write the paths through env
+    /// vars so the images stay out of the repository.
+    fn probe_mount(path: &str) -> Ext4Fs {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("the probe image opens");
+        let sectors = file.metadata().expect("the image's length").len() / 512;
+        mounted(Arc::new(FileDev { file, sectors }))
+    }
+
+    /// The directory half of the measured referee: the clean image's root
+    /// lists normally, and the copy whose root leaf trailer checksum is one
+    /// bit off is refused with `EUCLEAN`. The probe script prints both paths
+    /// (`MPOS_EXT4_CSUM_OK_IMG`, `MPOS_EXT4_CSUM_DIR_IMG`).
+    #[test]
+    fn a_directory_whose_checksum_disagrees_is_refused_on_a_real_image() {
+        let (Ok(ok_path), Ok(bad_path)) = (
+            std::env::var("MPOS_EXT4_CSUM_OK_IMG"),
+            std::env::var("MPOS_EXT4_CSUM_DIR_IMG"),
+        ) else {
+            return;
+        };
+        let good = probe_mount(&ok_path);
+        let listing = good.root().read_dir().expect("the clean root lists");
+        assert!(listing.iter().any(|(name, _)| name == "f"));
+        drop(good);
+
+        let bad = probe_mount(&bad_path);
+        match bad.root().read_dir() {
+            Err(VfsError::Unclean) => {}
+            Err(other) => panic!("a directory checksum that disagrees is EUCLEAN, got {other:?}"),
+            Ok(_) => panic!("a page whose checksum disagrees must not be walked"),
+        }
     }
 
     /// Write a journal into a fixture: inode 8 maps blocks 100.. to `log`, its

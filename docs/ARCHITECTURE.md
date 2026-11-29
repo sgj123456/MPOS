@@ -379,8 +379,12 @@ that disagrees - the errno §3.33 measured for an inode `ext4_iget` refuses,
 deliberately not `EIO`. `Ext4Ino::data` and `lookup`'s child checks go through
 it; the writer paths keep the unchecked read because they own the record they
 are about to rewrite. The reference checker refuses the same one-bit edit
-(`Inode 12 通过检验，但其校验和与 inode 不符。修复？否`); directory blocks,
-extent blocks and bitmaps are not yet verified, and xattr blocks have been
+(`Inode 12 通过检验，但其校验和与 inode 不符。修复？否`). The directory
+half is verified too, measured (§3.65): `Core::dir_page` folds each leaf page
+with the directory's number and generation before a walker sees its entries, so
+the three directory readers take `dir_ino`; a page that disagrees is `EUCLEAN`
+(the reference checker's `目录 inode 2，块 #0：目录通过了检查，但校验和错误。`).
+Extent blocks and bitmaps are still unverified, and xattr blocks have been
 since §3.52b. A 128-byte inode carries only the low half, and its high-half
 field is never read.
 
