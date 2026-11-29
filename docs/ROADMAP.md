@@ -4515,6 +4515,33 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 414** (2026-11-29). **A `bigalloc` volume takes writes: the unit is
+the cluster.** Item 397 read these volumes and refused writes because every
+allocation path reserved blocks while the bitmap and the descriptor count
+clusters. Measured with e2fsprogs (probe §P): on a 15-byte file `i_blocks` is 32
+sectors - the whole 16 KiB unit - and the extent is `logical 0, len 1, start
+624` (cluster-aligned); `debugfs write` cannot allocate a multi-block bigalloc
+file, `fallocate f 1024 20000` can and gives `i_blocks 38016` with extents
+`logical 0 len 1 start 624` and `logical 1024 len 18977 (unwritten) start 1648`.
+The extents keep block units; only their start block is aligned, and `i_blocks`
+charges clusters. `block_units` now costs the unit, `alloc_block` takes a
+cluster bit and zeroes the unit, `free_block` takes a unit back once (every
+block of it maps to the same bit), `bump_free_units` moves the descriptor by
+clusters and the superblock by blocks, and `next_leaf_block` reuses `prev + 1`
+inside an allocated cluster so a sequential write is one aligned run; the
+cluster offset is measured from `s_first_data_block` (a 1 KiB volume reports 0
+while the fixture keeps 1). The real-image referee found a second defect:
+`bump_free`/`push_itable_high_water` derived the descriptor block from
+`s_first_data_block + 1`, which on a bigalloc volume is the superblock's own
+block; fixed to `s_sb_block + 1`. Pins: the fixture write (two clusters, blocks
+17..20, `i_blocks 8`, one four-block extent, `bfree` 108, remount reads), the
+real-image write (30000 bytes, `i_blocks 64`, report -32, `e2fsck -fn` rc 0),
+and the counterfactual (cluster reuse off: `i_blocks 16` vs 8). Gate
+`build/gate-xattr53.log` exit 0: stage 1 1547 tests/0 (144.76 s), x86_64 pass=362
+(kunit 52/0), aarch64 pass=356 (kunit 51/0), clippy within ratchet, depgraph
+unmoved, both fmt workspaces clean, fuzz 23 targets. Named: the block-map path
+on bigalloc, unwritten extents/delayed allocation (never made), 4 KiB bigalloc
+writes unexercised, and the standing journal-64bit/deep-htree/crypto gaps.
 **item 413** (2026-11-29). **The journal is a ring, and a wrapped transaction
 replays.** A crash on a real Linux volume can leave a committed transaction whose
 descriptor sits on the last log block and whose data continues at block 1; this

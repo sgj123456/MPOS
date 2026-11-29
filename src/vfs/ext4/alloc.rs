@@ -82,10 +82,31 @@ impl Core {
     /// it straddles the two counters, so the free-block u32 ends up with a
     /// stray 0xffff in its high half and `statfs` reports an absurd number.
     pub(crate) fn bump_free(&self, g: u32, blocks: i32, inodes: i32) {
+        self.bump_free_units(g, blocks, inodes, blocks, inodes);
+    }
+
+    /// §3.89: the descriptor's free-block count and the superblock's are not in
+    /// the same unit on a `bigalloc` volume - the group counts **clusters**
+    /// (one bitmap bit each) while the superblock counts **blocks** (§3.72
+    /// measured 2008 vs 32128, a ratio apart). So an allocation moves the two
+    /// by different amounts, and one call carries both deltas.
+    fn bump_free_units(
+        &self,
+        g: u32,
+        group_blocks: i32,
+        group_inodes: i32,
+        super_blocks: i32,
+        super_inodes: i32,
+    ) {
         let block_size = self.block_size();
         let desc_size = self.sb.desc_size as usize;
         let at = g as usize * desc_size;
-        let desc_block = self.sb.first_data_block as u64 + 1 + (at / block_size) as u64;
+        // The descriptor table starts at the block right after the *superblock*,
+        // wherever that is (§3.72): on a `bigalloc` 1 KiB volume
+        // `s_first_data_block` is 0 while the superblock is still in block 1,
+        // and deriving this from the data start wrote a descriptor over the
+        // superblock itself.
+        let desc_block = self.sb.sb_block + 1 + (at / block_size) as u64;
         let desc_off = at % block_size;
         // The same two numbers, twice, in two shapes: u16 pairs in the
         // descriptor (with a high half once the layout is 64 bytes) and u32s
@@ -108,8 +129,8 @@ impl Core {
                     set16(page, hi, (now >> 16) as u16);
                 }
             };
-            bump(page, desc_off + 12, desc_off + 44, blocks);
-            bump(page, desc_off + 14, desc_off + 46, inodes);
+            bump(page, desc_off + 12, desc_off + 44, group_blocks);
+            bump(page, desc_off + 14, desc_off + 46, group_inodes);
             true
         });
         self.update_block(self.sb.sb_block, |page| {
@@ -119,7 +140,7 @@ impl Core {
                 // the whole point of the high one, and adding to each half
                 // separately loses it.
                 let was = le32(page, at + 12) as u64 | ((le32(page, at + 344) as u64) << 32);
-                let now = (was as i64 + blocks as i64) as u64;
+                let now = (was as i64 + super_blocks as i64) as u64;
                 set32(page, at + 12, now as u32);
                 // 344, not 340: 340 is the high half of the *reserved* count.
                 set32(page, at + 344, (now >> 32) as u32);
@@ -127,7 +148,7 @@ impl Core {
                 set32(
                     page,
                     at + 12,
-                    (le32(page, at + 12) as i64 + blocks as i64) as u32,
+                    (le32(page, at + 12) as i64 + super_blocks as i64) as u32,
                 );
             }
             // Inodes are counted in 32 bits everywhere: there is no high word
@@ -135,7 +156,7 @@ impl Core {
             set32(
                 page,
                 at + 16,
-                (le32(page, at + 16) as i64 + inodes as i64) as u32,
+                (le32(page, at + 16) as i64 + super_inodes as i64) as u32,
             );
             if self.sb.has_metadata_csum {
                 // The counters above live inside what the superblock's own
@@ -181,6 +202,12 @@ impl Core {
     }
 
     pub(crate) fn alloc_block(&self) -> VfsResult<u64> {
+        // §3.89: on a `bigalloc` volume the bitmap's unit is the **cluster** -
+        // one bit covers `blocks_per_cluster` blocks, and the descriptor's
+        // free count is clusters while the superblock's is blocks (§3.72).
+        // The number handed out is the cluster's first block; the whole unit
+        // is zeroed, because a fresh allocation reads as zeros.
+        let ratio = self.sb.blocks_per_cluster() as u64;
         let per_group = self.sb.blocks_per_group as u64;
         for g in 0..self.groups {
             let group = self.group(g);
@@ -196,7 +223,7 @@ impl Core {
                     }
                     let bit = byte.trailing_ones();
                     *byte |= 1 << bit;
-                    let block = first + (byte_i * 8 + bit as usize) as u64;
+                    let block = first + (byte_i * 8 + bit as usize) as u64 * ratio;
                     if block < self.sb.blocks_count {
                         found = Some(block);
                     }
@@ -205,14 +232,13 @@ impl Core {
                 found.is_some()
             });
             if let Some(block) = found {
-                self.bump_free(g, -1, 0);
-                // A freshly allocated block reads as zeros, whoever gets it:
-                // ext2 promises nothing about old contents, and callers rely
-                // on holes and unwritten tails being zero.
-                self.update_block(block, |page| {
-                    page.fill(0);
-                    true
-                });
+                self.bump_free_units(g, -1, 0, -(ratio as i32), 0);
+                for offset in 0..ratio {
+                    self.update_block(block + offset, |page| {
+                        page.fill(0);
+                        true
+                    });
+                }
                 return Ok(block);
             }
         }
@@ -236,7 +262,7 @@ impl Core {
         let desc_size = self.sb.desc_size as usize;
         let bs = self.block_size();
         let at = g as usize * desc_size;
-        let block = self.sb.first_data_block as u64 + 1 + (at / bs) as u64;
+        let block = self.sb.sb_block + 1 + (at / bs) as u64;
         let off = at % bs;
         self.update_block(block, |page| {
             let was = le16(page, off + 28) as u32
@@ -331,6 +357,7 @@ impl Core {
     /// nothing about them, and [`Self::alloc_block`] zeroes a block before
     /// anyone gets it.
     pub(crate) fn free_block(&self, block: u64) {
+        let ratio = self.sb.blocks_per_cluster() as u64;
         let per_group = self.sb.blocks_per_group as u64;
         let first = self.sb.first_data_block as u64;
         // The number arrives out of an inode's own mapping, so it is disk data.
@@ -343,20 +370,34 @@ impl Core {
         if block < first {
             return;
         }
+        // On `bigalloc` the bitmap's bit is the **cluster** the block belongs
+        // to (§3.89), and every block of one cluster maps to the same bit: the
+        // first free takes the whole unit back, the rest find it clear and
+        // change nothing. Counting them again would give the cluster away a
+        // second time.
+        let bit = ((block - first) / ratio) % (per_group / ratio);
         let g = ((block - first) / per_group) as u32;
         if g >= self.groups {
             return;
         }
-        let bit = (block - first) % per_group;
         let group = self.group(g);
         if !self.group_is_live(&group) {
             return;
         }
+        let mut cleared = false;
         self.update_block(group.block_bitmap, |page| {
-            page[(bit / 8) as usize] &= !(1u8 << (bit % 8));
+            let byte = &mut page[(bit / 8) as usize];
+            let mask = 1u8 << (bit % 8);
+            if *byte & mask == 0 {
+                return false;
+            }
+            *byte &= !mask;
+            cleared = true;
             true
         });
-        self.bump_free(g, 1, 0);
+        if cleared {
+            self.bump_free_units(g, 1, 0, ratio as i32, 0);
+        }
     }
 
     /// Free every block `data` maps. A block map's are the direct ones plus

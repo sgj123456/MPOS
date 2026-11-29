@@ -55,6 +55,45 @@ impl Core {
         block.filter(|&block| self.block_is_live(block))
     }
 
+    /// §3.89: the block a fresh leaf entry at `l` receives. On a `bigalloc`
+    /// volume an allocation is a **cluster**, so a sequential write inside one
+    /// costs nothing more after the first block: when `l - 1` is mapped by this
+    /// leaf and is not the cluster's last block, the next block comes from the
+    /// same unit with no allocation and no charge. The first block of a unit
+    /// (and block 0) allocates a cluster. The caller merges the result into the
+    /// previous extent when logical and physical adjacency agree, so one
+    /// sequential write through a cluster ends as one aligned run.
+    pub(crate) fn next_leaf_block(&self, node: &[u8], l: u64) -> VfsResult<(u64, bool)> {
+        if !self.sb.has_bigalloc || l == 0 {
+            return Ok((self.alloc_block()?, true));
+        }
+        let ratio = self.sb.blocks_per_cluster() as u64;
+        let count = ext_entries(node);
+        let mut previous = None;
+        for i in 0..count {
+            let (first, raw_len, start) = ext_leaf(node, i);
+            let (len, _) = ext_len(raw_len);
+            if l > first as u64 && l - 1 < first as u64 + len {
+                previous = Some(start + (l - 1 - first as u64));
+                break;
+            }
+        }
+        if let Some(previous) = previous {
+            // The unit's offset is measured from the first data block: a 1 KiB
+            // `bigalloc` fixture still carries `s_first_data_block = 1`, and
+            // `block % ratio` would call that cluster's first block its last.
+            let first = self.sb.first_data_block as u64;
+            let at = previous.saturating_sub(first) % ratio;
+            if at + 1 < ratio
+                && previous + 1 < self.sb.blocks_count
+                && self.block_is_live(previous + 1)
+            {
+                return Ok((previous + 1, false));
+            }
+        }
+        Ok((self.alloc_block()?, true))
+    }
+
     /// Map logical block `l` for writing, allocating anything missing. Returns
     /// the disk block and whether anything new was allocated, for i_blocks
     /// accounting.
@@ -384,7 +423,7 @@ impl Core {
                 return Ok((start + (l - first as u64), false, None));
             }
         }
-        let block = self.alloc_block()?;
+        let (block, allocated) = self.next_leaf_block(node, l)?;
         if count < ext_max(node) {
             // A block that lands beside an extent it could have been part of
             // joins it instead of starting a new one. Logical and physical
@@ -405,7 +444,7 @@ impl Core {
                     && start + len == block
                 {
                     ext_write_leaf(node, at - 1, first, raw_len + 1, start);
-                    return Ok((block, true, None));
+                    return Ok((block, allocated, None));
                 }
             }
             if at < count {
@@ -417,16 +456,16 @@ impl Core {
                     && start == block + 1
                 {
                     ext_write_leaf(node, at, l as u32, raw_len + 1, block);
-                    return Ok((block, true, None));
+                    return Ok((block, allocated, None));
                 }
             }
             ext_insert(node, at);
             ext_write_leaf(node, at, l as u32, 1, block);
-            return Ok((block, true, None));
+            return Ok((block, allocated, None));
         }
         *nodes += 1;
         let split = self.ext_split(node, ino, genc, at, ExtInsert::Leaf(l), block)?;
-        Ok((block, true, Some(split)))
+        Ok((block, allocated, Some(split)))
     }
 
     /// The child of an index node that covers logical block `l`: the last

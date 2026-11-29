@@ -6431,3 +6431,63 @@ reuses a log block around the end (the reader accepts what a Linux jbd2 leaves);
 a wrapped log whose sequence runs past `u32::MAX` is not measured; journal
 64-bit tags/checksums, bigalloc writes, deep htree growth and the crypto family
 remain.
+
+## §3.89 A `bigalloc` volume takes writes, and the allocation unit is the cluster (item 414)
+
+Item 397 mounted these volumes read-only because the allocator reserved blocks
+while the bitmap and the descriptor count clusters. The write half is now there;
+what made it possible was measuring the units the reference tools use, and what
+it revealed was a second bug in code item 397 had only half-taught.
+
+**Measured (probe §P, `mke2fs -b 1024 -C 16384 -O bigalloc`).** On a 15-byte
+file: `i_blocks` **32** sectors - the whole 16 KiB cluster, not the one block the
+file uses - and an extent `logical 0, len 1 block, start 624`, where 624 = 39×16
+is cluster-aligned. `debugfs write` cannot allocate a multi-block bigalloc file
+at all (the inode ends at `Blockcount 0`, no extents); `debugfs fallocate f 1024
+20000` can, and on that file: `i_blocks 38016` (1188 clusters × 32), extents
+`logical 0, len 1, start 624` and `logical 1024, len 18977 (unwritten), start
+1648` (cluster 103, aligned). So: `ee_block`/`ee_len` keep their normal units
+(logical/physical **blocks**), the extent's start block is cluster-aligned, and
+`i_blocks` charges the unit. The uninit bit `0x8000` in `ee_len` is fallocate's,
+which this writer never makes.
+
+**Implementation.** `block_units` costs `ratio × block_size/512` sectors
+(`ratio` when the inode is huge-file); `alloc_block` reads a cluster bit, zeroes
+all `ratio` blocks and moves the descriptor by one cluster while the superblock
+moves by `ratio` blocks (new `bump_free_units` carries the two deltas);
+`free_block` maps every block of a cluster to one bit and takes the unit back
+once - a second block of the same cluster finds the bit clear and changes
+nothing; and the extent writer's new `next_leaf_block` hands out `prev + 1`
+without charging when the previous block is still inside an allocated cluster,
+so a sequential write ends as one aligned run. The cluster offset is measured
+from `s_first_data_block`, not from absolute block 0: a 1 KiB bigalloc volume
+reports `s_first_data_block = 0` while the fixture keeps 1, and `block % ratio`
+called that fixture's first block a cluster's last.
+
+**Defect found by the real-image referee.** `bump_free` and
+`push_itable_high_water` still derived the descriptor block from
+`s_first_data_block + 1`; on a real bigalloc volume that is the block holding the
+superblock. The first env write left `statfs` unchanged (the edit was landing in
+block 1) while the mounted image was not yet flushed; fixed to
+`s_sb_block + 1 + at/block_size`, after which the counts move and `e2fsck -fn` on
+the mounted image is **rc 0**.
+
+**Pins.** Fixture `a_bigalloc_volume_writes_in_clusters_and_reports_blocks`: a
+4000-byte write takes two clusters (blocks 17..20), `i_blocks 8`, `bfree` 112 ->
+108, one four-block extent at 17, and the file reads back after remount. Env
+`a_bigalloc_image_writes_and_reads_through_blocks` (`MPOS_EXT4_BIGALLOC_IMG`):
+a 30000-byte write takes two clusters, `i_blocks 64`, the report falls by 32
+blocks, the image is flushed, and `e2fsck -fn` on it is rc 0. Counterfactual:
+with cluster-local reuse disabled the fixture charges `i_blocks 16` where two
+clusters should cost 8 (`left: 16 right: 8`).
+
+**Gate** `build/gate-xattr53.log` exit 0: stage 1 **1547 tests, 0 failed
+(144.76 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0`
+(kunit 51/0), clippy every arm within the ratchet, depgraph unmoved, both fmt
+workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated:** the block-map path on a bigalloc volume is not
+written (only extent-mapped inodes exist in practice); this writer makes no
+unwritten extents and no delayed allocation, so it never needs the uninit bit;
+4 KiB bigalloc is read-measured (§3.77) but its write path is only exercised at
+1 KiB; journal wraparound, deep htree growth and the crypto family remain.
