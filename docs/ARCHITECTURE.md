@@ -389,6 +389,8 @@ superblock, its descriptor and its commit are read at four-kilobyte offsets, the
 filesystem block, and the mount's checkpoint moves `s_start` to 0 and the sequence by the measured two
 (§3.78).
 
+**A damaged orphan block is not trusted, measured (§3.81).** The orphan file's per-block checksum is the mount's test of "these are the writer's entries"; a block that disagrees is refused by the cleanup, the volume falls to its sticky read-only answer, and the entries are left for e2fsprogs - not released piecemeal from a block the driver cannot vouch for.
+
 **The crash between a rename's two directory writes, measured (§3.80).** A rename whose two directory-block edits land in different write-back batches leaves either both names for one inode or no name for an inode that keeps a link; both are e2fsck-visible states the volume still mounts. One transaction per syscall operation - a deferred send-off, the operation's own claim set, a refusal when the operation exceeds the log's free range - is the named next step, not a store change made here.
 
 A legacy `uninit_bg` volume's descriptor fold stops before its checksum field (and covers a 64-byte

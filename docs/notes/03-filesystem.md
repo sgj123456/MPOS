@@ -6012,3 +6012,45 @@ send-off, the operation's own claim set, a pre-flight refusal for an operation
 between the log's bounds); the same boundary for `unlink`+`link` pairs in
 `renameat2`'s flags path; transaction limits on the journal's used range;
 64-bit/checksummed journals; deep htree growth; crypto family.
+
+### 3.81 A damaged orphan block is not cleaned, and the volume mounts read-only (item 406)
+
+The orphan file's per-block checksum (§3.70) is not decoration: it is how a
+mount tells "the entries in this block are the ones the writer put there" from
+"this block is torn". Nothing released the entries of a damaged block
+before this item was stated as a rule, so the corruption test is a pin on the
+door that already exists (`mpos_ext4::orphan::inodes` with the metadata_csum
+seed) and on the mount's answer when it fails.
+
+Measured (`build/csum-probe16/orphan-bad.img`: the §3.70 crafted volume with
+**only** its orphan block's stored checksum low byte flipped - entries
+untouched):
+
+- `e2fsck -fy` rc 1, `孤立文件 (inode 12) 块 0 含有错误的校验和。已终止孤立文件恢复。`
+  then `孤立文件 (inode 12) 块 0 未标记为没有问题。` - e2fsprogs stops the
+  recovery rather than trust a single entry;
+- this driver's mount: `clean_orphan_file` refuses the block (`the orphan file
+  has a block that is not well formed`), the mount falls to the sticky
+  read-only answer (`ext4: orphan-file cleanup failed; mounted read-only`),
+  and the block is left untouched for `e2fsck -fy` to arbitrate.
+
+The counterfactual is the seed: with `orphan::inodes(.., None, ..)` the magic
+check passes, the entry is released, the volume mounts writable - which is
+exactly the silent trust this refuses. Measured as the env test failing
+`a cleanup that cannot finish is not a volume to write to`.
+
+**Pins.** Gate-free env test
+`a_damaged_orphan_file_mounts_read_only_and_leaves_its_inodes_alone`
+(`MPOS_EXT4_ORPHAN_BAD_IMG`: read-only, inode 13's dtime still 0, the entry
+still nonzero). Probe section `== a damaged orphan block terminates both
+e2fsck's recovery and the mount's ==` builds it from the §3.70 volume and
+prints e2fsprogs' verdict; `build/csum-probe16` rc 0.
+
+**Gate.** `build/gate-xattr45.log` exit 0: stage 1 1528/0 (51.66 s), x86_64 pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The orphan file's own extent tree is checksummed
+(item 391) and its blocks are checksummed here; the classic list has no
+checksum by design (`i_dtime` chain, §3.71); a volume whose orphan file is
+not readable at all falls to the same read-only answer by construction.
+Operation boundaries (§3.80), 64-bit/checksummed journals, bigalloc writes,
+deep htree growth, crypto family remain.
