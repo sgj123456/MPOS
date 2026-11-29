@@ -4515,6 +4515,34 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 393** (2026-11-29). **A descriptor's free counts are cross-checked
+against the bitmaps they count.** §3.67 left it named: the mount verified the
+two bitmap checksums but trusted the two free counts beside them. Measured on
+a 16M metadata_csum image (seed `0xe79226e6`): group 0's free-inode count
+`2036 -> 2037` with the descriptor checksum recomputed makes `e2fsck -fn`
+answer rc 4 `组 #0 的可用 inode 计数错误 (2037, counted=2036)。`, and the
+free-block count `7020 -> 7021` the block spelling of the same line, while
+the clean image is rc 0. The walk now folds each bitmap's bits with
+`bits_set` over the group's *valid* range (`min(blocks_per_group,
+blocks_count - first)` for blocks, `min(inodes_per_group, inodes_count -
+group*ipg)` for inodes) and refuses with `ext4 block bitmap disagrees with
+the descriptor's free-block count` / the inode message - the same class as a
+descriptor checksum that lies. The check is anchored on the bitmap's checksum
+word being filled (a volume that asks to be trusted from its own bytes); a
+zero half is the lazy/legacy exemption the checksum already has. The fixture
+grew `stamp_bitmap_sums` so the pin has a checksummed volume to corrupt.
+Pins: the gate test (a sound checksummed fixture mounts, one-high counts
+refuse with their messages), the env referee
+(`MPOS_EXT4_COUNT_OK_IMG` / `_BAD_INO_IMG` / `_BAD_BLK_IMG`; the probe script
+builds and patches all three and prints the e2fsck verdicts), and the
+`bits_set` unit test; counterfactual `a descriptor whose count disagrees must
+not mount` / `a count that disagrees must not mount`. Gate `build/gate-xattr30.log` exit 0: stage 1 1497/0 (54.8 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+Named: a volume with no checksum feature gets no count cross-check (e2fsck
+checks it offline), the superblock's own totals are not cross-checked, a last
+group's out-of-range bits are ignored by construction, and bigalloc counts,
+the orphan file, operation boundaries, 64-bit/checksummed journals, deep
+htree and the crypto family remain (§3.68).
+
 **item 392** (2026-11-29). **The inode bitmap's checksum is verified at
 mount.** The descriptor walk already checked the descriptor's own checksum and
 the block bitmap's half of the bitmap pair; the inode half was never read.
@@ -4531,8 +4559,8 @@ does not match`. Pins: a fixture gate test (wrong descriptor half -> that
 message, sound fixture mounts), an env referee (`MPOS_EXT4_FS_OK_IMG` mounts,
 `MPOS_EXT4_IMAP_BAD_IMG` is refused), with the counterfactual `an inode bitmap
 that disagrees must not mount`. Gate `build/gate-xattr29.log` exit 0: stage 1 1494/0 (61.2 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: a bitmap's
-popcount is still trusted against the descriptor's free counts (e2fsck
-cross-checks it); the `GDT_CSUM` length is the writer's, not re-measured; the
+popcount was cross-checked against the descriptor's free counts in item 393
+(§3.68); the `GDT_CSUM` length is the writer's, not re-measured; the
 orphan file's bitmaps have no reader; guest roots carry no `metadata_csum`;
 §3.67.
 

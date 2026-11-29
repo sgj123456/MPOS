@@ -1,5 +1,21 @@
 //! Little-endian word access at an offset - the whole of the byte-order rule.
 
+/// Count the one bits of the first `bits` bits of `bytes` (little-endian bit
+/// order, as every ext4 bitmap uses): the door the mount's free-count
+/// cross-check reads. Bits past the volume's end are not asked about, which
+/// is the point - a last group's bitmap has bits no inode or block uses.
+pub fn bits_set(bytes: &[u8], bits: usize) -> u32 {
+    let full = (bits / 8).min(bytes.len());
+    let mut n: u32 = bytes[..full].iter().map(|b| b.count_ones()).sum();
+    let rem = bits % 8;
+    if rem != 0
+        && let Some(&last) = bytes.get(full)
+    {
+        n += (last & ((1u8 << rem) - 1)).count_ones();
+    }
+    n
+}
+
 /// A little-endian `u16` at byte `at`.
 ///
 /// Panics when the word does not fit: every caller here has already checked
@@ -57,5 +73,19 @@ mod tests {
         let mut buf = [0xaa; 8];
         set16(&mut buf, 2, 0x0102);
         assert_eq!(&buf, &[0xaa, 0xaa, 0x02, 0x01, 0xaa, 0xaa, 0xaa, 0xaa]);
+    }
+
+    #[cfg(test)]
+    mod bits_tests {
+        use super::bits_set;
+
+        #[test]
+        fn a_bitmap_counts_only_the_bits_it_is_asked_about() {
+            assert_eq!(bits_set(&[0xff, 0x0f], 12), 12);
+            assert_eq!(bits_set(&[0xff, 0x0f], 8), 8);
+            assert_eq!(bits_set(&[0b1010_1010], 4), 2);
+            assert_eq!(bits_set(&[0xff], 0), 0);
+            assert_eq!(bits_set(&[], 9), 0);
+        }
     }
 }

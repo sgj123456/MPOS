@@ -217,4 +217,42 @@ for f in "$BMAP" "$BMAPBAD"; do
     echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
     e2fsck -fn "$f" 2>&1 | grep -E '位图' || true
 done
-echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD"
+echo "== a group's free counts against its bitmaps =="
+COK="$DIR/cok.img"
+truncate -s 16M "$COK"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal "$COK"
+debugfs -w -R "write $DIR/f.txt f" "$COK" >/dev/null 2>&1
+python3 - "$COK" "$DIR/cbad_ino.img" "$DIR/cbad_blk.img" <<'PY'
+import struct, sys
+def crc32c(c, data):
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+    return c
+src, ino_out, blk_out = sys.argv[1], sys.argv[2], sys.argv[3]
+d = bytearray(open(src, 'rb').read())
+sb = d[1024:2048]
+incompat = struct.unpack_from('<I', sb, 96)[0]
+uuid = bytes(sb[104:120])
+seed = struct.unpack_from('<I', sb, 624)[0] if incompat & (1 << 13) else crc32c(0xFFFFFFFF, uuid)
+gd_off = 2048
+print('seed %#010x, metadata_csum %s' % (seed, 'on' if struct.unpack_from('<I', sb, 100)[0] & (1 << 10) else 'off'))
+for what, off, out in (('inode', 14, ino_out), ('block', 12, blk_out)):
+    e = bytearray(d)
+    v = struct.unpack_from('<H', e, gd_off + off)[0]
+    struct.pack_into('<H', e, gd_off + off, v + 1)
+    desc = bytearray(e[gd_off:gd_off + 64])
+    desc[30] = desc[31] = 0
+    c = crc32c(crc32c(seed, (0).to_bytes(4, 'little')), bytes(desc)) & 0xFFFF
+    struct.pack_into('<H', e, gd_off + 30, c)
+    open(out, 'wb').write(e)
+    print('group 0 free %s count %d -> %d (descriptor checksum recomputed to %#06x)'
+          % (what, v, v + 1, c))
+PY
+for f in "$COK" "$DIR/cbad_ino.img" "$DIR/cbad_blk.img"; do
+    if e2fsck -fn "$f" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+    echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
+    e2fsck -fn "$f" 2>&1 | grep -E '计数' || true
+done
+echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img"
