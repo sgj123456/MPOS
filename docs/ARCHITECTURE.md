@@ -371,6 +371,19 @@ rather than to every batch the log cannot swallow whole. A chunk boundary is not
 an operation boundary, so atomic rename and whole-operation transactions remain
 named work.
 
+**A record whose checksum disagrees is refused, measured (§3.64).** On a
+`metadata_csum` volume the inode fold is verified on the doors that describe a
+file: `Core::read_inode_checked` recomputes number + generation + seed over the
+record with its two checksum fields borrowed and answers `EUCLEAN` for a record
+that disagrees - the errno §3.33 measured for an inode `ext4_iget` refuses,
+deliberately not `EIO`. `Ext4Ino::data` and `lookup`'s child checks go through
+it; the writer paths keep the unchecked read because they own the record they
+are about to rewrite. The reference checker refuses the same one-bit edit
+(`Inode 12 通过检验，但其校验和与 inode 不符。修复？否`); directory blocks,
+extent blocks and bitmaps are not yet verified, and xattr blocks have been
+since §3.52b. A 128-byte inode carries only the low half, and its high-half
+field is never read.
+
 **Inline bodies are read from the inode record, measured (§3.59).** A volume
 carrying `inline_data` now mounts, read-only. A small regular file keeps its
 bytes in the inode itself - the first 60 in `i_block`, the tail in a

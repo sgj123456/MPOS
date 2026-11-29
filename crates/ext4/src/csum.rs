@@ -244,6 +244,43 @@ pub fn inode_csum(seed: u32, ino: u32, gen_: u32, rec: &mut [u8]) -> (u16, u16) 
     ((c & 0xFFFF) as u16, (c >> 16) as u16)
 }
 
+/// Whether an inode record carries the checksum its own bytes and identity
+/// produce.
+///
+/// The record's three identity words are its number, its generation
+/// (`i_generation`, offset 100) and the seed; the checksum is the 32-bit fold
+/// `inode_csum` computes, stored as `i_checksum_lo` at 124 and - when the extra
+/// area reaches it - `i_checksum_hi` at 130. A 128-byte inode has the low half
+/// only (there is no `i_extra_isize` field at all), so a high half may only be
+/// compared when `i_extra_isize >= 4` and the record is long enough to carry
+/// it.
+///
+/// Measured against e2fsprogs: a real image whose inode checksum low byte is
+/// flipped by one bit is refused by `e2fsck -fn` with
+/// `Inode 12 通过检验，但其校验和与 inode 不符。修复？否` (rc 4), while the
+/// untouched image is clean (rc 0) - `docs/notes/` §3.64.
+pub fn inode_checksum_matches(rec: &[u8], seed: u32, ino: u32) -> bool {
+    if rec.len() < 128 {
+        return false;
+    }
+    let gen_ = u32::from_le_bytes([rec[100], rec[101], rec[102], rec[103]]);
+    let mut copy = rec.to_vec();
+    let (lo, hi) = inode_csum(seed, ino, gen_, &mut copy);
+    let stored_lo = u16::from_le_bytes([rec[124], rec[125]]);
+    if stored_lo != lo {
+        return false;
+    }
+    if rec.len() < 130 {
+        return true;
+    }
+    let extra = u16::from_le_bytes([rec[128], rec[129]]);
+    if extra >= 4 {
+        let stored_hi = u16::from_le_bytes([rec[130], rec[131]]);
+        return stored_hi == hi;
+    }
+    true
+}
+
 /// An extent block's tail checksum: the same inode folds, then the header
 /// and live entries up to where the tail's checksum word goes. Where that
 /// end falls (twelve header bytes plus twelve per entry) is the caller's
@@ -257,9 +294,53 @@ pub fn ext_csum(seed: u32, ino: u32, gen_: u32, covered: &[u8]) -> u32 {
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::{
-        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_csum, gdt_csum, inode_csum,
-        xattr_block_csum,
+        bitmap_csum, crc16, crc32c, crc32c_of, csum_seed, dir_csum, gdt_csum,
+        inode_checksum_matches, inode_csum, xattr_block_csum,
     };
+
+    /// A record the fold itself stamped is accepted until a byte it covers
+    /// changes; a 128-byte inode's low half is the whole checksum there.
+    #[test]
+    fn a_record_matches_its_own_checksum_until_a_covered_byte_changes() {
+        let seed = 0x48de_a015;
+        let ino = 12;
+        let mut rec = [0u8; 256];
+        rec[40] = 0xAA;
+        rec[128..130].copy_from_slice(&32u16.to_le_bytes());
+        let mut zeroed = rec;
+        let (lo, hi) = inode_csum(seed, ino, 0, &mut zeroed);
+        rec[124..126].copy_from_slice(&lo.to_le_bytes());
+        rec[130..132].copy_from_slice(&hi.to_le_bytes());
+        assert!(
+            inode_checksum_matches(&rec, seed, ino),
+            "the record it stamped is accepted"
+        );
+        let mut bad = rec;
+        bad[40] ^= 1;
+        assert!(
+            !inode_checksum_matches(&bad, seed, ino),
+            "a changed byte disagrees"
+        );
+        let mut other = rec;
+        assert!(
+            !inode_checksum_matches(&other, seed, ino + 1),
+            "another inode's number disagrees"
+        );
+        other[100] ^= 1;
+        assert!(
+            !inode_checksum_matches(&other, seed, ino),
+            "another generation disagrees"
+        );
+
+        // A 128-byte inode ends before the high half exists; its low half is
+        // the whole checksum, and the extra-area field must not be read.
+        let mut small = [0u8; 128];
+        small[40] = 0xAA;
+        let mut zeroed = small;
+        let (lo, _) = inode_csum(seed, ino, 0, &mut zeroed);
+        small[124..126].copy_from_slice(&lo.to_le_bytes());
+        assert!(inode_checksum_matches(&small, seed, ino));
+    }
 
     /// The external xattr block probe B wrote, rebuilt byte for byte from the
     /// debugfs dump (`docs/notes/` §3.52b): two `user.*` values packed from the

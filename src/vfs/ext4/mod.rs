@@ -1894,6 +1894,40 @@ impl Core {
         Some(record)
     }
 
+    /// The inode's header, or the refusal a damaged record earns.
+    ///
+    /// `read_inode` is the unchecked read the writer paths use (they own the
+    /// record they are about to rewrite); a door that describes a file to a
+    /// caller goes through here on a `metadata_csum` volume, where a record
+    /// whose checksum disagrees is damage the reference checker refuses too
+    /// (§3.64). The answer is `EUCLEAN`, not `EIO` - §3.33's measured choice.
+    pub(crate) fn read_inode_checked(&self, ino: u32) -> VfsResult<InodeData> {
+        if !self.sb.has_metadata_csum {
+            return Ok(self.read_inode(ino));
+        }
+        let record = self.inode_record(ino).ok_or(VfsError::Corrupt)?;
+        if !self.inode_checksum_ok(ino, &record) {
+            return Err(VfsError::Unclean);
+        }
+        Ok(InodeData::parse(&record))
+    }
+
+    /// Whether an inode record still carries the checksum its own bytes and
+    /// identity produce.
+    ///
+    /// The format stores the fold over the record (with its two checksum
+    /// fields zeroed) keyed by the inode's number, its generation and the
+    /// volume's seed. On a `metadata_csum` volume a record that disagrees is
+    /// damage: `e2fsck -fn` refuses a one-bit change in the low checksum with
+    /// `Inode 12 通过检验，但其校验和与 inode 不符。修复？否` while the image
+    /// it was taken from is clean (`docs/notes/` §3.64). The refusal is
+    /// `EUCLEAN`, not `EIO` - the same choice §3.33 measured for an inode
+    /// `ext4_iget` refuses, because a caller reads EUCLEAN as "run fsck".
+    fn inode_checksum_ok(&self, ino: u32, record: &[u8]) -> bool {
+        !self.sb.has_metadata_csum
+            || mpos_ext4::csum::inode_checksum_matches(record, self.sb.csum_seed, ino)
+    }
+
     /// Read the external xattr block an inode's `i_file_acl` names, or `None`
     /// when the pointer is dead, the block does not carry the magic, or - on a
     /// `metadata_csum` volume - its stored checksum does not match the bytes.
@@ -2838,7 +2872,10 @@ impl Ext4Ino {
         if self.generation != self.fs.generation_of(self.ino) {
             return Err(VfsError::Stale);
         }
-        Ok(self.fs.read_inode(self.ino))
+        // On a `metadata_csum` volume a record whose checksum disagrees is
+        // damage the reference checker refuses too (§3.64); `EUCLEAN` is the
+        // answer §3.33 measured for an inode `ext4_iget` refuses.
+        self.fs.read_inode_checked(self.ino)
     }
 
     /// The same read, for the doors whose signature has no error to carry: the
@@ -3290,7 +3327,7 @@ impl Inode for Ext4Ino {
             let body = mpos_ext4::inode::inline_dir_body(&record, dir.size as usize)
                 .ok_or(VfsError::Corrupt)?;
             let child = dirent::dir_find(body, name).ok_or(VfsError::NoEntry)?;
-            if self.fs.read_inode(child).links == 0 {
+            if self.fs.read_inode_checked(child)?.links == 0 {
                 return Err(VfsError::Unclean);
             }
             return Ok(self.wrap(child));
@@ -3304,7 +3341,7 @@ impl Inode for Ext4Ino {
         // rather than a description of a file that should not exist (measured
         // on a host: `newfstatat` and `unlinkat` both `-EUCLEAN`,
         // `docs/notes/` §3.33).
-        if self.fs.read_inode(child).links == 0 {
+        if self.fs.read_inode_checked(child)?.links == 0 {
             return Err(VfsError::Unclean);
         }
         Ok(self.wrap(child))
@@ -7185,6 +7222,31 @@ mod tests {
         });
     }
 
+    /// Stamp every inode fixture record with the checksum its bytes and
+    /// identity produce. `format_ext4()` builds a volume without
+    /// `metadata_csum`, so a test that turns the feature on has to make the
+    /// records it did not touch honest too - a fresh mount verifies them, which
+    /// is the assertion `a_checksummed_volume_writes_and_leaves_its_checksums_true`
+    /// relies on.
+    fn stamp_inode_checksums(dev: &MemDev) {
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
+            let seed = csum::csum_seed(None, &uuid);
+            for ino in 1..=12u32 {
+                let at = ext4_inode_at(ino);
+                let mut rec = disk[at..at + EXT4_INODE_SIZE].to_vec();
+                let gen_ = le32(&rec, 100);
+                let (lo, hi) = csum::inode_csum(seed, ino, gen_, &mut rec.clone());
+                put16(&mut disk, at + 124, lo);
+                if le16(&disk, at + 128) >= 4 {
+                    put16(&mut disk, at + 130, hi);
+                }
+            }
+        });
+    }
+
     #[test]
     fn an_extent_of_exactly_32768_blocks_is_a_run_and_not_a_hole() {
         // `ee_len` is not a length with a flag beside it: ext4 keeps the
@@ -7520,6 +7582,7 @@ mod tests {
         // exactly the way the kernel's would.
         let dev = Arc::new(format_ext4());
         ext4_feature(&dev, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        stamp_inode_checksums(&dev);
         let fs = mounted(dev.clone());
         assert!(!fs.read_only(), "checksums we maintain mean writes");
         let file = fs
@@ -8239,6 +8302,44 @@ mod tests {
         let big = root.lookup("big").expect("big");
         assert_eq!(big.read_dir().expect("big readdir").len(), 14);
         assert!(big.lookup("f00").is_ok());
+    }
+
+    /// The measured referee for item 389: the image `e2fsprogs` calls clean
+    /// reads normally, and the copy whose inode checksum is one bit off is
+    /// refused with `EUCLEAN`. `docs/notes/probes/probe-ext4-inode-csum.sh`
+    /// writes both and prints the two env-var paths this test reads.
+    #[test]
+    fn an_inode_whose_checksum_disagrees_is_refused() {
+        let (Ok(ok_path), Ok(bad_path)) = (
+            std::env::var("MPOS_EXT4_CSUM_OK_IMG"),
+            std::env::var("MPOS_EXT4_CSUM_BAD_IMG"),
+        ) else {
+            return;
+        };
+        let mount = |path: &str| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .expect("the probe image opens");
+            let sectors = file.metadata().expect("the image's length").len() / 512;
+            mounted(Arc::new(FileDev { file, sectors }))
+        };
+        let good = mount(&ok_path);
+        let f = good
+            .root()
+            .lookup("f")
+            .expect("the clean image's file resolves");
+        assert_eq!(read_all(&*f, 6), b"hi\n", "the clean record is read");
+        drop(f);
+        drop(good);
+
+        let bad = mount(&bad_path);
+        match bad.root().lookup("f") {
+            Err(VfsError::Unclean) => {}
+            Err(other) => panic!("a checksum that disagrees is EUCLEAN, got {other:?}"),
+            Ok(_) => panic!("a record whose checksum disagrees must not be served"),
+        }
     }
 
     #[test]
