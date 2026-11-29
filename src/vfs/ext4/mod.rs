@@ -10057,6 +10057,57 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_between_the_renames_two_directory_writes_leaves_two_names() {
+        let Ok(path) = std::env::var("MPOS_EXT4_TORN_BOTH_IMG") else {
+            return;
+        };
+        let file = std::fs::File::open(&path).expect("a readable image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let fs = mounted(Arc::new(FileDev { file, sectors }));
+        let root = fs.root();
+        let d1 = root.lookup("d1").expect("d1");
+        let d2 = root.lookup("d2").expect("d2");
+        let read_dir_names = |dir: &Arc<dyn Inode>| -> Vec<String> {
+            dir.read_dir()
+                .expect("a directory listing")
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(
+            read_dir_names(&d1),
+            [".", "..", "f"],
+            "d1 still names the file"
+        );
+        assert_eq!(read_dir_names(&d2), [".", "..", "f"], "d2 names it too");
+        let f1 = d1.lookup("f").expect("the old name");
+        let f2 = d2.lookup("f").expect("the new name");
+        assert_eq!(
+            f1.metadata().ino,
+            f2.metadata().ino,
+            "the two names are one inode, which is the shape e2fsck counts"
+        );
+        assert_eq!(read_all(&*f1, 6), b"hello\n".to_vec(), "and it reads");
+    }
+
+    #[test]
+    fn a_crash_between_the_renames_two_directory_writes_leaves_no_name() {
+        let Ok(path) = std::env::var("MPOS_EXT4_TORN_LOST_IMG") else {
+            return;
+        };
+        let file = std::fs::File::open(&path).expect("a readable image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let fs = mounted(Arc::new(FileDev { file, sectors }));
+        let root = fs.root();
+        assert_eq!(
+            root.lookup("f").err(),
+            Some(VfsError::NoEntry),
+            "the name is gone while the inode keeps a link, which e2fsck returns \
+             from lost+found"
+        );
+    }
+
+    #[test]
     fn a_deep_extent_tree_is_read() {
         let Ok(path) = std::env::var("MPOS_EXT4_D2_IMG") else {
             return;
