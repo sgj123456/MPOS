@@ -828,3 +828,13 @@ old sequence) and a later write-back pass commits whatever slots the scan
 finds; a last-name unlink needs seven payload blocks, which is why the pin's
 fixture log is twenty blocks. `create`, `rmdir` and `create_tmpfile` are not
 operations yet.
+
+The same operation boundary covers a create. `Ext4Ino::create` names the fresh
+inode's record, its bitmaps, the parent's link count and the directory entry in
+one `begin_operation`/`end_operation` pair; an error inside frees the fresh inode
+before the pair closes, so a failure leaves neither name nor allocation. The pair
+is inert on a volume with no journal - there the cache's write-back pass is the
+only durability mechanism and the old deferral stands - so the edit set reaches
+the log as one committed transaction exactly where atomicity exists to be kept
+(`docs/notes/` §3.84, item 409). `rmdir`/`create_tmpfile` remain named as the
+next operations.

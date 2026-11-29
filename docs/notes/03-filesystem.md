@@ -6198,3 +6198,58 @@ sequence rather than one filesystem operation, and an operation larger than the
 log's free range falls back to the ordinary batch. Journal wraparound,
 64-bit/checksummed journals, bigalloc writes, deep htree growth and the crypto
 family remain.
+
+### 3.84 A create is one journal transaction (item 409)
+
+**Instrument.** `mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal,^metadata_csum`
+on a 16 MiB file, `debugfs -w -R "write f.txt f"`, then two hand-built states
+(checker: `e2fsck -fn` on copies):
+
+| state (one device-write window of a create) | `e2fsck -fn` |
+|---|---|
+| directory entry names an inode whose record was never written | rc 4 - `位于 / (2) 的项 "f" 含有已删除或未使用的 inode 12。清除？否` and `位于 / (2) 的项 "f" 含有错误的文件类型（1，应为 0）。` |
+| an inode allocated (bitmap bit, valid empty extent root, links 1) with no name | rc 4 - `独立的零长度 inode 13。清除？否`, `独立的 inode 13。连接到 /lost+found？否`, `Inode 位图的差异： +13` |
+
+The first is the shape the promise forbids, the second is what a lost allocation
+looks like: both are checker-visible, so the transaction has to cover the record,
+the bitmaps and the name together.
+
+**Measured ordering.** On `roomy_journaled_volume` (a 20-block fixture log), with
+the operation on, `create("nf")` advances the journal **once** (`before (1,0)`,
+`after (2,0)`) and checkpoints `start = 0`; the body written afterwards is its own
+transaction at the next flush. With the operation calls removed the same create
+leaves the log at `before (1,0)`/`after (1,0)`: the syscall returns having written
+**zero** durable transactions and a later write-back pass picks whichever slots
+its cache scan reaches first.
+
+**Implementation.** `Ext4Ino::create` wraps `new_inode` (record, inode bitmap,
+block bitmap, group/superblock counts, the child's first block), the parent's
+`links += 1` for a directory, `dir_add` and `write_inode(parent)` in
+`begin_operation()`/`end_operation()`; an error inside frees the fresh inode
+**before** the transaction closes, so a failure leaves neither name nor allocation.
+`begin_operation` is inert on a volume with no journal (measured in §3.37: a
+create there stays cache-held for 0 device writes until the flush - the existing
+`a_create_costs_this_many_device_writes` and `sync_hands_the_cache_to_the_device`
+pins keep that contract), and `end_operation` refuses (`false`) rather than
+pretending atomicity when the edit set does not fit the log's free range.
+
+**Pins.** `a_create_is_one_journal_transaction` (sequence advance and remount
+read-back) and `a_crash_in_a_create_leaves_the_name_and_its_inode_together` (every
+device write point of `CrashingDev`: the name is present **iff** inode 13 is an
+allocated record - the two checker shapes above are exactly "present & no record"
+and "record & no name"). Counterfactual: with the operation removed the sequence
+assertion fails `before (1, 0), after (1, 0)`; the crash sweep passes either way
+(the cache-flush pass groups the edits of one operation into one transaction
+incidentally), so it is recorded as a consistency pin, not the discriminator.
+
+**Gate.** `build/gate-xattr48.log` exit 0: stage 1 1539/0 (52.59 s), x86_64 pass=362 fail=0
+(kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+
+**Named, not approximated.** `rmdir` and `create_tmpfile` are not operations yet
+(the directory side of each is the same class: a dir entry, two parent records and
+an inode the unlink half frees); the syscall-level file rename is copy+link+unlink
+rather than one filesystem operation; an operation the log cannot hold falls back
+to the ordinary batch; journal wraparound/64-bit/checksummed journals, bigalloc
+writes, deep htree growth and the crypto family remain.
+

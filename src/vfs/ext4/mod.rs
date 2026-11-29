@@ -1583,6 +1583,14 @@ impl Core {
     /// this task's operation are recorded instead of being flushed by a
     /// write-back watermark pass.
     pub(crate) fn begin_operation(&self) {
+        // An operation is a *transaction* only where there is a journal. On a
+        // volume without one there is nothing to make the edits one durable
+        // set, so the old behaviour - the edits stay in the cache until a
+        // write-back pass - is kept rather than paying a barrier for a promise
+        // that cannot be made (§3.84).
+        if !self.sb.has_journal || self.journaling.load(core::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         critical_section::with(|cs| {
             *self.edits.borrow(cs).borrow_mut() = Some(Vec::new());
         });
@@ -1598,7 +1606,7 @@ impl Core {
     pub(crate) fn end_operation(self: &Arc<Self>) -> bool {
         let edits = critical_section::with(|cs| self.edits.borrow(cs).borrow_mut().take());
         let Some(edits) = edits else {
-            return true;
+            return false;
         };
         let mut blocks: Vec<u64> = Vec::new();
         for block in edits {
@@ -1607,10 +1615,6 @@ impl Core {
             }
         }
         if blocks.is_empty() {
-            return true;
-        }
-        if !self.sb.has_journal {
-            self.barrier();
             return true;
         }
         let claims = critical_section::with(|cs| {
@@ -3956,16 +3960,35 @@ impl Inode for Ext4Ino {
             NodeKind::CharDev | NodeKind::BlockDev => FT_CHRDEV,
             _ => FT_REG,
         };
-        let child = self.fs.new_inode(kind, self.ino, rdev)?;
-
-        if kind == NodeKind::Dir {
-            // The child's ".." is a link to us, on top of its own ".".
-            dir.links += 1;
+        // One operation (§3.84): the inode's record and bitmaps, its data
+        // blocks, the parent's count and the directory entry that names it are
+        // one journal transaction, so a crash leaves the name and an inode the
+        // name can reach - never a directory entry naming an inode that was
+        // never written. An error inside the operation frees the fresh inode
+        // before the transaction is closed, so a failure leaves no name either.
+        self.fs.begin_operation();
+        let mut child = None;
+        let created = (|| -> VfsResult<()> {
+            let c = self.fs.new_inode(kind, self.ino, rdev)?;
+            child = Some(c);
+            if kind == NodeKind::Dir {
+                // The child's ".." is a link to us, on top of its own ".".
+                dir.links += 1;
+            }
+            self.fs.dir_add(&mut dir, self.ino, name, c, ftype)?;
+            self.fs.write_inode(self.ino, &dir);
+            Ok(())
+        })();
+        if let Err(error) = created {
+            if let Some(c) = child {
+                self.fs.free_inode(c);
+            }
+            self.fs.end_operation();
+            return Err(error);
         }
-        self.fs.dir_add(&mut dir, self.ino, name, child, ftype)?;
-        self.fs.write_inode(self.ino, &dir);
-
-        Ok(self.wrap(child))
+        self.fs.end_operation();
+        let c = child.ok_or(VfsError::Corrupt)?;
+        Ok(self.wrap(c))
     }
 
     /// Remove `name` from this directory, freeing what it named if that was
@@ -8112,6 +8135,85 @@ mod tests {
         let data = InodeData::parse(&record);
         assert_eq!(data.links, 0);
         assert!(data.blocks == 0 || data.size == 0);
+    }
+
+    /// §3.84: a create writes the inode's record and bitmaps, its data blocks,
+    /// the parent's count and the directory entry that names it. Wrapped in one
+    /// operation, that set is one committed transaction, so a crash leaves the
+    /// name and an inode the name can reach - never a directory entry naming an
+    /// inode that was never written.
+    #[test]
+    fn a_create_is_one_journal_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        let before = journal_super(&dev);
+        let file = fs
+            .root()
+            .create("nf", NodeKind::File, None)
+            .expect("create nf");
+        file.write_at(0, b"NEW-BODY").expect("write");
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "one transaction for the inode, its bitmaps and the name (before {before:?}, after {after:?})"
+        );
+        fs.flush_all();
+        drop(fs);
+        let fs = mounted(dev.clone());
+        let file = fs.root().lookup("nf").expect("the name came back");
+        let mut got = [0u8; 8];
+        assert_eq!(file.read_at(0, &mut got).expect("read"), 8);
+        assert_eq!(&got, b"NEW-BODY");
+    }
+
+    /// §3.84: every device-write point of a create, frozen and remounted. The
+    /// name either is there and reads its body, or is absent and the inode the
+    /// allocator would have handed out still looks unused - the two shapes a
+    /// checker can tell apart (a dirent naming an inode with no record is
+    /// `含有已删除或未使用的 inode`, an allocated record with no name is
+    /// `独立的 inode`).
+    #[test]
+    fn a_crash_in_a_create_leaves_the_name_and_its_inode_together() {
+        fn names_and_inode(dev: &Arc<MemDev>) -> (bool, bool) {
+            let fs = mounted(dev.clone());
+            let present = fs.root().lookup("nf").is_ok();
+            let fresh = fs.core.read_inode(13);
+            let allocated = fresh.mode != 0 && fresh.links != 0;
+            (present, allocated)
+        }
+        let clean = roomy_journaled_volume();
+        let fs = mounted(clean.clone() as Arc<dyn BlockDev>);
+        let file = fs
+            .root()
+            .create("nf", NodeKind::File, None)
+            .expect("create nf");
+        file.write_at(0, b"NEW-BODY").expect("write");
+        fs.flush_all();
+        drop(fs);
+        let crash_after = 20;
+        for n in 0..=crash_after {
+            let dev = Arc::new(CrashingDev {
+                inner: roomy_journaled_volume(),
+                writes: AtomicUsize::new(0),
+                crash_after: n,
+            });
+            let fs = mounted(dev.clone());
+            let file = fs
+                .root()
+                .create("nf", NodeKind::File, None)
+                .expect("create nf");
+            file.write_at(0, b"NEW-BODY").expect("write");
+            fs.flush_all();
+            drop(fs);
+            let (present, allocated) = names_and_inode(&dev.inner);
+            if present != allocated {
+                panic!(
+                    "crash after {n} writes left name={present} inode={allocated}: a create is one transaction"
+                );
+            }
+        }
     }
 
     /// §3.73: a file written many times can leave its tree with a second
