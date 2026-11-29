@@ -1173,10 +1173,16 @@ impl Core {
     }
 
     fn block_units(&self, flags: u32) -> u32 {
+        // §3.89: on `bigalloc` every allocation is a whole cluster and
+        // `i_blocks` is charged for the unit, not the blocks inside it - a
+        // 15-byte file on a 16-block-cluster volume measured `Blockcount 32`
+        // (512-byte sectors). A huge-file inode counts filesystem blocks
+        // instead of sectors, so its cluster costs `ratio` there.
+        let ratio = self.sb.blocks_per_cluster();
         if flags & INODE_HUGE_FILE_FL != 0 {
-            1
+            ratio
         } else {
-            (self.block_size() / 512) as u32
+            ratio * (self.block_size() / 512) as u32
         }
     }
 
@@ -9970,39 +9976,75 @@ mod tests {
     }
 
     #[test]
-    fn a_bigalloc_volume_mounts_read_only_and_reports_blocks() {
-        // A cluster allocator is not this driver's: the volume is readable,
-        // its writes refused, and `statfs` multiplies the descriptor's
-        // cluster count back into blocks the way the reference tools do.
-        let fs = mounted(bigalloc_volume());
-        assert!(
-            fs.read_only(),
-            "a cluster allocator is not this driver's; the mount is read-only"
-        );
+    fn a_bigalloc_volume_writes_in_clusters_and_reports_blocks() {
+        // §3.89: allocation and the bitmap count clusters (two blocks each on
+        // this fixture), the extents keep block numbers, `i_blocks` charges the
+        // whole unit, and `statfs` multiplies the descriptor's clusters back
+        // into blocks the way the reference tools do.
+        let dev = bigalloc_volume();
+        let fs = mounted(dev.clone());
+        assert!(!fs.read_only(), "a cluster allocator is this driver's now");
         let hello = fs.root().lookup("hello").expect("hello is there");
         assert_eq!(
             read_all(&*hello, 11),
             b"hello world".to_vec(),
             "the data blocks are read through the extent tree unchanged"
         );
-        let stats = fs.statfs().expect("statfs");
-        assert_eq!(stats.bsize, 1024, "block size");
-        assert_eq!(stats.blocks, 128, "blocks, not clusters, on the report");
+        let before = fs.statfs().expect("statfs");
+        assert_eq!(before.bsize, 1024, "block size");
+        assert_eq!(before.blocks, 128, "blocks, not clusters, on the report");
         assert_eq!(
-            stats.bfree, 112,
+            before.bfree, 112,
             "56 free clusters are 112 free blocks on a two-block cluster"
         );
-        assert_eq!(stats.files, 32, "inodes");
-        assert_eq!(stats.ffree, 20, "32 inodes less the twelve in use");
+        assert_eq!(before.files, 32, "inodes");
+        assert_eq!(before.ffree, 20, "32 inodes less the twelve in use");
+        // 4000 bytes = four blocks: the allocator takes two clusters (the
+        // fixture's blocks 17..20), each charged whole in `i_blocks` (2
+        // sectors per block, so four per cluster), and the extent grows to one
+        // four-block run.
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        assert_eq!(grow.write_at(0, &vec![0x5a; 4000]), Ok(4000));
+        drop(grow);
+        let data = fs.core.read_inode(ino);
+        assert_eq!(data.blocks, 8, "two two-block clusters, four sectors each");
+        assert_eq!(fs.statfs().expect("statfs").bfree, 108, "two clusters gone");
+        let root = fs.core.read_inode(ino);
+        assert_eq!(
+            fs.core.extent_lookup(&root, 0),
+            Some(17),
+            "first block of the cluster the allocator took (the fixture's first data block is 1)"
+        );
+        assert_eq!(
+            fs.core.extent_lookup(&root, 3),
+            Some(20),
+            "the run covers four"
+        );
+        fs.flush_all();
+        drop(fs);
+        let fs = mounted(dev.clone());
+        let file = fs.root().lookup("grow").expect("grow survived");
+        assert_eq!(read_all(&*file, 4000), vec![0x5a; 4000]);
     }
 
     #[test]
-    fn a_bigalloc_image_mounts_read_only_and_reads_through_blocks() {
+    fn a_bigalloc_image_writes_and_reads_through_blocks() {
         let Some(path) = std::env::var("MPOS_EXT4_BIGALLOC_IMG").ok() else {
             return;
         };
-        let fs = probe_mount(&path);
-        assert!(fs.read_only(), "a bigalloc volume mounts read-only");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the bigalloc image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert!(!fs.read_only(), "a bigalloc volume takes writes now");
         let file = fs.root().lookup("f").expect("the host-written file");
         assert_eq!(
             read_all(&*file, 15),
@@ -10016,6 +10058,23 @@ mod tests {
             stats.bfree, 32_128,
             "2008 free clusters at sixteen blocks each, on the report"
         );
+        // A 30000-byte write = 30 blocks = two clusters: `i_blocks` charges
+        // both whole units and the report falls by two clusters' blocks.
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        assert_eq!(grow.write_at(0, &vec![0x5a; 30000]), Ok(30000));
+        drop(grow);
+        let data = fs.core.read_inode(ino);
+        assert_eq!(data.blocks, 64, "two sixteen-block clusters x 32 sectors");
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            32_128 - 32,
+            "two clusters at sixteen blocks each"
+        );
+        fs.flush_all();
     }
 
     /// Give a fixture an orphan file: inode 9 is an extent-mapped one-block

@@ -206,6 +206,11 @@ pub struct Super {
     /// body carries no `.`/`..` entries. Read here so the mount can serve the
     /// bodies and refuse the writes that would grow one (§3.59).
     pub has_inline_data: bool,
+    /// Allocation and the group bitmaps count **clusters** while the file's
+    /// extents keep block numbers; `i_blocks` charges whole clusters. Writes
+    /// are cluster-allocated since §3.89, so such a volume mounts read-write;
+    /// kept as a field because both the allocator and the accounting ask.
+    pub has_bigalloc: bool,
     /// Whether this filesystem must stay read-only however it was mounted.
     /// Checksums this driver cannot recompute, or a journal with unapplied
     /// transactions, make every write a corruption - so the mount that asked
@@ -380,11 +385,6 @@ impl Super {
             // made a file or directory grow would leave a half-converted inode;
             // the honest mount is read-only (§3.59).
             || has_inline_data
-            // A `bigalloc` volume's bitmap bits and descriptor counts are
-            // clusters, while every allocation path here reserves blocks. The
-            // file's own extents are still block numbers, so it reads; the
-            // honest mount is read-only (§3.72).
-            || has_bigalloc
             || !metadata_csum_ok
             // The superblock carries a crc32c of its own first 1020 bytes,
             // from a raw all-ones start rather than the volume's seed. A
@@ -452,6 +452,7 @@ impl Super {
             has_64bit,
             has_ea_inode: incompat & INCOMPAT_EA_INODE != 0,
             has_inline_data,
+            has_bigalloc,
             must_read_only,
             has_journal,
             orphan_file_ino,

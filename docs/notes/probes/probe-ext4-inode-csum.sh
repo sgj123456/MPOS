@@ -630,3 +630,35 @@ cp "$WO/wrap.img" "$WO/wrap-fy.img"
 e2fsck -fy "$WO/wrap-fy.img" > "$WO/fy.log" 2>&1; echo "e2fsck -fy on wrapped log: rc=$?"
 debugfs -R "cat f" "$WO/wrap-fy.img" 2>/dev/null | head -1
 echo "MPOS_EXT4_WRAP_IMG=$WO/wrap.img"
+echo "== §P bigalloc writes: the unit is a cluster, extents stay blocks =="
+# `debugfs write` cannot allocate a multi-block bigalloc file (measured: the
+# inode ends with Blockcount 0 and no extents); `fallocate <file> <start> <end>`
+# can. The numbers this section pins are what the allocator has to reproduce:
+# `ee_block`/`ee_len` are logical/physical blocks, the extent's start is
+# cluster-aligned, and `i_blocks` charges whole clusters in 512-byte sectors.
+PW="$DIR/ba-write.img"
+rm -f "$PW"
+truncate -s 32M "$PW"
+mke2fs -q -F -t ext4 -b 1024 -C 16384 -O bigalloc,^has_journal "$PW"
+printf 'hello bigalloc\n' > "$DIR/ba.txt"
+debugfs -w -R "write $DIR/ba.txt f" "$PW" >/dev/null 2>&1 || true
+debugfs -w -R "fallocate f 1024 20000" "$PW" >/dev/null 2>&1 || true
+python3 - "$PW" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+itab = struct.unpack_from('<I', d, 2 * 1024 + 8)[0]
+isz = 256
+rec = d[itab * 1024 + 11 * isz: itab * 1024 + 12 * isz]
+size, blocks = struct.unpack_from('<I', rec, 4)[0], struct.unpack_from('<I', rec, 28)[0]
+root = rec[40:100]
+magic, entries, _max, depth, _gen = struct.unpack_from('<HHHHI', root, 0)
+print(f'  f: size {size}, i_blocks {blocks} sectors, entries {entries}, depth {depth}, magic 0x{magic:04x}')
+for i in range(min(entries, 4)):
+    first, raw, hi, lo = struct.unpack('<IHHI', root[12 + i * 12:24 + i * 12])
+    length, unwritten = (raw, False) if raw <= 32768 else (raw - 32768, True)
+    start = (hi << 32) | lo
+    print(f'    extent {i}: logical block {first}, len {length}{" (unwritten)" if unwritten else ""}, start block {start} (cluster-aligned: {start % 16 == 0})')
+PY
+if e2fsck -fn "$PW" > "$DIR/ba-fn.log" 2>&1; then rc=0; else rc=$?; fi
+echo "  e2fsck -fn: rc=$rc"
+echo "  driver pin (writable since §3.89): MPOS_EXT4_BIGALLOC_IMG=$PW"

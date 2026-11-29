@@ -862,3 +862,12 @@ whose descriptor sits on the last log block and whose data continues at block 1
 replays - measured with e2fsprogs (`docs/notes/` §3.88, item 413). The driver's
 own writer never wraps (it checkpoints each batch to `s_start = 0`), which is
 named.
+
+A `bigalloc` volume's allocation unit is the **cluster**: the block bitmap's bit
+covers `blocks_per_cluster` blocks, the descriptor counts clusters while the
+superblock counts blocks, every allocation zeroes its whole unit, and `i_blocks`
+charges the unit - while the file's extents keep block numbers and only their
+start block is cluster-aligned. The allocator, the free path and the extent
+writer's intra-cluster reuse all take that unit, and the descriptor block is
+derived from the superblock's position rather than the first data block
+(`docs/notes/` §3.89, item 414).
