@@ -389,8 +389,10 @@ entry names is folded with the owning inode's number and generation, and a
 volume whose tree disagrees is `EUCLEAN` before any door walks it. The two
 bitmap halves are checked by the mount's descriptor walk - the block bitmap's
 first, the inode bitmap's since §3.67 (`ext4 inode bitmap checksum does not
-match`) - so the allocator only hands out bits whose bytes the descriptor
-vouched for; xattr blocks have been since §3.52b. A 128-byte inode
+match`), and the free counts those descriptors carry are cross-checked
+against the same bitmaps since §3.68 (`ext4 block bitmap disagrees with the
+descriptor's free-block count`) - so the allocator only hands out bits whose
+bytes the descriptor vouched for; xattr blocks have been since §3.52b. A 128-byte inode
 carries only the low half, and its high-half field is never read.
 
 **Inline bodies are read from the inode record, measured (§3.59).** A volume

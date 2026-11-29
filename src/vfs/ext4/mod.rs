@@ -139,7 +139,7 @@ pub(crate) use mpos_ext4::inode::{
     S_IFLNK, S_IFMT, S_IFREG,
 };
 pub(crate) use mpos_ext4::superblock::{Group, INCOMPAT_RECOVER, Super};
-pub(crate) use mpos_ext4::util::{le16, le32, set16, set32};
+pub(crate) use mpos_ext4::util::{bits_set, le16, le32, set16, set32};
 
 /// The wall clock, in unix seconds - what an inode timestamp is written in.
 ///
@@ -765,10 +765,12 @@ impl Core {
         // and no later read of a block pointer can be trusted through it.
         // (A descriptor or bitmap half left at zero is treated as
         // "not yet filled in" - lazy forms of `mke2fs` leave exactly that,
-        // and every tool exempts it.)
-        if core.sb.has_metadata_csum || core.sb.has_gdt_csum {
-            core.verify_group_descriptors()?;
-        }
+        // and every tool exempts it.) The free counts are checked even on a
+        // volume with no checksums at all: they are plain fields, and a
+        // count that disagrees with its bitmap is the state a crash between
+        // two writes leaves - e2fsck calls it `组 #0 的可用 inode 计数错误`
+        // (§3.67).
+        core.verify_group_descriptors()?;
         // A journal whose `s_start` is not zero holds committed transactions
         // the volume's owner asked to survive a crash. Replay runs before the
         // mount is handed out: a volume that needs it is only writable once
@@ -2610,9 +2612,13 @@ impl Core {
                     return Err("ext4 group descriptor checksum does not match");
                 }
             }
-            // The bitmap halves, when the descriptors point at bitmaps whose
-            // checksums are filled: verify them too, so a silent bit-rot on
-            // a bitmap block is caught at mount, not at the first free.
+            // The bitmap halves, and the counts they are supposed to sum to.
+            // A descriptor is two promises: the checksum word says the bits
+            // are what it folded, and the free counts say how many of those
+            // bits are zero. e2fsck checks both; a writable mount that skips
+            // the second hands the allocator a number that disagrees with
+            // the map it allocates from - "no space" on an empty group, or a
+            // free inode the bitmap already calls taken (§3.67).
             let g0 = self.group(g);
             let blk_sum = le16(&d, 24) as u32
                 | if desc_size >= 64 {
@@ -2620,43 +2626,88 @@ impl Core {
                 } else {
                     0
                 };
-            if blk_sum != 0 && g0.block_bitmap != 0 && self.block_is_live(g0.block_bitmap) {
-                self.dev.read_at(g0.block_bitmap * bs as u64, &mut page);
-                let want = if self.sb.has_metadata_csum {
-                    csum::bitmap_csum(self.sb.csum_seed, &page)
+            let blk_free = le16(&d, 12) as u32
+                | if self.sb.has_64bit {
+                    (le16(&d, 44) as u32) << 16
                 } else {
-                    u32::from(csum::bitmap_csum16(&self.sb.uuid, g, &page))
+                    0
                 };
-                if want != blk_sum {
-                    return Err("ext4 block bitmap checksum does not match");
+            if g0.block_bitmap != 0 && self.block_is_live(g0.block_bitmap) {
+                self.dev.read_at(g0.block_bitmap * bs as u64, &mut page);
+                if blk_sum != 0 {
+                    let want = if self.sb.has_metadata_csum {
+                        csum::bitmap_csum(self.sb.csum_seed, &page)
+                    } else {
+                        u32::from(csum::bitmap_csum16(&self.sb.uuid, g, &page))
+                    };
+                    if want != blk_sum {
+                        return Err("ext4 block bitmap checksum does not match");
+                    }
+                }
+                // Bit b is block first_data_block + g*bpg + b; a group's last
+                // one may reach past `blocks_count`, and those bits are not
+                // the desk's promise. The count is in valid blocks.
+                let first = self.sb.first_data_block as u64
+                    + u64::from(g) * u64::from(self.sb.blocks_per_group);
+                let valid = self
+                    .sb
+                    .blocks_count
+                    .saturating_sub(first)
+                    .min(u64::from(self.sb.blocks_per_group)) as usize;
+                if blk_sum != 0 {
+                    let used = bits_set(&page, valid);
+                    if u64::from(blk_free) != valid as u64 - u64::from(used) {
+                        return Err(
+                            "ext4 block bitmap disagrees with the descriptor's free-block count",
+                        );
+                    }
                 }
             }
             // The inode bitmap's half of the same thing. Its fold covers only
             // the bits the group's inode count fills, which is why the length
-            // is `inodes_per_group / 8` and not the block. Missing this let a
-            // volume whose free-inode bitmap rotted mount writable and hand
-            // out an inode the bitmap already called taken (§3.67); e2fsck
-            // answers `Inode 位图的差异：组 0 inode 位图与校验和不符。已忽略.`
+            // is `inodes_per_group / 8` and not the block; its count covers
+            // only the inodes the volume actually has.
             let ino_sum = le16(&d, 26) as u32
                 | if desc_size >= 64 {
                     (le16(&d, 58) as u32) << 16
                 } else {
                     0
                 };
-            if ino_sum != 0 && g0.inode_bitmap != 0 && self.block_is_live(g0.inode_bitmap) {
+            let ino_free = le16(&d, 14) as u32
+                | if self.sb.has_64bit {
+                    (le16(&d, 46) as u32) << 16
+                } else {
+                    0
+                };
+            if g0.inode_bitmap != 0 && self.block_is_live(g0.inode_bitmap) {
                 self.dev.read_at(g0.inode_bitmap * bs as u64, &mut page);
                 let ino_len = (self.sb.inodes_per_group as usize).div_ceil(8);
-                let want = if self.sb.has_metadata_csum {
-                    csum::bitmap_csum(self.sb.csum_seed, &page[..ino_len.min(page.len())])
-                } else {
-                    u32::from(csum::bitmap_csum16(
-                        &self.sb.uuid,
-                        g,
-                        &page[..ino_len.min(page.len())],
-                    ))
-                };
-                if want != ino_sum {
-                    return Err("ext4 inode bitmap checksum does not match");
+                if ino_sum != 0 {
+                    let want = if self.sb.has_metadata_csum {
+                        csum::bitmap_csum(self.sb.csum_seed, &page[..ino_len.min(page.len())])
+                    } else {
+                        u32::from(csum::bitmap_csum16(
+                            &self.sb.uuid,
+                            g,
+                            &page[..ino_len.min(page.len())],
+                        ))
+                    };
+                    if want != ino_sum {
+                        return Err("ext4 inode bitmap checksum does not match");
+                    }
+                }
+                if ino_sum != 0 {
+                    let valid = self
+                        .sb
+                        .inodes_count
+                        .saturating_sub(g * self.sb.inodes_per_group)
+                        .min(self.sb.inodes_per_group) as usize;
+                    let used = bits_set(&page, valid);
+                    if u64::from(ino_free) != valid as u64 - u64::from(used) {
+                        return Err(
+                            "ext4 inode bitmap disagrees with the descriptor's free-inode count",
+                        );
+                    }
                 }
             }
         }
@@ -7907,6 +7958,109 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err, "ext4 inode bitmap checksum does not match");
+    }
+
+    /// The two counts a descriptor carries are checked against the bitmaps
+    /// they count. A count one off is exactly what a crash between a bitmap
+    /// write and a descriptor write leaves behind on an unjournaled volume,
+    /// and e2fsck calls it `组 #0 的可用 inode 计数错误 (2037, counted=2036)。`
+    /// or the block spelling of the same line (rc 4, §3.67).
+    #[test]
+    fn a_volume_whose_free_counts_disagree_with_its_bitmaps_is_refused() {
+        // A descriptor whose inode count says one more free inode than the
+        // bitmap has bits for.
+        let bad_ino = format_ext4();
+        ext4_feature(&bad_ino, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        stamp_bitmap_sums(&bad_ino);
+        critical_section::with(|cs| {
+            let mut disk = bad_ino.bytes.borrow(cs).borrow_mut();
+            put16(&mut disk, 2048 + 14, 21);
+        });
+        let err = match Ext4Fs::mount(Arc::new(bad_ino)) {
+            Ok(_) => panic!("a descriptor whose count disagrees must not mount"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            "ext4 inode bitmap disagrees with the descriptor's free-inode count"
+        );
+
+        // And the block spelling.
+        let bad_blk = format_ext4();
+        ext4_feature(&bad_blk, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        stamp_bitmap_sums(&bad_blk);
+        critical_section::with(|cs| {
+            let mut disk = bad_blk.bytes.borrow(cs).borrow_mut();
+            put16(&mut disk, 2048 + 12, 111);
+        });
+        let err = match Ext4Fs::mount(Arc::new(bad_blk)) {
+            Ok(_) => panic!("a descriptor whose count disagrees must not mount"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            "ext4 block bitmap disagrees with the descriptor's free-block count"
+        );
+    }
+
+    /// The real-image referee: the clean volume mounts, each count-corrupted
+    /// copy is refused at mount (§3.67).
+    #[test]
+    fn a_volume_whose_free_counts_disagree_with_its_bitmaps_is_refused_on_a_real_image() {
+        let (Ok(ok_path), Ok(ino_path), Ok(blk_path)) = (
+            std::env::var("MPOS_EXT4_COUNT_OK_IMG"),
+            std::env::var("MPOS_EXT4_COUNT_BAD_INO_IMG"),
+            std::env::var("MPOS_EXT4_COUNT_BAD_BLK_IMG"),
+        ) else {
+            return;
+        };
+        probe_mount(&ok_path)
+            .root()
+            .read_dir()
+            .expect("the clean volume mounts");
+        for (path, want) in [
+            (
+                ino_path,
+                "ext4 inode bitmap disagrees with the descriptor's free-inode count",
+            ),
+            (
+                blk_path,
+                "ext4 block bitmap disagrees with the descriptor's free-block count",
+            ),
+        ] {
+            let err = match Ext4Fs::mount(Arc::new(FileDev {
+                file: std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .expect("the probe image opens"),
+                sectors: std::fs::metadata(&path).expect("its length").len() / 512,
+            })) {
+                Ok(_) => panic!("a count that disagrees must not mount"),
+                Err(err) => err,
+            };
+            assert_eq!(err, want);
+        }
+    }
+
+    /// Give a fixture's group descriptor the two bitmap checksum words a
+    /// `metadata_csum` volume carries, so the mount's bitmap checksums and
+    /// its free-count cross-check both have a promise to read (§3.68). The
+    /// descriptor's own checksum stays zero ("not filled in" - exempt).
+    fn stamp_bitmap_sums(dev: &MemDev) {
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
+            let seed = csum::csum_seed(None, &uuid);
+            let ino_len = (le32(&disk, 1024 + 40) as usize).div_ceil(8);
+            let bsum = csum::bitmap_csum(seed, &disk[3 * 1024..4 * 1024]);
+            let isum = csum::bitmap_csum(seed, &disk[4 * 1024..4 * 1024 + ino_len]);
+            put16(&mut disk, 2 * 1024 + 24, bsum as u16);
+            put16(&mut disk, 2 * 1024 + 26, isum as u16);
+            put16(&mut disk, 2 * 1024 + 56, (bsum >> 16) as u16);
+            put16(&mut disk, 2 * 1024 + 58, (isum >> 16) as u16);
+        });
     }
 
     /// Write a journal into a fixture: inode 8 maps blocks 100.. to `log`, its

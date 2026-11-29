@@ -5238,7 +5238,7 @@ descriptor walk); the orphan file's checksums have no reader to guard yet
 root images carry no `metadata_csum`, so this door is inert on a normal boot;
 the tree is re-read and re-folded on each `data()`, which is a cache-warm
 cost named rather than measured as a budget; a block bitmap's own free counts
-are still trusted as the allocator finds them (§3.49).
+are cross-checked since item 393 (§3.68).
 
 ### 3.67 The inode bitmap's checksum is verified at mount (2026-11-29, item 392)
 
@@ -5292,3 +5292,77 @@ this item and is not re-measured here; the orphan file's own bitmaps have no
 reader yet (§3.64/§3.65 named the orphan file); the guest root images carry no
 `metadata_csum`, so the door is inert on a normal boot; the journal's
 checksum feature stays refused (§3.60).
+
+## §3.68 The descriptor's free counts are cross-checked against their bitmaps (item 393)
+
+§3.67 left this named: the descriptor walk verified the two bitmap *checksums*
+but still trusted the two free *counts* the same descriptor carries. A count
+one off is exactly what a crash between a bitmap block and the descriptor
+block leaves on an unjournaled volume - the allocator then answers `ENOSPC`
+on an empty group, or hands out a bit the map already calls taken.
+
+Measured with e2fsprogs on a 16M `mke2fs -b 1024 -I 256 -O ^has_journal`
+image (metadata_csum on: incompat `0x22c2`, checksum seed `0xe79226e6`): the
+superblock's block 1024 region and group 0's descriptor at 2048, bitmaps at
+blocks 130 and 132, `blocks_per_group` 8192, `inodes_per_group` 2048.
+- Clean image: `e2fsck -fn` rc 0.
+- Group 0 free-inode count `2036 -> 2037` (descriptor `@14`), descriptor
+  checksum recomputed so only the count is wrong: `e2fsck -fn` rc 4,
+  `组 #0 的可用 inode 计数错误 (2037, counted=2036)。`
+- Group 0 free-block count `7020 -> 7021` (descriptor `@12`), descriptor
+  checksum recomputed: rc 4, `组 #0 的可用块计数错误 (7021, counted=7020)。`
+The counts are in the descriptor's plain `u16` fields (`@12`/`@14`, high half
+`@44`/`@46` when the volume is 64-bit) and do not depend on which checksum
+feature the volume promises.
+
+**Implementation.** `crates/ext4/src/util.rs` grew `bits_set(bytes, bits)` -
+the one bits of the first `bits` bits, in the bitmaps' little-endian order,
+with a unit test (`a_bitmap_counts_only_the_bits_it_is_asked_about`). The
+mount's descriptor walk now checks each bitmap's count against the bits it
+just read, in the group descriptor's unit:
+- blocks: `valid = min(blocks_per_group, blocks_count - first)` where
+  `first = first_data_block + group * blocks_per_group`, and the promise is
+  `free_blocks == valid - bits_set(bitmap, valid)`. A last group's bitmap has
+  bits past the volume; those are not asked about.
+- inodes: `valid = min(inodes_per_group, inodes_count - group * inodes_per_group)`
+  and `free_inodes == valid - bits_set(inode_bitmap, valid)`.
+A disagreement refuses the mount with `ext4 block bitmap disagrees with the
+descriptor's free-block count` or `ext4 inode bitmap disagrees with the
+descriptor's free-inode count` - the same class as the descriptor's own
+checksum: the table lies about the space it describes.
+
+The check is anchored on the volume's promise, not the descriptor alone: it
+runs when that bitmap's checksum word is filled (nonzero), i.e. on a volume
+that asks to be trusted from its own folded bytes; a zero half means "not
+written yet" exactly as it does for the checksum, and the lazy/legacy form is
+exempt. The fixture had to become honest for the pin: `stamp_bitmap_sums`
+writes the two bitmap checksum halves a `metadata_csum` fixture would carry,
+and the two count-test fixtures add a wrong count on top.
+
+**Pins.** Gate test `a_volume_whose_free_counts_disagree_with_its_bitmaps_is_
+refused`: a checksummed fixture with a sound bitmap mounts, the same fixture
+with `free_inodes` one high refuses with the inode message, and with
+`free_blocks` one high with the block message. Real-image referee
+`a_volume_whose_free_counts_disagree_with_its_bitmaps_is_refused_on_a_real_
+image` (`MPOS_EXT4_COUNT_OK_IMG`, `MPOS_EXT4_COUNT_BAD_INO_IMG`,
+`MPOS_EXT4_COUNT_BAD_BLK_IMG`): the probe script builds the metadata_csum
+image, patches each count, recomputes the descriptor checksum, and prints both
+`e2fsck -fn` verdicts; the clean image mounts and the two corrupted ones are
+refused with their messages. `bits_set` has its own unit pin.
+
+**Counterfactual.** With the two count checks short-circuited (`if false &&
+...`), the gate test panics `a descriptor whose count disagrees must not
+mount` at `src/vfs/ext4/mod.rs:7980`, and the env test panics `a count that
+disagrees must not mount` at `:8036`; sources restored afterwards.
+
+**Gate** `build/gate-xattr30.log` exit 0: stage 1 **1497** host tests, 0 failed (54.8 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy every arm recorded, depgraph unmoved, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** A volume with no checksum feature at all gets no
+mount-time count cross-check (nothing in it promises its bitmaps, and the
+writer is its only count author - e2fsck still checks it offline); the
+superblock's own total free counts are not cross-checked against the groups,
+only each descriptor's; trailing bits of a last group are ignored by
+construction; bigalloc's cluster counts remain refused; the orphan file's own
+space accounting has no reader; and atomic rename/operation boundaries,
+64-bit/checksummed journals, deep htree and the crypto family remain the
+standing named gaps (§3.58, §3.66, §3.67).
