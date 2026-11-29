@@ -4515,6 +4515,21 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 399** (2026-11-29). **A full extent root splits, and the tree grows to
+depth 2.** Item 398 pinned reading a second level; this is the write side. A
+tree deepens only through `ext_grow_root`, when the root's entries are moved
+into a fresh block and the root becomes an index over two children - and a
+real allocator hands out adjacent blocks that merge into one extent, so a real
+write sequence does not reach the split. The pin crafts the precondition: a
+file whose root (depth 1) holds four index entries (the most a 60-byte
+`i_block` can) over four full 84-entry leaves; writing logical block `4*84`
+splits the full leaf, then the full root, and the inode's root comes out depth
+2 with two entries while the written block reads back. Counterfactual:
+`depth + 1 > 1 -> FileTooBig` in `ext_grow_root` refuses that write. Gate `build/gate-xattr38.log` exit 0: stage 1 1512/0 (38.79 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). The first run (`build/gate-xattr37.log`) was red only on `t-thread-join timeout=120s` in the aarch64 arm - the six-lane stall recorded in §3.63; the full re-run is green. Named: the same growth was not exercised on a real image
+(needs a hand-fragmented allocator and ~340 extents), trees past
+`EXTENT_MAX_DEPTH` are refused, and the standing gaps (operation
+boundaries/atomic rename, 64-bit/checksummed journals, deep htree, the crypto
+family, EA sharing) remain.
 **item 398** (2026-11-29). **A depth-2 extent tree is read.** A file written in
 enough pieces gives its inode an index block above the leaves; the reader has
 always followed `eh_depth`, but no image had ever measured the second level.

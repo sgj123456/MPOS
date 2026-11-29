@@ -5671,3 +5671,44 @@ allocator before it can be pinned; trees beyond `EXTENT_MAX_DEPTH` are refused
 by the reader rather than walked; and the standing gaps (operation
 boundaries/atomic rename, 64-bit/checksummed journals, deep htree, the crypto
 family, EA sharing) remain (§3.72).
+
+## §3.74 A full root splits, and the tree grows to depth 2 (item 399)
+
+A tree gets deeper by exactly one path: the root runs out of entries, its
+entries move into a fresh block, and the root becomes an index over two
+children (`ext_grow_root`). Item 398 measured *reading* a depth-2 tree on a
+real image; this is the *writing* half, pinned where a real allocator cannot
+produce it.
+
+**Why the fixture**: a real image's allocator hands out adjacent blocks, and
+the writer merges physically adjacent runs into one extent, so hundreds of
+writes become one extent and no split ever happens. The pin therefore crafts
+the precondition directly: inode 13 is a file whose root (`eh_depth` 1) holds
+**four** index entries - the most a 60-byte `i_block` can - each naming a leaf
+holding all **84** entries a 1 KiB leaf block can. Writing logical block
+`4*84` inserts an extent just past the last leaf: the leaf is full, splits;
+the root is full, splits; `ext_grow_root` runs.
+
+**Measured on the fixture** (all 84-entry leaves and index entries verified by
+the assertions): the write succeeds, the inode's root becomes `eh_depth` 2
+with two entries, the header keeps its `0xf30a` magic, and reading the written
+logical block returns the bytes just written. The fixtures' free-block bitmap,
+counts and inode bitmap are left as the format fixture had them; the crafted
+tree itself is not checksummed because the fixture is not a `metadata_csum`
+volume.
+
+**Counterfactual**: `if depth + 1 > 1` in `ext_grow_root` (instead of
+`EXTENT_MAX_DEPTH`) refuses the same write with `FileTooBig` at
+`src/vfs/ext4/mod.rs:7543` - the pin measures the root split, not an accident
+of the crafted leaves.
+
+**Gate** `build/gate-xattr38.log` exit 0: stage 1 1512/0 (38.79 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). The first run (`build/gate-xattr37.log`) was red only on `t-thread-join timeout=120s` in the aarch64 arm - the same six-lane stall recorded in §3.63, whose arm re-runs have been green; the run below is green.
+
+**Named, not approximated**: the same growth was not exercised against a real
+image: doing so needs an image whose allocator has been fragmented by hand
+(mark alternate blocks used, then write ~340 blocks through the driver) so
+that the root can fill; item 398's probe shows the read half of an unjournaled
+`debugfs`-fragmented image, and a writer-side real-image referee remains a
+named gap. Trees past `EXTENT_MAX_DEPTH` (5) are refused with `FileTooBig`;
+the standing gaps (operation boundaries/atomic rename, 64-bit/checksummed
+journals, deep htree, the crypto family, EA sharing) remain (§3.73).
