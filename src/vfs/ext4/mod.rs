@@ -9655,6 +9655,77 @@ mod tests {
     /// `system.data`) and an inline directory whose body has no dots. The env
     /// var is the image; the writer side does not exist, so the volume must
     /// answer read-only.
+    /// A 2 KiB-block volume (log word 1): the same derivation as the 4 KiB
+    /// test, one size down; the probe's `=== K` builds it with file `f`
+    /// containing `two-kilo blocks\n` (§3.77).
+
+    /// The image named by one of the block-size matrix variables, mounted.
+    /// The probe's `=== K` section makes the three images this turn needs, so
+    /// an unset variable means the reference tools were not installed and the
+    /// test has nothing to read (§3.77).
+    fn matrix_image(var: &str) -> Option<Ext4Fs> {
+        let path = std::env::var(var).ok()?;
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the matrix image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        Some(mounted(dev))
+    }
+
+    /// Inline bodies at 4 KiB blocks: the body is still the inode record's
+    /// 60 bytes plus the `system.data` tail, so the *block size* must not
+    /// appear in that path at all. The probe's `=== K` makes the image
+    /// (`-b 4096 -O inline_data`, file `small` 20 bytes, `tiny` one byte,
+    /// directory `d`); the volume mounts read-only and both bodies read (§3.77).
+    #[test]
+    fn a_four_kilobyte_inline_data_volume_reads_inline_files() {
+        let Ok(path) = std::env::var("MPOS_EXT4_B4K_INLINE_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the image opens");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(
+            fs.core.block_size(),
+            4096,
+            "the block size follows the superblock"
+        );
+        assert!(
+            fs.core.writable().is_err(),
+            "an inline-data volume stays read-only"
+        );
+        let small = fs.root().lookup("small").expect("the inline file");
+        let mut buf = [0u8; 32];
+        let n = small.read_at(0, &mut buf).expect("read small");
+        assert_eq!(&buf[..n], b"inline on four-kilo\n", "the inline body");
+        let tiny = fs.root().lookup("tiny").expect("the one-byte file");
+        let mut one = [0u8; 1];
+        assert_eq!(tiny.read_at(0, &mut one).expect("read tiny"), 1);
+        assert_eq!(&one, b"x");
+        let d = fs.root().lookup("d").expect("the directory");
+        let names: Vec<String> = d
+            .read_dir()
+            .expect("list d")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(names.contains(&".".to_string()) && names.contains(&"..".to_string()));
+    }
+
+    /// Bigalloc at 4 KiB blocks: the cluster is 16 blocks (65536 bytes), the
+    /// descriptor's count is clusters and the superblock's is blocks, so the
+    /// report must scale by `blocks_per_cluster()` - at this block size the
+    /// ratio and the bitmap length (`clusters_per_group / 8`) both come from
+    /// the superblock's words, not from the 1 KiB guest shape (§3.77).
+
     /// A volume made with 4 KiB blocks (`mke2fs -b 4096`): the block size is
     /// `1024 << log_block_size`, so every position - inode table, journal
     /// blocks, an external xattr block - moves with it. The image is the one
@@ -9684,6 +9755,69 @@ mod tests {
         let mut buf = [0u8; 8];
         let n = f.read_at(0, &mut buf).expect("read");
         assert_eq!(&buf[..n], b"hi\n", "the file's bytes");
+    }
+
+    /// The other block sizes ext4 may carry, and the two features whose
+    /// numbers move with the block size: 2 KiB blocks (`MPOS_EXT4_B2K_IMG`, a
+    /// `mke2fs -b 2048 -O ^has_journal,ea_inode` image with `f` =
+    /// `two-kilo blocks\n`), 4 KiB blocks with `inline_data`
+    /// (`MPOS_EXT4_B4K_INLINE_IMG`: read-only, `small` and `tiny` live inline
+    /// in their inode records, dir `d`), and 4 KiB blocks with `bigalloc`
+    /// (`MPOS_EXT4_B4K_BIGALLOC_IMG`: read-only, 16 blocks per cluster, so
+    /// `statfs` converts the descriptor's cluster count back to bytes). The
+
+    /// A 2 KiB-block volume (log word 1): the same derivation as the 4 KiB
+    /// test, one size down; the probe's `=== K` builds it with file `f`
+    /// containing `two-kilo blocks\n` (§3.77).
+    #[test]
+    fn a_two_kilobyte_volume_reads_its_file() {
+        let Some(fs) = matrix_image("MPOS_EXT4_B2K_IMG") else {
+            return;
+        };
+        assert_eq!(
+            fs.core.block_size(),
+            2048,
+            "the block size follows the superblock"
+        );
+        let f = fs.root().lookup("f").expect("the probe's file");
+        let mut buf = [0u8; 32];
+        let n = f.read_at(0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"two-kilo blocks\n", "the file's bytes");
+    }
+
+    /// 4 KiB blocks with `bigalloc`: the descriptor counts clusters while
+    /// everything a caller sees is in blocks, so the volume must mount
+    /// read-only and `statfs` must convert the count back. The probe's
+    /// `=== K` section makes the image (`-b 4096 -C 65536 -O bigalloc`).
+    #[test]
+    fn a_four_kilobyte_bigalloc_volume_mounts_read_only() {
+        let Some(fs) = matrix_image("MPOS_EXT4_B4K_BIGALLOC_IMG") else {
+            return;
+        };
+        assert_eq!(
+            fs.core.block_size(),
+            4096,
+            "the block size follows the superblock"
+        );
+        assert_eq!(
+            fs.core.sb.blocks_per_cluster(),
+            16,
+            "64 KiB clusters of 4 KiB blocks"
+        );
+        assert!(
+            fs.core.writable().is_err(),
+            "bigalloc keeps the volume read-only"
+        );
+        let report = fs.statfs().expect("statfs");
+        assert_eq!(report.bsize, 4096, "statfs answers bytes per block");
+        assert_eq!(
+            report.bfree, 32528,
+            "the descriptor's cluster count converted back to blocks"
+        );
+        let f = fs.root().lookup("f").expect("the probe's file");
+        let mut buf = [0u8; 32];
+        let n = f.read_at(0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"two-kilo blocks\n", "the file's bytes");
     }
 
     /// A volume whose journal holds one committed transaction: `mke2fs` made

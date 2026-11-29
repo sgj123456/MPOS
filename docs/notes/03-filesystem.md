@@ -5842,3 +5842,44 @@ was not exercised through `inline_data`, bigalloc or a dirty journal replay -
 those features are separately gated and are recorded as standing gaps
 (operation boundaries/atomic rename, 64-bit/checksummed journals, deep htree,
 the crypto family, bigalloc writes).
+
+**§3.77 The other block sizes, and the features whose numbers move with them (item 402).** Item 401
+measured one 4 KiB volume and named what it left: 2 KiB parsed but not exercised, and 4 KiB never
+combined with `inline_data` or `bigalloc`. Measured here, e2fsprogs only (`build/xattr-probe-k`,
+probe `=== K`):
+
+| image | recipe | measured |
+|---|---|---|
+| 2 KiB blocks | `truncate -s 64M`, `mke2fs -q -F -t ext4 -b 2048 -I 256 -O ^has_journal,ea_inode`, `debugfs write p2k.txt f` | `Block size: 2048`, `Inode size: 256`, `e2fsck -fn` rc 0 |
+| 4 KiB + `inline_data` | `mke2fs -q -F -t ext4 -b 4096 -I 256 -O inline_data,^has_journal,^metadata_csum`; `small` = 20 bytes, `tiny` = 1 byte, `mkdir d` | `small` flags **0x10000000**, `Size: 20`; `e2fsck -fn` rc 0 |
+| 4 KiB + `bigalloc` | `mke2fs -q -F -t ext4 -b 4096 -C 65536 -O bigalloc,^has_journal` on 128M | `Block size: 4096`, `Cluster size: 65536`, clusters/group 32768 (eight units per KiB again), `Free blocks: 32528`, `e2fsck -fn` rc 0 |
+
+What this pins, and why the three are one item rather than three: every number the driver derives
+comes from the superblock's own words, and the matrix is where two of them interact - `block_size`
+(the log word) and `blocks_per_cluster` (the bigalloc log word) - while the inline body is deliberately
+block-size free (its 60 bytes are the inode record's `i_block`, the rest is the `system.data` value,
+§3.59), so a block size anywhere in that path would show up as a wrong body rather than a wrong offset.
+
+Pins: the env tests `a_two_kilobyte_volume_reads_its_file` (`MPOS_EXT4_B2K_IMG`; `block_size() ==
+2048`, `f` == `two-kilo blocks\n`), `a_four_kilobyte_inline_data_volume_reads_inline_files`
+(`MPOS_EXT4_B4K_INLINE_IMG`; read-only, `small` == `inline on four-kilo\n`, `tiny` == `x`, dir `d`
+lists `.`/`..`), and `a_four_kilobyte_bigalloc_volume_mounts_read_only` (`MPOS_EXT4_B4K_BIGALLOC_IMG`;
+read-only, `blocks_per_cluster() == 16`, `statfs.bsize == 4096`, `bfree == 32528`, `f` reads whole).
+The probe makes all three images and prints the pins; the 4 KiB ones hand the same image to
+`MPOS_EXT4_XATTR_OUT` as the writer referee - the 2 KiB image accepts the whole writer (external
+block, hidden inode, value of two blocks, shared value) and `e2fsck -fn` stays clean on both.
+
+Counterfactual for the combination (the two-derivation ones are item 401 and item 397's): disabling
+the inline-record branch in `Ext4Ino::read_at` (`if false && data.flags & FS_INLINE_DATA_FL != 0`)
+makes the 4 KiB inline test panic `the inline body` (the block-map path answers zeros for the
+unallocated blocks); source restored from `build/mod.rs.item402`.
+
+**Gate.** `build/gate-xattr41.log` exit 0: stage 1 1518/0 (49.84 s), x86_64 pass=362 fail=0
+(kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet, depgraph unmoved, both
+fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The sweep's own fixtures stay 1 KiB (these three are env images, as the
+4 KiB one has been since item 401); 4 KiB with a dirty-journal replay is still not exercised (the
+journal-at-4-K run above was a clean volume); a 64 KiB block size is rejected by e2fsprogs on this
+host and 8 KiB is refused by the parse; bigalloc **writes** and operation boundaries / atomic rename,
+64-bit or checksummed journals, deep htree growth, and the crypto family remain named gaps.

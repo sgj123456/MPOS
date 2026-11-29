@@ -409,6 +409,13 @@ pin crafts the precondition (a four-entry root over four full 84-entry leaves) a
 block past the end, then checks the root's depth went 1 -> 2 with the new extent readable.
 The counterfactual `depth + 1 > 1 -> FileTooBig` refuses that same write.
 
+The block size is the superblock's word, and the features that ride on it are measured across
+sizes (§3.77): a 2 KiB volume reads its file, a 4 KiB volume with `inline_data` serves bodies from
+the inode record unchanged (no block size appears in that path), and a 4 KiB `bigalloc` volume
+mounts read-only with `statfs` converting the descriptor's 64 KiB cluster count back to blocks -
+while an 8 KiB log word is refused rather than truncated.
+
+
 **The superblock's free totals are advisory, measured (§3.69).** The mount's
 descriptor walk vouches for the group descriptors (checksums since §3.67,
 counts against the bitmaps since §3.68); the superblock's own
