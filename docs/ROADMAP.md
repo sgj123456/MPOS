@@ -4515,6 +4515,23 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 404** (2026-11-29). **The legacy `uninit_bg` descriptor fold, measured - and the promise the
+allocator broke.** A clean `mke2fs -O uninit_bg,^metadata_csum` image could not be mounted: the
+16-bit group-descriptor fold in `csum::gdt_csum16` folded the checksum field in as zeros where
+e2fsprogs skips it (measured against libext2fs' `ext2fs_crc16`: `0x993e` vs `0x0ad0`, probe `=== the
+16-bit fold` section; `docs/notes/` §3.79), and on a 64-byte descriptor the fold also covers the tail
+from byte 32 (`0x262b` -> `0xc576`). With that fixed the mount accepted the volume and the first
+write exposed the second defect: `push_itable_high_water` only ran when `has_64bit`, but
+`bg_itable_unused` is a promise every `uninit_bg` layout makes, so inode 13 came out of a group whose
+descriptor still promised 2036 virgin tail slots and e2fsck named the used inode in the virgin region.
+The gate is now `has_64bit || has_gdt_csum || has_metadata_csum`; a mounted run leaves
+`itable_unused` 2036 -> 2028 with `e2fsck -fn` clean. Pins: two crate vectors, a fixture helper
+(`stamp_gdt_csums`), two fixture tests and two env tests (`MPOS_EXT4_GDT_IMG`, `MPOS_EXT4_GDT_BAD_IMG`).
+Counterfactuals: the zero-fold answers `0xad0` (`left 2768 right 39230`), and the old 64-bit-only gate
+leaves the descriptor count unmoved (`taking an inode moved the count`). Gate `build/gate-xattr43.log` exit 0: stage 1 1525/0
+(51.26 s), x86_64 pass=362 fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0),
+clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: `uninit_bg` bitmap checksums are not a field of that layout; inline/bigalloc/dirty-
+journal combinations, operation boundaries, deep htree growth, crypto family remain named gaps.
 **item 403** (2026-11-29). **A dirty journal on a 4 KiB-block volume is replayed at mount.** Item
 401 crossed the block size with a clean journal; the last journal-at-4-K row was "a dirty replay is
 not exercised". The probe's `=== L` section now crafts one (`docs/notes/` §3.78): a 128 MiB

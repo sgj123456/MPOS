@@ -8888,6 +8888,159 @@ mod tests {
         });
     }
 
+    /// Give every group descriptor the **16-bit** checksum the legacy
+    /// `uninit_bg` (`GDT_CSUM`) layout carries: a fold over the uuid, the
+    /// group number, the descriptor's bytes before the checksum field, and -
+    /// on a 64-byte descriptor - its tail from byte 32 (§3.79 measured both,
+    /// and that the field itself is skipped rather than folded as zeros).
+    fn stamp_gdt_csums(dev: &MemDev) {
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
+            let blocks = le32(&disk, 1024 + 4) as u64;
+            let bpg = le32(&disk, 1024 + 32) as u64;
+            let desc_size = le16(&disk, 1024 + 254) as usize;
+            let groups = if blocks > 1 {
+                (blocks - 2) / bpg + 1
+            } else {
+                1
+            };
+            for g in 0..groups {
+                let at = 2 * 1024 + g as usize * desc_size;
+                let mut d = [0u8; 64];
+                d[..desc_size].copy_from_slice(&disk[at..at + desc_size]);
+                let sum = csum::gdt_csum16(&uuid, g as u32, &mut d[..desc_size]);
+                put16(&mut disk, at + 30, sum);
+            }
+        });
+    }
+
+    /// One group descriptor's `bg_itable_unused`, a u16 at offset 28 of the
+    /// fixture's first descriptor block.
+    fn gd_itable_unused(dev: &MemDev) -> u16 {
+        critical_section::with(|cs| {
+            let disk = dev.bytes.borrow(cs).borrow();
+            u16::from(disk[2 * 1024 + 28]) | (u16::from(disk[2 * 1024 + 29]) << 8)
+        })
+    }
+
+    /// The legacy `uninit_bg` volume: a descriptor whose 16-bit checksum is
+    /// over the uuid/group/prefix fold, and a tail of inodes the descriptor
+    /// promises were never written. A mount must accept it, and taking a slot
+    /// from that tail must move `bg_itable_unused` - e2fsck calls a used inode
+    /// inside the promised-virgin tail an error (§3.79).
+    #[test]
+    fn a_legacy_uninit_bg_volume_moves_its_itable_unused() {
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 100, mpos_ext4::superblock::ROCOMPAT_GDT_CSUM);
+        // The fixture's group 0 holds 32 inodes and 1..=12 are taken.
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            put16(&mut disk, 2 * 1024 + 28, 20);
+        });
+        stamp_gdt_csums(&dev);
+        let fs = mounted(dev.clone());
+        assert!(!fs.read_only(), "a clean uninit_bg volume is writable");
+        assert_eq!(gd_itable_unused(&dev), 20, "the fixture's promise");
+        let file = fs
+            .root()
+            .create("fresh", NodeKind::File, None)
+            .expect("create");
+        drop(file);
+        // The descriptor edit lives in the write-back cache until a flush; the
+        // raw device is the thing e2fsck would look at.
+        fs.flush_all();
+        assert_eq!(
+            gd_itable_unused(&dev),
+            19,
+            "taking inode 13 from the tail moved the count"
+        );
+        let again = mounted(dev.clone());
+        assert_eq!(
+            again.core.sb.desc_size, 64,
+            "the fixture's descriptor layout"
+        );
+    }
+
+    /// The real `uninit_bg` image the probe makes (`=== the 16-bit fold`
+    /// section): mounts writable, reads its file, and a creation moves the
+    /// descriptor's promised-virgin tail, which is the thing e2fsck names when
+    /// the field does not move (§3.79).
+    #[test]
+    fn a_legacy_uninit_bg_image_mounts_and_moves_its_tail() {
+        let Ok(path) = std::env::var("MPOS_EXT4_GDT_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the uninit_bg image");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let fs = mounted(Arc::new(FileDev { file, sectors }));
+        assert!(!fs.read_only(), "a clean uninit_bg volume is writable");
+        let f = fs.root().lookup("f").expect("f");
+        assert_eq!(
+            read_all(&*f, 10),
+            b"uninit_bg\n".to_vec(),
+            "the file's bytes"
+        );
+        let before = {
+            let mut page = [0u8; 1024];
+            fs.core.read_bytes(2, 0, &mut page);
+            u16::from(page[28]) | (u16::from(page[29]) << 8)
+        };
+        assert_eq!(before, 2036, "the image's promised-virgin tail");
+        let created = fs
+            .root()
+            .create("gdt-w", NodeKind::File, None)
+            .expect("create");
+        drop(created);
+        fs.flush_all();
+        let after = {
+            let mut page = [0u8; 1024];
+            fs.core.read_bytes(2, 0, &mut page);
+            u16::from(page[28]) | (u16::from(page[29]) << 8)
+        };
+        assert!(after < before, "taking an inode moved the count");
+    }
+
+    /// The probe's one-bit copy of the same image: the mount must refuse it
+    /// with the descriptor-fold message rather than trust the rest.
+    #[test]
+    fn a_legacy_uninit_bg_image_whose_fold_disagrees_is_refused() {
+        let Ok(path) = std::env::var("MPOS_EXT4_GDT_BAD_IMG") else {
+            return;
+        };
+        let file = std::fs::File::open(&path).expect("the damaged image");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        assert_eq!(
+            Ext4Fs::mount(Arc::new(FileDev { file, sectors })).err(),
+            Some("ext4 group descriptor checksum does not match"),
+            "a descriptor whose 16-bit fold disagrees is refused"
+        );
+    }
+
+    /// The same volume with one bit flipped in its 16-bit descriptor word:
+    /// the mount must refuse it with the measured message, not mount and
+    /// trust the rest.
+    #[test]
+    fn a_volume_whose_descriptor_fold_disagrees_is_refused() {
+        let dev = Arc::new(format_ext4());
+        ext4_feature(&dev, 1024 + 100, mpos_ext4::superblock::ROCOMPAT_GDT_CSUM);
+        stamp_gdt_csums(&dev);
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            put16(&mut disk, 2 * 1024 + 30, 0x1234);
+        });
+        assert_eq!(
+            Ext4Fs::mount(dev).err(),
+            Some("ext4 group descriptor checksum does not match"),
+            "a descriptor whose 16-bit checksum disagrees is refused"
+        );
+    }
+
     /// A `bigalloc` fixture: the standard 128-block image, converted to
     /// 2-block clusters. The block bitmap's bits are clusters, the descriptor
     /// counts clusters, the superblock counts blocks, and every checksum the

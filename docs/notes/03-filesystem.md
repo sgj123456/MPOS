@@ -5920,3 +5920,48 @@ clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targ
 **Named, not approximated.** The journal's own superblock is still 8-byte-tag/narrow; 64-bit and
 checksummed journals, bigalloc writings, operation boundaries / atomic rename, deep htree growth and
 the crypto family remain named gaps.
+
+**§3.79 The legacy `uninit_bg` descriptor fold is measured, and one promise it makes (item 404).**
+`GDT_CSUM` (the `uninit_bg` layout) is the older spelling of group-descriptor integrity, and it
+carries a *16-bit* checksum plus a promise a `metadata_csum` volume does not have to keep in the same
+way: `bg_itable_unused` says how many inodes at the end of the group's table were never written.
+Three measured defects came out of mounting a clean `mke2fs -O uninit_bg,^metadata_csum,^has_journal`
+image (probe `=== the 16-bit fold` section, `build/csum-probe14`):
+
+- **The fold skips its field.** The word is `crc16(crc16(crc16(~0, uuid), group_le32), desc[..30])` -
+  the two checksum octets are not folded in as zeros. Measured against libext2fs' `ext2fs_crc16` on a
+  clean image: group 0 with uuid `3f63bf46 950545cb 84fb59ce ee6d5296` and descriptor
+  `82000000 86000000 8a000000 6817f407 02000400 00000000 00000000 f4073e99` stores `0x993e`, which
+  is the prefix fold; folding the zeroed field answers `0x0ad0`. The driver's `gdt_csum16` did the
+  latter, so it refused a volume e2fsck calls clean.
+- **A 64-byte descriptor folds its tail too.** On `-O uninit_bg,64bit,^metadata_csum` the same fold
+  continues over `desc[32..64]`: group 0's prefix alone answers `0x262b`, and with the tail
+  `0xc576` - the word mke2fs wrote.
+- **`bg_itable_unused` is a promise the allocator must move.** The reader's verifier now accepted the
+  volume, and the first write exposed the second half: taking inode 13 from a group whose descriptor
+  promised 2036 virgin tail slots left the count alone, and e2fsck reported
+  `组描述符 0 中的未使用 inode 数 2036 为无效值` and `项 "xbig" 引用了 inode 13，但该 inode 位于组 0
+  的未使用的 inode 区`. `push_itable_high_water` began with `if !self.sb.has_64bit { return; }`, but
+  the field exists on every `uninit_bg` layout - a u16 at offset 28 even in a 32-byte descriptor. It
+  now runs for `has_64bit || has_gdt_csum || has_metadata_csum`, and a mount leaves the image with
+  `itable_unused` 2036 -> 2028 and `free_inodes` 2036 -> 2029 for the eight inodes the run allocated,
+  `e2fsck -fn` **rc 0**.
+
+Pins: two crate vectors (the 32-byte prefix fold and the 64-byte prefix+tail fold, `0x993e`, `0x262b`
+-> `0xc576`); fixture `stamp_gdt_csums` so the 16-bit layout's descriptors are honest, with
+`a_legacy_uninit_bg_volume_moves_its_itable_unused` (create inode 13, the word 20 -> 19) and
+`a_volume_whose_descriptor_fold_disagrees_is_refused`; env pins `a_legacy_uninit_bg_image_mounts_and_moves_its_tail`
+(`MPOS_EXT4_GDT_IMG`) and `..._whose_fold_disagrees_is_refused` (`MPOS_EXT4_GDT_BAD_IMG`).
+
+Counterfactuals: restoring the zeroed-field fold answers `0x0ad0` instead of `0x993e` (crate test
+`left: 2768 right: 39230`); restoring `if !has_64bit { return; }` makes the env test panic
+`taking an inode moved the count` (the descriptor stays at 2036).
+
+**Gate.** `build/gate-xattr43.log` exit 0: stage 1 1525/0 (51.26 s), x86_64 pass=362
+fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet, depgraph
+unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** `metadata_csum`'s 32-bit path is unchanged (it zeroes the field, measured
+earlier); bitmap checksums under `uninit_bg` are not a field this layout carries, so a 16-bit bitmap
+pair is not verified; inline-data/bigalloc/dirty-journal combinations, operation boundaries, deep
+htree growth and the crypto family remain named gaps.
