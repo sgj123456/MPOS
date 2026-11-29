@@ -5628,3 +5628,46 @@ rename, 64-bit/checksummed journals, deep htree, the crypto family, EA
 sharing) remain (§3.71).
 
 **Gate** `build/gate-xattr35.log` exit 0: stage 1 1509/0 (58.59 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+## §3.73 A depth-2 extent tree is read (item 398)
+
+A file written often enough leaves its inode naming an **index** block rather
+than extents: the root's `eh_depth` is 2, its single entry gives a leaf block,
+and that leaf gives the data. The reader has always followed `eh_depth`
+(`extent_lookup` loops on `ext_index`/`ext_load` until depth 0); what was
+missing was a shape to pin it against, and a real image is the only honest
+source.
+
+**Measured** on `mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal` (32M),
+with a 2 MiB file whose even 1 KiB blocks are `0xab` and odd blocks are zero,
+then 1024 `debugfs punch f <n> <n>` calls on the odd blocks: the inode's root
+comes out magic `0xf30a`, one index entry, **`eh_depth` 2**, naming block 2666;
+`debugfs stat` reports 8.3 % non-contiguous and `e2fsck -fn` exits 0. The
+driver read the whole 2 MiB byte-for-byte through the two levels.
+
+**Implementation**: none was needed. `extent_lookup` walks index nodes at any
+depth up to `EXTENT_MAX_DEPTH` (5); `extent_tree_ok` (item 391) stack-walks
+every node, so on a checksummed volume the index blocks are verified too; and
+`ext_ensure_node` inserts and splits at any level, so the writer can build the
+same shape.
+
+**Pins**: the fixture test `a_depth_two_extent_tree_is_read_through_its_index`
+patches inode 11's root into depth 2 (one index naming block 60, two leaves
+naming the two data blocks) and reads `b"hello world"` through it; the real
+image test `a_deep_extent_tree_is_read` (`MPOS_EXT4_D2_IMG`) reads all 2 MiB and
+compares every block; the probe script builds the image and prints its depth,
+its index entry and `e2fsck -fn: rc=0`.
+
+**Counterfactual**: `if depth > 1 { return None }` in `extent_lookup` makes the
+fixture pin answer eleven zero bytes (`left: [0, ...]`, `right: "hello world"`)
+- the pin measures the second level, not an accident of layout.
+
+**Gate** `build/gate-xattr36.log` exit 0: stage 1 1511/0 (54.07 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated**: growing a tree to depth 2 was not exercised - the
+writer's split path supports it, but the fixture's allocator hands out adjacent
+blocks that merge into one extent, so a depth-2 write needs a fragmented
+allocator before it can be pinned; trees beyond `EXTENT_MAX_DEPTH` are refused
+by the reader rather than walked; and the standing gaps (operation
+boundaries/atomic rename, 64-bit/checksummed journals, deep htree, the crypto
+family, EA sharing) remain (§3.72).

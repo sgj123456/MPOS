@@ -4515,6 +4515,23 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 398** (2026-11-29). **A depth-2 extent tree is read.** A file written in
+enough pieces gives its inode an index block above the leaves; the reader has
+always followed `eh_depth`, but no image had ever measured the second level.
+Measured on a 32M `mke2fs -b 1024` image holding a 2 MiB file with its odd
+blocks punched out (1024 `debugfs punch` calls): the root is depth 2, one index
+entry naming block 2666, `e2fsck -fn` clean, and the driver reads all 2 MiB
+byte-for-byte. Nothing had to change: `extent_lookup` loops on the index at any
+depth up to `EXTENT_MAX_DEPTH`, `extent_tree_ok` walks every node for the
+checksummed case, and `ext_ensure_node` splits at any level. Pins: a fixture
+whose root is patched to depth 2 over one index and two leaves (reads
+`hello world`), the real image under `MPOS_EXT4_D2_IMG`, and the probe section
+building and decoding it; the counterfactual `depth > 1 -> None` turns the
+fixture read into eleven zeros. Gate `build/gate-xattr36.log` exit 0: stage 1 1511/0 (54.07 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). Named: growing a tree
+to depth 2 is unexercised (the fixture allocator hands out adjacent blocks that
+merge into one extent), trees past `EXTENT_MAX_DEPTH` are refused, and the
+standing gaps (operation boundaries/atomic rename, 64-bit/checksummed
+journals, deep htree, the crypto family, EA sharing) remain.
 **item 397** (2026-11-29). **A `bigalloc` volume mounts read-only, and its units are clusters.** The feature was refused since the first table because it redefines what a block bitmap bit is. Measured on a 32M `mke2fs -q -F -t ext4 -b 1024 -C 16384 -O bigalloc,^has_journal` image: cluster size 16384 (byte 28 = 4), blocks per group 131072, clusters per group 8192, block bitmap 1024 bytes = 8192 cluster bits, descriptor `free_blocks` 2008 **clusters**, superblock `free_blocks` 32128 **blocks**, `s_first_data_block` 0, `e2fsck -fn` clean. Two positions had been derived from `s_first_data_block` and are now derived from the block size: the superblock sits at byte 1024 (block 1 on 1 KiB filesystems, block 0 above), and the group descriptor table one block later; the group-shape rule is eight *units* per KiB (clusters here), not eight blocks. The mount accepts the feature, verifies the bitmap checksum over `clusters_per_group / 8` bytes and the count in valid clusters, scales `statfs` by the ratio, and answers every write with the read-only refusal the inline-data gate uses - the allocator here reserves blocks. Pins: the 128-block fixture converted to two-block clusters (read-only, seeded file bytes, `bfree == 112`) and the real image under `MPOS_EXT4_BIGALLOC_IMG` (`bfree == 32128`); the probe script builds and prints both unit families beside `e2fsck -fn: rc=0`. Counterfactual: forcing the ratio to 1 makes both mounts fail `ext4 block bitmap disagrees with the descriptor's free-block count`. Gate `build/gate-xattr35.log` exit 0: stage 1 1509/0 (58.59 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: bigalloc write support (cluster allocation and `i_blocks` in clusters), 4 KiB-block bigalloc and other cluster sizes, and the standing gaps (operation boundaries/atomic rename, 64-bit/checksummed journals, deep htree, crypto family, EA sharing).
 
 **item 396** (2026-11-29). **The classic orphan list is released at mount.**
