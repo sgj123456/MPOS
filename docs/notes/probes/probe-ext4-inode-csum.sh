@@ -178,4 +178,43 @@ for f in "$EX" "$EXBAD"; do
     echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
     e2fsck -fn "$f" 2>&1 | grep -E 'extent' || true
 done
-echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD"
+echo "== an inode bitmap's checksum =="
+BMAP="$DIR/bmap.img"
+truncate -s 16M "$BMAP"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal "$BMAP"
+debugfs -w -R "write $DIR/f.txt f" "$BMAP" >/dev/null 2>&1
+BMAPBAD="$DIR/badimap.img"
+python3 - "$BMAP" "$BMAPBAD" <<'PY'
+import struct, sys
+img, badp = sys.argv[1], sys.argv[2]
+bs = 1024
+d = bytearray(open(img, 'rb').read())
+sb = d[1024:2048]
+gd = d[2048:3072]
+seed = struct.unpack_from('<I', sb, 624)[0]
+ipg = struct.unpack_from('<I', sb, 40)[0]
+imap = struct.unpack_from('<I', gd, 4)[0]
+lo = struct.unpack_from('<H', gd, 26)[0]
+hi = struct.unpack_from('<H', gd, 58)[0]
+stored = lo | (hi << 16)
+bm = d[imap * bs:(imap + 1) * bs]
+def crc32c(c, data):
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+    return c
+n = ipg // 8
+want = crc32c(seed, bm[:n])
+print('inode bitmap block %d: %d bytes folded, stored %#010x, computed %#010x (%s)'
+      % (imap, n, stored, want, 'match' if stored == want else 'MISMATCH'))
+bad = bytearray(d)
+bad[imap * bs] ^= 1
+open(badp, 'wb').write(bad)
+PY
+for f in "$BMAP" "$BMAPBAD"; do
+    if e2fsck -fn "$f" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+    echo "-- $(basename "$f"): e2fsck -fn rc=$rc"
+    e2fsck -fn "$f" 2>&1 | grep -E '位图' || true
+done
+echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD"

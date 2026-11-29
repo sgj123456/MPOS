@@ -386,8 +386,11 @@ the three directory readers take `dir_ino`; a page that disagrees is `EUCLEAN`
 (the reference checker's `目录 inode 2，块 #0：目录通过了检查，但校验和错误。`).
 Extent-tree blocks are verified too, measured (§3.66): every block an index
 entry names is folded with the owning inode's number and generation, and a
-volume whose tree disagrees is `EUCLEAN` before any door walks it (bitmaps are
-still unverified), and xattr blocks have been since §3.52b. A 128-byte inode
+volume whose tree disagrees is `EUCLEAN` before any door walks it. The two
+bitmap halves are checked by the mount's descriptor walk - the block bitmap's
+first, the inode bitmap's since §3.67 (`ext4 inode bitmap checksum does not
+match`) - so the allocator only hands out bits whose bytes the descriptor
+vouched for; xattr blocks have been since §3.52b. A 128-byte inode
 carries only the low half, and its high-half field is never read.
 
 **Inline bodies are read from the inode record, measured (§3.59).** A volume

@@ -2631,6 +2631,34 @@ impl Core {
                     return Err("ext4 block bitmap checksum does not match");
                 }
             }
+            // The inode bitmap's half of the same thing. Its fold covers only
+            // the bits the group's inode count fills, which is why the length
+            // is `inodes_per_group / 8` and not the block. Missing this let a
+            // volume whose free-inode bitmap rotted mount writable and hand
+            // out an inode the bitmap already called taken (§3.67); e2fsck
+            // answers `Inode 位图的差异：组 0 inode 位图与校验和不符。已忽略.`
+            let ino_sum = le16(&d, 26) as u32
+                | if desc_size >= 64 {
+                    (le16(&d, 58) as u32) << 16
+                } else {
+                    0
+                };
+            if ino_sum != 0 && g0.inode_bitmap != 0 && self.block_is_live(g0.inode_bitmap) {
+                self.dev.read_at(g0.inode_bitmap * bs as u64, &mut page);
+                let ino_len = (self.sb.inodes_per_group as usize).div_ceil(8);
+                let want = if self.sb.has_metadata_csum {
+                    csum::bitmap_csum(self.sb.csum_seed, &page[..ino_len.min(page.len())])
+                } else {
+                    u32::from(csum::bitmap_csum16(
+                        &self.sb.uuid,
+                        g,
+                        &page[..ino_len.min(page.len())],
+                    ))
+                };
+                if want != ino_sum {
+                    return Err("ext4 inode bitmap checksum does not match");
+                }
+            }
         }
         Ok(())
     }
@@ -7817,6 +7845,68 @@ mod tests {
             Err(other) => panic!("an extent block that disagrees is EUCLEAN, got {other:?}"),
             Ok(_) => panic!("a tree whose block checksum disagrees must not be walked"),
         }
+    }
+
+    /// The inode bitmap's checksum is the group descriptor's second pair of
+    /// halves: a volume whose free-inode bitmap no longer matches it must not
+    /// mount writable, or the allocator hands out an inode the bitmap already
+    /// calls taken. The measured verdict is `Inode 位图的差异：组 0 inode
+    /// 位图与校验和不符。已忽略.` (rc 4, §3.67).
+    #[test]
+    fn a_volume_whose_inode_bitmap_checksum_disagrees_is_refused() {
+        // Sound fixture: enabling metadata_csum leaves the bitmap halves zero
+        // ("not written yet"), which the mount accepts.
+        let sound = format_ext4();
+        ext4_feature(&sound, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        assert!(Ext4Fs::mount(Arc::new(sound)).is_ok());
+
+        // A descriptor that carries a wrong inode-bitmap word: the group
+        // descriptor itself has no checksum (zero means "not written"), so
+        // only the bitmap half is what this mount can refuse.
+        let bad = format_ext4();
+        ext4_feature(&bad, 1024 + 100, ROCOMPAT_METADATA_CSUM);
+        critical_section::with(|cs| {
+            let mut disk = bad.bytes.borrow(cs).borrow_mut();
+            put16(&mut disk, 2048 + 26, 1);
+        });
+        let err = match Ext4Fs::mount(Arc::new(bad)) {
+            Ok(_) => panic!("an inode bitmap that disagrees must not mount"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "ext4 inode bitmap checksum does not match");
+    }
+
+    /// The real-image referee for the inode bitmap's checksum: the clean
+    /// volume mounts, the copy whose inode-bitmap bit rotted is refused at
+    /// mount with `ext4 inode bitmap checksum does not match` (the probe
+    /// script prints both paths, §3.67).
+    #[test]
+    fn a_volume_whose_inode_bitmap_checksum_disagrees_is_refused_on_a_real_image() {
+        let (Ok(ok_path), Ok(bad_path)) = (
+            std::env::var("MPOS_EXT4_FS_OK_IMG"),
+            std::env::var("MPOS_EXT4_IMAP_BAD_IMG"),
+        ) else {
+            return;
+        };
+        let good = probe_mount(&ok_path);
+        assert!(
+            good.root().read_dir().is_ok(),
+            "the clean volume mounts and lists"
+        );
+        drop(good);
+
+        let err = match Ext4Fs::mount(Arc::new(FileDev {
+            file: std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&bad_path)
+                .expect("the probe image opens"),
+            sectors: std::fs::metadata(&bad_path).expect("its length").len() / 512,
+        })) {
+            Ok(_) => panic!("an inode bitmap that disagrees must not mount"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "ext4 inode bitmap checksum does not match");
     }
 
     /// Write a journal into a fixture: inode 8 maps blocks 100.. to `log`, its
