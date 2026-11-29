@@ -438,4 +438,38 @@ if e2fsck -fn "$BA" >/dev/null 2>&1; then rc=0; else rc=$?; fi
 echo "-- e2fsck -fn: rc=$rc"
 echo "driver pin: MPOS_EXT4_BIGALLOC_IMG=$BA"
 
-echo "driver pins: MPOS_EXT4_BIGALLOC_IMG=$BA MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img"
+# --- a depth-2 extent tree, read through its index blocks (item 398) ---
+# e2fsck -fn is the format referee; the driver pin reads the bytes back.
+D2="$DIR/d2.img"
+truncate -s 32M "$D2"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal "$D2" 2>/dev/null
+python3 - "$DIR" <<'D2PY'
+import sys
+d = sys.argv[1]
+with open(d + '/d2-payload.bin', 'wb') as f:
+    for b in range(2048):
+        f.write(b'\xab' * 1024 if b % 2 == 0 else b'\x00' * 1024)
+open(d + '/d2-punch.cmds', 'w').write(
+    '\n'.join('punch f %d %d' % (b, b) for b in range(1, 2048, 2)))
+D2PY
+debugfs -w -R "write $DIR/d2-payload.bin f" "$D2" >/dev/null 2>&1
+debugfs -w -f "$DIR/d2-punch.cmds" "$D2" >/dev/null 2>&1
+python3 - "$D2" <<'D2PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); bs = 1024
+gd = 2 * bs
+itab = struct.unpack_from('<I', d, gd + 8)[0]
+isz = 256
+rec = d[itab * bs + 11 * isz: itab * bs + 12 * isz]
+ib = rec[40:100]
+magic, entries, _max, depth, _gen = struct.unpack_from('<HHHHI', ib, 0)
+first, child = struct.unpack_from('<II', ib, 12)
+print('-- inode 12: extent magic 0x%04x, %d index entr%s, depth %d'
+      % (magic, entries, 'y' if entries == 1 else 'ies', depth))
+print('-- index entry 0 names logical block %d leaf %d' % (first, child))
+D2PY
+if e2fsck -fn "$D2" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+echo "-- e2fsck -fn: rc=$rc"
+echo "driver pin: MPOS_EXT4_D2_IMG=$D2"
+
+echo "driver pins: MPOS_EXT4_BIGALLOC_IMG=$BA MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img MPOS_EXT4_D2_IMG=$D2"

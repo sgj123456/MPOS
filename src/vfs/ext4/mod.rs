@@ -7424,6 +7424,61 @@ mod tests {
         }
     }
 
+    /// §3.73: a file written many times can leave its tree with a second
+    /// level of index blocks (`eh_depth` 2). The reader walks index nodes at
+    /// any depth; measured on a real image, and pinned here with a fixture
+    /// that keeps "hello world" behind one.
+    #[test]
+    fn a_depth_two_extent_tree_is_read_through_its_index() {
+        let dev = Arc::new(format_ext4());
+        critical_section::with(|cs| {
+            let mut guard = dev.bytes.borrow(cs).borrow_mut();
+            let disk = &mut *guard;
+            // Inode 11's root, now depth 2, one index naming block 60.
+            ext4_put_header(disk, 11, 1, 2);
+            let at = ext4_inode_at(11) + 40 + EXTENT_HEADER;
+            put32(disk, at, 0);
+            put32(disk, at + 4, 60);
+            put16(disk, at + 8, 0);
+            put16(disk, at + 10, 0);
+            // The index node: one leaf per logical block.
+            let node = 60 * 1024;
+            put16(disk, node, EXTENT_MAGIC);
+            put16(disk, node + 2, 2);
+            put16(disk, node + 4, ((1024 - EXTENT_HEADER) / 12) as u16);
+            put16(disk, node + 6, 1); // depth 1
+            put32(disk, node + 8, 0);
+            for (i, (first, leaf)) in [(0u32, 61u32), (1, 62)].iter().enumerate() {
+                let e = node + EXTENT_HEADER + i * EXTENT_ENTRY;
+                put32(disk, e, *first);
+                put32(disk, e + 4, *leaf);
+                put16(disk, e + 8, 0);
+                put16(disk, e + 10, 0);
+            }
+            // Two one-entry leaves naming the two data blocks.
+            for (leaf, first, start) in [
+                (61u32, 0u32, EXT4_HELLO_BLOCK),
+                (62, 1, EXT4_HELLO_BLOCK + 1),
+            ] {
+                let l = leaf as usize * 1024;
+                put16(disk, l, EXTENT_MAGIC);
+                put16(disk, l + 2, 1);
+                put16(disk, l + 4, 4);
+                put16(disk, l + 6, 0); // depth 0
+                put32(disk, l + 8, 0);
+                put32(disk, l + EXTENT_HEADER, first);
+                put16(disk, l + EXTENT_HEADER + 4, 1);
+                put16(disk, l + EXTENT_HEADER + 6, 0);
+                put32(disk, l + EXTENT_HEADER + 8, start);
+            }
+        });
+        let fs = mounted(dev);
+        let hello = fs.root().lookup("hello").expect("inode 11 is named hello");
+        let mut buf = [0u8; 11];
+        assert_eq!(hello.read_at(0, &mut buf).expect("a read"), 11);
+        assert_eq!(&buf, b"hello world", "the bytes come through the index");
+    }
+
     fn format_ext4() -> MemDev {
         let total_blocks = 128usize;
         let dev = MemDev::new(total_blocks);
@@ -9298,6 +9353,33 @@ mod tests {
         assert_eq!(be(24), 3, "s_sequence 1 + the measured 2");
         fs.set_read_only(false);
         assert!(!fs.read_only(), "a replayed volume remounts read-write");
+    }
+
+    #[test]
+    fn a_deep_extent_tree_is_read() {
+        let Ok(path) = std::env::var("MPOS_EXT4_D2_IMG") else {
+            return;
+        };
+        let file = std::fs::File::open(&path).expect("a readable image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        let root = fs.root();
+        let f = root.lookup("f").expect("the fragmented file");
+        f.sync().expect("a writable-and-fsyncable volume");
+        let mut buf = alloc::vec![0u8; 2097152];
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = f.read_at(done as u64, &mut buf[done..]).expect("a read");
+            assert!(n > 0);
+            done += n;
+        }
+        for block in 0..2048usize {
+            let want = if block % 2 == 0 { 0xab } else { 0x00 };
+            for &byte in &buf[block * 1024..(block + 1) * 1024] {
+                assert_eq!(byte, want, "block {block} is {} not {want}", byte);
+            }
+        }
     }
 
     #[test]

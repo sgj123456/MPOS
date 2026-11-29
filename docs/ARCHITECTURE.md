@@ -384,6 +384,13 @@ finish keeps the volume read-only for this mount's lifetime.
 **The classic orphan list is released at mount, measured (§3.71).** `s_last_orphan` (superblock byte 232) names the first inode; each inode stores the next orphan in `i_dtime` and zero ends the chain. The mount frees each released-while-open inode (link count zero), refuses a chain that loops, leaves the volume or names a live inode, then clears the head word (recomputing the superblock checksum when `metadata_csum` is on) and barriers after the orphan file has been handled - a cleanup that cannot finish keeps the volume read-only through the same bit (§3.71).
 
 **A `bigalloc` volume mounts read-only, measured (§3.72).** The feature changes what a block bitmap bit is: one bit per cluster, descriptor free counts in clusters, superblock totals in blocks, and the superblock at byte 1024 rather than at `s_first_data_block` (a 1 KiB bigalloc volume reports that word as 0). The mount accepts the feature, verifies the bitmap's checksum over `clusters_per_group / 8` bytes and its count in valid clusters, multiplies the descriptor's count by the ratio in `statfs`, and keeps the volume read-only because every allocation path here reserves blocks. File data reads through the extent tree unchanged - extents name blocks - so the volume is readable, not refused.
+**A depth-2 extent tree is read through its index blocks, measured (§3.73).**
+A fragmented file's root can name an index block that names the leaves; `extent_lookup`
+follows `eh_depth` until depth 0 (bounded by `EXTENT_MAX_DEPTH`), `extent_tree_ok`
+verifies every node on a checksummed volume, and `ext_ensure_node` inserts and splits at
+any level - so both directions of the tree are the same code path at any depth. The pin
+builds a 2 MiB, 1024-hole file whose root is depth 2 and reads it byte-for-byte, with the
+counterfactual `depth > 1 -> None` proving the second level is what is measured.
 
 **The superblock's free totals are advisory, measured (§3.69).** The mount's
 descriptor walk vouches for the group descriptors (checksums since §3.67,
