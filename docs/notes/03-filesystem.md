@@ -5422,3 +5422,71 @@ as named in the items above.
 
 **Gate** `build/gate-xattr31.log` exit 0: stage 1 **1499** host tests, 0 failed (54.1 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy within ratchet, depgraph unmoved, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 
+### 3.70 The orphan file is a cleanup job, not a refusal (item 395)
+
+The classic orphan list (`s_last_orphan`, inode 11) is not what modern volumes
+keep: `mke2fs` gives them an **orphan file** (`compat` bit 12, inode 12 by
+default at `s_orphan_file_inum`, byte 640) and marks it dirty with
+`ro_compat` `orphan_present` (bit 16) when an inode was unlinked while still
+open and the machine went down. Item 392's neighbour list had `orphan_present`
+as a *refused* feature, so such a volume could not be mounted at all - the
+mount would have called a volume `e2fsck` repairs in a second a stranger.
+
+Measured shape (16M `mke2fs -O orphan_file`, 1K blocks / 256-byte inodes,
+`metadata_csum` on, seed `0x03ca0147`): inode 12 is an extent-mapped regular
+file of 32 blocks (`EXTENTS (0-31):1172-1203`), every block an array of 32-bit
+inode numbers followed by an eight-byte tail - `EXT4_ORPHAN_BLOCK_MAGIC
+0x0b10ca04` then a CRC-32C. The checksum is the volume seed, the orphan file's
+inode number, its generation, the block number as a little-endian 64-bit word,
+then the 1016 entry bytes: recomputing it over the library's all-zero block
+gives the stored `0xe1105af6`. A crafted volume whose block names inode 13
+(generation 0, block 1172, entry bytes `[13, 0...]`) gets `0x12124034` - the
+word `e2fsck -fy` accepts before it prints `正在清除孤立的 inode 13 (...)`.
+After that run the entry is zero, inode 13 keeps its mode but has `links 0`,
+`size 0`, `blocks 0` and a deletion time, the file keeps its size, and
+`orphan_present` is clear; a following `e2fsck -fn` is rc 0.
+
+(The first craft failed `e2fsck -fy` with rc 9 because patching inode 13's link
+count without recomputing its *inode* checksum left the volume lying about
+itself: `ext2fs_read_inode_full: inode 校验和与 inode 不符`. The referee's
+order is the same one this driver's writer uses.)
+
+So the driver treats the feature as work: `Super` now carries
+`orphan_file_ino` / `orphan_present`; `ROCOMPAT_ORPHAN_PRESENT` moved from
+the refused set to the supported one; the mount, **after** any journal replay,
+runs `Core::clean_orphan_file` - read each block through the extent tree,
+require the magic and the volume's CRC, free every inode it names through the
+ordinary `free_inode` (which also gives its xattr storage back, item 376),
+reject an entry that names a live inode (that is a contradiction, not a stale
+record), clear each block's entries with a fresh tail, and clear
+`orphan_present` (recomputing the superblock checksum) last, then barrier. A
+crash mid-way leaves a smaller, still-true job for the next mount. A cleanup
+that cannot finish sets a sticky `orphan_failed`, keeps the volume read-only
+and prints the notice under `target_os = "none"` - the shape a failed journal
+replay takes (§3.61).
+
+Pins: `crates/ext4/src/orphan.rs` (measured all-zero and one-entry vectors;
+`clear` reproduces `0xe1105af6`; wrong magic/checksum refused; the no-checksum
+volume accepts on the magic alone); the fixture test
+`an_orphan_file_is_released_at_mount_and_its_bit_cleared` (inode 10 crafted
+orphan-shaped, one entry; mount is writable, inode 10 has `links/size/blocks`
+zero and a deletion time, the entry is zero, `orphan_present` is clear, and a
+second mount has nothing left to do); the real-image referee
+`..._on_a_real_image` (`MPOS_EXT4_ORPHAN_IMG`, built and refereed by the probe
+script: the crafted volume's `e2fsck -fy` releases the same inode, the driver
+mounts a fresh copy writable, clears the entry and the bit, and `e2fsck -fn`
+on the mounted image exits 0). Counterfactual, measured by making the mount
+skip the cleanup: the fixture test panics `the entry is cleared  left: 10,
+right: 0` at `src/vfs/ext4/mod.rs:8205`.
+
+**Named, not approximated**: the classic `s_last_orphan` list (inode 11) is
+not processed - `mke2fs` writes the file form on current layouts, and a volume
+carrying the old chain is refused by its absence as before; an orphan entry
+whose inode is still linked refuses the cleanup rather than guessing; the
+orphan file's own blocks are kept (as `e2fsck` leaves them, not truncated
+away); and the standing gaps - operation boundaries/atomic rename,
+64-bit/checksummed journals, bigalloc, deep htree, the crypto family, EA
+sharing - remain (§3.58, §3.66, §3.69).
+
+**Gate** `build/gate-xattr32.log` exit 0: stage 1 1505/0 (54.74 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0, ended on `=== END`), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
+

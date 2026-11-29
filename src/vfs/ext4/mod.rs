@@ -441,6 +441,7 @@ struct Core {
     /// log. It has to outlive a `remount,rw`, because the log is still the
     /// one nobody applied - only a fresh mount retries it (§3.61).
     recovery_failed: core::sync::atomic::AtomicBool,
+    orphan_failed: core::sync::atomic::AtomicBool,
     /// Whether this task is inside the journal's own write path.
     ///
     /// A transaction's blocks are written through [`Core::update_block`], which
@@ -693,6 +694,9 @@ impl Core {
                 || !self.sb.metadata_csum_ok
                 || self
                     .recovery_failed
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                || self
+                    .orphan_failed
                     .load(core::sync::atomic::Ordering::Relaxed),
             core::sync::atomic::Ordering::Relaxed,
         );
@@ -747,6 +751,7 @@ impl Core {
             // mount that refuses to see the disk.
             read_only: core::sync::atomic::AtomicBool::new(sb.must_read_only),
             recovery_failed: core::sync::atomic::AtomicBool::new(false),
+            orphan_failed: core::sync::atomic::AtomicBool::new(false),
             journaling: core::sync::atomic::AtomicBool::new(false),
             journal_meta: Mutex::new(RefCell::new(None)),
             dev,
@@ -812,7 +817,128 @@ impl Core {
                 }
             }
         }
+        // Orphan-file cleanup runs after any journal replay, the order Linux
+        // mounts in: the log may be the transaction that left an inode on the
+        // orphan file, and once it is applied every entry is releasable. A
+        // volume whose orphan file cannot be read or whose entry names an
+        // inode that is still linked keeps its entries and mounts read-only -
+        // the same shape the journal's failed replay takes (§3.70).
+        if core.sb.orphan_present {
+            match core.clean_orphan_file() {
+                Ok(()) => {}
+                Err(_reason) => {
+                    core.orphan_failed
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    core.read_only
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    #[cfg(target_os = "none")]
+                    crate::console::print_args(format_args!(
+                        "ext4: orphan-file cleanup failed; mounted read-only\n"
+                    ));
+                }
+            }
+        }
         Ok(core)
+    }
+
+    /// Release the inodes the orphan file names, clear its entries and clear
+    /// the feature bit that said it was dirty (§3.70).
+    ///
+    /// The file is read block by block through the extent tree; each block
+    /// must be well formed (magic, and the CRC the volume's checksum feature
+    /// promises), each entry must name an inode of this volume that really is
+    /// orphan-shaped - mode set, link count zero - and is freed through the
+    /// ordinary `free_inode`, which also gives back its xattr storage. An
+    /// entry naming a live inode refuses the whole cleanup: that is not a
+    /// stale record but a contradiction, and freeing a linked inode would
+    /// lose a name. Blocks are cleared after their entries are released, and
+    /// the superblock's `orphan_present` is cleared last, so a crash mid-way
+    /// leaves a smaller, still-true job for the next mount instead of a
+    /// volume that looks clean while it is not.
+    fn clean_orphan_file(&self) -> Result<(), &'static str> {
+        const MAX_ORPHAN: u64 = 64 * 1024 * 1024;
+        let ino = self.sb.orphan_file_ino;
+        let record = self
+            .inode_record(ino)
+            .ok_or("the orphan file's inode is not on the volume")?;
+        let data = InodeData::parse(&record);
+        if data.size == 0 || data.size > MAX_ORPHAN {
+            return Err("the orphan file's size is outside what this driver cleans");
+        }
+        if data.flags & INODE_EXTENTS_FL == 0 {
+            return Err("the orphan file's inode is not extent-mapped");
+        }
+        if !self.extent_tree_ok(ino, &data) {
+            return Err("the orphan file's extent tree does not match its checksums");
+        }
+        let block_size = self.block_size();
+        let size = usize::try_from(data.size).map_err(|_| "the orphan file is too large")?;
+        if size % block_size != 0 {
+            return Err("the orphan file's size is not whole blocks");
+        }
+        let seed = if self.sb.has_metadata_csum {
+            Some(self.sb.csum_seed)
+        } else {
+            None
+        };
+        let generation = data.generation;
+        for logical in 0..(size / block_size) as u64 {
+            let physical = self
+                .extent_lookup(&data, logical)
+                .ok_or("the orphan file has a hole")?;
+            if !self.block_is_live(physical) {
+                return Err("the orphan file names a block outside the filesystem");
+            }
+            let mut block = alloc::vec![0u8; block_size];
+            self.read_bytes(physical, 0, &mut block);
+            let mut entries = alloc::vec::Vec::new();
+            if !mpos_ext4::orphan::inodes(&block, seed, ino, generation, physical, &mut entries) {
+                return Err("the orphan file has a block that is not well formed");
+            }
+            for entry in entries {
+                if entry == 0 || entry >= self.sb.inodes_count || entry == ino {
+                    return Err("the orphan file names an inode outside itself");
+                }
+                let rec = self
+                    .inode_record(entry)
+                    .ok_or("the orphan file names an inode that is not on the volume")?;
+                let orphan = InodeData::parse(&rec);
+                if orphan.mode == 0 {
+                    // Already released before a crash; the entry is stale and
+                    // clearing it is all that is left.
+                    continue;
+                }
+                if orphan.links != 0 {
+                    return Err("the orphan file names an inode that is still linked");
+                }
+                self.free_inode(entry);
+            }
+            let cleared = self.update_block(physical, |page| {
+                mpos_ext4::orphan::clear(page, seed, ino, generation, physical);
+                true
+            });
+            if !cleared {
+                return Err("the orphan file's block went away mid-cleanup");
+            }
+        }
+        let (sb_block, sb_off) = (self.sb.sb_block, self.sb.sb_off);
+        let cleared = self.update_block(sb_block, |page| {
+            let ro = le32(page, sb_off + 100) & !mpos_ext4::superblock::ROCOMPAT_ORPHAN_PRESENT;
+            set32(page, sb_off + 100, ro);
+            if self.sb.has_metadata_csum {
+                set32(
+                    page,
+                    sb_off + 1020,
+                    csum::sb_csum(&page[sb_off..sb_off + 1020]),
+                );
+            }
+            true
+        });
+        if !cleared {
+            return Err("the superblock's orphan_present word could not be cleared");
+        }
+        self.barrier();
+        Ok(())
     }
 
     /// The journal's bytes, read through inode 8's extent tree (§3.61).
@@ -8043,7 +8169,97 @@ mod tests {
         }
     }
 
-    /// The superblock's own free counts are advisory: e2fsprogs prints a
+    /// The orphan file is a job, not a refusal: the mount frees every inode
+    /// its entries name (the count-zero, still-allocated shape an unlink-while-
+    /// open leaves), clears the entries, and clears `orphan_present` - so a
+    /// volume a crash left dirty is handed out writable (§3.70).
+    #[test]
+    fn an_orphan_file_is_released_at_mount_and_its_bit_cleared() {
+        let dev = Arc::new(format_ext4());
+        // Inode 10 is the orphan: a file whose last name went while it was
+        // still open, so it is allocated with a zero link count.
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let at = ext4_inode_at(10);
+            disk[at..at + EXT4_INODE_SIZE].fill(0);
+            put16(&mut disk, at, S_IFREG | 0o644);
+            put32(&mut disk, at + 20, 1); // dtime: a deleted inode has one
+            put16(&mut disk, at + 26, 0); // links
+        });
+        install_orphan_file(&dev, &[10]);
+        let fs = mounted(dev.clone());
+        assert!(
+            fs.core.writable().is_ok(),
+            "a cleaned orphan volume is writable"
+        );
+
+        let record = fs
+            .core
+            .inode_record(10)
+            .expect("the orphan inode is read back");
+        let freed = InodeData::parse(&record);
+        assert_eq!(freed.links, 0);
+        assert_eq!(freed.size, 0);
+        assert_eq!(freed.blocks, 0);
+        assert_ne!(freed.dtime, 0, "free_inode stamps the deletion time");
+
+        critical_section::with(|cs| {
+            let disk = dev.bytes.borrow(cs).borrow();
+            assert_eq!(le32(&disk, 100 * 1024), 0, "the entry is cleared");
+            assert_eq!(le32(&disk, 100 * 1024 + 1016), 0x0b10_ca04);
+            let ro = le32(&disk, 1024 + 100);
+            assert_eq!(
+                ro & mpos_ext4::superblock::ROCOMPAT_ORPHAN_PRESENT,
+                0,
+                "orphan_present is cleared"
+            );
+        });
+
+        // A second mount has nothing left to do - the job was completed, not
+        // just skipped.
+        let again = mounted(dev);
+        assert!(again.core.writable().is_ok());
+        let record = again.core.inode_record(10).expect("inode 10 is readable");
+        assert_eq!(InodeData::parse(&record).links, 0);
+    }
+
+    /// The real-image referee: a `mke2fs -O orphan_file` volume with one
+    /// hand-built entry (and the inode checksum, block checksum and superblock
+    /// checksum the volume's features demand) is handed out writable, the
+    /// entry is gone and the feature bit is clear - so `e2fsck -fn` on the
+    /// mounted image is clean (§3.70).
+    #[test]
+    fn an_orphan_file_is_released_at_mount_on_a_real_image() {
+        let Ok(path) = std::env::var("MPOS_EXT4_ORPHAN_IMG") else {
+            return;
+        };
+        let fs = probe_mount(&path);
+        assert!(
+            fs.core.writable().is_ok(),
+            "a cleaned orphan volume is writable"
+        );
+        let record = fs.core.inode_record(13).expect("inode 13 is readable");
+        let freed = InodeData::parse(&record);
+        assert_eq!(freed.links, 0);
+        assert_eq!(freed.size, 0);
+        assert_eq!(freed.blocks, 0);
+        assert_ne!(freed.dtime, 0);
+        let mut block = alloc::vec![0u8; 1024];
+        fs.core.read_bytes(1172, 0, &mut block);
+        assert_eq!(le32(&block, 0), 0, "the entry is cleared");
+        assert_eq!(le32(&block, 1016), 0x0b10_ca04);
+        let (sb_block, sb_off) = (fs.core.sb.sb_block, fs.core.sb.sb_off);
+        let mut sb = alloc::vec![0u8; 1024];
+        fs.core.read_bytes(sb_block, 0, &mut sb);
+        let ro = le32(&sb, sb_off + 100);
+        assert_eq!(
+            ro & mpos_ext4::superblock::ROCOMPAT_ORPHAN_PRESENT,
+            0,
+            "orphan_present is cleared"
+        );
+    }
+
+    /// The superblock's own free counts are advisory: e2progs prints a
     /// correction and exits zero for a volume whose totals are off by one
     /// (measured, §3.69), because the group descriptors are the authority.
     /// The report and the allocator here are the same authority - a wrong
@@ -8138,6 +8354,49 @@ mod tests {
             put16(&mut disk, 2 * 1024 + 26, isum as u16);
             put16(&mut disk, 2 * 1024 + 56, (bsum >> 16) as u16);
             put16(&mut disk, 2 * 1024 + 58, (isum >> 16) as u16);
+        });
+    }
+
+    /// Give a fixture an orphan file: inode 9 is an extent-mapped one-block
+    /// file at block 100, its block names `entries` and ends with the measured
+    /// magic and (when the volume carries them) a checksum, and the superblock
+    /// claims `orphan_file` + `orphan_present`. The entries' inodes are
+    /// hand-built by the caller (§3.70).
+    fn install_orphan_file(dev: &MemDev, entries: &[u32]) {
+        let first = 100u64;
+        let mut data = InodeData::EMPTY;
+        data.mode = S_IFREG | 0o600;
+        data.size = 1024;
+        data.links = 1;
+        data.blocks = 2;
+        data.flags = INODE_EXTENTS_FL;
+        let mut root = [0u8; 60];
+        mpos_ext4::extent::ext_init_header(&mut root, 0);
+        mpos_ext4::extent::ext_write_leaf(&mut root, 0, 0, 1, first);
+        mpos_ext4::extent::ext_set_entries(&mut root, 1);
+        mpos_ext4::extent::ext_put_root(&mut data, &root);
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let at = ext4_inode_at(9);
+            disk[at..at + EXT4_INODE_SIZE].fill(0);
+            let mut record = [0u8; INODE_PARSED];
+            data.store(&mut record);
+            disk[at..at + INODE_PARSED].copy_from_slice(&record);
+            let at = first as usize * 1024;
+            disk[at..at + 1024].fill(0);
+            for (i, ino) in entries.iter().enumerate() {
+                set32(&mut disk, at + i * 4, *ino);
+            }
+            set32(&mut disk, at + 1016, 0x0b10_ca04);
+            let compat = le32(&disk, 1024 + 92);
+            set32(&mut disk, 1024 + 92, compat | COMPAT_ORPHAN_FILE);
+            let ro = le32(&disk, 1024 + 100);
+            set32(
+                &mut disk,
+                1024 + 100,
+                ro | mpos_ext4::superblock::ROCOMPAT_ORPHAN_PRESENT,
+            );
+            set32(&mut disk, 1024 + 640, 9);
         });
     }
 

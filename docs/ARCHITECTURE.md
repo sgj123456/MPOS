@@ -371,6 +371,16 @@ rather than to every batch the log cannot swallow whole. A chunk boundary is not
 an operation boundary, so atomic rename and whole-operation transactions remain
 named work.
 
+**Orphan-file entries are released at mount, measured (§3.70).** The last
+thing a mount does before handing a volume out (after any journal replay) is
+read the orphan file through its own extent tree and free the inodes a crashed
+unlink left recorded there: each block checked for its magic and CRC, each
+entry freed through the ordinary `free_inode` (xattr storage included), the
+entries cleared, and `orphan_present` cleared last, so a crash mid-cleanup
+leaves a smaller true job rather than a volume that looks clean. An entry
+naming a live inode refuses the cleanup, not guesses; a cleanup that cannot
+finish keeps the volume read-only for this mount's lifetime.
+
 **The superblock's free totals are advisory, measured (§3.69).** The mount's
 descriptor walk vouches for the group descriptors (checksums since §3.67,
 counts against the bitmaps since §3.68); the superblock's own

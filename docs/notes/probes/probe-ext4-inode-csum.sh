@@ -289,4 +289,78 @@ for f in "$DIR/sbad_ino.img" "$DIR/sbad_blk.img"; do
     echo "-- $(basename "$f"): e2fsck -fn rc=$rc (a correction printed, not a verdict)"
     e2fsck -fn "$f" 2>&1 | grep -E '计数' || true
 done
+echo "== the orphan file: one entry, released by the mount =="
+ORPH="$DIR/orphan.img"
+truncate -s 16M "$ORPH"
+mke2fs -q -F -t ext4 -b 1024 -I 256 "$ORPH"
+debugfs -w -R "write $DIR/f.txt h" "$ORPH" >/dev/null 2>&1
+debugfs -w -R "unlink h" "$ORPH" >/dev/null 2>&1
+python3 - "$ORPH" <<'PY'
+import struct, sys
+def crc32c(c, data):
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+    return c
+path = sys.argv[1]
+d = bytearray(open(path, 'rb').read())
+sb = 1024
+seed = struct.unpack_from('<I', d, sb + 624)[0]
+gd, itab, isz = 2048, struct.unpack_from('<I', d, 2048 + 8)[0], 256
+def inode_off(ino):
+    return itab * 1024 + (ino - 1) * isz
+# Inode 13 is the orphan: unlinked while open, so links 0, data still there.
+r13 = inode_off(13)
+struct.pack_into('<H', d, r13 + 26, 0)
+rec = bytearray(d[r13:r13 + isz])
+gen = struct.unpack_from('<I', rec, 100)[0]
+extra = struct.unpack_from('<H', rec, 128)[0]
+rel = bytearray(rec); rel[124] = rel[125] = 0
+if extra >= 4: rel[130] = rel[131] = 0
+c = crc32c(crc32c(crc32c(seed, struct.pack('<I', 13)), struct.pack('<I', gen)), bytes(rel))
+struct.pack_into('<H', rec, 124, c & 0xffff)
+if extra >= 4: struct.pack_into('<H', rec, 130, c >> 16)
+d[r13:r13 + isz] = rec
+# The orphan file (inode 12) gets entry 13 in its first block.
+o12 = inode_off(12)
+ee = struct.unpack_from('<IHHI', d, o12 + 40 + 12)
+first = (ee[2] << 16) | ee[3]
+struct.pack_into('<I', d, first * 1024, 13)
+blk = bytearray(d[first * 1024:(first + 1) * 1024])
+c = crc32c(crc32c(crc32c(crc32c(seed, struct.pack('<I', 12)), struct.pack('<I', 0)),
+                 struct.pack('<Q', first)), bytes(blk[:1016])) & 0xffffffff
+struct.pack_into('<I', blk, 1016, 0x0b10ca04)
+struct.pack_into('<I', blk, 1020, c)
+d[first * 1024:(first + 1) * 1024] = blk
+# s_orphan_file_inum is written by mke2fs; orphan_present says the file is dirty.
+ro = struct.unpack_from('<I', d, sb + 100)[0]
+struct.pack_into('<I', d, sb + 100, ro | 0x10000)
+set_c = crc32c(0xFFFFFFFF, bytes(d[sb:sb + 1020]))
+struct.pack_into('<I', d, sb + 1020, set_c)
+open(path, 'wb').write(d)
+print('orphan entry 13 in block %d, block checksum %#010x, superblock checksum %#010x, seed %#010x'
+      % (first, c, set_c, seed))
+PY
+rm -f "$DIR/orphanfy.img"
+cp "$ORPH" "$DIR/orphanfy.img"
+if e2fsck -fy "$DIR/orphanfy.img" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+echo "-- e2fsck -fy on the crafted volume: rc=$rc (it releases the inode the same way)"
+python3 - "$DIR/orphanfy.img" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); sb = 1024
+itab = struct.unpack_from('<I', d, 2048 + 8)[0]
+o12 = itab * 1024 + 11 * 256
+ee = struct.unpack_from('<IHHI', d, o12 + 40 + 12); first = (ee[2] << 16) | ee[3]
+r13 = itab * 1024 + 12 * 256
+print('after e2fsck: entry %d, links %d, dtime %d, orphan_present %s'
+      % (struct.unpack_from('<I', d, first * 1024)[0],
+         struct.unpack_from('<H', d, r13 + 26)[0],
+         struct.unpack_from('<I', d, r13 + 20)[0],
+         'set' if struct.unpack_from('<I', d, sb + 100)[0] & 0x10000 else 'clear'))
+PY
+# The driver test mounts a copy read-write and releases the same entry; give it
+# one the referee has not touched.
+cp "$ORPH" "$DIR/orphan-driver.img"
+echo "driver pin: MPOS_EXT4_ORPHAN_IMG=$DIR/orphan-driver.img"
 echo "driver pins: MPOS_EXT4_CSUM_OK_IMG=$I MPOS_EXT4_CSUM_BAD_IMG=$BAD MPOS_EXT4_CSUM_DIR_IMG=$BADIR MPOS_EXT4_EXT_OK_IMG=$EX MPOS_EXT4_EXT_BAD_IMG=$EXBAD MPOS_EXT4_FS_OK_IMG=$BMAP MPOS_EXT4_IMAP_BAD_IMG=$BMAPBAD MPOS_EXT4_COUNT_OK_IMG=$COK MPOS_EXT4_COUNT_BAD_INO_IMG=$DIR/cbad_ino.img MPOS_EXT4_COUNT_BAD_BLK_IMG=$DIR/cbad_blk.img MPOS_EXT4_TOTAL_OK_IMG=$COK MPOS_EXT4_TOTAL_BAD_INO_IMG=$DIR/sbad_ino.img MPOS_EXT4_TOTAL_BAD_BLK_IMG=$DIR/sbad_blk.img"
