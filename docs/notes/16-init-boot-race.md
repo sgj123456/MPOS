@@ -210,6 +210,29 @@ means extending `pf_diag`'s sibling for `trap 13` — the page-fault diagnostic
 already prints `rip`, `rsp` and the bytes, and the GP path prints the same but not
 the general registers that would name the bad address.
 
+## Third occurrence, 2026-11-30 — a full dual-arm gate's lane 5
+
+One occurrence, same terminal signature as the second, on x86_64 lane 5 of a
+full `cargo xtask test` (`build/gate-xattr54.log`): after `=== PASS
+t-rt-tgsigqueueinfo`, the timer stub printed its frame comparisons
+(`mpos: timer frame rip changed in phase 1/2 ... (task 1)`), then
+
+```
+  trap 13 code 0x0 rip 0x7d91c64afb19 rsp 0x3fbf6b90 rflags 0x10206
+  bytes at rip: [f4, 85, c9, 74, 4e, 44, 01, c0, 44, 39, d0, 74, 46, 0f, b6, 05]
+traps: sh[1] general protection fault ip:7d91c64afb19 sp:3fbf6b90 error:0 in /lib/ld-musl-x86_64.so.1[32b19,7d91c647d000+59000]
+mpos: [1] died of signal 11
+INIT_EXITED: the system has no init left
+```
+
+It is a `trap 13` in the same `ld-musl` image as the second occurrence (a
+different instruction and offset), and the lane then waited out its 900 s bound.
+The x86_64 arm re-run alone was green (`pass=362 fail=0`, kunit 52/0), and the
+next full gate was green on both arms (`build/gate-xattr55.log`, stage 1 1549/0,
+x86_64 362/0, aarch64 356/0). So: three occurrences, none reproducible, the
+instrument's frame comparisons firing this time but the crash still in user space
+— the evidence and the next instrument are unchanged.
+
 ## The crash, dissected as far as a log allows
 
 The 2026-11-17 log is worth reading closely, because it narrows the fault to one
