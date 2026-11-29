@@ -8258,6 +8258,37 @@ mod tests {
         }
     }
 
+    /// §3.88: the journal is a ring from `first` to `maxlen - 1` - a transaction
+    /// whose descriptor sits on the last log block continues at block 1.
+    /// Measured with e2fsprogs (probe section O) and replayed here on the same
+    /// image: the file the log names comes back with the log's bytes.
+    #[test]
+    fn a_wrapped_transaction_on_a_real_image_is_replayed() {
+        let Some(path) = std::env::var_os("MPOS_EXT4_WRAP_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the wrapped image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert!(!fs.read_only(), "a replayed journal means writes");
+        assert_eq!(
+            read_all(&*fs.root().lookup("f").expect("f"), 17),
+            b"NEW-WRAP-CONTENT\n".to_vec(),
+            "the wrapped transaction landed before the mount was handed out"
+        );
+        let (journal, _) = fs.core.read_journal().expect("the journal");
+        assert_eq!(
+            u32::from_be_bytes([journal[28], journal[29], journal[30], journal[31]]),
+            0,
+            "start is checkpointed"
+        );
+    }
+
     /// §3.87: a symlink writes the link inode's record (and, for a long
     /// target, its data block) and the directory entry that names it as one
     /// transaction - measured torn shapes are the same two §3.84 classes
@@ -10143,6 +10174,50 @@ mod tests {
         });
         fs.set_read_only(false);
         assert!(!fs.read_only(), "a replayed volume remounts read-write");
+    }
+
+    #[test]
+    fn a_transaction_that_wraps_past_the_logs_end_is_replayed() {
+        // §3.88 measured with e2fsprogs: the log is a ring from `first` to
+        // `maxlen - 1`, so a descriptor on the last block continues at block 1.
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 4];
+        log[0][0..4].copy_from_slice(&mpos_ext4::journal::MAGIC.to_be_bytes());
+        log[0][4..8].copy_from_slice(&mpos_ext4::journal::SUPERBLOCK_V2.to_be_bytes());
+        log[0][16..20].copy_from_slice(&4u32.to_be_bytes()); // s_maxlen
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes()); // s_first
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes()); // s_sequence
+        log[0][28..32].copy_from_slice(&3u32.to_be_bytes()); // s_start = last block
+        log[3] = journal_header(mpos_ext4::journal::DESCRIPTOR, 1);
+        let mut tag = [0u8; 8];
+        tag[0..4].copy_from_slice(&EXT4_HELLO_BLOCK.to_be_bytes());
+        tag[6..8].copy_from_slice(&mpos_ext4::journal::TAG_LAST.to_be_bytes());
+        log[3][12..20].copy_from_slice(&tag);
+        log[1][..12].copy_from_slice(b"wrapped-log\n");
+        log[2] = journal_header(mpos_ext4::journal::COMMIT, 1);
+        let uuid = install_journal(&dev, &log);
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let descriptor = 103 * 1024 + 20;
+            disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
+        });
+        ext4_feature(&dev, 1024 + 96, INCOMPAT_RECOVER);
+        let fs = mounted(dev.clone());
+        assert!(!fs.read_only(), "a replayed journal means writes");
+        assert_eq!(
+            read_all(&*fs.root().lookup("hello").expect("hello"), 12),
+            b"wrapped-log\n".to_vec(),
+            "the wrapped transaction landed before the mount was handed out"
+        );
+        let (journal, _) = fs.core.read_journal().expect("the journal");
+        assert_eq!(
+            u32::from_be_bytes([journal[24], journal[25], journal[26], journal[27]]),
+            3
+        );
+        assert_eq!(
+            u32::from_be_bytes([journal[28], journal[29], journal[30], journal[31]]),
+            0
+        );
     }
 
     #[test]

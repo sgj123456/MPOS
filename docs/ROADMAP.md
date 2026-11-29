@@ -4515,6 +4515,28 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 413** (2026-11-29). **The journal is a ring, and a wrapped transaction
+replays.** A crash on a real Linux volume can leave a committed transaction whose
+descriptor sits on the last log block and whose data continues at block 1; this
+driver's reader advanced linearly and stopped at `maxlen`, so it treated such a
+log as empty and mounted the volume read-only. Measured with e2fsprogs on a 32
+MiB image (journal inode 8, 4096 blocks at 16385, file data block 2360): with
+`s_start = 4095`, descriptor on log block 4095, data on 1, commit on 2 and
+`RECOVER` set, `e2fsck -fy` prints `正在恢复日志`, exits 0, and the file reads
+`NEW-WRAP-CONTENT`. `journal::plan` now advances through a ring cursor
+(`at + 1 >= maxlen -> first`) for every block kind, bounded by one turn of the
+ring; the same four-block fixture log replays `wrapped-log` into `hello` and
+checkpoints `s_start` 0 / `s_sequence` 3, and the driver-mounted probe image gives
+`e2fsck -fn` rc 0. Pins: the crate plan vector, the fixture replay, the real-image
+env pin, and the counterfactual (restoring the linear walk makes the fixture pin
+fail at `a replayed journal means writes` - the wrapped transaction is missed and
+the mount stays read-only). Gate `build/gate-xattr52.log` exit 0: stage 1
+1547/0 (52.24 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0`
+(kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean,
+fuzz 23 targets (11 corpus, 12 smoke). Named: the writer never wraps (each batch
+starts at `first` and is checkpointed), a sequence that runs past `u32::MAX` is
+not measured, and journal 64-bit tags/checksums, bigalloc writes, deep htree
+growth and the crypto family remain.
 **item 412** (2026-11-29). **An ext4 `symlink` is one journal transaction.**
 The last name-making door outside the operation boundary wrote the link inode's
 record (and, for a long target, one data block) and the directory entry that
