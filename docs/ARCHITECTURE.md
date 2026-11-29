@@ -871,3 +871,8 @@ start block is cluster-aligned. The allocator, the free path and the extent
 writer's intra-cluster reuse all take that unit, and the descriptor block is
 derived from the superblock's position rather than the first data block
 (`docs/notes/` §3.89, item 414).
+
+A `fallocate` run is allocated but unwritten, and the promise a reader holds is
+zeros; the writer keeps it by zeroing the block it initialises and splitting the
+run into what is still unwritten around it, so a write publishes only the bytes
+it covered (`docs/notes/` §3.90, item 415).

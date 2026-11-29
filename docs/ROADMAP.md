@@ -4515,6 +4515,25 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 415** (2026-11-29). **An unwritten run reads as zeros, and a write
+initialises only the blocks it covers.** `fallocate`'s runs carry the unwritten
+bit in `ee_len`; prose §3.90 in `docs/notes/03-filesystem.md` records the probe
+image (`[1024,18977 unwritten, 1648]`, blocks filled `0xa5`, `e2fsck -fn` rc 0),
+the fixture measurement (a one-byte write used to publish `0xa5` for every other
+block of the run) and the fix (zero the block, then split the entry into the
+still-unwritten head and tail with `ext_raw_len(len, true)`, merging into an
+adjacent written run; full-leaf fallback writes written zeros). Pins:
+`a_write_into_an_unwritten_extent_does_not_publish_its_old_bytes` and
+`an_unwritten_run_on_an_image_is_initialised_by_the_write`
+(`MPOS_EXT4_UNWRITTEN_IMG`), probe §Q. Named after it: the full-leaf fallback,
+the 4 KiB `bigalloc` write path, deep htree growth, the crypto family.
+**Gate** `build/gate-xattr55.log`: exit 0 - stage 1 1549/0 (54.88 s), x86_64
+362/0 (kunit 52/0), aarch64 356/0 (kunit 51/0), clippy within the ratchet,
+depgraph unmoved, fmt clean, fuzz 23; an earlier run of the same tree failed on
+x86_64 alone with lane 5's `/init` dying in `ld-musl` (the documented
+init-death family, `docs/notes/16-init-boot-race.md`) and the arm re-run green
+362/0.
+
 **item 414** (2026-11-29). **A `bigalloc` volume takes writes: the unit is
 the cluster.** Item 397 read these volumes and refused writes because every
 allocation path reserved blocks while the bitmap and the descriptor count

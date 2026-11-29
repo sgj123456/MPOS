@@ -94,6 +94,19 @@ impl Core {
         Ok((self.alloc_block()?, true))
     }
 
+    /// Remove leaf entry `at`, shifting the rest down. The node has entries to
+    /// give; a node that does not removes nothing.
+    fn ext_remove(&self, node: &mut [u8], at: usize) {
+        let count = ext_entries(node);
+        if at >= count {
+            return;
+        }
+        let from = EXTENT_HEADER + (at + 1) * EXTENT_ENTRY;
+        let to = EXTENT_HEADER + count * EXTENT_ENTRY;
+        node.copy_within(from..to, from - EXTENT_ENTRY);
+        ext_set_entries(node, count - 1);
+    }
+
     /// Map logical block `l` for writing, allocating anything missing. Returns
     /// the disk block and whether anything new was allocated, for i_blocks
     /// accounting.
@@ -414,11 +427,123 @@ impl Core {
                 break;
             }
             if l < first as u64 + len {
-                // An unwritten extent already has the block; "initialising"
-                // it is exactly this, writing its length back as the written
-                // one it now is - the same number, read the other way.
                 if unwritten {
-                    ext_write_leaf(node, i, first, len as u16, start);
+                    // §3.90: an unwritten run's blocks are allocated but their
+                    // bytes are not data - Linux serves zeros. Initialising
+                    // *one* block must therefore split the run into the block
+                    // now written and the still-unwritten rest, not rewrite the
+                    // whole entry as written (the old shape published whatever
+                    // the block's last owner left on disk for every other block
+                    // of the run). The block is zeroed first: a partial write
+                    // must not leave the old bytes at its tail either.
+                    let first = first as u64;
+                    let phys = start + (l - first);
+                    self.update_block(phys, |page| {
+                        page.fill(0);
+                        true
+                    });
+                    let before = l - first;
+                    let after = first + len - l - 1;
+                    // A written run that ends right before this block absorbs
+                    // the block instead of a second entry: the common shape a
+                    // sequential write into an unwritten range produces.
+                    if i > 0 {
+                        let (prev_first, prev_raw, prev_start) = ext_leaf(node, i - 1);
+                        let (prev_len, prev_unwritten) = ext_len(prev_raw);
+                        if !prev_unwritten
+                            && prev_first as u64 + prev_len == l
+                            && prev_start + prev_len == phys
+                            && prev_len < EXTENT_INIT_MAX as u64
+                        {
+                            ext_write_leaf(node, i - 1, prev_first, prev_raw + 1, prev_start);
+                            if before == 0 && after == 0 {
+                                self.ext_remove(node, i);
+                            } else if after == 0 {
+                                ext_write_leaf(
+                                    node,
+                                    i,
+                                    first as u32,
+                                    ext_raw_len(before, true),
+                                    start,
+                                );
+                            } else if before == 0 {
+                                ext_write_leaf(
+                                    node,
+                                    i,
+                                    (l + 1) as u32,
+                                    ext_raw_len(after, true),
+                                    start + before + 1,
+                                );
+                            } else if count < ext_max(node) {
+                                ext_insert(node, i + 1);
+                                ext_write_leaf(
+                                    node,
+                                    i,
+                                    first as u32,
+                                    ext_raw_len(before, true),
+                                    start,
+                                );
+                                ext_write_leaf(
+                                    node,
+                                    i + 1,
+                                    (l + 1) as u32,
+                                    ext_raw_len(after, true),
+                                    start + before + 1,
+                                );
+                            } else {
+                                // No room for both remainders: give the rest of
+                                // the run back as written zeros. Rare (a full
+                                // leaf node), and the only shape that cannot be
+                                // represented here without a tree split.
+                                for n in 0..len {
+                                    self.update_block(start + n, |page| {
+                                        page.fill(0);
+                                        true
+                                    });
+                                }
+                                ext_write_leaf(node, i, first as u32, len as u16, start);
+                            }
+                            return Ok((phys, false, None));
+                        }
+                    }
+                    let parts = (before > 0) as usize + 1 + (after > 0) as usize;
+                    if count + parts - 1 <= ext_max(node) {
+                        for k in 0..parts - 1 {
+                            ext_insert(node, i + 1 + k);
+                        }
+                        let mut at = i;
+                        if before > 0 {
+                            ext_write_leaf(
+                                node,
+                                at,
+                                first as u32,
+                                ext_raw_len(before, true),
+                                start,
+                            );
+                            at += 1;
+                        }
+                        ext_write_leaf(node, at, l as u32, 1, phys);
+                        at += 1;
+                        if after > 0 {
+                            ext_write_leaf(
+                                node,
+                                at,
+                                (l + 1) as u32,
+                                ext_raw_len(after, true),
+                                start + before + 1,
+                            );
+                        }
+                        return Ok((phys, false, None));
+                    }
+                    // The leaf is full: no room to split the run, so the rest
+                    // of it becomes written zeros rather than stale bytes.
+                    for n in 0..len {
+                        self.update_block(start + n, |page| {
+                            page.fill(0);
+                            true
+                        });
+                    }
+                    ext_write_leaf(node, i, first as u32, len as u16, start);
                 }
                 return Ok((start + (l - first as u64), false, None));
             }

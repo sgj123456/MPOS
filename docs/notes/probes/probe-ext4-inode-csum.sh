@@ -662,3 +662,42 @@ PY
 if e2fsck -fn "$PW" > "$DIR/ba-fn.log" 2>&1; then rc=0; else rc=$?; fi
 echo "  e2fsck -fn: rc=$rc"
 echo "  driver pin (writable since §3.89): MPOS_EXT4_BIGALLOC_IMG=$PW"
+echo "== §Q unwritten runs: allocated blocks whose bytes are not data =="
+# `fallocate` marks a run unwritten (the length's top bit) and gives the file
+# size only where the host asks. The driver's contract with §3.90: such a run
+# reads as zeros, and a write into it initialises only the bytes it covers.
+# The blocks are filled with 0xa5 after allocation so a reader cannot pass by
+# accident: stale bytes are on the medium and must not be published.
+QW="$DIR/unwritten.img"
+rm -f "$QW"
+cp "$DIR/ba-write.img" "$QW"
+debugfs -w -R "set_inode_field f size 1052672" "$QW" >/dev/null 2>&1 || true
+python3 - "$QW" <<'PY'
+import struct, sys
+p = sys.argv[1]
+d = bytearray(open(p, 'rb').read())
+itab = struct.unpack_from('<I', d, 2 * 1024 + 8)[0]
+isz = 256
+rec = d[itab * 1024 + 11 * isz: itab * 1024 + 12 * isz]
+size, blocks = struct.unpack_from('<I', rec, 4)[0], struct.unpack_from('<I', rec, 28)[0]
+root = rec[40:100]
+magic, entries, _max, depth, _gen = struct.unpack_from('<HHHHI', root, 0)
+print(f'  f: size {size}, i_blocks {blocks} sectors, entries {entries}, depth {depth}')
+start = None
+for i in range(entries):
+    first, raw, hi, lo = struct.unpack('<IHHI', root[12 + i * 12:24 + i * 12])
+    length, unwritten = (raw, False) if raw <= 32768 else (raw - 32768, True)
+    s = (hi << 32) | lo
+    print(f'    extent {i}: logical {first}, len {length}{" (unwritten)" if unwritten else ""}, start {s}')
+    if unwritten and start is None:
+        start = s
+# stale bytes the run must not publish: fill its first sixteen blocks
+if start is not None:
+    for n in range(16):
+        base = (start + n) * 1024
+        d[base:base + 1024] = b'\xa5' * 1024
+open(p, 'wb').write(d)
+PY
+if e2fsck -fn "$QW" > "$DIR/unw-fn.log" 2>&1; then rc=0; else rc=$?; fi
+echo "  e2fsck -fn: rc=$rc"
+echo "  driver pin (fresh copy per run; the test writes one byte): MPOS_EXT4_UNWRITTEN_IMG=$QW"
