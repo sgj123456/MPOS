@@ -5231,11 +5231,64 @@ same at `src/vfs/ext4/mod.rs:7815`.
 
 **Gate** `build/gate-xattr28.log` exit 0: stage 1 **1492** host tests, 0 failed (62.4 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy every arm recorded, depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 
-**Named, not approximated.** Block and inode bitmaps are still unverified
-(item 391 leaves them - a bitmap is read at allocation time, not through an
-inode's tree); the orphan file's checksums have no reader to guard yet
+**Named, not approximated.** The inode bitmap's checksum was unverified until
+item 392 (§3.67; the block bitmap's half has been checked in the mount's
+descriptor walk); the orphan file's checksums have no reader to guard yet
 (§3.64/§3.65 named it); an inline directory has no block trailer; the guest
 root images carry no `metadata_csum`, so this door is inert on a normal boot;
 the tree is re-read and re-folded on each `data()`, which is a cache-warm
 cost named rather than measured as a budget; a block bitmap's own free counts
 are still trusted as the allocator finds them (§3.49).
+
+### 3.67 The inode bitmap's checksum is verified at mount (2026-11-29, item 392)
+
+The mount already walked the group descriptor table and verified each
+descriptor's own checksum and the **block** bitmap's half of the bitmap pair
+(`ext4 block bitmap checksum does not match`); the second half - the inode
+bitmap's - was never read. Measured on `build/xprobe-bmap/bmap.img` (16M,
+`mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal`, file `f`):
+
+- group 0's bitmaps are blocks **130** (block) and **132** (inode);
+  `inodes_per_group` is 2048, so the inode fold covers `2048 / 8 = 256` bytes
+  of block 132 and not the whole block; the stored halves are the descriptor's
+  `bg_inode_bitmap_csum_lo` (@26) and `_hi` (@58, present when `desc_size >=
+  64`);
+- `crc32c(csum_seed, inode_bitmap[..256])` reproduces the stored word
+  (`0x10ae19d0` in the probe's run; the vector moves with the volume's UUID
+  seed, so the script prints stored/computed side by side);
+- `e2fsck -fn` on the clean image is **rc 0**; flipping one bit of the inode
+  bitmap answers **rc 4** with `Inode 位图的差异： +1`, `组 #0 的可用 inode 计数
+  错误 (2036, counted=2037)` and `Inode 位图的差异：组 0 inode 位图与校验和不符。
+  已忽略.` (read-only e2fsck reports it and refuses to repair).
+
+**The reader.** `Core::verify_group_descriptors` now reads the inode bitmap
+block and folds the same `inodes_per_group / 8` bytes that
+`refresh_group_csums` stamps, for both the `metadata_csum` (crc32c over
+`csum_seed`) and the older `GDT_CSUM` (crc16 over uuid+group) spellings; a
+stored half of zero means "not written" and passes, a non-zero half that
+disagrees refuses the mount with `ext4 inode bitmap checksum does not match`,
+exactly as its block sibling does. The refusal matters because the allocator
+trusts that bitmap: without it a rotted free-inode bitmap can hand out an inode
+the bitmap already calls taken, which is two files sharing one inode record -
+the corruption class AGENTS' worst-case rule exists for.
+
+**Pins.** A gate fixture test (metadata_csum on, the descriptor's inode halves
+zeroed by the fixture, then set to a wrong non-zero word) where the sound
+fixture mounts and the wrong half answers that exact message; an env referee
+(`MPOS_EXT4_FS_OK_IMG` mounts and lists, `MPOS_EXT4_IMAP_BAD_IMG` is refused at
+mount), both printed by `probe-ext4-inode-csum.sh` with e2fsck's own verdicts.
+Counterfactuals measured with the new check disabled: the gate test panics
+`an inode bitmap that disagrees must not mount` and the env test the same at
+`src/vfs/ext4/mod.rs:7907`.
+
+**Gate** `build/gate-xattr29.log` exit 0: stage 1 **1494** host tests, 0 failed (61.2 s); x86_64 `pass=362 fail=0` (kunit 52/0, exit 33); aarch64 `pass=356 fail=0` (kunit 51/0, lanes ended on `=== END`); clippy every arm recorded, depgraph ratchet test ok, both fmt workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The bitmap's **contents** are still trusted
+against the descriptor's free counts - this verifies the bytes are the bytes
+the descriptor was stamped with, not that their popcount is `bg_free_*`
+(e2fsck cross-checks that; a count disagreement is still a mount the driver
+accepts); the `GDT_CSUM` variant's fold length mirrors the writer, which predates
+this item and is not re-measured here; the orphan file's own bitmaps have no
+reader yet (§3.64/§3.65 named the orphan file); the guest root images carry no
+`metadata_csum`, so the door is inert on a normal boot; the journal's
+checksum feature stays refused (§3.60).

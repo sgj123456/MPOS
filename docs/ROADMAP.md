@@ -4515,6 +4515,27 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 392** (2026-11-29). **The inode bitmap's checksum is verified at
+mount.** The descriptor walk already checked the descriptor's own checksum and
+the block bitmap's half of the bitmap pair; the inode half was never read.
+Measured on a 16M `mke2fs` image: group 0's inode bitmap is block 132,
+`inodes_per_group` 2048 so the fold covers `2048/8 = 256` bytes and not the
+whole block, and the stored halves are the descriptor's `@26`/`@58`; one
+flipped bit makes `e2fsck -fn` answer rc 4 with `Inode 位图的差异： +1` and
+`Inode 位图的差异：组 0 inode 位图与校验和不符。已忽略.` while the clean image
+is rc 0. `Core::verify_group_descriptors` now folds the inode bitmap with the
+same `inodes_per_group/8` length `refresh_group_csums` stamps (both
+`metadata_csum` crc32c and `GDT_CSUM` crc16 spellings; a zero half means "not
+written" and passes) and refuses the mount with `ext4 inode bitmap checksum
+does not match`. Pins: a fixture gate test (wrong descriptor half -> that
+message, sound fixture mounts), an env referee (`MPOS_EXT4_FS_OK_IMG` mounts,
+`MPOS_EXT4_IMAP_BAD_IMG` is refused), with the counterfactual `an inode bitmap
+that disagrees must not mount`. Gate `build/gate-xattr29.log` exit 0: stage 1 1494/0 (61.2 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets. Named: a bitmap's
+popcount is still trusted against the descriptor's free counts (e2fsck
+cross-checks it); the `GDT_CSUM` length is the writer's, not re-measured; the
+orphan file's bitmaps have no reader; guest roots carry no `metadata_csum`;
+§3.67.
+
 **item 391** (2026-11-29). **An extent-tree block whose checksum disagrees is
 refused, not read as a hole.** The inode residue (§3.64) covers the record that
 carries the root; the blocks an index entry names carry a trailer of their own
