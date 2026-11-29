@@ -4515,6 +4515,26 @@ that code lands. Gate `build/gate-xattr18.log` exit 0: stage 1 1450/0 (35.7 s), 
 orphan cleanup and atomic rename; 64-bit journal tags/checksums; revoke replay;
 the sequence-advance rule; deep htree/largedir; crypto/bigalloc.
 
+**item 388** (2026-11-29). **A write-back batch larger than the log is
+committed in chunks.** Item 387 named the gap: a batch whose claims exceeded the
+journal's free range fell back to direct writes, so §3.53's crash window was
+back for it. Measured on the fixture journal (eight 1 KiB log blocks, `s_first`
+1, so five payload blocks per transaction): the small create+set batch is
+already three transactions (`s_sequence 1 -> 4`), and a 6000-byte attribute -
+a hidden inode with six data blocks, seven claims - is committed as `5 + 2` payload
+blocks plus the parent's own transaction (`s_sequence 4 -> 8`, `s_start 0`).
+`journal_claims` now reads the checkpointed superblock before each chunk and
+`journal_transaction` commits exactly one transaction; `write_back` writes only
+the uncovered tail direct. Pins: the chunked batch's sequence and read-back, a
+`CrashingDev` sweep of the same set whose every remount yields old or new whole
+(the hidden inode's size and CRC refuse partial data), and the pre-existing
+journaled-write test relaxed from `sequence == 2` to `> 1`. Counterfactual: the
+one-shot writer fails the chunk test `... committed in several chunks (before 2,
+after 3)`. Gate `build/gate-xattr24.log` exit 0: stage 1 1484/0 (36.1 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy within ratchet, depgraph unmoved, both fmt workspaces clean, fuzz 23 targets (11 corpus, 12 smoke). The first full run (`build/gate-xattr23.log`) was red only on `t-thread-join timeout=120s` (a 120 s stall in a six-lane sweep); the same arm re-run alone is green (`build/gate-xattr23-x86.log`: `pass=362 fail=0`) and this run is green. Named: a chunk boundary is not an operation
+boundary (a crash between chunks leaves the earlier applied - the §3.53 class;
+atomic rename and whole-operation transactions stay absent), the tail is direct,
+journal checksums/64-bit refused, and the real-image split is unrefereed (>4 MB
+of metadata on the 32 MiB test image). §3.63.
 **item 387** (2026-11-28). **The driver's own write-back batch is one journal
 transaction.** Item 386 could consume a journal somebody else wrote; the crash
 window §3.53 measured was still this driver's, because its metadata edits reached
