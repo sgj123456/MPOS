@@ -735,9 +735,22 @@ mke2fs -q -F -t ext4 -b 4096 -C 65536 -O bigalloc,^has_journal "$BB" 2>/dev/null
 debugfs -w -R "write $DIR/p2k.txt f" "$BB" >/dev/null 2>&1
 dumpe2fs -h "$BB" 2>/dev/null | grep -E 'Block size|Cluster size|Clusters per group|Free blocks' | sed 's/^/  4k-bigalloc /'
 e2fsck -fn "$BB" >/dev/null 2>&1 && echo '  4k-bigalloc e2fsck -fn: clean' || echo '  4k-bigalloc e2fsck -fn: FOUND ERRORS'
+# §3.91: the same 64 KiB allocation unit with the volume's own journal on -
+# the two units meet here (the log's blocks are 4 KiB, a file's data is charged
+# in 64 KiB clusters), so the write pins exercise the transaction and the
+# cluster in one call. mke2fs writes the empty log; this script leaves it empty.
+BJ=$DIR/b4k-bigalloc-j.img
+rm -f "$BJ"
+truncate -s 128M "$BJ"
+mke2fs -q -F -t ext4 -b 4096 -C 65536 -O bigalloc "$BJ" 2>/dev/null
+debugfs -w -R "write $DIR/p2k.txt f" "$BJ" >/dev/null 2>&1
+dumpe2fs -h "$BJ" 2>/dev/null | grep -E 'Block size|Cluster size|Journal inode|Free blocks' | sed 's/^/  4k-bigalloc-j /'
+e2fsck -fn "$BJ" >/dev/null 2>&1 && echo '  4k-bigalloc-j e2fsck -fn: clean' || echo '  4k-bigalloc-j e2fsck -fn: FOUND ERRORS'
+debugfs -R "stat f" "$BJ" 2>/dev/null | grep -E 'Blockcount|EXTENTS' | sed 's/^/  4k-bigalloc-j f /'
 echo "  pins: MPOS_EXT4_B2K_IMG=$B2"
 echo "        MPOS_EXT4_B4K_INLINE_IMG=$BI"
 echo "        MPOS_EXT4_B4K_BIGALLOC_IMG=$BB"
+echo "        MPOS_EXT4_B4K_BIGALLOC_J_IMG=$BJ"
 echo "  writer referee: MPOS_EXT4_XATTR_OUT=$B2 or $BI (both have a file f to write on)"
 
 echo

@@ -6489,8 +6489,8 @@ workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 **Named, not approximated:** the block-map path on a bigalloc volume is not
 written (only extent-mapped inodes exist in practice); `fallocate`'s unwritten
 runs read as zeros and are initialised by the blocks a write covers (§3.90);
-4 KiB bigalloc is read-measured (§3.77) but its write path is only exercised at
-1 KiB; journal wraparound, deep htree growth and the crypto family remain.
+the write path is exercised at both 1 KiB (§3.89) and 4 KiB (§3.91); journal
+wraparound, deep htree growth and the crypto family remain.
 
 ## §3.90 An unwritten run reads as zeros, and a write initialises only its blocks (item 415)
 
@@ -6555,3 +6555,69 @@ fail=0` before the clean full run above.
 **Named after it.** The full-leaf fallback writes zeros rather than splitting
 the tree; a 4 KiB `bigalloc` write path is still unexercised; the block-map path
 never had unwritten runs; deep htree growth and the crypto family remain.
+
+## §3.91 A 4 KiB `bigalloc` volume's writes are the same derivation, in clusters (item 416)
+
+**Why it needed a turn.** §3.89 gave the allocator a cluster unit and exercised
+it on the 1 KiB probe image (`-b 1024 -C 16384`, ratio 16); §3.77 measured a
+4 KiB-block `bigalloc` volume but only *read* it, because at that time the
+feature still forced the volume read-only. Everything the write path needs -
+`blocks_per_cluster()`, a bitmap bit per cluster, `bump_free_units`, the
+cluster-relative reuse in `mapping::next_leaf_block`, the descriptor block from
+`sb_block + 1 + at / block_size` - is derived from the superblock's two size
+words, so the question was whether the derivation actually carries a 4 KiB
+block, not whether a second code path was needed. It carries it; the turn's
+product is the pins and the corrected records, not a code change.
+
+**The reference shape (probe `=== K`).** `-b 4096 -C 65536 -O bigalloc`:
+block 4096, cluster 65536, blocks per group 524288, clusters per group 32768,
+`first_data_block` 0, `Free blocks` 32528 (= 2033 clusters) with the journal
+off; `debugfs`'s `write f` leaves inode 12 at `Blockcount: 128` (one 64 KiB
+unit = 16 blocks x 8 sectors) and `EXTENTS: (0):224`, i.e. 224 = 14 x 16, a
+cluster-aligned start. With the journal on (default `-O bigalloc`), `Free
+blocks` is 28400 and the journal inode is 8. `e2fsck -fn` is clean on both. The
+probe prints pins `MPOS_EXT4_B4K_BIGALLOC_IMG` and, new here,
+`MPOS_EXT4_B4K_BIGALLOC_J_IMG`.
+
+**Measured through the driver.** `a_four_kilobyte_bigalloc_volume_writes_in_clusters`
+(journal-off image): `block_size` 4096, ratio 16, mount writable, `statfs.bfree`
+32528; a 70000-byte file is `i_blocks` 256 (two clusters) with an extent start
+divisible by 16, and the report falls by 32; the `unlink` gives the 32 back
+(32528); a 3000-byte xattr becomes an external block (one cluster, 32512 after
+the flush); the remount reads the value. The final image is
+`Free blocks 32512`, `e2fsck -fn` rc 0.
+`a_four_kilobyte_bigalloc_journaled_volume_writes_in_clusters` (journal-on
+image, `MPOS_EXT4_B4K_BIGALLOC_J_IMG`): `bfree` starts at 28400, the log is
+empty (`s_start` 0, `s_sequence` 1); the same 70000-byte write takes 32 blocks
+of cluster units and the 3000-byte xattr 16 more, the remount reads both, and
+the journal ends `s_start` 0, `s_sequence` 4 - three committed transactions
+(create + write, then the attribute), each checkpointed. `e2fsck -fn` rc 0.
+Both tests need a fresh image per run (they create `grow`), like the other env
+pins.
+
+**Counterfactuals.** (1) `Super::blocks_per_cluster()` forced to 1 - the ratio
+the whole path derives from - makes even the mount refuse:
+`the test image mounts: "ext2 blocks-per-group is not the standard eight per
+KiB"`. (2) Keeping the ratio but disabling 4 KiB cluster reuse in
+`mapping::next_leaf_block` (`&& self.block_size() != 4096`) makes the
+70000-byte write allocate a cluster per block:
+`two sixty-four-kibibyte clusters, in 512-byte sectors  left: 2560  right: 256`.
+Both restored from `build/superblock.rs.item416` / `build/mapping.rs.item416`.
+
+**The records corrected.** §3.72's paragraph in `docs/ARCHITECTURE.md` still
+said "A `bigalloc` volume mounts read-only ... keeps the volume read-only
+because every allocation path here reserves blocks" - true when §3.72 landed,
+overtaken by §3.89; it now says the mount takes writes and names §3.89/§3.91.
+The matrix doc comment above the block-size pins called the 4 KiB bigalloc
+image read-only; it now names the write pin.
+
+**Gate** `build/gate-xattr56.log`: exit 0 - stage 1 `1550 tests, 0 failed`
+(134.57 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64
+`pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded
+(0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both
+workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The block-map path on a bigalloc volume is still
+unwritten (only extent-mapped inodes exist in practice); 2 KiB `bigalloc` and
+cluster sizes other than 16 blocks are unmeasured; journal wraparound on a 4 KiB
+bigalloc volume, deep htree growth and the crypto family remain.
