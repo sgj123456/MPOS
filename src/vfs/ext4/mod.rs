@@ -8898,6 +8898,62 @@ mod tests {
     }
 
     #[test]
+    fn a_write_into_an_unwritten_extent_does_not_publish_its_old_bytes() {
+        // §3.90: an unwritten run's blocks are allocated but their contents are
+        // not data - Linux serves zeros however much the last owner left
+        // behind. Writing into one must keep that promise for the blocks the
+        // write did not cover: the old driver's "initialise" rewrote the whole
+        // run's length as the written one, so one byte at the start made the
+        // remaining seven blocks publish whatever 0xa5 had been left on the
+        // disk.
+        let dev = Arc::new(format_ext4());
+        critical_section::with(|cs| {
+            let mut guard = dev.bytes.borrow(cs).borrow_mut();
+            let disk = &mut *guard;
+            let f = ext4_inode_at(11);
+            put16(disk, f, S_IFREG | 0o644);
+            put32(disk, f + 4, 8192);
+            put16(disk, f + 26, 1);
+            put32(disk, f + 28, 16); // eight 1 KiB blocks, two sectors each
+            ext4_put_header(disk, 11, 1, 0);
+            ext4_put_extent(disk, 11, 0, 0, EXTENT_INIT_MAX + 8, 80);
+            for n in 0..8u64 {
+                let base = (80 + n) as usize * 1024;
+                disk[base..base + 1024].fill(0xa5);
+            }
+        });
+        let fs = mounted(dev.clone());
+        let file = fs.root().lookup("hello").expect("hello is there");
+        assert_eq!(
+            read_all(&*file, 8192),
+            vec![0u8; 8192],
+            "an unwritten run reads as zeros, whoever wrote the disk first"
+        );
+        assert_eq!(
+            file.write_at(0, b"X"),
+            Ok(1),
+            "the block is initialised by the write"
+        );
+        let mut want = vec![0u8; 8192];
+        want[0] = b'X';
+        assert_eq!(
+            read_all(&*file, 8192),
+            want,
+            "only the bytes the write covered are data; the rest of the unit is still zeros"
+        );
+        fs.flush_all();
+        drop(file);
+        drop(fs);
+        let fs = mounted(dev);
+        let file = fs.root().lookup("hello").expect("hello is there");
+        assert_eq!(
+            read_all(&*file, 8192),
+            want,
+            "a fresh mount reads the initialised block and zeros for the rest of the run"
+        );
+    }
+
+    #[test]
     fn the_unwritten_bit_is_the_length_and_nothing_else() {
         // The rule itself, at the boundaries: written up to and including
         // 32768, unwritten above it with the run one shorter than the field.
@@ -10029,6 +10085,59 @@ mod tests {
         let fs = mounted(dev.clone());
         let file = fs.root().lookup("grow").expect("grow survived");
         assert_eq!(read_all(&*file, 4000), vec![0x5a; 4000]);
+    }
+
+    #[test]
+    fn an_unwritten_run_on_an_image_is_initialised_by_the_write() {
+        // §3.90 on a real image: `debugfs fallocate f 1024 20000` leaves `f`
+        // with an extent of 18977 *unwritten* blocks starting at cluster 103
+        // (block 1648); the host set the file's size just past the run's start.
+        // A one-byte write there must initialise that block and leave the rest
+        // of the run reading zeros, before and after a remount - the driver's
+        // old conversion published whatever the disk held for every block.
+        let Some(path) = std::env::var("MPOS_EXT4_UNWRITTEN_IMG").ok() else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the unwritten-run image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let again = dev.clone();
+        let fs = mounted(dev);
+        let f = fs.root().lookup("f").expect("f is there");
+        let at = 1024 * 1024; // logical block 1024, the unwritten run's first
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(f.read_at(at, &mut buf), Ok(4096));
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "an unwritten run reads as zeros on a real image"
+        );
+        assert_eq!(f.write_at(at, b"Y"), Ok(1));
+        assert_eq!(f.read_at(at, &mut buf), Ok(4096));
+        assert_eq!(buf[0], b'Y', "the byte the write covered");
+        assert!(
+            buf[1..].iter().all(|&b| b == 0),
+            "the rest of the block is still zeros"
+        );
+        assert_eq!(f.sync(), Ok(()));
+        drop(f);
+        drop(fs);
+        let fs = mounted(again);
+        let f = fs.root().lookup("f").expect("f survived the remount");
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(f.read_at(at, &mut buf), Ok(4096));
+        assert_eq!(buf[0], b'Y');
+        assert!(buf[1..].iter().all(|&b| b == 0));
+        let mut tail = [0u8; 4];
+        assert_eq!(
+            f.read_at(at + 4096 - 4, &mut tail),
+            Ok(4),
+            "the rest of the initialised block is still part of the file"
+        );
+        assert_eq!(tail, [0u8; 4]);
     }
 
     #[test]

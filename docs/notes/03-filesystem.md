@@ -6487,7 +6487,71 @@ clusters should cost 8 (`left: 16 right: 8`).
 workspaces clean, fuzz 23 targets (11 corpus, 12 smoke).
 
 **Named, not approximated:** the block-map path on a bigalloc volume is not
-written (only extent-mapped inodes exist in practice); this writer makes no
-unwritten extents and no delayed allocation, so it never needs the uninit bit;
+written (only extent-mapped inodes exist in practice); `fallocate`'s unwritten
+runs read as zeros and are initialised by the blocks a write covers (§3.90);
 4 KiB bigalloc is read-measured (§3.77) but its write path is only exercised at
 1 KiB; journal wraparound, deep htree growth and the crypto family remain.
+
+## §3.90 An unwritten run reads as zeros, and a write initialises only its blocks (item 415)
+
+**The gap.** `fallocate(2)` and Linux's own delayed allocation mark a run of
+allocated blocks *unwritten*: the run's `ee_len` carries the top bit, the blocks
+hold arbitrary bytes, and every read of them is zeros. This driver's reader
+already had that half (`Core::extent_lookup` answers `None` for an unwritten
+entry, and `read_at` fills a hole), but its *writer* treated the entry as a
+written run the moment one byte landed in it: the conversion rewrote the whole
+`ee_len` as a plain length, so one byte at the run's start made the other blocks
+publish whatever the disk held - the block's last owner's data. The conversion
+also never zeroed the block it was initialising, so a one-byte write to the
+middle of a block left the old bytes at the block's tail.
+
+**Measured.** `docs/notes/probes/probe-ext4-inode-csum.sh` §Q builds the shape
+with e2fsprogs alone: `debugfs -w -R "fallocate f 1024 20000"` on a 1 KiB
+`bigalloc` image gives `f` extents `[0,1,624]` and `[1024,18977 (unwritten),
+1648]`; the probe sets the file's size to `1052672` (`1 MiB + 4096`) and fills
+blocks 1648..1663 with `0xa5`, then `e2fsck -fn` answers rc 0 - the bytes are
+stale data, not corruption.
+
+Before the fix, on the fixture: a read of the run answers zeros (the reader is
+right), then `write_at(0, b"X")` rewrote the entry as an eight-block written run and
+rereading block 1 answered `0xa5` (the other seven blocks of the run). After: the block the write covered reads
+`X` followed by zeros, a remount reads the same, and the *other* blocks of the
+run still read zeros. On the real image the same write leaves block 1648 as
+`59 00 00 00` while block 1649 still holds `0xa5` (an unwritten block's bytes
+are the medium's business; only the reads promise zeros), and `e2fsck -fn`
+answers rc 0.
+
+**The shape.** `mapping.rs`'s conversion now: zeroes the block first
+(`update_block` with `page.fill(0)`, so a partial write cannot leave the old
+tail), then splits the entry into the still-unwritten head, the now-written
+block, and the still-unwritten tail, with the unwritten lengths written back
+through `ext_raw_len(len, true)` - never as a plain length - and a new
+`Core::ext_remove` for the case where the block was the run's only one. A
+written run that ends exactly where the block begins absorbs it (the sequential
+shape a fallocate-then-write file produces). A full leaf node has no room for
+both remainders; that fallback writes the rest of the run as *written* zeros,
+which is the one shape this driver cannot represent without a tree split (named).
+
+**Pins.** `a_write_into_an_unwritten_extent_does_not_publish_its_old_bytes`
+(fixture: zeros before the write, `X + zeros` after, zeros for the rest of the
+run, a fresh mount reads the same; the old shape fails it twice - without the
+zeroing the block's tail keeps `0xa5`, with the whole-run rewrite every other
+block publishes it), `an_unwritten_run_on_an_image_is_initialised_by_the_write`
+(real image with the stale bytes above; `MPOS_EXT4_UNWRITTEN_IMG`), probe §Q.
+The journal path needs nothing new: the conversion is an ordinary write batch,
+so the zeroed block and the extent record are one transaction (§3.62).
+
+**Gate** `build/gate-xattr55.log`: exit 0 - stage 1 `1549 tests, 0 failed`
+(54.88 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64
+`pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded
+(0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph within the ratchet, both
+workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). An
+earlier run of the same tree (`build/gate-xattr54.log`) failed on x86_64 alone:
+lane 5's `/init` died (`trap 13` in `ld-musl`, `INIT_EXITED`, no summary) and the
+lane hit its 900 s bound - the documented init-death family
+(`docs/notes/16-init-boot-race.md`), with the arm re-run green at `pass=362
+fail=0` before the clean full run above.
+
+**Named after it.** The full-leaf fallback writes zeros rather than splitting
+the tree; a 4 KiB `bigalloc` write path is still unexercised; the block-map path
+never had unwritten runs; deep htree growth and the crypto family remain.
