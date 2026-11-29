@@ -6246,7 +6246,7 @@ incidentally), so it is recorded as a consistency pin, not the discriminator.
 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
 depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
 
-**Named, not approximated.** `create_tmpfile` is not an operation yet (and `rmdir` became one in §3.85)
+**Named, not approximated.** `create_tmpfile` became an operation in §3.86
 (the directory side of each is the same class: a dir entry, two parent records and
 an inode the unlink half frees); the syscall-level file rename is copy+link+unlink
 rather than one filesystem operation; an operation the log cannot hold falls back
@@ -6299,3 +6299,46 @@ directory entry); the syscall-level file rename is copy+link+unlink rather than
 one filesystem operation; an operation the log cannot hold falls back to the
 ordinary batch; journal wraparound/64-bit/checksummed journals, bigalloc writes,
 deep htree growth and the crypto family remain.
+
+### 3.86 An O_TMPFILE inode is one journal transaction (item 411)
+
+**Measured shape.** An `O_TMPFILE` inode is unnamed by design: the checker-visible
+state a half-made one leaves is a record the bitmaps do not know is taken (`独立的
+inode 13` in the §3.84 table) or a bitmap bit for a record nobody wrote (the
+`含有已删除或未使用的 inode` shape). Neither is repairable to the caller's intent -
+one leaks an inode, the other hands out a number again - so the record, its bitmap
+bit and the group/superblock counts must move together.
+
+**Measured ordering.** On `roomy_journaled_volume`, with the operation on,
+`create_tmpfile()` advances the journal once (`before (1,0)`, `after (2,0)`) and
+checkpoints; with the operation calls removed it leaves the log at
+`before (1,0)` - zero durable transactions at the call.
+
+**Implementation.** `Ext4Ino::create_tmpfile` wraps `new_inode`, `links = 0` and
+the record write in `begin_operation`/`end_operation`. It has no directory entry
+to edit, so the pair covers exactly the allocation: record, inode bitmap, block
+bitmap (the empty extent root allocates nothing) and the group/superblock counts.
+An error inside closes the pair before returning, and `new_inode`'s own failure
+path allocates nothing, so a failed call leaves no bit and no record.
+
+**Pins.** `a_create_tmpfile_is_one_journal_transaction` (sequence advance, the
+record comes back with `links == 0` and a mode after remount) and
+`a_crash_in_a_create_tmpfile_leaves_it_whole_or_absent` (every device-write point:
+the record is allocated **iff** the inode bitmap's bit is set, and an allocated
+record keeps `links == 0`). Counterfactual: with the operation removed the
+sequence assertion fails `before (1, 0), after (1, 0)`; the crash sweep passes
+either way (the cache pass groups the allocation's slots incidentally), so it is a
+consistency pin, not the discriminator.
+
+**Gate.** `build/gate-xattr50.log` exit 0: stage 1 1543/0 (50.94 s), x86_64 pass=362
+fail=0 (kunit 52/0), aarch64 pass=356 fail=0 (kunit 51/0), clippy within ratchet,
+depgraph unmoved, both fmt workspaces clean, fuzz 23 targets.
+
+**Named, not approximated.** The operation boundary now covers `create`, `link`,
+`unlink`, `rmdir`, `rename` and `create_tmpfile`; `symlink` is not one yet (it
+writes the inode, its target bytes and the name in separate batches); the syscall-level file rename is still
+copy+link+unlink rather than one filesystem operation; `create_tmpfile`'s inode is
+deliberately unnamed so a crash leaves a recoverable `独立的 inode` (Linux leaves
+the same shape for an unlinked-but-open file); an operation the log cannot hold
+falls back to the ordinary batch; journal wraparound/64-bit/checksummed journals,
+bigalloc writes, deep htree growth and the crypto family remain.

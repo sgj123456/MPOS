@@ -846,3 +846,8 @@ leaves the directory untouched. A crash inside the pair is replayed whole or not
 at all, which is what turns the two measured checker shapes - `未被连接的目录` and
 `含有已删除或未使用的 inode` - into states the volume cannot be left in
 (`docs/notes/` §3.85, item 410).
+
+`create_tmpfile` closes the operation boundary over the allocation itself: the
+unnamed inode's record, its bitmap bit and the group/superblock counts are one
+transaction, so a crash leaves the whole unnamed inode or no allocation - never a
+bitmap bit for a record nobody wrote (`docs/notes/` §3.86, item 411).
