@@ -906,4 +906,7 @@ then the single-, double- and triple-indirect blocks, every level walked and
 charged the same way; a `bigalloc` volume cannot be block-mapped at all
 (`mke2fs -O bigalloc,^extent` refuses) (`docs/notes/` §3.94, item 419). The
 triple level is the format's last: its first block is logical 65 804, and both
-halves descend and allocate through it (`docs/notes/` §3.95, item 420).
+halves descend and allocate through it (`docs/notes/` §3.95, item 420). On such
+an inode the `huge_file` bit changes `i_blocks`' unit from sectors to filesystem
+blocks, and every charge goes through one `block_units(flags)` (`docs/notes/`
+§3.96, item 421).

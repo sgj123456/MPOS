@@ -8408,6 +8408,50 @@ mod tests {
         fs.flush_all();
     }
 
+    /// §3.96: an inode marked `huge_file` counts its `i_blocks` in
+    /// **filesystem blocks**, not 512-byte sectors - the same quantity in a
+    /// different unit, and the mistake that makes a 4 KiB file read as eight
+    /// times its size. Measured with e2fsprogs (probe section P): the flag on a
+    /// one-block file makes e2fsck answer `i_blocks 为 8，应为 1`, and `blocks 1`
+    /// is clean - so the pin writes one more block through the block map and
+    /// requires the record to say 2, not 9 or 16.
+    #[test]
+    fn a_huge_file_inode_counts_its_blocks_in_filesystem_blocks() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HUGE_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the huge_file image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(fs.core.block_size(), 4096);
+        let h = fs.root().lookup("h").expect("the probe's file");
+        assert_eq!(h.metadata().size, 39);
+        assert_eq!(
+            read_all(&*h, 39),
+            b"huge file body, forty bytes of padding\n"
+        );
+        drop(h);
+        let mut f = fs.root().lookup("h").expect("the file");
+        assert_eq!(f.write_at(39, &[0x00u8; 4096]), Ok(4096));
+        drop(f);
+        fs.flush_all();
+        let record = fs.core.inode_record(12).expect("inode 12 is on the volume");
+        let data = InodeData::parse(&record);
+        assert_eq!(
+            data.blocks, 2,
+            "a huge_file inode counts filesystem blocks: one before, one more"
+        );
+        assert_eq!(
+            read_all(&*fs.root().lookup("h").expect("the file"), 4135)[..39],
+            *b"huge file body, forty bytes of padding\n"
+        );
+    }
+
     /// §3.95: the fourth level of a block map is the **triple**-indirect
     /// pointer (`i_block[14]`): 12 direct + 256 + 65 536 blocks before it, so
     /// the first triple-indirect block is logical 65 804 (~64.3 MiB at 1 KiB).
