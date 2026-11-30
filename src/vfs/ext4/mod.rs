@@ -147,7 +147,7 @@ pub(crate) use mpos_ext4::inode::{
     S_IFLNK, S_IFMT, S_IFREG,
 };
 pub(crate) use mpos_ext4::superblock::{
-    GROUP_INODE_UNINIT, GROUP_INODE_ZEROED, Group, INCOMPAT_RECOVER, Super,
+    GROUP_BLOCK_UNINIT, GROUP_INODE_UNINIT, GROUP_INODE_ZEROED, Group, INCOMPAT_RECOVER, Super,
 };
 pub(crate) use mpos_ext4::util::{bits_set, le16, le32, set16, set32};
 
@@ -8918,6 +8918,124 @@ mod tests {
         fs.core.flush_all();
         let again = mounted(dev);
         assert!(again.root().lookup(&name).is_ok());
+    }
+
+    /// §3.104: the first block taken from a group whose descriptor still says
+    /// its block bitmap is uninitialized lays the bitmap down - the group's
+    /// own metadata marked used, the tail set as padding, the flag cleared,
+    /// the descriptor re-checksummed. Without it the allocator's scan finds
+    /// bit 0 clear on a virgin bitmap and hands out the group's own bitmap
+    /// block as data (`docs/notes/` §3.104 measured the layout: 514 bits for
+    /// the local metadata on a 1 KiB volume, 772 with a backup).
+    #[test]
+    fn a_write_that_crosses_into_an_uninitialized_group_lays_its_bitmap_down() {
+        let Ok(path) = std::env::var("MPOS_EXT4_BLOCK_UNINIT_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the block-uninitialized-group image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        // The libtest registration runs this test twice on one image; a name
+        // left by the first pass is removed so the second starts where the
+        // probe made it start.
+        let _ = fs.root().unlink("fill");
+        let mut virgin = None;
+        let mut before = 0u64;
+        for g in 0..fs.core.groups {
+            let group = fs.core.group(g);
+            if group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT != 0 {
+                virgin = Some(g);
+                break;
+            }
+            before += u64::from(group.free_blocks);
+        }
+        let virgin = virgin.expect("an image with a virgin block bitmap");
+        let group = fs.core.group(virgin);
+        assert_eq!(
+            u64::from(group.free_blocks) + 514,
+            u64::from(fs.core.sb.blocks_per_group),
+            "a virgin group records every block it can hand out free - its own 514 metadata blocks are already excluded from the count ({})",
+            group.free_blocks
+        );
+        // One block past the groups already initialized takes the first block
+        // from the virgin one.
+        let fill = (before as usize + 1) * 1024;
+        let bytes: alloc::vec::Vec<u8> = (0..fill).map(|i| (i * 7 + 3) as u8).collect();
+        let f = fs
+            .root()
+            .create("fill", NodeKind::File, None)
+            .expect("create");
+        f.write_at(0, &bytes).expect("fill the earlier groups");
+        let ino = f
+            .as_any()
+            .downcast_ref::<Ext4Ino>()
+            .expect("an ext4 inode")
+            .ino;
+        let data = fs.core.read_inode(ino);
+        let last = fs
+            .core
+            .extent_lookup(&data, before)
+            .expect("the crossing block");
+        let group = fs.core.group(virgin);
+        assert_eq!(
+            group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT,
+            0,
+            "the group that served the allocation is no longer virgin"
+        );
+        assert_eq!(
+            last,
+            fs.core.sb.first_data_block as u64
+                + u64::from(virgin) * u64::from(fs.core.sb.blocks_per_group)
+                + 514,
+            "the first data block is past the 514 blocks the bitmap now marks"
+        );
+        assert_eq!(
+            group.free_blocks,
+            fs.core.sb.blocks_per_group - 514 - 1,
+            "the count moves by the block taken, not by the metadata it hid"
+        );
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(group.block_bitmap, 0, &mut page);
+        assert_eq!(
+            &page[..64],
+            &[0xffu8; 64],
+            "the group's own metadata is now marked used"
+        );
+        assert_eq!(page[64] & 0b11, 0b11, "the last two of the 514 bits");
+        assert_eq!(
+            page[64] & 0b1111_1000,
+            0,
+            "and the data bits past the block handed out are free"
+        );
+        assert_eq!(
+            page[64] & 0b100,
+            0b100,
+            "the crossing block is the group's first data bit"
+        );
+        if virgin + 1 == fs.core.groups {
+            assert_eq!(
+                page[1023] & 0x80,
+                0x80,
+                "the padding bit past the volume's last block is set"
+            );
+        } else {
+            assert_eq!(
+                page[1023] & 0x80,
+                0,
+                "a full group has no padding bit to set"
+            );
+        }
+        fs.core.flush_all();
+        let again = mounted(dev);
+        let f = again.root().lookup("fill").expect("the filled file");
+        let mut back = alloc::vec![0u8; fill];
+        f.read_at(0, &mut back).expect("read the fill back");
+        assert_eq!(back, bytes, "the crossing write reads back");
     }
 
     /// §3.101: a name added to a `metadata_csum` indexed directory goes

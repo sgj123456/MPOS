@@ -7122,3 +7122,69 @@ Named: block-uninit groups (`BG_BLOCK_UNINIT`, bit 1) are not laid down by this
 code, so a block allocation from one is still a named gap.
 
 **Gate** `build/gate-xattr67.log`: exit 0 (two lanes) - stage 1 **1564 tests, 0 failed** (119.67 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+### 3.103 A block bitmap the tool left uninitialized (item 428)
+
+`mke2fs` with lazy initialization leaves most groups' **block** bitmaps
+uninitialized too (`bg_flags & BG_BLOCK_UNINIT`, bit 1) and records every block
+of the group as free - the bitmap on disk is a run of zero bytes. The
+allocator's scan (`alloc_block`) takes the first clear bit; on a virgin group
+that is **the group's own bitmap block** (§3.104's instrument: group 2 of a
+128 MiB 1 KiB image, `bg_block_bitmap 16385`; the first bit is clear), so a data
+write zeroes the bitmap that says which blocks are used, and the next
+allocation reuses it. e2fsck sees the group's metadata as data, and the file
+written there is intact only until another write lands.
+
+The group layout is known and was measured from `mke2fs` images before the
+fix, on both kinds of group:
+
+| group kind | bits set by the tool | free count in its descriptor |
+|---|---|---|
+| no flex, no backup (2, 4, 6, ...) | 514 = bitmap + inode bitmap + 512 inode-table blocks (`2048 * 256 / 1024`) | `8192 - 514 = 7678` |
+| backup (`0`, `1`, powers of 3/5/7) | 772 = superblock + `ceil(groups * desc_size / block_size)` descriptor blocks + `s_reserved_gdt_blocks` (256) + 514 | `772` of those counted as used |
+| last group (15) | 515 = 514 + the padding bit past the volume's last block (`8191`) | `8191 - 514 = 7677` |
+| `flex_bg` member (512 MiB image, flex 16) | 0 - the leader (group 0/16/...) hosts all members' bitmaps/tables; member `free 8192` | nothing to exclude |
+
+The descriptor's count is already net of the group's **own local** metadata
+(`8192 - 514` above), which is why the common case moves no count when the
+bitmap is laid down; the cases where the range holds other metadata (a flex
+leader's overflow, a backup group's superblock and descriptor reserve) are what
+the fix counts as a delta.
+
+`init_block_group(g)` does the laying down: it takes the group's block range
+`[first_data_block + g*blocks_per_group, +count)` where the last group's `count`
+is what is left of `s_blocks_count`; marks the group's own `bg_block_bitmap`,
+`bg_inode_bitmap` and `bg_inode_table..+itable`; walks the `flex_bg` members
+whose descriptors place metadata inside the range; adds the superblock block,
+`ceil(groups*desc_size/block_size)` descriptor blocks and
+`s_reserved_gdt_blocks` when the group carries a backup (group 0, 1, or a power
+of 3/5/7 with `sparse_super`, every group without it); sets every bit past the
+group's last block as padding; writes the bitmap; clears `BG_BLOCK_UNINIT` in
+the descriptor (`bg_flags`@18) and re-stamps the descriptor's checksums; and
+moves the free counts only by `used - own`, i.e. by what the descriptor had not
+already excluded. `alloc_block` calls it before scanning a group whose flag is
+set. `bigalloc` groups are left alone and named below: a bitmap bit there is a
+**cluster**, and the block-based marking above would write a bitmap whose bits
+mean something else - the honest answer is to skip the group (and report
+`NoSpace` if it was the last one).
+
+Pin (`MPOS_EXT4_BLOCK_UNINIT_IMG`, probe section R builds the image)
+`a_write_that_crosses_into_an_uninitialized_group_lays_its_bitmap_down`: finds
+the first virgin block group, writes `(free blocks before it + 1) * 1024` bytes
+so the last block comes from that group, then asserts the flag is clear, the
+block the file's last extent names is `first + group*blocks_per_group + 514`
+(the first data block, not the group's bitmap), the free count moved by one and
+not by 515, the bitmap's first 64 bytes are `0xff`, its last two of the 514 bits
+are set with the crossing bit next, and the fill reads back after a remount.
+The written image `e2fsck -fn` is **rc 0** (`24614/131072 blocks`).
+Counterfactual (`init_block_group` call negated): the pin fails `left: 2
+right: 0` at "the group that served the allocation is no longer virgin", and
+`e2fsck -fn` on that copy answers the same `********** 警告` block differences.
+
+Named: `bigalloc` volumes' virgin groups (the bitmap unit is a cluster);
+`flex_bg` leaders that are themselves virgin (the measured images initialize
+every leader, so the leader path is exercised only by the walk over members,
+not by a real leader); `BG_BLOCK_UNINIT` groups whose descriptor was written by
+another tool with a count this driver's rule does not reproduce.
+
+**Gate** `build/gate-xattr68b.log`: exit 0 (two lanes) - stage 1 **1565 tests, 0 failed** (106.33 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first run of this gate (`build/gate-xattr68.log`) was red on x86_64 only: `mpos-kunit 51 passed, 1 failed` - the documented `sched.alternating` single-core contention reading (`two tasks at the same priority did not take turns: [0, 0, 1, 0, 0, 1, 0, 1, 1, 1]`, `docs/notes/` §12.4a); the re-run was green on both arms.

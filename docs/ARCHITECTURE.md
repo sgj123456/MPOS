@@ -932,4 +932,9 @@ descriptor still says its inode bitmap/table are uninitialized lays the group
 down - bitmap zeroed with its padding set, table zeroed unless promised, the
 flag cleared and the descriptor re-checksummed - because `mke2fs` leaves most
 groups virgin and a name in one that still says so is what e2fsck refuses
-(`docs/notes/` §3.102, item 427).
+(`docs/notes/` §3.102, item 427). The same is true of the **block** bitmap
+(`bg_flags` bit 1): a virgin group's bitmap reads as zero, so the first block
+taken from it was the group's own bitmap block until `alloc_block` learned to
+lay the group down first - its own bitmaps and inode table, a flex's members,
+and the superblock/descriptor reserve a backup group carries, with every bit
+past the volume's last block set as padding (`docs/notes/` §3.103, item 428).
