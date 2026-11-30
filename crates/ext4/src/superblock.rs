@@ -78,6 +78,11 @@ pub const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
 /// total is blocks. This driver reads such a volume, but its allocator is
 /// block-based, so the mount is read-only (§3.72).
 pub const ROCOMPAT_BIGALLOC: u32 = 1 << 9;
+/// The superblock and group descriptors are backed up only in groups 0, 1 and
+/// the powers of 3, 5 and 7 - not in every group - so laying down a group's
+/// bitmap has to know which groups carry a copy of the metadata the volume's
+/// own accounting leaves out of its free count.
+pub const ROCOMPAT_SPARSE_SUPER: u32 = 1 << 0;
 /// Everything this driver can at least read unchanged: directory indexes,
 /// files past 2 GiB, directories past 65000 links, inodes with extra space.
 pub const ROCOMPAT_SUPPORTED: u32 = (1 << 0)  // SPARSE_SUPER
@@ -267,6 +272,23 @@ pub struct Super {
     /// The inode that holds the orphan file (`s_orphan_file_inum`, byte 640);
     /// zero when the volume carries no orphan file.
     pub orphan_file_ino: u32,
+    /// Blocks a `resize_inode` volume reserves in pieces beside the primary
+    /// descriptor table so it can grow without moving anything
+    /// (`s_reserved_gdt_blocks`, byte 206). They are allocated when the
+    /// volume is made - a backup group lays one descriptor table plus this
+    /// many blocks of room - so laying a group's bitmap down has to count
+    /// them.
+    pub reserved_gdt_blocks: u16,
+    /// `log2` of the groups that share one allocation bitmap/tables family
+    /// (`s_log_groups_per_flex`, byte 372) on a `flex_bg` volume: the
+    /// metadata of a flex's members lives in the flex's first group, so a
+    /// member's own bitmap may contain no metadata at all. Zero on every
+    /// volume without the feature.
+    pub log_groups_per_flex: u8,
+    /// Whether the metadata backups are sparse (see `ROCOMPAT_SPARSE_SUPER`).
+    pub has_sparse_super: bool,
+    /// Whether groups of a flex share one family of metadata blocks.
+    pub has_flex_bg: bool,
     /// The orphan file has entries a mount must release before the volume may
     /// be used (`orphan_present`, ro_compat bit 16). The mount frees every
     /// inode the entries name, clears them and clears this bit (§3.70).
@@ -456,6 +478,10 @@ impl Super {
             must_read_only,
             has_journal,
             orphan_file_ino,
+            reserved_gdt_blocks: le16(bytes, 206),
+            log_groups_per_flex: bytes[372],
+            has_sparse_super: ro_compat & ROCOMPAT_SPARSE_SUPER != 0,
+            has_flex_bg: incompat & INCOMPAT_FLEX_BG != 0,
             orphan_present,
             last_orphan,
             needs_recovery,

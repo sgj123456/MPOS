@@ -953,3 +953,38 @@ debugfs -R "stat f" "$DIR/big/big.img" 2>/dev/null | grep -E "Size:|Blockcount" 
 if e2fsck -fn "$DIR/big/big.img" >"$DIR/Q-big.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
 echo "  pin (the env test writes into this image; rebuild it per run):"
 echo "    MPOS_EXT4_BIG_IMG=$DIR/big/big.img    (1 KiB blocks; f is 5 GiB, one block of bytes)"
+
+# A lazy-initialized block bitmap: mke2fs records every block of the group free
+# and leaves the bitmap zero, so the first block the driver took from it was
+# the group's own bitmap block (item 428).  The image below has groups 0/1
+# initialized and 2+ virgin; a write larger than the free blocks before it
+# crosses into the first virgin group.  The pin rebuilds its copy per run.
+echo
+echo "== R: a block bitmap mke2fs left uninitialized =="
+mkdir -p "$DIR/bu"
+truncate -s 134217728 "$DIR/bu/block-uninit.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 \
+    -O ^has_journal,^flex_bg,^orphan_file,^dir_index "$DIR/bu/block-uninit.img"
+echo "  groups before the first virgin one (free, flags):"
+python3 - "$DIR/bu/block-uninit.img" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+sb = 1024
+bpg = struct.unpack_from('<I', d, sb + 32)[0]
+ipg = struct.unpack_from('<I', d, sb + 40)[0]
+isz = struct.unpack_from('<H', d, sb + 88)[0]
+dsc = struct.unpack_from('<H', d, sb + 254)[0] or 32
+print(f"    blocks/group {bpg}, inodes/group {ipg}, inode size {isz}")
+for g in range(6):
+    o = (sb + (4 if d[sb + 0] else 1) * 1024) * 0 + 2048 + g * dsc
+    bb, ib, it, fb, fi, used, fl = struct.unpack_from('<IIIHHHH', d, o)
+    print(f"    group {g}: free {fb}, block bitmap {bb}, flags 0x{fl:x}"
+          + (" (BLOCK_UNINIT)" if fl & 2 else ""))
+PY
+if e2fsck -fn "$DIR/bu/block-uninit.img" >"$DIR/R-bu.log" 2>&1; then
+    echo "  e2fsck -fn: rc=0"
+else
+    echo "  e2fsck -fn: rc=$?"
+fi
+echo "  pin (copy the image before a run; the pin writes the first virgin group):"
+echo "    MPOS_EXT4_BLOCK_UNINIT_IMG=$DIR/bu/block-uninit.img"

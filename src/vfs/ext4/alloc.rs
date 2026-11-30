@@ -211,9 +211,24 @@ impl Core {
         let ratio = self.sb.blocks_per_cluster() as u64;
         let per_group = self.sb.blocks_per_group as u64;
         for g in 0..self.groups {
-            let group = self.group(g);
+            let mut group = self.group(g);
             if group.free_blocks == 0 || !self.group_is_live(&group) {
                 continue;
+            }
+            if group.flags & GROUP_BLOCK_UNINIT != 0 {
+                // §3.104 named gap: a `bigalloc` bitmap's unit is a cluster,
+                // and this initialisation marks blocks - the honest answer is
+                // to leave such a group alone (and, if it is the last one,
+                // report no space) rather than write a bitmap whose bits mean
+                // something else.
+                if self.sb.has_bigalloc {
+                    continue;
+                }
+                self.init_block_group(g);
+                group = self.group(g);
+                if group.free_blocks == 0 {
+                    continue;
+                }
             }
             let first = self.sb.first_data_block as u64 + g as u64 * per_group;
             let mut found = None;
@@ -282,6 +297,146 @@ impl Core {
             }
             true
         });
+    }
+
+    /// Lay down a group's block bitmap the first time a block is taken from it.
+    ///
+    /// `mke2fs` leaves most groups' block bitmaps *uninitialized*
+    /// (`bg_flags & GROUP_BLOCK_UNINIT`) and records every one of the group's
+    /// blocks as free; the bits on disk are zero, so an allocator that scans
+    /// the bitmap finds its first clear bit and hands out the group's own
+    /// metadata - the bitmap's own block, the inode bitmap, the head of the
+    /// inode table - as if it were data. Nothing notices until e2fsck walks
+    /// the group, so the lazy answer is the honest one: the layout is
+    /// *measured* (`docs/notes/` §3.104), and laying it down before the first
+    /// block is taken costs one bitmap write.
+    ///
+    /// What a group owns, all of it measured on real images:
+    ///
+    /// * its own block bitmap, inode bitmap and
+    ///   `ceil(inodes_per_group * inode_size / block_size)` inode-table
+    ///   blocks - 514 bits on the 1 KiB image;
+    /// * nothing at all when `flex_bg` keeps them in the flex's first group
+    ///   (a member's bitmap measured `free 8192`);
+    /// * when it carries a superblock/descriptor backup (group 0, 1, or a
+    ///   power of 3, 5 or 7 with `sparse_super`, otherwise every group): the
+    ///   superblock's block, the primary table's `ceil(groups * desc_size /
+    ///   block_size)` blocks and `s_reserved_gdt_blocks` beyond them - 772
+    ///   bits, and its descriptor counted those 258 blocks as free.
+    ///
+    /// The descriptor's count is already net of a virgin group's *own local*
+    /// metadata (`8192 - 514 = 7678` measured), so the common case moves no
+    /// count; the delta carries the cases where the range holds metadata the
+    /// count did not exclude.
+    fn init_block_group(&self, g: u32) {
+        let bs = self.block_size() as u64;
+        let per = self.sb.blocks_per_group as u64;
+        let first = self.sb.first_data_block as u64;
+        let start = first + g as u64 * per;
+        let count = per.min(self.sb.blocks_count.saturating_sub(start)) as usize;
+        let itable = (self.sb.inodes_per_group as u64 * self.sb.inode_size as u64).div_ceil(bs);
+        let desc_blocks = (self.groups as u64 * self.sb.desc_size as u64).div_ceil(bs);
+        // The end of the group's own range: `first + g*per .. + count`.
+        let end = start + count as u64;
+        let in_range = |block: u64| block >= start && block < end;
+        let mut used = alloc::vec::Vec::new();
+        used.resize(count, false);
+        let mut mark = |block: u64| {
+            if in_range(block) {
+                used[(block - start) as usize] = true;
+            }
+        };
+        let group = self.group(g);
+        let mut own = 0i64;
+        for b in [group.block_bitmap, group.inode_bitmap] {
+            if in_range(b) {
+                own += 1;
+            }
+            mark(b);
+        }
+        for b in 0..itable {
+            let block = group.inode_table + b;
+            if in_range(block) {
+                own += 1;
+            }
+            mark(block);
+        }
+        // A flex's first group hosts every member's metadata; a member's own
+        // bitmap may therefore contain some of it (when the leader's range
+        // overflowed) or none of it. Walking the members whose descriptors
+        // place blocks inside this range marks exactly what the range holds.
+        let flex = if self.sb.has_flex_bg {
+            1u32 << self.sb.log_groups_per_flex
+        } else {
+            1
+        };
+        let flex_start = g - g % flex;
+        for d in flex_start..(flex_start + flex).min(self.groups) {
+            let dg = self.group(d);
+            mark(dg.block_bitmap);
+            mark(dg.inode_bitmap);
+            for b in 0..itable {
+                mark(dg.inode_table + b);
+            }
+        }
+        // The backup rule the format records: 0 and 1 always, then powers of
+        // 3, 5 and 7 when `sparse_super` says the backups are sparse. Without
+        // that bit every group carries a copy.
+        let is_power = |mut n: u32, p: u32| {
+            if n < p {
+                return false;
+            }
+            while n.is_multiple_of(p) {
+                n /= p;
+            }
+            n == 1
+        };
+        let backup = !self.sb.has_sparse_super
+            || g <= 1
+            || is_power(g, 3)
+            || is_power(g, 5)
+            || is_power(g, 7);
+        if backup {
+            // The superblock sits at the group's first block on every block
+            // size: on a 1 KiB volume `first_data_block` is 1, so group 1's
+            // superblock is block 1 + 8192 = its own start.
+            mark(start);
+            for b in 0..(desc_blocks + self.sb.reserved_gdt_blocks as u64) {
+                mark(start + 1 + b);
+            }
+        }
+        let used_count = used.iter().filter(|b| **b).count() as i64;
+        let delta = used_count - own;
+        // The valid bits of this bitmap are the volume's blocks-per-group; the
+        // tail past the last block of a short final group is padding e2fsck
+        // wants set (`Inode 位图末尾的填充值未设置` was the twin warning for
+        // the inode bitmap in §3.102).
+        self.update_block(group.block_bitmap, |page| {
+            page.fill(0);
+            for (i, on) in used.iter().enumerate() {
+                if *on {
+                    page[i / 8] |= 1 << (i % 8);
+                }
+            }
+            for bit in count..per as usize {
+                page[bit / 8] |= 1 << (bit % 8);
+            }
+            true
+        });
+        let desc_size = self.sb.desc_size as usize;
+        let at = g as usize * desc_size;
+        let desc_block = self.sb.sb_block + 1 + (at / self.block_size()) as u64;
+        let desc_off = at % self.block_size();
+        self.update_block(desc_block, |page| {
+            let flags = le16(page, desc_off + 18) & !GROUP_BLOCK_UNINIT;
+            set16(page, desc_off + 18, flags);
+            true
+        });
+        if delta != 0 {
+            self.bump_free_units(g, -(delta as i32), 0, -(delta as i32), 0);
+        } else {
+            self.refresh_group_csums(g);
+        }
     }
 
     /// Lay down a group's inode table and bitmap the first time an inode is
