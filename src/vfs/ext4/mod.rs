@@ -8408,6 +8408,56 @@ mod tests {
         fs.flush_all();
     }
 
+    /// §3.94: a volume without the `extents` feature is a **block map** - the
+    /// inode's fifteen words are direct, single-, double- and triple-indirect
+    /// pointers - and this driver's read and write paths both take it
+    /// (`bmap_lookup`/`bmap_ensure` choose by the inode's extent bit).
+    /// Measured with e2fsprogs (probe section N): a 1 200 000-byte file on a
+    /// 1 KiB-block block-mapped image is `(0-11):direct, (IND), (12-267),
+    /// (DIND), (IND), (268-523), …`, and `e2fsck -fn` is clean; the pin reads
+    /// every byte back and appends through the double-indirect path.
+    #[test]
+    fn a_block_mapped_volume_reads_and_writes_through_indirect_blocks() {
+        let Ok(path) = std::env::var("MPOS_EXT4_BMAP_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the block-mapped image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(fs.core.block_size(), 1024, "the image's block size");
+        let big = fs.root().lookup("big").expect("the probe's file");
+        assert_eq!(big.metadata().size, 1_200_000, "the file the probe wrote");
+        let want: Vec<u8> = (0..1_200_000usize)
+            .map(|i| ((i * 7 + 3) & 0xff) as u8)
+            .collect();
+        assert_eq!(
+            read_all(&*big, 1_200_000),
+            want,
+            "every byte, through direct, single- and double-indirect blocks"
+        );
+        drop(big);
+        // A write at 300000 lies in the double-indirect region; appending past
+        // the end exercises the allocator's double-indirect path too.
+        let mut f = fs.root().lookup("big").expect("the file");
+        assert_eq!(f.write_at(300_000, &vec![0x77; 4096]), Ok(4096));
+        assert_eq!(f.write_at(1_200_000, &vec![0x66; 4096]), Ok(4096));
+        drop(f);
+        let mut want2 = want.clone();
+        want2[300_000..304_096].fill(0x77);
+        want2.extend(vec![0x66; 4096]);
+        assert_eq!(
+            read_all(&*fs.root().lookup("big").expect("the file"), 1_204_096),
+            want2,
+            "the written range and the appended block"
+        );
+        fs.flush_all();
+    }
+
     /// §3.92: an htree root records its entry limit at the same word the
     /// driver compares against, so being one low refused every real index and
     /// made every insert fall back to the linear walk. Measured on the
