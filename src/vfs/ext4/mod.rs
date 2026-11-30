@@ -8295,6 +8295,119 @@ mod tests {
         );
     }
 
+    /// §3.93: the cluster unit is derived from both size words, so a 2 KiB
+    /// -block volume's 16 KiB cluster (ratio 8) and a 4 KiB-block volume's
+    /// 1 MiB cluster (ratio 256) take the same write path as the 1 KiB/16 KiB
+    /// pair item 414 measured. Measured with e2fsprogs (probe section M):
+    /// `mke2fs -b 2048 -C 16384` leaves `Blockcount: 32` (one 16 KiB unit) and
+    /// `-b 4096 -C 1048576` leaves `Blockcount: 2048` (one 1 MiB unit), both
+    /// `e2fsck -fn` clean.
+    #[test]
+    fn a_two_kilobyte_bigalloc_volume_writes_in_clusters() {
+        let Ok(path) = std::env::var("MPOS_EXT4_B2K_BIGALLOC_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the 2 KiB bigalloc image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(fs.core.block_size(), 2048, "the image's block size");
+        assert_eq!(fs.core.sb.blocks_per_cluster(), 8, "16 KiB over 2 KiB");
+        assert!(fs.core.writable().is_ok(), "a bigalloc volume takes writes");
+        let before = fs.statfs().expect("statfs").bfree;
+        assert_eq!(
+            read_all(&*fs.root().lookup("g").expect("g"), 22),
+            b"two-kilo cluster body\n".to_vec(),
+            "the probe's file"
+        );
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        let want = vec![0x5a; 40_000];
+        assert_eq!(grow.write_at(0, &want), Ok(40_000));
+        drop(grow);
+        let d = fs.core.read_inode(ino);
+        assert_eq!(d.blocks, 96, "three 16 KiB clusters, in 512-byte sectors");
+        assert_eq!(
+            fs.core.extent_lookup(&d, 0).expect("the extent") % 8,
+            0,
+            "an extent's start block is cluster-aligned"
+        );
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            before - 24,
+            "three clusters of eight blocks"
+        );
+        assert_eq!(
+            read_all(&*fs.root().lookup("grow").expect("grow"), 40_000),
+            want
+        );
+        fs.root().unlink("grow").expect("unlink");
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            before,
+            "all three clusters returned"
+        );
+        fs.flush_all();
+    }
+
+    /// §3.93: a 256-block cluster is still one allocation unit - a write that
+    /// fits it takes exactly one, so `i_blocks` is a multiple of 2048 sectors.
+    #[test]
+    fn a_large_cluster_bigalloc_volume_writes_in_clusters() {
+        let Ok(path) = std::env::var("MPOS_EXT4_B4K_1M_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the 1 MiB-cluster image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(fs.core.block_size(), 4096, "the image's block size");
+        assert_eq!(fs.core.sb.blocks_per_cluster(), 256, "1 MiB over 4 KiB");
+        assert!(fs.core.writable().is_ok(), "a bigalloc volume takes writes");
+        let before = fs.statfs().expect("statfs").bfree;
+        assert_eq!(
+            read_all(&*fs.root().lookup("g").expect("g"), 22),
+            b"two-kilo cluster body\n".to_vec(),
+            "the probe's file"
+        );
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        let want = vec![0x6b; 100_000];
+        assert_eq!(grow.write_at(0, &want), Ok(100_000));
+        drop(grow);
+        let d = fs.core.read_inode(ino);
+        assert_eq!(d.blocks, 2048, "one 1 MiB cluster, in 512-byte sectors");
+        assert_eq!(
+            fs.core.extent_lookup(&d, 0).expect("the extent") % 256,
+            0,
+            "an extent's start block is cluster-aligned"
+        );
+        assert_eq!(
+            fs.statfs().expect("statfs").bfree,
+            before - 256,
+            "one cluster of 256 blocks"
+        );
+        assert_eq!(
+            read_all(&*fs.root().lookup("grow").expect("grow"), 100_000),
+            want
+        );
+        fs.flush_all();
+    }
+
     /// §3.92: an htree root records its entry limit at the same word the
     /// driver compares against, so being one low refused every real index and
     /// made every insert fall back to the linear walk. Measured on the
