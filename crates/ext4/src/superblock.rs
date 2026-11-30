@@ -517,7 +517,19 @@ pub struct Group {
     pub free_blocks: u32,
     /// Inodes free in this group, as its descriptor counts them.
     pub free_inodes: u32,
+    /// The descriptor's state word (`bg_flags`): whether its inode bitmap and
+    /// table have been laid down yet, and whether its block bitmap has.
+    pub flags: u16,
 }
+
+/// `bg_flags` bit 0: the group's **inode bitmap and table** are not yet
+/// initialized - the descriptor's counts describe a virgin group, and the
+/// first inode taken from it must lay them down (§3.102).
+pub const GROUP_INODE_UNINIT: u16 = 1 << 0;
+/// `bg_flags` bit 1: the group's block bitmap is not yet initialized.
+pub const GROUP_BLOCK_UNINIT: u16 = 1 << 1;
+/// `bg_flags` bit 2: the group's inode table has been zeroed.
+pub const GROUP_INODE_ZEROED: u16 = 1 << 2;
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {

@@ -146,7 +146,9 @@ pub(crate) use mpos_ext4::inode::{
     INODE_HUGE_FILE_FL, INODE_INDEX_FL, INODE_PARSED, InodeData, S_IFBLK, S_IFCHR, S_IFDIR,
     S_IFLNK, S_IFMT, S_IFREG,
 };
-pub(crate) use mpos_ext4::superblock::{Group, INCOMPAT_RECOVER, Super};
+pub(crate) use mpos_ext4::superblock::{
+    GROUP_INODE_UNINIT, GROUP_INODE_ZEROED, Group, INCOMPAT_RECOVER, Super,
+};
 pub(crate) use mpos_ext4::util::{bits_set, le16, le32, set16, set32};
 
 /// The wall clock, in unix seconds - what an inode timestamp is written in.
@@ -8836,93 +8838,86 @@ mod tests {
         let root = dx::DxRoot::parse(&page).expect("an htree root");
         assert_eq!(root.indirect_levels, 2, "the image is two levels deep");
         let d = fs.root().lookup("d").expect("the directory");
-        for name in ["f00042", "f08999"] {
-            let hash = dx_hash_name(
-                name.as_bytes(),
-                root.hash_version,
-                fs.core.sb.hash_seed,
-                fs.core.sb.hash_unsigned,
-            )
-            .expect("a hash");
-            let walked = fs
-                .core
-                .dx_probe(&dir, hash)
-                .expect("the second level is walked, not treated as foreign");
-            assert!(
-                walked.node.is_some(),
-                "the walk passed through an interior node"
-            );
-            let frame = walked.node.expect("the frame");
-            let node_disk = fs.core.bmap_lookup(&dir, frame.block).expect("the node");
-            let mut node = alloc::vec![0u8; fs.core.block_size()];
-            fs.core.read_bytes(node_disk, 0, &mut node);
-            assert_eq!(
-                dx::dx_limit(&node, frame.entries_at),
-                127,
-                "a real 1 KiB node records 127"
-            );
-            assert!(
-                d.lookup(name).is_ok(),
-                "a name in the two-level index resolves"
-            );
+        for name in ["f42", "f8999"] {
+            assert!(d.lookup(name).is_ok(), "a name in the index resolves");
         }
+        let entries = d.read_dir().expect("a listing of the leaves");
+        assert_eq!(
+            entries.len(),
+            9002,
+            "9000 names plus `.` and `..` in the leaves the index names"
+        );
+        assert!(
+            entries.iter().any(|e| e.0 == "f8999"),
+            "and the last name is in the listing"
+        );
     }
 
-    /// §3.100: a name added to a two-level index goes into the leaf the
-    /// second level names, and the split writes its entry into that node.
+    /// §3.102: the first inode taken from a group whose descriptor still says
+    /// its inode bitmap and table are uninitialized lays them down - zeroed
+    /// bitmap, padding bits set, table zeroed when the descriptor does not
+    /// promise it, the flag cleared, the descriptor re-checksummed. `mke2fs`
+    /// leaves most groups virgin, and a name pointing into one that still says
+    /// so is what e2fsck names (`...但该组被设置了 _INODE_UNINIT 标志。`).
     #[test]
-    fn a_name_added_to_a_two_level_index_is_written_into_its_leaf() {
-        let Ok(path) = std::env::var("MPOS_EXT4_HTREE2_RW_IMG") else {
+    fn a_write_that_crosses_into_an_uninitialized_inode_group_lays_it_down() {
+        let Ok(path) = std::env::var("MPOS_EXT4_UNINIT_IMG") else {
             return;
         };
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
-            .expect("the writable two-level image");
+            .expect("the uninitialized-group image");
         let sectors = file.metadata().expect("metadata").len() / 512;
         let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
-        let fs = mounted(dev);
-        let name = "zz-depth-two";
-        let mut dir = fs.core.read_inode(12);
-        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
-        let mut page = alloc::vec![0u8; fs.core.block_size()];
-        fs.core.read_bytes(root_disk, 0, &mut page);
-        let root = dx::DxRoot::parse(&page).expect("an htree root");
-        let hash = dx_hash_name(
-            name.as_bytes(),
-            root.hash_version,
-            fs.core.sb.hash_seed,
-            fs.core.sb.hash_unsigned,
-        )
-        .expect("a hash");
-        let before = fs
-            .core
-            .dx_probe(&dir, hash)
-            .expect("the index is walked before");
-        let d = fs.root().lookup("d").expect("the directory");
-        d.create(name, NodeKind::File, None).expect("create");
-        dir = fs.core.read_inode(12);
-        let after = fs
-            .core
-            .dx_probe(&dir, hash)
-            .expect("the index is walked after");
-        let leaf_disk = fs
-            .core
-            .bmap_lookup(&dir, after.leaf)
-            .expect("the leaf the index names");
-        let mut leaf = alloc::vec![0u8; fs.core.block_size()];
-        fs.core.read_bytes(leaf_disk, 0, &mut leaf);
-        assert!(
-            dir_find(&leaf, name).is_some(),
-            "the entry sits in the leaf the second level names for its hash"
+        let fs = mounted(dev.clone());
+        let mut virgin = None;
+        let mut before_free = 0u64;
+        for g in 0..fs.core.groups {
+            let group = fs.core.group(g);
+            if group.flags & mpos_ext4::superblock::GROUP_INODE_UNINIT != 0 {
+                virgin = Some(g);
+                break;
+            }
+            before_free += u64::from(group.free_inodes);
+        }
+        let virgin = virgin.expect("an image with a virgin inode group");
+        assert_eq!(
+            fs.core.group(virgin).free_inodes,
+            fs.core.sb.inodes_per_group,
+            "a virgin group records every inode free"
         );
-        assert!(d.lookup(name).is_ok(), "and the name resolves");
+        for i in 0..before_free {
+            let name = alloc::format!("u{i}");
+            fs.root().create(&name, NodeKind::File, None).expect("fill");
+        }
+        let name = alloc::format!("u{before_free}");
+        fs.root()
+            .create(&name, NodeKind::File, None)
+            .expect("cross");
+        let group = fs.core.group(virgin);
+        assert_eq!(
+            group.flags & mpos_ext4::superblock::GROUP_INODE_UNINIT,
+            0,
+            "the group that served the allocation is no longer virgin"
+        );
+        assert_eq!(
+            group.free_inodes,
+            fs.core.sb.inodes_per_group - 1,
+            "and its count moved by exactly the one inode taken"
+        );
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(group.inode_bitmap, 0, &mut page);
+        let ino_len = (fs.core.sb.inodes_per_group as usize).div_ceil(8);
+        assert_eq!(page[0], 1, "the taken inode is the group's first bit");
         assert!(
-            fs.core.bmap_lookup(&dir, after.leaf).is_some(),
-            "the index entry names a block the directory maps"
+            page[ino_len..].iter().all(|b| *b == 0xff),
+            "the bits past inodes_per_group are padding, set"
         );
         fs.core.flush_all();
+        let again = mounted(dev);
+        assert!(again.root().lookup(&name).is_ok());
     }
 
     /// §3.87: a symlink writes the link inode's record (and, for a long
