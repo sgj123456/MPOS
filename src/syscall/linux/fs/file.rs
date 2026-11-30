@@ -2408,6 +2408,20 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         }};
     }
 
+    // Two names on different filesystem instances: Linux answers `EXDEV`,
+    // measured 7.3.4 - a regular file the copy *could* carry is still refused,
+    // because the refusal is about the pair of names, not about what a copy
+    // would lose. Only a pair whose identity both sides can name is refused;
+    // an unknown filesystem keeps the copy path (`different_filesystem`
+    // returns `None`), which is the same safe split as the entry door's.
+    if old_dir
+        .different_filesystem(&dir)
+        .or_else(|| dir.different_filesystem(&old_dir))
+        == Some(true)
+    {
+        return err::EXDEV;
+    }
+
     match old_inode.metadata().kind {
         // The old name is a link: the new name becomes the same link. Its
         // target text travels verbatim, relative targets and all.

@@ -1143,7 +1143,7 @@ impl Inode for RamFifo {
     names_live_in_dirs!();
 }
 
-struct RamDir {
+pub(crate) struct RamDir {
     /// Passed down to every node this directory creates, so the whole mount
     /// shares one room.
     fs: Arc<Usage>,
@@ -1659,6 +1659,19 @@ impl Inode for RamDir {
         })
     }
 
+    fn different_filesystem(&self, other: &Arc<dyn Inode>) -> Option<bool> {
+        if let Some(other) = other.as_any().downcast_ref::<RamDir>() {
+            return Some(!Arc::ptr_eq(&self.fs, &other.fs));
+        }
+        // A directory of another kind that is not a ramfs dir: if it is ext4
+        // the two are certainly different volumes, and anything else is
+        // unknown and keeps the copy path.
+        if other.as_any().is::<crate::vfs::ext4::Ext4Ino>() {
+            return Some(true);
+        }
+        None
+    }
+
     fn same_filesystem(&self, other: &Arc<dyn Inode>) -> bool {
         match other.as_any().downcast_ref::<RamDir>() {
             Some(other) => Arc::ptr_eq(&self.fs, &other.fs),
@@ -1981,6 +1994,27 @@ mod tests {
     /// answers it too - measured on the host, where `lsattr` on a tmpfs file
     /// prints its flags line rather than "not supported" - and the zero word a
     /// file nobody has flagged carries is that answer.
+    /// A rename may not cross a mount: two mounts are two filesystem
+    /// instances, and the answer is `Some(true)`; two directories of one
+    /// mount are `Some(false)`. (The syscall layer turns the first into
+    /// `EXDEV` - §3.98.)
+    #[test]
+    fn two_mounts_are_two_filesystems() {
+        let one = RamFs::new();
+        let other = RamFs::new();
+        let a = one.root().create("d", NodeKind::Dir, None).unwrap();
+        let b = one.root().create("e", NodeKind::Dir, None).unwrap();
+        let c = other.root().create("d", NodeKind::Dir, None).unwrap();
+        assert_eq!(a.different_filesystem(&c), Some(true), "two mounts differ");
+        assert_eq!(c.different_filesystem(&a), Some(true), "in both directions");
+        assert_eq!(
+            a.different_filesystem(&b),
+            Some(false),
+            "one mount, one filesystem"
+        );
+        assert_eq!(a.different_filesystem(&a), Some(false));
+    }
+
     #[test]
     fn the_attribute_flags_are_kept_and_read_back() {
         use crate::vfs::{FS_APPEND_FL, FS_IMMUTABLE_FL, FS_NODUMP_FL};

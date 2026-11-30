@@ -4333,6 +4333,16 @@ impl Inode for Ext4Ino {
         edited
     }
 
+    fn different_filesystem(&self, other: &Arc<dyn Inode>) -> Option<bool> {
+        if let Some(other) = other.as_any().downcast_ref::<Ext4Ino>() {
+            return Some(!Arc::ptr_eq(&self.fs, &other.fs));
+        }
+        if other.as_any().is::<crate::vfs::ramfs::RamDir>() {
+            return Some(true);
+        }
+        None
+    }
+
     fn same_filesystem(&self, other: &Arc<dyn Inode>) -> bool {
         match other.as_any().downcast_ref::<Ext4Ino>() {
             Some(other) => Arc::ptr_eq(&self.fs, &other.fs),
@@ -5211,6 +5221,30 @@ mod tests {
     /// mean what it says. The counterfactual is the constant-0 arm §3.37
     /// records: with the cache holding a create's blocks, a `sync` that answers
     /// without this call leaves them in memory, and a poweroff eats them.
+    /// An ext4 directory and a ramfs directory are never one filesystem: the
+    /// pair answers `Some(true)` both ways, which the syscall layer turns into
+    /// `EXDEV` (§3.98); an implementation that has not answered the question
+    /// still returns `None` and keeps the copy path.
+    #[test]
+    fn a_ramfs_directory_is_a_different_filesystem() {
+        let fs = mounted(Arc::new(format_ext4()));
+        let ext4_dir: Arc<dyn Inode> = fs.root();
+        let ram = crate::vfs::ramfs::RamFs::new();
+        let ram_dir = ram
+            .root()
+            .create("d", crate::vfs::NodeKind::Dir, None)
+            .unwrap();
+        assert_eq!(ext4_dir.different_filesystem(&ram_dir), Some(true));
+        assert_eq!(ram_dir.different_filesystem(&ext4_dir), Some(true));
+        let a = ext4_dir.create("a", NodeKind::Dir, None).unwrap();
+        let b = ext4_dir.create("b", NodeKind::Dir, None).unwrap();
+        assert_eq!(
+            a.different_filesystem(&b),
+            Some(false),
+            "one volume, one filesystem"
+        );
+    }
+
     /// §3.97: a same-filesystem rename moves the **entry**; the inode, its
     /// extended attributes and (through the syscall layer's hard-link no-op)
     /// its other names survive. The copy path this replaced gave the new name
