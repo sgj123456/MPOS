@@ -852,3 +852,30 @@ done
 echo "  pins (the two env tests write into these images; rebuild them per run):"
 echo "    MPOS_EXT4_B2K_BIGALLOC_IMG=$DIR/bigc/b2k.img    (ratio 8: 40000 bytes -> 3 clusters, 96 sectors)"
 echo "    MPOS_EXT4_B4K_1M_IMG=$DIR/bigc/b4k256.img      (ratio 256: 100000 bytes -> 1 cluster, 2048 sectors)"
+
+# --- === N: a block-mapped volume (item 419) ------------------------------
+# Without the `extents` feature every inode is a block map: the fifteen words
+# of i_block are direct, single-, double- and triple-indirect pointers, and a
+# 1 200 000-byte file on 1 KiB blocks spills through (IND) and (DIND).  This is
+# the shape the driver's `block_map_lookup`/`block_map_ensure` take; the pin
+# reads it and appends through the double-indirect path.  (A `bigalloc` volume
+# can never be block-mapped: mke2fs refuses `-O bigalloc,^extent`.)
+echo
+echo "== N: a block-mapped volume =="
+mkdir -p "$DIR/bmap"
+python3 - "$DIR/bmap/big.bin" <<'PY'
+import sys
+open(sys.argv[1], "wb").write(bytes((i * 7 + 3) & 0xff for i in range(1200000)))
+PY
+truncate -s 67108864 "$DIR/bmap/bm.img"
+mke2fs -q -F -t ext4 -b 1024 \
+    -O ^extent,^has_journal,^metadata_csum,^64bit,^flex_bg,^orphan_file,^ea_inode,^dir_index,^large_file \
+    "$DIR/bmap/bm.img"
+debugfs -w -R "write $DIR/bmap/big.bin big" "$DIR/bmap/bm.img" >/dev/null 2>&1
+echo "  features:"
+dumpe2fs -h "$DIR/bmap/bm.img" 2>/dev/null | grep -E 'Block size|Filesystem features' | sed 's/^/    /'
+echo "  the file's block map:"
+debugfs -R "stat big" "$DIR/bmap/bm.img" 2>/dev/null | sed -n '/^BLOCKS:/,/^TOTAL/p' | sed 's/^/    /'
+if e2fsck -fn "$DIR/bmap/bm.img" >"$DIR/N-bmap.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
+echo "  pin (the env test writes into this image; rebuild it per run):"
+echo "    MPOS_EXT4_BMAP_IMG=$DIR/bmap/bm.img    (1 KiB blocks; 1200000-byte file; direct + (IND) + (DIND))"

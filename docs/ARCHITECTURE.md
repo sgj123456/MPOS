@@ -899,3 +899,9 @@ same write path serves 2 KiB blocks with 16 KiB clusters (ratio 8) and 4 KiB
 blocks with 1 MiB clusters (ratio 256); a sequential write charges whole
 units because the bitmap bit and the intra-cluster reuse are unit-based
 (`docs/notes/` §3.93, item 418).
+
+A volume without the `extents` feature is a block map, and the same
+`bmap_lookup`/`bmap_ensure` pair takes it: `i_block`'s twelve direct words,
+then the single-, double- and triple-indirect blocks, every level walked and
+charged the same way; a `bigalloc` volume cannot be block-mapped at all
+(`mke2fs -O bigalloc,^extent` refuses) (`docs/notes/` §3.94, item 419).

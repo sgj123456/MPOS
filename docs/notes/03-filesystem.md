@@ -6730,7 +6730,53 @@ leak).
 (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both
 workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 
-**Named, not approximated.** The block-map path on a bigalloc volume (a file
-whose `extent` flag is clear), cluster sizes outside 8/16/256 blocks, journal
+**Named, not approximated.** Cluster sizes outside 8/16/256 blocks, journal
 wraparound on a large-cluster volume, deep htree growth, journal
-64-bit/checksummed, and the crypto family remain.
+64-bit/checksummed, and the crypto family remain. **A `bigalloc` volume cannot
+be block-mapped at all** - `mke2fs -O bigalloc,^extent` answers `无法在缺乏
+extent 特性的情况下支持 bigalloc 特性` - so "the block-map path on a bigalloc
+volume" was a named gap with no volume shape behind it; the block map is
+measured on a non-bigalloc image instead (§3.94).
+
+## §3.94 A block-mapped volume reads and writes through indirect blocks (item 419)
+
+A volume without the `extents` feature is a **block map**: the fifteen 32-bit
+words of `i_block` are twelve direct pointers, then one single-indirect, one
+double-indirect and one triple-indirect pointer, and every inode - a directory
+included - is addressed that way. This driver has carried both halves since
+§3.89's shape (`bmap_lookup`/`bmap_ensure` choose by the inode's extent bit,
+`block_map_lookup`/`block_map_ensure` walk the three levels), but no image had
+ever made it run: every fixture this suite built was extent-mapped.
+
+Measured with e2fsprogs, probe `probe-ext4-xattr.sh` section **N** (64 MiB, 1
+KiB blocks, `mke2fs -O ^extent,^has_journal,^metadata_csum,^64bit,^flex_bg,
+^orphan_file,^ea_inode,^dir_index,^large_file`): an inode on that volume prints
+`Flags: 0x0` (the extent bit clear), and a 1 200 000-byte deterministic file
+(`(i*7+3) & 0xff`) lands as
+
+```
+(0-11):787-798, (IND):799, (12-267):800-1055, (DIND):1056, (IND):1057,
+(268-523):1058-1313, (IND):1314, (524-779):1315-1570, (IND):1571,
+(780-1035):1572-1827, (IND):1828, (1036-1171):1829-1964   TOTAL: 1178
+```
+
+- twelve direct blocks, then the single-indirect block's 256, then the
+  double-indirect block fanning out into four more indirect blocks - with
+  `e2fsck -fn` rc 0.
+
+The pin, `a_block_mapped_volume_reads_and_writes_through_indirect_blocks`
+(`MPOS_EXT4_BMAP_IMG`), reads all 1 200 000 bytes back byte-exact (so the direct,
+single- and double-indirect paths are each exercised), writes 4096 bytes at
+offset 300 000 (inside the double-indirect region), appends 4096 bytes past the
+end (so the allocator's double-indirect path runs), rereads 1 204 096 bytes
+matching, and `e2fsck -fn` on the driver-written image is rc 0. Counterfactual:
+forcing `block_map_lookup`'s double-indirect branch to `None` makes the read
+fail at the first block past the single-indirect range (the assertion prints
+the vector, all zeros where the pattern should be).
+
+**Named, not approximated.** Writing through the **triple**-indirect level
+(needs a file past `12 + 256 + 65536` blocks, ~64 MiB at 1 KiB - no fixture
+yet), block-mapped files with `huge_file` size semantics, and the syscall-level
+rename remain.
+
+**Gate** `build/gate-xattr59.log`: exit 0 - stage 1 `1555 tests, 0 failed` (86.36 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
