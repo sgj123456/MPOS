@@ -1,8 +1,10 @@
 use super::*;
 
-/// An htree never grows deeper than one intermediate index level below the
-/// root - the shape every ext2/ext4 without the `largedir` feature makes.
-pub(crate) const HTREE_MAX_LEVELS: u8 = 1;
+/// How many intermediate index levels below the root this driver walks. One is
+/// the shape every ext2/ext4 without the `largedir` feature makes; two is what
+/// `largedir` (INCOMPAT_LARGEDIR) permits, and the walker below already
+/// descends any number of levels - this is the bound it trusts.
+pub(crate) const HTREE_MAX_LEVELS: u8 = 2;
 
 // ---- the directory index (dx) ----
 //
@@ -95,17 +97,18 @@ pub(crate) fn dx_set_count(page: &mut [u8], entries_at: usize, count: usize) {
 }
 
 /// How many entries a root can hold: the block less ".", ".." and the info
-/// structure and the eight-byte tail they all stop short of, one entry per
-/// eight bytes. On a 1 KiB block that is 123, which is what a real `mkfs`
-/// volume records and what a probe compares against.
+/// structure, one entry per eight bytes. On a 1 KiB block that is 124 - the
+/// number `debugfs htree_dump` prints on a real image, and the number a probe
+/// compares the on-disk limit against (item 417: subtracting a tail word here
+/// made every real index look foreign, so every insert fell back to linear).
 pub(crate) fn dx_root_limit(block_size: usize, info_length: usize) -> usize {
-    (block_size - dirent_len(1) - dirent_len(2) - info_length - 8) / 8
+    (block_size - dirent_len(1) - dirent_len(2) - info_length) / 8
 }
 
 /// How many entries an intermediate index block can hold: the block less the
 /// fake dirent that stands in for the header, less the tail at the end.
 pub(crate) fn dx_node_limit(block_size: usize) -> usize {
-    (block_size - DIRENT_HEADER - 8) / 8
+    (block_size - DIRENT_HEADER) / 8
 }
 
 /// Shift the index entries after slot `at` up by one and put
@@ -162,11 +165,16 @@ mod tests {
             DxRoot::parse(&root(3, 8, 0, 0)).is_none(),
             "an unknown hash version is not walked"
         );
-        // One intermediate level is all an ext2/ext4 without `largedir` has.
+        // One intermediate level is what an ext2/ext4 without `largedir` has,
+        // two is what `largedir` permits, and the walker descends the bound.
         assert!(DxRoot::parse(&root(1, 8, 1, 0)).is_some());
         assert!(
-            DxRoot::parse(&root(1, 8, 2, 0)).is_none(),
-            "a tree deeper than the format this driver makes"
+            DxRoot::parse(&root(1, 8, 2, 0)).is_some(),
+            "a largedir tree's second intermediate level is walked"
+        );
+        assert!(
+            DxRoot::parse(&root(1, 8, 3, 0)).is_none(),
+            "a tree deeper than the format permits"
         );
         // The info length is 8 in every tree anyone has made, and the flag
         // word's low bit is the "this index is broken" marker.
@@ -219,12 +227,15 @@ mod tests {
     /// `mkfs` records.
     #[test]
     fn a_root_holds_what_the_block_leaves_it() {
-        assert_eq!(dx_root_limit(1024, 8), 123);
-        assert_eq!(dx_root_limit(4096, 8), (4096 - 12 - 12 - 8 - 8) / 8);
+        // The limit `debugfs htree_dump` prints on a real 1 KiB image: 124
+        // entries in the root and 127 in an intermediate block. A probe
+        // compares against these, so being one low refuses every real index.
+        assert_eq!(dx_root_limit(1024, 8), 124);
+        assert_eq!(dx_root_limit(4096, 8), (4096 - 12 - 12 - 8) / 8);
         // An intermediate block has no `.`/`..` - just the fake dirent header
         // that stands in for them.
-        assert_eq!(dx_node_limit(4096), (4096 - DIRENT_HEADER - 8) / 8);
-        assert_eq!(dx_node_limit(1024), (1024 - DIRENT_HEADER - 8) / 8);
+        assert_eq!(dx_node_limit(1024), 127);
+        assert_eq!(dx_node_limit(4096), (4096 - DIRENT_HEADER) / 8);
     }
 
     /// Inserting puts the new pair in the slot *behind* the one it names and

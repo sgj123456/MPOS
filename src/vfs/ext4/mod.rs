@@ -7385,17 +7385,17 @@ mod tests {
             put32(&mut disk, iat + 28, 6);
             // Root info: one intermediate level below the root.
             disk[base + 30] = 1;
-            // Node: fake dirent over the whole block; limit 126; count 126 -
-            // the slot count a real volume records, with the eight-byte
-            // tail reserved out of the entry array.
+            // Node: fake dirent over the whole block; limit 127 and count
+            // 127 - the slot count `debugfs htree_dump` prints on a real
+            // 1 KiB image (§3.92, item 417).
             let node = node_block * 1024;
             put16(&mut disk, node + 4, 1024);
-            put16(&mut disk, node + 8, 126); // limit
-            put16(&mut disk, node + 10, 126); // count
+            put16(&mut disk, node + 8, 127); // limit
+            put16(&mut disk, node + 10, 127); // count
             // Index entries hold LOGICAL block numbers: the leaf is
             // block[2], logical 2.
             put32(&mut disk, node + 12, 2); // alias block: the leaf
-            for j in 1..126usize {
+            for j in 1..127usize {
                 put32(&mut disk, node + 8 + j * 8, 0x10); // hash
                 put32(&mut disk, node + 8 + j * 8 + 4, 2);
             }
@@ -8293,6 +8293,101 @@ mod tests {
             0,
             "start is checkpointed"
         );
+    }
+
+    /// §3.92: an htree root records its entry limit at the same word the
+    /// driver compares against, so being one low refused every real index and
+    /// made every insert fall back to the linear walk. Measured on the
+    /// 9 000-name image `debugfs htree_dump` reports (`Indirect levels: 1`,
+    /// root limit 124, node limit 127): the probe walks the tree.
+    #[test]
+    fn an_indexed_directory_is_probed_against_the_limit_the_format_records() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("the indexed image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        // Inode 12 is the directory the probe made; its logical block 0 is
+        // the index root the walker reads first.
+        let dir = fs.core.read_inode(12);
+        let walked = fs
+            .core
+            .dx_probe(&dir, 0xffff_ffff)
+            .expect("the index is walked, not treated as foreign");
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        assert_eq!(
+            dx::dx_limit(&page, root.entries_at),
+            124,
+            "the limit a real 1 KiB root records"
+        );
+        assert_eq!(walked.root.block, 0, "the walk starts at the root");
+        assert!(
+            fs.core.bmap_lookup(&dir, walked.leaf).is_some(),
+            "the leaf the walk names is a block the directory maps"
+        );
+        let d = fs.root().lookup("d").expect("the directory");
+        assert!(d.lookup("f00042").is_ok(), "a name in the index resolves");
+    }
+
+    /// §3.92: a name added to a real indexed directory is written into the
+    /// leaf the index names for its hash, not appended past the end of the
+    /// linear walk. Before the limit word matched, every insert took the
+    /// fallback and the index went stale - the new name was readable but the
+    /// index could not find it.
+    #[test]
+    fn a_name_added_to_an_indexed_directory_is_written_into_the_leaf_the_index_names() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_RW_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the writable indexed image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let name = "zzz-indexed-name";
+        let mut dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        let hash = dx_hash_name(
+            name.as_bytes(),
+            root.hash_version,
+            fs.core.sb.hash_seed,
+            fs.core.sb.hash_unsigned,
+        )
+        .expect("a hash");
+        let before = fs.core.dx_probe(&dir, hash).expect("the index is walked");
+        let d = fs.root().lookup("d").expect("the directory");
+        d.create(name, NodeKind::File, None).expect("create");
+        dir = fs.core.read_inode(12);
+        let after = fs.core.dx_probe(&dir, hash).expect("the index is walked");
+        assert_eq!(
+            after.leaf, before.leaf,
+            "the hash still names the same leaf"
+        );
+        let leaf_disk = fs
+            .core
+            .bmap_lookup(&dir, after.leaf)
+            .expect("the leaf block");
+        let mut leaf = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(leaf_disk, 0, &mut leaf);
+        assert!(
+            dir_find(&leaf, name).is_some(),
+            "the entry sits in the leaf the index names for its hash"
+        );
+        assert!(d.lookup(name).is_ok(), "and the name resolves");
     }
 
     /// §3.87: a symlink writes the link inode's record (and, for a long
