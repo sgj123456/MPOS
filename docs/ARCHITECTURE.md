@@ -904,4 +904,6 @@ A volume without the `extents` feature is a block map, and the same
 `bmap_lookup`/`bmap_ensure` pair takes it: `i_block`'s twelve direct words,
 then the single-, double- and triple-indirect blocks, every level walked and
 charged the same way; a `bigalloc` volume cannot be block-mapped at all
-(`mke2fs -O bigalloc,^extent` refuses) (`docs/notes/` §3.94, item 419).
+(`mke2fs -O bigalloc,^extent` refuses) (`docs/notes/` §3.94, item 419). The
+triple level is the format's last: its first block is logical 65 804, and both
+halves descend and allocate through it (`docs/notes/` §3.95, item 420).
