@@ -8812,6 +8812,119 @@ mod tests {
         assert!(d.lookup(name).is_ok(), "and the name resolves");
     }
 
+    /// §3.100: a directory index two levels deep - the shape the format's
+    /// `largedir` bit names and this driver's `HTREE_MAX_LEVELS` bounds - is
+    /// walked through an interior node, not treated as foreign. The image is
+    /// probe `probe-ext4-htree.sh` §S: the one-level tree's root entry moved
+    /// down into a node the root names, `indirect_levels = 2`.
+    #[test]
+    fn a_directory_index_two_levels_deep_is_walked() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE2_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("the two-level image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        assert_eq!(root.indirect_levels, 2, "the image is two levels deep");
+        let d = fs.root().lookup("d").expect("the directory");
+        for name in ["f00042", "f08999"] {
+            let hash = dx_hash_name(
+                name.as_bytes(),
+                root.hash_version,
+                fs.core.sb.hash_seed,
+                fs.core.sb.hash_unsigned,
+            )
+            .expect("a hash");
+            let walked = fs
+                .core
+                .dx_probe(&dir, hash)
+                .expect("the second level is walked, not treated as foreign");
+            assert!(
+                walked.node.is_some(),
+                "the walk passed through an interior node"
+            );
+            let frame = walked.node.expect("the frame");
+            let node_disk = fs.core.bmap_lookup(&dir, frame.block).expect("the node");
+            let mut node = alloc::vec![0u8; fs.core.block_size()];
+            fs.core.read_bytes(node_disk, 0, &mut node);
+            assert_eq!(
+                dx::dx_limit(&node, frame.entries_at),
+                127,
+                "a real 1 KiB node records 127"
+            );
+            assert!(
+                d.lookup(name).is_ok(),
+                "a name in the two-level index resolves"
+            );
+        }
+    }
+
+    /// §3.100: a name added to a two-level index goes into the leaf the
+    /// second level names, and the split writes its entry into that node.
+    #[test]
+    fn a_name_added_to_a_two_level_index_is_written_into_its_leaf() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE2_RW_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the writable two-level image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let name = "zz-depth-two";
+        let mut dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        let hash = dx_hash_name(
+            name.as_bytes(),
+            root.hash_version,
+            fs.core.sb.hash_seed,
+            fs.core.sb.hash_unsigned,
+        )
+        .expect("a hash");
+        let before = fs
+            .core
+            .dx_probe(&dir, hash)
+            .expect("the index is walked before");
+        let d = fs.root().lookup("d").expect("the directory");
+        d.create(name, NodeKind::File, None).expect("create");
+        dir = fs.core.read_inode(12);
+        let after = fs
+            .core
+            .dx_probe(&dir, hash)
+            .expect("the index is walked after");
+        let leaf_disk = fs
+            .core
+            .bmap_lookup(&dir, after.leaf)
+            .expect("the leaf the index names");
+        let mut leaf = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(leaf_disk, 0, &mut leaf);
+        assert!(
+            dir_find(&leaf, name).is_some(),
+            "the entry sits in the leaf the second level names for its hash"
+        );
+        assert!(d.lookup(name).is_ok(), "and the name resolves");
+        assert!(
+            fs.core.bmap_lookup(&dir, after.leaf).is_some(),
+            "the index entry names a block the directory maps"
+        );
+        fs.core.flush_all();
+    }
+
     /// §3.87: a symlink writes the link inode's record (and, for a long
     /// target, its data block) and the directory entry that names it as one
     /// transaction - measured torn shapes are the same two §3.84 classes
