@@ -5035,7 +5035,7 @@ mod tests {
             disk[base + 29] = 8; // info_length
             disk[base + 30] = 0; // indirect_levels
             disk[base + 31] = 0; // unused flags
-            put16(disk, base + 32, dx_root_limit(1024, 8) as u16); // limit
+            put16(disk, base + 32, dx_root_limit(1024, 8, 0) as u16); // limit
             put16(disk, base + 34, 1); // count: the alias only
             put32(disk, base + 36, 1); // entry[0].block = the leaf
 
@@ -8918,6 +8918,55 @@ mod tests {
         fs.core.flush_all();
         let again = mounted(dev);
         assert!(again.root().lookup(&name).is_ok());
+    }
+
+    /// §3.101: a name added to a `metadata_csum` indexed directory goes
+    /// through the index (the leaf the hash names), and the split writes the
+    /// leaf trailer the leaf fold describes while the index keeps its own.
+    #[test]
+    fn a_name_added_to_a_metadata_csum_index_lands_in_its_leaf() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_CSUM_RW_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the writable metadata_csum image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        let d = fs.root().lookup("d").expect("the directory");
+        let name = "zz-meta-csum";
+        d.create(name, NodeKind::File, None).expect("create");
+        assert!(d.lookup(name).is_ok(), "the new name resolves");
+        let entries = d.read_dir().expect("a listing after the create");
+        assert_eq!(
+            entries.len(),
+            9003,
+            "9000 names, `.`, `..`, and the new one"
+        );
+        // Fill the hash leaves until the tree has to split one, so the write
+        // path stamps both a leaf trailer and the index's own `dx_tail` on a
+        // metadata_csum volume (§3.101).
+        for i in 0..6000 {
+            let more = alloc::format!("zz-meta-{i:03}");
+            d.create(&more, NodeKind::File, None)
+                .expect("create a splitter");
+        }
+        let entries = d.read_dir().expect("a listing after the splits");
+        assert_eq!(
+            entries.len(),
+            15003,
+            "9000 names, `.`, `..`, the probe and 6000 splitters"
+        );
+        fs.core.flush_all();
+        let again = mounted(dev);
+        let d = again.root().lookup("d").expect("the directory again");
+        assert!(
+            d.lookup(name).is_ok(),
+            "the name survives a remount of the written image"
+        );
     }
 
     /// §3.87: a symlink writes the link inode's record (and, for a long

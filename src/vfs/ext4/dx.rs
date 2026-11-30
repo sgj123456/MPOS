@@ -101,14 +101,22 @@ pub(crate) fn dx_set_count(page: &mut [u8], entries_at: usize, count: usize) {
 /// number `debugfs htree_dump` prints on a real image, and the number a probe
 /// compares the on-disk limit against (item 417: subtracting a tail word here
 /// made every real index look foreign, so every insert fell back to linear).
-pub(crate) fn dx_root_limit(block_size: usize, info_length: usize) -> usize {
-    (block_size - dirent_len(1) - dirent_len(2) - info_length) / 8
+pub(crate) fn dx_root_limit(block_size: usize, info_length: usize, tail: usize) -> usize {
+    (block_size - dirent_len(1) - dirent_len(2) - info_length - tail) / 8
 }
 
 /// How many entries an intermediate index block can hold: the block less the
 /// fake dirent that stands in for the header, less the tail at the end.
-pub(crate) fn dx_node_limit(block_size: usize) -> usize {
-    (block_size - DIRENT_HEADER) / 8
+pub(crate) fn dx_node_limit(block_size: usize, tail: usize) -> usize {
+    (block_size - DIRENT_HEADER - tail) / 8
+}
+
+/// The bytes a `metadata_csum` directory keeps at the end of an index block:
+/// the eight-byte `dx_tail` (`dt_reserved`, `dt_checksum`). A leaf names its
+/// own twelve-byte trailer instead, which is why a real metadata_csum root
+/// records a limit of 123 and a node 126 (§3.101).
+pub(crate) fn csum_tail(has_metadata_csum: bool) -> usize {
+    if has_metadata_csum { 8 } else { 0 }
 }
 
 /// Shift the index entries after slot `at` up by one and put
@@ -230,12 +238,18 @@ mod tests {
         // The limit `debugfs htree_dump` prints on a real 1 KiB image: 124
         // entries in the root and 127 in an intermediate block. A probe
         // compares against these, so being one low refuses every real index.
-        assert_eq!(dx_root_limit(1024, 8), 124);
-        assert_eq!(dx_root_limit(4096, 8), (4096 - 12 - 12 - 8) / 8);
+        assert_eq!(dx_root_limit(1024, 8, 0), 124);
+        assert_eq!(dx_root_limit(4096, 8, 0), (4096 - 12 - 12 - 8) / 8);
         // An intermediate block has no `.`/`..` - just the fake dirent header
         // that stands in for them.
-        assert_eq!(dx_node_limit(1024), 127);
-        assert_eq!(dx_node_limit(4096), (4096 - DIRENT_HEADER) / 8);
+        assert_eq!(dx_node_limit(1024, 0), 127);
+        assert_eq!(dx_node_limit(4096, 0), (4096 - DIRENT_HEADER) / 8);
+        assert_eq!(
+            dx_root_limit(1024, 8, csum_tail(true)),
+            123,
+            "a metadata_csum root, as a real image records it"
+        );
+        assert_eq!(dx_node_limit(1024, csum_tail(true)), 126, "and its nodes");
     }
 
     /// Inserting puts the new pair in the slot *behind* the one it names and
@@ -280,7 +294,9 @@ impl Core {
         let root_disk = self.bmap_lookup(dir, 0).ok_or(())?;
         self.read_bytes(root_disk, 0, &mut page);
         let root = DxRoot::parse(&page).ok_or(())?;
-        if dx_limit(&page, root.entries_at) != dx_root_limit(block_size, 8) {
+        if dx_limit(&page, root.entries_at)
+            != dx_root_limit(block_size, 8, csum_tail(self.sb.has_metadata_csum))
+        {
             return Err(());
         }
 
@@ -326,7 +342,9 @@ impl Core {
                 entries_at: DIRENT_HEADER,
                 at: 0,
             };
-            if dx_limit(&page, frame.entries_at) != dx_node_limit(block_size) {
+            if dx_limit(&page, frame.entries_at)
+                != dx_node_limit(block_size, csum_tail(self.sb.has_metadata_csum))
+            {
                 return Err(());
             }
         };
@@ -335,6 +353,74 @@ impl Core {
             node: frames.get(1).copied(),
             leaf,
         })
+    }
+
+    /// Read the directory's index root, or `None` when its first block is not
+    /// a tree this driver walks.
+    fn dx_root(&self, dir: &InodeData) -> Option<DxRoot> {
+        if dir.size == 0 {
+            return None;
+        }
+        let mut page = vec![0u8; self.block_size()];
+        let disk = self.bmap_lookup(dir, 0)?;
+        self.read_bytes(disk, 0, &mut page);
+        DxRoot::parse(&page)
+    }
+
+    /// The one leaf a name's hash belongs to, for a lookup. `None` means the
+    /// index is not a tree this driver walks; the caller falls back to the
+    /// linear walk, which on a `metadata_csum` volume then answers `Unclean`
+    /// at the first index block - the honest refusal, not a stale read.
+    pub(crate) fn dx_leaf_for_name(&self, dir: &InodeData, name: &str) -> Option<u64> {
+        let root = self.dx_root(dir)?;
+        let hash = dx_hash_name(
+            name.as_bytes(),
+            root.hash_version,
+            self.sb.hash_seed,
+            self.sb.hash_unsigned,
+        )?;
+        self.dx_probe(dir, hash).ok().map(|path| path.leaf)
+    }
+
+    /// Every leaf block of an indexed directory, in index order (entry 0 then
+    /// entries 1..), so a listing never hands an index block to the leaf
+    /// checksum - an index block's `dx_tail` is a different fold (§3.101).
+    pub(crate) fn dx_leaf_blocks(&self, dir: &InodeData) -> Option<Vec<u64>> {
+        let root = self.dx_root(dir)?;
+        let mut leaves = Vec::new();
+        self.dx_collect_leaves(dir, 0, root.indirect_levels, root.entries_at, &mut leaves)?;
+        Some(leaves)
+    }
+
+    /// Depth-first: a frame at `level` names its children; at level zero the
+    /// children are leaves. The root is logical block 0.
+    fn dx_collect_leaves(
+        &self,
+        dir: &InodeData,
+        block: u64,
+        level: u8,
+        entries_at: usize,
+        out: &mut Vec<u64>,
+    ) -> Option<()> {
+        let mut page = vec![0u8; self.block_size()];
+        let disk = self.bmap_lookup(dir, block)?;
+        self.read_bytes(disk, 0, &mut page);
+        let count = dx_count(&page, entries_at);
+        if count == 0 || count > dx_limit(&page, entries_at) {
+            return None;
+        }
+        for at in 0..count {
+            let child = dx_entry_block(&page, entries_at, at) as u64;
+            if level == 0 {
+                out.push(child);
+            } else {
+                if child == 0 {
+                    return None;
+                }
+                self.dx_collect_leaves(dir, child, level - 1, DIRENT_HEADER, out)?;
+            }
+        }
+        Some(())
     }
 
     /// Append `name -> child` to an indexed directory.
@@ -625,7 +711,7 @@ impl Core {
         set16(
             &mut new_page,
             DIRENT_HEADER,
-            dx_node_limit(block_size) as u16,
+            dx_node_limit(block_size, csum_tail(self.sb.has_metadata_csum)) as u16,
         );
         dx_set_count(&mut new_page, DIRENT_HEADER, icount2);
         // The old node keeps the lower half.

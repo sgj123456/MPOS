@@ -7028,6 +7028,58 @@ through a split. A read-only `largedir` volume is all that is claimed.
 
 **Gate** `build/gate-xattr66.log`: exit 0 (two lanes) - stage 1 **1563 tests, 0 failed** (117.28 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
 
+### 3.101 An indexed directory on a `metadata_csum` volume (item 426)
+
+The index's limit words are a promise about the block's **tail**, and
+`metadata_csum` spends eight of those bytes on the index's own checksum. The
+driver had carried item 417's measured `124`/`127` (a `^metadata_csum` image)
+and a real checksummed index therefore looked foreign: `dx_probe` refused it,
+every lookup fell back to the linear walk, and the linear walk applies the
+*leaf* fold to every logical block - an index block answers `Unclean`
+(`dir_checksum_matches`, item 390). So on a `metadata_csum` volume an indexed
+directory's lookups were refused outright, and the insert path never walked the
+tree.
+
+The instrument is probe `probe-ext4-htree.sh`'s metadata_csum section: 128 MiB,
+1 KiB blocks, `-I 256`, `dir_index,^has_journal` (metadata_csum on by default),
+9000 names under `d`, `e2fsck -fyD` builds the index, `e2fsck -fn` rc 0.
+`dumpe2fs` answers checksum type crc32c; the dump prints root `count 2`,
+**`limit 123`**, node `limit 126`, and the block's last eight bytes are
+`dt_reserved` + `dt_checksum` (stored `0xc7b18c2a` here). The dx fold was
+brute-forced and **not** reproduced (`0x9b47b97a` for the kernel-shaped chain
+against `0xc7b18c2a` stored), so index blocks are read and never
+checksum-verified - a named gap, not an assumed rule.
+
+The fix is two-sided. `csum_tail(has_metadata_csum)` is 8 or 0;
+`dx_root_limit(block_size, info_length, tail)` and
+`dx_node_limit(block_size, tail)` subtract it (so 123 and 126 on this volume),
+`dx_probe` compares the on-disk words against the same bound and
+`dx_split_node` writes it. And indexed directories are **read through the
+index**: `dir_lookup` hashes the name (`dx_hash_name` with the root's
+hash_version and the superblock's seed/unsigned words), `dx_probe`s to the
+leaf's logical block, maps it with `bmap_lookup` and reads that one leaf
+through `dir_page`; `dir_entries_positioned` enumerates the root's own `.`/`..`
+first, then every leaf `dx_collect_leaves` names in index order, each with
+cookie `logical * block_size + at`. A probe that fails falls back to the
+linear walk, which on a checksummed volume answers the same honest `Unclean`.
+
+Measured pins (`MPOS_EXT4_HTREE_CSUM_IMG` / `_RW_IMG`):
+`a_name_added_to_a_metadata_csum_index_lands_in_its_leaf` creates
+`zz-meta-csum` (9003 entries), then 6000 splitters to force leaf splits,
+re-reads 15003 entries, flushes and remounts; after the test `e2fsck -fn` on
+the written copy is **rc 0** and `htree_dump` still prints `Indirect levels: 1`
+with the root's count grown. Counterfactuals, both measured:
+`csum_tail` forced to 0 -> `create: Unclean` (the old limits make the probe
+foreign, so the fallback meets the index block's leaf fold);
+the indexed `dir_lookup` branch disabled -> also `create: Unclean`.
+
+Named: the dx-tail fold is unmeasured, so an index block is never verified
+and a damaged index is only caught when a leaf it names disagrees; block-uninit
+groups remain (item 427 did the inode half); split at a two-level tree and the
+one-to-two growth are still `NoSpace`.
+
+**Gate** `build/gate-xattr67.log`: exit 0 (two lanes) - stage 1 **1564 tests, 0 failed** (119.67 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
 ### 3.102 The first inode from a virgin group lays the group down (item 427)
 
 `mke2fs` leaves most groups' inode tables and bitmaps **uninitialized**
