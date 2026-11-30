@@ -6982,3 +6982,48 @@ tested. A block map's lower ceiling stays `bmap_ensure`'s `FileTooBig`. The
 not the size.
 
 **Gate** `build/gate-xattr65.log`: `build/gate-xattr65.log`: exit 0 (two lanes) - stage 1 **1561 tests, 0 failed** (121.01 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
+
+## §3.100 A directory index two levels deep is walked (item 425)
+
+An indexed directory's root records `indirect_levels`; the format's `largedir`
+incompat bit (0x4000) is what lets that number reach 2, and the driver has
+carried `HTREE_MAX_LEVELS = 2` since item 417 (it fixed the limit words that
+had made every real tree look foreign). No *image* had ever been two levels
+deep, though: e2fsck builds one-level indexes itself, and a two-level one
+needs roughly 124 x 127 x ~50 entries, so the second level was only ever
+exercised against the bound, not against a tree e2fsck accepts.
+
+The instrument is probe `probe-ext4-htree.sh` section **S**: it takes the
+9 000-name one-level image, moves the root's (one) node entry down into a new
+interior node, leaves the root naming that node, adds one logical block to the
+directory's extent tree, sets `largedir`, and updates the block bitmap and
+counts (bit index `(block - s_first_data_block) % blocks_per_group`, the
+off-by-one that first drew `块位图的差异： +17934 -17935`). e2fsck then accepts
+the shape - `e2fsck -fn` **rc 0**, `htree_dump d` prints `Indirect levels: 2`,
+root count 1 naming logical 177, the node two children 175/176, `Size:
+182272`, `Blockcount: 360`.
+
+The pins (`MPOS_EXT4_HTREE2_IMG` / `MPOS_EXT4_HTREE2_RW_IMG`):
+
+- `a_directory_index_two_levels_deep_is_walked` walks both halves: hashes for
+  `f00042` and `f08999` pass through `DxPath.node` (an interior frame), the
+  frame's limit word reads **127**, the second level's children resolve, and
+  both names look up.
+- `a_name_added_to_a_two_level_index_is_written_into_its_leaf` creates
+  `zz-depth-two`, then re-probes: the leaf the index names holds the entry,
+  the name resolves, the leaf is a mapped block, and after `flush_all` the
+  image is referee-clean - `e2fsck -fn` rc 0, `htree_dump` still
+  `Indirect levels: 2`, and `debugfs ls -l /d` lists the new name (the first
+  run missed it because the test had not flushed the cache to the file).
+
+**Counterfactual**: with `HTREE_MAX_LEVELS` back at 1 both pins panic at the
+root parse (`an htree root`) - the bound is what turns a real two-level root
+into a walkable index; the image itself is e2fsck-clean either way.
+
+**Named, not approximated.** The third level is not in the format (`largedir`
+stops at two); a root whose single node is full leaves `dir_add_indexed` with
+no node to split into (`NoSpace`) - the growth from one level to two is still
+not implemented, and the insert measured here goes into an existing leaf, not
+through a split. A read-only `largedir` volume is all that is claimed.
+
+**Gate** `build/gate-xattr65.log`: `build/gate-xattr66.log`: exit 0 (two lanes) - stage 1 **1563 tests, 0 failed** (117.28 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..

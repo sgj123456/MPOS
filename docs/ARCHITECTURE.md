@@ -919,4 +919,7 @@ the answer the copy hid - through `Inode::different_filesystem`'s third value;
 (`docs/notes/` §3.98, item 423). A regular file's size is two on-disk words,
 and a write past `u32::MAX` bytes moves the high one: the write path's refusal
 is the format's ceiling - 32-bit logical *blocks* - not a size in bytes
-(`docs/notes/` §3.99, item 424).
+(`docs/notes/` §3.99, item 424). A directory index's two levels are walked,
+not treated as foreign: `largedir`'s `indirect_levels = 2` is the format's
+bound, and the walk passes through the interior node it names
+(`docs/notes/` §3.100, item 425).
