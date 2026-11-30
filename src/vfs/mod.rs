@@ -686,6 +686,25 @@ pub trait Inode: Send + Sync + core::any::Any {
         false
     }
 
+    /// Whether `other` is known to live on a **different** filesystem
+    /// instance - the question `rename(2)` answers `EXDEV` by.
+    ///
+    /// [`Self::same_filesystem`] cannot express it: a filesystem that has not
+    /// thought about identity answers no, and "no" there means "copy, that is
+    /// safe", so a pair of *known* different filesystems would silently take
+    /// the copy path where Linux refuses. This door separates the two: `Some`
+    /// is a measured identity (answers true only when both sides are known
+    /// instances of the same volume), `None` is unknown and keeps the copy.
+    ///
+    /// Measured on Linux 7.3.4: `rename(2)` between two mounts answers `EXDEV`
+    /// even when the node is a regular file the copy could carry, and
+    /// `renameat2(..., EXCHANGE)` answers `EXDEV` too - the refusal is about
+    /// the *pair* of names, not about what the copy would lose.
+    fn different_filesystem(&self, other: &Arc<dyn Inode>) -> Option<bool> {
+        let _ = other;
+        None
+    }
+
     /// Swap the two names this directory holds: `a` comes to name what `b`
     /// named and `b` what `a` did. `RENAME_EXCHANGE`'s whole content.
     ///

@@ -6883,12 +6883,55 @@ right: Ok(())`), and `t-rename`'s "a file with another hard link renames / and
 keeps its inode number / and both names still reach one body / and the other
 name still reads the body".
 
-**Named, not approximated.** A rename whose two names are on **different**
-filesystems still takes the copy path - the entry move cannot express it, and
-Linux's answer there is `EXDEV`; the copy is this kernel's old behaviour and no
-test yet distinguishes it. The directory case's cross-filesystem answer is
-already `EXDEV` from the `rename_dir_into` refusal. A rename that renames a
-file onto itself through two names of one inode is the short-circuit above; a
-directory's is the earlier pointer-equality answer.
+A rename whose two names are on **different** filesystems is §3.98's refusal
+(`EXDEV`); the copy path remains only for a pair whose identity neither side
+can name. A rename of a file onto itself through two names of one inode is the
+short-circuit above; a directory's is the earlier pointer-equality answer.
 
-**Gate** `build/gate-xattr63.log`: `build/gate-xattr63.log`: exit 0 (two lanes, `MPOS_TEST_LANES=2`) - stage 1 `1558 tests, 0 failed` (100.98 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
+**Gate** `build/gate-xattr63.log`: exit 0 (two lanes, `MPOS_TEST_LANES=2`) - stage 1 `1558 tests, 0 failed` (100.98 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
+
+
+## §3.98 A rename between two filesystems refuses with `EXDEV` (item 423)
+
+§3.97 gave the syscall layer a same-filesystem entry move, but its
+`same_filesystem` answer has only two values and one of them is the default:
+"no" means *either* "two different filesystems" *or* "this implementation has
+not thought about identity", and both kept the copy path. So a rename between
+two known mounts still copied - measured with the refusal removed, `t-rename`
+prints `FAIL: a rename between two filesystems answers EXDEV (Ok(()))` - while
+Linux answers `EXDEV`. The refusal is not about what the copy loses: on
+Linux 7.3.4 a rename of a *regular file* across two mounts is `EXDEV` too,
+although the copy could carry it.
+
+The format needs a third answer, so `Inode::different_filesystem(other) ->
+Option<bool>` asks it: `Some(true)` only when both sides are known instances
+of the same volume, `Some(false)` when they are, and `None` when either side is
+unknown - and `None` keeps the copy, the same safe split `rename_child` uses.
+`RamDir` answers by `Arc::ptr_eq(Usage)` (two `tmpfs` mounts are two
+instances), `Ext4Ino` by `Arc::ptr_eq(Core)`, and each answers `Some(true)` for
+the other kind. The syscall layer asks both directions (`old.or_else(new)`)
+before the kind arms, so either side naming the pair is enough.
+
+Measured on the guest (a tmpfs mounted over a directory of the ramfs root, so
+the pair crosses a real mount boundary):
+
+- `a rename between two filesystems answers EXDEV (Err(Os { code: 18, kind:
+  CrossesDevices }))`
+- `and the source is still in its own filesystem`
+- `and the new name was not made`
+- `a rename inside the mount still moves the entry`
+
+The counterfactual is the first line: with the guard disabled (`if false &&
+...`), the same rename answers `Ok(())` and the source is gone. Host pins:
+`two_mounts_are_two_filesystems` (two `RamFs`, both directions, and one mount's
+two directories answer `Some(false)`) and
+`a_ramfs_directory_is_a_different_filesystem` (ext4 vs ramfs, both directions;
+two ext4 directories are one volume).
+
+**Named, not approximated.** A pair of synthetic trees that do not implement
+`different_filesystem` still takes the copy path; answering for them is a
+question per filesystem, and no shipped one is known to be served by a copy.
+`renameat2(EXCHANGE)` crosses the same guard, so it answers `EXDEV` too when
+both sides name their instances.
+
+**Gate** `build/gate-xattr64.log`: `build/gate-xattr64.log`: exit 0 (two lanes, `MPOS_TEST_LANES=2`) - stage 1 `1560 tests, 0 failed` (123.71 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..

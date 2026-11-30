@@ -27,6 +27,30 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+/// Mount a fresh `tmpfs` at `path`, so a rename can cross a filesystem
+/// boundary. The same shape `t-tmpfs-limits` uses; `rustix` has no `mount`
+/// wrapper and the crate's rule names that case.
+fn mount_tmpfs(path: &Path) -> bool {
+    let _ = fs::create_dir_all(path);
+    let c = |s: &str| std::ffi::CString::new(s).expect("no NUL");
+    let (src, tgt, fs_type) = (c("tmpfs"), c(&path.to_string_lossy()), c("tmpfs"));
+    unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            fs_type.as_ptr(),
+            0,
+            std::ptr::null(),
+        ) == 0
+    }
+}
+
+fn umount_tmpfs(path: &Path) {
+    let c = std::ffi::CString::new(path.to_string_lossy().as_ref()).expect("no NUL");
+    unsafe {
+        libc::umount2(c.as_ptr(), 0);
+    }
+}
 /// What the test reports: a name, and whether the claim held.
 struct Report {
     failed: bool,
@@ -148,6 +172,41 @@ fn main() {
         "and lands where the path said",
         fs::read(inside("c.done")).ok().as_deref() == Some(&b"by path"[..]),
     );
+
+    // === a rename between two filesystems answers EXDEV ===================
+    //
+    // Measured on Linux 7.3.4: the refusal is about the pair of names, not
+    // about what a copy could keep - `rename(2)` across two mounts answers
+    // EXDEV even for the regular file the copy path could carry. A second
+    // tmpfs mount is the cheapest second filesystem this machine has.
+    let mnt = Path::new("/tmp/t-rename_x");
+    if mount_tmpfs(mnt) {
+        fs::write(mnt.join("a"), b"cross").expect("the mounted file");
+        let out = Path::new("/tmp/t-rename_cross");
+        let _ = fs::remove_file(out);
+        let across = fs::rename(mnt.join("a"), out);
+        r.check(
+            &format!(
+                "a rename between two filesystems answers EXDEV ({:?})",
+                across
+            ),
+            across
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(libc::EXDEV)),
+        );
+        r.check(
+            "and the source is still in its own filesystem",
+            fs::read(mnt.join("a")).ok().as_deref() == Some(&b"cross"[..]),
+        );
+        r.check("and the new name was not made", !out.exists());
+        r.check(
+            "a rename inside the mount still moves the entry",
+            fs::rename(mnt.join("a"), mnt.join("b")).is_ok()
+                && fs::read(mnt.join("b")).ok().as_deref() == Some(&b"cross"[..]),
+        );
+        let _ = fs::remove_file(mnt.join("b"));
+        umount_tmpfs(mnt);
+    }
 
     // === a file rename moves the entry, not the body ======================
     //
