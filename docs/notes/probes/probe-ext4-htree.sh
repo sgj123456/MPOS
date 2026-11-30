@@ -168,10 +168,12 @@ echo "    MPOS_EXT4_HTREE2_RW_IMG=$D2W   (the insert test writes into this copy;
 echo "  referee: after the insert test, e2fsck -fn on \$MPOS_EXT4_HTREE2_RW_IMG must be rc 0 and"
 echo "  htree_dump must still say 'Indirect levels: 2' with the root naming one node."
 
-# ---- §3.102: an indexed directory on a metadata_csum volume, and a
+# ---- §3.101/§3.102: an indexed directory on a metadata_csum volume, and a
 # virgin inode group -----------------------------------------------------
 #
-# `mke2fs` leaves most
+# §3.101 measured that `metadata_csum` reserves 8 bytes at the end of every
+# *index* block (`dx_tail`), so the root limit is 123 and a node's 126 - the
+# shape the driver had never seen. §3.102 measured that `mke2fs` leaves most
 # groups' inode tables/bitmaps uninitialized and the first allocation from one
 # must lay them down. Both are one image recipe: 9000 names fill groups 0-4,
 # so the next inode comes out of a virgin group.

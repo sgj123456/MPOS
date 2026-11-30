@@ -51,6 +51,17 @@ impl Core {
         dir: &InodeData,
         name: &str,
     ) -> VfsResult<Option<u32>> {
+        // An indexed directory narrows to one leaf by the name's hash; the
+        // index blocks themselves carry a `dx_tail`, a fold the leaf checksum
+        // does not describe, so a listing that walked every block linearly
+        // would refuse the index blocks of a `metadata_csum` volume (§3.101).
+        if dir.flags & INODE_INDEX_FL != 0
+            && let Some(leaf) = self.dx_leaf_for_name(dir, name)
+        {
+            let disk = self.bmap_lookup(dir, leaf).ok_or(VfsError::Unclean)?;
+            let page = self.dir_page(dir_ino, dir, disk)?;
+            return Ok(dir_find(&page, name));
+        }
         for block in self.dir_blocks(dir) {
             let page = self.dir_page(dir_ino, dir, block)?;
             if let Some(ino) = dir_find(&page, name) {
@@ -100,14 +111,10 @@ impl Core {
         let block_size = self.block_size();
         let bs = block_size as u64;
         let mut found = Vec::new();
-        for logical in 0..dir.size / bs {
-            let Some(block) = self.bmap_lookup(dir, logical) else {
-                continue;
-            };
-            let page = self.dir_page(dir_ino, dir, block)?;
-            dir_walk_at(&page, |at, _ino, ftype, name| {
-                // A name that is not text names nothing we can list; skip it
-                // rather than fail the whole readdir.
+        let collect = |logical: u64, page: &[u8], found: &mut Vec<(u64, String, NodeKind)>| {
+            dir_walk_at(page, |at, _ino, ftype, name| {
+                // A name that is not text names nothing we can list; skip
+                // it rather than fail the whole readdir.
                 let Ok(name) = core::str::from_utf8(name) else {
                     return true;
                 };
@@ -120,6 +127,34 @@ impl Core {
                 found.push((logical * bs + at as u64, String::from(name), kind));
                 true
             });
+        };
+
+        // An indexed directory's entries live in the leaves its index names;
+        // the index pages themselves carry the eight-byte `dx_tail` fold, so
+        // they are read with `read_bytes` and never passed to `dir_page`'s
+        // leaf checksum (§3.101). The root block's own `.`/`..` come first.
+        if dir.flags & INODE_INDEX_FL != 0
+            && let Some(leaves) = self.dx_leaf_blocks(dir)
+        {
+            if let Some(root_disk) = self.bmap_lookup(dir, 0) {
+                let mut page = alloc::vec![0u8; block_size];
+                self.read_bytes(root_disk, 0, &mut page);
+                collect(0, &page, &mut found);
+            }
+            for leaf in leaves {
+                let disk = self.bmap_lookup(dir, leaf).ok_or(VfsError::Unclean)?;
+                let page = self.dir_page(dir_ino, dir, disk)?;
+                collect(leaf, &page, &mut found);
+            }
+            return Ok(found);
+        }
+
+        for logical in 0..dir.size / bs {
+            let Some(block) = self.bmap_lookup(dir, logical) else {
+                continue;
+            };
+            let page = self.dir_page(dir_ino, dir, block)?;
+            collect(logical, &page, &mut found);
         }
         Ok(found)
     }
