@@ -85,11 +85,16 @@ pub use policy::{ARGS_BYTES_MAX, ARGV_MAX, Priority, TaskId, TaskMemory};
 pub(crate) use runtime::permanent_tasks;
 #[cfg(target_os = "none")]
 pub use runtime::spawn_init;
+// The private-file page source moved to `vfs` (it pages from an inode, and the
+// loader's `Source::page_object` is a `vfs`-side answer); the `sched` path
+// stays so `mmap`'s handler and every doc that names it keep their spelling.
+#[cfg(target_os = "none")]
+pub use crate::vfs::FilePages;
 #[cfg(target_os = "none")]
 pub use runtime::{
-    ChildKind, CloneRequest, FilePages, GroupSend, INIT_PID, ITIMER_PROF, ITIMER_REAL,
-    ITIMER_VIRTUAL, Identity, ItimerSnapshot, ItimerState, MAX_TASKS, MapFacts, Named, Redirect,
-    SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID, STACK_ORDER, Sent, SpawnError, Stop, TIMER_ABSTIME,
+    ChildKind, CloneRequest, GroupSend, INIT_PID, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL,
+    Identity, ItimerSnapshot, ItimerState, MAX_TASKS, MapFacts, Named, Redirect, SIGEV_NONE,
+    SIGEV_SIGNAL, SIGEV_THREAD_ID, STACK_ORDER, Sent, SpawnError, Stop, TIMER_ABSTIME,
     TaskSnapshot, TimerArm, TimerClock, TimerNotify, VmaCopy, WaitEnd, WaitEvent, WaitFor,
     WaitPark, acquire_controlling_tty, address_space_of, adopt_pid, arm_diskstat_boot_namespace,
     become_session_leader, block_until, block_until_child_event, block_until_code,

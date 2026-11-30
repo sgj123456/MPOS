@@ -69,6 +69,10 @@ pub const SUITE: Suite = Suite {
             run: refused_load_returns_frames_case,
         },
         Case {
+            name: "lazy_layout_rules",
+            run: lazy_layout_rules_case,
+        },
+        Case {
             name: "taken_page_returns_claimed_frame",
             run: taken_page_returns_claimed_frame_case,
         },
@@ -127,6 +131,19 @@ fn taken_page_returns_claimed_frame_case(_info: &crate::boot::BootInfo) -> Resul
 fn refused_load_returns_frames_case(_info: &crate::boot::BootInfo) -> Result<(), String> {
     super::runtime::refused_load_returns_frames()?;
     println!("a refused load returned every frame it took");
+    Ok(())
+}
+
+/// A layout the lazy description cannot name keeps the eager fill.
+///
+/// `segments_layable` is private to `runtime::load`, so the probe lives there
+/// and this case reports its verdict. The counterfactual is any one of the
+/// four refusals admitting the description: an image mapped over offsets that
+/// do not name its pages faults into raw file bytes, or overlays one
+/// segment's VMA on another's (`docs/notes/` - the exec lazy-load record).
+fn lazy_layout_rules_case(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    super::runtime::lazy_layout_rules()?;
+    println!("layouts the lazy description cannot name kept the eager fill");
     Ok(())
 }
 

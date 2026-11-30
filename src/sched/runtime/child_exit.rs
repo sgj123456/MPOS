@@ -7,7 +7,7 @@ use super::child_mm::{
     child_alive_for, populate_user_page_at, resolve_anon_fault, resolve_cow_fault,
 };
 use super::child_signal::{current_credentials, force_signal, notify_parent_of_death};
-use super::load::{initial_stack_rsp, interpreter_bytes, load_user, write_arg_block};
+use super::load::{initial_stack_rsp, interpreter_source, load_user, write_arg_block};
 use super::task::{
     ChildKind, RETIRED, RETIRED_CAP, Retired, SpawnError, Stack, TIMER_SLOTS, Table, Task, Tracing,
     WaitFor, block_until_on_interruptible, current, new_layout, schedule, with_table,
@@ -1774,9 +1774,9 @@ pub fn exec_replace(
     // before it does. That is a path into the filesystem, and this is the only
     // place with both the path and the authority to follow it - which is why
     // the interpreter is read here rather than inside the loader.
-    let interp_file = interpreter_bytes(&image)?;
+    let interp_file = interpreter_source(&image)?;
     let interp = match &interp_file {
-        Some((bytes, _)) => Some(elf::parse(bytes).ok_or(SpawnError::NoInterpreter)?),
+        Some((source, _)) => Some(elf::parse(&**source).ok_or(SpawnError::NoInterpreter)?),
         None => None,
     };
     let interp_name = interp_file.as_ref().map(|(_, path)| path.as_str());
@@ -1936,7 +1936,14 @@ pub fn exec_replace(
         // capabilities or setuid bits at exec.
         let mut carried = task.mm.credentials();
         carried.on_exec(task.identity.euid);
-        let next_mm = Mm::with_image(id, new_root, loaded.frames, loaded.ranges, loaded.bounds);
+        let next_mm = Mm::with_image(
+            id,
+            new_root,
+            loaded.frames,
+            loaded.ranges,
+            loaded.bounds,
+            loaded.vmas,
+        );
         next_mm.set_credentials(carried);
         // The vector the loader just wrote onto the new stack is this
         // process's from here on: Linux's `saved_auxv` is made once, at

@@ -78,6 +78,15 @@ rustflags = [
     # both machines.
     "--cfg", "mpos_pci_config",
     "--cfg", "mpos_input_registry",
+    # `mpos_lazy_exec`: "this machine's program images are demand-paged" - the
+    # `mm::elf::Source::page_object` capability that turns an image's segments
+    # into file-backed VMAs (`docs/notes/05-memory-management.md`, item 433).
+    # The second machine declares none: measured 2026-11-30, lazy exec there
+    # sends every test's first instruction into a file-backed fault on the
+    # ext4 sweep medium and a lane then wedges in an uninterruptible block
+    # wait (heartbeat evidence in `docs/ROADMAP.md` item 433's named gaps);
+    # the eager fill stays the ABI-correct answer until that closure lands.
+    "--cfg", "mpos_lazy_exec",
 ]
 
 # The aarch64 kernel, built the way the x86_64 one is and for the same reason:

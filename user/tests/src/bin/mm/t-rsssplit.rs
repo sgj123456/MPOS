@@ -106,12 +106,20 @@ fn main() {
         &format!("statm resident is VmRSS in pages, but for the reader's own faults ({resident} vs {rss}/4)"),
         resident.abs_diff(rss / 4) <= 64,
     );
+    // The relation is exact *instantaneously*, but the two numbers come from
+    // two opens, and a demand-paged image keeps faulting its own file pages in
+    // between them - measured on Linux 7.3.6 (the rssprobe.py probe): a
+    // process paging in fresh stdlib code moved `RssFile` 10.4 -> 15.6 MB in
+    // the same window. The eager load made the image a lump resident at exec,
+    // so the two opens agreed; the bound keeps the unit check (a wrong scale
+    // is off by 4x) and allows the reader's own paging noise, the same
+    // tolerance the `resident` claim below already takes.
     report.check(
         &format!(
             "statm shared is RssFile+RssShmem in pages ({shared} vs {}/4)",
             file + shmem
         ),
-        shared == (file + shmem) / 4,
+        shared.abs_diff((file + shmem) / 4) <= 64,
     );
     // An untouched program has a mapped image, so `RssFile` is not zero on
     // either machine. The old kernel printed 0; this is the cheap red.
@@ -139,12 +147,21 @@ fn main() {
         ),
         a2 >= anon + (PAGES - 16) * 4 && a2 <= anon + (PAGES + 64) * 4,
     );
+    // "Leaves RssFile alone" is not a Linux invariant - it was an artifact of
+    // the eager load, which made every page of the image resident at exec so
+    // nothing new could arrive. A demand-paged image pages its own code in as
+    // the program runs, which is what the probe above measured on Linux
+    // (7.3.6: +5.2 MB of `RssFile` from paging in fresh stdlib code). What the
+    // claim still pins, with a ceiling that keeps it sharp: the *anonymous*
+    // touch must not be misclassified as file-backed (that would add ~4 MiB,
+    // against a ceiling this noise cannot reach) and file pages must not
+    // vanish.
     report.check(
         &format!(
-            "and leaves RssFile+RssShmem alone ({}+{} -> {}+{})",
+            "and RssFile+RssShmem moves only by the image's own paging ({}+{} -> {}+{})",
             file, shmem, f2, s2
         ),
-        f2 + s2 <= file + shmem + 64,
+        f2 + s2 <= file + shmem + 256,
     );
     report.check(
         &format!("and VmRSS moves with it ({rss} -> {r2} kB)"),

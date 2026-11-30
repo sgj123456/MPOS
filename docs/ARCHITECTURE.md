@@ -477,6 +477,27 @@ and 1, real entries at `4 + byte offset`), and refuses the write that would grow
 past the body's room, because that write converts the inode to extents and this
 driver does not convert (§3.59).
 
+**An exec image is a set of file-backed VMAs, measured (`docs/notes/05-memory-management.md`).** `execve`
+no longer reads or places the program: `mm::elf::Source::page_object` is the
+seam a source answers when its bytes live in a file, and the loader maps one
+`VmaKind::Frames` run per `PT_LOAD` segment over that object plus an anonymous
+run for the `.bss` tail - each page faulting in through the same private page
+source a `MAP_PRIVATE` file `mmap` uses. `vfs::filepages::FilePages` is that
+source, moved out of `sched` for the dependency shape: the loader asks the
+*source*, and a `vfs`-side source is where the inode is, while `mm` cannot name
+one. Only the `padzero` partial page and a static image's relocation targets are
+placed inside the call (the kernel writes into them before the first
+instruction). Four layouts - no file behind the source, an unaligned bias,
+`p_offset` incongruent with `p_vaddr` modulo the page size, segments sharing a
+page - keep the eager fill, which remains the honest load for a bytes-backed
+source that cannot be read again. A failed page read faults in the program
+(`SIGSEGV`; Linux's `SIGBUS`/`BUS_OBJERR` kind is a named gap), not at the
+call. The capability is a machine word, `mpos_lazy_exec`, not a branch here:
+the second machine declares none, because a lazy image there makes every test's
+first instruction a file-backed fault on its ext4 medium and a lane wedges in
+one uninterruptible block wait (heartbeat evidence in `docs/ROADMAP.md` item
+433); its images keep the eager fill until that stall closes.
+
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
 draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test
 too) re-extracts every `crate::` reference and fails when an edge appears that was not recorded the
