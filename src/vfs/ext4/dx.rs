@@ -1,5 +1,4 @@
 use super::*;
-
 /// How many intermediate index levels below the root this driver walks. One is
 /// the shape every ext2/ext4 without the `largedir` feature makes; two is what
 /// `largedir` (INCOMPAT_LARGEDIR) permits, and the walker below already
@@ -66,11 +65,15 @@ pub(crate) struct DxFrame {
     pub(crate) at: usize,
 }
 
-/// The path down the index: the root, an optional intermediate level, and
-/// the logical block of the leaf that owns the hash.
+/// The path down the index: every index level walked (the root first, then
+/// each intermediate node), and the logical block of the leaf that owns the
+/// hash. A two-level tree keeps two frames, which is why a leaf split has to
+/// register its new leaf in the *last* frame - the frame that names leaves -
+/// and a full last frame splits into the frame above it (§3.100's "split at
+/// two levels" gap: one `Option` was enough for a one-level tree and silently
+/// pointed a node at a leaf when a `largedir` tree was walked).
 pub(crate) struct DxPath {
-    pub(crate) root: DxFrame,
-    pub(crate) node: Option<DxFrame>,
+    pub(crate) frames: alloc::vec::Vec<DxFrame>,
     pub(crate) leaf: u64,
 }
 
@@ -291,9 +294,15 @@ impl Core {
             return Err(());
         }
         let mut page = vec![0u8; block_size];
-        let root_disk = self.bmap_lookup(dir, 0).ok_or(())?;
+        let root_disk = match self.bmap_lookup(dir, 0) {
+            Some(b) => b,
+            None => return Err(()),
+        };
         self.read_bytes(root_disk, 0, &mut page);
-        let root = DxRoot::parse(&page).ok_or(())?;
+        let root = match DxRoot::parse(&page) {
+            Some(r) => r,
+            None => return Err(()),
+        };
         if dx_limit(&page, root.entries_at)
             != dx_root_limit(block_size, 8, csum_tail(self.sb.has_metadata_csum))
         {
@@ -335,7 +344,10 @@ impl Core {
             if next == 0 {
                 return Err(());
             }
-            let node_disk = self.bmap_lookup(dir, next).ok_or(())?;
+            let node_disk = match self.bmap_lookup(dir, next) {
+                Some(b) => b,
+                None => return Err(()),
+            };
             self.read_bytes(node_disk, 0, &mut page);
             frame = DxFrame {
                 block: next,
@@ -348,11 +360,7 @@ impl Core {
                 return Err(());
             }
         };
-        Ok(DxPath {
-            root: frames[0],
-            node: frames.get(1).copied(),
-            leaf,
-        })
+        Ok(DxPath { frames, leaf })
     }
 
     /// Read the directory's index root, or `None` when its first block is not
@@ -457,7 +465,10 @@ impl Core {
                 Ok(path) => path,
                 Err(()) => return self.dir_add_fallback(dir, dir_ino, name, child, ftype),
             };
-            let leaf_disk = self.bmap_lookup(dir, path.leaf).ok_or(VfsError::NoSpace)?;
+            let leaf_disk = match self.bmap_lookup(dir, path.leaf) {
+                Some(b) => b,
+                None => return Err(VfsError::NoSpace),
+            };
             let mut leaf_page = vec![0u8; block_size];
             self.read_bytes(leaf_disk, 0, &mut leaf_page);
             trim_dir_tail(&mut leaf_page, self.leaf_limit(block_size));
@@ -473,19 +484,27 @@ impl Core {
                 return Ok(());
             }
 
-            // The leaf is full. Splitting it adds one entry to the index
-            // level directly above - the root for a one-level tree, the
-            // intermediate node for a two-level one - possible only while
-            // that level has a slot. With the level above full too, the
-            // answer is the ENOSPC Linux itself gives ("directory index
-            // full"); disk space has nothing to do with it.
-            let parent = path.node.unwrap_or(path.root);
-            let parent_disk = self
-                .bmap_lookup(dir, parent.block)
-                .ok_or(VfsError::NoSpace)?;
-            let mut parent_page = vec![0u8; block_size];
-            self.read_bytes(parent_disk, 0, &mut parent_page);
-            if dx_count(&parent_page, parent.entries_at) < dx_limit(&parent_page, parent.entries_at)
+            // The leaf is full. Its parent frame - the one whose entries
+            // name leaves - takes the sibling if it has a slot. When it is
+            // full too, the sibling lifts one frame up, and the first frame
+            // with room is the one that takes it: a full node two levels
+            // below the root splits into the spine, and a full spine splits
+            // into the root (whose frame is `frames[0]`, with `block` 0).
+            // Only a full root is the answer this driver does not have -
+            // growing a new root level is the `largedir` growth it names as
+            // unimplemented, and a third level is not in the format either,
+            // so the refusal is the ENOSPC Linux itself gives for
+            // "directory index full".
+            let last = path.frames.len() - 1;
+            let leaf_parent = path.frames[last];
+            let leaf_parent_disk = match self.bmap_lookup(dir, leaf_parent.block) {
+                Some(block) => block,
+                None => return Err(VfsError::NoSpace),
+            };
+            let mut leaf_parent_page = vec![0u8; block_size];
+            self.read_bytes(leaf_parent_disk, 0, &mut leaf_parent_page);
+            if dx_count(&leaf_parent_page, leaf_parent.entries_at)
+                < dx_limit(&leaf_parent_page, leaf_parent.entries_at)
             {
                 return self.dx_split_leaf(
                     dir,
@@ -496,40 +515,42 @@ impl Core {
                     root.hash_version,
                     hash,
                     path.leaf,
-                    parent,
+                    leaf_parent,
                 );
             }
-            match path.node {
-                // A one-level tree whose root is full is the end of the
-                // road: without the `largedir` feature neither this driver
-                // nor Linux grows the tree deeper than one node.
-                None => return Err(VfsError::NoSpace),
-                Some(node) => {
-                    // The node is full; only the root can take the sibling,
-                    // and it needs a free slot of its own. The root page is
-                    // re-read: an earlier pass of this loop may have split
-                    // it since.
-                    self.read_bytes(root_disk, 0, &mut root_page);
-                    if dx_count(&root_page, path.root.entries_at)
-                        >= dx_limit(&root_page, path.root.entries_at)
-                    {
-                        return Err(VfsError::NoSpace);
-                    }
-                    self.dx_split_node(
-                        dir,
-                        dir_ino,
-                        root_disk,
-                        &mut root_page,
-                        path.root,
-                        parent_disk,
-                        &mut parent_page,
-                        node,
-                    )?;
-                    // The tree changed shape under the search; find the
-                    // leaf again.
-                    continue;
-                }
+            if last == 0 {
+                // A one-level tree: the leaf's parent is the root, and the
+                // check just above found it full. There is no frame above
+                // it to lift into - a second level would be the growth this
+                // driver does not do.
+                return Err(VfsError::NoSpace);
             }
+            let mut i = last;
+            loop {
+                let split = path.frames[i];
+                let parent = path.frames[i - 1];
+                let parent_disk = match self.bmap_lookup(dir, parent.block) {
+                    Some(block) => block,
+                    None => return Err(VfsError::NoSpace),
+                };
+                let mut parent_page = vec![0u8; block_size];
+                self.read_bytes(parent_disk, 0, &mut parent_page);
+                if dx_count(&parent_page, parent.entries_at)
+                    < dx_limit(&parent_page, parent.entries_at)
+                {
+                    self.dx_split_node(dir, dir_ino, parent_disk, &mut parent_page, parent, split)?;
+                    break;
+                }
+                if i == 1 {
+                    // The frame that would take the split is the root, and
+                    // it is full: one level of growth is what the format's
+                    // `largedir` had, and this driver does not grow it.
+                    return Err(VfsError::NoSpace);
+                }
+                i -= 1;
+            }
+            // The tree changed shape under the search; find the leaf again.
+            continue;
         }
     }
 
@@ -630,6 +651,12 @@ impl Core {
 
         dx_move_dirents(&mut leaf_page, &mut new_page, &map[split..], limit);
         dx_pack_dirents(&mut leaf_page, limit);
+        // An index entry names its child by the hash of the child's *first*
+        // entry - the minimum of its subtree, measured: the clean tree's
+        // entry for a leaf equals `dx_hash` of the leaf's first name. The
+        // lower half keeps the original first entry, so the entry that named
+        // it keeps its hash; only the new leaf gets one, keyed by the first
+        // hash that moved.
         dx_insert_entry(
             &mut parent_page,
             parent.entries_at,
@@ -680,18 +707,34 @@ impl Core {
         &self,
         dir: &mut InodeData,
         dir_ino: u32,
-        root_disk: u64,
-        root_page: &mut [u8],
-        root_frame: DxFrame,
-        node_disk: u64,
-        node_page: &mut [u8],
+        parent_disk: u64,
+        parent_page: &mut [u8],
+        parent_frame: DxFrame,
         node_frame: DxFrame,
     ) -> VfsResult<()> {
         let block_size = self.block_size();
-        let icount = dx_count(node_page, node_frame.entries_at);
+        let node_disk = self
+            .bmap_lookup(dir, node_frame.block)
+            .ok_or(VfsError::NoSpace)?;
+        let mut node_page = vec![0u8; block_size];
+        self.read_bytes(node_disk, 0, &mut node_page);
+        let icount = dx_count(&node_page, node_frame.entries_at);
+        if icount < 2 {
+            // Not a block the caller can halve - a node this small is either
+            // an alias-only page or damage; no split can make it legal.
+            return Err(VfsError::NoSpace);
+        }
         let icount1 = icount / 2;
         let icount2 = icount - icount1;
-        let hash2 = dx_entry_hash(node_page, node_frame.entries_at, icount1);
+        // The parent's entry for this node carries the *maximum* hash of the
+        // node's subtree. After the split the old node stops at entry
+        // icount1-1, and the new node - which takes the old maximum - is the
+        // entry after it. Rewriting the old one first keeps the parent's
+        // entries ascending; the insert then places the new one at `at+1`.
+        // The entry's hash is the minimum of the subtree it names: the old
+        // node's does not move, and the new node's minimum is the hash of the
+        // first entry that moved.
+        let hash_new = dx_entry_hash(&node_page, node_frame.entries_at, icount1);
 
         let new_logical = dir.size / block_size as u64;
         let new_disk = self.bmap_ensure(dir, dir_ino, new_logical)?.0;
@@ -715,22 +758,32 @@ impl Core {
         );
         dx_set_count(&mut new_page, DIRENT_HEADER, icount2);
         // The old node keeps the lower half.
-        dx_set_count(node_page, node_frame.entries_at, icount1);
+        dx_set_count(&mut node_page, node_frame.entries_at, icount1);
         // The root names the new node right after the old one.
         dx_insert_entry(
-            root_page,
-            root_frame.entries_at,
-            root_frame.at,
-            hash2,
+            parent_page,
+            parent_frame.entries_at,
+            parent_frame.at,
+            hash_new,
             new_logical as u32,
         );
 
-        self.stamp_dx_tail(node_page, node_frame.entries_at, dir_ino, dir.generation);
+        self.stamp_dx_tail(
+            &mut node_page,
+            node_frame.entries_at,
+            dir_ino,
+            dir.generation,
+        );
         self.stamp_dx_tail(&mut new_page, DIRENT_HEADER, dir_ino, dir.generation);
-        self.stamp_dx_tail(root_page, root_frame.entries_at, dir_ino, dir.generation);
-        self.write_bytes(node_disk, 0, node_page);
+        self.stamp_dx_tail(
+            parent_page,
+            parent_frame.entries_at,
+            dir_ino,
+            dir.generation,
+        );
+        self.write_bytes(node_disk, 0, &node_page);
         self.write_bytes(new_disk, 0, &new_page);
-        self.write_bytes(root_disk, 0, root_page);
+        self.write_bytes(parent_disk, 0, parent_page);
         Ok(())
     }
 

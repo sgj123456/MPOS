@@ -8752,7 +8752,7 @@ mod tests {
             124,
             "the limit a real 1 KiB root records"
         );
-        assert_eq!(walked.root.block, 0, "the walk starts at the root");
+        assert_eq!(walked.frames[0].block, 0, "the walk starts at the root");
         assert!(
             fs.core.bmap_lookup(&dir, walked.leaf).is_some(),
             "the leaf the walk names is a block the directory maps"
@@ -8838,7 +8838,7 @@ mod tests {
         let root = dx::DxRoot::parse(&page).expect("an htree root");
         assert_eq!(root.indirect_levels, 2, "the image is two levels deep");
         let d = fs.root().lookup("d").expect("the directory");
-        for name in ["f42", "f8999"] {
+        for name in ["f00042", "f08999"] {
             assert!(d.lookup(name).is_ok(), "a name in the index resolves");
         }
         let entries = d.read_dir().expect("a listing of the leaves");
@@ -8848,9 +8848,208 @@ mod tests {
             "9000 names plus `.` and `..` in the leaves the index names"
         );
         assert!(
-            entries.iter().any(|e| e.0 == "f8999"),
+            entries.iter().any(|e| e.0 == "f08999"),
             "and the last name is in the listing"
         );
+    }
+
+    /// §3.100: a name added to a two-level index goes into the leaf the
+    /// second level names, and the split writes its entry into that node.
+    /// Restored by item 429: item 427's commit lost the test while keeping
+    /// §3.100's claim, so the pin existed in the record but not in the tree.
+    #[test]
+    fn a_name_added_to_a_two_level_index_is_written_into_its_leaf() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE2_RW_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the writable two-level image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let name = "zz-depth-two";
+        let mut dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        let hash = dx_hash_name(
+            name.as_bytes(),
+            root.hash_version,
+            fs.core.sb.hash_seed,
+            fs.core.sb.hash_unsigned,
+        )
+        .expect("a hash");
+        let d = fs.root().lookup("d").expect("the directory");
+        d.create(name, NodeKind::File, None).expect("create");
+        dir = fs.core.read_inode(12);
+        let after = fs
+            .core
+            .dx_probe(&dir, hash)
+            .expect("the index is walked after");
+        let leaf_disk = fs
+            .core
+            .bmap_lookup(&dir, after.leaf)
+            .expect("the leaf the index names");
+        let mut leaf = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(leaf_disk, 0, &mut leaf);
+        assert!(
+            dir_find(&leaf, name).is_some(),
+            "the entry sits in the leaf the second level names for its hash"
+        );
+        assert!(d.lookup(name).is_ok(), "and the name resolves");
+        assert!(
+            fs.core.bmap_lookup(&dir, after.leaf).is_some(),
+            "the index entry names a block the directory maps"
+        );
+        fs.core.flush_all();
+    }
+
+    /// §3.104: a full node one level below the root halves, and the node that
+    /// names it gains the entry for the new sibling - the "split at two
+    /// levels" gap item 425 named. Until item 429 every call of
+    /// `dx_split_node` had a one-level tree's root as its parent, so the lift
+    /// had no pin; the root itself only fills after 127 such children, which
+    /// is the one-to-two-level growth this driver still names.
+    #[test]
+    fn a_full_node_below_the_root_splits_into_its_parent() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE2_RW_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the two-level image to grow");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        let dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        assert_eq!(root.indirect_levels, 2, "the image is two levels deep");
+        assert_eq!(
+            dx::dx_count(&page, root.entries_at),
+            1,
+            "one node under the root"
+        );
+        assert_eq!(
+            dx::dx_limit(&page, root.entries_at),
+            dx::dx_root_limit(1024, 8, dx::csum_tail(false)),
+            "the root's recorded limit is the format's"
+        );
+        let d = fs.root().lookup("d").expect("the directory");
+        for i in 0..8000 {
+            let name = alloc::format!("zz{i:05}");
+            d.create(&name, NodeKind::File, None)
+                .unwrap_or_else(|e| panic!("a create {name}: {e:?}"));
+        }
+        fs.core.flush_all();
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("the root after the splits");
+        assert_eq!(
+            root.indirect_levels, 2,
+            "the tree stays two levels deep: the root names a node, that node names nodes"
+        );
+        assert_eq!(
+            dx::dx_count(&page, root.entries_at),
+            1,
+            "the root still names one node - it fills only after 127 node children"
+        );
+        assert_eq!(
+            dx::dx_limit(&page, root.entries_at),
+            dx::dx_root_limit(1024, 8, dx::csum_tail(false)),
+            "and its limit is still the root's, not a node's"
+        );
+        // The node the root names is the frame the leaf splits lifted into.
+        // Every split of a full second-level node halves it and files the new
+        // node next to it, so this one's count grows; the hashes stay
+        // ascending because each entry names its child by the hash of the
+        // child's *first* entry (the measured rule: a clean tree's entry for
+        // a leaf equals `dx_hash` of that leaf's first name).
+        let spine_logical = u64::from(dx::dx_entry_block(&page, root.entries_at, 0));
+        let spine_disk = fs
+            .core
+            .bmap_lookup(&dir, spine_logical)
+            .expect("the spine's block");
+        let mut spine = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(spine_disk, 0, &mut spine);
+        let spine_count = dx::dx_count(&spine, 8);
+        assert!(
+            spine_count > 2,
+            "the spine gained the nodes the splits lifted (count {spine_count})"
+        );
+        assert_eq!(
+            dx::dx_limit(&spine, 8),
+            dx::dx_node_limit(1024, dx::csum_tail(false)),
+            "a node's recorded limit is the node's"
+        );
+        let mut previous = 0u32;
+        for entry in 1..spine_count {
+            let hash = dx::dx_entry_hash(&spine, 8, entry);
+            assert!(
+                hash > previous,
+                "the spine's entry hashes ascend (entry {entry})"
+            );
+            previous = hash;
+            let logical = u64::from(dx::dx_entry_block(&spine, 8, entry));
+            let disk = fs
+                .core
+                .bmap_lookup(&dir, logical)
+                .expect("the child node's block");
+            let mut child = alloc::vec![0u8; fs.core.block_size()];
+            fs.core.read_bytes(disk, 0, &mut child);
+            assert_eq!(
+                dx::dx_limit(&child, 8),
+                dx::dx_node_limit(1024, dx::csum_tail(false)),
+                "a child node's recorded limit is the node's"
+            );
+            let count = dx::dx_count(&child, 8);
+            assert!(
+                count >= 2 && count <= dx::dx_limit(&child, 8),
+                "a child node is a node"
+            );
+            // The hash on the spine is the child's minimum: the hash of the
+            // first dirent of the first leaf the child names.
+            let leaf_logical = u64::from(dx::dx_entry_block(&child, 8, 0));
+            let leaf_disk = fs
+                .core
+                .bmap_lookup(&dir, leaf_logical)
+                .expect("the first leaf");
+            let mut leaf = alloc::vec![0u8; fs.core.block_size()];
+            fs.core.read_bytes(leaf_disk, 0, &mut leaf);
+            let name_len = leaf[6] as usize;
+            let first = crate::vfs::ext4::dx_hash_name(
+                &leaf[8..8 + name_len],
+                1,
+                fs.core.sb.hash_seed,
+                fs.core.sb.hash_unsigned,
+            )
+            .expect("the image's hash version");
+            assert_eq!(
+                hash, first,
+                "the spine names its child by the child's minimum hash"
+            );
+        }
+        let after = mounted(dev);
+        let d = after
+            .root()
+            .lookup("d")
+            .expect("the directory still resolves");
+        assert_eq!(
+            d.read_dir().expect("the listing").len(),
+            9002 + 8000,
+            "9000 names, `.` and `..`, and the 8000 new names"
+        );
+        for name in ["f00042", "f08999", "zz00000", "zz07999"] {
+            d.lookup(name)
+                .unwrap_or_else(|e| panic!("a name {name} in either half resolves: {e:?}"));
+        }
     }
 
     /// §3.102: the first inode taken from a group whose descriptor still says
