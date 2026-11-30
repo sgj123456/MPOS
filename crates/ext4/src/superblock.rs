@@ -250,7 +250,8 @@ pub struct Super {
     /// it either.
     pub uuid: [u8; 16],
     /// The seed the metadata checksums start from: `s_checksum_seed` (offset
-    /// 264) when the `metadata_csum_seed` bit says it is written down, and
+    /// 624, where the grown rev-1 superblock carries it) when the
+    /// `metadata_csum_seed` bit says it is written down, and
     /// otherwise the CRC-32C of the UUID itself - the same answer from two
     /// places, which is why an image copied with a new UUID and the old seed
     /// left in place fails every checksum inside it.

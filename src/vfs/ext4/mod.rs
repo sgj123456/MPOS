@@ -9237,6 +9237,188 @@ mod tests {
         assert_eq!(back, bytes, "the crossing write reads back");
     }
 
+    /// §3.101: an indexed directory on a `metadata_csum` volume spends eight
+    /// tail bytes of every index block on the index's own checksum, so the
+    /// root's limit is 123 and a node's 126. The walk has to compare against
+    /// those, not the 124/127 a `^metadata_csum` volume records, or every
+    /// real index reads as foreign. Probe `probe-ext4-htree.sh` §3.101.
+    ///
+    /// Restored by item 430: item 426's commit lost this test while keeping
+    /// §3.101's claim about it, so the pin existed in the record but not in
+    /// the tree.
+    #[test]
+    fn a_metadata_csum_index_is_walked_to_its_leaves() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_CSUM_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("the metadata_csum image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        assert_eq!(root.indirect_levels, 1, "the image is one level deep");
+        assert_eq!(
+            dx::dx_root_limit(
+                fs.core.block_size(),
+                root.entries_at - 24,
+                dx::csum_tail(true)
+            ),
+            123,
+            "the root spends eight bytes on its dx_tail"
+        );
+        assert_eq!(
+            dx::dx_node_limit(fs.core.block_size(), dx::csum_tail(true)),
+            126,
+            "and so does every node"
+        );
+        let d = fs.root().lookup("d").expect("the directory");
+        for name in ["f0042", "f8999"] {
+            let r = d.lookup(name);
+            assert!(
+                r.is_ok(),
+                "a name in the index resolves ({name}: {:?})",
+                r.err()
+            );
+        }
+        let entries = d.read_dir().expect("a listing of the leaves");
+        assert_eq!(
+            entries.len(),
+            9002,
+            "9000 names plus `.` and `..` in the leaves the index names"
+        );
+    }
+
+    /// §3.105: the same volume with a second index level - root -> node ->
+    /// leaves - is walked through its interior node, and the limits it
+    /// carries are the checksummed ones all the way down. Probe
+    /// `probe-ext4-htree.sh` §3.105 wraps §3.101's image by hand (the format
+    /// cannot be built this way from names alone at 9000 entries).
+    #[test]
+    fn a_two_level_index_on_a_metadata_csum_volume_is_walked() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_CSUM2_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("the two-level metadata_csum image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        assert_eq!(root.indirect_levels, 2, "the image is two levels deep");
+        assert_eq!(
+            dx::dx_count(&page, root.entries_at),
+            1,
+            "the root names one node"
+        );
+        let spine = fs.core.bmap_lookup(
+            &dir,
+            u64::from(dx::dx_entry_block(&page, root.entries_at, 0)),
+        );
+        let spine_disk = spine.expect("the spine block");
+        let mut spine_page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(spine_disk, 0, &mut spine_page);
+        assert_eq!(
+            dx::dx_limit(&spine_page, crate::vfs::ext4::dirent::DIRENT_HEADER),
+            126,
+            "a checksummed node keeps its eight-byte tail"
+        );
+        let d = fs.root().lookup("d").expect("the directory");
+        for name in ["f0042", "f8999"] {
+            assert!(d.lookup(name).is_ok(), "a name two levels down resolves");
+        }
+        let entries = d.read_dir().expect("a listing of the leaves");
+        assert_eq!(entries.len(), 9002, "the same names as the one-level tree");
+    }
+
+    /// §3.105: filling hash leaves under a full spine splits the spine into
+    /// its parent on a `metadata_csum` volume too - the spine grows a child,
+    /// both the new node and the root entries carry their dx_tails, and the
+    /// extent and inode checksums are restamped for every block the split
+    /// appends. Probe `probe-ext4-htree.sh` §3.105 builds the image (the
+    /// format needs ~9000 names, then a hand-wrapped second level, then this
+    /// test fills it).
+    #[test]
+    fn a_split_toward_a_two_level_metadata_csum_index_stamps_its_tails() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_CSUM2_RW_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the writable two-level metadata_csum image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        let d = fs.root().lookup("d").expect("the directory");
+        for i in 0..8000 {
+            let name = alloc::format!("zz000{i:02}");
+            d.create(&name, NodeKind::File, None)
+                .expect("a name that fills hash leaves");
+        }
+        let entries = d.read_dir().expect("a listing after the splits");
+        assert_eq!(entries.len(), 17002, "9000 names, `.`, `..`, and 8000 more");
+        let dir = fs.core.read_inode(12);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root_disk, 0, &mut page);
+        let root = dx::DxRoot::parse(&page).expect("an htree root");
+        assert_eq!(root.indirect_levels, 2, "the tree is still two levels");
+        assert_eq!(
+            dx::dx_count(&page, root.entries_at),
+            1,
+            "and the root still names the spine"
+        );
+        let spine_disk = fs
+            .core
+            .bmap_lookup(
+                &dir,
+                u64::from(dx::dx_entry_block(&page, root.entries_at, 0)),
+            )
+            .expect("the spine block");
+        let mut spine_page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(spine_disk, 0, &mut spine_page);
+        assert!(
+            dx::dx_count(&spine_page, crate::vfs::ext4::dirent::DIRENT_HEADER) > 2,
+            "the spine grew by a child: count {}",
+            dx::dx_count(&spine_page, crate::vfs::ext4::dirent::DIRENT_HEADER)
+        );
+        assert_eq!(
+            dx::dx_limit(&spine_page, crate::vfs::ext4::dirent::DIRENT_HEADER),
+            126,
+            "with the checksummed limit"
+        );
+        for name in ["f0042", "f8999", "zz00000", "zz0007999"] {
+            let r = d.lookup(name);
+            assert!(
+                r.is_ok(),
+                "a name on either side resolves ({name}: {:?})",
+                r.err()
+            );
+        }
+        fs.core.flush_all();
+        let again = mounted(dev);
+        let d = again.root().lookup("d").expect("the directory again");
+        assert_eq!(
+            d.read_dir().expect("a listing after a remount").len(),
+            17002,
+            "the written image reads back"
+        );
+    }
+
     /// §3.101: a name added to a `metadata_csum` indexed directory goes
     /// through the index (the leaf the hash names), and the split writes the
     /// leaf trailer the leaf fold describes while the index keeps its own.
@@ -9271,7 +9453,7 @@ mod tests {
             d.create(&more, NodeKind::File, None)
                 .expect("create a splitter");
         }
-        let entries = d.read_dir().expect("a listing after the splits");
+        let entries = d.read_dir().expect("a listing after the splitters");
         assert_eq!(
             entries.len(),
             15003,
@@ -9279,10 +9461,14 @@ mod tests {
         );
         fs.core.flush_all();
         let again = mounted(dev);
-        let d = again.root().lookup("d").expect("the directory again");
-        assert!(
-            d.lookup(name).is_ok(),
-            "the name survives a remount of the written image"
+        let d = again
+            .root()
+            .lookup("d")
+            .expect("the directory after a remount");
+        assert_eq!(
+            d.read_dir().expect("the written image reads back").len(),
+            15003,
+            "every splitter is on the medium"
         );
     }
 

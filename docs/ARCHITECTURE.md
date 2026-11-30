@@ -946,3 +946,10 @@ lifts its split into the frame above it (`docs/notes/` §3.104, item 429). The
 walk carries every frame it descended; a one-frame `Option` was the shape of a
 one-level tree and silently named a leaf's parent's parent as the frame a leaf
 split belonged to.
+The same walk and the same split work one level below the root on a
+`metadata_csum` volume, where every index block spends eight bytes on its own
+`dx_tail` (root limit 123, node 126): the tail is written from the limit the
+block records, so the split needed no second mechanism, and a real two-level
+checksummed image - built by hand, since names alone reach only the root's
+second entry - walks, splits and passes `e2fsck -fn` (`docs/notes/` §3.105,
+item 430).
