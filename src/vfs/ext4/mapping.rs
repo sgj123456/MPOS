@@ -159,6 +159,13 @@ impl Core {
             let rest = l - direct - per_block;
             let mid = self.ptr_at(indirect, (rest / per_block) as usize)?;
             self.ptr_at(mid, (rest % per_block) as usize)
+        } else if l < direct + per_block + per_block * per_block + per_block * per_block * per_block
+        {
+            let indirect = (d.block[14] != 0).then_some(d.block[14] as u64)?;
+            let rest = l - direct - per_block - per_block * per_block;
+            let mid = self.ptr_at(indirect, (rest / (per_block * per_block)) as usize)?;
+            let leaf = self.ptr_at(mid, ((rest / per_block) % per_block) as usize)?;
+            self.ptr_at(leaf, (rest % per_block) as usize)
         } else {
             None
         }
@@ -201,6 +208,24 @@ impl Core {
                 &mut allocated,
             )?;
             self.ensure_slot(mid, (rest % per_block) as usize, &mut allocated)?
+        } else if l < direct + per_block + per_block * per_block + per_block * per_block * per_block
+        {
+            if d.block[14] == 0 {
+                d.block[14] = self.block32(self.alloc_block()?)?;
+                allocated = true;
+            }
+            let rest = l - direct - per_block - per_block * per_block;
+            let mid = self.ensure_slot(
+                d.block[14] as u64,
+                (rest / (per_block * per_block)) as usize,
+                &mut allocated,
+            )?;
+            let leaf = self.ensure_slot(
+                mid,
+                ((rest / per_block) % per_block) as usize,
+                &mut allocated,
+            )?;
+            self.ensure_slot(leaf, (rest % per_block) as usize, &mut allocated)?
         } else {
             return Err(VfsError::FileTooBig);
         };

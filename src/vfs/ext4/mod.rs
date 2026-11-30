@@ -8408,6 +8408,56 @@ mod tests {
         fs.flush_all();
     }
 
+    /// §3.95: the fourth level of a block map is the **triple**-indirect
+    /// pointer (`i_block[14]`): 12 direct + 256 + 65 536 blocks before it, so
+    /// the first triple-indirect block is logical 65 804 (~64.3 MiB at 1 KiB).
+    /// Measured with e2fsprogs (probe section O): a 70 000 000-byte file on a
+    /// 1 KiB block-mapped image lands `(65548-65803):…, (TIND):…, (DIND):…,
+    /// (IND):…, (65804-66059):…`, `e2fsck -fn` clean; the pin reads across all
+    /// four levels and appends through the triple-indirect allocator.
+    #[test]
+    fn a_block_map_reaches_the_triple_indirect_level() {
+        let Ok(path) = std::env::var("MPOS_EXT4_BMAP3_IMG") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the triple-indirect image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert_eq!(fs.core.block_size(), 1024);
+        let big = fs.root().lookup("big3").expect("the probe's file");
+        assert_eq!(big.metadata().size, 70_000_000);
+        let want: Vec<u8> = (0..70_000_000usize)
+            .map(|i| ((i * 11 + 5) & 0xff) as u8)
+            .collect();
+        let got = read_all(&*big, 70_000_000);
+        // The first byte that needs the triple-indirect pointer is block 65 804.
+        assert_eq!(
+            &got[65_804 * 1024..],
+            &want[65_804 * 1024..],
+            "every byte past the double-indirect range, through (TIND)"
+        );
+        assert_eq!(got, want, "and every byte before it");
+        drop(big);
+        let mut f = fs.root().lookup("big3").expect("the file");
+        assert_eq!(f.write_at(67_584_000, &vec![0x3c; 4096]), Ok(4096));
+        assert_eq!(f.write_at(70_000_000, &vec![0x4d; 4096]), Ok(4096));
+        drop(f);
+        let mut want2 = want.clone();
+        want2[67_584_000..67_588_096].fill(0x3c);
+        want2.extend(vec![0x4d; 4096]);
+        assert_eq!(
+            read_all(&*fs.root().lookup("big3").expect("the file"), 70_004_096),
+            want2,
+            "a write inside the triple range and an append through it"
+        );
+        fs.flush_all();
+    }
+
     /// §3.94: a volume without the `extents` feature is a **block map** - the
     /// inode's fifteen words are direct, single-, double- and triple-indirect
     /// pointers - and this driver's read and write paths both take it

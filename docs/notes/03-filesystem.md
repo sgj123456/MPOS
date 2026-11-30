@@ -6774,9 +6774,43 @@ forcing `block_map_lookup`'s double-indirect branch to `None` makes the read
 fail at the first block past the single-indirect range (the assertion prints
 the vector, all zeros where the pattern should be).
 
-**Named, not approximated.** Writing through the **triple**-indirect level
-(needs a file past `12 + 256 + 65536` blocks, ~64 MiB at 1 KiB - no fixture
-yet), block-mapped files with `huge_file` size semantics, and the syscall-level
-rename remain.
+**Named, not approximated.** Block-mapped files with `huge_file` size
+semantics and the syscall-level rename remain; the **triple**-indirect level is
+measured in §3.95.
+
+## §3.95 A block map's triple-indirect level (item 420)
+
+A block map's fourth level is `i_block[14]`, the triple-indirect pointer: the
+first logical block it can name is `12 + 256 + 65 536 = 65 804` (~64.3 MiB at
+1 KiB blocks). The driver's `block_map_lookup`/`block_map_ensure` stopped at the
+double-indirect level and answered `FileTooBig` beyond it, which was a real
+limit rather than a shape - a 70 MB file on such a volume is ordinary.
+
+Measured with e2fsprogs, probe `probe-ext4-xattr.sh` section **O** (100 MiB,
+1 KiB blocks, `-O ^extent,^has_journal,^metadata_csum,^64bit,^flex_bg,
+^orphan_file,^ea_inode,^dir_index,^large_file`): a 70 000 000-byte
+deterministic file (`(i*11+5) & 0xff`) lands with a `(TIND)` word and, under
+it, `(DIND)`/`(IND)`/leaves - `(65548-65803):…, (TIND):71813, (DIND):71814,
+(IND):71815, (65804-66059):71816-72071, …` - `TOTAL: 68630`, `e2fsck -fn`
+rc 0.
+
+Both halves changed: `block_map_lookup` descends `block[14] -> mid -> leaf`
+with `rest = l - direct - per_block - per_block*per_block`, and
+`block_map_ensure` allocates the three levels through `ensure_slot` under the
+same live-block vet. The pin,
+`a_block_map_reaches_the_triple_indirect_level` (`MPOS_EXT4_BMAP3_IMG`), reads
+all 70 000 000 bytes and asserts the bytes past logical 65 804 first (the part
+only `(TIND)` can serve), then the whole file; it writes 4096 bytes at offset
+67 584 000 (inside the triple range), appends 4096 bytes past the end (so the
+triple-indirect allocator runs), rereads 70 004 096 matching, and `e2fsck -fn`
+on the driver-written image is rc 0. Counterfactual: restoring the double-only
+bound (`false && l < …`) makes the read fail - the assertion prints the vector,
+zeros where the pattern should be.
+
+**Named, not approximated.** Block maps past the triple level do not exist
+(four levels are the format's whole height), but `huge_file` size semantics on
+a block map and the syscall-level rename remain.
+
+**Gate** `build/gate-xattr61.log`: exit 0 (with the lane count forced to two, `MPOS_TEST_LANES=2`) - stage 1 `1556 tests, 0 failed` (98.16 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first run (`build/gate-xattr60.log`) failed only on the kernel's own `sched.alternating` (`two tasks at the same priority did not take turns: [0, 1, 0, 1, 0, 0, 0, 1, 1, 1]`, 51/1) - the documented single-core host-contention reading (`docs/notes/12-abi-truthfulness.md` §12.4a); both the x86_64 arm alone at two lanes and this gate are green.
 
 **Gate** `build/gate-xattr59.log`: exit 0 - stage 1 `1555 tests, 0 failed` (86.36 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).

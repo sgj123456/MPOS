@@ -879,3 +879,29 @@ debugfs -R "stat big" "$DIR/bmap/bm.img" 2>/dev/null | sed -n '/^BLOCKS:/,/^TOTA
 if e2fsck -fn "$DIR/bmap/bm.img" >"$DIR/N-bmap.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
 echo "  pin (the env test writes into this image; rebuild it per run):"
 echo "    MPOS_EXT4_BMAP_IMG=$DIR/bmap/bm.img    (1 KiB blocks; 1200000-byte file; direct + (IND) + (DIND))"
+
+# --- === O: a block map's triple-indirect level (item 420) -----------------
+# A block map reaches its fourth level only past 12 + 256 + 65 536 blocks -
+# logical 65 804 (~64.3 MiB at 1 KiB blocks).  A 70 000 000-byte file on a
+# 1 KiB block-mapped image spills through (TIND), then (DIND) and (IND); the
+# pin reads across all four levels and appends through the triple-indirect
+# allocator.
+echo
+echo "== O: a block map's triple-indirect level =="
+mkdir -p "$DIR/bmap3"
+python3 - "$DIR/bmap3/big3.bin" <<'PY'
+import sys
+open(sys.argv[1], "wb").write(bytes((i * 11 + 5) & 0xff for i in range(70000000)))
+PY
+truncate -s 104857600 "$DIR/bmap3/bm3.img"
+mke2fs -q -F -t ext4 -b 1024 \
+    -O ^extent,^has_journal,^metadata_csum,^64bit,^flex_bg,^orphan_file,^ea_inode,^dir_index,^large_file \
+    "$DIR/bmap3/bm3.img"
+debugfs -w -R "write $DIR/bmap3/big3.bin big3" "$DIR/bmap3/bm3.img" >/dev/null 2>&1
+echo "  the file's block map (the (TIND) word is i_block[14]):"
+debugfs -R "stat big3" "$DIR/bmap3/bm3.img" 2>/dev/null | grep -oE '\(TIND\):[0-9]+, \(DIND\):[0-9]+, \(IND\):[0-9]+' | sed 's/^/    /'
+debugfs -R "stat big3" "$DIR/bmap3/bm3.img" 2>/dev/null | grep -oE 'TOTAL: [0-9]+' | sed 's/^/    /'
+debugfs -R "stat big3" "$DIR/bmap3/bm3.img" 2>/dev/null | grep -E "Size:|Blockcount" | sed 's/^/    /'
+if e2fsck -fn "$DIR/bmap3/bm3.img" >"$DIR/O-bmap3.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
+echo "  pin (the env test writes into this image; rebuild it per run):"
+echo "    MPOS_EXT4_BMAP3_IMG=$DIR/bmap3/bm3.img    (1 KiB blocks; 70000000-byte file; (TIND) at logical 65804)"
