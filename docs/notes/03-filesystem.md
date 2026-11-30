@@ -7390,3 +7390,55 @@ check); the leaf fold remains its own rule; a corrupted index is refused with
 wrap and syscall-level rename remain named.
 
 **Gate** `build/gate-xattr72.log` exit 0 at two lanes: stage 1 **1571 tests, 0 failed (122.05 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+### 3.107 A bigalloc volume's virgin group is laid down in clusters (item 432)
+
+§3.103 implemented `GROUP_BLOCK_UNINIT` in the bitmap's unit - blocks - and
+named the case its unit was wrong for: a `bigalloc` bitmap counts clusters, so
+`alloc_block` **skipped** such a group rather than write bits meaning something
+else. On a real volume that is not a corner: `mke2fs -b 1024 -C 16384` (1 KiB
+blocks, 16 KiB clusters, `^has_journal` this time) leaves a 1 GiB volume's
+groups 2 and 6 `flags 0x7` (`_BLOCK_UNINIT | _INODE_UNINIT |
+_INODE_ZEROED`), and the descriptor's free count for them is already net of the
+clusters the group's own metadata touches: **8063 = 8192 - 129**, where the
+block bitmap and the inode bitmap sit in the group's first cluster and the
+2048-block inode table spans 128 more. (The backup groups 1, 3, 5 and 7 are
+`0x5` with 8047 clusters free, and group 0 is `0x4` with 8044.) So the unit a
+virgin bitmap needs is exactly the unit item 414's allocator already counts -
+the initialisation was the only block-shaped piece left.
+
+`Core::init_block_group` now computes the mask in the unit the bitmap counts:
+`ratio = blocks_per_cluster`, one bit per cluster (`units[unit - g *
+clusters_per_group]` for every marked block, `unit = (block - first) / ratio`),
+padding bits past `ceil(count / ratio)` clusters, and no descriptor-count delta -
+the free count was already net of exactly those clusters (a flex member marks
+nothing, because its metadata lives in the leader's range). `alloc_block` no
+longer skips a bigalloc group; it initialises it like any other and then scans
+the cluster bits.
+
+The fixture is the probe's (section T,
+`MPOS_EXT4_BIGALLOC_UNINIT_IMG`): the free counts of groups 0 and 1 are read
+from the image, a random file fills all but eight clusters of that sum
+(`debugfs write`), leaving group 1 with seven clusters and group 2 virgin -
+`e2fsck -fn` rc 0. Pin
+`a_bigalloc_volume_lays_a_virgin_groups_bitmap_down_in_clusters`: the first
+write takes group 1's seven clusters (a fresh file's 7 x 16 KiB extent needs no
+extra index block), so the next write has nowhere to go but group 2; it must
+come from group 2's range (`262145..393216`), clear `_BLOCK_UNINIT` and leave the
+descriptor at **8062** clusters (one taken from 8063). Measured on the written
+copy: group 2's bitmap **130 bits set** (129 metadata clusters + the one
+allocated), `e2fsck -fn` **rc 0** (`14/65536 files, 275312/1048576 blocks`), and
+a remount reads the byte back. Counterfactual (`alloc_block`'s old
+`if has_bigalloc { continue }` reinstated, restored from
+`build/alloc.rs.item432`): the pin fails with the first allocation coming from
+group 3 (`395536`) - a writer that skips the virgin group silently loses the
+first-fit order the format's allocator is expected to follow.
+
+Named: a virgin **flex leader** (its bitmap covers every member's metadata; a
+normal `mke2fs` initialises leaders, so no pin - a hand-built one is the next
+fixture); a **backup group** that is virgin (never produced by `mke2fs`, whose
+backups are `0x5`); cluster sizes outside the measured 8/16/256 ratios; and the
+journal on a 1 KiB/16 KiB bigalloc volume (journal blocks are ordinary
+allocations and the fixture keeps the journal off).
+
+**Gate** `build/gate-xattr73.log` exit 0 at two lanes: stage 1 **1572 tests, 0 failed (124.02 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).

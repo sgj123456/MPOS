@@ -960,3 +960,8 @@ used entries, then `dt_reserved` and a zero word) reproduces every index block
 on the probe images and the driver's own stamps, and a page whose tail disagrees
 is refused with `EUCLEAN` rather than treated as a tree (`docs/notes/` §3.106,
 item 431).
+
+A virgin group's block bitmap is laid down in the unit that bitmap counts: blocks
+on an ordinary volume (§3.103) and **clusters** on a `bigalloc` one, where the
+descriptor's free count is already net of the clusters the group's own metadata
+touches and the mask is built from the same marked blocks (§3.107, item 432).

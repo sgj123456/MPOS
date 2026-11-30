@@ -9425,6 +9425,87 @@ mod tests {
         );
     }
 
+    /// §3.107: a virgin group of a `bigalloc` volume is laid down in the unit
+    /// its bitmap counts - clusters. `mke2fs` leaves most groups on a 1 KiB /
+    /// 16 KiB-cluster volume `_BLOCK_UNINIT` (descriptor free already net of
+    /// the 129 clusters this group's bitmap, inode bitmap and 2048-block inode
+    /// table touch); `alloc_block` used to skip such a group entirely, so the
+    /// first allocation that should land in one walked past it into the next
+    /// initialised group - the fixture is filled to exactly that boundary
+    /// (`build/xprobe-bbu/nf2-fill.img`, probe section T).
+    #[test]
+    fn a_bigalloc_volume_lays_a_virgin_groups_bitmap_down_in_clusters() {
+        let Some(path) = std::env::var_os("MPOS_EXT4_BIGALLOC_UNINIT_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the filled bigalloc image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let again = dev.clone();
+        let fs = mounted(dev);
+        assert!(fs.core.writable().is_ok(), "bigalloc takes writes");
+        assert_eq!(fs.core.sb.blocks_per_cluster(), 16, "a 16 KiB cluster");
+        let group_start = |g: u32| {
+            fs.core.sb.first_data_block as u64 + g as u64 * fs.core.sb.blocks_per_group as u64
+        };
+        // The fixture is filled to leave a handful of clusters in group 1 and
+        // group 2 virgin (the probe fills it from the free counts it reads).
+        let left = fs.core.group(1).free_blocks;
+        assert!(
+            left > 0 && left < 64,
+            "group 1 is nearly full: {left} clusters"
+        );
+        assert_ne!(fs.core.group(2).flags & GROUP_BLOCK_UNINIT, 0);
+        let fill = fs
+            .root()
+            .create("fill", NodeKind::File, None)
+            .expect("create");
+        fill.write_at(0, &alloc::vec![0x41u8; left as usize * 16384])
+            .expect("fill the last clusters");
+        fs.flush_all();
+        assert_eq!(fs.core.group(1).free_blocks, 0, "group 1 has nothing left");
+        // The next allocation has nowhere to go but group 2, which no write has
+        // touched: the driver must lay its bitmap down before taking a cluster.
+        let next = fs
+            .root()
+            .create("next", NodeKind::File, None)
+            .expect("create");
+        next.write_at(0, &[0x42u8; 1])
+            .expect("write into the virgin group");
+        fs.flush_all();
+        let data = fs.core.read_inode(
+            next.as_any()
+                .downcast_ref::<Ext4Ino>()
+                .expect("an ext4 node")
+                .ino,
+        );
+        let first = fs
+            .core
+            .extent_lookup(&data, 0)
+            .expect("the cluster is mapped");
+        assert!(
+            (group_start(2)..group_start(3)).contains(&first),
+            "the first allocation in group 2 comes from group 2, not group 3: {first}"
+        );
+        assert_eq!(
+            fs.core.group(2).flags & GROUP_BLOCK_UNINIT,
+            0,
+            "the group is no longer virgin"
+        );
+        assert_eq!(fs.core.group(2).free_blocks, 8062, "one cluster was taken");
+        assert_eq!(read_all(&*next, 1), b"B".to_vec(), "the byte was written");
+        drop(fs);
+        let again = mounted(again);
+        assert_eq!(
+            read_all(&*again.root().lookup("next").expect("next"), 1),
+            b"B".to_vec()
+        );
+    }
+
     /// §3.106: an index page whose `dx_tail` disagrees with its bytes names a
     /// leaf no hash can be trusted to point at, so a lookup refuses it with
     /// `EUCLEAN` - and the refusal comes from the tail, not from the leaf

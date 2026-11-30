@@ -216,14 +216,6 @@ impl Core {
                 continue;
             }
             if group.flags & GROUP_BLOCK_UNINIT != 0 {
-                // §3.104 named gap: a `bigalloc` bitmap's unit is a cluster,
-                // and this initialisation marks blocks - the honest answer is
-                // to leave such a group alone (and, if it is the last one,
-                // report no space) rather than write a bitmap whose bits mean
-                // something else.
-                if self.sb.has_bigalloc {
-                    continue;
-                }
                 self.init_block_group(g);
                 group = self.group(g);
                 if group.free_blocks == 0 {
@@ -407,18 +399,62 @@ impl Core {
         }
         let used_count = used.iter().filter(|b| **b).count() as i64;
         let delta = used_count - own;
+        // A `bigalloc` volume's bitmap counts **clusters**, not blocks, and its
+        // descriptor's free count is already net of the clusters this group's
+        // own metadata touches (`mke2fs` leaves that arithmetic done): a virgin
+        // non-flex group measured 8192 - 129 clusters where the bitmap block,
+        // the inode bitmap and the group's 2048-block inode table cover 129
+        // clusters, and a flex member's metadata lives in its leader's range so
+        // it has none to mark. So the mask is built from the blocks above, one
+        // bit per cluster, and the descriptor's counts do not move (§3.107).
+        let big = self.sb.has_bigalloc;
+        let ratio = self.sb.blocks_per_cluster() as u64;
+        let clusters_per_group = (per / ratio) as usize;
+        let bits = if big {
+            clusters_per_group
+        } else {
+            per as usize
+        };
+        let valid = if big {
+            (count as u64).div_ceil(ratio) as usize
+        } else {
+            count
+        };
+        let mut units = alloc::vec::Vec::new();
+        units.resize(bits, false);
+        if big {
+            for (i, on) in used.iter().enumerate() {
+                if !*on {
+                    continue;
+                }
+                let block = start + i as u64;
+                let unit = (block - first) / ratio;
+                let bit = unit as usize - g as usize * clusters_per_group;
+                if bit < bits {
+                    units[bit] = true;
+                }
+            }
+        }
         // The valid bits of this bitmap are the volume's blocks-per-group; the
         // tail past the last block of a short final group is padding e2fsck
         // wants set (`Inode 位图末尾的填充值未设置` was the twin warning for
         // the inode bitmap in §3.102).
         self.update_block(group.block_bitmap, |page| {
             page.fill(0);
-            for (i, on) in used.iter().enumerate() {
-                if *on {
-                    page[i / 8] |= 1 << (i % 8);
+            if big {
+                for (i, on) in units.iter().enumerate() {
+                    if *on {
+                        page[i / 8] |= 1 << (i % 8);
+                    }
+                }
+            } else {
+                for (i, on) in used.iter().enumerate() {
+                    if *on {
+                        page[i / 8] |= 1 << (i % 8);
+                    }
                 }
             }
-            for bit in count..per as usize {
+            for bit in valid..bits {
                 page[bit / 8] |= 1 << (bit % 8);
             }
             true
