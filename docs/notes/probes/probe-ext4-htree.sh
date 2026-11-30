@@ -167,3 +167,42 @@ echo "    MPOS_EXT4_HTREE2_IMG=$D2"
 echo "    MPOS_EXT4_HTREE2_RW_IMG=$D2W   (the insert test writes into this copy; recreate it per run)"
 echo "  referee: after the insert test, e2fsck -fn on \$MPOS_EXT4_HTREE2_RW_IMG must be rc 0 and"
 echo "  htree_dump must still say 'Indirect levels: 2' with the root naming one node."
+
+# ---- §3.102: an indexed directory on a metadata_csum volume, and a
+# virgin inode group -----------------------------------------------------
+#
+# `mke2fs` leaves most
+# groups' inode tables/bitmaps uninitialized and the first allocation from one
+# must lay them down. Both are one image recipe: 9000 names fill groups 0-4,
+# so the next inode comes out of a virgin group.
+DXC="$DIR/dxc"
+mkdir -p "$DXC"
+CSUM="$DXC/metacsum.img"
+EAGER="$DXC/eager.img"
+printf 'a\n' > "$DXC/name.txt"
+for pair in "$CSUM" "$EAGER"; do
+  truncate -s 128M "$pair"
+  mke2fs -q -F -t ext4 -b 1024 -I 256 -O dir_index,^has_journal "$pair"
+  debugfs -w -R "mkdir d" "$pair" >/dev/null 2>&1
+  debugfs -w -R "write $DXC/name.txt a" "$pair" >/dev/null 2>&1
+  : > "$DXC/cmds"
+  echo "cd /d" >> "$DXC/cmds"
+  for i in $(seq 0 8999); do
+    printf 'write %s f%04d\n' "$DXC/name.txt" "$i" >> "$DXC/cmds"
+  done
+  debugfs -w -f "$DXC/cmds" "$pair" >/dev/null 2>&1
+  e2fsck -fyD "$pair" >/dev/null 2>&1
+  if e2fsck -fn "$pair" > "$DXC/fn.log" 2>&1; then rc=0; else rc=$?; fi
+  echo "  $(basename "$pair"): e2fsck -fn rc=$rc"
+  debugfs -R "htree_dump d" "$pair" 2>/dev/null | sed -n '1,8p' | sed 's/^/  /'
+  dumpe2fs -h "$pair" 2>/dev/null | grep -E "Free blocks|Block size|Inode size|Checksum type|文件系统特性" | sed 's/^/  /'
+done
+CSUMW="$DXC/metacsum-rw.img"
+EAGERW="$DXC/eager-rw.img"
+cp "$CSUM" "$CSUMW"
+cp "$EAGER" "$EAGERW"
+echo "  driver pins:"
+echo "    MPOS_EXT4_HTREE_CSUM_IMG=$CSUM"
+echo "    MPOS_EXT4_HTREE_CSUM_RW_IMG=$CSUMW   (the create/split test writes this copy)"
+echo "    MPOS_EXT4_UNINIT_IMG=$EAGERW         (the uninit-group test writes this copy)"
+echo "  referee: after each test, e2fsck -fn on its copy must be rc 0."

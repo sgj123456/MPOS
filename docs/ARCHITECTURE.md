@@ -922,4 +922,9 @@ is the format's ceiling - 32-bit logical *blocks* - not a size in bytes
 (`docs/notes/` §3.99, item 424). A directory index's two levels are walked,
 not treated as foreign: `largedir`'s `indirect_levels = 2` is the format's
 bound, and the walk passes through the interior node it names
-(`docs/notes/` §3.100, item 425).
+(`docs/notes/` §3.100, item 425). The first inode taken from a group whose
+descriptor still says its inode bitmap/table are uninitialized lays the group
+down - bitmap zeroed with its padding set, table zeroed unless promised, the
+flag cleared and the descriptor re-checksummed - because `mke2fs` leaves most
+groups virgin and a name in one that still says so is what e2fsck refuses
+(`docs/notes/` §3.102, item 427).

@@ -63,6 +63,7 @@ impl Core {
                 } else {
                     0
                 },
+            flags: le16(&bytes, 18),
         }
     }
 
@@ -283,6 +284,53 @@ impl Core {
         });
     }
 
+    /// Lay down a group's inode table and bitmap the first time an inode is
+    /// taken from it.
+    ///
+    /// `mke2fs` leaves most groups' inode tables/bitmaps *uninitialized*
+    /// (`bg_flags & BG_INODE_UNINIT`) and records the whole group as free; the
+    /// first allocation in such a group is what turns its descriptor into a
+    /// normal one. This driver used to take the bit and leave the flag set, so
+    /// e2fsck answered `位于 /d (12) 的项 "zz-meta-1462" 引用了组 5 中的 inode
+    /// 10476，但该组被设置了 _INODE_UNINIT 标志。` - a name pointing into a
+    /// table the descriptor still calls virgin (§3.102). The bitmap is zeroed
+    /// (a virgin group has no used inode), the table is zeroed when the
+    /// descriptor does not already promise it, the flag goes, and the
+    /// descriptor's checksums are re-stamped.
+    fn init_inode_group(&self, g: u32) {
+        let group = self.group(g);
+        let bs = self.block_size();
+        let ino_len = (self.sb.inodes_per_group as usize).div_ceil(8);
+        self.update_block(group.inode_bitmap, |page| {
+            page[..ino_len].fill(0);
+            // The bits past `inodes_per_group` are padding, and e2fsck wants
+            // them set - `Inode 位图末尾的填充值未设置` was the one warning left.
+            page[ino_len..].fill(0xff);
+            true
+        });
+        if group.flags & GROUP_INODE_ZEROED == 0 {
+            let inode_size = self.sb.inode_size as u64;
+            let per = self.sb.inodes_per_group as u64;
+            let blocks = (per * inode_size).div_ceil(bs as u64);
+            for b in 0..blocks {
+                self.update_block(group.inode_table + b, |page| {
+                    page.fill(0);
+                    true
+                });
+            }
+        }
+        let desc_size = self.sb.desc_size as usize;
+        let at = g as usize * desc_size;
+        let desc_block = self.sb.sb_block + 1 + (at / bs) as u64;
+        let desc_off = at % bs;
+        self.update_block(desc_block, |page| {
+            let flags = le16(page, desc_off + 18) & !GROUP_INODE_UNINIT;
+            set16(page, desc_off + 18, flags | GROUP_INODE_ZEROED);
+            true
+        });
+        self.refresh_group_csums(g);
+    }
+
     pub(crate) fn alloc_inode(&self) -> VfsResult<u32> {
         // Orphaned numbers whose last mapping has gone are freed here, because
         // this is task context and releasing them needs block I/O: the path
@@ -294,6 +342,9 @@ impl Core {
             let group = self.group(g);
             if group.free_inodes == 0 || !self.group_is_live(&group) {
                 continue;
+            }
+            if group.flags & GROUP_INODE_UNINIT != 0 {
+                self.init_inode_group(g);
             }
             // Group 0's bitmap starts with the reserved inodes; allocation
             // begins past them at s_first_ino.

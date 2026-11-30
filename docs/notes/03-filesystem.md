@@ -7026,4 +7026,47 @@ no node to split into (`NoSpace`) - the growth from one level to two is still
 not implemented, and the insert measured here goes into an existing leaf, not
 through a split. A read-only `largedir` volume is all that is claimed.
 
-**Gate** `build/gate-xattr65.log`: `build/gate-xattr66.log`: exit 0 (two lanes) - stage 1 **1563 tests, 0 failed** (117.28 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
+**Gate** `build/gate-xattr66.log`: exit 0 (two lanes) - stage 1 **1563 tests, 0 failed** (117.28 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
+
+### 3.102 The first inode from a virgin group lays the group down (item 427)
+
+`mke2fs` leaves most groups' inode tables and bitmaps **uninitialized**
+(`bg_flags & BG_INODE_UNINIT`, bit 0) and records the whole group free; the
+first allocation from such a group is what turns its descriptor into a normal
+one. This driver took the bit and left the flag set, so a name pointing at that
+inode described a table the descriptor still called virgin - e2fsck:
+`位于 /d (12) 的项 "zz-meta-1462" 引用了组 5 中的 inode 10476，但该组被设置了
+_INODE_UNINIT 标志。` plus `含有已删除或未使用的 inode ... 清除？否`, **rc 4**.
+It only surfaces past the groups `mke2fs` happened to touch, which is why item
+426's 6000-name split test found it.
+
+The instrument is the same probe image pair (128 MiB, 9000 names fill groups
+0-4, the next inode comes from a virgin group 5): `dumpe2fs`/`debugfs` show
+groups 5+ with `free inodes 2048` and the flag set, groups 0-4 initialized.
+
+`init_inode_group(g)` is the whole laying down: zero the inode bitmap's
+`inodes_per_group.div_ceil(8)` bytes, **fill the rest of the bitmap block with
+0xff** (e2fsck's `Inode 位图末尾的填充值未设置` was the only warning left after
+the flag fix), zero the inode table's `inodes_per_group * inode_size` bytes
+when `BG_INODE_ZEROED` is absent, clear `BG_INODE_UNINIT` and set
+`BG_INODE_ZEROED` in the descriptor (`bg_flags`@18), and re-stamp the
+descriptor's checksums through `refresh_group_csums`. `alloc_inode` calls it
+before scanning a group whose `free_inodes` is non-zero and whose flag says
+virgin; the descriptor's free count already says `inodes_per_group`, so the
+ordinary `-1` keeps it right.
+
+Pin (`MPOS_EXT4_UNINIT_IMG`)
+`a_write_that_crosses_into_an_uninitialized_inode_group_lays_it_down`: finds
+the first virgin group, fills every free inode of the groups before it through
+`create`, takes one more, then asserts the flag is clear, the count is
+`inodes_per_group - 1`, the bitmap's first bit is set, every padding bit past
+`inodes_per_group` is 1, and a remount resolves the last name. Counterfactual
+(the `init_inode_group` call negated): the pin fails `left: 1 right: 0` at
+"the group that served the allocation is no longer virgin", and `e2fsck -fn` on
+that written copy is **rc 4** (`独立的零长度 inode ...` for the records written
+into a group the descriptor still calls virgin).
+
+Named: block-uninit groups (`BG_BLOCK_UNINIT`, bit 1) are not laid down by this
+code, so a block allocation from one is still a named gap.
+
+**Gate** `build/gate-xattr67.log`: exit 0 (two lanes) - stage 1 **1564 tests, 0 failed** (119.67 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
