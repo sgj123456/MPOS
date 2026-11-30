@@ -63,6 +63,18 @@ pub mod fanotify;
 #[allow(clippy::tabs_in_doc_comments)]
 pub mod fdinfo;
 pub mod file;
+/// The private-file page source a lazily-paged mapping and a lazily-loaded
+/// program image share - see the module header for why it lives here rather
+/// than beside the mappings that hold it.
+///
+/// Machine-compiled only, per the `no_std` split: it allocates frames and
+/// walks the direct map, so the host build has none of it - and
+/// [`InodeSource::page_object`] is cfg'd with it, falling back to the trait's
+/// own `None`, which is the eager fill the host tests exercise.
+#[cfg(target_os = "none")]
+pub mod filepages;
+#[cfg(target_os = "none")]
+pub use filepages::FilePages;
 /// The descriptor `open_tree(2)` hands out: a mount rather than a file, so
 /// `move_mount` can attach it by name later.
 pub mod fscontext;
@@ -2224,6 +2236,35 @@ impl crate::mm::elf::Source for InodeSource {
 
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Option<usize> {
         self.inode.read_at(offset as u64, buf).ok()
+    }
+
+    /// The image's own file, as the page source a lazy `execve` faults from.
+    ///
+    /// `InodeSource` was built as the bounded reading of a program: the kernel
+    /// heap's largest block is 64 MiB, so a browser's 296 MB image was read a
+    /// page at a time and *placed* a page at a time - the allocation was the
+    /// page, but every page of the program was read and every frame of it
+    /// spent inside `execve` itself. Handing back [`FilePages`] moves the
+    /// reading to the first touch of each page: the segments become VMAs over
+    /// this object, an untouched page is neither read nor held, and the same
+    /// `execve` of that 296 MB image costs the stack and the header pages.
+    ///
+    /// The object is the *private* one deliberately: an image's pages are the
+    /// process's own - a write into `.data` must never reach the file it was
+    /// exec'd from, which is the promise `MAP_PRIVATE` makes and
+    /// [`FilePages::page_at`] keeps by handing out a fresh frame per page.
+    ///
+    /// `mpos_lazy_exec` is the machine's answer, not this module's: the second
+    /// machine declares no such capability because a lazy image there sends
+    /// every sweep program's first instruction into a file-backed fault on the
+    /// ext4 sweep medium, and a lane then wedges in an uninterruptible block
+    /// wait (`docs/ROADMAP.md` item 433's named gap, heartbeat evidence). Its
+    /// programs keep the eager fill - the ABI-correct answer, just not the
+    /// optimisation - and the trait's default `None` is that path with no
+    /// branch here naming an architecture.
+    #[cfg(all(target_os = "none", mpos_lazy_exec))]
+    fn page_object(&self) -> Option<alloc::sync::Arc<dyn crate::mm::vma::MappedObject>> {
+        Some(FilePages::new(self.inode.clone()))
     }
 }
 

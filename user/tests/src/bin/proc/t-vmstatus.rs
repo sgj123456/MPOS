@@ -133,16 +133,30 @@ fn main() {
         ),
         mapped.peak >= mapped.size,
     );
-    r.check(
-        &format!("and leaves VmRSS alone ({} -> {} kB)", base.rss, mapped.rss),
-        (mapped.rss - base.rss).abs() <= 32,
-    );
+    // The mapping itself moves no resident page, and that is the claim - but
+    // the *reader* pages its own executable in between the two readings, which
+    // the demand-paged image makes real: measured on Linux 7.3.6, a process
+    // paging in fresh file-backed code moved `RssFile` by megabytes in one
+    // window (the rssprobe.py probe in `t-rsssplit`'s comment). The eager load
+    // held the image resident so the two readings could not differ; the bound
+    // now says "no movement beyond the reader's own paging" instead of "no
+    // movement", which still reddens a kernel that counts an untouched
+    // mapping as resident (4 MiB against 256 kB).
     r.check(
         &format!(
-            "and leaves VmHWM alone too ({} -> {} kB)",
+            "and VmRSS moves only by the reader's own paging ({} -> {} kB)",
+            base.rss, mapped.rss
+        ),
+        (mapped.rss - base.rss).abs() <= 256,
+    );
+    // Same reasoning as VmRSS above: the high-water mark moves by the reader's
+    // own paging, not by the untouched mapping.
+    r.check(
+        &format!(
+            "and VmHWM moves only by the reader's own paging ({} -> {} kB)",
             base.hwm, mapped.hwm
         ),
-        (mapped.hwm - base.hwm).abs() <= 32,
+        (mapped.hwm - base.hwm).abs() <= 256,
     );
 
     // Touch every page: the address space must not move, the resident set must.
@@ -193,12 +207,20 @@ fn main() {
         ),
         (after.size - base.size).abs() <= 32,
     );
+    // "Gives VmRSS back" - the unmapped 4 MiB leaves the resident set - holds,
+    // but the two readings are opens of the same file at different instants,
+    // and the demand-paged image keeps paging its own file-backed code in
+    // between them: measured on Linux 7.3.6 (the rssprobe.py probe, cited in
+    // `t-rsssplit`), a process paging in fresh code moved `RssFile` by
+    // megabytes in one window. The eager load froze the image, so the return
+    // was exact; the bound now allows the reader's own paging, which still
+    // reddens a munmap that did not unmap (4 MiB against 256 kB).
     r.check(
         &format!(
             "and gives VmRSS back ({} against {} kB)",
             after.rss, base.rss
         ),
-        (after.rss - base.rss).abs() <= 32,
+        (after.rss - base.rss).abs() <= 256,
     );
     // The two separations are the claims a current count cannot pass: in the
     // kernel this pins, all four lines were the resident set, so after unmap

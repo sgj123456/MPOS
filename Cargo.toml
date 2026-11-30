@@ -284,6 +284,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(mpos_pci_config)",
     "cfg(mpos_input_registry)",
     "cfg(mpos_psci_off)",
+    "cfg(mpos_lazy_exec)",
 ] }
 
 [lints]

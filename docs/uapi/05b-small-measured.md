@@ -1749,6 +1749,14 @@ answers its own exit code, a 96 MiB non-program is `ENOEXEC`, a 96 MiB script ru
 refusal is not `ENOSPC`); host PASS, guest 5/5. Counterfactual: the whole-file read restored reddens
 those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the report.
 
+- **`execve` no longer places the image at all (2026-11-29, item 433).** Item 272 bounded the
+  reading; on the first machine the segments are VMAs over the file now and each page faults in
+  on first touch, so the 296 MB shape above costs the stack and the relocation pages - the eager
+  fill is gone there for every file-backed image. (The second machine declares no
+  `mpos_lazy_exec`: its images keep the eager fill until the measured block-path stall closes.)
+  The interpreter is not read whole either. Record:
+  [`docs/uapi/05-work-list.md`](05-work-list.md) item 433, `docs/notes/05-memory-management.md`.
+
 - **`FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` are served** (item 276, §6.157): the PI word names its owner's tid and honours `FUTEX_WAITERS`/`FUTEX_OWNER_DIED`, a dead owner's word is handed on, and `PTHREAD_PRIO_INHERIT` is no longer `ENOSYS` — which is what pulseaudio's assert was waiting for. Priority inheritance itself is still a named gap (kernel-internal ready bands).
 
 - **`/sys/devices/system/cpu/{online,present,possible,offline}` are served** (item 277, §3.31): a Linux CPU list (`0`, one CPU, uniprocessor by design) and an empty `offline`, which is what crashpad reads before it can size its thread list. No `cpuN` directories or hotplug yet.

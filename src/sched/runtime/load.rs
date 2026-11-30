@@ -15,9 +15,9 @@ use super::task::{
 use crate::abi::default_rlimits;
 use crate::hal;
 use crate::hal::AddressSpace;
-use crate::mm::elf::{self, Image};
+use crate::mm::elf::{self, Image, Source};
 use crate::mm::vm::{MapError, MapFlags, Mapping};
-use crate::mm::vma::{ArgBounds, ImageBounds, MappedRange, RangeFile, merge_ranges};
+use crate::mm::vma::{ArgBounds, ImageBounds, MappedRange, RangeFile, Vma, VmaKind, merge_ranges};
 use crate::mm::{self, PAGE_SIZE, pframe};
 use crate::sched::policy::{ARGS_BYTES_MAX, ARGV_MAX};
 use crate::sched::policy::{Priority, TaskId};
@@ -414,7 +414,16 @@ pub(crate) struct Loaded {
     /// What the loader put where, folded into the runs `/proc/<pid>/maps`
     /// prints: the program's segments, the interpreter's, and the stack. See
     /// [`MappedRange`] for why these are not VMAs.
+    ///
+    /// A lazily-loaded image contributes nothing here - its segments are real
+    /// VMAs, in [`Loaded::vmas`], and the eager record would print them twice.
     pub(crate) ranges: Vec<MappedRange>,
+    /// The VMAs a lazily-loaded image is described by: one file-backed run per
+    /// segment, one anonymous run per `.bss`, over the file the image was
+    /// exec'd from. Installed into the new group's table beside the eager
+    /// ranges; empty for an eager load, which fills every page it maps and has
+    /// no fault to answer.
+    pub(crate) vmas: Vec<Vma>,
     /// Every frame that was mapped for this process, for the reaper to give
     /// back when it exits.
     pub(crate) frames: Vec<usize>,
@@ -440,6 +449,149 @@ pub(crate) struct Loaded {
 /// a `Result` rather than a `bool`: a caller that merged the two would tell a
 /// perfectly good image `ENOEXEC` because the machine was busy.
 fn map_image(
+    space: &mut AddressSpace,
+    image: &Image<'_>,
+    base: usize,
+    frames: &mut Vec<usize>,
+    vmas: &mut Vec<Vma>,
+    name: &str,
+) -> Result<bool, SpawnError> {
+    if lazy_layout_ok(image, base) {
+        // The `unwrap` is the check `lazy_layout_ok` just made: a source that
+        // answers `None` there sends the image down the eager arm below, and
+        // this arm is only reached for one that answered `Some`.
+        let object = image.source.page_object().expect("page_object checked");
+        for segment in &image.segments {
+            let vaddr = base + segment.vaddr;
+            let first = pframe::align_down(vaddr, PAGE_SIZE);
+            let file_end = vaddr + segment.filesz;
+            let mem_end = vaddr + segment.memsz;
+            let mut flags = MapFlags::READ | MapFlags::USER;
+            flags.insert(segment.flags & (MapFlags::WRITE | MapFlags::EXEC));
+            // The file-backed run: every page the segment carries bytes for,
+            // described as a VMA over the file rather than filled. Linux's
+            // `elf_map` maps exactly this span - `ELF_PAGESTART(p_vaddr)` up
+            // to `ELF_PAGEALIGN(p_vaddr + p_filesz)` - and faults each page
+            // in from the file on first touch.
+            let file_map_end = pframe::align_up(file_end, PAGE_SIZE);
+            if segment.filesz > 0 {
+                vmas.push(
+                    Vma::new(
+                        first,
+                        file_map_end,
+                        flags,
+                        VmaKind::Frames {
+                            object: Arc::clone(&object),
+                            // The file offset `first` corresponds to. The
+                            // congruence check `lazy_layout_ok` made is what
+                            // keeps this page-aligned: `p_offset` and
+                            // `p_vaddr` agree modulo the page size, which is
+                            // the ELF convention Linux's loader relies on too.
+                            offset: segment.offset - (vaddr - first),
+                            shared: false,
+                        },
+                    )
+                    .named(Arc::from(name)),
+                );
+            }
+            // `.bss`: the run of pages past the file bytes is anonymous, and
+            // the fault path fills it with zeros the same way an anonymous
+            // `mmap` is filled - which is Linux's `vm_brk` over
+            // `ELF_PAGEALIGN(elf_bss)`.
+            let bss_start = pframe::align_up(file_end, PAGE_SIZE);
+            let bss_end = pframe::align_up(mem_end, PAGE_SIZE);
+            if bss_end > bss_start {
+                vmas.push(Vma::new(bss_start, bss_end, flags, VmaKind::Anon));
+            }
+            // Linux's `padzero`: when `.bss` begins **inside** the file's last
+            // partial page, that page holds file bytes before the segment ends
+            // and zeros after them, and one page cannot be both. Linux maps
+            // the file page and then zeroes the tail into the process's own
+            // copy, making it present immediately - so this page is the one
+            // page of a lazy image that is read and placed right here. Leaving
+            // it to the fault path would show the file's raw bytes past
+            // `filesz`, which is not what the program is promised; a later
+            // `MADV_DONTNEED` and retouch re-reads the raw page, which is
+            // also what Linux shows after the same sequence.
+            if segment.memsz > segment.filesz && !file_end.is_multiple_of(PAGE_SIZE) {
+                let page = pframe::align_down(file_end, PAGE_SIZE);
+                let file_at = segment.offset - (vaddr - page);
+                let carried = (file_end - page).min(PAGE_SIZE);
+                place_one_page(space, image.source, page, file_at, carried, flags, frames)?;
+            }
+        }
+        return Ok(true);
+    }
+    map_image_eager(space, image, base, frames)?;
+    Ok(false)
+}
+
+/// Whether `image` can be described as VMAs over its own file rather than
+/// filled.
+///
+/// Four shapes refuse the lazy description and keep the eager fill, and each
+/// is a fact about the image rather than a fault of the machine:
+///
+/// * the source has no file behind it (`page_object` is `None`) - the
+///   kernel's own in-memory spawns, a script resolved into a buffer. There is
+///   nothing to page from, so eager is not an approximation here, it is the
+///   only honest load;
+/// * the load bias is not page-aligned, so no file offset can name the page
+///   a segment starts in;
+/// * a segment breaks the ELF convention that `p_offset` and `p_vaddr` agree
+///   modulo the page size - the convention that lets one file offset name the
+///   whole mapping (and the one Linux's `elf_map` is built on). A pure-bss
+///   segment that starts mid-page fails the same test, because its partial
+///   first page has no file bytes to name;
+/// * two segments share a page. Linux folds such a layout into one mapping;
+///   this table describes them as separate runs, and overlaying one on the
+///   other would silently take the first away - the same collision the eager
+///   arm refuses, refused here before anything is placed.
+fn lazy_layout_ok(image: &Image<'_>, base: usize) -> bool {
+    if image.source.page_object().is_none() {
+        return false;
+    }
+    segments_layable(image, base)
+}
+
+/// The geometric half of the lazy question: can every segment's page span be
+/// named by a file offset and described without overlapping a neighbour?
+///
+/// Split from [`lazy_layout_ok`] so the host tests can pin the arithmetic on
+/// its own - the source half of the question is machine-compiled (a page
+/// object needs an inode), and a test that could only reach the conjunction
+/// would pass on the host for the wrong reason.
+fn segments_layable(image: &Image<'_>, base: usize) -> bool {
+    if !base.is_multiple_of(PAGE_SIZE) {
+        return false;
+    }
+    let mut prev_end = 0usize;
+    for segment in &image.segments {
+        if segment.offset % PAGE_SIZE != segment.vaddr % PAGE_SIZE {
+            return false;
+        }
+        if segment.filesz == 0 && segment.vaddr % PAGE_SIZE != 0 {
+            return false;
+        }
+        let start = base + segment.vaddr;
+        let first = pframe::align_down(start, PAGE_SIZE);
+        if first < prev_end {
+            return false;
+        }
+        prev_end = pframe::align_up(start + segment.memsz, PAGE_SIZE);
+    }
+    true
+}
+
+/// The eager fill `map_image` falls back to: every page of every segment read
+/// from the image's source and placed, right now.
+///
+/// This was the only load there was. The lazy arm above is what replaced it
+/// for a file-backed image, and it stays for the sources with nothing behind
+/// their bytes - and it stays honest for them: an image whose source is a
+/// buffer cannot be re-read later, so the bytes must land in frames now or
+/// never.
+fn map_image_eager(
     space: &mut AddressSpace,
     image: &Image<'_>,
     base: usize,
@@ -508,6 +660,49 @@ fn map_image(
     Ok(())
 }
 
+/// Read one page of `image` into a fresh frame and place it, zero-filling
+/// whatever the file does not carry.
+///
+/// The two callers are the padzero page and a relocation target - the only
+/// pages of a lazy image that must be present *inside* `execve`, because
+/// something in the kernel writes into them before the first instruction of
+/// the new program runs. The shape is the eager arm's per-page loop reduced
+/// to one page: a frame from the user door, the file's slice read through the
+/// direct map, the segment's own permissions, the same two refusals.
+fn place_one_page(
+    space: &mut AddressSpace,
+    source: &dyn crate::mm::elf::Source,
+    page: usize,
+    file_at: usize,
+    carried: usize,
+    flags: MapFlags,
+    frames: &mut Vec<usize>,
+) -> Result<(), SpawnError> {
+    let Some(frame) = mm::alloc_user_frame() else {
+        return Err(SpawnError::OutOfMemory);
+    };
+    frames.push(frame);
+    let dest =
+        unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(frame) as *mut u8, PAGE_SIZE) };
+    dest.fill(0);
+    if carried > 0 {
+        let got = source.read_at(file_at, &mut dest[..carried]);
+        if got != Some(carried) {
+            return Err(SpawnError::NotExecutable);
+        }
+    }
+    match space.try_map(Mapping {
+        virt: page,
+        phys: frame,
+        length: PAGE_SIZE,
+        flags,
+    }) {
+        Ok(()) => Ok(()),
+        Err(MapError::PageTaken) => Err(SpawnError::NotExecutable),
+        Err(MapError::NoFrame) => Err(SpawnError::OutOfMemory),
+    }
+}
+
 /// Give back the frames a half-built image took, before its refusal is
 /// returned.
 ///
@@ -545,9 +740,37 @@ fn give_back_frames(frames: &mut Vec<usize>) {
 /// `r_offset` shifted ends up with a table of pointers into the layout it was
 /// linked for, and the first dereference of one is a fault in the middle of the
 /// program's own data.
-fn apply_rela(space: &AddressSpace, image: &Image<'_>, base: usize) {
+fn apply_rela(
+    space: &mut AddressSpace,
+    image: &Image<'_>,
+    base: usize,
+    frames: &mut Vec<usize>,
+) -> Result<(), SpawnError> {
     for &(offset, addend) in &image.rela {
         let addr = base + offset;
+        // A lazy image's pages are not present yet, and a relocation cannot
+        // wait for a fault: this is the kernel writing into the new program
+        // before its first instruction, so the page is brought in here, the
+        // same way the padzero page is. An eager image has every page present
+        // and never reaches the arm.
+        if space.phys_for_virt(addr).is_none() {
+            let Some(segment) = image.segments.iter().find(|segment| {
+                let start = base + segment.vaddr;
+                start <= addr && addr < start + segment.memsz
+            }) else {
+                // A relocation pointing outside every segment was skipped
+                // before (the `phys_for_virt` miss answered it) and is skipped
+                // the same way now.
+                continue;
+            };
+            let page = pframe::align_down(addr, PAGE_SIZE);
+            let start = base + segment.vaddr;
+            let file_at = segment.offset - (start - page);
+            let carried = ((start + segment.filesz).saturating_sub(page)).min(PAGE_SIZE);
+            let mut flags = MapFlags::READ | MapFlags::USER;
+            flags.insert(segment.flags & (MapFlags::WRITE | MapFlags::EXEC));
+            place_one_page(space, image.source, page, file_at, carried, flags, frames)?;
+        }
         if let Some(phys) = space.phys_for_virt(addr) {
             let ptr = (mm::phys_to_virt(phys & !(PAGE_SIZE - 1)) + (addr % PAGE_SIZE)) as *mut u64;
             unsafe {
@@ -555,10 +778,11 @@ fn apply_rela(space: &AddressSpace, image: &Image<'_>, base: usize) {
             }
         }
     }
+    Ok(())
 }
 
-/// The interpreter an image names, read from the filesystem - `None` when it
-/// names none.
+/// The interpreter an image names, as a source over the file it lives in -
+/// `None` when the image names none.
 ///
 /// A dynamically linked program does not run by itself: the kernel maps the
 /// loader it names, hands over `AT_BASE`, `AT_PHDR` and `AT_ENTRY` on the
@@ -568,13 +792,23 @@ fn apply_rela(space: &AddressSpace, image: &Image<'_>, base: usize) {
 /// the milestones test with - so the lookup lives here rather than in either
 /// of them.
 ///
-/// The bytes come back unparsed because the parsed [`Image`] borrows from
-/// them; the caller keeps the bytes alive for as long as it holds the image.
-/// The path comes back beside them because `/proc/<pid>/maps` names the
-/// interpreter's segments with it, and this is the one place that resolved it.
-pub(crate) fn interpreter_bytes(
-    image: &Image<'_>,
-) -> Result<Option<(Vec<u8>, String)>, SpawnError> {
+/// What comes back is a [`Source`] over the interpreter's **inode**, not the
+/// bytes themselves. The reader this replaces held the whole loader in one
+/// buffer - `/lib/ld-musl-x86_64.so.1` is hundreds of kilobytes read into the
+/// heap at every dynamic `execve`, twice for a script - and now only its
+/// headers are read to parse it, while its segments map as VMAs over the file
+/// and fault in like the program's own. The parsed [`Image`] borrows from the
+/// boxed source, so the caller keeps the box alive for as long as it holds
+/// the image. The path comes back beside it because `/proc/<pid>/maps` names
+/// the interpreter's segments with it, and this is the one place that
+/// resolved it.
+/// What the interpreter lookup hands back: the boxed source the parsed
+/// [`Image`] borrows from, and the path `/proc/<pid>/maps` names the loader's
+/// segments with. A definition rather than an inline type because the pair
+/// appears three lines apart and twice in the signature.
+type InterpSource = (alloc::boxed::Box<dyn Source>, String);
+
+pub(crate) fn interpreter_source(image: &Image<'_>) -> Result<Option<InterpSource>, SpawnError> {
     let Some(path) = &image.interp else {
         return Ok(None);
     };
@@ -586,9 +820,12 @@ pub(crate) fn interpreter_bytes(
     // machine's: a dynamically-linked program exec'd inside a `chroot` finds its
     // `PT_INTERP` there. A boot spawn has no chroot, so `current_root` falls back
     // to the machine root and the resolution is exactly as global as it was.
-    crate::vfs::read_file_opt(path, Some(current_cwd()))
-        .map(|bytes| Some((bytes, String::from(path))))
-        .map_err(|_| SpawnError::NoInterpreter)
+    let inode = crate::vfs::resolve_opt(path, Some(current_cwd()))
+        .map_err(|_| SpawnError::NoInterpreter)?;
+    Ok(Some((
+        alloc::boxed::Box::new(crate::vfs::InodeSource::new(inode)),
+        String::from(path),
+    )))
 }
 
 /// Lay out a program - and its interpreter, when it has one - in `space`, map
@@ -625,26 +862,57 @@ pub(crate) fn load_user(
 ) -> Result<Loaded, SpawnError> {
     let mut frames = Vec::new();
     let mut ranges = Vec::new();
+    let mut vmas = Vec::new();
 
     let base = match interp {
         Some(interp) => {
-            if let Err(refused) = map_image(space, interp, layout.interp_bias, &mut frames) {
-                give_back_frames(&mut frames);
-                return Err(refused);
+            let lazy = match map_image(
+                space,
+                interp,
+                layout.interp_bias,
+                &mut frames,
+                &mut vmas,
+                interp_name.unwrap_or(""),
+            ) {
+                Ok(lazy) => lazy,
+                Err(refused) => {
+                    give_back_frames(&mut frames);
+                    return Err(refused);
+                }
+            };
+            // A lazily-mapped image is described by its VMAs - the file-backed
+            // runs carry the path and the file columns themselves - so the
+            // eager range record would print every segment twice.
+            if !lazy {
+                segment_ranges(interp, layout.interp_bias, interp_name, &mut ranges);
             }
-            segment_ranges(interp, layout.interp_bias, interp_name, &mut ranges);
             layout.interp_bias
         }
         None => 0,
     };
 
-    if let Err(refused) = map_image(space, image, layout.bias, &mut frames) {
+    let main_lazy = match map_image(
+        space,
+        image,
+        layout.bias,
+        &mut frames,
+        &mut vmas,
+        program_name,
+    ) {
+        Ok(lazy) => lazy,
+        Err(refused) => {
+            give_back_frames(&mut frames);
+            return Err(refused);
+        }
+    };
+    if !main_lazy {
+        segment_ranges(image, layout.bias, Some(program_name), &mut ranges);
+    }
+    if interp.is_none()
+        && let Err(refused) = apply_rela(space, image, layout.bias, &mut frames)
+    {
         give_back_frames(&mut frames);
         return Err(refused);
-    }
-    segment_ranges(image, layout.bias, Some(program_name), &mut ranges);
-    if interp.is_none() {
-        apply_rela(space, image, layout.bias);
     }
 
     for index in 0..USER_STACK_PAGES {
@@ -770,6 +1038,7 @@ pub(crate) fn load_user(
         // not its own.
         brk: brk_end.map_or(0, |end| pframe::align_up(layout.bias + end, PAGE_SIZE)),
         ranges: merge_ranges(ranges),
+        vmas,
         frames,
         bounds,
     })
@@ -926,9 +1195,9 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
     // hands over to the root filesystem's init - and on this userland that is
     // a link to busybox, which is dynamically linked. Both cases are the same
     // call: an image that names no interpreter reads none.
-    let interp_file = interpreter_bytes(&image)?;
+    let interp_file = interpreter_source(&image)?;
     let interp = match &interp_file {
-        Some((bytes, _)) => Some(elf::parse(bytes).ok_or(SpawnError::NoInterpreter)?),
+        Some((source, _)) => Some(elf::parse(&**source).ok_or(SpawnError::NoInterpreter)?),
         None => None,
     };
     let interp_name = interp_file.as_ref().map(|(_, path)| path.as_str());
@@ -1005,6 +1274,7 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
                     loaded.frames,
                     loaded.ranges,
                     loaded.bounds,
+                    loaded.vmas,
                 );
                 // The same words the loader just pushed onto this program's
                 // stack, kept so `/proc/<pid>/auxv` reports them rather than
@@ -1136,9 +1406,9 @@ pub fn try_spawn_user(
     // the machine to is one of them, and a dynamic program started at its own
     // entry point runs before its relocations are applied: the first call
     // through the GOT jumps to nothing.
-    let interp_file = interpreter_bytes(&image)?;
+    let interp_file = interpreter_source(&image)?;
     let interp = match &interp_file {
-        Some((bytes, _)) => Some(elf::parse(bytes).ok_or(SpawnError::NoInterpreter)?),
+        Some((source, _)) => Some(elf::parse(&**source).ok_or(SpawnError::NoInterpreter)?),
         None => None,
     };
     let interp_name = interp_file.as_ref().map(|(_, path)| path.as_str());
@@ -1236,6 +1506,7 @@ pub fn try_spawn_user(
                     loaded.frames,
                     loaded.ranges,
                     loaded.bounds,
+                    loaded.vmas,
                 );
                 // The same words the loader just pushed onto this program's
                 // stack, kept so `/proc/<pid>/auxv` reports them rather than
@@ -1531,6 +1802,121 @@ pub fn refused_load_returns_frames() -> Result<(), String> {
         frames_lost == heap_growth,
         "a refused load leaked frames: {frames_lost} frames consumed, \
          {heap_growth} of them the heap's own growth"
+    );
+    Ok(())
+}
+
+/// Test-only door onto the lazy-description rules.
+///
+/// The same shape [`refused_load_returns_frames`] uses: the check belongs to
+/// this module's private function, a `sched::kunit` case is a sibling that
+/// cannot call it, and the synthetic image is built here because the claims
+/// are about *geometry* - layouts no linker emits, which no real file carries.
+///
+/// The counterfactuals are the four refusals: an offset that disagrees with
+/// its vaddr modulo the page size, two segments sharing a page, a pure-bss
+/// segment starting mid-page, and a bias that is not page-aligned. Each one
+/// mapped lazily would place an image the fault path cannot answer for.
+#[cfg(feature = "selftest")]
+pub fn lazy_layout_rules() -> Result<(), String> {
+    use crate::case_check;
+
+    const PHDR_SIZE: usize = 56;
+    const PH_LOAD: u32 = 1;
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+    const ET_EXEC: u16 = 2;
+    const IMAGE_BASE: usize = 0x40_0000;
+
+    /// Assemble a `PT_LOAD`-per-entry ELF64 with each segment's
+    /// `(vaddr, file offset, filesz, memsz)` given directly.
+    fn elf_with(segments: &[(usize, usize, usize, usize)]) -> alloc::vec::Vec<u8> {
+        let mut bytes = alloc::vec![0u8; 2 * PAGE_SIZE];
+        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&(ET_EXEC as u16).to_le_bytes());
+        let machine = if cfg!(target_arch = "x86_64") {
+            EM_X86_64
+        } else {
+            EM_AARCH64
+        };
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        bytes[24..32].copy_from_slice(&(IMAGE_BASE as u64).to_le_bytes());
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        bytes[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes());
+        for (index, &(vaddr, offset, filesz, memsz)) in segments.iter().enumerate() {
+            let ph = 64 + index * PHDR_SIZE;
+            bytes[ph..ph + 4].copy_from_slice(&PH_LOAD.to_le_bytes());
+            bytes[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+            bytes[ph + 8..ph + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+            bytes[ph + 16..ph + 24].copy_from_slice(&(vaddr as u64).to_le_bytes());
+            bytes[ph + 32..ph + 40].copy_from_slice(&(filesz as u64).to_le_bytes());
+            bytes[ph + 40..ph + 48].copy_from_slice(&(memsz as u64).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// `Some(layable)` for a layout that parses, `None` for one `elf::parse`
+    /// refuses first. The distinction matters because a `Result` return keeps
+    /// the case alive: `expect` here would panic and end the machine, and
+    /// `panic = "abort"` hides every case after it.
+    fn layable(segments: &[(usize, usize, usize, usize)]) -> Result<bool, alloc::string::String> {
+        let bytes = elf_with(segments);
+        let Some(image) = elf::parse(&bytes) else {
+            return Err(alloc::format!(
+                "the synthetic image did not parse: {segments:?}"
+            ));
+        };
+        Ok(segments_layable(&image, 0))
+    }
+
+    let congruent = layable(&[
+        (IMAGE_BASE, 0, PAGE_SIZE, PAGE_SIZE),
+        (
+            IMAGE_BASE + PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE + 0x100,
+        ),
+    ]);
+    case_check!(
+        congruent == Ok(true),
+        "a congruent, page-separated layout refused the lazy description: {congruent:?}"
+    );
+    // The incongruent offset stays *inside the file*: `elf::parse` refuses a
+    // segment whose bytes run past the end before the geometry is ever asked,
+    // and a refusal there would be the parse's answer, not the lazy rule's.
+    let incongruent = layable(&[(IMAGE_BASE, 0x10, PAGE_SIZE, PAGE_SIZE)]);
+    case_check!(
+        incongruent == Ok(false),
+        "an offset incongruent with its vaddr was not refused: {incongruent:?}"
+    );
+    let sharing = layable(&[
+        (IMAGE_BASE, 0, PAGE_SIZE, PAGE_SIZE + 0x800),
+        (IMAGE_BASE + PAGE_SIZE + 0x400, PAGE_SIZE, 0x400, 0x400),
+    ]);
+    case_check!(
+        sharing == Ok(false),
+        "two segments sharing a page were not refused: {sharing:?}"
+    );
+    let bss_only = layable(&[
+        (IMAGE_BASE, 0, PAGE_SIZE, PAGE_SIZE),
+        (IMAGE_BASE + PAGE_SIZE + 0x10, PAGE_SIZE, 0, 0x1000),
+    ]);
+    case_check!(
+        bss_only == Ok(false),
+        "a bss-only segment past a page boundary was not refused: {bss_only:?}"
+    );
+    let bytes = elf_with(&[(IMAGE_BASE, 0, PAGE_SIZE, PAGE_SIZE)]);
+    let Some(image) = elf::parse(&bytes) else {
+        return Err(String::from("the bias probe's image did not parse"));
+    };
+    case_check!(
+        !segments_layable(&image, 0x1234),
+        "a non-page-aligned bias was not refused"
     );
     Ok(())
 }

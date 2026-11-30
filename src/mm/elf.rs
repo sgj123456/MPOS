@@ -112,6 +112,28 @@ pub trait Source {
     fn identity(&self) -> Option<((u32, u32), u64)> {
         None
     }
+
+    /// The object an image's pages can be **faulted** from, when its bytes live
+    /// in a file a mapping can page back in - the same private page-at-a-time
+    /// source a `MAP_PRIVATE` `mmap` uses. `None` says the bytes are all this
+    /// source is, and the loader's only honest reading of them is the eager
+    /// one: a page read here and never asked of the file again.
+    ///
+    /// This is what makes an `execve` of a file-backed image lazy. Linux maps
+    /// an executable's segments and faults each page on first touch - `execve`
+    /// of a 296 MB binary costs the headers' worth of memory, not the binary's
+    /// worth, and a page that is never run is never read. An image whose source
+    /// answers `Some` here is mapped as VMAs over this object instead of being
+    /// filled (`load.rs`'s `map_image` decides); a bytes-backed source - the
+    /// kernel's own in-memory spawns, a script resolved into a buffer - keeps
+    /// the eager fill, because there is nothing behind the bytes to page from.
+    ///
+    /// The trait is the seam's own shape: `mm` cannot name an inode, so the
+    /// file-side modules answer with the object erased, exactly as
+    /// `vfs::InodeSource::identity` answers with numbers rather than a node.
+    fn page_object(&self) -> Option<alloc::sync::Arc<dyn crate::mm::vma::MappedObject>> {
+        None
+    }
 }
 
 impl Source for [u8] {

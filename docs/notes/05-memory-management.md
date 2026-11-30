@@ -441,3 +441,87 @@ number in a field a program parses would be worse than the zero.
 `t-dev-zero-mmap` green in both arms.
 
 Full record: [`docs/uapi/`](../uapi/05-work-list.md) item 285.
+
+
+## The exec image is demand-paged (2026-11-29, item 433)
+
+`execve`'s last eager act - item 272 bounded the *reading* of an image, but
+`map_image` still read and placed **every page of every `PT_LOAD` segment
+inside the call** - is replaced by Linux's `load_elf_binary` shape: one
+file-backed VMA per segment over the executable's own file, one anonymous VMA
+for the `.bss` tail, and each page faulting in on first touch through the same
+claim path a `MAP_PRIVATE` file `mmap` uses. An image's cost at the first
+instruction is the stack, the headers and the pages the relocation pass
+targets - not the binary.
+
+**The mechanism, and where each piece lives.** `mm::elf::Source::page_object`
+is the seam: a source whose bytes live in a file answers with the private page
+source (`vfs::filepages::FilePages`, moved out of `sched` for the dependency
+shape - the loader asks the *source*, and `mm` cannot name an inode), and the
+loader maps `VmaKind::Frames` runs over it instead of filling.
+`interpreter_source` hands the loader a source over the interpreter's inode, so
+`ld-musl` is no longer read whole at every dynamic `execve` (twice, for a
+script). `padzero`'s one page and a static image's relocation targets are the
+only pages placed eagerly - the kernel writes into them before the program's
+first instruction, so a fault cannot answer for them yet.
+
+**Four layouts refuse the lazy description and keep the eager fill**, each a
+fact about the image rather than the machine: no file behind the source (the
+kernel's in-memory spawns, a script resolved into a buffer), a bias that is not
+page-aligned, `p_offset` incongruent with `p_vaddr` modulo the page size, and
+two segments sharing a page. Describing such an image lazily would fault raw
+file bytes or overlay one segment's VMA on another's - the eager fill is not an
+approximation for them, it is the only honest load.
+
+**Failure semantics move to Linux's**: a page whose read fails no longer
+refuses the whole `execve` with `ENOEXEC` - the program starts and the touch
+takes `SIGSEGV` (or `SIGBUS` past EOF), which is what Linux answers and what
+the fault path already carries.
+
+**Which machine.** The capability is `mpos_lazy_exec`, declared in
+`.cargo/config.toml` beside the other `mpos_*` words: it says "this machine's
+program images are demand-paged", and it is the machine's answer rather than a
+branch in `vfs` naming an architecture. **Only the first machine declares
+it.** The second keeps the eager fill, and that is a measured decision, not a
+preference: with the lazy loader there, every sweep program's first instruction
+is a file-backed fault on the **ext4** sweep medium (the second machine's test
+programs ride its disk; the first machine's ride the ramfs), and a lane then
+wedges. The heartbeat build caught it: serial stops mid-`t-iret`, the faulting
+task sits in ONE uninterruptible block wait (`park 4`,
+`block_until_uninterruptible`, syscall 221 = the `execve`), its `parks=3947`
+count frozen across 178 heartbeats and 853 s of age, while the cache says it
+still holds `out=2` fill claims and the block mailbox reports `busy=false`
+(`submits=3087 retires=3086`). That inconsistency is a latent block-path defect
+that demand paging merely makes routine; the first machine never exhibits it
+and is green in every run (`pass=363 fail=0`). The second machine's answer is
+the eager fill - Linux's ABI is identical either way, only the optimisation is
+missing - and the stall is the named gap item 433 leaves it. `t-exec-lazy`
+therefore runs on the first machine and sits in the second's `gaps` list
+(`assets/configs/tests.toml`, with the reason beside the other gaps).
+
+**Pins.** `t-exec-lazy` (the first machine; the second prints "skipped" and
+leaves): the executable's `r-x` mapping reports `Anonymous: 0` in `smaps` - the
+eager load's whole image read as the process's own anonymous memory, so the
+counterfactual is the same line at its full size; fresh `.bss` grows `minflt`
+by the span it faults in; the first `.bss` byte is zero before it is touched;
+`MADV_DONTNEED` over the program's own code page answers `0` and calling
+through it re-reads the file. `sched.lazy_layout_rules` on the boot pins the
+four refusals with synthetic images (machine-neutral, so it runs on both). The
+first machine's whole user suite is the correctness pin: every program there is
+exec'd through the new loader.
+
+**Named gaps**: **the second machine's exec image is eager** until the block-path
+stall the lazy faults expose closes (the heartbeat reading above is the evidence
+to start from: one task, one uninterruptible park, a claim it still holds and a
+mailbox that says it is idle); a page whose read fails faults as `SIGSEGV` (the
+fault path has no `BUS_OBJERR` kind yet); `MAP_SHARED` of a plain file still takes
+the eager copy (no writeback exists); and `ETXTBSY` is still not raised for a
+write-open of a running executable. **Gate** `build/gate-exec-lazy3.log`,
+`GATE_EXIT=0` at two lanes (`MPOS_TEST_LANES=2`): stage 1 **1572** host tests,
+0 failed (268.40 s); x86_64 **`pass=363 fail=0`** (one more than the run before
+this item - `t-exec-lazy`; `mpos-kunit 53 passed, 0 failed`); aarch64
+**`pass=356 fail=0`** (`mpos-kunit 52 passed, 0 failed`; `t-exec-lazy` is left
+out by the machine's `gaps`, so the building 378-test set is 356 after the
+22 exclusions), `t-mmap-count` the heaviest lane program (46 s); clippy every
+arm within the ratchet, depgraph unmoved, both workspaces rustfmt's own shape,
+fuzz 23 targets (11 corpus, 12 smoke).

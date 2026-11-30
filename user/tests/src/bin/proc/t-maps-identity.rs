@@ -19,10 +19,14 @@
 //! private file mapping) and `MappedInode`. Both now ask the mount table, the same
 //! door `fstat` uses, so `stat` and `maps` agree by construction.
 //!
-//! **The mapping this test checks is one it makes itself.** `exec` builds
-//! *pre-populated private anonymous* VMAs for an image, so a program's own text is
-//! deliberately not file-backed and has no `maps` line at all - a first draft
-//! asserted on `/proc/self/exe`'s line, found none, and hung a lane.
+//! **The mapping this test checks is one it makes itself.** The later claims do
+//! assert on the exec image's own lines, and what they can say moved once: the
+//! eager load recorded the image as pre-populated private ranges - anonymous
+//! memory that happened to carry the file's three columns - while the
+//! demand-paged load (item 433) describes the same segments as VMAs over the
+//! file, so the lines now come from real file-backed mappings. Both shapes
+//! answer the same offset/dev/inode triple, which is why the claims are about
+//! the triple and not about which description carries it.
 
 use mpos_user_tests::Report;
 

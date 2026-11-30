@@ -13419,3 +13419,58 @@ implemented.
 | **The two defects** | (1) `Inode::nlink` answered `0` for both "untracked" and a tracked zero, and `nlink_of` folded that into the kind's convention — so `stat` reported one name for an inode with none (and `fstat` of an unlinked-but-open file the same). It is `Option<u64>` now: `None` untracked, `Some(0)` deleted, reported as it stands. (2) The refusal lived only at the bottom of `unlink` as `Corrupt` → `EIO`; ext4's `lookup` now refuses a dirent naming a zero-link inode with `VfsError::Unclean` → `EUCLEAN`, so every path door (`stat`, `open`, `unlink`, `rename`) refuses where Linux's `ext4_iget` does. `getdents` still lists the name, as Linux's does. |
 | **Pins** | `vfs::ext4::tests::a_dirent_naming_a_deleted_inode_is_refused_as_unclean` (lookup and unlink are `Unclean`, the handle's count is `Some(0)`); `abi`'s stat test asserts `nlink_of(meta, Some(0)) == 0`. |
 | **Not fixed** | The file cannot be removed — on Linux either; the tree is inconsistent and the remedy is `fsck` or not creating it (item 342's write ordering). `docs/notes/03-filesystem.md` §3.33. |
+
+
+---
+
+**Item 433**, landed 2026-11-30. The eager fill an `execve` still did after item 272 - every page
+of every `PT_LOAD` segment read and placed inside the call - is gone for a file-backed image. The
+segments are VMAs over the executable's own file now, and each page faults in on first touch,
+which is what Linux's `elf_map` does and what item 272's `chromium` shape needs to actually fit:
+item 272 bounded the *reading* (one page per `read_at`, no 296 MB `Vec`), but every page was still
+placed, so an image larger than memory still failed - at `ENOMEM` from `map_image` rather than
+`ENOSPC` from a `Vec`. Now `execve` of that 296 MB binary costs the stack and the pages the
+relocation pass needs, and nothing else until the program touches it.
+
+The mapping shape is Linux's `load_elf_binary`: one file-backed run per segment
+(`ELF_PAGESTART(p_vaddr)` to `ELF_PAGEALIGN(p_vaddr + p_filesz)`) over the private page source a
+`MAP_PRIVATE` file `mmap` uses, one anonymous run for the `.bss` tail, and the one page Linux's
+`padzero` covers - where `.bss` begins inside the file's last partial page - read and placed
+eagerly, because a page cannot be file bytes and zeros at once. A static image's relocations
+populate their own target page the same way (the kernel writes into the new image before its first
+instruction; the old `phys_for_virt` miss silently skipped, which the lazy load would have turned
+into a broken `.got`). The interpreter is no longer read whole either: `interpreter_source` hands
+back a source over its inode, so `/lib/ld-musl-x86_64.so.1`'s hundreds of kilobytes are headers
+only until its own segments are touched.
+
+Four layouts refuse the lazy description and keep the eager fill, each a fact about the image:
+a source with no file behind it (the kernel's in-memory spawns, a script resolved into a buffer),
+a bias that is not page-aligned, a segment whose `p_offset` and `p_vaddr` disagree modulo the page
+size, and two segments sharing a page. The refusals are pinned on the machine
+(`sched.lazy_layout_rules`, synthetic images - the shapes no real linker emits).
+
+The capability is the machine's (`mpos_lazy_exec`, `.cargo/config.toml`) and only the first
+machine declares it. **The second keeps the eager fill**: with the lazy loader there every sweep
+program's first instruction is a file-backed fault on its ext4 medium (its test programs ride the
+disk, the first machine's the ramfs), and a lane then wedges - the heartbeat build showed the
+faulting task in one uninterruptible block wait with its `parks` count frozen for 853 s while the
+cache still counted its fill claims and the block mailbox called itself idle (`pass=363 fail=0` on
+the first machine in the same runs). That is a latent block-path defect demand paging makes
+routine; the eager fill is Linux's ABI either way, only not the optimisation, and the stall is the
+named gap this item leaves the second machine.
+
+| `execve` of a file-backed image | before | now |
+|---|---|---|
+| pages read and placed | every page of every segment | none; faulted per page |
+| resident at the first instruction | the whole image | stack, headers, reloc targets |
+| a read failure | `ENOEXEC` at the call | `SIGSEGV`/`SIGBUS` at the touch (Linux's shape) |
+
+Pins: `t-exec-lazy` (the executable's `r-x` mapping reports `Anonymous: 0` in `smaps`, where the
+eager load's whole image read as the process's own anonymous memory; fresh `.bss` grows `minflt`
+by the span it faults in, which an eager fill cannot show; `MADV_DONTNEED` over the program's own
+code page answers `0` and calling through it re-reads the file); `sched.lazy_layout_rules` on the
+boot; the first machine's whole user suite is the correctness pin - every program there is
+exec'd through the new loader. `t-exec-lazy` sits in the second machine's `gaps` list
+(`assets/configs/tests.toml`), where it builds and says "skipped". `t-maps-identity`'s image-line claims are unchanged in shape (the VMA
+lines report the same offset/dev/inode triple the eager ranges did). Notes:
+`docs/notes/05-memory-management.md` (the exec demand-paging record, appended under Phase 5).

@@ -634,6 +634,10 @@ name = "t-madvise"
 path = "src/bin/mm/t-madvise.rs"
 
 [[bin]]
+name = "t-exec-lazy"
+path = "src/bin/mm/t-exec-lazy.rs"
+
+[[bin]]
 name = "t-map-count-sysctl"
 path = "src/bin/mm/t-map-count-sysctl.rs"
 
