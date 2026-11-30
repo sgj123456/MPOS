@@ -6808,8 +6808,38 @@ bound (`false && l < …`) makes the read fail - the assertion prints the vector
 zeros where the pattern should be.
 
 **Named, not approximated.** Block maps past the triple level do not exist
-(four levels are the format's whole height), but `huge_file` size semantics on
-a block map and the syscall-level rename remain.
+(four levels are the format's whole height); the `huge_file` unit on such an
+inode is measured in §3.96, and the syscall-level rename remains.
+
+## §3.96 A `huge_file` inode counts its `i_blocks` in filesystem blocks (item 421)
+
+Everywhere in ext2/ext4 `i_blocks` is counted in 512-byte sectors - except on
+an inode carrying `i_flags & 0x40000` (the `huge_file` bit), where the same
+quantity is counted in **filesystem blocks**. The driver has carried that unit
+in `block_units(flags)` since the xattr accounting work (§3.89's note), but no
+image had ever made an inode with the flag reach the write path, so the unit was
+unmeasured.
+
+Measured with e2fsprogs, probe `probe-ext4-xattr.sh` section **P** (32 MiB,
+4 KiB blocks, block-mapped, `-O ^extent,...`): a one-block file prints
+`Blockcount: 8`; setting the flag makes e2fsck answer `Inode 12 的 i_blocks 为
+8，应为 1。修复？否` - the same `8` is eight sectors or eight blocks, and the
+flag says which - and after `blocks 1` the volume is clean. That is the
+referee's statement of the unit.
+
+The pin, `a_huge_file_inode_counts_its_blocks_in_filesystem_blocks`
+(`MPOS_EXT4_HUGE_IMG`), reads the 39-byte file, writes 4096 more bytes through
+the block map (one new 4 KiB block), flushes, and reads inode 12's record back:
+`i_blocks` is **2** - one block before, one more - not 9 (sectors) and not 16
+(a cluster-shaped mistake). `e2fsck -fn` on the driver-written image is rc 0.
+Counterfactual: making `block_units` ignore the flag makes the pin report
+`left: 9 right: 2`.
+
+**Named, not approximated.** Files whose size needs the high word (past 4 GiB)
+are parsed by `InodeData` (the high half at 108) but no fixture exercises a
+multi-gigabyte file, and the syscall-level rename remains.
+
+**Gate** `build/gate-xattr62.log`: exit 0 (two lanes, `MPOS_TEST_LANES=2`) - stage 1 `1557 tests, 0 failed` (115.96 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 
 **Gate** `build/gate-xattr61.log`: exit 0 (with the lane count forced to two, `MPOS_TEST_LANES=2`) - stage 1 `1556 tests, 0 failed` (98.16 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first run (`build/gate-xattr60.log`) failed only on the kernel's own `sched.alternating` (`two tasks at the same priority did not take turns: [0, 1, 0, 1, 0, 0, 0, 1, 1, 1]`, 51/1) - the documented single-core host-contention reading (`docs/notes/12-abi-truthfulness.md` §12.4a); both the x86_64 arm alone at two lanes and this gate are green.
 

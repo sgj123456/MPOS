@@ -905,3 +905,29 @@ debugfs -R "stat big3" "$DIR/bmap3/bm3.img" 2>/dev/null | grep -E "Size:|Blockco
 if e2fsck -fn "$DIR/bmap3/bm3.img" >"$DIR/O-bmap3.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
 echo "  pin (the env test writes into this image; rebuild it per run):"
 echo "    MPOS_EXT4_BMAP3_IMG=$DIR/bmap3/bm3.img    (1 KiB blocks; 70000000-byte file; (TIND) at logical 65804)"
+
+# --- === P: a huge_file inode's i_blocks unit (item 421) -------------------
+# With the `huge_file` inode flag set, i_blocks counts **filesystem blocks**,
+# not 512-byte sectors.  Measured the e2fsprogs way: the flag on a one-block
+# 4 KiB file makes e2fsck answer `i_blocks 为 8，应为 1`; setting `blocks 1`
+# makes it clean.  The pin writes one more block through the block map and
+# requires the record to say 2.
+echo
+echo "== P: a huge_file inode's i_blocks unit =="
+mkdir -p "$DIR/huge"
+printf 'huge file body, forty bytes of padding\n' > "$DIR/huge/h.txt"
+truncate -s 33554432 "$DIR/huge/h.img"
+mke2fs -q -F -t ext4 -b 4096 \
+    -O ^extent,^has_journal,^metadata_csum,^64bit,^flex_bg,^orphan_file,^ea_inode,^dir_index,^large_file \
+    "$DIR/huge/h.img"
+debugfs -w -R "write $DIR/huge/h.txt h" "$DIR/huge/h.img" >/dev/null 2>&1
+echo "  before the flag:"
+debugfs -R "stat h" "$DIR/huge/h.img" 2>/dev/null | grep -E "Flags|Size:|Blockcount" | sed 's/^/    /'
+debugfs -w -R "set_inode_field h flags 0x40000" "$DIR/huge/h.img" >/dev/null 2>&1
+echo "  with the huge_file flag (sectors would be 8, filesystem blocks are 1):"
+e2fsck -fn "$DIR/huge/h.img" 2>&1 | grep -E "i_blocks" | sed 's/^/    /'
+debugfs -w -R "set_inode_field h blocks 1" "$DIR/huge/h.img" >/dev/null 2>&1
+debugfs -R "stat h" "$DIR/huge/h.img" 2>/dev/null | grep -E "Flags|Blockcount" | sed 's/^/    /'
+if e2fsck -fn "$DIR/huge/h.img" >"$DIR/P-huge.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
+echo "  pin (the env test writes into this image; rebuild it per run):"
+echo "    MPOS_EXT4_HUGE_IMG=$DIR/huge/h.img    (4 KiB blocks; one block; huge_file flag; i_blocks 1)"
