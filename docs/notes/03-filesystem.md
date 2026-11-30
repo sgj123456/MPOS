@@ -6935,3 +6935,50 @@ question per filesystem, and no shipped one is known to be served by a copy.
 both sides name their instances.
 
 **Gate** `build/gate-xattr64.log`: `build/gate-xattr64.log`: exit 0 (two lanes, `MPOS_TEST_LANES=2`) - stage 1 `1560 tests, 0 failed` (123.71 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
+
+## §3.99 A write may move a file's size past 4 GiB (item 424)
+
+A regular file's size is two on-disk words: `i_size` at byte 4 and
+`i_size_high` at 108 (the word ext2 calls `i_dir_acl`). The driver has parsed
+both since the first ext4 commit, and `InodeData::store` wrote the high half
+back only for regular files - so `stat` of a 5 GiB file was already right and
+`truncate` growing past 4 GiB already moved the word. What was not: a **write**
+whose bytes reach past `u32::MAX`. The write path carried
+
+    if offset + buf.len() as u64 > u32::MAX as u64 { return Err(FileTooBig); }
+
+a false ceiling inherited from a size stored in one word - the extent tree's
+logical index is 32 bits of *blocks* (4 TiB at 1 KiB), not of bytes, and a
+block map's own ceiling is lower and is `bmap_ensure`'s answer. Measured
+against that guard, the pin's first write answers
+`left: Err(FileTooBig) right: Ok(4096)`; the guard now checks the *format*
+ceiling, `end > (u32::MAX + 1) * block_size`, and an overflow of
+`offset + len` is the only other refusal.
+
+The instrument (probe `probe-ext4-xattr.sh` section Q) is a 64 MiB image of
+1 KiB blocks holding a one-block file whose size `debugfs set_inode_field`
+sets to **5 GiB**; e2fsck accepts it because the file is sparse, and prints
+`Size: 5368709120`, `Blockcount: 2`. The pin
+`a_file_larger_than_four_gibibytes_is_read_and_written_sparsely`
+(`MPOS_EXT4_BIG_IMG`) then walks the shape a caller meets:
+
+- `metadata.size` is 5 GiB, not 0: the high word is read as part of the size;
+- a read at 3 GiB - past the medium's end - answers 1024 zeros (a hole);
+- a 4096-byte write at 5 GiB + 1024 is accepted, moves the size to
+  5 GiB + 5120 (read back whole) and the bytes read back;
+- reading at 5 GiB still answers zeros: the gap the write skipped;
+- `truncate(6 GiB)` writes the high word without touching a block, and the
+  tail reads as a hole;
+- after a flush and a remount the size is still 6 GiB and the written bytes
+  are still there;
+- `e2fsck -fn` on the driver-written image: **rc 0**, `debugfs stat f` says
+  `Size: 6442450944`, `Blockcount: 10` (five 1 KiB blocks in sectors).
+
+**Named, not approximated.** The extent ceiling is not reachable with a
+fixture this size: a file at 4 TiB is `FileTooBig` at
+`(u32::MAX + 1) * block_size` - the tree's logical index, named rather than
+tested. A block map's lower ceiling stays `bmap_ensure`'s `FileTooBig`. The
+`huge_file` unit (§3.96) is a different question and still counts `i_blocks`,
+not the size.
+
+**Gate** `build/gate-xattr65.log`: `build/gate-xattr65.log`: exit 0 (two lanes) - stage 1 **1561 tests, 0 failed** (121.01 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..

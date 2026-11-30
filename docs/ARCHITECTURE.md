@@ -916,4 +916,7 @@ syscall layer's copy path gave the new name a fresh inode. A rename whose
 two names sit on two **known** filesystem instances is refused with `EXDEV` -
 the answer the copy hid - through `Inode::different_filesystem`'s third value;
 `None` still keeps the copy for a filesystem that has not named itself
-(`docs/notes/` §3.98, item 423).
+(`docs/notes/` §3.98, item 423). A regular file's size is two on-disk words,
+and a write past `u32::MAX` bytes moves the high one: the write path's refusal
+is the format's ceiling - 32-bit logical *blocks* - not a size in bytes
+(`docs/notes/` §3.99, item 424).

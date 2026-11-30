@@ -931,3 +931,25 @@ debugfs -R "stat h" "$DIR/huge/h.img" 2>/dev/null | grep -E "Flags|Blockcount" |
 if e2fsck -fn "$DIR/huge/h.img" >"$DIR/P-huge.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
 echo "  pin (the env test writes into this image; rebuild it per run):"
 echo "    MPOS_EXT4_HUGE_IMG=$DIR/huge/h.img    (4 KiB blocks; one block; huge_file flag; i_blocks 1)"
+
+# --- === Q: a size larger than 4 GiB is two on-disk words (item 424) --------
+# ext2's `i_dir_acl` is a regular file's `i_size_high`; a size past 4 GiB is
+# therefore in the record, and a *sparse* file can have one on a medium that
+# cannot hold it.  The driver read both halves all along but refused an offset
+# past `u32::MAX` bytes on the **write** side - measured: the write answered
+# `FileTooBig`.  This section builds the image the pin uses: 64 MiB of 1 KiB
+# blocks, a one-block file, then its size set to 5 GiB by debugfs (e2fsck
+# accepts a size the medium cannot hold because the file is sparse).
+echo
+echo "== Q: a file larger than 4 GiB, sparsely =="
+mkdir -p "$DIR/big"
+printf 'hello big\n' > "$DIR/big/b.txt"
+truncate -s 67108864 "$DIR/big/big.img"
+mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^orphan_file,^metadata_csum "$DIR/big/big.img"
+debugfs -w -R "write $DIR/big/b.txt f" "$DIR/big/big.img" >/dev/null 2>&1
+debugfs -w -R "set_inode_field f size 5368709120" "$DIR/big/big.img" >/dev/null 2>&1
+echo "  after set_inode_field f size 5368709120:"
+debugfs -R "stat f" "$DIR/big/big.img" 2>/dev/null | grep -E "Size:|Blockcount" | sed 's/^/    /'
+if e2fsck -fn "$DIR/big/big.img" >"$DIR/Q-big.log" 2>&1; then echo "  e2fsck -fn: rc=0"; else echo "  e2fsck -fn: rc=$?"; fi
+echo "  pin (the env test writes into this image; rebuild it per run):"
+echo "    MPOS_EXT4_BIG_IMG=$DIR/big/big.img    (1 KiB blocks; f is 5 GiB, one block of bytes)"

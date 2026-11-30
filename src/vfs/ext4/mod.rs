@@ -4707,12 +4707,20 @@ impl Inode for Ext4Ino {
                 VfsError::Invalid
             });
         }
-        if offset + buf.len() as u64 > u32::MAX as u64 {
+        // The format's size is two words (§3.99): an offset past 4 GiB is a
+        // size the record can hold, and the only hard ceiling is the extent
+        // tree's logical block index, 32 bits of *blocks*. A block map's own
+        // ceiling is lower, and `bmap_ensure` answers it.
+        let block_size = self.fs.block_size() as u64;
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(VfsError::FileTooBig)?;
+        if end > (u32::MAX as u64 + 1) * block_size {
             return Err(VfsError::FileTooBig);
         }
-        let block_size = self.fs.block_size();
         let mut done = 0;
         let mut pos = offset;
+        let block_size = block_size as usize;
         while done < buf.len() {
             let logical = pos / block_size as u64;
             let in_block = (pos % block_size as u64) as usize;
@@ -12423,5 +12431,86 @@ mod tests {
         again.write_at(0, b"live").expect("write");
         fs.flush_all();
         assert_eq!(inode_word(&dev, again.number() as u32, 4), 4, "a live size");
+    }
+
+    /// A file's size has two on-disk halves (`i_size` and `i_size_high`), and
+    /// the driver has read both since the first ext4 commit but only §3.99
+    /// put the **write** of the high half through a pinned path: a sparse file
+    /// whose size crosses 4 GiB is the shape that makes the high word move.
+    ///
+    /// The probe's image (`MPOS_EXT4_BIG_IMG`) is 64 MiB of 1 KiB blocks
+    /// holding a one-block file `f` whose size was set to **5 GiB** with
+    /// `debugfs set_inode_field` - a size the medium cannot hold linearly, so
+    /// reading it, growing it and truncating it up are all sparse walks.
+    #[test]
+    fn a_file_larger_than_four_gibibytes_is_read_and_written_sparsely() {
+        let Some(path) = std::env::var("MPOS_EXT4_BIG_IMG").ok() else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the big-file image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let again_dev = dev.clone();
+        let fs = mounted(dev);
+        assert_eq!(fs.core.block_size(), 1024, "1 KiB blocks");
+        let gi = 1u64 << 30;
+        let f = fs.root().lookup("f").expect("the probe's file");
+        assert_eq!(
+            f.metadata().size,
+            5 * gi,
+            "the high word is part of the size: five gibibytes, not zero"
+        );
+        // A hole is zeros and reading it must not allocate: the middle of the
+        // file is past the medium's end and still readable.
+        let mut hole = [0xeeu8; 1024];
+        assert_eq!(f.read_at(3 * gi, &mut hole), Ok(1024));
+        assert_eq!(hole, [0u8; 1024], "a hole reads as zeros");
+
+        // Growing through the high word: a write past 5 GiB moves i_size and
+        // i_size_high, and the block it allocates is the only new one.
+        let at = 5 * gi + 1024;
+        assert_eq!(f.write_at(at, &vec![0x5a; 4096]), Ok(4096));
+        assert_eq!(
+            f.metadata().size,
+            at + 4096,
+            "the size crosses the 4 GiB word boundary and is read back whole"
+        );
+        let mut back = vec![0u8; 4096];
+        assert_eq!(f.read_at(at, &mut back), Ok(4096));
+        std::eprintln!(
+            "MEASURE first data at {:?} size {}",
+            back.iter().position(|&b| b != 0),
+            f.metadata().size
+        );
+        assert_eq!(back, vec![0x5a; 4096], "the bytes just written");
+        // ... and the hole between the old end and the write is still zeros.
+        let mut between = [0xeeu8; 1024];
+        assert_eq!(f.read_at(5 * gi, &mut between), Ok(1024));
+        assert_eq!(between, [0u8; 1024], "the gap the write skipped");
+
+        // Truncating **up** writes the high word without touching a block.
+        assert_eq!(f.truncate(6 * gi), Ok(()));
+        assert_eq!(f.metadata().size, 6 * gi, "six gibibytes");
+        fs.flush_all();
+        drop(f);
+
+        // After a remount the record - both halves - is the driver's.
+        let fs = mounted(again_dev);
+        let again = fs.root().lookup("f").expect("f again");
+        assert_eq!(
+            again.metadata().size,
+            6 * gi,
+            "the high word survived a flush and a remount"
+        );
+        let mut tail = [0xeeu8; 512];
+        assert_eq!(again.read_at(6 * gi - 512, &mut tail), Ok(512));
+        assert_eq!(tail, [0u8; 512], "the grown tail is a hole");
+        let mut kept = vec![0u8; 4096];
+        assert_eq!(again.read_at(at, &mut kept), Ok(4096));
+        assert_eq!(kept, vec![0x5a; 4096], "the written bytes stayed");
     }
 }
