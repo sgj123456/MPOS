@@ -2341,6 +2341,19 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         }
     }
 
+    // Two names for one node: Linux returns 0 and moves nothing (its own
+    // `vfs_rename` compares the inodes), and a copy path would unlink the
+    // target name and leave the other hard link pointing at a body no name
+    // reaches. `NOREPLACE` still refuses, because the name is taken.
+    if let Some(target) = &existing
+        && Arc::ptr_eq(&old_inode, target)
+    {
+        if flags & RENAME_NOREPLACE != 0 {
+            return err::EEXIST;
+        }
+        return 0;
+    }
+
     // Renaming takes the old name out of its directory, so the rule that
     // governs `unlink` governs this too: without it, a rename is a way around
     // the permission check - and a rename is what `mv` is. It is also where the
@@ -2399,6 +2412,24 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         // The old name is a link: the new name becomes the same link. Its
         // target text travels verbatim, relative targets and all.
         NodeKind::Symlink => {
+            // A same-filesystem rename moves the name, not the node (§3.97).
+            if old_dir.same_filesystem(&dir) {
+                if existing.is_some() && flags & RENAME_NOREPLACE != 0 {
+                    return err::EEXIST;
+                }
+                return match old_dir.rename_child(&old_name, &dir, &name, existing.as_ref()) {
+                    Ok(()) => {
+                        crate::vfs::inotify::emit_move(
+                            &old_dir, &old_name, &dir, &name, &old_inode,
+                        );
+                        if let Some(victim) = &existing {
+                            crate::vfs::inotify::notify_deleted(victim);
+                        }
+                        0
+                    }
+                    Err(e) => err_of(e),
+                };
+            }
             let target = match old_inode.readlink() {
                 Ok(t) => t,
                 Err(e) => return err_of(e),
@@ -2412,6 +2443,26 @@ pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         }
         // A regular file: copy the bytes, then drop the old name.
         NodeKind::File => {
+            // A same-filesystem rename moves the name, not the body (§3.97):
+            // the inode, its hard links, its extended attributes and its mode
+            // all survive, where the copy below gives the name a new inode.
+            if old_dir.same_filesystem(&dir) {
+                if existing.is_some() && flags & RENAME_NOREPLACE != 0 {
+                    return err::EEXIST;
+                }
+                return match old_dir.rename_child(&old_name, &dir, &name, existing.as_ref()) {
+                    Ok(()) => {
+                        crate::vfs::inotify::emit_move(
+                            &old_dir, &old_name, &dir, &name, &old_inode,
+                        );
+                        if let Some(victim) = &existing {
+                            crate::vfs::inotify::notify_deleted(victim);
+                        }
+                        0
+                    }
+                    Err(e) => err_of(e),
+                };
+            }
             let inode = claim_name!(dir.create(&name, NodeKind::File, None));
             // The copy is the kernel moving bytes between two names of the
             // same file, not a write anyone made: `write_at` stands outside

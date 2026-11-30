@@ -645,6 +645,47 @@ pub trait Inode: Send + Sync + core::any::Any {
         Err(VfsError::Unsupported)
     }
 
+    /// Move the **entry** `name` to `to_name` in `to`, without touching the
+    /// node it names - a same-filesystem rename's whole content for a node
+    /// that is not a directory.
+    ///
+    /// The default refuses, and a caller that hears the refusal falls back to
+    /// its copy path. That is the honest split: a filesystem that can move a
+    /// dirent should answer [`Self::same_filesystem`] and this, and one that
+    /// cannot (a synthetic tree, a share) keeps the old behaviour rather than
+    /// a wrong answer. The difference is not cosmetic - a copy gives the name
+    /// a **new inode**: a hard link's other name keeps pointing at the body
+    /// that was left behind, the owner and the mode have to be re-applied by
+    /// hand, every extended attribute is lost, and a crash between the copy
+    /// and the unlink leaves two bodies where Linux leaves one name moved.
+    ///
+    /// `replaced` is the node currently holding `to_name`, when the caller
+    /// found one; the caller has already refused every kind mismatch, so it is
+    /// a non-directory here (or `None`).
+    fn rename_child(
+        &self,
+        name: &str,
+        to: &Arc<dyn Inode>,
+        to_name: &str,
+        replaced: Option<&Arc<dyn Inode>>,
+    ) -> VfsResult<()> {
+        let _ = (name, to, to_name, replaced);
+        Err(VfsError::Unsupported)
+    }
+
+    /// Whether this directory and `other` are two names on **one filesystem
+    /// instance** - the question `rename(2)` and `link(2)` decide `EXDEV` by,
+    /// and the one a rename has to ask before it may move an entry instead of
+    /// copying bytes.
+    ///
+    /// The default answers no, which keeps every filesystem that has not
+    /// thought about it on the safe side (a copy is a correct answer where an
+    /// entry move across two filesystems is not even expressible).
+    fn same_filesystem(&self, other: &Arc<dyn Inode>) -> bool {
+        let _ = other;
+        false
+    }
+
     /// Swap the two names this directory holds: `a` comes to name what `b`
     /// named and `b` what `a` did. `RENAME_EXCHANGE`'s whole content.
     ///

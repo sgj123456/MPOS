@@ -909,4 +909,7 @@ triple level is the format's last: its first block is logical 65 804, and both
 halves descend and allocate through it (`docs/notes/` §3.95, item 420). On such
 an inode the `huge_file` bit changes `i_blocks`' unit from sectors to filesystem
 blocks, and every charge goes through one `block_units(flags)` (`docs/notes/`
-§3.96, item 421).
+§3.96, item 421). A same-filesystem rename of a non-directory moves the entry
+itself (`Inode::rename_child`, one operation - §3.97, item 422): the inode, its
+other hard links, its mode and its extended attributes survive, where the
+syscall layer's copy path gave the new name a fresh inode.

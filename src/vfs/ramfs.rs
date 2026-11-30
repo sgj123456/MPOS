@@ -1616,6 +1616,56 @@ impl Inode for RamDir {
     /// directory (`dir.links + 1`), the source gives one up, and the moved
     /// directory's own count is untouched - its name count is unchanged, only
     /// which directory holds it.
+    /// A same-filesystem rename of a name that is not a directory: take the
+    /// entry out of this map and put it in the destination map, the same node
+    /// (`Arc`) throughout. A copy would give the name a new inode and every
+    /// other hard link would keep pointing at the old one.
+    fn rename_child(
+        &self,
+        name: &str,
+        to: &Arc<dyn Inode>,
+        to_name: &str,
+        replaced: Option<&Arc<dyn Inode>>,
+    ) -> VfsResult<()> {
+        let at = now();
+        let moved =
+            critical_section::with(|cs| self.entries.borrow(cs).borrow().get(name).cloned());
+        let Some(moved) = moved else {
+            return Err(VfsError::NoEntry);
+        };
+        if moved.metadata().kind == NodeKind::Dir {
+            return Err(VfsError::IsDir);
+        }
+        let _ = replaced;
+        if !self.fs.charge_name(to_name.len()) {
+            return Err(VfsError::NoSpace);
+        }
+        critical_section::with(|cs| {
+            self.entries.borrow(cs).borrow_mut().remove(name);
+        });
+        critical_section::with(|cs| match to.as_any().downcast_ref::<RamDir>() {
+            Some(dst) => {
+                let mut entries = dst.entries.borrow(cs).borrow_mut();
+                entries.remove(to_name);
+                entries.insert(alloc::string::String::from(to_name), moved.clone());
+                dst.mtime.borrow(cs).set(at);
+                Ok(())
+            }
+            None => {
+                let mut entries = self.entries.borrow(cs).borrow_mut();
+                entries.insert(alloc::string::String::from(name), moved.clone());
+                Err(VfsError::Unsupported)
+            }
+        })
+    }
+
+    fn same_filesystem(&self, other: &Arc<dyn Inode>) -> bool {
+        match other.as_any().downcast_ref::<RamDir>() {
+            Some(other) => Arc::ptr_eq(&self.fs, &other.fs),
+            None => false,
+        }
+    }
+
     fn rename_dir_into(&self, name: &str, to: &Arc<dyn Inode>, to_name: &str) -> VfsResult<()> {
         let at = now();
         let moved =

@@ -24,6 +24,7 @@
 
 use rustix::fs::{AtFlags, Mode, OFlags, open, renameat, renameat_with, unlinkat};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// What the test reports: a name, and whether the claim held.
@@ -147,6 +148,44 @@ fn main() {
         "and lands where the path said",
         fs::read(inside("c.done")).ok().as_deref() == Some(&b"by path"[..]),
     );
+
+    // === a file rename moves the entry, not the body ======================
+    //
+    // Measured on Linux 7.3.4: a rename keeps `st_ino` and `st_nlink`. A copy
+    // path gives the new name a *new* inode - every other hard link keeps
+    // pointing at the body that was left behind - which is invisible unless
+    // the test asks the two questions a copy cannot keep.
+    let id = Path::new("/tmp/t-rename_ident");
+    let _ = fs::remove_dir_all(id);
+    if fs::create_dir_all(id).is_ok()
+        && fs::write(id.join("a"), b"identity").is_ok()
+        && fs::hard_link(id.join("a"), id.join("b")).is_ok()
+    {
+        let before = fs::metadata(id.join("a")).expect("the source's metadata");
+        let moved = fs::rename(id.join("a"), id.join("c"));
+        r.check("a file with another hard link renames", moved.is_ok());
+        let after = fs::metadata(id.join("c")).expect("the new name's metadata");
+        r.check(
+            &format!(
+                "and keeps its inode number (before {}, after {})",
+                before.ino(),
+                after.ino()
+            ),
+            before.ino() == after.ino(),
+        );
+        r.check(
+            &format!(
+                "and both names still reach one body (nlink {})",
+                after.nlink()
+            ),
+            after.nlink() == before.nlink() && before.nlink() == 2,
+        );
+        r.check(
+            "and the other name still reads the body",
+            fs::read(id.join("b")).ok().as_deref() == Some(&b"identity"[..]),
+        );
+        let _ = fs::remove_dir_all(id);
+    }
 
     // === a directory rename moves the *subtree* ============================
     //

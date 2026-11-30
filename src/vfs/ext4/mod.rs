@@ -4260,6 +4260,86 @@ impl Inode for Ext4Ino {
         edited
     }
 
+    /// A same-filesystem rename of a name that is not a directory: move the
+    /// dirent, leave the inode alone (§3.82's operation boundary, extended to
+    /// the file case). Measured before this existed: the syscall layer's copy
+    /// path gave the new name a **new inode** - the old name's hard links kept
+    /// pointing at the body that was left behind, its mode and owner had to be
+    /// re-applied by hand, its extended attributes were lost, and a crash
+    /// between the copy and the unlink left two bodies where Linux leaves one
+    /// name moved.
+    ///
+    /// The old and new names may be in one directory or two; only the dirent
+    /// moves either way, so there is no `..` to follow and no link count to
+    /// change. The replace target (already kind-checked by the caller) is
+    /// removed inside the same operation, so a crash leaves the old name, the
+    /// new name, or the target's name - never the target's body with no name.
+    fn rename_child(
+        &self,
+        name: &str,
+        to: &Arc<dyn Inode>,
+        to_name: &str,
+        replaced: Option<&Arc<dyn Inode>>,
+    ) -> VfsResult<()> {
+        self.fs.writable()?;
+        self.require_dir()?;
+        let mut dir = self.data()?;
+        let child = self
+            .fs
+            .dir_lookup(self.ino, &dir, name)?
+            .ok_or(VfsError::NoEntry)?;
+        let child_data = self.fs.read_inode(child);
+        if vfs_kind(&child_data) == NodeKind::Dir {
+            return Err(VfsError::IsDir);
+        }
+        let dst = to
+            .as_any()
+            .downcast_ref::<Ext4Ino>()
+            .ok_or(VfsError::Unsupported)?;
+        let mut dst_dir = dst.data()?;
+        let kind = vfs_kind(&child_data);
+        let file_type = match kind {
+            NodeKind::Symlink => FT_SYMLINK,
+            _ => FT_REG,
+        };
+        self.fs.begin_operation();
+        let edited = (|| -> VfsResult<()> {
+            if let Some(target) = replaced {
+                // The target is a non-directory (the caller's kind rules), so
+                // its name goes first - an `Exists` from the add would tell the
+                // caller nothing useful.
+                let target_ino = target
+                    .as_any()
+                    .downcast_ref::<Ext4Ino>()
+                    .ok_or(VfsError::Unsupported)?
+                    .ino;
+                self.fs.dir_remove(&mut dst_dir, dst.ino, to_name)?;
+                let mut t = self.fs.read_inode(target_ino);
+                if t.links > 1 {
+                    t.links -= 1;
+                } else {
+                    t.links = 0;
+                }
+                self.fs.write_inode(target_ino, &t);
+            }
+            self.fs
+                .dir_add(&mut dst_dir, dst.ino, to_name, child, file_type)?;
+            self.fs.dir_remove(&mut dir, self.ino, name)?;
+            self.fs.write_inode(dst.ino, &dst_dir);
+            self.fs.write_inode(self.ino, &dir);
+            Ok(())
+        })();
+        self.fs.end_operation();
+        edited
+    }
+
+    fn same_filesystem(&self, other: &Arc<dyn Inode>) -> bool {
+        match other.as_any().downcast_ref::<Ext4Ino>() {
+            Some(other) => Arc::ptr_eq(&self.fs, &other.fs),
+            None => false,
+        }
+    }
+
     fn rmdir(&self, name: &str) -> VfsResult<()> {
         self.fs.writable()?;
         self.require_dir()?;
@@ -5131,6 +5211,49 @@ mod tests {
     /// mean what it says. The counterfactual is the constant-0 arm §3.37
     /// records: with the cache holding a create's blocks, a `sync` that answers
     /// without this call leaves them in memory, and a poweroff eats them.
+    /// §3.97: a same-filesystem rename moves the **entry**; the inode, its
+    /// extended attributes and (through the syscall layer's hard-link no-op)
+    /// its other names survive. The copy path this replaced gave the new name
+    /// a fresh inode - measured on the guest before the change: `st_ino` moved
+    /// and `st_nlink` fell, while Linux answers the same number and the same
+    /// count.
+    #[test]
+    fn a_same_filesystem_rename_moves_the_entry_not_the_body() {
+        use crate::vfs::xattr::XattrOps;
+        let fs = mounted(Arc::new(format_ext4()));
+        let root: Arc<dyn Inode> = fs.root();
+        let a = root.create("a", NodeKind::File, None).expect("create a");
+        assert_eq!(a.write_at(0, b"body"), Ok(4));
+        a.xattr_store()
+            .expect("the disk store")
+            .set("user.k", b"v", 0)
+            .expect("set");
+        let ino_a = a.metadata().ino;
+        assert_eq!(
+            root.rename_child("a", &root, "b", None),
+            Ok(()),
+            "one filesystem, so the entry must move"
+        );
+        let b = root.lookup("b").expect("the new name");
+        assert_eq!(
+            b.metadata().ino,
+            ino_a,
+            "a rename moves the name; a copy would give it a new inode"
+        );
+        assert_eq!(read_all(&*b, 4), &b"body"[..]);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            b.xattr_store()
+                .expect("the disk store")
+                .get("user.k", Some(&mut buf))
+                .expect("get"),
+            1,
+            "the attribute travels with the inode"
+        );
+        assert!(root.lookup("a").is_err(), "and the old name is gone");
+        fs.flush_all();
+    }
+
     #[test]
     fn sync_hands_the_cache_to_the_device() {
         let dev = mpos_blk::Counted::new("ext4-sync", Arc::new(format()), || 0);
