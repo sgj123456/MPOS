@@ -988,3 +988,47 @@ else
 fi
 echo "  pin (copy the image before a run; the pin writes the first virgin group):"
 echo "    MPOS_EXT4_BLOCK_UNINIT_IMG=$DIR/bu/block-uninit.img"
+
+# §3.107: a `bigalloc` volume's virgin groups. `mke2fs` leaves most groups of a
+# 1 KiB-block / 16 KiB-cluster volume `_BLOCK_UNINIT` (flags 0x7) with the
+# descriptor's free count already net of the clusters this group's bitmap, inode
+# bitmap and inode table touch (129 here: 2 blocks in the first cluster and 2048
+# inode-table blocks across 128 more). The driver must lay such a bitmap down in
+# **clusters** - and the pin needs the allocation that would land in one, so the
+# image is filled to exactly the end of group 1 and no further.
+BBU="$DIR/bigalloc-uninit"
+mkdir -p "$BBU"
+NF="$BBU/nf.img"
+truncate -s 1G "$NF"
+mke2fs -q -F -t ext4 -b 1024 -C 16384 -O bigalloc,^flex_bg,^has_journal "$NF"
+FILL="$BBU/fill.bin"
+COUNT=$(python3 - "$NF" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+gd = 2 * 1024
+free = []
+for g in range(2):
+    o = gd + g * 64
+    free.append(struct.unpack_from("<H", d, o + 12)[0])
+print(free[0] + free[1] - 8)
+PY
+)
+dd if=/dev/urandom of="$FILL" bs=16384 count="$COUNT" status=none
+debugfs -w -R "write $FILL f" "$NF" >/dev/null 2>&1
+python3 - "$NF" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+gd = 2 * 1024
+for g in range(4):
+    o = gd + g * 64
+    bb, ib, it, fb, fi = struct.unpack_from("<IIIHH", d, o)
+    flags = struct.unpack_from("<H", d, o + 18)[0]
+    print("  g%d bb=%d ib=%d it=%d free=%d flags=%#x" % (g, bb, ib, it, fb, flags))
+PY
+if e2fsck -fn "$NF" > "$BBU/fn.log" 2>&1; then rc=0; else rc=$?; fi
+echo "  filled to group 1's end: e2fsck -fn rc=$rc"
+tail -1 "$BBU/fn.log" | sed 's/^/  /'
+cp "$NF" "$BBU/nf-pin.img"
+echo "  pin (copy the image before a run; the pin fills the last clusters and"
+echo "  then takes one cluster from the virgin group 2):"
+echo "    MPOS_EXT4_BIGALLOC_UNINIT_IMG=$BBU/nf-pin.img"
