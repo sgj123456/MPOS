@@ -208,3 +208,162 @@ echo "    MPOS_EXT4_HTREE_CSUM_IMG=$CSUM"
 echo "    MPOS_EXT4_HTREE_CSUM_RW_IMG=$CSUMW   (the create/split test writes this copy)"
 echo "    MPOS_EXT4_UNINIT_IMG=$EAGERW         (the uninit-group test writes this copy)"
 echo "  referee: after each test, e2fsck -fn on its copy must be rc 0."
+
+# ---- §3.105: a two-level index on a metadata_csum volume ------------------
+#
+# The §3.101 image's root still names leaves directly: one level, with two
+# leaf parents. Wrapping that root in one more interior node makes the tree
+# two levels deep, which is what `largedir` looks like - and on a
+# `metadata_csum` volume every rewritten block has three tails to keep right
+# (the leaf trailer, the index `dx_tail`, and the extent block's checksum).
+# The format cannot be built from names alone at this size (a root fills only
+# after 127 node children, which needs ~270 000 names), so the wrap is crafted:
+# append one logical block to the directory's last extent, write the node,
+# make the root name it, and restamp superblock/gdt/bitmap/inode/extent/dx
+# checksums exactly as the crate's csum.rs does for each.
+D2C="$DIR/d2c"
+mkdir -p "$D2C"
+MC2="$D2C/mc2.img"
+cp "$CSUM" "$MC2"
+python3 - "$MC2" <<'PY'
+import struct, subprocess, sys
+
+img = sys.argv[1]
+def debugfs(command):
+    out = subprocess.run(["debugfs", "-R", command, img], capture_output=True, text=True)
+    return out.stdout.strip()
+
+def crc32c(seed, data):
+    crc = seed
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc & 0xFFFFFFFF
+
+d = bytearray(open(img, "rb").read())
+sb = 1024
+bs = 1024 << struct.unpack_from("<I", d, sb + 24)[0]
+first = struct.unpack_from("<I", d, sb + 20)[0]
+bpg = struct.unpack_from("<I", d, sb + 32)[0]
+dsize = struct.unpack_from("<H", d, sb + 254)[0] or 32
+incompat = struct.unpack_from("<I", d, sb + 96)[0]
+seed = struct.unpack_from("<I", d, sb + 624)[0]
+gd0 = (first + 1) * bs
+itab = struct.unpack_from("<I", d, gd0 + 8)[0]
+inode_size = 256  # the §3.101 recipe writes 256-byte inodes
+rec = itab * bs + 11 * inode_size
+root = int(debugfs("bmap d 0")) * bs
+free = int(debugfs("ffb 1").split()[-1])
+g = (free - first) // bpg
+gd = gd0 + g * dsize
+bit = (free - first) % bpg
+bb = struct.unpack_from("<I", d, gd)[0]
+
+def stamp_dx(page, entries_at, limit, count):
+    tail = entries_at + limit * 8
+    s = crc32c(seed, struct.pack("<I", 12))
+    s = crc32c(s, struct.pack("<I", struct.unpack_from("<I", d, rec + 100)[0]))
+    s = crc32c(s, page[: entries_at + count * 8])
+    s = crc32c(s, page[tail : tail + 4])
+    s = crc32c(s, bytes(4))
+    struct.pack_into("<I", page, tail + 4, s)
+
+bitmap = bytearray(d[bb * bs : (bb + 1) * bs])
+if bitmap[bit // 8] >> (bit % 8) & 1:
+    sys.exit("the free block's bit is not clear")
+bitmap[bit // 8] |= 1 << (bit % 8)
+d[bb * bs : (bb + 1) * bs] = bitmap
+struct.pack_into("<H", d, gd + 12, struct.unpack_from("<H", d, gd + 12)[0] - 1)
+struct.pack_into("<I", d, sb + 12, struct.unpack_from("<I", d, sb + 12)[0] - 1)
+
+size = struct.unpack_from("<I", d, rec + 4)[0]
+blocks = struct.unpack_from("<I", d, rec + 28)[0]
+gen = struct.unpack_from("<I", d, rec + 100)[0]
+if d[root + 28] != 1 or d[root + 30] != 1:
+    sys.exit("the root is not a one-level index")
+count = struct.unpack_from("<H", d, root + 34)[0]
+b0 = struct.unpack_from("<I", d, root + 36)[0]
+children = [(0, b0)] + [
+    struct.unpack_from("<II", d, root + 40 + (i - 1) * 8) for i in range(1, count)
+]
+
+def leaves(at):
+    _, n, _, depth = struct.unpack_from("<HHHH", d, at)
+    if depth == 0:
+        return [(at, struct.unpack_from("<H", d, at + 2)[0])]
+    out = []
+    for i in range(n):
+        q = at + 12 + i * 12
+        lo, hi = struct.unpack_from("<II", d, q + 4)
+        out += leaves((lo | (hi << 32)) * bs)
+    return out
+
+leaf, n = leaves(rec + 40)[-1]
+q = leaf + 12 + (n - 1) * 12
+lb = struct.unpack_from("<I", d, q)[0]
+rawlen = struct.unpack_from("<H", d, q + 4)[0] & 0x7FFF
+lo, hi = struct.unpack_from("<II", d, q + 8)
+start = lo | (hi << 32)
+if lb + rawlen != size // bs or start + rawlen != free:
+    sys.exit("the last extent does not end where the free block starts")
+struct.pack_into("<H", d, q + 4, rawlen + 1)  # one more block, still written
+struct.pack_into("<I", d, rec + 4, size + bs)
+struct.pack_into("<I", d, rec + 28, blocks + bs // 512)
+newlog = size // bs
+
+node = free * bs
+d[node : node + bs] = bytes(bs)
+struct.pack_into("<IHH", d, node, 0, bs, 0)
+struct.pack_into("<HH", d, node + 8, 126, count)
+struct.pack_into("<I", d, node + 12, b0)
+for i in range(1, count):
+    struct.pack_into("<II", d, node + 16 + (i - 1) * 8, children[i][0], children[i][1])
+struct.pack_into("<B", d, root + 30, 2)  # two levels
+struct.pack_into("<H", d, root + 34, 1)
+struct.pack_into("<I", d, root + 36, newlog)
+d[root + 40 : root + bs] = bytes(bs - 40)
+
+page = bytearray(d[root : root + bs])
+stamp_dx(page, 32, 123, 1)
+d[root : root + bs] = page
+page = bytearray(d[node : node + bs])
+stamp_dx(page, 8, 126, count)
+d[node : node + bs] = page
+
+page = bytearray(d[rec : rec + 256])
+page[124] = page[125] = page[130] = page[131] = 0
+s = crc32c(seed, struct.pack("<I", 12))
+s = crc32c(s, struct.pack("<I", gen))
+c = crc32c(s, page)
+struct.pack_into("<H", page, 124, c & 0xFFFF)
+struct.pack_into("<H", page, 130, c >> 16)
+d[rec : rec + 256] = page
+
+s = crc32c(seed, struct.pack("<I", 12))
+s = crc32c(s, struct.pack("<I", gen))
+struct.pack_into("<I", d, leaf + bs - 4, crc32c(s, d[leaf : leaf + bs - 4]))
+
+c = crc32c(seed, d[bb * bs : bb * bs + bpg // 8])
+struct.pack_into("<H", d, gd + 24, c & 0xFFFF)
+struct.pack_into("<H", d, gd + 56, c >> 16)
+desc = bytearray(d[gd : gd + dsize])
+desc[30] = desc[31] = 0
+c = crc32c(crc32c(seed, struct.pack("<I", g)), desc)
+struct.pack_into("<H", d, gd + 30, c & 0xFFFF)
+struct.pack_into("<I", d, sb + 96, incompat | 0x4000)  # largedir: depth 2 is allowed
+page = bytearray(d[sb : sb + 1024])
+page[1020:1024] = bytes(4)
+struct.pack_into("<I", d, sb + 1020, crc32c(0xFFFFFFFF, page[:1020]))
+open(img, "wb").write(d)
+print("  crafted: root logical 0 -> node logical %d (block %d), size %d" % (newlog, free, size + bs))
+PY
+if e2fsck -fn "$MC2" > "$D2C/fn.log" 2>&1; then rc=0; else rc=$?; fi
+echo "  mc2: e2fsck -fn rc=$rc"
+tail -2 "$D2C/fn.log" | sed 's/^/  /'
+debugfs -R "htree_dump d" "$MC2" 2>/dev/null | sed -n '1,10p' | sed 's/^/  /'
+MC2W="$D2C/mc2-rw.img"
+cp "$MC2" "$MC2W"
+echo "  driver pins:"
+echo "    MPOS_EXT4_HTREE_CSUM2_IMG=$MC2"
+echo "    MPOS_EXT4_HTREE_CSUM2_RW_IMG=$MC2W   (the two-level split test writes this copy)"

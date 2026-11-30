@@ -7269,3 +7269,73 @@ would be 123/126 with `csum_tail(true)`; the walk and split path are the same,
 but no image exercised it).
 
 **Gate** `build/gate-xattr69b.log` exit 0 at two lanes: stage 1 1567/0 (105.92 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first full run (`build/gate-xattr69.log`) was red only on `t-thread-join timeout=120s` in the x86_64 arm - the multi-lane stall recorded in §3.63 and §3.74, whose arm re-runs have been green; `build/gate-xattr69-x86.log` is `pass=362 fail=0` (stage 1 1567/0, 47.48 s) and this run is green.
+
+### 3.105 A two-level index on a `metadata_csum` volume is walked and split (item 430)
+
+Item 429 exercised the second level on a **`^metadata_csum`** image, and item
+426 the one-level index on a **`metadata_csum`** one. §3.104 named the
+combination as unmeasured for a reason: it is unreachable from names alone.
+`metadata_csum` lowers the root's limit to 123 and a node's to 126 (the eight
+tail bytes), so 9 000 names produce only `count 2` at the root (already the
+image §3.101 uses), and reaching 127 node children needs ~270 000 names. The
+image was therefore wrapped by hand, as §S wrapped the one-level tree.
+
+Instrument: `probe-ext4-htree.sh` §3.105, starting from §3.101's
+`metacsum.img` (128 MiB, 1 KiB blocks, 256-byte inodes, 9 000 names in `d`,
+e2fsck-built index, `e2fsck -fn` clean). The script's python heredoc appends
+one block to the directory's last contiguous extent (`len 37 -> 38`; adding an
+extent entry instead draws `Inode 12 extent 的尾部超出了允许的值`, and under
+`-fy` a truncation), allocates free block 17 938 (group 2), writes a new
+interior node at **logical 180** holding the old root's two entries, leaves the
+root as `count 1, limit 123, indirect_levels 2`, sets `largedir`
+(`s_feature_incompat` bit 0x4000; without it e2fsck answers `根结点无效`), and
+restamps every checksum it touched: the superblock (`crc32c(!0, sb[..1020])`
+at 1020), the group descriptor, the block bitmap, the directory's extent block
+and inode record. The checksum seed is `le32(sb + 624)` - the field the grown
+rev-1 superblock carries, not byte 264 as a stale comment here said - and the
+python `crc32c` (reflected 0x82F63B78, no final xor) reproduces every stored
+value in the clean image first.
+
+Result: `build/xprobe-htree/d2c/mc2.img`, root `count 1 / limit 123 / levels
+2`, spine `limit 126`, directory `Size` 184320 -> 185344, `e2fsck -fn` rc 0
+(`9013/32768 files, 18971/131072 blocks`), `htree_dump` `Indirect levels: 2`.
+
+Pins (all on fresh copies, all absent-by-default env vars):
+
+- `a_metadata_csum_index_is_walked_to_its_leaves` (`MPOS_EXT4_HTREE_CSUM_IMG`)
+  restores the §3.101 walk pin **item 426's commit lost** while keeping the
+  claim in §3.101's record: item 426's commit landed the pin in the same commit
+  as §3.101 and item 427's `76cd1d6` dropped the test (found with
+  `git log -S`), so the record described a pin that was not in the tree. It
+  asserts one level, the root's limit 123 computed with `csum_tail(true)` and
+  the node's 126, names `f0042`/`f8999` resolving, and 9002 entries.
+- `a_two_level_index_on_a_metadata_csum_volume_is_walked`
+  (`MPOS_EXT4_HTREE_CSUM2_IMG`): levels 2, root count 1, spine limit 126, both
+  halves' names resolve, 9002 entries.
+- `a_split_toward_a_two_level_metadata_csum_index_stamps_its_tails`
+  (`MPOS_EXT4_HTREE_CSUM2_RW_IMG`): 8 000 creates `zz00000..zz0007999` fill hash
+  leaves; the spine grows past its two children, every record stays keyed by
+  the subtree minimum, the root stays `count 1` two levels deep, `read_dir`
+  17 002, remount reads; the written image is `e2fsck -fn` rc 0
+  (`17013/32768 files, 19181/131072 blocks`) and `htree_dump` still prints
+  `Indirect levels: 2` with the grown spine entries (`0x2bf5f9cc`, `0x5a25c07e`,
+  `0x87718fde`, `0xb612aee2`).
+
+The split needed no code change: item 429's `frames` walk and item 426's
+tail-aware limits/stamping already carry a checksummed interior node - the
+8-byte `dx_tail` is written by `stamp_dx_tail` from the limit the node records.
+That is exactly what this item had to prove, because both halves were only
+tested on trees where the other half's condition was absent.
+
+Counterfactual (`csum_tail` forced to 0): the walk pin asserts
+`left: 124 right: 123` - the root's own limit tells the driver the index spends
+eight bytes on a checksum, and a driver that does not know that refuses every
+real metadata_csum index (the shape item 426 fixed one level down).
+
+Named: the **one-to-two-level growth** (still needs 127 node children, ~270 000
+names - no pin), the `dx_tail` fold itself (unmeasured: index blocks are walked
+without being checksum-verified, §3.101), and the `largedir` flag on a
+one-level image (a root with levels 0 but the feature set is not refused - no
+claim either way).
+
+**Gate** `build/gate-xattr70.log` exit 0 at two lanes: stage 1 **1570 tests, 0 failed (122.48 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
