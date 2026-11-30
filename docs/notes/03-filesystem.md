@@ -6844,3 +6844,51 @@ multi-gigabyte file, and the syscall-level rename remains.
 **Gate** `build/gate-xattr61.log`: exit 0 (with the lane count forced to two, `MPOS_TEST_LANES=2`) - stage 1 `1556 tests, 0 failed` (98.16 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first run (`build/gate-xattr60.log`) failed only on the kernel's own `sched.alternating` (`two tasks at the same priority did not take turns: [0, 1, 0, 1, 0, 0, 0, 1, 1, 1]`, 51/1) - the documented single-core host-contention reading (`docs/notes/12-abi-truthfulness.md` §12.4a); both the x86_64 arm alone at two lanes and this gate are green.
 
 **Gate** `build/gate-xattr59.log`: exit 0 - stage 1 `1555 tests, 0 failed` (86.36 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+## §3.97 A same-filesystem rename moves the entry, not the body (item 422)
+
+`rename(2)` of a regular file or a symlink was the syscall layer's copy path:
+create a new inode under the new name, copy the bytes in 64 KiB chunks, then
+unlink the old name. Every directory's rename has been one transaction since
+§3.82, so the two halves disagreed - a directory kept its inode, a file did
+not. What the copy loses is not cosmetic: **every other hard link keeps
+pointing at the body that was left behind**, the new name is a new inode with a
+new number, the mode and owner have to be re-applied by hand, every extended
+attribute is dropped, and a crash between the copy and the unlink leaves two
+bodies where Linux leaves one name moved.
+
+Measured on the guest with `same_filesystem` forced to answer no (the copy
+path), `t-rename`'s claims: `FAIL: and keeps its inode number (before 1506,
+after 1507)` and `FAIL: and both names still reach one body (nlink 1)` - the
+source's two names had become one, and the moved name was a stranger. With the
+entry move both claims hold (`ok:` on the same program).
+
+The door is the filesystem's: `Inode::rename_child(name, to, to_name, replaced)`
+defaults to `Unsupported` (a caller that hears the refusal keeps its copy path),
+and `Inode::same_filesystem(other)` answers whether the two names are on one
+instance. `Ext4Ino` moves the dirent through `dir_add`/`dir_remove` inside
+`begin_operation`/`end_operation` (one journal transaction, §3.82's boundary),
+removes a replaced non-directory's name in the same operation and decrements
+its link count, and compares the two inodes' `Arc<Core>`. `RamDir` moves the
+`BTreeMap` entry, the same `Arc` throughout, and compares the shared `Usage`.
+The syscall layer asks `same_filesystem` before the copy, and also returns 0
+without moving when the two names already reach one inode (Linux's own
+`vfs_rename` short-circuit; `NOREPLACE` still answers `EEXIST`, because the
+name is taken).
+
+The pins: `a_same_filesystem_rename_moves_the_entry_not_the_body` (host, ext4:
+inode number, body and `user.k` all survive the move; counterfactual - the
+default `Unsupported` body restored - answers `left: Err(Unsupported)
+right: Ok(())`), and `t-rename`'s "a file with another hard link renames / and
+keeps its inode number / and both names still reach one body / and the other
+name still reads the body".
+
+**Named, not approximated.** A rename whose two names are on **different**
+filesystems still takes the copy path - the entry move cannot express it, and
+Linux's answer there is `EXDEV`; the copy is this kernel's old behaviour and no
+test yet distinguishes it. The directory case's cross-filesystem answer is
+already `EXDEV` from the `rename_dir_into` refusal. A rename that renames a
+file onto itself through two names of one inode is the short-circuit above; a
+directory's is the earlier pointer-equality answer.
+
+**Gate** `build/gate-xattr63.log`: `build/gate-xattr63.log`: exit 0 (two lanes, `MPOS_TEST_LANES=2`) - stage 1 `1558 tests, 0 failed` (100.98 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64 `pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke)..
