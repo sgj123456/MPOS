@@ -938,3 +938,11 @@ taken from it was the group's own bitmap block until `alloc_block` learned to
 lay the group down first - its own bitmaps and inode table, a flex's members,
 and the superblock/descriptor reserve a backup group carries, with every bit
 past the volume's last block set as padding (`docs/notes/` §3.103, item 428).
+The index's entries name their children by the child's **minimum** hash - the
+hash of the first name in the child's first leaf - and a split keeps that
+invariant: the entry that named the old half is left alone, the new sibling is
+keyed by the first hash that moved, and a full node one level below the root
+lifts its split into the frame above it (`docs/notes/` §3.104, item 429). The
+walk carries every frame it descended; a one-frame `Option` was the shape of a
+one-level tree and silently named a leaf's parent's parent as the frame a leaf
+split belonged to.

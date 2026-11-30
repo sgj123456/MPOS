@@ -7129,7 +7129,7 @@ code, so a block allocation from one is still a named gap.
 uninitialized too (`bg_flags & BG_BLOCK_UNINIT`, bit 1) and records every block
 of the group as free - the bitmap on disk is a run of zero bytes. The
 allocator's scan (`alloc_block`) takes the first clear bit; on a virgin group
-that is **the group's own bitmap block** (§3.104's instrument: group 2 of a
+that is **the group's own bitmap block** (this section's probe: group 2 of a
 128 MiB 1 KiB image, `bg_block_bitmap 16385`; the first bit is clear), so a data
 write zeroes the bitmap that says which blocks are used, and the next
 allocation reuses it. e2fsck sees the group's metadata as data, and the file
@@ -7188,3 +7188,84 @@ not by a real leader); `BG_BLOCK_UNINIT` groups whose descriptor was written by
 another tool with a count this driver's rule does not reproduce.
 
 **Gate** `build/gate-xattr68b.log`: exit 0 (two lanes) - stage 1 **1565 tests, 0 failed** (106.33 s), x86_64 **pass=362 fail=0** (kunit 52/0), aarch64 **pass=356 fail=0** (kunit 51/0), clippy every arm within the ratchet (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph unmoved, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first run of this gate (`build/gate-xattr68.log`) was red on x86_64 only: `mpos-kunit 51 passed, 1 failed` - the documented `sched.alternating` single-core contention reading (`two tasks at the same priority did not take turns: [0, 0, 1, 0, 0, 1, 0, 1, 1, 1]`, `docs/notes/` §12.4a); the re-run was green on both arms.
+
+### 3.104 A full index node one level below the root splits into its parent (item 429)
+
+A two-level htree's leaf split has one more frame to consult than a one-level
+tree's: the leaf's parent normally takes the new sibling, but when that parent
+is full, the split must lift - halve the parent node and file the new node in
+the frame that names nodes. Item 425 named that path unimplemented and item 426
+added the checksummed limits; this section is the measurement and the pin for
+the split itself.
+
+Instrument: `docs/notes/probes/probe-ext4-htree.sh` section S builds
+`htree2.img` - 128 MiB, 1 KiB blocks, a 9 000-name directory index built by
+`e2fsck -fyD`, its root node wrapped by one python-written interior node named
+by the root, `indirect_levels = 2`, `largedir` set. The clean shape:
+directory `d` `Size: 182272`, `Blockcount: 360`, `e2fsck -fn` rc 0; root
+`count 1`, `limit 124`, entry 0 naming logical **177**; node 177 `count 2`
+(children 175 and 176); node 175 full (`limit 127`, `count 127`), node 176
+`count 47`.
+
+What the tree records, measured from that clean image before touching the
+driver: **an index entry's hash is the minimum of the subtree it names**, not
+the maximum. Node 177's entry for node 176 reads `0xbbcc38d0`, which is exactly
+`debugfs -R "dx_hash -h 1 f03980"` - the hash of the *first* name of leaf 128,
+the first leaf node 176 names. Node 175's entry 126 reads `0xba47f5f4` = the
+hash of the first name of its leaf 127. A first cut of the split treated the
+entries as maxima (rewriting the old one down to the lower half's last hash);
+`e2fsck -fn` answered `HTREE目录 inode 12 中发现问题：块 #2 含有错误的最小 hash
+值` through block 12 - every leaf whose parent entry had been rewritten - which
+is the tell that its value must equal the block's minimum.
+
+The fix, in `src/vfs/ext4/dx.rs`:
+
+- `DxPath` carries every frame the probe walked (`frames: Vec<DxFrame>`), not a
+  single `Option<DxFrame>`. The `Option` was the shape of a one-level tree; on
+  a `largedir` tree the frame that names leaves is the last one, and the one
+  the leaf split was bookkeeping into was the second - a leaf page read as a
+  node (`limit 12390` from dirent bytes) and the index dropped.
+- `dir_add_indexed` probes, tries the leaf's parent, and when it is full walks
+  up the frames the probe kept: each full frame's split is lifted into the
+  frame above it (`dx_split_node(frame_above, frame)`), then `continue`
+  re-probes. The pin exercises one lift - a full leaf parent into the spine
+  node. A lift into the root (`frames[0]`, its `entries_at` is the root's)
+  would fire when the spine fills and the root still has a slot; that needs
+  127 node children, so it is named, not pinned. `NoSpace` is answered only
+  when the root itself is full - the ENOSPC Linux's "directory index full"
+  gives, because a third level is not in the format.
+- `dx_split_node` halves the node by count (`icount1 = icount / 2`), writes the
+  new node with an 8-byte fake dirent, count/limit at 8/10/12, entries from 16,
+  and inserts the parent's entry with the hash of the **first moved entry**
+  (the new node's minimum). The entry that named the old node is left alone:
+  its subtree's minimum - its first leaf's first name - did not move.
+- `dx_split_leaf` no longer rewrites the parent entry either: the lower half
+  keeps the original first entry, so its minimum is unchanged, and the new
+  leaf's entry is keyed by `hash2`, the first hash that moved (plus one when
+  equal hashes straddle the split, which marks a continuing leaf).
+
+Pin `a_full_node_below_the_root_splits_into_its_parent` (`MPOS_EXT4_HTREE2_RW_IMG`,
+a fresh copy of `htree2.img` per run): 8 000 creates `zz00000..zz07999`. It
+asserts the root stays two levels deep with `count 1` and its own limit 124 (a
+node records 127); the spine node 177 grows `2 -> 5` entries with ascending
+hashes; every child node records the node limit 127 and count 64/64/65/94; each
+spine hash equals `dx_hash_name` of the first dirent of the first leaf its
+child names; `read_dir` lists 17 002 names; a remount reads all of them and the
+names in both halves resolve. The directory grows `Size: 366592`, `Blockcount:
+720`, and the written image `e2fsck -fn` is **rc 0** (`17012/32768 files,
+19147/131072 blocks`); `htree_dump` still prints `Indirect levels: 2`.
+
+Counterfactual (the lift replaced by `return Err(VfsError::NoSpace)`): the pin
+fails at `a create zz00786: NoSpace` - the tree stops at its first full leaf
+parent instead of splitting it, exactly the behaviour item 425 named.
+
+Named: the **lift into the root** and the **one-to-two-level growth** (both
+fire only when the spine fills: 127 node children; with ~35 names per leaf
+split that is ~270 000 names, so no pin - a full root still answers `NoSpace`);
+a third level (not in the format); the
+`dx_tail` fold (item 426: unmeasured, so index pages are walked without being
+checksum-verified); a two-level index on a `metadata_csum` volume (the limits
+would be 123/126 with `csum_tail(true)`; the walk and split path are the same,
+but no image exercised it).
+
+**Gate** `build/gate-xattr69b.log` exit 0 at two lanes: stage 1 1567/0 (105.92 s), x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke). The first full run (`build/gate-xattr69.log`) was red only on `t-thread-join timeout=120s` in the x86_64 arm - the multi-lane stall recorded in §3.63 and §3.74, whose arm re-runs have been green; `build/gate-xattr69-x86.log` is `pass=362 fail=0` (stage 1 1567/0, 47.48 s) and this run is green.
