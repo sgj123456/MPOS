@@ -6621,3 +6621,71 @@ workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
 unwritten (only extent-mapped inodes exist in practice); 2 KiB `bigalloc` and
 cluster sizes other than 16 blocks are unmeasured; journal wraparound on a 4 KiB
 bigalloc volume, deep htree growth and the crypto family remain.
+
+## §3.92 An indexed directory's limit is the word on disk, and an insert enters the tree (item 417)
+
+**Why it needed a turn.** The htree walker has always compared the limit word
+an index block records against what the format should hold, and refused the
+tree when the two disagreed. It compared against a number one lower than the
+format's: `dx_root_limit`/`dx_node_limit` subtracted an "eight-byte tail",
+while `debugfs htree_dump` on a real 1 KiB image prints **124** for the root
+and **127** for an intermediate block. Every real indexed directory therefore
+looked foreign, `dx_probe` answered `Err`, and every insert took
+`dir_add_fallback` - a linear append that leaves the index naming the old set
+of leaves. `dir_lookup` stays linear (it walks leaf blocks and skips the fake
+dirent), so nothing was *unreadable*; what broke is that a directory with an
+index stopped maintaining it, and the one-level split path could never run.
+
+**The reference shape (probe `probe-ext4-htree.sh`, `=== R`).** 128 MiB, 1 KiB
+blocks, `-O dir_index,^has_journal,^metadata_csum,^orphan_file,^ea_inode`,
+`mkdir d`, nine thousand one-byte names written with `debugfs`, then
+`e2fsck -fyD` builds the index (debugfs's `write` does not). `htree_dump d`
+reports `Indirect levels: 1`, root `count 2, limit 124`, entries to blocks 175
+and 176; every node prints `limit 127`; `e2fsck -fn` rc 0. A smaller tree
+(3000 names) stops at `Indirect levels: 0` with 58 leaves. A second-level tree
+would need roughly 124 x 127 x ~50 names, so a real `largedir` image is not
+producible at any testable size here - the depth bound is raised on the format
+(`largedir`'s `indirect_levels` 2) and the walker's loop already descends any
+number of levels, but no image measures level two (named below).
+
+**Measured through the driver.** `an_indexed_directory_is_probed_against_the_limit_the_format_records`
+(`MPOS_EXT4_HTREE_IMG`): inode 12 is the probe's directory; `dx_probe(dir,
+0xffffffff)` answers `Ok` (it answered `Err` before this turn), the root page's
+`dx_limit` is 124, the walk starts at logical block 0, the leaf it names is a
+block the inode maps, and `d.lookup("f00042")` resolves.
+`a_name_added_to_an_indexed_directory_is_written_into_the_leaf_the_index_names`
+(`MPOS_EXT4_HTREE_RW_IMG`, a fresh copy): the hash of `zzz-indexed-name`
+probes to one leaf before the create and to the **same** leaf after, that leaf
+contains the new dirent, and `lookup` finds it. `e2fsck -fn` on the
+driver-written image is rc 0 and `htree_dump` still shows `Indirect levels: 1`
+with the same two root entries.
+
+**Counterfactual.** Restoring the old subtraction (`- 8` in both limits,
+`build/dx.rs.item417`) makes the probe test fail at
+`the index is walked, not treated as foreign` and the insert test at
+`the index is walked: ()` - the linear fallback the turn removes.
+
+**Depth.** `HTREE_MAX_LEVELS` is 2 (a `largedir` tree's bound) and the unit
+test pins that `DxRoot::parse` accepts `indirect_levels` 2 and still refuses 3;
+the walk and the insert's two-level split (leaf into node, node into root) are
+the same code the one-level tree runs. What is *not* implemented is growing a
+one-level tree one level deeper when the root itself is full - that is
+`dir_add_indexed`'s `VfsError::NoSpace`, unchanged, and it is the named gap
+below rather than a stub.
+
+**Gate** `build/gate-xattr57.log`: exit 0 - stage 1 `1552 tests, 0 failed`
+(65.26 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64
+`pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded
+(0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both
+workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** No real depth-2 (`largedir`) image: the format is
+accepted and the walker bounded, but level two is unmeasured because it needs
+millions of names (a hand-crafted wrap of the depth-1 image was not accepted by
+`e2fsck`, which discards an index it cannot validate - the root's new interior
+block has to be mapped by the inode's extent tree and its extent tail ordered
+after the last leaf, which a fixture builder has to do inside the driver).
+Root growth from depth 1 to 2 is not implemented (a full root answers `NoSpace`
+as Linux does without `largedir`). `dx_split_node` remains limited to one
+intermediate level, and the block-map path, 2 KiB bigalloc, other cluster
+sizes, journal 64-bit/checksummed, and the crypto family remain.

@@ -888,3 +888,8 @@ writer reuses blocks inside an allocated cluster and the journal's blocks are
 ordinary 4 KiB blocks, so a 70000-byte write commits transactions and takes two
 clusters, and a journaled volume's log checkpoints between them
 (`docs/notes/` §3.91, item 416).
+
+The directory index is probed against the limit word the block records: a
+1 KiB root holds 124 entries and an intermediate block 127, and an insert is
+written into the leaf the index names for its hash rather than appended past
+the end of a linear walk (`docs/notes/` §3.92, item 417).
