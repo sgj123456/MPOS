@@ -56,7 +56,7 @@ impl Core {
         // does not describe, so a listing that walked every block linearly
         // would refuse the index blocks of a `metadata_csum` volume (§3.101).
         if dir.flags & INODE_INDEX_FL != 0
-            && let Some(leaf) = self.dx_leaf_for_name(dir, name)
+            && let Some(leaf) = self.dx_leaf_for_name(dir, dir_ino, name)
         {
             let disk = self.bmap_lookup(dir, leaf).ok_or(VfsError::Unclean)?;
             let page = self.dir_page(dir_ino, dir, disk)?;
@@ -134,7 +134,7 @@ impl Core {
         // they are read with `read_bytes` and never passed to `dir_page`'s
         // leaf checksum (§3.101). The root block's own `.`/`..` come first.
         if dir.flags & INODE_INDEX_FL != 0
-            && let Some(leaves) = self.dx_leaf_blocks(dir)
+            && let Some(leaves) = self.dx_leaf_blocks(dir, dir_ino)
         {
             if let Some(root_disk) = self.bmap_lookup(dir, 0) {
                 let mut page = alloc::vec![0u8; block_size];

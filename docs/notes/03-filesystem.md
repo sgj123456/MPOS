@@ -7073,8 +7073,9 @@ with the root's count grown. Counterfactuals, both measured:
 foreign, so the fallback meets the index block's leaf fold);
 the indexed `dir_lookup` branch disabled -> also `create: Unclean`.
 
-Named: the dx-tail fold is unmeasured, so an index block is never verified
-and a damaged index is only caught when a leaf it names disagrees; block-uninit
+Named: the dx-tail fold was unmeasured here (item 431 measured and now checks
+it, §3.106), so at the time an index block was never verified
+and a damaged index was only caught when a leaf it names disagreed; block-uninit
 groups remain (item 427 did the inode half); split at a two-level tree and the
 one-to-two growth are still `NoSpace`.
 
@@ -7333,9 +7334,59 @@ eight bytes on a checksum, and a driver that does not know that refuses every
 real metadata_csum index (the shape item 426 fixed one level down).
 
 Named: the **one-to-two-level growth** (still needs 127 node children, ~270 000
-names - no pin), the `dx_tail` fold itself (unmeasured: index blocks are walked
-without being checksum-verified, §3.101), and the `largedir` flag on a
+names - no pin), the `dx_tail` fold itself (measured and checked by item 431,
+§3.106), and the `largedir` flag on a
 one-level image (a root with levels 0 but the feature set is not refused - no
 claim either way).
 
 **Gate** `build/gate-xattr70.log` exit 0 at two lanes: stage 1 **1570 tests, 0 failed (122.48 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+### 3.106 A directory index's tail is checked before it names a leaf (item 431)
+
+The `dx_tail` fold was named unmeasured twice - by §3.101 (item 426) and by
+§3.105's named list - because a brute force over the real root had produced
+`0x9b47b97a` against a stored `0xc7b18c2a`. The brute force was wrong, not the
+belief: the fold is `crc32c` seeded with `s_checksum_seed` (byte 624 of the
+grown superblock), then the directory's inode number, then its generation, then
+exactly `entries_at + count * 8` bytes of the page - the header and the used
+entries, a spare slot beyond the last entry is **not** folded - then the tail's
+four `dt_reserved` bytes, then one zero word. The stored answer is the last four
+bytes of the index region. Measured: on probe §3.101's one-level image the root
+(stored `0xfe9daa2f`) and its node (limit 126) reproduce; on §3.105's two-level
+image the root (stored `0x71e5590d`) and all three interior nodes reproduce -
+`probe-ext4-htree.sh` §3.106 prints `index tails: 4 checked, 0 disagree`. The
+driver's own stamps (`stamp_dx_tail`, §3.101) verify too, which is the check
+that matters for a split written a moment ago. After the split pins the driver's
+written copies are still clean to e2fsck - `15014/32768` files for the one-level
+image and `17013/32768` for the two-level one, `e2fsck -fn` rc 0 on both.
+
+The driver carried the fold nowhere: `dx_probe` read every node with
+`read_bytes` and compared only the limit words, so an index whose checksum
+disagreed with its entries would be walked as if true. New private
+`Core::dx_tail_ok(page, entries_at, dir_ino, dir_gen)` answers true without
+`metadata_csum` (no tail to check), refuses when the computed tail or the
+entries do not fit the page, and otherwise folds with `csum::dx_csum` exactly as
+above. It runs on the root (`dx_root`, inside `dx_probe`) and on every node
+(`dx_probe`'s walk) and every page `dx_collect_leaves` reads for a listing. The
+signatures gained `dir_ino` (`dx_probe`, `dx_root`, `dx_leaf_for_name`,
+`dx_leaf_blocks`, `dx_collect_leaves`), since the fold seeds from the inode; the
+callers in `dir.rs` and the four probe calls in the tests already had it.
+
+Pin `a_directory_index_whose_tail_disagrees_is_refused`
+(`MPOS_EXT4_HTREE_CSUM_BAD_IMG`, a clean copy of §3.101's image): the clean
+index resolves `f0042`, the test then flips one bit of the root's stored
+checksum through the cache and the same lookup must answer
+`Err(VfsError::Unclean)` - not `NoEntry`, not a walk. Counterfactual
+(`dx_tail_ok` forced `true`, restored from `build/dx.rs.item431`): the pin
+panics `a checksummed index with a wrong tail is not walked`. A listing
+(`dir_entries_positioned`) goes through `dx_collect_leaves` and refuses the same
+way, so a damaged index cannot be enumerated either.
+
+Named: the fold is verified for an index that `metadata_csum` covers; a
+one-level `^metadata_csum` image has no tail and is not checked (nothing to
+check); the leaf fold remains its own rule; a corrupted index is refused with
+`EUCLEAN` rather than repaired; the one-to-two-level growth stays named in
+§3.104; the crypto family, cluster sizes beyond 8/16/256, large-cluster journal
+wrap and syscall-level rename remain named.
+
+**Gate** `build/gate-xattr72.log` exit 0 at two lanes: stage 1 **1571 tests, 0 failed (122.05 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
