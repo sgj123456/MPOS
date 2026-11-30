@@ -367,3 +367,104 @@ cp "$MC2" "$MC2W"
 echo "  driver pins:"
 echo "    MPOS_EXT4_HTREE_CSUM2_IMG=$MC2"
 echo "    MPOS_EXT4_HTREE_CSUM2_RW_IMG=$MC2W   (the two-level split test writes this copy)"
+
+# §3.106: the index's own checksum fold, measured on e2fsprogs' blocks rather
+# than assumed. An index page ends in an 8-byte `dx_tail` (four reserved bytes,
+# then the checksum). The fold is `crc32c` seeded with `s_checksum_seed` (at
+# byte 624 of the grown superblock), then the directory's inode number and
+# generation, then exactly `entries_at + count*8` bytes of the page (the used
+# entries - a spare slot beyond the last entry is not folded), then the tail's
+# four reserved bytes, then one zero word. The answer is the last four bytes of
+# the page. Every index block of §3.105's image must reproduce its stored word.
+BAD="$D2C/metacsum-bad.img"
+cp "$CSUM" "$BAD"
+python3 - "$MC2" "$BAD" <<'PY'
+import struct, sys, shutil
+
+def crc32c(data, crc=0):
+    poly = 0x82F63B78
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (poly & -(crc & 1))
+    return crc & 0xFFFFFFFF
+
+def le32(d, o):
+    return struct.unpack_from("<I", d, o)[0]
+
+def le16(d, o):
+    return struct.unpack_from("<H", d, o)[0]
+
+img = sys.argv[1]
+d = open(img, "rb").read()
+bs = 1024
+seed = le32(d, 1024 + 624)
+itab = le32(d, 2048 + 8)
+gen = le32(d, itab * bs + 11 * 256 + 100)
+checked = 0
+bad = 0
+
+def fold(page, entries_at):
+    count = le16(page, entries_at + 2)
+    limit = le16(page, entries_at)
+    tail = entries_at + limit * 8
+    end = entries_at + count * 8
+    s = crc32c(struct.pack("<I", 12), seed)
+    s = crc32c(struct.pack("<I", gen), s)
+    s = crc32c(page[:end], s)
+    s = crc32c(page[tail : tail + 4], s)
+    return crc32c(b"\0\0\0\0", s), tail
+
+# The index names its children by *logical* block; the page lives at the
+# physical block the directory's extent tree maps that logical block to.
+rec = itab * bs + 11 * 256
+depth = struct.unpack_from("<H", d, rec + 46)[0]
+assert depth == 1, "the probe image's directory is one extent level"
+
+def extents_of(leaf):
+    """The data extents a depth-1 index leaf names: (block, len, start)."""
+    hdr = leaf * bs
+    assert struct.unpack_from("<H", d, hdr)[0] == 0xF30A
+    out = []
+    for i in range(struct.unpack_from("<H", d, hdr + 2)[0]):
+        at = hdr + 12 + i * 12
+        out.append((le32(d, at), struct.unpack_from("<H", d, at + 4)[0], le32(d, at + 8)))
+    return out
+
+extents = []
+for i in range(struct.unpack_from("<H", d, rec + 42)[0]):
+    at = rec + 52 + i * 12
+    extents += extents_of(le32(d, at + 4))
+extents.sort()
+
+def phys(logical):
+    for ee_block, ee_len, start in extents:
+        if ee_block <= logical < ee_block + ee_len:
+            return start + logical - ee_block
+    raise SystemExit("logical %d is not in the extent tree" % logical)
+
+def walk(logical, entries_at, level):
+    global checked, bad
+    block = phys(logical)
+    page = d[block * bs : (block + 1) * bs]
+    want, tail = fold(page, entries_at)
+    stored = le32(page, tail + 4)
+    checked += 1
+    if want != stored:
+        bad += 1
+        print("  fold mismatch at index block %d: %#x != stored %#x" % (block, want, stored))
+    count = le16(page, entries_at + 2)
+    if level:
+        # Entry 0's block field sits at entries_at + 4 for the root (the
+        # count/limit alias occupies its hash slot) and at entries_at + 4 for
+        # a node too; real entries start at index 1.
+        walk(le32(page, entries_at + 4), 8, level - 1)
+        for at in range(1, count):
+            walk(le32(page, entries_at + at * 8 + 4), 8, level - 1)
+
+walk(0, 32, 2 if le16(d, phys(0) * bs + 30) else 1)
+print("  index tails: %d checked, %d disagree" % (checked, bad))
+PY
+echo "  a clean copy for the corruption pin (the test flips the cached root's"
+echo "  stored dt_checksum itself, after proving the clean index walks):"
+echo "    MPOS_EXT4_HTREE_CSUM_BAD_IMG=$BAD"

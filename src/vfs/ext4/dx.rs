@@ -283,12 +283,52 @@ mod tests {
 }
 
 impl Core {
+    /// Whether an index block's `dx_tail` checksum agrees with its bytes.
+    ///
+    /// The fold was measured against e2fsprogs' own index blocks (§3.106):
+    /// `crc32c` seeded with `s_checksum_seed`, then the directory's inode
+    /// number and generation, then exactly the header and the **used** entries
+    /// (`entries_at + count * 8`, not the limit - a spare slot beyond the last
+    /// entry is not folded), then the tail's `dt_reserved` word, then one zero
+    /// word. The stored answer sits four bytes past `dt_reserved`, at the
+    /// block's end of the index region.
+    ///
+    /// A volume without `metadata_csum` has no tail to check, and its index
+    /// pages read as they always did.
+    fn dx_tail_ok(&self, page: &[u8], entries_at: usize, dir_ino: u32, dir_gen: u32) -> bool {
+        if !self.sb.has_metadata_csum {
+            return true;
+        }
+        let limit = dx_limit(page, entries_at);
+        let count = dx_count(page, entries_at);
+        let tail = entries_at + limit * 8;
+        let entries_end = entries_at + count * 8;
+        if tail + 8 > page.len() || entries_end > tail {
+            return false;
+        }
+        let stored = u32::from_le_bytes([
+            page[tail + 4],
+            page[tail + 5],
+            page[tail + 6],
+            page[tail + 7],
+        ]);
+        let reserved = [page[tail], page[tail + 1], page[tail + 2], page[tail + 3]];
+        csum::dx_csum(
+            self.sb.csum_seed,
+            dir_ino,
+            dir_gen,
+            page,
+            entries_end,
+            &reserved,
+        ) == stored
+    }
+
     /// Walk the index to the leaf that owns `hash`, validating every level
     /// against the shape it must have. `Err` is "not a tree this driver
     /// walks" - a corrupt or foreign index, which the insert path answers by
     /// dropping the flag and going linear, as Linux does for a tree it
     /// cannot trust and cannot checksum.
-    pub(crate) fn dx_probe(&self, dir: &InodeData, hash: u32) -> Result<DxPath, ()> {
+    pub(crate) fn dx_probe(&self, dir: &InodeData, dir_ino: u32, hash: u32) -> Result<DxPath, ()> {
         let block_size = self.block_size();
         if dir.size == 0 {
             return Err(());
@@ -306,6 +346,11 @@ impl Core {
         if dx_limit(&page, root.entries_at)
             != dx_root_limit(block_size, 8, csum_tail(self.sb.has_metadata_csum))
         {
+            return Err(());
+        }
+        // A checksummed index whose root disagrees with its own tail is a
+        // tree no hash can be trusted to name a leaf in (§3.106).
+        if !self.dx_tail_ok(&page, root.entries_at, dir_ino, dir.generation) {
             return Err(());
         }
 
@@ -359,44 +404,63 @@ impl Core {
             {
                 return Err(());
             }
+            if !self.dx_tail_ok(&page, frame.entries_at, dir_ino, dir.generation) {
+                return Err(());
+            }
         };
         Ok(DxPath { frames, leaf })
     }
 
     /// Read the directory's index root, or `None` when its first block is not
     /// a tree this driver walks.
-    fn dx_root(&self, dir: &InodeData) -> Option<DxRoot> {
+    fn dx_root(&self, dir: &InodeData, dir_ino: u32) -> Option<DxRoot> {
         if dir.size == 0 {
             return None;
         }
         let mut page = vec![0u8; self.block_size()];
         let disk = self.bmap_lookup(dir, 0)?;
         self.read_bytes(disk, 0, &mut page);
-        DxRoot::parse(&page)
+        let root = DxRoot::parse(&page)?;
+        if !self.dx_tail_ok(&page, root.entries_at, dir_ino, dir.generation) {
+            return None;
+        }
+        Some(root)
     }
 
     /// The one leaf a name's hash belongs to, for a lookup. `None` means the
     /// index is not a tree this driver walks; the caller falls back to the
     /// linear walk, which on a `metadata_csum` volume then answers `Unclean`
     /// at the first index block - the honest refusal, not a stale read.
-    pub(crate) fn dx_leaf_for_name(&self, dir: &InodeData, name: &str) -> Option<u64> {
-        let root = self.dx_root(dir)?;
+    pub(crate) fn dx_leaf_for_name(
+        &self,
+        dir: &InodeData,
+        dir_ino: u32,
+        name: &str,
+    ) -> Option<u64> {
+        let root = self.dx_root(dir, dir_ino)?;
         let hash = dx_hash_name(
             name.as_bytes(),
             root.hash_version,
             self.sb.hash_seed,
             self.sb.hash_unsigned,
         )?;
-        self.dx_probe(dir, hash).ok().map(|path| path.leaf)
+        self.dx_probe(dir, dir_ino, hash).ok().map(|path| path.leaf)
     }
 
     /// Every leaf block of an indexed directory, in index order (entry 0 then
     /// entries 1..), so a listing never hands an index block to the leaf
     /// checksum - an index block's `dx_tail` is a different fold (§3.101).
-    pub(crate) fn dx_leaf_blocks(&self, dir: &InodeData) -> Option<Vec<u64>> {
-        let root = self.dx_root(dir)?;
+    pub(crate) fn dx_leaf_blocks(&self, dir: &InodeData, dir_ino: u32) -> Option<Vec<u64>> {
+        let root = self.dx_root(dir, dir_ino)?;
         let mut leaves = Vec::new();
-        self.dx_collect_leaves(dir, 0, root.indirect_levels, root.entries_at, &mut leaves)?;
+        self.dx_collect_leaves(
+            dir,
+            dir_ino,
+            0,
+            root.indirect_levels,
+            root.entries_at,
+            &mut leaves,
+        )?;
         Some(leaves)
     }
 
@@ -405,6 +469,7 @@ impl Core {
     fn dx_collect_leaves(
         &self,
         dir: &InodeData,
+        dir_ino: u32,
         block: u64,
         level: u8,
         entries_at: usize,
@@ -417,6 +482,9 @@ impl Core {
         if count == 0 || count > dx_limit(&page, entries_at) {
             return None;
         }
+        if !self.dx_tail_ok(&page, entries_at, dir_ino, dir.generation) {
+            return None;
+        }
         for at in 0..count {
             let child = dx_entry_block(&page, entries_at, at) as u64;
             if level == 0 {
@@ -425,7 +493,7 @@ impl Core {
                 if child == 0 {
                     return None;
                 }
-                self.dx_collect_leaves(dir, child, level - 1, DIRENT_HEADER, out)?;
+                self.dx_collect_leaves(dir, dir_ino, child, level - 1, DIRENT_HEADER, out)?;
             }
         }
         Some(())
@@ -461,7 +529,7 @@ impl Core {
         };
 
         loop {
-            let path = match self.dx_probe(dir, hash) {
+            let path = match self.dx_probe(dir, dir_ino, hash) {
                 Ok(path) => path,
                 Err(()) => return self.dir_add_fallback(dir, dir_ino, name, child, ftype),
             };

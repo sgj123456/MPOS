@@ -953,3 +953,10 @@ block records, so the split needed no second mechanism, and a real two-level
 checksummed image - built by hand, since names alone reach only the root's
 second entry - walks, splits and passes `e2fsck -fn` (`docs/notes/` §3.105,
 item 430).
+
+An index page's `dx_tail` is now **checked** before it is walked: the fold
+(`crc32c` of the seed, the directory's inode and generation, the header and the
+used entries, then `dt_reserved` and a zero word) reproduces every index block
+on the probe images and the driver's own stamps, and a page whose tail disagrees
+is refused with `EUCLEAN` rather than treated as a tree (`docs/notes/` §3.106,
+item 431).

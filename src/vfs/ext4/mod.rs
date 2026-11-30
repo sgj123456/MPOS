@@ -7426,7 +7426,7 @@ mod tests {
         assert!(blocks > 2, "the test must have forced leaf splits");
         for name in &names {
             let hash = dx_hash_name(name.as_bytes(), 1, [0; 4], false).expect("hash");
-            let path = core.dx_probe(&data, hash).expect("probe");
+            let path = core.dx_probe(&data, ino, hash).expect("probe");
             let mut home = None;
             for l in 0..blocks {
                 let block = core.bmap_lookup(&data, l).expect("mapped");
@@ -8741,7 +8741,7 @@ mod tests {
         let dir = fs.core.read_inode(12);
         let walked = fs
             .core
-            .dx_probe(&dir, 0xffff_ffff)
+            .dx_probe(&dir, 12, 0xffff_ffff)
             .expect("the index is walked, not treated as foreign");
         let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
         let mut page = alloc::vec![0u8; fs.core.block_size()];
@@ -8792,11 +8792,17 @@ mod tests {
             fs.core.sb.hash_unsigned,
         )
         .expect("a hash");
-        let before = fs.core.dx_probe(&dir, hash).expect("the index is walked");
+        let before = fs
+            .core
+            .dx_probe(&dir, 12, hash)
+            .expect("the index is walked");
         let d = fs.root().lookup("d").expect("the directory");
         d.create(name, NodeKind::File, None).expect("create");
         dir = fs.core.read_inode(12);
-        let after = fs.core.dx_probe(&dir, hash).expect("the index is walked");
+        let after = fs
+            .core
+            .dx_probe(&dir, 12, hash)
+            .expect("the index is walked");
         assert_eq!(
             after.leaf, before.leaf,
             "the hash still names the same leaf"
@@ -8888,7 +8894,7 @@ mod tests {
         dir = fs.core.read_inode(12);
         let after = fs
             .core
-            .dx_probe(&dir, hash)
+            .dx_probe(&dir, 12, hash)
             .expect("the index is walked after");
         let leaf_disk = fs
             .core
@@ -9417,6 +9423,45 @@ mod tests {
             17002,
             "the written image reads back"
         );
+    }
+
+    /// §3.106: an index page whose `dx_tail` disagrees with its bytes names a
+    /// leaf no hash can be trusted to point at, so a lookup refuses it with
+    /// `EUCLEAN` - and the refusal comes from the tail, not from the leaf
+    /// fold, because the index page is never handed to `dir_page`.
+    #[test]
+    fn a_directory_index_whose_tail_disagrees_is_refused() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_CSUM_BAD_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the corrupted metadata_csum image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let d = fs.root().lookup("d").expect("the directory");
+        // The probe image is clean: the index tail it carries is the one
+        // e2fsprogs wrote, so the name resolves before the corruption below.
+        assert!(d.lookup("f0042").is_ok(), "the clean index names its leaf");
+        let dir = fs.core.read_inode(12);
+        let root = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(root, 0, &mut page);
+        let tail = 32 + dx::dx_limit(&page, 32) * 8;
+        // One bit of the stored `dt_checksum` is enough: the fold seeds from
+        // the directory's inode and generation, so a reader that checks it
+        // cannot mistake this page for a tree.
+        page[tail + 4] ^= 0x01;
+        fs.core.write_bytes(root, 0, &page);
+        let r = d.lookup("f0042");
+        match r {
+            Err(crate::vfs::VfsError::Unclean) => {}
+            Err(e) => panic!("a wrong index tail is EUCLEAN, not {e:?}"),
+            Ok(_) => panic!("a checksummed index with a wrong tail is not walked"),
+        }
     }
 
     /// §3.101: a name added to a `metadata_csum` indexed directory goes
