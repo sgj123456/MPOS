@@ -6689,3 +6689,48 @@ Root growth from depth 1 to 2 is not implemented (a full root answers `NoSpace`
 as Linux does without `largedir`). `dx_split_node` remains limited to one
 intermediate level, and the block-map path, 2 KiB bigalloc, other cluster
 sizes, journal 64-bit/checksummed, and the crypto family remain.
+
+## §3.93 A bigalloc volume's cluster unit at other sizes (item 418)
+
+Item 414 measured the unit at 1 KiB blocks and 16 KiB clusters (§3.89), item
+416 the same derivation at 4 KiB blocks and 64 KiB clusters (§3.91). The unit
+is `1 << (s_log_cluster_size - s_log_block_size)`, so the two other corners
+that a caller can meet are a **small block** (2 KiB blocks, 16 KiB clusters,
+ratio 8) and a **large cluster** (4 KiB blocks, 1 MiB clusters, ratio 256).
+Neither needs code: `blocks_per_cluster()` reads both superblock words,
+`alloc_block` takes one bitmap bit and zeroes all `ratio` blocks, and
+`mapping::next_leaf_block` reuses `previous + 1` while the unit has room.
+
+Measured with e2fsprogs, probe `probe-ext4-xattr.sh` section **M** (128 MiB
+images, `^has_journal`):
+
+| image | block | cluster | ratio | free blocks | `debugfs write` |
+|---|---|---|---|---|---|
+| `b2k.img` | 2048 | 16384 | 8 | 64440 | `Blockcount: 32` (one 16 KiB unit) |
+| `b4k256.img` | 4096 | 1048576 | 256 | 31488 | `Blockcount: 2048` (one 1 MiB unit) |
+
+Both `e2fsck -fn` rc 0. The two pins take the images through the driver:
+`a_two_kilobyte_bigalloc_volume_writes_in_clusters` (ratio 8) writes 40000
+bytes -> `i_blocks` **96** sectors (three 16 KiB clusters), extent start
+divisible by 8, `bfree` -24 blocks, read back, `unlink` returns all three;
+`a_large_cluster_bigalloc_volume_writes_in_clusters` (ratio 256) writes
+100000 bytes -> `i_blocks` **2048** sectors (one 1 MiB cluster), start
+divisible by 256, `bfree` -256 blocks, read back. Counterfactual: disabling
+the intra-cluster reuse (`if false && at + 1 < ratio`) makes the 2 KiB pin
+allocate a cluster per block - `assertion left == right failed: three 16 KiB
+clusters, in 512-byte sectors left: 704 right: 96`. Both driver-written
+images are `e2fsck -fn` rc 0 (with `flush_all` before the referee - a first
+reading that skipped the flush saw the bitmap charging clusters the inode
+record had not committed yet, `块位图的差异`, which is the batch window, not a
+leak).
+
+**Gate** `build/gate-xattr58.log`: exit 0 - stage 1 `1554 tests, 0 failed`
+(67.09 s), x86_64 `pass=362 fail=0` (kunit `52 passed, 0 failed`), aarch64
+`pass=356 fail=0` (kunit `51 passed, 0 failed`), clippy every arm recorded
+(0/0, 11/11, 342/342, 270/270, 3/3, 1/1), the depgraph ratchet test ok, both
+workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+**Named, not approximated.** The block-map path on a bigalloc volume (a file
+whose `extent` flag is clear), cluster sizes outside 8/16/256 blocks, journal
+wraparound on a large-cluster volume, deep htree growth, journal
+64-bit/checksummed, and the crypto family remain.

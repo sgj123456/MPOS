@@ -893,3 +893,9 @@ The directory index is probed against the limit word the block records: a
 1 KiB root holds 124 entries and an intermediate block 127, and an insert is
 written into the leaf the index names for its hash rather than appended past
 the end of a linear walk (`docs/notes/` §3.92, item 417).
+
+The cluster unit is one derivation over both superblock size words, so the
+same write path serves 2 KiB blocks with 16 KiB clusters (ratio 8) and 4 KiB
+blocks with 1 MiB clusters (ratio 256); a sequential write charges whole
+units because the bitmap bit and the intra-cluster reuse are unit-based
+(`docs/notes/` §3.93, item 418).

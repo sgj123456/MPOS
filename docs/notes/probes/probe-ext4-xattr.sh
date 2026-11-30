@@ -827,3 +827,28 @@ echo "  e2fsck -fy on a copy: rc=$LRC"
 debugfs -R "cat f" "$DIR/j4k-referee.img" 2>/dev/null | head -1 | sed 's/^/  replayed content: /'
 echo "  pin: MPOS_EXT4_JOURNAL4K_IMG=$DIR/j4k-dirty.img"
 echo "  mount referee: mount that pin, then e2fsck -fn on the same file must be clean"
+
+# --- === M: bigalloc's cluster unit at other block/cluster sizes (item 418) --
+# The unit is `1 << (s_log_cluster_size - s_log_block_size)`; a 2 KiB-block
+# volume's 16 KiB cluster (ratio 8) and a 4 KiB-block volume's 1 MiB cluster
+# (ratio 256) are the same derivation the 1 KiB pair (§3.89) and the 4 KiB pair
+# (§3.91) take.  Both images carry no journal.
+echo
+echo "== M: bigalloc at other block/cluster sizes =="
+printf 'two-kilo cluster body\n' > "$DIR/f2k.txt"
+mkdir -p "$DIR/bigc"
+truncate -s 134217728 "$DIR/bigc/b2k.img"
+mke2fs -q -F -t ext4 -b 2048 -C 16384 -O bigalloc,^has_journal "$DIR/bigc/b2k.img"
+debugfs -w -R "write $DIR/f2k.txt g" "$DIR/bigc/b2k.img" >/dev/null 2>&1
+truncate -s 134217728 "$DIR/bigc/b4k256.img"
+mke2fs -q -F -t ext4 -b 4096 -C 1048576 -O bigalloc,^has_journal "$DIR/bigc/b4k256.img"
+debugfs -w -R "write $DIR/f2k.txt g" "$DIR/bigc/b4k256.img" >/dev/null 2>&1
+for IMG in b2k b4k256; do
+    echo "  $IMG:"
+    dumpe2fs -h "$DIR/bigc/$IMG.img" 2>/dev/null | grep -E 'Block size|Cluster size|Free blocks' | sed 's/^/    /'
+    debugfs -R "stat g" "$DIR/bigc/$IMG.img" 2>/dev/null | grep -E 'Blockcount|EXTENTS' | sed 's/^/    /'
+    if e2fsck -fn "$DIR/bigc/$IMG.img" >"$DIR/M-$IMG.log" 2>&1; then echo "    e2fsck -fn: rc=0"; else echo "    e2fsck -fn: rc=$?"; fi
+done
+echo "  pins (the two env tests write into these images; rebuild them per run):"
+echo "    MPOS_EXT4_B2K_BIGALLOC_IMG=$DIR/bigc/b2k.img    (ratio 8: 40000 bytes -> 3 clusters, 96 sectors)"
+echo "    MPOS_EXT4_B4K_1M_IMG=$DIR/bigc/b4k256.img      (ratio 256: 100000 bytes -> 1 cluster, 2048 sectors)"
