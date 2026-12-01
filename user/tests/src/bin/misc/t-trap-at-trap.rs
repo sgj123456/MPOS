@@ -43,12 +43,13 @@
 //! Eight children per vector are the reliability claim: one child can get lucky
 //! on a timer tick, eight in a row cannot.
 //!
-//! This is x86_64's own entry. The aarch64 machine has no `ESR`-to-signal map
-//! yet (`docs/notes/` §6.159's named gap), so a refused fault there still dies
-//! without queueing anything; the program therefore joins `tests.toml`'s
-//! `[aarch64] gaps` rather than claiming an answer on that machine.
+//! The aarch64 arm claims the same contract on its own entry: a `BRK`
+//! (EC 0x3c, `SIGTRAP`/`TRAP_BRKPT`, `si_addr` the `brk` itself, handler must
+//! step 4 bytes) and a `UDF` (EC 0x00, `SIGILL`/`ILL_ILLOPC`, same 4-byte
+//! step), eight children each. The rows are Linux arm64's `traps.c` ones; no
+//! arm64 Linux image exists here to re-measure, so the x86 rows above stay the
+//! measured set.
 
-#[cfg(target_arch = "x86_64")]
 use mpos_user_tests::Report;
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -245,13 +246,150 @@ fn child(mode: i32) -> i32 {
     0
 }
 
-fn main() {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        println!("t-trap-at-trap: skipped (the exception entries are x86_64's own)");
+/// aarch64's own half: the EL0 `BRK` and `UDF` entries.
+#[cfg(target_arch = "aarch64")]
+mod arm_impl {
+    use super::Report;
+    use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+
+    const MODE_BRK: i32 = 0;
+    const MODE_UDF: i32 = 1;
+    const TRIALS: usize = 8;
+    const TRAP_BRKPT: i32 = 1;
+    const ILL_ILLOPC: i32 = 1;
+
+    static MODE: AtomicI32 = AtomicI32::new(MODE_BRK);
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    static SEEN_CODE: AtomicI32 = AtomicI32::new(0);
+    static SEEN_ADDR: AtomicU64 = AtomicU64::new(0);
+    static SEEN_PC: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn handler(_sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        RAN.fetch_add(1, Ordering::SeqCst);
+        if !info.is_null() {
+            // SAFETY: the record the kernel filled for this handler.
+            unsafe {
+                SEEN_CODE.store((*info).si_code, Ordering::SeqCst);
+                SEEN_ADDR.store((*info).si_addr() as usize as u64, Ordering::SeqCst);
+            }
+        }
+        if !ctx.is_null() {
+            // SAFETY: `ctx` is the signal's own `ucontext_t`; musl's aarch64
+            // `mcontext_t` carries the saved `pc` by name.
+            unsafe {
+                let uc = ctx as *mut libc::ucontext_t;
+                let pc = (*uc).uc_mcontext.pc;
+                SEEN_PC.store(pc, Ordering::SeqCst);
+                // Both instructions are four bytes: the architectural
+                // preferred return address is the instruction itself, so a
+                // handler that means to continue steps over it.
+                (*uc).uc_mcontext.pc = pc + 4;
+            }
+        }
     }
+
+    fn arm() {
+        let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+        act.sa_sigaction =
+            handler as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) as usize;
+        act.sa_flags = libc::SA_SIGINFO;
+        for sig in [libc::SIGTRAP, libc::SIGILL] {
+            // SAFETY: fully filled `sigaction`; musl fills the restorer.
+            let rc = unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) };
+            assert!(rc == 0, "installing a handler failed");
+        }
+    }
+
+    fn child(mode: i32) -> i32 {
+        RAN.store(0, Ordering::SeqCst);
+        SEEN_CODE.store(0, Ordering::SeqCst);
+        SEEN_ADDR.store(0, Ordering::SeqCst);
+        SEEN_PC.store(0, Ordering::SeqCst);
+        MODE.store(mode, Ordering::SeqCst);
+        arm();
+        let mut after: u64 = 0;
+        if mode == MODE_BRK {
+            // SAFETY: `brk #0` traps by definition; the handler steps it.
+            unsafe {
+                core::arch::asm!("brk #0", "mov {a}, 1", a = out(reg) after, options(nostack));
+            }
+        } else {
+            // SAFETY: UDF #0 is the architectural undefined instruction.
+            unsafe {
+                core::arch::asm!(".inst 0x00000000", "mov {a}, 1", a = out(reg) after, options(nostack));
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let ran = RAN.load(Ordering::SeqCst);
+        let code = SEEN_CODE.load(Ordering::SeqCst);
+        let addr = SEEN_ADDR.load(Ordering::SeqCst);
+        let pc = SEEN_PC.load(Ordering::SeqCst);
+        if ran != 1 {
+            return 10;
+        }
+        let expected = if mode == MODE_BRK {
+            TRAP_BRKPT
+        } else {
+            ILL_ILLOPC
+        };
+        if code != expected {
+            return 11;
+        }
+        // Both machines' rows name the instruction in `si_addr`, and the saved
+        // `pc` is the same address; a frame rebuilt elsewhere is the bug.
+        if addr != pc || pc == 0 {
+            return 12;
+        }
+        if after != 1 {
+            return 13;
+        }
+        0
+    }
+
+    pub fn run() {
+        println!("t-trap-at-trap");
+        let mut r = Report::new();
+        for (mode, name) in [(MODE_BRK, "brk #0"), (MODE_UDF, "udf #0")] {
+            let mut good = 0;
+            let mut died = 0;
+            let mut other = 0;
+            for _ in 0..TRIALS {
+                let pid = unsafe { libc::fork() };
+                if pid < 0 {
+                    r.check("a child was forked", false);
+                    break;
+                }
+                if pid == 0 {
+                    unsafe { libc::_exit(child(mode)) };
+                }
+                let mut status = 0i32;
+                let waited = unsafe { libc::wait4(pid, &raw mut status, 0, std::ptr::null_mut()) };
+                r.check("the parent waited for the child", waited == pid);
+                if status & 0x7f != 0 && status & 0x7f != 0x7f {
+                    died += 1;
+                } else if (status >> 8) & 0xff == 0 {
+                    good += 1;
+                } else {
+                    other += 1;
+                }
+            }
+            r.check(
+                &format!(
+                    "{name}: all {TRIALS} handled traps entered their handler at the trap \
+                     and resumed where Linux resumes (good={good} died={died} wrong={other})"
+                ),
+                good == TRIALS && died == 0 && other == 0,
+            );
+        }
+        r.finish();
+    }
+}
+
+fn main() {
     #[cfg(target_arch = "x86_64")]
     x86_main();
+    #[cfg(target_arch = "aarch64")]
+    arm_impl::run();
 }
 
 #[cfg(target_arch = "x86_64")]

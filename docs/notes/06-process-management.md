@@ -19596,3 +19596,34 @@ stopped ratcheting.
 Gate after: **Within the ratchet: no lint has appeared and no count has grown.**
 The user-tests arm reads `270/271`, and the improvement line for
 `clippy::while_let_loop` is a separate pre-existing note.
+
+## §6.200 the second machine's ESR classes reach their own rows: `BRK`/`UDF` at the trap (item 434, LANDED 2026-12-01)
+
+Item 284 gave `el0_sync` an `ESR`→`FaultKind` map, but two classes with their own Linux
+arm64 rows still slipped through, and the payload table was one machine's. Measured by the
+pins on both arms:
+
+- **`EC 0x00` (undefined instruction, `udf #0`)** had no arm, so the classifier's generic
+  row answered `FaultKind::Other` = `SIGSEGV`/`SI_KERNEL`. Linux arm64's `do_undefinstr`
+  answers `SIGILL`/`ILL_ILLOPC` with `si_addr` the instruction. `el0_sync` now names
+  `EC_UNKNOWN_INSN` and `EC_ILLEGAL_STATE` and sends `InvalidOpcode` at `frame.pc`.
+- **`EC 0x3c` (`BRK`)** already sent `FaultKind::Breakpoint`, but `fault_record`'s row was
+  x86_64's (`SI_KERNEL`, no address) - the arm's own row is `TRAP_BRKPT` (1) with `si_addr`
+  the `brk` **itself** (the architectural preferred return address), so a handler must step
+  four bytes, exactly as `int3` does not.
+- **`EC 0x24` (data abort)** needed no kernel change: `el0_sync` already calls
+  `deliver_at_trap` with the full `UserFrame`, so the arm's eight-child pin holds from the
+  first run.
+
+`src/sched/signal.rs` now carries per-machine rows for the two kinds. The aarch64 rows come
+from Linux arm64's source (`force_sig_fault(SIGTRAP, TRAP_BRKPT, regs->pc)` in
+`arch/arm64/kernel/traps.c`; `ILL_ILLOPC` in `do_undefinstr`); no arm64 Linux image exists
+in this environment, so unlike the x86_64 table these two rows are **source-derived, not
+re-measured**, and that is the record's honest limit.
+
+Pins: `t-trap-signal` (both machines now; aarch64 claims `brk`→`SIGTRAP`, `udf`→`SIGILL`,
+null store→`SIGSEGV`), `t-trap-at-trap` (aarch64: 8 children per class, handler ran once,
+`si_code` 1, `si_addr` == saved `pc`, the 4-byte step resumes the instruction after),
+`t-fault-at-trap` (aarch64: 8 children, data abort at the trap, `si_addr` the page,
+`mprotect` makes the store retry with x20 intact). All three left `tests.toml`'s
+`[aarch64] gaps`. Gate `build/gate-a64traps.log`: stage 1 1574 tests, 0 failed (host unit tests, 1574/0 in the same run); x86_64 PASS 363/0 (mpos-kunit 53/0); aarch64 PASS 360/0 (mpos-kunit 52/0) - the second machine's sweep grew from 357 to 360 programs as the three trap pins came back, and both arms are green.

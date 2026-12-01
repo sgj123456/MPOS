@@ -39,39 +39,73 @@
 //! the host unit test pins that row unconditionally. The other five claims
 //! are accelerator-independent and pin the change on their own.
 //!
-//! This is x86_64's own vector table (`docs/notes/` §6.159). The second
-//! machine's `ESR` → signal decoding is a named gap, so this program joins
-//! `tests.toml`'s `[aarch64] gaps` rather than claiming an answer there.
+//! The aarch64 arm claims the same "one class, one signal" rule on its own
+//! class numbers (`ESR_EL1.EC`): `brk #0` (0x3c) is `SIGTRAP`, `udf #0` (0x00)
+//! is `SIGILL`, and a null store (data abort 0x24) stays `SIGSEGV` as the
+//! control. Those rows come from Linux arm64's `arch/arm64/kernel/traps.c`
+//! and `fault.c` (`force_sig_fault` calls); no arm64 Linux image exists here
+//! to re-measure them, so the x86 table above remains the measured one.
 
-#[cfg(target_arch = "x86_64")]
 use mpos_user_tests::Report;
 
-#[cfg(target_arch = "x86_64")]
 const SIGILL: i32 = 4;
-#[cfg(target_arch = "x86_64")]
 const SIGTRAP: i32 = 5;
 #[cfg(target_arch = "x86_64")]
 const SIGBUS: i32 = 7;
 #[cfg(target_arch = "x86_64")]
 const SIGFPE: i32 = 8;
-#[cfg(target_arch = "x86_64")]
 const SIGSEGV: i32 = 11;
 
+/// aarch64's own half: one ESR class, one signal.
+#[cfg(target_arch = "aarch64")]
+fn aarch64_main() {
+    println!("t-trap-signal");
+    let mut r = Report::new();
+
+    // `BRK` at EL0 - Linux arm64's `SIGTRAP` row (EC 0x3c).
+    let brk = child_signal(&mut r, "brk #0 (EC 0x3c)", true, || unsafe {
+        core::arch::asm!("brk #0", options(nostack));
+    });
+    r.check(
+        "brk #0 ends the child with SIGTRAP, not SIGSEGV",
+        brk == Some(SIGTRAP),
+    );
+
+    // `UDF` - EC 0x00, Linux's `SIGILL`/`ILL_ILLOPC` row. The encoding is the
+    // architectural `udf #0`; `.inst` keeps it out of the assembler's hands.
+    let udf = child_signal(&mut r, "udf #0 (EC 0x00)", true, || unsafe {
+        core::arch::asm!(".inst 0x00000000", options(nostack));
+    });
+    r.check(
+        "udf #0 ends the child with SIGILL, not SIGSEGV",
+        udf == Some(SIGILL),
+    );
+
+    // A data abort stays on the page-fault path: the control against a map
+    // that changed every ESR class's answer.
+    let pf = child_signal(&mut r, "a null store (EC 0x24)", true, || unsafe {
+        core::ptr::write_volatile(0x10usize as *mut u8, 1);
+    });
+    r.check(
+        "a null store still ends the child with SIGSEGV (the abort path is separate)",
+        pf == Some(SIGSEGV),
+    );
+
+    println!("ok:   the machine survived every trap");
+    r.finish()
+}
+
 fn main() {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        println!("t-trap-signal: skipped (the x86_64 vector table is not this machine's)");
-        return;
-    }
     #[cfg(target_arch = "x86_64")]
     x86_main();
+    #[cfg(target_arch = "aarch64")]
+    aarch64_main();
 }
 
 /// Fork a child, run `body` in it, and report the signal it died of - or `None`
 /// when it exited normally. `body` is expected to fault when `must_fault`;
 /// a child under QEMU TCG cannot raise `#AC`, so that one is allowed to
 /// return and is reported as a note rather than a failed claim.
-#[cfg(target_arch = "x86_64")]
 fn child_signal(r: &mut Report, label: &str, must_fault: bool, body: impl FnOnce()) -> Option<i32> {
     let pid = unsafe { libc::fork() };
     if pid < 0 {

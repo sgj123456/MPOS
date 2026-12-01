@@ -624,6 +624,19 @@ pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;
 pub const ILL_ILLOPN: i32 = 2;
 pub const FPE_INTDIV: i32 = 1;
+/// `TRAP_BRKPT` - Linux arm64's `si_code` for a `BRK` an untraced program
+/// executed itself (`brk #0`; the tracer's stop installs its own record
+/// first). Linux's `arch/arm64/kernel/traps.c` sends it through
+/// `force_sig_fault(SIGTRAP, TRAP_BRKPT, (void __user *)regs->pc)`, so unlike
+/// x86's `int3` row the address is the instruction **itself**. There is no
+/// arm64 Linux image in this environment to re-measure it on, so the row is
+/// taken from that source path and pinned by this kernel's own pins.
+pub const TRAP_BRKPT: i32 = 1;
+/// `ILL_ILLOPC` - Linux arm64's `si_code` for an undefined instruction at EL0
+/// (`do_undefinstr`), again with `si_addr` the instruction's own address.
+/// x86's `#UD` row is [`ILL_ILLOPN`] (2) instead: the two machines' words are
+/// different vocabularies and each keeps its own.
+pub const ILL_ILLOPC: i32 = 1;
 pub const BUS_ADRALN: i32 = 1;
 pub const BUS_ADRERR: i32 = 2;
 
@@ -988,15 +1001,41 @@ impl SigInfo {
 /// describes it*.
 ///
 /// What is still not done, named: `si_addr_lsb`/`si_addr_bnd`/`si_pkey` are
-/// not carried (the union past `si_addr` is zero); aarch64's `ESR`→signal
-/// decoding is still absent, so on that machine every refused EL0 fault is
-/// `SIGSEGV` with no record; and the three reserved bits of `si_code` are not
-/// left for a future `SEGV_ACCERR` subclass.
+/// not carried (the union past `si_addr` is zero); aarch64's `ESR`→signal map
+/// covers the classes its EL0 sync door names (`BRK`, an undefined or illegal
+/// instruction, a data/instruction abort, an unhandled system register, item
+/// 284 + item 434), while an unallocated EC value still lands in the generic
+/// `Other` row; and the three reserved bits of `si_code` are not left for a
+/// future `SEGV_ACCERR` subclass.
 pub fn fault_record(kind: FaultKind, addr: usize, rip: usize, mapped: bool) -> (u8, SigInfo) {
     let (code, fault_addr) = match kind {
         FaultKind::Divide => (FPE_INTDIV, rip),
-        FaultKind::Breakpoint => (SI_KERNEL, 0),
-        FaultKind::InvalidOpcode => (ILL_ILLOPN, rip),
+        // The two machines answer a breakpoint differently, and the difference
+        // is the callers': x86_64's `#BP` leaves no faulting address and asks
+        // `SI_KERNEL`; arm64's `BRK` names the instruction in `si_addr` and
+        // says [`TRAP_BRKPT`]. Same for an undefined instruction: `#UD` is
+        // [`ILL_ILLOPN`], `UDF` is [`ILL_ILLOPC`] - both address the
+        // instruction, but the code words are the machine's.
+        FaultKind::Breakpoint => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                (SI_KERNEL, 0)
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                (TRAP_BRKPT, rip)
+            }
+        }
+        FaultKind::InvalidOpcode => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                (ILL_ILLOPN, rip)
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                (ILL_ILLOPC, rip)
+            }
+        }
         FaultKind::Page => {
             let code = if mapped { SEGV_ACCERR } else { SEGV_MAPERR };
             (code, addr)

@@ -35,18 +35,18 @@
 //! absent. The wrong answer is `SI_USER` (0), which is what the old sender
 //! record put there; that divergence is named in `docs/notes/` §6.160.
 //!
-//! This is x86_64's own entry: the aarch64 `el0_sync` frame is already a full
-//! `UserFrame`, but its refused faults still die without queueing a signal
-//! (`docs/notes/` §6.159's named gap). This program therefore joins
-//! `tests.toml`'s `[aarch64] gaps` rather than claiming an answer there.
+//! The aarch64 arm claims the same contract on this machine's own entry: an
+//! `EC_DATA_ABORT_EL0` (0x24) frame delivered at the trap, `si_addr` from
+//! `FAR_EL1`, `SEGV_ACCERR`/`SEGV_MAPERR` from the mapping, and a handler
+//! whose `mprotect` makes the same instruction retryable with x19 intact. Its
+//! rows come from Linux arm64's `do_mem_abort`/`force_sig_fault` source path
+//! (no arm64 Linux image exists in this environment to re-measure them; the
+//! x86 rows above remain the measured ones).
 
-#[cfg(target_arch = "x86_64")]
 use mpos_user_tests::Report;
-#[cfg(target_arch = "x86_64")]
 use rustix::mm::{MapFlags, MprotectFlags, ProtFlags, mmap_anonymous, mprotect, munmap};
 #[cfg(target_arch = "x86_64")]
 use std::arch::asm;
-#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 /// What the handler saw. Atomics are the honest way to share a word across an
@@ -152,14 +152,126 @@ fn child() -> i32 {
     if ok { 0 } else { 70 }
 }
 
-fn main() {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        println!("t-fault-at-trap: skipped (the #PF entry is x86_64's own)");
-        return;
+/// aarch64's own half: `EC_DATA_ABORT_EL0` at the trap.
+#[cfg(target_arch = "aarch64")]
+mod arm_impl {
+    use super::*;
+
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    static SEEN_CODE: AtomicI32 = AtomicI32::new(0);
+    static SEEN_ADDR: AtomicU64 = AtomicU64::new(0);
+    static PAGE: AtomicU64 = AtomicU64::new(0);
+
+    /// Held in x19 (callee-saved) across the fault.
+    const KEEP: u64 = 0x1234_5678_abcd_ef00;
+    const TRIALS: usize = 8;
+
+    extern "C" fn handler(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+        RAN.fetch_add(1, Ordering::SeqCst);
+        if !info.is_null() {
+            // SAFETY: the record this kernel filled for an SA_SIGINFO handler.
+            unsafe {
+                SEEN_CODE.store((*info).si_code, Ordering::SeqCst);
+                SEEN_ADDR.store((*info).si_addr() as usize as u64, Ordering::SeqCst);
+            }
+        }
+        let page = PAGE.load(Ordering::SeqCst) as *mut libc::c_void;
+        let rc = unsafe { mprotect(page, 4096, MprotectFlags::READ | MprotectFlags::WRITE) };
+        assert!(rc.is_ok(), "the handler could not repair the page");
     }
+
+    fn arm() {
+        let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+        act.sa_sigaction =
+            handler as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) as usize;
+        act.sa_flags = libc::SA_SIGINFO;
+        // SAFETY: fully filled `sigaction`; musl fills the restorer.
+        let rc = unsafe { libc::sigaction(libc::SIGSEGV, &act, std::ptr::null_mut()) };
+        assert!(rc == 0, "installing the SIGSEGV handler failed");
+    }
+
+    fn child() -> i32 {
+        let page = unsafe {
+            mmap_anonymous(
+                std::ptr::null_mut(),
+                4096,
+                ProtFlags::empty(),
+                MapFlags::PRIVATE,
+            )
+        };
+        let page = match page {
+            Ok(p) => p as usize as u64,
+            Err(_) => return 71,
+        };
+        PAGE.store(page, Ordering::SeqCst);
+        RAN.store(0, Ordering::SeqCst);
+        SEEN_CODE.store(0, Ordering::SeqCst);
+        SEEN_ADDR.store(0, Ordering::SeqCst);
+        arm();
+        let mut keep = KEEP;
+        let mut value: u64 = 0;
+        // SAFETY: `page` is one mapped page this child owns; the store is the
+        // faulting instruction and x19 holds KEEP across it.
+        unsafe {
+            core::arch::asm!(
+                "strb w2, [{p}]",
+                "ldrb {v:w}, [{p}]",
+                p = in(reg) page,
+                v = out(reg) value,
+                inout("x20") keep,
+                in("w2") 42u32,
+                options(nostack)
+            );
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let ran = RAN.load(Ordering::SeqCst);
+        let code = SEEN_CODE.load(Ordering::SeqCst);
+        let addr = SEEN_ADDR.load(Ordering::SeqCst);
+        let ok =
+            ran == 1 && value == 42 && keep == KEEP && addr == page && (code == 2 || code == 1);
+        let _ = unsafe { munmap(page as *mut libc::c_void, 4096) };
+        if ok { 0 } else { 70 }
+    }
+
+    pub fn run() {
+        println!("t-fault-at-trap");
+        let mut r = Report::new();
+        let mut good = 0;
+        let mut died = 0;
+        let mut other = 0;
+        for _ in 0..TRIALS {
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                r.check("a child was forked", false);
+                break;
+            }
+            if pid == 0 {
+                unsafe { libc::_exit(child()) };
+            }
+            let mut status = 0i32;
+            let waited = unsafe { libc::wait4(pid, &raw mut status, 0, std::ptr::null_mut()) };
+            r.check("the parent waited for the child", waited == pid);
+            if status & 0x7f != 0 && status & 0x7f != 0x7f {
+                died += 1;
+            } else if (status >> 8) & 0xff == 0 {
+                good += 1;
+            } else {
+                other += 1;
+            }
+        }
+        r.check(
+            &format!("all {TRIALS} handled faults resumed at the trap (good={good} died={died} other={other})"),
+            good == TRIALS && died == 0 && other == 0,
+        );
+        r.finish();
+    }
+}
+
+fn main() {
     #[cfg(target_arch = "x86_64")]
     x86_main();
+    #[cfg(target_arch = "aarch64")]
+    arm_impl::run();
 }
 
 #[cfg(target_arch = "x86_64")]
