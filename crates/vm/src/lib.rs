@@ -66,6 +66,12 @@ pub enum FaultKind {
     /// An instruction this machine cannot execute (`ud2`, an unhandled system
     /// register): `SIGILL`/`ILL_ILLOPN`.
     InvalidOpcode,
+    /// A hardware watchpoint or execution breakpoint a tracer armed fired:
+    /// `SIGTRAP` with `TRAP_HWBKPT` (4) and `si_addr` the address that
+    /// triggered it. x86_64 reaches this through its `#DB` door, which builds
+    /// the record itself; aarch64's watchpoint/breakpoint exception classes
+    /// name this kind directly.
+    HwBreakpoint,
     /// An access to an address no mapping permits, or that no mapping
     /// describes: `SIGSEGV`, with the code the *mapping* answers.
     Page,
