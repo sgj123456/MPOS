@@ -7442,3 +7442,53 @@ journal on a 1 KiB/16 KiB bigalloc volume (journal blocks are ordinary
 allocations and the fixture keeps the journal off).
 
 **Gate** `build/gate-xattr73.log` exit 0 at two lanes: stage 1 **1572 tests, 0 failed (124.02 s)**, x86_64 `pass=362 fail=0` (kunit 52/0), aarch64 `pass=356 fail=0` (kunit 51/0), clippy every arm recorded (0/0, 11/11, 342/342, 270/270, 3/3, 1/1), depgraph ratchet tests ok, both workspaces are rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).
+
+### 3.108 The cluster ratio is the format's, up to 256 MiB (item 436)
+
+§3.107 named "cluster ratios outside the measured set" as the gap it left, and
+§3.89/§3.92 had measured 8, 16 and 256 blocks per cluster. The parser carried a
+guard that said the same thing in code: `s_log_cluster_size > log_block_size + 8`
+was refused with `ext4 carries a cluster size its block size cannot form`, i.e.
+a cluster over 256 **blocks**. That bound was never the format's. Measured with
+e2fsprogs 1.47 (`mke2fs -b 1024 -C <bytes> -O bigalloc,^has_journal`): 512 KiB,
+1 MiB and 8 MiB clusters all build; 256 MiB gets past `mke2fs`'s validation and
+fails only when it tries to allocate `/lost+found`; 1 GiB answers `无效的簇大小`.
+The word is a power of two (`cluster = 1024 << word`) and ext4's ceiling is
+256 MiB, so the honest bound is `log_cluster_size > 18`; the block-size
+comparison (`<= log_block_size` refused) stays, because a cluster smaller than
+a block is not a cluster.
+
+The allocator needed no change - §3.107's mask and §3.89's `block_units` are
+already computed from `blocks_per_cluster()`, whatever it is - so the work here
+is the bound, the measurement, and the pins that say the arithmetic holds at
+the edges:
+
+| ratio | cluster | volume | `i_blocks` after a 30000-byte write | free blocks moved | e2fsck |
+|---|---|---|---|---|---|
+| 2 | 2 KiB | 32 MiB | 8 sectors (15 units of 2) | 30 | rc 0 |
+| 32 | 32 KiB | 32 MiB | 64 sectors | 480 | rc 0 |
+| 128 | 128 KiB | 32 MiB | 256 sectors | 1 920 | rc 0 |
+| 512 | 512 KiB | 32 MiB | 1 024 sectors | 7 680 | rc 0 |
+| 1024 | 1 MiB | 512 MiB | 2 048 sectors | 15 360 | rc 0 |
+| 8192 | 8 MiB | 512 MiB | 16 384 sectors | 122 880 | rc 0 |
+
+The numbers are what the formula says they must be: 30 000 bytes is 30 blocks,
+`units = ceil(30 / ratio)`, `i_blocks = units * ratio * 2` sectors and the free
+count falls by `units * ratio` blocks. The pin is
+`a_bigalloc_image_at_any_cluster_ratio_writes_and_reads`
+(`MPOS_EXT4_BIGALLOC_RATIO_IMG`): it reads `blocks_per_cluster()` from the
+image's own superblock, writes 30 000 bytes through the driver, checks
+`i_blocks` and `statfs().bfree` against those formulas, and `flush_all`s; the
+probe section in `probe-ext4-xattr.sh` builds one image per ratio and the
+e2fsck column above is `e2fsck -fn` on the driver-written copy. **The
+counterfactual** is the old guard: on the 512-ratio image the mount itself
+fails with `the test image mounts: ext4 carries a cluster size its block size
+cannot form` - the pin never reaches the write.
+
+Named: a 256 MiB cluster was not exercised (e2fsprogs cannot populate a volume
+at that ratio here, and the format bound is the word, not the allocator); the
+ratio enters `i_blocks` in sectors, so a huge-file inode still charges one
+cluster, the §3.89 shape. `docs/notes/03-filesystem.md` §3.107's named list now
+points here.
+
+**Gate** `build/gate-ratios.log` exit 0 at two lanes: stage 1 **1576 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
