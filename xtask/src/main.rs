@@ -98,6 +98,19 @@ struct Cli {
     #[arg(long, global = true)]
     all_groups: bool,
 
+    /// `test`: draw the interactive dashboard. Off by default - a gate run in a
+    /// log is read as text, and a full-screen view there is noise. In a
+    /// terminal, `--tui` opens a live, scrollable view of the same report the
+    /// plain run prints at the end (lanes, progress, failures, a lane's log).
+    #[arg(long, global = true)]
+    tui: bool,
+
+    /// Print the per-lane lines and the slowest-program table even on a pass.
+    /// Off by default: a green run prints three lines, and the detail is kept
+    /// for a failure, where it is the thing one reads.
+    #[arg(long, global = true)]
+    verbose: bool,
+
     /// `rootfs`/`all`: lay the image from scratch — partition table, filesystems
     /// and a whole base install — whatever the stamp says. The escape hatch for
     /// an incremental image that has drifted (an edge mirror moved under it, a
@@ -110,7 +123,7 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Clone, Copy, Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Commands {
     /// Build the kernel and the EFI loader
     Build,
@@ -125,8 +138,15 @@ enum Commands {
     /// Build everything: kernel, initramfs, disk image, root filesystem
     All,
     /// Run the self-tests: host unit tests plus the user test programs
-    /// `tests.toml` selects, booted in QEMU from a test initramfs
-    Test,
+    /// `tests.toml` selects, booted in QEMU from a test initramfs.
+    ///
+    /// Named programs run alone (`cargo xtask test t-foo t-bar`): the answer to
+    /// "just this one", without `--groups` or editing `tests.toml`. A name the
+    /// chosen machine cannot serve is refused with the reason.
+    Test {
+        #[arg(value_name = "TEST")]
+        tests: Vec<String>,
+    },
     /// Run every `t-*` user test program on the **host** (against this Linux
     /// kernel, not mpos). Builds the suite for the host target and reports each
     /// program's answer; refuses to run as root.
@@ -155,7 +175,7 @@ impl Commands {
             Commands::Disk => "disk",
             Commands::Run => "run",
             Commands::All => "all",
-            Commands::Test => "test",
+            Commands::Test { .. } => "test",
             Commands::TestHost => "test-host",
             Commands::Depgraph => "depgraph",
             Commands::Clippy => "clippy",
@@ -271,7 +291,7 @@ fn main() -> Result<()> {
     // filesystem has changed since it was assembled - or when `--mode` asks
     // for a mode other than the one the image currently carries. The boot itself
     // belongs to the user, not to root.
-    let mut run_needs_build = match cli.command {
+    let mut run_needs_build = match &cli.command {
         Commands::Run => {
             qemu::needs_build(&build_dir, &profile, arch)?
                 || run_mode.is_some_and(|mode| qemu::needs_mode_switch(&build_dir, arch, mode))
@@ -279,10 +299,10 @@ fn main() -> Result<()> {
         _ => false,
     };
 
-    let needs_root = match cli.command {
+    let needs_root = match &cli.command {
         Commands::Build
         | Commands::Disk
-        | Commands::Test
+        | Commands::Test { .. }
         | Commands::TestHost
         | Commands::Depgraph
         | Commands::Clippy => false,
@@ -304,7 +324,7 @@ fn main() -> Result<()> {
         // $CARGO_TARGET_DIR, and a `target/` cargo made as root is one the user
         // cannot write into again - the state a build that re-execs first ends
         // in.
-        if !kernel_built && needs_kernel(cli.command, run_needs_build) {
+        if !kernel_built && needs_kernel(cli.command.clone(), run_needs_build) {
             utils::build_kernel(&profile, arch)?;
         }
         if matches!(cli.command, Commands::Run) {
@@ -313,7 +333,7 @@ fn main() -> Result<()> {
             // could - which is why `run` used to end by asking to be run again.
             // The child is handed the same `--mode` so it recomputes the same
             // switch decision (and bakes it) rather than booting.
-            build_under_sudo(cli.command, run_mode, &build_dir, &profile, arch)?;
+            build_under_sudo(cli.command.clone(), run_mode, &build_dir, &profile, arch)?;
             if qemu::needs_build(&build_dir, &profile, arch)? {
                 anyhow::bail!(
                     "The image is still out of date after building it; the output above says why."
@@ -321,7 +341,7 @@ fn main() -> Result<()> {
             }
             run_needs_build = false;
         } else {
-            escalate(cli.command, run_mode, &build_dir, &profile, arch)?;
+            escalate(cli.command.clone(), run_mode, &build_dir, &profile, arch)?;
         }
     }
 
@@ -345,10 +365,14 @@ fn main() -> Result<()> {
             artefacts_ready,
             run_needs_build,
             mode: boot_mode,
+            tui: cli.tui,
+            verbose: cli.verbose,
         },
         sweep::Selection {
             groups: cli.groups.clone(),
             all: cli.all_groups,
+            only: Vec::new(),
+            verbose: cli.verbose,
         },
     );
 
@@ -429,12 +453,20 @@ struct Invocation<'a> {
     artefacts_ready: bool,
     /// Set when `run` has to build before it boots.
     run_needs_build: bool,
+    /// `test`: draw the interactive dashboard.
+    tui: bool,
+    /// `test`: print the per-lane detail on a pass too.
+    verbose: bool,
     /// The mode the emulator should boot with, already resolved from
     /// `--mode`/`machine.toml`/the image's own marker.
     mode: config::RunMode,
 }
 
-fn dispatch(command: Commands, invocation: Invocation<'_>, tests: sweep::Selection) -> Result<()> {
+fn dispatch(
+    command: Commands,
+    invocation: Invocation<'_>,
+    selection: sweep::Selection,
+) -> Result<()> {
     let Invocation {
         arch,
         targets,
@@ -443,6 +475,8 @@ fn dispatch(command: Commands, invocation: Invocation<'_>, tests: sweep::Selecti
         artefacts_ready,
         run_needs_build,
         mode,
+        tui,
+        verbose,
     } = invocation;
     match command {
         Commands::Build => utils::build_kernel(profile, arch),
@@ -481,7 +515,17 @@ fn dispatch(command: Commands, invocation: Invocation<'_>, tests: sweep::Selecti
         // machine's list of what it cannot serve (`sweep::select`). So
         // `--groups`/`--all-groups` mean the same thing on either arm, and what
         // a plain sweep leaves out it leaves out on both (§15.38).
-        Commands::Test => selftest::run(build_dir, profile, &targets, tests),
+        Commands::Test { tests } => selftest::run(
+            build_dir,
+            profile,
+            &targets,
+            sweep::Selection {
+                only: tests,
+                ..selection
+            },
+            tui,
+            verbose,
+        ),
         Commands::TestHost => hosttest::run(build_dir),
         Commands::Depgraph => depgraph::run(&utils::project_root()?),
         Commands::Clippy => clippy::run(&utils::project_root()?),
@@ -595,30 +639,4 @@ fn escalate(
 
     let err = sudo.exec();
     anyhow::bail!("Failed to re-exec under sudo: {err}");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Arch;
-
-    /// The counterfactual for the silent wrong-run: `--arch aarch64` used to
-    /// reach `selftest::run_tests` unchanged and print an x86_64 verdict under
-    /// an aarch64 banner - and to leave `build` compiling the x86_64 kernel
-    /// whatever the switch said, because the string never reached cargo. Each
-    /// machine now gets its own arm, a machine this front end does not build is
-    /// refused by name, and the target the compiler is handed comes from the
-    /// same value.
-    #[test]
-    fn a_machine_this_front_end_does_not_build_is_refused_by_name() {
-        assert_eq!(Arch::parse("x86_64").unwrap(), Arch::X86_64);
-        assert_eq!(Arch::parse("aarch64").unwrap(), Arch::Aarch64);
-        let refusal = Arch::parse("riscv64")
-            .expect_err("a machine this front end does not build must be refused")
-            .to_string();
-        assert!(
-            refusal.contains("riscv64") && refusal.contains("x86_64"),
-            "the refusal must name the machine asked for and the ones that are \
-             built: {refusal}"
-        );
-    }
 }

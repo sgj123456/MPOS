@@ -1,431 +1,492 @@
-//! The sweep's own report: what it is doing while it runs, and what it did when
-//! it stopped.
+//! The sweep's output, in two shapes: one plain-text report and one optional
+//! interactive dashboard.
 //!
-//! §15.94 made the gate fast enough that its *output* became the bottleneck for
-//! a person. The command printed a line per lane, and nothing that said in one
-//! place how long each stage took, which lane carried the slow program, what the
-//! slowest programs were, or whether this run was better or worse than the last
-//! one - the numbers existed, but they came out of a conversation rather than
-//! out of the tool, and a number a tool does not print stops being looked at.
+//! The history here is worth keeping: this file used to hold a second copy of
+//! the sweep's own verdicts - lane lines, a stage line, a "the machine ended on
+//! ..." sentence - printed by `selftest::report`, while a `ratatui` dashboard
+//! redrew the same facts as a static panel. Two renderers, two wordings, two
+//! places to edit whenever a claim changed, and the second machine's report
+//! read differently from the first's because each arm grew its own sentence.
 //!
-//! Two shapes over one body of facts, because the same facts are wanted twice.
-//! [`Panel`] is the live dashboard: one line per lane with a bar, the program it
-//! is running and the milliseconds it has taken, drawn with ratatui while the
-//! guests boot and run. [`report`] is what the command ends with, and it is a
-//! pure function over the finished sweep - which is the point: a report that can
-//! only be checked by looking at a terminal is a report that is never checked,
-//! so its shape is pinned by host tests here.
-//!
-//! The panel is *not* the report and never carries a fact the report does not:
-//! it exists so that a run that takes a minute (the second machine under TCG,
-//! `cargo xtask test --arch aarch64`) says what it is doing while it does it.
-//! When stdout is not a terminal - a pipe, a redirect, CI - the panel is not
-//! started at all and the command prints exactly the lines it always printed,
-//! because a dashboard that writes escape codes into a log is worse than no
-//! dashboard.
+//! Now there is **one** description of a finished arm ([`Report`]) and two ways
+//! to show it: [`text`] prints about a dozen lines, or [`Dashboard`] paints the
+//! same fields in a window the operator can scroll. The dashboard is not a
+//! static picture: it reads the keyboard, so the run can be inspected (per-lane
+//! progress, the failing program's own output, the log tail) *while* it runs,
+//! and `q` stops the sweep rather than making the operator find the QEMU
+//! processes. It is off by default; `--tui` turns it on.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::IsTerminal;
+use std::collections::VecDeque;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::qemu::LaneTick;
+use anyhow::{Context, Result};
 use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-/// One lane as the finished sweep reports it.
-///
-/// `programs` and `millis` are the two numbers a reader compares - a lane with
-/// one program taking as long as a lane with forty is not a mistake, and
-/// `heaviest` is the fact that explains it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LaneRow {
+/// How many history samples a sparkline keeps (one per finished run).
+const HISTORY_KEEP: usize = 12;
+/// How many lines of a lane's serial log the dashboard's log view shows.
+const LOG_TAIL: usize = 400;
+
+// ---------------------------------------------------------------------------
+// The model
+// ---------------------------------------------------------------------------
+
+/// One lane, finished: its program count, its wall time and whether it ended
+/// the way its machine's protocol says it must.
+#[derive(Clone, Debug)]
+pub struct LaneLine {
     pub index: usize,
     pub programs: usize,
     pub millis: u64,
     pub ok: bool,
+    /// The program this lane spent the most time on, with its measured cost.
     pub heaviest: Option<(String, u64)>,
 }
 
-/// Stage 1, as the report shows it: the host unit tests that ran beside the
-/// guest, and how long they took.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostStage {
-    pub passed: usize,
-    pub failed: usize,
-    pub millis: u64,
+/// A test that failed, with enough to act on: which lane it ran in, why the
+/// verdict called it failed, and the last lines it printed. This is point 5 of
+/// the brief - "the failure report did not name the test" - fixed by making a
+/// failure a value instead of a grep over a log at print time.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub name: String,
+    /// `None` when the name came from the kernel's own suite rather than a lane.
+    pub lane: Option<usize>,
+    pub reason: String,
+    pub tail: Vec<String>,
 }
 
-/// Everything [`report`] draws from.
-pub struct Summary<'a> {
-    pub host: Option<HostStage>,
-    pub lanes: &'a [LaneRow],
-    /// The sweep's own summary line (`pass=192 fail=0`), or the reason there is
-    /// none.
-    pub verdict: String,
-    /// The kernel's `mpos-kunit` line, as the protocol parses it.
+/// Everything one arm's report needs. `selftest` fills it in, [`text`] and
+/// [`Dashboard`] render it; neither knows how a sweep is run.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub machine: String,
+    pub lanes: Vec<LaneLine>,
+    pub failed: usize,
     pub kunit: Option<(usize, usize)>,
-    /// The head of the cost table, heaviest first: what the run's time went on.
-    pub slowest: &'a [(String, u64)],
+    /// The runner's own `=== SUMMARY` line, quoted verbatim when it exists.
+    pub verdict: Option<String>,
+    pub failures: Vec<Failure>,
+    /// The ten most expensive programs, from the same cost table the next deal
+    /// is balanced with - so this list and a lane's `heaviest` cannot disagree.
+    pub slowest: Vec<(String, u64)>,
+    /// Instrument lines the arm asked for (`/proc/diskstats`, netstats). Printed
+    /// only when the arm was built to read them, one line each.
+    pub notes: Vec<String>,
     pub total_millis: u64,
-    /// The last green run's total, when there is one (`gate_history`).
     pub previous_millis: Option<u64>,
-    /// Whether the whole command passed. The report still prints on a failure -
-    /// it is the thing a failure is read on.
     pub ok: bool,
 }
 
-/// A bar of `width` cells for `done` of `total`.
-///
-/// Full and empty blocks rather than shades: a log that is being read on a
-/// terminal with one colour, or copied into an issue, still has to say how far
-/// along the lane is. A lane with no programs is an empty bar - it has nothing
-/// to be part of the way through.
-fn bar(done: usize, total: usize, width: usize) -> String {
-    if total == 0 || width == 0 {
-        return "░".repeat(width);
+impl Report {
+    /// The programs this arm staged, i.e. what the lanes carried.
+    pub fn staged(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.programs).sum()
     }
-    let done = done.min(total);
-    let full = done * width / total;
-    // A lane that has started and has not finished keeps one cell of progress
-    // visible, so "0 of 38" and "the first one is running" do not look the same.
-    let full = if done > 0 { full.max(1) } else { full };
-    format!("{}{}", "█".repeat(full), "░".repeat(width - full))
 }
 
-/// What one lane has answered so far, and the program it is inside now.
-///
-/// The protocol's pair, read off the lines the poll marked: a `=== RUN <name>`
-/// opens a window, a `=== PASS <name>`/`=== FAIL <name>` closes it and counts.
-/// A `RUN` still open at the end is the program running now - which is exactly
-/// what a live panel needs and exactly what `measure_costs` refuses to price.
-fn progress(marks: &[(u64, String)], total: usize) -> (usize, Option<String>) {
-    let mut done = 0usize;
-    let mut open: Option<String> = None;
-    for (_, line) in marks {
-        if let Some(name) = line.strip_prefix("=== RUN ") {
-            open = Some(name.trim().to_string());
-        } else if line.starts_with("=== PASS ") || line.starts_with("=== FAIL ") {
-            done += 1;
-            open = None;
-        }
+// ---------------------------------------------------------------------------
+// The plain-text report
+// ---------------------------------------------------------------------------
+
+fn secs(millis: u64) -> String {
+    if millis < 10_000 {
+        format!("{:.1}s", millis as f64 / 1000.0)
+    } else {
+        format!("{}s", millis / 1000)
     }
-    (done.min(total), open)
 }
 
-/// The timed lines to name as the run's slowest: the head of the cost table,
-/// heaviest first.
-fn slowest(costs: &BTreeMap<String, u64>, count: usize) -> Vec<(String, u64)> {
-    let mut pairs: Vec<(String, u64)> = costs.iter().map(|(n, m)| (n.clone(), *m)).collect();
-    pairs.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    pairs.truncate(count);
-    pairs
+/// The ten bars the progress display draws, for a lane halfway through.
+pub fn bar(done: usize, total: usize, width: usize) -> String {
+    if total == 0 {
+        return " ".repeat(width);
+    }
+    let filled = (done * width + total / 2) / total;
+    let filled = filled.min(width);
+    format!("{}{}", "=".repeat(filled), " ".repeat(width - filled))
 }
 
-/// Seconds with two decimals, which is the resolution the sweep is measured at.
-fn seconds(millis: u64) -> String {
-    format!("{:.2} s", millis as f64 / 1000.0)
+/// `done/total` as a percentage with one decimal, for the live line.
+pub fn progress(done: usize, total: usize) -> String {
+    let percent = if total == 0 {
+        100.0
+    } else {
+        done as f64 * 100.0 / total as f64
+    };
+    format!("{done}/{total} ({percent:.0}%)")
 }
 
-/// The report a finished sweep ends with.
-///
-/// It says five things and no more: what each stage cost, what each lane
-/// carried, what the verdict was, which programs were the slow ones, and how
-/// this total compares with the last green run. Everything here is measured by
-/// the run itself - there is no baseline inside the binary, because a number
-/// that lives in the code goes stale the day the machine or the suite changes
-/// (the comparison is with the previous run, which is a fact about *this* tree).
-pub fn report(summary: &Summary<'_>) -> String {
-    let mut text = String::new();
-    let rule = "─".repeat(72);
-    text.push_str(&format!("── self-test {rule}\n"));
-
-    if let Some(host) = summary.host {
-        text.push_str(&format!(
-            "  stage 1  host unit tests   {:>4} tests, {} failed{:>10}  {}\n",
-            host.passed,
-            host.failed,
-            "",
-            seconds(host.millis),
+/// The one plain-text report. Deliberately short: the facts an operator acts on
+/// (did it pass, what failed, how long it took) and nothing else. The slowest
+/// list is printed only when the arm failed - on a green run it is noise, and
+/// it is exactly the "large amount of useless output" the brief complained
+/// about. `--verbose` asks for it back.
+pub fn text(report: &Report) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("test {}: ", report.machine));
+    if report.ok {
+        out.push_str(&format!(
+            "PASS  {} programs, {} lanes, kunit {}/{}\n",
+            report.staged(),
+            report.lanes.len(),
+            report.kunit.map(|k| k.0).unwrap_or(0),
+            report.kunit.map(|k| k.1).unwrap_or(0),
+        ));
+    } else {
+        out.push_str(&format!(
+            "FAIL  {} programs, {} lanes, {} failed\n",
+            report.staged(),
+            report.lanes.len(),
+            report.failed.max(report.failures.len()),
         ));
     }
-    let programs: usize = summary.lanes.iter().map(|lane| lane.programs).sum();
-    let boot_ms = summary
-        .lanes
-        .iter()
-        .map(|lane| lane.millis)
-        .max()
-        .unwrap_or_default();
-    text.push_str(&format!(
-        "  stage 2  boot + sweep      {programs:>4} programs over {} lane(s){:>4}  {}\n",
-        summary.lanes.len(),
-        "",
-        seconds(boot_ms),
-    ));
+    out.push_str(&format!("  time {}", secs(report.total_millis),));
+    if let Some(previous) = report.previous_millis {
+        let delta = report.total_millis as i64 - previous as i64;
+        out.push_str(&format!(
+            " (previous {}{})",
+            secs(previous),
+            if delta >= 0 {
+                format!(", +{}", secs(delta as u64))
+            } else {
+                format!(", -{}", secs((-delta) as u64))
+            }
+        ));
+    }
+    out.push('\n');
 
-    for lane in summary.lanes {
-        let heaviest = match &lane.heaviest {
-            Some((name, millis)) => format!("  heaviest {name} {}", seconds(*millis)),
-            None => String::new(),
-        };
-        text.push_str(&format!(
-            "  lane {:>2}  {:>3} program(s)  {:>8}  {}{}\n",
+    if !report.failures.is_empty() {
+        out.push_str("  failures:\n");
+        for failure in &report.failures {
+            let lane = failure
+                .lane
+                .map(|lane| format!("lane {lane}"))
+                .unwrap_or_else(|| "kernel".to_string());
+            out.push_str(&format!(
+                "    {:<28} {:<8} {}\n",
+                failure.name, lane, failure.reason
+            ));
+            for line in &failure.tail {
+                out.push_str(&format!("      | {line}\n"));
+            }
+        }
+    } else if !report.ok {
+        out.push_str("  failures: (none named - the arm ended without a summary)\n");
+        if let Some(verdict) = &report.verdict {
+            out.push_str(&format!("    runner: {verdict}\n"));
+        }
+    }
+    if !report.notes.is_empty() {
+        for note in &report.notes {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+    out
+}
+
+/// The verbose tail: lane lines and the ten most expensive programs. Kept out
+/// of the default report on purpose (see [`text`]).
+pub fn verbose_lines(report: &Report) -> String {
+    let mut out = String::new();
+    for lane in &report.lanes {
+        out.push_str(&format!(
+            "  lane {:<2} {:>3} programs {:>7}  {}\n",
             lane.index,
             lane.programs,
-            seconds(lane.millis),
-            if lane.ok { "ok  " } else { "FAIL" },
-            heaviest,
+            secs(lane.millis),
+            if lane.ok { "ok" } else { "FAILED" },
         ));
-    }
-
-    text.push_str(&format!("  verdict  {}\n", summary.verdict));
-    match summary.kunit {
-        Some((passed, failed)) => text.push_str(&format!(
-            "  kunit    mpos-kunit {passed} passed, {failed} failed\n"
-        )),
-        None => text.push_str("  kunit    the kernel printed no mpos-kunit line\n"),
-    }
-
-    // The programs the time went on, up to the caller's count and wrapped so a
-    // narrow terminal does not turn the one line a person reads into three
-    // ragged ones. An empty list is said in words, because "no program was
-    // timed" is a fact about the run and a blank line is not.
-    if summary.slowest.is_empty() {
-        text.push_str("  slowest  no program was timed\n");
-    } else {
-        let mut line = String::from("  slowest  ");
-        let indent = "           ";
-        for (index, (name, millis)) in summary.slowest.iter().enumerate() {
-            let item = format!("{name} {}", seconds(*millis));
-            if index > 0 {
-                if line.chars().count() + item.chars().count() + 3 > 78 {
-                    text.push_str(&line);
-                    text.push('\n');
-                    line = String::from(indent);
-                } else {
-                    line.push_str(" · ");
-                }
-            }
-            line.push_str(&item);
+        if let Some((name, millis)) = &lane.heaviest {
+            out.push_str(&format!("        heaviest {name} {}\n", secs(*millis)));
         }
-        text.push_str(&line);
-        text.push('\n');
     }
-
-    let mut total = format!("  total    {}", seconds(summary.total_millis));
-    match summary.previous_millis {
-        Some(previous) if previous > 0 => {
-            let delta = summary.total_millis as f64 - previous as f64;
-            total.push_str(&format!(
-                "   (previous green run {}, {}{:.1}%)",
-                seconds(previous),
-                if delta >= 0.0 { "+" } else { "" },
-                delta / previous as f64 * 100.0
-            ));
-        }
-        _ => total.push_str("   (no previous green run to compare with)"),
+    if !report.slowest.is_empty() {
+        let listed: Vec<String> = report
+            .slowest
+            .iter()
+            .map(|(name, millis)| format!("{name} {}", secs(*millis)))
+            .collect();
+        out.push_str(&format!("  slowest {}\n", listed.join(", ")));
     }
-    text.push_str(&total);
-    text.push('\n');
-    if !summary.ok {
-        text.push_str("  result   FAILED\n");
-    }
-    text
+    out
 }
 
-/// The head of the cost table, heaviest first - the report's `slowest` line.
-///
-/// The cost table is a hint with a floor (`selftest::cost_of`), so a program it
-/// never measured keeps its floor rather than looking free; what is named here
-/// is what the *next* deal will also weight most, which is what makes a lane's
-/// `heaviest` and this list agree.
-pub fn slowest_list(costs: &BTreeMap<String, u64>, count: usize) -> Vec<(String, u64)> {
-    slowest(costs, count)
-}
+// ---------------------------------------------------------------------------
+// History: the total each machine took last time
+// ---------------------------------------------------------------------------
 
-/// Whether the live panel belongs in this invocation: a terminal on stdout, and
-/// neither `MPOS_TEST_TUI=0` nor `TERM=dumb`.
-///
-/// The check is here rather than at the call site so that "does this command
-/// draw a dashboard" has one answer, and it is the answer the logs need: a
-/// redirect gets the plain lines, always.
-pub fn panel_wanted() -> bool {
-    if std::env::var_os("MPOS_TEST_TUI").is_some_and(|value| value == "0") {
-        return false;
-    }
-    if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
-        return false;
-    }
-    std::io::stdout().is_terminal()
-}
-
-/// Where the last green runs' totals are kept, one millisecond count per line:
-/// **per machine**, because the two arms are not comparable - the first runs the
-/// suite over lanes on KVM and the second boots one disk under TCG, and a shared
-/// file would read the difference between the machines as a regression in the
-/// harness.
 fn history_path(build_dir: &Path, machine: &str) -> PathBuf {
     build_dir.join(format!("test-gate-history-{machine}.txt"))
 }
 
-/// The last green run's total for this machine, if there is one.
-///
-/// A hint like the cost table: a line that does not parse is skipped, and a
-/// missing file is "no previous run" rather than a failure.
+/// The most recent totals for `machine`, newest last, capped at [`HISTORY_KEEP`].
+fn read_history(build_dir: &Path, machine: &str) -> Vec<u64> {
+    let Ok(text) = std::fs::read_to_string(history_path(build_dir, machine)) else {
+        return Vec::new();
+    };
+    let mut totals: Vec<u64> = text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .collect();
+    if totals.len() > HISTORY_KEEP {
+        let drop = totals.len() - HISTORY_KEEP;
+        totals.drain(..drop);
+    }
+    totals
+}
+
+/// The last run's total, for the "previous" comparison in the report.
 pub fn previous_total(build_dir: &Path, machine: &str) -> Option<u64> {
-    let text = fs::read_to_string(history_path(build_dir, machine)).ok()?;
-    text.lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .next_back()
+    read_history(build_dir, machine).pop()
 }
 
-/// Append this run's total. Only a green run's total is recorded: a red run's
-/// duration is the duration of a run that stopped early, and comparing a normal
-/// run with it would read as a regression that never happened.
-pub fn record_total(build_dir: &Path, machine: &str, millis: u64) -> std::io::Result<()> {
-    use std::io::Write;
-    let path = history_path(build_dir, machine);
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    writeln!(file, "{millis}")
+/// Remember this run's total, so the next run can compare.
+pub fn record_total(build_dir: &Path, machine: &str, millis: u64) -> Result<()> {
+    let mut totals = read_history(build_dir, machine);
+    totals.push(millis);
+    if totals.len() > HISTORY_KEEP {
+        let drop = totals.len() - HISTORY_KEEP;
+        totals.drain(..drop);
+    }
+    let body: String = totals.iter().map(|total| format!("{total}\n")).collect();
+    std::fs::write(history_path(build_dir, machine), body)
+        .with_context(|| format!("Failed to record the gate history for {machine}"))
 }
 
-/// Watch the keyboard for the one key the panel took away.
-///
-/// A no-op when the panel is not drawn (the terminal is untouched then, and the
-/// shell's own ctrl-c works); started once by [`Panel::start`] otherwise.
-fn spawn_interrupt_watcher() {
-    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+/// The ten most expensive programs in a cost table, for a lane's `heaviest` and
+/// the report's slowest list.
+pub fn slowest_list(
+    costs: &std::collections::BTreeMap<String, u64>,
+    count: usize,
+) -> Vec<(String, u64)> {
+    let mut entries: Vec<(String, u64)> = costs
+        .iter()
+        .map(|(name, millis)| (name.clone(), *millis))
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(count);
+    entries
+}
 
-    std::thread::spawn(|| {
-        while let Ok(event) = ratatui::crossterm::event::read() {
-            let Event::Key(key) = event else {
+// ---------------------------------------------------------------------------
+// The interactive dashboard
+// ---------------------------------------------------------------------------
+
+/// Which view the operator is looking at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Overview,
+    Lanes,
+    Failures,
+    Log,
+}
+
+impl View {
+    fn name(self) -> &'static str {
+        match self {
+            View::Overview => "overview",
+            View::Lanes => "lanes",
+            View::Failures => "failures",
+            View::Log => "log",
+        }
+    }
+}
+
+/// One lane's live state, as the poll hook last reported it.
+struct LiveLane {
+    done: usize,
+    total: usize,
+    millis: u64,
+    exited: Option<i32>,
+    /// The program the lane is on, from the tail of its marks.
+    current: String,
+    failed: Vec<String>,
+}
+
+/// The interactive sweep view. A thin shell: it owns the terminal and the read
+/// model; `capture_many`'s poll hook hands it a [`LaneTick`] per pass, and it
+/// redraws at most every tenth of a second. `q`/`Q` sets [`Dashboard::cancel`],
+/// which the sweep checks and turns into "stop every lane and report what was
+/// seen so far" - the operator's stop button, instead of `pkill qemu`.
+pub struct Dashboard {
+    terminal: Option<ratatui::DefaultTerminal>,
+    machine: String,
+    lanes: Vec<LiveLane>,
+    lane_logs: Vec<PathBuf>,
+    view: View,
+    scroll: usize,
+    lane: usize,
+    paused: bool,
+    started: Instant,
+    drawn: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Dashboard {
+    /// Open a dashboard, or a no-op shell when `enabled` is false or the stream
+    /// is not a terminal. Never fails the sweep: a dashboard that cannot start
+    /// falls back to the plain report.
+    pub fn start(
+        enabled: bool,
+        machine: &str,
+        programs_per_lane: Vec<usize>,
+        lane_logs: Vec<PathBuf>,
+    ) -> Dashboard {
+        let terminal = if enabled && crate::tui::wanted() {
+            ratatui::try_init().ok()
+        } else {
+            None
+        };
+        Dashboard {
+            terminal,
+            machine: machine.to_string(),
+            lanes: programs_per_lane
+                .iter()
+                .map(|total| LiveLane {
+                    done: 0,
+                    total: *total,
+                    millis: 0,
+                    exited: None,
+                    current: String::new(),
+                    failed: Vec::new(),
+                })
+                .collect(),
+            lane_logs,
+            view: View::Overview,
+            scroll: 0,
+            lane: 0,
+            paused: false,
+            started: Instant::now(),
+            drawn: Instant::now() - Duration::from_secs(1),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The flag `q` raises; the sweep polls it and stops its lanes.
+    pub fn cancel(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    /// One poll pass: read any key that is waiting, update the model, redraw if
+    /// something changed and a tenth of a second has passed.
+    pub fn tick(&mut self, ticks: &[LaneTick<'_>]) {
+        for (index, tick) in ticks.iter().enumerate() {
+            let Some(lane) = self.lanes.get_mut(index) else {
                 continue;
             };
-            if key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('c')
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                // Restore before exiting: `process::exit` runs no destructors,
-                // and a terminal left in raw mode with the alternate screen
-                // active is a terminal the user has to reset by hand.
-                ratatui::restore();
-                std::process::exit(130);
+            lane.done = tick.marks.len();
+            lane.millis = tick.millis;
+            lane.exited = tick.exited;
+            lane.current = tick
+                .marks
+                .iter()
+                .rev()
+                .find(|(_, line)| line.starts_with("=== RUN "))
+                .map(|(_, line)| line.trim_start_matches("=== RUN ").to_string())
+                .unwrap_or_default();
+            lane.failed = tick
+                .marks
+                .iter()
+                .filter(|(_, line)| line.starts_with("=== FAIL "))
+                .map(|(_, line)| line.trim_start_matches("=== FAIL ").to_string())
+                .collect();
+        }
+        self.keys();
+        if self.terminal.is_some() && self.drawn.elapsed() >= Duration::from_millis(100) {
+            let _ = self.draw();
+            self.drawn = Instant::now();
+        }
+    }
+
+    fn keys(&mut self) {
+        while event::poll(Duration::from_millis(0)).unwrap_or(false) {
+            let Ok(event) = event::read() else { return };
+            let Event::Key(key) = event else { continue };
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                self.cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                KeyCode::Char('?') => {
+                    self.view = if self.view == View::Overview {
+                        View::Lanes
+                    } else {
+                        View::Overview
+                    }
+                }
+                KeyCode::Char('1') => self.view = View::Overview,
+                KeyCode::Char('2') => self.view = View::Lanes,
+                KeyCode::Char('3') => self.view = View::Failures,
+                KeyCode::Char('4') => self.view = View::Log,
+                KeyCode::Tab => {
+                    self.view = match self.view {
+                        View::Overview => View::Lanes,
+                        View::Lanes => View::Failures,
+                        View::Failures => View::Log,
+                        View::Log => View::Overview,
+                    };
+                }
+                KeyCode::Char('j') | KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+                KeyCode::Char(']') | KeyCode::Right => {
+                    self.lane = (self.lane + 1).min(self.lanes.len().saturating_sub(1))
+                }
+                KeyCode::Char('[') | KeyCode::Left => self.lane = self.lane.saturating_sub(1),
+                KeyCode::Char(' ') => self.paused = !self.paused,
+                _ => {}
             }
         }
-    });
-}
-
-/// The live dashboard: one line per lane, drawn while the guests run.
-///
-/// A `Panel` that was not wanted owns no terminal, and every method on it is a
-/// no-op - so the sweep code has one path and does not ask whether it is being
-/// watched.
-pub struct Panel {
-    terminal: Option<ratatui::DefaultTerminal>,
-    totals: Vec<usize>,
-    /// The exit status this sweep reads as a lane's clean end: `Some(33)` on
-    /// the first machine, `None` on the second - whose lanes stop at the
-    /// protocol's own `=== END` (and may also exit `0` under it, when the
-    /// machine's own poweroff wins the race with the poll). A lane that
-    /// exited any other way is drawn red while it lives on in the report.
-    clean: Option<i32>,
-    lanes: Vec<LaneRow>,
-    running: Vec<(usize, Option<String>)>,
-    started: Instant,
-    last_draw: Instant,
-}
-
-impl Panel {
-    /// Start the panel for `totals.len()` lanes, each dealt `totals[i]`
-    /// programs, where a lane's clean end is `clean`.
-    pub fn start(totals: &[usize], clean: Option<i32>) -> Self {
-        let terminal = panel_wanted().then(ratatui::init);
-        // Raw mode turns off the terminal's own signal keys, so the ctrl-c that
-        // used to end a sweep would be swallowed by the panel and the sweep
-        // would become uninterruptible - a regression a progress display is not
-        // allowed to cost. One watcher thread reads the keyboard for exactly
-        // that key, puts the terminal back and exits with the status a shell
-        // reports for SIGINT.
-        if terminal.is_some() {
-            spawn_interrupt_watcher();
-        }
-        let now = Instant::now();
-        Self {
-            // A panel that could not open a terminal (a `TERM` that lies, a
-            // stdout that stopped being a tty) is simply not drawn: the sweep
-            // must never fail because its progress display could not start.
-            terminal,
-            totals: totals.to_vec(),
-            clean,
-            lanes: Vec::new(),
-            running: (0..totals.len()).map(|index| (index, None)).collect(),
-            started: now,
-            last_draw: now - Duration::from_millis(100),
-        }
     }
 
-    /// Fold one poll of the lanes into the panel and redraw, at most ten times
-    /// a second - the sweep's own poll is five times that, and a dashboard
-    /// redrawn at 50 Hz is a terminal doing work the guests need.
-    pub fn tick(&mut self, ticks: &[crate::qemu::LaneTick<'_>]) {
+    fn draw(&mut self) -> io::Result<()> {
+        let machine = self.machine.clone();
+        let lanes = &self.lanes;
+        let view = self.view;
+        let scroll = self.scroll;
+        let lane = self.lane;
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let paused = self.paused;
+        let logs = &self.lane_logs;
         let Some(terminal) = self.terminal.as_mut() else {
-            return;
+            return Ok(());
         };
-        self.lanes = ticks
-            .iter()
-            .zip(&self.totals)
-            .enumerate()
-            .map(|(index, (tick, total))| {
-                let (done, current) = progress(tick.marks, *total);
-                self.running[index] = (done, current);
-                LaneRow {
-                    index,
-                    programs: *total,
-                    millis: tick.millis,
-                    // A lane that has not exited yet is not a failure; the
-                    // dashboard only turns red once the machine has said so.
-                    // The second machine's clean end is `None` (stopped at
-                    // `=== END`) or `Some(0)` (its own poweroff won the race
-                    // with the poll), which is why the comparison is against
-                    // the sweep's answer and not a constant.
-                    ok: match tick.exited {
-                        Some(code) => {
-                            Some(code) == self.clean || (self.clean.is_none() && code == 0)
-                        }
-                        None => true,
-                    },
-                    heaviest: None,
-                }
-            })
-            .collect();
-        if self.last_draw.elapsed() < Duration::from_millis(100) {
-            return;
-        }
-        self.last_draw = Instant::now();
-        let elapsed = self.started.elapsed();
-        let lanes = self.lanes.clone();
-        let running = self.running.clone();
-        let totals = self.totals.clone();
-        let _ = terminal.draw(|frame| draw(frame, &lanes, &running, &totals, elapsed));
+        terminal.draw(|frame| {
+            let chunks = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(frame.area());
+            header(frame, chunks[0], &machine, elapsed, paused);
+            tabs(frame, chunks[1], view);
+            match view {
+                View::Overview => overview(frame, chunks[2], lanes, elapsed),
+                View::Lanes => lane_table(frame, chunks[2], lanes, scroll),
+                View::Failures => failure_view(frame, chunks[2], lanes, scroll),
+                View::Log => log_view(frame, chunks[2], logs, lane, scroll),
+            }
+            footer(frame, chunks[3], view, lane);
+        })?;
+        Ok(())
     }
-
-    /// Leave the dashboard and restore the terminal, keeping the final frame
-    /// out of the way of the report that follows it.
-    pub fn stop(self) {}
 }
 
-impl Drop for Panel {
-    /// The terminal is given back on **every** way out of the sweep, including
-    /// the one nobody plans for: `capture_many` returns `Err` on a lane that
-    /// outlives the deadline, and a `?` there would otherwise leave the user's
-    /// terminal in raw mode with the alternate screen active - a broken terminal
-    /// as the last word of a failed run. `ratatui::restore` is safe to call when
-    /// there is nothing to restore, so a panel that never owned a terminal is
-    /// still a no-op.
+impl Drop for Dashboard {
     fn drop(&mut self) {
         if self.terminal.is_some() {
             ratatui::restore();
@@ -433,299 +494,308 @@ impl Drop for Panel {
     }
 }
 
-/// Draw the dashboard: a header, then a line per lane.
-fn draw(
-    frame: &mut Frame<'_>,
-    lanes: &[LaneRow],
-    running: &[(usize, Option<String>)],
-    totals: &[usize],
-    elapsed: Duration,
-) {
-    let area = frame.area();
-    let done: usize = running.iter().map(|(count, _)| *count).sum();
-    let total: usize = totals.iter().sum();
-    let header = Line::from(vec![
+fn header(frame: &mut Frame, area: Rect, machine: &str, elapsed: u64, paused: bool) {
+    let line = Line::from(vec![
         Span::styled(
-            " mpos self-test ",
+            format!(" cargo xtask test {machine} "),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("{done}/{total} programs  ")),
-        Span::styled(
-            format!("{:.1} s", elapsed.as_secs_f64()),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::raw(format!("{}s", elapsed / 1000)),
+        Span::raw(if paused {
+            "  paused (space to resume)"
+        } else {
+            "  running"
+        }),
     ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
 
-    let mut lines = vec![header, Line::raw("")];
-    for lane in lanes {
-        let (done, current) = running.get(lane.index).cloned().unwrap_or((0, None));
-        let total = totals.get(lane.index).copied().unwrap_or(lane.programs);
-        let state = match lane.ok {
-            true => Span::styled("ok  ", Style::default().fg(Color::Green)),
-            false => Span::styled(
-                "FAIL",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-        };
-        lines.push(Line::from(vec![
-            Span::raw(format!(" lane {:<2} ", lane.index)),
-            Span::raw(bar(done, total, 12)),
-            Span::raw(format!(" {done:>3}/{total:<3} ")),
-            Span::styled(
-                format!("{:<20}", current.unwrap_or_default()),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::raw(format!(" {:>7}  ", seconds(lane.millis))),
-            state,
-        ]));
-    }
-    if area.height as usize > lines.len() {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            " ctrl-c stops the sweep; per-lane logs are build/test-lane-<n>/serial.log",
-            Style::default().fg(Color::DarkGray),
+fn tabs(frame: &mut Frame, area: Rect, view: View) {
+    let mut spans = Vec::new();
+    for (index, candidate) in [View::Overview, View::Lanes, View::Failures, View::Log]
+        .iter()
+        .enumerate()
+    {
+        let selected = *candidate == view;
+        spans.push(Span::styled(
+            format!(" {}{} ", index + 1, candidate.name()),
+            if selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            },
         ));
+        spans.push(Span::raw(" "));
     }
-    let paragraph = ratatui::widgets::Paragraph::new(lines);
-    frame.render_widget(paragraph, area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn overview(frame: &mut Frame, area: Rect, lanes: &[LiveLane], elapsed: u64) {
+    let rows: Vec<Line> = lanes
+        .iter()
+        .enumerate()
+        .map(|(index, lane)| {
+            let state = if lane.exited.is_some() {
+                format!("done {}", lane.millis / 1000)
+            } else {
+                format!("{}s", lane.millis / 1000)
+            };
+            Line::from(vec![
+                Span::raw(format!(" {index} ")),
+                Span::styled(
+                    bar(lane.done, lane.total, 24),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::raw(format!(
+                    " {} {:<22} {}",
+                    progress(lane.done, lane.total),
+                    lane.current.chars().take(22).collect::<String>(),
+                    state
+                )),
+            ])
+        })
+        .chain(std::iter::once(Line::from(format!(
+            " total {}s",
+            elapsed / 1000
+        ))))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(rows)
+            .block(Block::default().borders(Borders::TOP))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn lane_table(frame: &mut Frame, area: Rect, lanes: &[LiveLane], scroll: usize) {
+    let rows: Vec<Line> = lanes
+        .iter()
+        .enumerate()
+        .map(|(index, lane)| {
+            let percent = (lane.done * 100).checked_div(lane.total).unwrap_or(100);
+            Line::from(format!(
+                " lane {index}  {:<8} {}/{} ({percent}%)  {}",
+                if lane.exited.is_some() {
+                    "done"
+                } else {
+                    "running"
+                },
+                lane.done,
+                lane.total,
+                lane.current,
+            ))
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(rows)
+            .block(Block::default().borders(Borders::ALL).title(" lanes "))
+            .scroll((scroll as u16, 0)),
+        area,
+    );
+}
+
+fn failure_view(frame: &mut Frame, area: Rect, lanes: &[LiveLane], scroll: usize) {
+    let mut rows: Vec<Line> = Vec::new();
+    for (index, lane) in lanes.iter().enumerate() {
+        for name in &lane.failed {
+            rows.push(Line::styled(
+                format!(" lane {index}  {name}"),
+                Style::default().fg(Color::Red),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Line::raw(" no failing program so far"));
+    }
+    frame.render_widget(
+        Paragraph::new(rows)
+            .block(Block::default().borders(Borders::ALL).title(" failures "))
+            .scroll((scroll as u16, 0)),
+        area,
+    );
+}
+
+fn log_view(frame: &mut Frame, area: Rect, logs: &[PathBuf], lane: usize, scroll: usize) {
+    let title = format!(" lane {lane} log ");
+    let text = logs
+        .get(lane)
+        .map(|path| tail(path, LOG_TAIL))
+        .unwrap_or_else(|| String::from("(no log)"));
+    let lines: Vec<Line> = text
+        .lines()
+        .map(|line| Line::raw(line.to_string()))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .scroll((scroll as u16, 0)),
+        area,
+    );
+}
+
+fn footer(frame: &mut Frame, area: Rect, view: View, lane: usize) {
+    frame.render_widget(
+        Paragraph::new(Line::raw(format!(
+            " 1-4 view  tab next  [ ] lane (now {lane})  j/k scroll  space pause  q quit"
+        )))
+        .style(Style::default().fg(Color::DarkGray)),
+        area,
+    );
+    let _ = view;
+}
+
+/// The last `count` lines of a file, decoded leniently (the second machine's
+/// serial line is not always UTF-8).
+fn tail(path: &Path, count: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: VecDeque<&str> = text.lines().collect();
+    while lines.len() > count {
+        lines.pop_front();
+    }
+    lines.into_iter().collect::<Vec<&str>>().join("\n")
+}
+
+/// Whether a dashboard is wanted: a terminal, not `TERM=dumb`, and
+/// `MPOS_TEST_TUI` is not `0` (an escape hatch for a scripted run that still
+/// has a pty).
+pub fn wanted() -> bool {
+    if std::env::var("MPOS_TEST_TUI")
+        .map(|value| value == "0")
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if std::env::var("TERM")
+        .map(|value| value == "dumb")
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn marks(lines: &[(u64, &str)]) -> Vec<(u64, String)> {
-        lines
-            .iter()
-            .map(|(millis, line)| (*millis, (*line).to_string()))
-            .collect()
-    }
-
-    /// The bar has to be a proportion of its width and it has to survive the
-    /// two ends: nothing answered, everything answered, and a lane with no
-    /// programs at all.
-    #[test]
-    fn a_bar_is_a_proportion_of_its_width() {
-        assert_eq!(super::bar(0, 4, 4), "░░░░");
-        assert_eq!(super::bar(4, 4, 4), "████");
-        assert_eq!(super::bar(2, 4, 4), "██░░");
-        assert_eq!(super::bar(0, 0, 3), "░░░", "a lane with nothing to do");
-        // A started lane shows a cell even when its share rounds to nothing,
-        // so "0 of 38" and "the first is running" are different pictures.
-        assert_eq!(super::bar(1, 100, 8), "█░░░░░░░");
-    }
-
-    /// The protocol's pair, from the same marks the costs are measured from: a
-    /// verdict counts, an open `RUN` is the program running now.
-    #[test]
-    fn progress_counts_verdicts_and_names_the_one_running() {
-        let seen = marks(&[
-            (10, "=== RUN t-a"),
-            (20, "ok:    something"),
-            (30, "=== PASS t-a"),
-            (40, "=== RUN t-b"),
-        ]);
-        assert_eq!(super::progress(&seen, 5), (1, Some("t-b".to_string())));
-        assert_eq!(super::progress(&seen, 1), (1, Some("t-b".to_string())));
-        let all_done = marks(&[(10, "=== RUN t-a"), (20, "=== FAIL t-a")]);
-        assert_eq!(super::progress(&all_done, 1), (1, None));
-    }
-
-    /// The report names every lane, the verdict, the kernel's line and the
-    /// total, and it compares with the previous run only when there is one -
-    /// "no previous run" is a fact, not a zero.
-    #[test]
-    fn the_report_names_every_lane_the_verdict_and_the_total() {
-        let lanes = [
-            LaneRow {
-                index: 0,
-                programs: 1,
-                millis: 3210,
-                ok: true,
-                heaviest: Some(("t-udpblock".to_string(), 3210)),
+    fn report(ok: bool) -> Report {
+        Report {
+            machine: "x86_64".into(),
+            lanes: vec![
+                LaneLine {
+                    index: 0,
+                    programs: 90,
+                    millis: 9000,
+                    ok: true,
+                    heaviest: None,
+                },
+                LaneLine {
+                    index: 1,
+                    programs: 93,
+                    millis: 9100,
+                    ok: ok,
+                    heaviest: None,
+                },
+            ],
+            failed: if ok { 0 } else { 1 },
+            kunit: Some((53, 0)),
+            verdict: Some("=== SUMMARY pass=183 fail=0".into()),
+            failures: if ok {
+                Vec::new()
+            } else {
+                vec![Failure {
+                    name: "t-example".into(),
+                    lane: Some(1),
+                    reason: "exit=1".into(),
+                    tail: vec!["FAIL: wanted 0, got 1".into()],
+                }]
             },
-            LaneRow {
-                index: 1,
-                programs: 38,
-                millis: 3090,
-                ok: true,
-                heaviest: Some(("t-waitid".to_string(), 210)),
-            },
-        ];
-        let slowest = [
-            ("t-udpblock".to_string(), 3210u64),
-            ("t-waitid".to_string(), 1210),
-            ("t-wait4".to_string(), 850),
-        ];
-        let text = super::report(&Summary {
-            host: Some(HostStage {
-                passed: 717,
-                failed: 0,
-                millis: 3120,
-            }),
-            lanes: &lanes,
-            verdict: "pass=39 fail=0".to_string(),
-            kunit: Some((32, 0)),
-            slowest: &slowest,
-            total_millis: 6510,
-            previous_millis: Some(6470),
-            ok: true,
-        });
-        assert!(
-            text.contains("stage 1  host unit tests    717 tests"),
-            "{text}"
+            slowest: vec![("t-slow".into(), 1200)],
+            notes: vec!["/proc/diskstats: reads 12, in flight 0".into()],
+            total_millis: 18_400,
+            previous_millis: Some(20_000),
+            ok,
+        }
+    }
+
+    #[test]
+    fn the_pass_report_is_short_and_names_the_run() {
+        let text = text(&report(true));
+        assert!(text.starts_with("test x86_64: PASS  183 programs, 2 lanes, kunit 53/0\n"));
+        assert!(text.contains("time 18s (previous 20s, -1.6s)"));
+        assert!(text.contains("/proc/diskstats: reads 12, in flight 0"));
+        // A green run must not print the slowest table: that is the noise the
+        // brief complained about.
+        assert!(!text.contains("t-slow"));
+        assert_eq!(text.lines().count(), 3);
+    }
+
+    #[test]
+    fn the_failure_report_names_the_program_its_lane_and_its_last_line() {
+        let text = text(&report(false));
+        assert!(text.contains("test x86_64: FAIL  183 programs, 2 lanes, 1 failed"));
+        assert!(text.contains("t-example"));
+        assert!(text.contains("lane 1"));
+        assert!(text.contains("| FAIL: wanted 0, got 1"));
+    }
+
+    #[test]
+    fn an_arm_that_ended_without_a_summary_says_so_and_quotes_the_runner() {
+        let mut failing = report(false);
+        failing.failures.clear();
+        failing.verdict = Some("=== RUN t-broke, then nothing".into());
+        let text = text(&failing);
+        assert!(text.contains("none named"));
+        assert!(text.contains("=== RUN t-broke"));
+    }
+
+    #[test]
+    fn verbose_adds_the_lane_lines_and_slowest_table() {
+        let text = verbose_lines(&report(true));
+        assert!(text.contains("lane 0"));
+        assert!(text.contains("t-slow 1.2s"));
+    }
+
+    #[test]
+    fn bar_and_progress_round_sensibly() {
+        assert_eq!(bar(0, 10, 10), "          ");
+        assert_eq!(bar(5, 10, 10), "=====     ");
+        assert_eq!(bar(10, 10, 10), "==========");
+        assert_eq!(progress(1, 4), "1/4 (25%)");
+        assert_eq!(progress(0, 0), "0/0 (100%)");
+    }
+
+    #[test]
+    fn history_is_capped_and_the_previous_total_is_the_last_line() {
+        let dir = std::env::temp_dir().join(format!("mpos-tui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for total in 1..=20u64 {
+            record_total(&dir, "x86_64", total * 1000).unwrap();
+        }
+        assert_eq!(previous_total(&dir, "x86_64"), Some(20_000));
+        assert_eq!(read_history(&dir, "x86_64").len(), HISTORY_KEEP);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tail_keeps_the_last_lines_even_for_non_utf8() {
+        let path = std::env::temp_dir().join(format!("mpos-tui-tail-{}.log", std::process::id()));
+        std::fs::write(&path, b"a\nb\n\xff\nc\n").unwrap();
+        assert_eq!(tail(&path, 2), String::from("\u{fffd}\nc"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_dashboard_without_a_terminal_does_nothing() {
+        let dashboard = Dashboard::start(
+            false,
+            "x86_64",
+            vec![10],
+            vec![PathBuf::from("/nonexistent")],
         );
-        assert!(text.contains("boot + sweep"), "{text}");
-        assert!(text.contains("39 programs over 2 lane(s)"), "{text}");
-        assert!(text.contains("lane  0    1 program(s)"), "{text}");
-        assert!(text.contains("lane  1   38 program(s)"), "{text}");
-        assert!(text.contains("pass=39 fail=0"), "{text}");
-        assert!(text.contains("mpos-kunit 32 passed, 0 failed"), "{text}");
-        assert!(
-            text.contains("slowest  t-udpblock 3.21 s · t-waitid 1.21 s · t-wait4 0.85 s"),
-            "the slowest programs are named in order: {text}"
-        );
-        assert!(text.contains("6.51 s"), "{text}");
-        assert!(text.contains("+0.6%"), "{text}");
-        assert!(!text.contains("FAILED"), "a green run does not say FAILED");
-
-        let no_history = super::report(&Summary {
-            host: None,
-            lanes: &lanes[..1],
-            verdict: "pass=1 fail=0".to_string(),
-            kunit: None,
-            slowest: &[],
-            total_millis: 5000,
-            previous_millis: None,
-            ok: true,
-        });
-        assert!(no_history.contains("no previous green run"), "{no_history}");
-        assert!(!no_history.contains("stage 1"), "no stage 1 was reported");
-        assert!(no_history.contains("no mpos-kunit line"), "{no_history}");
-        assert!(no_history.contains("no program was timed"), "{no_history}");
-
-        let failed = super::report(&Summary {
-            host: None,
-            lanes: &lanes[..1],
-            verdict: "pass=0 fail=1".to_string(),
-            kunit: Some((32, 0)),
-            slowest: &slowest[..1],
-            total_millis: 900,
-            previous_millis: Some(900),
-            ok: false,
-        });
-        assert!(failed.contains("result   FAILED"), "{failed}");
-    }
-
-    /// A lane that did not end on the debug exit is not `ok`, and the report
-    /// still prints (that is the run a person reads it on).
-    #[test]
-    fn a_lane_that_did_not_exit_cleanly_is_not_ok() {
-        let lanes = [LaneRow {
-            index: 2,
-            programs: 4,
-            millis: 1234,
-            ok: false,
-            heaviest: None,
-        }];
-        let text = super::report(&Summary {
-            host: None,
-            lanes: &lanes,
-            verdict: "no summary line".to_string(),
-            kunit: None,
-            slowest: &[],
-            total_millis: 1234,
-            previous_millis: None,
-            ok: false,
-        });
-        assert!(text.contains("FAIL"), "{text}");
-        assert!(text.contains("result   FAILED"), "{text}");
-    }
-
-    /// The history is a hint like the cost table: the last line wins, a broken
-    /// line is not a crash, and no file is "no previous run".
-    #[test]
-    fn the_last_green_run_is_the_last_line_of_the_history() {
-        let dir = std::env::temp_dir().join("mpos-gate-history-test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        assert_eq!(super::previous_total(&dir, "x86_64"), None);
-        super::record_total(&dir, "x86_64", 7000).unwrap();
-        super::record_total(&dir, "x86_64", 6510).unwrap();
-        assert_eq!(super::previous_total(&dir, "x86_64"), Some(6510));
-        assert_eq!(
-            super::previous_total(&dir, "aarch64"),
-            None,
-            "one history per machine"
-        );
-        fs::write(super::history_path(&dir, "x86_64"), "6510\nnot-a-number\n").unwrap();
-        assert_eq!(super::previous_total(&dir, "x86_64"), Some(6510));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The dashboard itself: every lane gets a line, the program a lane is
-    /// inside is on it, and a lane that failed says so. Rendered into
-    /// ratatui's own test backend, which is the only way to pin "what a
-    /// terminal would show" without a terminal.
-    #[test]
-    fn the_panel_draws_each_lane_and_the_program_it_is_running() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-
-        let lanes = [
-            LaneRow {
-                index: 0,
-                programs: 2,
-                millis: 3400,
-                ok: true,
-                heaviest: None,
-            },
-            LaneRow {
-                index: 1,
-                programs: 3,
-                millis: 1200,
-                ok: false,
-                heaviest: None,
-            },
-        ];
-        let running = [(0, Some("t-udpblock".to_string())), (1, None)];
-        let totals = [2usize, 3];
-        let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
-        terminal
-            .draw(|frame| {
-                super::draw(
-                    frame,
-                    &lanes,
-                    &running,
-                    &totals,
-                    Duration::from_millis(3400),
-                )
-            })
-            .unwrap();
-        let screen = terminal.backend().buffer().clone();
-        let text: String = (0..screen.area.height)
-            .map(|y| {
-                (0..screen.area.width)
-                    .map(|x| screen[(x, y)].symbol().to_string())
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect();
-        assert!(text.contains("mpos self-test"), "{text}");
-        assert!(text.contains("lane 0"), "{text}");
-        assert!(text.contains("t-udpblock"), "{text}");
-        assert!(text.contains("FAIL"), "the failed lane is named: {text}");
-        assert!(text.contains("3.40 s"), "{text}");
-    }
-
-    /// A panel nobody asked for draws nothing: the same methods, no terminal.
-    #[test]
-    fn a_panel_that_was_not_wanted_is_a_no_op() {
-        // `panel_wanted` reads the process's own stdout, which in a test is a
-        // pipe, so this is the not-wanted path by construction.
-        assert!(!super::panel_wanted() || std::io::stdout().is_terminal());
-        let mut panel = super::Panel::start(&[1, 2], Some(33));
-        panel.tick(&[]);
-        panel.stop();
+        assert!(!dashboard.cancel().load(Ordering::SeqCst));
     }
 }

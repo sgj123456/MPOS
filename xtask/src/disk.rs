@@ -148,6 +148,9 @@ pub fn lay_gpt(
     let mut child = Command::new("sfdisk")
         .arg(image)
         .stdin(std::process::Stdio::piped())
+        // A table dump is the tool talking to itself; only a failure is news.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .context("Failed to run sfdisk")?;
     {
@@ -162,9 +165,15 @@ pub fn lay_gpt(
     }
     let status = child.wait().context("Failed to wait for sfdisk")?;
     if !status.success() {
+        let mut why = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut why);
+        }
         anyhow::bail!(
-            "sfdisk could not write the partition table on {}",
-            image.display()
+            "sfdisk could not write the partition table on {}: {}",
+            image.display(),
+            why.trim()
         );
     }
 
@@ -664,7 +673,7 @@ pub fn sweep_medium(build_dir: &Path, into: &Path, arch: Arch, boot: &Boot<'_>) 
         .with_context(|| format!("Failed to create {}", esp_img.display()))?;
     file.set_len(ESP_BYTES)?;
     drop(file);
-    crate::utils::run_status(
+    crate::utils::run_quiet(
         Command::new("mkfs.fat")
             .args(["-F32", "-n", "MPSESP"])
             .arg(&esp_img),
@@ -841,7 +850,7 @@ fn lay_ext4(image: &Path, tree: &Path, disk_bytes: u64) -> Result<()> {
         .args(["-O", "^has_journal,^metadata_csum"])
         .args(["-b", "4096"])
         .arg(image);
-    crate::utils::run_status(&mut cmd, "mkfs.ext4 the filesystem image")
+    crate::utils::run_quiet(&mut cmd, "mkfs.ext4 the filesystem image")
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use crate::arch::Arch;
 use crate::qemu;
 use crate::sweep;
-use crate::tui;
+use crate::tui::{self, Failure, Report};
 use crate::utils;
 
 /// What one sweep of one machine's arm produced.
@@ -36,51 +36,55 @@ use crate::utils;
 /// wall time (a count of programs does not say what a lane carried) and the
 /// per-program costs (`deal_lanes`).
 struct Guest {
-    status: Option<i32>,
+    lanes: Vec<GuestLane>,
     log: String,
-    summary: Option<String>,
-    lanes: Vec<tui::LaneRow>,
     costs: BTreeMap<String, u64>,
 }
 
-/// The exit status that says a machine ended the way its own protocol ends.
+/// One lane's end state. `text` is the lane's own wire - a failure's tail is
+/// read from *its* lane, not from the concatenation, where the last lines
+/// belong to whichever guest stopped last.
+struct GuestLane {
+    index: usize,
+    names: Vec<String>,
+    text: String,
+    status: Option<i32>,
+    timed_out: bool,
+    millis: u64,
+}
+
+/// A machine's end-of-lane shape, in one value: the process exits that count as
+/// a clean finish, and the marker that ends the poll for a machine that does not
+/// leave on its own.
 ///
-/// The first machine's kernel writes QEMU's debug exit, so its lane answer is
-/// 33. The second's runner ends the machine with `poweroff -f` and its QEMU
-/// stays alive under the parked kernel, so the poll stops at the protocol's
-/// own `=== END` and the harness stops the process - a finished lane's status
-/// is therefore `None`, and `None` is its clean answer rather than a missing
-/// one. One machine, one shape, and a lane that ended any other way is a lane
-/// that did not finish.
-fn clean_exit(arch: Arch) -> Option<i32> {
-    match arch {
-        Arch::X86_64 => Some(33),
-        Arch::Aarch64 => None,
-    }
+/// Both machines used to answer this through their own three functions - a
+/// "clean exit", an "also clean", and a terminator list - kept in step by hand.
+/// It is one rule now, and `lane_clean` is its only reader.
+struct Machine {
+    clean: &'static [Option<i32>],
+    terminators: &'static [&'static str],
 }
 
-/// Whether a lane's end is a clean one for its machine. Most of the time this
-/// is [`clean_exit`]'s comparison; on the second machine there are two clean
-/// ends, because the poll stops at the protocol's own `=== END` (status
-/// `None`, the process stopped by the harness) **and** the machine now ends
-/// itself - `poweroff -f` reaches PSCI `SYSTEM_OFF` and QEMU exits - so a
-/// poll that notices the exit first reads `Some(0)`. Both are the same
-/// ending; a comparison against one constant would race with which of the
-/// two the poll saw.
-fn lane_clean(arch: Arch, status: Option<i32>) -> bool {
-    match arch {
-        Arch::X86_64 => status == Some(33),
-        Arch::Aarch64 => status.is_none() || status == Some(0),
+impl Machine {
+    fn of(arch: Arch) -> Machine {
+        match arch {
+            // The kernel writes QEMU's debug exit.
+            Arch::X86_64 => Machine {
+                clean: &[Some(33)],
+                terminators: &[],
+            },
+            // The runner prints `=== END`; QEMU may stay alive under the parked
+            // kernel (no status) or PSCI SYSTEM_OFF may end it first (0). Both
+            // are the same ending - a rule naming one would race the poll.
+            Arch::Aarch64 => Machine {
+                clean: &[None, Some(0)],
+                terminators: &["=== END"],
+            },
+        }
     }
-}
 
-/// Whether the poll's terminator, not only the process exit, says a lane is
-/// done - the second machine's runner prints `=== END` and its QEMU does not
-/// leave on its own (`docs/notes/` §15's disk-sweep arm measured that first).
-fn lane_terminators(arch: Arch) -> &'static [&'static str] {
-    match arch {
-        Arch::X86_64 => &[],
-        Arch::Aarch64 => &["=== END"],
+    fn lane_clean(&self, status: Option<i32>) -> bool {
+        self.clean.contains(&status)
     }
 }
 
@@ -103,15 +107,18 @@ struct HostStage1 {
     started: Instant,
     joined: Option<Result<String, anyhow::Error>>,
     millis: u64,
+    /// Print cargo's own text even on a pass; default prints the totals only.
+    verbose: bool,
 }
 
 impl HostStage1 {
-    fn start() -> HostStage1 {
+    fn start(verbose: bool) -> HostStage1 {
         HostStage1 {
             handle: Some(std::thread::spawn(run_unit_tests)),
             started: Instant::now(),
             joined: None,
             millis: 0,
+            verbose,
         }
     }
 
@@ -131,6 +138,13 @@ impl HostStage1 {
                 None => Ok(String::new()),
             };
             match &joined {
+                // A passing stage is one line: the per-crate `test result:`
+                // lines are what a reader scrolls past, and they are printed in
+                // full only when something failed (or `--verbose` asked).
+                Ok(text) if !self.verbose => {
+                    let (passed, failed) = host_totals(text);
+                    println!("host unit tests: {passed} passed, {failed} failed");
+                }
                 Ok(text) => print!("{text}"),
                 Err(err) => eprintln!("{err}"),
             }
@@ -156,6 +170,8 @@ fn clone_anyhow(err: &anyhow::Error) -> anyhow::Error {
 /// What one arm of the command contributed to the overall verdict.
 struct ArmOutcome {
     ok: bool,
+    /// The failing test names, already machine-qualified by `run`.
+    failures: Vec<String>,
 }
 
 /// The fifth structural check, and the first one that reads a *built image*
@@ -175,10 +191,7 @@ struct ArmOutcome {
 /// on the path the loader embeds, and the sweep's job is not to leave a second
 /// kernel whose mtime lies about what a boot will see (`AGENTS.md` §5).
 fn check_hang_instrument(kernel: &Path, arch: Arch) -> Result<()> {
-    println!(
-        "Boot instrument: the {} kernel carries no hang-heartbeat table",
-        arch.name()
-    );
+    let _ = arch;
     let offset = crate::gates::hang_instrument_offset(kernel).map_err(|e| anyhow::anyhow!(e))?;
     if let Some(offset) = offset {
         bail!(
@@ -215,6 +228,8 @@ pub fn run(
     profile: &str,
     targets: &[Arch],
     selection: sweep::Selection,
+    tui: bool,
+    verbose: bool,
 ) -> Result<()> {
     // The gate's own clock, from the first byte of output: each arm's report
     // quotes its own total, and a person times the whole command with a
@@ -236,7 +251,7 @@ pub fn run(
     // stream cut cargo's progress lines in half, and this log is read by a
     // person looking for the one line that failed.
     println!("Unit tests: the kernel and its leaf crates (host) - alongside the sweeps below");
-    let mut stage1 = HostStage1::start();
+    let mut stage1 = HostStage1::start(verbose);
 
     // `tests.toml`'s own rule, one question answered from the file rather than
     // from a built-program list: would a *plain* sweep stage this name? Both
@@ -277,6 +292,8 @@ pub fn run(
             *arch,
             selection.clone(),
             index == 0,
+            tui,
+            verbose,
             &mut stage1,
             gate_started,
         );
@@ -292,12 +309,21 @@ pub fn run(
     // looks for a tail and the verdicts stay last.
     let host_text = stage1.join();
 
+    // The final line names the failing *tests*, not just the machines: a red
+    // gate that says only "aarch64" sends its reader hunting through a log.
     let mut failed: Vec<String> = Vec::new();
     for (arch, outcome) in &outcomes {
         match outcome {
             Ok(arm) if arm.ok => {}
-            Ok(_) => failed.push(arch.name().to_string()),
-            Err(_) => failed.push(arch.name().to_string()),
+            Ok(arm) if arm.failures.is_empty() => {
+                failed.push(format!("{} (no summary)", arch.name()))
+            }
+            Ok(arm) => failed.extend(
+                arm.failures
+                    .iter()
+                    .map(|name| format!("{} {name}", arch.name())),
+            ),
+            Err(err) => failed.push(format!("{} ({err})", arch.name())),
         }
     }
     let host_ok = host_text.is_ok();
@@ -317,12 +343,15 @@ pub fn run(
 /// *channel* is the one thing the machines cannot share (the first machine's
 /// boot archive is its root, the second's root is a disk it switches to), and
 /// that difference lives in `stage` and in the lane's QEMU command alone.
+#[allow(clippy::too_many_arguments)] // the arm's whole input surface, named
 fn run_one(
     build_dir: &Path,
     profile: &str,
     arch: Arch,
     selection: sweep::Selection,
     quote_host: bool,
+    tui: bool,
+    verbose: bool,
     stage1: &mut HostStage1,
     gate_started: Instant,
 ) -> Result<ArmOutcome> {
@@ -371,11 +400,11 @@ fn run_one(
     // back - the same question the boot and its payload have to agree on.
     let skipped = plan.skipped.len();
     let staged: Vec<&UserTest> = plan.staged.into_iter().collect();
-    if skipped > 0 {
+    if skipped > 0 && selection.only.is_empty() {
         println!(
-            "user tests ({}): {} left out of this sweep by tests.toml (the groups above name them)",
+            "user tests ({}): {skipped} of {} left out by tests.toml",
             arch.name(),
-            skipped
+            built.len()
         );
     }
     let diskstat = diskstat_for_staged(staged.iter().map(|test| test.name.as_str()));
@@ -387,81 +416,61 @@ fn run_one(
     let guest = match arch {
         Arch::X86_64 => {
             let tar = build_test_initramfs(build_dir, &staged)?;
-            boot_archive_lanes(build_dir, profile, &tar, diskstat, &config, &staged)?
+            boot_archive_lanes(
+                build_dir,
+                profile,
+                &tar,
+                diskstat,
+                &config,
+                &staged,
+                tui,
+                selection.only.is_empty(),
+            )?
         }
         Arch::Aarch64 => boot_disk_lanes(
-            build_dir, &kernel, &loader, arch, diskstat, &config, &staged,
+            build_dir,
+            &kernel,
+            &loader,
+            arch,
+            diskstat,
+            &config,
+            &staged,
+            tui,
+            selection.only.is_empty(),
         )?,
     };
 
-    // The arm's verdict read off its own wire, and every claim the report
-    // makes checked before the summary says anything.
-    report(
+    // One report per arm, built once and rendered by one renderer: the plain
+    // text here and the dashboard during the run cannot disagree about what
+    // happened, because they read the same values.
+    let total_millis = gate_started.elapsed().as_millis() as u64;
+    let report = arm_report(
         arch,
         &staged,
-        plan.built,
-        &guest.log,
-        guest.status,
+        &guest,
         diskstat,
-        guest.summary.clone(),
-    )?;
-    guest_ok_note(arch);
-
+        total_millis,
+        tui::previous_total(build_dir, arch.name()),
+    );
     if quote_host {
         stage1.join()?;
     }
-    let host_totals = if quote_host {
-        stage1
-            .joined
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .ok()
-            .map(|text| host_totals(text))
-    } else {
-        None
-    };
-    let host_stage = host_totals.map(|(passed, failed)| tui::HostStage {
-        passed,
-        failed,
-        millis: stage1.millis,
-    });
-    let kunit = sweep::verdict(&guest.log).kunit;
-    let ok = guest.status == clean_exit(arch)
-        && guest.summary.is_some()
-        && kunit.is_some_and(|kunit| kunit.failed == 0);
-    let total_millis = gate_started.elapsed().as_millis() as u64;
-    // The report names the ten programs the run's time went on: the head of
-    // the same measured table the next deal is built from, so a lane's
-    // `heaviest` and this list cannot disagree about a program's cost.
-    let slowest = tui::slowest_list(&guest.costs, 10);
-    let summary = tui::report(&tui::Summary {
-        host: host_stage,
-        lanes: &guest.lanes,
-        verdict: guest
-            .summary
-            .clone()
-            .unwrap_or_else(|| "no summary line".to_string()),
-        kunit: kunit.map(|kunit| (kunit.passed, kunit.failed)),
-        slowest: &slowest,
-        total_millis,
-        previous_millis: tui::previous_total(build_dir, arch.name()),
-        ok,
-    });
-    print!("\n{summary}");
-    if ok {
+    print!("\n{}", tui::text(&report));
+    if verbose {
+        print!("{}", tui::verbose_lines(&report));
+    }
+    let ok = report.ok;
+    if ok && selection.only.is_empty() {
         tui::record_total(build_dir, arch.name(), total_millis)?;
     }
-    Ok(ArmOutcome { ok })
-}
-
-/// The one line every arm prints when its machine got to the end of its wire.
-fn guest_ok_note(arch: Arch) {
-    let how = match arch {
-        Arch::X86_64 => "ended on the debug exit (33)".to_string(),
-        Arch::Aarch64 => "reached === END and was stopped".to_string(),
-    };
-    println!("self-test ({}): the machine {} ", arch.name(), how);
+    Ok(ArmOutcome {
+        ok,
+        failures: report
+            .failures
+            .iter()
+            .map(|failure| failure.name.clone())
+            .collect(),
+    })
 }
 
 /// The host stage's own totals, summed out of cargo's `test result:` lines - one
@@ -998,10 +1007,6 @@ impl sweep::TestProgram for UserTest {
 /// payload - so a staged payload is the ELF magic, checked, not the name.
 fn build_user_tests(arch: Arch) -> Result<Vec<UserTest>> {
     let root = utils::project_root()?;
-    println!(
-        "User tests: the std-side suite for {} (mpos-user-tests)",
-        arch.name()
-    );
     let mut cmd = Command::new("cargo");
     cmd.args([
         "build",
@@ -1012,7 +1017,7 @@ fn build_user_tests(arch: Arch) -> Result<Vec<UserTest>> {
         arch.musl_target(),
     ])
     .current_dir(&root);
-    utils::run_status(&mut cmd, "the user tests")?;
+    utils::run_quiet(&mut cmd, "the user tests")?;
 
     let out = target_dir()?.join(format!("{}/release", arch.musl_target()));
     let mut tests = Vec::new();
@@ -1080,8 +1085,6 @@ fn target_dir() -> Result<PathBuf> {
 /// for its chroot step and hand the tree back; from here the archive is
 /// unpacked as an ordinary user.
 fn build_test_initramfs(build_dir: &Path, tests: &[&UserTest]) -> Result<PathBuf> {
-    println!("User tests: packing the test initramfs");
-
     let self_exe = std::env::current_exe().context("Failed to find the xtask executable")?;
     // The base initramfs only needs the privileged `initramfs` command when it
     // is actually out of date - that command takes root for its `chroot` step,
@@ -1095,8 +1098,6 @@ fn build_test_initramfs(build_dir: &Path, tests: &[&UserTest]) -> Result<PathBuf
         if !status.success() {
             bail!("The initramfs did not build");
         }
-    } else {
-        println!("User tests: the base initramfs is up to date; not rebuilding");
     }
 
     // The programs ride the archive's *tail*, not a repacked copy of the Alpine
@@ -1141,12 +1142,7 @@ fn build_test_initramfs(build_dir: &Path, tests: &[&UserTest]) -> Result<PathBuf
         &extra_refs,
     )?;
 
-    let size = fs::metadata(&tar)?.len();
-    println!(
-        "test initramfs: {} ({:.1} MB)",
-        tar.display(),
-        size as f64 / 1048576.0
-    );
+    let _ = fs::metadata(&tar)?.len();
     Ok(tar)
 }
 
@@ -1591,18 +1587,6 @@ fn diskstat_for_staged<'a>(mut staged: impl Iterator<Item = &'a str>) -> &'stati
     }
 }
 
-/// One lane of the sweep: the programs it was dealt, where its wire went, and
-/// how its machine ended.
-struct Lane {
-    names: Vec<String>,
-    log: PathBuf,
-    status: Option<i32>,
-    timed_out: bool,
-    /// How long the machine was alive (`qemu::Captured::lane_ms`).
-    millis: u64,
-    text: String,
-}
-
 /// How many guests one sweep boots at once: one per host core, up to six.
 ///
 /// `MPOS_TEST_LANES` overrides it outright (`1` is the sweep this command ran
@@ -1798,6 +1782,7 @@ fn measure_costs(progress: &[(u64, String)]) -> BTreeMap<String, u64> {
 /// answering a total anyway would be the one thing the sweep must never do -
 /// report a green number for a run that did not happen. The caller turns the
 /// `None` into a failed run.
+#[cfg(test)]
 fn combined_summary(lanes: &[String]) -> Option<String> {
     let (mut pass, mut fail) = (0u64, 0u64);
     for lane in lanes {
@@ -1843,32 +1828,15 @@ struct LaneJob {
 /// reads; the split itself is `deal_lanes`, which does not know a payload from
 /// an architecture. The two arms used to carry byte-identical copies of this.
 fn plan_lanes(build_dir: &Path, arch: Arch, names: &[&str]) -> Vec<Vec<String>> {
-    println!("User tests ({}): booting the test machine", arch.name());
     let costs = read_costs(build_dir, arch);
     let dealt = deal_lanes(names, &costs, lane_count(names.len()));
     println!(
-        "User tests: {} programs over {} lane(s)",
+        "test {}: {} program(s) over {} lane(s), dealt from {} measured cost(s)",
+        arch.name(),
         names.len(),
-        dealt.len()
+        dealt.len(),
+        costs.len()
     );
-    // What the deal believes each lane will carry. Printed because a lane's
-    // *count* is not what it carries - the lane holding the 3.2 s program is
-    // the one with one program in it - and a reader seeing "1 programs" beside
-    // "96 programs" without this line would be right to think the deal broke.
-    if !costs.is_empty() {
-        let loads: Vec<String> = dealt
-            .iter()
-            .map(|lane| {
-                let load: u64 = lane.iter().map(|name| cost_of(&costs, name)).sum();
-                format!("{} programs / {load} ms", lane.len())
-            })
-            .collect();
-        println!(
-            "User tests: dealing from {} measured costs: {}",
-            costs.len(),
-            loads.join(", ")
-        );
-    }
     dealt
 }
 
@@ -1877,8 +1845,7 @@ fn plan_lanes(build_dir: &Path, arch: Arch, names: &[&str]) -> Vec<Vec<String>> 
 /// The two arms differ in the *arguments* they build, never in how a lane is
 /// started: one QEMU process, its stderr inherited so a machine that refuses to
 /// start says so, its stdout quiet because the wire is a file.
-fn push_lane(arch: Arch, index: usize, args: Vec<String>, log: PathBuf, jobs: &mut Vec<LaneJob>) {
-    eprintln!("+ lane {index}: {} {}", arch.qemu_binary(), args.join(" "));
+fn push_lane(arch: Arch, _index: usize, args: Vec<String>, log: PathBuf, jobs: &mut Vec<LaneJob>) {
     let mut command = Command::new(arch.qemu_binary());
     command.args(&args);
     command.stdout(std::process::Stdio::null());
@@ -1898,6 +1865,7 @@ fn push_lane(arch: Arch, index: usize, args: Vec<String>, log: PathBuf, jobs: &m
 /// 9p share and the console socket inside it, and its serial file. The one
 /// shared byte range is the tar, hard-linked and read-only, because a second
 /// copy of tens of megabytes is paid once per lane for nothing.
+#[allow(clippy::too_many_arguments)] // the payload path plus the run's selections
 fn boot_archive_lanes(
     build_dir: &Path,
     profile: &str,
@@ -1905,6 +1873,8 @@ fn boot_archive_lanes(
     diskstat: &str,
     config: &crate::config::TestConfig,
     staged: &[&UserTest],
+    tui: bool,
+    learn_costs: bool,
 ) -> Result<Guest> {
     let names: Vec<&str> = staged.iter().map(|test| test.name.as_str()).collect();
     let dealt = plan_lanes(build_dir, Arch::X86_64, &names);
@@ -1982,7 +1952,15 @@ fn boot_archive_lanes(
         push_lane(Arch::X86_64, index, args, log, &mut jobs);
     }
 
-    run_lanes(build_dir, Arch::X86_64, names, dealt, jobs)
+    run_lanes(
+        build_dir,
+        Arch::X86_64,
+        names,
+        dealt,
+        jobs,
+        tui,
+        learn_costs,
+    )
 }
 
 /// Boots the second machine's sweep - one disk medium per lane - through the
@@ -1997,6 +1975,7 @@ fn boot_archive_lanes(
 /// writing one backing file would be one lane's writes in the other's claims.
 /// The shared inputs stay shared: the initramfs the medium unpacks is the one
 /// archive `build/` already built.
+#[allow(clippy::too_many_arguments)] // two paths plus the run's selections
 fn boot_disk_lanes(
     build_dir: &Path,
     kernel: &Path,
@@ -2005,6 +1984,8 @@ fn boot_disk_lanes(
     diskstat: &str,
     config: &crate::config::TestConfig,
     staged: &[&UserTest],
+    tui: bool,
+    learn_costs: bool,
 ) -> Result<Guest> {
     let names: Vec<&str> = staged.iter().map(|test| test.name.as_str()).collect();
     let dealt = plan_lanes(build_dir, arch, &names);
@@ -2151,7 +2132,7 @@ fn boot_disk_lanes(
         push_lane(arch, index, args, log, &mut jobs);
     }
 
-    run_lanes(build_dir, arch, names, dealt, jobs)
+    run_lanes(build_dir, arch, names, dealt, jobs, tui, learn_costs)
 }
 
 /// The half of a lane sweep both machines run: one poll over every lane's
@@ -2165,135 +2146,99 @@ fn run_lanes(
     names: Vec<&str>,
     dealt: Vec<Vec<String>>,
     jobs: Vec<LaneJob>,
+    tui: bool,
+    learn_costs: bool,
 ) -> Result<Guest> {
-    // One loop for all the lanes (`qemu::capture_many`), a sweep-wide
-    // deadline, and the machine's own end-of-run shape: the first machine's
-    // kernel writes QEMU's debug exit, so the process leaving is the end of
-    // the lane and no marker is needed; the second's runner prints `=== END`
-    // and its QEMU stays alive under the parked kernel, so the marker is what
-    // ends the poll - the same terminator the machine's own single-boot arm
-    // waited on. Every poll hands the panel the same instant for all lanes
-    // (`LaneTick`).
+    // One loop for all the lanes (`qemu::capture_many`), one sweep-wide
+    // deadline, and the machine's own end-of-run shape (`Machine`). The
+    // operator's dashboard runs here too: it gets one `LaneTick` per poll, and
+    // `q` in it raises the cancel flag the poll checks.
+    let machine = Machine::of(arch);
     let timeout = Duration::from_secs(test_timeout_secs());
     let totals: Vec<usize> = dealt.iter().map(|lane| lane.len()).collect();
-    let mut panel = tui::Panel::start(&totals, clean_exit(arch));
     let lane_logs: Vec<PathBuf> = jobs.iter().map(|job| job.log.clone()).collect();
+    let mut dashboard = tui::Dashboard::start(tui, arch.name(), totals, lane_logs.clone());
+    let cancel = dashboard.cancel();
     let polls: Vec<(Command, PathBuf)> =
         jobs.into_iter().map(|job| (job.command, job.log)).collect();
     let captured = qemu::capture_many(
         polls,
-        lane_terminators(arch),
+        machine.terminators,
         &["=== "],
         timeout,
-        &mut |ticks| panel.tick(ticks),
+        &cancel,
+        &mut |ticks| dashboard.tick(ticks),
     )?;
-    panel.stop();
+    drop(dashboard);
+
     let mut measured: BTreeMap<String, u64> = BTreeMap::new();
-    for machine in &captured {
-        measured.extend(measure_costs(&machine.progress));
+    for lane in &captured {
+        measured.extend(measure_costs(&lane.progress));
     }
 
-    let plans: Vec<Lane> = dealt
+    let lanes: Vec<GuestLane> = dealt
         .iter()
         .zip(captured)
-        .zip(lane_logs)
-        .map(|((lane_names, machine), log)| Lane {
-            names: lane_names.clone(),
-            log,
-            status: machine.status,
-            timed_out: machine.timed_out,
-            millis: machine.lane_ms,
-            text: machine.log,
+        .zip(lane_logs.clone())
+        .enumerate()
+        .map(|(index, ((names, lane), _log))| GuestLane {
+            index,
+            names: names.clone(),
+            text: lane.log,
+            status: lane.status,
+            timed_out: lane.timed_out,
+            millis: lane.lane_ms,
         })
         .collect();
 
-    let mut logs: Vec<String> = Vec::with_capacity(plans.len());
-    let mut status = clean_exit(arch);
-    for (index, lane) in plans.iter().enumerate() {
-        if lane.timed_out {
-            bail!(
-                "lane {index} ({} programs) did not finish within {}s; its serial output is at {}",
-                lane.names.len(),
-                timeout.as_secs(),
-                lane.log.display()
-            );
-        }
-        let clean = lane_clean(arch, lane.status);
-        println!(
-            "User tests: lane {index} ran {} programs, exit {}",
+    // A lane that ran out of time names its own log: the tail a reader needs is
+    // that lane's, and the sweep-wide deadline cannot say which one hung.
+    if let Some(lane) = lanes.iter().find(|lane| lane.timed_out) {
+        bail!(
+            "lane {} ({} programs) did not finish within {}s; its serial output is at {}",
+            lane.index,
             lane.names.len(),
-            lane.status.unwrap_or(-1)
+            timeout.as_secs(),
+            lane_logs[lane.index].display()
         );
-        if !clean {
-            if lane_clean(arch, status) {
-                status = lane.status.or(Some(-1));
-            }
-            // The lane's own tail, not the sweep's: a lane that died says why
-            // in *its* log, and the last lines of the concatenation belong to
-            // whichever machine finished last.
-            println!("User tests: lane {index} did not end cleanly; its last lines:");
-            let tail: Vec<&str> = lane.text.lines().collect();
-            for line in tail.iter().rev().take(20).rev() {
-                println!("  | lane {index}: {line}");
-            }
-        }
-        logs.push(format!(
-            "--- lane {index}: {} programs ---\n{}",
-            lane.names.len(),
-            lane.text
-        ));
     }
 
-    // What each program cost, for the *next* run's deal. Only a run that
-    // measured every staged program writes it: a sweep that lost a lane would
-    // otherwise teach the next one a table with holes in it, and the deal it
-    // would buy is worse than the even one. A red run leaves the old table
-    // alone for the same reason - its costs are the costs of a broken run.
-    if measured.len() == names.len() {
+    // Only a run that measured every staged program teaches the next deal; a
+    // red run's costs are a broken run's costs and leave the old table alone.
+    // A run asked for specific programs (`cargo xtask test t-x`) is not the
+    // sweep: its one or two costs would replace the table every later deal
+    // reads. Only a full sweep teaches it.
+    if learn_costs && measured.len() == names.len() {
         write_costs(build_dir, arch, &measured)?;
     } else if !measured.is_empty() {
         let lost = untimed(&names, &measured);
         println!(
-            "User tests: {} of {} programs were timed; the cost table is left as it was",
+            "test {}: {} of {} programs timed; cost table kept ({})",
+            arch.name(),
             measured.len(),
-            names.len()
+            names.len(),
+            lost.join(" ")
         );
-        println!("User tests: untimed: {}", lost.join(" "));
     }
 
-    // Each lane as the gate's report shows it: what it carried, how long it
-    // was alive, whether it ended the way its machine ends a clean run, and
-    // the one program that explains a lane whose count is smaller than its
-    // time. `measured` is the same table the next run deals from, so the
-    // program named here is the one the *next* deal will weigh most.
-    let lanes: Vec<tui::LaneRow> = plans
+    let text: String = lanes
         .iter()
-        .enumerate()
-        .map(|(index, lane)| tui::LaneRow {
-            index,
-            programs: lane.names.len(),
-            millis: lane.millis,
-            ok: lane_clean(arch, lane.status) && !lane.timed_out,
-            heaviest: lane
-                .names
-                .iter()
-                .filter_map(|name| measured.get(name.as_str()).map(|ms| (name.clone(), *ms)))
-                .max_by_key(|(_, millis)| *millis),
+        .map(|lane| {
+            format!(
+                "--- lane {}: {} programs ---\n{}",
+                lane.index,
+                lane.names.len(),
+                lane.text
+            )
         })
-        .collect();
-
-    let summary = combined_summary(&logs);
-    let text = logs.join("\n");
+        .collect::<Vec<String>>()
+        .join("\n");
     // The one stable path every reader knows for this machine's arm
-    // (`xtask/README.md`): the sweep's whole wire, lane by lane, written once
-    // the run is over rather than by a guest.
+    // (`xtask/README.md`): the sweep's whole wire, lane by lane.
     fs::write(combined_log(build_dir, arch), &text)?;
-
     Ok(Guest {
-        status,
-        log: text,
-        summary,
         lanes,
+        log: text,
         costs: measured,
     })
 }
@@ -2318,240 +2263,197 @@ fn test_timeout_secs() -> u64 {
 /// build failure, not as a full disk.
 const SWEEP_DISK_BYTES: u64 = 96 * 1024 * 1024;
 
-/// §10.5's instrument line, printed by both sweep arms when the boot was armed.
-///
-/// An armed run that leaves no reading behind is refused - the same rule the
-/// kernel's own suites are held to ("a suite that silently never ran leaves its
-/// cases out of the count"): an instrument whose numbers vanished would make a
-/// green sweep read as a measured one. An un-armed run prints nothing and fails
-/// nothing; the numbers themselves are the payload's, not a verdict.
-fn report_diskstat(log: &str, diskstat: &str) -> Result<()> {
-    if diskstat.is_empty() {
-        return Ok(());
-    }
-    let readings = sweep::diskstat_readings(log);
-    if readings.is_empty() {
-        bail!(
-            "the sweep booted armed for the disk-counter protocol but \
-             `t-diskbench` left no DISKSTAT line in the log: the instrument \
-             did not run"
-        );
-    }
-    println!("self-test (diskstat): device reads counted through the ext4 mount");
-    for (disk, cold, warm) in readings {
-        println!("  {disk}: cold={cold} warm={warm}");
-    }
-    // §10.5's other half, where the machine could be asked it: the pass that read
-    // the fixture *file* off the disk the root lives on. A machine whose root is
-    // the boot archive leaves no such line, and `t-diskbench` says which case it
-    // ran rather than passing silently.
-    for (disk, calls, blocks) in sweep::bootdisk_readings(log) {
-        println!("  {disk} (boot disk): bootcold={calls} of {blocks} blocks");
-    }
-    // §10.5's last named figure, where the machine could be asked it: the raw
-    // pass over the disk that is neither the fixture's nor the root's - the
-    // first machine's boot medium, whose virtio-blk PCI transport is the one
-    // the two readers above never count.
-    for (disk, calls, blocks) in sweep::sparedisk_readings(log) {
-        println!("  {disk} (spare disk): sparecold={calls} of {blocks} blocks");
-    }
-    Ok(())
-}
-
-/// §10.4's instrument line, printed by both sweep arms when the run staged it.
-///
-/// Unlike the disk-counter reading, this door needs no arming - `/proc/net/dev`
-/// answers on every boot - so the claim here is only about *visibility*: a run
-/// that staged `t-netstats` and left no `NETSTAT` line behind refused itself in
-/// the program's own verdict (a missing PASS fails the sweep), and what lands
-/// here is the number, printed for the record. Rule 6's before/after figure,
-/// automated rather than trusted to whoever ran the gate.
-fn report_netstat(log: &str, staged: &[&str]) -> Result<()> {
-    if !staged.contains(&"t-netstats") {
-        return Ok(());
-    }
-    let readings = sweep::netstat_readings(log);
-    let Some((tx, rate, hits, misses)) = readings.first() else {
-        bail!(
-            "the sweep staged t-netstats but its NETSTAT line never reached \
-             the log: the instrument's number was lost between the guest and \
-             the report"
-        );
-    };
-    println!("self-test (netstat): frame counters through /proc/net/dev");
-    println!("  tx={tx} datagrams_per_sec={rate} pool={hits}:{misses}");
-    Ok(())
-}
-
-/// Read a sweep's verdict out of its wire, and say for every program that was
-/// **staged** whether it answered.
-///
-/// Three facts have to agree, and each is a different way for the run to be
-/// less than it looks: every staged program has to have printed `=== PASS`, no
-/// program may have failed, and the runner's own summary line has to be there.
-/// The same shape for both machines, because both run the same runner script
-/// and the same protocol.
-///
-/// A test that never printed `=== PASS` failed, whether it crashed, hung or
-/// never ran; "some of them passed" is not a partial pass. `built` is what the
-/// crate produced, so the line can say how much of it the configuration left
-/// out - a sweep that quietly runs less than it used to is the failure this
-/// number is here to catch.
-fn report(
-    arch: Arch,
-    tests: &[&UserTest],
-    built: usize,
-    text: &str,
-    status: Option<i32>,
-    diskstat: &str,
-    summary: Option<String>,
-) -> Result<()> {
-    // The protocol is `sweep`'s - one parser for both runners - and what this
-    // arm does with it is its own, because its claim is: every staged program
-    // printed `=== PASS`, and the machine ended the way its own protocol ends.
-    let verdict = sweep::verdict(text);
-    // The runner sets the machine up before it runs anything (it makes `/tmp`),
-    // and a setup that failed makes every "failure" below a statement about the
-    // harness rather than the kernel. So this is checked first and refuses the
-    // run outright - the one line here that is not about the programs.
-    if let Some(line) = verdict.setup_failed {
-        bail!(
-            "the {} sweep's runner could not set the machine up: {line}; \
-             nothing the programs did is evidence about the kernel until that \
-             works",
-            arch.name()
-        );
-    }
-
-    let missing: Vec<&str> = tests
+/// The last `count` lines of a lane's wire, for a failure's tail.
+fn tail_lines(text: &str, count: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines
         .iter()
-        .filter(|test| !verdict.passed.contains(&test.name.as_str()))
-        .map(|test| test.name.as_str())
-        .collect();
-    // The summary is the caller's, not the log's: a sweep with more than one
-    // lane has one summary line per lane, and the number a reader wants is
-    // their sum (`combined_summary`). `verdict` still answers *which* programs
-    // passed, which is per-program and lane-independent.
-    let clean = status == clean_exit(arch) && summary.is_some();
+        .skip(lines.len().saturating_sub(count))
+        .map(|line| line.to_string())
+        .collect()
+}
 
-    // The kernel's own suites, which ran before any program did. Both halves of
-    // that sentence are asserted: the line has to be *there* (a test kernel
-    // that reports nothing has not said its suites ran), and it has to say
-    // zero failed.
-    let kunit = verdict.kunit;
+/// One arm's report, as a value.
+///
+/// Every claim the gate makes is checked here and becomes a [`Failure`]: each
+/// staged program has a verdict, every lane ended the way its machine ends,
+/// the runner printed its summary, and the kernel's own suites ran clean. The
+/// instrument lines (§10.5's disk counters, §10.4's netstats) are collected as
+/// notes when the run asked for them - a run armed for an instrument that left
+/// no reading behind is itself a failure, because a green sweep that lost the
+/// numbers would read as a measured one.
+fn arm_report(
+    arch: Arch,
+    staged: &[&UserTest],
+    guest: &Guest,
+    diskstat: &str,
+    total_millis: u64,
+    previous_millis: Option<u64>,
+) -> Report {
+    let machine = Machine::of(arch);
+    let verdict = sweep::verdict(&guest.log);
+    let mut failures: Vec<Failure> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
 
-    println!();
-    if let Some(summary) = &summary {
-        println!(
-            "self-test ({}): {summary} ({} built)",
-            arch.name(),
-            tests.len()
-        );
-    } else {
-        println!(
-            "self-test ({}): no summary line - the run did not get to the end",
-            arch.name()
-        );
+    // The runner sets the machine up before it runs anything (it makes `/tmp`);
+    // a setup that failed makes every "failure" below a statement about the
+    // harness, not the kernel. It is still a failure - just a named one.
+    if let Some(line) = verdict.setup_failed {
+        failures.push(Failure {
+            name: "runner".into(),
+            lane: None,
+            reason: format!("could not set the machine up: {line}"),
+            tail: Vec::new(),
+        });
     }
-    match kunit {
-        Some(kunit) => println!(
-            "self-test ({}): mpos-kunit {} passed, {} failed",
-            arch.name(),
-            kunit.passed,
-            kunit.failed
-        ),
-        None => println!(
-            "self-test ({}): the kernel printed no mpos-kunit line",
-            arch.name()
-        ),
-    }
-    let skipped = built.saturating_sub(tests.len());
-    if skipped > 0 {
-        println!(
-            "self-test ({}): {skipped} of {built} user tests left out by tests.toml",
-            arch.name()
-        );
-    }
-    report_diskstat(text, diskstat)?;
-    let names: Vec<&str> = tests.iter().map(|t| t.name.as_str()).collect();
-    report_netstat(text, &names)?;
-    // The status is the machine's own clean-end shape: a process exit on the
-    // first machine, and "no exit" on the second - whose lanes are stopped at
-    // the protocol's own marker, where `-1` would be an invented number.
-    let shown = status
-        .map(|code| format!("exit {code}"))
-        .unwrap_or_else(|| "no process exit: the lanes ended on === END".to_string());
-    println!("self-test ({}): {shown}", arch.name());
 
-    if !missing.is_empty() {
-        println!();
-        println!("self-test: {} test(s) did not pass:", missing.len());
-        // The protocol's own `=== FAIL` names, not just the staged names that
-        // never answered: a name in one and not the other is a verdict the
-        // wire carries that the payload did not stage, which its own check
-        // below refuses.
-        for name in &verdict.failed {
-            let name = name.split_whitespace().next().unwrap_or(name);
-            println!("  FAIL {name}");
+    // Each staged program: pass, or a named failure with its lane and the
+    // program's own last line. A test that never printed `=== PASS` failed,
+    // whether it crashed, hung or never ran.
+    for test in staged {
+        if verdict.passed.contains(&test.name.as_str()) {
+            continue;
         }
+        let lane = guest
+            .lanes
+            .iter()
+            .find(|lane| lane.text.contains(&format!("=== FAIL {}", test.name)));
+        let reason = lane
+            .and_then(|lane| {
+                lane.text
+                    .lines()
+                    .find(|line| line.starts_with(&format!("=== FAIL {}", test.name)))
+                    .map(|line| line.trim().to_string())
+            })
+            .unwrap_or_else(|| "no verdict printed for it".to_string());
+        failures.push(Failure {
+            name: test.name.clone(),
+            lane: lane.map(|lane| lane.index),
+            reason,
+            tail: lane
+                .map(|lane| tail_lines(&lane.text, 6))
+                .unwrap_or_default(),
+        });
     }
 
-    if !clean || kunit.map(|kunit| kunit.failed).unwrap_or(1) != 0 {
-        println!();
-        println!("self-test: the last of the serial log:");
-        let tail: Vec<&str> = text.lines().collect();
-        for line in tail.iter().rev().take(30).rev() {
-            println!("  | {line}");
+    // A lane that ended any other way than its machine ends a clean run.
+    for lane in &guest.lanes {
+        if !lane.timed_out && machine.lane_clean(lane.status) {
+            continue;
         }
-    }
-
-    println!();
-    let suites_clean = kunit
-        .map(|kunit| kunit.failed == 0 && kunit.passed > 0)
-        .unwrap_or(false);
-    if clean && missing.is_empty() && suites_clean && verdict.passed.len() == tests.len() {
-        let kunit = kunit.expect("checked above");
-        println!(
-            "self-test ({}): all {} user tests passed, and the kernel's {} self-test cases passed{}",
-            arch.name(),
-            tests.len(),
-            kunit.passed,
-            if skipped > 0 {
-                format!(" ({skipped} not run - see tests.toml)")
+        failures.push(Failure {
+            name: format!("lane {}", lane.index),
+            lane: Some(lane.index),
+            reason: if lane.timed_out {
+                "timed out".to_string()
             } else {
-                String::new()
-            }
-        );
-        Ok(())
-    } else {
-        if verdict.passed.len() != tests.len() && missing.is_empty() {
-            // Every staged name passed, yet the log carries a different number
-            // of verdicts: a payload and a run that disagree, which is not a
-            // partial pass either way.
-            bail!(
-                "the {} sweep staged {} program(s) but the log carries {} verdict(s): \
-                 the payload and the run disagree",
-                arch.name(),
-                tests.len(),
-                verdict.passed.len()
-            );
-        }
-        bail!(
-            "self-test ({}) failed: {} of {} user tests did not pass{}, and the \
-             kernel's suites report {}",
-            arch.name(),
-            missing.len(),
-            tests.len(),
-            if clean {
-                ""
-            } else {
-                " and the run did not end cleanly"
+                format!("ended with {:?}", lane.status)
             },
-            match kunit {
+            tail: tail_lines(&lane.text, 8),
+        });
+    }
+
+    // The kernel's own suites, which ran before any program did: the line has
+    // to be there, and it has to say zero failed.
+    let kunit = verdict.kunit;
+    if kunit
+        .map(|kunit| kunit.failed != 0 || kunit.passed == 0)
+        .unwrap_or(true)
+    {
+        failures.push(Failure {
+            name: "mpos-kunit".into(),
+            lane: None,
+            reason: match kunit {
                 Some(kunit) => format!("{} passed, {} failed", kunit.passed, kunit.failed),
-                None => "nothing at all - no mpos-kunit line".to_string(),
-            }
-        )
+                None => "the kernel printed no mpos-kunit line".into(),
+            },
+            tail: Vec::new(),
+        });
+    }
+
+    // §10.5's counters and §10.4's netstats, when this run was built for them.
+    if !diskstat.is_empty() {
+        let readings = sweep::diskstat_readings(&guest.log);
+        if readings.is_empty() {
+            failures.push(Failure {
+                name: "t-diskbench".into(),
+                lane: None,
+                reason: "armed for the disk-counter protocol but left no DISKSTAT line".into(),
+                tail: Vec::new(),
+            });
+        }
+        for (disk, cold, warm) in readings {
+            notes.push(format!("diskstat {disk}: cold={cold} warm={warm}"));
+        }
+        for (disk, calls, blocks) in sweep::bootdisk_readings(&guest.log) {
+            notes.push(format!(
+                "diskstat {disk} (boot disk): bootcold={calls} of {blocks} blocks"
+            ));
+        }
+        for (disk, calls, blocks) in sweep::sparedisk_readings(&guest.log) {
+            notes.push(format!(
+                "diskstat {disk} (spare disk): sparecold={calls} of {blocks} blocks"
+            ));
+        }
+    }
+    if staged.iter().any(|test| test.name == "t-netstats") {
+        match sweep::netstat_readings(&guest.log).first() {
+            Some((tx, rate, hits, misses)) => notes.push(format!(
+                "netstat tx={tx} datagrams_per_sec={rate} pool={hits}:{misses}"
+            )),
+            None => failures.push(Failure {
+                name: "t-netstats".into(),
+                lane: None,
+                reason: "staged but its NETSTAT line never reached the log".into(),
+                tail: Vec::new(),
+            }),
+        }
+    }
+
+    let lanes: Vec<tui::LaneLine> = guest
+        .lanes
+        .iter()
+        .map(|lane| tui::LaneLine {
+            index: lane.index,
+            programs: lane.names.len(),
+            millis: lane.millis,
+            ok: machine.lane_clean(lane.status) && !lane.timed_out,
+            heaviest: lane
+                .names
+                .iter()
+                .filter_map(|name| guest.costs.get(name).map(|ms| (name.clone(), *ms)))
+                .max_by_key(|(_, millis)| *millis),
+        })
+        .collect();
+
+    // A payload and a run that disagree about how many verdicts came back is
+    // not a partial pass either way.
+    if verdict.passed.len() != staged.len() && verdict.failed.is_empty() {
+        failures.push(Failure {
+            name: "verdict count".into(),
+            lane: None,
+            reason: format!(
+                "{} program(s) staged, {} verdict(s) in the log",
+                staged.len(),
+                verdict.passed.len()
+            ),
+            tail: Vec::new(),
+        });
+    }
+
+    let ok = failures.is_empty() && verdict.summary.is_some();
+    Report {
+        machine: arch.name().to_string(),
+        lanes,
+        failed: verdict.failed.len(),
+        kunit: kunit.map(|kunit| (kunit.passed, kunit.failed)),
+        verdict: verdict.summary.map(|summary| summary.to_string()),
+        failures,
+        slowest: tui::slowest_list(&guest.costs, 10),
+        notes,
+        total_millis,
+        previous_millis,
+        ok,
     }
 }
 
@@ -2574,10 +2476,14 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use std::collections::BTreeMap;
+
     use super::{
-        DISKSTAT_FIXTURE_ENTRY, DISKSTAT_FIXTURE_MEMBER, DISKSTAT_ON, LEAF_CRATES, UserTest,
-        append_test_members, ustar_header,
+        DISKSTAT_FIXTURE_ENTRY, DISKSTAT_FIXTURE_MEMBER, DISKSTAT_ON, Guest, GuestLane,
+        LEAF_CRATES, UserTest, append_test_members, arm_report, ustar_header,
     };
+    use crate::arch::Arch;
+    use crate::tui;
 
     /// The tail-staging writer's own format claims, against the host `tar`:
     /// the checksum rule both readers enforce ("sum with the chksum field read
@@ -3172,6 +3078,38 @@ test result: ok. 130 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; fi
              leaf crate left out of `LEAF_CRATES` is compiled and never tested",
             listed.len(),
             on_disk.len()
+        );
+    }
+    #[test]
+    fn a_failed_program_is_named_with_its_lane_and_last_line() {
+        let staged = UserTest {
+            name: "t-broken".into(),
+            binary: std::path::PathBuf::new(),
+        };
+        let guest = Guest {
+            lanes: vec![GuestLane {
+                index: 0,
+                names: vec!["t-broken".into()],
+                text: "=== RUN t-broken\n=== FAIL t-broken exit=1\n".into(),
+                status: Some(33),
+                timed_out: false,
+                millis: 1200,
+            }],
+            log: "mpos-kunit: 53 passed, 0 failed\n=== RUN t-broken\n=== FAIL t-broken exit=1\n=== SUMMARY pass=0 fail=1\n".into(),
+            costs: BTreeMap::new(),
+        };
+        let report = arm_report(Arch::X86_64, &[&staged], &guest, "", 1200, None);
+        assert!(!report.ok);
+        let text = tui::text(&report);
+        assert!(
+            text.contains("t-broken")
+                && text.contains("lane 0")
+                && text.contains("=== FAIL t-broken"),
+            "the failure block must name the program, its lane and its last line:\n{text}"
+        );
+        assert!(
+            !text.contains("=== PASS"),
+            "a passing claim must not ride along:\n{text}"
         );
     }
 }

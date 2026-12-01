@@ -1231,6 +1231,7 @@ pub fn capture_many(
     terminators: &[&str],
     marks: &[&str],
     deadline: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
     on_tick: &mut dyn FnMut(&[LaneTick<'_>]),
 ) -> Result<Vec<Captured>> {
     struct Lane {
@@ -1326,6 +1327,12 @@ pub fn capture_many(
             })
             .collect();
         on_tick(&ticks);
+        // The operator's stop button: `q` in the dashboard sets this, and the
+        // sweep then stops every lane here rather than making a person hunt
+        // the QEMU processes. The lanes are killed in the drain below.
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         if !running {
             break;
         }
