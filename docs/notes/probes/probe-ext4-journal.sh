@@ -222,3 +222,54 @@ echo "   one descriptor -> its data blocks -> (optional revoke table) -> one"
 echo "   commit; the descriptor's tags are 8 bytes for the journals mke2fs makes"
 echo "   (t_blocknr, t_checksum, t_flags, the uuid after a tag unless SAME_UUID),"
 echo "   and the journal superblock's s_start names the first block to replay."
+
+# == §U a wrapped transaction on a bigalloc volume (item 441) =============
+# The journal is a per-*block* ring even when the filesystem allocates in
+# clusters: the log blocks are ordinary blocks of inode 8, the home blocks a
+# transaction writes are whole clusters. This crafts the same wrap §O did on a
+# 1 KiB/16 KiB-cluster volume and lets e2fsck replay it.
+BA=$DIR/ba-wrap
+rm -rf "$BA" && mkdir -p "$BA"
+truncate -s 32M "$BA/w.img"
+mke2fs -q -F -t ext4 -b 1024 -C 16384 -I 256 -O bigalloc,^metadata_csum "$BA/w.img"
+printf 'OLD-CONTENT-WRAP\n' > "$BA/f.txt"
+debugfs -w -R "write $BA/f.txt f" "$BA/w.img" >/dev/null 2>&1
+JS=$(debugfs -R "stat <8>" "$BA/w.img" 2>/dev/null | sed -n 's/.*(0-4095):\([0-9]*\)-.*/\1/p')
+FB=$(debugfs -R "stat f" "$BA/w.img" 2>/dev/null | sed -n 's/.*(0):\([0-9]*\).*/\1/p')
+MAXLEN=$(dumpe2fs -h "$BA/w.img" 2>/dev/null | sed -n 's/^Total journal blocks: *\([0-9]*\)/\1/p')
+echo "  journal at fs block $JS, ${MAXLEN} log blocks, f at fs block $FB"
+python3 - "$BA" "$JS" "$MAXLEN" "$FB" <<'PY'
+import struct, sys
+d, js, maxlen, fb = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+img = bytearray(open(d + "/w.img", "rb").read())
+JSB = js * 1024
+uuid = bytes(img[1024 + 104:1024 + 120])
+def page(kind, seq):
+    b = bytearray(1024)
+    b[0:12] = struct.pack(">III", 0xC03B3998, kind, seq)
+    return b
+sb = page(4, 0)
+sb[12:16] = struct.pack(">I", 1024)
+sb[16:20] = struct.pack(">I", maxlen)
+sb[20:24] = struct.pack(">I", 1)
+sb[24:28] = struct.pack(">I", 3)
+sb[28:32] = struct.pack(">I", maxlen - 1)   # start = last log block
+sb[48:64] = uuid
+img[JSB:JSB + 1024] = sb
+desc = page(1, 3)
+desc[12:20] = struct.pack(">IHH", fb, 0, 0x8)
+desc[20:36] = uuid
+img[JSB + (maxlen - 1) * 1024:JSB + maxlen * 1024] = desc
+payload = b"NEW-WRAP-CONTENT\n"
+img[JSB + 1024:JSB + 1024 + len(payload)] = payload
+img[JSB + 2 * 1024:JSB + 3 * 1024] = page(2, 3)
+img[1024 + 96] |= 0x04
+open(d + "/wrap.img", "wb").write(img)
+print("  crafted: start %d, descriptor@log %d, data@log 1, commit@log 2, target fs block %d"
+      % (maxlen - 1, maxlen - 1, fb))
+PY
+cp "$BA/wrap.img" "$BA/wrap-fy.img"
+e2fsck -fy "$BA/wrap-fy.img" > "$BA/fy.log" 2>&1
+grep -E '恢复日志' "$BA/fy.log" | sed 's/^/  /'
+debugfs -R "cat f" "$BA/wrap-fy.img" 2>/dev/null | head -1 | sed 's/^/  replayed: /'
+echo "MPOS_EXT4_WRAP_BA_IMG=$BA/wrap.img"

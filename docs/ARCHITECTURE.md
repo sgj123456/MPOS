@@ -369,7 +369,10 @@ chunk - and checkpoints it before opening the next; only the remainder that no
 chunk can hold is written direct, so the §3.53 window is left to a batch's tail
 rather than to every batch the log cannot swallow whole. A chunk boundary is not
 an operation boundary, so atomic rename and whole-operation transactions remain
-named work.
+named work. The ring is per log **block** even on a `bigalloc` volume, where the home
+blocks a transaction writes are whole clusters: a descriptor on the last log
+block continues at block 1, and the cluster unit enters only the allocation of
+the home blocks (`docs/notes/` §3.113, item 441).
 
 **Orphan-file entries are released at mount, measured (§3.70).** The last
 thing a mount does before handing a volume out (after any journal replay) is
