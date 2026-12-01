@@ -992,3 +992,9 @@ interior nodes (each keyed by its subtree's minimum hash, §3.104) and the
 root page is rewritten one level higher - and written back as part of the
 split, because a root left unwritten made the next probe split it again for
 ever (`docs/notes/` §3.109, item 437).
+
+A group is a whole number of allocation units, at most the standard eight
+per KiB: the exact count is `mke2fs`'s, and a volume at the format's 256 MiB
+cluster ceiling steps its group down to 8184 units, so the superblock check
+and the group-bitmap checksum length follow the tool's count rather than the
+usual answer (`docs/notes/` §3.110, item 438).

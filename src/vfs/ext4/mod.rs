@@ -3228,9 +3228,18 @@ impl Core {
         let ino_len = (self.sb.inodes_per_group as usize).div_ceil(8);
         let mut inob = vec![0u8; bs];
         self.read_bytes(g.inode_bitmap, 0, &mut inob);
+        // The block bitmap's checksum covers its **live** bytes only: one bit
+        // per allocation unit, rounded up - the whole block only when the
+        // group holds the standard eight units per KiB. A group the tool
+        // stepped down in whole eights (a 256 MiB cluster's 8184 units, §3.110)
+        // has a 1023-byte map, and checksumming all 1024 bytes stamped a value
+        // `e2fsck` refused (`块位图与校验和不符`).
+        let ratio = self.sb.blocks_per_cluster() as usize;
+        let units = (self.sb.blocks_per_group as usize) / ratio.max(1);
+        let map_len = units.div_ceil(8).min(bs);
         let (bsum, isum) = if self.sb.has_metadata_csum {
             (
-                csum::bitmap_csum(self.sb.csum_seed, &blk),
+                csum::bitmap_csum(self.sb.csum_seed, &blk[..map_len]),
                 csum::bitmap_csum(self.sb.csum_seed, &inob[..ino_len]),
             )
         } else {
