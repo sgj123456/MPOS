@@ -492,11 +492,12 @@ instruction). Four layouts - no file behind the source, an unaligned bias,
 page - keep the eager fill, which remains the honest load for a bytes-backed
 source that cannot be read again. A failed page read faults in the program
 (`SIGSEGV`; Linux's `SIGBUS`/`BUS_OBJERR` kind is a named gap), not at the
-call. The capability is a machine word, `mpos_lazy_exec`, not a branch here:
-the second machine declares none, because a lazy image there makes every test's
-first instruction a file-backed fault on its ext4 medium and a lane wedges in
-one uninterruptible block wait (heartbeat evidence in `docs/ROADMAP.md` item
-433); its images keep the eager fill until that stall closes.
+call. Both machines run it, and no capability word decides it: what makes a lazy
+image safe is the transport's own progress. The second machine's lazy image
+first wedged a lane because its parked MMIO claim wait could sleep for the
+machine's life; the wait is now bounded by the clock and re-registers before
+every sleep (`docs/notes/07-device-drivers.md` §7 R.9's last open tail), so a
+page fault on its ext4 medium makes progress like any other read.
 
 **How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
 draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test

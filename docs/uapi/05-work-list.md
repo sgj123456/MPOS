@@ -13449,15 +13449,13 @@ a bias that is not page-aligned, a segment whose `p_offset` and `p_vaddr` disagr
 size, and two segments sharing a page. The refusals are pinned on the machine
 (`sched.lazy_layout_rules`, synthetic images - the shapes no real linker emits).
 
-The capability is the machine's (`mpos_lazy_exec`, `.cargo/config.toml`) and only the first
-machine declares it. **The second keeps the eager fill**: with the lazy loader there every sweep
-program's first instruction is a file-backed fault on its ext4 medium (its test programs ride the
-disk, the first machine's the ramfs), and a lane then wedges - the heartbeat build showed the
-faulting task in one uninterruptible block wait with its `parks` count frozen for 853 s while the
-cache still counted its fill claims and the block mailbox called itself idle (`pass=363 fail=0` on
-the first machine in the same runs). That is a latent block-path defect demand paging makes
-routine; the eager fill is Linux's ABI either way, only not the optimisation, and the stall is the
-named gap this item leaves the second machine.
+Both machines run it (2026-12-01). The capability word that had gated it to
+the first machine is gone: the second machine's lazy image first wedged a lane
+because the parked MMIO claim wait could sleep for the machine's life, which is
+a block-path defect and not an argument the second machine cannot have the
+optimisation. The claim wait is now bounded by the clock and re-registers
+before every sleep (`docs/notes/07-device-drivers.md` §7 R.9's last open tail),
+so a fault on the ext4 medium makes progress; `t-exec-lazy` runs on both arms.
 
 | `execve` of a file-backed image | before | now |
 |---|---|---|
@@ -13469,8 +13467,7 @@ Pins: `t-exec-lazy` (the executable's `r-x` mapping reports `Anonymous: 0` in `s
 eager load's whole image read as the process's own anonymous memory; fresh `.bss` grows `minflt`
 by the span it faults in, which an eager fill cannot show; `MADV_DONTNEED` over the program's own
 code page answers `0` and calling through it re-reads the file); `sched.lazy_layout_rules` on the
-boot; the first machine's whole user suite is the correctness pin - every program there is
-exec'd through the new loader. `t-exec-lazy` sits in the second machine's `gaps` list
-(`assets/configs/tests.toml`), where it builds and says "skipped". `t-maps-identity`'s image-line claims are unchanged in shape (the VMA
+boot; both machines' whole user suites are the correctness pin - every program runs
+through the new loader. `t-maps-identity`'s image-line claims are unchanged in shape (the VMA
 lines report the same offset/dev/inode triple the eager ranges did). Notes:
 `docs/notes/05-memory-management.md` (the exec demand-paging record, appended under Phase 5).

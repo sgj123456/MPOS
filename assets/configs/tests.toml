@@ -224,16 +224,6 @@ diagnostic = ["t-sh", "t-aa-ptyprobe", "t-ptrace-stops"]
 #                 no `ESR`→signal map, so there is no counterpart to claim. It
 #                 builds on both machines and says "skipped" on the second.
 #
-#   t-exec-lazy   the exec image is demand-paged (`docs/ROADMAP.md` item 433).
-#                 **The second machine declares no `mpos_lazy_exec`**: measured
-#                 2026-11-30, a lazy image there sends every program's first
-#                 instruction into a file-backed fault on the ext4 sweep medium
-#                 and a lane wedges in an uninterruptible block wait (heartbeat
-#                 evidence in item 433's named gaps), while the same image is
-#                 green on x86_64. Its exec keeps the eager fill, so this
-#                 program's "r-x is file-backed" claims have no counterpart
-#                 there. It builds on both machines and says "skipped" on the
-#                 second.
 
 [aarch64]
-gaps = ["t-hwbreakpoint", "t-arch-prctl", "t-trap-signal", "t-fault-at-trap", "t-trap-at-trap", "t-exec-rdx", "t-exec-lazy"]
+gaps = ["t-hwbreakpoint", "t-arch-prctl", "t-trap-signal", "t-fault-at-trap", "t-trap-at-trap", "t-exec-rdx"]

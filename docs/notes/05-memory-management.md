@@ -478,50 +478,41 @@ refuses the whole `execve` with `ENOEXEC` - the program starts and the touch
 takes `SIGSEGV` (or `SIGBUS` past EOF), which is what Linux answers and what
 the fault path already carries.
 
-**Which machine.** The capability is `mpos_lazy_exec`, declared in
-`.cargo/config.toml` beside the other `mpos_*` words: it says "this machine's
-program images are demand-paged", and it is the machine's answer rather than a
-branch in `vfs` naming an architecture. **Only the first machine declares
-it.** The second keeps the eager fill, and that is a measured decision, not a
-preference: with the lazy loader there, every sweep program's first instruction
-is a file-backed fault on the **ext4** sweep medium (the second machine's test
-programs ride its disk; the first machine's ride the ramfs), and a lane then
-wedges. The heartbeat build caught it: serial stops mid-`t-iret`, the faulting
-task sits in ONE uninterruptible block wait (`park 4`,
-`block_until_uninterruptible`, syscall 221 = the `execve`), its `parks=3947`
-count frozen across 178 heartbeats and 853 s of age, while the cache says it
-still holds `out=2` fill claims and the block mailbox reports `busy=false`
-(`submits=3087 retires=3086`). That inconsistency is a latent block-path defect
-that demand paging merely makes routine; the first machine never exhibits it
-and is green in every run (`pass=363 fail=0`). The second machine's answer is
-the eager fill - Linux's ABI is identical either way, only the optimisation is
-missing - and the stall is the named gap item 433 leaves it. `t-exec-lazy`
-therefore runs on the first machine and sits in the second's `gaps` list
-(`assets/configs/tests.toml`, with the reason beside the other gaps).
+**Both machines.** The capability word `mpos_lazy_exec` is gone: it gated this
+on the first machine for three days because the second machine's lazy image
+wedged a lane, and the wedge turned out to be a latent block-path defect that
+demand paging merely made routine - not a reason the second machine cannot have
+the optimisation. The defect: with a lazy image the second machine's programs
+fault their first instruction on the **ext4** sweep medium (its tests ride the
+disk, the first machine's ride the ramfs), and the parked MMIO claim wait could
+sleep for the machine's life - measured 2026-11-30 with a heartbeat build, the
+faulting task sat in one `u64::MAX` park with its `parks` count frozen across
+178 beats and 853 s while the machine idled and the clock moved. The kernel
+answered it on 2026-12-01: the MMIO claim wait is bounded by the clock
+(`block_until_uninterruptible_armed_until`, re-registering before every sleep)
+and the used-ring look no longer spins inside one critical section, so a
+delivered-but-unobserved wake re-checks every 4 ms instead of sleeping forever
+(`docs/notes/07-device-drivers.md` §7 R.9's last open tail). Both machines now
+run the lazy loader; `t-exec-lazy` runs on both arms.
 
-**Pins.** `t-exec-lazy` (the first machine; the second prints "skipped" and
-leaves): the executable's `r-x` mapping reports `Anonymous: 0` in `smaps` - the
+**Pins.** `t-exec-lazy` (both machines): the executable's `r-x` mapping
+reports `Anonymous: 0` in `smaps` - the
 eager load's whole image read as the process's own anonymous memory, so the
 counterfactual is the same line at its full size; fresh `.bss` grows `minflt`
 by the span it faults in; the first `.bss` byte is zero before it is touched;
 `MADV_DONTNEED` over the program's own code page answers `0` and calling
 through it re-reads the file. `sched.lazy_layout_rules` on the boot pins the
-four refusals with synthetic images (machine-neutral, so it runs on both). The
-first machine's whole user suite is the correctness pin: every program there is
-exec'd through the new loader.
+four refusals with synthetic images (machine-neutral, so it runs on both).
+Both machines' whole user suites are the correctness pin: every program runs
+through the new loader.
 
-**Named gaps**: **the second machine's exec image is eager** until the block-path
-stall the lazy faults expose closes (the heartbeat reading above is the evidence
-to start from: one task, one uninterruptible park, a claim it still holds and a
-mailbox that says it is idle); a page whose read fails faults as `SIGSEGV` (the
+**Named gaps**: a page whose read fails faults as `SIGSEGV` (the
 fault path has no `BUS_OBJERR` kind yet); `MAP_SHARED` of a plain file still takes
 the eager copy (no writeback exists); and `ETXTBSY` is still not raised for a
-write-open of a running executable. **Gate** `build/gate-exec-lazy3.log`,
-`GATE_EXIT=0` at two lanes (`MPOS_TEST_LANES=2`): stage 1 **1572** host tests,
-0 failed (268.40 s); x86_64 **`pass=363 fail=0`** (one more than the run before
-this item - `t-exec-lazy`; `mpos-kunit 53 passed, 0 failed`); aarch64
-**`pass=356 fail=0`** (`mpos-kunit 52 passed, 0 failed`; `t-exec-lazy` is left
-out by the machine's `gaps`, so the building 378-test set is 356 after the
-22 exclusions), `t-mmap-count` the heaviest lane program (46 s); clippy every
-arm within the ratchet, depgraph unmoved, both workspaces rustfmt's own shape,
-fuzz 23 targets (11 corpus, 12 smoke).
+write-open of a running executable. **Gate** `build/gate-exec-lazy7.log`,
+`GATE_EXIT=0` at two lanes (`MPOS_TEST_LANES=2`): stage 1 **1573** host tests,
+0 failed (108.94 s); x86_64 **`pass=363 fail=0`** (`mpos-kunit 53 passed,
+0 failed`, QEMU exit 33); aarch64 **`pass=357 fail=0`** (one more than before -
+the second machine runs `t-exec-lazy` too now; `mpos-kunit 52 passed, 0
+failed`); clippy every arm within the ratchet, depgraph unmoved, both
+workspaces rustfmt's own shape, fuzz 23 targets (11 corpus, 12 smoke).

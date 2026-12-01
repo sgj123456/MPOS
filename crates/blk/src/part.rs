@@ -77,6 +77,10 @@ impl BlockDev for Window {
     fn flush(&self) -> bool {
         self.inner.flush()
     }
+
+    fn busy(&self) -> bool {
+        self.inner.busy()
+    }
 }
 
 /// The filesystem on `dev`, as a device scoped to whichever partition holds

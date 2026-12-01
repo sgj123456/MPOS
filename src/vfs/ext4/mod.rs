@@ -366,7 +366,16 @@ mod claim_park {
     /// the waiter slept again unregistered (`docs/notes/` §7 R.9).
     pub(super) fn wait(site: u8, cond: impl Fn() -> bool, arm: impl Fn()) {
         #[cfg(target_os = "none")]
-        crate::sched::block_until_uninterruptible_armed(site, cond, arm);
+        // The registration covers "woken, and a second claim took the scratch
+        // before the re-check"; the deadline covers the other measured loss -
+        // "the drain's wake was delivered and this task stayed asleep" (the
+        // aarch64 sweep's idle machine with a task asleep on a claim while the
+        // clock moved, `docs/notes/` §7 R.9). A `u64::MAX` park has no end, so
+        // this one carries the clock and asks the claim again every 4 ms.
+        while !cond() {
+            let deadline = crate::hal::since_boot_nanos() + 4_000_000;
+            crate::sched::block_until_uninterruptible_armed_until(site, &cond, &arm, deadline);
+        }
         #[cfg(not(target_os = "none"))]
         {
             let _ = site;

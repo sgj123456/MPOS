@@ -308,6 +308,10 @@ impl BlockDev for VirtioBlk {
         self.sectors
     }
 
+    fn busy(&self) -> bool {
+        blk_irq::busy()
+    }
+
     /// The width the two virtio transports answer, and why the crate's
     /// one-descriptor-per-buffer shape does not narrow it.
     ///

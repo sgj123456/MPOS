@@ -68,9 +68,10 @@ pub mod file;
 /// than beside the mappings that hold it.
 ///
 /// Machine-compiled only, per the `no_std` split: it allocates frames and
-/// walks the direct map, so the host build has none of it - and
-/// [`InodeSource::page_object`] is cfg'd with it, falling back to the trait's
-/// own `None`, which is the eager fill the host tests exercise.
+/// walks the direct map, so the host build has none of it. On a machine,
+/// [`InodeSource::page_object`] answers it for a file-backed source; the host
+/// build has no such source, and the trait's own `None` is the eager fill the
+/// host tests exercise.
 #[cfg(target_os = "none")]
 pub mod filepages;
 #[cfg(target_os = "none")]
@@ -2254,15 +2255,15 @@ impl crate::mm::elf::Source for InodeSource {
     /// exec'd from, which is the promise `MAP_PRIVATE` makes and
     /// [`FilePages::page_at`] keeps by handing out a fresh frame per page.
     ///
-    /// `mpos_lazy_exec` is the machine's answer, not this module's: the second
-    /// machine declares no such capability because a lazy image there sends
-    /// every sweep program's first instruction into a file-backed fault on the
-    /// ext4 sweep medium, and a lane then wedges in an uninterruptible block
-    /// wait (`docs/ROADMAP.md` item 433's named gap, heartbeat evidence). Its
-    /// programs keep the eager fill - the ABI-correct answer, just not the
-    /// optimisation - and the trait's default `None` is that path with no
-    /// branch here naming an architecture.
-    #[cfg(all(target_os = "none", mpos_lazy_exec))]
+    /// Both machines answer it: the first's programs run from the ramfs, the
+    /// second's from its ext4 root, and the block path that carries the
+    /// second's faults was given its missing wake up on 2026-12-01 (the MMIO
+    /// claim wait had no clock and could sleep for the machine's life -
+    /// `docs/notes/07-device-drivers.md` §7 R.9's last open tail). The
+    /// capability word that used to gate this on the first machine alone is
+    /// gone; what makes a lazy image safe here is the transport's own
+    /// progress, not which port compiled the kernel.
+    #[cfg(target_os = "none")]
     fn page_object(&self) -> Option<alloc::sync::Arc<dyn crate::mm::vma::MappedObject>> {
         Some(FilePages::new(self.inode.clone()))
     }

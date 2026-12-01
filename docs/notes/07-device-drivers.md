@@ -8216,3 +8216,55 @@ did reach a futex door's *neighbourhood* and not the door itself: the copy was o
 shape. What is still owed on this section is item 193's own confirmation: weston's boot reaching a
 reaped group, which no boot has yet shown.
 
+### R.9's last tail: the MMIO claim wait had no clock (2026-12-01, item 433)
+
+R.9 closed with one transfer "submitted and never retired" and the parked-path
+hunt behind it. Demand paging made that latent shape routine on the second
+machine, because a lazy image faults its first instruction on the **ext4** sweep
+medium, and every such fault is a block read. The wedge reproduced: a lane
+stopped inside two-level exec tests, and the heartbeat build showed a task asleep
+in ONE uninterruptible park with its `parks` count frozen (3947) across 178
+beats and 853 s of age **while the machine was idle and `now` advanced** -
+`mpos: idle now=880259712000` ... `890259761072`, and the ready/sleep dumps
+showed the woken task's state as `R`/`S` with a deadline seconds in the past. A
+frozen-machine reading (R.9's earlier shape) cannot explain an idle machine whose
+clock moves: the park itself had no end.
+
+Two ends were missing, both in the MMIO transport (`drivers/virtio/mmio.rs`):
+
+1. **The claim wait** (`while !mailbox.begin_request(me)`) parked with
+   `block_until_uninterruptible_armed` - the registration prevents the "woken,
+   lost the claim again" race, but a park of `u64::MAX` has no clock, so a wake
+   that was delivered and never observed left the task asleep for the machine's
+   life. `block_until_uninterruptible_armed_until` (new, `src/sched/runtime/task.rs`)
+   adds the deadline: arm and condition are re-checked before every sleep, and
+   the sleep ends at `deadline`, so a lost wake re-registers every 4 ms.
+2. **The used-ring look after the wait** spun `while device.peek_used() !=
+   Some(token)` inside one `critical_section`; a completion that had not landed
+   yet would hold interrupts off and starve the tick. Each look now takes and
+   returns the lock, and 50 million looks is a named panic.
+
+Measured: with both ends, the aarch64 arm is green (`pass=357 fail=0`,
+`mpos-kunit 52 passed, 0 failed`, total 72.41 s against 551.27 s for the last
+green before it). An experiment that made the MMIO transport poll synchronously
+ran green except `t-blk-sleep` - which pins the parked transfer as a contract -
+so polling everywhere was rejected; the parked path stays and now ends on the
+clock. The PCI sibling (`blk.rs`'s same unbounded `peek_used` spin) is named,
+not changed: x86_64 has never entered it. The full two-arm gate after the
+holder/clock fixes is `build/gate-exec-lazy7.log`: x86_64 `pass=363 fail=0`,
+aarch64 `pass=357 fail=0`, both kunit suites clean.
+
+**A third end: the claim could outlive its holder.** A claim's only releaser is
+its holder's `finish_request`, so a task killed between submitting and
+collecting (the signal tests do this routinely) left the device claimed for the
+rest of the boot, and every later transfer parked on it - the heartbeat's
+`fill-busy=true` with a frozen `parks` count was that shape. Both transports
+now record the holder's **generation** beside its slot (`HOLDER_GEN` in
+`blk_irq.rs`, `holder_gen` in `mmio.rs`'s `Mailbox`) and ask
+`crate::sched::slot_tenant` instead of `task_alive`: a slot number is recycled
+the moment a task is reaped, so slot-only liveness read a dead holder as alive
+once its slot had a new tenant (`AGENTS.md` §5's recycled-id rule). A claim
+whose holder is gone is reclaimed by the next claimant. `/proc/diskstats`'s
+in-flight column is that same question now (`BlockDev::busy`), not a caller-side
+counter: the counter leaked one abandoned transfer for the boot and `t-diskstats`
+read it as "something is in flight at rest".
