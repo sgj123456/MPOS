@@ -1042,9 +1042,13 @@ echo "    MPOS_EXT4_BIGALLOC_UNINIT_IMG=$BBU/nf-pin.img"
 BRAT="$DIR/bigalloc-ratios"
 mkdir -p "$BRAT"
 printf 'hello bigalloc\n' > "$BRAT/f.txt"
-for C in 2048 32768 131072 524288 1048576 8388608; do
+# 268 435 456 is the format's 256 MiB ceiling (§3.110): e2fsprogs forms it
+# only on a volume large enough to hold the group, and the group steps down
+# to 8184 clusters, so it needs its own 8 GiB image.
+for C in 2048 32768 131072 524288 1048576 8388608 268435456; do
     case $C in
         2048|32768|131072|524288) SZ=32M ;;
+        268435456) SZ=8G ;;
         *) SZ=512M ;;
     esac
     IMG="$BRAT/r$C.img"

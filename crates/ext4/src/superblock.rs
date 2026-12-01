@@ -519,13 +519,20 @@ impl Super {
         // clusters on a `bigalloc` volume, where the block count is the
         // cluster count times the ratio.
         let units = sb.blocks_per_group / sb.blocks_per_cluster();
+        // The group is a whole number of units and holds at most the standard
+        // eight per KiB - but the exact count is the tool's choice, not the
+        // format's (`mke2fs` asks 8 per KiB and then steps down in whole
+        // eights when a group at the volume's tail cannot hold one: measured
+        // 8184 units on a 1 KiB volume with a 256 MiB cluster, §3.110).
         if !sb.blocks_per_group.is_multiple_of(sb.blocks_per_cluster())
-            || units != 8 * block_size as u32
+            || units < 8
+            || units % 8 != 0
+            || units > 8 * block_size as u32
         {
             return Err(if sb.blocks_per_cluster() > 1 {
-                "ext4 clusters-per-group is not the standard eight per KiB"
+                "ext4 clusters-per-group is not a whole number of units at most eight per KiB"
             } else {
-                "ext2 blocks-per-group is not the standard eight per KiB"
+                "ext2 blocks-per-group is not a whole number of units at most eight per KiB"
             });
         }
         if sb.inodes_per_group == 0 {
@@ -717,10 +724,10 @@ mod tests {
     #[test]
     fn the_group_shape_is_checked() {
         let mut bytes = minimal();
-        set32(&mut bytes, 32, 4096); // not eight blocks per KiB
+        set32(&mut bytes, 32, 4095); // not a whole number of units
         assert_eq!(
             refusal(&bytes),
-            "ext2 blocks-per-group is not the standard eight per KiB"
+            "ext2 blocks-per-group is not a whole number of units at most eight per KiB"
         );
 
         let mut bytes = minimal();
@@ -762,6 +769,35 @@ mod tests {
         let sb = Super::parse(&bytes).expect("metadata_csum is readable");
         assert!(sb.has_metadata_csum);
         assert!(!sb.must_read_only, "an honest checksum keeps it writable");
+    }
+
+    /// The group's unit count is the **tool's** choice, not the format's: a
+    /// 256 MiB cluster on 1 KiB blocks makes `mke2fs` step the group down in
+    /// whole eights (8184 units rather than 8192), and the parser must accept
+    /// any whole-eight count that fits, while still refusing a group that is
+    /// not a whole number of units or exceeds the standard eight per KiB
+    /// (`docs/notes/` §3.110).
+    #[test]
+    fn a_group_steps_down_in_whole_units_and_is_still_a_group() {
+        let mut bytes = minimal();
+        set32(&mut bytes, 100, ROCOMPAT_BIGALLOC);
+        set32(&mut bytes, 4, 8_388_608); // block count
+        set32(&mut bytes, 28, 18); // 256 MiB cluster on 1 KiB blocks
+        set32(&mut bytes, 32, 8184 * (1 << 18)); // 8184 clusters per group
+        let sb = Super::parse(&bytes).expect("a stepped-down group parses");
+        assert_eq!(sb.blocks_per_cluster(), 1 << 18, "the 256 MiB cluster");
+        // Not a whole number of units is a real refusal.
+        set32(&mut bytes, 32, (8184 * (1 << 18)) + 1024);
+        assert_eq!(
+            refusal(&bytes),
+            "ext4 clusters-per-group is not a whole number of units at most eight per KiB"
+        );
+        // And more than the standard eight units per KiB is refused too.
+        set32(&mut bytes, 32, 8192 * (1 << 18) + (1 << 18));
+        assert_eq!(
+            refusal(&bytes),
+            "ext4 clusters-per-group is not a whole number of units at most eight per KiB"
+        );
     }
 
     /// A volume that was not unmounted cleanly is read-only until a mount

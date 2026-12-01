@@ -7485,8 +7485,8 @@ counterfactual** is the old guard: on the 512-ratio image the mount itself
 fails with `the test image mounts: ext4 carries a cluster size its block size
 cannot form` - the pin never reaches the write.
 
-Named: a 256 MiB cluster was not exercised (e2fsprogs cannot populate a volume
-at that ratio here, and the format bound is the word, not the allocator); the
+Named: a 256 MiB cluster was not exercised here (e2fsprogs cannot populate a
+volume at that ratio on this image size; §3.110 closes it on an 8 GiB one); the
 ratio enters `i_blocks` in sectors, so a huge-file inode still charges one
 cluster, the §3.89 shape. `docs/notes/03-filesystem.md` §3.107's named list now
 points here.
@@ -7547,3 +7547,50 @@ blocks and `metadata_csum` (the tail arithmetic is the one measured in
 **Gate** `build/gate-rootfull.log` exit 0 at two lanes: stage 1
 **1577 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64
 `pass=361 fail=0` (kunit 52/0).
+
+### 3.110 The 256 MiB cluster works; the group shape is the tool's choice (item 438)
+
+§3.108 stopped at the word: it widened the superblock guard to ext4's own
+ceiling (`log_cluster_size > 18` refused) but its named list still said a
+256 MiB cluster "was not exercised (e2fsprogs cannot populate a volume at that
+ratio here)". That was a measurement of too small an image, not of the
+format: on an 8 GiB volume `mke2fs -b 1024 -C 268435456` forms the volume
+cleanly (32 clusters, `e2fsck -fn` rc 0), and the driver writes and reads it.
+
+Two guards had encoded the tool's usual answer as if it were the format's.
+
+**The group shape.** The parser demanded exactly eight *units* per KiB
+(`blocks_per_group / blocks_per_cluster == 8 * block_size`). At the 256 MiB
+ceiling `mke2fs` asks for eight units per KiB but cannot place 8192 clusters
+in the group it sized, so it steps down in whole eights: measured
+`Clusters per group: 8184` with `Blocks per group: 2 145 386 496` (= 8184 x
+262 144). A group is a **whole number of units, at most eight per KiB** - the
+exact count is the tool's, not the format's. The check now accepts any count
+that is a whole number of units, at least 8 and at most `8 * block_size`,
+and still refuses a non-multiple or an over-large group; the message says so.
+
+**The bitmap checksum's length.** `refresh_group_csums` folded the whole
+1 KiB bitmap block into the group's `bg_block_bitmap_csum`, but the map is
+one bit per unit rounded up: `ceil(units / 8)` bytes, which is 1023 at 8184
+units. e2fsprogs folds only the live bytes, so the driver's stamp on a
+stepped-down group drew `块位图的差异：组 0 块位图与校验和不符。已忽略`. The
+fold now uses the live length (and still the whole block on the standard
+eight-per-KiB group, so no other volume's stamp moves).
+
+**Pins and numbers.** `a_bigalloc_image_at_any_cluster_ratio_writes_and_reads`
+(`MPOS_EXT4_BIGALLOC_RATIO_IMG`) now also runs on a 256 MiB-cluster image; on
+the 8 GiB probe image: a 30 000-byte write is one cluster, `i_blocks`
+524 288 sectors (`1 x 262 144 x 2`), `statfs().bfree` falls **262 144** blocks
+(one cluster; 7 077 888 -> 6 815 744 on the written copy), and `e2fsck -fn` is
+rc 0. Probe section builds the 8 GiB image beside the other ratios (its
+`SZ` case is the only difference). Counterfactual: the old group guard refused
+the mount (`ext4 clusters-per-group is not the standard eight per KiB`), and
+the old bitmap fold left the volume with the `块位图...校验和不符` complaint.
+
+Named: the group step-down is measured only at the 256 MiB ceiling (the other
+ratios' images have a full 8192-unit group); the inode table / flex layouts at
+this ratio are not exercised (the image has one group, no flex); and a
+cluster this large makes every write charge 256 MiB of volume even for one
+byte, which is the format's cost, not the driver's.
+
+**Gate** `build/gate-c256.log` exit 0 at two lanes: stage 1 **1578 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
