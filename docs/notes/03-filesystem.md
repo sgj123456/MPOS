@@ -7679,3 +7679,35 @@ valid. Named: nothing further - a valid volume cannot reach this path, and the
 code cannot be made to fail on it without lying about the descriptor.
 
 **Gate** `build/gate-fl.log` exit 0 at two lanes: stage 1 **1580 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
+
+### 3.113 A wrapped transaction on a bigalloc volume is replayed (item 441)
+
+§3.107's named list left "journal wraparound on a large-cluster volume" open.
+Closed as a **coverage pin**: the ring is per log *block*, and the cluster unit
+enters only the allocation of the home blocks, so no driver change was needed -
+but the combination had never been measured.
+
+**Measured** on a 32 MiB, 1 KiB-block, 16 KiB-cluster image
+(`mke2fs -b 1024 -C 16384 -O bigalloc,^metadata_csum`): the journal is inode
+8's 4096 blocks at fs blocks **624..4719**; a transaction crafted with its
+descriptor on the **last** log block (4095), its data on log block 1 and its
+commit on block 2, `s_start = 4095`, `RECOVER` set, is replayed by `e2fsck -fy`
+(`正在恢复日志`) and `f` reads back the new body; the resulting image is
+`e2fsck -fn` clean.
+
+**The pins.** `a_wrapped_transaction_on_a_bigalloc_volume_is_replayed`
+(`MPOS_EXT4_WRAP_BA_IMG`) mounts that image - the log replays before the mount
+is handed out, the file reads `NEW-WRAP-CONTENT`, `s_start` checkpoints to 0 -
+then creates and writes a 20 000-byte file through the driver, flushes, and
+remounts; `i_blocks` charges **64** sectors (two 16 KiB clusters), the log
+superblock's sequence advances, and `e2fsck -fn` on the written copy is rc 0.
+**Counterfactual** (the ring walk made linear): the same pin fails with the
+file still reading `OLD-CONTENT-WRAP` - the descriptor on the last log block is
+never followed. Probe section U crafts and replays the image.
+
+Named: a large-cluster volume whose journal itself was made with
+`metadata_csum` (the checksummed-journal feature is still refused), and a wrap
+on a volume where the log's free range is smaller than one cluster's worth of
+home blocks (journal capacity is counted in blocks; the chunker would split).
+
+**Gate** `build/gate-jba.log` exit 0 at two lanes: stage 1 **1581 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).

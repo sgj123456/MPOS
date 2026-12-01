@@ -8487,6 +8487,48 @@ mod tests {
         );
     }
 
+    /// §3.113: the journal's ring on a `bigalloc` volume - a transaction whose
+    /// descriptor sits on the last log block, continues at log block 1; and a
+    /// write through the driver then opens a new transaction whose home blocks
+    /// are clusters. Measured with e2fsprogs (probe section U).
+    #[test]
+    fn a_wrapped_transaction_on_a_bigalloc_volume_is_replayed() {
+        let Some(path) = std::env::var_os("MPOS_EXT4_WRAP_BA_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the bigalloc-wrapped image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        assert_eq!(
+            read_all(&*fs.root().lookup("f").expect("f"), 17),
+            b"NEW-WRAP-CONTENT\n".to_vec(),
+            "the wrapped transaction landed before the mount was handed out"
+        );
+        let (journal, _) = fs.core.read_journal().expect("the journal");
+        assert_eq!(
+            u32::from_be_bytes([journal[28], journal[29], journal[30], journal[31]]),
+            0,
+            "start is checkpointed"
+        );
+        let w = fs
+            .root()
+            .create("w2", NodeKind::File, None)
+            .expect("create on a bigalloc volume");
+        w.write_at(0, &vec![0x5a; 20_000]).expect("write");
+        fs.flush_all();
+        drop(fs);
+        let again = mounted(dev);
+        assert_eq!(
+            read_all(&*again.root().lookup("w2").expect("w2"), 20_000).len(),
+            20_000
+        );
+    }
+
     /// §3.93: the cluster unit is derived from both size words, so a 2 KiB
     /// -block volume's 16 KiB cluster (ratio 8) and a 4 KiB-block volume's
     /// 1 MiB cluster (ratio 256) take the same write path as the 1 KiB/16 KiB
