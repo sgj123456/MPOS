@@ -190,7 +190,7 @@ impl Counted {
             writes: self.writes.load(Relaxed),
             sectors_written: self.sectors_written.load(Relaxed),
             ms_writing: self.ms_writing.load(Relaxed),
-            in_flight: self.in_flight.load(Relaxed),
+            in_flight: u64::from(self.inner.busy()),
             ms_doing_io: self.ms_doing_io.load(Relaxed),
             flushes: self.flushes.load(Relaxed),
             ms_flushing: self.ms_flushing.load(Relaxed),
@@ -304,6 +304,22 @@ pub trait BlockDev: Send + Sync {
     fn flush(&self) -> bool {
         true
     }
+
+    /// Whether the device is **moving a request right now**, held by a tenant
+    /// that is still alive.
+    ///
+    /// This is what `/proc/diskstats`'s in-flight field asks, and it is not a
+    /// task-side count: a task killed between handing a request to its transport
+    /// and collecting it never returns to decrement anything, and the sweep's
+    /// `t-diskstats` read one such abandoned transfer as "something is in
+    /// flight" for the rest of the boot (aarch64, 2026-12-01). A driver that
+    /// parks on a mailbox answers with the mailbox's claim, which the claim
+    /// reclaim turns false once its holder dies; a synchronous driver says
+    /// nothing, and `false` is the truth about it at any moment a reader can
+    /// look.
+    fn busy(&self) -> bool {
+        false
+    }
 }
 
 /// Whether `va..va + len` is a **direct-map run**: one range of the machine's
@@ -376,7 +392,6 @@ pub struct Counted {
     sectors_written: core::sync::atomic::AtomicU64,
     ms_reading: core::sync::atomic::AtomicU64,
     ms_writing: core::sync::atomic::AtomicU64,
-    in_flight: core::sync::atomic::AtomicU64,
     ms_doing_io: core::sync::atomic::AtomicU64,
     flushes: core::sync::atomic::AtomicU64,
     ms_flushing: core::sync::atomic::AtomicU64,
@@ -398,7 +413,6 @@ impl Counted {
             sectors_written: AtomicU64::new(0),
             ms_reading: AtomicU64::new(0),
             ms_writing: AtomicU64::new(0),
-            in_flight: AtomicU64::new(0),
             ms_doing_io: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             ms_flushing: AtomicU64::new(0),
@@ -425,18 +439,20 @@ impl BlockDev for Counted {
         self.inner.capacity_sectors()
     }
 
+    fn busy(&self) -> bool {
+        self.inner.busy()
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) {
         use core::sync::atomic::Ordering::Relaxed;
         self.reads.fetch_add(1, Relaxed);
         self.sectors_read.fetch_add(sectors_of(buf.len()), Relaxed);
         let start = (self.now_ms)();
-        self.in_flight.fetch_add(1, Relaxed);
         self.inner.read_at(offset, buf);
         self.ms_reading
             .fetch_add((self.now_ms)().saturating_sub(start), Relaxed);
         self.ms_doing_io
             .fetch_add((self.now_ms)().saturating_sub(start), Relaxed);
-        self.in_flight.fetch_sub(1, Relaxed);
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) {
@@ -445,13 +461,11 @@ impl BlockDev for Counted {
         self.sectors_written
             .fetch_add(sectors_of(buf.len()), Relaxed);
         let start = (self.now_ms)();
-        self.in_flight.fetch_add(1, Relaxed);
         self.inner.write_at(offset, buf);
         self.ms_writing
             .fetch_add((self.now_ms)().saturating_sub(start), Relaxed);
         self.ms_doing_io
             .fetch_add((self.now_ms)().saturating_sub(start), Relaxed);
-        self.in_flight.fetch_sub(1, Relaxed);
     }
 
     fn flush(&self) -> bool {
@@ -534,6 +548,42 @@ mod tests {
             "the disk's line did not see its partition's read"
         );
         assert_eq!(disk.counters().sectors_read, 2);
+    }
+
+    /// In flight is the device's own answer, not a counter the caller keeps.
+    ///
+    /// The counterfactual is the aarch64 sweep of 2026-12-01: a task killed
+    /// between submitting a transfer and collecting it left a task-side count at
+    /// one for the rest of the boot, so `/proc/diskstats` told `t-diskstats`
+    /// "something is in flight at rest". The device that is still moving a
+    /// request says so; the one that has finished says so.
+    #[test]
+    fn a_device_still_moving_a_request_reports_one_in_flight() {
+        struct Moving(core::sync::atomic::AtomicBool);
+        impl BlockDev for Moving {
+            fn capacity_sectors(&self) -> u64 {
+                8
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) {
+                self.0.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+            fn write_at(&self, _offset: u64, _buf: &[u8]) {}
+            fn busy(&self) -> bool {
+                self.0.load(core::sync::atomic::Ordering::Relaxed)
+            }
+        }
+        let dev = Arc::new(Moving(core::sync::atomic::AtomicBool::new(false)));
+        let counted = Counted::new("movedb", dev.clone(), zero_ms);
+        assert_eq!(counted.counters().in_flight, 0, "a quiet device has none");
+        let mut buf = [0u8; 512];
+        counted.read_at(0, &mut buf);
+        assert_eq!(
+            counted.counters().in_flight,
+            1,
+            "the device says it is still moving the request"
+        );
+        dev.0.store(false, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(counted.counters().in_flight, 0, "and it lets go");
     }
 
     /// The numbering `/proc/diskstats` reads: calls, sectors, ms, in-flight and

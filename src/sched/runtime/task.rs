@@ -4275,6 +4275,46 @@ pub fn block_until_uninterruptible_armed(site: u8, cond: impl Fn() -> bool, arm:
     }
 }
 
+/// [`block_until_uninterruptible_armed`] whose park also ends at `deadline`:
+/// the condition, the clock, and never a signal - with the wake-up
+/// registration still run before **every** sleep.
+///
+/// The pair exists for a claim wait on a device that cannot afford an
+/// unbounded park: the registration covers a waiter that is woken and sent
+/// back to sleep, and the deadline covers a wake that was delivered but never
+/// observed (a task left in the sleep heap while the clock moved on - the
+/// aarch64 sweep's idle machine with a task asleep on the block claim,
+/// `docs/notes/` §7 R.9). A `u64::MAX` park has neither end.
+pub fn block_until_uninterruptible_armed_until(
+    site: u8,
+    cond: impl Fn() -> bool,
+    arm: impl Fn(),
+    deadline: u64,
+) {
+    note_park_current(site);
+    loop {
+        if cond() || hal::since_boot_nanos() >= deadline {
+            return;
+        }
+        arm();
+        if cond() || hal::since_boot_nanos() >= deadline {
+            return;
+        }
+        schedule(|t| {
+            let now = hal::since_boot_nanos();
+            if cond() || now >= deadline {
+                t.requeue_current();
+            } else {
+                let id = t.current;
+                let priority = t.task(id).priority;
+                t.sched.advance(now);
+                let remaining = deadline.saturating_sub(now).max(1);
+                t.sched.sleep_uninterruptible(id, priority, remaining);
+            }
+        });
+    }
+}
+
 pub fn pause() -> ! {
     block_until(|| false);
     unreachable!("a task blocked on `false` is only ever woken to die")

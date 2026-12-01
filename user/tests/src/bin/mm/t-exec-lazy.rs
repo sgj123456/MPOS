@@ -128,16 +128,6 @@ fn minflt() -> u64 {
 
 fn main() {
     println!("t-exec-lazy");
-    // The claim is the first machine's: the second declares no `mpos_lazy_exec`
-    // (its lazy exec wedges a lane in the block path, item 433's named gap), so
-    // its exec keeps the eager fill and there is nothing here to measure. The
-    // sweep leaves this program out through aarch64's `gaps` too; this branch
-    // is for a run that names it by hand.
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        println!("t-exec-lazy: skipped (this machine's exec image is not demand-paged)");
-        return;
-    }
     let mut r = Report::new();
 
     let exe = exe_path();

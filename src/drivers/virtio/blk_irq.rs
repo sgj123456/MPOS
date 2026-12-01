@@ -103,6 +103,16 @@ static WAITER: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// nineteen udev workers behind a single ext4 fill claim.
 static HOLDER: AtomicUsize = AtomicUsize::new(0);
 
+/// The generation [`HOLDER`]'s slot had when it claimed the device -
+/// `u64::MAX` when none is recorded (the boot context, which claims nothing
+/// here). A slot is a number the table hands to the next tenant the moment a
+/// task is reaped, so slot-only liveness read a *dead* holder as alive when
+/// its slot had already been reused, and the claim outlived the boot
+/// (`AGENTS.md` §5: "a record keyed on an id that can be recycled must find
+/// its ownership in the record"). The pair is the same one `ext4::cache`'s
+/// `ClaimOwner` keeps, and the same the MMIO sibling now keeps.
+static HOLDER_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// Tasks waiting for the device to go free, in arrival order. Touched only
 /// by task context under the critical section — the handler never reads it.
 /// The list's bound is the task table's own: a task registers once per wait,
@@ -141,7 +151,17 @@ pub fn irq_count() -> u64 {
 /// used ring wedged (the measurement is [`HOLDER`]'s).
 fn holder_exited() -> bool {
     let holder = HOLDER.load(Ordering::Acquire);
-    holder != 0 && !crate::sched::task_alive(TaskId(holder))
+    if holder == 0 {
+        return false;
+    }
+    let generation = HOLDER_GEN.load(Ordering::Acquire);
+    if generation == u64::MAX {
+        return !crate::sched::task_alive(TaskId(holder));
+    }
+    match crate::sched::slot_tenant(TaskId(holder)) {
+        Some((now, alive)) => !(alive && now == generation),
+        None => true,
+    }
 }
 
 /// Whether a transfer is in flight **with a living holder**.
@@ -165,6 +185,7 @@ pub fn begin_request(me: TaskId) -> bool {
             BUSY.store(false, Ordering::Release);
             WAITER.store(usize::MAX, Ordering::Release);
             HOLDER.store(0, Ordering::Release);
+            HOLDER_GEN.store(u64::MAX, Ordering::Release);
             COMPLETED.store(false, Ordering::Release);
         }
         if BUSY.swap(true, Ordering::AcqRel) {
@@ -177,6 +198,10 @@ pub fn begin_request(me: TaskId) -> bool {
         // task that really holds the device, not a guess about an interrupt's
         // age (`HOLDER`'s note has the measurement).
         HOLDER.store(me.0, Ordering::Release);
+        HOLDER_GEN.store(
+            crate::sched::current_generation().unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
         crate::sched::note_blk_mailbox(true, Some(me.0));
         true
     })
@@ -210,6 +235,7 @@ pub fn finish_request() {
         // the difference is what keeps a slow holder from being taken for a dead
         // one (see `HOLDER`).
         HOLDER.store(0, Ordering::Release);
+        HOLDER_GEN.store(u64::MAX, Ordering::Release);
         core::mem::take(&mut *QUEUE.borrow(cs).borrow_mut())
     });
     for id in queued {
