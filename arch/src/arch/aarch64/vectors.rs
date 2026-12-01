@@ -121,6 +121,18 @@ const EC_SOFTWARE_STEP: u64 = 0x32;
 /// `SIGSEGV` - measured by `t-ptrace-poketext`'s first aarch64 arm, where the
 /// child died on the byte its tracer had just written.
 const EC_BREAKPOINT: u64 = 0x3c;
+/// `ESR_EL1.EC` for an instruction the core does not know (`UDF`, and any
+/// encoding it refuses as undefined). Linux's arm64 port answers it
+/// `SIGILL`/`ILL_ILLOPC` with `si_addr` the instruction itself; this port had
+/// no arm, so the class fell into the generic EL0 fault door below and got
+/// `SIGSEGV`/`SI_KERNEL` - the same mistake the `BRK` arm was written to fix,
+/// one class over.
+const EC_UNKNOWN_INSN: u64 = 0x00;
+/// `ESR_EL1.EC` for an illegal execution state (a `PSTATE`/`SPSR` combination
+/// the core refuses). Linux folds it into the same `SIGILL` row as an unknown
+/// instruction; it is listed separately because the ESR class number is
+/// different and a reader looking for `0x0e` should find it named.
+const EC_ILLEGAL_STATE: u64 = 0x0e;
 const EC_DATA_ABORT_EL0: u64 = 0x24;
 const EC_INSTR_ABORT_EL0: u64 = 0x20;
 /// `ESR_EL1.EC` for a Data Abort taken *without* a change of exception level -
@@ -1355,6 +1367,22 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             }
             let sig = crate::hal::kernel::send_fault_signal(
                 crate::hal::kernel::FaultKind::Breakpoint,
+                0,
+                frame.pc as usize,
+            );
+            deliver_or_die(frame, sig);
+            return 0;
+        }
+        // An undefined instruction or an illegal execution state: Linux's
+        // arm64 `do_undefinstr` row - `SIGILL` with `ILL_ILLOPC`, `si_addr`
+        // the instruction itself. The frame is not moved: the faulting
+        // address *is* the instruction, and a handler that means to continue
+        // must step over it, exactly as x86_64's `#UD` child does with its
+        // two bytes (`t-trap-at-trap`'s arm pins the same contract).
+        if (class == EC_UNKNOWN_INSN || class == EC_ILLEGAL_STATE) && crate::hal::kernel::started()
+        {
+            let sig = crate::hal::kernel::send_fault_signal(
+                crate::hal::kernel::FaultKind::InvalidOpcode,
                 0,
                 frame.pc as usize,
             );
