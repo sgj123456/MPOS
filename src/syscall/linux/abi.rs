@@ -4597,6 +4597,18 @@ pub(crate) mod debugregs {
     pub const OFFSET: usize = 848;
     pub const COUNT: usize = 8;
     pub const BYTES: usize = OFFSET + COUNT * 8;
+
+    /// `NT_ARM_HW_BREAK` / `NT_ARM_HW_WATCH`: the note types this machine's
+    /// `PTRACE_GETREGSET`/`SETREGSET` takes for its `u_hwdebug_state` slots.
+    /// The numbers are Linux arm64's (`include/uapi/linux/elf.h`).
+    pub const NT_ARM_HW_BREAK: usize = 0x402;
+    pub const NT_ARM_HW_WATCH: usize = 0x403;
+    /// `struct user_hwdebug_state`: a `dbg_info` word, a pad word, then sixteen
+    /// 16-byte slots `{ u64 addr; u32 ctrl; u32 pad; }`.
+    pub const HWDEBUG_BYTES: usize = 8 + 16 * 16;
+    /// The slots this kernel implements (`DBGBVR0..3`/`DBGWVR0..3`; QEMU's
+    /// virt machine reports four of each).
+    pub const HWDEBUG_SLOTS: u32 = 4;
     pub const DR4: usize = 880;
     pub const DR5: usize = 888;
     /// This machine has no debug-register area.

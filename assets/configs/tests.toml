@@ -226,4 +226,4 @@ diagnostic = ["t-sh", "t-aa-ptyprobe", "t-ptrace-stops"]
 #
 
 [aarch64]
-gaps = ["t-hwbreakpoint", "t-arch-prctl", "t-exec-rdx"]
+gaps = ["t-arch-prctl", "t-exec-rdx"]

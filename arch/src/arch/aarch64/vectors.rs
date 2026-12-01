@@ -133,6 +133,12 @@ const EC_UNKNOWN_INSN: u64 = 0x00;
 /// instruction; it is listed separately because the ESR class number is
 /// different and a reader looking for `0x0e` should find it named.
 const EC_ILLEGAL_STATE: u64 = 0x0e;
+/// `ESR_EL1.EC` for an execution breakpoint (`DBGBCR` slot fired) taken from a
+/// lower exception level - 0x30, with 0x31 its same-EL twin.
+const EC_HW_BREAK_LOWER: u64 = 0x30;
+/// A watchpoint (`DBGWCR` slot fired, `FAR_EL1` names the accessed address)
+/// taken from a lower exception level; 0x35 is the same-EL twin.
+const EC_WATCH_LOWER: u64 = 0x34;
 const EC_DATA_ABORT_EL0: u64 = 0x24;
 const EC_INSTR_ABORT_EL0: u64 = 0x20;
 /// `ESR_EL1.EC` for a Data Abort taken *without* a change of exception level -
@@ -1300,6 +1306,12 @@ fn el0_sys(esr: u64, frame: &mut UserFrame) -> Sys64Answer {
 /// value is the exit status [`context::leave_for_kernel`] has already arranged
 /// to deliver.
 extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
+    // The task's debug slots go into the CPU before any return to EL0 from here
+    // too: a tracer's `SETREGSET` may have changed them while the task was
+    // stopped, and this is the door every EL0 exception and system call returns
+    // through. `sync_debug_regs` caches by slot, so the answer is one load when
+    // nothing changed.
+    crate::hal::kernel::sync_debug_regs();
     // SAFETY: the stub above passes the address of the frame it just saved, and
     // `context.rs`'s offset asserts are what make that frame a `UserFrame`.
     // Nothing else writes it while this runs, and the core is single.
@@ -1368,6 +1380,37 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             let sig = crate::hal::kernel::send_fault_signal(
                 crate::hal::kernel::FaultKind::Breakpoint,
                 0,
+                frame.pc as usize,
+            );
+            deliver_or_die(frame, sig);
+            return 0;
+        }
+        // A hardware breakpoint or watchpoint a tracer armed through
+        // `PTRACE_SETREGSET`'s `NT_ARM_HW_BREAK`/`NT_ARM_HW_WATCH` fired. The
+        // record is Linux arm64's `TRAP_HWBKPT` row: a watchpoint's `si_addr`
+        // is the address in `FAR_EL1` (the access that matched `DBGWVR`), an
+        // execution breakpoint's is the instruction itself. With a tracer the
+        // same service the x86_64 `#DB` door calls parks the tracee and wakes
+        // the tracer; without one the program is handed the signal.
+        if (class == EC_HW_BREAK_LOWER
+            || class == EC_HW_BREAK_LOWER + 1
+            || class == EC_WATCH_LOWER
+            || class == EC_WATCH_LOWER + 1)
+            && crate::hal::kernel::started()
+        {
+            if crate::hal::kernel::tracing_self()
+                && crate::hal::kernel::debug_trap(frame as *mut UserFrame as *mut ())
+            {
+                return 0;
+            }
+            let addr = if class == EC_WATCH_LOWER || class == EC_WATCH_LOWER + 1 {
+                system_register("far") as usize
+            } else {
+                frame.pc as usize
+            };
+            let sig = crate::hal::kernel::send_fault_signal(
+                crate::hal::kernel::FaultKind::HwBreakpoint,
+                addr,
                 frame.pc as usize,
             );
             deliver_or_die(frame, sig);

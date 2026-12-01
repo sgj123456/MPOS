@@ -1149,8 +1149,67 @@ impl crate::hal::Gate for crate::hal::Current {
 /// `docs/ROADMAP.md` item 338; this implementation is the honest "there are no
 /// such registers here" that keeps the kernel's code one shape.
 impl crate::hal::DebugAccess for crate::hal::Current {
-    unsafe fn load_debug_regs(_regs: &crate::hal::DebugRegs) {}
+    /// Write the four breakpoint and four watchpoint slots into
+    /// `DBGBVR`/`DBGBCR`/`DBGWVR`/`DBGWCR`. The shape the tracer hands over is
+    /// Linux arm64's `user_hwdebug_state`, whose `ctrl` word is exactly
+    /// `DBGBCR`/`DBGWCR` - so there is no translation between the ABI and the
+    /// register, which is why this machine's debug ABI is a *different struct*
+    /// rather than x86_64's `DR7` encoding. A slot whose `ENABLE` bit is clear
+    /// is written too, because a stale enabled slot from the previous task is
+    /// precisely the bug a partial load leaves.
+    unsafe fn load_debug_regs(regs: &crate::hal::DebugRegs) {
+        // SAFETY: ring 0 owns the debug registers; the caller's contract says
+        // the CPU's debug state is this task's to overwrite.
+        unsafe {
+            for i in 0..4 {
+                let a = regs.address[i];
+                let c = u64::from(regs.break_control[i]);
+                match i {
+                    0 => {
+                        core::arch::asm!("msr dbgbvr0_el1, {a}", "msr dbgbcr0_el1, {c}", a = in(reg) a, c = in(reg) c)
+                    }
+                    1 => {
+                        core::arch::asm!("msr dbgbvr1_el1, {a}", "msr dbgbcr1_el1, {c}", a = in(reg) a, c = in(reg) c)
+                    }
+                    2 => {
+                        core::arch::asm!("msr dbgbvr2_el1, {a}", "msr dbgbcr2_el1, {c}", a = in(reg) a, c = in(reg) c)
+                    }
+                    _ => {
+                        core::arch::asm!("msr dbgbvr3_el1, {a}", "msr dbgbcr3_el1, {c}", a = in(reg) a, c = in(reg) c)
+                    }
+                }
+                let wa = regs.watch_address[i];
+                let wc = u64::from(regs.watch_control[i]);
+                match i {
+                    0 => {
+                        core::arch::asm!("msr dbgwvr0_el1, {a}", "msr dbgwcr0_el1, {c}", a = in(reg) wa, c = in(reg) wc)
+                    }
+                    1 => {
+                        core::arch::asm!("msr dbgwvr1_el1, {a}", "msr dbgwcr1_el1, {c}", a = in(reg) wa, c = in(reg) wc)
+                    }
+                    2 => {
+                        core::arch::asm!("msr dbgwvr2_el1, {a}", "msr dbgwcr2_el1, {c}", a = in(reg) wa, c = in(reg) wc)
+                    }
+                    _ => {
+                        core::arch::asm!("msr dbgwvr3_el1, {a}", "msr dbgwcr3_el1, {c}", a = in(reg) wa, c = in(reg) wc)
+                    }
+                }
+            }
+            // Without `MDSCR_EL1.MDE` (bit **15**) the debug unit ignores every
+            // slot: the enable is the monitor-debug bit, not bit 0 - bit 0 is
+            // `SS` (single step), which the trace path arms separately and which
+            // on its own does nothing (`docs/notes/` §13.x: a step needs both
+            // `SPSR_EL1.SS` and `MDSCR_EL1.SS`). Writing bit 0 here armed a
+            // single step for every task with debug registers and left the
+            // watchpoints dead.
+            let mdscr: u64;
+            core::arch::asm!("mrs {v}, mdscr_el1", v = out(reg) mdscr);
+            core::arch::asm!("msr mdscr_el1, {v}", v = in(reg) mdscr | (1 << 15));
+        }
+    }
 
+    /// AArch64 keeps the reason in `ESR_EL1` on the exception itself (the EL0
+    /// sync door reads it), so there is no sticky status word to hand back.
     unsafe fn take_debug_status() -> u64 {
         0
     }

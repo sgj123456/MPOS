@@ -492,6 +492,7 @@ pub fn signal_for_kind(kind: FaultKind) -> u8 {
         FaultKind::Divide => SIGFPE,
         FaultKind::Breakpoint => SIGTRAP,
         FaultKind::InvalidOpcode => SIGILL,
+        FaultKind::HwBreakpoint => SIGTRAP,
         FaultKind::Alignment => SIGBUS,
         // The object's own answer, and Linux's measured one: a page past the
         // end of what was mapped is a bus error, not a segmentation fault
@@ -632,6 +633,10 @@ pub const FPE_INTDIV: i32 = 1;
 /// arm64 Linux image in this environment to re-measure it on, so the row is
 /// taken from that source path and pinned by this kernel's own pins.
 pub const TRAP_BRKPT: i32 = 1;
+/// `TRAP_HWBKPT` - a hardware watchpoint or breakpoint a tracer armed fired.
+/// Measured on Linux 7.3.4 for x86_64's `#DB` (`docs/notes/` §8.0.18); arm64's
+/// watchpoint and breakpoint classes are Linux's same row.
+pub const TRAP_HWBKPT: i32 = 4;
 /// `ILL_ILLOPC` - Linux arm64's `si_code` for an undefined instruction at EL0
 /// (`do_undefinstr`), again with `si_addr` the instruction's own address.
 /// x86's `#UD` row is [`ILL_ILLOPN`] (2) instead: the two machines' words are
@@ -1036,6 +1041,7 @@ pub fn fault_record(kind: FaultKind, addr: usize, rip: usize, mapped: bool) -> (
                 (ILL_ILLOPC, rip)
             }
         }
+        FaultKind::HwBreakpoint => (TRAP_HWBKPT, addr),
         FaultKind::Page => {
             let code = if mapped { SEGV_ACCERR } else { SEGV_MAPERR };
             (code, addr)
@@ -1481,6 +1487,23 @@ mod tests {
         assert_eq!(repeats.note(8, 0x4000_9999), Repeat::Report);
         assert_eq!(repeats.note(8, 0x4000_9999), Repeat::Suppress);
         assert_eq!(repeats.note(9, 0x1), Repeat::ReportAfter(1));
+    }
+
+    /// A hardware watchpoint's record is the machine's: Linux arm64's
+    /// `debug_exception` calls `force_sig_fault(SIGTRAP, TRAP_HWBKPT, far)`, so
+    /// the code is `TRAP_HWBKPT` (4) and `si_addr` is the watched address, not
+    /// the PC. Pinned here because the guest test cannot raise the exception
+    /// under QEMU TCG (`t-hwbreakpoint`'s aarch64 half records that gap and
+    /// pins the ABI round-trip instead).
+    #[test]
+    fn a_hardware_watchpoint_names_the_watched_address() {
+        let (code, info) = fault_record(FaultKind::HwBreakpoint, 0x4000_2000, 0x4000_1000, true);
+        assert_eq!(code, SIGTRAP);
+        assert_eq!(info.signo as u8, SIGTRAP);
+        assert_eq!(info.code, TRAP_HWBKPT);
+        assert_eq!(info.addr, 0x4000_2000);
+        assert_eq!(TRAP_HWBKPT, 4);
+        assert_eq!(signal_for_kind(FaultKind::HwBreakpoint), SIGTRAP);
     }
 
     #[test]

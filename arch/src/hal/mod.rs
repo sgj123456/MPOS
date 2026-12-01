@@ -1860,6 +1860,17 @@ pub struct DebugRegs {
     pub status: u64,
     /// `DR7`: which of the four are armed, watching what, over how many bytes.
     pub control: u64,
+    /// aarch64: the four watchpoint slots' `DBGWVR` addresses. Unused (all
+    /// zero) on x86_64, whose watchpoints share `address`/`control`.
+    #[cfg(target_arch = "aarch64")]
+    pub watch_address: [u64; 4],
+    /// aarch64: the four watchpoint slots' `DBGWCR` control words.
+    #[cfg(target_arch = "aarch64")]
+    pub watch_control: [u32; 4],
+    /// aarch64: the four breakpoint slots' `DBGBCR` control words. Their
+    /// addresses live in `address` (the same four slots).
+    #[cfg(target_arch = "aarch64")]
+    pub break_control: [u32; 4],
 }
 
 impl DebugRegs {
@@ -1867,7 +1878,16 @@ impl DebugRegs {
     /// so a word with none of them set describes no breakpoint and does not have
     /// to be loaded into the CPU at all.
     pub fn armed(&self) -> bool {
-        self.control & 0b0101_0101 != 0
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.control & 0b0101_0101 != 0
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // `ENABLE` is bit 0 in both `DBGBCR` and `DBGWCR`.
+            self.break_control.iter().any(|c| c & 1 != 0)
+                || self.watch_control.iter().any(|c| c & 1 != 0)
+        }
     }
 }
 

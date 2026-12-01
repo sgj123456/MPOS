@@ -3392,3 +3392,51 @@ read of `/proc/meminfo`.
 `memory.max`, which this machine honestly does not have, so a successful
 meminfo parse has not been observed end to end. What is measured is the file's
 shape, against the source of the parser that reads it.
+
+### 8.0.23 The second machine's debug registers: the same watchpoint, an arm-shaped ABI (2026-12-01, item 435)
+
+§8.0.18 closed the debug-register ABI on the first machine and left the second
+one a named gap: its port had a **no-op** `DebugAccess` (enough to compile), no
+`PTRACE_GETREGSET`/`SETREGSET` arm for debug state, and `t-hwbreakpoint` in its
+`gaps` group. Linux arm64's shape is not x86_64's: the state is a
+`struct user_hwdebug_state { __u32 dbg_info; __u32 pad; struct { __u64 addr;
+__u32 ctrl; __u32 pad; } dbg_regs[16]; }`, handed over as an `NT_PRSTATUS`-style
+regset named `NT_ARM_HW_WATCH` (0x403) / `NT_ARM_HW_BREAK` (0x402) through
+`PTRACE_GETREGSET`/`SETREGSET` rather than the `user` area's `u_debugreg`.
+
+**What landed.** `crate::hal::DebugRegs` carries the two machines' shapes in one
+record: x86_64's `address`/`status`/`control`, and (cfg'd) `watch_address`/
+`watch_control`/`break_control` for the four arm watch/break slots. `armed()`
+asks each machine's own enable bit. The aarch64 `load_debug_regs` writes
+`DBGBVR0..3`/`DBGBCR0..3` and `DBGWVR0..3`/`DBGWCR0..3`, then sets
+**`MDSCR_EL1.MDE`**. That bit is the one worth recording: it is bit **15**, and
+bit 0 is `SS` (single step) - arming bit 0 instead put every task with debug
+registers into software-step mode and left the watchpoints dead (the first cut
+of this change did exactly that, measured). A `FaultKind::HwBreakpoint` row was
+added (`TRAP_HWBKPT = 4`, `si_addr` = the watched address, matching Linux arm64's
+`debug_exception` → `force_sig_fault(SIGTRAP, TRAP_HWBKPT, far)`), and
+`el0_sync` gained `EC_HW_BREAK_LOWER` (0x30) and `EC_WATCH_LOWER` (0x34) arms
+(plus their same-EL twins) that park a traced task or signal an untraced one.
+`sync_debug_regs()` is now called on the way back to code from both doors the
+second machine has - `Contexts::resume` and the top of `el0_sync` - so the slots
+are loaded exactly where x86_64's trap/syscall returns load them.
+
+**The pin, and the machine.** `t-hwbreakpoint` now builds an aarch64 half:
+`GETREGSET` reports `dbg_info >> 8` slots, `SETREGSET` writes slot 0 as
+`DBGWCR0 = ENABLE | EL0 | store | BAS(4)`, `GETREGSET` reads it back slot for
+slot, then the child's store is awaited. **QEMU's TCG does not raise an aarch64
+debug-register watchpoint** - measured 2026-12-01: with the slot loaded (the
+kernel's own print named the tracee) the store ran to completion. So the guest
+half prints a note and the machine-independent pin is the ABI round-trip
+(`GET` after `SET`), which answers `EINVAL` before this change; the kernel's
+`si_code`/signal row is pinned by the host test
+`a_hardware_watchpoint_names_the_watched_address`. This is the same honest shape
+`t-trap-signal` uses for `#AC` under TCG: the claim the machine cannot exercise
+is recorded, not pretended.
+
+**Cost and the gap that remains.** One atomic compare per return to user mode
+(the same cache §8.0.18 uses); the slot writes happen only when the owning task
+changes. `t-hwbreakpoint` leaves the second machine's `gaps` group. The rows the
+emulator cannot exercise are named here; a KVM or real-hardware run would be
+what turns the round-trip pin into the stop pin. The two architectural
+differences stay: `t-arch-prctl` and `t-exec-rdx`.

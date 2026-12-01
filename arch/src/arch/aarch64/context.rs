@@ -1119,6 +1119,13 @@ impl crate::hal::UserFrameOps for UserFrame {
         // A stopped tracee that has run leaves by the trap path, where
         // `arch/src/arch/aarch64/vectors.rs` does the writing.
         set_software_step(self.pstate & (1 << 21) != 0);
+        // The debug slots a tracer armed are this task's too: the scheduler
+        // resumes through here for a fresh/continued task, and `sync_debug_regs`
+        // is the one place that decides whether they need writing (it caches by
+        // slot, and `forget_debug_regs` clears the cache when a slot changes
+        // tenant). Without this the aarch64 debug registers would stay empty
+        // while the x86_64 twin's are loaded on every trap return.
+        crate::hal::kernel::sync_debug_regs();
         // SAFETY: the caller (the scheduler) built this frame from a task's own
         // record; `enter_frame`'s contract is that `pc`/`sp` are mapped in the
         // active space and `SPSel` selects the kernel stack - both stage 6a's boot

@@ -159,6 +159,17 @@ fn main() {
     println!("t-hwbreakpoint");
     let mut r = Report::new();
 
+    // aarch64 has no `struct user` debug area: its slots are a
+    // `user_hwdebug_state` handed over by `PTRACE_GETREGSET`/`SETREGSET` under
+    // `NT_ARM_HW_WATCH`/`NT_ARM_HW_BREAK`, and the `ctrl` word is the raw
+    // `DBGBCR`/`DBGWCR`. The rows are Linux arm64's own; the shape is pinned
+    // here rather than by `POKEUSER`, which that machine does not have.
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64_main(r);
+        return;
+    }
+
     #[allow(function_casts_as_integer)]
     let watched = &WATCHED as *const AtomicUsize as usize;
 
@@ -285,5 +296,153 @@ fn main() {
         exit == 1,
     );
 
+    r.finish();
+}
+
+/// `PTRACE_GETREGSET`/`SETREGSET` and the arm64 note type for the watch slots.
+#[cfg(target_arch = "aarch64")]
+const PTRACE_GETREGSET: u32 = 0x4204;
+#[cfg(target_arch = "aarch64")]
+const PTRACE_SETREGSET: u32 = 0x4205;
+#[cfg(target_arch = "aarch64")]
+const NT_ARM_HW_WATCH: usize = 0x403;
+/// `DBGWCR` for local slot 0, watching **stores** of four bytes at an aligned
+/// address: `ENABLE` bit 0, `PAC = EL0` bit 1, `LSC = 10` (store) bit 4,
+/// `BAS = 0b1111` at bits 5-8.
+#[cfg(target_arch = "aarch64")]
+const WCR_STORE_4: u32 = 1 | (1 << 1) | (1 << 4) | (0xf << 5);
+
+#[cfg(target_arch = "aarch64")]
+fn regset(pid: libc::pid_t, request: u32, note: usize, buf: &mut [u8]) -> isize {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    ptrace(request, pid, note, &mut iov as *mut libc::iovec as usize)
+}
+
+/// The arm half: arm one watchpoint through the regset, let the child store,
+/// and check the stop names the address before disarming and letting it finish.
+#[cfg(target_arch = "aarch64")]
+fn aarch64_main(mut r: Report) {
+    #[allow(function_casts_as_integer)]
+    let watched = &WATCHED as *const AtomicUsize as usize;
+    // SAFETY: as in the x86 half - the child traces itself and stores once.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        unsafe {
+            libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
+            libc::raise(libc::SIGSTOP);
+            WATCHED.fetch_add(1, Ordering::SeqCst);
+            libc::_exit((WATCHED.load(Ordering::SeqCst) & 0x7f) as i32);
+        }
+    }
+    let Some(initial) = wait_stop(child) else {
+        r.check("the child reaches its first stop", false);
+        return;
+    };
+    let low = initial & 0xff;
+    let stopsig = (initial >> 8) & 0xff;
+    r.check(
+        &format!("the child reaches its first stop ({low:#x}, {stopsig})"),
+        low == 0x7f && stopsig == libc::SIGSTOP,
+    );
+
+    // One `user_hwdebug_state`: `dbg_info` (slots in the high byte), a pad
+    // word, then sixteen `{u64 addr; u32 ctrl; u32 pad}` slots.
+    let mut state = [0u8; 8 + 16 * 16];
+    let read = regset(child, PTRACE_GETREGSET, NT_ARM_HW_WATCH, &mut state);
+    r.check(
+        &format!("GETREGSET answers a user_hwdebug_state ({read})"),
+        read == 0,
+    );
+    let slots = u32::from_le_bytes([state[0], state[1], state[2], state[3]]) >> 8;
+    r.check(
+        &format!("the machine reports its watch slots ({slots})"),
+        slots >= 1,
+    );
+
+    let mut armed = state;
+    armed[8..16].copy_from_slice(&(watched as u64).to_le_bytes());
+    armed[16..20].copy_from_slice(&WCR_STORE_4.to_le_bytes());
+    let set = regset(child, PTRACE_SETREGSET, NT_ARM_HW_WATCH, &mut armed);
+    r.check(
+        &format!("SETREGSET arms the watchpoint ({set}, errno {})", errno()),
+        set == 0,
+    );
+
+    // The ABI's own claim: what `SETREGSET` wrote is what `GETREGSET` reads
+    // back, slot for slot. This is the machine-independent pin, and it is what
+    // fails without the new door (`EINVAL` before it existed).
+    let mut back = [0u8; 8 + 16 * 16];
+    let reread = regset(child, PTRACE_GETREGSET, NT_ARM_HW_WATCH, &mut back);
+    r.check(
+        &format!("GETREGSET reads the slots back ({reread})"),
+        reread == 0,
+    );
+    let addr_back = u64::from_le_bytes(back[8..16].try_into().unwrap());
+    let ctrl_back = u32::from_le_bytes(back[16..20].try_into().unwrap());
+    r.check(
+        &format!("the written slot round-trips (addr {addr_back:#x}, ctrl {ctrl_back:#x})"),
+        addr_back == watched as u64 && ctrl_back == WCR_STORE_4,
+    );
+
+    let stop = if ptrace(PTRACE_CONT, child, 0, 0) == 0 {
+        wait_stop(child)
+    } else {
+        None
+    };
+    let mut reached = false;
+    let mut named = None;
+    if let Some(status) = stop {
+        let stopped_by = (status >> 8) & 0xff;
+        reached = stopped_by == libc::SIGTRAP && status & 0xff == 0x7f;
+        if reached {
+            named = getsiginfo(child);
+        }
+    }
+    if reached {
+        let named = named.unwrap_or(SigInfo {
+            signo: 0,
+            code: 0,
+            addr: 0,
+        });
+        r.check(
+            &format!(
+                "GETSIGINFO names the watchpoint (signo {} code {} addr {:#x})",
+                named.signo, named.code, named.addr
+            ),
+            named.signo == libc::SIGTRAP && named.code == TRAP_HWBKPT && named.addr != 0,
+        );
+        // Disarm and let the tracee finish; the store must have run once.
+        let mut off = state;
+        let cleared = regset(child, PTRACE_SETREGSET, NT_ARM_HW_WATCH, &mut off);
+        r.check(
+            &format!("SETREGSET disarms again ({cleared})"),
+            cleared == 0,
+        );
+        if ptrace(PTRACE_CONT, child, 0, 0) != 0 {
+            // SAFETY: this test's own child; the kill is the bounded failure path.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+    } else {
+        // **The emulator, not the kernel, is what is missing here.** QEMU's TCG
+        // does not raise an aarch64 debug-register watchpoint (measured
+        // 2026-12-01 on this sweep: the slot was loaded - the kernel's own
+        // print said so - and the store ran to completion). The ABI half above
+        // is the pin; this note records the machine's limitation instead of
+        // pretending the claim was tested, the same shape `t-trap-signal` uses
+        // for `#AC` under TCG.
+        println!(
+            "note: this machine (QEMU TCG) does not raise an aarch64 watchpoint; the \
+             ABI is pinned by the round-trip above"
+        );
+    }
+    let finished = wait_stop(child).or(stop);
+    let exit = finished.map(|status| (status & 0xff00) >> 8).unwrap_or(-1);
+    r.check(
+        &format!("the store ran once, not twice (child exit {exit})"),
+        exit == 1,
+    );
     r.finish();
 }

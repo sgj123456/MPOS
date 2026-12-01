@@ -1631,6 +1631,93 @@ pub(super) fn handle_ptrace(args: [usize; ARG_COUNT], from_user: bool) -> isize 
             // `PTRACE_GETFPREGS`/`SETFPREGS` beside it already carry the same
             // bytes, so the two spellings answer the same thing now - which is
             // what a tracer that tries either must be able to rely on.
+            // aarch64 names its debug slots through `NT_ARM_HW_BREAK` /
+            // `NT_ARM_HW_WATCH`, a `struct user_hwdebug_state` in the same
+            // `iovec` this door already reads. The shape is the machine's:
+            // x86_64 has no such note type and its `POKEUSER` table is a
+            // different ABI, which is why this arm is compiled only here.
+            #[cfg(target_arch = "aarch64")]
+            if addr == abi::debugregs::NT_ARM_HW_WATCH || addr == abi::debugregs::NT_ARM_HW_BREAK {
+                let Some((base, len)) = read_iovec(data) else {
+                    return err::EFAULT;
+                };
+                if len < abi::debugregs::HWDEBUG_BYTES {
+                    // Linux answers `EINVAL` for a short `u_hwdebug_state`, the
+                    // same way it refuses a short `NT_PRSTATUS` rather than
+                    // truncating it.
+                    return err::EINVAL;
+                }
+                let watch = addr == abi::debugregs::NT_ARM_HW_WATCH;
+                if request == abi::PTRACE_GETREGSET {
+                    let Some(regs) = crate::sched::trace_debug_regs(id) else {
+                        return err::ESRCH;
+                    };
+                    if !buffer_ok(base, abi::debugregs::HWDEBUG_BYTES, true, from_user) {
+                        return err::EFAULT;
+                    }
+                    // SAFETY: `base` was bounds-checked against the caller's
+                    // `iovec`, and a zeroed buffer is what the ABI says an
+                    // unused slot holds.
+                    unsafe {
+                        core::ptr::write_bytes(base as *mut u8, 0, abi::debugregs::HWDEBUG_BYTES);
+                        (base as *mut u32).write_unaligned(abi::debugregs::HWDEBUG_SLOTS << 8);
+                    }
+                    for i in 0..4 {
+                        let (a, c) = if watch {
+                            (regs.watch_address[i], regs.watch_control[i])
+                        } else {
+                            (regs.address[i], regs.break_control[i])
+                        };
+                        let slot = base + 8 + i * 16;
+                        // SAFETY: the slot lies inside the bounds-checked
+                        // buffer (`8 + 16*16` bytes).
+                        unsafe {
+                            (slot as *mut u64).write_unaligned(a);
+                            ((slot + 8) as *mut u32).write_unaligned(c);
+                        }
+                    }
+                } else {
+                    if !buffer_ok(base, abi::debugregs::HWDEBUG_BYTES, false, from_user) {
+                        return err::EFAULT;
+                    }
+                    let mut regs = crate::sched::trace_debug_regs(id).unwrap_or_default();
+                    for i in 0..4 {
+                        let slot = base + 8 + i * 16;
+                        // SAFETY: bounds-checked above.
+                        let a = unsafe { (slot as *const u64).read_unaligned() };
+                        let c = unsafe { ((slot + 8) as *const u32).read_unaligned() };
+                        // Linux's `arch_bp_generic_fields` refuses an armed slot
+                        // whose address is not aligned to its access width; a
+                        // four-byte-only implementation can only judge the 4-byte
+                        // case, and a misaligned address would make the CPU
+                        // compare bytes the caller did not name. `EINVAL`.
+                        if c & 1 != 0 && a & 3 != 0 {
+                            return err::EINVAL;
+                        }
+                        if watch {
+                            regs.watch_address[i] = a;
+                            regs.watch_control[i] = c;
+                        } else {
+                            regs.address[i] = a;
+                            regs.break_control[i] = c;
+                        }
+                    }
+                    if !crate::sched::set_trace_debug_regs(id, &regs) {
+                        return err::ESRCH;
+                    }
+                }
+                if let Some(at) = data
+                    .checked_add(8)
+                    .filter(|at| buffer_ok(*at, 8, true, from_user))
+                {
+                    // SAFETY: the `iovec`'s length word is the caller's and was
+                    // bounds-checked; the ABI leaves the count actually moved.
+                    unsafe {
+                        (at as *mut u64).write_unaligned(abi::debugregs::HWDEBUG_BYTES as u64)
+                    };
+                }
+                return 0;
+            }
             if addr == abi::NT_PRFPREG {
                 let Some((base, len)) = read_iovec(data) else {
                     return err::EFAULT;
