@@ -998,3 +998,9 @@ per KiB: the exact count is `mke2fs`'s, and a volume at the format's 256 MiB
 cluster ceiling steps its group down to 8184 units, so the superblock check
 and the group-bitmap checksum length follow the tool's count rather than the
 usual answer (`docs/notes/` §3.110, item 438).
+
+A backup group's superblock copy is already excluded from its descriptor's
+free count, so laying a virgin backup group down must count that copy as
+"already netted" rather than as newly consumed - and a group whose block
+bitmap is still `_BLOCK_UNINIT` has no written map to check against
+(`docs/notes/` §3.111, item 439).

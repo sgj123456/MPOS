@@ -396,6 +396,21 @@ impl Core {
             for b in 0..(desc_blocks + self.sb.reserved_gdt_blocks as u64) {
                 mark(start + 1 + b);
             }
+            // A backup group's descriptor already counts its superblock, the
+            // descriptor copy and the reserved GDT as used (measured: 772
+            // bits on group 1 of a 1 KiB volume, free 7420 of 8192), so those
+            // blocks belong in `own` too - `own` is the part the descriptor
+            // has *already* excluded. Counting only the bitmaps and the table
+            // here made a virgin backup group's delta positive by the backup
+            // copy's 258 blocks, and laying the group down stole them from the
+            // free count a second time (`docs/notes/` §3.111).
+            let backup_blocks = 1 + desc_blocks + self.sb.reserved_gdt_blocks as u64;
+            for b in 0..backup_blocks {
+                let block = start + b;
+                if in_range(block) {
+                    own += 1;
+                }
+            }
         }
         let used_count = used.iter().filter(|b| **b).count() as i64;
         let delta = used_count - own;

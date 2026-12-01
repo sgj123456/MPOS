@@ -1061,3 +1061,59 @@ for C in 2048 32768 131072 524288 1048576 8388608 268435456; do
     echo "  ratio $C ($((C / 1024)) KiB cluster): e2fsck -fn rc=$rc"
     echo "    MPOS_EXT4_BIGALLOC_RATIO_IMG=$IMG.rw"
 done
+
+# ---- §3.111: a virgin backup group --------------------------------------
+# A backup group's descriptor already excludes its superblock copy, the
+# descriptor copy and the reserved GDT (measured: 257 blocks on this 32 MiB
+# 1 KiB image, free 7935 of 8192). Marking it `_BLOCK_UNINIT` on an otherwise
+# clean image makes the first allocation from it exercise the layout the
+# driver used to charge twice.
+BB=$PWD/build/xprobe-bbk
+rm -rf "$BB" && mkdir -p "$BB"
+truncate -s 32M "$BB/v.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O ^has_journal,^orphan_file,dir_index "$BB/v.img"
+python3 - "$BB/v.img" "$BB/vb.img" <<'PY'
+import struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+d = bytearray(open(src, "rb").read())
+T = []
+for i in range(256):
+    c = i
+    for _ in range(8):
+        c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
+    T.append(c)
+def crc(c, b):
+    for x in b:
+        c = (c >> 8) ^ T[(c ^ x) & 0xff]
+    return c
+sb = 1024
+seed = struct.unpack_from("<I", d, sb + 624)[0]
+bpg = struct.unpack_from("<I", d, sb + 32)[0]
+ds = struct.unpack_from("<H", d, sb + 254)[0]
+g, off = 1, 2 * 1024 + struct.unpack_from("<H", d, sb + 254)[0]
+off = 2 * 1024 + g * ds
+bb, ib, it = struct.unpack_from("<III", d, off)
+d[bb * 1024:(bb + 1) * 1024] = b"\0" * 1024
+struct.pack_into("<H", d, off + 18, struct.unpack_from("<H", d, off + 18)[0] | 0x2)
+sum_ = crc(seed, bytes(d[bb * 1024:bb * 1024 + (bpg + 7) // 8]))
+struct.pack_into("<H", d, off + 24, sum_ & 0xffff)
+struct.pack_into("<H", d, off + 56, sum_ >> 16)
+tmp = bytearray(d[off:off + ds]); tmp[30] = tmp[31] = 0
+struct.pack_into("<H", d, off + 30, crc(crc(seed, struct.pack("<I", g)), bytes(tmp)) & 0xffff)
+open(dst, "wb").write(d)
+PY
+echo "== a virgin backup group (item 439)"
+debugfs -R "stat <2>" "$BB/vb.img" >/dev/null 2>&1
+python3 - "$BB/vb.img" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read(); sb = 1024
+ds = struct.unpack_from("<H", d, sb + 254)[0]
+for g in (0, 1, 2, 3):
+    off = 2 * 1024 + g * ds
+    print("  group %d: flags %#x free %d bb %d" % (
+        g, struct.unpack_from("<H", d, off + 18)[0],
+        struct.unpack_from("<H", d, off + 12)[0],
+        struct.unpack_from("<I", d, off)[0]))
+PY
+e2fsck -fn "$BB/vb.img" >/dev/null 2>&1 && echo "  e2fsck -fn: clean"
+echo "MPOS_EXT4_BACKUP_UNINIT_IMG=$BB/vb.img"
