@@ -372,7 +372,6 @@ fn main() -> Result<()> {
             groups: cli.groups.clone(),
             all: cli.all_groups,
             only: Vec::new(),
-            verbose: cli.verbose,
         },
     );
 
@@ -543,13 +542,14 @@ fn dispatch(
 /// The child is told to skip the cargo build: this process already did that as
 /// the user, and doing it again as root is what used to make root the owner of
 /// `target/`.
-fn build_under_sudo(
+fn sudo_command(
     command: Commands,
     mode: Option<config::RunMode>,
     build_dir: &Path,
     profile: &str,
     arch: Arch,
-) -> Result<()> {
+    carry_force_full: bool,
+) -> Result<Command> {
     let exe = env::current_exe().context("Failed to find the xtask executable")?;
     let home = env::var("HOME").unwrap_or_default();
     let path = env::var("PATH").unwrap_or_default();
@@ -563,14 +563,10 @@ fn build_under_sudo(
         .arg("MPOS_XTASK_ARTEFACTS_READY=1")
         .arg(format!("MPOS_XTASK_UID={}", utils::current_uid()))
         .arg(format!("MPOS_XTASK_GID={}", utils::current_gid()));
-    // Carry a requested mode across the sudo boundary - as an `env`
-    // assignment before the program name (so the privileged refresh bakes it)
-    // and as `--mode` after the subcommand (so the child recomputes the same
-    // switch decision and bakes, rather than booting the old mode).
     if let Some(mode) = env::var_os("MPOS_XTASK_MODE") {
         sudo.arg(format!("MPOS_XTASK_MODE={}", mode.to_string_lossy()));
     }
-    if env::var_os("MPOS_XTASK_FORCE_FULL").is_some() {
+    if carry_force_full && env::var_os("MPOS_XTASK_FORCE_FULL").is_some() {
         sudo.arg("MPOS_XTASK_FORCE_FULL=1");
     }
     sudo.arg(exe)
@@ -588,20 +584,12 @@ fn build_under_sudo(
     if let Some(mode) = mode {
         sudo.arg("--mode").arg(mode.name());
     }
-    if env::var_os("MPOS_XTASK_FORCE_FULL").is_some() {
+    if carry_force_full && env::var_os("MPOS_XTASK_FORCE_FULL").is_some() {
         sudo.arg("--force-full");
     }
-
-    let status = sudo.status().context("Failed to run sudo")?;
-    if !status.success() {
-        anyhow::bail!("The privileged part of the build failed");
-    }
-    Ok(())
+    Ok(sudo)
 }
 
-/// Re-runs this command as root, carrying the invoking user's identity along so
-/// the output can be given back when the privileged half is done. `exec` rather
-/// than `spawn` keeps one process and one exit status for the whole command.
 fn escalate(
     command: Commands,
     mode: Option<config::RunMode>,
@@ -609,34 +597,22 @@ fn escalate(
     profile: &str,
     arch: Arch,
 ) -> Result<()> {
-    let exe = env::current_exe().context("Failed to find the xtask executable")?;
-    let home = env::var("HOME").unwrap_or_default();
-    let path = env::var("PATH").unwrap_or_default();
-
-    let mut sudo = Command::new("sudo");
-    sudo.arg("-E")
-        .arg("env")
-        .arg(format!("HOME={home}"))
-        .arg(format!("PATH={path}"))
-        .arg("MPOS_XTASK_SUDO=1")
-        .arg("MPOS_XTASK_ARTEFACTS_READY=1")
-        .arg(format!("MPOS_XTASK_UID={}", utils::current_uid()))
-        .arg(format!("MPOS_XTASK_GID={}", utils::current_gid()));
-    if let Some(mode) = env::var_os("MPOS_XTASK_MODE") {
-        sudo.arg(format!("MPOS_XTASK_MODE={}", mode.to_string_lossy()));
-    }
-    sudo.arg(exe)
-        .arg("--build-dir")
-        .arg(build_dir)
-        .arg("--profile")
-        .arg(profile)
-        .arg("--arch")
-        .arg(arch.name())
-        .arg(command.name());
-    if let Some(mode) = mode {
-        sudo.arg("--mode").arg(mode.name());
-    }
-
-    let err = sudo.exec();
+    let err = sudo_command(command, mode, build_dir, profile, arch, false)?.exec();
     anyhow::bail!("Failed to re-exec under sudo: {err}");
+}
+
+fn build_under_sudo(
+    command: Commands,
+    mode: Option<config::RunMode>,
+    build_dir: &Path,
+    profile: &str,
+    arch: Arch,
+) -> Result<()> {
+    let status = sudo_command(command, mode, build_dir, profile, arch, true)?
+        .status()
+        .context("Failed to run sudo")?;
+    if !status.success() {
+        anyhow::bail!("The privileged part of the build failed");
+    }
+    Ok(())
 }

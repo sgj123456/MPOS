@@ -231,6 +231,23 @@ fn needs_gl_context(gpu: &str) -> bool {
 /// port's host socket lives - both under the build directory, both made
 /// before QEMU starts, so a device that needs a host-side file never finds
 /// it missing.
+/// The display and the wire, appended from the one `wiring` decision each
+/// machine reaches with its own card word. A boot that renders nowhere still
+/// gets a display argument (a GL card refuses `-display none`), and the console
+/// stays on the wire in every mode.
+fn wire_args(wiring: &Wiring, args: &mut Vec<String>) {
+    args.extend(["-display".into(), wiring.display.clone()]);
+    match &wiring.serial {
+        SerialSink::Stdio => args.extend([
+            "-chardev".into(),
+            "stdio,id=stdio0,mux=off,signal=off".into(),
+            "-serial".into(),
+            "chardev:stdio0".into(),
+        ]),
+        SerialSink::File(log) => args.extend(["-serial".into(), format!("file:{}", log.display())]),
+    }
+}
+
 pub fn machine_args(
     config: &QemuConfig,
     firmware_code: &Path,
@@ -444,16 +461,7 @@ pub fn machine_args(
             .parent()
             .expect("the share lives under the build directory"),
     );
-    args.extend(["-display".into(), wiring.display]);
-    match wiring.serial {
-        SerialSink::Stdio => args.extend([
-            "-chardev".into(),
-            "stdio,id=stdio0,mux=off,signal=off".into(),
-            "-serial".into(),
-            "chardev:stdio0".into(),
-        ]),
-        SerialSink::File(log) => args.extend(["-serial".into(), format!("file:{}", log.display())]),
-    }
+    wire_args(&wiring, &mut args);
 
     // The guest's own way out. `reboot(2)` with a stop command ends at
     // `drivers::qemu::exit`, which writes port 0xf4; with no device listening,
@@ -970,16 +978,7 @@ pub fn virt_machine_args(
             .parent()
             .expect("the share lives under the build directory"),
     );
-    args.extend(["-display".into(), wiring.display]);
-    match wiring.serial {
-        SerialSink::Stdio => args.extend([
-            "-chardev".into(),
-            "stdio,id=stdio0,mux=off,signal=off".into(),
-            "-serial".into(),
-            "chardev:stdio0".into(),
-        ]),
-        SerialSink::File(log) => args.extend(["-serial".into(), format!("file:{}", log.display())]),
-    }
+    wire_args(&wiring, &mut args);
 
     if config.audio {
         // The seventh class (`check_sound_dev`), the same shape the first machine
