@@ -7648,3 +7648,34 @@ does, so a descriptor that sets the flag on an initialized map is a corrupt
 volume this driver will then not notice until the first allocation.
 
 **Gate** `build/gate-bbk.log` exit 0 at two lanes: stage 1 **1579 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
+
+### 3.112 A virgin flex leader is not a state a valid volume can have (item 440)
+
+§3.111's named list left "a virgin flex leader" open. It is closed as
+**impossible**, and the arithmetic is defensive.
+
+With `flex_bg`, a flex's first group hosts every member's bitmap and inode
+table. Its own inode table is therefore inside its own range; marking the
+leader `_BLOCK_UNINIT` while those blocks are in use contradicts the map, and
+`e2fsck` refuses the image: `组 8 块已被使用，但组被标记为 BLOCK_UNINIT`
+(measured on a constructed 256 MiB `-G 8` image whose leader 8 was zeroed and
+flagged). `mke2fs` always initializes a flex leader for exactly that reason.
+
+The driver's `init_block_group` had the same blind spot the backup group did
+(§3.111): it marked every member's metadata inside the leader's range but
+counted only the leader's own 514 blocks in `own`, so a constructed virgin
+leader's delta would have been `4112 - 514 = 3598` and the free count would
+have fallen to **482** instead of staying 4080. The flex loop now counts the
+other members' blocks in `own` - the leader's descriptor already excludes them
+(measured free 4080 of 8192), so `used == own` and the delta is zero.
+
+The pin `a_virgin_flex_leader_is_laid_down_without_stealing_its_members_copies`
+(`MPOS_EXT4_FLEX_UNINIT_IMG`) mounts the constructed image, calls
+`init_block_group` on the leader, and asserts the flag clears, the count stays
+**4080**, and exactly the 4112 metadata bits are marked. Counterfactual: 482.
+It is an **arithmetic pin on a refused state**, not a contract; the probe
+section prints the e2fsck refusal beside it so nobody reads the image as
+valid. Named: nothing further - a valid volume cannot reach this path, and the
+code cannot be made to fail on it without lying about the descriptor.
+
+**Gate** `build/gate-fl.log` exit 0 at two lanes: stage 1 **1580 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).

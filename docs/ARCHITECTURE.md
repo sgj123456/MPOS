@@ -1004,3 +1004,8 @@ free count, so laying a virgin backup group down must count that copy as
 "already netted" rather than as newly consumed - and a group whose block
 bitmap is still `_BLOCK_UNINIT` has no written map to check against
 (`docs/notes/` §3.111, item 439).
+
+A flex leader's own metadata is inside its range, so a "virgin leader" is
+not a layout any valid volume carries - e2fsck refuses it - and the driver's
+leader accounting is defensive arithmetic, not a contract (`docs/notes/`
+§3.112, item 440).

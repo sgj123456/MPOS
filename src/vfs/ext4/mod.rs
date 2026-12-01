@@ -11651,6 +11651,75 @@ mod tests {
         assert!(again.root().lookup("fill").is_ok());
     }
 
+    /// §3.111: a virgin **flex leader** hosts every member's metadata in its
+    /// own range and its descriptor already excludes all of it (measured:
+    /// 8 x 514 = 4112 bits, free 4080 of 8192 on a `-G 8` 1 KiB volume), so
+    /// laying the leader down must count each member's blocks as already
+    /// netted, not just its own 514.
+    ///
+    /// The state itself is **not valid**: a leader's inode table sits in its
+    /// own range, so e2fsck refuses such an image (`组 8 块已被使用，但组被
+    /// 标记为 BLOCK_UNINIT`); this pin exercises the arithmetic of a defensive
+    /// path, not an on-disk contract (`docs/notes/` §3.112).
+    #[test]
+    fn a_virgin_flex_leader_is_laid_down_without_stealing_its_members_copies() {
+        let Ok(path) = std::env::var("MPOS_EXT4_FLEX_UNINIT_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the virgin-flex-leader image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        let bpg_u = u64::from(fs.core.sb.blocks_per_group);
+        let leader = (0..fs.core.groups)
+            .find(|g| {
+                let group = fs.core.group(*g);
+                group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT != 0
+                    && u64::from(group.free_blocks) + 8 * 514 == bpg_u
+            })
+            .expect("the crafted image leaves one flex leader virgin");
+        let group = fs.core.group(leader);
+        assert!(
+            group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT != 0,
+            "the crafted image leaves the second flex's leader virgin"
+        );
+        let bpg = u64::from(fs.core.sb.blocks_per_group);
+        assert_eq!(
+            u64::from(group.free_blocks) + 8 * 514,
+            bpg,
+            "the leader's descriptor already excludes all eight groups' 514 metadata blocks ({})",
+            group.free_blocks
+        );
+        fs.core.init_block_group(leader);
+        let group = fs.core.group(leader);
+        assert_eq!(
+            group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT,
+            0,
+            "the leader is laid down"
+        );
+        assert_eq!(
+            group.free_blocks,
+            bpg as u32 - 8 * 514,
+            "the count does not move: every block the leader marked was already netted out"
+        );
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(group.block_bitmap, 0, &mut page);
+        assert_eq!(
+            &page[..8 * 514 / 8],
+            &[0xffu8; 8 * 514 / 8],
+            "all 4112 metadata bits are marked"
+        );
+        assert_eq!(page[8 * 514 / 8], 0, "and nothing beyond them");
+        fs.core.flush_all();
+        drop(fs);
+        let again = mounted(dev);
+        assert_eq!(again.core.group(leader).flags & 0x2, 0);
+    }
+
     /// §3.109: a full one-level index root grows a second level. The image's
     /// root names 123 leaves (count == limit), so the first long name that
     /// does not fit a leaf splits the leaf and then the root; the directory
