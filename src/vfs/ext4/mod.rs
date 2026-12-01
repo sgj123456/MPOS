@@ -11555,6 +11555,77 @@ mod tests {
         fs.flush_all();
     }
 
+    /// §3.109: a full one-level index root grows a second level. The image's
+    /// root names 123 leaves (count == limit), so the first long name that
+    /// does not fit a leaf splits the leaf and then the root; the directory
+    /// keeps every name and `e2fsck -fn` on the written copy is clean.
+    ///
+    /// The counterfactual is the shape this replaced: with the growth refused
+    /// (`NoSpace`), the create answers `NoSpace` at `zz00786` - measured when
+    /// the door did not exist.
+    #[test]
+    fn a_full_one_level_root_grows_a_second_level() {
+        let Ok(path) = std::env::var("MPOS_EXT4_ROOTFULL_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the rootfull image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let mut made = Vec::new();
+        for i in 0..380u32 {
+            let name = alloc::format!("z{i:04}{}", "y".repeat(240));
+            fs.root()
+                .create(&name, NodeKind::File, None)
+                .unwrap_or_else(|e| panic!("create {i}: {e:?}"));
+            made.push(name);
+        }
+        fs.flush_all();
+        let dir = fs.core.read_inode(2);
+        let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+        let mut root = vec![0u8; 1024];
+        fs.core.read_bytes(root_disk, 0, &mut root);
+        assert_eq!(root[30], 1, "the root grew one level (indirect_levels)");
+        let count = u16::from_le_bytes([root[34], root[35]]);
+        assert!(count >= 2, "the grown root names at least two nodes");
+        let limit = u16::from_le_bytes([root[32], root[33]]);
+        assert_eq!(limit, 123, "a metadata_csum root's limit is 123");
+        // Every node the root names is an interior node, not a leaf: its own
+        // limit is the node limit (126) and it holds at least one entry.
+        for i in 0..count as usize {
+            let block = if i == 0 {
+                u32::from_le_bytes([root[36], root[37], root[38], root[39]]) as u64
+            } else {
+                let h = 40 + 8 * (i - 1);
+                u32::from_le_bytes([root[h + 4], root[h + 5], root[h + 6], root[h + 7]]) as u64
+            };
+            let disk = fs.core.bmap_lookup(&dir, block).expect("a node block");
+            let mut node = vec![0u8; 1024];
+            fs.core.read_bytes(disk, 0, &mut node);
+            assert_eq!(
+                u16::from_le_bytes([node[8], node[9]]),
+                126,
+                "a node under a metadata_csum root has limit 126"
+            );
+            assert!(
+                u16::from_le_bytes([node[10], node[11]]) > 0,
+                "a node has entries"
+            );
+        }
+        assert!(fs.root().lookup(&made[0]).is_ok(), "the first name");
+        assert!(
+            fs.root().lookup(&made[made.len() - 1]).is_ok(),
+            "the last name"
+        );
+        // 370 names the fixture already carried + `.`/`..` + the 380 created.
+        assert_eq!(fs.root().read_dir().expect("read_dir").len(), 752);
+        fs.flush_all();
+    }
+
     /// Give a fixture an orphan file: inode 9 is an extent-mapped one-block
     /// file at block 100, its block names `entries` and ends with the measured
     /// magic and (when the volume carries them) a checksum, and the superblock

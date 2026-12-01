@@ -7262,8 +7262,8 @@ parent instead of splitting it, exactly the behaviour item 425 named.
 
 Named: the **lift into the root** and the **one-to-two-level growth** (both
 fire only when the spine fills: 127 node children; with ~35 names per leaf
-split that is ~270 000 names, so no pin - a full root still answers `NoSpace`);
-a third level (not in the format); the
+split that is ~270 000 names, so no pin - the growth itself is §3.109, which
+pins it on a crafted full root); a third level (not in the format); the
 `dx_tail` fold (item 426: unmeasured, so index pages are walked without being
 checksum-verified); a two-level index on a `metadata_csum` volume (the limits
 would be 123/126 with `csum_tail(true)`; the walk and split path are the same,
@@ -7492,3 +7492,58 @@ cluster, the §3.89 shape. `docs/notes/03-filesystem.md` §3.107's named list no
 points here.
 
 **Gate** `build/gate-ratios.log` exit 0 at two lanes: stage 1 **1576 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
+
+### 3.109 A full one-level index root grows a second level (item 437)
+
+§3.104 closed the split of a full *node* into its parent, and its named list
+kept the growth of the root itself open: a directory whose one-level root is
+full answered `NoSpace`. This item is that growth.
+
+**The shape.** A one-level index's root holds the `dx_countlimit` pair at
+32, the first leaf's block word at 36 and `count` (hash, block) pairs from
+40; when `count == limit` (123 on a `metadata_csum` volume, measured in
+§3.101) there is no slot for a sibling. The split deals those entries into
+two fresh interior nodes - each with the node limit 126, the first child's
+block word at 12 where the count/limit pair lives, and the rest from 16 -
+and rewrites the root as two entries: an alias entry 0 naming the first node
+and a real entry 1 naming the second with the hash the entry at `half`
+carried (an index entry names its child's **minimum** hash, §3.104). The
+root's `indirect_levels` byte grows by one and both it and the two nodes get
+their `dx_tail` restamped.
+
+**What the bug was.** The first cut mutated the caller's root page and never
+wrote it back, so the next `dx_probe` re-read the old root (still one level,
+still full) and split again - measured on the real `create` path: one 240-
+byte name made **60 581 loop passes and 121 163 allocations** until the
+volume ran out and the descriptors read zero free. So the "allocator zeroed
+the group descriptors" this item started from was not a `bump_free_units`
+bug at all: the allocator had simply handed out every block, and the next
+pass had nothing left. The write-back is now part of the split (the root's
+physical block is a parameter), and both growth sites re-read the root page
+before using it - a page parsed before the loop would be stale after an
+earlier growth. A second defect in the same function: clearing the root's
+entry area from `at` also zeroed its **limit/count** words, so even a
+persisted root failed the probe's `dx_limit == dx_root_limit` test; the
+clear now starts at `at + 4` and the pair is written back explicitly.
+
+**Pins and referee.** The fixture is the root directory *itself* full: 369
+names of 245 bytes (three per 1 KiB leaf, exactly 123 leaves) written with
+`debugfs -w -f`, then `e2fsck -fyD` builds the one-level root - `htree_dump`
+reports `Indirect levels: 0`, count 123, limit 123, and `e2fsck -fn` is
+clean. The pin `a_full_one_level_root_grows_a_second_level`
+(`MPOS_EXT4_ROOTFULL_IMG`) creates 380 long names; the written image is
+`e2fsck -fn` clean (`760/32768 files, 10167/131072 blocks`) and
+`htree_dump` then reports `Indirect levels: 1`, count 4, limit 123. The
+probe section in `probe-ext4-htree.sh` builds the fixture and prints the
+variable. **The counterfactual** is the shape this replaced - the growth
+refused with `NoSpace`: the pin stops at `create 0: NoSpace`.
+
+Named: a root that fills all 123 node slots needed for a *further* growth is
+not reachable with this fixture (it would take ~270 000 names); a third
+level is not in the format; and the growth is only exercised with 1 KiB
+blocks and `metadata_csum` (the tail arithmetic is the one measured in
+§3.101).
+
+**Gate** `build/gate-rootfull.log` exit 0 at two lanes: stage 1
+**1577 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64
+`pass=361 fail=0` (kunit 52/0).

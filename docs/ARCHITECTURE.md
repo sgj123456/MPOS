@@ -987,3 +987,8 @@ A virgin group's block bitmap is laid down in the unit that bitmap counts: block
 on an ordinary volume (§3.103) and **clusters** on a `bigalloc` one, where the
 descriptor's free count is already net of the clusters the group's own metadata
 touches and the mask is built from the same marked blocks (§3.107, item 432).
+A full one-level index root grows a second level: its entries become two
+interior nodes (each keyed by its subtree's minimum hash, §3.104) and the
+root page is rewritten one level higher - and written back as part of the
+split, because a root left unwritten made the next probe split it again for
+ever (`docs/notes/` §3.109, item 437).

@@ -587,11 +587,15 @@ impl Core {
                 );
             }
             if last == 0 {
-                // A one-level tree: the leaf's parent is the root, and the
-                // check just above found it full. There is no frame above
-                // it to lift into - a second level would be the growth this
-                // driver does not do.
-                return Err(VfsError::NoSpace);
+                // A one-level tree whose root has no slot left: grow the
+                // second level. The root page is re-read: an earlier pass of
+                // this loop may already have grown it.
+                let rd = self.bmap_lookup(dir, 0).ok_or(VfsError::Corrupt)?;
+                let mut rp = vec![0u8; block_size];
+                self.read_bytes(rd, 0, &mut rp);
+                let r = DxRoot::parse(&rp).ok_or(VfsError::Corrupt)?;
+                self.dx_split_root(dir, dir_ino, rd, &mut rp, r)?;
+                continue;
             }
             let mut i = last;
             loop {
@@ -611,15 +615,99 @@ impl Core {
                 }
                 if i == 1 {
                     // The frame that would take the split is the root, and
-                    // it is full: one level of growth is what the format's
-                    // `largedir` had, and this driver does not grow it.
-                    return Err(VfsError::NoSpace);
+                    // it is full too: grow one level, root included.
+                    let rd = self.bmap_lookup(dir, 0).ok_or(VfsError::Corrupt)?;
+                    let mut rp = vec![0u8; block_size];
+                    self.read_bytes(rd, 0, &mut rp);
+                    let r = DxRoot::parse(&rp).ok_or(VfsError::Corrupt)?;
+                    self.dx_split_root(dir, dir_ino, rd, &mut rp, r)?;
+                    break;
                 }
                 i -= 1;
             }
             // The tree changed shape under the search; find the leaf again.
             continue;
         }
+    }
+
+    /// Grow a one-level index root into a second level: its own entries
+    /// become two fresh interior nodes, and the root above them names the
+    /// pair (`.`/`..` stay where they are). This is the growth `largedir`
+    /// describes; the root's page records the new `indirect_levels` and must
+    /// be written back as part of the split - a root page left unwritten is
+    /// a split the next probe cannot see, and the insert would split again
+    /// for ever, one allocation at a time (`docs/notes/`, item 437).
+    pub(crate) fn dx_split_root(
+        &self,
+        dir: &mut InodeData,
+        dir_ino: u32,
+        root_disk: u64,
+        root_page: &mut [u8],
+        root: DxRoot,
+    ) -> VfsResult<()> {
+        let block_size = self.block_size();
+        let at = root.entries_at;
+        let count = dx_count(root_page, at);
+        if count < 2 {
+            return Err(VfsError::NoSpace);
+        }
+        let half = count / 2;
+        let rest = count - half;
+        // The second node's key is the hash the entry it start with carried:
+        // an index entry names its child's **minimum** hash (§3.104).
+        let hash_new = dx_entry_hash(root_page, at, half);
+
+        let mut new_disk = [0u64; 2];
+        let mut new_logical = [0u64; 2];
+        for slot in 0..2 {
+            new_logical[slot] = dir.size / block_size as u64;
+            new_disk[slot] = self.bmap_ensure(dir, dir_ino, new_logical[slot])?.0;
+            dir.size += block_size as u64;
+            dir.blocks += self.block_units(dir.flags);
+        }
+
+        // A node's entry 0 is its count/limit pair and the first child's
+        // block word; the rest are (hash, block) pairs from DIRENT_HEADER+8.
+        let limit = dx_node_limit(block_size, csum_tail(self.sb.has_metadata_csum)) as u16;
+        let mut pages = [vec![0u8; block_size], vec![0u8; block_size]];
+        for (slot, (from, n)) in [(0usize, (0usize, half)), (1usize, (half, rest))] {
+            let page = &mut pages[slot];
+            set16(page, 4, block_size as u16);
+            for k in 0..n {
+                let src = at + 8 * (from + k);
+                let dst = DIRENT_HEADER + 8 * k;
+                page[dst..dst + 8].copy_from_slice(&root_page[src..src + 8]);
+            }
+            set16(page, DIRENT_HEADER, limit);
+            dx_set_count(page, DIRENT_HEADER, n);
+            self.stamp_dx_tail(page, DIRENT_HEADER, dir_ino, dir.generation);
+        }
+
+        // The root becomes a two-entry root above the pair. Its entry 0 has
+        // no hash slot (the count/limit alias lives there); entry 1 carries
+        // the second node's subtree minimum.
+        let entries_end = at + 8 * count;
+        // The first four bytes of a root's entry area are the limit/count
+        // pair, not an entry: clearing from `at` would zero the limit the
+        // probe checks against. Clear the entries behind it and write the
+        // pair back explicitly.
+        root_page[at + 4..entries_end].fill(0);
+        root_page[30] = root_page[30].saturating_add(1);
+        set16(
+            root_page,
+            at,
+            dx_root_limit(block_size, 8, csum_tail(self.sb.has_metadata_csum)) as u16,
+        );
+        dx_set_count(root_page, at, 2);
+        set32(root_page, at + 4, new_logical[0] as u32);
+        set32(root_page, at + 8, hash_new);
+        set32(root_page, at + 12, new_logical[1] as u32);
+        self.stamp_dx_tail(root_page, at, dir_ino, dir.generation);
+
+        self.write_bytes(new_disk[0], 0, &pages[0]);
+        self.write_bytes(new_disk[1], 0, &pages[1]);
+        self.write_bytes(root_disk, 0, root_page);
+        Ok(())
     }
 
     /// Split a full leaf: append a fresh one at the end of the directory,
