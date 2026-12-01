@@ -439,11 +439,9 @@ pub fn build_test_kernel(build_dir: &Path, profile: &str, arch: Arch) -> Result<
     // not know what is in it - so this is the ordinary build of it.
     build_loader(profile, arch, &image)?;
 
-    println!(
-        "self-test kernel: {} ({:.1} KB)",
-        image.display(),
-        kib(&image)?
-    );
+    // Silent on success: the path and size are a debugger's detail, and a
+    // green gate prints the facts a reader acts on ("test x86_64: PASS ...").
+    let _ = kib(&image)?;
     Ok(image)
 }
 
@@ -741,6 +739,27 @@ pub fn run_status(cmd: &mut Command, what: &str) -> Result<()> {
         anyhow::bail!("{what} failed");
     }
     Ok(())
+}
+
+/// Like [`run_status`], but keeps a **successful** build silent: cargo's
+/// progress lines and the suite's own `dead_code` warnings are the bulk of what
+/// a green run used to print, and none of it is a fact a reader acts on. A
+/// failing command's whole output is printed instead - that is the half worth
+/// reading, and losing it was how the old `inherit` shape hid the error inside
+/// a wall of warnings.
+pub fn run_quiet(cmd: &mut Command, what: &str) -> Result<()> {
+    let output = cmd
+        .output()
+        .with_context(|| format!("Failed to run {what}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    for line in text.lines() {
+        eprintln!("  | {line}");
+    }
+    anyhow::bail!("{what} failed")
 }
 
 /// Unmounts everything mounted at or under `mount_point`, deepest first. Read

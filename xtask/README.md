@@ -100,6 +100,9 @@ cargo xtask [global flags] <command>
 | 全部机器 | `--all-targets` / `--no-all-targets` | 仅 `test`：**两台机器是默认**（`--all-targets` 只是把默认说出口）；每台机器跑**同一套** lanes、同一块实时面板、同一份报告，只有 payload 的载体不同（第一台的 boot 归档就是它的根，第二台铺自己的盘）。指了 `--arch` 后此旗标无事可做 | `test` only: **both machines are the default** (`--all-targets` just spells the default out); each machine runs the **same** lanes, the same live dashboard and the same report, only the payload's channel differs (the first machine's boot archive is its root; the second lays its own disk). With `--arch` named, this flag adds nothing |
 | 测试分组 | `--groups <A,B>` | 仅 `test`：除分组外的测试之外再跑这些分组（取代 `tests.toml` 的 `default`）| `test` only: run these groups *in addition* to the ungrouped tests (replaces the file's `default`) |
 | 全部分组 | `--all-groups` | 仅 `test`：连非默认分组一起跑 | `test` only: run every group, including the ones left out by default |
+| 单个程序 | `cargo xtask test t-mount t-exit` | 仅 `test`：按名字跑指定的 `t-*`，不跑其余。名字必须是这台机器真的构建了的程序；拼错、或属于这台机器自己的 `gaps`，都会被**拒绝并说明原因**，而不是悄悄跑一个小一点的 sweep | `test` only: run exactly the named `t-*` programs. A name has to be one this machine builds; a typo or a name in the machine's own `gaps` is **refused with the reason**, never quietly dropped |
+| 实时面板 | `--tui` | 仅 `test`：开交互面板（默认关；只有显式打开且 stdout 是终端才画）。方向键/`j`/`k` 滚动，`1`-`4` 切视图（概览/车道/失败/日志），`[` `]` 换车道日志，空格暂停，`q` 停止扫描，`?` 帮助 | `test` only: the interactive dashboard (off by default; drawn only when asked for and stdout is a terminal). Arrows/`j`/`k` scroll, `1`-`4` switch views (overview/lanes/failures/log), `[` `]` pick a lane's log, space pauses, `q` stops the sweep, `?` help |
+| 详细 | `--verbose` | 仅 `test`：打印每一行（cargo 的测试输出、每次运行的分组清单、每车道的行与最慢表） | `test` only: print everything (cargo's own test output, the group listing, lane lines and the slowest table) |
 
 ### 子命令 | Commands
 
@@ -157,18 +160,14 @@ cargo xtask [global flags] <command>
 - 面板下 `ctrl-c` 仍然中断扫描（退出码 130）：raw 模式吃掉了终端的信号键，所以有一个
   线程专门读这个键并先恢复终端。
 
-While the lanes run, a terminal on stdout gets a live panel — one line per lane with a bar,
-`done/total`, the program it is inside and that machine's own time, under the sweep's
-progress and clock — and the command ends with the report above (stage times, every lane,
-the verdict, the ten slowest programs, and the delta against the last green run). Each
-lane's `heaviest` comes from the same measured cost table the next deal uses, so the two
-readings cannot disagree. `total` is compared with the **last green run** of that machine,
-kept in `build/test-gate-history-<machine>.txt` (one millisecond count per line; a red run
-is not recorded, since its duration is the duration of a run that stopped early). The report
-also prints on a failure, and the panel never writes into a log: a redirect, a pipe, CI or
-`MPOS_TEST_TUI=0` gets the plain lines this command always printed. `ctrl-c` still stops the
-sweep under the panel (exit 130). The panel and this summary are the lane arm's: the aarch64
-disk sweep is one serial machine and ends with its own report.
+While the lanes run, `--tui` gives a terminal on stdout an interactive dashboard: an
+overview (stage, clock, lane bars, the program each lane is inside), a lanes view, the
+failures list and a log viewer (`[`/`]` pick a lane). `q` stops the sweep, space pauses,
+`?` shows the keys. Without `--tui` (or with `MPOS_TEST_TUI=0`, a pipe, a redirect or CI)
+the command prints only the facts a reader acts on: one line per arm —
+`test x86_64: PASS 363 programs, 6 lanes, kunit 53/0` — and, when something failed, a
+`failures:` block naming each failing program, its lane and its last line. `--verbose`
+brings the rest back (cargo's own output, lane lines, the slowest table).
 
 ---
 
