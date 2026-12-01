@@ -388,7 +388,15 @@ impl Super {
             if le32(bytes, 28) >> 8 != 0 {
                 return Err("ext4 cluster-size word carries a fragment size");
             }
-            if log_cluster_size <= log_block_size || log_cluster_size > log_block_size + 8 {
+            // The word is a power of two: the cluster is `1024 << word` bytes,
+            // and ext4's ceiling is 256 MiB (e2fsprogs answers "invalid cluster
+            // size" at 1 GiB and allocates fine at 8 MiB with 1 KiB blocks).
+            // This used to refuse anything over 256 *blocks*, which was a
+            // measurement's shadow rather than the format: `mke2fs -b 1024
+            // -C 524288` (a 512-block cluster) and `-C 8388608` (8192 blocks)
+            // are valid volumes, and the allocator's own arithmetic is in the
+            // cluster unit (`docs/notes/` §3.108).
+            if log_cluster_size <= log_block_size || log_cluster_size > 18 {
                 return Err("ext4 carries a cluster size its block size cannot form");
             }
         }

@@ -11498,6 +11498,63 @@ mod tests {
         fs.flush_all();
     }
 
+    /// The same write at any cluster ratio: the whole unit is charged and
+    /// zeroed, so `i_blocks` and the free count move by whole clusters even
+    /// when the write ends mid-way through one. Each ratio gets its own image
+    /// (`MPOS_EXT4_BIGALLOC_RATIO_IMG`), from e2fsprogs, so the arithmetic
+    /// below is read from that image's superblock rather than assumed.
+    #[test]
+    fn a_bigalloc_image_at_any_cluster_ratio_writes_and_reads() {
+        let Some(path) = std::env::var("MPOS_EXT4_BIGALLOC_RATIO_IMG").ok() else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the bigalloc image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert!(!fs.read_only(), "a bigalloc volume takes writes");
+        let ratio = fs.core.sb.blocks_per_cluster() as usize;
+        assert!(
+            ratio >= 2,
+            "this image really has a cluster (ratio {ratio})"
+        );
+        let before = fs.statfs().expect("statfs");
+        assert_eq!(before.bsize, 1024, "block size");
+        let hello = fs.root().lookup("f").expect("the host-written file");
+        assert_eq!(
+            read_all(&*hello, 15),
+            b"hello bigalloc\n".to_vec(),
+            "the file reads through its extents at ratio {ratio}"
+        );
+        let grow = fs
+            .root()
+            .create("grow", NodeKind::File, None)
+            .expect("create");
+        let ino = grow.metadata().ino as u32;
+        assert_eq!(grow.write_at(0, &vec![0x5a; 30000]), Ok(30000));
+        drop(grow);
+        let data = fs.core.read_inode(ino);
+        // 30000 bytes = 30 blocks, rounded up to whole clusters; each whole
+        // unit is charged at 2 sectors a block.
+        let units = 30usize.div_ceil(ratio);
+        let want_blocks = (units * ratio * 2) as u32;
+        assert_eq!(
+            data.blocks, want_blocks,
+            "{units} clusters at ratio {ratio}"
+        );
+        let after = fs.statfs().expect("statfs");
+        assert_eq!(
+            after.bfree,
+            before.bfree - (units * ratio) as u64,
+            "{units} clusters at ratio {ratio}"
+        );
+        fs.flush_all();
+    }
+
     /// Give a fixture an orphan file: inode 9 is an extent-mapped one-block
     /// file at block 100, its block names `entries` and ends with the measured
     /// magic and (when the volume carries them) a checksum, and the superblock

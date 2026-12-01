@@ -1032,3 +1032,28 @@ cp "$NF" "$BBU/nf-pin.img"
 echo "  pin (copy the image before a run; the pin fills the last clusters and"
 echo "  then takes one cluster from the virgin group 2):"
 echo "    MPOS_EXT4_BIGALLOC_UNINIT_IMG=$BBU/nf-pin.img"
+
+# §3.108: the cluster ratio is the format's, not a measurement's shadow. The
+# superblock guard once refused anything over 256 *blocks*; e2fsprogs forms
+# clusters up to 256 MiB (1 GiB is "invalid cluster size"), so volumes at 512,
+# 1024 and 8192 blocks per cluster are valid and the allocator's arithmetic is
+# already in the cluster unit. Each image below is written by the driver's own
+# pin (§3.108's `MPOS_EXT4_BIGALLOC_RATIO_IMG`), then read back by e2fsck.
+BRAT="$DIR/bigalloc-ratios"
+mkdir -p "$BRAT"
+printf 'hello bigalloc\n' > "$BRAT/f.txt"
+for C in 2048 32768 131072 524288 1048576 8388608; do
+    case $C in
+        2048|32768|131072|524288) SZ=32M ;;
+        *) SZ=512M ;;
+    esac
+    IMG="$BRAT/r$C.img"
+    rm -f "$IMG"
+    truncate -s "$SZ" "$IMG"
+    mke2fs -q -F -t ext4 -b 1024 -C "$C" -O bigalloc,^has_journal "$IMG"
+    debugfs -w -R "write $BRAT/f.txt f" "$IMG" >/dev/null 2>&1
+    cp "$IMG" "$IMG.rw"
+    if e2fsck -fn "$IMG" > "$BRAT/fn-$C.log" 2>&1; then rc=0; else rc=$?; fi
+    echo "  ratio $C ($((C / 1024)) KiB cluster): e2fsck -fn rc=$rc"
+    echo "    MPOS_EXT4_BIGALLOC_RATIO_IMG=$IMG.rw"
+done
