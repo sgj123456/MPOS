@@ -7594,3 +7594,57 @@ cluster this large makes every write charge 256 MiB of volume even for one
 byte, which is the format's cost, not the driver's.
 
 **Gate** `build/gate-c256.log` exit 0 at two lanes: stage 1 **1578 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
+
+### 3.111 A virgin backup group is laid down without stealing its count (item 439)
+
+§3.104's named list left "a virgin backup group" open: the layout is the same
+inode/bitmap/table shape, but a backup group's superblock copy sits in its
+range, and that copy's cost is already in the descriptor.
+
+**Measured** on a 32 MiB, 1 KiB-block image (`mke2fs -b 1024 -I 256
+-O ^has_journal,^orphan_file,dir_index`, four groups, `flex_bg` on by
+default): group 1's descriptor says **free 7935 of 8192**, i.e. it already
+excludes its **257** blocks (superblock copy 1, descriptor copy 1,
+`reserved_gdt_blocks` 255). The group's own bitmaps and inode table are not in
+its range at all - `flex_bg` packs every group's bitmap and table into group
+0 (`bb 258/259/260/261`, `it 266/778/1290/1802`), so `own` counted **zero**
+blocks for group 1. `init_block_group`'s delta is `used - own`, so laying the
+group down computed `257 - 0 = 257` and took those 257 blocks twice: the
+descriptor free fell from 7935 to 7678, and every later e2fsck said the count
+disagreed with the map.
+
+**The fix**, in `src/vfs/ext4/alloc.rs::init_block_group`: the backup branch
+already marks `start`, `start + 1 + b` for `desc_blocks + reserved_gdt`; those
+blocks are now added to `own` too (clamped to the group's range). `own` is
+"the part the descriptor has *already* excluded", so a backup group's `used`
+and `own` agree and `delta` is zero.
+
+**The mount check had to learn the same distinction.** `Core::mount`'s
+descriptor-versus-bitmap count check (and the bitmap's checksum check) now
+skips a group whose `bg_flags` still says `_BLOCK_UNINIT`: that group's map is
+zeros **by definition** while its descriptor already netted the local metadata
+out, so checking either promise reads the layout that is not in use
+(`ext4 block bitmap disagrees with the descriptor's free-block count` was the
+refusal a legitimately virgin group drew).
+
+**Pin and numbers.** `a_virgin_backup_group_is_laid_down_without_stealing_its_free_count`
+(`MPOS_EXT4_BACKUP_UNINIT_IMG`): the crafted image marks group 1
+`_BLOCK_UNINIT` on an otherwise clean 32 MiB volume; group 0's 5865 free
+blocks are filled, one block spills into group 1. Asserts the group is a
+backup (its first block's superblock magic), that its descriptor free was
+7935 = 8192 - 257, that the flag clears, that the count is **7934**
+(8192 - 257 - 1 - one block taken, not 257), that the bitmap marks exactly the
+257 metadata bits + the block taken, and that a remount sees the file.
+Counterfactual (the backup copy not counted in `own`): the same pin reads
+**7677** where it wants 7934. `e2fsck -fn` on the written copy: rc 0
+(`12/8192 files`), group 1 flags `0x5` free 7934. Probe section builds the
+image (and prints groups 0-3).
+
+Named: a virgin **flex leader** (where the members' metadata would land in the
+leader's own range) is still unmeasured; a virgin backup group on a volume
+with `has_64bit` counters or `resize_inode` absent (reserved GDT 0) is not
+exercised; and the mount-time skip trusts `_BLOCK_UNINIT` the way e2fsprogs
+does, so a descriptor that sets the flag on an initialized map is a corrupt
+volume this driver will then not notice until the first allocation.
+
+**Gate** `build/gate-bbk.log` exit 0 at two lanes: stage 1 **1579 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).

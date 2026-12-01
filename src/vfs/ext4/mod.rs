@@ -3116,7 +3116,14 @@ impl Core {
                     u64::from(self.sb.blocks_per_group)
                 };
                 let map_len = (group_units.div_ceil(8) as usize).min(bs);
-                if blk_sum != 0 {
+                // A group whose block bitmap is still uninitialized (the
+                // descriptor's `_BLOCK_UNINIT`, laid down by the first
+                // allocation, §3.104/§3.111) has no written bitmap to compare:
+                // its descriptor excludes the group's local metadata while the
+                // page is zeros on purpose. Checking either promise there reads
+                // the layout that is not in use.
+                let blk_uninit = g0.flags & GROUP_BLOCK_UNINIT != 0;
+                if blk_sum != 0 && !blk_uninit {
                     let want = if self.sb.has_metadata_csum {
                         csum::bitmap_csum(self.sb.csum_seed, &page[..map_len])
                     } else {
@@ -3138,7 +3145,7 @@ impl Core {
                         .saturating_sub(first)
                         .min(u64::from(self.sb.blocks_per_group)) as usize;
                 let valid = valid_blocks.div_ceil(ratio.max(1) as usize);
-                if blk_sum != 0 {
+                if blk_sum != 0 && !blk_uninit {
                     let used = bits_set(&page[..map_len], valid);
                     if u64::from(blk_free) != valid as u64 - u64::from(used) {
                         return Err(if ratio > 1 {
@@ -11562,6 +11569,86 @@ mod tests {
             "{units} clusters at ratio {ratio}"
         );
         fs.flush_all();
+    }
+
+    /// §3.111: a **backup** group's bitmap is laid down without stealing its
+    /// free count. A backup group's descriptor already excludes its
+    /// superblock copy, the descriptor copy and the reserved GDT (measured:
+    /// 257 blocks, free 7935 of 8192 on a 32 MiB 1 KiB image), while `own`
+    /// counted only the group's bitmaps and table - which `flex_bg` packs in
+    /// group 0, so `own` was zero and the delta stole 257 free blocks. The fix
+    /// counts the backup copy in `own`; this pin spills one block into the
+    /// virgin backup group and reads the count.
+    #[test]
+    fn a_virgin_backup_group_is_laid_down_without_stealing_its_free_count() {
+        let Ok(path) = std::env::var("MPOS_EXT4_BACKUP_UNINIT_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the virgin-backup-group image");
+        let sectors = file.metadata().expect("metadata").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev.clone());
+        let _ = fs.root().unlink("fill");
+        let first = u64::from(fs.core.sb.first_data_block);
+        let bpg = u64::from(fs.core.sb.blocks_per_group);
+        let mut virgin = None;
+        let mut before = 0u64;
+        for g in 0..fs.core.groups {
+            let group = fs.core.group(g);
+            if group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT != 0 {
+                virgin = Some(g);
+                break;
+            }
+            before += u64::from(group.free_blocks);
+        }
+        let virgin = virgin.expect("an image with a virgin block bitmap");
+        let group = fs.core.group(virgin);
+        let start = first + u64::from(virgin) * bpg;
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(start, 0, &mut page);
+        assert_eq!(
+            u16::from_le_bytes([page[56], page[57]]),
+            0xEF53,
+            "the virgin group found is a backup (its first block is a superblock copy)"
+        );
+        assert_eq!(
+            u64::from(group.free_blocks) + 257,
+            bpg,
+            "a virgin backup group excludes its 257-block copy already ({})",
+            group.free_blocks
+        );
+        let fill = (before as usize + 1) * 1024;
+        let bytes: alloc::vec::Vec<u8> = (0..fill).map(|i| (i * 7 + 3) as u8).collect();
+        let f = fs
+            .root()
+            .create("fill", NodeKind::File, None)
+            .expect("create");
+        f.write_at(0, &bytes).expect("fill the earlier groups");
+        let group = fs.core.group(virgin);
+        assert_eq!(
+            group.flags & mpos_ext4::superblock::GROUP_BLOCK_UNINIT,
+            0,
+            "the backup group that served the allocation is no longer virgin"
+        );
+        assert_eq!(
+            group.free_blocks,
+            bpg as u32 - 257 - 1,
+            "the count moves by the block taken, not by the copy it laid down"
+        );
+        let mut page = alloc::vec![0u8; fs.core.block_size()];
+        fs.core.read_bytes(group.block_bitmap, 0, &mut page);
+        assert_eq!(&page[..32], &[0xffu8; 32], "the 257-block copy is marked");
+        assert_eq!(page[32] & 0b11, 0b11, "the 257th bit and the block taken");
+        assert_eq!(page[32] & 0b1111_1100, 0, "and nothing beyond it");
+        assert_eq!(&page[33..64], &[0u8; 31], "the rest of the map is clear");
+        fs.core.flush_all();
+        drop(fs);
+        let again = mounted(dev);
+        assert!(again.root().lookup("fill").is_ok());
     }
 
     /// §3.109: a full one-level index root grows a second level. The image's
