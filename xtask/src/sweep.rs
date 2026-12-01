@@ -64,10 +64,6 @@ pub struct Selection {
     /// cannot serve (not built, or in the machine's own gaps) is refused with
     /// the reason rather than dropped.
     pub only: Vec<String>,
-    /// Print the group-by-group left-out list. Off by default: a green sweep
-    /// that names fifty programs it did not run is the noise, and the one line
-    /// with the counts carries the fact.
-    pub verbose: bool,
 }
 
 /// The programs this run boots, and the ones `tests.toml` leaves out of it.
@@ -218,26 +214,17 @@ pub fn select<'a, T: TestProgram>(
         staged.len(),
         skipped.len()
     );
-    // Printed group by group rather than as a list of names, because the reason
-    // is the group: a reader has to be able to see at a glance whether the tests
-    // this run left out are the ones it meant to.
-    for group in config
-        .group_names(machine)
-        .into_iter()
-        .filter(|_| selection.verbose)
-    {
-        let left: Vec<&str> = skipped
-            .iter()
-            .filter(|test| config.groups_of(test.name(), machine).contains(&group))
-            .map(|test| test.name())
-            .collect();
-        if !left.is_empty() {
-            println!("  {group:11} {}", left.join(", "));
-        }
-    }
-    println!();
+    Ok(plan(built, staged))
+}
 
-    Ok(Plan { staged, skipped })
+/// The `Plan` every arm builds once its staged list is decided: the rest of the
+/// built programs are what `tests.toml` (or the caller's silence) left out.
+fn plan<'a, T: TestProgram>(built: &'a [T], staged: Vec<&'a T>) -> Plan<'a, T> {
+    let skipped: Vec<&'a T> = built
+        .iter()
+        .filter(|test| !staged.iter().any(|staged| staged.name() == test.name()))
+        .collect();
+    Plan { staged, skipped }
 }
 
 /// The `cargo xtask test <name>...` arm: stage exactly the names asked for.
@@ -269,16 +256,12 @@ fn select_by_name<'a, T: TestProgram>(
         }
         staged.push(test);
     }
-    let skipped: Vec<&'a T> = built
-        .iter()
-        .filter(|test| !staged.iter().any(|staged| staged.name() == test.name()))
-        .collect();
     println!(
         "user tests: {} staged by name ({})",
         staged.len(),
         selection.only.join(", ")
     );
-    Ok(Plan { staged, skipped })
+    Ok(plan(built, staged))
 }
 
 /// The `=== ` protocol, as both runners print it.
@@ -615,7 +598,6 @@ gaps = ["t-drm"]
             groups: vec!["nosuch".to_string()],
             all: false,
             only: Vec::new(),
-            verbose: false,
         };
         let error = select(
             Machine::X86_64,
@@ -673,7 +655,6 @@ gaps = ["t-drm"]
             groups: vec!["slow".to_string()],
             all: false,
             only: Vec::new(),
-            verbose: false,
         };
         let slow = select(Machine::X86_64, &config, &built, &slow).unwrap();
         assert_eq!(
@@ -701,7 +682,6 @@ gaps = ["t-drm"]
             groups: vec!["slow".to_string()],
             all: false,
             only: Vec::new(),
-            verbose: false,
         };
         let asked = select(Machine::Aarch64, &config, &built, &asked).unwrap();
         assert_eq!(
@@ -743,7 +723,6 @@ gaps = ["t-drm"]
             groups: vec!["external".to_string(), "slow".to_string()],
             all: false,
             only: Vec::new(),
-            verbose: false,
         };
         for machine in [Machine::X86_64, Machine::Aarch64] {
             let plan = select(machine, &config, &built, &asked).unwrap();
@@ -771,7 +750,6 @@ gaps = ["t-drm"]
             groups: vec![GAP_GROUP.to_string()],
             all: false,
             only: Vec::new(),
-            verbose: false,
         };
         for machine in [Machine::X86_64, Machine::Aarch64] {
             let error = select(machine, &config, &built, &selection)

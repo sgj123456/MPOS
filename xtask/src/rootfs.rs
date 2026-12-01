@@ -877,13 +877,19 @@ fn create_user(mount_dir: &Path, user: &UserConfig) -> Result<()> {
     println!(
         "rootfs: created the account {} ({})",
         user.name,
-        if user.groups.is_empty() {
-            "no extra groups".to_string()
-        } else {
-            user.groups.join(", ")
-        }
+        groups_summary(&user.groups)
     );
     Ok(())
+}
+
+/// How the account banners name the groups an account joins: one phrase for
+/// the empty list, the names otherwise.
+fn groups_summary(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "no extra groups".to_string()
+    } else {
+        groups.join(", ")
+    }
 }
 
 /// Run busybox `addgroup` inside the image with these arguments. One argument
@@ -1049,11 +1055,7 @@ fn create_account_without_chroot(mount_dir: &Path, user: &UserConfig) -> Result<
     println!(
         "rootfs: created the account {} ({}) without a chroot",
         user.name,
-        if user.groups.is_empty() {
-            "no extra groups".to_string()
-        } else {
-            user.groups.join(", ")
-        }
+        groups_summary(&user.groups)
     );
     Ok(())
 }
