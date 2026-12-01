@@ -320,7 +320,7 @@ impl Core {
     /// metadata (`8192 - 514 = 7678` measured), so the common case moves no
     /// count; the delta carries the cases where the range holds metadata the
     /// count did not exclude.
-    fn init_block_group(&self, g: u32) {
+    pub(crate) fn init_block_group(&self, g: u32) {
         let bs = self.block_size() as u64;
         let per = self.sb.blocks_per_group as u64;
         let first = self.sb.first_data_block as u64;
@@ -365,10 +365,22 @@ impl Core {
         let flex_start = g - g % flex;
         for d in flex_start..(flex_start + flex).min(self.groups) {
             let dg = self.group(d);
-            mark(dg.block_bitmap);
-            mark(dg.inode_bitmap);
+            // The leader's descriptor already excludes every member's
+            // metadata that lands in its range (measured: free 4080 of 8192
+            // for a leader hosting eight groups' 514-bit copies), so those
+            // blocks belong in `own` exactly like the leader's own - the
+            // leader's own bitmap and table were counted above, so only the
+            // other members add here (`docs/notes/` §3.111).
+            let mut count = |block: u64| {
+                if d != g && in_range(block) {
+                    own += 1;
+                }
+                mark(block);
+            };
+            count(dg.block_bitmap);
+            count(dg.inode_bitmap);
             for b in 0..itable {
-                mark(dg.inode_table + b);
+                count(dg.inode_table + b);
             }
         }
         // The backup rule the format records: 0 and 1 always, then powers of

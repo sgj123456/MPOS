@@ -1117,3 +1117,61 @@ for g in (0, 1, 2, 3):
 PY
 e2fsck -fn "$BB/vb.img" >/dev/null 2>&1 && echo "  e2fsck -fn: clean"
 echo "MPOS_EXT4_BACKUP_UNINIT_IMG=$BB/vb.img"
+
+# ---- §3.112: a virgin flex leader ---------------------------------------
+# With flex_bg, a flex's first group hosts every member's bitmap and inode
+# table; its descriptor already excludes all of them (8 x 514 = 4112 blocks,
+# free 4080 of 8192 on this `-G 8` image). Marking that leader `_BLOCK_UNINIT`
+# on an otherwise clean image is the case the driver's `own` used to miss.
+FL=$PWD/build/xprobe-fl
+rm -rf "$FL" && mkdir -p "$FL"
+truncate -s 256M "$FL/f.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -G 8 -O ^has_journal,^orphan_file,dir_index "$FL/f.img"
+python3 - "$FL/f.img" "$FL/fv.img" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], "rb").read())
+T = []
+for i in range(256):
+    c = i
+    for _ in range(8):
+        c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
+    T.append(c)
+def crc(c, b):
+    for x in b:
+        c = (c >> 8) ^ T[(c ^ x) & 0xff]
+    return c
+sb = 1024
+seed = struct.unpack_from("<I", d, sb + 624)[0]
+bpg = struct.unpack_from("<I", d, sb + 32)[0]
+ds = struct.unpack_from("<H", d, sb + 254)[0]
+# The second flex of a `-G 8` volume starts at group 8.
+g, off = 8, 2 * 1024 + 8 * struct.unpack_from("<H", d, sb + 254)[0]
+bb, ib, it = struct.unpack_from("<III", d, off)
+d[bb * 1024:(bb + 1) * 1024] = b"\0" * 1024
+struct.pack_into("<H", d, off + 18, struct.unpack_from("<H", d, off + 18)[0] | 0x2)
+v = crc(seed, bytes(d[bb * 1024:bb * 1024 + (bpg + 7) // 8]))
+struct.pack_into("<H", d, off + 24, v & 0xffff)
+struct.pack_into("<H", d, off + 56, v >> 16)
+tmp = bytearray(d[off:off + ds]); tmp[30] = tmp[31] = 0
+struct.pack_into("<H", d, off + 30, crc(crc(seed, struct.pack("<I", g)), bytes(tmp)) & 0xffff)
+open(sys.argv[2], "wb").write(d)
+PY
+echo "== a virgin flex leader (item 440)"
+python3 - "$FL/fv.img" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read(); sb = 1024
+ds = struct.unpack_from("<H", d, sb + 254)[0]
+for g in (8, 9):
+    off = 2 * 1024 + g * ds
+    print("  group %d: flags %#x free %d bb %d" % (
+        g, struct.unpack_from("<H", d, off + 18)[0],
+        struct.unpack_from("<H", d, off + 12)[0],
+        struct.unpack_from("<I", d, off)[0]))
+PY
+# This image is deliberately **invalid**: a flex leader's own inode table sits
+# in its range, so `_BLOCK_UNINIT` there contradicts the blocks it holds and
+# e2fsck refuses it (`组 8 块已被使用，但组被标记为 BLOCK_UNINIT`) - a virgin
+# flex leader is not a state a valid volume can have. The driver's `own`
+# arithmetic is pinned against this constructed state, not against a contract.
+e2fsck -fn "$FL/fv.img" 2>&1 | grep -E "BLOCK_UNINIT|错误|clean" | head -2
+echo "MPOS_EXT4_FLEX_UNINIT_IMG=$FL/fv.img"
