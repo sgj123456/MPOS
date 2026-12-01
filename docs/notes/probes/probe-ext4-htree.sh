@@ -468,3 +468,27 @@ PY
 echo "  a clean copy for the corruption pin (the test flips the cached root's"
 echo "  stored dt_checksum itself, after proving the clean index walks):"
 echo "    MPOS_EXT4_HTREE_CSUM_BAD_IMG=$BAD"
+
+# ---- §3.109: a full one-level index root (root directory itself) --------
+# The pin needs the root directory's own index *full*: 123 leaf entries, so
+# count == limit and the next long name splits a leaf and then the root. A
+# 1 KiB block holds three of the 250-byte names below, so 369 of them are
+# exactly 123 leaves; `e2fsck -fyD` builds the one-level root (levels 0,
+# count 123, limit 123) and the image is clean before the pin touches it.
+RF=$PWD/build/xprobe-rfull
+rm -rf "$RF" && mkdir -p "$RF"
+truncate -s 128M "$RF/rf.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O dir_index,^has_journal "$RF/rf.img"
+python3 - "$RF/cmds" <<'PY'
+import sys
+n = "z" * 240
+with open(sys.argv[1], "w") as f:
+    for i in range(369):
+        f.write("write /dev/null q%04d%s\n" % (i, n))
+PY
+debugfs -w -f "$RF/cmds" "$RF/rf.img" >/dev/null 2>&1
+e2fsck -fyD "$RF/rf.img" >/dev/null 2>&1
+echo "== a full one-level root (item 437)"
+debugfs -R "htree_dump <2>" "$RF/rf.img" 2>/dev/null | sed -n '4,9p'
+e2fsck -fn "$RF/rf.img" >/dev/null 2>&1 && echo "  e2fsck -fn: clean"
+echo "MPOS_EXT4_ROOTFULL_IMG=$RF/rf.img"
