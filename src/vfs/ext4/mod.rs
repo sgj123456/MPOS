@@ -12221,6 +12221,44 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_64bit_journal_is_replayed_when_the_volume_mounts() {
+        // The same one transaction as the committed-journal pin, but the
+        // journal declares `64BIT`: every tag carries a high block-number word
+        // and is 12 bytes (measured against `e2fsck`; §3.116). The replay must
+        // read the wide tag and land the committed write.
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 4];
+        log[0][0..4].copy_from_slice(&mpos_ext4::journal::MAGIC.to_be_bytes());
+        log[0][4..8].copy_from_slice(&mpos_ext4::journal::SUPERBLOCK_V2.to_be_bytes());
+        log[0][16..20].copy_from_slice(&4u32.to_be_bytes()); // s_maxlen
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes()); // s_first
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes()); // s_sequence
+        log[0][28..32].copy_from_slice(&1u32.to_be_bytes()); // s_start
+        log[0][40..44].copy_from_slice(&mpos_ext4::journal::INCOMPAT_64BIT.to_be_bytes());
+        log[1] = journal_header(mpos_ext4::journal::DESCRIPTOR, 1);
+        let mut tag = [0u8; 12];
+        tag[0..4].copy_from_slice(&EXT4_HELLO_BLOCK.to_be_bytes());
+        tag[6..8].copy_from_slice(&mpos_ext4::journal::TAG_LAST.to_be_bytes());
+        log[1][12..24].copy_from_slice(&tag);
+        log[2][..12].copy_from_slice(b"wide-tags!!\n");
+        log[3] = journal_header(mpos_ext4::journal::COMMIT, 1);
+        let uuid = install_journal(&dev, &log);
+        critical_section::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let descriptor = 101 * 1024 + 24;
+            disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
+        });
+        ext4_feature(&dev, 1024 + 96, INCOMPAT_RECOVER);
+        let fs = mounted(dev.clone());
+        assert!(!fs.read_only(), "a replayed wide-tag journal means writes");
+        assert_eq!(
+            read_all(&*fs.root().lookup("hello").expect("hello"), 11),
+            b"wide-tags!!".to_vec(),
+            "the wide-tag committed write landed before the mount was handed out"
+        );
+    }
+
+    #[test]
     fn a_volume_never_marked_cleanly_unmounted_mounts_read_only() {
         let dev = Arc::new(format_ext4());
         // Clear EXT2_VALID_FS from s_state: the marker a crash leaves behind.
