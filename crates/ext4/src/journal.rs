@@ -114,24 +114,58 @@ pub struct Super {
     pub checksum_type: u32,
 }
 
-/// The journal's `64BIT` feature (`s_feature_incompat` bit 3), which widens a
-/// tag from 8 to 12 bytes. Not measured: the e2fsprogs here calls a journal
-/// superblock that declares it corrupt (`docs/notes/03-filesystem.md` §3.58).
-pub const INCOMPAT_64BIT: u32 = 1 << 3;
+/// The journal's `REVOKE` feature (`s_feature_incompat` bit 0): the log may
+/// carry revoke tables, which this reader already follows.
+pub const INCOMPAT_REVOKE: u32 = 1 << 0;
 
-/// The journal's checksum features (`s_feature_incompat` bits 1 and 2): a
-/// checksummed journal stores a per-block checksum this crate has not measured.
-pub const INCOMPAT_CHECKSUM_V2: u32 = 1 << 1;
-/// See [`INCOMPAT_CHECKSUM_V2`].
-pub const INCOMPAT_CHECKSUM_V3: u32 = 1 << 2;
+/// The journal's `64BIT` feature (`s_feature_incompat` bit 1): every block
+/// number on a tag carries a high word too, so a tag widens from 8 to 12 bytes.
+/// Measured: `dumpe2fs -h` prints `journal_64bit` for this bit, and a hand-built
+/// journal whose tags carry the extra `t_blocknr_high` word is replayed by
+/// `e2fsck -fy` (`docs/notes/03-filesystem.md` §3.116). The wide tag is
+/// `t_blocknr` be32, `t_checksum` be16, `t_flags` be16, `t_blocknr_high` be32.
+pub const INCOMPAT_64BIT: u32 = 1 << 1;
+
+/// The journal's `ASYNC_COMMIT` feature (`s_feature_incompat` bit 2): a commit
+/// block that also carries checksums, letting fsync return before the commit
+/// block reaches the platter. Not measured; refused.
+pub const INCOMPAT_ASYNC_COMMIT: u32 = 1 << 2;
+
+/// The journal's `CHECKSUM_V2` feature (`s_feature_incompat` bit 3): a per-tag
+/// `t_checksum` word that this crate has not measured. Refused.
+pub const INCOMPAT_CHECKSUM_V2: u32 = 1 << 3;
+
+/// The journal's `CHECKSUM_V3` feature (`s_feature_incompat` bit 4): one crc32c
+/// at the tail of each metadata block (descriptor, commit, revoke) instead of a
+/// per-tag word. Not measured; refused. (The earlier constants named bit 3
+/// "64BIT" and bits 1/2 "CHECKSUM_V2"/"CHECKSUM_V3"; `dumpe2fs -h` measures the
+/// names above, so a real v3 journal was being *accepted* and then misparsed -
+/// §3.116.)
+pub const INCOMPAT_CHECKSUM_V3: u32 = 1 << 4;
+
+/// The journal's `FAST_COMMIT` feature (`s_feature_incompat` bit 5): a compact
+/// per-inode delta log stored in the journal. Not measured; refused.
+pub const INCOMPAT_FAST_COMMIT: u32 = 1 << 5;
+
+/// The legacy `CHECKSUM` compat feature (`s_feature_compat` bit 0): a crc32c on
+/// every journal block. Not measured; refused.
+pub const COMPAT_CHECKSUM: u32 = 1 << 0;
+
+/// The features a replay cannot follow safely: the per-block checksum schemes
+/// (v2 and v3), the checksum-carrying commit and the fast-commit delta log.
+/// `64BIT` is not in this set - it only widens a tag, and that is measured.
+pub const UNMEASURED_INCOMPAT: u32 =
+    INCOMPAT_ASYNC_COMMIT | INCOMPAT_CHECKSUM_V2 | INCOMPAT_CHECKSUM_V3 | INCOMPAT_FAST_COMMIT;
 
 impl Super {
     /// Read a journal superblock from the log's first block.
     ///
     /// Returns `None` for a block that is not a v2 superblock, or one whose
     /// bounds do not agree (`first` past `maxlen`, `start` past `maxlen`). A
-    /// journal that declares a tag-width or checksum feature this crate has not
-    /// measured is also `None`: replaying it would be a guess.
+    /// journal that declares a checksum (`v2`/`v3`/legacy compat), a fast-commit
+    /// delta log, or an async-commit block this crate has not measured is also
+    /// `None`: replaying it would be a guess. `64BIT` is accepted - it only
+    /// widens a tag, measured against `e2fsck`.
     pub fn parse(block: &[u8]) -> Option<Self> {
         if block.len() < 84 || be32(block, 0) != MAGIC || be32(block, 4) != SUPERBLOCK_V2 {
             return None;
@@ -140,12 +174,19 @@ impl Super {
         let first = be32(block, 20);
         let sequence = be32(block, 24);
         let start = be32(block, 28);
+        let compat = be32(block, 36);
         let incompat = be32(block, 40);
         let checksum_type = be32(block, 80);
         if maxlen == 0 || first == 0 || first > maxlen || start > maxlen {
             return None;
         }
-        if incompat & (INCOMPAT_64BIT | INCOMPAT_CHECKSUM_V2 | INCOMPAT_CHECKSUM_V3) != 0 {
+        if incompat & UNMEASURED_INCOMPAT != 0 || compat & COMPAT_CHECKSUM != 0 {
+            return None;
+        }
+        // A journal that names a checksum type without the incompat bit that
+        // carries it is inconsistent: refuse rather than replay its tags as if
+        // they had no checksum words.
+        if checksum_type != 0 {
             return None;
         }
         Some(Self {
@@ -156,6 +197,12 @@ impl Super {
             incompat,
             checksum_type,
         })
+    }
+
+    /// Whether this log's tags are 12 bytes (`64BIT`): each tag carries a high
+    /// word after its flags word, so a descriptor's tag walk steps 12 bytes.
+    pub fn wide_tags(&self) -> bool {
+        self.incompat & INCOMPAT_64BIT != 0
     }
 }
 
@@ -195,35 +242,55 @@ pub struct Descriptor {
     pub tags: Vec<Tag>,
 }
 
+/// Read a descriptor block whose tags are the narrow (8-byte) shape.
+///
+/// This is the journal `mke2fs` writes on a volume whose journal does not
+/// declare `64BIT`. A `64BIT` journal widens each tag to 12 bytes; use
+/// [`descriptor_tags`] with `wide_tags = true` for it.
+pub fn descriptor(block: &[u8], uuid: &[u8; 16]) -> Option<Descriptor> {
+    descriptor_tags(block, uuid, false)
+}
+
 /// Read a descriptor block, resolved against the filesystem uuid.
 ///
-/// The tag is 8 bytes (`t_blocknr` be32, `t_checksum` be16, `t_flags` be16);
-/// a 16-byte uuid follows unless the tag sets [`TAG_SAME_UUID`]. `uuid` is the
+/// A tag is 8 bytes (`t_blocknr` be32, `t_checksum` be16, `t_flags` be16) on a
+/// narrow journal, and 12 bytes when `wide_tags` (the journal's `64BIT` feature,
+/// [`Super::wide_tags`]): the extra `t_blocknr_high` be32 widens the block
+/// number, so the tag is `t_blocknr`, `t_checksum`, `t_flags`, `t_blocknr_high`
+/// (measured with `e2fsck -fy` replaying a hand-built wide journal, §3.116).
+/// A 16-byte uuid follows unless the tag sets [`TAG_SAME_UUID`]. `uuid` is the
 /// filesystem's uuid: a tag that carries a different one names a journal from a
 /// different volume, so the descriptor is refused rather than replayed. The
 /// walk stops after a [`TAG_LAST`] tag (the measured shape has the last tag
 /// carry it) and refuses a tag that runs past the block or names block 0.
-pub fn descriptor(block: &[u8], uuid: &[u8; 16]) -> Option<Descriptor> {
+pub fn descriptor_tags(block: &[u8], uuid: &[u8; 16], wide_tags: bool) -> Option<Descriptor> {
     if block.len() < 12 || be32(block, 0) != MAGIC || be32(block, 4) != DESCRIPTOR {
         return None;
     }
     let sequence = be32(block, 8);
+    let tag_len = if wide_tags { 12 } else { 8 };
     let mut tags = Vec::new();
     let mut at = 12;
     loop {
-        if at + 8 > block.len() {
+        if at + tag_len > block.len() {
             return None;
         }
-        let blocknr = be32(block, at);
+        let low = u64::from(be32(block, at));
         let flags = be16(block, at + 6);
+        let high = if wide_tags {
+            u64::from(be32(block, at + 8))
+        } else {
+            0
+        };
+        let blocknr = low | (high << 32);
         if blocknr == 0 {
             return None;
         }
         tags.push(Tag {
-            block: u64::from(blocknr),
+            block: blocknr,
             flags,
         });
-        at += 8;
+        at += tag_len;
         if flags & TAG_SAME_UUID == 0 {
             if at + 16 > block.len() || block[at..at + 16] != uuid[..] {
                 return None;
@@ -233,7 +300,7 @@ pub fn descriptor(block: &[u8], uuid: &[u8; 16]) -> Option<Descriptor> {
         if flags & TAG_LAST != 0 {
             return Some(Descriptor { sequence, tags });
         }
-        if tags.len() > block.len() / 8 {
+        if tags.len() > block.len() / tag_len {
             // Unreachable given the bound above, kept as the explicit refusal
             // the loop's termination does not depend on.
             return None;
@@ -382,7 +449,10 @@ pub struct Plan<'a> {
 /// they name, which is jbd2's own rule (its replay pass sweeps the revoke
 /// lists first, then skips any write whose block is on them). `wide` is the
 /// filesystem's 64BIT feature: the revoke records are 8 bytes there and 4
-/// bytes otherwise (measured through logdump, §3.58).
+/// bytes otherwise (measured through logdump, §3.58). The *tag* width is a
+/// different question, answered by the journal superblock itself
+/// ([`Super::wide_tags`]), so a 64-bit journal on a 64-bit filesystem reads
+/// 12-byte tags and 8-byte revoke records.
 ///
 /// `None` means the log is not one this reader can follow safely - a sequence
 /// that does not match, a block type it does not know, a truncated region -
@@ -417,7 +487,7 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
         match blocktype {
             SUPERBLOCK_V2 => break,
             DESCRIPTOR => {
-                let read = descriptor(blocks[at], uuid)?;
+                let read = descriptor_tags(blocks[at], uuid, sb.wide_tags())?;
                 if read.sequence != expected {
                     // A block left in the log by an earlier cycle. The log ends
                     // here: a descriptor whose sequence is not the one the log
@@ -757,20 +827,118 @@ mod tests {
     }
 
     #[test]
-    fn an_unmeasured_journal_feature_is_refused() {
+    fn the_journal_feature_bits_carry_the_measured_names() {
+        // `dumpe2fs -h` on a journal superblock with each bit set prints these
+        // names (probe-ext4-journal.sh, §3.116): that is the measurement that
+        // corrects the earlier "bit 3 is 64BIT" reading (bit 3 is CSumV2).
+        assert_eq!(INCOMPAT_REVOKE, 1 << 0);
+        assert_eq!(INCOMPAT_64BIT, 1 << 1);
+        assert_eq!(INCOMPAT_ASYNC_COMMIT, 1 << 2);
+        assert_eq!(INCOMPAT_CHECKSUM_V2, 1 << 3);
+        assert_eq!(INCOMPAT_CHECKSUM_V3, 1 << 4);
+        assert_eq!(INCOMPAT_FAST_COMMIT, 1 << 5);
+        assert_eq!(COMPAT_CHECKSUM, 1 << 0);
+        assert_eq!(
+            UNMEASURED_INCOMPAT,
+            INCOMPAT_ASYNC_COMMIT
+                | INCOMPAT_CHECKSUM_V2
+                | INCOMPAT_CHECKSUM_V3
+                | INCOMPAT_FAST_COMMIT
+        );
+        assert_eq!(UNMEASURED_INCOMPAT & INCOMPAT_64BIT, 0, "64BIT is served");
+    }
+
+    #[test]
+    fn a_64bit_journal_is_accepted_and_checksum_journals_are_refused() {
         let mut block = [0u8; 1024];
         block[0..4].copy_from_slice(&MAGIC.to_be_bytes());
         block[4..8].copy_from_slice(&SUPERBLOCK_V2.to_be_bytes());
         block[16..20].copy_from_slice(&4096u32.to_be_bytes());
         block[20..24].copy_from_slice(&1u32.to_be_bytes());
         block[40..44].copy_from_slice(&INCOMPAT_64BIT.to_be_bytes());
-        assert_eq!(Super::parse(&block[..]), None, "64-bit tags are unmeasured");
-        block[40..44].copy_from_slice(&INCOMPAT_CHECKSUM_V2.to_be_bytes());
+        let wide = Super::parse(&block[..]).expect("64-bit tags are measured");
+        assert!(wide.wide_tags());
+        for bit in [
+            INCOMPAT_ASYNC_COMMIT,
+            INCOMPAT_CHECKSUM_V2,
+            INCOMPAT_CHECKSUM_V3,
+            INCOMPAT_FAST_COMMIT,
+        ] {
+            block[40..44].copy_from_slice(&bit.to_be_bytes());
+            assert_eq!(
+                Super::parse(&block[..]),
+                None,
+                "feature {bit:#x} is unmeasured and refused"
+            );
+        }
+        // A legacy compat checksum, and a checksum_type with no incompat bit
+        // to carry it, are both refused rather than replayed as unchecksummed.
+        block[40..44].copy_from_slice(&0u32.to_be_bytes());
+        block[36..40].copy_from_slice(&COMPAT_CHECKSUM.to_be_bytes());
+        assert_eq!(Super::parse(&block[..]), None, "legacy compat checksum");
+        block[36..40].copy_from_slice(&0u32.to_be_bytes());
+        block[80..84].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(Super::parse(&block[..]), None, "checksum_type with no bit");
+    }
+
+    #[test]
+    fn a_widened_tag_reads_a_block_above_the_thirty_two_bit_line() {
+        // A `64BIT` journal's tag is 12 bytes; the high word widens the number.
+        let mut block = header(DESCRIPTOR, 7);
+        let mut tag = [0u8; 12];
+        tag[0..4].copy_from_slice(&0x0000_0102u32.to_be_bytes()); // low
+        tag[4..6].copy_from_slice(&0u16.to_be_bytes()); // t_checksum (unused)
+        tag[6..8].copy_from_slice(&(TAG_SAME_UUID | TAG_LAST).to_be_bytes());
+        tag[8..12].copy_from_slice(&3u32.to_be_bytes()); // high
+        block[12..24].copy_from_slice(&tag);
+        let read = descriptor_tags(&block[..], &UUID, true).expect("a wide descriptor");
+        assert_eq!(read.sequence, 7);
+        assert_eq!(read.tags[0].block, (3u64 << 32) | 0x102);
+        assert!(read.tags[0].last());
+        // Read as a narrow descriptor the same bytes step 8 at a time, so the
+        // high word is never consumed: the block number comes out truncated
+        // (0x102, not 3<<32|0x102). That difference is why the `wide_tags`
+        // switch must follow the journal superblock, not be guessed.
+        let narrow = descriptor_tags(&block[..], &UUID, false).expect("the bytes still parse");
         assert_eq!(
-            Super::parse(&block[..]),
-            None,
-            "journal checksums are unmeasured"
+            narrow.tags[0].block, 0x102,
+            "the narrow walk drops the high word"
         );
+    }
+
+    #[test]
+    fn a_wide_tag_journal_transaction_is_planned() {
+        // The plan reads a descriptor's tag width from the journal superblock,
+        // so the same transaction body with 12-byte tags replays like any other.
+        let mut sb_block = header(SUPERBLOCK_V2, 0);
+        sb_block[16..20].copy_from_slice(&4u32.to_be_bytes()); // s_maxlen
+        sb_block[20..24].copy_from_slice(&1u32.to_be_bytes()); // s_first
+        sb_block[24..28].copy_from_slice(&1u32.to_be_bytes()); // s_sequence
+        sb_block[28..32].copy_from_slice(&1u32.to_be_bytes()); // s_start
+        sb_block[40..44].copy_from_slice(&INCOMPAT_64BIT.to_be_bytes());
+        let mut descriptor = header(DESCRIPTOR, 1);
+        let mut tag = [0u8; 12];
+        tag[0..4].copy_from_slice(&4417u32.to_be_bytes());
+        tag[6..8].copy_from_slice(&TAG_LAST.to_be_bytes());
+        descriptor[12..24].copy_from_slice(&tag);
+        descriptor[24..40].copy_from_slice(&UUID);
+        let mut data = [0u8; 1024];
+        data[..4].copy_from_slice(b"WIDE");
+        let blocks = [sb_block, descriptor, data, header(COMMIT, 1)];
+        let refs: Vec<&[u8]> = blocks.iter().map(|b| &b[..]).collect();
+        let sb = Super {
+            maxlen: 4,
+            first: 1,
+            sequence: 1,
+            start: 1,
+            incompat: INCOMPAT_64BIT,
+            checksum_type: 0,
+        };
+        let plan = plan(&refs, &sb, &UUID, false).expect("the wide transaction replays");
+        assert_eq!(plan.transactions, 1);
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].block, 4417);
+        assert_eq!(&plan.writes[0].data[..4], b"WIDE");
     }
 
     #[test]

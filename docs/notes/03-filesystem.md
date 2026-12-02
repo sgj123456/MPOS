@@ -4748,7 +4748,8 @@ tag unless that tag's flags carry `SAME_UUID` (`0x2`); `LAST_TAG` is `0x8`. The
 first attempt of this probe put flags where the checksum goes, and `logdump`
 immediately read the following tags as garbage (`FS block 4289027157 ... flags
 0x939`) - the field order is measured, not assumed. Declaring the journal's own
-`64BIT` (`0x8`) switches it to the wide tag; that shape is named unmeasured below.
+`64BIT` (**bit `0x2`** - §3.116 corrects an earlier `0x8` reading) switches it to a
+ 12-byte wide tag, measured and replayed in §3.116.
 
 **A hand-built transaction replays exactly.** Descriptor at journal block 1
 (`h_magic=0xc03b3998`, `h_blocktype=1`, `h_sequence=1`), one tag
@@ -4786,10 +4787,13 @@ terminate within 20-30 s on any hand-built transaction carrying a revoke table,
 even with correct 8-byte records and a benign target; a timeout is a limit of the
 hand-built state, not a format verdict, so revoke's body is measured by
 `logdump`'s parse only, and its *replay effect* is unnamed. (2) A journal
-superblock claiming `64BIT` (`0x8`, also `0xa`/`0xc`) is rejected outright:
-`日志超级块已损坏。` (rc 12), while `0x0`, `0x2`, `0x4` are accepted - so the
-**64-bit journal tag shape and any journal checksum family** are unmeasured, and
-the journals `mke2fs` creates declare no features (8-byte tags). A read-only
+superblock claiming `0x8` (`journal_checksum_v2`, no real checksums) is rejected
+outright: `日志超级块已损坏。` (rc 12), while `0x0`, `0x2`, `0x4` are accepted.
+The names were later read off `dumpe2fs -h` (§3.116): `0x2` is `journal_64bit`
+(not `0x8`, which is checksum_v2), and a `0x2` journal takes the 12-byte wide
+tag, measured and replayed there. So the **64-bit journal tag shape is now
+measured**, but any journal checksum family stays unmeasured and refused; the
+journals `mke2fs` creates declare no features (8-byte tags). A read-only
 check never replays at all: `e2fsck -fn` prints `警告：跳过日志恢复流程，因为正在
 进行只读的文件系统检查。`, so a read-only mount sees the checkpoint state - which
 is exactly what this kernel's read-only mount of a `has_journal` volume does
@@ -7844,4 +7848,68 @@ driver-written): `2 passed`; `e2fsck -fn` rc 0 on both written copies.
 `cargo xtask clippy` exit 0 (within the ratchet); both fmt workspaces clean. The
 kernel sweep was not run for this item: the change is host-tested driver code
 and the request was to verify outside the kernel.
+
+## §3.116 The journal's own feature bits are named, and the 64-bit tag is replayed (item 444)
+
+**The names were read off e2fsprogs, and three constants were wrong.** `dumpe2fs
+-h` prints the name of every `s_feature_incompat` bit set on the journal
+superblock (`Journal features:`), and the probe now loops bits 1,2,4,8,16,32 to
+print each. Measured (e2fsprogs 1.47.4):
+
+| bit | `dumpe2fs -h` name |
+|---|---|
+| `0x01` | `journal_incompat_revoke` |
+| `0x02` | **`journal_64bit`** |
+| `0x04` | `journal_async_commit` |
+| `0x08` | `journal_checksum_v2` |
+| `0x10` | `journal_checksum_v3` |
+| `0x20` | `FEATURE_I5` (fast commit) |
+
+§3.58 had read `64BIT` as `0x8` and the checksum features as `0x2`/`0x4` - two
+bits off, so the crate's `INCOMPAT_64BIT`, `INCOMPAT_CHECKSUM_V2`/`_V3` were all
+wrong. The consequence was real: a journal declaring `0x10` (`checksum_v3`) was
+**accepted** and then misparsed, where §3.58 thought it was accepting a 64-bit
+journal. The probe's old `t4` also labelled `0x8` "64BIT"; it is corrected to
+"`0x8` = checksum_v2, no checksums => corrupt".
+
+**The wide tag is 12 bytes, measured.** A journal declaring `0x2` widens each
+`journal_block_tag_t` from 8 to **12 bytes**: `t_blocknr` be32, `t_checksum`
+be16, `t_flags` be16, then `t_blocknr_high` be32 (the low first, the high last);
+the 16-byte uuid still follows unless `SAME_UUID`. The probe crafts one (12-byte
+tag, `LAST_TAG`) on a `has_journal` image and hands it to `e2fsck -fy`: `logdump`
+prints `FS block 1204 logged at journal block 2 (flags 0x8)` and `Found expected
+sequence 1, type 2 (commit block) at block 3`, and `e2fsck` prints `正在恢复日志`
+and replays the logged bytes. So the tag shape is measured, not guessed.
+
+**What landed.** `crates/ext4/src/journal.rs`: the six `INCOMPAT_*` constants and
+`COMPAT_CHECKSUM` carry the measured values; `UNMEASURED_INCOMPAT` is
+`ASYNC_COMMIT|CHECKSUM_V2|CHECKSUM_V3|FAST_COMMIT` (64BIT excluded now that it is
+read). `Super::parse` refuses any `UNMEASURED_INCOMPAT` bit, any `COMPAT_CHECKSUM`
+bit, or a nonzero `checksum_type`; `Super::wide_tags()` reads the 64BIT bit. New
+`descriptor_tags(block, uuid, wide_tags)` reads 12-byte tags when wide and 8
+otherwise; `plan` chooses the width from the journal superblock's own feature
+word (the *revoke* record width still comes from the filesystem's 64BIT, per
+§3.58). `descriptor()` stays a narrow wrapper, so the fuzz target and the old
+pins are unchanged.
+
+**Counterfactual.** Reading a 12-byte-tag descriptor as narrow shifts every tag
+by 4 bytes: the pin `a_widened_tag_reads_a_block_above_the_thirty_two_bit_line`
+reads the same bytes both ways and the narrow walk drops the high word (block
+`0x102` instead of `0x102_0000_0000`), and on a real two-tag descriptor the
+commit would not be found - a crashed 64BIT volume would be left read-only
+rather than replayed. The driver pin
+`a_committed_64bit_journal_is_replayed_when_the_volume_mounts` proves the wide
+path lands the committed write (`wide-tags!!`) with the volume writable.
+
+**Still refused, named not hidden.** Journal checksums (`checksum_v2`/`_v3`,
+`async_commit`, fast commit) and any nonzero `s_checksum_type` are refused: this
+`e2fsprogs` will not enable journal checksums (`tune2fs`/`mke2fs` decline), so a
+checksummed journal cannot be brought into existence here to measure against -
+unmeasured, therefore refused rather than replayed blind.
+
+**Verification.** Crate suite `cargo test -p mpos-ext4 --lib`: **113 passed**
+(four new pins replacing the one feature-mask test). Driver host test
+`a_committed_64bit_journal_is_replayed_when_the_volume_mounts` passes. Probe
+`docs/notes/probes/probe-ext4-journal.sh` §V prints the bit table and replays
+the crafted 64-bit-tag transaction (e2fsck `正在恢复日志`, content replaced).
 

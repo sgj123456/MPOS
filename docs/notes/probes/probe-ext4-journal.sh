@@ -189,11 +189,13 @@ payload = be32(0) + b'escaped-block'  # at rest an escaped block's first word is
 put(b, 1, desc(1, [(gblock, 0x1 | 0x8, True)])); put(b, 2, datum(payload)); put(b, 3, commit(1))
 open(d + '/t3.img', 'wb').write(b)
 
-# 4. the 64bit journal feature a hand-built superblock can claim.
+# 4. a superblock claiming incompat 0x8, which dumpe2fs names journal_checksum_v2
+#    (see §V): offered with no real checksums it is corrupt, which is why the
+#    crate refuses every checksum feature rather than replaying them blind.
 b = bytearray(raw); jsb(b, 1, 1, 0x8)
 put(b, 1, desc(1, [(gblock, 0x8, True)])); put(b, 2, datum(new)); put(b, 3, commit(1))
 open(d + '/t4.img', 'wb').write(b)
-print("wrote t1 (one block), t2 (two blocks, SAME_UUID), t3 (ESCAPE), t4 (journal 64BIT)")
+print("wrote t1 (one block), t2 (two blocks, SAME_UUID), t3 (ESCAPE), t4 (0x8 = checksum_v2, no checksums)")
 PYJ
 for t in t1 t2 t3; do
     echo "-- $t, read by e2fsprogs' own journal walker:"
@@ -213,7 +215,7 @@ print("   journal superblock: sequence %d start %d"
          struct.unpack_from('>I', d, jstart * 1024 + 28)[0]))
 PYJ
 done
-echo "-- t4, offered to e2fsck: it calls the journal superblock corrupt:"
+echo "-- t4 (incompat 0x8 = journal_checksum_v2, no checksums), offered to e2fsck: corrupt:"
 e2fsck -fn "$DIR/t4.img" 2>&1 | grep -E '日志超级块' || true
 
 echo
@@ -269,7 +271,90 @@ print("  crafted: start %d, descriptor@log %d, data@log 1, commit@log 2, target 
       % (maxlen - 1, maxlen - 1, fb))
 PY
 cp "$BA/wrap.img" "$BA/wrap-fy.img"
-e2fsck -fy "$BA/wrap-fy.img" > "$BA/fy.log" 2>&1
-grep -E '恢复日志' "$BA/fy.log" | sed 's/^/  /'
+e2fsck -fy "$BA/wrap-fy.img" > "$BA/fy.log" 2>&1 || true
+grep -E '恢复日志' "$BA/fy.log" | sed 's/^/  /' || true
 debugfs -R "cat f" "$BA/wrap-fy.img" 2>/dev/null | head -1 | sed 's/^/  replayed: /'
 echo "MPOS_EXT4_WRAP_BA_IMG=$BA/wrap.img"
+
+# == §V the journal's feature bits and 64-bit tags, measured (item 444) ======
+# e2fsprogs' own reader names each `s_feature_incompat` bit; that is the
+# measurement behind the crate's constants (§3.116). bit 3 is CSumV2, NOT 64BIT
+# (the earlier reading was two bits off), and a `64BIT` journal widens each tag
+# from 8 to 12 bytes - `e2fsck -fy` replays one this probe builds.
+echo
+echo "== §V the journal's incompat bits, named by dumpe2fs =="
+FEAT="$DIR/feat"
+rm -rf "$FEAT" && mkdir -p "$FEAT"
+truncate -s 16M "$FEAT/f.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 "$FEAT/f.img"
+FJS=$(debugfs -R "blocks <8>" "$FEAT/f.img" 2>/dev/null | awk '{print $1}' | tr -d ' ')
+for bit in 1 2 4 8 16 32; do
+    python3 - "$FEAT/f.img" "$FJS" "$bit" "$FEAT/b.img" <<'PY'
+import struct, sys
+src, js, bit, dst = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+d = bytearray(open(src, 'rb').read())
+struct.pack_into('>I', d, js * 1024 + 40, bit)
+open(dst, 'wb').write(d)
+PY
+    name=$(dumpe2fs -h "$FEAT/b.img" 2>/dev/null | sed -n 's/^Journal features: *//p')
+    printf '  bit %#04x -> %s\n' "$bit" "$name"
+done
+
+echo
+echo "== §V a 64-bit-tag journal, replayed by e2fsck -fy =="
+J64="$DIR/j64"
+rm -rf "$J64" && mkdir -p "$J64"
+truncate -s 16M "$J64/w.img"
+mke2fs -q -F -t ext4 -b 1024 -I 256 -O has_journal "$J64/w.img"
+printf 'OLD-CONTENT-64\n' > "$J64/old.txt"
+printf 'NEW64-CONTENT-OK\n' > "$J64/new.txt"
+debugfs -w -R "write $J64/old.txt g" "$J64/w.img" >/dev/null 2>&1
+JS6=$(debugfs -R "blocks <8>" "$J64/w.img" 2>/dev/null | awk '{print $1}' | tr -d ' ')
+GB6=$(debugfs -R "blocks g" "$J64/w.img" 2>/dev/null | sed 's/ .*//' | head -1)
+python3 - "$J64/w.img" "$JS6" "$GB6" <<'PY'
+import struct, sys
+img, jstart, gblock = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+MAGIC = 0xC03B3998
+be32 = lambda x: struct.pack('>I', x)
+raw = bytearray(open(img, 'rb').read())
+uuid = bytes(raw[1024 + 104:1024 + 120])
+new = open(img.rsplit('/', 1)[0] + '/new.txt', 'rb').read()
+hdr = lambda typ, seq: be32(MAGIC) + be32(typ) + be32(seq)
+def put(b, logical, body):
+    off = (jstart + logical) * 1024
+    block = body[:1024] + bytes(1024 - len(body[:1024]))  # pad, never resize
+    b[off:off + 1024] = block
+def jsb(b, start, seq, incompat):
+    off = jstart * 1024
+    struct.pack_into('>I', b, off + 24, seq)
+    struct.pack_into('>I', b, off + 28, start)
+    struct.pack_into('>I', b, off + 40, incompat)
+    inc = struct.unpack_from('<I', b, 1024 + 96)[0]
+    struct.pack_into('<I', b, 1024 + 96, inc | 4)   # INCOMPAT_RECOVER
+def tag64(blocknr, flags, high=0):
+    # 12 bytes: t_blocknr, t_checksum, t_flags, t_blocknr_high (all big-endian).
+    return be32(blocknr) + struct.pack('>HH', 0, flags) + be32(high)
+def desc64(seq, entries):
+    body = bytearray(1024); body[0:12] = hdr(1, seq); p = 12
+    for (bn, fl, u) in entries:
+        body[p:p + 12] = tag64(bn, fl); p += 12
+        if u:
+            body[p:p + 16] = uuid; p += 16
+    return body
+b = bytearray(raw); jsb(b, 1, 1, 0x2)        # 0x2 = journal_64bit
+put(b, 1, desc64(1, [(gblock, 0x8, True)]))  # LAST tag, then the uuid
+put(b, 2, new); put(b, 3, hdr(2, 1))         # data, then commit
+open(img, 'wb').write(b)
+print("  crafted: incompat 0x2, 12-byte tags, log %d, target fs block %d" % (jstart, gblock))
+PY
+echo "  -- dumpe2fs names the feature:"
+dumpe2fs -h "$J64/w.img" 2>/dev/null | sed -n 's/^Journal features: */    @ /p'
+echo "  -- e2fsprogs logdump walks the wide tags:"
+debugfs -R "logdump -a" "$J64/w.img" 2>/dev/null | grep -E 'FS block .* logged|Found expected sequence 1, type 2' | sed 's/^/    /' || true
+cp "$J64/w.img" "$J64/fy.img"
+# e2fsck exits 1 when it repairs the block count our crafted write disturbs;
+# the replay itself is what the check reads, so a nonzero code is not a failure.
+e2fsck -fy "$J64/fy.img" > "$J64/fy.log" 2>&1 || true
+grep -E '恢复日志' "$J64/fy.log" | sed 's/^/    /' || true
+debugfs -R "cat g" "$J64/fy.img" 2>/dev/null | head -1 | sed 's/^/    replayed content: /' || true
+echo "MPOS_EXT4_J64_IMG=$J64/w.img"
