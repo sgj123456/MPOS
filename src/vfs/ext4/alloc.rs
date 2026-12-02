@@ -319,32 +319,10 @@ impl Core {
     /// count; the delta carries the cases where the range holds metadata the
     /// count did not exclude.
     /// Whether group `g` carries a copy of the superblock and the descriptor
-    /// table.
-    ///
-    /// Two rules are recorded. `sparse_super` leaves copies in groups 0, 1 and
-    /// the powers of 3, 5 and 7. `sparse_super2` leaves them only in group 0
-    /// and the two groups `s_backup_bgs` names - and `mke2fs` sets it *with*
-    /// `sparse_super`, so it must win: measured on an eight-group image its
-    /// bytes name 1 and 7, and a raw magic scan shows copies at 0, 1 and 7 and
-    /// nowhere else (§3.120). Without either bit every group carries a copy.
+    /// table. The rule lives on `Super::is_backup_group` so an image reader
+    /// and the allocator answer one question one way (§3.121).
     pub(crate) fn is_backup_group(&self, g: u32) -> bool {
-        let sb = &self.sb;
-        if sb.has_sparse_super2 {
-            return g == 0 || g == sb.backup_bgs[0] || g == sb.backup_bgs[1];
-        }
-        if !sb.has_sparse_super {
-            return true;
-        }
-        let is_power = |mut n: u32, p: u32| {
-            if n < p {
-                return false;
-            }
-            while n.is_multiple_of(p) {
-                n /= p;
-            }
-            n == 1
-        };
-        g <= 1 || is_power(g, 3) || is_power(g, 5) || is_power(g, 7)
+        self.sb.is_backup_group(g)
     }
 
     pub(crate) fn init_block_group(&self, g: u32) {

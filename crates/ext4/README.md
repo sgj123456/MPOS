@@ -48,12 +48,20 @@ cargo run -p mpos-ext4 --target x86_64-unknown-linux-gnu --example inline -- <im
 
 # list a directory of an image without mounting
 cargo run -p mpos-ext4 --target x86_64-unknown-linux-gnu --example ls -- <image> [<path>]
+
+# summarise an image like dumpe2fs: features, geometry, per-group free counts
+cargo run -p mpos-ext4 --target x86_64-unknown-linux-gnu --example info -- <image>
 ```
 
 `ls` follows an extent tree to its data blocks and walks each block's dirents;
 it needs no htree walk, because an index's bytes hide in fake dirents (inode 0)
 that `dirent::dir_walk` skips. `docs/notes/probes/probe-ext4-ls.sh` builds
-images and prints `debugfs`'s own listing beside the example's.
+images and prints `debugfs`'s own listing beside the example's. `info` prints
+the superblock's decoded feature set and a per-group table (free counts, flags,
+whether the group carries a metadata backup), using the same
+`Super::group_desc_loc`/`Super::is_backup_group` the driver does; `probe-ext4-info.sh`
+checks it group-for-group against `dumpe2fs` on plain, `sparse_super2` and
+`meta_bg` images.
 
 ## The clock is a parameter
 

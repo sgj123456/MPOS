@@ -380,6 +380,42 @@ impl Super {
         (self.sb_block + 1 + (at / bs) as u64, at % bs)
     }
 
+    /// Whether group `g` carries a copy of the superblock and the descriptor
+    /// table, i.e. whether its first blocks are metadata the volume's own
+    /// accounting leaves out of its free count.
+    ///
+    /// Two rules are recorded, and the second wins because `mke2fs` sets its
+    /// bits together with the first's:
+    ///
+    ///   * `sparse_super` leaves copies in groups 0, 1 and the powers of 3, 5
+    ///     and 7; without the bit every group carries one.
+    ///   * `sparse_super2` leaves them only in group 0 and the two groups
+    ///     `backup_bgs` names - measured: an eight-group image names 1 and 7,
+    ///     and a raw magic scan finds copies at 0, 1 and 7 and nowhere else.
+    ///     A reader that only looked at `sparse_super` would mark the powers
+    ///     of 3, 5 and 7 as backups and miss the real ones (§3.120).
+    ///
+    /// This is the single place a group's backup-ness is decided; the driver's
+    /// allocator and an image-inspecting example both ask it.
+    pub fn is_backup_group(&self, group: u32) -> bool {
+        if self.has_sparse_super2 {
+            return group == 0 || group == self.backup_bgs[0] || group == self.backup_bgs[1];
+        }
+        if !self.has_sparse_super {
+            return true;
+        }
+        let is_power = |mut n: u32, p: u32| {
+            if n < p {
+                return false;
+            }
+            while n.is_multiple_of(p) {
+                n /= p;
+            }
+            n == 1
+        };
+        group <= 1 || is_power(group, 3) || is_power(group, 5) || is_power(group, 7)
+    }
+
     /// Decode and validate a superblock.
     ///
     /// The error is a static string because its whole purpose is a boot log line
@@ -718,6 +754,44 @@ mod tests {
         let plain = Super::parse(&plain).expect("a plain volume parses");
         assert!(!plain.has_meta_bg);
         assert_eq!(plain.group_desc_loc(32), (plain.sb_block + 1 + 1, 0));
+    }
+
+    /// Which groups carry a metadata copy is one rule with two shapes, and
+    /// the shallow one is wrong when both bits are set: `sparse_super2` names
+    /// its two groups beside group 0, and `mke2fs` sets it *with*
+    /// `sparse_super`, so the power-of-3/5/7 rule must yield (§3.120, §3.121).
+    #[test]
+    fn a_backup_group_is_named_by_the_sparse_rule_the_superblock_carries() {
+        // No sparse bit at all: every group carries a copy.
+        let plain = Super::parse(&minimal()).expect("a plain volume parses");
+        assert!(plain.is_backup_group(0) && plain.is_backup_group(7) && plain.is_backup_group(13));
+
+        // `sparse_super`: 0, 1 and the powers of 3, 5 and 7.
+        let mut bytes = minimal();
+        set32(&mut bytes, 100, ROCOMPAT_SPARSE_SUPER);
+        let sb = Super::parse(&bytes).expect("a sparse_super volume parses");
+        for g in [0u32, 1, 3, 5, 7, 9, 25, 27] {
+            assert!(sb.is_backup_group(g), "group {g} carries a copy");
+        }
+        for g in [2u32, 4, 6, 8, 10, 26, 28, 31] {
+            assert!(!sb.is_backup_group(g), "group {g} carries no copy");
+        }
+
+        // `sparse_super2` set beside it: only 0 and the two named groups.
+        let mut bytes = minimal();
+        set32(&mut bytes, 100, ROCOMPAT_SPARSE_SUPER);
+        set32(&mut bytes, 92, COMPAT_SPARSE_SUPER2);
+        set32(&mut bytes, 588, 1);
+        set32(&mut bytes, 592, 7);
+        let sb = Super::parse(&bytes).expect("a sparse_super2 volume parses");
+        assert!(sb.has_sparse_super2);
+        assert_eq!(sb.backup_bgs, [1, 7]);
+        for g in [0u32, 1, 7] {
+            assert!(sb.is_backup_group(g), "named group {g} carries a copy");
+        }
+        for g in [2u32, 3, 5, 6, 9, 25, 27] {
+            assert!(!sb.is_backup_group(g), "group {g} carries none");
+        }
     }
 
     /// The block size is a derived word, not an assumed one: ext4 logs it at
