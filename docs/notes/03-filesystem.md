@@ -8075,9 +8075,8 @@ named groups, nothing else.
 
 **The change.** `Super` gained `has_sparse_super2` (from `compat & 0x200`) and
 `backup_bgs: [u32; 2]` (bytes `0x24C`/`0x250`); the bit moved from
-`COMPAT_REFUSED` to `COMPAT_SUPPORTED`. The backup predicate is now one method,
-`Core::is_backup_group(g)` in `src/vfs/ext4/alloc.rs`, which `init_block_group`
-calls: `sparse_super2` wins when set (`g == 0 || g == backup_bgs[0] || g ==
+`COMPAT_REFUSED` to `COMPAT_SUPPORTED`. The backup predicate is now one method (moved onto `Super::is_backup_group` in
+§3.121), which `init_block_group` calls: `sparse_super2` wins when set (`g == 0 || g == backup_bgs[0] || g ==
 backup_bgs[1]`), else `!has_sparse_super` means every group, else the
 powers-of-3/5/7 rule. Because the bit is supported rather than refused, such a
 volume mounts and writes.
@@ -8098,3 +8097,41 @@ laid down as an ordinary group with no unmarked copy for fsck to find.
 right; a volume whose `s_backup_bgs` names a group past the last, or a mix of
 the two sparse rules in one image, is not exercised (`mke2fs` writes the pair
 together). The same code path serves the copy's reserved GDT as before.
+
+## §3.121 The backup rule is one method on `Super`, and an `info` example reads an image
+
+Which groups carry a metadata copy was decided in the allocator
+(`Core::is_backup_group`, §3.120), but it is a property of the *format* - the
+superblock's feature bits and `s_backup_bgs` - not of allocation. A second
+caller needed it: the `info` example, which prints a per-group table the way
+`dumpe2fs` does. Rather than copy the two-shape rule into an example (where it
+could drift from the allocator's), it moved to `superblock::Super::is_backup_group
+(group) -> bool`, and `Core::is_backup_group` now delegates. One question, one
+answer, asked from both the write path and an image reader.
+
+**The example.** `crates/ext4/examples/info.rs` (`cargo run -p mpos-ext4
+--example info -- <image>`) prints the superblock's own words (name, UUID,
+decoded features, state, block/inode geometry, whether it mounts writable), the
+group count, the backup-group list, and a per-group table - first/last block,
+the descriptor's free block/inode counts (high halves when the descriptor is 64
+bytes), whether the group is a backup, and its `bg_flags`. It reads descriptors
+through `Super::group_desc_loc` (§3.118) and decodes them the way the driver's
+`Core::group` does, so a `meta_bg` or `sparse_super2` image is summarised
+correctly with no kernel.
+
+**Verification.** `probe-ext4-info.sh` builds three images whose layouts
+deliberately differ - a plain one (no sparse bit, every group a copy), a
+`sparse_super2` one (copies at 0, 1, 7), and a `meta_bg` one with 37 groups
+(scattered descriptors) - and for each asserts the example's group count, total
+free blocks vs `dumpe2fs -h`, and `Backup groups:` list vs a raw magic scan
+(copies carry `0xEF53` at their group's start `+56`). All three agree
+(`groups=4/8/37`, backup lists `{0,1,2,3}` / `{0,1,7}` / `{0,1,3,5,7,9,25,27}`).
+The crate test `a_backup_group_is_named_by_the_sparse_rule_the_superblock_carries`
+pins the rule on synthetic superblocks: no bit means every group, `sparse_super`
+gives 0/1 and the powers of 3, 5 and 7, and `sparse_super2` (set beside it)
+gives only 0 and its two named groups.
+
+**Named.** The example decodes the descriptor itself (the crate still has no
+`Group` parser); it prints `bg_flags` as hex rather than naming each bit beyond
+the three the crate defines; and it does not read file contents (that is `ls`
+and `inline`).
