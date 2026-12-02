@@ -26,15 +26,13 @@ impl Core {
 
     pub(crate) fn group(&self, g: u32) -> Group {
         assert!(g < self.groups, "ext2 group {g} out of range");
-        let block_size = self.block_size();
         let desc_size = self.sb.desc_size as usize;
-        let at = g as usize * desc_size;
-        let block = self.sb.sb_block + 1 + (at / block_size) as u64;
+        let (block, off) = self.sb.group_desc_loc(g);
         // Read only as much as the descriptor really is: a 32-byte one is not
         // followed by the high halves, and the bytes after it belong to the
         // next group.
         let mut bytes = [0u8; GROUP_DESC_BYTES_MAX];
-        self.read_bytes(block, at % block_size, &mut bytes[..desc_size]);
+        self.read_bytes(block, off, &mut bytes[..desc_size]);
         // The high halves live at 32, 36 and 40 - a word each, sixty-four
         // bits up the descriptor, not the next field along. They exist only
         // in the 64-byte layout; a 32-byte one simply has 32-bit pointers.

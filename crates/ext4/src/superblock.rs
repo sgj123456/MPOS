@@ -23,6 +23,15 @@ pub const INCOMPAT_EXTENTS: u32 = 1 << 6;
 /// Block numbers are 64 bits wide: group descriptors grow to 64 bytes to hold
 /// the high halves, and the superblock's block count grows a high word.
 pub const INCOMPAT_64BIT: u32 = 1 << 7;
+/// The group descriptors are not one contiguous table: they are cut into
+/// meta groups of `block_size / desc_size` descriptors, and each meta
+/// group's descriptor block sits at the first block of that meta group's
+/// first group - so a descriptor's home is a different multiply, not the
+/// block after the superblock. The descriptors still name where every
+/// bitmap and inode table is, so reads are served; the mount is read-only,
+/// because writing a meta_bg volume also has to lay the backup copies the
+/// format scatters beyond the primary table (§3.118).
+pub const INCOMPAT_META_BG: u32 = 1 << 4;
 /// A group's bitmaps and inode table may live outside the group itself. That
 /// is harmless here because every reader starts from the descriptor, which
 /// still names where they went - unlike `META_BG`, which moves the
@@ -53,6 +62,7 @@ pub const INCOMPAT_INLINE_DATA: u32 = 1 << 15;
 /// The incompatible features this driver understands and can honour.
 pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_RECOVER
+    | INCOMPAT_META_BG
     | INCOMPAT_EXTENTS
     | INCOMPAT_64BIT
     | INCOMPAT_FLEX_BG
@@ -68,7 +78,6 @@ pub const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE
 /// an extent-mapped one is the write this driver does not have.)
 pub const INCOMPAT_REFUSED: u32 = (1 << 0)    // COMPRESSION
     | (1 << 3)                            // JOURNAL_DEV
-    | (1 << 4)                            // META_BG
     | (1 << 8)                            // MMP
     | (1 << 12)                           // DIRDATA
     | (1 << 16)                           // ENCRYPT
@@ -193,6 +202,16 @@ pub struct Super {
     /// is where the high halves of the bitmap and inode-table pointers live.
     /// Every walk of the descriptor table is strided by this, not by 32.
     pub desc_size: u16,
+    /// The descriptor table is cut into meta block groups rather than being
+    /// one contiguous run (`meta_bg`, incompat bit 4). Reads ask
+    /// `Super::group_desc_loc` instead of assuming the block after the
+    /// superblock; the mount is read-only (§3.118).
+    pub has_meta_bg: bool,
+    /// The first meta block group laid out the `meta_bg` way
+    /// (`s_first_meta_bg`, byte 260): the groups before it still sit in the
+    /// old contiguous table, so a driver that honours the feature must read
+    /// both shapes from one volume.
+    pub first_meta_bg: u32,
     /// Inodes map data with extent trees. It is a property of the filesystem,
     /// not of an inode: a file created here has to be born extent-mapped or a
     /// Linux that later mounts the image finds a block map where the feature
@@ -314,6 +333,39 @@ impl Super {
         1u32 << (self.log_cluster_size - self.log_block_size)
     }
 
+    /// Where a group's own descriptor lives: the block and the byte within
+    /// it. Without `meta_bg` the descriptor table is one contiguous run in
+    /// the block after the superblock, strided by `desc_size`. With it the
+    /// table is cut into meta groups of `block_size / desc_size` descriptors,
+    /// and each meta group's block sits at the **first block of that meta
+    /// group's first group** - so a descriptor's home is a different multiply,
+    /// not `index * desc_size`. `s_first_meta_bg` names the first meta group
+    /// laid out that way; the ones before it still sit in the old place. This
+    /// is the single place both the driver and any reader of an image should
+    /// ask (§3.118).
+    pub fn group_desc_loc(&self, group: u32) -> (u64, usize) {
+        let bs = self.block_size();
+        let ds = self.desc_size as usize;
+        if self.has_meta_bg {
+            let per_block = bs / ds;
+            let meta = group as usize / per_block;
+            if meta >= self.first_meta_bg as usize {
+                let first_group = (meta * per_block) as u64;
+                let block = if first_group == 0 {
+                    // Group 0's first block is the superblock's home; its
+                    // descriptor block is the next one.
+                    self.sb_block + 1
+                } else {
+                    u64::from(self.first_data_block)
+                        + first_group * u64::from(self.blocks_per_group)
+                };
+                return (block, (group as usize % per_block) * ds);
+            }
+        }
+        let at = group as usize * ds;
+        (self.sb_block + 1 + (at / bs) as u64, at % bs)
+    }
+
     /// Decode and validate a superblock.
     ///
     /// The error is a static string because its whole purpose is a boot log line
@@ -376,6 +428,8 @@ impl Super {
         let state = le16(bytes, 58);
         let needs_recovery = incompat & INCOMPAT_RECOVER != 0 || state & STATE_VALID_FS == 0;
         let has_inline_data = incompat & INCOMPAT_INLINE_DATA != 0;
+        let has_meta_bg = incompat & INCOMPAT_META_BG != 0;
+        let first_meta_bg = le32(bytes, 260);
         let has_bigalloc = ro_compat & ROCOMPAT_BIGALLOC != 0;
         if !has_bigalloc && le32(bytes, 28) != log_block_size {
             return Err("ext2 fragments are unsupported");
@@ -410,6 +464,13 @@ impl Super {
         let metadata_csum_ok = ro_compat & ROCOMPAT_METADATA_CSUM == 0
             || le32(bytes, 1020) == crate::csum::sb_csum(&bytes[..1020]);
         let must_read_only = needs_recovery
+            // A `meta_bg` volume's descriptor table is scattered into meta
+            // block groups. Reading it is a different multiply (§3.118) and
+            // is served here; writing it would also have to lay the backup
+            // descriptor copies the format places beyond the primary table,
+            // which this driver does not do - so such a volume mounts
+            // read-only rather than being refused outright.
+            || has_meta_bg
             // An inline body has a ceiling - the inode record's own room - and
             // crossing it converts the inode to extent mapping. The driver now
             // writes that conversion (§3.114, item 442): a body that fits the
@@ -480,6 +541,8 @@ impl Super {
             first_ino,
             inode_size: inode_size as u16,
             desc_size,
+            has_meta_bg,
+            first_meta_bg,
             has_extents: incompat & INCOMPAT_EXTENTS != 0,
             has_64bit,
             has_ea_inode: incompat & INCOMPAT_EA_INODE != 0,
@@ -603,6 +666,42 @@ mod tests {
             Ok(_) => panic!("the superblock parsed, and this test expected a refusal"),
             Err(e) => e,
         }
+    }
+
+    /// `meta_bg` moves the descriptor blocks out of the one run that follows
+    /// the superblock: each meta group of `block_size / desc_size`
+    /// descriptors keeps its block at the **first block of that meta group's
+    /// first group**, so a descriptor's home is a different multiply. This is
+    /// the arithmetic every reader shares (`Super::group_desc_loc`), pinned on
+    /// a synthetic volume rather than an image so the failure names the rule.
+    #[test]
+    fn a_meta_bg_table_puts_a_descriptor_in_its_meta_groups_first_block() {
+        let mut bytes = minimal();
+        set32(&mut bytes, 20, 1); // first_data_block: a 1 KiB volume
+        set32(&mut bytes, 96, INCOMPAT_META_BG);
+        set32(&mut bytes, 260, 0); // s_first_meta_bg: every meta group is new
+        let sb = Super::parse(&bytes).expect("a meta_bg volume parses");
+        assert!(sb.has_meta_bg);
+        assert!(
+            sb.must_read_only,
+            "writing a meta_bg volume needs the backup layout, so it mounts read-only"
+        );
+        // 32-byte descriptors on 1 KiB blocks: 32 per block, one meta group
+        // every 32 groups, first_meta_bg 0 so group 0 is already the new
+        // shape. Group 0's descriptor follows the superblock; group 31 is the
+        // last of that block; group 32's block is the first block of group 32,
+        // not the next block of a contiguous table.
+        assert_eq!(sb.group_desc_loc(0), (sb.sb_block + 1, 0));
+        assert_eq!(sb.group_desc_loc(31), (sb.sb_block + 1, 31 * 32));
+        let want = u64::from(sb.first_data_block) + 32 * u64::from(sb.blocks_per_group);
+        assert_eq!(sb.group_desc_loc(32), (want, 0));
+        assert_eq!(sb.group_desc_loc(33), (want, 32));
+        // A volume without the bit keeps the old contiguous run.
+        let mut plain = minimal();
+        set32(&mut plain, 20, 1);
+        let plain = Super::parse(&plain).expect("a plain volume parses");
+        assert!(!plain.has_meta_bg);
+        assert_eq!(plain.group_desc_loc(32), (plain.sb_block + 1 + 1, 0));
     }
 
     /// The block size is a derived word, not an assumed one: ext4 logs it at

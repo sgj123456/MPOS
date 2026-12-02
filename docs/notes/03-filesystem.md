@@ -7961,3 +7961,53 @@ is a legitimate input. The example and the probe are `std`; they build with
 
 **Verification.** `cargo build -p mpos-ext4 --target x86_64-unknown-linux-gnu
 --example ls` clean; the probe above prints matching listings and clean images.
+
+## §3.118 A `meta_bg` volume's descriptor table is read through its meta block groups (item 446)
+
+`meta_bg` (`s_feature_incompat` bit 4) was on the refused list: the descriptor
+table is not one contiguous run after the superblock, so a reader that assumes
+`block = superblock+1 + index*desc_size / block_size` finds a bitmap where a
+descriptor should be. It is now served **read-only** - refusing an entire
+mountable volume was the stronger answer than the format requires.
+
+**The layout, measured.** `probe-ext4-metabg.sh` builds a 300000-block volume
+(37 groups, 8192 blocks/group, 1 KiB blocks, 64-byte descriptors) with
+`-O ^resize_inode,meta_bg`. 64-byte descriptors on a 1 KiB block are **16 per
+block**, so a meta group is 16 groups; `dumpe2fs` names each group's governing
+descriptor and the three places the table lives:
+
+| groups | governing descriptor block |
+|---|---|
+| 0..15 | 2 (the block after the superblock) |
+| 16..31 | 131073 (the first block of group 16) |
+| 32..36 | 262145 (the first block of group 32) |
+
+Group 27's descriptor is at 131073; the contiguous formula would read block 3
+(a bitmap). `Super::group_desc_loc(group) -> (block, offset)` is that
+arithmetic in one place - `first block of the meta group's first group`
+(`sb_block+1` for group 0, `first_data_block + first_group*blocks_per_group`
+otherwise), byte `(group % per_block) * desc_size` - and the driver's descriptor
+reader, its checksum verifier, its write-back of a descriptor, and the
+`examples/ls.rs` image walker all call it, so an image that one reads the others
+read the same way.
+
+**Read-only, and why.** A writable mount would also have to lay the **backup**
+descriptor copies the format scatters - `dumpe2fs` lists copies at 122881,
+139265, 253953, 262145 and 270337 on this image - and `init_block_group`'s
+backup marking assumes the old contiguous table. `Super::parse` therefore
+sets `must_read_only` when the bit is on, so a `meta_bg` volume mounts read-only
+instead of being refused outright; writing it is the next step.
+
+**Verification.** `e2fsck -fn` calls the image clean; `examples/ls.rs` lists `/`
+as 4404 lines, matching `debugfs -R "ls -l /"` line-for-line. Pins: the crate
+`superblock::tests::a_meta_bg_table_puts_a_descriptor_in_its_meta_groups_first_block`
+(group 0/31 in block 2, 32/33 in block 262145, and a plain volume still
+contiguous), and the driver
+`a_meta_bg_table_is_read_through_its_meta_groups` (`MPOS_EXT4_METABG_IMG`;
+`f04399` is inode 4411, group 27, found through block 131073 which the assertion
+shows is **not** the contiguous block 3; the mount is read-only).
+
+**Named.** Writing a `meta_bg` volume (the scattered backup copies); and a
+volume with `s_first_meta_bg > 0`, where the first meta groups keep the old
+shape and only later ones move - `group_desc_loc` handles the mix, but this
+tool's `mke2fs` writes `first_meta_bg = 0`, so no image exercises the boundary.

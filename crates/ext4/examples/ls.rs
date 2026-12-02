@@ -131,7 +131,8 @@ fn read_inode(bytes: &[u8], sb: &Super, ino: u32) -> Result<(Vec<u8>, InodeData)
     } else {
         usize::from(sb.desc_size)
     };
-    let gdt = (sb.first_data_block as usize + 1) * block + group as usize * desc_size;
+    let (desc_block, desc_off) = sb.group_desc_loc(group);
+    let gdt = desc_block as usize * block + desc_off;
     if gdt + desc_size > bytes.len() {
         return Err("group descriptor lies past the end of the image".into());
     }

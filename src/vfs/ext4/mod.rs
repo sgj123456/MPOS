@@ -3113,9 +3113,7 @@ impl Core {
         let desc_size = self.sb.desc_size as usize;
         let mut page = vec![0u8; bs];
         for g in 0..self.groups {
-            let at = g as usize * desc_size;
-            let block = self.sb.sb_block + 1 + (at / bs) as u64;
-            let off = at % bs;
+            let (block, off) = self.sb.group_desc_loc(g);
             if !self.block_is_live(block) {
                 // The descriptor table is longer than the volume it describes.
                 // The groups past the end cannot be read, so they cannot be
@@ -3310,9 +3308,7 @@ impl Core {
             )
         };
         let desc_size = self.sb.desc_size as usize;
-        let at = group as usize * desc_size;
-        let desc_block = self.sb.sb_block + 1 + (at / bs) as u64;
-        let desc_off = at % bs;
+        let (desc_block, desc_off) = self.sb.group_desc_loc(group);
         let meta = self.sb.has_metadata_csum;
         let seed = self.sb.csum_seed;
         let uuid = self.sb.uuid;
@@ -13511,6 +13507,57 @@ mod tests {
             d2.lookup("newf").is_ok(),
             "the converted directory kept its entry"
         );
+    }
+
+    /// §3.118: a `meta_bg` volume keeps its group descriptor table in *meta
+    /// block groups*, not one run after the superblock - each meta group's
+    /// block sits at the first block of that meta group's first group. The
+    /// image the probe builds (`probe-ext4-metabg.sh`) has 37 groups of 8192
+    /// blocks on 1 KiB blocks with 64-byte descriptors: 16 per block, so the
+    /// second meta group begins at group 16 (block 131073) and the third at
+    /// group 32 (block 262145). The contiguous formula would read block 3 for
+    /// group 27 - a bitmap - and never find the inode there. `f04399`'s inode
+    /// lives past the first meta group by construction (`-N 6000` keeps the
+    /// inode table small enough that a few thousand files cross group 16).
+    #[test]
+    fn a_meta_bg_table_is_read_through_its_meta_groups() {
+        let Ok(path) = std::env::var("MPOS_EXT4_METABG_IMG") else {
+            return;
+        };
+        let file = std::fs::File::open(&path).expect("the meta_bg image opens");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert!(fs.core.sb.has_meta_bg, "the volume carries meta_bg");
+        assert!(
+            fs.core.writable().is_err(),
+            "a meta_bg volume mounts read-only rather than being refused"
+        );
+        let f = fs
+            .root()
+            .lookup("f04399")
+            .expect("the file is found through its meta group");
+        let ino = f.metadata().ino as u32;
+        let group = (ino - 1) / fs.core.sb.inodes_per_group;
+        assert!(
+            group >= 16,
+            "the file's inode lives past the first meta group (inode {ino}, group {group})"
+        );
+        // The descriptor the walk used is the meta group's block, well past
+        // the three-block run a contiguous table would occupy.
+        let (block, _) = fs.core.sb.group_desc_loc(group);
+        let bs = fs.core.sb.block_size() as u64;
+        let ds = fs.core.sb.desc_size as u64;
+        let contiguous = fs.core.sb.sb_block + 1 + (u64::from(group) * ds / bs);
+        assert!(
+            block > 3,
+            "group {group}'s descriptor sits at block {block}, not in the old run"
+        );
+        assert_ne!(
+            block, contiguous,
+            "the meta_bg block {block} is not the contiguous-table block {contiguous}"
+        );
+        assert_eq!(read_all(&*f, 7), b"f04399\n", "the file's bytes are read");
     }
 
     /// Item 442's remaining named gap: the inline tail writer on a
