@@ -8011,3 +8011,46 @@ shows is **not** the contiguous block 3; the mount is read-only).
 volume with `s_first_meta_bg > 0`, where the first meta groups keep the old
 shape and only later ones move - `group_desc_loc` handles the mix, but this
 tool's `mke2fs` writes `first_meta_bg = 0`, so no image exercises the boundary.
+
+## §3.119 A small inline directory edits its own record (item 447)
+
+Item 442 converted an inline directory to a block-backed one on the **first**
+mutation - `inline_dir_to_extents` rebuilt the body into a page and cleared the
+flag on every add, remove or rename. That is correct but wasteful: a directory
+whose entries still fit the sixty bytes `i_block` holds does not need a block,
+and e2fsprogs does not give it one. The probe's `d` (from `debugfs -R "mkdir d"`
+then two writes) is inline with `Flags 0x10000000`, `Blockcount 0`, `Size 60`,
+holding `a` (rec_len 12) and `b` (rec_len 44, its 12 used bytes leaving 32 of
+slack) - so the format and the reference tools keep several names in the record.
+
+**The body.** `[parent u32][ext4_dir_entry_2 …]`: a four-byte parent number, then
+dirents whose last `rec_len` reaches the end; `i_size` counts the parent word
+(`size = 4 + sum(rec_len)`), and neither `.` nor `..` is stored. The driver's
+readers strip the parent word (`inode::inline_dir_body`); the writers patch the
+60-byte `i_block` in place (`store_inline_dir_body` packs it back into the
+fifteen words and sets `i_size`/`i_blocks`).
+
+**The edits.** `dir_add`, `dir_remove`, `rewrite_entry` and `set_dir_parent`
+gained inline branches: an insert first reuses an emptied entry (inode 0) with
+room, else carves the slack out of an existing one (`rec_len` split into `used`
+plus a new entry), else appends while the body stays within 60 bytes - and only
+when it does not fit calls `inline_dir_to_extents`. A removal zeroes the entry's
+inode number in place; a rename rewrites the four bytes it points at; a `..`
+rewrite sets the body's first word. One gap surfaced only under the test: the
+block `lookup` had an inline branch, but `unlink` resolves the name through
+`Core::dir_lookup`, which did **not** - so an inline unlink answered `NoEntry`.
+`dir_lookup` gained the same branch, and every core caller (unlink, rename) now
+sees the entries VFS `lookup` already did.
+
+**Verification.** `probe-ext4-inline.sh` section F copies the image to
+`rd.img`; the pin `an_inline_directory_keeps_its_entries_in_place`
+(`MPOS_EXT4_INLINE_DIR_IMG`, on its own copy) creates `newf`, asserts `d` stays
+inline (`flags 0x10000000`, `i_blocks 0`, `size <= 60`, listing `a`/`b`/`newf`),
+then unlinks `a` and asserts it stays inline with `b`/`newf` left. After
+`flush_all`, `e2fsck -fn build/inline-probe/rd.img.dirtest` is rc 0 and `debugfs
+ls -l d` shows `a`'s inode zeroed with the other two present.
+
+**Named.** A name that does not fit the 60-byte body still converts, and the
+converted directory takes the ordinary block/htree path; a directory has no
+`system.data` tail, so unlike a file (item 443) it cannot use the record's extra
+room.

@@ -175,3 +175,15 @@ echo "   MPOS_EXT4_INLINE_CSUM_IMG=$RWC"
 echo "   e2fsck -fn on the copy:"
 e2fsck -fn "$RWC" >"$DIR/rwc-fsck.log" 2>&1
 tail -1 "$DIR/rwc-fsck.log" | sed 's/^/     /'
+
+echo
+echo "== F. a writable copy holding an inline directory with slack =="
+# The directory `d` above holds `a` and `b` inside its own 60-byte record
+# (`Size 60`, `Blockcount 0`, flags 0x10000000): e2fsprogs keeps a small
+# directory inline too. This copy is for `an_inline_directory_keeps_its_entries
+# _in_place`, which adds a name into the slack and removes one, both of which
+# must leave `d` inline - item 447's claim.
+RD=$DIR/rd.img
+cp "$IMG" "$RD"
+echo "   writable copy: $RD"
+echo "   MPOS_EXT4_INLINE_DIR_IMG=$RD"
