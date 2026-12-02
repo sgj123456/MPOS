@@ -8054,3 +8054,47 @@ ls -l d` shows `a`'s inode zeroed with the other two present.
 converted directory takes the ordinary block/htree path; a directory has no
 `system.data` tail, so unlike a file (item 443) it cannot use the record's extra
 room.
+
+## §3.120 A `sparse_super2` volume keeps its backups where the superblock names them
+
+`sparse_super2` was refused outright (`COMPAT_SUPPORTED` did not list it, so
+`Super::parse` answered "does not know about"), and it is not where its name
+suggests: it is a **compat** bit (`0x200`, bit 9), not an ro_compat one, and
+`mke2fs` sets it *together* with `sparse_super`. A reader that tested only
+`sparse_super` would leave the copies in the powers of 3, 5 and 7 (`3, 5, 6,
+7 …`) and miss the real ones.
+
+**Measured** on a 64 MiB, 1 KiB-block image (`mke2fs -O
+sparse_super2,^has_journal`, eight groups): `compat = 0x238` (both
+`resize_inode`/`dir_index`/`ext_attr` and `sparse_super2`), `ro_compat = 0x46b`,
+and `s_backup_bgs` (superblock bytes `0x24C`/`0x250`) = **1, 7**. A raw magic
+scan (a superblock copy's `0xEF53` at each group's start block `+56`) finds
+copies **only at groups 0, 1 and 7**; groups 2-6 carry no copy. So
+`sparse_super2` overrides the sparse rule: backups are group 0 and the two
+named groups, nothing else.
+
+**The change.** `Super` gained `has_sparse_super2` (from `compat & 0x200`) and
+`backup_bgs: [u32; 2]` (bytes `0x24C`/`0x250`); the bit moved from
+`COMPAT_REFUSED` to `COMPAT_SUPPORTED`. The backup predicate is now one method,
+`Core::is_backup_group(g)` in `src/vfs/ext4/alloc.rs`, which `init_block_group`
+calls: `sparse_super2` wins when set (`g == 0 || g == backup_bgs[0] || g ==
+backup_bgs[1]`), else `!has_sparse_super` means every group, else the
+powers-of-3/5/7 rule. Because the bit is supported rather than refused, such a
+volume mounts and writes.
+
+**Verification.** `probe-ext4-sparse-super2.sh` builds the image, prints the
+features, `s_backup_bgs`, the raw group/magic scan, a clean `e2fsck -fn`, and a
+writable copy. The pin
+`a_sparse_super2_volume_lays_its_backups_where_the_superblock_names_them`
+(`MPOS_EXT4_SP2_IMG`) asserts `has_sparse_super2`, `backup_bgs == [1,7]`, and
+that `is_backup_group` yields exactly `{0,1,7}`; then it writes ~8.4 MiB
+(`blocks_per_group * block + 4096`), which spills out of group 1's ~7.9 MiB of
+free space into group 2 - a group the old sparse rule would have called a
+backup - reads the bytes back and `flush_all`s. `e2fsck -fn` on the written
+copy is rc 0 (`12/16384 files`, `13097/65536 blocks`), i.e. group 2's bitmap was
+laid down as an ordinary group with no unmarked copy for fsck to find.
+
+**Named.** Writing a `sparse_super2` volume relies on the backup marking being
+right; a volume whose `s_backup_bgs` names a group past the last, or a mix of
+the two sparse rules in one image, is not exercised (`mke2fs` writes the pair
+together). The same code path serves the copy's reserved GDT as before.

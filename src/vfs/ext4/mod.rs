@@ -13608,6 +13608,64 @@ mod tests {
         fs.flush_all();
     }
 
+    /// §3.120: a `sparse_super2` volume keeps a superblock and descriptor copy
+    /// only in group 0 and the two groups the superblock names, not at the
+    /// powers of 3, 5 and 7 that `sparse_super` (set beside it by `mke2fs`)
+    /// would imply. The probe builds an eight-group image naming groups 1 and 7
+    /// (`probe-ext4-sparse-super2.sh`); a raw magic scan shows copies only at
+    /// 0, 1 and 7. The pin asserts the backup predicate agrees, then writes
+    /// past group 1 into group 2 - which is NOT a backup - and lets the probe's
+    /// `e2fsck` confirm group 2's bitmap was written as an ordinary group.
+    #[test]
+    fn a_sparse_super2_volume_lays_its_backups_where_the_superblock_names_them() {
+        let Ok(path) = std::env::var("MPOS_EXT4_SP2_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the sparse_super2 image opens for writing");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert!(
+            fs.core.sb.has_sparse_super2,
+            "the volume carries sparse_super2"
+        );
+        assert_eq!(
+            fs.core.sb.backup_bgs,
+            [1, 7],
+            "the superblock names the two backup groups"
+        );
+        let backups: Vec<u32> = (0..fs.core.groups)
+            .filter(|g| fs.core.is_backup_group(*g))
+            .collect();
+        assert_eq!(
+            backups,
+            vec![0, 1, 7],
+            "group 0 and the two named groups only - no powers of 3, 5 or 7"
+        );
+        // Spill out of group 1 into group 2, which the sparse_super rule would
+        // have called a backup but sparse_super2 does not.
+        let bpg = u64::from(fs.core.sb.blocks_per_group);
+        let bytes: Vec<u8> = vec![0x5a; (bpg as usize) * 1024 + 4096];
+        let f = fs
+            .root()
+            .create("spill", NodeKind::File, None)
+            .expect("create the spill file");
+        f.write_at(0, &bytes).expect("write past the first group");
+        assert_eq!(
+            read_all(&*f, bytes.len()),
+            bytes,
+            "the bytes past group 1 read back"
+        );
+        // Land the writes so the probe's e2fsck reads the blocks this process
+        // marked - a group 2 wrongly treated as a backup would leave an
+        // unmarked copy for fsck to find.
+        fs.core.flush_all();
+    }
+
     /// §3.118: a `meta_bg` volume keeps its group descriptor table in *meta
     /// block groups*, not one run after the superblock - each meta group's
     /// block sits at the first block of that meta group's first group. The

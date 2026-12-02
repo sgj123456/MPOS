@@ -318,6 +318,35 @@ impl Core {
     /// metadata (`8192 - 514 = 7678` measured), so the common case moves no
     /// count; the delta carries the cases where the range holds metadata the
     /// count did not exclude.
+    /// Whether group `g` carries a copy of the superblock and the descriptor
+    /// table.
+    ///
+    /// Two rules are recorded. `sparse_super` leaves copies in groups 0, 1 and
+    /// the powers of 3, 5 and 7. `sparse_super2` leaves them only in group 0
+    /// and the two groups `s_backup_bgs` names - and `mke2fs` sets it *with*
+    /// `sparse_super`, so it must win: measured on an eight-group image its
+    /// bytes name 1 and 7, and a raw magic scan shows copies at 0, 1 and 7 and
+    /// nowhere else (§3.120). Without either bit every group carries a copy.
+    pub(crate) fn is_backup_group(&self, g: u32) -> bool {
+        let sb = &self.sb;
+        if sb.has_sparse_super2 {
+            return g == 0 || g == sb.backup_bgs[0] || g == sb.backup_bgs[1];
+        }
+        if !sb.has_sparse_super {
+            return true;
+        }
+        let is_power = |mut n: u32, p: u32| {
+            if n < p {
+                return false;
+            }
+            while n.is_multiple_of(p) {
+                n /= p;
+            }
+            n == 1
+        };
+        g <= 1 || is_power(g, 3) || is_power(g, 5) || is_power(g, 7)
+    }
+
     pub(crate) fn init_block_group(&self, g: u32) {
         let bs = self.block_size() as u64;
         let per = self.sb.blocks_per_group as u64;
@@ -381,24 +410,7 @@ impl Core {
                 count(dg.inode_table + b);
             }
         }
-        // The backup rule the format records: 0 and 1 always, then powers of
-        // 3, 5 and 7 when `sparse_super` says the backups are sparse. Without
-        // that bit every group carries a copy.
-        let is_power = |mut n: u32, p: u32| {
-            if n < p {
-                return false;
-            }
-            while n.is_multiple_of(p) {
-                n /= p;
-            }
-            n == 1
-        };
-        let backup = !self.sb.has_sparse_super
-            || g <= 1
-            || is_power(g, 3)
-            || is_power(g, 5)
-            || is_power(g, 7);
-        if backup {
+        if self.is_backup_group(g) {
             // The superblock sits at the group's first block on every block
             // size: on a 1 KiB volume `first_data_block` is 1, so group 1's
             // superblock is block 1 + 8192 = its own start.
