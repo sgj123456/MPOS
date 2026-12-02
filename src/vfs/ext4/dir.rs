@@ -51,6 +51,16 @@ impl Core {
         dir: &InodeData,
         name: &str,
     ) -> VfsResult<Option<u32>> {
+        // An inline directory keeps its entries in the inode record, after the
+        // four-byte parent word. The block walk below has no block to walk, so
+        // the question is asked of the body itself - the same answer
+        // [`Self::dir_find`] gives a page, over the bytes the record holds.
+        if dir.flags & FS_INLINE_DATA_FL != 0 {
+            let record = self.inode_record(dir_ino).ok_or(VfsError::Corrupt)?;
+            let body = mpos_ext4::inode::inline_dir_body(&record, dir.size as usize)
+                .ok_or(VfsError::Corrupt)?;
+            return Ok(dirent::dir_find(body, name));
+        }
         // An indexed directory narrows to one leaf by the name's hash; the
         // index blocks themselves carry a `dx_tail`, a fold the leaf checksum
         // does not describe, so a listing that walked every block linearly
@@ -242,6 +252,152 @@ impl Core {
         Ok(true)
     }
 
+    /// Read an inline directory's body (`[parent u32][dirents]`), the bytes
+    /// the inode record holds (`i_block` plus a `system.data` tail).
+    fn inline_dir_bytes(&self, dir_ino: u32, size: usize) -> VfsResult<Vec<u8>> {
+        let record = self.inode_record(dir_ino).ok_or(VfsError::Corrupt)?;
+        let body = mpos_ext4::inode::inline_data(&record, size).ok_or(VfsError::Corrupt)?;
+        if body.len() < 4 {
+            return Err(VfsError::Corrupt);
+        }
+        Ok(body)
+    }
+
+    /// Put an inline directory's body back into `dir`'s `i_block` and keep it
+    /// inline. The body must fit the sixty bytes `i_block` holds; a caller
+    /// with nowhere to put it converts instead (§3.119).
+    fn store_inline_dir_body(&self, dir: &mut InodeData, body: &[u8]) {
+        let mut words = [0u32; 15];
+        for (i, word) in words.iter_mut().enumerate() {
+            let at = i * 4;
+            let mut chunk = [0u8; 4];
+            if at < body.len() {
+                let n = (body.len() - at).min(4);
+                chunk[..n].copy_from_slice(&body[at..at + n]);
+            }
+            *word = u32::from_le_bytes(chunk);
+        }
+        dir.block = words;
+        dir.size = body.len() as u64;
+        dir.blocks = 0;
+    }
+
+    /// Write one `ext4_dir_entry_2` of `rec_len` bytes into `body` at `at`.
+    fn write_inline_dirent(
+        body: &mut [u8],
+        at: usize,
+        child: u32,
+        rec_len: usize,
+        name: &str,
+        ftype: u8,
+    ) -> VfsResult<()> {
+        if at + rec_len > body.len() || rec_len < 8 + name.len() {
+            return Err(VfsError::Corrupt);
+        }
+        body[at..at + 4].copy_from_slice(&child.to_le_bytes());
+        body[at + 4..at + 6].copy_from_slice(&(rec_len as u16).to_le_bytes());
+        body[at + 6] = name.len() as u8;
+        body[at + 7] = ftype;
+        body[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
+        for b in &mut body[at + 8 + name.len()..at + rec_len] {
+            *b = 0;
+        }
+        Ok(())
+    }
+
+    /// Insert `name -> child` into an inline directory's body in place. Answers
+    /// `true` when it fits in `i_block` (the caller then need do nothing more);
+    /// `false` when there is no room and the caller must convert to blocks.
+    ///
+    /// The split is the format's own: an entry whose `rec_len` is larger than
+    /// its name needs has slack, and the slack becomes the new entry - the same
+    /// carve a block insert does. An entry emptied by a removal (`inode == 0`)
+    /// is reused whole. This is what Linux's `ext4_try_add_inline_entry` does;
+    /// the reference tools keep a directory with several entries inline (a
+    /// probe's `d` holds two names in 60 bytes, flags `0x10000000`, no block).
+    fn inline_dir_insert(
+        &self,
+        dir: &mut InodeData,
+        dir_ino: u32,
+        name: &str,
+        child: u32,
+        ftype: u8,
+    ) -> VfsResult<bool> {
+        const INLINE: usize = mpos_ext4::inode::INLINE_BODY_LEN;
+        let mut body = self.inline_dir_bytes(dir_ino, dir.size as usize)?;
+        let need = 8 + ((name.len() + 3) & !3);
+        let mut at = 4;
+        while at + 8 <= body.len() {
+            let ino = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+            let rec_len = u16::from_le_bytes([body[at + 4], body[at + 5]]) as usize;
+            if rec_len < 8 || at + rec_len > body.len() {
+                return Err(VfsError::Corrupt);
+            }
+            let nl = body[at + 6] as usize;
+            let used = 8 + ((nl + 3) & !3);
+            if ino == 0 && rec_len >= need {
+                Self::write_inline_dirent(&mut body, at, child, rec_len, name, ftype)?;
+                if body.len() > INLINE {
+                    return Ok(false);
+                }
+                self.store_inline_dir_body(dir, &body);
+                return Ok(true);
+            }
+            if ino != 0 && rec_len >= used + need {
+                body[at + 4..at + 6].copy_from_slice(&(used as u16).to_le_bytes());
+                Self::write_inline_dirent(
+                    &mut body,
+                    at + used,
+                    child,
+                    rec_len - used,
+                    name,
+                    ftype,
+                )?;
+                self.store_inline_dir_body(dir, &body);
+                return Ok(true);
+            }
+            at += rec_len;
+        }
+        // Nothing to carve: append past the last entry, if `i_block` holds it.
+        let end = body.len();
+        if end + need > INLINE {
+            return Ok(false);
+        }
+        body.resize(end + need, 0);
+        Self::write_inline_dirent(&mut body, end, child, need, name, ftype)?;
+        self.store_inline_dir_body(dir, &body);
+        Ok(true)
+    }
+
+    /// Drop `name` from an inline directory's body, answering the inode it
+    /// named. The entry's inode is set to zero and its `rec_len` kept, so the
+    /// slot is walkable (a zero inode is skipped) and a later insert reuses it;
+    /// nothing shrinks. `None` means the name is not there.
+    fn inline_dir_remove(
+        &self,
+        dir: &mut InodeData,
+        dir_ino: u32,
+        name: &str,
+    ) -> VfsResult<Option<u32>> {
+        let mut body = self.inline_dir_bytes(dir_ino, dir.size as usize)?;
+        let mut at = 4;
+        while at + 8 <= body.len() {
+            let ino = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+            let rec_len = u16::from_le_bytes([body[at + 4], body[at + 5]]) as usize;
+            if rec_len < 8 || at + rec_len > body.len() {
+                return Err(VfsError::Corrupt);
+            }
+            let nl = body[at + 6] as usize;
+            if ino != 0 && nl == name.len() && &body[at + 8..at + 8 + nl] == name.as_bytes() {
+                body[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+                self.store_inline_dir_body(dir, &body);
+                return Ok(Some(ino));
+            }
+            at += rec_len;
+        }
+        Ok(None)
+    }
+
     pub(crate) fn dir_add(
         &self,
         dir: &mut InodeData,
@@ -254,6 +410,11 @@ impl Core {
             !name.is_empty() && name.len() <= 255,
             "ext2 names are 1..=255 bytes"
         );
+        if dir.flags & FS_INLINE_DATA_FL != 0
+            && self.inline_dir_insert(dir, dir_ino, name, child, ftype)?
+        {
+            return Ok(());
+        }
         self.inline_dir_to_extents(dir, dir_ino)?;
         if dir.flags & INODE_INDEX_FL != 0 {
             self.dir_add_indexed(dir, dir_ino, name, child, ftype)
@@ -310,6 +471,12 @@ impl Core {
         dir_ino: u32,
         name: &str,
     ) -> VfsResult<u32> {
+        if dir.flags & FS_INLINE_DATA_FL != 0 {
+            return match self.inline_dir_remove(dir, dir_ino, name)? {
+                Some(ino) => Ok(ino),
+                None => Err(VfsError::NoEntry),
+            };
+        }
         self.inline_dir_to_extents(dir, dir_ino)?;
         for block in self.dir_blocks(dir) {
             let mut found = None;
@@ -343,6 +510,25 @@ impl Core {
         name: &str,
         ino: u32,
     ) -> VfsResult<()> {
+        if dir.flags & FS_INLINE_DATA_FL != 0 {
+            let mut body = self.inline_dir_bytes(dir_ino, dir.size as usize)?;
+            let mut at = 4;
+            while at + 8 <= body.len() {
+                let cur = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+                let rec_len = u16::from_le_bytes([body[at + 4], body[at + 5]]) as usize;
+                if rec_len < 8 || at + rec_len > body.len() {
+                    return Err(VfsError::Corrupt);
+                }
+                let nl = body[at + 6] as usize;
+                if cur != 0 && nl == name.len() && &body[at + 8..at + 8 + nl] == name.as_bytes() {
+                    body[at..at + 4].copy_from_slice(&ino.to_le_bytes());
+                    self.store_inline_dir_body(dir, &body);
+                    return Ok(());
+                }
+                at += rec_len;
+            }
+            return Err(VfsError::NoEntry);
+        }
         self.inline_dir_to_extents(dir, dir_ino)?;
         let mut done = false;
         for block in self.dir_blocks(dir) {
@@ -361,8 +547,16 @@ impl Core {
         if data.kind() != InodeKind::Dir {
             return Err(VfsError::NotDir);
         }
-        // An inline directory's `..` is a word in its body, not a block of its
-        // own; give it a block first and the rest of this door is the same.
+        // An inline directory's `..` is the word its body starts with, so the
+        // change is four bytes in place and no block is needed (§3.119).
+        if data.flags & FS_INLINE_DATA_FL != 0 {
+            let mut body = self.inline_dir_bytes(ino, data.size as usize)?;
+            body[0..4].copy_from_slice(&parent.to_le_bytes());
+            self.store_inline_dir_body(&mut data, &body);
+            self.write_inode(ino, &data);
+            return Ok(());
+        }
+        // A block-backed directory stores `..` in its first block.
         self.inline_dir_to_extents(&mut data, ino)?;
         let mut done = false;
         // `..` lives in the directory's first block, and every block of a

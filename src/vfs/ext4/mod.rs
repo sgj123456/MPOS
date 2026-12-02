@@ -13372,8 +13372,9 @@ mod tests {
     /// Item 442's pin: an inline body can be written in place while it fits the
     /// 60 bytes the inode record holds, and a write past that moves the body to
     /// blocks and drops the `system.data` tail. A create inside an inline
-    /// directory converts the directory to a block first, and a create in the
-    /// (block-backed) root keeps working through the ordinary path.
+    /// directory fills that directory's slack and leaves it inline (item 447 -
+    /// it converts to a block only when the entry does not fit), and a create
+    /// in the (block-backed) root keeps working through the ordinary path.
     #[test]
     fn an_inline_body_is_written_in_place_and_converted_when_it_grows() {
         use crate::vfs::xattr::XattrOps;
@@ -13459,13 +13460,22 @@ mod tests {
         );
         assert_eq!(read_all(&*v70, 200), grown, "the converted body reads back");
 
-        // A create in an inline directory converts that directory first.
+        // A create in an inline directory fills its slack and stays inline: a
+        // name that fits the record never forces the conversion item 442 did.
         let d = fs.root().lookup("d").expect("d");
+        let dino = d.metadata().ino as u32;
         let leaf = d
             .create("newf", NodeKind::File, None)
             .expect("a create inside an inline directory");
         assert_eq!(leaf.write_at(0, &[0x11u8; 90]).expect("a write"), 90);
         assert_eq!(read_all(&*leaf, 90), vec![0x11u8; 90]);
+        let rec = fs.core.inode_record(dino).expect("the directory record");
+        let dd = InodeData::parse(&rec);
+        assert!(
+            dd.flags & FS_INLINE_DATA_FL != 0,
+            "a create that fits kept the directory inline"
+        );
+        assert_eq!(dd.blocks, 0, "an inline directory owns no block");
         let names: Vec<String> = d
             .read_dir()
             .expect("readdir")
@@ -13505,8 +13515,97 @@ mod tests {
         let d2 = fs2.root().lookup("d").expect("d");
         assert!(
             d2.lookup("newf").is_ok(),
-            "the converted directory kept its entry"
+            "the inline directory kept its entry"
         );
+    }
+
+    /// Item 447's pin: a small inline directory edits its own body. e2fsprogs
+    /// keeps a directory of a few names inline (`d` here holds `a` and `b` in
+    /// its 60-byte record, `Size 60`, `Blockcount 0`, flags 0x10000000), so a
+    /// name that fits its slack must be written into the record - not convert
+    /// the directory to a block, which item 442's `inline_dir_to_extents` did
+    /// on every touch. The image is `probe-ext4-inline.sh` section F; the test
+    /// works on its own copy so no other test shares the mutable file.
+    #[test]
+    fn an_inline_directory_keeps_its_entries_in_place() {
+        let Ok(source) = std::env::var("MPOS_EXT4_INLINE_DIR_IMG") else {
+            return;
+        };
+        let path = [source.as_str(), ".dirtest"].concat();
+        std::fs::copy(&source, &path).expect("a private copy of the image");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the directory image opens for writing");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        let d = fs.root().lookup("d").expect("d");
+        let ino = d.metadata().ino as u32;
+        let flags_now = || {
+            let rec = fs.core.inode_record(ino).expect("the directory record");
+            InodeData::parse(&rec).flags
+        };
+        assert!(
+            flags_now() & FS_INLINE_DATA_FL != 0,
+            "the probe's d starts inline"
+        );
+
+        // A name the body's slack can hold stays inside the record.
+        d.create("newf", NodeKind::File, None)
+            .expect("a create that fits");
+        let rec = fs.core.inode_record(ino).expect("the directory record");
+        let after = InodeData::parse(&rec);
+        assert!(
+            after.flags & FS_INLINE_DATA_FL != 0,
+            "the create kept d inline"
+        );
+        assert_eq!(after.blocks, 0, "an inline directory owns no block");
+        assert!(
+            after.size <= mpos_ext4::inode::INLINE_BODY_LEN as u64,
+            "the body still fits i_block (size {})",
+            after.size
+        );
+        let names: Vec<String> = d
+            .read_dir()
+            .expect("readdir")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        for want in ["a", "b", "newf"] {
+            assert!(
+                names.contains(&want.to_string()),
+                "{want} is listed after the create ({names:?})"
+            );
+        }
+
+        // Removing a name zeroes its slot and keeps the directory inline.
+        d.unlink("a").expect("unlink a");
+        let rec = fs.core.inode_record(ino).expect("the directory record");
+        let after = InodeData::parse(&rec);
+        assert!(
+            after.flags & FS_INLINE_DATA_FL != 0,
+            "the unlink kept d inline"
+        );
+        assert_eq!(after.blocks, 0, "still no block");
+        let names: Vec<String> = d
+            .read_dir()
+            .expect("readdir")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(
+            !names.contains(&"a".to_string()),
+            "the name is gone ({names:?})"
+        );
+        assert!(
+            names.contains(&"b".to_string()) && names.contains(&"newf".to_string()),
+            "the other names remain ({names:?})"
+        );
+        // Land both edits so the probe's e2fsck can check the record the test
+        // wrote is a clean directory, not merely one this process remembered.
+        fs.flush_all();
     }
 
     /// §3.118: a `meta_bg` volume keeps its group descriptor table in *meta
