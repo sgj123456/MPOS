@@ -147,6 +147,12 @@ pub const COMPAT_DIR_INDEX: u32 = 1 << 5;
 /// writes either form, so seeing the bit costs nothing - but it is a named
 /// bit, not a mystery, and the mount table stays honest about it.
 pub const COMPAT_ORPHAN_FILE: u32 = 1 << 12;
+/// The superblock and descriptor backups live only in group 0 and the two
+/// groups `s_backup_bgs` names (bytes 0x24C and 0x250), not in every power of
+/// 3, 5 and 7. `mke2fs` sets it *with* `sparse_super`, so a reader that only
+/// looked at `sparse_super` would mark six phantom backup groups on an
+/// eight-group image and leave the real ones' copies out of their bitmaps.
+pub const COMPAT_SPARSE_SUPER2: u32 = 1 << 9;
 /// The compat bits this driver can see and still honour: prealloc and attr
 /// and dir-index and resize are writes it simply does not make use of;
 /// a journal's own blocks are read by the mount's replay (§3.60, §3.61). `imagic`
@@ -157,7 +163,8 @@ pub const COMPAT_SUPPORTED: u32 = COMPAT_DIR_PREALLOC
     | COMPAT_EXTENDED_ATTR
     | COMPAT_RESIZE_INODE
     | COMPAT_DIR_INDEX
-    | COMPAT_ORPHAN_FILE;
+    | COMPAT_ORPHAN_FILE
+    | COMPAT_SPARSE_SUPER2;
 /// Compatible features this reader refuses, because honouring them would mean
 /// interpreting bytes differently than it does.
 pub const COMPAT_REFUSED: u32 = COMPAT_IMAGIC_INODES;
@@ -307,6 +314,13 @@ pub struct Super {
     pub log_groups_per_flex: u8,
     /// Whether the metadata backups are sparse (see `ROCOMPAT_SPARSE_SUPER`).
     pub has_sparse_super: bool,
+    /// Whether the backups are *sparse_super2*: only group 0 and the two
+    /// groups `backup_bgs` names carry a copy, overriding `has_sparse_super`'s
+    /// powers-of-3/5/7 rule (the two bits are set together by `mke2fs`).
+    pub has_sparse_super2: bool,
+    /// The two groups besides 0 that carry a backup under `sparse_super2`
+    /// (`s_backup_bgs`, bytes 0x24C and 0x250).
+    pub backup_bgs: [u32; 2],
     /// Whether groups of a flex share one family of metadata blocks.
     pub has_flex_bg: bool,
     /// The orphan file has entries a mount must release before the volume may
@@ -554,6 +568,8 @@ impl Super {
             reserved_gdt_blocks: le16(bytes, 206),
             log_groups_per_flex: bytes[372],
             has_sparse_super: ro_compat & ROCOMPAT_SPARSE_SUPER != 0,
+            has_sparse_super2: compat & COMPAT_SPARSE_SUPER2 != 0,
+            backup_bgs: [le32(bytes, 588), le32(bytes, 592)],
             has_flex_bg: incompat & INCOMPAT_FLEX_BG != 0,
             orphan_present,
             last_orphan,
