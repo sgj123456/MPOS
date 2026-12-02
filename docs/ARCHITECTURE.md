@@ -323,21 +323,21 @@ tag unless `SAME_UUID` says the last one serves, `LAST_TAG` closes a descriptor,
 `ESCAPE` marks a data block whose first word must be the journal magic, and a
 revoke table (type 5) suppresses writes and sits before its transaction's commit.
 The replay trigger is `s_start != 0`, not only the superblock's `RECOVER` bit; a
-read-only check skips replay. 64-bit journals and journal checksums are named
-unsupported - `e2fsck` rejects a superblock claiming 64BIT outright. The kernel
-still neither replays nor writes a journal, so a `has_journal` volume remains
-read-only, but the transaction format the missing code must speak is now measured
-rather than assumed (§3.58).
+read-only check skips replay. 64-bit journals are measured and served (§3.116,
+item 444); journal checksums (async commit, fast commit) are still named
+unsupported - this `e2fsprogs` will not enable them to measure against, so the
+crate refuses them rather than replaying blind. The driver now replays and
+writes a journal (below and §3.60-§3.63, items 387-412); what it still cannot do
+is wrap a whole operation in one transaction across a chunk boundary (§3.63).
 
 **The journal's block formats are parsed, measured (§3.60).**
 `crates/ext4/src/journal.rs` reads the journal superblock, a descriptor and its
 narrow tags (uuid unless `SAME_UUID`, stop at `LAST_TAG`, `ESCAPE` exposed),
 a commit block's transaction number, a revoke table in the width the
 filesystem's 64BIT word dictates, and the filesystem words the mount needs
-(`has_journal`, `RECOVER`). The replay pass that would walk the log, gate on
-commits, suppress revoked blocks, restore escaped ones and checkpoint
-`s_start`/`s_sequence` is not written, so a journaled volume keeps the read-only
-mount it has today (§3.58, §3.60).
+(`has_journal`, `RECOVER`). The replay pass walks the log, gates on commits,
+suppresses revoked blocks, restores escaped ones and checkpoints
+`s_start`/`s_sequence` (§3.61); it runs before a journaled volume is handed out.
 
 **The journal is replayed before the volume is handed out, measured (§3.61).
 The write-back batch is one journal transaction, measured (§3.62): it is laid
@@ -356,8 +356,10 @@ filesystem superblock's `RECOVER` clearing - its checksum recomputed in the
 same update when the volume carries one. A replay that fails sets a sticky
 `recovery_failed`; a successful one is what lets a journaled volume mount
 writable at all, except where `inline_data` or an untrusted superblock checksum
-still say otherwise. The writer side - journaling this driver's own metadata
-writes - is not written, so §3.53's crash window stands.
+still say otherwise. The writer side journals this driver's own metadata writes
+(§3.62, items 387-412): a write-back batch is one transaction, and a batch larger
+than the log is committed in chunks (§3.63); what remains is a whole operation
+that crosses a chunk boundary, where §3.53's window is left to the tail.
 
 **A write-back batch larger than the log is committed in chunks, measured
 (§3.63).** `journal_claims` commits at most one transaction's worth of claimed

@@ -7913,3 +7913,51 @@ unmeasured, therefore refused rather than replayed blind.
 `docs/notes/probes/probe-ext4-journal.sh` §V prints the bit table and replays
 the crafted 64-bit-tag transaction (e2fsck `正在恢复日志`, content replaced).
 
+
+## §3.117 The format crate is shown usable without a kernel: an `ls` over an image (item 445)
+
+The crate's README promises three callers — the driver, a fuzz target, and "a
+tool that inspects an image without mounting it" — and only the first two were
+demonstrated. `crates/ext4/examples/ls.rs` is the third made concrete: a `std`
+example that lists a directory of an image with no block device and no mount,
+resolving superblock → group descriptor → inode table itself and following the
+inode's mapping to its data blocks.
+
+**What it exercises of the public format code, honestly.** `Super::parse` gives
+the block size and the descriptor size; the descriptor's `inode_table` low word
+(and its high word when `desc_size > 0x28`) places the record; `InodeData::parse`
+classifies it. Data blocks come from the extent tree (`ext_root`, `ext_entries`,
+`ext_depth`, and a depth recursion over `ext_index` down to `ext_leaf`, skipping
+`ext_len`'s unwritten runs) or, for a block-mapped inode, the twelve direct
+pointers and one singly-indirect block. Every data block is handed to
+`dirent::dir_walk`, and an inline directory to `inline_dir_body`. The example
+does **not** walk the htree: an index's node bytes hide in the slack of fake
+dirents (inode 0) that `dir_walk` skips, so walking every data block enumerates
+the leaves — the crate's own `INODE_INDEX_FL` doc says reads are immune for the
+same reason.
+
+**Measured against e2fsprogs.** `docs/notes/probes/probe-ext4-ls.sh` builds the
+images and prints `debugfs -R "ls -l <dir>"` beside the example's own listing:
+
+- a small tree — `/` = `.`, `..`, `lost+found`, `d`, `one.txt`; `/d` =
+  `.`, `..`, `alpha.txt`, `beta.txt`, `link` (a symlink, listed as `l`) — matches
+  `debugfs` entry-for-entry, inode numbers and all;
+- a directory of 300 files rebuilt by `e2fsck -fD` into a real two-level htree
+  (`Flags: 0x81000`, `Size: 16384`, sixteen data blocks holding `dx_root`, an
+  index node and the leaves) is listed as **302 entries** (300 files + `.` +
+  `..`) by both `debugfs` and the example, so the "walk every data block"
+  argument holds where the index actually stands;
+- both images are `e2fsck -fn` clean (`318/4096 files`).
+
+**Named, not hidden.** A path component `..` is taken from the on-disk entries,
+not climbed, so the example walks absolute paths from inode 2 and refuses a
+literal `..` (nothing in a listing needs the climb). A sparse directory leaf
+would be printed at its physical position rather than its logical gap, because
+the walk sorts extents by logical block but does not synthesize holes — a
+directory is never sparse today. The block-map arm is only constructible, since
+every `mke2fs` directory is extent-mapped; it is there because an old ext2 image
+is a legitimate input. The example and the probe are `std`; they build with
+`--target x86_64-unknown-linux-gnu` (the workspace pins the bare-metal target).
+
+**Verification.** `cargo build -p mpos-ext4 --target x86_64-unknown-linux-gnu
+--example ls` clean; the probe above prints matching listings and clean images.

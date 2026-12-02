@@ -36,6 +36,25 @@ What is *not* here is the driver — the block cache, the allocator, directory
 index maintenance, the VFS glue. Those need a device, a lock and a scheduler,
 and none of that is a format.
 
+## Examples
+
+Thin glue over the public pieces, to show the crate is usable by a tool that
+has an image and no kernel. Both need the host target, because an example is a
+`std` program while the crate is `no_std`:
+
+```sh
+# read an inode's inline body without mounting
+cargo run -p mpos-ext4 --target x86_64-unknown-linux-gnu --example inline -- <image> <ino>
+
+# list a directory of an image without mounting
+cargo run -p mpos-ext4 --target x86_64-unknown-linux-gnu --example ls -- <image> [<path>]
+```
+
+`ls` follows an extent tree to its data blocks and walks each block's dirents;
+it needs no htree walk, because an index's bytes hide in fake dirents (inode 0)
+that `dirent::dir_walk` skips. `docs/notes/probes/probe-ext4-ls.sh` builds
+images and prints `debugfs`'s own listing beside the example's.
+
 ## The clock is a parameter
 
 An inode carries timestamps, so something has to write fields from a clock.
