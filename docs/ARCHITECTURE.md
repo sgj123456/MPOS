@@ -374,6 +374,9 @@ blocks a transaction writes are whole clusters: a descriptor on the last log
 block continues at block 1, and the cluster unit enters only the allocation of
 the home blocks (`docs/notes/` §3.113, item 441).
 
+
+**An inline body is written, and a body that outgrows the record becomes blocks, measured (§3.114).** `inline_data` was read-only for as long as the driver had no conversion: a write that made the body grow would have left a half-converted inode. The write path now patches `i_block` in place while the body fits 60 bytes, and past that reads the whole body, resets the mapping to extents, writes it through the ordinary block loop and drops the `system.data` tail (the xattr store rebuilds the in-area entries from `user.*` alone); a directory converts by building its first page with `dir_init` and re-inserting each stored dirent. `must_read_only` no longer names the feature (`docs/notes/` §3.114, item 442).
+
 **Orphan-file entries are released at mount, measured (§3.70).** The last
 thing a mount does before handing a volume out (after any journal replay) is
 read the orphan file through its own extent tree and free the inodes a crashed
@@ -502,16 +505,10 @@ machine's life; the wait is now bounded by the clock and re-registers before
 every sleep (`docs/notes/07-device-drivers.md` §7 R.9's last open tail), so a
 page fault on its ext4 medium makes progress like any other read.
 
-**How this table is enforced, not just drawn.** A module may call **downward only**, into what §2
-draws; anything else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test
-too) re-extracts every `crate::` reference and fails when an edge appears that was not recorded the
-last time someone set the number — adding an edge along a violation (§9's V-*) is a red gate, and
-removing one lowers a constant. Two rules make the table usable rather than decorative: an existing
-violation is not precedent — code may not add a *new* caller along a violation edge or widen one;
-and a needed edge changes the design record first — a legitimate dependency genuinely missing from
-§2 is added here (§2 + §3) *in the same commit*, with the reason, because a diff that contradicts
-the graph is the diff that is wrong. `AGENTS.md` carries the working copy of these rules and points
-here for the table itself; the two files move together.
+**How this table is measured.** A module may call **downward only**, into what §2 draws; anything
+else is a violation. The graph is *measured*: `cargo xtask depgraph` (a host test too) re-extracts
+every `crate::` reference and fails when an edge appears that was not recorded in the ratchet
+constants.
 
 ---
 
