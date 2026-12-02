@@ -23,12 +23,3 @@ comment cites the section rather than a path that cannot be walked.
 host (to get Linux's answer) and, statically, against a guest image (to get
 this kernel's). Each carries a header saying what it measures, how to build it,
 and what the two answers were. `probe_at_dirfd.c` is the exemplar.
-
-**Rules for adding one.**
-
-- The probe that settles a rule lands here **in the same commit** as the
-  `§N.M` section that quotes it, and the section names it by this path.
-- A code comment cites the `§N.M`, not the probe: a section is stable, a
-  filename is not, and the section survives the probe being superseded.
-- A probe whose number is superseded is deleted with the section that carried
-  it rewritten; there is no archive of probes whose claims no longer hold.

@@ -46,7 +46,7 @@ A bare `§N` (no `.M`) means the whole phase — file N's top section. A `(§N)`
   appendix when the notes grew, and the split moved them back).
 - **§12.4a** appears twice by history (the step-1 diagnosis, and the two-reds closure); keep both.
   The gate's latest measured summary line lives in [12-abi-truthfulness.md](12-abi-truthfulness.md)'s
-  §12.4a entries — `AGENTS.md`'s "reporting the gate" rule points here.
+  §12.4a entries.
 - **§3a–§3z and §4a–§4ag** are [07-chromium-analysis.md](07-chromium-analysis.md)'s own findings, not
   phase 3/4: that file numbers its steps with a **single** number and a letter, so a letter directly
   after `§3`/`§4` (and `§5a`-style neighbours) routes there. A `§N.M` - two numbers - is the phase

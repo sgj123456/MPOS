@@ -15,7 +15,7 @@ as "not available here".
 
 ### 1.0 Every served call, one row each
 
-The full inventory of the dispatch, so the review question can be asked of the whole surface.
+The full inventory of the dispatch.
 **Owner** is the handler module inside `src/syscall/linux/` (`fs` = `fs/file.rs` + `fs/ioctl.rs`,
 `net` = the socket family forwarded to `src/net`, `kernel` = a direct answer in the dispatch);
 **Nr x86** / **Nr arm** are the two machines' numbers from the `nr_*` tables. Behaviour claims

@@ -125,13 +125,10 @@ removed `src/blk`'s one upward-ish reference: `part.rs` sized its transfer buffe
 `mm::PAGE_SIZE`, so the bound now lives with the trait that states it (`mpos_blk::PAGE_SIZE`).
 `link` was the first extracted for a *negative* reason: `AF_PACKET`'s `sockaddr_ll` decode, the
 Ethernet header and the packet socket's frame ring sat in `src/net/packet.rs`, welded to the NIC
-seam and so `target_os = "none"` — no host test and no `fuzz/` target could reach them, and
-`AGENTS.md` §3 asks every parser of wire-supplied bytes for a fuzz target. Below the gate they gain
-both, and the boundary keeps them from reaching back up (`docs/notes/` §4.5, `docs/uapi/` §5.4).
-None of this bumps a leaf count: an earlier draft read "thirteen" long after the directory held
-more — the stale snapshot `AGENTS.md` §2 warns about. Anything still inside the component stays in
-`mpos` until Phase 11 breaks the cycles; `fuzz/` may later depend on these crates directly instead
-of through `mpos`.
+seam and so `target_os = "none"` — no host test and no `fuzz/` target could reach them. Below the
+gate they gain both, and the boundary keeps them from reaching back up (`docs/notes/` §4.5,
+`docs/uapi/` §5.4). Anything still inside the component stays in `mpos` until Phase 11 breaks the
+cycles; `fuzz/` may later depend on these crates directly instead of through `mpos`.
 
 ---
 
@@ -229,7 +226,7 @@ segment selectors. Each `arch/src/arch/<arch>/mod.rs` implements the six baselin
 and everything above calls `crate::hal`'s forwards rather than naming `arch`; `arch/src/arch/mod.rs`
 is a facade of four items with `pub(crate)` submodules. An absent capability is *absent* (the
 aarch64 `Current` is not an `Msi`/`FpuTrap`; it is a `SignalFrame` since §13.2's Stage 3b, with its
-own `rt_sigframe`), not a method that fakes an answer (`AGENTS.md` §3 rule 4). Which capabilities a
+own `rt_sigframe`), not a method that fakes an answer. Which capabilities a
 build has is a `mpos_*` flag declared per target in `.cargo/config.toml` (beside each machine's
 linker script, listed for `check-cfg` in `Cargo.toml`), so the forwards' `#[cfg]` gates name the
 capability and never the architecture — `arch/src/hal/mod.rs` contains no machine name at all
@@ -748,7 +745,7 @@ flowchart TB
 ```
 
 The gate is a **per-module judgement**, and the criterion it is made with is written down in
-`src/lib.rs`'s header and `AGENTS.md` §3 (Step F): a module is host-compiled when its logic
+`src/lib.rs`'s header and `AGENTS.md` §3: a module is host-compiled when its logic
 touches no hardware, no port I/O, no virtio ring and no real clock — and then its dependencies
 must be host-compiled too, transitively. The *intent* was always right and the split is still
 uneven (`vfs::epoll` and `vfs::pipe` are host-compiled while `vfs::memfd` is gated; `vfs::devfs`

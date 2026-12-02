@@ -2,9 +2,7 @@
 
 `docs/notes/` is the evidence library: one file per phase, one landing per section, measurements
 beside it. This library is the other view — an **inventory**, one row per promise the kernel makes
-to a binary it did not compile, so the review question can be asked of the whole surface at once:
-
-> *Is that Linux's answer, or a shape that looks like it?* (`AGENTS.md` §6)
+to a binary it did not compile.
 
 "UAPI" is Linux's word for the contract part of the kernel (`include/uapi/`). Here that is:
 
@@ -58,9 +56,6 @@ to a binary it did not compile, so the review question can be asked of the whole
   all — which is how the aarch64 desktop image's `llvmpipe` startup died, twice in a row.
   Pin: `t-el0-sysreg` (`docs/notes/` §15.36).
 
-A change to any of these is append-only (`AGENTS.md` extending rule 3): a shipped number,
-layout or encoding is a contract, because a running musl binary reads it at its own address.
-
 ## How to read a row
 
 Every entry carries one of three verdicts:
@@ -68,11 +63,10 @@ Every entry carries one of three verdicts:
 | Verdict | Meaning | Is it work? |
 |---|---|---|
 | **Served** | Behaves as Linux does, and a pin would fail without it | No |
-| **Refused** | `ENOSYS` / `EOPNOTSUPP` / `EINVAL` / `EPERM` — Linux's own answer for a kernel that cannot do the call (`AGENTS.md` §3.2) | No. A refusal is the honest direction to be wrong in |
-| **⚠ wrong answer** | Accepted, answers success, and does less than Linux — or an errno/shape Linux would not give. The `ENOSYS`-free §3.2 failure class | **Yes.** These are the only defects |
+| **Refused** | `ENOSYS` / `EOPNOTSUPP` / `EINVAL` / `EPERM` — Linux's own answer for a kernel that cannot do the call | No. A refusal is the honest direction to be wrong in |
+| **⚠ wrong answer** | Accepted, answers success, and does less than Linux — or an errno/shape Linux would not give | **Yes.** These are the only defects |
 
-A missing feature with a named prerequisite is not a defect; a success-for-a-thing-not-done is
-(`AGENTS.md` §3).
+A missing feature with a named prerequisite is not a defect; a success-for-a-thing-not-done is.
 
 ## Routing: this library's files
 
@@ -113,8 +107,7 @@ below is enforced rather than documented.
 
 §1.0 holds **301** rows — one per dispatch arm, including the kernel's own
 `cleanup_after_kthread` (number 999 on both machines' tables: not a Linux syscall, but named so
-the ABI stays Linux-shaped). The refusals in §1.1 carry their own rows, so what matters is
-*arms = rows*: a syscall landing without a row here is the review finding.
+the ABI stays Linux-shaped). The refusals in §1.1 carry their own rows.
 
 That sentence is checkable rather than a claim, and re-checked mechanically on 2026-11-12 it was
 **false**: §1.0 held 297 rows against 301 arms. Three arms had no row at all

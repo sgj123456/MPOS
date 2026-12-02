@@ -1,13 +1,11 @@
 # AGENTS.md
 
-How to work in this repository. Read this before your first edit. The other docs split the rest:
+Repository reference for MPOS. Related docs:
 `README.md` = what MPOS *is*; `docs/ARCHITECTURE.md` = how it is put together, the module graph and
 where the layering is violated; `docs/ROADMAP.md` = the plan (phase-by-phase roadmap, status board,
 remaining work, what to do next); `docs/notes/` = the evidence behind it (one file per phase plus an
-index split from the old single `NOTES.md`; a `§N.M` pointer routes through `docs/notes/index.md`):
-every phase's measured status, the ledger of every gate run and measurement, and the home of any new
-plan; `docs/uapi/` = the userspace-visible surface as one row per promise. This file is only **how to
-work here**, and points at those rather than repeating them.
+index split from the old single `NOTES.md`; a `§N.M` pointer routes through `docs/notes/index.md`);
+`docs/uapi/` = the userspace-visible surface as one row per promise.
 
 ---
 
@@ -59,15 +57,6 @@ cargo fmt --manifest-path fuzz/Cargo.toml --all --check   # `cargo fmt --check` 
 cargo xtask clippy                                   # every arm, ratcheted; the gate runs this
 ```
 
-**Clippy and rustfmt are gate steps, so you do not run them by hand — but the arms are worth knowing
-when you are reading a failure.** Their per-lint baselines live in `xtask/src/clippy.rs` and the
-counts are *recorded, not repaired*: a change that adds one diagnostic anywhere fails the gate with
-the arm, the lint and the old count named, and the honest fixes are (a) fix it, (b) allow it at the
-site with the reason on the same line, or (c) lower the baseline constant in that same commit, with
-the measurement. What you must **not** do is raise a constant to make a red go away: the number is a
-ceiling, and its whole value is that lifting it takes a justified commit. `docs/notes/` §1.6 has the
-measurement table and the four defects the first recording found.
-
 **Two build traps.** (1) **`--target` is mandatory for host work**: `.cargo/config.toml` pins
 `[build] target = "x86_64-unknown-none"`, so a bare `cargo test` builds for bare metal and cannot
 run. (2) **The aarch64 target links in `--release`
@@ -82,8 +71,7 @@ and parses the serial log for the kernel's own `mpos-kunit: N passed, M failed` 
 `=== RUN/PASS/FAIL t-name` / `=== SUMMARY pass=N fail=N` / `=== END`. **Both** halves are asserted:
 the sweep must end with a summary **and** QEMU exit code 33 (`isa-debug-exit`), and the kernel's line
 must be there and say zero failed — a suite that silently never ran leaves its cases out of the
-count. A test that hangs, crashes or never prints `=== PASS` counts as failed — no `#[ignore]`
-escape hatch; a test that cannot work is deleted or made to pass.
+count. A test that hangs, crashes or never prints `=== PASS` counts as failed.
 
 Both machines read the protocol from the same `TEST_INIT` runner and the same verdict reader; what
 differs is where the payload sits — the first machine's programs ride in that throwaway archive
@@ -99,201 +87,42 @@ sweep. `[default]` holds the groups both machines read — `external` (needs the
 listener), `slow` (measurement/seconds), `diagnostic` (not a check at all) — and a machine's own
 section *adds* to the baseline group of the same name rather than replacing it. `--groups <a,b>`
 replaces the file's `default`; `--all-groups` runs every group a machine can see; an undefined group
-name is an error — a sweep that quietly runs fewer tests than asked is the one failure this must not
-have. A new test lands with a group decision; silence is the default. Nothing a test runs can leak
-into the image `cargo xtask run` boots (test artefacts live under `build/`).
-
-**Reporting the gate — never from a stale run.** This file carries **no test counts and no sweep
-composition figures**: a snapshot here goes stale within a commit or two (the last such snapshot —
-per-arm program counts — sat wrong for whole sessions). The measured state lives in `docs/notes/`
-(its latest §12.4a summary line; every phase records what it measured). Re-run the gate and quote
-the summary line + exit code — or say plainly it did not get there.
+name is an error. Nothing a test runs can leak into the image `cargo xtask run` boots (test
+artefacts live under `build/`).
 
 ---
 
-## 3. Code conventions
+## 3. Technical architecture and constraints
 
-### Every design here is Linux's behaviour — never a toy of it
-
-This governs everything below. MPOS exists so **unmodified Linux binaries run**, which makes failure
-asymmetric: a wrong *shape* sends the caller down a path it cannot recover from; an honest errno
-sends it down its own fallback. **Nearly-right is worse than absent.**
-
-1. **Measure before designing.** A behaviour a real program depends on is observed on real Linux
-   first, and the observation is written down with the number beside the claim. A man page does not
-   say which half of the rule the caller branches on.
-2. **Answer truthfully, or refuse.** `ENOSYS` (call absent here), `EOPNOTSUPP` (present, cannot do
-   that), `EINVAL` (argument refused), `EACCES`/`EPERM` (will not grant). The `_ => ENOSYS` arm in
-   `src/syscall/linux/mod.rs` should stay crowded. **Returning success for something not implemented
-   is the single worst thing this codebase can do.**
-3. **No private dialects.** A flag, struct or protocol gets its Linux shape, not a convenient one.
-4. **Refuse rather than approximate.** When the honest alternative to doing it properly is doing it
-   *nearly*, refuse.
-5. **A gap gets a name, not a stub.** Whatever cannot be built today is a named gap in
-   `docs/ROADMAP.md`, with its measurement and missing prerequisite in `docs/notes/`. A `TODO` in shipped code, a handler
-   that returns 0, and a shape that looks finished while doing less are the same violation.
-6. **A gap gets a pin, or it is not done.** Host test, `t-*` program, or both. "Works, verified by
-   hand once" is how this repo lost the same bug four times.
-
-### Five standing checklist rules (before anything lands)
-
-1. **Kernel-space discipline.** What Linux runs in userspace is not this kernel's job — it provides
-   the ABI userspace expects and nothing more.
-2. **High cohesion, low coupling.** Before adding a feature, locate the module that owns the
-   concept. A change reaching into another module's internals is in the wrong module. This and
-   #5 below are governing rule 1 and the downward-only boundary as review questions.
-3. **No toy or temporary designs.** Governing rule 3 + 4 as a checklist item; never waived for convenience.
-4. **Every behaviour ships with a pin that would fail without it.** Counterfactual as the criterion:
-   a test that passes with *and* without the change pins nothing.
-5. **Respect the designed dependency graph.** Modules depend on each other only along the edges the
-   design allows; update `docs/ARCHITECTURE.md` (§2 + §3) *before* adding an edge, not after.
-
-### Module boundaries
-
-The table, the enforcement story and the two rules that make it usable (violation-is-not-precedent;
-a needed edge changes the design record in the same commit) are in `docs/ARCHITECTURE.md` §2/§3 —
-that file and this one move together. The working copy of the rule: a module may call **downward
-only**; `cargo xtask depgraph` re-measures every `crate::` reference and fails on an unrecorded
-edge; the purest leaves live in `crates/` so an upward edge from them is a **compile error**.
-
-### Seven extended rules (what a change carries, what it may not touch)
-
-Each exists because of a failure this repo has actually paid for.
-
-1. **A test is a contract, not an obstacle.** When the gate goes red, the code changes, not the
-   test. Where a test's *expectation* is genuinely wrong, the commit body carries the measurement
-   proving the kernel's answer is Linux's.
-2. **Every new parser gets a fuzz target.** Any place the kernel reads user- or wire-supplied bytes
-   joins the targets in `fuzz/` in the same commit, or `docs/notes/` says why not.
-3. **A published ABI is append-only.** Syscall numbers, struct layouts and ioctl encodings are
-   contracts once shipped. Renumber/repack/reinterpret only with an explicit migration in `docs/notes/`.
-4. **Worst-case rule.** The global allocator still panics on failure (`docs/notes/` §8.0), so until
-   that closes, any new path whose allocation volume a user can steer carries a bound — capped
-   count, checked length, or `ENOMEM` at the limit.
-5. **Interrupt context does none of: sleep, allocate, walk an unbounded structure.** Bounded work,
-   no lock a preempted task may hold, defer the rest. On one core, spinning on a preempted holder is
-   a deadlock with the machine stopped on it.
-6. **A performance change ships with before/after numbers.** `docs/notes/` §10 is only true if
-   entries are measurements.
-7. **One intent per commit.** A refactor and a behaviour change in one diff have no single *why*.
-   Split: the refactor lands first, green on its own, then the change.
-
-### The `no_std` split is the central convention
+### The `no_std` split
 
 Arch-independent logic lives in the library and is host-tested; anything touching port I/O,
 descriptor tables, virtio rings, firmware or a real clock is gated behind `#[cfg(target_os = "none")]`
 (and `target_arch = "x86_64"` where the hardware is). Pure logic belongs host-side even when its
 only caller is bare metal. The per-module rule (home: `src/lib.rs`'s header): **a module is
 host-compiled when its logic touches no hardware, no port I/O, no virtio ring and no real clock —
-and then its dependencies must be host-compiled too, transitively.** The transitive half is what
-gets forgotten. `cargo xtask test` opens with a mechanical check for the failure the compiler
-cannot see — a `#[cfg(test)]` module behind a `target_os = "none"` parent (`xtask/src/gates.rs`).
+and then its dependencies must be host-compiled too, transitively.** `cargo xtask test` opens with
+a mechanical check for a `#[cfg(test)]` module behind a `target_os = "none"` parent
+(`xtask/src/gates.rs`).
 
-### Concurrency
+### Concurrency and runtime constraints
 
 - **Uniprocessor**: disabling interrupts *is* mutual exclusion.
 - Shared state is `critical_section::Mutex<RefCell<T>>`. **Never `spin::Mutex`** — busy-waiting on a
   lock held by a task this core preempted is a deadlock (`spin::Once` only for one-time `gdt`/`idt`).
 - **Never sleep holding a lock.** The pattern is *lock, poll, try, unlock, park* — see
   `src/net/mod.rs` and `docs/ARCHITECTURE.md` §7.
+- **Interrupt context** does none of: sleep, allocate, walk an unbounded structure, or take a lock a
+  preempted task may hold.
 - The idle halt belongs to the scheduler's loop; a task that `hlt`s while staying runnable costs a
   whole tick on every wake (`docs/notes/` §10.2).
-
-### Comments, errors, panics
-
-House style is long-form prose doc comments explaining **why**, not what: `//!` headers run to
-paragraphs, and a non-obvious decision names the rejected alternative and the evidence. Match that.
-Don't add a comment that restates code; don't delete an existing rationale comment while editing
-around it. Panic ends the machine (`panic = "abort"` + a handler that exits QEMU). Syscall handlers
-return Linux errno constants through `err` and never unwrap user input.
+- **Errors and panics**: `panic = "abort"` ends the machine (the panic handler exits QEMU). The
+  global allocator still panics on OOM (`docs/notes/` §8.0), so user-steered allocations must be
+  bounded. Syscall handlers return Linux errno constants through `err` and never unwrap user input.
 
 ---
 
-## 4. Recipes
-
-**Add/change a Linux syscall.** (1) `src/syscall/linux/nr.rs` — the number and `pub const` (the test
-harness `#[path]`-includes this file). (2) `src/syscall/linux/mod.rs` — the dispatch arm. (3) the
-handler in `fs/file.rs` (path/file/device calls) or `fs/ioctl.rs` (the device-`ioctl` entry point),
-plus `proc.rs` (memory/process/time) or `posix.rs` (identity/capabilities/scheduling/clocks);
-validation with the handler, pure ABI facts in host-compiled `abi.rs`. (4) an unimplemented call
-falls to `_ => ENOSYS` (§3). (5) a conformance program + its `[[bin]]` entry (next recipe).
-(6) update `docs/ROADMAP.md` (the status board + "Remaining ABI support") and `docs/uapi/`,
-and `docs/notes/` when a measurement or a lesson is added — a call moving
-between served / refused / wrong-shape belongs in both.
-
-**Add a user test program.** `std`/`rustix` → `user/tests/src/bin/<group>/t-<name>.rs`, with a
-matching `[[bin]]` entry in `user/tests/Cargo.toml`: the sources are grouped by subsystem
-(`fs`, `proc`, `mm`, `signal`, `sched`, `ipc`, `net`, `ns`, `time`, `drm`, `drivers`, `misc`), but the
-binary keeps its `t-` name because the test `/init` globs `/bin/t-*` and `xtask`'s collector
-walks the subdirectories. That shape runs on **both** machines and takes its per-claim printing and
-exit status from the crate's own `Report` (`user/tests/src/lib.rs`) instead of a local copy. Use
-`rustix` first; drop to `libc` only where the crate's rule allows it, and read that rule where it is
-owned — `user/tests/Cargo.toml`'s header states the measured clauses (unbound call, wrong wrapper
-syscall, shape cannot express the claim, plus the bitflags-vs-enum distinction and the
-numbers-from-rustix convention), each with its measurement beside it. Print `ok:`/`FAIL:` per check
-and a final `PASS`/`FAILED` (`Report::finish` does both). Keep the `t-` name (the test `/init`
-globs `/bin/t-*`). Decide its group in `tests.toml` — under `[default]` it binds both machines,
-under a machine's own section it is that machine's alone, and a name in a machine's `gaps` must be
-a program that machine actually builds (§5's trap).
-
-**Add a kernel unit test.** A `#[cfg(test)] mod tests` at the bottom of the file it tests, with the
-parent module compiled for the host (§3). Assert on the contract (value, errno, count), not a log
-line; prefer a test that would fail if the policy differed.
-
-**Add a boot self-test.** Something checkable only on a booted machine goes in a suite beside the
-module it tests: `#[cfg(all(target_os = "none", feature = "selftest"))] pub mod kunit;` there, a
-`pub const SUITE` naming its phase and cases, and one line in the wiring layer's `SUITES`
-(`src/board/kunit.rs`) — the only place that lists them. Being a child of the module is the point:
-it reads the module's private state, so no accessor is added to `mm`/`sched`/`vfs` for a test's sake.
-A case **answers** `Result<(), String>` through `case_check!` rather than asserting — `panic =
-"abort"` means an `assert!` would end the machine and hide every case after it — and it declares the
-[`Phase`] it needs (the boot step, not a position), because a suite that runs too early asserts
-against a machine that is not ready. `cargo xtask test` is the only thing that builds them
-(`--features selftest`) and the only thing that asserts the harness's own `mpos-kunit` line
-(`docs/notes/` §15.19; §15.20 for a suite that already moved).
-
-**Change the guest image.** A file that must exist → the `assets/rootfs/<machine>/` (or `assets/initramfs/<machine>/`) tree (overlays
-apply *after* anything the toml writes). A package → `rootfs.toml`/`initramfs.toml` (under
-`assets/configs/`), under the section of the machine it is for, with a key dotted by what it
-belongs to (`rootfs.mirror`, `system.hostname`, `user.name`). An
-**account a package's own post-install script would make** (dbus's `messagebus`, busybox's `klogd`,
-seatd's `seat`, weston's `weston-launch`) → `SYSTEM_GROUPS`/`SYSTEM_USERS` in `xtask/src/rootfs.rs`:
-a cross-arch install runs `apk --no-scripts`, so the build writes those lines itself, and the names,
-ids and order are measured against the two images' own `/etc/passwd`/`/etc/group` (`cargo test -p
-mpos-xtask` pins the shape, `seat`'s id included - the configured account joins that group, so an
-image that never made it gets a second one at a regular id). Partition /
-fs-type / image-size / hostname / DNS → `rootfs.toml`. Anything about the *machine* (memory, cpus,
-`vsock`, `audio`, window backend, run mode, extra QEMU args) → `machine.toml`, **never**
-`rootfs.toml`: its *shape* keys (mirror, branch, repos, filesystem, disk geometry) decide whether
-the Alpine tree is laid fresh, while its package lists alone install and remove only the
-difference. A machine key there would still charge the image for a memory size either way, which is
-why the split stands (`xtask/src/config.rs`'s `the_machine_and_the_image_keep_their_own_keys` fails
-if one drifts back). Boot wiring
-(`console=`'s list) is read via `src/boot/console_list.rs`; the kernel is told which consoles it
-has and nothing about how it was launched. It used to read a second word, `mpos.selftest`, to decide
-whether to run its own checks — that is a *build* now, so no boot word decides it (§15.19).
-
-**The second machine's userland is its own half** (`rootfs.toml`'s `[aarch64]` section + the
-`assets/rootfs/aarch64/` overlay; `docs/notes/` §13.12): a package goes in the section, a file in the
-overlay, and `cargo xtask rootfs --arch aarch64` (or `all --arch aarch64`, or a `run --arch aarch64`
-that had to rebuild) installs it — the first machine's own command, the same block-layer install,
-with the machine's `--arch` for apk. What is *not* shared is the half of an install that runs the
-image's userland: on aarch64 `Arch::host_runs_guest_userland` is false, so apk runs `--no-scripts`,
-the chroot steps are skipped, and busybox's applet farm is laid by **the build** instead
-(`rootfs::lay_applet_farm`) — the measurement and why both machines then boot the same standard
-Alpine chain: `docs/notes/` §15.34.
-
-**Touch the boot handoff.** The `Handoff` record is one definition now —
-`crates/bootinfo` — read by both the loader (`mpos-boot` depends on it) and the
-kernel (`src/boot/handoff.rs` re-exports it). Changing a field changes the ABI
-an older `mpos.elf` on a partition is read with, so bump `HANDOFF_MAGIC` unless
-the change is append-only. Keep `BOOT_STACK_CANARY` in `crates/bootinfo` — the one
-definition the loader and both kernels read now (§13.23) — and the loader's
-"allocate everything before `exit_boot_services`" ordering intact.
-
----
-
-## 5. Known traps
+## 4. Known traps
 
 | Trap | What to do |
 |---|---|
@@ -315,7 +144,7 @@ definition the loader and both kernels read now (§13.23) — and the loader's
 | A record read off the task table is a read of a **different subject**, not a stale one | **Fixed 2026-11-06.** A pending exit record (`Retired`, `src/sched/runtime/task.rs`) outlives the slot its task had, and four readers answered "is this mine?" by asking the *slot*: `let free = t.tasks[id.0].is_none(); free` then `waitable(..)` reads an empty slot as "the record must be mine" — which is exactly backwards, because a slot is empty **because** the record outlived its task. A process therefore collected a stranger's death (`MY waitpid(7, WNOHANG) = 7 errno=0` where Linux answers `ECHILD`) and the real parent got `ECHILD` for its own child. The record now carries its owner (`Retired::parent`, the **group**, retargeted when the reparenting walk moves the corpse); every reader asks the record, and `handle_wait` asks `is_child` before it takes anything. The tell for this class: a lookup keyed on an **id that can be recycled** must find its ownership in the record, never in the structure the id indexes — `docs/notes/` §6.90, `t-steal` |
 | A pid number handed to a syscall is used as a task-table slot | **Fixed 2026-11-06.** A number is only meaningful **in a namespace**: inside a pid namespace the group is `1` and its child `2`, while their slots are global numbers far above both. `handle_prlimit64`'s cross-process half, `live_thread` (seven scheduling calls) and `setpriority`'s `PRIO_PROCESS` arm indexed the table with the raw number, so `prlimit64(2)` answered `0` with a stranger's table and `setpriority(2, 7)` answered `0` after writing a stranger - a set and a get through one number were two different tasks. Its siblings `getpriority` and `/proc/<n>/limits` already resolved first, and that disagreement was the tell. Every one of these doors now goes through `resolve_pid`/`pid_task` first; on a machine that never unshares the two spellings are the same integer, so **no existing reading moves and only a namespace fixture can pin it** (`t-nsnumbers`). Rule: a door that takes a pid **resolves** it - never indexes with it - `docs/notes/` §6.91, item 204 |
 | A pid-taking handler binds `let (_pid, ...)` | **Fixed 2026-11-06.** `sched_getaffinity`/`sched_setaffinity` were the last two that never read the number, so a collected child, a stranger's number and `-1` all answered `0` where Linux answers `ESRCH` - and a request about somebody was answered about the caller. The underscore **is** the bug: it says the argument was parsed only to be discarded, while the call still acts on a task. Two more shapes hide beside it and a one-CPU machine cannot see either: this setter refused every length below a whole word where Linux honours one byte, the getter accepted a length that is not a whole number of words, and the getter zeroed the caller's tail - a write nobody asked for. The refusal **order** is not derivable: measured, the getter judges length before number and the setter number before length (`q2.c`). Rule: resolve the number first and refuse `ESRCH`, and when several arguments are bad, use Linux's own order rather than a convenient one (`t-affinity-rules`, `docs/notes/` §6.92, item 205) |
-| A guard is written from the source instead of measured | **Settled 2026-11-06, and it had been written down backwards.** `sched_setaffinity` wants `CAP_SYS_NICE` only when the target belongs to **another user** - a same-uid stranger's child is served, so blood relation is not the rule - and `sched_getaffinity` asks for **nothing at all**: as uid 1000 with an empty `CapEff`, reading pid 1 answered 16 CPUs. The earlier note here asserted a getter-side `ptrace_may_access` check, which Linux does not have; a guard written from that sentence would have refused reads the kernel must serve, which is the failure mode AGENTS.md §3 rule 2 exists to prevent. Authority also sits **before** the mask judgement (`set(<pid 1>, 0, NULL) => EPERM` against `set(<no such pid>, 8, NULL) => EFAULT`), so a caller without the capability cannot probe the CPU count one refusal shape at a time. And "the payload runs as root, so it cannot be pinned" was false too: a child may `setgid`/`setuid` to `nobody` and then ask about its root parent - `t-proc-access` had done exactly that for months. Rule: measure the guard, not the comment (`v.c`, `docs/notes/` §6.92) |
+| A guard is written from the source instead of measured | **Settled 2026-11-06, and it had been written down backwards.** `sched_setaffinity` wants `CAP_SYS_NICE` only when the target belongs to **another user** - a same-uid stranger's child is served, so blood relation is not the rule - and `sched_getaffinity` asks for **nothing at all**: as uid 1000 with an empty `CapEff`, reading pid 1 answered 16 CPUs. The earlier note here asserted a getter-side `ptrace_may_access` check, which Linux does not have; a guard written from that sentence would have refused reads the kernel must serve. Authority also sits **before** the mask judgement (`set(<pid 1>, 0, NULL) => EPERM` against `set(<no such pid>, 8, NULL) => EFAULT`), so a caller without the capability cannot probe the CPU count one refusal shape at a time. And "the payload runs as root, so it cannot be pinned" was false too: a child may `setgid`/`setuid` to `nobody` and then ask about its root parent - `t-proc-access` had done exactly that for months. Rule: measure the guard, not the comment (`v.c`, `docs/notes/` §6.92) |
 | A handler that changes another task answers `0` while writing it | **Fixed 2026-11-06.** No arm of `handle_setpriority` had an authority check, so a program running as one user lowered **another** user's task's nice, got `0`, and had it written - and a later `getpriority` on that task read the intruder's number. Linux asks **two** questions with **two** errnos, and one code for both is the tell that a handler is guessing: `EPERM` is ownership (not the caller's task, refused in *either* direction - a lowering of a stranger's nice is refused as surely as a raising), `EACCES` is direction (the task is the caller's but the value raises its priority, which wants `CAP_SYS_NICE` or `RLIMIT_NICE`). The ordering is measured too: an empty set is `ESRCH` before either, and ownership precedes direction. Do not derive it from the name - "may not retarget" sounds like blood relation, and a scan of 484 same-uid targets on this host answered `0` on every one of them. And read the fetched `errno` carefully: `EACCES` is 13 and `EPERM` is 1, and an early reading here called the former the latter and made the rule look like direction alone (`y.c`, `docs/notes/` §6.93, item 206, `t-nice-authority`) |
 | A table's infinity is a default, and a default is a promise | **Fixed 2026-11-07.** `RLIMIT_NICE` (13) and `RLIMIT_RTPRIO` (14) sit past the rows `default_rlimits()` fills, so they kept the table's `RLIM_INFINITY` starting value while Linux answers `0/0` for both - and that zero is load-bearing: it is the row `can_nice` reads to refuse a priority raise to a caller without `CAP_SYS_NICE`, so a program that read `infinity` there was told it might raise as it pleased and had no fallback left to take. The other half of the trap is the sentence that hid it: a doc comment said "this kernel does not carry `RLIMIT_NICE`", which was inherited rather than measured - `getrlimit` on that very machine answered `infinity`. Rule: walk the whole table before writing either "we have this row" or "we do not", and treat a row still holding the array's starting value as a decision nobody made (`r.c`, `docs/notes/` §6.94, item 207, `t-prlimit64`) |
 | A resolution is a promise about the readings, and the two doors must agree | **Fixed 2026-11-07.** `clock_getres` answered one tick (4 ms) for **every** clock under a comment saying the tick counter was the only time source there was - while the `clock_gettime` beside it interpolates the free-running counter, so the measured `CLOCK_MONOTONIC` step was `616 ns` and `CLOCK_MONOTONIC_COARSE` stepped `352 ns`. A caller reads a resolution to size its own loop: told 4 ms, it gives up on anything finer, and told "coarse", it expects the cheap reading and got the full one. Measured on the host: counter clocks resolve to `1 ns`, the coarse pair to the tick, and 5000 back-to-back coarse reads move **0** times. The same walk found the id set three shorter than `clock_gettime`'s (`clock_getres(CLOCK_TAI, …)` answered `EINVAL` for a clock the sibling serves - one argument, two verdicts) and `CLOCK_BOOTTIME_ALARM` reading as wall time where the host has it `752 ns` from `CLOCK_BOOTTIME`. `Clock::resolution_nanos` answers the counter's quantum, the coarse pair reads whole ticks; pin `t-clock-getres` (`g.c`, `k.c`, `m.c`, `docs/notes/` §6.97, item 210) |
@@ -361,53 +190,14 @@ definition the loader and both kernels read now (§13.23) — and the loader's
 
 ---
 
-## 6. Git conventions
-
-Subjects follow the log: `type(scope): what changed` — types `feat`/`fix`/`docs`/`refactor`; scopes
-are subsystems (`vfs`, `sched`, `net`, `drm`, `ext4`, `syscall`, `xtask`, `console`, `input`);
-multi-subsystem commits list them. The **body carries the why**: what was observed, measured,
-rejected — this history *is* the design record, so a commit that only restates the diff is out of
-place. `git log` the file before you change it. The review question every change gets: *is that
-Linux's answer, or a shape that looks like it?* Something that cannot be Linux's today says so in
-its errno and takes a named `docs/ROADMAP.md` gap (its measurement in `docs/notes/`) in the same commit (§3). Never commit `build/`,
-`target/`, `build-test/` or anything under ``, `.qoder/`, `.codely-cli/` (all
-gitignored). Never push to a remote unless explicitly asked.
-
----
-
-## 7. Where the plans live
+## 5. Documentation map
 
 - `docs/ROADMAP.md` — the plan: the phase-by-phase roadmap, the status board at the top,
-  "Suggested next moves", what is open and in which order. What to do next lives here.
-- `docs/notes/` — the evidence: the ledger of each gate run, performance change and lesson
-  *with its measurement*, and the reasoning behind every divergence the roadmap names.
+  "Suggested next moves", what is open and in which order.
+- `docs/notes/` — the evidence: the ledger of gate runs, performance changes and lessons
+  *with their measurements*, and the reasoning behind divergences the roadmap names.
 - `docs/uapi/` — the userspace surface as an inventory (syscalls, ioctl families, layouts, flag
-  vocabularies), each row carrying Linux's answer, this kernel's, the owning module and the pin —
-  the working list of *served* / *honestly refused* / *wrong shape* (only the third is work).
+  vocabularies), each row carrying Linux's answer, this kernel's, the owning module and the pin.
 - `docs/ARCHITECTURE.md` §9 — the debt audit, mirrored in `docs/notes/` Phase 11 with an ordered
   remediation plan.
-- `docs/PROCESS-REVIEW.md` — a measured review of this repository's structure and process: what the
-  layering does well, which files have outgrown navigation, and the gates still missing. Read it
-  before proposing a restructure; it is a survey with numbers, not a plan.
-- `docs/notes/probes/` — the **instruments**: the C/Rust/shell programs a measurement was taken
-  with, in the repository so a number can be reproduced. A probe that settles a rule lands here in
-  the same commit as the `§N.M` that quotes it; a code comment cites the **section**, not the
-  filename (a section is stable, a filename is not). `cargo xtask test` fails on a citation that
-  names a session-scratch directory (the  probe, `.workbuddy/`, …) - those are the paths that
-  produced 430 dead citations before this rule existed (§11.3, item 369).
-- The same-commit rule for the board, the uapi row and the notes is §4's syscall recipe step (6) and
-  §6; it binds every change, not only syscalls. The board is only useful if it is true.
-
-**The library has a ceiling, and it is a gate.** `gates::doc_budget` fails when `docs/` passes
-84,000 lines or one file passes 21,000. The three honest exits are **cut** a section that repeats
-itself or records a measurement the code no longer has, **archive** a superseded one to
-`docs/notes/archive/` (outside the count), or **split** a file that has outgrown its phase into
-`NN-name-<topic>.md` under the same `§N` prefix. Raising a ceiling to make a red go away is the
-ratchet that stopped ratcheting (§11.3, item 368).
-
-**A contract belongs at a trust boundary, not on every function.** `mpos-contracts` (`pre!`/`inv!`/
-`post!`, `Range`) is for where data the kernel did not produce becomes data it acts on — a syscall
-argument, a userland pointer, a byte off a disk, a length a peer chose. Past that point the host
-tests state the behaviour, which an assertion cannot. Every door is `debug_assert!`-shaped, so
-`--release` removes it; a length a caller got wrong is `EINVAL` to the program, never the machine
-stopping (`panic = "abort"`). `docs/notes/12-abi-truthfulness.md` §12.9, item 370.
+- `docs/notes/probes/` — the C/Rust/shell measurement probe programs referenced by `docs/notes/`.

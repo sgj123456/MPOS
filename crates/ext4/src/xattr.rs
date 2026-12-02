@@ -289,6 +289,63 @@ pub fn system_data(record: &[u8]) -> Option<&[u8]> {
     found
 }
 
+/// The largest `system.data` tail this inode record can hold right now, in
+/// bytes (a multiple of four). This is the inline body's capacity past the 60
+/// bytes `i_block` carries: the measured 256-byte inode with the standard
+/// 32-byte extra area and no `user.*` values answers 68 - a body of 128 bytes -
+/// and the same inode with a user value answers that much less.
+///
+/// It is derived from the record's own layout, never assumed: the entry headers
+/// (including one the writer adds for `system.data` when none is present yet)
+/// and every existing `user.*` value sit between the area start and the tail,
+/// and the four-byte list terminator must survive between them.
+pub fn inline_tail_capacity(record: &[u8]) -> usize {
+    // A fresh record may not have claimed its extra area yet; `store_into`
+    // claims `min(record.len() - 128, 32)` of it, so the capacity is the same
+    // whether that claim has happened or is still to happen.
+    let start = match area_start(record) {
+        Some(start) => start,
+        None => {
+            if record.len() < 128 + 4 + 16 {
+                return 0;
+            }
+            128 + (record.len() - 128).min(32)
+        }
+    };
+    let ifirst = start + 4;
+    let mut header_size = 4usize; // the magic word
+    let mut has_system = false;
+    walk(record, |entry| {
+        header_size += 16 + ((entry.name_len + 3) & !3);
+        if entry.name_index == NAME_INDEX_SYSTEM && name_of(record, &entry) == b"data" {
+            has_system = true;
+        }
+    });
+    // A `system.data` header the writer will add when none exists yet.
+    if !has_system {
+        header_size += 16 + 4;
+    }
+    // Where the existing `user.*` values begin: the tail may use everything
+    // below them. The `system.data` value itself is excluded - it is the one
+    // being sized, and it repacks to just above the headers.
+    let mut value_floor = record.len();
+    walk(record, |entry| {
+        if entry.value_inum != 0 {
+            return;
+        }
+        if entry.name_index == NAME_INDEX_SYSTEM && name_of(record, &entry) == b"data" {
+            return;
+        }
+        if let Some(at) = ifirst.checked_add(entry.value_offs)
+            && at < value_floor
+        {
+            value_floor = at;
+        }
+    });
+    let headers_end = start.saturating_add(header_size).saturating_add(4);
+    value_floor.saturating_sub(headers_end) & !3
+}
+
 /// The name fold both hashes start from: five bits at a time over the on-disk
 /// name (`user.` stripped), from `ext2fs_ext_attr_hash_entry`.
 fn name_hash(name: &[u8]) -> u32 {
@@ -462,6 +519,14 @@ impl Attr {
 pub struct Attributes {
     /// Full names, namespace prefix included (`user.test`), in on-disk order.
     pub entries: alloc::vec::Vec<Attr>,
+    /// The value of the inode's `system.data` entry, when it has one. This is
+    /// the tail of an inline file's body past the 60 bytes `i_block` holds, not
+    /// a `user.*` attribute: it is carried here so that a rewrite of the
+    /// `user.*` set (a `setxattr`) does not silently drop the file's data, and
+    /// so the inline writer can extend the body without a second code path.
+    /// The system namespace is never an external block's business, so
+    /// [`Self::store_into_block`] refuses a set that carries it.
+    pub system_data: Option<alloc::vec::Vec<u8>>,
 }
 
 impl Attributes {
@@ -495,7 +560,15 @@ impl Attributes {
                 entries.push(Attr::new(full, value));
             }
         });
-        Attributes { entries }
+        // The `system.data` tail is not a `user.*` entry - `walk` visits it too,
+        // but the loop above skips it by name index. Capture it separately so a
+        // rewrite keeps an inline file's body. A record with no such entry, or
+        // one whose value names an inode, reads as `None`.
+        let system_data = system_data(record).map(|v| v.to_vec());
+        Attributes {
+            entries,
+            system_data,
+        }
     }
 
     /// Read every `user.*` attribute out of an external xattr block.
@@ -524,7 +597,10 @@ impl Attributes {
                 entries.push(Attr::new(full, value));
             }
         });
-        Attributes { entries }
+        Attributes {
+            entries,
+            system_data: None,
+        }
     }
 
     /// Write all attributes back into one inode record. The layout matches the
@@ -546,7 +622,7 @@ impl Attributes {
             let room = (record.len() - 128).min(32);
             set16(record, 128, room as u16);
         }
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.system_data.is_none() {
             // An inode with no attributes has no xattr area at all: zero the
             // magic so a reader does not walk stale entries from an earlier
             // incarnation. The rest of the area need not be wiped - the inode
@@ -574,6 +650,16 @@ impl Attributes {
             header_size += 16 + ((name.len() + 3) & !3);
             planned.push((entry_at, name, attr.inode.is_some()));
         }
+        // The `system.data` entry packs a header of its own after the `user.*`
+        // ones, with the fixed on-disk name `data` (four bytes, no padding).
+        let system_entry_at = match &self.system_data {
+            Some(_) => {
+                let at = start + header_size;
+                header_size += 16 + 4;
+                Some(at)
+            }
+            None => None,
+        };
         let mut value_cursor = record.len();
         let mut positions: alloc::vec::Vec<Option<usize>> = alloc::vec::Vec::new();
         for (attr, (_, _, in_inode)) in self.entries.iter().zip(planned.iter()) {
@@ -593,8 +679,22 @@ impl Attributes {
             };
             positions.push(Some(value_cursor));
         }
-        // The value area must not overlap the entry headers.
-        if value_cursor < start + header_size {
+        // The tail packs below the `user.*` values, just above the entries -
+        // the measured image puts a 60-byte tail whose `e_value_offs` is the
+        // entry's own width plus the terminator word.
+        let mut system_at: Option<usize> = None;
+        if let Some(tail) = &self.system_data {
+            let slot = (tail.len() + 3) & !3;
+            value_cursor = match value_cursor.checked_sub(slot) {
+                Some(at) => at,
+                None => return false,
+            };
+            system_at = Some(value_cursor);
+        }
+        // The value area must not overlap the entry headers, and one four-byte
+        // terminator word must sit between the last header and the first value
+        // so the terminator write cannot land on a value's first byte.
+        if value_cursor < start + header_size + 4 {
             return false;
         }
         set32(record, start, XATTR_MAGIC);
@@ -638,9 +738,33 @@ impl Attributes {
             let name_at = *entry_at + 16;
             record[name_at..name_at + name.len()].copy_from_slice(name);
         }
-        // Terminate the list after the last entry.
+        // The `system.data` entry: fixed name `data`, name index 7, value
+        // offset measured from `IFIRST` like a `user.*` value, and an in-inode
+        // hash of zero (the measured image leaves it zero; e2fsck accepts it).
+        if let (Some(tail), Some(entry_at), Some(value_at)) =
+            (&self.system_data, system_entry_at, system_at)
+        {
+            record[entry_at] = 4;
+            record[entry_at + 1] = NAME_INDEX_SYSTEM;
+            let Some(off) = value_at.checked_sub(ifirst) else {
+                return false;
+            };
+            if off > u16::MAX as usize {
+                return false;
+            }
+            set16(record, entry_at + 2, off as u16);
+            set32(record, entry_at + 4, 0); // e_value_inum: value is here
+            set32(record, entry_at + 8, tail.len() as u32);
+            set32(record, entry_at + 12, 0); // hash: not used in-inode
+            record[entry_at + 16..entry_at + 20].copy_from_slice(b"data");
+            record[value_at..value_at + tail.len()].copy_from_slice(tail);
+        }
+        // Terminate the list after the last entry, leaving the reserved word
+        // zero so no later rewrite can read a stale header there.
         let terminator = start + header_size;
-        if terminator < record.len() {
+        if terminator + 4 <= record.len() {
+            record[terminator..terminator + 4].fill(0);
+        } else if terminator < record.len() {
             record[terminator] = 0;
         }
         true
@@ -654,6 +778,12 @@ impl Attributes {
     pub fn store_into_block(&self, block: &mut [u8]) -> bool {
         let len = block.len();
         if len < BLOCK_HEADER_LEN + 4 || self.entries.is_empty() {
+            return false;
+        }
+        // An external block holds `user.*` attributes only; `system.data` is an
+        // in-inode namespace with no block form, so a set that carries an
+        // inline file's tail cannot be laid out here.
+        if self.system_data.is_some() {
             return false;
         }
         let mut header_size = BLOCK_HEADER_LEN;
@@ -770,6 +900,7 @@ mod write_tests {
                 Attr::new("user.test".to_string(), b"hello".to_vec()),
                 Attr::new("user.second".to_string(), b"a longer value".to_vec()),
             ],
+            system_data: None,
         };
         assert!(attrs.store_into(&mut rec));
         assert!(has_area(&rec));
@@ -792,6 +923,7 @@ mod write_tests {
                 Attr::new("user.test".to_string(), b"hello".to_vec()),
                 Attr::new("user.second".to_string(), b"longervalue".to_vec()),
             ],
+            system_data: None,
         };
         assert!(attrs.store_into(&mut rec));
         // First entry at IFIRST = 164, value at the tail: 0x54.
@@ -811,6 +943,7 @@ mod write_tests {
         set16(&mut rec, 128, 32);
         let attrs = Attributes {
             entries: vec![Attr::new("user.test".to_string(), b"hello".to_vec())],
+            system_data: None,
         };
         assert!(attrs.store_into(&mut rec));
         assert!(has_area(&rec));
@@ -825,6 +958,7 @@ mod write_tests {
         set16(&mut rec, 128, 32);
         let attrs = Attributes {
             entries: vec![Attr::new("user.big".to_string(), vec![0x5a; 200])],
+            system_data: None,
         };
         assert!(!attrs.store_into(&mut rec));
         assert!(!has_area(&rec), "a refused write leaves no half-built area");
@@ -838,6 +972,7 @@ mod write_tests {
                 Attr::new("user.a".to_string(), vec![b'A'; 100]),
                 Attr::new("user.b".to_string(), vec![b'B'; 120]),
             ],
+            system_data: None,
         };
         assert!(attrs.store_into_block(&mut block));
         assert!(has_block(&block));
@@ -864,6 +999,7 @@ mod write_tests {
         let mut block = vec![0u8; 1024];
         let attrs = Attributes {
             entries: vec![Attr::new("user.big".to_string(), vec![0x5a; 1000])],
+            system_data: None,
         };
         assert!(!attrs.store_into_block(&mut block));
     }
@@ -876,6 +1012,7 @@ mod write_tests {
         let mut block = vec![0u8; 1024];
         let attrs = Attributes {
             entries: vec![Attr::new("user.a".to_string(), vec![b'A'; 8])],
+            system_data: None,
         };
         assert!(attrs.store_into_block(&mut block));
         set32(&mut block, 32 + 4, 99); // entry's e_value_inum
@@ -938,6 +1075,7 @@ mod write_tests {
                 inode_hash: 0xb57c_01ad,
                 value_len: 60_000,
             }],
+            system_data: None,
         };
         assert!(
             attrs.store_into(&mut rec),
@@ -970,6 +1108,7 @@ mod write_tests {
                 },
                 Attr::new("user.small".to_string(), b"ok".to_vec()),
             ],
+            system_data: None,
         };
         assert!(attrs.store_into_block(&mut block));
         assert_eq!(le32(&block, 32 + 4), 13, "huge names its inode");
@@ -979,5 +1118,64 @@ mod write_tests {
             b"ok",
             "the inline value packs at the tail"
         );
+    }
+
+    #[test]
+    fn an_inline_tail_of_sixty_eight_bytes_fits_beside_no_user_attributes() {
+        // The measured 256-byte inode: area start 160, a 20-byte `system.data`
+        // header at 164..184, the 4-byte terminator at 184..188, so a tail may
+        // begin at 188 and runs to 256 - 68 bytes, i.e. a 128-byte body.
+        let mut rec = [0u8; 256];
+        assert_eq!(inline_tail_capacity(&rec), 68, "a fresh record's tail room");
+        let tail: alloc::vec::Vec<u8> = (0..68).map(|i| i as u8).collect();
+        let attrs = Attributes {
+            entries: alloc::vec::Vec::new(),
+            system_data: Some(tail.clone()),
+        };
+        assert!(attrs.store_into(&mut rec));
+        assert_eq!(system_data(&rec), Some(&tail[..]));
+        assert_eq!(inline_tail_capacity(&rec), 68, "the same after a rewrite");
+        let back = Attributes::from_record(&rec);
+        assert_eq!(back.system_data.as_deref(), Some(&tail[..]));
+        assert!(back.entries.is_empty());
+    }
+
+    #[test]
+    fn a_tail_one_byte_past_the_capacity_is_refused_not_truncated() {
+        let mut rec = [0u8; 256];
+        let attrs = Attributes {
+            entries: alloc::vec::Vec::new(),
+            system_data: Some(alloc::vec![0x5a; 69]),
+        };
+        assert!(!attrs.store_into(&mut rec));
+        assert!(!has_area(&rec), "a refused write leaves no half-built area");
+    }
+
+    #[test]
+    fn a_user_value_takes_room_from_the_tail() {
+        // magic(4) + user entry(16+4) + system entry(16+4) = 44 header bytes
+        // from 160 -> terminator at 208; the 8-byte `hello` value packs at 248,
+        // so the tail may use 248 - 208 = 40 bytes.
+        let mut rec = [0u8; 256];
+        set16(&mut rec, 128, 32);
+        let attrs = Attributes {
+            entries: alloc::vec![Attr::new("user.test".to_string(), b"hello".to_vec())],
+            system_data: Some(alloc::vec![0x7e; 40]),
+        };
+        assert!(attrs.store_into(&mut rec));
+        assert_eq!(system_data(&rec), Some(&[0x7e; 40][..]));
+        let (_, v) = find(&rec, b"test").expect("the user attribute");
+        assert_eq!(v, b"hello");
+        assert_eq!(inline_tail_capacity(&rec), 40);
+    }
+
+    #[test]
+    fn an_external_block_cannot_hold_a_system_tail() {
+        let attrs = Attributes {
+            entries: alloc::vec![Attr::new("user.a".to_string(), vec![b'A'; 8])],
+            system_data: Some(alloc::vec![0u8; 4]),
+        };
+        let mut block = vec![0u8; 1024];
+        assert!(!attrs.store_into_block(&mut block));
     }
 }

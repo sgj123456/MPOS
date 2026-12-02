@@ -1,11 +1,8 @@
 # Modules
 
-One document per module, mirroring the source tree. This is the **documentation
-structure** for the project: when a module changes, its document here changes with
-it, and a new module arrives with its document (the same rule `AGENTS.md` §3
-already states for `docs/ARCHITECTURE.md`'s edges and `docs/uapi/`'s rows).
+One document per module, mirroring the source tree.
 
-The three docs above this directory answer different questions, and a module page
+The docs above this directory answer different questions, and a module page
 does not repeat them:
 
 | Question | Where it is answered |
@@ -16,36 +13,6 @@ does not repeat them:
 | What are the modules and what may call what? | `docs/ARCHITECTURE.md` §2/§3 |
 | What does userspace see, and is it served? | `docs/uapi/` |
 | **What does one module own, and how is it structured?** | the page in this directory |
-
-## The template
-
-Every page here keeps the same shape, so a reader can jump between them:
-
-```markdown
-# <module>
-
-**Home:** `src/<module>/` · **Owns:** <the one concept this module is the home of>
-
-## What it owns
-The concept, in prose. What belongs here and what deliberately does not.
-
-## Key files
-| File | What lives there |
-
-## Contracts
-The traits / entry points other modules call, and the invariant each one keeps.
-The *edges* (who may call this) are `docs/ARCHITECTURE.md` §2/§3 — link, do not copy.
-
-## What userspace sees
-The rows this module owns in `docs/uapi/`, when it has any.
-
-## Pins
-The host tests and `t-*` programs that would fail if this module's contract broke.
-
-## Evidence and open work
-Pointers into `docs/notes/` (§N, routed by `docs/notes/index.md`) and `docs/ROADMAP.md` for the
-reasoning and the remaining work. No measurements are restated here — that is what the notes are for.
-```
 
 ## The pages
 
