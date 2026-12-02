@@ -169,6 +169,79 @@ impl Core {
     /// entries and a Linux that later mounts the image walks a lie. A linear
     /// directory just carves slack; its flag stays unset, and a Linux that
     /// wants it indexed converts it on its own.
+    /// Does this inode still carry its body in the record?
+    ///
+    /// An inline directory keeps `size` bytes in `i_block` (60) plus the
+    /// `system.data` tail; it has no block map at all. Every mutation of its
+    /// entries has to become a real block first - the write paths
+    /// (`dir_add_linear`, `dir_remove`, `rewrite_entry`) edit a page reached
+    /// through `dir_blocks`, and an inline directory has none. Linux does the
+    /// same conversion at the same point (`ext4_convert_inline_data`).
+    ///
+    /// The body is `[parent u32][dirents]`; the destination page is built by
+    /// `dir_init` (which writes `.` and `..`) and then the inline dirents are
+    /// inserted by `dir_try_insert`, so rec_len and file types are the
+    /// format's own rather than this function's guesses.
+    pub(crate) fn inline_dir_to_extents(
+        &self,
+        dir: &mut InodeData,
+        dir_ino: u32,
+    ) -> VfsResult<bool> {
+        if dir.flags & FS_INLINE_DATA_FL == 0 {
+            return Ok(false);
+        }
+        let record = self.inode_record(dir_ino).ok_or(VfsError::Corrupt)?;
+        let body =
+            mpos_ext4::inode::inline_data(&record, dir.size as usize).ok_or(VfsError::Corrupt)?;
+        if body.len() < 4 {
+            return Err(VfsError::Corrupt);
+        }
+        let parent = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let block_size = self.block_size();
+        // The mapping has to be an extent tree *before* a block is asked for:
+        // `bmap_ensure` reads an inline inode's first 60 bytes as data, not as
+        // a pointer table, and refuses an inline-flagged directory.
+        dir.flags &= !FS_INLINE_DATA_FL;
+        dir.flags |= INODE_EXTENTS_FL;
+        self.reset_mapping(dir);
+        dir.size = 0;
+        dir.blocks = 0;
+        let (block, allocated) = self.bmap_ensure(dir, dir_ino, 0)?;
+        let mut page = alloc::vec![0u8; block_size];
+        if !dirent::dir_init(&mut page, self.leaf_limit(block_size), dir_ino, parent) {
+            return Err(VfsError::Corrupt);
+        }
+        let mut bad = false;
+        dirent::dir_walk_at(&body[4..], |_at, child, ftype, name| {
+            let Ok(name) = core::str::from_utf8(name) else {
+                bad = true;
+                return false;
+            };
+            if !dirent::dir_try_insert(&mut page, self.leaf_limit(block_size), name, child, ftype) {
+                bad = true;
+                return false;
+            }
+            true
+        });
+        if bad {
+            return Err(VfsError::Corrupt);
+        }
+        self.update_dir_block(block, dir_ino, dir.generation, |live| {
+            live.copy_from_slice(&page);
+            true
+        });
+        dir.size = block_size as u64;
+        if allocated {
+            dir.blocks += self.block_units(dir.flags);
+        }
+        // The tail entry names bytes the record no longer holds; the area is
+        // rebuilt without it by the xattr store, which reads the record's
+        // remaining entries (a `system.data` entry has a name index the store
+        // does not carry, so it is dropped rather than mis-stored).
+        self.clear_inline_tail(dir_ino)?;
+        Ok(true)
+    }
+
     pub(crate) fn dir_add(
         &self,
         dir: &mut InodeData,
@@ -181,6 +254,7 @@ impl Core {
             !name.is_empty() && name.len() <= 255,
             "ext2 names are 1..=255 bytes"
         );
+        self.inline_dir_to_extents(dir, dir_ino)?;
         if dir.flags & INODE_INDEX_FL != 0 {
             self.dir_add_indexed(dir, dir_ino, name, child, ftype)
         } else {
@@ -236,6 +310,7 @@ impl Core {
         dir_ino: u32,
         name: &str,
     ) -> VfsResult<u32> {
+        self.inline_dir_to_extents(dir, dir_ino)?;
         for block in self.dir_blocks(dir) {
             let mut found = None;
             self.update_dir_block(block, dir_ino, dir.generation, |page| {
@@ -268,6 +343,7 @@ impl Core {
         name: &str,
         ino: u32,
     ) -> VfsResult<()> {
+        self.inline_dir_to_extents(dir, dir_ino)?;
         let mut done = false;
         for block in self.dir_blocks(dir) {
             if self.update_dir_block(block, dir_ino, dir.generation, |page| {
@@ -281,10 +357,13 @@ impl Core {
     }
 
     pub(crate) fn set_dir_parent(&self, ino: u32, parent: u32) -> VfsResult<()> {
-        let data = self.read_inode(ino);
+        let mut data = self.read_inode(ino);
         if data.kind() != InodeKind::Dir {
             return Err(VfsError::NotDir);
         }
+        // An inline directory's `..` is a word in its body, not a block of its
+        // own; give it a block first and the rest of this door is the same.
+        self.inline_dir_to_extents(&mut data, ino)?;
         let mut done = false;
         // `..` lives in the directory's first block, and every block of a
         // directory is reached by `dir_blocks` in logical order - so the first

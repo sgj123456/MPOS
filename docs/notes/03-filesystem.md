@@ -7711,3 +7711,68 @@ on a volume where the log's free range is smaller than one cluster's worth of
 home blocks (journal capacity is counted in blocks; the chunker would split).
 
 **Gate** `build/gate-jba.log` exit 0 at two lanes: stage 1 **1581 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
+
+## §3.114 An inline body is written in place, and grows into blocks (item 442)
+
+§3.59 read the `inline_data` layout and stopped at the write side: every write
+that made an inline file or directory grow would have had to convert the inode,
+so the driver mounted such volumes read-only. That conversion is now written,
+in two halves chosen by whether the new body fits the 60 bytes `i_block` itself
+holds.
+
+**In place.** While both the old and the new length are at most 60, the bytes
+live entirely in the record: the driver patches `i_block`'s fifteen words and
+rewrites the inode. Measured: a 30-byte `v30` overwritten with ten `x` bytes
+keeps its remaining twenty bytes and reads back exactly that.
+
+**Conversion, regular file.** A body longer than 60 bytes - either the old one,
+whose tail sits in the `system.data` attribute, or the new one, which would need
+one - is read whole through `inode::inline_data`, its mapping reset to an extent
+tree, its flag changed from `INLINE_DATA` to `EXTENTS`, the bytes written through
+the ordinary `bmap_ensure` loop block by block, and the tail entry removed. The
+removal is the xattr store rebuilding the in-inode area from the `user.*`
+entries alone: `system.data` has the SYSTEM name index and is not among them, so
+it is dropped rather than carried forward as something else. Measured on the
+probe image: `v70` (70 bytes, a tail) grown to 200 becomes flags `0x80000`,
+`Size: 200`, `Blockcount: 2`, and the written image is `e2fsck -fn` clean.
+
+**Conversion, directory.** A directory's inline body is `[parent u32][dirents]`
+and has no `.`/`..` on disk, so the destination block is built by `dir_init`
+(which writes them) and each stored dirent is re-inserted with `dir_try_insert` -
+the format's own rec_len and file type, not this function's guesses. The
+mapping is reset and the flag cleared **before** `bmap_ensure` runs, because an
+inline inode's first 60 bytes are data and the block path would read them as a
+pointer table (the first cut refused with `Corrupt` for exactly that). Measured:
+`d` (holding `a` and `b`) becomes flags `0x80000`, `Size: 1024`, and the file
+created inside it is still there after a remount.
+
+The volume is therefore no longer forced read-only: `Super::must_read_only` and
+`Core::set_read_only` no longer name `has_inline_data`; what is still refused is
+a superblock checksum that cannot be trusted or a log that could not be
+replayed. A new empty directory is made in block form by the driver's own
+create, which is a valid ext4 directory; the inline form is what e2fsprogs
+writes for a small directory on a Linux mount, and reading it - and converting
+it on first mutation - is what this half provides.
+
+**Pin.** `an_inline_body_is_written_in_place_and_converted_when_it_grows`
+(`MPOS_EXT4_INLINE_RW_IMG`, a copy of `probe-ext4-inline.sh`'s image with
+`^metadata_csum`): overwrites `v30` in place, grows `v70` to 200 bytes, truncates
+`v30` past the record (conversion) and `v120` down to 40 bytes (the tail is
+dropped), creates a file inside the inline `d` (converting it) and one in the
+block-backed root, flushes, and reads them all back from a fresh mount of the
+same device. The
+written copy is `e2fsck -fn` rc 0 (`22/4096 files`, `1305/16384 blocks`).
+Counterfactual: with the inline branch disabled, the first overwrite answers
+`Corrupt` (the block path cannot read an inline inode's `i_block` as an extent
+root).
+
+**Named.** The 120-byte inline capacity is not used for growth: a body past 60
+bytes converts to blocks even though 60 more bytes of `system.data` room exist,
+because keeping it inline would need a `system.data` **writer** this store does
+not carry. A directory whose stored dirents would not fit one block after
+conversion is refused (the inline form's own ceiling makes that unreachable
+today). Only the `^metadata_csum` image is exercised: the checksummed variant's
+`system.data` removal rewrites the inode checksum through the ordinary store,
+but no probe image pins that combination yet.
+
+**Gate** `build/gate-inline-write.log` exit 0 at two lanes: stage 1 **1582 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).

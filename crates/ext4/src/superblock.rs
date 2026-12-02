@@ -411,11 +411,12 @@ impl Super {
             || le32(bytes, 1020) == crate::csum::sb_csum(&bytes[..1020]);
         let must_read_only = needs_recovery
             // An inline body has a ceiling - the inode record's own room - and
-            // crossing it converts the inode to extent mapping. This driver
-            // reads the bodies but has no such conversion, so every write that
-            // made a file or directory grow would leave a half-converted inode;
-            // the honest mount is read-only (§3.59).
-            || has_inline_data
+            // crossing it converts the inode to extent mapping. The driver now
+            // writes that conversion (§3.114, item 442): a body that fits the
+            // record is rewritten in place, one that grows past it is moved to
+            // blocks and its `system.data` tail dropped. The mount is therefore
+            // writable; what remains read-only is a volume whose superblock
+            // checksum cannot be trusted or whose log could not be replayed.
             || !metadata_csum_ok
             // The superblock carries a crc32c of its own first 1020 bytes,
             // from a raw all-ones start rather than the volume's seed. A

@@ -136,3 +136,18 @@ echo "   150 bytes does not fit that room, so ext4 converts the inode to extents
 echo "   flags 0x80000 instead of 0x10000000, and the bytes are in blocks."
 echo "   A directory's body is a be32 parent inode then its dirents, inside the"
 echo "   i_size that counts those 4 bytes - '.' and '..' are not stored."
+
+echo
+echo "== D. the writable copy item 442 writes through =="
+# The driver's own pin (docs/notes/03-filesystem.md §3.114) needs a copy it may
+# write: an inline file it can overwrite in place, one whose tail it grows into
+# blocks, and the inline directory it converts on the first create. The source
+# image is `^metadata_csum` so no checksum has to be restamped by hand.
+RW=$DIR/rw.img
+cp "$IMG" "$RW"
+echo "   source image: $IMG"
+echo "   writable copy: $RW"
+echo "   MPOS_EXT4_INLINE_RW_IMG=$RW"
+echo "   e2fsck -fn on the copy:"
+e2fsck -fn "$RW" >"$DIR/rw-fsck.log" 2>&1
+tail -1 "$DIR/rw-fsck.log" | sed 's/^/     /'
