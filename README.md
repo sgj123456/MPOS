@@ -628,7 +628,7 @@ mpos/
 ```
 
 `docs/ARCHITECTURE.md` has the same tree as a dependency graph, with the measured edges between
-layers; `AGENTS.md` is the short version for anyone (or anything) about to make a change.
+layers; `AGENTS.md` is the concise repository and build/test reference.
 
 ---
 
@@ -671,7 +671,7 @@ layers; `AGENTS.md` is the short version for anyone (or anything) about to make 
 | File | What it is |
 |---|---|
 | `README.md` | This file: what MPOS is and how to build, run and test it |
-| `AGENTS.md` | The working guide: commands, conventions, recipes for adding a syscall or a test, known traps |
+| `AGENTS.md` | Repository map, build/run/test commands, technical constraints, known traps |
 | `docs/README.zh.md` | Chinese translation, kept in section-by-section correspondence with this file |
 | `docs/ARCHITECTURE.md` | The dependency graphs, the boot and syscall sequences, per-layer ownership, the measured inter-module edges, and the layering violations |
 | `docs/ROADMAP.md` | The plan: the feature roadmap and status board, the remaining work per phase, and what to do next |

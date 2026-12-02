@@ -99,8 +99,7 @@ stopped matching the tree.
 
 The idle-halt-cost measurement and the "a wake that nobody re-reads is a wait that never ends"
 reasoning are `docs/notes/` §10.2 and §12.4a; the concurrency model, including the *lock, poll,
-try, unlock, park* pattern, is `docs/ARCHITECTURE.md` §7. The rules a change to this area must carry
-are `AGENTS.md` §3 ("Concurrency" and the seven extended rules), and `docs/ROADMAP.md` owns the
+try, unlock, park* pattern, is `docs/ARCHITECTURE.md` §7. `docs/ROADMAP.md` owns the
 remaining work of the phase that keeps the graph honest. If this module ever grows a
 project-specific lock wrapper, the place it would be documented is here, in the section the module
 header currently marks with a `TODO` about higher-level synchronization.

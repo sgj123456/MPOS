@@ -151,3 +151,27 @@ echo "   MPOS_EXT4_INLINE_RW_IMG=$RW"
 echo "   e2fsck -fn on the copy:"
 e2fsck -fn "$RW" >"$DIR/rw-fsck.log" 2>&1
 tail -1 "$DIR/rw-fsck.log" | sed 's/^/     /'
+
+echo
+echo "== E. a checksummed volume: the tail writer restamps the inode itself =="
+# The writable copy above is `^metadata_csum`, because a tail laid by hand once
+# needed a checksum written by hand too. The driver's writer recomputes the
+# inode checksum over the whole record (`edit_inode_xattrs`), so the same 100
+# byte body must stay inline on a `metadata_csum` volume and still leave e2fsck
+# clean. This is item 442's remaining named gap, pinned by
+# `an_inline_body_stays_inline_on_a_checksummed_volume`.
+RWC=$DIR/rwc.img
+truncate -s 16M "$RWC"
+mke2fs -q -F -t ext4 -b 1024 -I 256 \
+    -O inline_data,metadata_csum,^has_journal "$RWC"
+for n in f v30 v70; do
+    debugfs -w -R "write $DIR/$n.bin $n" "$RWC" >/dev/null 2>&1
+done
+debugfs -w -R "mkdir d" "$RWC" >/dev/null 2>&1
+debugfs -w -R "write $DIR/v30.bin d/a" "$RWC" >/dev/null 2>&1
+echo "   features: $(dumpe2fs -h "$RWC" 2>/dev/null | sed -n 's/^Filesystem features: *//p')"
+echo "   writable checksummed copy: $RWC"
+echo "   MPOS_EXT4_INLINE_CSUM_IMG=$RWC"
+echo "   e2fsck -fn on the copy:"
+e2fsck -fn "$RWC" >"$DIR/rwc-fsck.log" 2>&1
+tail -1 "$DIR/rwc-fsck.log" | sed 's/^/     /'

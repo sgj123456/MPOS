@@ -2127,17 +2127,47 @@ impl Core {
 
     /// Drop an inline body's `system.data` tail after the body moved to blocks.
     ///
-    /// The xattr store rebuilds the in-inode area from the entries it knows
-    /// (`user.*`); a `system.data` entry has the SYSTEM name index and is not
-    /// among them, so handing it the record's remaining attributes removes the
-    /// tail rather than carrying it forward as something else. The inode
-    /// checksum is recomputed by the store.
+    /// The xattr store rebuilds the in-inode area from what it is handed; this
+    /// hands it the record's `user.*` entries with `system_data` cleared, so the
+    /// tail is removed rather than carried forward. The inode checksum is
+    /// recomputed by the store.
     fn clear_inline_tail(&self, ino: u32) -> VfsResult<()> {
         let ok = self.edit_inode_record(ino, |bytes| {
-            let attrs = mpos_ext4::xattr::Attributes::from_record(bytes);
+            let mut attrs = mpos_ext4::xattr::Attributes::from_record(bytes);
+            attrs.system_data = None;
             attrs.store_into(bytes)
         });
         if ok { Ok(()) } else { Err(VfsError::Corrupt) }
+    }
+
+    /// The most bytes an inline body can hold in this inode's record: the 60
+    /// in `i_block` plus the `system.data` tail the record has room for beside
+    /// whatever `user.*` attributes it already carries.
+    fn inline_capacity(&self, ino: u32) -> usize {
+        match self.inode_record(ino) {
+            Some(record) => {
+                mpos_ext4::inode::INLINE_BODY_LEN + mpos_ext4::xattr::inline_tail_capacity(&record)
+            }
+            None => mpos_ext4::inode::INLINE_BODY_LEN,
+        }
+    }
+
+    /// Write the part of an inline body past the 60 bytes `i_block` holds into
+    /// the inode's `system.data` attribute, or drop that attribute when `tail`
+    /// is empty. Called after the header (`i_block`, size) has been written;
+    /// the tail bytes themselves are the `system.data` value, which is why the
+    /// body survives a later `setxattr` unchanged.
+    fn set_inline_tail(&self, ino: u32, tail: &[u8]) -> VfsResult<()> {
+        let ok = self.edit_inode_xattrs(ino, |bytes| {
+            let mut attrs = mpos_ext4::xattr::Attributes::from_record(bytes);
+            attrs.system_data = if tail.is_empty() {
+                None
+            } else {
+                Some(tail.to_vec())
+            };
+            attrs.store_into(bytes)
+        });
+        if ok { Ok(()) } else { Err(VfsError::NoSpace) }
     }
 
     fn write_inode(&self, ino: u32, data: &InodeData) {
@@ -2620,7 +2650,14 @@ impl Core {
         attrs: &mpos_ext4::xattr::Attributes,
         external: &[bool],
     ) -> mpos_ext4::xattr::Attributes {
-        let mut out = mpos_ext4::xattr::Attributes::default();
+        let mut out = mpos_ext4::xattr::Attributes {
+            entries: alloc::vec::Vec::new(),
+            // An inline file's `system.data` tail is not a `user.*` entry, but
+            // it shares the in-inode area: carry it so a `setxattr` neither
+            // drops the body nor asks a block to hold it (`store_into_block`
+            // refuses it).
+            system_data: attrs.system_data.clone(),
+        };
         for (a, &ext) in attrs.entries.iter().zip(external) {
             if ext {
                 out.entries.push(mpos_ext4::xattr::Attr {
@@ -2729,7 +2766,10 @@ impl Core {
         // one otherwise. A failure here undoes the inodes this call made and
         // leaves the record as it was.
         let seed = self.sb.csum_seed;
-        let mut final_attrs = mpos_ext4::xattr::Attributes::default();
+        let mut final_attrs = mpos_ext4::xattr::Attributes {
+            entries: alloc::vec::Vec::new(),
+            system_data: attrs.system_data.clone(),
+        };
         let mut created: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
         // A number this call already names must not be borrowed: the entry
         // that keeps or reuses it is its owner, and lending it again would
@@ -4753,24 +4793,24 @@ impl Inode for Ext4Ino {
         // tree's logical block index, 32 bits of *blocks*. A block map's own
         // ceiling is lower, and `bmap_ensure` answers it.
         // An inline body is not a block pointer table: its first 60 bytes are
-        // the file's data and the rest of the body, when the file is longer,
-        // is the `system.data` attribute's value. Writing through the block
-        // path would read those bytes as an extent header, so the inline case
-        // is handled first and leaves the inode either inline (the body still
-        // fits the 60 bytes the record holds) or converted to a mapped file
-        // (the body is moved to blocks and the tail attribute dropped). A
-        // conversion happens whenever the new length passes 60, even when the
-        // 120-byte inline capacity would still hold it: keeping more than the
-        // record bytes inline needs a `system.data` writer this store does not
-        // carry yet, and this conversion is a valid ext4 file either way.
+        // the file's data and the rest of the body, when the file is longer, is
+        // the `system.data` attribute's value. Writing through the block path
+        // would read those bytes as an extent header, so the inline case is
+        // handled first. The body stays inline for as long as it fits the
+        // record's measured capacity - the 60 bytes `i_block` holds plus the
+        // `system.data` tail the inode's extra area has room for beside its
+        // other attributes (`docs/notes/` §3.114) - and is converted to a
+        // mapped file only when it grows past that.
         if data.flags & FS_INLINE_DATA_FL != 0 {
-            let size_now = data.size.min(120) as usize;
+            let capacity = self.fs.inline_capacity(self.ino);
+            let size_now = (data.size as usize).min(capacity);
             let end_usize = offset as usize + buf.len();
             let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
-            let mut bytes =
-                mpos_ext4::inode::inline_data(&record, size_now).ok_or(VfsError::Corrupt)?;
-            if end_usize <= 60 && size_now <= 60 {
-                bytes.resize(end_usize.max(size_now), 0);
+            let target = end_usize.max(size_now);
+            if target <= capacity {
+                let mut bytes =
+                    mpos_ext4::inode::inline_data(&record, size_now).ok_or(VfsError::Corrupt)?;
+                bytes.resize(target, 0);
                 bytes[offset as usize..end_usize].copy_from_slice(buf);
                 for (i, word) in data.block.iter_mut().enumerate() {
                     let mut w = [0u8; 4];
@@ -4779,13 +4819,18 @@ impl Inode for Ext4Ino {
                     }
                     *word = u32::from_le_bytes(w);
                 }
-                data.size = end_usize.max(size_now) as u64;
+                data.size = target as u64;
                 data.mtime = now();
                 data.ctime = data.mtime;
                 self.fs.write_inode(self.ino, &data);
+                let head = bytes.len().min(mpos_ext4::inode::INLINE_BODY_LEN);
+                if bytes.len() > mpos_ext4::inode::INLINE_BODY_LEN {
+                    self.fs.set_inline_tail(self.ino, &bytes[head..])?;
+                }
                 return Ok(buf.len());
             }
-            let target = end_usize.max(size_now);
+            let mut bytes =
+                mpos_ext4::inode::inline_data(&record, size_now).ok_or(VfsError::Corrupt)?;
             bytes.resize(target, 0);
             bytes[offset as usize..end_usize].copy_from_slice(buf);
             data.flags &= !FS_INLINE_DATA_FL;
@@ -4893,17 +4938,19 @@ impl Inode for Ext4Ino {
         }
         if data.flags & FS_INLINE_DATA_FL != 0 {
             // A truncate on an inline body is the same two cases as a write:
-            // a body still within the record is repacked there (and a tail the
-            // new length no longer needs is dropped), a longer one is moved to
-            // blocks first. Growing through `data.size = len` alone would leave
-            // the inline flag on a body the record cannot hold.
+            // a body still within the record's measured capacity is repacked
+            // there (and a tail the new length no longer needs is dropped), a
+            // longer one is moved to blocks first. Growing through
+            // `data.size = len` alone would leave the inline flag on a body the
+            // record cannot hold.
+            let capacity = self.fs.inline_capacity(self.ino);
             let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
-            let old_size = data.size.min(120) as usize;
+            let old_size = (data.size as usize).min(capacity);
             let new_len = usize::try_from(len).unwrap_or(usize::MAX);
             let mut bytes =
                 mpos_ext4::inode::inline_data(&record, old_size).ok_or(VfsError::Corrupt)?;
             bytes.resize(new_len, 0);
-            if new_len <= 60 {
+            if new_len <= capacity {
                 for (i, word) in data.block.iter_mut().enumerate() {
                     let mut w = [0u8; 4];
                     for (j, byte) in w.iter_mut().enumerate() {
@@ -4915,8 +4962,11 @@ impl Inode for Ext4Ino {
                 data.mtime = now();
                 data.ctime = data.mtime;
                 self.fs.write_inode(self.ino, &data);
-                if old_size > 60 {
-                    self.fs.clear_inline_tail(self.ino)?;
+                let head = bytes.len().min(mpos_ext4::inode::INLINE_BODY_LEN);
+                if new_len > mpos_ext4::inode::INLINE_BODY_LEN
+                    || old_size > mpos_ext4::inode::INLINE_BODY_LEN
+                {
+                    self.fs.set_inline_tail(self.ino, &bytes[head..])?;
                 }
                 return Ok(());
             }
@@ -13318,6 +13368,53 @@ mod tests {
         want[..10].copy_from_slice(&patch);
         assert_eq!(read_all(&*v30, 30), want, "the bytes are the new body");
 
+        // A body grown past the 60 bytes `i_block` holds, but still within the
+        // record's measured capacity, stays inline: the head in `i_block`, the
+        // rest as the `system.data` tail. This is item 442's closed gap - before
+        // it, any write past 60 forced a conversion.
+        let ino30 = v30.metadata().ino as u32;
+        let inline_body = vec![0x77u8; 100];
+        assert_eq!(
+            v30.write_at(0, &inline_body)
+                .expect("a write within capacity"),
+            100
+        );
+        assert_eq!(
+            read_all(&*v30, 100),
+            inline_body,
+            "the inline body reads back"
+        );
+        let rec = fs.core.inode_record(ino30).expect("the inode record");
+        let d30 = InodeData::parse(&rec);
+        assert!(
+            d30.flags & FS_INLINE_DATA_FL != 0,
+            "a 100-byte body is still inline"
+        );
+        assert_eq!(d30.blocks, 0, "an inline body owns no data blocks");
+        assert_eq!(d30.size, 100);
+        assert_eq!(
+            mpos_ext4::xattr::system_data(&rec).map(|t| t.len()),
+            Some(40),
+            "the last 40 bytes live in the system.data tail"
+        );
+        // Growing past the record's capacity still converts to blocks, and the
+        // tail is dropped.
+        let past = vec![0x33u8; 200];
+        assert_eq!(v30.write_at(0, &past).expect("a write past capacity"), 200);
+        assert_eq!(read_all(&*v30, 200), past, "the converted body reads back");
+        let rec = fs.core.inode_record(ino30).expect("the inode record");
+        let d30 = InodeData::parse(&rec);
+        assert!(
+            d30.flags & FS_INLINE_DATA_FL == 0,
+            "200 bytes is not inline"
+        );
+        assert_eq!(d30.size, 200);
+        assert_eq!(
+            mpos_ext4::xattr::system_data(&rec),
+            None,
+            "the tail is dropped on conversion"
+        );
+
         // 70 bytes use the `system.data` tail: growing past the record's 60
         // moves the whole body to a block.
         let v70 = fs.root().lookup("v70").expect("v70");
@@ -13375,6 +13472,63 @@ mod tests {
         assert!(
             d2.lookup("newf").is_ok(),
             "the converted directory kept its entry"
+        );
+    }
+
+    /// Item 442's remaining named gap: the inline tail writer on a
+    /// `metadata_csum` volume. `edit_inode_xattrs` restamps the inode checksum
+    /// over the whole record, so a 100-byte body that stays inline must still
+    /// leave a checksummed image `e2fsck -fn` calls clean. The probe's section E
+    /// builds the writable image and prints `MPOS_EXT4_INLINE_CSUM_IMG`.
+    #[test]
+    fn an_inline_body_stays_inline_on_a_checksummed_volume() {
+        let Ok(path) = std::env::var("MPOS_EXT4_INLINE_CSUM_IMG") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the checksummed inline image opens for writing");
+        let sectors = file.metadata().expect("image size").len() / 512;
+        let dev: Arc<dyn BlockDev> = Arc::new(FileDev { file, sectors });
+        let fs = mounted(dev);
+        assert!(
+            fs.core.writable().is_ok(),
+            "a checksummed inline_data volume is writable (its csum_seed is accepted)"
+        );
+        let v30 = fs.root().lookup("v30").expect("v30");
+        let ino = v30.metadata().ino as u32;
+        let body = vec![0x6bu8; 100];
+        assert_eq!(v30.write_at(0, &body).expect("an inline write"), 100);
+        let rec = fs.core.inode_record(ino).expect("the inode record");
+        let d = InodeData::parse(&rec);
+        assert!(
+            d.flags & FS_INLINE_DATA_FL != 0,
+            "the body stayed inline on the checksummed volume"
+        );
+        assert_eq!(d.blocks, 0, "an inline body carries no data blocks");
+        assert_eq!(d.size, 100);
+        assert_eq!(
+            mpos_ext4::xattr::system_data(&rec).map(|t| t.len()),
+            Some(40),
+            "the last 40 bytes are the system.data tail"
+        );
+        fs.flush_all();
+        // The inode's own checksum must still verify on a fresh mount: a wrong
+        // restamp would make `read_inode_checked` refuse it with `EUCLEAN`.
+        let fs2 = mounted(Arc::new(FileDev {
+            file: std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("reopen"),
+            sectors,
+        }));
+        assert_eq!(
+            read_all(&*fs2.root().lookup("v30").expect("v30"), 100),
+            body,
+            "the checksummed inline body reads back after a remount"
         );
     }
 

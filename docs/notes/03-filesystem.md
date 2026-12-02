@@ -7766,13 +7766,82 @@ Counterfactual: with the inline branch disabled, the first overwrite answers
 `Corrupt` (the block path cannot read an inline inode's `i_block` as an extent
 root).
 
-**Named.** The 120-byte inline capacity is not used for growth: a body past 60
-bytes converts to blocks even though 60 more bytes of `system.data` room exist,
-because keeping it inline would need a `system.data` **writer** this store does
-not carry. A directory whose stored dirents would not fit one block after
-conversion is refused (the inline form's own ceiling makes that unreachable
-today). Only the `^metadata_csum` image is exercised: the checksummed variant's
-`system.data` removal rewrites the inode checksum through the ordinary store,
-but no probe image pins that combination yet.
+**Named.** (The first and third were closed by §3.115: the `system.data` writer
+now keeps a body up to **128** bytes inline, and the checksummed volume is
+pinned. Left open:) A directory whose stored dirents would not fit one block
+after conversion is refused (the inline form's own ceiling makes that
+unreachable today).
 
 **Gate** `build/gate-inline-write.log` exit 0 at two lanes: stage 1 **1582 tests, 0 failed**, x86_64 `pass=363 fail=0` (kunit 53/0), aarch64 `pass=361 fail=0` (kunit 52/0).
+
+## §3.115 An inline body's tail is written, so the record's own room is used (item 443)
+
+§3.114 closed the write path but named its own ceiling: a body past the 60 bytes
+`i_block` holds converted to blocks even though `system.data` leaves up to 68
+more bytes in a 256-byte inode record - because nothing wrote that tail. It is
+written now.
+
+**The store carries the tail.** `xattr::Attributes` gained `system_data:
+Option<Vec<u8>>` beside its `user.*` entries. `from_record` captures the
+`system.data` value; `store_into` appends it as a SYSTEM-index entry named
+`data` (4-byte name, `e_value_offs` relative to IFIRST, `e_hash` 0 - the
+measured in-inode shape), packing its value below the `user.*` values;
+`store_into_block` refuses a set that carries one (the system namespace is never
+an external block's business). The overlap check now reserves the four-byte
+terminator word (`value_cursor < start + header_size + 4`), so the terminator
+write cannot land on the first byte of a value.
+
+**The capacity is measured, not assumed.** `xattr::inline_tail_capacity(record)`
+returns the tail bytes a record can hold: `value_floor - (start + header_size +
+4)` floored to four, where `value_floor` is the lowest in-inode `user.*` value
+(the record's end when there is none). Measured on a fresh 256-byte record
+(`i_extra_isize` 32): **68** tail bytes, i.e. a **128-byte** body; one 8-byte
+`user.note` shrinks it to **40**. The probe agrees: a 120-byte file keeps a
+60-byte tail at `value_offs 0x20`, and 129 bytes is the first size that converts.
+
+**The writer.** `Core::inline_capacity(ino)` is 60 plus that room;
+`Core::set_inline_tail(ino, tail)` lays the tail (or clears it) through
+`edit_inode_xattrs` under one inode-checksum recompute. `write_at` and `truncate`
+take the inline branch whenever the **whole** resulting body fits the capacity -
+patch `i_block`, then set or clear the tail - and convert only past it.
+`store_xattrs` threads `system_data` through both its trial and final passes, so
+a `setxattr` neither drops the body nor asks a block to hold it.
+
+**Pins.** The crate's `xattr::write_tests` gained four: 68 bytes fits, 69 is
+refused (`false`, never a truncated tail), a user value takes room (40), a block
+refuses a system tail. The driver pin
+`an_inline_body_is_written_in_place_and_converted_when_it_grows`
+(`MPOS_EXT4_INLINE_RW_IMG`) now grows `v30` from 30 to 100 bytes and asserts the
+record stays inline (`flags 0x10000000`, `i_blocks 0`, tail 40), then to 200 and
+asserts it converts (`flags 0x80000`, no tail). A new
+`an_inline_body_stays_inline_on_a_checksummed_volume`
+(`MPOS_EXT4_INLINE_CSUM_IMG`, probe section E builds the `metadata_csum`
+writable copy) writes the same 100-byte body, asserts it stayed inline, flushes,
+and reads it back from a fresh mount - which also exercises `read_inode_checked`,
+so a wrong checksum restamp would answer `EUCLEAN`. Both written copies are
+`e2fsck -fn` rc 0: `rw.img` `22/4096 files`, `rwc.img` `16/4096 files`.
+Counterfactual: with `set_inline_tail` reduced to clearing, the 100-byte write
+converts (`flags 0x80000`) as before.
+
+**Example.** `crates/ext4/examples/inline.rs`: `cargo run -p mpos-ext4 --example
+inline` runs a self-contained 100-byte split (head into `i_block`, 40-byte tail
+through `store_into`, read back with `inline_data`, capacities 128 and
+100-with-a-user-value); with `-- <image> <ino>` it reads one inode out of a real
+image - superblock, group descriptor (32- and 64-byte), inode table - and prints
+its kind, size, flags and the head/tail body. Verified on the probe image
+(`v100`: 60+40, `v120`: 60+60) and on a 64-bit `metadata_csum` 4 KiB-block image.
+
+**Named.** A 128-byte inode has no xattr area, so a tail has nowhere to go and
+the body converts past 60, as before. An inline directory still converts on
+first mutation (its body is not a `system.data` tail). The tail writer refuses
+cleanly when the room is short, but no path shrinks a `user.*` set to make room
+for a growing body - it converts instead.
+
+**Verification.** Host unit suite `cargo test -p mpos --lib --target
+x86_64-unknown-linux-gnu`: **927 passed, 0 failed**. Crate suite `cargo test -p
+mpos-ext4 --lib`: **110 passed, 0 failed**. Integration (both probe images,
+driver-written): `2 passed`; `e2fsck -fn` rc 0 on both written copies.
+`cargo xtask clippy` exit 0 (within the ratchet); both fmt workspaces clean. The
+kernel sweep was not run for this item: the change is host-tested driver code
+and the request was to verify outside the kernel.
+
