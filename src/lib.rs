@@ -251,6 +251,11 @@ pub mod net;
 /// them with. Its own leaf crate: the model and every spelling are pure; only
 /// the port I/O that *finds* the devices is machine-dependent, in `drivers`.
 pub use mpos_pci as pci;
+/// Per-processor state: the block each core owns, indexed by the machine's own
+/// processor id. The first rung of tier 1's multi-core work - see the module
+/// header for what it is (addressing, proven distinct per core) and what it is
+/// not yet (the scheduler's per-core run queue).
+pub mod percpu;
 /// The kernel's random source, which `/dev/urandom` and `getrandom(2)` both
 /// read. Not target-gated: it runs on the host so its tests can prove the one
 /// property that matters - that two reads are not the same bytes.

@@ -2353,6 +2353,13 @@ pub fn bring_up_interrupts_here() {
 
 /// Post the wake-up vector to every started processor.
 #[inline]
+/// The hardware id of the processor running this code - the same numbering
+/// `arch::processors` returns, so a caller can compare its own id against the
+/// firmware's list to learn which entry is executing.
+pub fn processor_id() -> u32 {
+    crate::arch::processor_id()
+}
+
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     crate::arch::wake_application_processors(processors, boot)
 }

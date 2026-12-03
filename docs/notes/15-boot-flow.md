@@ -1107,3 +1107,20 @@ so re-issuing it without deasserting took the earlier cores out of service. One 
 over 4 lanes`, `kunit 53/0`. Traps: ICR delivery mode `101` INIT / `110` SIPI
 (`100` is NMI, so "deassert" `0x8400` kills the core it names); a core with no
 INIT never runs (`0 of 3`).
+
+**The per-processor blocks (2026-12-03).** Tier 1's first rung after "every
+core can be woken" is the state a core owns: `src/percpu.rs`'s table of `Cpu`
+blocks (`id`, `task`, `irq_depth`, `need_resched`), one per processor, with
+`percpu::attach(id)` called by the boot processor and by every AP in
+`ap_entry`. `here()` indexes it with the machine's own id
+(`hal::processor_id`, the LAPIC id / `MPIDR_EL1`) rather than a per-core
+register, because this kernel's `swapgs` scratch already owns GS in ring 0 and
+`%fs` is the user's TLS - so the register a per-CPU base would normally take
+is spoken for, and the id read is the honest pointer until a per-core scratch
+word replaces it. Measured: `smp: per-processor blocks: 3 distinct of 3 (ids
+in block [1, 2, 3])` beside the two lines above, on every lane; the module's
+three host tests pin the table's arithmetic (two ids, two blocks; `install`
+names what `here()` returns; a task slot starts empty). Not yet: the
+scheduler still has one global `current` and one run queue, and an AP still
+parks - the per-core queue is the next rung, and this block is where its
+`current`/`need_resched` go.

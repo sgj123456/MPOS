@@ -56,7 +56,7 @@ One-glance status of the whole roadmap.
       aarch64 keeps virtio-net, §15.47)
 - [x] SDHCI/eMMC (the gate's x86 image is an eMMC on a QEMU SDHCI controller,
       `/dev/mmcblk0` (major 179), §15.48)
-- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and **every core answers it** (§15.52 - the read was one of three until the per-core INIT was replaced by one broadcast INIT, its deassert and a SIPI to each; the heartbeat probe that named it is there). The rest - work on an AP, per-core `current`/TSS, distributed tasks - remains (`17-smp-deferral.md`)
+- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and **every core answers it** (§15.52 - the read was one of three until the per-core INIT was replaced by one broadcast INIT, its deassert and a SIPI to each; the heartbeat probe that named it is there). **Per-processor blocks** are the next rung: `src/percpu.rs`'s `Cpu` table (`task`/`irq_depth`/`need_resched`), attached by the boot and every AP, indexed by the machine's own id, proven distinct (`3 distinct of 3`, §15.52's tail); the register base is deferred because `swapgs` already owns GS in ring 0. The rest - work on an AP, per-core `current`/TSS/run queue, distributed tasks - remains (`17-smp-deferral.md`)
 
 **Core (Phases 1–3)**
 
