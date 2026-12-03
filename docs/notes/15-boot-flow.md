@@ -1091,10 +1091,7 @@ page's address (`paging::map_identity_exec` keeps it mapped). Each core takes
 its stack from HHDM and calls `smp::ap_entry`: `3 of 3 ... long mode on their
 own stacks and parked`, `4 online`, kunit 53/0.
 
-**The parked-core rung (2026-12-03).** `smp::ap_entry` runs one turn of kernel
-code before parking (`3 of 3 ... landing code (self-reported ids [1, 2, 3])`,
-`4 online`), after loading the GDT (no `ltr`: the TSS is the boot processor's),
-the IDT and its own APIC delivery, then `sti` (§15.53 for the IPI).
+**The parked-core rung (2026-12-03).** `smp::ap_entry` runs one turn of kernel code before parking (`3 of 3 ... landing code (self-reported ids [1, 2, 3])`, `4 online`), after loading the GDT (no `ltr`: the TSS is the boot processor's), the IDT and its own APIC delivery, then `sti`.
 
 **The IPI reaches every core (corrected 2026-12-03).** "One of three answers"
 was the bring-up sequence, not the gate: a heartbeat probe showed cores 1 and
@@ -1108,19 +1105,4 @@ over 4 lanes`, `kunit 53/0`. Traps: ICR delivery mode `101` INIT / `110` SIPI
 (`100` is NMI, so "deassert" `0x8400` kills the core it names); a core with no
 INIT never runs (`0 of 3`).
 
-**The per-processor blocks (2026-12-03).** Tier 1's first rung after "every
-core can be woken" is the state a core owns: `src/percpu.rs`'s table of `Cpu`
-blocks (`id`, `task`, `irq_depth`, `need_resched`), one per processor, with
-`percpu::attach(id)` called by the boot processor and by every AP in
-`ap_entry`. `here()` indexes it with the machine's own id
-(`hal::processor_id`, the LAPIC id / `MPIDR_EL1`) rather than a per-core
-register, because this kernel's `swapgs` scratch already owns GS in ring 0 and
-`%fs` is the user's TLS - so the register a per-CPU base would normally take
-is spoken for, and the id read is the honest pointer until a per-core scratch
-word replaces it. Measured: `smp: per-processor blocks: 3 distinct of 3 (ids
-in block [1, 2, 3])` beside the two lines above, on every lane; the module's
-three host tests pin the table's arithmetic (two ids, two blocks; `install`
-names what `here()` returns; a task slot starts empty). Not yet: the
-scheduler still has one global `current` and one run queue, and an AP still
-parks - the per-core queue is the next rung, and this block is where its
-`current`/`need_resched` go.
+**Per-processor blocks (2026-12-03).** `src/percpu.rs` gives each core a `Cpu` block (`task`/`irq_depth`/`need_resched`), attached by the boot and by every AP in `ap_entry`; `here()` indexes it by the machine's own id (`hal::processor_id`) because `swapgs` already owns GS in ring 0. Measured `per-processor blocks: 3 distinct of 3 (ids in block [1, 2, 3])` beside the lines above, pinned by three host tests. Each core also serves jobs the boot leaves for it (`smp::post_job` + a wake), and the measured `3 of 3 core(s) ran a job posted from the boot processor` is the first work a second processor does for the boot - the primitive a TLB shootdown or a cross-core wake rides on. The scheduler's per-core run queue is the next rung.

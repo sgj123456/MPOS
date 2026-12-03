@@ -14,7 +14,7 @@
 //! fixed array of atomics - written once during the boot, read afterwards -
 //! so it is correct on one core and ready for the day a second one reads it.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The most processors this registry carries. A machine with more boots; it
 /// just reports the first eight and says so.
@@ -142,11 +142,77 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
     crate::hal::bring_up_interrupts_here();
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     READY[me].store(1, core::sync::atomic::Ordering::Release);
+    // The parking loop now also serves jobs the boot processor posts here.
+    // Interrupts are masked around the check so a post cannot land in the
+    // window between "no job" and `hlt` and leave the wake-up sitting in the
+    // APIC with the core asleep - the `sti; hlt` pair is one instruction as
+    // far as interrupts are concerned, so a post after the check is delivered
+    // by the very `sti` that precedes the halt.
     loop {
         unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+        if let Some(job) = take_job() {
+            unsafe {
+                core::arch::asm!("sti", options(nomem, nostack));
+            }
+            job();
+            continue;
+        }
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }
     }
+}
+
+/// A job one processor runs on another: no arguments, no return, and it must
+/// touch only state the caller has arranged for this core's use - the boot
+/// processor is running at the same time.
+pub type Job = fn();
+
+static JOBS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+static JOB_RUNS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// Leave `job` for the processor whose id is `id`. It runs when that core next
+/// comes round its parking loop; pair this with a wake-up so a halted core
+/// notices (the boot's job probe posts then calls `wake_application_processors`).
+pub fn post_job(id: u32, job: Job) {
+    JOBS[(id & 0xff) as usize].store(job as usize, Ordering::Release);
+}
+
+/// How many jobs the processor with this id has taken and run.
+pub fn job_runs(id: u32) -> u32 {
+    JOB_RUNS[(id & 0xff) as usize].load(Ordering::Acquire)
+}
+
+static AP_RAN: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// A job that records which processor ran it - the boot's proof that a job
+/// posted from one core executed on another, on that other core's own id.
+#[cfg(target_os = "none")]
+pub fn ap_job_probe() {
+    let me = (crate::hal::processor_id() & 0xff) as usize;
+    AP_RAN[me].fetch_add(1, Ordering::Release);
+}
+
+/// How many times the job probe has run on the processor with this id.
+pub fn ap_ran(id: u32) -> u32 {
+    AP_RAN[(id & 0xff) as usize].load(Ordering::Acquire)
+}
+
+/// Take this processor's job, if one is waiting. Called only from
+/// [`ap_entry`]'s loop, with interrupts masked.
+#[cfg(target_os = "none")]
+fn take_job() -> Option<Job> {
+    let me = (crate::hal::processor_id() & 0xff) as usize;
+    let entry = JOBS[me].swap(0, Ordering::AcqRel);
+    if entry == 0 {
+        return None;
+    }
+    JOB_RUNS[me].fetch_add(1, Ordering::Release);
+    // SAFETY: only `post_job` writes this word, and it writes a `Job`'s
+    // address; the swap above is what makes this the one reader of it.
+    Some(unsafe { core::mem::transmute::<usize, Job>(entry) })
 }
 
 /// How many started cores have turned their own delivery on.

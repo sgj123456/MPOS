@@ -190,6 +190,30 @@ fn report_processors(info: &BootInfo) {
             ready,
             sent
         );
+        // A job posted from this core and run on another: the first work a
+        // second processor does for the boot aside from answering an IPI. The
+        // job only touches its own core's counter, which is what makes it safe
+        // with this core running at the same time.
+        for &id in ids.iter().filter(|&&id| id != boot) {
+            mpos::smp::post_job(id, mpos::smp::ap_job_probe);
+        }
+        mpos::hal::wake_application_processors(&ids, boot);
+        let mut ran = 0usize;
+        for _ in 0..500 {
+            ran = ids
+                .iter()
+                .filter(|&&id| id != boot && mpos::smp::ap_ran(id) != 0)
+                .count();
+            if ran >= ready {
+                break;
+            }
+            unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        }
+        mpos::println!(
+            "smp: {} of {} core(s) ran a job posted from the boot processor",
+            ran,
+            ready
+        );
     }
 }
 
