@@ -196,9 +196,19 @@ pub fn init() {
 /// sits with delivery off and an IPI posted to it is dropped, which reads like
 /// a sender using the wrong destination.
 pub fn enable_here() {
-    step_down_from_x2apic();
-    let mut msr = x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE);
-    unsafe { msr.write(msr.read() | (1 << 11)) };
+    let mut base = x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE);
+    let word = unsafe { base.read() };
+    unsafe { base.write(word | (1 << 11)) };
+    if word & MSR_APIC_BASE_EXTD != 0 {
+        // x2APIC: its own MSR file (TPR 0x800, SVR 0x80f). Talking MMIO here
+        // is what a core that stayed in x2APIC cannot do - the page reads zero.
+        unsafe {
+            x86_64::registers::model_specific::Msr::new(0x800).write(0);
+            x86_64::registers::model_specific::Msr::new(MSR_X2APIC_SPURIOUS)
+                .write(((1 << 8) | SPURIOUS_VECTOR as u32) as u64);
+        }
+        return;
+    }
     write(APIC_TPR, 0);
     write(APIC_SPURIOUS, (1 << 8) | SPURIOUS_VECTOR as u32);
 }
