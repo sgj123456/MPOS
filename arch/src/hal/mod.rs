@@ -2380,6 +2380,11 @@ pub fn flush_local_tlb() {
     crate::arch::flush_local_tlb()
 }
 
+/// Arm this core's own periodic preemption timer (the PIT reaches one core).
+pub fn start_periodic_timer(period_ms: u32) {
+    crate::arch::start_periodic_timer(period_ms)
+}
+
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     crate::arch::wake_application_processors(processors, boot)
 }
