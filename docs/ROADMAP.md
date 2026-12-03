@@ -56,7 +56,7 @@ One-glance status of the whole roadmap.
       aarch64 keeps virtio-net, §15.47)
 - [x] SDHCI/eMMC (the gate's x86 image is an eMMC on a QEMU SDHCI controller,
       `/dev/mmcblk0` (major 179), §15.48)
-- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode on their own stacks and parked (§15.52); IPIs and work remain (`17-smp-deferral.md`)
+- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code and park (§15.52); IPIs remain (`17-smp-deferral.md`)
 
 **Core (Phases 1–3)**
 

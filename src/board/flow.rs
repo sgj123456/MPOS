@@ -125,6 +125,23 @@ fn report_processors(info: &BootInfo) {
         mpos::smp::ap_entry as *const () as usize,
     );
     mpos::smp::report(started);
+    if started > 0 {
+        let ran = ids
+            .iter()
+            .filter(|&&id| id != boot && mpos::smp::landing_work(id) != 0)
+            .count();
+        let selves: alloc::vec::Vec<u32> = ids
+            .iter()
+            .filter(|&&id| id != boot)
+            .map(|&id| mpos::smp::landing_cpu_id(id))
+            .collect();
+        mpos::println!(
+            "smp: {} of {} application processor(s) ran the kernel's landing code (self-reported ids {:x?})",
+            ran,
+            started,
+            selves
+        );
+    }
 }
 
 /// Find and register this machine's devices.

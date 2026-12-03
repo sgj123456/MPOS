@@ -1098,12 +1098,11 @@ off): measured `smp: 3 of 3 ... running in long mode on their own stacks and
 parked`, `4 online`, kunit 53/0. aarch64's PSCI stub is still absent; next,
 IPIs and work for a parked core.
 
-**What the next rung already taught (2026-12-03, not landed).** An IPI rung hit
-three traps a "start a core" story hides: a second `ltr` of one TSS descriptor
-is an invalid-TSS `#GP` (busy bit in the descriptor, register per core); each
-core needs its own trampoline page, since the stub keeps stack, entry, cpu and
-cookie *in the page*; and a fixed-delivery IPI sent while a core is unmasking is
-dropped, not latched. Fixed, all four report online - then delivery is not
-repeatable: three SIPIs land page `3`; one addressing `3` alone lands nothing,
-one addressing `1` lands on id 1. The same address answers once and not next,
-so AP startup here is not a stable measurement. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
+**What the parked-core rung measured (2026-12-03).** `smp::ap_entry` now runs
+one turn of kernel code before parking: a per-processor counter and the core's
+own CPUID id; three cores answer `3 of 3 ... landing code (self-reported ids
+[1, 2, 3])`, `4 online`. A *cooperative* wake (a word the boot processor stores,
+the parked core polls) was also tried: all three marked the poll loop but only
+one answered, because a spin on the boot processor holds the only vCPU under
+single-threaded TCG - a polling word cannot stand in for the IPI, which stays
+the open slice. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
