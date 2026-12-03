@@ -1105,5 +1105,5 @@ code before parking: `3 of 3 ... landing code (self-reported ids [1, 2, 3])`,
 (`enable_here`; `init` returns early once the page is mapped) and sets `sti`.
 With `qemu.cpus = 4`, `3 of 3 ... landing code`, all three `ready`, and the
 boot processor's `IPI_VECTOR` posted to each answers **one of three** - the same
-single-vCPU limit through a real interrupt. `send_ipi` waits for each in-flight
-ICR request, or QEMU drops the next; the gate runs one core, unaffected.
+single-vCPU limit through a real interrupt. A core still in x2APIC mode is
+enabled through its MSR file (TPR `0x800`, SVR `0x80f`) - its MMIO page reads 0.
