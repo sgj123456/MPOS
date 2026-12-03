@@ -1623,7 +1623,7 @@ pub fn init() {
 
     with_table(|t| {
         t.tasks[BOOT_SLOT] = Some(Task::adopted());
-        t.current = TaskId(BOOT_SLOT);
+        t.set_cur(TaskId(BOOT_SLOT));
 
         // The scheduler is a task like any other except that its body never
         // returns and it is entered by switching to it rather than by being

@@ -269,7 +269,7 @@ pub fn read_user(virt: usize, bytes: &mut [u8]) -> bool {
 /// caller.
 pub fn exit(code: isize) -> ! {
     schedule(|t| {
-        let id = t.current;
+        let id = t.cur();
         if id == INIT_PID {
             // The one process the system cannot lose. Init is what waits for
             // everything else; with it gone there is nothing left to run the
@@ -1156,7 +1156,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         parent_eager,
         sem_undo,
     ) = with_table(|t| {
-        let parent_id = t.current;
+        let parent_id = t.cur();
         let parent = t.task(parent_id);
         // The address space a `fork` copies is the *group's*, and a thread owns
         // none of its own: asking the calling task's slot answers "no space" for
@@ -1248,7 +1248,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
     //   the state a `fork` by the task that *unshared* it finds itself in once
     //   that namespace's init has died.
     let refused = with_table(|t| {
-        let parent = t.task(t.current);
+        let parent = t.task(t.cur());
         if request.flags & crate::abi::CLONE_NEWPID != 0 && !super::pid::is_mintable(parent) {
             return crate::err::EINVAL;
         }
@@ -1818,7 +1818,7 @@ pub fn exec_replace(
     write_arg_block(space.root(), user_rsp, argv, env, execfn, &mut loaded);
 
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         // Linux's `de_thread`: an `exec` from any thread ends the group's other
         // threads before the image changes. Measured on Linux 7.2.11
         // (the  probe, kernel 7.2.14): a worker's `execv` leaves
@@ -2087,7 +2087,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
     // `fork` walks - so the same seal applies: a namespace whose init has exited
     // takes no new tasks, a thread of a process still in it included. Asked
     // before anything is allocated, like `spawn_copy`'s two refusals.
-    if with_table(|t| t.task(t.current).pid_ns.is_sealed()) {
+    if with_table(|t| t.task(t.cur()).pid_ns.is_sealed()) {
         return crate::err::ENOMEM;
     }
 
@@ -2099,7 +2099,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
     }
 
     let child = with_table(|t| {
-        let parent_id = t.current;
+        let parent_id = t.cur();
         let parent = t.task(parent_id);
         // Read before the slot is taken: the task literal that follows is built
         // after `alloc_slot` has borrowed the table mutably.
@@ -2633,11 +2633,11 @@ pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: T
 /// past the second.
 #[cfg(target_os = "none")]
 pub fn current_tid_address() -> usize {
-    with_table(|t| t.task(t.current).clear_tid.unwrap_or(0))
+    with_table(|t| t.task(t.cur()).clear_tid.unwrap_or(0))
 }
 
 pub fn set_clear_tid(address: usize) {
-    with_table(|t| t.task_mut(t.current).clear_tid = Some(address));
+    with_table(|t| t.task_mut(t.cur()).clear_tid = Some(address));
 }
 
 /// The process id of the running task: the id of its thread group's leader.
@@ -2646,7 +2646,7 @@ pub fn set_clear_tid(address: usize) {
 /// many threads it runs - while `gettid` answers the thread's own id, which is
 /// what `gettid` is for.
 pub fn current_tgid() -> TaskId {
-    with_table(|t| t.task(t.current).tgid)
+    with_table(|t| t.task(t.cur()).tgid)
 }
 
 /// Where a fresh task's stack first lands. The arch trampoline calls this with
@@ -2820,7 +2820,7 @@ fn take_event(t: &mut Table, event: WaitEvent) -> Option<WaitEvent> {
         // is the one taken here, because between the look and the take another
         // waiter could have collected it.
         WaitEvent::Exited { id, .. } => {
-            let retired = take_retired_for(t, id, t.current)?;
+            let retired = take_retired_for(t, id, t.cur())?;
             // The slot goes with the record, as Linux's `release_task` runs
             // inside `do_wait`: once a `wait` has answered for a child, the
             // child is gone - out of `/proc`, and off its parent's `children`
@@ -3010,7 +3010,7 @@ pub fn has_matching_children(parent: TaskId, sel: WaitFor, kind: ChildKind, exit
 /// The same question for one named child, which is what `waitpid` asks. The
 /// asker is the running task; `child_event` says what *it* may hear.
 pub fn child_event(id: TaskId, kind: ChildKind, stops: bool, continues: bool) -> Option<WaitEvent> {
-    with_table(|t| child_event_in(t, id, t.current, kind, stops, continues))
+    with_table(|t| child_event_in(t, id, t.cur(), kind, stops, continues))
 }
 
 /// [`child_event`] against a table the caller already holds - the shape the
@@ -3111,13 +3111,13 @@ pub fn block_until_child_event(
     // Linux answers `ECHILD` here for the same reason: its `struct pid` outlives
     // the task, so a pid that is gone is gone and is never re-pointed at a
     // stranger.
-    if !with_table(|t| waitable(t, id, t.current, kind) || exit_code(id).is_some()) {
+    if !with_table(|t| waitable(t, id, t.cur(), kind) || exit_code(id).is_some()) {
         return WaitPark::NoChild;
     }
     if matches!(
         block_until_on_interruptible(|t| {
             exit_code(id).is_some()
-                || child_event_in(t, id, t.current, kind, stops, continues).is_some()
+                || child_event_in(t, id, t.cur(), kind, stops, continues).is_some()
         }),
         WaitEnd::Interrupted
     ) {
@@ -3153,7 +3153,7 @@ pub fn block_until_child_event(
 /// what makes them this collector's.
 pub(crate) fn take_retired_current(id: TaskId) -> Option<Retired> {
     with_table(|t| {
-        let retired = take_retired_for(t, id, t.current)?;
+        let retired = take_retired_for(t, id, t.cur())?;
         // The slot goes with the record, as Linux's `release_task` runs inside
         // `do_wait`: once a `wait` has answered for a child, the child is gone -
         // out of `/proc`, and off its parent's `children` file. This is the

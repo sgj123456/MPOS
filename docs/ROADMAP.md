@@ -63,7 +63,9 @@ plus 3 APs, 16000 entries, no increment lost, kunit 54/0 - §15.52's tail). The 
 `current`/TSS/run queue, distributed tasks - remains (`17-smp-deferral.md`); the **TSS** half of that list is
 done: one TSS and one GDT descriptor per core (`gdt::install_tss_here`, the table widened to 24 slots), a started
 processor's `swapgs` scratch is per core too, and the sweep reads `4 distinct TSS base(s) across 4 core(s)`
-(`smp::cores_have_their_own_tss`, kunit 55/0 - §15.52's tail)
+(`smp::cores_have_their_own_tss`, kunit 55/0 - §15.52's tail). **Per-core `current`** landed too: `Table.current`
+is `currents: [TaskId; MAX_CPUS]` behind `cur()`/`set_cur()`, and the switch publishes it into the core's
+per-processor block (`alternating` asserts the two agree); a run queue and an AP that schedules remain
 
 **Core (Phases 1–3)**
 

@@ -56,6 +56,16 @@ pub struct Cpu {
 }
 
 impl Cpu {
+    /// What this processor is running, or [`NONE`].
+    pub fn task(&self) -> u32 {
+        self.task.load(Ordering::Acquire)
+    }
+
+    /// Record what this processor is running; [`NONE`] when it runs no task.
+    pub fn set_task(&self, id: u32) {
+        self.task.store(id, Ordering::Release);
+    }
+
     const fn new() -> Cpu {
         Cpu {
             id: AtomicU32::new(NONE),

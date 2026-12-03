@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 pub(crate) fn table_has_deliverable(t: &Table) -> bool {
-    let task = t.task(t.current);
+    let task = t.task(t.cur());
     let mut ready = task.signals & !task.blocked;
     while let Some(sig) = crate::sched::signal::take(&mut ready) {
         let action = task.dispositions.get(sig);
@@ -283,7 +283,7 @@ pub enum Sent {
 /// and dropping the copy is what it does with it.
 pub fn send_signal(id: TaskId, sig: u8) -> bool {
     let (pid, uid) = with_table(|t| {
-        let cur = t.task(t.current);
+        let cur = t.task(t.cur());
         // The sender's **number**, not its slot: `si_pid` is read by a handler
         // and compared against the `getpid()` that sent the signal, so a slot
         // here was right only while the two were the same integer. The number is
@@ -315,7 +315,7 @@ pub fn send_signal(id: TaskId, sig: u8) -> bool {
 /// `raise`'s record too.
 pub fn send_signal_tkill(id: TaskId, sig: u8) -> bool {
     let (pid, uid) = with_table(|t| {
-        let cur = t.task(t.current);
+        let cur = t.task(t.cur());
         let number = cur.pid_ns.number_of(cur.tgid.0);
         (
             number.map_or(cur.tgid.0 as i32, |n| n as i32),
@@ -402,7 +402,7 @@ pub fn send_signal_info(id: TaskId, sig: u8, info: crate::sched::signal::SigInfo
         // itself is discarded); `force_signal` is what speaks for those. The
         // signal is discarded, not refused: the `true` below is the answer
         // Linux gives, and a `kill` dropped this way still returns 0.
-        let forced = t.task(t.current).pid_ns.is_ancestor_of(&task.pid_ns);
+        let forced = t.task(t.cur()).pid_ns.is_ancestor_of(&task.pid_ns);
         if init_discards(task, sig, forced) {
             return Sent::Taken;
         }
@@ -533,7 +533,7 @@ fn orphaned_group(t: &Table, pgid: TaskId) -> bool {
 
 /// The process group the running task belongs to.
 pub fn current_pgid() -> TaskId {
-    with_table(|t| t.task(t.current).pgid)
+    with_table(|t| t.task(t.cur()).pgid)
 }
 
 /// The group `id` is in, or `None` when the task is gone.
@@ -560,7 +560,7 @@ pub fn session_of(id: TaskId) -> usize {
 /// also owns the line before anyone reads or writes it.
 pub fn acquire_controlling_tty(dev_id: (u32, u32)) {
     with_table(|t| {
-        t.task_mut(t.current).ctty = Some(dev_id);
+        t.task_mut(t.cur()).ctty = Some(dev_id);
     });
     // Outside the table borrow: the foreground is the tty's own state, and
     // `set_foreground` takes its own critical section.
@@ -575,7 +575,7 @@ pub fn acquire_controlling_tty(dev_id: (u32, u32)) {
 /// the process's own history, not a machine-wide answer.
 #[cfg(target_os = "none")]
 pub fn controlling_tty_of_current() -> Option<(u32, u32)> {
-    with_table(|t| t.task(t.current).ctty)
+    with_table(|t| t.task(t.cur()).ctty)
 }
 
 /// Whether the running task leads its own session.
@@ -586,7 +586,7 @@ pub fn controlling_tty_of_current() -> Option<(u32, u32)> {
 /// session's terminal, and anybody else gives up only its own record of it.
 pub fn current_is_session_leader() -> bool {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task(me).session == me
     })
 }
@@ -613,7 +613,7 @@ pub fn release_controlling_tty(dev_id: (u32, u32), session_wide: bool) {
                 }
             }
         } else {
-            t.task_mut(t.current).ctty = None;
+            t.task_mut(t.cur()).ctty = None;
         }
     });
 }
@@ -625,7 +625,7 @@ pub fn release_controlling_tty(dev_id: (u32, u32), session_wide: bool) {
 /// calls, and only the storage lives here.
 #[cfg(target_os = "none")]
 pub fn current_identity() -> Identity {
-    with_table(|t| t.task(t.current).identity.clone())
+    with_table(|t| t.task(t.cur()).identity.clone())
 }
 
 /// The six ids of an [`Identity`], as [`crate::cred`] compares them.
@@ -642,7 +642,7 @@ fn ids_of(identity: &Identity) -> crate::cred::Ids {
 
 /// The running process's credentials, as a snapshot.
 pub fn current_credentials() -> crate::cred::Credentials {
-    with_table(|t| t.task(t.current).mm.credentials())
+    with_table(|t| t.task(t.cur()).mm.credentials())
 }
 
 /// The user namespace the running task reads its ids through.
@@ -654,13 +654,13 @@ pub fn current_credentials() -> crate::cred::Credentials {
 /// on a machine that never unshared is in the machine's namespace, whose identity
 /// map makes this a pass-through.
 pub fn current_user_ns() -> Arc<crate::userns::UserNs> {
-    with_table(|t| Arc::clone(&t.task(t.current).user_ns))
+    with_table(|t| Arc::clone(&t.task(t.cur()).user_ns))
 }
 
 /// Change one field of the running process's credentials in place. The
 /// read-modify-write is the table lock's, so two of these cannot interleave.
 pub fn with_current_credentials<R>(f: impl FnOnce(&mut crate::cred::Credentials) -> R) -> R {
-    with_table(|t| t.task(t.current).mm.with_credentials(f))
+    with_table(|t| t.task(t.cur()).mm.with_credentials(f))
 }
 
 /// Another task's credentials, or `None` when no such task is live.
@@ -728,7 +728,7 @@ pub fn group_identity(target: TaskId) -> usize {
 
 pub fn may_inspect(target: TaskId) -> Option<bool> {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let them = t.tasks.get(target.0).and_then(Option::as_ref)?;
         if them.exited {
             return None;
@@ -756,7 +756,7 @@ pub fn may_inspect(target: TaskId) -> Option<bool> {
 #[cfg(target_os = "none")]
 pub fn set_current_identity(identity: Identity) {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         let old = t.task(id).identity.clone();
         let mm = Arc::clone(&t.task(id).mm);
         let (old_ids, new_ids) = (ids_of(&old), ids_of(&identity));
@@ -768,14 +768,14 @@ pub fn set_current_identity(identity: Identity) {
 /// The running task's file-creation mask - what `umask(2)` reports, and what
 /// every create masks the mode it was given with.
 pub fn current_umask() -> u32 {
-    with_table(|t| t.task(t.current).fs.umask())
+    with_table(|t| t.task(t.cur()).fs.umask())
 }
 
 /// Store the running task's file-creation mask. The syscall layer has already
 /// narrowed it to the twelve bits a mode can hold. It lands on the process's
 /// shared [`crate::sched::FsStruct`], so a thread's `umask` is its process's.
 pub fn set_current_umask(mask: u32) {
-    with_table(|t| t.task(t.current).fs.set_umask(mask));
+    with_table(|t| t.task(t.cur()).fs.set_umask(mask));
 }
 
 /// The OOM score adjustment of `pid` and the floor of it, as
@@ -926,7 +926,7 @@ pub fn uid_members(ruid: u32) -> alloc::vec::Vec<TaskId> {
 /// and `PR_GET_NAME` report it - instead of accepting and dropping.
 #[cfg(target_os = "none")]
 pub fn set_current_comm(name: &[u8]) {
-    with_table(|t| t.task(t.current).mm.set_comm_name(name));
+    with_table(|t| t.task(t.cur()).mm.set_comm_name(name));
 }
 
 /// The running process's `comm` as the 16 bytes `PR_GET_NAME` hands back: the
@@ -935,7 +935,7 @@ pub fn set_current_comm(name: &[u8]) {
 #[cfg(target_os = "none")]
 pub fn current_comm_bytes() -> [u8; 16] {
     with_table(|t| {
-        let task = t.task(t.current);
+        let task = t.task(t.cur());
         let stored = task.mm.comm_name_bytes();
         if stored[0] != 0 {
             return stored;
@@ -959,7 +959,7 @@ pub fn current_comm_bytes() -> [u8; 16] {
 /// the same shape as `current_fds` above, and for the same reason.
 #[cfg(target_os = "none")]
 pub fn current_uts() -> Arc<crate::uts::Uts> {
-    with_table(|t| Arc::clone(&t.task(t.current).uts))
+    with_table(|t| Arc::clone(&t.task(t.cur()).uts))
 }
 
 /// Whether the running task's UTS namespace answers `uname`'s
@@ -977,7 +977,7 @@ pub fn current_uts() -> Arc<crate::uts::Uts> {
 /// the only place the stack needs to exist.
 #[cfg(target_os = "none")]
 pub fn current_net_ns() -> Option<u64> {
-    with_table(|t| t.task(t.current).net_ns)
+    with_table(|t| t.task(t.cur()).net_ns)
 }
 
 /// The IPC namespace the running task's `ipcs` objects live in, or `None` for
@@ -993,7 +993,7 @@ pub fn current_net_ns() -> Option<u64> {
 #[cfg(target_os = "none")]
 pub fn current_ipc_ns() -> Option<u64> {
     with_table(|t| {
-        t.task(t.current)
+        t.task(t.cur())
             .ipc_ns
             .as_ref()
             .map(|ns| ns.id())
@@ -1009,7 +1009,7 @@ pub fn current_ipc_ns() -> Option<u64> {
 /// `execve` and the seccomp door both read.
 #[cfg(target_os = "none")]
 pub fn current_no_new_privs() -> bool {
-    with_table(|t| t.task(t.current).no_new_privs)
+    with_table(|t| t.task(t.cur()).no_new_privs)
 }
 
 /// Set it. There is no clear: measured, `prctl(PR_SET_NO_NEW_PRIVS, 0)` is
@@ -1017,7 +1017,7 @@ pub fn current_no_new_privs() -> bool {
 #[cfg(target_os = "none")]
 pub fn set_no_new_privs() {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).no_new_privs = true;
     });
 }
@@ -1027,14 +1027,14 @@ pub fn set_no_new_privs() {
 /// thread of it.
 #[cfg(target_os = "none")]
 pub fn current_child_subreaper() -> bool {
-    with_table(|t| t.task(t.task(t.current).tgid).subreaper)
+    with_table(|t| t.task(t.task(t.cur()).tgid).subreaper)
 }
 
 /// Store it on the group leader for the same reason.
 #[cfg(target_os = "none")]
 pub fn set_child_subreaper(on: bool) {
     with_table(|t| {
-        let leader = t.task(t.current).tgid;
+        let leader = t.task(t.cur()).tgid;
         t.task_mut(leader).subreaper = on;
     });
 }
@@ -1042,7 +1042,7 @@ pub fn set_child_subreaper(on: bool) {
 /// The running task's `PR_SET_PDEATHSIG` value, or 0 for none.
 #[cfg(target_os = "none")]
 pub fn current_pdeathsig() -> u32 {
-    with_table(|t| t.task(t.current).pdeathsig)
+    with_table(|t| t.task(t.cur()).pdeathsig)
 }
 
 /// Store it. The value has already been range-checked by the caller
@@ -1050,7 +1050,7 @@ pub fn current_pdeathsig() -> u32 {
 #[cfg(target_os = "none")]
 pub fn set_pdeathsig(sig: u32) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).pdeathsig = sig;
     });
 }
@@ -1063,7 +1063,7 @@ pub fn set_pdeathsig(sig: u32) {
 #[cfg(target_os = "none")]
 pub fn set_ipc_ns(ns: Option<alloc::sync::Arc<crate::vfs::ns::IpcNs>>) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).ipc_ns = ns;
     });
 }
@@ -1083,11 +1083,11 @@ pub fn unshare_ipc() {
 #[cfg(target_os = "none")]
 pub fn unshare_cgroup() {
     let root = with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         crate::vfs::cgroupfs::ns_root(me.0)
     });
     with_table(|t| {
-        t.task_mut(t.current).cgroup_ns = Some(root);
+        t.task_mut(t.cur()).cgroup_ns = Some(root);
     });
 }
 
@@ -1096,7 +1096,7 @@ pub fn unshare_cgroup() {
 /// `setns` descriptor records. `None` is the machine's own view.
 #[cfg(target_os = "none")]
 pub fn current_cgroup_root() -> Option<alloc::sync::Arc<str>> {
-    with_table(|t| t.task(t.current).cgroup_ns.clone())
+    with_table(|t| t.task(t.cur()).cgroup_ns.clone())
 }
 
 /// Join a cgroup namespace a descriptor named: the caller's view-root
@@ -1106,7 +1106,7 @@ pub fn current_cgroup_root() -> Option<alloc::sync::Arc<str>> {
 #[cfg(target_os = "none")]
 pub fn setns_cgroup(root: alloc::sync::Arc<str>) {
     with_table(|t| {
-        t.task_mut(t.current).cgroup_ns = Some(root);
+        t.task_mut(t.cur()).cgroup_ns = Some(root);
     });
 }
 
@@ -1124,14 +1124,14 @@ pub fn task_cgroup_root_for(id: TaskId) -> Option<alloc::sync::Arc<str>> {
 #[cfg(target_os = "none")]
 pub fn set_net_ns(ns: Option<u64>) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).net_ns = ns;
     });
 }
 
 #[cfg(target_os = "none")]
 pub fn current_diskstat() -> bool {
-    with_table(|t| t.task(t.current).uts.diskstat())
+    with_table(|t| t.task(t.cur()).uts.diskstat())
 }
 
 /// Arm §10.5's disk-counter protocol on the boot task's UTS namespace.
@@ -1144,7 +1144,7 @@ pub fn current_diskstat() -> bool {
 ///
 /// The arming goes through `uts::arm_init`, not through the task table: the
 /// boot flow runs this before `sched::init()` adopts the boot task, when there
-/// is no table entry for `t.current` to name yet (the boot task is adopted
+/// is no table entry for `t.cur()` to name yet (the boot task is adopted
 /// into slot 0 only there), and `Table::task` panics on an absent slot. The
 /// init namespace is what every later task is created with (`create_at` hands
 /// each new task `uts::init()`), so arming it before any task exists reaches
@@ -1176,12 +1176,12 @@ pub fn unshare_uts() {
         // namespace the caller is standing in *now* - which is the new one when
         // this is the second half of an `unshare(CLONE_NEWUSER|CLONE_NEWUTS)`,
         // because USER is served first (Linux's own order).
-        let owner = Arc::clone(&t.task(t.current).user_ns);
+        let owner = Arc::clone(&t.task(t.cur()).user_ns);
         let fresh = t
-            .task(t.current)
+            .task(t.cur())
             .uts
             .copied(crate::vfs::ns::mint_owned(owner));
-        t.task_mut(t.current).uts = fresh;
+        t.task_mut(t.cur()).uts = fresh;
     });
 }
 
@@ -1270,7 +1270,7 @@ pub fn ns_of(pid: usize, entry: crate::vfs::ns::Entry) -> Option<crate::vfs::ns:
 /// not modelled in `docs/notes/` rather than half-done here.
 pub fn setns_mnt(table: Arc<crate::vfs::mount::MountTable>) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let root = table.ns_root();
         t.task_mut(me).fs_ns = Some(table);
         if let Some(root) = root {
@@ -1284,7 +1284,7 @@ pub fn setns_mnt(table: Arc<crate::vfs::mount::MountTable>) {
 /// the descriptor named, and the one it left is untouched.
 pub fn setns_uts(uts: Arc<crate::uts::Uts>) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).uts = uts;
     });
 }
@@ -1306,7 +1306,7 @@ pub fn setns_uts(uts: Arc<crate::uts::Uts>) {
 #[cfg(target_os = "none")]
 pub fn unshare_time() {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let owner = Arc::clone(&t.task(me).user_ns);
         let fresh = crate::timens::TimeNs::fresh(crate::vfs::ns::mint_owned(owner));
         t.task_mut(me).time_ns_children = fresh;
@@ -1324,7 +1324,7 @@ pub fn unshare_time() {
 #[cfg(target_os = "none")]
 pub fn setns_time(ns: Arc<crate::timens::TimeNs>) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).time_ns_children = ns;
     });
 }
@@ -1347,7 +1347,7 @@ pub fn setns_time(ns: Arc<crate::timens::TimeNs>) {
 #[cfg(target_os = "none")]
 pub fn unshare_user() {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let mm = Arc::clone(&t.task(me).mm);
         // The namespace being made belongs to the one the caller is standing in
         // *now*, which is the parent of the one it is about to move into: a
@@ -1382,7 +1382,7 @@ pub fn unshare_user() {
 #[cfg(target_os = "none")]
 pub fn setns_user(ns: Arc<crate::userns::UserNs>) -> Result<(), isize> {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         if Arc::ptr_eq(&t.task(me).user_ns, &ns) {
             return Err(crate::err::EINVAL);
         }
@@ -1402,7 +1402,7 @@ pub fn setns_user(ns: Arc<crate::userns::UserNs>) -> Result<(), isize> {
 /// a task that unshared sees its own clocks unmoved precisely because those two
 /// slots differ.
 pub fn time_offsets() -> (i64, i64) {
-    with_table(|t| t.task(t.current).time_ns.offset_nanos())
+    with_table(|t| t.task(t.cur()).time_ns.offset_nanos())
 }
 
 /// Charge one clock tick of CPU time to the running task's process group,
@@ -1420,7 +1420,7 @@ pub fn charge_cpu(in_user: bool) {
     // land while `current` names a slot that is momentarily empty. Nobody to
     // charge means the tick is simply not attributed; the machine is whole.
     with_table(|t| {
-        let current = t.tasks.get(t.current.0).and_then(|slot| slot.as_ref());
+        let current = t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref());
         if let Some(task) = current {
             // Two charges, one tick: the group's (what `RUSAGE_SELF` and
             // `times()` report) and the thread's (`RUSAGE_THREAD`). Linux keeps
@@ -1443,7 +1443,7 @@ pub fn charge_cpu(in_user: bool) {
         // there), so a slot test alone would charge every idle tick to the
         // scheduler and `/proc/stat`'s idle column would stay zero on a sleeping
         // machine - which is the reading the pin caught on its first boot.
-        let running = t.current != super::SCHED_ID;
+        let running = t.cur() != super::SCHED_ID;
         crate::sched::cpustat::charge(in_user, running);
         // The load average's sample, on Linux's own schedule: one tick in every
         // five seconds, not every tick. `active` is Linux's `nr_running +
@@ -1458,7 +1458,7 @@ pub fn charge_cpu(in_user: bool) {
             // The same identity `cpustat::charge` uses: the scheduler's loop is
             // not a runnable task, and counting it would floor an idle machine's
             // load at about 0.9 instead of letting it decay to zero.
-            let running = usize::from(t.current != super::SCHED_ID);
+            let running = usize::from(t.cur() != super::SCHED_ID);
             let active = t.sched.ready_count() + t.sched.uninterruptible_count() + running;
             crate::sched::loadavg::AVENRUN.update(active as u64);
         }
@@ -1480,7 +1480,7 @@ pub fn runnable_count() -> usize {
     with_table(|t| {
         // Linux's `nr_running` excludes the idle context, and this kernel's idle
         // context is the scheduler's own loop.
-        let running = usize::from(t.current != super::SCHED_ID);
+        let running = usize::from(t.cur() != super::SCHED_ID);
         t.sched.ready_count() + running
     })
 }
@@ -1509,7 +1509,7 @@ pub fn blocked_count() -> usize {
 #[cfg(target_os = "none")]
 pub fn current_thread_cpu_ticks() -> (u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => (
                 task.cpu_user.load(Ordering::Relaxed),
                 task.cpu_system.load(Ordering::Relaxed),
@@ -1531,7 +1531,7 @@ pub fn current_thread_cpu_ticks() -> (u64, u64) {
 #[cfg(target_os = "none")]
 pub fn current_switches() -> (u64, u64, u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => task.mm.switches_all(),
             None => (0, 0, 0, 0),
         },
@@ -1558,7 +1558,7 @@ pub fn switches_of(id: TaskId) -> Option<(u64, u64)> {
 #[cfg(target_os = "none")]
 pub fn current_thread_switches() -> (u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => (
                 task.nvcsw.load(Ordering::Relaxed),
                 task.nivcsw.load(Ordering::Relaxed),
@@ -1584,7 +1584,7 @@ pub fn current_thread_switches() -> (u64, u64) {
 #[cfg(target_os = "none")]
 pub fn charge_io(reading: bool, chars: u64) {
     with_table(|t| {
-        let current = t.tasks.get(t.current.0).and_then(|slot| slot.as_ref());
+        let current = t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref());
         if let Some(task) = current {
             // Two books, one call: the group's (`/proc/<pid>/io`) and the
             // thread's (`/proc/<pid>/task/<tid>/io`), for `charge_cpu`'s reason.
@@ -1605,7 +1605,7 @@ pub fn charge_io(reading: bool, chars: u64) {
 #[cfg(target_os = "none")]
 pub fn current_io() -> (u64, u64, u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => task.mm.io_all(),
             None => (0, 0, 0, 0),
         },
@@ -1618,7 +1618,7 @@ pub fn current_io() -> (u64, u64, u64, u64) {
 #[cfg(target_os = "none")]
 pub fn current_thread_io() -> (u64, u64, u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => (
                 task.rchar.load(Ordering::Relaxed),
                 task.wchar.load(Ordering::Relaxed),
@@ -1678,7 +1678,7 @@ pub fn io_of_group(id: TaskId) -> Option<(u64, u64, u64, u64)> {
 #[cfg(target_os = "none")]
 pub fn current_faults() -> (u64, u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => (
                 task.mm.minor_faults_own(),
                 task.mm
@@ -1716,7 +1716,7 @@ pub fn minflt_of(id: TaskId) -> Option<u64> {
 #[cfg(target_os = "none")]
 pub fn current_maxrss() -> (u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => task.mm.maxrss_all(),
             None => (0, 0),
         },
@@ -1746,7 +1746,7 @@ pub fn maxrss_of(id: TaskId) -> Option<u64> {
 #[cfg(target_os = "none")]
 pub fn current_cpu_ticks() -> (u64, u64, u64, u64) {
     with_table(
-        |t| match t.tasks.get(t.current.0).and_then(|slot| slot.as_ref()) {
+        |t| match t.tasks.get(t.cur().0).and_then(|slot| slot.as_ref()) {
             Some(task) => task.mm.cpu_all(),
             None => (0, 0, 0, 0),
         },
@@ -1814,7 +1814,7 @@ pub fn current_is_root() -> bool {
 
 pub fn become_session_leader() {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         let task = t.task_mut(id);
         task.session = id;
         task.ctty = None;
@@ -1962,7 +1962,7 @@ pub fn may_signal(sig: u8, target: TaskId) -> bool {
         let Some(target) = t.tasks.get(target.0).and_then(Option::as_ref) else {
             return false;
         };
-        let caller = t.task(t.current);
+        let caller = t.task(t.cur());
         if crate::cred::kill_ok(
             caller.identity.ruid,
             caller.identity.euid,
@@ -2076,8 +2076,8 @@ pub fn send_signal_group_info(
 /// `for_each_process` does include them, and only their count could tell).
 pub fn send_signal_every_process(sig: u8) -> GroupSend {
     let targets: alloc::vec::Vec<TaskId> = with_table(|t| {
-        let reader = t.task(t.current).pid_ns.clone();
-        let me = t.task(t.current).tgid;
+        let reader = t.task(t.cur()).pid_ns.clone();
+        let me = t.task(t.cur()).tgid;
         let mut chosen: alloc::collections::BTreeMap<usize, TaskId> =
             alloc::collections::BTreeMap::new();
         for (slot, entry) in t.tasks.iter().enumerate() {
@@ -2186,7 +2186,7 @@ impl Named {
 /// is 0 - which is why the leader test below is on the slot itself.
 pub fn named_process(number: u32) -> Option<Named> {
     let (slot, tgid, named_exited) = with_table(|t| {
-        let slot = t.task(t.current).pid_ns.task_of(number)?;
+        let slot = t.task(t.cur()).pid_ns.task_of(number)?;
         let task = t.tasks.get(slot)?.as_ref()?;
         Some((slot, task.tgid, task.exited))
     })?;
@@ -2222,7 +2222,7 @@ pub fn named_process(number: u32) -> Option<Named> {
 /// = -1 `ESRCH` whether that thread waits to be joined or has been.
 pub fn named_thread(number: u32) -> Option<Named> {
     with_table(|t| {
-        let slot = t.task(t.current).pid_ns.task_of(number)?;
+        let slot = t.task(t.cur()).pid_ns.task_of(number)?;
         let task = t.tasks.get(slot)?.as_ref()?;
         if !task.exited {
             return Some(Named::Thread(TaskId(slot)));
@@ -2389,7 +2389,7 @@ pub fn pidfd_live_member(id: TaskId, generation: u64) -> Option<TaskId> {
 /// foreground when the signal goes out.
 pub fn send_signal_process(tgid: TaskId, sig: u8) -> bool {
     let (pid, uid) = with_table(|t| {
-        let cur = t.task(t.current);
+        let cur = t.task(t.cur());
         // The sender's **number**, not its slot: `si_pid` is read by a handler
         // and compared against the `getpid()` that sent the signal, so a slot
         // here was right only while the two were the same integer. The number is
@@ -2501,7 +2501,7 @@ pub fn set_pgid(id: TaskId, pgid: TaskId) -> isize {
         }
         // A caller may move itself, or a child that has not yet exec'd - and
         // the second is the case a shell actually uses.
-        if id != t.current && parent != Some(t.current) {
+        if id != t.cur() && parent != Some(t.cur()) {
             return crate::err::ESRCH;
         }
         // A group leader cannot leave the group it leads: the group is named
@@ -2573,7 +2573,7 @@ pub fn set_signal_alt_stack(id: TaskId, stack: Option<crate::sched::signal::AltS
 /// reported, since there is nothing anyone could do with them.
 pub fn take_deliverable_signal() -> Option<u8> {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         let task = t.task_mut(id);
         let mut ready = task.signals & !task.blocked;
         while let Some(sig) = crate::sched::signal::take(&mut ready) {
@@ -2622,7 +2622,7 @@ fn note_timer_record_delivered(task: &mut Task, sig: u8, info: &crate::sched::si
 /// the question is asked first.
 pub fn deliverable_signal() -> Option<u8> {
     with_table(|t| {
-        let task = t.task(t.current);
+        let task = t.task(t.cur());
         let mut ready = task.signals & !task.blocked;
         while let Some(sig) = crate::sched::signal::take(&mut ready) {
             if task.dispositions.get(sig).is_ignore() {
@@ -2663,7 +2663,7 @@ pub(crate) fn requeue_keeping_record(task: &mut Task, sig: u8) {
 /// fixed `SI_USER`.
 pub fn take_deliverable_siginfo() -> Option<(u8, crate::sched::signal::SigInfo)> {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         let task = t.task_mut(id);
         let mut ready = task.signals & !task.blocked;
         while let Some(sig) = crate::sched::signal::take(&mut ready) {
@@ -2745,7 +2745,7 @@ pub fn take_signal_in_set(
     mask: crate::sched::signal::Pending,
 ) -> Option<(u8, crate::sched::signal::SigInfo)> {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         let task = t.task_mut(id);
         let mut ready = task.signals & mask;
         match crate::sched::signal::take(&mut ready) {
@@ -2804,7 +2804,7 @@ pub fn take_signal_in_set(
 /// `t-kill-ends-group`'s self-kill fixture).
 pub fn take_fatal_signal() -> Option<u8> {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
 
         {
             let task = t.task_mut(id);
@@ -2851,7 +2851,7 @@ pub fn take_fatal_signal() -> Option<u8> {
 
 /// What the running task would do about `sig`.
 pub fn current_disposition(sig: u8) -> crate::sched::signal::Action {
-    with_table(|t| t.task(t.current).dispositions.get(sig))
+    with_table(|t| t.task(t.cur()).dispositions.get(sig))
 }
 
 /// Forget a disposition, putting it back to `SIG_DFL`. `SA_RESETHAND` asks
@@ -2862,7 +2862,7 @@ pub fn reset_disposition(sig: u8) {
         // The table is shared by the thread group, so `SA_RESETHAND` clears the
         // disposition for every thread - Linux's `sighand_struct` is one object
         // and `do_sigaction` writes it, not a per-task copy.
-        t.task(t.current)
+        t.task(t.cur())
             .dispositions
             .set(sig, crate::sched::signal::Action::default());
     });
@@ -2870,7 +2870,7 @@ pub fn reset_disposition(sig: u8) {
 
 /// The signals the running task has blocked.
 pub fn current_blocked() -> crate::sched::signal::Pending {
-    with_table(|t| t.task(t.current).blocked)
+    with_table(|t| t.task(t.cur()).blocked)
 }
 
 /// The signals the running task has waiting: the pending set as
@@ -2878,14 +2878,14 @@ pub fn current_blocked() -> crate::sched::signal::Pending {
 /// is blocked. The two sets are independent: a signal can be both pending
 /// and blocked, and this answer names it either way.
 pub fn current_pending() -> crate::sched::signal::Pending {
-    with_table(|t| t.task(t.current).signals)
+    with_table(|t| t.task(t.cur()).signals)
 }
 
 /// Replace the running task's blocked set. `rt_sigprocmask` and the return
 /// from a handler are its two callers.
 pub fn set_current_blocked(mask: crate::sched::signal::Pending) {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         t.task_mut(id).blocked = mask;
     });
 }
