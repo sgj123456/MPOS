@@ -1015,26 +1015,19 @@ the only painter was the virtio-gpu task. This adds the other half.
   the firmware's `PixelFormat::Rgb` is `FB_FORMAT_RGBX` (red first). Only `put`
   swaps channels; old names delegate with `Bgra`, and a host test paints one
   grid into both and checks the swap.
-- `src/drivers/fb.rs` `spawn_console` makes one `term` grid per virtual console
-  from the screen's cell count, replays the boot log (`console::takeover`) when
-  the framebuffer console is one of the boot's consoles, and starts a task that
-  wakes on `notify()` and paints the shown console's dirty rows into the block.
-  No flush and no scanout: the pixels are ordinary memory.
+- `src/drivers/fb.rs` `spawn_console` makes one `term` grid per virtual console,
+  replays the boot log (`console::takeover`) when the framebuffer console is one
+  of the boot's, and starts a task that wakes on `notify()` and paints the shown
+  console's dirty rows in place - no flush, no scanout.
 - `console::paint_grids_if_live` calls `drivers::fb::notify()` beside
   `render::notify()`, so both display paths share one repaint decision.
-- A pitch wider than the visible width is refused with its reason (`blit` steps
-  every line by `fb_w * 4`, so a padded scanline would shear).
+- A pitch wider than the visible width is refused (`blit` steps every line by `fb_w * 4`).
 
-Measured on a one-off x86 boot with `-device VGA` (the gate has a virtio-gpu
-card, so this is the `firmware-fb` group): `gop: 1280x800, stride 1280, 4000
-KiB at phys 0x80000000`, `efi-fb: 1280x800, 4000 KiB at /dev/fb0`, `fbcon:
-160x50 cells on 1280x800, painted straight into the firmware's block`,
-`=== PASS t-fbcon`, `ok: the console's text is in the block (2 colours in the
-first row)`. `t-fbcon` asks what pixels can answer: `FBIOGET_FSCREENINFO`'s `id`
-is `efi-fb` (on the card's machine it notes the skip), `FBIOGET_VSCREENINFO`
-says 32 bpp, and the first text row holds paper and ink. Not verified: a real
-board's GOP (font metrics, padded pitch, mode re-select) and the second
-machine's firmware screen.
+Measured on a one-off x86 boot with `-device VGA` (the `firmware-fb` group, since
+the gate has a virtio-gpu card): `fbcon: 160x50 cells on 1280x800, painted
+straight into the firmware's block`, `=== PASS t-fbcon` (id `efi-fb`, 32 bpp,
+first text row holds paper and ink). Not verified: a real board's GOP and the
+second machine's firmware screen.
 
 ## §15.50 A pin about parking has to run where parking exists (2026-12-03)
 
@@ -1050,8 +1043,7 @@ The suite now runs at `Phase::Scheduler` (beside `blk-drain`), asks `virtio::blk
 
 ## §15.51 A USB keyboard joins the console through xHCI (2026-12-03)
 
-A real board's keyboard is USB; this kernel knew only PS/2 and virtio-input, so a
-machine with no PS/2 port had no keyboard.
+A real board's keyboard is USB; this kernel knew only PS/2 and virtio-input.
 
 **The wire, host-tested.** `crates/usb` holds the 16-byte TRB, the
 command/transfer/event types this driver uses, the descriptors, the boot report,
@@ -1064,9 +1056,9 @@ interrupt IN endpoint), and a poll task that drains events and publishes each
 interrupt-driven, like every other device here).
 
 **Four bugs only a controller exposes.** (1) The interrupter is at
-`RTSOFF + 0x20`, not `RTSOFF`: the runtime block begins with `MFINDEX`, so the
-first interrupter's `IMAN`/`ERSTSZ`/`ERDP` sit one 0x20 further - reading and
-writing them at `RTSOFF` was the `usbsts 0x1000` HCE. (2) The input control
+`RTSOFF + 0x20`, not `RTSOFF`: the runtime block begins with `MFINDEX`, so
+`IMAN`/`ERSTSZ`/`ERDP` sit one 0x20 further; at `RTSOFF` that is the
+`usbsts 0x1000` HCE. (2) The input control
 context's dword0 must be **0** and dword1 **3**; writing 3/3 (a drop-flags
 context) is `TRB_ERROR`. (3) `DCBAAP` is a *one-based array of device-context
 pointers*, not the context page itself: with the page's own address there QEMU
@@ -1074,13 +1066,11 @@ DMA'd a slot context to physical 0, which is also where the page allocator's
 zone-0 metadata lives - `KERNEL PANIC: #PF` in `pframe::Buddy::alloc`. (4) `IDT`
 is bit 6 of the **control** word, not of the status word; without it QEMU
 refuses the setup stage (`Setup TRB doesn't have IDT set`) and a control
-transfer never even starts - `TR_STATUS` is fetched, `xfer_start` logged, and no
-event ever follows.
+transfer never starts: `xfer_start` is logged and no event follows.
 
-**Measured** on every x86_64 lane: `xhci: running, 64 slots, 8 ports, cmd ring
-0x51000, event ring 0x78a000`, `xhci: USB HID keyboard on slot 1, port 5,
-endpoint 0x81 (8 bytes)`, `=== PASS t-usb` (BUS_USB, EV_KEY map non-empty).
-Not verified: real silicon, USB2/USB3 port registers, hubs, non-boot HID, two devices.
+**Measured** on every x86_64 lane: `xhci: USB HID keyboard on slot 1, port 5,
+endpoint 0x81`, `=== PASS t-usb` (BUS_USB, EV_KEY non-empty). Not verified: real
+silicon, USB2/3 port registers, hubs, non-boot HID, two devices.
 ## §15.52 The wire says how many processors the machine has (2026-12-03)
 
 `docs/notes/17-smp-deferral.md` proves the uniprocessor model; it also asks
@@ -1107,3 +1097,13 @@ stack from HHDM and calls `smp::ap_entry` (online, then parked with interrupts
 off): measured `smp: 3 of 3 ... running in long mode on their own stacks and
 parked`, `4 online`, kunit 53/0. aarch64's PSCI stub is still absent; next,
 IPIs and work for a parked core.
+
+**What the next rung already taught (2026-12-03, not landed).** An IPI gate hit
+three things a "start a core" story hides: a second `ltr` of the same TSS
+descriptor is an invalid-TSS `#GP` (the busy bit is in the descriptor, the
+register per core); one trampoline page per core is required, because the stub
+carries stack, entry, cpu and cookie *in the page*; and a fixed-delivery IPI
+sent while a core is still unmasking is dropped, not latched. With those fixed
+all four cores report online but only one of three takes delivery - the open
+question is per-core APIC delivery on the emulated board. WIP:
+`build/smp-ipi-wip.patch`.
