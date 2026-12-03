@@ -52,19 +52,23 @@ pub fn processor_id() -> u32 {
 
 /// Wake the processors other than the boot one, as far as this machine can.
 ///
-/// Returns how many answered. x86_64 wakes each with INIT/SIPI and leaves it
-/// parked in real mode; aarch64's equivalent is PSCI `CPU_ON`, which needs a
-/// secure-monitor entry point and an identity-mapped stub this port does not
-/// carry yet - so it answers zero and says so, rather than reporting a wake
-/// that did not happen.
-pub fn start_application_processors(processors: &[u32], boot: u32) -> usize {
+/// Returns how many answered. x86_64 wakes each with INIT/SIPI into a real-mode
+/// stub that walks it through protected mode, long mode and the kernel's own
+/// page tables to `entry`, on its own stack; aarch64's equivalent is PSCI
+/// `CPU_ON`, which needs a secure-monitor entry point and an identity-mapped
+/// stub this port does not carry yet - so it answers zero and says so, rather
+/// than reporting a wake that did not happen.
+///
+/// `entry` is `extern "C" fn(cpu: u64) -> !`: the kernel's landing point for a
+/// processor it did not start, already in the kernel's address space.
+pub fn start_application_processors(processors: &[u32], boot: u32, entry: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        x86_64::smp::start(processors, boot)
+        x86_64::smp::start(processors, boot, entry)
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = (processors, boot);
+        let _ = (processors, boot, entry);
         0
     }
 }

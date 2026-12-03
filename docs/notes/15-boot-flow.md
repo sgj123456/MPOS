@@ -1050,15 +1050,14 @@ The suite now runs at `Phase::Scheduler` (beside `blk-drain`), asks `virtio::blk
 
 ## §15.51 A USB keyboard joins the console through xHCI (2026-12-03)
 
-A real board's keyboard is USB, and this kernel knew only PS/2 and virtio-input:
-the xHCI controller the firmware hands over had no driver, so a machine with no
-PS/2 port had no keyboard at all.
+A real board's keyboard is USB; this kernel knew only PS/2 and virtio-input, so a
+machine with no PS/2 port had no keyboard.
 
 **The wire, host-tested.** `crates/usb` holds the 16-byte TRB, the
 command/transfer/event types this driver uses, the descriptors, the boot report,
 and the HID usage -> Linux keycode table (`usage_keycode`, `key_bitmap`) - ten
-host tests pin the words without a controller. `src/drivers/xhci.rs` is the controller: command ring with a link
-TRB per lap, an event ring with one ERST segment, control transfers on EP0,
+host tests pin the words. `src/drivers/xhci.rs`: a command ring with a link TRB
+per lap, an event ring with one ERST segment, control transfers on EP0,
 `enable slot` / `address device` / `configure endpoint` (boot keyboard, its
 interrupt IN endpoint), and a poll task that drains events and publishes each
 8-byte report through the same `EvdevNode` PS/2 uses (`xHCI` is polled, not
@@ -1081,8 +1080,7 @@ event ever follows.
 **Measured** on every x86_64 lane: `xhci: running, 64 slots, 8 ports, cmd ring
 0x51000, event ring 0x78a000`, `xhci: USB HID keyboard on slot 1, port 5,
 endpoint 0x81 (8 bytes)`, `=== PASS t-usb` (BUS_USB, EV_KEY map non-empty).
-Not verified: real silicon, USB2/USB3 port registers, hubs, a non-boot HID
-protocol and more than one device.
+Not verified: real silicon, USB2/USB3 port registers, hubs, non-boot HID, two devices.
 ## §15.52 The wire says how many processors the machine has (2026-12-03)
 
 `docs/notes/17-smp-deferral.md` proves the uniprocessor model; it also asks
@@ -1091,8 +1089,7 @@ registry (`src/smp.rs`), the firmware's own answer per machine
 (`arch::processors` - MADT entries with the enabled bit on x86_64, one `cpu@`
 node per core in the device tree on aarch64), and one boot line.
 
-**The lock.** `crate::sync::spin::SpinLock<T>` is host-tested: the one primitive
-that busy-waits, with `critical_section` still the universal lock.
+**The lock.** `crate::sync::spin::SpinLock<T>` is host-tested: the one busy-wait, with `critical_section` still the universal lock.
 
 **Measured.** With `qemu.cpus = 1` both print `smp: 1 processor(s) reported by
 the firmware (ids [0]); boot id 0; 1 online`; with `qemu.cpus = 4` both print
@@ -1101,9 +1098,12 @@ and `52/0`. The online entry is **the id the hardware answers**
 (`LAPIC` id / `MPIDR_EL1`), not "the first the firmware listed": a table
 listing the boot processor second marks the second.
 
-**The first rung (x86_64).** Each other processor gets an INIT (`0x000C4500`)
-then two SIPIs naming a page below 1 MiB, where a hand-assembled 16-bit stub
-sets `es` to the page's paragraph, stores `0x5A5A` in its cookie word and
-`hlt`s - measured `smp: 3 of 3 application processor(s) started and parked`. It is **parked, not running kernel code** - no stack,
-paging off; aarch64's PSCI equivalent needs an identity-mapped stub this port
-lacks. Next: long mode, per-CPU stacks, IPIs.
+**The long-mode rung (x86_64).** A far jump that sets `PE` carries a 16-bit
+offset, so the protected-mode code segment takes the page as its base; the stub
+then turns on PAE/LME, loads the kernel's own CR3, and jumps into a 64-bit
+segment whose offset is the page's address. `paging::map_identity_exec` leaves
+that one page mapped for the running stub to mark itself. Each core takes its
+stack from HHDM and calls `smp::ap_entry` (online, then parked with interrupts
+off): measured `smp: 3 of 3 ... running in long mode on their own stacks and
+parked`, `4 online`, kunit 53/0. aarch64's PSCI stub is still absent; next,
+IPIs and work for a parked core.

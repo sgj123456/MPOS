@@ -90,6 +90,42 @@ pub fn mark_online(index: usize) -> bool {
 }
 
 /// How many processors the firmware's description named.
+/// Where a processor the kernel started itself lands.
+///
+/// The machine's bring-up hands this address to a core whose stack, page tables
+/// and privilege level are already the kernel's. It records the core online,
+/// counts it, and parks it with interrupts off: nothing schedules on it yet, so
+/// parking is the honest state - running it would mean two cores inside a
+/// design that still assumes one.
+///
+/// `cpu` is the processor id the firmware gave it (x86_64: the APIC id).
+///
+/// # Safety
+///
+/// Called only by a processor the boot path started, on its own stack, with
+/// the kernel's page tables installed. Never call it from Rust.
+#[cfg(target_os = "none")]
+pub extern "C" fn ap_entry(cpu: u64) -> ! {
+    if let Some(index) = index_of(cpu as u32) {
+        mark_online(index);
+    }
+    ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
+    loop {
+        unsafe {
+            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+/// How many processors this kernel started have reached [`ap_entry`].
+#[cfg(target_os = "none")]
+pub fn arrived() -> usize {
+    ARRIVED.load(core::sync::atomic::Ordering::Acquire) as usize
+}
+
+#[cfg(target_os = "none")]
+static ARRIVED: AtomicU32 = AtomicU32::new(0);
+
 pub fn count() -> usize {
     REGISTERED.load(Ordering::Acquire) as usize
 }

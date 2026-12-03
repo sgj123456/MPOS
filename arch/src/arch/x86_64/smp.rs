@@ -10,11 +10,6 @@
 use alloc::vec::Vec;
 use mpos_bootinfo::BootInfo;
 
-/// A started processor's answer: it stores this in its own cookie word.
-const COOKIE: u16 = 0x5A5A;
-/// Where the per-processor cookie words sit inside the trampoline page.
-const COOKIE_BASE: usize = 0x100;
-
 /// A delay with no scheduler under it: `devices()` runs before one exists.
 fn spin_nanos(nanos: u64) {
     let start = crate::hal::since_boot_nanos();
@@ -23,32 +18,162 @@ fn spin_nanos(nanos: u64) {
     }
 }
 
-/// Wake every processor the firmware lists except the boot processor, and
-/// leave each one parked in real mode with interrupts off.
+core::arch::global_asm!(
+    r#"
+.section .rodata
+.balign 16
+.globl mpos_ap_stub_start
+mpos_ap_stub_start:
+    .code16
+    jmp mpos_ap_stub_code
+/* The data block sits at fixed page offsets, so the instructions below can
+   name them with literals: a memory operand cannot subtract two symbols, and
+   this page must not move when the code after it grows. */
+.balign 16
+mpos_ap_stub_gdtptr:
+    .word 31
+    .long 0
+mpos_ap_stub_cr3:
+    .long 0
+mpos_ap_stub_stack:
+    .quad 0
+mpos_ap_stub_entry:
+    .quad 0
+mpos_ap_stub_cpu:
+    .long 0
+mpos_ap_stub_cookie:
+    .long 0
+.balign 8
+mpos_ap_stub_gdt:
+    .quad 0x0000000000000000
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+    .quad 0x00AF9A000000FFFF
+.balign 16
+.space 32
+mpos_ap_stub_code:
+    .code16
+    cli
+    xor ax, ax
+    mov ss, ax
+mpos_ap_stub_seg_insn:
+    mov ax, 0x1d00
+    mov ds, ax
+    mov bx, 0x2e
+    mov word ptr [bx], 2
+    mov bx, 0x10
+    lgdt [bx]
+mpos_ap_stub_page_insn:
+    mov ebx, 0x00100000
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    .byte 0xEA
+    .word mpos_ap_stub_pm32 - mpos_ap_stub_start
+    .word 0x08
+    .code32
+mpos_ap_stub_pm32:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov eax, [ebx + 22]
+    mov cr3, eax
+    mov eax, cr4
+    or eax, 0x20
+    mov cr4, eax
+    mov ecx, 0xC0000080
+    rdmsr
+    bts eax, 8
+    bts eax, 11
+    wrmsr
+    mov eax, cr0
+    bts eax, 31
+    mov cr0, eax
+    .byte 0xEA
+mpos_ap_stub_lm64_off:
+    .long 0
+    .word 0x18
+    .code64
+mpos_ap_stub_lm64:
+    mov rsp, [rbx + 26]
+    mov dword ptr [rbx + 46], 1
+    mov edi, [rbx + 42]
+    mov rax, [rbx + 34]
+    call rax
+2:
+    cli
+    hlt
+    jmp 2b
+.globl mpos_ap_stub_end
+mpos_ap_stub_end:
+.section .text
+"#
+);
+
+unsafe extern "C" {
+    static mpos_ap_stub_start: u8;
+    static mpos_ap_stub_end: u8;
+    static mpos_ap_stub_page_insn: u8;
+    static mpos_ap_stub_seg_insn: u8;
+    static mpos_ap_stub_gdtptr: u8;
+    static mpos_ap_stub_cr3: u8;
+    static mpos_ap_stub_stack: u8;
+    static mpos_ap_stub_entry: u8;
+    static mpos_ap_stub_cpu: u8;
+    static mpos_ap_stub_cookie: u8;
+    static mpos_ap_stub_lm64: u8;
+    static mpos_ap_stub_lm64_off: u8;
+    static mpos_ap_stub_gdt: u8;
+    static mpos_ap_stub_code: u8;
+}
+
+fn stub_off(label: *const u8) -> usize {
+    let base = core::ptr::addr_of!(mpos_ap_stub_start) as usize;
+    label as usize - base
+}
+
+/// The assembly above addresses its data block with literal offsets (a memory
+/// operand cannot subtract two symbols), so the layout is a contract: if a
+/// field moves, the stub reads the wrong word. These are checked once, on the
+/// machine, before a core is woken.
+fn check_stub_layout() {
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_gdtptr)), 16);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_cr3)), 22);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_stack)), 26);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_entry)), 34);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_cpu)), 42);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_cookie)), 46);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt)), 56);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_seg_insn)), 0x85);
+    assert_eq!(stub_off(core::ptr::addr_of!(mpos_ap_stub_code)), 128);
+}
+
+fn write_at(page: usize, offset: usize, bytes: &[u8]) {
+    let at = (crate::hal::phys_to_virt(page) + offset) as *mut u8;
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+}
+
+/// Wake every processor the firmware lists except the boot processor and give
+/// each one long mode, its own stack, and a kernel function to run.
 ///
-/// This is the first rung of tier 1's AP bring-up, not the last: what it
-/// proves is the part nothing below it can - that an INIT/SIPI pair actually
-/// reaches each core, and that a page below 1 MiB can carry the stub a new
-/// core begins executing. **The processor does not enter the kernel**: it
-/// writes one cookie and halts, in 16-bit real mode with paging off, so it
-/// owns no stack, no context and no scheduler state. Giving it long mode, a
-/// stack and a place to run is the next slice.
+/// The stub is the only code in this kernel that must be 16-bit and
+/// position-independent inside one page: a SIPI drops a core into real mode at
+/// `vector << 12`, with paging off and no GDT of ours. It sets a flat GDT,
+/// turns on PAE/LME/NXE and the kernel's own CR3, then jumps into 64-bit code
+/// at the *same page mapped at the same address* (the one identity mapping
+/// `paging::map_identity_exec` leaves behind), loads this processor's stack out
+/// of HHDM and calls `entry(id)`. From that call on the processor is running
+/// kernel Rust; the function marks it online and parks it, so what is proved
+/// is that every core can reach kernel code on its own stack - the remaining
+/// tier-1 work is giving the parked core work, not waking it.
 ///
-/// The stub is hand-assembled because it is the only code in this kernel that
-/// must be 16-bit and position-independent within a page:
+/// # Safety
 ///
-/// ```text
-///  FA              cli
-///  31 C0           xor ax, ax
-///  8E D8           mov ds, ax
-///  B8 seg          mov ax, seg            ; the page's own paragraph
-///  8E C0           mov es, ax
-///  B8 5A 5A        mov ax, 0x5A5A
-///  26 A3 off       mov [es:off], ax       ; this processor's cookie
-///  F4              hlt
-///  EB FE           jmp $-2                ; a wake with no interrupt falls back
-/// ```
-pub fn start(processors: &[u32], boot: u32) -> usize {
+/// `entry` must be a `extern "C" fn(u64) -> !` in the kernel's own address
+/// space that runs with interrupts off, takes no locks a parked task could
+/// hold, and never returns.
+pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     let others = processors.iter().filter(|id| **id != boot).count();
     if others == 0 {
         return 0;
@@ -67,62 +192,114 @@ pub fn start(processors: &[u32], boot: u32) -> usize {
         ));
         return 0;
     }
+    check_stub_layout();
+    let stub = core::ptr::addr_of!(mpos_ap_stub_start);
+    let stub_end = core::ptr::addr_of!(mpos_ap_stub_end);
+    let length = stub_off(stub_end);
+    let gdt = crate::hal::phys_to_virt(page) as *mut u8;
+    unsafe { core::ptr::copy_nonoverlapping(stub, gdt, length) };
+    // The one self-address the stub has to be told.
+    write_at(
+        page,
+        stub_off(core::ptr::addr_of!(mpos_ap_stub_page_insn)) + 2,
+        &(page as u32).to_le_bytes(),
+    );
+    write_at(
+        page,
+        stub_off(core::ptr::addr_of!(mpos_ap_stub_gdtptr)) + 2,
+        &((page + stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt))) as u32).to_le_bytes(),
+    );
+    // The real-mode entry segment: DS := page >> 4, so the stub reaches its own
+    // page with a 16-bit offset.
+    write_at(
+        page,
+        stub_off(core::ptr::addr_of!(mpos_ap_stub_seg_insn)) + 1,
+        &((page >> 4) as u16).to_le_bytes(),
+    );
+    // The protected-mode code segment keeps the page as its base: with paging
+    // still off, the far jump that turns PE on carries a 16-bit offset, and an
+    // offset alone cannot reach a page above 64 KiB.
+    let code32 = stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt)) + 8;
+    write_at(
+        page,
+        code32 + 2,
+        &[
+            (page & 0xff) as u8,
+            ((page >> 8) & 0xff) as u8,
+            ((page >> 16) & 0xff) as u8,
+        ],
+    );
+    write_at(page, code32 + 7, &[0u8]);
+    write_at(
+        page,
+        stub_off(core::ptr::addr_of!(mpos_ap_stub_lm64_off)),
+        &((page + stub_off(core::ptr::addr_of!(mpos_ap_stub_lm64))) as u32).to_le_bytes(),
+    );
+    write_at(
+        page,
+        stub_off(core::ptr::addr_of!(mpos_ap_stub_cr3)),
+        &(super::paging::kernel_root() as u32).to_le_bytes(),
+    );
+    super::paging::map_identity_exec(page);
+    let hhdm = crate::hal::direct_map_offset();
     let vector = (page >> 12) as u8;
-    let segment = (page >> 4) as u16;
-    let at = crate::hal::phys_to_virt(page) as *mut u8;
-    unsafe { core::ptr::write_bytes(at.add(COOKIE_BASE), 0, 64) };
 
     let mut arrived = 0usize;
-    for (n, id) in processors.iter().filter(|id| **id != boot).enumerate() {
-        let offset = (COOKIE_BASE + n * 2) as u16;
-        let code: [u8; 20] = [
-            0xFA,
-            0x31,
-            0xC0,
-            0x8E,
-            0xD8,
-            0xB8,
-            segment as u8,
-            (segment >> 8) as u8,
-            0x8E,
-            0xC0,
-            0xB8,
-            0x5A,
-            0x5A,
-            0x26,
-            0xA3,
-            offset as u8,
-            (offset >> 8) as u8,
-            0xF4,
-            0xEB,
-            0xFE,
-        ];
-        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), at, code.len()) };
+    for id in processors.iter().filter(|id| **id != boot) {
+        let Some(stack) = crate::hal::kernel::alloc_frames(0) else {
+            break;
+        };
+        write_at(
+            page,
+            stub_off(core::ptr::addr_of!(mpos_ap_stub_stack)),
+            &((hhdm + stack + mpos_vm::PAGE_SIZE) as u64).to_le_bytes(),
+        );
+        write_at(
+            page,
+            stub_off(core::ptr::addr_of!(mpos_ap_stub_entry)),
+            &(entry as u64).to_le_bytes(),
+        );
+        write_at(
+            page,
+            stub_off(core::ptr::addr_of!(mpos_ap_stub_cpu)),
+            &id.to_le_bytes(),
+        );
+        write_at(
+            page,
+            stub_off(core::ptr::addr_of!(mpos_ap_stub_cookie)),
+            &0u32.to_le_bytes(),
+        );
         super::lapic::send_ipi(*id as u8, super::lapic::IPI_INIT_ASSERT);
         spin_nanos(10_000_000);
         super::lapic::send_ipi(*id as u8, super::lapic::startup_ipi(vector));
         spin_nanos(200_000);
         super::lapic::send_ipi(*id as u8, super::lapic::startup_ipi(vector));
-        let deadline = crate::hal::since_boot_nanos().saturating_add(200_000_000);
-        loop {
-            let cookie =
-                unsafe { core::ptr::read_volatile(at.add(COOKIE_BASE + n * 2) as *const u16) };
-            if cookie == COOKIE {
+        let mut seen = 0u32;
+        let mut spins = 0u64;
+        while spins < 200_000_000 {
+            seen = unsafe {
+                core::ptr::read_volatile(
+                    (crate::hal::phys_to_virt(page)
+                        + stub_off(core::ptr::addr_of!(mpos_ap_stub_cookie)))
+                        as *const u32,
+                )
+            };
+            if seen == 1 {
                 arrived += 1;
                 break;
             }
-            if crate::hal::since_boot_nanos() >= deadline {
-                super::print_args(format_args!(
-                    "smp: processor {} did not answer its startup interrupt\n",
-                    id
-                ));
-                break;
-            }
+            spins += 1;
             core::hint::spin_loop();
+        }
+        if seen != 1 {
+            super::print_args(format_args!(
+                "smp: processor {} did not reach the kernel entry (cookie {})\n",
+                id, seen
+            ));
         }
     }
     super::print_args(format_args!(
-        "smp: {} of {} application processor(s) started and parked in real mode (tier 1's next slice gives them long mode)\n",
+        "smp: {} of {} application processor(s) running in long mode on their own stacks and parked\n",
         arrived, others
     ));
     arrived
