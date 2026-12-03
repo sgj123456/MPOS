@@ -13,7 +13,10 @@
 //! suspending and resuming each other** (`context.rs`); **5a is the machine
 //! reading its own description of itself** - the firmware's device tree, out of
 //! the UEFI configuration table by way of the loader, held up against the
-//! constants the machine module is compiled with (`checks::check_devices`); and
+//! constants the machine module is compiled with (`checks::check_devices`); **5b
+//! is that reading becoming what the drivers use** - the tree's serial, GIC and
+//! clock addresses replace the constants at boot (`discovery`), so a board whose
+//! tree puts them elsewhere is served rather than refused; and
 //! **5b is that description becoming actionable** - the device window those
 //! devices live in moved out of the low half and into the kernel's, and the
 //! machine's virtio transports are read back through it, so the tree now leads
@@ -39,7 +42,9 @@
 pub(crate) mod checks;
 pub(crate) mod context;
 pub(crate) mod critical;
+pub(crate) mod discovery;
 pub(crate) mod gic;
+pub(crate) mod gicv3;
 /// Where a BAR the firmware handed out is mapped - the aarch64 half of
 /// `hal::map_mmio_window`. It has a window to allocate from because PCIe is
 /// here now (`NOTES.md` §9.1's gap): the ECAM walk and the AHCI driver both ask
@@ -50,6 +55,7 @@ pub(crate) mod pl011;
 pub(crate) mod pl031;
 pub(crate) mod psci;
 pub(crate) mod signal;
+pub mod smp;
 pub(crate) mod timer;
 pub(crate) mod vectors;
 
@@ -229,29 +235,48 @@ pub unsafe fn boot(
     devices: fn(&BootInfo),
     init: fn(&BootInfo) -> !,
 ) -> ! {
-    pl011::init();
+    // The machine layer below this line is EL1's: the physical timer, the vector
+    // table and the GIC are all configured for EL1. A board whose firmware hands
+    // the image over at EL2 - which is what a hypervisor-enabled boot does, and
+    // what several real boards' loaders leave behind - is demoted first, before
+    // a single register of the kernel's own is touched. EL3 is not demotable
+    // from here (it needs the secure monitor's help), so it is refused rather
+    // than half-configured.
+    let entry_level = current_el();
+    if entry_level == 2 {
+        drop_to_el1();
+    } else if entry_level != 1 {
+        pl011::init();
+        print_args(format_args!(
+            "aarch64: entered at EL{entry_level}, which this kernel cannot take over; \
+             stopping rather than configuring the wrong machine\n"
+        ));
+        halt();
+    }
 
     // SAFETY: the loader's contract - `handoff` points at the record it wrote,
     // still mapped at the address it put it, and every physical range that
     // record names is reachable through the direct map it chose.
     let info = unsafe { crate::hal::kernel::boot_info(handoff) };
-    banner(handoff as usize, &info);
 
-    // The clock this machine's kernel wants is the EL1 physical timer, and the
-    // vector table and GIC are configured for EL1 as well; a machine that
-    // started this image at EL2 would fault or, worse, arm a timer nothing
-    // ever reads. Which level the entry arrives at is the firmware's decision
-    // (`NOTES.md` §9.1's risk list), so it is checked rather than assumed - and
-    // the check is here, before the machine is configured, rather than in the
-    // banner's printout alone.
-    let level = current_el();
-    if level != 1 {
+    // Stage 5b's second half: the tree the checks were holding up against the
+    // constants now *becomes* those addresses. Read here - after the record,
+    // before anything is configured - because the tree lives in the loader's
+    // direct map, which stops being this address space once `paging::install`
+    // returns. The console is brought up *after* it, at whatever address the
+    // machine said its serial port is at.
+    let found = discovery::read(&info);
+    discovery::install(&found);
+
+    pl011::init();
+    if entry_level == 2 {
         print_args(format_args!(
-            "aarch64: entered at EL{level}, and this stage's clock and vectors are \
-             EL1's; stopping rather than configuring the wrong machine\n"
+            "aarch64: started at EL2; demoted to EL1 (HCR_EL2.RW=1, CNTHCTL_EL2=3, CNTVOFF_EL2=0)\n"
         ));
-        halt();
     }
+
+    banner(handoff as usize, &info);
+    discovery::report(&found);
 
     // The console service (`crate::console`, un-gated for this machine at stage
     // 4a) has never been on the wire yet - every line above this was the machine's
@@ -400,8 +425,9 @@ pub fn init_interrupts() {
     gic::init();
     timer::init();
     print_args(format_args!(
-        "interrupts: GICv2 (distributor {:#x}), vector table at {:#x}, timer on INTID {}\n",
-        gic::DIST,
+        "interrupts: GICv{} (distributor {:#x}), vector table at {:#x}, timer on INTID {}\n",
+        gic::version(),
+        gic::dist_phys(),
         vectors::table(),
         gic::TIMER_INTID
     ));
@@ -461,10 +487,10 @@ fn banner(record: usize, info: &BootInfo) {
 
     let mut out = pl011::Writer;
     let _ = writeln!(out, "mpos {} (aarch64) booting", env!("CARGO_PKG_VERSION"));
-    // The address is fixed for this one machine and named as such; the device
-    // tree is what stage 5 reads instead, and it comes from the UEFI
-    // configuration table.
-    let _ = writeln!(out, "console: PL011 at {:#x}", pl011::BASE);
+    // The address the driver is actually using: the tree's when the record
+    // carried one (stage 5b), the compiled-in constant otherwise. `discovery`
+    // says which it was on the next line.
+    let _ = writeln!(out, "console: PL011 at {:#x}", pl011::base());
     let _ = writeln!(
         out,
         "image: text {} KiB, rodata {} KiB, data {} KiB ({} KiB total)",
@@ -501,7 +527,12 @@ fn banner(record: usize, info: &BootInfo) {
     // of a file, so printing it is how a wrong one - an empty file, a truncated
     // copy - is visible at boot rather than at the first program that parses it.
     let _ = writeln!(out, "cmdline: {:?}", info.cmdline);
-    let _ = writeln!(out, "exception level: EL{}", current_el());
+    let _ = writeln!(
+        out,
+        "exception level: EL{}, FEAT_RNDR {}",
+        current_el(),
+        if rndr_present() { "present" } else { "absent" }
+    );
     let _ = writeln!(
         out,
         "aarch64: loaded by mpos-boot, building the kernel's own tables (stages 1a-1f)"
@@ -523,6 +554,53 @@ fn current_el() -> u64 {
         core::arch::asm!("mrs {}, CurrentEL", out(reg) current, options(nomem, nostack));
     }
     (current >> 2) & 0b11
+}
+
+/// Drop from EL2 to EL1, leaving the kernel the machine it expects.
+///
+/// Four registers make the hand-over, and each is a claim the kernel later
+/// relies on:
+///
+/// * `HCR_EL2.RW` (bit 31) makes EL1 AArch64 rather than AArch32. Without it the
+///   `eret` lands in the 32-bit world and the first instruction faults.
+/// * `CNTHCTL_EL2` bits 0 and 1 (`EL1PCTEN`, `EL1PCEN`) let EL1 reach the
+///   physical timer's `CNTPCT_EL0`/`CNTP_*` without trapping to EL2 - which is
+///   exactly the clock `timer.rs` reads.
+/// * `CNTVOFF_EL2` zeroed keeps the virtual counter equal to the physical one, so
+///   a later `CNTVCT_EL0` read cannot disagree with `CNTPCT_EL0` by the
+///   firmware's offset.
+/// * `CPTR_EL2` zeroed leaves FP/SIMD traps off, which this kernel needs because
+///   it saves the FP file across switches.
+///
+/// `SP_EL1` is set from the current stack pointer before the `eret`: the entry
+/// arrived on `SP_EL2`, and an `eret` to EL1h switches to `SP_EL1`, which the
+/// previous stage has no reason to have set - leaving it zero would fault on the
+/// first push after the return.
+fn drop_to_el1() {
+    // SAFETY: this runs at EL2, where every register written below is writable,
+    // and the `eret` resumes at the label with the same stack contents. `x0` and
+    // `x1` are the only registers touched.
+    unsafe {
+        core::arch::asm!(
+            "mov x0, sp",
+            "msr sp_el1, x0",
+            "mov x1, #(1 << 31)", // HCR_EL2.RW
+            "msr hcr_el2, x1",
+            "mov x1, #3", // CNTHCTL_EL2: EL1PCTEN | EL1PCEN
+            "msr cnthctl_el2, x1",
+            "msr cntvoff_el2, xzr",
+            "msr cptr_el2, xzr",
+            "mov x1, #0x3c5", // SPSR_EL2: EL1h, DAIF all masked
+            "msr spsr_el2, x1",
+            "adr x1, 2f",
+            "msr elr_el2, x1",
+            "eret",
+            "2:",
+            out("x0") _,
+            out("x1") _,
+            options(nomem, nostack),
+        );
+    }
 }
 
 /// Stop the machine for good.
@@ -576,6 +654,11 @@ fn gic_line(line: crate::hal::Line) -> u32 {
         // machine that outgrew it.
         crate::hal::Line::Block => {
             unreachable!("block lines are armed per device through arm_block_line")
+        }
+        // No board this port boots has an i8042, and the driver that would ask
+        // is compiled out here - an ask is the x86-only module calling across.
+        crate::hal::Line::Keyboard => {
+            unreachable!("no i8042 on this machine")
         }
     }
 }
@@ -968,17 +1051,63 @@ impl crate::hal::ConsoleInput for crate::hal::Current {
     }
 }
 
-/// This machine's own entropy: none.
+/// Whether the core implements FEAT_RNDR: `ID_AA64ISAR0_EL1.RNDR` (bits 63:60)
+/// is nonzero exactly when `RNDR`/`RNDRRS` exist.
 ///
-/// There is no `RDRAND` on aarch64 and nothing else in the core to ask, so the
-/// answer is empty rather than invented. What this machine is seeded from is its
-/// MMIO virtio-rng, which the boot's `check_rng` installs before `rand::init`
-/// runs - and which is *not* folded in here, because the device is a driver the
-/// kernel owns rather than an answer the machine gives. `crate::rand` folds it
-/// in after this returns (`NOTES.md` §14.3), so a machine with no rng window
-/// still leaves the clock mix as the floor.
+/// Read rather than assumed - the register is implemented on every AArch64
+/// core, and a field of zero is the architectural spelling of "this core has no
+/// random instruction".
+pub fn rndr_present() -> bool {
+    let id: u64;
+    // SAFETY: a read-only identification register, readable at EL1 and above.
+    unsafe {
+        core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) id, options(nomem, nostack));
+    }
+    (id >> 60) & 0xf != 0
+}
+
+/// This machine's own entropy: `RNDRRS`, when the core has FEAT_RNDR.
+///
+/// A core without it (a Cortex-A57, RPis before the 5, most older server parts)
+/// contributes nothing here rather than inventing bytes; the machine is still
+/// seeded from its MMIO virtio-rng, which the boot's `check_rng` installs before
+/// `rand::init` runs, and `crate::rand` folds that in after this returns
+/// (`docs/notes/` §14.3). On a core that has the instruction this is real
+/// hardware entropy at the earliest point the kernel can ask for it - before
+/// any driver is up.
 impl crate::hal::Entropy for crate::hal::Current {
-    fn mix_into(_seed: &mut [u8; 32]) {}
+    fn mix_into(seed: &mut [u8; 32]) {
+        if !rndr_present() {
+            return;
+        }
+        for chunk in seed.chunks_mut(8) {
+            let mut value = 0u64;
+            // `RNDRRS` reseeds its internal conditioner; it sets Z when no
+            // fresh value is available yet, so a failed read is retried a
+            // bounded number of times and an exhausted loop leaves zeros
+            // rather than spinning.
+            for _ in 0..16 {
+                let (drawn, ok): (u64, u64);
+                // SAFETY: `S3_3_C2_C4_1` is `RNDRRS`, readable at EL1 when
+                // FEAT_RNDR is present - which the guard above has just read.
+                unsafe {
+                    core::arch::asm!(
+                        "mrs {drawn}, s3_3_c2_c4_1",
+                        "cset {ok}, ne",
+                        drawn = out(reg) drawn,
+                        ok = out(reg) ok,
+                        options(nomem, nostack),
+                    );
+                }
+                if ok != 0 {
+                    value = drawn;
+                    break;
+                }
+            }
+            let bytes = value.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
 }
 
 /// The gate's frame, as `hal`'s seam hands it to the ABI layer.

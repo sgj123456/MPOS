@@ -33,6 +33,59 @@ pub(crate) mod x86_64;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod aarch64;
 
+/// The hardware id of the processor running this code.
+///
+/// The same numbering [`processors`] returns: LAPIC id on x86_64, the MPIDR
+/// affinity bytes on aarch64. A caller compares it against the firmware's list
+/// to find out which entry is the one executing - the question an AP bring-up
+/// has to answer about itself.
+pub fn processor_id() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::lapic::hardware_id() as u32
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::smp::processor_id()
+    }
+}
+
+/// Wake the processors other than the boot one, as far as this machine can.
+///
+/// Returns how many answered. x86_64 wakes each with INIT/SIPI and leaves it
+/// parked in real mode; aarch64's equivalent is PSCI `CPU_ON`, which needs a
+/// secure-monitor entry point and an identity-mapped stub this port does not
+/// carry yet - so it answers zero and says so, rather than reporting a wake
+/// that did not happen.
+pub fn start_application_processors(processors: &[u32], boot: u32) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::smp::start(processors, boot)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (processors, boot);
+        0
+    }
+}
+
+/// The processors this machine's firmware names.
+///
+/// One seam for both ports: the kernel asks the machine layer this question
+/// and the answer comes from ACPI's MADT or the device tree, whichever this
+/// build has. Only the list crosses; what the kernel does with it is
+/// `crate::smp`'s (the kernel's, not this crate's) question.
+pub fn processors(info: &mpos_bootinfo::BootInfo) -> alloc::vec::Vec<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::smp::processors(info)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::smp::processors(info)
+    }
+}
+
 /// Where the linker put each part of the kernel image, as virtual addresses,
 /// on aarch64. The linker script spells the section symbols name for name like
 /// the x86_64 one, so this is the same item with a different body.

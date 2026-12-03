@@ -331,6 +331,21 @@ pub fn machine_args(
         ]);
     }
 
+    // The eMMC card and the host controller that serves it, a fourth disk
+    // class for `t-sd`. `sdhci-pci` publishes the sd-bus the `emmc` part
+    // plugs into; both ride the same ESP directory as the two disks above.
+    if let Boot::Esp(esp) = &boot {
+        let card = crate::disk::sd_image(esp.parent().expect("the ESP path has a directory"));
+        args.extend([
+            "-drive".into(),
+            format!("file={},format=raw,if=none,id=sdmmc0", card.display()),
+            "-device".into(),
+            "sdhci-pci".into(),
+            "-device".into(),
+            "emmc,drive=sdmmc0".into(),
+        ]);
+    }
+
     // The name the guest's DHCP client reports, and the network the socket
     // tests are written against: `/init` brings eth0 up with the address slirp
     // expects, and `t-socket`, `t-tcp` and `t-udp` then talk to the host
@@ -346,7 +361,7 @@ pub fn machine_args(
         "-netdev".into(),
         netdev,
         "-device".into(),
-        "virtio-net-pci,netdev=n0".into(),
+        "e1000,netdev=n0".into(),
     ]);
 
     // The rest of the virtio devices the kernel drives, each one probed and
@@ -366,6 +381,14 @@ pub fn machine_args(
         config.gpu.clone(),
         "-device".into(),
         "virtio-keyboard-pci".into(),
+        // A USB host controller with a boot keyboard on it: the machine's other
+        // input wire, and the one a board without an i8042 offers. The kernel's
+        // driver enumerates it and publishes a second evdev keyboard
+        // (`src/drivers/xhci.rs`, `docs/notes/` §15.51).
+        "-device".into(),
+        "qemu-xhci".into(),
+        "-device".into(),
+        "usb-kbd".into(),
         // A pointer, so a compositor has somewhere to route the mouse. The
         // tablet is absolute (a host cursor position maps straight onto it),
         // which is what a windowed display feeds, so it is the form that
@@ -435,13 +458,30 @@ pub fn machine_args(
     // answers its 0x100 with the standard header repeated, which is the
     // aliasing case Linux refuses (`pci_ext_cfg_is_aliased`) and this kernel
     // rightly keeps at 256. An NVMe controller is the device QEMU gives a real
-    // extended space to - AER at 0x100 - and with no `drive=` it has no
-    // namespace, so no block device appears and no driver here claims it. It
-    // is added last so the addresses of the devices above stay where the
+    // extended space to - AER at 0x100 - and it is also the one real-machine
+    // storage class this kernel drives, so the same controller carries a
+    // namespace for `t-nvme` to write and read through (`src/drivers/nvme.rs`).
+    // It is added last so the addresses of the devices above stay where the
     // surrounding notes and probes expect them, and an installed disk does not
     // get it because this is the bus the pins describe.
-    if let Boot::Esp(_) = &boot {
-        args.extend(["-device".into(), "nvme,serial=mpos-pci-ext".into()]);
+    //
+    // The namespace is laid beside the ESP by the sweep itself
+    // (`disk::reset_nvme_image`), and attached with an explicit `drive=` rather
+    // than left empty: an empty NVMe controller is the *absence* path (a log
+    // line and no block device), which the driver also has, but a device the
+    // pins describe must be the device a machine actually carries.
+    if let Boot::Esp(esp) = &boot {
+        let namespace =
+            crate::disk::nvme_image(esp.parent().expect("the ESP path has a directory"));
+        args.extend([
+            "-drive".into(),
+            format!(
+                "file={},format=raw,if=none,id=nvme0,file.locking=off",
+                namespace.display()
+            ),
+            "-device".into(),
+            "nvme,serial=mpos-pci-ext,drive=nvme0".into(),
+        ]);
     }
 
     // The display and the wire, from the one decision both machines share
@@ -767,9 +807,10 @@ pub fn virt_machine_args(
         // the one an embedded machine has, and the second is named as a gap
         // rather than half-read.
         "-machine".into(),
-        "virt,gic-version=2,acpi=off".into(),
-        // A named CPU rather than `max`, because the kernel's interrupt
-        // controller is a GICv2 and its clock is the EL1 physical timer: both
+        "virt,gic-version=3,acpi=off".into(),
+        // A named CPU rather than `max`, because the kernel's clock is the EL1
+        // physical timer and `max` has been seen to bring a GTIMER the port
+        // does not drive: both
         // are things a `max` CPU is free to configure differently, and a
         // difference there reads as a broken driver.
         "-cpu".into(),
@@ -779,6 +820,11 @@ pub fn virt_machine_args(
         "tcg".into(),
         "-m".into(),
         config.memory.clone(),
+        // The same answer the first machine's arm gives: a second processor is
+        // said only when the configuration has one (`-smp 1` is QEMU's default
+        // and what this port's bring-up reads as "nothing to start"). The
+        // device tree carries one `cpu@` node per processor, which is what
+        // `arch::aarch64::smp` enumerates.
         "-monitor".into(),
         "none".into(),
         // The control channel the first machine's arm carries too, at this
@@ -917,6 +963,17 @@ pub fn virt_machine_args(
         AARCH64_CARD.into(),
     ];
 
+    // The same answer the first machine's arm gives: a second processor is
+    // said only when the configuration has one (`-smp 1` is QEMU's default and
+    // what this port's bring-up reads as "nothing to start"). The device tree
+    // carries one `cpu@` node per processor, which is what
+    // `arch::aarch64::smp` enumerates, so a machine asked for four boots with
+    // four in the tree and one of them running this kernel.
+    if config.cpus > 1 {
+        args.push("-smp".into());
+        args.push(config.cpus.to_string());
+    }
+
     // The second disk, on a *PCI* controller - the one device on this machine
     // that is not on an MMIO transport, and deliberately so: it is the second
     // machine's answer to the first's `ich9-ahci`, and the reason it can be is
@@ -956,7 +1013,45 @@ pub fn virt_machine_args(
     // and no driver here claims it. Added after the SATA devices so the
     // addresses the notes and probes above expect stay where they are.
     if test_machine {
-        args.extend(["-device".into(), "nvme,serial=mpos-pci-ext".into()]);
+        // A namespace for `t-nvme`, the same 16 MiB one the first machine's
+        // arm lays beside its ESP (`disk::reset_nvme_image`). This machine's
+        // PCIe function still carries the extended space `t-pci` asks about;
+        // it now also has media, so the same controller answers both pins
+        // (`src/drivers/nvme.rs`, `docs/notes/` §15.40).
+        let namespace = crate::disk::nvme_image(images_dir);
+        args.extend([
+            "-drive".into(),
+            format!(
+                "file={},format=raw,if=none,id=nvme0,file.locking=off",
+                namespace.display()
+            ),
+            "-device".into(),
+            "nvme,serial=mpos-pci-ext,drive=nvme0".into(),
+        ]);
+        // The eMMC card and its host controller, on the sd-bus `sdhci-pci`
+        // publishes - the fourth disk class, measured here as on the first
+        // machine (`docs/notes/` §15.48).
+        let card = crate::disk::sd_image(images_dir);
+        args.extend([
+            "-drive".into(),
+            format!(
+                "file={},format=raw,if=none,id=sdmmc0,file.locking=off",
+                card.display()
+            ),
+            "-device".into(),
+            "sdhci-pci".into(),
+            "-device".into(),
+            "emmc,drive=sdmmc0".into(),
+        ]);
+        // A USB host controller with a boot keyboard: the one input wire a
+        // board without an i8042 offers, and the driver's second machine
+        // (`docs/notes/` §15.51).
+        args.extend([
+            "-device".into(),
+            "qemu-xhci".into(),
+            "-device".into(),
+            "usb-kbd".into(),
+        ]);
     }
 
     // The display and the wire, from the one decision both machines share
@@ -1622,7 +1717,7 @@ mod tests {
 
         assert_eq!(
             after(&args, "-machine").as_deref(),
-            Some("virt,gic-version=2,acpi=off"),
+            Some("virt,gic-version=3,acpi=off"),
             "ACPI off is what makes AAVMF publish a device tree at all"
         );
         assert_eq!(after(&args, "-cpu").as_deref(), Some("cortex-a57"));
@@ -1733,6 +1828,21 @@ mod tests {
         assert_eq!(after(&terminal, "-display").as_deref(), Some("none"));
     }
 
+    /// The same `qemu.cpus` promise the first machine keeps: a second
+    /// processor is said only when the configuration asks for one, and then the
+    /// device tree carries one `cpu@` per processor for `arch::aarch64::smp` to
+    /// enumerate (§15.52).
+    #[test]
+    fn a_second_processor_reaches_the_second_machine_too() {
+        let one = config("256", 1, &[]);
+        assert!(
+            !aarch64_args(&one).iter().any(|arg| arg == "-smp"),
+            "one processor is QEMU's default and the sweep reads -smp 1 as a request"
+        );
+        let four = config("256", 4, &[]);
+        assert_eq!(after(&aarch64_args(&four), "-smp").as_deref(), Some("4"));
+    }
+
     /// The test machine carries one PCIe function whose extended configuration
     /// space `t-pci` asks about, and a session's machine does not - the same
     /// rule as the first machine's `Boot::Esp` arm. A bare controller with no
@@ -1749,14 +1859,21 @@ mod tests {
         );
         let test = aarch64_args_for(&config, true);
         assert!(
-            test.iter().any(|arg| arg == "nvme,serial=mpos-pci-ext"),
+            test.iter()
+                .any(|arg| arg == "nvme,serial=mpos-pci-ext,drive=nvme0"),
             "the sweep has no PCIe function to pin the extended space with: {test:?}"
         );
+        // The namespace rides the same controller: `t-nvme` asks for a block
+        // device here too (`docs/notes/` §15.40), and an *installed* disk does
+        // not get this bus (`§15.16`'s rule for the first machine).
         assert!(
-            !test
-                .iter()
-                .any(|arg| arg.starts_with("nvme") && arg.contains("drive=")),
-            "an NVMe with a drive would become a block device nobody asked for: {test:?}"
+            test.iter().any(|arg| arg == "sdhci-pci")
+                && test.iter().any(|arg| arg == "emmc,drive=sdmmc0"),
+            "the sweep has no eMMC card for `t-sd`: {test:?}"
+        );
+        assert!(
+            test.iter().any(|arg| arg == "qemu-xhci") && test.iter().any(|arg| arg == "usb-kbd"),
+            "the sweep has no USB keyboard for `t-usb`: {test:?}"
         );
     }
 

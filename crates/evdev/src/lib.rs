@@ -36,6 +36,8 @@
 
 extern crate alloc;
 
+pub mod scan1;
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 

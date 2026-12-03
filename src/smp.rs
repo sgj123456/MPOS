@@ -1,0 +1,265 @@
+//! The processors this machine reports, and how many are running this kernel.
+//!
+//! This kernel is uniprocessor, and that is a design with its own proof
+//! (`docs/notes/17-smp-deferral.md`). What it must not be is *silent*: a board
+//! whose firmware says it has four cores booted as if it had one, because
+//! nothing ever read the count. This module is the first tier-1 step - the
+//! registry the boot fills from the firmware's own description (ACPI's MADT on
+//! x86_64, the device tree's `cpu@` nodes on aarch64), so the wire says how
+//! many cores the machine has and how many of them are online, which is
+//! exactly one until application processors are started.
+//!
+//! Nothing here starts a processor, and no shared ledger moves onto a
+//! [`crate::sync::spin::SpinLock`] because of it. The registry itself is a
+//! fixed array of atomics - written once during the boot, read afterwards -
+//! so it is correct on one core and ready for the day a second one reads it.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// The most processors this registry carries. A machine with more boots; it
+/// just reports the first eight and says so.
+pub const MAX_CPUS: usize = 8;
+
+/// A slot's `id` before a processor is registered in it.
+const EMPTY: u32 = u32::MAX;
+
+struct Slot {
+    id: AtomicU32,
+    online: AtomicBool,
+}
+
+// The array is a constant because a `static` cannot be an array of statics;
+// each slot is one atomic cell and the array is only ever *borrowed*, never
+// copied, so the interior cells are the state, not a temporary.
+#[allow(
+    clippy::declare_interior_mutable_const,
+    reason = "an array of atomic cells is the registry; the const is its shape"
+)]
+const EMPTY_SLOT: Slot = Slot {
+    id: AtomicU32::new(EMPTY),
+    online: AtomicBool::new(false),
+};
+
+static SLOTS: [Slot; MAX_CPUS] = [EMPTY_SLOT; MAX_CPUS];
+static REGISTERED: AtomicU32 = AtomicU32::new(0);
+static BOOT_ID: AtomicU32 = AtomicU32::new(0);
+static ONLINE: AtomicU32 = AtomicU32::new(0);
+
+/// Register the processor whose firmware id is `id`, deduplicating. Returns
+/// its slot index, or `None` when the registry is full.
+pub fn register(id: u32) -> Option<usize> {
+    for (index, slot) in SLOTS.iter().enumerate() {
+        if slot.id.load(Ordering::Acquire) == id {
+            return Some(index);
+        }
+        if slot
+            .id
+            .compare_exchange(EMPTY, id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            REGISTERED.fetch_add(1, Ordering::AcqRel);
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The slot of the processor whose id is `id`, if it was registered.
+pub fn index_of(id: u32) -> Option<usize> {
+    SLOTS
+        .iter()
+        .position(|slot| slot.id.load(Ordering::Acquire) == id)
+}
+
+/// Mark the processor in `index` as running this kernel. Idempotent; returns
+/// whether this call is what brought it online.
+pub fn mark_online(index: usize) -> bool {
+    let Some(slot) = SLOTS.get(index) else {
+        return false;
+    };
+    if slot
+        .online
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        ONLINE.fetch_add(1, Ordering::AcqRel);
+        true
+    } else {
+        false
+    }
+}
+
+/// How many processors the firmware's description named.
+pub fn count() -> usize {
+    REGISTERED.load(Ordering::Acquire) as usize
+}
+
+/// How many processors are running this kernel - one, until an application
+/// processor is started.
+pub fn online_count() -> usize {
+    ONLINE.load(Ordering::Acquire) as usize
+}
+
+/// The registered ids, into `out`; returns how many were written.
+pub fn ids(out: &mut [u32]) -> usize {
+    let mut written = 0;
+    for slot in SLOTS.iter() {
+        let id = slot.id.load(Ordering::Acquire);
+        if id == EMPTY {
+            continue;
+        }
+        if let Some(cell) = out.get_mut(written) {
+            *cell = id;
+            written += 1;
+        }
+    }
+    written
+}
+
+/// Clear the registry. Host tests only: the bare-metal build calls
+/// [`install`] once, from the boot.
+#[cfg(test)]
+pub fn reset() {
+    for slot in SLOTS.iter() {
+        slot.online.store(false, Ordering::Release);
+        slot.id.store(EMPTY, Ordering::Release);
+    }
+    REGISTERED.store(0, Ordering::Release);
+    ONLINE.store(0, Ordering::Release);
+}
+
+/// Fill the registry from the firmware's list. The processor that is running
+/// this call - always the first entry, on both machines - is marked online;
+/// every other one is listed and left alone.
+pub fn install(processors: &[u32], boot: u32) {
+    for id in processors {
+        register(*id);
+    }
+    // The one running is the one whose id the hardware just answered - not
+    // "the first the firmware listed". The two agree on every machine measured
+    // so far, and a machine where they did not would otherwise mark a parked
+    // processor as the boot processor and leave the real one unlisted.
+    if let Some(index) = index_of(boot) {
+        mark_online(index);
+    } else if let Some(first) = processors.first()
+        && let Some(index) = index_of(*first)
+    {
+        mark_online(index);
+    }
+    BOOT_ID.store(boot, Ordering::Release);
+}
+
+/// The hardware id of the processor that reached `_start`, as the firmware
+/// listed it. Read only for the boot's own report - no decision above this
+/// crate is keyed on it yet.
+pub fn boot_id() -> u32 {
+    BOOT_ID.load(Ordering::Acquire)
+}
+
+/// Say what the firmware reported, what is running, and - when a port could
+/// wake the rest - how many of those answered.
+#[cfg(target_os = "none")]
+pub fn report(started: usize) {
+    let mut named = [0u32; MAX_CPUS];
+    let shown = ids(&mut named);
+    crate::println!(
+        "smp: {} processor(s) reported by the firmware (ids {:x?}); boot id {:x}; {} online",
+        count(),
+        &named[..shown],
+        boot_id(),
+        online_count()
+    );
+    if count() > online_count() {
+        if started > 0 {
+            crate::println!(
+                "smp: {started} application processor(s) started and parked in real mode (tier 1's next slice gives them long mode)"
+            );
+        } else {
+            crate::println!(
+                "smp: this kernel runs one of them; the others are not started (tier 1's remaining slice)"
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn report(_started: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_boot_processor_is_online_and_the_rest_are_only_listed() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        install(&[0, 1, 2, 3], 0);
+        assert_eq!(count(), 4);
+        assert_eq!(online_count(), 1);
+        assert!(SLOTS[0].online.load(Ordering::Acquire));
+        assert!(!SLOTS[1].online.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_processor_that_is_running_is_the_one_marked_online() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        // The firmware's order is not the hardware's answer: the boot processor
+        // can be listed second, and the registry must mark *it*, not the first.
+        install(&[3, 1, 2], 1);
+        assert_eq!(boot_id(), 1);
+        assert_eq!(online_count(), 1);
+        assert!(!SLOTS[0].online.load(Ordering::Acquire));
+        assert!(SLOTS[1].online.load(Ordering::Acquire));
+        // The boot id the firmware never listed still parks: it falls back to
+        // the first entry rather than marking nothing online.
+        reset();
+        install(&[5, 6], 9);
+        assert_eq!(boot_id(), 9);
+        assert!(SLOTS[0].online.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_repeated_id_is_one_slot() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        register(7);
+        register(7);
+        assert_eq!(count(), 1);
+        assert_eq!(index_of(7), Some(0));
+    }
+
+    #[test]
+    fn the_registry_is_finite_and_says_so() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        for id in 0..MAX_CPUS as u32 {
+            assert!(register(id).is_some());
+        }
+        assert_eq!(count(), MAX_CPUS);
+        assert_eq!(register(99), None);
+        assert_eq!(count(), MAX_CPUS);
+    }
+
+    #[test]
+    fn marking_online_twice_counts_once() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        let index = register(3).expect("registered");
+        assert!(mark_online(index));
+        assert!(!mark_online(index));
+        assert_eq!(online_count(), 1);
+    }
+
+    #[test]
+    fn the_ids_come_out_in_registration_order() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        register(9);
+        register(4);
+        register(11);
+        let mut out = [0u32; MAX_CPUS];
+        assert_eq!(ids(&mut out), 3);
+        assert_eq!(&out[..3], &[9, 4, 11]);
+    }
+}

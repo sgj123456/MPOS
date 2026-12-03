@@ -146,6 +146,13 @@ diagnostic = ["t-sh", "t-aa-ptyprobe", "t-ptrace-stops"]
 # a reader would look for it.
 [x86_64]
 
+# A program that only says something on a board whose only display is the
+# firmware's own linear framebuffer. The gate's x86 machine has a virtio-gpu
+# card instead, so `t-fbcon` is in this group and runs on a boot driven with
+# `-device VGA` (`docs/notes/` §15.49); on the card's machine it names the
+# scanout it found and checks nothing.
+firmware-fb = ["t-fbcon"]
+
 # The second machine's own half, and the only group in it is `gaps` - what
 # aarch64 cannot serve yet.
 #
@@ -224,6 +231,13 @@ diagnostic = ["t-sh", "t-aa-ptyprobe", "t-ptrace-stops"]
 #                 no `ESR`→signal map, so there is no counterpart to claim. It
 #                 builds on both machines and says "skipped" on the second.
 #
+
+#   three families left it on 2026-12-03 by making the call work: the NVMe
+#   namespace, the eMMC card and the USB keyboard ride this machine's PCIe bus
+#   too (`xtask/src/qemu.rs::virt_machine_args`'s test arm; the media are laid
+#   by `disk::reset_nvme_image`/`reset_sd_image`), so `t-nvme`, `t-sd` and
+#   `t-usb` run here as they do on the first machine
+#   (`docs/notes/` §15.40/§15.48/§15.51).
 
 [aarch64]
 gaps = ["t-arch-prctl", "t-exec-rdx"]

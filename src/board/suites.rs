@@ -203,16 +203,28 @@ fn host_share(_info: &BootInfo) -> Result<(), String> {
 
 /// The display the probe opened is driven by the task that owns it.
 fn display(_info: &BootInfo) -> Result<(), String> {
-    let view = mpos::drivers::virtio::gpu::global()
-        .ok_or("the probe registered no display on a machine that attached one")?;
-    let (width, height) = view.dims();
+    // Two kinds of machine reach this step with a screen: the card, which the
+    // render task owns, and a board whose only display is the one its firmware
+    // set up. Both have a `/dev/fb0`; only the card has a task behind it, so
+    // the claims are per-kind rather than one kind's claim for both.
+    if let Some(view) = mpos::drivers::virtio::gpu::global() {
+        let (width, height) = view.dims();
+        case_check!(
+            width > 0 && height > 0,
+            "the display reports {width}x{height}"
+        );
+        case_check!(
+            mpos::drivers::video::render::running(),
+            "no render task is running for the registered display"
+        );
+        return Ok(());
+    }
+    let screen = mpos::drivers::fb::global()
+        .ok_or("no display was registered on a machine that attached one")?;
+    let (width, height) = screen.dims();
     case_check!(
         width > 0 && height > 0,
-        "the display reports {width}x{height}"
-    );
-    case_check!(
-        mpos::drivers::video::render::running(),
-        "no render task is running for the registered display"
+        "the firmware's framebuffer reports {width}x{height}"
     );
     Ok(())
 }

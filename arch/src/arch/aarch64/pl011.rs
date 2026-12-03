@@ -37,7 +37,15 @@ pub const PHYS: usize = 0x0900_0000;
 /// physically are. Spelled as the window's base plus the offset rather than as a
 /// second literal, so that a window that moves takes this with it rather than
 /// leaving a driver reading unmapped memory.
-pub const BASE: usize = paging::DEVICE_VIRT + (PHYS - paging::DEVICE_PHYS);
+pub fn base() -> usize {
+    paging::DEVICE_VIRT + (phys() - paging::DEVICE_PHYS)
+}
+
+/// The address this boot uses: the device tree's, when the record carried one
+/// (`discovery`), and [`PHYS`] otherwise.
+pub fn phys() -> usize {
+    super::discovery::uart().unwrap_or(PHYS)
+}
 
 /// Data register: what is written goes out, what is read comes in.
 const DR: usize = 0x00;
@@ -91,11 +99,11 @@ const IMSC_RXIM: u32 = 1 << 4;
 const IMSC_TXIM: u32 = 1 << 5;
 
 fn reg(offset: usize) -> *mut u32 {
-    (BASE + offset) as *mut u32
+    (base() + offset) as *mut u32
 }
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: every offset above is a register of the PL011 at `BASE`, and the
+    // SAFETY: every offset above is a register of the PL011 at `base()`, and the
     // whole 4 KiB page is device memory that is mapped as soon as the machine
     // starts - the kernel does not need to map it before the first use.
     unsafe { core::ptr::read_volatile(reg(offset)) }

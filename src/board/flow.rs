@@ -106,6 +106,23 @@ pub fn enumerate_bus(info: &BootInfo) -> usize {
     count
 }
 
+/// Say what the firmware reports about this machine's processors.
+///
+/// The list is the machine's own answer - ACPI's MADT on x86_64, the device
+/// tree's `cpu@` nodes on aarch64 - and the kernel runs one of them until
+/// tier 1 starts the rest. Reporting the two counts is the point: a four-core
+/// board must not boot looking like a one-core board in the wire.
+///
+/// Silence from the firmware is not an error: a machine with neither a MADT
+/// nor a device tree boots on one processor, which is what it already does.
+fn report_processors(info: &BootInfo) {
+    let ids = mpos::arch::processors(info);
+    let boot = mpos::arch::processor_id();
+    mpos::smp::install(&ids, boot);
+    let started = mpos::arch::start_application_processors(&ids, boot);
+    mpos::smp::report(started);
+}
+
 /// Find and register this machine's devices.
 ///
 /// Three steps and no mounting. The bus is enumerated because a PCI device is the
@@ -115,9 +132,82 @@ pub fn enumerate_bus(info: &BootInfo) -> usize {
 /// bus is brought up the same way - all of it the machine's *devices*, none of it a
 /// tree the kernel assembles.
 pub fn devices(info: &BootInfo) {
+    report_processors(info);
     enumerate_bus(info);
     mpos::drivers::virtio::probe::all(info);
     attach_sata();
+    attach_nvme();
+    attach_sdhci();
+    attach_e1000();
+    attach_xhci();
+    // The machine's own input wire, on the machine whose board has one: the
+    // i8042 probes and publishes beside the bus's own devices, and a machine
+    // without the controller pair boots without it - a logged absence, not
+    // a failed boot. Numbered after the bus's devices, so `/dev/input`'s
+    // `event0` stays whichever keyboard the bus answered with.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    mpos::drivers::ps2::register();
+}
+
+/// The USB host controller's keyboard, when the machine has one.
+///
+/// The probe and its enumeration run here - the controller answers on memory,
+/// and addressing a device needs no task. Its *poll* task needs one, so it is
+/// started from [`init`] once the scheduler exists (`crate::drivers::xhci`).
+fn attach_xhci() {
+    mpos::drivers::xhci::init();
+}
+
+/// The network adapter, if the machine's bus carried Intel's part and the
+/// probe above did not already find a virtio one.
+///
+/// One slot for the machine's adapter, and virtio wins when both are present:
+/// the probe runs first, and a machine that offers both is one where the
+/// virtio device is the faster path. A card found here is installed where the
+/// stack reads it, so every socket call from this point uses this wire.
+/// The eMMC card, if the machine's bus carried an SD host controller.
+///
+/// A third disk under the name the MMC tree gives it (`mmcblk0`), beside
+/// `sda` and `nvme0n1`: the same shape as the two before it, and the same
+/// promise - a machine without the controller boots without the device.
+fn attach_sdhci() {
+    let Some(dev) = mpos::drivers::sdhci::init() else {
+        return;
+    };
+    let sectors = mpos::blk::BlockDev::capacity_sectors(dev.as_ref());
+    mpos::println!(
+        "sdhci: mmcblk0, {} sectors ({} MiB)",
+        sectors,
+        sectors * 512 / (1024 * 1024)
+    );
+    mpos::blk::add_disk(
+        "mmcblk0",
+        mpos::uevent::MMC_BLOCK_MAJOR,
+        "/devices/sdhci/block",
+        dev,
+        mpos::drivers::now_ms,
+    );
+}
+
+fn attach_e1000() {
+    if mpos::drivers::net::device().is_some() {
+        return;
+    }
+    let Some(dev) = mpos::drivers::e1000::init() else {
+        return;
+    };
+    let mac = dev.mac();
+    mpos::println!(
+        "e1000: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {} receive buffers",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        dev.rx_frames()
+    );
+    mpos::drivers::net::install(dev);
 }
 
 /// The SATA disk, if the machine's bus carried a controller.
@@ -142,6 +232,35 @@ fn attach_sata() {
         "sda",
         mpos::uevent::SCSI_DISK_MAJOR,
         "/devices/ahci/block",
+        dev,
+        mpos::drivers::now_ms,
+    );
+}
+
+/// The NVMe namespace, if the machine's bus carried a controller with media
+/// behind it.
+///
+/// The third disk: `vda` is the virtio one the boot itself rides, `sda` the
+/// SATA one, and this the machine's own NVM - what a modern board has. The
+/// gate's x86 test machine attaches a small drive to its controller so the
+/// `t-nvme` pin has a namespace to measure; a machine whose controller
+/// carries no media boots without the disk, which is the absence path (the
+/// boot prints it and goes on). The name and the major are the device
+/// tree's facts, as Linux spells them: `nvme0n1`, block major 259.
+fn attach_nvme() {
+    let Some(dev) = mpos::drivers::nvme::init() else {
+        return;
+    };
+    let sectors = dev.capacity_sectors();
+    mpos::println!(
+        "nvme: nvme0n1, {} sectors ({} MiB)",
+        sectors,
+        sectors * 512 / (1024 * 1024)
+    );
+    mpos::blk::add_disk(
+        "nvme0n1",
+        mpos::uevent::NVME_BLOCK_MAJOR,
+        "/devices/nvme0/block",
         dev,
         mpos::drivers::now_ms,
     );
@@ -231,6 +350,21 @@ pub fn init(info: &BootInfo) -> ! {
             view.fb_len() / 1024
         );
         mpos::drivers::video::render::spawn(device, view);
+    } else if let Some(fb) = info.framebuffer {
+        // No card, but the firmware left a screen: the same node, a different
+        // backing. A board whose only display is the one the firmware set up
+        // gets a `/dev/fb0` exactly as the card's machine does.
+        if let Some(view) = mpos::drivers::fb::LinearFb::install(&fb) {
+            let (width, height) = view.dims();
+            mpos::println!(
+                "efi-fb: {width}x{height}, {} KiB at /dev/fb0",
+                view.fb_len() / 1024
+            );
+            // The firmware's screen as a text console: a machine whose only
+            // display is the one the firmware set up gets the same console the
+            // card's machine has, painted into the block instead of a scanout.
+            mpos::drivers::fb::spawn_console(view);
+        }
     }
     // Fired whether or not a card was found: a machine with no display reaches
     // the same step, and its suite is the one that says so.
@@ -257,6 +391,10 @@ pub fn init(info: &BootInfo) -> ! {
         None => mpos::println!("net: no adapter; sockets answer ENETDOWN"),
     }
     mpos::drivers::virtio::spawn_service();
+    // The USB keyboard's endpoint is polled, not interrupt-driven, so its task
+    // starts here - after the scheduler, like the display's.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    mpos::drivers::xhci::spawn_poll();
 
     // What a dying process's descriptors own, before anything can die.
     steps::register_exit_hooks();

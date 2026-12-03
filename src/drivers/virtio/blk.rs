@@ -51,6 +51,19 @@ enum Xfer<'a> {
 /// Whether a completion interrupt was armed at bring-up.
 static IRQ_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Whether a transfer to this driver will **park** rather than spin to its
+/// completion.
+///
+/// Both halves are needed: a transport with no armed line has nothing to wake
+/// a parked task, and the boot context (the self-test's `Arch` phase) has no
+/// task to park at all. Where either is missing the driver takes the
+/// synchronous call on purpose, so a mask measured there is the shape of the
+/// call and not a defect — a case that measures the mask has to ask this
+/// before it judges one (`src/drivers/kunit.rs`'s clock case does).
+pub fn parks() -> bool {
+    IRQ_ARMED.load(core::sync::atomic::Ordering::Acquire) && crate::sched::started()
+}
+
 /// How long a parked transfer waits for the wire before polling the ring
 /// once: four milliseconds, one tick — a lost line, not a slow device. Named
 /// against the clock the park answers (§6.24's rule), the same figure and
@@ -144,9 +157,7 @@ impl VirtioBlk {
     /// to park, and a transport without a line has nothing to wait for: both
     /// keep the synchronous call.
     fn transfer(&self, block: usize, mut xfer: Xfer<'_>) {
-        let parked =
-            IRQ_ARMED.load(core::sync::atomic::Ordering::Acquire) && crate::sched::started();
-        if !parked {
+        if !parks() {
             self.transfer_sync(block, xfer);
             return;
         }
@@ -328,6 +339,10 @@ impl BlockDev for VirtioBlk {
     /// bounce would have copied every read of the busiest disk for nothing.
     fn max_transfer(&self) -> usize {
         super::BLK_MAX_TRANSFER
+    }
+
+    fn waits_unmasked(&self) -> bool {
+        true
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) {

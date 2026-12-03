@@ -448,6 +448,13 @@ impl Kernel for Services {
         drivers::virtio::mmio::complete_irq();
     }
 
+    fn service_ps2(&self) {
+        // The i8042's keyboard line, on the machine whose board has the
+        // controller pair; the module is compiled out where there is none.
+        #[cfg(target_arch = "x86_64")]
+        drivers::ps2::service_irq();
+    }
+
     fn set_cmdline(&self, cmdline: &'static str) {
         boot::set_cmdline(cmdline)
     }

@@ -3508,7 +3508,9 @@ where Linux hands it the leader's status. (Item 67 below closes it.)
     (none carries capability id 0x10), and a bare `pcie-root-port` aliases its 0x100
     in QEMU — so the test machine now carries one `nvme,serial=...` controller (no
     `drive=`, so no namespace), whose AER capability at 0x100 is a real extended
-    answer. It is added last, and an installed disk does not get it.
+    answer. It is added last, and an installed disk does not get it. (Since
+    2026-12-02 that controller carries a 16 MiB drive in the x86 gate, so
+    `t-nvme` has a namespace to measure; notes §15.40.)
 
     Pin: **`t-pci`**, seven claims on the gate's machine — the aggregate length rule,
     a conventional file's EOF at 0x100, a PCIe function's 4096, the extended space

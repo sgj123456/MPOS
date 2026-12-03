@@ -78,6 +78,12 @@ rustflags = [
     # both machines.
     "--cfg", "mpos_pci_config",
     "--cfg", "mpos_input_registry",
+    # ACPI's S5: this machine's firmware describes a way off the machine (the
+    # FADT's PM1a control, and the DSDT's `_S5` package naming the sleep
+    # type), so `poweroff` can end a real machine the way the firmware ends
+    # it - where a machine with neither table, nor one that exits its
+    # emulator through the debug-exit port above, keeps the paths it had.
+    "--cfg", "mpos_acpi_s5",
 ]
 
 # The aarch64 kernel, built the way the x86_64 one is and for the same reason:

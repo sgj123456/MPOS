@@ -178,6 +178,27 @@ impl<'a> Fdt<'a> {
         self.find(|node| node.is_compatible(compatible))
     }
 
+    /// The `nth` register window of the first node that `compatible` drives.
+    ///
+    /// This is the one question a machine asks of its tree about a device it
+    /// cannot find any other way: where it is and how much of it there is. The
+    /// answer is `None` in every case where there is no address to give - the
+    /// node is absent, it has fewer windows than `nth`, or its `reg` runs short
+    /// mid-entry. A caller that needs to tell those apart asks
+    /// [`find_compatible`](Fdt::find_compatible) itself; one that wants an
+    /// address treats "no address" as one answer.
+    ///
+    /// Kept here rather than in the machine layer because it is arithmetic on
+    /// the caller's bytes - the part of discovery a host test can pin. *Which*
+    /// `compatible` string means the serial port is the machine's business and
+    /// stays above this crate.
+    pub fn reg_of(&self, compatible: &str, nth: usize) -> Result<Option<(u64, u64)>, Error> {
+        let Some(node) = self.find_compatible(compatible)? else {
+            return Ok(None);
+        };
+        Ok(node.reg().nth(nth))
+    }
+
     /// Call `f` on every node `matches` accepts, depth-first. Stops as soon as
     /// `f` answers `false`.
     ///
@@ -734,6 +755,56 @@ mod tests {
         assert_eq!(v2m.reg().collect::<Vec<_>>(), vec![(0x0802_0000, 0x1000)]);
 
         assert!(fdt.find_compatible("arm,pl022").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_device_is_found_by_its_compatible_string_and_answered_its_window() {
+        // What a machine asks of its own description: where is the serial port,
+        // where are the interrupt controller's two frames, where is the clock.
+        // The answers are the tree's, not a constant's - which is the stage
+        // this accessor exists for.
+        let blob = virt().blob();
+        let fdt = Fdt::new(&blob).unwrap();
+
+        assert_eq!(
+            fdt.reg_of("arm,pl011", 0).unwrap(),
+            Some((0x0900_0000, 0x1000)),
+            "the serial port's one window"
+        );
+        assert_eq!(
+            fdt.reg_of("arm,cortex-a15-gic", 0).unwrap(),
+            Some((0x0800_0000, 0x1_0000)),
+            "the distributor"
+        );
+        assert_eq!(
+            fdt.reg_of("arm,cortex-a15-gic", 1).unwrap(),
+            Some((0x0801_0000, 0x1_0000)),
+            "the CPU interface is the *second* window of one reg property"
+        );
+
+        // Three ways there is no address, each answered `None` rather than an
+        // error or a zero: no such node, no such window, and a node whose reg
+        // is shorter than the window asked for.
+        assert_eq!(fdt.reg_of("arm,pl031", 0).unwrap(), None, "no clock node");
+        assert_eq!(fdt.reg_of("arm,pl011", 1).unwrap(), None, "one window only");
+
+        let short = Tree::new()
+            .begin("")
+            .words("#address-cells", &[2])
+            .words("#size-cells", &[2])
+            .begin("pl011@9000000")
+            .words("reg", &[0, 0x0900_0000])
+            .list("compatible", &["arm,pl011"])
+            .end()
+            .end()
+            .finish();
+        let blob = short.blob();
+        let fdt = Fdt::new(&blob).unwrap();
+        assert_eq!(
+            fdt.reg_of("arm,pl011", 0).unwrap(),
+            None,
+            "a reg that ends mid-window has no window to answer"
+        );
     }
 
     #[test]

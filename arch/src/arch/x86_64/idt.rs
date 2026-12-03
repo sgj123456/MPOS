@@ -47,6 +47,12 @@ pub const NET_IRQ_VECTOR: u8 = 0x41;
 /// one: a completion on the transfer ring lands here instead of in a masked
 /// spin inside the transfer (§10.5's structure change).
 pub const BLK_IRQ_VECTOR: u8 = 0x42;
+/// The vector the i8042 keyboard's line is routed to - through the I/O APIC
+/// when the MADT named a controller, which is what writes this number into
+/// the redirection entry; on the 8259 fallback the PIC delivers IRQ1 onto
+/// `IRQ0_VECTOR + 1` instead and this vector stays silent, exactly like the
+/// MSI-X ones when their driver never arms. Clear of both worlds' numbers.
+pub const PS2_IRQ_VECTOR: u8 = 0x45;
 
 static BREAKPOINTS_CAUGHT: AtomicU64 = AtomicU64::new(0);
 
@@ -173,6 +179,16 @@ pub fn init() {
         // until the driver arms its entry, exactly like the network vector
         // beside it.
         table[BLK_IRQ_VECTOR].set_handler_fn(virtio_blk);
+
+        // The i8042 keyboard's line, when it was routed through the I/O APIC;
+        // on the 8259 fallback the PIC's own `IRQ0_VECTOR + 1` serves it and
+        // this entry is never raised. Registered once either way, silent
+        // until the driver unmasks the line.
+        table[PS2_IRQ_VECTOR].set_handler_fn(ps2);
+        // The same keyboard on the PIC fallback route: registered beside the
+        // serial line it sits after, silent unless the machine's route chose
+        // the 8259.
+        table[pic::IRQ0_VECTOR + 1].set_handler_fn(ps2_pic);
 
         // The local APIC timer's one-shot: the scheduler arms it at the
         // earliest wait that would otherwise round up to the next PIT tick
@@ -559,6 +575,34 @@ extern "x86-interrupt" fn virtio_net(_frame: InterruptStackFrame) {
     // scheduler's next turn picks the woken task on its own; in any task's
     // context it hands the core over immediately.
     crate::hal::kernel::preempt();
+}
+
+/// A keystroke is in the i8042's output buffer.
+///
+/// The drain is the work - decode the scan codes into key events and hand
+/// them to the evdev node - and the EOI lands on whichever controller the
+/// machine's route delivered through, which is why the route's own record is
+/// what answers the question rather than either controller being asked.
+/// Nothing here switches tasks: the node wakes its readers, and they run on
+/// the scheduler's next turn.
+extern "x86-interrupt" fn ps2(_frame: InterruptStackFrame) {
+    crate::hal::kernel::service_ps2();
+    if super::ioapic::keyboard_routed() {
+        super::lapic::eoi();
+    } else {
+        // Unreachable in a correct machine - this vector only fires through
+        // the I/O APIC route - but the acknowledgment is free and the honest
+        // reading of "this route delivered" is to end it here too.
+        super::pic::end_of_interrupt(1);
+    }
+}
+
+/// The same keystroke on the 8259 fallback route: the machine whose MADT
+/// named no controller delivers IRQ1 here, and the PIC's port is the only
+/// EOI that means anything to it.
+extern "x86-interrupt" fn ps2_pic(_frame: InterruptStackFrame) {
+    crate::hal::kernel::service_ps2();
+    super::pic::end_of_interrupt(1);
 }
 
 /// A CPU exception taken in **ring 3**, entering through one of the stubs above.

@@ -43,10 +43,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// `pl031@9010000` node, one 64 KiB region above the PL011.
 pub const PHYS: usize = 0x0901_0000;
 
+/// The address this boot uses: the tree's, when the record carried one, and
+/// [`PHYS`] otherwise.
+pub fn phys() -> usize {
+    super::discovery::rtc().unwrap_or(PHYS)
+}
+
 /// The clock as this kernel reaches it: the device window, at this device's offset
-/// into it - the same spelling [`super::pl011::BASE`] uses, so a window that moves
+/// into it - the same spelling [`super::pl011::base`] uses, so a window that moves
 /// takes this with it.
-pub const BASE: usize = paging::DEVICE_VIRT + (PHYS - paging::DEVICE_PHYS);
+pub fn base() -> usize {
+    paging::DEVICE_VIRT + (phys() - paging::DEVICE_PHYS)
+}
 
 /// Data register: the seconds the counter has run. Derived from the host clock plus
 /// the load offset, so reading it twice a second apart differs by one; it is the
@@ -59,16 +67,16 @@ const DR: usize = 0x00;
 const LR: usize = 0x08;
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: the offset is a register of the PL031 at `BASE`, and the device
+    // SAFETY: the offset is a register of the PL031 at `base()`, and the device
     // window is mapped as soon as the machine starts, so the page is reachable
     // without this module doing any mapping of its own.
-    unsafe { core::ptr::read_volatile((BASE + offset) as *const u32) }
+    unsafe { core::ptr::read_volatile((base() + offset) as *const u32) }
 }
 
 fn write(offset: usize, value: u32) {
     // SAFETY: as `read` - the same device, the same page, a register this module
     // owns the meaning of.
-    unsafe { core::ptr::write_volatile((BASE + offset) as *mut u32, value) }
+    unsafe { core::ptr::write_volatile((base() + offset) as *mut u32, value) }
 }
 
 /// The wall epoch this boot anchored wall time at, in seconds. `boot_epoch`'s answer

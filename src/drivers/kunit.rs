@@ -56,16 +56,23 @@ use crate::println;
 /// The suite this module contributes to the boot's self-tests.
 pub const SUITE: Suite = Suite {
     name: "block",
-    phase: Phase::Arch,
+    // `Scheduler`, not `Arch`: the claim below is about the *parked* wait, and
+    // the driver can only park once the scheduler has adopted the boot context
+    // (`virtio::blk::parks`). At `Arch` a 64 MiB read is the driver's
+    // synchronous call by construction - masked for the device's whole latency -
+    // so judging the mask there measures the host's disk speed, not the kernel
+    // (2026-12-03: the same build read it in 12 ms on a warm host and 53 ms on a
+    // cold one, and only the cold reading reddened the gate).
+    phase: Phase::Scheduler,
     cases: &[Case {
         name: "what_a_read_costs_the_clock",
         run: what_a_read_costs_the_clock,
     }],
 };
 
-/// The drain's suite, a phase later than [`SUITE`]: its case claims the block
-/// mailbox and parks, which needs the scheduler to have adopted the boot
-/// context, where [`SUITE`]'s clock case must not depend on one.
+/// The drain's suite, beside [`SUITE`] at the scheduler's phase: its cases claim
+/// the block mailbox and park, which needs the scheduler to have adopted the
+/// boot context.
 pub const DRAIN_SUITE: Suite = Suite {
     name: "blk-drain",
     phase: Phase::Scheduler,
@@ -231,26 +238,26 @@ impl Elapsed {
 
 /// Whether this machine's clock can see a masked window at all.
 ///
-/// The two machines differ, and it is their *timers* that differ:
-/// `arch/x86_64/timer.rs`'s `tick` is `TICKS.fetch_add(1)` - one count per
-/// delivered interrupt, so the periods a mask spans are lost from it - while
-/// `arch/aarch64/timer.rs`'s adds the periods its own counter says have passed,
-/// so it **catches up** and the same mask leaves no trace. Measured: `10/10`
-/// ticks across a 40 ms mask on the aarch64 arm.
-///
-/// The claim below is therefore one the first machine carries and the second
-/// reports: an assertion that can never fail on a machine is not a pin, and
-/// pretending the two are the same would hide which machine answered.
+/// Both machines say yes now, and for the same reason: their wall clocks read a
+/// free-running counter (aarch64's `CNTPCT_EL0`, x86_64's HPET main counter)
+/// rather than counting delivered interrupts. Before the x86 port had the HPET,
+/// `since_boot_nanos` interpolated the TSC *within* the current tick and clamped
+/// the fraction at a whole tick, so a masked window was invisible to the clock
+/// and this claim could not fire on the first machine - which is exactly what an
+/// honest time source changes. The per-disk filter below is the other half: a
+/// polled transport (AHCI, NVMe) holds its registers inside one critical section
+/// for the command's latency by design, so only a transport that says it waits
+/// unmasked is asked to prove it.
 #[cfg(target_arch = "x86_64")]
 fn clock_sees_the_mask() -> bool {
     true
 }
 
-/// See the x86_64 body: this machine's `tick` catches up, so a mask is invisible
-/// here and the case reports its figures instead of asserting on them.
+/// See the x86_64 body: the second machine reads `CNTPCT_EL0` directly (always),
+/// so its clock has always seen a mask.
 #[cfg(not(target_arch = "x86_64"))]
 fn clock_sees_the_mask() -> bool {
-    false
+    true
 }
 
 /// What a device read costs the machine that is waiting for it.
@@ -348,13 +355,19 @@ fn what_a_read_costs_the_clock(_info: &BootInfo) -> Result<(), String> {
         // device's own latency — the transfer submits non-blocking, waits
         // unmasked for the completion line, and retires — so the loss is at
         // most the submit/retire window's edge, the same bound the control
-        // above takes. The counterfactual is exact and lives one flag away:
+        // above takes. That bound is only the driver's to meet where it parks
+        // at all; [`crate::drivers::virtio::blk::parks`] is asked so a context
+        // without a task reports instead of judging. The counterfactual is exact and lives one flag away:
         // with the completion line unarmed, the transfer spins masked for the
         // whole device call and `lost` climbs to `predicted`, firing this
         // claim. The history this replaced — a case asserting the mask *costs*
         // what the device latency says — is §10.5's own table, and the
         // negative-loss guard's story is in the git log of this file.
-        if clock_sees_the_mask() && read.lost() > 1 {
+        if clock_sees_the_mask()
+            && disk.dev.waits_unmasked()
+            && crate::drivers::virtio::blk::parks()
+            && read.lost() > 1
+        {
             failures.push(format!(
                 "{name}: a {} ms device read ({} ms of it masked) held the machine \
                  for {} ticks - completions are interrupt-driven, and the mask \

@@ -298,15 +298,65 @@ pub fn reset_sata_image(build_dir: &Path) -> Result<()> {
     lay_zeros(&sata_image(build_dir))
 }
 
+/// The disk the machine's NVMe controller serves, and its size.
+///
+/// The third disk class the gate attaches: `test-sata.img` is the AHCI one and
+/// this is the namespace behind the NVMe controller that also answers the
+/// extended-config pin (`t-pci`). Its size is deliberately smaller than the
+/// SATA one: the NVMe pin writes a handful of sectors and nothing copies a
+/// filesystem onto it, so a 16 MiB sparse file is all the reach it needs.
+pub const NVME_TEST_IMAGE: &str = "test-nvme.img";
+/// The size the NVMe backing file is laid at, by whoever lays it first.
+pub const NVME_TEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The NVMe namespace's backing file, beside the ESP like the SATA one.
+pub fn nvme_image(build_dir: &Path) -> PathBuf {
+    build_dir.join(NVME_TEST_IMAGE)
+}
+
+/// Lay the NVMe disk a **sweep** boots, fresh - the SATA disk's rule and the
+/// same reason: `t-nvme` writes sectors and every claim it makes about the
+/// state around them is a claim about a disk this run laid.
+pub fn reset_nvme_image(build_dir: &Path) -> Result<()> {
+    fs::create_dir_all(build_dir)?;
+    lay_zeros_of(&nvme_image(build_dir), NVME_TEST_BYTES)
+}
+
+/// The card the machine's SDHCI controller serves, and its size.
+///
+/// The fourth disk class the gate attaches: an eMMC part behind `sdhci-pci`,
+/// sized in 512-byte sectors for `t-sd`.
+pub const SD_TEST_IMAGE: &str = "test-sd.img";
+/// The size the SD backing file is laid at, by whoever lays it first.
+pub const SD_TEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The eMMC card's backing file, beside the ESP like the others.
+pub fn sd_image(build_dir: &Path) -> PathBuf {
+    build_dir.join(SD_TEST_IMAGE)
+}
+
+/// Lay the card a **sweep** boots, fresh - the same rule as the disks above:
+/// `t-sd` writes sectors and every claim about the state around them is a
+/// claim about a card this run laid.
+pub fn reset_sd_image(build_dir: &Path) -> Result<()> {
+    fs::create_dir_all(build_dir)?;
+    lay_zeros_of(&sd_image(build_dir), SD_TEST_BYTES)
+}
+
 /// Truncate a file to [`SATA_TEST_BYTES`] of zeros, creating it if needed.
 fn lay_zeros(path: &Path) -> Result<()> {
+    lay_zeros_of(path, SATA_TEST_BYTES)
+}
+
+/// Truncate a file to `bytes` of zeros, creating it if needed.
+fn lay_zeros_of(path: &Path, bytes: u64) -> Result<()> {
     let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(path)
         .with_context(|| format!("Failed to lay {}", path.display()))?;
-    file.set_len(SATA_TEST_BYTES)
+    file.set_len(bytes)
         .with_context(|| format!("Failed to size {}", path.display()))?;
     Ok(())
 }

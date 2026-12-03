@@ -56,13 +56,27 @@ const LSR_TX_READY: u8 = 1 << 5;
 /// hardware; it exists so the handler cannot spin forever if it does.
 const MAX_DRAIN: usize = 64;
 
-/// One UART: the base I/O port, 0x3f8 for COM1.
+/// One UART: the base I/O port.
 #[derive(Clone, Copy)]
 struct Uart {
     base: u16,
 }
 
-const COM1: Uart = Uart { base: 0x3f8 };
+/// The console port's base, COM1 until the firmware's SPCR says otherwise.
+///
+/// An atomic rather than a `const` because the firmware's answer arrives at
+/// boot - and a `const` here was exactly how a machine whose console is a
+/// second port got its kernel log silently lost: the wire was there, the
+/// bytes were written, and they went to a port nothing was listening on.
+static BASE: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0x3f8);
+
+/// The console UART as it stands. Rebuilt per call - the type is a thin
+/// wrapper over the port number, and the port is the real state.
+fn console() -> Uart {
+    Uart {
+        base: BASE.load(core::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 impl Uart {
     /// A freshly built wrapper, re-created per call. The type is a thin wrapper
@@ -172,28 +186,28 @@ impl Uart {
     }
 }
 
-/// COM1 as [`crate::hal::tx_ring`]'s transmitter: the three answers that
-/// ring asks of any UART, and nothing about who waits for it or why.
+/// The console UART as [`crate::hal::tx_ring`]'s transmitter: the three answers
+/// that ring asks of any UART, and nothing about who waits for it or why.
 ///
 /// Because `Uart` is a `Copy` wrapper over a port number rather than over the
-/// port's state, there is nothing for an instance to carry - [`COM1`] is a
-/// `const` and each op rebuilds the thin wrapper the crate needs, which is why
-/// the trait's methods take no `self`.
+/// port's state, there is nothing for an instance to carry - each op rebuilds
+/// the thin wrapper the crate needs, which is why the trait's methods take no
+/// `self`.
 impl crate::hal::tx_ring::Transmitter for Uart {
     fn tx_ready() -> bool {
-        // Deliberately not `Self::tx_ready(&COM1)`: the ring's trait is the
+        // Deliberately not `Self::tx_ready(&console())`: the ring's trait is the
         // answer for *the* console transmitter of whichever machine this is, and
         // on this one there is exactly one - the same reason [`write_bytes`] has
         // no port argument.
-        COM1.tx_ready()
+        console().tx_ready()
     }
 
     fn tx_put(byte: u8) {
-        COM1.tx_put(byte);
+        console().tx_put(byte);
     }
 
     fn tx_interrupt(on: bool) {
-        COM1.ier_set(IER_TX_READY, on);
+        console().ier_set(IER_TX_READY, on);
     }
 }
 
@@ -211,28 +225,81 @@ fn console_config() -> Config {
     }
 }
 
+/// Read the firmware's SPCR and take the console port it names.
+///
+/// Called once, at the very top of `boot` - before the console service
+/// exists, so even the earliest kernel line lands on the port the firmware
+/// was already talking to. The baud is *not* reprogrammed, and that is the
+/// point: the divisor stands at whatever the firmware configured the port
+/// for (its own console), and this driver's `init` touches only the line
+/// and FIFO settings - inheriting the rate keeps the machine's terminal,
+/// already set to match the firmware, talking to the kernel.
+///
+/// A port that is memory-mapped is named and declined: this machine's driver
+/// speaks port I/O, and a PL011 behind MMIO is the other machines' wire.
+/// An SPCR naming no I/O port leaves COM1 standing - the fallback a machine
+/// without the table (QEMU's `virt`, an aarch64 board) keeps.
+pub fn discover_console(info: &mpos_bootinfo::BootInfo) {
+    use mpos_acpi::SPCR_SIGNATURE;
+    let Some(table) = super::acpi::find_table(info, SPCR_SIGNATURE) else {
+        // The ordinary answer on x86: most firmware publishes no SPCR at all,
+        // and the console stays where the constant put it. Said once, so the
+        // log tells a reader the fallback was chosen rather than assumed.
+        crate::arch::x86_64::print_args(format_args!(
+            "serial: the SPCR is absent; the console stays COM1\n"
+        ));
+        return;
+    };
+    let Some(spcr) = mpos_acpi::parse_spcr(table) else {
+        crate::arch::x86_64::print_args(format_args!(
+            "serial: the SPCR did not validate; the console stays COM1\n"
+        ));
+        return;
+    };
+    if spcr.mmio() {
+        crate::arch::x86_64::print_args(format_args!(
+            "serial: the SPCR names an MMIO port ({:#x}); this driver is port-I/O only, staying on COM1\n",
+            spcr.base.address
+        ));
+        return;
+    }
+    let port = spcr.base.address as u16;
+    BASE.store(port, core::sync::atomic::Ordering::Relaxed);
+    // No `format!` here: this runs before the allocator exists, and an
+    // allocation at that point hands out memory nobody owns. `format_args!`
+    // borrows its pieces; the baud is a number or a borrowed word.
+    match spcr.baud() {
+        Some(rate) => crate::arch::x86_64::print_args(format_args!(
+            "serial: the SPCR names the console at port {port:#x}, {rate} baud\n"
+        )),
+        None => crate::arch::x86_64::print_args(format_args!(
+            "serial: the SPCR names the console at port {port:#x}, the firmware's own rate\n"
+        )),
+    }
+}
+
 /// Bring up COM1, the kernel console and `ttyS0`.
 pub fn init() {
     // The one place COM1's `init` is called. Re-running it to re-assert a
     // setting would also re-write the interrupt enable register from the config,
     // which knows nothing about the receive interrupt - so every console write
     // would silently turn the keyboard off again.
-    COM1.init();
+    console().init();
 }
 
 /// Write to the kernel console, COM1.
 pub fn write_bytes(bytes: &[u8]) {
-    COM1.write(bytes);
+    console().write(bytes);
 }
 
 /// Let COM1's receiver interrupt.
 pub fn enable_rx() {
-    COM1.enable_rx();
+    console().enable_rx();
 }
 
 /// COM1's bytes into the console input path.
 pub fn drain_into_tty() {
-    COM1.drain();
+    console().drain();
 }
 
 /// Whether the console may queue its output rather than wait for the wire.

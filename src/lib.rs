@@ -129,6 +129,9 @@ pub use mpos_binfmt as binfmt;
 /// downward-only rule (AGENTS.md §3 rule 5) a compile error for them rather than
 /// a convention.
 pub use mpos_blk as blk;
+pub use mpos_nvme as nvme;
+pub use mpos_sdhci as sdhci;
+pub use mpos_usb as usb;
 pub mod boot;
 /// The log ring, serial, framebuffer switch and the six virtual consoles.
 /// Now compiled for both machines (stage 4a): the sink is reached through
@@ -272,6 +275,7 @@ pub mod rand;
     target_arch = "aarch64"
 ))]
 pub mod sched;
+pub mod smp;
 /// `SECCOMP_MODE_FILTER`'s program: the classic-BPF interpreter, its validation
 /// and the action ordering. Its own leaf crate (nothing in it knows what a task
 /// is); the task table and the syscall gate decide who has one and when it runs.

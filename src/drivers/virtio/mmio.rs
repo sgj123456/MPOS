@@ -332,6 +332,10 @@ impl BlockDev for MmioBlk {
         super::BLK_MAX_TRANSFER
     }
 
+    fn waits_unmasked(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) {
         assert_reachable(buf);
         self.transfer((offset / SECTOR as u64) as usize, Xfer::Read(buf));

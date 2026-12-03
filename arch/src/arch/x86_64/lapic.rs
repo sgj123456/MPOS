@@ -74,6 +74,43 @@ const APIC_SPURIOUS: usize = 0x0f0;
 /// would silently drop our own vector.
 const APIC_TPR: usize = 0x080;
 
+/// The interrupt command register: two halves of one 64-bit write, the
+/// destination in the high half and everything else in the low.
+const APIC_ICR_LOW: usize = 0x300;
+const APIC_ICR_HIGH: usize = 0x310;
+/// Bit 12 of the low half: the previous delivery has not been taken yet.
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+
+/// An INIT request, asserted. Delivery mode 5, level-triggered assert.
+pub const IPI_INIT_ASSERT: u32 = 0x000C_4500;
+
+/// A startup request naming the page the processor begins executing at: the
+/// SIPI vector is a page number below 1 MiB, and the new core starts in real
+/// mode with `CS:IP = vector << 8 : 0`.
+pub fn startup_ipi(vector: u8) -> u32 {
+    // Delivery mode 6, level and trigger clear: a startup interrupt is an edge
+    // request, and the vector is the page the new core begins at.
+    0x0000_0600 | vector as u32
+}
+
+/// Send one inter-processor interrupt to `destination`, whose low half is
+/// `low`. Waits for any delivery already in flight to be taken first: the
+/// register holds one request at a time, and a second write over a pending
+/// one is dropped rather than queued.
+pub fn send_ipi(destination: u8, low: u32) {
+    init();
+    let mut waited = 0u32;
+    while read(APIC_ICR_LOW) & ICR_DELIVERY_PENDING != 0 {
+        waited += 1;
+        if waited > 1_000_000 {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    write(APIC_ICR_HIGH, (destination as u32) << 24);
+    write(APIC_ICR_LOW, low);
+}
+
 /// Timer counts per millisecond, once [`calibrate`] has measured it, and
 /// [`NOT_TICKING`] when three measurements say this LAPIC's timer does not count.
 ///
@@ -89,6 +126,20 @@ const NOT_TICKING: u64 = u64::MAX;
 /// timer is left alone rather than re-spinning every turn.
 static CALIBRATION_FAILURES: AtomicU64 = AtomicU64::new(0);
 
+/// The base the MADT named, when it named one.
+///
+/// The `IA32_APIC_BASE` MSR's base field is only a promise while the APIC's
+/// global enable is set; before anything enables it, the firmware's own word
+/// about the address - the MADT's header field, or its address-override
+/// entry - is the one statement that exists. `ioapic::discover` hands it here
+/// before the first arming, and [`init`] prefers it to the MSR's field.
+static MADT_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Remember the MADT's LAPIC base. Called once at boot, before any arming.
+pub fn note_base(phys: usize) {
+    MADT_BASE.store(phys, Ordering::Relaxed);
+}
+
 /// Map the local APIC's register page and remember where its registers landed.
 ///
 /// Idempotent: the first caller maps and the rest see the stored base. The
@@ -99,9 +150,15 @@ pub fn init() {
     if BASE.load(Ordering::Relaxed) != 0 {
         return;
     }
-    let phys = unsafe { x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE).read() }
-        as usize
-        & !0xfff;
+    step_down_from_x2apic();
+    let madt_base = MADT_BASE.load(Ordering::Relaxed);
+    let phys = if madt_base != 0 {
+        madt_base
+    } else {
+        ((unsafe { x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE).read() })
+            as usize)
+            & !0xfff
+    };
     let base = crate::hal::map_mmio_window(phys, 0x1000).expect("out of room for the local APIC");
     BASE.store(base, Ordering::Relaxed);
     EOI.store(base + APIC_EOI_OFFSET, Ordering::Relaxed);
@@ -117,6 +174,44 @@ pub fn init() {
     unsafe { msr.write(msr.read() | (1 << 11)) };
     write(APIC_TPR, 0);
     write(APIC_SPURIOUS, (1 << 8) | SPURIOUS_VECTOR as u32);
+}
+
+/// The `IA32_APIC_BASE` extend bit: the CPU boots in x2APIC mode, where the
+/// MMIO page this module drives is not the register file at all and every
+/// access through it lands on whatever the firmware left mapped there.
+const MSR_APIC_BASE_EXTD: u64 = 1 << 10;
+/// The x2APIC spelling of the spurious-vector register (`0x800 + 0x0f0`).
+const MSR_X2APIC_SPURIOUS: u32 = 0x80f;
+
+/// Step the APIC down from x2APIC mode, so the one register vocabulary below
+/// (MMIO at the base, the xAPIC offsets) is the only one this kernel speaks.
+///
+/// Firmware that enables x2APIC hands the kernel a machine whose MMIO page
+/// silently misbehaves - reads answer stale garbage and writes land nowhere -
+/// so a kernel that assumed xAPIC fails in ways that look like anything but
+/// mode confusion. The way down is the specification's: software-disable the
+/// APIC first (its x2APIC spurious register's enable bit), *then* clear the
+/// extend bit, and the xAPIC path re-enables delivery on its own. A CPU that
+/// cannot take the step down - the rare x2APIC-only silicon - is a machine
+/// this kernel does not drive; the clean failure is the mapping proving
+/// useless, not a silent one.
+fn step_down_from_x2apic() {
+    let mut msr = x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE);
+    let base = unsafe { msr.read() };
+    if base & MSR_APIC_BASE_EXTD == 0 {
+        return;
+    }
+    // Software-disable through the x2APIC MSR (the MMIO spelling is not
+    // live in this mode): vector only, enable bit clear.
+    unsafe {
+        x86_64::registers::model_specific::Msr::new(MSR_X2APIC_SPURIOUS)
+            .write(SPURIOUS_VECTOR as u64);
+    }
+    // Clear the extend bit, keeping the global enable for the xAPIC path.
+    unsafe { msr.write(base & !MSR_APIC_BASE_EXTD) };
+    crate::arch::x86_64::print_args(format_args!(
+        "lapic: stepped down from x2APIC mode; the registers are xAPIC MMIO again\n"
+    ));
 }
 
 /// Signal the end of the interrupt currently in service.
@@ -144,6 +239,17 @@ fn read(offset: usize) -> u32 {
     } else {
         unsafe { ((base + offset) as *const u32).read_volatile() }
     }
+}
+
+/// This core's APIC ID, as the local APIC itself reports it.
+///
+/// The I/O APIC's redirection entries carry their destination in the *physical*
+/// APIC ID space, and the ID a core answers with is not a number anything may
+/// assume - QEMU's is zero, real silicon has scattered them across the byte.
+/// The register's ID sits in bits 24-31.
+pub fn hardware_id() -> u8 {
+    init();
+    (read(0x020) >> 24) as u8
 }
 
 /// Measure this LAPIC timer against the clock the deadlines are written in.
