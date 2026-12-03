@@ -201,6 +201,28 @@ pub fn bring_up_interrupts_here() {
     }
 }
 
+/// Drop this processor's TLB entries for the address space it is running in.
+///
+/// The machine's whole-TLB invalidate: `CR3` reload on x86_64, `tlbi vmalle1`
+/// on aarch64. A cross-core shootdown runs this on every core and waits for
+/// the acks (`smp::tlb_shootdown_job`).
+pub fn flush_local_tlb() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            let root: u64;
+            core::arch::asm!("mov {}, cr3", out(reg) root, options(nostack, nomem));
+            core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, nomem));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            core::arch::asm!("tlbi vmalle1", "dsb ish", "isb", options(nostack, nomem));
+        }
+    }
+}
+
 /// Post the wake-up vector to every started processor.
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     #[cfg(target_arch = "x86_64")]
