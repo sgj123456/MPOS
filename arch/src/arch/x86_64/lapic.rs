@@ -87,6 +87,10 @@ const ICR_DELIVERY_PENDING: u32 = 1 << 12;
 /// An INIT request, asserted. Delivery mode 5, level-triggered assert.
 pub const IPI_INIT_ASSERT: u32 = 0x000C_4500;
 
+/// The deassert half of the broadcast INIT: delivery mode 5, trigger level,
+/// level clear, destination shorthand "all excluding self" (`bits 19:18 = 11`).
+pub const IPI_INIT_DEASSERT: u32 = 0x000C_8500;
+
 /// A startup request naming the page the processor begins executing at: the
 /// SIPI vector is a page number below 1 MiB, and the new core starts in real
 /// mode with `CS:IP = vector << 8 : 0`.
