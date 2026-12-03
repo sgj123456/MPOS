@@ -207,6 +207,44 @@ pub fn map_mmio(virt: usize, phys: usize, len: usize) {
     activate(root);
 }
 
+/// Map one low page to itself, executable, for the stub a started processor
+/// begins running.
+///
+/// A SIPI names a page below 1 MiB and the new core starts with paging off, so
+/// its first instructions are fetched at `vector << 12` as a *physical*
+/// address. Once the stub turns paging on, the very next fetch is a linear
+/// address, and the kernel's own tables carry no identity map (by design - the
+/// loader's is discarded at `install`). This one page is the exception the
+/// bring-up needs, and it exists only while an application processor is being
+/// started: it is left mapped, writable only so the running stub can mark its
+/// own arrival through that same view, and never reachable from ring 3.
+pub fn map_identity_exec(phys: usize) {
+    assert!(
+        phys < 0x10_0000 && phys.is_multiple_of(PAGE_SIZE),
+        "a startup stub must live below 1 MiB, page-aligned"
+    );
+    let root = kernel_root();
+    let mut tables = unsafe {
+        OffsetPageTable::new(
+            &mut *(crate::hal::phys_to_virt(root) as *mut PageTable),
+            VirtAddr::new(crate::hal::direct_map_offset() as u64),
+        )
+    };
+    let mut pool = FramePool { frames: 0 };
+    install_mapping(
+        &mut tables,
+        Mapping {
+            virt: phys,
+            phys,
+            length: PAGE_SIZE,
+            flags: MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC,
+        },
+        KERNEL_TABLE_FLAGS,
+        &mut pool,
+    );
+    activate(root);
+}
+
 pub fn active_root() -> usize {
     Cr3::read().0.start_address().as_u64() as usize
 }

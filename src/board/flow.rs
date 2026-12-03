@@ -119,7 +119,11 @@ fn report_processors(info: &BootInfo) {
     let ids = mpos::arch::processors(info);
     let boot = mpos::arch::processor_id();
     mpos::smp::install(&ids, boot);
-    let started = mpos::arch::start_application_processors(&ids, boot);
+    let started = mpos::arch::start_application_processors(
+        &ids,
+        boot,
+        mpos::smp::ap_entry as *const () as usize,
+    );
     mpos::smp::report(started);
 }
 
