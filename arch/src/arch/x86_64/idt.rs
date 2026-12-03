@@ -200,11 +200,25 @@ pub fn init() {
         // unhandled vector. It does nothing, which is the whole contract - there
         // is no interrupt, only a notification that there was none.
         table[super::lapic::SPURIOUS_VECTOR].set_handler_fn(spurious);
+        table[super::lapic::IPI_VECTOR].set_handler_fn(ipi_work);
 
         table
     });
 
     idt.load();
+}
+
+/// Load the machine's one IDT on this core, so interrupt gates resolve.
+pub fn load_here() {
+    if let Some(idt) = IDT.get() {
+        idt.load();
+    }
+}
+
+/// The wake-up a started core answers: one turn of kernel code, then the EOI.
+extern "x86-interrupt" fn ipi_work(_frame: InterruptStackFrame) {
+    super::smp::note_interrupt();
+    super::lapic::eoi();
 }
 
 pub fn enable() {

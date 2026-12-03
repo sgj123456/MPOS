@@ -66,6 +66,9 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// nothing, or enabling the APIC would turn a harmless race into a fault.
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 
+/// The vector a started core is woken with.
+pub const IPI_VECTOR: u8 = 0x41;
+
 /// The APIC's software-enable register: bit 8 enables delivery, the low byte is
 /// the spurious vector.
 const APIC_SPURIOUS: usize = 0x0f0;
@@ -109,6 +112,16 @@ pub fn send_ipi(destination: u8, low: u32) {
     }
     write(APIC_ICR_HIGH, (destination as u32) << 24);
     write(APIC_ICR_LOW, low);
+    // And wait for *this* request to be taken before the caller writes again:
+    // the next write is dropped while this one is still in flight.
+    let mut waited = 0u32;
+    while read(APIC_ICR_LOW) & ICR_DELIVERY_PENDING != 0 {
+        waited += 1;
+        if waited > 1_000_000 {
+            return;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// Timer counts per millisecond, once [`calibrate`] has measured it, and
@@ -170,6 +183,20 @@ pub fn init() {
     // tick - and it did, intermittently, before this was here (one boot's fifty
     // 1 ms sleeps all landed on clock ticks with every counter in this file
     // looking right, `docs/notes/` §10.7).
+    let mut msr = x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE);
+    unsafe { msr.write(msr.read() | (1 << 11)) };
+    write(APIC_TPR, 0);
+    write(APIC_SPURIOUS, (1 << 8) | SPURIOUS_VECTOR as u32);
+}
+
+/// Turn this core's own delivery on, now that it runs this crate's code.
+///
+/// [`init`] maps the page once for the machine and returns early on every
+/// later call, so the per-core half is its own door: without it a started core
+/// sits with delivery off and an IPI posted to it is dropped, which reads like
+/// a sender using the wrong destination.
+pub fn enable_here() {
+    step_down_from_x2apic();
     let mut msr = x86_64::registers::model_specific::Msr::new(MSR_IA32_APIC_BASE);
     unsafe { msr.write(msr.read() | (1 << 11)) };
     write(APIC_TPR, 0);

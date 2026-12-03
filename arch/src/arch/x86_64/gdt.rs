@@ -118,6 +118,20 @@ pub fn entry_scratch_addr() -> u64 {
     &ENTRY_SCRATCH as *const EntryScratch as u64
 }
 
+/// Load the machine's one GDT on this core and reload its segments, without
+/// touching the TSS (a second `ltr` of the same descriptor is an invalid-TSS
+/// `#GP`: the busy bit lives in the descriptor, the register in the core).
+pub fn load_here() {
+    let Some(gdt) = GDT.get() else { return };
+    unsafe {
+        gdt.table.load();
+        CS::set_reg(gdt.selectors.kernel_code);
+        DS::set_reg(gdt.selectors.kernel_data);
+        ES::set_reg(gdt.selectors.kernel_data);
+        SS::set_reg(gdt.selectors.kernel_data);
+    }
+}
+
 pub fn init() {
     let gdt = GDT.call_once(|| {
         let mut table = GlobalDescriptorTable::new();

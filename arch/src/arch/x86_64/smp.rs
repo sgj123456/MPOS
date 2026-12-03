@@ -133,6 +133,31 @@ fn stub_off(label: *const u8) -> usize {
     label as usize - base
 }
 
+/// Wake-ups each core has answered, keyed by its APIC id.
+static WORK: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+
+pub fn note_interrupt() {
+    WORK[super::lapic::hardware_id() as usize].fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
+pub fn work_count(id: u32) -> u32 {
+    WORK[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Post the wake-up vector to every application processor.
+pub fn wake_all(processors: &[u32], boot: u32) -> usize {
+    let mut sent = 0;
+    for &id in processors {
+        if id == boot {
+            continue;
+        }
+        super::lapic::send_ipi(id as u8, super::lapic::IPI_VECTOR as u32);
+        sent += 1;
+    }
+    sent
+}
+
 /// The assembly above addresses its data block with literal offsets (a memory
 /// operand cannot subtract two symbols), so the layout is a contract: if a
 /// field moves, the stub reads the wrong word. These are checked once, on the
