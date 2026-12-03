@@ -1098,12 +1098,12 @@ off): measured `smp: 3 of 3 ... running in long mode on their own stacks and
 parked`, `4 online`, kunit 53/0. aarch64's PSCI stub is still absent; next,
 IPIs and work for a parked core.
 
-**What the next rung already taught (2026-12-03, not landed).** An IPI gate hit
-three things a "start a core" story hides: a second `ltr` of the same TSS
-descriptor is an invalid-TSS `#GP` (the busy bit is in the descriptor, the
-register per core); one trampoline page per core is required, because the stub
-carries stack, entry, cpu and cookie *in the page*; and a fixed-delivery IPI
-sent while a core is still unmasking is dropped, not latched. With those fixed
-all four cores report online but only one of three takes delivery - the open
-question is per-core APIC delivery on the emulated board. WIP:
-`build/smp-ipi-wip.patch`.
+**What the next rung already taught (2026-12-03, not landed).** An IPI rung hit
+three traps a "start a core" story hides: a second `ltr` of one TSS descriptor
+is an invalid-TSS `#GP` (busy bit in the descriptor, register per core); each
+core needs its own trampoline page, since the stub keeps stack, entry, cpu and
+cookie *in the page*; and a fixed-delivery IPI sent while a core is unmasking is
+dropped, not latched. Fixed, all four report online - then only the core the
+MADT calls `1` answers: a direct SIPI to it lands there, while `2` and `3` take
+nothing, so the ids the table reports and the ids the emulated board delivers to
+disagree. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
