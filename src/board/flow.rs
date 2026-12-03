@@ -239,6 +239,31 @@ fn report_processors(info: &BootInfo) {
             flushed,
             ready + 1
         );
+        // Per-core TSS: the boot's own base plus each started core's, distinct.
+        // x86_64 only - the second machine keeps no TSS at all.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut bases = [0usize; 8];
+            bases[0] = mpos::hal::tss_base();
+            let mut n = 1;
+            let mut all = [0u32; 8];
+            let listed = mpos::smp::ids(&mut all);
+            for id in &all[..listed] {
+                if *id != boot
+                    && bases[..n]
+                        .iter()
+                        .all(|base| *base != mpos::smp::tss_base_of(*id))
+                {
+                    bases[n] = mpos::smp::tss_base_of(*id);
+                    n += 1;
+                }
+            }
+            mpos::println!(
+                "smp: {} distinct TSS base(s) across {} core(s)",
+                n,
+                ready + 1
+            );
+        }
     }
 }
 

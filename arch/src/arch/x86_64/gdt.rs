@@ -29,15 +29,30 @@ pub struct Selectors {
     pub kernel_data: SegmentSelector,
     pub user_code: SegmentSelector,
     pub user_data: SegmentSelector,
-    pub tss: SegmentSelector,
+    /// One TSS descriptor per core: a second `ltr` of the *same* descriptor is
+    /// an invalid-TSS `#GP`, so each core loads its own, and each needs its own
+    /// `RSP0` (the kernel stack its next ring-3 entry lands on).
+    pub tss: [SegmentSelector; MAX_CORES],
 }
 
 struct Gdt {
-    table: GlobalDescriptorTable,
+    // Four fixed descriptors plus two slots for each core's TSS: the default
+    // capacity of eight panicked "GDT full" the moment the per-core TSS
+    // descriptors were appended (`docs/notes/` §15.52).
+    table: GlobalDescriptorTable<24>,
     selectors: Selectors,
 }
 
 static GDT: Once<Gdt> = Once::new();
+
+/// How many cores the per-core structures are sized for; the kernel's
+/// `percpu::MAX_CPUS` is the same number (`docs/notes/` §15.52).
+pub const MAX_CORES: usize = 8;
+
+/// This core's slot in every per-core array below: its hardware index masked.
+fn slot() -> usize {
+    (super::core_index() as usize) & (MAX_CORES - 1)
+}
 
 /// The TSS, mutable through the cell because [`set_kernel_stack`] rewrites
 /// `RSP0` on every dispatch. Not a `static mut`: a cell makes the mutation
@@ -49,7 +64,14 @@ struct TssCell(UnsafeCell<TaskStateSegment>);
 // user code is running, which is never at the same time as this code.
 unsafe impl Sync for TssCell {}
 
-static TSS: TssCell = TssCell(UnsafeCell::new(TaskStateSegment::new()));
+static TSS: [TssCell; MAX_CORES] =
+    [const { TssCell(UnsafeCell::new(TaskStateSegment::new())) }; MAX_CORES];
+
+/// This core's TSS base - the number a debugger (or a boot probe) reads to
+/// tell one core's privilege stack from another's.
+pub fn tss_base() -> usize {
+    TSS[slot()].0.get() as usize
+}
 
 /// Where `RSP0` sits inside that TSS, as a byte count from the static's own
 /// address. Not `offset_of!`-style field arithmetic: `TaskStateSegment` is
@@ -107,15 +129,17 @@ struct EntryScratch {
 // stretch of the same core's ring 0, because `syscall` enters with IF clear.
 unsafe impl Sync for EntryScratch {}
 
-static ENTRY_SCRATCH: EntryScratch = EntryScratch {
-    kernel_rsp: UnsafeCell::new(0),
-    entry_rsp: UnsafeCell::new(0),
-};
+static ENTRY_SCRATCH: [EntryScratch; MAX_CORES] = [const {
+    EntryScratch {
+        kernel_rsp: UnsafeCell::new(0),
+        entry_rsp: UnsafeCell::new(0),
+    }
+}; MAX_CORES];
 
 /// The address `IA32_KERNEL_GS_BASE` points at: what a `swapgs` in the
 /// `syscall` entry swaps the user's GS base for.
 pub fn entry_scratch_addr() -> u64 {
-    &ENTRY_SCRATCH as *const EntryScratch as u64
+    &ENTRY_SCRATCH[slot()] as *const EntryScratch as u64
 }
 
 /// Load the machine's one GDT on this core and reload its segments, without
@@ -132,9 +156,19 @@ pub fn load_here() {
     }
 }
 
+/// Give **this** core its own TSS descriptor: `ltr` it and nothing else.
+///
+/// The GDT the boot built already carries one descriptor per core, so a
+/// started processor loads the same table and takes the slot that names its
+/// own TSS. Called from the secondary bring-up, beside `load_here`.
+pub fn install_tss_here() {
+    let Some(gdt) = GDT.get() else { return };
+    unsafe { load_tss(gdt.selectors.tss[slot()]) };
+}
+
 pub fn init() {
     let gdt = GDT.call_once(|| {
-        let mut table = GlobalDescriptorTable::new();
+        let mut table = GlobalDescriptorTable::<24>::empty();
         let kernel_code = table.append(Descriptor::kernel_code_segment());
         let kernel_data = table.append(Descriptor::kernel_data_segment());
         // User *data* first, user code second, and never the other way round:
@@ -146,8 +180,14 @@ pub fn init() {
         let user_code = table.append(Descriptor::user_code_segment());
         // A TSS descriptor carries an address, so it needs a `&'static`; the
         // cell hands one out that lives as long as the static does.
-        let tss: &'static TaskStateSegment = unsafe { &*TSS.0.get() };
-        let tss = table.append(Descriptor::tss_segment(tss));
+        // One descriptor per core, each naming that core's own TSS: `ltr`
+        // marks a descriptor busy, and a second load of a busy descriptor is
+        // an invalid-TSS `#GP`, so sharing one was never an option on SMP.
+        let mut tss = [SegmentSelector(0); MAX_CORES];
+        for (i, cell) in TSS.iter().enumerate() {
+            let base: &'static TaskStateSegment = unsafe { &*cell.0.get() };
+            tss[i] = table.append(Descriptor::tss_segment(base));
+        }
         Gdt {
             table,
             selectors: Selectors {
@@ -162,7 +202,7 @@ pub fn init() {
 
     unsafe {
         gdt.table.load();
-        load_tss(gdt.selectors.tss);
+        load_tss(gdt.selectors.tss[slot()]);
         CS::set_reg(gdt.selectors.kernel_code);
         DS::set_reg(gdt.selectors.kernel_data);
         ES::set_reg(gdt.selectors.kernel_data);
@@ -175,8 +215,8 @@ pub fn init() {
 pub fn set_kernel_stack(top: usize) {
     unsafe {
         debug_assert_eq!(
-            core::ptr::addr_of!((*TSS.0.get()).privilege_stack_table) as usize
-                - TSS.0.get() as usize,
+            core::ptr::addr_of!((*TSS[slot()].0.get()).privilege_stack_table) as usize
+                - TSS[slot()].0.get() as usize,
             RSP0_OFFSET,
             "the RSP0 byte offset in the packed TSS moved"
         );
@@ -190,11 +230,12 @@ pub fn set_kernel_stack(top: usize) {
         // goes through a raw pointer derived from an `UnsafeCell`, and nothing
         // here reads the field back through a reference that the compiler could
         // cache.
-        let slot = (TSS.0.get() as *mut u8).add(RSP0_OFFSET) as *mut u64;
-        core::ptr::write_unaligned(slot, top as u64);
+        let cell = TSS[slot()].0.get() as *mut u8;
+        let slot_ptr = cell.add(RSP0_OFFSET) as *mut u64;
+        core::ptr::write_unaligned(slot_ptr, top as u64);
         // Keep the `syscall` fast path's view of the kernel stack in step with
         // the TSS; `swapgs` in the entry exposes this to kernel code.
-        *ENTRY_SCRATCH.kernel_rsp.get() = top;
+        *ENTRY_SCRATCH[slot()].kernel_rsp.get() = top;
     }
 }
 
@@ -207,8 +248,8 @@ pub fn set_kernel_stack(top: usize) {
 /// zero legible (`docs/notes/` §8.0.20).
 pub fn kernel_stack_top() -> usize {
     unsafe {
-        let slot = (TSS.0.get() as *const u8).add(RSP0_OFFSET) as *const u64;
-        core::ptr::read_unaligned(slot) as usize
+        let cell = TSS[slot()].0.get() as *const u8;
+        core::ptr::read_unaligned(cell.add(RSP0_OFFSET) as *const u64) as usize
     }
 }
 
@@ -238,18 +279,18 @@ pub fn kernel_stack_top() -> usize {
 pub unsafe fn set_ist(index: usize, top: usize) {
     unsafe {
         debug_assert_eq!(
-            core::ptr::addr_of!((*TSS.0.get()).interrupt_stack_table) as usize
-                - TSS.0.get() as usize,
+            core::ptr::addr_of!((*TSS[slot()].0.get()).interrupt_stack_table) as usize
+                - TSS[slot()].0.get() as usize,
             IST_OFFSET,
             "the IST array's byte offset in the packed TSS moved"
         );
         debug_assert!(index < 7, "the TSS has seven IST slots");
         debug_assert_eq!(top % 16, 0, "an IST stack top must be 16-byte aligned");
-        let slot = (TSS.0.get() as *mut u8).add(IST_OFFSET + index * 8) as *mut u64;
+        let ptr = (TSS[slot()].0.get() as *mut u8).add(IST_OFFSET + index * 8) as *mut u64;
         // `write_unaligned` for the same reason `set_kernel_stack` uses it: this
         // field is only 4-byte aligned inside the packed struct, and the CPU reads
         // it with an ordinary unaligned load.
-        core::ptr::write_unaligned(slot, top as u64);
+        core::ptr::write_unaligned(ptr, top as u64);
     }
 }
 

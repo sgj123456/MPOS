@@ -141,6 +141,12 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
     );
     LANDING[me].fetch_add(1, core::sync::atomic::Ordering::Release);
     CPU_ID[me].store(who, core::sync::atomic::Ordering::Release);
+    // The TSS this core installed for itself; distinct bases are what makes a
+    // ring-3 entry on that core land on its own kernel stack.
+    TSS_BASE[me].store(
+        crate::hal::tss_base(),
+        core::sync::atomic::Ordering::Release,
+    );
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
     crate::hal::bring_up_interrupts_here();
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
@@ -300,6 +306,14 @@ pub fn landing_work(id: u32) -> u32 {
 /// The APIC id that processor reported for itself, when it ran that turn.
 pub fn landing_cpu_id(id: u32) -> u32 {
     CPU_ID[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
+}
+
+static TSS_BASE: [core::sync::atomic::AtomicUsize; 256] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 256];
+
+/// The base of the TSS the processor with this table id installed for itself.
+pub fn tss_base_of(id: u32) -> usize {
+    TSS_BASE[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
 }
 
 static LANDING: [core::sync::atomic::AtomicU32; 256] =
