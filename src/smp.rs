@@ -124,6 +124,18 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
             cpu as u32
         }
     };
+    // The per-processor block this core owns, addressed by its own id. Stored
+    // where the boot processor can read it back: two cores attaching to one
+    // block is the failure this rung exists to rule out.
+    let pcpu = crate::percpu::attach(cpu as u32);
+    PCPU_BLOCK[me].store(
+        pcpu as *const crate::percpu::Cpu as usize,
+        core::sync::atomic::Ordering::Release,
+    );
+    PCPU_ID[me].store(
+        pcpu.id.load(core::sync::atomic::Ordering::Acquire),
+        core::sync::atomic::Ordering::Release,
+    );
     LANDING[me].fetch_add(1, core::sync::atomic::Ordering::Release);
     CPU_ID[me].store(who, core::sync::atomic::Ordering::Release);
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
@@ -159,6 +171,22 @@ pub fn await_ready(wanted: usize) -> usize {
 
 static READY: [core::sync::atomic::AtomicU32; 256] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+
+static PCPU_BLOCK: [core::sync::atomic::AtomicUsize; 256] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 256];
+static PCPU_ID: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+
+/// The per-processor block address the processor with this table id attached,
+/// or 0 if it never did.
+pub fn pcpu_block(id: u32) -> usize {
+    PCPU_BLOCK[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The id that processor wrote into its own per-processor block.
+pub fn pcpu_id(id: u32) -> u32 {
+    PCPU_ID[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
+}
 
 /// How many turns of kernel code the processor with this table id has run.
 pub fn landing_work(id: u32) -> u32 {

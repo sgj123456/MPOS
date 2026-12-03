@@ -118,6 +118,9 @@ pub fn enumerate_bus(info: &BootInfo) -> usize {
 fn report_processors(info: &BootInfo) {
     let ids = mpos::arch::processors(info);
     let boot = mpos::arch::processor_id();
+    // The boot processor's own block, before any other core exists: the table
+    // `percpu` hands out must have the caller's slot filled first.
+    mpos::percpu::attach(boot);
     mpos::smp::install(&ids, boot);
     let started = mpos::arch::start_application_processors(
         &ids,
@@ -140,6 +143,33 @@ fn report_processors(info: &BootInfo) {
             ran,
             started,
             selves
+        );
+        let blocks: alloc::vec::Vec<usize> = ids
+            .iter()
+            .filter(|&&id| id != boot)
+            .map(|&id| mpos::smp::pcpu_block(id))
+            .collect();
+        let pcpu_ids: alloc::vec::Vec<u32> = ids
+            .iter()
+            .filter(|&&id| id != boot)
+            .map(|&id| mpos::smp::pcpu_id(id))
+            .collect();
+        let distinct = {
+            let mut seen = alloc::vec::Vec::new();
+            let mut all = !blocks.is_empty();
+            for &b in &blocks {
+                if b == 0 || seen.contains(&b) {
+                    all = false;
+                }
+                seen.push(b);
+            }
+            all
+        };
+        mpos::println!(
+            "smp: per-processor blocks: {} distinct of {} (ids in block {:x?})",
+            if distinct { blocks.len() } else { 0 },
+            blocks.len(),
+            pcpu_ids
         );
         let ready = mpos::smp::await_ready(started);
         let sent = mpos::hal::wake_application_processors(&ids, boot);
