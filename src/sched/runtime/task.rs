@@ -4881,42 +4881,89 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
     });
 }
 
-/// How many [`with_table`] closures are live right now.
+/// The id of the processor that holds the table right now, or zero.
 ///
-/// Zero everywhere except inside one, and it exists to make
-/// "`f` must not switch tasks" **checkable** rather than a sentence in a doc
-/// comment. A closure that parks switches tasks, the switch re-enters the table,
-/// and the two `&mut Table`s alias - which is not a race that needs luck to show
-/// (one core) but is undefined behaviour the compiler is entitled to miscompile,
-/// and which in practice showed as a fault resolved twice
-/// (`docs/notes/` §6.181).
+/// A core's identity here is its **stack page**: the holder stores `rsp >> 14`,
+/// which is the same number for every nested call on one core and differs
+/// between cores (each has its own kernel stack, and two cores are never
+/// inside one 16 KiB page). That makes the lock recursive per core without
+/// needing a cheap per-processor id read - `hal::processor_id` walks the LAPIC,
+/// which is not mapped this early (the first reading of it in `with_table`
+/// hung the boot).
+static TABLE_OWNER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// This core's token for [`TABLE_OWNER`]: its index plus one, so zero always
+/// means "free".
 ///
-/// The check is in [`schedule`], the one path off a task's stack: if a borrow is
-/// live when a switch is asked for, the borrow was held across the switch and the
-/// closure broke its contract. Zero cost when nothing is wrong - one relaxed
-/// load.
-static TABLE_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// A per-core *register* rather than the stack pointer: the first version used
+/// `rsp >> 14`, which changes whenever a deep call chain crosses a 16 KiB
+/// boundary, so a nested entry looked like another core and spun for ever. The
+/// index is planted by the boot (x86_64 writes `IA32_TSC_AUX`; its default zero
+/// is the boot's index) and by every AP in `ap_entry`, and read with one `rdmsr`
+/// or `mrs mpidr_el1`.
+fn core_token() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        (crate::hal::core_index() as usize) + 1
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        // The host tests run one thread at a time, so one token is enough; it
+        // still makes the recursive path reachable (`table_borrow_is_enforced`).
+        1
+    }
+}
+
+/// Whether **this** core is inside a [`with_table`] closure.
+///
+/// Zero everywhere except inside one, and it exists to make "`f` must not switch
+/// tasks" **checkable** rather than a sentence in a doc comment. A closure that
+/// parks switches tasks, the switch re-enters the table, and the two
+/// `&mut Table`s alias - which is not a race that needs luck to show (one core)
+/// but is undefined behaviour the compiler is entitled to miscompile, and which
+/// in practice showed as a fault resolved twice (`docs/notes/` §6.181).
+///
+/// The check is in [`schedule`], the one path off a task's stack: if this core
+/// holds the table when a switch is asked for, the closure broke its contract.
+/// Asking *this core* (not "any core") is what keeps the guard right under SMP:
+/// another processor is allowed to be inside its own closure while this one
+/// switches.
+pub fn table_borrowed() -> bool {
+    TABLE_OWNER.load(Ordering::Acquire) == core_token()
+}
 
 /// Run `f` on the task table with interrupts off.
 ///
 /// `f` must not switch tasks - and since item 301 that is **enforced** rather
-/// than asked for: [`schedule`] refuses to switch while a borrow is live, so the
-/// violation halts the machine with a named panic instead of aliasing two
-/// `&mut Table`s and corrupting whichever structure the closure held. See the
-/// module docs for why the rule exists.
+/// than asked for: [`schedule`] refuses to switch while this core holds the
+/// borrow, so the violation halts the machine with a named panic instead of
+/// aliasing two `&mut Table`s and corrupting whichever structure the closure
+/// held. See the module docs for why the rule exists.
+///
+/// Across processors the borrow is exclusive too: the first core in takes
+/// [`TABLE_OWNER`] with a compare-exchange, and a second spins until it is free.
+/// Interrupts are off, so the holder always makes progress. A nested call on
+/// the same core sees its own token and only deepens the borrow, which the
+/// suite pins (`table_borrow_is_enforced`).
 pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     critical_section::with(|cs| {
-        TABLE_DEPTH.fetch_add(1, Ordering::Relaxed);
+        let me = core_token();
+        let mut outer = false;
+        if TABLE_OWNER.load(Ordering::Acquire) != me {
+            while TABLE_OWNER
+                .compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            outer = true;
+        }
         let out = unsafe { f(&mut *TABLE.borrow(cs).get()) };
-        TABLE_DEPTH.fetch_sub(1, Ordering::Relaxed);
+        if outer {
+            TABLE_OWNER.store(0, Ordering::Release);
+        }
         out
     })
-}
-
-/// Whether a [`with_table`] closure is live - the question [`schedule`] asks
-/// before it switches.
-pub fn table_borrowed() -> bool {
-    TABLE_DEPTH.load(Ordering::Relaxed) != 0
 }
 
 /// [`with_table`], named for the boot suite.

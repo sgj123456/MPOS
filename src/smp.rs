@@ -106,6 +106,9 @@ pub fn mark_online(index: usize) -> bool {
 /// the kernel's page tables installed. Never call it from Rust.
 #[cfg(target_os = "none")]
 pub extern "C" fn ap_entry(cpu: u64) -> ! {
+    // Plant this core's index for the scheduler's table lock before anything
+    // that may take it: the boot's own index is the register's default zero.
+    crate::hal::set_core_index(cpu as u32);
     if let Some(index) = index_of(cpu as u32) {
         mark_online(index);
     }
@@ -173,9 +176,18 @@ pub type Job = fn();
 static JOBS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
 static JOB_RUNS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
+/// Wake every core that has parked, as the boot's probes do: the list this
+/// crate registered, and the boot's own id as the sender.
+#[cfg(target_os = "none")]
+pub fn wake_all() {
+    let mut all = [0u32; 8];
+    let n = ids(&mut all);
+    crate::hal::wake_application_processors(&all[..n], boot_id());
+}
+
 /// Leave `job` for the processor whose id is `id`. It runs when that core next
 /// comes round its parking loop; pair this with a wake-up so a halted core
-/// notices (the boot's job probe posts then calls `wake_application_processors`).
+/// notices it.
 pub fn post_job(id: u32, job: Job) {
     JOBS[(id & 0xff) as usize].store(job as usize, Ordering::Release);
 }

@@ -50,6 +50,31 @@ pub fn processor_id() -> u32 {
     }
 }
 
+/// This core's index for the scheduler's table lock; see the machine halves.
+pub fn core_index() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::core_index()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::core_index()
+    }
+}
+
+/// Plant this core's index (x86_64 plants an MSR; aarch64 needs nothing).
+pub fn set_core_index(index: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::set_core_index(index)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = index;
+        aarch64::set_core_index(index)
+    }
+}
+
 /// Wake the processors other than the boot one, as far as this machine can.
 ///
 /// Returns how many answered. x86_64 wakes each with INIT/SIPI into a real-mode

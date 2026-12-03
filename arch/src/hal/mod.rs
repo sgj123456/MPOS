@@ -2360,6 +2360,16 @@ pub fn processor_id() -> u32 {
     crate::arch::processor_id()
 }
 
+/// This core's index for the scheduler's table lock.
+pub fn core_index() -> u32 {
+    crate::arch::core_index()
+}
+
+/// Plant this core's index (x86_64 needs it; aarch64 reads `MPIDR_EL1`).
+pub fn set_core_index(index: u32) {
+    crate::arch::set_core_index(index)
+}
+
 /// Drop this processor's TLB entries for the address space it runs in.
 pub fn flush_local_tlb() {
     crate::arch::flush_local_tlb()

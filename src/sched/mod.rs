@@ -85,6 +85,9 @@ pub use policy::{ARGS_BYTES_MAX, ARGV_MAX, Priority, TaskId, TaskMemory};
 pub(crate) use runtime::permanent_tasks;
 #[cfg(target_os = "none")]
 pub use runtime::spawn_init;
+#[cfg(target_os = "none")]
+#[cfg(feature = "selftest")]
+pub use runtime::with_table_public;
 // The private-file page source moved to `vfs` (it pages from an inode, and the
 // loader's `Source::page_object` is a `vfs`-side answer); the `sched` path
 // stays so `mmap`'s handler and every doc that names it keep their spelling.

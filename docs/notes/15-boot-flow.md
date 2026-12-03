@@ -1,29 +1,12 @@
 # §15 Phase 15: One boot flow — aarch64 to the first machine's level
 
-Part of the split `docs/notes/` evidence library — routing for every `§N.M` pointer is in
-[index.md](index.md). Section numbers are unchanged from the original `NOTES.md`.
+Part of the split `docs/notes/` evidence library — routing for every `§N.M` pointer is in [index.md](index.md). Section numbers are unchanged from the original `NOTES.md`.
 
 ## Phase 15: One boot flow — aarch64 to the first machine's level
 
-**Status (snapshot measured 2026-10-07): 15.1–15.6 landed, all four of 15.6's pins green.** 15.1,
-15.3, 15.4 and 15.5 and the init seam are unified - all four check families run on both machines, and
-the reporting/exit-hook/net/cmdline/log-sink copies are one each - and 15.2's six device classes have
-landed (input registry §13.24, host-driven console §13.25, display adapter + framebuffer console
-§13.26, sound card §13.27, vsock §13.28, host share §13.29). 15.6, the initramfs flow, is landed:
-`boot-aarch64` full chain + `INIT_EXITED`, `test --arch aarch64` `pass=27 fail=0`, `cargo xtask test`
-`pass=158 fail=0 (158 built)` exit 33, `alpine-aarch64` reaching `mpos login:` in 16 s, and
-`depgraph` within the ratchet. The last named difference - `init_net` + `virtio::spawn_service` behind
-`mpos.selftest` - is closed, measured the same day. *(This header is that day's snapshot; the phase
-has since landed through §15.36. Two words are retired facts: `boot-aarch64`/`alpine-aarch64` were
-deleted by §15.7 - the same work is `run`/`rootfs`/`test --arch aarch64` - and the `mpos.selftest`
-boot word is gone with §15.19.)*
+**Status (snapshot measured 2026-10-07): 15.1–15.6 landed, all four of 15.6's pins green.** 15.1, 15.3, 15.4 and 15.5 and the init seam are unified - all four check families run on both machines, and the reporting/exit-hook/net/cmdline/log-sink copies are one each - and 15.2's six device classes have landed (input registry §13.24, host-driven console §13.25, display adapter + framebuffer console §13.26, sound card §13.27, vsock §13.28, host share §13.29). 15.6, the initramfs flow, is landed: `boot-aarch64` full chain + `INIT_EXITED`, `test --arch aarch64` `pass=27 fail=0`, `cargo xtask test` `pass=158 fail=0 (158 built)` exit 33, `alpine-aarch64` reaching `mpos login:` in 16 s, and `depgraph` within the ratchet. The last named difference - `init_net` + `virtio::spawn_service` behind `mpos.selftest` - is closed, measured the same day. *(This header is that day's snapshot; the phase has since landed through §15.36. Two words are retired facts: `boot-aarch64`/`alpine-aarch64` were deleted by §15.7 - the same work is `run`/`rootfs`/`test --arch aarch64` - and the `mpos.selftest` boot word is gone with §15.19.)*
 
-Phase 13 closed the *ABI* gap (13.3–13.16) and §13.19/§13.20 closed two of its consequences. What
-is left is the *boot*: the second machine reaches the same userspace surface as the first, but it
-gets there along its own path, and the parts of that path which are not about a bus, a UART or a
-page-table format are written twice - once in `src/board/x86_64.rs`, once in `src/board/aarch64.rs`.
-The goal of this phase is that the machine-independent half of the boot has **one** copy, so that
-"which machine is this?" is answered by the machine layer and by nothing else.
+Phase 13 closed the *ABI* gap (13.3–13.16) and §13.19/§13.20 closed two of its consequences. What is left is the *boot*: the second machine reaches the same userspace surface as the first, but it gets there along its own path, and the parts of that path which are not about a bus, a UART or a page-table format are written twice - once in `src/board/x86_64.rs`, once in `src/board/aarch64.rs`. The goal of this phase is that the machine-independent half of the boot has **one** copy, so that "which machine is this?" is answered by the machine layer and by nothing else.
 
 ### What is measured today
 
@@ -40,16 +23,7 @@ The goal of this phase is that the machine-independent half of the boot has **on
 | capabilities (`.cargo/config.toml`) | `mpos_msi`, `mpos_serial_ring`, `mpos_fpu_trap`, `mpos_signal_frame`, `mpos_framebuffer_console`, `mpos_net`, `mpos_qemu_debug_exit`, `mpos_pci_config`, `mpos_input_registry` | `mpos_console_input`, `mpos_serial_ring`, `mpos_net`, `mpos_signal_frame`, `mpos_pci_config`, `mpos_input_registry`, `mpos_framebuffer_console` | the seam works; three of the first machine's nine are missing here (`mpos_msi`, `mpos_fpu_trap`, `mpos_qemu_debug_exit`), and `mpos_pci_config` + `mpos_input_registry` + `mpos_framebuffer_console` moved across (the last two in §13.24/§13.26, the config pair in §7.6c) |
 | device discovery | PCI enumeration | device tree + virtio-MMIO windows | genuinely the machine's; both answer `hal::map_mmio_window` |
 
-Of the three still missing, two are hardware absence on this port and one is an emulator fact:
-`mpos_msi` and `mpos_fpu_trap` have no counterpart here (a `virt` machine with a GIC and no `#NM` -
-both honest "absent", not stubs), and `mpos_qemu_debug_exit` is an exit port AAVMF does not answer.
-`mpos_pci_config` was the fourth and crossed on 2026-10-19 (§7.6c): the bus was always there - the
-device tree's `pci-host-ecam-generic` window enumerated two functions before the change - so what
-was missing was the capability *word*, not a mechanism. The four that have crossed over are that
-flag and the three whose device was already reachable over the tree: `mpos_input_registry` (§13.24),
-the console (§13.25) and `mpos_framebuffer_console` (§13.26, on the `virtio-gpu` card the same MMIO
-transports carry) - each by handing the same device to the shared driver instead of opening it,
-reading its identity and dropping it.
+Of the three still missing, two are hardware absence on this port and one is an emulator fact: `mpos_msi` and `mpos_fpu_trap` have no counterpart here (a `virt` machine with a GIC and no `#NM` - both honest "absent", not stubs), and `mpos_qemu_debug_exit` is an exit port AAVMF does not answer. `mpos_pci_config` was the fourth and crossed on 2026-10-19 (§7.6c): the bus was always there - the device tree's `pci-host-ecam-generic` window enumerated two functions before the change - so what was missing was the capability *word*, not a mechanism. The four that have crossed over are that flag and the three whose device was already reachable over the tree: `mpos_input_registry` (§13.24), the console (§13.25) and `mpos_framebuffer_console` (§13.26, on the `virtio-gpu` card the same MMIO transports carry) - each by handing the same device to the shared driver instead of opening it, reading its identity and dropping it.
 
 ### The target shape
 
@@ -219,14 +193,7 @@ Each is one commit and green alone (AGENTS §3 rule 7). Only stage 0 is measurem
 
 ### 15.6 The initramfs flow — **LANDED**, all but the Alpine login pin
 
-The stage's whole point was that the second machine stops being the exception: the kernel unpacks
-`initramfs-aarch64/`, hands the machine to the script, and the *script* mounts `/dev/vda`, promotes
-it into `/` and `switch_root`s into the disk's own `/init` - the flow `AGENTS.md` §3's kernel-space
-discipline and
-`docs/ARCHITECTURE.md` §4 require, and the one the first machine has always run. `check_disk_root`'s
-mount half became `steps::mount_disk_root` (called from `init` exactly where x86_64's `init_blk`
-calls it, with the wrapper deleted outright), `M7_ROOT_OK` stopped being a kernel marker, and the
-`init` seam is one signature (`fn(&BootInfo) -> !`) on both machines.
+The stage's whole point was that the second machine stops being the exception: the kernel unpacks `initramfs-aarch64/`, hands the machine to the script, and the *script* mounts `/dev/vda`, promotes it into `/` and `switch_root`s into the disk's own `/init` - the flow `AGENTS.md` §3's kernel-space discipline and `docs/ARCHITECTURE.md` §4 require, and the one the first machine has always run. `check_disk_root`'s mount half became `steps::mount_disk_root` (called from `init` exactly where x86_64's `init_blk` calls it, with the wrapper deleted outright), `M7_ROOT_OK` stopped being a kernel marker, and the `init` seam is one signature (`fn(&BootInfo) -> !`) on both machines.
 
 **What the path cost: six defects, each measured, and only the first was the one §13.20 predicted.**
 
@@ -239,58 +206,20 @@ calls it, with the wrapper deleted outright), `M7_ROOT_OK` stopped being a kerne
 | 5 | the script read the console from `/dev/console` *after* `mount --move /dev /sysroot/dev` - the wrong device (this kernel's `/dev/console` answers `read` with end of input; the queued line is on **fd 0**) and the wrong moment (`/dev` was gone) | `cat: can't open '/dev/console': No such file or directory`, then `R:` with nothing after it. `read line` from stdin, gated on `mpos.selftest` - `cat` would block forever on the second read |
 | 6 | the §15.6 inittab probe never ran, so four of its hand-encoded instructions had never been executed once: `udiv` without bits 15..10 (`0b000010`) is not a divide, `msub` without bit 15 is `madd`, `strb` built on `0x3E000000` is a SIMD store at a register offset, and `cmp` built on `0xB100001F` is `cmn`. Syscall 56 is `openat` on aarch64, not `open` (`nr_aarch64.rs` records `OPEN` as an unreachable 64000), so the path was in `x0` where `dirfd` belongs | an unknown-reason exception mid-print; then `MPOS_INITTAB_OK` absent with the open having answered a negative errno. `aarch64_init`'s tests now pin every one of these words against `llvm-mc -show-encoding`, which is the check the module's header had claimed since it was written |
 
-**The pins, measured 2026-10-07.** `boot-aarch64`: the full chain through `MPOS_SWITCH_ROOT_OK`,
-`R:echo-test`, `MPOS_FAULT_OK`/`MPOS_EXEC_OK`/`MPOS_FORK_OK`, `MPOS_INITTAB_OK bytes=1957`,
-`MPOS_MUSL_OK` and the whole `MPOS_DEV_*`/`MPOS_FILE_OPS_OK` set, ending `INIT_EXITED`.
-`test --arch aarch64`: `pass=27 fail=0`. `cargo xtask test`: `pass=158 fail=0 (158 built)`, exit 33.
-`depgraph`: within the ratchet, no edge appeared and no count grew.
+**The pins, measured 2026-10-07.** `boot-aarch64`: the full chain through `MPOS_SWITCH_ROOT_OK`, `R:echo-test`, `MPOS_FAULT_OK`/`MPOS_EXEC_OK`/`MPOS_FORK_OK`, `MPOS_INITTAB_OK bytes=1957`, `MPOS_MUSL_OK` and the whole `MPOS_DEV_*`/`MPOS_FILE_OPS_OK` set, ending `INIT_EXITED`. `test --arch aarch64`: `pass=27 fail=0`. `cargo xtask test`: `pass=158 fail=0 (158 built)`, exit 33. `depgraph`: within the ratchet, no edge appeared and no count grew.
 
-**The open pin, now closed.** `alpine-aarch64` boots a real openrc runlevel - clock, local
-filesystems, hostname, syslog, crond, `local` all `[ ok ]` - and reaches the prompt:
-`Welcome to Alpine Linux 3.25.0_alpha20260805 (edge) / Kernel 0.1.0 on aarch64 (/dev/tty1)` then
-`mpos login:`. It cost one line's placement. `steps::arm_console` was inside aarch64's
-`if mpos.selftest` arm while x86_64 calls it in `handoff_to_init` on every boot, so a boot without
-the test word had **no console mux at all**: the getty busybox init spawns is on `/dev/tty1`, a pty
-whose master only the mux reads, so its output had nowhere to go and the log simply stopped after
-`Starting local ... [ ok ]`. The arming moved out of the gate; `check_serial_tx` - the check *of* the
-armed path - stayed in it. Measured: the same boot now prints the prompt in **16 s**, against the
-240 s deadline it used to exhaust.
+**The open pin, now closed.** `alpine-aarch64` boots a real openrc runlevel - clock, local filesystems, hostname, syslog, crond, `local` all `[ ok ]` - and reaches the prompt: `Welcome to Alpine Linux 3.25.0_alpha20260805 (edge) / Kernel 0.1.0 on aarch64 (/dev/tty1)` then `mpos login:`. It cost one line's placement. `steps::arm_console` was inside aarch64's `if mpos.selftest` arm while x86_64 calls it in `handoff_to_init` on every boot, so a boot without the test word had **no console mux at all**: the getty busybox init spawns is on `/dev/tty1`, a pty whose master only the mux reads, so its output had nowhere to go and the log simply stopped after `Starting local ... [ ok ]`. The arming moved out of the gate; `check_serial_tx` - the check *of* the armed path - stayed in it. Measured: the same boot now prints the prompt in **16 s**, against the 240 s deadline it used to exhaust.
 
-**And the prompt is not the whole verdict.** A failed openrc service prints `[ !! ]` and the runlevel
-carries on, so `login:` appears whether or not every service came up - which is how §13.30's
-`mount: mounting proc on /proc failed: Resource busy` sat in a log this command called green. The
-command now fails on openrc's own failure marker, and the boot that reaches `mpos login:` carries no
-`[ !! ]` line at all.
+**And the prompt is not the whole verdict.** A failed openrc service prints `[ !! ]` and the runlevel carries on, so `login:` appears whether or not every service came up - which is how §13.30's `mount: mounting proc on /proc failed: Resource busy` sat in a log this command called green. The command now fails on openrc's own failure marker, and the boot that reaches `mpos login:` carries no `[ !! ]` line at all.
 
-**The last named difference is closed.** `init_net` + `virtio::spawn_service` sat behind
-`mpos.selftest` in `board/aarch64.rs`, read as §13.14's rule ("a service that did not assemble an
-interface must not be handed one"). That reading was wrong, and the measurement says so: those two
-calls are *bring-up*, not checks, and the first machine has always run both unconditionally
-(`init_net` straight out of its PCI enumeration, `spawn_service` at the end of `init_virtio`).
-This machine's adapter is assembled before either call regardless of the gate - `check_net` is part
-of `devices()`, which `arch::boot` runs on every boot in front of the unpack, and the window it
-opens is what `net_device()` picks up - so a boot that reached the gate had already proven a
-virtio-net window exists (`check_net` halts the machine otherwise). Gating the bring-up changed
-nothing about what the tree carried and only decided whether the stack above it was polled:
-measured, the Alpine boot ran with a published adapter and a dead `net` task, and `run --arch
-aarch64` - a session boot, so it carries `ALPINE_CMDLINE` and not the test word - never started the
-input pump, which is the same task. With the gate removed the Alpine boot prints
-`M8_NET_STACK_OK` on the way to `mpos login:` (13 s), `boot-aarch64` keeps its full chain, and the
-sweep is `pass=27 fail=0`.
+**The last named difference is closed.** `init_net` + `virtio::spawn_service` sat behind `mpos.selftest` in `board/aarch64.rs`, read as §13.14's rule ("a service that did not assemble an interface must not be handed one"). That reading was wrong, and the measurement says so: those two calls are *bring-up*, not checks, and the first machine has always run both unconditionally (`init_net` straight out of its PCI enumeration, `spawn_service` at the end of `init_virtio`). This machine's adapter is assembled before either call regardless of the gate - `check_net` is part of `devices()`, which `arch::boot` runs on every boot in front of the unpack, and the window it opens is what `net_device()` picks up - so a boot that reached the gate had already proven a virtio-net window exists (`check_net` halts the machine otherwise). Gating the bring-up changed nothing about what the tree carried and only decided whether the stack above it was polled: measured, the Alpine boot ran with a published adapter and a dead `net` task, and `run --arch aarch64` - a session boot, so it carries `ALPINE_CMDLINE` and not the test word - never started the input pump, which is the same task. With the gate removed the Alpine boot prints `M8_NET_STACK_OK` on the way to `mpos login:` (13 s), `boot-aarch64` keeps its full chain, and the sweep is `pass=27 fail=0`.
 
-After this, no line in the boot flow is written twice for a reason that is not a bus, a UART or a
-page-table format. What each body holds is the shape §"The target shape" item 4 names: the entry's
-callbacks, `devices()`, the machine's own device discovery and checks, and the ordering its own
-milestones need.
+After this, no line in the boot flow is written twice for a reason that is not a bus, a UART or a page-table format. What each body holds is the shape §"The target shape" item 4 names: the entry's callbacks, `devices()`, the machine's own device discovery and checks, and the ordering its own milestones need.
 
 
 ### What stays the machine's, by design
 
-PCI vs device tree; MSI vs GIC line routing; the lazy-FPU trap (no `#NM` on arm64); the two UARTs;
-the page-table/IDT proofs (`check_arch`); the console arming order (`steps::arm_console` is *called*
-at different points on purpose). None of these is duplication to remove; the phase's rule is the one
-`board/mod.rs` already states - a body holds only what would have to be answered differently on a
-different machine.
+PCI vs device tree; MSI vs GIC line routing; the lazy-FPU trap (no `#NM` on arm64); the two UARTs; the page-table/IDT proofs (`check_arch`); the console arming order (`steps::arm_console` is *called* at different points on purpose). None of these is duplication to remove; the phase's rule is the one `board/mod.rs` already states - a body holds only what would have to be answered differently on a different machine.
 
 ### Known traps for this phase
 
@@ -317,13 +246,7 @@ different machine.
 
 ### 15.7 The front end: one path for two machines, and an image that is reused
 
-**Landed 2026-10-08.** `xtask/src/aarch64.rs` is deleted (812 lines), `boot-aarch64` and
-`alpine-aarch64` are retired, and every command now handles the machine `--arch` names: `build`,
-`initramfs`, `disk`, `rootfs`, `all`, `run`, `test`. The second machine's three entry points had
-become copies of the first machine's steps - its own command line, terminator list, marker list,
-ESP layout, disk lay-out, staleness rule and `getty` decision - and what was left in that file was
-the scaffolding around those steps rather than a second machine's own work. The whole of the
-deletion, and what replaced each piece:
+**Landed 2026-10-08.** `xtask/src/aarch64.rs` is deleted (812 lines), `boot-aarch64` and `alpine-aarch64` are retired, and every command now handles the machine `--arch` names: `build`, `initramfs`, `disk`, `rootfs`, `all`, `run`, `test`. The second machine's three entry points had become copies of the first machine's steps - its own command line, terminator list, marker list, ESP layout, disk lay-out, staleness rule and `getty` decision - and what was left in that file was the scaffolding around those steps rather than a second machine's own work. The whole of the deletion, and what replaced each piece:
 
 | Deleted | Replaced by |
 |---|---|
@@ -337,26 +260,9 @@ deletion, and what replaced each piece:
 | `@SERIAL_GETTY@` and `render_inittab` | nothing, and the measurement is why: see below |
 | `disk::boot_media`'s installed-root branch | `disk::sweep_medium`, which is now only a *sweep*'s medium - it lays a complete GPT out of files without root, and it writes its own `build/aarch64-sweep.img` so it can no longer overwrite the image `run` installed |
 
-**The bug the request started from, and its fix.** `dir_newer_than` followed symlinks
-(`fs::metadata`), and an installed Alpine tree carries *absolute* ones - `/etc/init.d/functions.sh
--> /usr/libexec/rc/sh/functions.sh`, which dangles on the host that installed it. Measured on the
-second `cargo xtask alpine-aarch64` in a row: `Failed to get metadata for
-build/aarch64-alpine-root/etc/init.d/functions.sh`, the command exiting non-zero *before* it
-booted. Every run before that had hidden it by rebuilding: the fingerprint of the boot's command
-line differed between the verdict and the sweep, so the staleness check short-circuited on the
-fingerprint and never reached the tree. The walk reads `symlink_metadata` now
-(`utils::tests::a_dangling_symlink_in_a_tree_does_not_fail_the_walk`), and the aarch64 image is
-reused by the same rule as the first machine's: a stamp per image, a *boot-file refresh* when only
-the kernel, loader or initramfs moved, and a package install only when `rootfs.toml` did.
+**The bug the request started from, and its fix.** `dir_newer_than` followed symlinks (`fs::metadata`), and an installed Alpine tree carries *absolute* ones - `/etc/init.d/functions.sh -> /usr/libexec/rc/sh/functions.sh`, which dangles on the host that installed it. Measured on the second `cargo xtask alpine-aarch64` in a row: `Failed to get metadata for build/aarch64-alpine-root/etc/init.d/functions.sh`, the command exiting non-zero *before* it booted. Every run before that had hidden it by rebuilding: the fingerprint of the boot's command line differed between the verdict and the sweep, so the staleness check short-circuited on the fingerprint and never reached the tree. The walk reads `symlink_metadata` now (`utils::tests::a_dangling_symlink_in_a_tree_does_not_fail_the_walk`), and the aarch64 image is reused by the same rule as the first machine's: a stamp per image, a *boot-file refresh* when only the kernel, loader or initramfs moved, and a package install only when `rootfs.toml` did.
 
-**A divergence the measurement retired.** The template's `@SERIAL_GETTY@` line rendered a getty on
-the second machine's serial node whenever the session had no window. Measured with the whole
-rendering removed: the windowless boot still reaches `mpos login:` on the wire, and `root` (empty
-password) logs in and runs `id` - because the vcmux carries the current virtual console's output
-*to* the wire and routes the typed bytes back to it, which is also exactly how the first machine's
-`--mode terminal` session has always worked. So the getty was a second login prompt next to the one
-busybox init respawns, and the placeholder, the renderer and the per-machine rule are gone; the
-inittab is one file both images get verbatim (`rootfs::merge_overlays` no longer renders anything).
+**A divergence the measurement retired.** The template's `@SERIAL_GETTY@` line rendered a getty on the second machine's serial node whenever the session had no window. Measured with the whole rendering removed: the windowless boot still reaches `mpos login:` on the wire, and `root` (empty password) logs in and runs `id` - because the vcmux carries the current virtual console's output *to* the wire and routes the typed bytes back to it, which is also exactly how the first machine's `--mode terminal` session has always worked. So the getty was a second login prompt next to the one busybox init respawns, and the placeholder, the renderer and the per-machine rule are gone; the inittab is one file both images get verbatim (`rootfs::merge_overlays` no longer renders anything).
 
 **Measured (2026-10-08), after the change:**
 
@@ -391,16 +297,7 @@ inittab is one file both images get verbatim (`rootfs::merge_overlays` no longer
 
 ### 15.8 The boot is one flow — **LANDED**, with its gaps named
 
-**What was wrong.** `src/board/mod.rs` picked a body by `#[cfg(target_arch = "x86_64")]`
-vs `#[cfg(target_arch = "aarch64")]`, and the two bodies were two boot sequences: the first
-enumerated a PCI bus inside `init` and named `virtio-blk`/`ahci`/the share/the card, the second
-opened virtio-MMIO windows in the *devices* hook and ran its own halting checks there. The same
-device class was reached from two places, and the *order* of the shared steps was the machine's
-(console arming before or after the spawn, unpack in the filesystem bring-up or after the
-devices). Three trees the kernel mounted were the early userland's on one machine and the
-kernel's on the other: `/dev` (built and mounted by `check_dev` on aarch64 only), the host share
-(`steps::mount_share`) and the disk (`steps::mount_disk_root`, whose `/mnt` mount the initramfs
-script then covered with its own).
+**What was wrong.** `src/board/mod.rs` picked a body by `#[cfg(target_arch = "x86_64")]` vs `#[cfg(target_arch = "aarch64")]`, and the two bodies were two boot sequences: the first enumerated a PCI bus inside `init` and named `virtio-blk`/`ahci`/the share/the card, the second opened virtio-MMIO windows in the *devices* hook and ran its own halting checks there. The same device class was reached from two places, and the *order* of the shared steps was the machine's (console arming before or after the spawn, unpack in the filesystem bring-up or after the devices). Three trees the kernel mounted were the early userland's on one machine and the kernel's on the other: `/dev` (built and mounted by `check_dev` on aarch64 only), the host share (`steps::mount_share`) and the disk (`steps::mount_disk_root`, whose `/mnt` mount the initramfs script then covered with its own).
 
 **What landed.**
 
@@ -418,79 +315,23 @@ script then covered with its own).
 | `xtask/src/selftest.rs` | `TEST_INIT` mounts the host share itself (`/mnt/share`), which is what the kernel used to mount for it |
 | `xtask/src/gates.rs` | `BOOT_CODE` follows the files, and the two scratch-tree cases write through the new paths |
 
-**What the kernel mounts now: one tree.** The ramfs the archive is unpacked into — Linux's
-rootfs. `/proc`, `/sys`, `/dev`, the real root and the host share are mounted by
-`assets/initramfs/core/init` (and by the sweep's own runner on the machine whose sweep stages its
-payload on the disk), which is what a distribution's early userland is for and the only way their
-owner can unmount them again (§15.6). The aarch64 `check_dev`, which built `/dev` in the kernel
-and verified `/dev/urandom` and `/dev/hwrng` through it, is gone with it — the node's own pin is
-the payload's (`t-devtmpfs`, and the `/dev` node tests).
+**What the kernel mounts now: one tree.** The ramfs the archive is unpacked into — Linux's rootfs. `/proc`, `/sys`, `/dev`, the real root and the host share are mounted by `assets/initramfs/core/init` (and by the sweep's own runner on the machine whose sweep stages its payload on the disk), which is what a distribution's early userland is for and the only way their owner can unmount them again (§15.6). The aarch64 `check_dev`, which built `/dev` in the kernel and verified `/dev/urandom` and `/dev/hwrng` through it, is gone with it — the node's own pin is the payload's (`t-devtmpfs`, and the `/dev` node tests).
 
-**Where the machines' device evidence went.** The aarch64 checks that *were* the boot's verdict
-(`check_rng`, `check_blk`, `check_fs`, `check_net`, `check_input`, `check_console`, `check_sound`,
-`check_vsock`, `check_p9`, `check_gpu`, `check_dev` and the five `/dev` read-backs) are gone. The
-bring-up half is the probe's, and the verification half is a *test build*'s: `devices.*` in
-`src/board/suites.rs` asks each subsystem what it holds (the entropy source, the block layer's
-disk, the adapter slot, the evdev nodes, the console port, the sound card, the 9p registry's tag,
-and the display whose render task is running) on **both** machines. That is §15.19's rule applied
-to devices: a case answers rather than halts, and a distribution boot neither pays for it nor can
-be stopped by it (§13.14).
+**Where the machines' device evidence went.** The aarch64 checks that *were* the boot's verdict (`check_rng`, `check_blk`, `check_fs`, `check_net`, `check_input`, `check_console`, `check_sound`, `check_vsock`, `check_p9`, `check_gpu`, `check_dev` and the five `/dev` read-backs) are gone. The bring-up half is the probe's, and the verification half is a *test build*'s: `devices.*` in `src/board/suites.rs` asks each subsystem what it holds (the entropy source, the block layer's disk, the adapter slot, the evdev nodes, the console port, the sound card, the 9p registry's tag, and the display whose render task is running) on **both** machines. That is §15.19's rule applied to devices: a case answers rather than halts, and a distribution boot neither pays for it nor can be stopped by it (§13.14).
 
-**Measured.** `cargo xtask test` → `=== SUMMARY pass=161 fail=0 (161 built)`, `mpos-kunit 29
-passed, 0 failed`, exit 33. `cargo xtask test --arch aarch64` → `=== SUMMARY pass=162 fail=0`,
-`mpos-kunit 29 passed, 0 failed`. Host unit tests 522; `mpos-xtask` 100; `cargo xtask depgraph`
-within the ratchet, mutual pairs 8/8; `cargo fmt --check` clean; warning counts unchanged
-(x86_64 bin 1, aarch64 lib 11).
+**Measured.** `cargo xtask test` → `=== SUMMARY pass=161 fail=0 (161 built)`, `mpos-kunit 29 passed, 0 failed`, exit 33. `cargo xtask test --arch aarch64` → `=== SUMMARY pass=162 fail=0`, `mpos-kunit 29 passed, 0 failed`. Host unit tests 522; `mpos-xtask` 100; `cargo xtask depgraph` within the ratchet, mutual pairs 8/8; `cargo fmt --check` clean; warning counts unchanged (x86_64 bin 1, aarch64 lib 11).
 
-**One trap the aarch64 gate found, and it is why both gates are the evidence.** The first run of
-the merged flow hung the second machine right after the handoff, with no script output at all:
-`assets/initramfs/core/init` reads one console line and echoes it back when the boot carries
-`mpos.selftest`, and the kernel used to *queue* that line — in the aarch64 body I deleted, and
-nowhere else. The x86_64 sweep cannot see this: its `/init` is the test runner, not the script.
-The line is back, in the flow, a test build's only, with the same reasoning as before (a real
-handoff must never inject one, because a distribution's getty would read it as a username). The
-second thing the two-machine pair caught is cheaper but worth recording: a *stale* `qemu-system-aarch64`
-from an interrupted run holds the guest CID, so the next boot dies at once with
-`vhost-vsock: unable to set guest cid` — a machine that never started, read as a machine whose
-boot broke (§13.28's trap, met twice in one session).
+**One trap the aarch64 gate found, and it is why both gates are the evidence.** The first run of the merged flow hung the second machine right after the handoff, with no script output at all: `assets/initramfs/core/init` reads one console line and echoes it back when the boot carries `mpos.selftest`, and the kernel used to *queue* that line — in the aarch64 body I deleted, and nowhere else. The x86_64 sweep cannot see this: its `/init` is the test runner, not the script. The line is back, in the flow, a test build's only, with the same reasoning as before (a real handoff must never inject one, because a distribution's getty would read it as a username). The second thing the two-machine pair caught is cheaper but worth recording: a *stale* `qemu-system-aarch64` from an interrupted run holds the guest CID, so the next boot dies at once with `vhost-vsock: unable to set guest cid` — a machine that never started, read as a machine whose boot broke (§13.28's trap, met twice in one session).
 
-**Named gaps.** (1) The `devices` suite has no vsock case: QEMU only offers the device when the
-host has `/dev/vhost-vsock`, so a case that must pass could only pass by not being asked; the
-probe registers it when the host offers one, and `AF_VSOCK`'s own programs are the evidence where
-it exists. (2) A class whose program is not staged on the second machine is now pinned there by
-the probe's registration plus the shared read-back rather than by a halting boot check -
-`t-ahci`/`t-evdev` are still `no_std` `abitest` programs built for the first machine only, so
-"A SATA disk came up" and "an evdev node exists" are read-backs there, not data-path round trips.
-(3) The kernel no longer mounts the ext4 root or verifies it at boot: the filesystem's programs
-are the evidence, and a distribution mounts its own root. (4) `cargo xtask run`/`rootfs` (the
-Alpine boot of either machine) was **not** re-run for this cut - the two sweeps and their kernel
-cases are what was measured; the Alpine path is the same script doing the same mounts it already
-did, with the kernel's three redundant ones removed.
+**Named gaps.** (1) The `devices` suite has no vsock case: QEMU only offers the device when the host has `/dev/vhost-vsock`, so a case that must pass could only pass by not being asked; the probe registers it when the host offers one, and `AF_VSOCK`'s own programs are the evidence where it exists. (2) A class whose program is not staged on the second machine is now pinned there by the probe's registration plus the shared read-back rather than by a halting boot check - `t-ahci`/`t-evdev` are still `no_std` `abitest` programs built for the first machine only, so "A SATA disk came up" and "an evdev node exists" are read-backs there, not data-path round trips. (3) The kernel no longer mounts the ext4 root or verifies it at boot: the filesystem's programs are the evidence, and a distribution mounts its own root. (4) `cargo xtask run`/`rootfs` (the Alpine boot of either machine) was **not** re-run for this cut - the two sweeps and their kernel cases are what was measured; the Alpine path is the same script doing the same mounts it already did, with the kernel's three redundant ones removed.
 
 ### 15.9 The kernel travels inside the loader — **LANDED**
 
-The boot volume carries one bootable file, not a stub beside a kernel. `boot/build.rs` compresses
-the kernel this build is for (DEFLATE, `miniz_oxide` level 9) into the loader's own image, and
-`boot/src/lib.rs` inflates it from the `include_bytes!` of that payload before it opens the volume.
-The ESP's root now holds `EFI/BOOT/BOOT<ARCH>.EFI`, `initramfs.tar` and `mpos.cmdline`, and no
-`mpos.elf`. This is Linux's `bzImage` shape, with the parts named: the stub is still a stub, the
-kernel is still not a firmware application, and every step of the load path but the first is
-unchanged.
+The boot volume carries one bootable file, not a stub beside a kernel. `boot/build.rs` compresses the kernel this build is for (DEFLATE, `miniz_oxide` level 9) into the loader's own image, and `boot/src/lib.rs` inflates it from the `include_bytes!` of that payload before it opens the volume. The ESP's root now holds `EFI/BOOT/BOOT<ARCH>.EFI`, `initramfs.tar` and `mpos.cmdline`, and no `mpos.elf`. This is Linux's `bzImage` shape, with the parts named: the stub is still a stub, the kernel is still not a firmware application, and every step of the load path but the first is unchanged.
 
-**Why a build script and not a path.** The shorter spelling - `include_bytes!` of a fixed path - is
-wrong for the one reason this crate has to be careful: the kernel is the input that *moves*. Cargo
-rebuilds a crate when something it declared moved, and a path written in the source declares
-nothing, so the loader would go on carrying the previous kernel with no word said. `build.rs`
-declares the two dependencies that are real - `MPOS_KERNEL_ELF` (which `xtask` always sets, to the
-kernel it has just built, so a self-test boot and an ordinary boot each carry their own) and the
-file's own bytes (`cargo:rerun-if-changed`). The same crate appears in `[dependencies]` *and*
-`[build-dependencies]` on purpose: a compressor from one project and a decompressor from another is
-a pair that drifts, and what it drifts into is a boot that dies on a stream it cannot read.
+**Why a build script and not a path.** The shorter spelling - `include_bytes!` of a fixed path - is wrong for the one reason this crate has to be careful: the kernel is the input that *moves*. Cargo rebuilds a crate when something it declared moved, and a path written in the source declares nothing, so the loader would go on carrying the previous kernel with no word said. `build.rs` declares the two dependencies that are real - `MPOS_KERNEL_ELF` (which `xtask` always sets, to the kernel it has just built, so a self-test boot and an ordinary boot each carry their own) and the file's own bytes (`cargo:rerun-if-changed`). The same crate appears in `[dependencies]` *and* `[build-dependencies]` on purpose: a compressor from one project and a decompressor from another is a pair that drifts, and what it drifts into is a boot that dies on a stream it cannot read.
 
-**Why the other two stay files.** They are data the kernel is handed and unpacks itself, not
-programs the loader has to place in memory and jump to. Carrying them would mean relinking the
-loader into a larger image every time a file in the early userspace changed - and there is a
-distribution's worth of them. Linux draws the line in the same place.
+**Why the other two stay files.** They are data the kernel is handed and unpacks itself, not programs the loader has to place in memory and jump to. Carrying them would mean relinking the loader into a larger image every time a file in the early userspace changed - and there is a distribution's worth of them. Linux draws the line in the same place.
 
 **Measured** (the two machines, 2026-10-10):
 
@@ -499,38 +340,13 @@ distribution's worth of them. Linux draws the line in the same place.
 | x86_64 | 809 KiB | 2396 KiB (33%) | 64 KB -> 912 KB |
 | aarch64 | 834 KiB | 2288 KiB (36%) | 66 KB -> 937 KB |
 
-Both serial logs carry the new line - `mpos-boot: kernel image: 809 KiB compressed, 2396 KiB
-loaded` on the first, `834 ... 2288` on the second - and `build/<arch>-sweep-esp` holds three
-files. The bytes the volume carries *fall* (64 KB loader + 2.4 MB kernel becomes one 912 KB file),
-so the compression pays for itself in the one place it was not needed.
+Both serial logs carry the new line - `mpos-boot: kernel image: 809 KiB compressed, 2396 KiB loaded` on the first, `834 ... 2288` on the second - and `build/<arch>-sweep-esp` holds three files. The bytes the volume carries *fall* (64 KB loader + 2.4 MB kernel becomes one 912 KB file), so the compression pays for itself in the one place it was not needed.
 
-**What it deliberately does not do.** `run()` still loads an image and jumps to it: `elf.rs` (379)
-and `vm.rs` (256) are untouched and the kernel is still not a PE. This is therefore **not** step 1
-of the "kernel as a UEFI stub" plan this file used to cite - it takes that plan's *visible* half
-(one artifact, no `mpos.elf`) without any of its costs. The three costs §5.7 named - one allocator
-serving two firmware phases, the `x18` clash that makes `none` and `uefi` unable to be correct at
-the same time, and the loss of the `-kernel` bare-metal path - all remain unpaid, because none of
-them follows from the kernel being *carried*; they follow from the kernel being *started by the
-firmware*.
+**What it deliberately does not do.** `run()` still loads an image and jumps to it: `elf.rs` (379) and `vm.rs` (256) are untouched and the kernel is still not a PE. This is therefore **not** step 1 of the "kernel as a UEFI stub" plan this file used to cite - it takes that plan's *visible* half (one artifact, no `mpos.elf`) without any of its costs. The three costs §5.7 named - one allocator serving two firmware phases, the `x18` clash that makes `none` and `uefi` unable to be correct at the same time, and the loss of the `-kernel` bare-metal path - all remain unpaid, because none of them follows from the kernel being *carried*; they follow from the kernel being *started by the firmware*.
 
-**One guard got smaller, and the comments now say what it guards.** `HANDOFF_MAGIC`'s reason used
-to be "an older `mpos.elf` left on a partition". The kernel is inside the loader now, so the record's
-two ends are always built together and cannot disagree by accident; the check stays - it is one
-comparison, and a boot volume assembled or half-updated by hand is still a thing to refuse - and
-`src/boot/handoff.rs`, `docs/modules/boot.md` and `docs/modules/loader.md` were reworded rather than
-left naming a file that no longer exists.
+**One guard got smaller, and the comments now say what it guards.** `HANDOFF_MAGIC`'s reason used to be "an older `mpos.elf` left on a partition". The kernel is inside the loader now, so the record's two ends are always built together and cannot disagree by accident; the check stays - it is one comparison, and a boot volume assembled or half-updated by hand is still a thing to refuse - and `src/boot/handoff.rs`, `docs/modules/boot.md` and `docs/modules/loader.md` were reworded rather than left naming a file that no longer exists.
 
-**The first version of this was wrong, and the way it was wrong is worth keeping.** The build
-script watches the file `xtask` hands it and decides freshness the way a build script must - from
-that file's modification time. The trouble is that cargo links an already-compiled artifact into
-place *keeping the artifact's own compile time*, while the two kernels this front end builds (the
-ordinary one and the self-test one) land at the **same** path in the target directory. That path is
-therefore one whose mtime can stand still while its bytes change - and the case where they change is
-exactly the alternation between the two. The first gate after this landed showed what that
-produces: the second machine booted, printed every line up to `mpos: /init is up`, and then stopped
-for **fourteen minutes** with nothing on the wire. What had booted was the *ordinary* kernel carried
-into a self-test boot, and the early userspace was waiting for ever on a console line only a
-self-test kernel queues. Three things came out of it.
+**The first version of this was wrong, and the way it was wrong is worth keeping.** The build script watches the file `xtask` hands it and decides freshness the way a build script must - from that file's modification time. The trouble is that cargo links an already-compiled artifact into place *keeping the artifact's own compile time*, while the two kernels this front end builds (the ordinary one and the self-test one) land at the **same** path in the target directory. That path is therefore one whose mtime can stand still while its bytes change - and the case where they change is exactly the alternation between the two. The first gate after this landed showed what that produces: the second machine booted, printed every line up to `mpos: /init is up`, and then stopped for **fourteen minutes** with nothing on the wire. What had booted was the *ordinary* kernel carried into a self-test boot, and the early userspace was waiting for ever on a console line only a self-test kernel queues. Three things came out of it.
 
 * **The fix is at the build, not at the boot.** The loader is handed a path its *caller* owns -
   `build_kernel` the target directory's `mpos`, `build_test_kernel` its own copy under `build/` - so
@@ -548,86 +364,32 @@ self-test kernel queues. Three things came out of it.
   itself - an mtime that does not move forward - cannot be unit-tested; naming the invariant can, and
   it turns a fourteen-minute hang into a one-second failure.
 
-The build script also reports *which* file it embedded and by which route (`MPOS_KERNEL_ELF` or
-derived from `TARGET`), because "a loader carrying the wrong kernel" is a failure whose symptom
-names everything except its cause.
+The build script also reports *which* file it embedded and by which route (`MPOS_KERNEL_ELF` or derived from `TARGET`), because "a loader carrying the wrong kernel" is a failure whose symptom names everything except its cause.
 
-**Gates, after the fix.** aarch64 `165 staged, pass=165 fail=0` (the 165th is `t-virtgpu`); x86_64
-`161 staged, pass=161 fail=0`; host unit tests 102; the kernel's 29. In the first version of this
-section those numbers were `164`/`161` with host tests `101`; `xtask/src/fat.rs`'s 8.3 example was
-`mpos.elf` and is now a name that stands for the class, because nothing the ESP carries fits in
-8.3 any more.
+**Gates, after the fix.** aarch64 `165 staged, pass=165 fail=0` (the 165th is `t-virtgpu`); x86_64 `161 staged, pass=161 fail=0`; host unit tests 102; the kernel's 29. In the first version of this section those numbers were `164`/`161` with host tests `101`; `xtask/src/fat.rs`'s 8.3 example was `mpos.elf` and is now a name that stands for the class, because nothing the ESP carries fits in 8.3 any more.
 
 ### 15.12 The card is handed back when the process ends, not only when it closes — **LANDED**
 
-Moving `t-drm` to the std side (§15.11, batch 45) put five `drm*` programs in **one boot** where
-before they had been split across two images, and the first gate that ran them found three of them
-red for a reason that was nobody's assertion: `t-drm`'s own three connector-property claims, and
-then - the tell - `t-drm-args`' `MODE_ATOMIC ... is EFAULT` answering `EACCES`, and `t-drm-lease`'s
-"a non-master cannot create a lease" answering success. That is not a card being wrong; it is a card
-that still believes somebody else is its master.
+Moving `t-drm` to the std side (§15.11, batch 45) put five `drm*` programs in **one boot** where before they had been split across two images, and the first gate that ran them found three of them red for a reason that was nobody's assertion: `t-drm`'s own three connector-property claims, and then - the tell - `t-drm-args`' `MODE_ATOMIC ... is EFAULT` answering `EACCES`, and `t-drm-lease`'s "a non-master cannot create a lease" answering success. That is not a card being wrong; it is a card that still believes somebody else is its master.
 
-**The mechanism.** `drivers::drm::master_closed` - the function that gives back a description's
-master, its console binding, its client-capability set, its authorisations, its sync objects and its
-framebuffers - is called from **one** place: the `close(2)` syscall's hook in `file.rs`. A process
-that ends without closing its card never runs it, and *every* test ends that way: `Report::finish`
-is `std::process::exit`, which is `exit_group`, which unwinds nothing - the `OwnedFd`s on `main`'s
-stack are never dropped and `close` is never called. So `t-drm`, which sets `DRM_CLIENT_CAP_ATOMIC`
-and takes the master, left both behind. The second half is why it poisoned a *different* program: an
-`ofd` is the open file description's address (`file.ofd()` is `Arc::as_ptr`), so once the description
-is freed the allocator hands the **same address** to the next one - and `t-drm-props` opens a fresh,
-deliberately *uncapped* description and asserts it is not shown the atomic properties. It was.
+**The mechanism.** `drivers::drm::master_closed` - the function that gives back a description's master, its console binding, its client-capability set, its authorisations, its sync objects and its framebuffers - is called from **one** place: the `close(2)` syscall's hook in `file.rs`. A process that ends without closing its card never runs it, and *every* test ends that way: `Report::finish` is `std::process::exit`, which is `exit_group`, which unwinds nothing - the `OwnedFd`s on `main`'s stack are never dropped and `close` is never called. So `t-drm`, which sets `DRM_CLIENT_CAP_ATOMIC` and takes the master, left both behind. The second half is why it poisoned a *different* program: an `ofd` is the open file description's address (`file.ofd()` is `Arc::as_ptr`), so once the description is freed the allocator hands the **same address** to the next one - and `t-drm-props` opens a fresh, deliberately *uncapped* description and asserts it is not shown the atomic properties. It was.
 
-**The fix is the missing registration, not a test-local cleanup.** `master_closed`'s own header
-already promises the property ("a compositor that is killed - or a test that simply closes the card -
-must not leave the machine holding a screen nobody can drive"); the implementation just delivered it
-on the syscall path and not on the exit path, and `sched::exit` exists for exactly this shape
-(`src/sched/exit.rs`: a subsystem registers a hook and the teardown walks the list without knowing
-what is on it, so `sched` never names `drivers`). `drivers::drm::close_at_exit` is that hook; it uses
-`vfs::file::for_each_last`, the same "is this the final reference" rule the close hook applies by
-hand, so a card a `fork` still holds is left alone. It is registered in
-`board::steps::register_exit_hooks` beside locks, the socket and the inotify watch - the three that
-were already every machine's - in registration order, which is the order the resources have to go.
-`t-drm` additionally hands the card back itself (`DROP_MASTER`) before it returns, which is the
-explicit form of the same courtesy and the one claim the move added; with the hook in place the two
-agree.
+**The fix is the missing registration, not a test-local cleanup.** `master_closed`'s own header already promises the property ("a compositor that is killed - or a test that simply closes the card - must not leave the machine holding a screen nobody can drive"); the implementation just delivered it on the syscall path and not on the exit path, and `sched::exit` exists for exactly this shape (`src/sched/exit.rs`: a subsystem registers a hook and the teardown walks the list without knowing what is on it, so `sched` never names `drivers`). `drivers::drm::close_at_exit` is that hook; it uses `vfs::file::for_each_last`, the same "is this the final reference" rule the close hook applies by hand, so a card a `fork` still holds is left alone. It is registered in `board::steps::register_exit_hooks` beside locks, the socket and the inotify watch - the three that were already every machine's - in registration order, which is the order the resources have to go. `t-drm` additionally hands the card back itself (`DROP_MASTER`) before it returns, which is the explicit form of the same courtesy and the one claim the move added; with the hook in place the two agree.
 
-**The other two findings are the migration's own and are recorded in the §15.11 row** (batch 45):
-two records the no-std original handed the kernel four bytes short of what the kernel's `arg_shape`
-copies - `drm_mode_obj_get_properties` (`sizeof` 32, passed 28) and one `ADDFB2` (`sizeof` 104,
-passed 100) - and a two-element property array that the kernel's all-or-nothing copy rule
-(`want >= count`) had been writing through, which the std side's correctly sized array stopped.
+**The other two findings are the migration's own and are recorded in the §15.11 row** (batch 45): two records the no-std original handed the kernel four bytes short of what the kernel's `arg_shape` copies - `drm_mode_obj_get_properties` (`sizeof` 32, passed 28) and one `ADDFB2` (`sizeof` 104, passed 100) - and a two-element property array that the kernel's all-or-nothing copy rule (`want >= count`) had been writing through, which the std side's correctly sized array stopped.
 
-**Gates.** aarch64 `168 staged, pass=168 fail=0`; x86_64 `161 staged, pass=161 fail=0`; host unit
-tests 522; the kernel's 29. `t-drm` is 122 claims, per claim identical on both machines, and it is
-the second machine's first run of the family.
+**Gates.** aarch64 `168 staged, pass=168 fail=0`; x86_64 `161 staged, pass=161 fail=0`; host unit tests 522; the kernel's 29. `t-drm` is 122 claims, per claim identical on both machines, and it is the second machine's first run of the family.
 
 
 ### 15.13 `ADDFB2` read its modifier four bytes early — **LANDED**
 
-`struct drm_mode_fb_cmd2` is `sizeof` 104, and its `modifier[4]` begins at **72**: `handles[4]` is
-20..36, `pitches[4]` 36..52, `offsets[4]` 52..68, and 68..72 is the padding the `__u64` forces.
-Measured, not counted — a `cc` probe against the installed uapi headers answers `sizeof` 104 and
-`offsetof(drm_mode_fb_cmd2, modifier)` 72 (`drmpropsize.c`, the same shape as
-`leasesize.c` and `drmsize.c`).
+`struct drm_mode_fb_cmd2` is `sizeof` 104, and its `modifier[4]` begins at **72**: `handles[4]` is 20..36, `pitches[4]` 36..52, `offsets[4]` 52..68, and 68..72 is the padding the `__u64` forces. Measured, not counted — a `cc` probe against the installed uapi headers answers `sizeof` 104 and `offsetof(drm_mode_fb_cmd2, modifier)` 72 (`drmpropsize.c`, the same shape as `leasesize.c` and `drmsize.c`).
 
 `add_fb2` read the modifier at 68 and `get_fb2` wrote it back at 68. Both are fixed.
 
-**Why nobody saw it.** The only modifier any caller ever named was `DRM_FORMAT_MOD_LINEAR`, which
-is 0. Reading the padding instead of the field answers 0 as well, so `LINEAR` was accepted for the
-right reason by the wrong bytes, and `GETFB2` reported a modifier a caller would find at 72 - where
-it was zero too. The no-std `t-drm-props` could not have caught it for a worse reason: it spelled
-its offsets by hand, in the same wrong place, so the test and the kernel agreed with each other and
-with nothing else. That is the pair this migration separates — the std side states the uapi's
-number as a compile-time assert, and the kernel was moved to answer it.
+**Why nobody saw it.** The only modifier any caller ever named was `DRM_FORMAT_MOD_LINEAR`, which is 0. Reading the padding instead of the field answers 0 as well, so `LINEAR` was accepted for the right reason by the wrong bytes, and `GETFB2` reported a modifier a caller would find at 72 - where it was zero too. The no-std `t-drm-props` could not have caught it for a worse reason: it spelled its offsets by hand, in the same wrong place, so the test and the kernel agreed with each other and with nothing else. That is the pair this migration separates — the std side states the uapi's number as a compile-time assert, and the kernel was moved to answer it.
 
-**How it is pinned.** `t-drm-props` names a modifier this plane does not list and expects `EINVAL`.
-The constant matters as much as the offset: `DRM_FORMAT_MOD_BOGUS` is `0x0100_0000_0000_0000` -
-vendor 0x01's namespace with the value 0, a real-shaped `drm_fourcc.h` vendor modifier whose **low
-32 bits are zero**. A four-bytes-early read sees the padding plus the value's low half, which is 0,
-so it takes a modifier it cannot scan out and calls it `LINEAR`. The original constant ended in
-`...0001`, whose low half is nonzero, so the refusal came out the same at either offset and the bug
-stayed invisible — the constant had to change, not just the offset.
+**How it is pinned.** `t-drm-props` names a modifier this plane does not list and expects `EINVAL`. The constant matters as much as the offset: `DRM_FORMAT_MOD_BOGUS` is `0x0100_0000_0000_0000` - vendor 0x01's namespace with the value 0, a real-shaped `drm_fourcc.h` vendor modifier whose **low 32 bits are zero**. A four-bytes-early read sees the padding plus the value's low half, which is 0, so it takes a modifier it cannot scan out and calls it `LINEAR`. The original constant ended in `...0001`, whose low half is nonzero, so the refusal came out the same at either offset and the bug stayed invisible — the constant had to change, not just the offset.
 
 **Both directions are measured**, on the first machine:
 
@@ -635,93 +397,40 @@ stayed invisible — the constant had to change, not just the offset.
   -22)`. The bogus modifier was accepted.
 * kernel at 72, test at 72 — `pass=161 fail=0`.
 
-`t-drm` (batch 45) had been green across the whole bug, and still is: its `ADDFB2` carries `LINEAR`
-and its `GETFB2` read-back asserts zeros, and both answers are 0 at 68 and at 72. A green test is
-not evidence about a field nothing has ever written a nonzero value into.
+`t-drm` (batch 45) had been green across the whole bug, and still is: its `ADDFB2` carries `LINEAR` and its `GETFB2` read-back asserts zeros, and both answers are 0 at 68 and at 72. A green test is not evidence about a field nothing has ever written a nonzero value into.
 
-**Gates.** aarch64 `169 staged, pass=169 fail=0`; x86_64 `161 staged, pass=161 fail=0`; host unit
-tests 522; the kernel's 29. `t-drm-props` is 98 claims, per claim identical on both machines, and
-it is the second machine's first run of the family.
+**Gates.** aarch64 `169 staged, pass=169 fail=0`; x86_64 `161 staged, pass=161 fail=0`; host unit tests 522; the kernel's 29. `t-drm-props` is 98 claims, per claim identical on both machines, and it is the second machine's first run of the family.
 
 
 ### R.15 (moved from ROADMAP's status board) — the card at exit, the ADDFB2 offset, and what the 3D work still has not measured
 
-**A process hands the card back when it ends, not only when it closes (§15.12), and `ADDFB2` reads
-its format modifier at the uapi's offset, 72 rather than 68 (§15.13).** Both are landed and pinned;
-the measurements, counterfactuals and gates are in those two sections and are not repeated here.
+**A process hands the card back when it ends, not only when it closes (§15.12), and `ADDFB2` reads its format modifier at the uapi's offset, 72 rather than 68 (§15.13).** Both are landed and pinned; the measurements, counterfactuals and gates are in those two sections and are not repeated here.
 
 **What the 3D/virtgpu landing has *not* measured.** The family is served now, 2D and 3D both: all eleven requests are dispatched, `RESOURCE_CREATE` makes a real device resource across the new mailbox to the render task, the GL card negotiates `VIRGL` and the driver says so in its own words — `virtio-gpu: virgl=1 context_init=1 capsets=2 cached=2 mask=0x6`, every number the deleted `user/staging/virtgpu-probe/` measured on Linux — and `t-virtgpu` pins the lot, its 3D branch included, on the GL machine (`[qemu] gpu` names the card). Both forks §7.4 argued are settled and landed — the GPU driver is this kernel's rather than the crate's, and a submission reaches the device through the render task's mailbox, which the resource path already uses. What blocked `is_software()` was not the 3D queue but the card's identity, and that is built now: measured against a working card's own sysfs reads, the node's `device` link had to lead to the display-class PCI function — carrying `vendor`, `device`, `subsystem_vendor`, `subsystem_device`, `uevent` and the `subsystem` link libdrm resolves first — rather than to a `virtual` directory with no attributes at all. **The renderer itself is still unverified**: the GL-card run that would answer "eglinfo reports a non-software device" has not happened, because the console defect §7.4's update names killed every attempt at it. That is the first thing on this entry, and it is a measurement rather than a build.
 
 ### 15.102 The console receive check drains before it injects — LANDED 2026-11-14
 
-The aarch64 boot's `arch.console_receive` case (the only aarch64 boot case that touches the receive
-path) failed one gate lane with `the poll after injecting 0x5a gave Some(109)`: **109 is the `m` of an
-in-flight `mpos-kunit:` line**, i.e. a byte the machine had itself put into the UART's receive FIFO.
-The mechanism is the loopback trick and the console's own pump sharing one `DR`: `inject_via_loopback`
-(`arch/src/arch/aarch64/pl011.rs:246`) masks the transmit interrupt for the window `LBE` is on, which
-closes the *interrupt* window (measured 2026-10-27, where that mask was added), but a pump running in
-task context writes through `tx_put` regardless, and with `LBE` set that byte lands in the FIFO beside
-the injected one.
+The aarch64 boot's `arch.console_receive` case (the only aarch64 boot case that touches the receive path) failed one gate lane with `the poll after injecting 0x5a gave Some(109)`: **109 is the `m` of an in-flight `mpos-kunit:` line**, i.e. a byte the machine had itself put into the UART's receive FIFO. The mechanism is the loopback trick and the console's own pump sharing one `DR`: `inject_via_loopback` (`arch/src/arch/aarch64/pl011.rs:246`) masks the transmit interrupt for the window `LBE` is on, which closes the *interrupt* window (measured 2026-10-27, where that mask was added), but a pump running in task context writes through `tx_put` regardless, and with `LBE` set that byte lands in the FIFO beside the injected one.
 
-The fix is in `src/board/suites.rs`'s `check_console_rx`: drain whatever is already queued before
-injecting, then poll for the injected byte, stepping over whatever else the machine put there, and
-report how many were stepped over when the byte never arrives. That keeps the case's claim ("the
-capability forward hands the injected byte to the tty") while no longer asserting a thing the boot's
-own logging can falsify — the failure is a real, if intermittent, confound of the measurement, not a
-console defect: the same lane log shows the tty read and the `=== SUMMARY` line after it.
+The fix is in `src/board/suites.rs`'s `check_console_rx`: drain whatever is already queued before injecting, then poll for the injected byte, stepping over whatever else the machine put there, and report how many were stepped over when the byte never arrives. That keeps the case's claim ("the capability forward hands the injected byte to the tty") while no longer asserting a thing the boot's own logging can falsify — the failure is a real, if intermittent, confound of the measurement, not a console defect: the same lane log shows the tty read and the `=== SUMMARY` line after it.
 
-**The first version of that bound was `FOREIGN_MAX = 8`, and it lasted one gate.** The next
-`build/gate-execorder.log` (2026-11-14, same lane) answered `the poll after injecting 0x0a gave
-Some(13) after 8 foreign byte(s)` — eight was a guess about how much the console had queued, and a
-lane printing a sweep has no bound at all. The bound that survives is on the **wait** (`POLL_MAX =
-100_000` spins of "nothing yet"), not on somebody else's bytes: how many foreign bytes a busy console
-puts in the FIFO is a property of the load, while "the injected byte arrives through the real receive
-path" is the property this case exists to check. The check also drains again at the end — a byte
-nobody took was read as the *next* suite's input, and `ipc.tty` failed in that same gate with a
-leading `Z` in a line it had fed itself (`[90, 104, 101, 108, 108, 111, 10]` against `b"hello\n"`,
-its own `hellx\x7fo\n` sequence intact behind it). One leftover, two red cases: the second failure
-was downstream, which is why the drain at the end matters as much as the discard in the middle.
+**The first version of that bound was `FOREIGN_MAX = 8`, and it lasted one gate.** The next `build/gate-execorder.log` (2026-11-14, same lane) answered `the poll after injecting 0x0a gave Some(13) after 8 foreign byte(s)` — eight was a guess about how much the console had queued, and a lane printing a sweep has no bound at all. The bound that survives is on the **wait** (`POLL_MAX = 100_000` spins of "nothing yet"), not on somebody else's bytes: how many foreign bytes a busy console puts in the FIFO is a property of the load, while "the injected byte arrives through the real receive path" is the property this case exists to check. The check also drains again at the end — a byte nobody took was read as the *next* suite's input, and `ipc.tty` failed in that same gate with a leading `Z` in a line it had fed itself (`[90, 104, 101, 108, 108, 111, 10]` against `b"hello\n"`, its own `hellx\x7fo\n` sequence intact behind it). One leftover, two red cases: the second failure was downstream, which is why the drain at the end matters as much as the discard in the middle.
 
-Recorded because the earlier note in `pl011.rs` says the window is *closed*, and it is — for the
-interrupt. Two writers, one register, and only one of them was masked is the shape to look for.
+Recorded because the earlier note in `pl011.rs` says the window is *closed*, and it is — for the interrupt. Two writers, one register, and only one of them was masked is the shape to look for.
 
 ## §15.39 The test suite's sources are grouped by subsystem (2026-11-28)
 
-`user/tests/src/bin/` held 377 `t-*.rs` files in one flat directory. The suite
-is now twelve subsystem directories under it — `fs` (76), `sched` (56), `proc`
-(44), `net` (35), `mm` (33), `ipc` (26), `misc` (24), `signal` (22), `drivers`
-(17), `drm` (17), `ns` (15), `time` (12) — with one explicit `[[bin]]` per
-program in `user/tests/Cargo.toml`. Cargo does not auto-discover nested
-`src/bin/*.rs` (measured on this toolchain: a nested `t-nested.rs` produced no
-target until it was named in the manifest), so the manifest is the price of
-navigation; `xtask`'s `collect_user_tests` already recursed, which is why the
-runner needed no change beyond its doc comment.
+`user/tests/src/bin/` held 377 `t-*.rs` files in one flat directory. The suite is now twelve subsystem directories under it — `fs` (76), `sched` (56), `proc` (44), `net` (35), `mm` (33), `ipc` (26), `misc` (24), `signal` (22), `drivers` (17), `drm` (17), `ns` (15), `time` (12) — with one explicit `[[bin]]` per program in `user/tests/Cargo.toml`. Cargo does not auto-discover nested `src/bin/*.rs` (measured on this toolchain: a nested `t-nested.rs` produced no target until it was named in the manifest), so the manifest is the price of navigation; `xtask`'s `collect_user_tests` already recursed, which is why the runner needed no change beyond its doc comment.
 
-**What did not move:** the binary names. The test `/init` runs `/bin/t-*`, the
-`=== PASS t-<name>` lines and every `tests.toml` group key on that name, so a
-source changing group is invisible to the guest and to the verdict reader. One
-source did need a content edit: `t-busybox-farm`'s `include_str!` of the applet
-list gained a `../` for its new depth.
+**What did not move:** the binary names. The test `/init` runs `/bin/t-*`, the `=== PASS t-<name>` lines and every `tests.toml` group key on that name, so a source changing group is invisible to the guest and to the verdict reader. One source did need a content edit: `t-busybox-farm`'s `include_str!` of the applet list gained a `../` for its new depth.
 
-**Path citations** naming a live test were rewritten to the grouped path
-(21 files across `docs/`, `AGENTS.md`, `src/` and `crates/`); two historical
-citations to *deleted* programs (`t-kslot`, `t-cpuacct-probe`) were left alone
-because they describe a file that no longer exists, not a current path.
+**Path citations** naming a live test were rewritten to the grouped path (21 files across `docs/`, `AGENTS.md`, `src/` and `crates/`); two historical citations to *deleted* programs (`t-kslot`, `t-cpuacct-probe`) were left alone because they describe a file that no longer exists, not a current path.
 
-**Gate:** `build/gate-regroup.log` exit 0 — stage 1 1416 tests, 0 failed;
-x86_64 `pass=362 fail=0` with kunit 50/0; aarch64 `pass=356 fail=0` with kunit
-49/0; `cargo xtask clippy` within the ratchet (270/270 on the user arm);
-`cargo fmt --check` and both workspace checks clean.
+**Gate:** `build/gate-regroup.log` exit 0 — stage 1 1416 tests, 0 failed; x86_64 `pass=362 fail=0` with kunit 50/0; aarch64 `pass=356 fail=0` with kunit 49/0; `cargo xtask clippy` within the ratchet (270/270 on the user arm); `cargo fmt --check` and both workspace checks clean.
 
 ## §15.40 The NVMe namespace is a block device (`nvme0n1`, major 259) (2026-12-02)
 
-The third disk, and the first whose driver is a *protocol* rather than a
-transport: `src/drivers/nvme.rs` over `crates/nvme`, the leaf that owns the
-64-byte submission entry, the 16-byte completion entry, the identify answer and
-the queue registers. The gate's x86 machine attaches `-drive
-file=test-nvme.img,if=none,id=nvme0` + `-device nvme,serial=mpos-pci-ext,
-drive=nvme0` to the controller it already had for the PCIe pin: a 16 MiB
-namespace that `t-nvme` measures as `t-ahci` measures `sda`.
+The third disk, and the first whose driver is a *protocol* rather than a transport: `src/drivers/nvme.rs` over `crates/nvme`, the leaf that owns the 64-byte submission entry, the 16-byte completion entry, the identify answer and the queue registers. The gate's x86 machine attaches `-drive file=test-nvme.img,if=none,id=nvme0` + `-device nvme,serial=mpos-pci-ext, drive=nvme0` to the controller it already had for the PCIe pin: a 16 MiB namespace that `t-nvme` measures as `t-ahci` measures `sda`.
 
 **Four ABI faults, each invisible to a build and each found by running it:**
 
@@ -745,113 +454,39 @@ namespace that `t-nvme` measures as `t-ahci` measures `sda`.
    dword 2 (the queue head) and status from dword 3's middle. It worked only
    while the head equalled the cid; the phase tag is bit 16, not bit 0.
 
-**One emulator-only lesson.** The poll loop reads `CSTS` each turn: ordinary
-polling on hardware, and under QEMU also what lets the device model run (a
-guest spinning on its own RAM never leaves the vCPU, so a completion behind a
-bottom half is never posted - it read as "identify works, I/O times out").
+**One emulator-only lesson.** The poll loop reads `CSTS` each turn: ordinary polling on hardware, and under QEMU also what lets the device model run (a guest spinning on its own RAM never leaves the vCPU, so a completion behind a bottom half is never posted - it read as "identify works, I/O times out").
 
-**Gate:** `cargo xtask test --arch x86_64 t-nvme` PASS, kunit 53/0; 12 host
-tests green; clippy within the ratchet. Both gates now attach a 16 MiB
-namespace, so `t-nvme` runs on both machines.
+**Gate:** `cargo xtask test --arch x86_64 t-nvme` PASS, kunit 53/0; 12 host tests green; clippy within the ratchet. Both gates now attach a 16 MiB namespace, so `t-nvme` runs on both machines.
 
 ## §15.41 The HPET is the wall clock, and it makes a masked read visible (2026-12-02)
 
-`since_boot_nanos` was the PIT tick plus a time-stamp-counter fraction clamped at
-one tick - two assumptions a real board does not guarantee: the TSC is only
-invariant if the firmware says so, and a clamped fraction **freezes** while
-interrupts are off, so a window that held the machine could not be seen by its
-own clock. The ACPI HPET table names a memory-mapped counter whose
-general-capability word states its period in femtoseconds - a frequency the
-machine states rather than one we calibrate.
+`since_boot_nanos` was the PIT tick plus a time-stamp-counter fraction clamped at one tick - two assumptions a real board does not guarantee: the TSC is only invariant if the firmware says so, and a clamped fraction **freezes** while interrupts are off, so a window that held the machine could not be seen by its own clock. The ACPI HPET table names a memory-mapped counter whose general-capability word states its period in femtoseconds - a frequency the machine states rather than one we calibrate.
 
-`arch/src/arch/x86_64/hpet.rs` finds the table (the allocation-free walk the
-SPCR uses), maps it through `hal::map_mmio_window`, reads `GCAP` for the period
-and the 64-bit flag, enables the counter and answers `now_nanos`/
-`resolution_nanos`; `timer::since_boot_nanos`/`resolution_nanos` consult it
-first and fall through to the TSC when the table is absent. The hand-over adds
-the tick clock's ceiling (`(ticks + 1) * tick_ns`) as an offset, or the counter
-starting at zero would step the clock back mid-boot.
+`arch/src/arch/x86_64/hpet.rs` finds the table (the allocation-free walk the SPCR uses), maps it through `hal::map_mmio_window`, reads `GCAP` for the period and the 64-bit flag, enables the counter and answers `now_nanos`/ `resolution_nanos`; `timer::since_boot_nanos`/`resolution_nanos` consult it first and fall through to the TSC when the table is absent. The hand-over adds the tick clock's ceiling (`(ticks + 1) * tick_ns`) as an offset, or the counter starting at zero would step the clock back mid-boot.
 
-**Measured on the QEMU q35 gate machine:** `hpet: counter at 0xfed00000,
-10000000 fs per tick, 10 ns resolution, 64-bit` - so `CLOCK_MONOTONIC`'s
-advertised resolution is the HPET's 10 ns and readings no longer snap to 4 ms.
+**Measured on the QEMU q35 gate machine:** `hpet: counter at 0xfed00000, 10000000 fs per tick, 10 ns resolution, 64-bit` - so `CLOCK_MONOTONIC`'s advertised resolution is the HPET's 10 ns and readings no longer snap to 4 ms.
 
-**What the honest clock found.** `drivers::kunit`'s "what a read costs the
-clock" compares the wall time a device call takes against the ticks delivered
-across it. With the fraction clamped the x86 clock froze during a masked window,
-so the claim could never fire - it was written against a clock that could not
-see the thing it asserted. With the HPET it named a real 57 ms interrupts-off
-window in the **AHCI** transport: `sda: a 57 ms device read (57 ms of it
-masked) held the machine for 7 ticks`. That mask is the polled port's own shape
-(`src/drivers/ahci.rs` keeps the port in one critical section for the command's
-latency, per its `WAIT_TRIES` comment), so it is *reported*, not called a
-regression: the claim is filtered by `BlockDev::waits_unmasked` - true for the
-parking virtio transports, false for polled AHCI and NVMe - and the virtio disk
-passes with `lost <= 1`. Fixing AHCI's mask (a mailbox and a park, as virtio
-has) is a real-machine item, not hidden behind a blind clock.
+**What the honest clock found.** `drivers::kunit`'s "what a read costs the clock" compares the wall time a device call takes against the ticks delivered across it. With the fraction clamped the x86 clock froze during a masked window, so the claim could never fire - it was written against a clock that could not see the thing it asserted. With the HPET it named a real 57 ms interrupts-off window in the **AHCI** transport: `sda: a 57 ms device read (57 ms of it masked) held the machine for 7 ticks`. That mask is the polled port's own shape (`src/drivers/ahci.rs` keeps the port in one critical section for the command's latency, per its `WAIT_TRIES` comment), so it is *reported*, not called a regression: the claim is filtered by `BlockDev::waits_unmasked` - true for the parking virtio transports, false for polled AHCI and NVMe - and the virtio disk passes with `lost <= 1`. Fixing AHCI's mask (a mailbox and a park, as virtio has) is a real-machine item, not hidden behind a blind clock.
 
-**Gate:** `--arch x86_64` PASS 364 programs, kunit 53/0; `--arch aarch64` PASS
-361, kunit 52/0 (both `MPOS_TEST_LANES=3`, the lane count this container needs -
-the default 16 says six guests starve each other into "no verdict", not a kernel
-failure). The timing programs pass on the first arm, and `t-clock-getres`'s
-fine-clock bound is measured against the HPET's 10 ns.
+**Gate:** `--arch x86_64` PASS 364 programs, kunit 53/0; `--arch aarch64` PASS 361, kunit 52/0 (both `MPOS_TEST_LANES=3`, the lane count this container needs - the default 16 says six guests starve each other into "no verdict", not a kernel failure). The timing programs pass on the first arm, and `t-clock-getres`'s fine-clock bound is measured against the HPET's 10 ns.
 
 ## §15.42 An EL2 hand-over is demoted to EL1 before anything is configured (2026-12-02)
 
-The machine layer is EL1's throughout: the physical timer is `CNTP_*_EL0`, the
-vector table is `VBAR_EL1`, and the GIC is programmed through the EL1 system
-registers. Until now a kernel entered at EL2 printed `entered at EL2, and this
-stage's clock and vectors are EL1's` and **halted** - correct in that it refused
-to configure the wrong machine, but it also meant a board whose loader leaves
-the image at EL2 could never boot.
+The machine layer is EL1's throughout: the physical timer is `CNTP_*_EL0`, the vector table is `VBAR_EL1`, and the GIC is programmed through the EL1 system registers. Until now a kernel entered at EL2 printed `entered at EL2, and this stage's clock and vectors are EL1's` and **halted** - correct in that it refused to configure the wrong machine, but it also meant a board whose loader leaves the image at EL2 could never boot.
 
-`arch/src/arch/aarch64/mod.rs` now demotes first, before a single kernel
-register is touched: `HCR_EL2.RW = 1` (EL1 is AArch64), `CNTHCTL_EL2 = 3`
-(`EL1PCTEN | EL1PCEN`, so EL1 reaches the physical counter without trapping),
-`CNTVOFF_EL2 = 0` (virtual and physical counters agree), `CPTR_EL2 = 0` (no
-FP/SIMD traps - this kernel saves the FP file across switches), `SP_EL1` copied
-from the entry stack (the `eret` to EL1h switches stacks, and nothing before
-this has set `SP_EL1`), then `SPSR_EL2 = EL1h|DAIF-masked`, `ELR_EL2 = the
-continuation`, `eret`. EL3 is refused rather than half-configured, because
-leaving it needs the secure monitor's help.
+`arch/src/arch/aarch64/mod.rs` now demotes first, before a single kernel register is touched: `HCR_EL2.RW = 1` (EL1 is AArch64), `CNTHCTL_EL2 = 3` (`EL1PCTEN | EL1PCEN`, so EL1 reaches the physical counter without trapping), `CNTVOFF_EL2 = 0` (virtual and physical counters agree), `CPTR_EL2 = 0` (no FP/SIMD traps - this kernel saves the FP file across switches), `SP_EL1` copied from the entry stack (the `eret` to EL1h switches stacks, and nothing before this has set `SP_EL1`), then `SPSR_EL2 = EL1h|DAIF-masked`, `ELR_EL2 = the continuation`, `eret`. EL3 is refused rather than half-configured, because leaving it needs the secure monitor's help.
 
-**What was measured and what was not.** The gate's firmware hands the image
-over at **EL1** even with `-machine virt,...,virtualization=on` - the boot log
-still reads `exception level: EL1` - so the demotion branch is never taken
-under this harness and is *code-reviewed, not measured*. That is acceptable
-only because it replaces a halt: a board that reaches EL2 is broken today, and
-the worst case of a wrong demotion is the same broken boot, not a new one. It
-should be treated as unverified until a board (or a QEMU setup whose firmware
-genuinely enters at EL2) exercises it.
+**What was measured and what was not.** The gate's firmware hands the image over at **EL1** even with `-machine virt,...,virtualization=on` - the boot log still reads `exception level: EL1` - so the demotion branch is never taken under this harness and is *code-reviewed, not measured*. That is acceptable only because it replaces a halt: a board that reaches EL2 is broken today, and the worst case of a wrong demotion is the same broken boot, not a new one. It should be treated as unverified until a board (or a QEMU setup whose firmware genuinely enters at EL2) exercises it.
 
-**Gate:** `cargo xtask test --arch aarch64` → PASS 361 programs, kunit 52/0
-(EL1 entry, the branch skipped, `MPOS_TEST_LANES=3`).
+**Gate:** `cargo xtask test --arch aarch64` → PASS 361 programs, kunit 52/0 (EL1 entry, the branch skipped, `MPOS_TEST_LANES=3`).
 
 ## §15.43 aarch64 asks the core for entropy when the core has FEAT_RNDR (2026-12-02)
 
-aarch64's `hal::Entropy::mix_into` was empty under a comment saying the core had
-nothing to ask. It has something on every part that implements FEAT_RNDR:
-`RNDRRS` (`S3_3_C2_C4_1`), reseeded hardware randomness, readable at EL1 before
-any driver is up. `rndr_present()` reads `ID_AA64ISAR0_EL1.RNDR` (bits 63:60) -
-the architectural spelling of "this core has no random instruction" is a zero
-field, so nothing is inferred from the CPU name - and the banner now prints
-`exception level: EL1, FEAT_RNDR present|absent`, which is the cheapest way for
-a board's log to say which core it is on.
+aarch64's `hal::Entropy::mix_into` was empty under a comment saying the core had nothing to ask. It has something on every part that implements FEAT_RNDR: `RNDRRS` (`S3_3_C2_C4_1`), reseeded hardware randomness, readable at EL1 before any driver is up. `rndr_present()` reads `ID_AA64ISAR0_EL1.RNDR` (bits 63:60) - the architectural spelling of "this core has no random instruction" is a zero field, so nothing is inferred from the CPU name - and the banner now prints `exception level: EL1, FEAT_RNDR present|absent`, which is the cheapest way for a board's log to say which core it is on.
 
-`mix_into` draws 8 bytes per chunk from `RNDRRS`, retrying a bounded 16 times
-while the instruction reports "no fresh value" and leaving zeros rather than
-spinning. It stays **additive**: a core without the instruction contributes
-nothing and the machine is still seeded from its MMIO virtio-rng (folded in by
-`crate::rand` after this returns, `docs/notes/` §14.3) plus the clock, so no
-machine loses a source it had.
+`mix_into` draws 8 bytes per chunk from `RNDRRS`, retrying a bounded 16 times while the instruction reports "no fresh value" and leaving zeros rather than spinning. It stays **additive**: a core without the instruction contributes nothing and the machine is still seeded from its MMIO virtio-rng (folded in by `crate::rand` after this returns, `docs/notes/` §14.3) plus the clock, so no machine loses a source it had.
 
-**What was measured and what was not.** The gate's `-cpu cortex-a57` has no
-FEAT_RNDR, so the boot log reads `FEAT_RNDR absent` and `t-getpid` passes - the
-negative path is measured. The positive path is **not**: QEMU's `-cpu max` (the
-obvious way to get the field set) does not boot under this machine's GICv2
-wiring, so a draw from `RNDRRS` is code-reviewed rather than observed. As with
-§15.42 the change is additive over a previous "nothing", so an unverified path
-cannot make a working machine worse.
+**What was measured and what was not.** The gate's `-cpu cortex-a57` has no FEAT_RNDR, so the boot log reads `FEAT_RNDR absent` and `t-getpid` passes - the negative path is measured. The positive path is **not**: QEMU's `-cpu max` (the obvious way to get the field set) does not boot under this machine's GICv2 wiring, so a draw from `RNDRRS` is code-reviewed rather than observed. As with §15.42 the change is additive over a previous "nothing", so an unverified path cannot make a working machine worse.
 
 **Gate:** `cargo xtask test --arch aarch64 t-getpid` → PASS, kunit 52/0.
 
@@ -859,88 +494,35 @@ cannot make a working machine worse.
 
 A board with no virtio-gpu still has a display, and the seam dropped it.
 
-**Record and loader.** `Handoff` grows six scalars after `rsdp_phys`
-(`fb_phys/fb_len/fb_width/fb_height/fb_stride/fb_format`); `BootInfo.framebuffer`
-is `Option<Framebuffer>`, and anything this kernel cannot draw (a zero
-dimension, an unknown format, `len < stride * 4 * height`) reads `None`
-(`src/boot/handoff.rs`, host-tested). The loader asks the firmware before
-`exit_boot_services` (`find_gop()`), declines `BltOnly` (whose
-`frame_buffer()` panics) and `Bitmask`, maps the screen identity and through
-the direct map *outside* `vm::map_physical_memory` (which keeps only RAM), and
-appends it as `KIND_FRAMEBUFFER`.
+**Record and loader.** `Handoff` grows six scalars after `rsdp_phys` (`fb_phys/fb_len/fb_width/fb_height/fb_stride/fb_format`); `BootInfo.framebuffer` is `Option<Framebuffer>`, and anything this kernel cannot draw (a zero dimension, an unknown format, `len < stride * 4 * height`) reads `None` (`src/boot/handoff.rs`, host-tested). The loader asks the firmware before `exit_boot_services` (`find_gop()`), declines `BltOnly` (whose `frame_buffer()` panics) and `Bitmask`, maps the screen identity and through the direct map *outside* `vm::map_physical_memory` (which keeps only RAM), and appends it as `KIND_FRAMEBUFFER`.
 
-**The node.** `src/drivers/fb.rs`'s `LinearFb` is the pixels as memory;
-`/dev/fb0`'s `FbDev` gained `Backing::{Virtio, Linear}`, so read, write, `mmap`
-and both `FBIOGET_*` are one implementation, `Scanout` carries `stride` (a
-firmware row may be padded) and `FBIOGET_FSCREENINFO` reports `stride * 4` and
-the device's own name (`efi-fb` vs `virtio-gpu`). A card still wins `/dev/fb0`.
+**The node.** `src/drivers/fb.rs`'s `LinearFb` is the pixels as memory; `/dev/fb0`'s `FbDev` gained `Backing::{Virtio, Linear}`, so read, write, `mmap` and both `FBIOGET_*` are one implementation, `Scanout` carries `stride` (a firmware row may be padded) and `FBIOGET_FSCREENINFO` reports `stride * 4` and the device's own name (`efi-fb` vs `virtio-gpu`). A card still wins `/dev/fb0`.
 
-**Measured** with the card swapped for `-device VGA` (reverted): `gop:
-1280x800, stride 1280, 4000 KiB at phys 0x80000000`, `efi-fb: 1280x800, 4000
-KiB at /dev/fb0`, `t-fbdev` passed, kunit 53/0; gate then x86_64 364/53-0, aarch64 361/52-0.
-Painting it is §15.49.
+**Measured** with the card swapped for `-device VGA` (reverted): `gop: 1280x800, stride 1280, 4000 KiB at phys 0x80000000`, `efi-fb: 1280x800, 4000 KiB at /dev/fb0`, `t-fbdev` passed, kunit 53/0; gate then x86_64 364/53-0, aarch64 361/52-0. Painting it is §15.49.
 
 ## §15.45 The device tree stops being a check and becomes the addresses (2026-12-02)
 
-Stage 5a read the firmware's tree and held it against the constants this machine
-was compiled with - a machine that reads its own description, not one that uses
-it: a board whose tree puts its PL011, GIC or PL031 elsewhere was refused rather
-than served. Now the tree is read once, before anything is configured, and the
-four addresses (console, distributor, CPU interface, real-time clock) are what
-the drivers reach.
+Stage 5a read the firmware's tree and held it against the constants this machine was compiled with - a machine that reads its own description, not one that uses it: a board whose tree puts its PL011, GIC or PL031 elsewhere was refused rather than served. Now the tree is read once, before anything is configured, and the four addresses (console, distributor, CPU interface, real-time clock) are what the drivers reach.
 
-**Ordering is the design.** `pl011::init()` used to run before the record was
-read because the boot's first lines are its own console; the record must be read
-before that now, since it says where the console is. `boot` reads it
-(`hal::kernel::boot_info`), runs `discovery::read`/`install`, then brings the
-UART up at the tree's address. The one line still on the compiled-in address is
-the "entered at EL3/EL0, stopping" report, which by definition precedes the tree
+**Ordering is the design.** `pl011::init()` used to run before the record was read because the boot's first lines are its own console; the record must be read before that now, since it says where the console is. `boot` reads it (`hal::kernel::boot_info`), runs `discovery::read`/`install`, then brings the UART up at the tree's address. The one line still on the compiled-in address is the "entered at EL3/EL0, stopping" report, which by definition precedes the tree
 - and reading it then is the last moment possible, because `paging::install`
 replaces the loader's address space.
 
-**Where the pins are.** The bytes-to-address step moved into `crates/fdt` as
-`Fdt::reg_of(compatible, nth)` with a host test over the same synthetic `virt`
-tree: the serial's one window, the GIC's *second* window (the CPU interface is
-not a second property), and the three ways there is no address (absent node,
-absent window, a `reg` ending mid-entry), each `None` rather than zero.
+**Where the pins are.** The bytes-to-address step moved into `crates/fdt` as `Fdt::reg_of(compatible, nth)` with a host test over the same synthetic `virt` tree: the serial's one window, the GIC's *second* window (the CPU interface is not a second property), and the three ways there is no address (absent node, absent window, a `reg` ending mid-entry), each `None` rather than zero.
 
-**What stayed a constant.** The window (`paging::DEVICE_PHYS`/`DEVICE_VIRT`) is
-this kernel's mapping choice, not a device address; the timer's lines
-(`TIMER_INTID` 30, `VTIMER_INTID` 27) are the architecture's numbering; each
-driver keeps its `PHYS` for a record with no tree (`-kernel` boots).
-`check_devices` compares the tree against the address each driver *reaches*.
+**What stayed a constant.** The window (`paging::DEVICE_PHYS`/`DEVICE_VIRT`) is this kernel's mapping choice, not a device address; the timer's lines (`TIMER_INTID` 30, `VTIMER_INTID` 27) are the architecture's numbering; each driver keeps its `PHYS` for a record with no tree (`-kernel` boots). `check_devices` compares the tree against the address each driver *reaches*.
 
-**Measured** on every aarch64 lane: `discovery: console 0x9000000 (the tree's,
-and it agrees with the constant)`, likewise the GIC at `0x8000000`/`0x8010000`
-and the clock at `0x9010000`. Agreement alone only shows the descriptions match;
-with `pl011::PHYS` one page off (`0x0900_1000`) the machine **booted and passed**
-(`t-getpid`, kunit 52/0) on the tree's address and the wire said `console
-0x9000000 (the tree's, which is not the compiled-in constant)`; the constant was
-then put back. A driver reading its compiled-in answer would have printed
-nothing at all - failing silently at the first character.
+**Measured** on every aarch64 lane: `discovery: console 0x9000000 (the tree's, and it agrees with the constant)`, likewise the GIC at `0x8000000`/`0x8010000` and the clock at `0x9010000`. Agreement alone only shows the descriptions match; with `pl011::PHYS` one page off (`0x0900_1000`) the machine **booted and passed** (`t-getpid`, kunit 52/0) on the tree's address and the wire said `console 0x9000000 (the tree's, which is not the compiled-in constant)`; the constant was then put back. A driver reading its compiled-in answer would have printed nothing at all - failing silently at the first character.
 
 **Gate:** `cargo xtask test --arch aarch64` PASS 361, kunit 52/0; clippy within the ratchet, fmt clean.
 
 ## §15.46 The interrupt controller becomes a family: GICv3 beside GICv2 (2026-12-02)
 
-A real aarch64 board is likelier to carry a GICv3, which is not GICv2 at two
-addresses: the CPU interface becomes system registers (`ICC_IAR1_EL1`,
-`ICC_EOIR1_EL1`, `ICC_PMR_EL1`, `ICC_IGRPEN1_EL1`) opened by `ICC_SRE_EL1`, and
-private lines move into a per-CPU redistributor (`0x2_0000` stride) with RD and
-SGI frames - the timer's PPIs would be armed nowhere by GICv2's
-`GICD_ISENABLER`.
+A real aarch64 board is likelier to carry a GICv3, which is not GICv2 at two addresses: the CPU interface becomes system registers (`ICC_IAR1_EL1`, `ICC_EOIR1_EL1`, `ICC_PMR_EL1`, `ICC_IGRPEN1_EL1`) opened by `ICC_SRE_EL1`, and private lines move into a per-CPU redistributor (`0x2_0000` stride) with RD and SGI frames - the timer's PPIs would be armed nowhere by GICv2's `GICD_ISENABLER`.
 
-The tree names `arm,gic-v3` or `arm,cortex-a15-gic`; `discovery::read` records
-version and redistributor base, and `gic::version()` is what dispatch asks.
-`gicv3.rs` sets `ICC_SRE_EL1` (refusing through the UART if it will not read
-back), turns affinity routing and Group 1 on, wakes the redistributor
-(`GICR_WAKER`: clear `ProcessorSleep`, wait for `ChildrenAsleep`), makes
-INTID 0..32 Group 1 in `GICR_IGROUPR0`, gives both timer lines priority `0x80`
-and enables them, then opens the CPU interface (`PMR=0xff`, `BPR1=0`,
-`CTLR=0`, `IGRPEN1=1`). `GICD_IROUTER` stays at reset: core 0.
+The tree names `arm,gic-v3` or `arm,cortex-a15-gic`; `discovery::read` records version and redistributor base, and `gic::version()` is what dispatch asks. `gicv3.rs` sets `ICC_SRE_EL1` (refusing through the UART if it will not read back), turns affinity routing and Group 1 on, wakes the redistributor (`GICR_WAKER`: clear `ProcessorSleep`, wait for `ChildrenAsleep`), makes INTID 0..32 Group 1 in `GICR_IGROUPR0`, gives both timer lines priority `0x80` and enables them, then opens the CPU interface (`PMR=0xff`, `BPR1=0`, `CTLR=0`, `IGRPEN1=1`). `GICD_IROUTER` stays at reset: core 0.
 
-The gate is now `-machine virt,gic-version=3`, so every aarch64 run drives the
-new path; GICv2 stays as the fallback for a tree naming it.
+The gate is now `-machine virt,gic-version=3`, so every aarch64 run drives the new path; GICv2 stays as the fallback for a tree naming it.
 
 ```
 interrupts: GICv3 (distributor 0x8000000), vector table at 0xffffffff80290800, timer on INTID 30
@@ -948,19 +530,13 @@ discovery: GICv3 distributor 0x8000000 (the tree's), redistributors at 0x80a0000
 devices: PL011 at 0x9000000, GICv3 at 0x8000000/0x80a0000, timer on PPI 14 (INTID 30)
 ```
 
-Gate: aarch64 361/52-0, x86_64 364/53-0; clippy and fmt clean. Not verified: a
-physical GICv3, `GICD_IROUTER` with several cores, LPI/MSI, other strides.
+Gate: aarch64 361/52-0, x86_64 364/53-0; clippy and fmt clean. Not verified: a physical GICv3, `GICD_IROUTER` with several cores, LPI/MSI, other strides.
 
 ## §15.47 Intel's 8254x becomes the x86 gate's network adapter (2026-12-02)
 
-A board carries Intel's part, not virtio, and the stack names a device by a
-contract (`NetDevice`) - so `e1000.rs` is a register file, two descriptor rings
-and the contract's four answers, polled (`IMS` off, `ICR` drained). It binds
-QEMU's `e1000`/`e1000e` ids; the gate's x86 line now asks for `e1000,netdev=n0`,
-so every x86 run drives it (aarch64 keeps `virtio-net-device`).
+A board carries Intel's part, not virtio, and the stack names a device by a contract (`NetDevice`) - so `e1000.rs` is a register file, two descriptor rings and the contract's four answers, polled (`IMS` off, `ICR` drained). It binds QEMU's `e1000`/`e1000e` ids; the gate's x86 line now asks for `e1000,netdev=n0`, so every x86 run drives it (aarch64 keeps `virtio-net-device`).
 
-Four bugs, one shape - the legacy descriptor's sixteen-byte tail means one thing
-going out and another coming back:
+Four bugs, one shape - the legacy descriptor's sixteen-byte tail means one thing going out and another coming back:
 
 1. **Transmit commands** live in byte 11; leaving it zero is a frame never told
    to send (`process_tx_desc` returns when `!(txd_lower & E1000_TXD_CMD_EOP)`).
@@ -974,42 +550,23 @@ going out and another coming back:
    address cleared the *buffer address's* low byte, not `DD`, so each reuse
    pointed the card one byte off (`t-netstats` alone passed, `t-netlat` failed).
 
-Measured: x86_64 PASS 364, kunit 53/0, `datagrams_per_sec=9126`; clippy and fmt
-clean. Not verified: a physical part, the EEPROM path, offload, multicast,
-MSI/INTx.
+Measured: x86_64 PASS 364, kunit 53/0, `datagrams_per_sec=9126`; clippy and fmt clean. Not verified: a physical part, the EEPROM path, offload, multicast, MSI/INTx.
 
 ## §15.48 An eMMC card becomes mmcblk0, and its commands take byte addresses (2026-12-02)
 
-A board's bulk storage is often eMMC on an SDHCI controller, so the gate's image
-now carries `sdhci-pci` + `emmc` and `sdhci.rs` is the third block class: the
-register file, the command word, SDMA through one bounce page, and `BlockDev`.
-Init is CMD0/1/2/3/7, CMD16, CMD8 for the extended CSD (the only door that
-answers the card's geometry - block 0 is the media's first block, all zeros),
-then CMD17/CMD24 for data.
+A board's bulk storage is often eMMC on an SDHCI controller, so the gate's image now carries `sdhci-pci` + `emmc` and `sdhci.rs` is the third block class: the register file, the command word, SDMA through one bounce page, and `BlockDev`. Init is CMD0/1/2/3/7, CMD16, CMD8 for the extended CSD (the only door that answers the card's geometry - block 0 is the media's first block, all zeros), then CMD17/CMD24 for data.
 
-**The argument is an address, and on this card it is a byte address.**
-`sd_req_get_address` shifts an argument nine bits only for a card that set
-`OCR.CARD_CAPACITY`; the `emmc` model never does, so `CMD24 arg 100` writes byte
+**The argument is an address, and on this card it is a byte address.** `sd_req_get_address` shifts an argument nine bits only for a card that set `OCR.CARD_CAPACITY`; the `emmc` model never does, so `CMD24 arg 100` writes byte
 100. Reads and writes agreed because both used the same wrong address, but a
-write of sector 100 appeared in 97-101 with the pattern sliding one byte per
-sector. `qemu -trace enable=sdcard_*` said it in one line
-(`WRITE_SINGLE_BLOCK arg 0x00000064`, `sdcard_req_addr req 0x64 addr 0x64`).
-`Card::address` multiplies by 512 only when OCR bit 30 is clear.
+write of sector 100 appeared in 97-101 with the pattern sliding one byte per sector. `qemu -trace enable=sdcard_*` said it in one line (`WRITE_SINGLE_BLOCK arg 0x00000064`, `sdcard_req_addr req 0x64 addr 0x64`). `Card::address` multiplies by 512 only when OCR bit 30 is clear.
 
-**Two smaller answers.** QEMU's eMMC has no CMD18/CMD25 entry, so the driver
-moves one block per command (`max_transfer` 512); a real card's multi-block form
-wants CMD23 first, named and not built. And the data path is SDMA, not the
-32-bit buffer port: the PIO write branch pushes whatever its FIFO holds at
-command time.
+**Two smaller answers.** QEMU's eMMC has no CMD18/CMD25 entry, so the driver moves one block per command (`max_transfer` 512); a real card's multi-block form wants CMD23 first, named and not built. And the data path is SDMA, not the 32-bit buffer port: the PIO write branch pushes whatever its FIFO holds at command time.
 
-**Measured**: x86_64 PASS 365 programs, kunit 53/0 (`t-sd` included); aarch64
-PASS 361, kunit 52/0. Not verified: a physical card, high-speed timing, eMMC
-boot/RPMB partitions, bus width above one.
+**Measured**: x86_64 PASS 365 programs, kunit 53/0 (`t-sd` included); aarch64 PASS 361, kunit 52/0. Not verified: a physical card, high-speed timing, eMMC boot/RPMB partitions, bus width above one.
 
 ## §15.49 The firmware's screen becomes a text console (2026-12-02)
 
-§15.44 gave the firmware's linear framebuffer a `/dev/fb0` and left it blank;
-the only painter was the virtio-gpu task. This adds the other half.
+§15.44 gave the firmware's linear framebuffer a `/dev/fb0` and left it blank; the only painter was the virtio-gpu task. This adds the other half.
 
 - `crates/term/src/blit.rs` gained `Order` (`Bgra`/`Rgba`): the card is BGRA,
   the firmware's `PixelFormat::Rgb` is `FB_FORMAT_RGBX` (red first). Only `put`
@@ -1023,21 +580,11 @@ the only painter was the virtio-gpu task. This adds the other half.
   `render::notify()`, so both display paths share one repaint decision.
 - A pitch wider than the visible width is refused (`blit` steps every line by `fb_w * 4`).
 
-Measured on a one-off x86 boot with `-device VGA` (the `firmware-fb` group, since
-the gate has a virtio-gpu card): `fbcon: 160x50 cells on 1280x800, painted
-straight into the firmware's block`, `=== PASS t-fbcon` (id `efi-fb`, 32 bpp,
-first text row holds paper and ink). Not verified: a real board's GOP and the
-second machine's firmware screen.
+Measured on a one-off x86 boot with `-device VGA` (the `firmware-fb` group, since the gate has a virtio-gpu card): `fbcon: 160x50 cells on 1280x800, painted straight into the firmware's block`, `=== PASS t-fbcon` (id `efi-fb`, 32 bpp, first text row holds paper and ink). Not verified: a real board's GOP and the second machine's firmware screen.
 
 ## §15.50 A pin about parking has to run where parking exists (2026-12-03)
 
-`block.what_a_read_costs_the_clock` lived at `Phase::Arch`, where the scheduler
-has not adopted the boot context, so `virtio::blk`'s `transfer` takes its
-*synchronous* call by design (`parks()` is false) and a 64 MiB read masks the
-machine for the device's whole latency. The case's claim - "the mask should be
-the submit/retire edge alone" - is about the *parked* wait and can only hold
-where a task exists to park. Green while the host served the read in 12 ms, red
-on a cold host's 53 ms - a reading of the host's disk, not the kernel.
+`block.what_a_read_costs_the_clock` lived at `Phase::Arch`, where the scheduler has not adopted the boot context, so `virtio::blk`'s `transfer` takes its *synchronous* call by design (`parks()` is false) and a 64 MiB read masks the machine for the device's whole latency. The case's claim - "the mask should be the submit/retire edge alone" - is about the *parked* wait and can only hold where a task exists to park. Green while the host served the read in 12 ms, red on a cold host's 53 ms - a reading of the host's disk, not the kernel.
 
 The suite now runs at `Phase::Scheduler` (beside `blk-drain`), asks `virtio::blk::parks()` before judging, and read `vda` in 11 ms.
 
@@ -1045,64 +592,23 @@ The suite now runs at `Phase::Scheduler` (beside `blk-drain`), asks `virtio::blk
 
 A real board's keyboard is USB; this kernel knew only PS/2 and virtio-input.
 
-**The wire, host-tested.** `crates/usb` holds the 16-byte TRB, the
-command/transfer/event types this driver uses, the descriptors, the boot report,
-and the HID usage -> Linux keycode table (`usage_keycode`, `key_bitmap`) - ten
-host tests pin the words. `src/drivers/xhci.rs`: a command ring with a link TRB
-per lap, an event ring with one ERST segment, control transfers on EP0,
-`enable slot` / `address device` / `configure endpoint` (boot keyboard, its
-interrupt IN endpoint), and a poll task that drains events and publishes each
-8-byte report through the same `EvdevNode` PS/2 uses (`xHCI` is polled, not
-interrupt-driven, like every other device here).
+**The wire, host-tested.** `crates/usb` holds the 16-byte TRB, the command/transfer/event types this driver uses, the descriptors, the boot report, and the HID usage -> Linux keycode table (`usage_keycode`, `key_bitmap`) - ten host tests pin the words. `src/drivers/xhci.rs`: a command ring with a link TRB per lap, an event ring with one ERST segment, control transfers on EP0, `enable slot` / `address device` / `configure endpoint` (boot keyboard, its interrupt IN endpoint), and a poll task that drains events and publishes each 8-byte report through the same `EvdevNode` PS/2 uses (`xHCI` is polled, not interrupt-driven, like every other device here).
 
-**Four bugs only a controller exposes.** (1) The interrupter is at
-`RTSOFF + 0x20`, not `RTSOFF`: the runtime block begins with `MFINDEX`, so
-`IMAN`/`ERSTSZ`/`ERDP` sit one 0x20 further; at `RTSOFF` that is the
-`usbsts 0x1000` HCE. (2) The input control
-context's dword0 must be **0** and dword1 **3**; writing 3/3 (a drop-flags
-context) is `TRB_ERROR`. (3) `DCBAAP` is a *one-based array of device-context
-pointers*, not the context page itself: with the page's own address there QEMU
-DMA'd a slot context to physical 0, which is also where the page allocator's
-zone-0 metadata lives - `KERNEL PANIC: #PF` in `pframe::Buddy::alloc`. (4) `IDT`
-is bit 6 of the **control** word, not of the status word; without it QEMU
-refuses the setup stage (`Setup TRB doesn't have IDT set`) and a control
-transfer never starts: `xfer_start` is logged and no event follows.
+**Four bugs only a controller exposes.** (1) The interrupter is at `RTSOFF + 0x20`, not `RTSOFF`: the runtime block begins with `MFINDEX`, so `IMAN`/`ERSTSZ`/`ERDP` sit one 0x20 further; at `RTSOFF` that is the `usbsts 0x1000` HCE. (2) The input control context's dword0 must be **0** and dword1 **3**; writing 3/3 (a drop-flags context) is `TRB_ERROR`. (3) `DCBAAP` is a *one-based array of device-context pointers*, not the context page itself: with the page's own address there QEMU DMA'd a slot context to physical 0, which is also where the page allocator's zone-0 metadata lives - `KERNEL PANIC: #PF` in `pframe::Buddy::alloc`. (4) `IDT` is bit 6 of the **control** word, not of the status word; without it QEMU refuses the setup stage (`Setup TRB doesn't have IDT set`) and a control transfer never starts: `xfer_start` is logged and no event follows.
 
-**Measured** on every x86_64 lane: `xhci: USB HID keyboard on slot 1, port 5,
-endpoint 0x81`, `=== PASS t-usb` (BUS_USB, EV_KEY non-empty). Not verified: real
-silicon, USB2/3 port registers, hubs, non-boot HID, two devices.
+**Measured** on every x86_64 lane: `xhci: USB HID keyboard on slot 1, port 5, endpoint 0x81`, `=== PASS t-usb` (BUS_USB, EV_KEY non-empty). Not verified: real silicon, USB2/3 port registers, hubs, non-boot HID, two devices.
 ## §15.52 The wire says how many processors the machine has (2026-12-03)
 
-`docs/notes/17-smp-deferral.md` proves the uniprocessor model; it also asks
-that the absence be *visible*. This slice makes it visible and no more: a
-registry (`src/smp.rs`), the firmware's own answer per machine
-(`arch::processors` - MADT entries with the enabled bit on x86_64, one `cpu@`
-node per core in the device tree on aarch64), and one boot line.
+`docs/notes/17-smp-deferral.md` proves the uniprocessor model; it also asks that the absence be *visible*. This slice makes it visible and no more: a registry (`src/smp.rs`), the firmware's own answer per machine (`arch::processors` - MADT entries with the enabled bit on x86_64, one `cpu@` node per core in the device tree on aarch64), and one boot line.
 
-**Measured.** `qemu.cpus = 1` prints `smp: 1 processor(s) ... ids [0]; 1
-online`, `qemu.cpus = 4` prints `ids [0, 1, 2, 3]` (aarch64 passes `-smp`
-too) to `kunit 53/0` and `52/0`, and the online entry is **the id the
-hardware answers** (`LAPIC`/`MPIDR_EL1`), not "the first it listed".
+**Measured.** `qemu.cpus = 1` prints `smp: 1 processor(s) ... ids [0]; 1 online`, `qemu.cpus = 4` prints `ids [0, 1, 2, 3]` (aarch64 passes `-smp` too) to `kunit 53/0` and `52/0`, and the online entry is **the id the hardware answers** (`LAPIC`/`MPIDR_EL1`), not "the first it listed".
 
-**The long-mode rung (x86_64).** A far jump that sets `PE` carries a 16-bit
-offset, so the protected-mode code segment takes the page as its base; the stub
-turns on PAE/LME, loads the kernel's CR3 and jumps into a 64-bit segment at the
-page's address (`paging::map_identity_exec` keeps it mapped). Each core takes
-its stack from HHDM and calls `smp::ap_entry`: `3 of 3 ... long mode on their
-own stacks and parked`, `4 online`, kunit 53/0.
+**The long-mode rung (x86_64).** A far jump that sets `PE` carries a 16-bit offset, so the protected-mode code segment takes the page as its base; the stub turns on PAE/LME, loads the kernel's CR3 and jumps into a 64-bit segment at the page's address (`paging::map_identity_exec` keeps it mapped). Each core takes its stack from HHDM and calls `smp::ap_entry`: `3 of 3 ... long mode on their own stacks and parked`, `4 online`, kunit 53/0.
 
 **The parked-core rung (2026-12-03).** `smp::ap_entry` runs one turn of kernel code before parking (`3 of 3 ... landing code (self-reported ids [1, 2, 3])`, `4 online`), after loading the GDT (no `ltr`: the TSS is the boot processor's), the IDT and its own APIC delivery, then `sti`.
 
-**The IPI reaches every core (corrected 2026-12-03).** "One of three answers"
-was the bring-up sequence, not the gate: a heartbeat probe showed cores 1 and
-2 frozen at ~49k while core 3 ran on (`cpus = 3` was `1 of 2`, `cpus = 2`
-green) - every core started so far dies when the next is started. `start` sent
-`IPI_INIT_ASSERT` **inside the per-AP loop**, and an INIT is level-triggered,
-so re-issuing it without deasserting took the earlier cores out of service. One broadcast INIT (shorthand 11), held
-10 ms, deasserted (`IPI_INIT_DEASSERT = 0x000C_8500`), then a SIPI each: `3 of
-3 ready core(s) answered the wake-up (3 posted)` on every lane, `366 programs
-over 4 lanes`, `kunit 53/0`. Traps: ICR delivery mode `101` INIT / `110` SIPI
-(`100` is NMI, so "deassert" `0x8400` kills the core it names); a core with no
-INIT never runs (`0 of 3`).
+**The IPI reaches every core (corrected 2026-12-03).** "One of three answers" was the bring-up sequence, not the gate: a heartbeat probe showed cores 1 and 2 frozen at ~49k while core 3 ran on (`cpus = 3` was `1 of 2`, `cpus = 2` green) - every core started so far dies when the next is started. `start` sent `IPI_INIT_ASSERT` **inside the per-AP loop**, and an INIT is level-triggered, so re-issuing it without deasserting took the earlier cores out of service. One broadcast INIT (shorthand 11), held 10 ms, deasserted (`IPI_INIT_DEASSERT = 0x000C_8500`), then a SIPI each: `3 of 3 ready core(s) answered the wake-up (3 posted)` on every lane, `366 programs over 4 lanes`, `kunit 53/0`. Traps: ICR delivery mode `101` INIT / `110` SIPI (`100` is NMI, so "deassert" `0x8400` kills the core it names); a core with no INIT never runs (`0 of 3`).
 
 **Per-processor blocks (2026-12-03).** `src/percpu.rs` gives each core a `Cpu` block (`task`/`irq_depth`/`need_resched`), attached by the boot and by every AP in `ap_entry`; `here()` indexes it by the machine's own id (`hal::processor_id`) because `swapgs` already owns GS in ring 0. Measured `per-processor blocks: 3 distinct of 3 (ids in block [1, 2, 3])` beside the lines above, pinned by three host tests. Each core also serves jobs the boot leaves for it (`smp::post_job` + a wake), and the measured `3 of 3 core(s) ran a job posted from the boot processor` is the first work a second processor does for the boot - the primitive a TLB shootdown or a cross-core wake rides on. The shootdown itself is measured too: `hal::flush_local_tlb` (CR3 reload on x86_64, `tlbi vmalle1` on aarch64) is posted as a job to every other core, the boot flushes its own, and every lane prints `4 of 4 core(s) flushed their TLB on request (boot included)` - the shape an `mm::unmap` uses before reusing a frame another core may hold. The scheduler's per-core run queue is the next rung.
+
+**One table, every core (2026-12-03).** `sched::runtime::with_table` was a `critical_section` borrow, which on SMP disables only the *local* core's interrupts - two cores could be inside `&mut Table` at once. It is now serialised across cores: `TABLE_OWNER` holds the entering core's token (its index + 1, so zero is free) and a `compare_exchange_weak` spin takes it; the same word makes the path **recursive per core**, because a closure that calls a helper which borrows again must not deadlock itself, while a *second* core still waits. The token is `CPUID.01H:EBX[31:24]` on x86_64 and `MPIDR_EL1 & 0xff` on aarch64 - both readable from the first instruction: the earlier attempts, a LAPIC MMIO read (the page is not mapped that early: it hung the boot) and `IA32_TSC_AUX` (unimplemented by the emulated CPU: `rdmsr` took a `#GP`), are the two failure modes this shape avoids, and `rsp >> 14` is the third (a deep call chain crosses a 16 KiB boundary and a nested entry looks like another core). The pin is `smp::table_lock_holds_across_cores`: a job posted to every ready AP and the boot each enter `with_table` 4000 times and bump a counter inside the closure, and the exact total must survive - measured `3 core(s) plus the boot entered the table 16000 times with no increment lost`. The host's `table_borrow_is_enforced` still pins the recursive path, and the whole gate runs through the lock (`366 programs, kunit 54/0`).

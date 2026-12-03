@@ -84,6 +84,19 @@ use mpos_vm::PAGE_SIZE;
 /// `BootInfo::kernel_virt_base` plus an offset rather than at the offset alone,
 /// and it is what `mm::vm::kernel_mappings` needs: it is handed these ranges and
 /// works out each one's physical address from the record.
+/// This core's index, for the scheduler's per-core table lock.
+///
+/// AArch64 has the register already: `MPIDR_EL1` is per core, readable from
+/// the first instruction and cheap (`mrs`), so no MSR is planted at boot.
+pub fn core_index() -> u32 {
+    let mpidr: u64;
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
+    (mpidr & 0xff) as u32
+}
+
+/// AArch64 keeps its identity in `MPIDR_EL1`; there is nothing to plant.
+pub fn set_core_index(_index: u32) {}
+
 pub fn kernel_sections() -> KernelSections {
     // These symbols are addresses, not objects - there is no `u8` behind them to
     // read, so take their address and never dereference it.
