@@ -457,6 +457,12 @@ pub fn init(info: &BootInfo) -> ! {
     kunit::reached(kunit::Phase::Arch, info);
 
     steps::start_scheduler();
+    // Before the scheduler suite: the suite's cases assert that every started
+    // core is in its own loop, and an AP only ever picks the probe task (the
+    // boot processor refuses `ap_runnable` work), so it cannot interfere with
+    // the tasks those cases drive through this core.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    steps::smp_scheduler_probe();
     #[cfg(feature = "selftest")]
     kunit::reached(kunit::Phase::Scheduler, info);
 

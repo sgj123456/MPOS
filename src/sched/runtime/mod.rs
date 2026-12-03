@@ -49,6 +49,7 @@ pub use child_exit::{
 pub use child_mm::*;
 pub use child_signal::*;
 pub use load::{init, resolve_script, spawn, spawn_init, spawn_user, try_spawn_user};
+pub(crate) use load::{init_core_scheduler, run_scheduler_here, spawn_ap_runnable};
 #[cfg(feature = "selftest")]
 pub use load::{lazy_layout_rules, refused_load_returns_frames};
 pub use pid::*;

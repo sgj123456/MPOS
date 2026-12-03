@@ -68,6 +68,64 @@ pub fn start_scheduler() {
     );
 }
 
+/// Hand every started core its own scheduler, and prove one dispatches a task.
+///
+/// Runs after [`start_scheduler`] because both halves need a built table: a
+/// core's scheduler task is created in it, and the probe task is queued in it.
+/// The probe task is `ap_runnable` - the only kind an AP may pick - so this
+/// reads the ready queue on another core without moving the rest of the boot
+/// off the boot processor. A machine whose APs never started does nothing
+/// here (aarch64 has none until PSCI start).
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub fn smp_scheduler_probe() {
+    let boot = mpos::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = mpos::smp::ids(&mut all);
+    let ids = &all[..listed];
+    let ready = mpos::smp::ready_count();
+    if ready == 0 {
+        return;
+    }
+    for &id in ids.iter().filter(|&&id| id != boot) {
+        mpos::smp::post_job(id, mpos::smp::enter_scheduler_job);
+    }
+    mpos::hal::wake_application_processors(ids, boot);
+    let mut inside = 1usize;
+    for _ in 0..2000 {
+        inside = 1 + ids
+            .iter()
+            .filter(|&&id| id != boot && mpos::smp::scheduling(id) != 0)
+            .count();
+        if inside > ready {
+            break;
+        }
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    }
+    mpos::println!(
+        "smp: {inside} of {} core(s) entered their own scheduler loop",
+        ready + 1
+    );
+    mpos::smp::spawn_ap_task_probe();
+    // A core that entered its loop is halted in it (nothing wakes it: it has no
+    // timer of its own yet), so the task queued after it entered waits until an
+    // IPI brings the core round the loop again.
+    mpos::hal::wake_application_processors(ids, boot);
+    let mut core = None;
+    for _ in 0..2000 {
+        core = mpos::smp::task_ran_core();
+        if core.is_some() {
+            break;
+        }
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    }
+    match core {
+        Some(id) => mpos::println!(
+            "smp: a kernel task was dispatched on core id {id:x} (the boot processor is {boot:x})"
+        ),
+        None => mpos::println!("smp: no started core dispatched the probe task"),
+    }
+}
+
 /// The boot task's filesystem: the standard file table over the tty table, and a
 /// ramfs as `/`.
 ///

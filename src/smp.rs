@@ -239,6 +239,55 @@ pub fn note_local_flush(id: u32) {
     FLUSHED[(id & 0xff) as usize].fetch_add(1, Ordering::Release);
 }
 
+static SCHEDULING: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+static RAN_CORE: AtomicU32 = AtomicU32::new(u32::MAX);
+static TASKS_RAN: AtomicU32 = AtomicU32::new(0);
+
+/// A job that gives the core running it a scheduler task of its own and enters
+/// that core's scheduler loop for the rest of the boot.
+///
+/// The core keeps the loop: from here on it dispatches tasks from the ready
+/// queue rather than serving posted jobs. Only tasks marked `ap_runnable` are
+/// ever handed to it, so the rest of the machine stays on the boot processor
+/// until the subsystems it touches are serialised for more than one core.
+#[cfg(target_os = "none")]
+pub fn enter_scheduler_job() {
+    let me = (crate::hal::processor_id() & 0xff) as usize;
+    crate::sched::init_core_scheduler();
+    SCHEDULING[me].store(1, Ordering::Release);
+    crate::sched::run_scheduler_here();
+}
+
+/// Whether the processor with this id has entered its own scheduler loop.
+pub fn scheduling(id: u32) -> u32 {
+    SCHEDULING[(id & 0xff) as usize].load(Ordering::Acquire)
+}
+
+/// Start the kernel task an AP is allowed to dispatch, and the counters the
+/// boot reads back to see which core ran it.
+#[cfg(target_os = "none")]
+///
+/// The task's whole body is two atomic stores: it must touch nothing another
+/// core could be inside, because it runs beside the boot processor.
+pub fn spawn_ap_task_probe() {
+    crate::sched::spawn_ap_runnable(|| {
+        let me = crate::percpu::here()
+            .id
+            .load(core::sync::atomic::Ordering::Acquire);
+        RAN_CORE.store(me, Ordering::Release);
+        TASKS_RAN.fetch_add(1, Ordering::Release);
+    });
+}
+
+/// The id of the core the probe task last ran on, once it has run at all.
+pub fn task_ran_core() -> Option<u32> {
+    if TASKS_RAN.load(Ordering::Acquire) == 0 {
+        None
+    } else {
+        Some(RAN_CORE.load(Ordering::Acquire))
+    }
+}
+
 /// How many times the job probe has run on the processor with this id.
 pub fn ap_ran(id: u32) -> u32 {
     AP_RAN[(id & 0xff) as usize].load(Ordering::Acquire)

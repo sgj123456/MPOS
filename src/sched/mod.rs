@@ -52,6 +52,11 @@ mod runtime;
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::{SCHED_ID, is_scheduler, sched_slot};
 
+/// The per-core scheduler doors: an AP makes its own scheduler task and runs
+/// the loop, and the boot's probe starts a task only an AP may dispatch.
+#[cfg(target_os = "none")]
+pub(crate) use runtime::{init_core_scheduler, run_scheduler_here, spawn_ap_runnable};
+
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.
 ///
 /// The nine numbers are Linux's whole line - the number, the six arguments in
