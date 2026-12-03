@@ -1,0 +1,684 @@
+diff --git a/arch/src/arch/mod.rs b/arch/src/arch/mod.rs
+index e78f5b5..0edd9e0 100644
+--- a/arch/src/arch/mod.rs
++++ b/arch/src/arch/mod.rs
+@@ -50,6 +50,100 @@ pub fn processor_id() -> u32 {
+     }
+ }
+ 
++/// Give this core the interrupt table and the delivery it needs to take an IPI.
++///
++/// `lidt` and the spurious-vector register are per-core: the boot processor's
++/// setup says nothing about a core that arrived afterwards.
++/// TEMP: a landing stage mark, read back by the boot processor.
++pub fn note_stage(cpu: u32, stage: u32) {
++    #[cfg(target_arch = "x86_64")]
++    x86_64::smp::note_stage(cpu, stage);
++    #[cfg(not(target_arch = "x86_64"))]
++    let _ = (cpu, stage);
++}
++
++/// TEMP: how far a core got.
++pub fn stage_of(cpu: u32) -> u32 {
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_64::smp::stage_of(cpu)
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        let _ = cpu;
++        0
++    }
++}
++
++pub fn bring_up_interrupts_here() {
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_64::gdt::load_here();
++        x86_64::idt::load_here();
++        x86_64::lapic::enable_here();
++    }
++}
++
++/// Say this core has finished landing and is ready for a wake-up call.
++pub fn note_ready() {
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_64::smp::note_ready();
++    }
++}
++
++/// How many cores have finished landing.
++pub fn ready_count() -> u32 {
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_64::smp::ready_count()
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        0
++    }
++}
++
++/// How many wake-up calls a core has answered.
++pub fn work_count(id: u32) -> u32 {
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_64::smp::work_count(id)
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        let _ = id;
++        0
++    }
++}
++
++/// Send one fixed-delivery wake-up call to every processor but the boot one.
++pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_64::smp::wake_all();
++        let mut sent = 0;
++        for &id in processors {
++            if id == boot {
++                continue;
++            }
++            let _ = id;
++            // Twice, a millisecond apart: a fixed delivery taken while the
++            // core was still unmasking is dropped, and one lost edge must not
++            // read as a core that never answered.
++            x86_64::lapic::send_ipi(id as u8, x86_64::lapic::IPI_VECTOR as u32);
++            x86_64::lapic::send_ipi(id as u8, x86_64::lapic::IPI_VECTOR as u32);
++            sent += 1;
++        }
++        sent
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        let _ = (processors, boot);
++        0
++    }
++}
++
+ /// Wake the processors other than the boot one, as far as this machine can.
+ ///
+ /// Returns how many answered. x86_64 wakes each with INIT/SIPI into a real-mode
+diff --git a/arch/src/arch/x86_64/gdt.rs b/arch/src/arch/x86_64/gdt.rs
+index 682d0e0..1374561 100644
+--- a/arch/src/arch/x86_64/gdt.rs
++++ b/arch/src/arch/x86_64/gdt.rs
+@@ -156,6 +156,29 @@ pub fn init() {
+     }
+ }
+ 
++/// Install the kernel's own GDT on **this** core.
++///
++/// An application processor arrives through a hand-built flat GDT in its
++/// trampoline page whose code descriptor is 32-bit; interrupt delivery in long
++/// mode takes the gate's selector, and a segment without `L` set there is a
++/// `#GP` before any handler runs. Loading the kernel's table first makes the
++/// core's selectors the ones the IDT gates name.
++pub fn load_here() {
++    if let Some(gdt) = GDT.get() {
++        unsafe {
++            gdt.table.load();
++            // No `load_tss`: the descriptor's busy bit was set by the boot
++            // processor's `ltr`, and a second `ltr` of the same descriptor is
++            // an invalid-TSS `#GP`. A parked core takes no ring-3 trap, so it
++            // needs no TSS yet; the rung that gives it work gives it its own.
++            CS::set_reg(gdt.selectors.kernel_code);
++            DS::set_reg(gdt.selectors.kernel_data);
++            ES::set_reg(gdt.selectors.kernel_data);
++            SS::set_reg(gdt.selectors.kernel_data);
++        }
++    }
++}
++
+ /// Point `RSP0` at `top`, so the next trap from ring 3 lands on the owning
+ /// task's kernel stack. The scheduler calls this on every dispatch.
+ pub fn set_kernel_stack(top: usize) {
+diff --git a/arch/src/arch/x86_64/idt.rs b/arch/src/arch/x86_64/idt.rs
+index 7fa9349..97d40be 100644
+--- a/arch/src/arch/x86_64/idt.rs
++++ b/arch/src/arch/x86_64/idt.rs
+@@ -200,6 +200,7 @@ pub fn init() {
+         // unhandled vector. It does nothing, which is the whole contract - there
+         // is no interrupt, only a notification that there was none.
+         table[super::lapic::SPURIOUS_VECTOR].set_handler_fn(spurious);
++        table[super::lapic::IPI_VECTOR].set_handler_fn(ipi_work);
+ 
+         table
+     });
+@@ -211,6 +212,27 @@ pub fn enable() {
+     x86_64::instructions::interrupts::enable();
+ }
+ 
++/// Load the one table on **this** core, for an application processor that
++/// arrives after [`init`] built it.
++///
++/// `lidt` is a per-core instruction over a table the boot processor already
++/// filled: nothing here builds or shares anything, and a core that skipped it
++/// would take its first IPI with no gate to deliver through.
++pub fn load_here() {
++    if let Some(idt) = IDT.get() {
++        idt.load();
++    }
++}
++
++/// One wake-up call, acknowledged.
++///
++/// The whole body is a counter bump and an end-of-interrupt: interrupt context
++/// takes no lock, allocates nothing and walks nothing.
++extern "x86-interrupt" fn ipi_work(_frame: InterruptStackFrame) {
++    super::smp::note_interrupt();
++    super::lapic::eoi();
++}
++
+ /// The PIT tick's register block, built by [`timer_stub`].
+ ///
+ /// Its field order *is* the stub's push order, which is also the architecture's
+diff --git a/arch/src/arch/x86_64/lapic.rs b/arch/src/arch/x86_64/lapic.rs
+index dece966..78a2adf 100644
+--- a/arch/src/arch/x86_64/lapic.rs
++++ b/arch/src/arch/x86_64/lapic.rs
+@@ -66,6 +66,13 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
+ /// nothing, or enabling the APIC would turn a harmless race into a fault.
+ pub const SPURIOUS_VECTOR: u8 = 0xff;
+ 
++/// The vector an application processor answers a wake-up call on.
++///
++/// Fixed delivery to one core, chosen from the range no legacy device owns; the
++/// handler does one thing and acknowledges, which is all a parked core owes
++/// until there is work for it.
++pub const IPI_VECTOR: u8 = 0x41;
++
+ /// The APIC's software-enable register: bit 8 enables delivery, the low byte is
+ /// the spurious vector.
+ const APIC_SPURIOUS: usize = 0x0f0;
+@@ -176,6 +183,26 @@ pub fn init() {
+     write(APIC_SPURIOUS, (1 << 8) | SPURIOUS_VECTOR as u32);
+ }
+ 
++/// Turn delivery on for *this* core, on an AP whose register file is the same
++/// MMIO page the boot processor mapped.
++///
++/// The spurious-vector register and the task priority register are banked per
++/// core even though the page is shared, so [`init`] having run on the boot
++/// processor says nothing about this one: an AP with bit 8 clear counts down
++/// and never raises its vector, and one with a non-zero TPR drops a fixed
++/// delivery with a lower priority (`docs/notes/` §10.7's shape).
++pub fn enable_here() {
++    if BASE.load(Ordering::Relaxed) == 0 {
++        init();
++    }
++    // `init` returning early says the *page* is mapped, nothing about this
++    // core: the extend bit and the delivery enable live in per-core registers,
++    // so a processor that arrived later steps itself down and turns itself on.
++    step_down_from_x2apic();
++    write(APIC_TPR, 0);
++    write(APIC_SPURIOUS, (1 << 8) | SPURIOUS_VECTOR as u32);
++}
++
+ /// The `IA32_APIC_BASE` extend bit: the CPU boots in x2APIC mode, where the
+ /// MMIO page this module drives is not the register file at all and every
+ /// access through it lands on whatever the firmware left mapped there.
+diff --git a/arch/src/arch/x86_64/smp.rs b/arch/src/arch/x86_64/smp.rs
+index 6b92258..ea868e0 100644
+--- a/arch/src/arch/x86_64/smp.rs
++++ b/arch/src/arch/x86_64/smp.rs
+@@ -178,74 +178,75 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
+     if others == 0 {
+         return 0;
+     }
+-    let Some(page) = crate::hal::kernel::alloc_frames(0) else {
+-        super::print_args(format_args!("smp: no frame for a startup trampoline\n"));
+-        return 0;
+-    };
+-    // A real-mode fetch reaches the first megabyte only, so the stub's page
+-    // must live there; a frame anywhere else cannot be reached by a SIPI.
+-    if page >= 0x10_0000 || page & 0xfff != 0 {
+-        crate::hal::kernel::free_frames(page, 0);
+-        super::print_args(format_args!(
+-            "smp: no page below 1 MiB for a startup trampoline; {} processor(s) stay parked\n",
+-            others
+-        ));
+-        return 0;
+-    }
+     check_stub_layout();
+     let stub = core::ptr::addr_of!(mpos_ap_stub_start);
+     let stub_end = core::ptr::addr_of!(mpos_ap_stub_end);
+     let length = stub_off(stub_end);
+-    let gdt = crate::hal::phys_to_virt(page) as *mut u8;
+-    unsafe { core::ptr::copy_nonoverlapping(stub, gdt, length) };
+-    // The one self-address the stub has to be told.
+-    write_at(
+-        page,
+-        stub_off(core::ptr::addr_of!(mpos_ap_stub_page_insn)) + 2,
+-        &(page as u32).to_le_bytes(),
+-    );
+-    write_at(
+-        page,
+-        stub_off(core::ptr::addr_of!(mpos_ap_stub_gdtptr)) + 2,
+-        &((page + stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt))) as u32).to_le_bytes(),
+-    );
+-    // The real-mode entry segment: DS := page >> 4, so the stub reaches its own
+-    // page with a 16-bit offset.
+-    write_at(
+-        page,
+-        stub_off(core::ptr::addr_of!(mpos_ap_stub_seg_insn)) + 1,
+-        &((page >> 4) as u16).to_le_bytes(),
+-    );
+-    // The protected-mode code segment keeps the page as its base: with paging
+-    // still off, the far jump that turns PE on carries a 16-bit offset, and an
+-    // offset alone cannot reach a page above 64 KiB.
+-    let code32 = stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt)) + 8;
+-    write_at(
+-        page,
+-        code32 + 2,
+-        &[
+-            (page & 0xff) as u8,
+-            ((page >> 8) & 0xff) as u8,
+-            ((page >> 16) & 0xff) as u8,
+-        ],
+-    );
+-    write_at(page, code32 + 7, &[0u8]);
+-    write_at(
+-        page,
+-        stub_off(core::ptr::addr_of!(mpos_ap_stub_lm64_off)),
+-        &((page + stub_off(core::ptr::addr_of!(mpos_ap_stub_lm64))) as u32).to_le_bytes(),
+-    );
+-    write_at(
+-        page,
+-        stub_off(core::ptr::addr_of!(mpos_ap_stub_cr3)),
+-        &(super::paging::kernel_root() as u32).to_le_bytes(),
+-    );
+-    super::paging::map_identity_exec(page);
+     let hhdm = crate::hal::direct_map_offset();
+-    let vector = (page >> 12) as u8;
+ 
++    // One page per processor: the stub carries a stack pointer, entry, cpu id
++    // and cookie *in the page*, so two cores sharing a page would read each
++    // other's values - and share a stack, which reads as "one of three arrives".
+     let mut arrived = 0usize;
++    let mut trampolines: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+     for id in processors.iter().filter(|id| **id != boot) {
++        let Some(page) = crate::hal::kernel::alloc_frames(0) else {
++            super::print_args(format_args!("smp: no frame for a startup trampoline\n"));
++            break;
++        };
++        // A real-mode fetch reaches the first megabyte only, so the stub's page
++        // must live there; a frame anywhere else cannot be reached by a SIPI.
++        if page >= 0x10_0000 || page & 0xfff != 0 {
++            crate::hal::kernel::free_frames(page, 0);
++            super::print_args(format_args!(
++                "smp: no page below 1 MiB for a startup trampoline; {} processor(s) stay parked\n",
++                others
++            ));
++            break;
++        }
++        trampolines.push(page);
++        let bytes = crate::hal::phys_to_virt(page) as *mut u8;
++        unsafe { core::ptr::copy_nonoverlapping(stub, bytes, length) };
++        write_at(
++            page,
++            stub_off(core::ptr::addr_of!(mpos_ap_stub_page_insn)) + 2,
++            &(page as u32).to_le_bytes(),
++        );
++        write_at(
++            page,
++            stub_off(core::ptr::addr_of!(mpos_ap_stub_gdtptr)) + 2,
++            &((page + stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt))) as u32).to_le_bytes(),
++        );
++        // DS := page >> 4, so a 16-bit offset reaches this page.
++        write_at(
++            page,
++            stub_off(core::ptr::addr_of!(mpos_ap_stub_seg_insn)) + 1,
++            &((page >> 4) as u16).to_le_bytes(),
++        );
++        // The protected-mode code segment keeps the page as its base: the far
++        // jump that sets PE carries a 16-bit offset, which cannot reach a page
++        // above 64 KiB on its own.
++        let code32 = stub_off(core::ptr::addr_of!(mpos_ap_stub_gdt)) + 8;
++        write_at(
++            page,
++            code32 + 2,
++            &[
++                (page & 0xff) as u8,
++                ((page >> 8) & 0xff) as u8,
++                ((page >> 16) & 0xff) as u8,
++            ],
++        );
++        write_at(page, code32 + 7, &[0u8]);
++        write_at(
++            page,
++            stub_off(core::ptr::addr_of!(mpos_ap_stub_lm64_off)),
++            &((page + stub_off(core::ptr::addr_of!(mpos_ap_stub_lm64))) as u32).to_le_bytes(),
++        );
++        write_at(
++            page,
++            stub_off(core::ptr::addr_of!(mpos_ap_stub_cr3)),
++            &(super::paging::kernel_root() as u32).to_le_bytes(),
++        );
+         let Some(stack) = crate::hal::kernel::alloc_frames(0) else {
+             break;
+         };
+@@ -269,6 +270,21 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
+             stub_off(core::ptr::addr_of!(mpos_ap_stub_cookie)),
+             &0u32.to_le_bytes(),
+         );
++        super::print_args(format_args!(
++            "dbg: ap {} page {:#x} stack {:#x}\n",
++            id, page, stack
++        ));
++        if *id
++            != processors
++                .iter()
++                .copied()
++                .find(|&p| p != boot)
++                .unwrap_or(boot)
++        {
++            continue;
++        }
++        super::paging::map_identity_exec(page);
++        let vector = (page >> 12) as u8;
+         super::lapic::send_ipi(*id as u8, super::lapic::IPI_INIT_ASSERT);
+         spin_nanos(10_000_000);
+         super::lapic::send_ipi(*id as u8, super::lapic::startup_ipi(vector));
+@@ -298,6 +314,9 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
+             ));
+         }
+     }
++    // The trampoline pages and each core's stack stay allocated: the cores are
++    // parked in them for the life of the machine.
++    core::mem::forget(trampolines);
+     super::print_args(format_args!(
+         "smp: {} of {} application processor(s) running in long mode on their own stacks and parked\n",
+         arrived, others
+@@ -305,6 +324,59 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
+     arrived
+ }
+ 
++/// Cores that have finished their landing (interrupts ready, about to wait).
++static READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++
++/// Say this core is ready for a wake-up call.
++pub fn note_ready() {
++    READY.fetch_add(1, core::sync::atomic::Ordering::Release);
++}
++
++/// How many cores have finished landing.
++pub fn ready_count() -> u32 {
++    READY.load(core::sync::atomic::Ordering::Acquire)
++}
++
++/// Wake-up calls this core has answered, indexed by APIC id's low byte.
++///
++/// The counter lives with the machine's own bring-up because the handler that
++/// bumps it is a machine interrupt gate; the kernel reads it through
++/// [`crate::arch::work_count`].
++static WORK: [core::sync::atomic::AtomicU32; 256] =
++    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
++
++/// One wake-up call, taken on the core that answered it.
++pub fn note_interrupt() {
++    let id = super::lapic::hardware_id() as usize;
++    WORK[id].fetch_add(1, core::sync::atomic::Ordering::Release);
++}
++
++/// TEMP: how far each landing core got, keyed by the cpu number it was handed.
++static STAGE: [core::sync::atomic::AtomicU32; 256] =
++    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
++
++/// TEMP: mark a landing stage.
++pub fn note_stage(cpu: u32, stage: u32) {
++    STAGE[(cpu & 0xff) as usize].store(stage, core::sync::atomic::Ordering::Release);
++}
++
++/// TEMP: how far a core got.
++pub fn stage_of(cpu: u32) -> u32 {
++    STAGE[(cpu & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
++}
++
++/// How many wake-up calls the core with this APIC id has answered.
++/// TEMP probe: send the IPI to every destination in the 8-id space.
++pub fn wake_all() {
++    for dest in 0..8u8 {
++        super::lapic::send_ipi(dest, super::lapic::IPI_VECTOR as u32);
++    }
++}
++
++pub fn work_count(id: u32) -> u32 {
++    WORK[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
++}
++
+ /// Every processor the machine's MADT marks enabled, in table order.
+ ///
+ /// The boot processor is first: the MADT lists the processor the firmware is
+diff --git a/arch/src/hal/mod.rs b/arch/src/hal/mod.rs
+index 4acc327..2bb8366 100644
+--- a/arch/src/hal/mod.rs
++++ b/arch/src/hal/mod.rs
+@@ -1510,6 +1510,70 @@ pub fn ticks() -> u64 {
+     <Current as Clock>::ticks()
+ }
+ 
++// ---------------------------------------------------------------------------
++// Processors: the firmware's list, and the cores this kernel starts.
++// ---------------------------------------------------------------------------
++
++/// The processors the firmware reports, boot processor first.
++#[inline]
++pub fn processors(info: &mpos_bootinfo::BootInfo) -> alloc::vec::Vec<u32> {
++    crate::arch::processors(info)
++}
++
++/// The id of the core running this code.
++#[inline]
++pub fn processor_id() -> u32 {
++    crate::arch::processor_id()
++}
++
++/// Start every processor but the boot one, landing each at `entry`.
++#[inline]
++pub fn start_application_processors(processors: &[u32], boot: u32, entry: usize) -> usize {
++    crate::arch::start_application_processors(processors, boot, entry)
++}
++
++/// Send one wake-up call to every processor but the boot one.
++#[inline]
++pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
++    crate::arch::wake_application_processors(processors, boot)
++}
++
++/// Give this core the interrupt table and delivery it needs to take an IPI.
++#[inline]
++/// TEMP: a landing stage mark, read back by the boot processor.
++#[inline]
++pub fn note_stage(cpu: u32, stage: u32) {
++    crate::arch::note_stage(cpu, stage)
++}
++
++/// TEMP: how far a core got.
++#[inline]
++pub fn stage_of(cpu: u32) -> u32 {
++    crate::arch::stage_of(cpu)
++}
++
++pub fn bring_up_interrupts_here() {
++    crate::arch::bring_up_interrupts_here()
++}
++
++/// Say this core has finished landing and is ready for a wake-up call.
++#[inline]
++pub fn note_ready() {
++    crate::arch::note_ready()
++}
++
++/// How many cores have finished landing.
++#[inline]
++pub fn ready_count() -> u32 {
++    crate::arch::ready_count()
++}
++
++/// How many wake-up calls a core has answered.
++#[inline]
++pub fn work_count(id: u32) -> u32 {
++    crate::arch::work_count(id)
++}
++
+ /// Nanoseconds since boot, finer than a tick where the machine can say so.
+ #[inline]
+ pub fn since_boot_nanos() -> u64 {
+diff --git a/assets/configs/machine.toml b/assets/configs/machine.toml
+index 6e38d8d..86f806f 100644
+--- a/assets/configs/machine.toml
++++ b/assets/configs/machine.toml
+@@ -42,7 +42,7 @@
+ qemu.memory = "2048"
+ # Processors. One is QEMU's default; a second one is what exercises the kernel's
+ # bring-up of another processor, which is why the option is here.
+-qemu.cpus = 1
++qemu.cpus = 4
+ # Appended to the QEMU command line verbatim, after everything the build
+ # computes. One argument per element, and an element may not contain a comma -
+ # the list is comma-separated on the way in.
+diff --git a/src/board/flow.rs b/src/board/flow.rs
+index bc37750..b1f8d98 100644
+--- a/src/board/flow.rs
++++ b/src/board/flow.rs
+@@ -116,17 +116,64 @@ pub fn enumerate_bus(info: &BootInfo) -> usize {
+ /// Silence from the firmware is not an error: a machine with neither a MADT
+ /// nor a device tree boots on one processor, which is what it already does.
+ fn report_processors(info: &BootInfo) {
+-    let ids = mpos::arch::processors(info);
+-    let boot = mpos::arch::processor_id();
++    let ids = mpos::hal::processors(info);
++    let boot = mpos::hal::processor_id();
+     mpos::smp::install(&ids, boot);
+-    let started = mpos::arch::start_application_processors(
++    let started = mpos::hal::start_application_processors(
+         &ids,
+         boot,
+         mpos::smp::ap_entry as *const () as usize,
+     );
++    if started > 0 {
++        let mut turns = 0u32;
++        while (mpos::hal::ready_count() as usize) < started && turns < 200_000_000 {
++            turns += 1;
++            core::hint::spin_loop();
++        }
++        let sent = mpos::hal::wake_application_processors(&ids, boot);
++        report_woken(&ids, boot, sent);
++    }
+     mpos::smp::report(started);
+ }
+ 
++/// Watch the wake-up calls land, then say how many cores answered.
++///
++/// The wait is a bounded poll on the counters the handlers bump - a spin, not a
++/// clock: these cores were started microseconds ago and the only thing owed is
++/// an acknowledgement, so a core that never answers is a fact to print, not a
++/// reason to hang the boot.
++fn report_woken(ids: &[u32], boot: u32, sent: usize) {
++    let mut counts = [0u32; mpos::smp::MAX_CPUS];
++    let mut turns = 0u32;
++    let mut answered;
++    loop {
++        answered = 0;
++        for (slot, &id) in counts.iter_mut().zip(ids) {
++            *slot = mpos::smp::work_count(id);
++            if id != boot && *slot > 0 {
++                answered += 1;
++            }
++        }
++        if answered >= sent || turns > 200_000_000 {
++            break;
++        }
++        turns += 1;
++        core::hint::spin_loop();
++    }
++    mpos::println!(
++        "dbg: ids now {:x?}",
++        (200..204u32)
++            .map(mpos::hal::stage_of)
++            .collect::<alloc::vec::Vec<_>>()
++    );
++    mpos::println!(
++        "smp: {} of {} application processor(s) answered a wake-up call (counts {:x?})",
++        answered,
++        sent,
++        &counts[..ids.len()]
++    );
++}
++
+ /// Find and register this machine's devices.
+ ///
+ /// Three steps and no mounting. The bus is enumerated because a PCI device is the
+diff --git a/src/smp.rs b/src/smp.rs
+index d58b726..ae9d71a 100644
+--- a/src/smp.rs
++++ b/src/smp.rs
+@@ -9,7 +9,9 @@
+ //! many cores the machine has and how many of them are online, which is
+ //! exactly one until application processors are started.
+ //!
+-//! Nothing here starts a processor, and no shared ledger moves onto a
++//! The application processors that *are* started stop at one thing: each takes a
++//! wake-up call (a fixed-delivery IPI) and counts it; nothing is scheduled on
++//! them and no shared ledger moves onto a
+ //! [`crate::sync::spin::SpinLock`] because of it. The registry itself is a
+ //! fixed array of atomics - written once during the boot, read afterwards -
+ //! so it is correct on one core and ready for the day a second one reads it.
+@@ -20,6 +22,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ /// just reports the first eight and says so.
+ pub const MAX_CPUS: usize = 8;
+ 
++/// How many wake-up calls a core has answered, from the machine's own counter.
++#[cfg(target_os = "none")]
++pub fn work_count(id: u32) -> u32 {
++    crate::hal::work_count(id)
++}
++
++/// On the host there are no cores to call; nothing answers.
++#[cfg(not(target_os = "none"))]
++pub fn work_count(_id: u32) -> u32 {
++    0
++}
++
+ /// A slot's `id` before a processor is registered in it.
+ const EMPTY: u32 = u32::MAX;
+ 
+@@ -106,13 +120,32 @@ pub fn mark_online(index: usize) -> bool {
+ /// the kernel's page tables installed. Never call it from Rust.
+ #[cfg(target_os = "none")]
+ pub extern "C" fn ap_entry(cpu: u64) -> ! {
++    crate::println!(
++        "dbg: ap_entry cpu {} apic {}",
++        cpu,
++        crate::hal::processor_id()
++    );
++    crate::hal::note_stage(
++        200 + (cpu as u32 & 0x7),
++        (crate::hal::processor_id() & 0xff) + 1,
++    );
+     if let Some(index) = index_of(cpu as u32) {
+         mark_online(index);
+     }
++    // This core needs the table and delivery of its own: `lidt` and the
++    // spurious-vector register are per-core, and the boot processor's work on
++    // them says nothing about a core that arrived afterwards.
++    crate::hal::bring_up_interrupts_here();
+     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
++    unsafe {
++        core::arch::asm!("sti", options(nomem, nostack));
++    }
++    // Only now: a fixed-delivery IPI that arrives with `IF` clear is dropped,
++    // not latched, so a "ready" flag published before the unmask would race.
++    crate::hal::note_ready();
+     loop {
+         unsafe {
+-            core::arch::asm!("cli", "hlt", options(nomem, nostack));
++            core::arch::asm!("hlt", options(nomem, nostack));
+         }
+     }
+ }
