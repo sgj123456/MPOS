@@ -1103,7 +1103,7 @@ three traps a "start a core" story hides: a second `ltr` of one TSS descriptor
 is an invalid-TSS `#GP` (busy bit in the descriptor, register per core); each
 core needs its own trampoline page, since the stub keeps stack, entry, cpu and
 cookie *in the page*; and a fixed-delivery IPI sent while a core is unmasking is
-dropped, not latched. Fixed, all four report online - then only the core the
-MADT calls `1` answers: a direct SIPI to it lands there, while `2` and `3` take
-nothing, so the ids the table reports and the ids the emulated board delivers to
-disagree. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
+dropped, not latched. Fixed, all four report online - then delivery is not
+repeatable: three SIPIs land page `3`; one addressing `3` alone lands nothing,
+one addressing `1` lands on id 1. The same address answers once and not next,
+so AP startup here is not a stable measurement. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
