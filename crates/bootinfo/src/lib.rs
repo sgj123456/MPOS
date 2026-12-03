@@ -155,7 +155,35 @@ pub struct Handoff {
     /// before this field writes nothing here, and that reads as "no tables"
     /// rather than as a stale address, so [`HANDOFF_MAGIC`] does not move.
     pub rsdp_phys: u64,
+
+    /// The firmware's linear framebuffer (`EFI_GRAPHICS_OUTPUT_PROTOCOL`), as
+    /// the loader found it before boot services went away. A zero `fb_len` is
+    /// "this firmware published no usable framebuffer", which is the same
+    /// absent-by-zero spelling `dtb_len` uses - and, like the fields above,
+    /// these are appended so an older loader's silence reads as absence rather
+    /// than as a stale screen.
+    ///
+    /// Physical rather than a direct-map address: the loader added the
+    /// buffer's own region to the page tables as `KIND_FRAMEBUFFER`, so the
+    /// kernel reaches it through the direct map the record names, and the
+    /// region is not allocatable memory.
+    pub fb_phys: u64,
+    pub fb_len: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    /// Pixels per scanline. Not always the width: a firmware may pad rows for
+    /// alignment, and a program that assumes `width` writes a sheared picture.
+    pub fb_stride: u32,
+    /// How a pixel's bytes are ordered: 0 = RGBX (red at the lowest byte),
+    /// 1 = BGRX. The two constants below; anything else is a framebuffer this
+    /// kernel does not know how to describe and reads as absent.
+    pub fb_format: u32,
 }
+
+/// A pixel's bytes are laid out red, green, blue, unused.
+pub const FB_FORMAT_RGBX: u32 = 0;
+/// A pixel's bytes are laid out blue, green, red, unused.
+pub const FB_FORMAT_BGRX: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // The kernel's view: what `collect` turns the record into.
@@ -232,6 +260,47 @@ impl fmt::Debug for MemRegion {
     }
 }
 
+/// The firmware's own display buffer, when it published one.
+///
+/// A board with no virtio card still has a screen: the firmware set one up for
+/// its own console and left it describing itself. This is the machine's
+/// answer to "where do pixels go", and what `drivers::fb` turns into
+/// `/dev/fb0` when no virtio-gpu device claimed that name.
+#[derive(Clone, Copy, Debug)]
+pub struct Framebuffer {
+    /// Physical address of the first pixel.
+    pub phys: usize,
+    /// The buffer's length in bytes.
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    /// Pixels per scanline (see [`Handoff::fb_stride`]).
+    pub stride: u32,
+    /// [`FB_FORMAT_RGBX`] or [`FB_FORMAT_BGRX`].
+    pub format: u32,
+}
+
+impl Framebuffer {
+    /// The visible size, in pixels.
+    pub fn dims(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Bytes from the start of one row to the start of the next.
+    pub fn line_bytes(&self) -> usize {
+        self.stride as usize * 4
+    }
+
+    /// Whether the row padding the firmware described is coherent with the
+    /// buffer length - a screen whose buffer is shorter than one stride times
+    /// its height cannot be drawn without writing past it.
+    pub fn is_coherent(&self) -> bool {
+        self.line_bytes()
+            .checked_mul(self.height as usize)
+            .is_some_and(|need| need <= self.len)
+    }
+}
+
 /// Everything the kernel needs to know about the machine, gathered once at boot.
 pub struct BootInfo {
     /// Add to a physical address to get its kernel-virtual direct-map address.
@@ -255,6 +324,10 @@ pub struct BootInfo {
     /// every x86_64 boot - so a caller that *needs* one asks for it by name
     /// rather than treating the absence as an empty machine.
     pub dtb: Option<&'static [u8]>,
+    /// The firmware's linear framebuffer, when it published one. `None` means
+    /// no screen was described - a headless board, or a firmware that only
+    /// offers Blt-only drawing.
+    pub framebuffer: Option<Framebuffer>,
     /// Physical address of the ACPI root pointer, or zero.
     ///
     /// Not a slice, because what it names is a tree rather than a blob: the root

@@ -236,12 +236,15 @@ dependencies = [
  "mpos-fdt",
  "mpos-gpu",
  "mpos-link",
+ "mpos-nvme",
  "mpos-pci",
  "mpos-pidns",
+ "mpos-sdhci",
  "mpos-seccomp",
  "mpos-term",
  "mpos-timens",
  "mpos-uinput",
+ "mpos-usb",
  "mpos-userns",
  "mpos-uts",
  "mpos-vm",
@@ -275,6 +278,7 @@ name = "mpos-arch"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "mpos-acpi",
  "mpos-bootinfo",
  "mpos-date",
  "mpos-err",
@@ -369,6 +373,10 @@ name = "mpos-link"
 version = "0.1.0"
 
 [[package]]
+name = "mpos-nvme"
+version = "0.1.0"
+
+[[package]]
 name = "mpos-pci"
 version = "0.1.0"
 dependencies = [
@@ -381,6 +389,10 @@ version = "0.1.0"
 dependencies = [
  "critical-section",
 ]
+
+[[package]]
+name = "mpos-sdhci"
+version = "0.1.0"
 
 [[package]]
 name = "mpos-seccomp"
@@ -407,6 +419,10 @@ version = "0.1.0"
 dependencies = [
  "mpos-evdev",
 ]
+
+[[package]]
+name = "mpos-usb"
+version = "0.1.0"
 
 [[package]]
 name = "mpos-userns"

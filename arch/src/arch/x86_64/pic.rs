@@ -1,9 +1,14 @@
 //! 8259 PIC.
 //!
 //! The legacy PIC is what QEMU's q35 machine wires the PIT and keyboard to. It
-//! gets replaced by the IOAPIC once we care about real hardware performance,
-//! but for a uniprocessor kernel the remapped PIC is entirely sufficient and
-//! much simpler.
+//! remains the route for exactly two lines - the scheduler's tick (IRQ0) and
+//! COM1's input (IRQ4) - because both work on every machine the kernel boots
+//! and moving them buys nothing on one core. The wired lines after those
+//! (PS/2, the RTC's alarm, further serial ports) route through the I/O APIC
+//! (`ioapic.rs`), whose controllers the MADT names; message-signalled
+//! interrupts bypass both and go to the local APIC directly. The remapped PIC
+//! stays initialised on every boot, as the floor that keeps the tick arriving
+//! on a machine whose firmware left nothing else working.
 
 use x86_64::instructions::port::Port;
 

@@ -91,14 +91,16 @@ fn zeroed_frame() -> Option<usize> {
 /// before boot services go away, and this reads it.
 ///
 /// What makes this a check rather than a printout is that every number is
-/// compared against the constant the rest of the machine *already uses*: the
-/// serial port's base, both of the interrupt controller's frames, the timer's
-/// line, and the memory the record calls usable. A tree is not trusted to be
-/// right - it is used to ask whether this kernel's idea of the machine is. That
-/// is also the only test that can catch a tree walked *wrongly*: a reader that
-/// answered a plausible address from a corrupt tree would put a device
-/// somewhere this kernel does not reach, which is exactly what a disagreement
-/// with the constants reports.
+/// compared against the address the rest of the machine *actually reaches the
+/// device at*: the serial port's base, both of the interrupt controller's
+/// frames, the clock's, the timer's line, and the memory the record calls
+/// usable. Since stage 5b those addresses come from [`super::discovery`], which
+/// read this same tree - so the comparison is of the walker against the driver,
+/// and the separate line against the compiled-in constants says whether this
+/// machine is the one the kernel was built expecting. A tree is still not
+/// trusted to be right: a reader that answered a plausible address from a
+/// corrupt tree would put a device somewhere the driver does not reach, which
+/// is exactly what a disagreement between the two reports.
 ///
 /// It runs before `mm::init`, and so before the kernel's own tables exist: the
 /// tree is in the loader's direct map, which is the address space the kernel is
@@ -189,32 +191,66 @@ pub(super) fn check_devices(info: &BootInfo) {
     let Some((serial_base, _)) = serial.reg().next() else {
         fail!("the serial node {} has no reg", serial.name());
     };
-    if serial_base as usize != pl011::PHYS {
+    if serial_base as usize != pl011::phys() {
         fail!(
             "the tree puts the serial port at {serial_base:#x}, and this kernel \
              reaches it at {:#x}",
-            pl011::PHYS
+            pl011::phys()
         );
     }
 
-    // The interrupt controller is one `reg` of two windows, and the kernel has
-    // two constants because the two frames do different things - the
-    // distributor routes, the CPU interface acknowledges.
-    let intc = found!("interrupt controller", "arm,cortex-a15-gic");
+    // The interrupt controller is one `reg` of two windows, and the two windows
+    // answer different questions - the distributor routes - but *which* second
+    // window it is depends on the controller's version: a GICv2 has a CPU
+    // interface frame, a GICv3 a redistributor region. The compatible string is
+    // the machine's fact and `gic::version()` is what the driver selected from
+    // it, so the check asks the tree the same question the driver asked.
+    let v3 = gic::version() == 3;
+    let intc = if v3 {
+        found!("interrupt controller", "arm,gic-v3")
+    } else {
+        found!("interrupt controller", "arm,cortex-a15-gic")
+    };
+    let expected_second = if v3 {
+        super::gicv3::REDIST_PHYS
+    } else {
+        gic::CPU_PHYS
+    };
     let mut windows = intc.reg();
     let (Some((dist, _)), Some((cpu, _))) = (windows.next(), windows.next()) else {
         fail!(
             "the interrupt controller node {} has one reg window, and this machine \
-             has a distributor and a CPU interface",
+             has a distributor and a second frame",
             intc.name()
         );
     };
-    if dist as usize != gic::DIST_PHYS || cpu as usize != gic::CPU_PHYS {
+    let driver_second = if v3 {
+        super::discovery::gic_redist().unwrap_or(super::gicv3::REDIST_PHYS)
+    } else {
+        gic::cpu_phys()
+    };
+    if dist as usize != gic::dist_phys() || cpu as usize != driver_second {
         fail!(
             "the tree puts the GIC at {dist:#x}/{cpu:#x}, and this kernel reaches \
              it at {:#x}/{:#x}",
-            gic::DIST_PHYS,
-            gic::CPU_PHYS
+            gic::dist_phys(),
+            driver_second
+        );
+    }
+
+    // The real-time clock is the fourth address the machine reaches by number,
+    // and stage 5b made the driver's answer come from this tree. Comparing the
+    // two is what proves the wiring - that the driver read what the walker read
+    // - rather than that the tree is right.
+    let rtc = found!("real-time clock", "arm,pl031");
+    let Some((rtc_base, _)) = rtc.reg().next() else {
+        fail!("the clock node {} has no reg", rtc.name());
+    };
+    if rtc_base as usize != pl031::phys() {
+        fail!(
+            "the tree puts the clock at {rtc_base:#x}, and this kernel reaches it \
+             at {:#x}",
+            pl031::phys()
         );
     }
 
@@ -288,13 +324,41 @@ pub(super) fn check_devices(info: &BootInfo) {
     };
     let _ = writeln!(
         out,
-        "devices: PL011 at {serial_base:#x}, GIC at {dist:#x}/{cpu:#x}, timer on {} \
+        "devices: PL011 at {serial_base:#x}, GIC{} at {dist:#x}/{cpu:#x}, timer on {} \
          {number} (INTID {}), wake on {} {vnumber} (INTID {})",
+        if v3 { "v3" } else { "" },
         if kind == 1 { "PPI" } else { "SPI" },
         gic::TIMER_INTID,
         if vkind == 1 { "PPI" } else { "SPI" },
         gic::VTIMER_INTID,
     );
+
+    // What the tree said against what this kernel was compiled expecting. Since
+    // stage 5b the drivers use the tree, so a difference is a machine this
+    // kernel now serves rather than one it refuses - the line says which, and
+    // the constants are printed so a boot log is enough to tell them apart.
+    let agrees = serial_base as usize == pl011::PHYS
+        && dist as usize == gic::DIST_PHYS
+        && cpu as usize == expected_second
+        && rtc_base as usize == pl031::PHYS;
+    if agrees {
+        let _ = writeln!(
+            out,
+            "devices: the tree agrees with the compiled-in QEMU addresses on all four, \
+             so this boot reads the tree and drives the same machine"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "devices: the tree differs from the compiled-in QEMU addresses \
+             (serial {:#x}, GIC {:#x}/{:#x}, clock {:#x}); the drivers use the \
+             tree's, which is the point of reading it",
+            pl011::PHYS,
+            gic::DIST_PHYS,
+            expected_second,
+            pl031::PHYS,
+        );
+    }
 
     // And the transports the rest of stage 5 will drive, checked against the
     // range the kernel maps: a device outside it is one this kernel cannot
@@ -521,16 +585,16 @@ pub(super) fn check_paging(info: &BootInfo, sections: &KernelSections, frames: u
     // console's own registers, so what it proves is that the wire the banner came
     // out of is device memory - and stage 5b moved where that is, so the frame
     // this expects and the address it asks about are two different numbers now.
-    match paging::translate(pl011::BASE) {
+    match paging::translate(pl011::base()) {
         Some((phys, flags, Memory::Device))
-            if phys == pl011::PHYS && flags == MapFlags::READ | MapFlags::WRITE => {}
+            if phys == pl011::phys() && flags == MapFlags::READ | MapFlags::WRITE => {}
         other => {
             let _ = writeln!(
                 out,
                 "tables: the PL011 at {:#x} translates to {other:?}, \
                  expected {:#x} as READ|WRITE Device",
-                pl011::BASE,
-                pl011::PHYS
+                pl011::base(),
+                pl011::phys()
             );
             super::halt();
         }
@@ -538,8 +602,8 @@ pub(super) fn check_paging(info: &BootInfo, sections: &KernelSections, frames: u
     let _ = writeln!(
         out,
         "device window: PL011 {:#x} -> {:#x}, Device, through the kernel half at {:#x}",
-        pl011::BASE,
-        pl011::PHYS,
+        pl011::base(),
+        pl011::phys(),
         paging::DEVICE_VIRT,
     );
 
@@ -564,12 +628,12 @@ pub(super) fn check_paging(info: &BootInfo, sections: &KernelSections, frames: u
         );
         super::halt();
     }
-    if let Some((phys, flags, _)) = paging::translate(pl011::PHYS) {
+    if let Some((phys, flags, _)) = paging::translate(pl011::phys()) {
         let _ = writeln!(
             out,
             "tables: the device window's own address {:#x} is still mapped \
              ({flags:?} -> {phys:#x}); it belongs in the kernel half now",
-            pl011::PHYS
+            pl011::phys()
         );
         super::halt();
     }
@@ -1662,7 +1726,7 @@ fn check_wallclock() {
         "wallclock: PL031 reached at {:#x} through the kernel half; boot anchored to \
          a live UTC epoch ({anchored:#x}); the counter loads and reads back, so \
          write_epoch persists; the software anchor moves on set_boot_epoch",
-        pl031::BASE
+        pl031::base()
     );
 }
 

@@ -703,6 +703,9 @@ const LEAF_CRATES: &[&str] = &[
     "mpos-pci",
     "mpos-term",
     "mpos-ahci",
+    "mpos-nvme",
+    "mpos-sdhci",
+    "mpos-usb",
     "mpos-gpu",
     "mpos-evdev",
     "mpos-uinput",
@@ -1920,6 +1923,11 @@ fn boot_archive_lanes(
         //  * the serial file the verdict is read from.
         let (firmware, vars) = qemu::write_firmware_vars(&dir, Arch::X86_64)?;
         crate::disk::reset_sata_image(&dir)?;
+        // The NVMe namespace is laid fresh for the same reason: `t-nvme`
+        // writes sectors and claims what is around them.
+        crate::disk::reset_nvme_image(&dir)?;
+        // And the eMMC card, for `t-sd`'s own writes.
+        crate::disk::reset_sd_image(&dir)?;
         let share = utils::lay_p9_share(&dir.join("9p-share"))?;
         let log = dir.join("serial.log");
         let esp = esp.canonicalize()?;
@@ -2118,6 +2126,11 @@ fn boot_disk_lanes(
         // §13.28) - the same rule the first machine's lanes run under.
         let mut config = crate::config::QemuConfig::load_default(arch)?;
         config.vsock = false;
+        // The three disk classes and the USB keyboard ride on PCI here, so
+        // their backing files are laid before the lane starts, as the first
+        // machine's arm does (`docs/notes/` §15.40/§15.48/§15.51).
+        crate::disk::reset_nvme_image(&dir)?;
+        crate::disk::reset_sd_image(&dir)?;
         let args = qemu::boot_args(
             arch,
             &config,

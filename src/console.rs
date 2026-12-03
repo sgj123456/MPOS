@@ -258,6 +258,10 @@ fn paint_grids_if_live(bytes: &[u8]) {
     if grids_live() {
         crate::term::with_screen(active_grid(), |g| g.feed(bytes));
         crate::drivers::video::render::notify();
+        // A machine whose screen is the firmware's own has no render task; its
+        // painter is told here, on the same condition, so the two display paths
+        // share one decision about *when* to repaint.
+        crate::drivers::fb::notify();
     }
 }
 

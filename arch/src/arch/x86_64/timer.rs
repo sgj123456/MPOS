@@ -97,6 +97,9 @@ pub fn ticks() -> u64 {
 /// the snapshot is one reading; the section's `cli`/`sti` are compiler barriers
 /// besides, so no load escapes it.
 pub fn since_boot_nanos() -> u64 {
+    if let Some(ns) = super::hpet::now_nanos() {
+        return ns;
+    }
     let tick_ns = 1_000_000_000 / TICK_HZ as u64;
     let (ticks, last, cpt, now) = critical_section::with(|_| {
         (
@@ -131,6 +134,9 @@ pub fn since_boot_nanos() -> u64 {
 /// tick has calibrated `cpt` there is no fraction to add and the reading steps
 /// at the tick, so that is what it answers then.
 pub fn resolution_nanos() -> u64 {
+    if let Some(ns) = super::hpet::resolution_nanos() {
+        return ns;
+    }
     let tick_ns = 1_000_000_000 / TICK_HZ as u64;
     let cpt = CYCLES_PER_TICK.load(Ordering::Relaxed);
     if cpt == 0 {

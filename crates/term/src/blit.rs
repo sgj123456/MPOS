@@ -14,6 +14,19 @@
 use super::font::{self, CELL_H, CELL_W};
 use super::{Cell, Grid, Rgb};
 
+/// Which channel comes first in the pixel buffer this blit is writing.
+///
+/// `Bgra` is the card's layout (blue at byte 0, red at byte 2) and is what
+/// [`paint_cells`] has always written. `Rgba` is the firmware's own GOP layout
+/// on a board whose `PixelFormat::Rgb` translates to `FB_FORMAT_RGBX`: red
+/// first, blue third. The glyph walk is identical; only [`put`] differs, which
+/// is why the order is a parameter rather than a second copy of the painter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Bgra,
+    Rgba,
+}
+
 /// Paint the grid's dirty rows into `fb` at pixel `origin`, over a buffer that
 /// is `fb_w` x `fb_h` pixels (so the walk stops at the edge, and a grid bigger
 /// than the screen is clipped rather than run off the end).
@@ -37,6 +50,36 @@ pub fn paint_cells(
     origin: (usize, usize),
     dirty: u64,
 ) {
+    paint_cells_in(
+        cells,
+        rows,
+        cols,
+        cursor,
+        cursor_visible,
+        fb,
+        fb_w,
+        fb_h,
+        origin,
+        dirty,
+        Order::Bgra,
+    );
+}
+
+/// [`paint_cells`], with the buffer's channel order named.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cells_in(
+    cells: &[Cell],
+    rows: usize,
+    cols: usize,
+    cursor: (usize, usize),
+    cursor_visible: bool,
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    origin: (usize, usize),
+    dirty: u64,
+    order: Order,
+) {
     let (ox, oy) = origin;
     let stride = fb_w * 4;
     for r in 0..rows {
@@ -56,6 +99,7 @@ pub fn paint_cells(
                 ox + c * CELL_W,
                 oy + r * CELL_H,
                 &cells[idx],
+                order,
             );
         }
     }
@@ -76,6 +120,7 @@ pub fn paint_cells(
                 ox + ccol * CELL_W,
                 oy + crow * CELL_H,
                 &cells[idx],
+                order,
             );
         }
     }
@@ -91,7 +136,20 @@ pub fn paint(
     origin: (usize, usize),
     dirty: u64,
 ) {
-    paint_cells(
+    paint_in(grid, fb, fb_w, fb_h, origin, dirty, Order::Bgra);
+}
+
+/// [`paint`], with the buffer's channel order named.
+pub fn paint_in(
+    grid: &Grid,
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    origin: (usize, usize),
+    dirty: u64,
+    order: Order,
+) {
+    paint_cells_in(
         grid.cells(),
         grid.rows(),
         grid.cols(),
@@ -102,9 +160,11 @@ pub fn paint(
         fb_h,
         origin,
         dirty,
+        order,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_cell(
     fb: &mut [u8],
     stride: usize,
@@ -113,6 +173,7 @@ fn draw_cell(
     cx: usize,
     cy: usize,
     cell: &Cell,
+    order: Order,
 ) {
     let glyph = font::glyph(cell.ch);
     for (py, &bits) in glyph.iter().enumerate() {
@@ -127,13 +188,14 @@ fn draw_cell(
             }
             let on = bits & (0x80 >> px) != 0;
             let color = if on { cell.fg } else { cell.bg };
-            put(fb, stride, x, y, color);
+            put(fb, stride, x, y, color, order);
         }
     }
 }
 
 /// A block cursor: the cell's glyph inverted (paper-coloured ink on an
 /// ink-coloured field), so it reads as "here" without hiding the character.
+#[allow(clippy::too_many_arguments)]
 fn draw_cursor(
     fb: &mut [u8],
     stride: usize,
@@ -142,6 +204,7 @@ fn draw_cursor(
     cx: usize,
     cy: usize,
     cell: &Cell,
+    order: Order,
 ) {
     let glyph = font::glyph(cell.ch);
     for (py, &bits) in glyph.iter().enumerate() {
@@ -156,18 +219,23 @@ fn draw_cursor(
             }
             let on = bits & (0x80 >> px) != 0;
             let color = if on { cell.bg } else { cell.fg };
-            put(fb, stride, x, y, color);
+            put(fb, stride, x, y, color, order);
         }
     }
 }
 
-/// One pixel, BGRA in memory; out-of-range writes are dropped, not clamped.
-fn put(fb: &mut [u8], stride: usize, x: usize, y: usize, color: Rgb) {
+/// One pixel in the named channel order; out-of-range writes are dropped, not
+/// clamped.
+fn put(fb: &mut [u8], stride: usize, x: usize, y: usize, color: Rgb, order: Order) {
     let at = y * stride + x * 4;
     if at + 4 <= fb.len() {
-        fb[at] = color[2]; // blue
-        fb[at + 1] = color[1]; // green
-        fb[at + 2] = color[0]; // red
+        let (first, third) = match order {
+            Order::Bgra => (color[2], color[0]),
+            Order::Rgba => (color[0], color[2]),
+        };
+        fb[at] = first;
+        fb[at + 1] = color[1];
+        fb[at + 2] = third;
         fb[at + 3] = 0x00;
     }
 }
@@ -182,7 +250,16 @@ fn put(fb: &mut [u8], stride: usize, x: usize, y: usize, color: Rgb) {
 /// switch as a stale band. Filling first gives the new console a clean screen to
 /// paint onto, so a switch shows the console and not a band of what was there.
 pub fn fill_background(fb: &mut [u8], fb_w: usize, fb_h: usize, color: Rgb) {
-    let (b, g, r) = (color[2], color[1], color[0]);
+    fill_background_in(fb, fb_w, fb_h, color, Order::Bgra);
+}
+
+/// [`fill_background`], with the buffer's channel order named.
+pub fn fill_background_in(fb: &mut [u8], fb_w: usize, fb_h: usize, color: Rgb, order: Order) {
+    let (b, r) = match order {
+        Order::Bgra => (color[2], color[0]),
+        Order::Rgba => (color[0], color[2]),
+    };
+    let g = color[1];
     // Fill every whole pixel the buffer holds, and no more than `fb` can reach.
     // Driving the whole slice (rather than only `fb_w * fb_h` cells) means the
     // margins a grid leaves empty - and any pixel the scanout has but the console
@@ -218,6 +295,38 @@ mod tests {
         // Text row 2 -> pixel row 2; the 'A' apex is the single ink pixel there.
         assert_eq!(px(&fb, 40, 3, 2), fg, "apex pixel is ink");
         assert_eq!(px(&fb, 40, 0, 2), bg, "row's left is paper");
+    }
+
+    #[test]
+    fn the_rgba_order_puts_red_first_and_blue_third() {
+        // The firmware's own GOP buffer on a `PixelFormat::Rgb` screen: red at
+        // byte 0, green 1, blue 2 - the opposite of the card's BGRA. Painting
+        // the same grid into both must put the same colour in each channel,
+        // just in the other order.
+        let mut bgra = vec![0u8; 40 * 40 * 4];
+        let mut rgba = vec![0u8; 40 * 40 * 4];
+        let mut grid = Grid::new(2, 2);
+        grid.feed(b"A");
+        let (fg, bg) = (grid.cell(0, 0).fg, grid.cell(0, 0).bg);
+        paint_in(&grid, &mut bgra, 40, 40, (0, 0), 0b11, Order::Bgra);
+        paint_in(&grid, &mut rgba, 40, 40, (0, 0), 0b11, Order::Rgba);
+        let b = px(&bgra, 40, 3, 2);
+        let r = px(&rgba, 40, 3, 2);
+        assert_eq!([r[2], r[1], r[0]], b, "same colour, channels swapped");
+        assert_eq!(b, fg, "the BGRA copy is still the card's own layout");
+        // And the paper pixel, not just the ink one.
+        let b = px(&bgra, 40, 0, 2);
+        let r = px(&rgba, 40, 0, 2);
+        assert_eq!([r[2], r[1], r[0]], b, "paper swaps the same way");
+        assert_eq!(b, bg);
+        // The fill follows the order too, or a switch would flash reversed.
+        let mut fill = vec![0u8; 4 * 4 * 4];
+        fill_background_in(&mut fill, 4, 4, [0x11, 0x22, 0x33], Order::Rgba);
+        assert_eq!(
+            &fill[0..4],
+            &[0x11, 0x22, 0x33, 0x00],
+            "red, green, blue, pad"
+        );
     }
 
     #[test]

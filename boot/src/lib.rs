@@ -254,6 +254,12 @@ const EMPTY_HANDOFF: Handoff = Handoff {
     dtb_phys: 0,
     dtb_len: 0,
     rsdp_phys: 0,
+    fb_phys: 0,
+    fb_len: 0,
+    fb_width: 0,
+    fb_height: 0,
+    fb_stride: 0,
+    fb_format: 0,
 };
 
 /// The firmware entry point's body: everything the loader does, from the first
@@ -383,6 +389,21 @@ pub fn run() -> Status {
         vm::KERNEL_VIRT_BASE + kernel.entry
     ));
 
+    // The firmware's own screen, read while its protocols still exist: the
+    // geometry is not something the kernel can ask for after step 5, and a
+    // machine can hand over a mode whose pitch is not `width * 4`.
+    let gop = find_gop();
+    if let Some(fb) = gop {
+        log(&format!(
+            "gop: {}x{}, stride {}, {} KiB at phys {:#x}",
+            fb.width,
+            fb.height,
+            fb.stride,
+            fb.len / 1024,
+            fb.phys
+        ));
+    }
+
     let mut tables = unsafe { vm::PageTables::new(root_frame, vm::Pool::new(pool, pool_bytes)) };
     let mut regions = Vec::new();
     for entry in before.entries() {
@@ -401,6 +422,13 @@ pub fn run() -> Status {
         mapped / (1024 * 1024),
         vm::HHDM_OFFSET
     ));
+    // The screen is not RAM, so `map_physical_memory` leaves it out: it is
+    // mapped here, through the direct map the kernel will read it through.
+    if let Some(fb) = gop {
+        let length = fb.len.next_multiple_of(PAGE_SIZE);
+        tables.map(fb.phys, fb.phys, length, true, true);
+        tables.map(vm::HHDM_OFFSET + fb.phys, fb.phys, length, true, true);
+    }
     // Whatever this machine's kernel needs beyond RAM. One machine maps its
     // device registers here because it has no other way to reach them yet;
     // the other maps nothing here at all, because its kernel walks a BAR. Both
@@ -437,6 +465,7 @@ pub fn run() -> Status {
         dtb_phys,
         dtb_len,
         rsdp_phys,
+        gop,
     );
     drop(after);
 
@@ -461,6 +490,57 @@ pub fn run() -> Status {
 /// Turn the memory map that survives boot services into the record the kernel
 /// reads.
 ///
+/// The firmware's linear framebuffer, as the loader reads it before step 5.
+#[derive(Clone, Copy)]
+struct Gop {
+    phys: u64,
+    len: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+}
+
+/// The firmware's own screen, when it has a linear frame buffer to hand over.
+///
+/// Only the two direct-colour layouts are taken: a `Bitmask` mode needs the
+/// channel masks carried too, and a `BltOnly` adapter has no frame buffer at
+/// all (`frame_buffer()` panics on one), so both are declined here rather than
+/// leaving the kernel with a screen it cannot write a pixel to.
+fn find_gop() -> Option<Gop> {
+    use uefi::boot::{find_handles, open_protocol_exclusive};
+    use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+
+    for handle in find_handles::<GraphicsOutput>().ok()? {
+        let Ok(mut gop) = open_protocol_exclusive::<GraphicsOutput>(handle) else {
+            continue;
+        };
+        let mode = gop.current_mode_info();
+        let format = match mode.pixel_format() {
+            PixelFormat::Rgb => mpos_bootinfo::FB_FORMAT_RGBX,
+            PixelFormat::Bgr => mpos_bootinfo::FB_FORMAT_BGRX,
+            _ => continue,
+        };
+        let (width, height) = mode.resolution();
+        let stride = mode.stride();
+        let mut buffer = gop.frame_buffer();
+        let phys = buffer.as_mut_ptr() as u64;
+        let len = buffer.size() as u64;
+        if phys == 0 || len == 0 || width == 0 || height == 0 || stride == 0 {
+            continue;
+        }
+        return Some(Gop {
+            phys,
+            len,
+            width: width as u32,
+            height: height as u32,
+            stride: stride as u32,
+            format,
+        });
+    }
+    None
+}
+
 /// Runs after boot services are gone, so it allocates nothing: the regions are
 /// written straight into the record's fixed array and folded there. UEFI memory
 /// maps are ordered by physical address, which is what makes the fold a single
@@ -476,6 +556,7 @@ fn write_handoff(
     dtb_phys: u64,
     dtb_len: u64,
     rsdp_phys: u64,
+    gop: Option<Gop>,
 ) {
     let mut record = EMPTY_HANDOFF;
     let mut count = 0usize;
@@ -516,10 +597,32 @@ fn write_handoff(
     // every other address the kernel will touch. The physical address means
     // nothing to the kernel once it has built its own tables.
     record.boot_stack_base = vm::HHDM_OFFSET + stack_phys_base;
-    record.region_count = count as u64;
     record.dtb_phys = dtb_phys;
     record.dtb_len = dtb_len;
     record.rsdp_phys = rsdp_phys;
+    if let Some(fb) = gop {
+        record.fb_phys = fb.phys;
+        record.fb_len = fb.len;
+        record.fb_width = fb.width;
+        record.fb_height = fb.height;
+        record.fb_stride = fb.stride;
+        record.fb_format = fb.format;
+        // The screen is its own kind of region: not RAM, so the kernel's frame
+        // allocator must never take it, but a region all the same, so the map
+        // the kernel reads and the record it parses describe one machine.
+        if count < MAX_MEM_REGIONS {
+            record.regions[count] = Region {
+                base: fb.phys,
+                length: fb.len,
+                kind: mpos_bootinfo::MemKind::Framebuffer as u32,
+                reserved: 0,
+            };
+            count += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    record.region_count = count as u64;
 
     // The one write to the static, after everything in it is final: the kernel
     // reads this record on a machine where boot services and this function no

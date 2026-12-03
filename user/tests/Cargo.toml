@@ -818,8 +818,23 @@ name = "t-nsnumbers"
 path = "src/bin/sched/t-nsnumbers.rs"
 
 [[bin]]
+name = "t-usb"
+path = "src/bin/drivers/t-usb.rs"
+
+[[bin]]
 name = "t-numamaps"
 path = "src/bin/proc/t-numamaps.rs"
+
+[[bin]]
+name = "t-nvme"
+path = "src/bin/drivers/t-nvme.rs"
+[[bin]]
+name = "t-sd"
+path = "src/bin/drivers/t-sd.rs"
+
+[[bin]]
+name = "t-fbcon"
+path = "src/bin/drivers/t-fbcon.rs"
 
 [[bin]]
 name = "t-oom-kill"

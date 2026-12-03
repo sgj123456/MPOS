@@ -130,6 +130,14 @@ mpos-contracts = { path = "crates/contracts" }
 # port decode (arithmetic on three `u32`s whose only reader is machine-only).
 mpos-term = { path = "crates/term" }
 mpos-ahci = { path = "crates/ahci" }
+# NVMe's pure half, the same shape as AHCI's: the queue entries, the doorbells
+# and the identify words, as bytes - arithmetic a host test argues with, while
+# the driver that maps the registers and bounds the polls stays machine-side.
+mpos-nvme = { path = "crates/nvme" }
+# SDHCI's pure half, the same shape a third time: the 16-bit register words
+# and the extended-CSD decode, host-tested, while the mapped window and the
+# buffer-port polls stay machine-side.
+mpos-sdhci = { path = "crates/sdhci" }
 # The GPU's pure half (the wire ABI, the DRM blobs, the cursor blend, the
 # sync-object state machine). Its own crate, and the one edge that kept it out of
 # one - the wake a parked sync-object waiter needs - is an injected trait now.
@@ -140,6 +148,10 @@ mpos-gpu = { path = "crates/gpu" }
 # which is what their waiter numbers used to require.
 mpos-evdev = { path = "crates/evdev" }
 mpos-uinput = { path = "crates/uinput" }
+# USB's pure half, the same shape a fourth time: the 16-byte transfer-ring
+# entries, the descriptor walk and the boot report's keycodes, host-tested,
+# while the mapped registers and the DMA rings stay machine-side.
+mpos-usb = { path = "crates/usb" }
 # The device tree reader: the second machine's description of itself, read as
 # bytes. Pure - a blob in, names and numbers out - so the part that can be wrong
 # in a way only a boot would show is the part a host test can pin. Stage 5's
@@ -284,6 +296,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(mpos_pci_config)",
     "cfg(mpos_input_registry)",
     "cfg(mpos_psci_off)",
+    "cfg(mpos_acpi_s5)",
 ] }
 
 [lints]

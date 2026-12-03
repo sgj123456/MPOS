@@ -1,0 +1,14 @@
+# SDHCI's pure half: the register vocabulary and the command/response words
+# an eMMC card is spoken to with - arithmetic over 16-bit registers and a
+# 512-byte extended-CSD page, which is what a host test can argue with. The
+# machine's half (the mapped register window, the buffer port, the bounded
+# polls) is `src/drivers/sdhci.rs`. No external dependency.
+[package]
+name = "mpos-sdhci"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lints]
+workspace = true

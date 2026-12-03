@@ -59,9 +59,12 @@ features = ["restore-state-bool"]
 # x86_64's own machine: the interrupt-descriptor and selector-table crates, the
 # 16550 crate's register definitions, `spin::Once` for the two tables that are
 # built exactly once, and the civil-calendar arithmetic the CMOS clock converts
-# through. aarch64 ports the same capabilities by hand - its vectors are
+# through. `mpos-acpi` is the firmware's table reader the I/O APIC's discovery
+# walks (`MADT`) - pure table arithmetic, shared with the kernel's own MCFG
+# reader. aarch64 ports the same capabilities by hand - its vectors are
 # `global_asm!` and its PL011 is volatile reads - so it needs none of these.
 [target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
+mpos-acpi = { path = "../crates/acpi" }
 mpos-date = { path = "../crates/date" }
 uart_16550 = "0.8"
 spin = { version = "0.12", default-features = false, features = ["once", "lazy"] }

@@ -1,0 +1,15 @@
+# USB's pure half: the transfer-ring entries, the descriptors a device answers
+# with, and the boot keyboard's report as keycodes. A USB controller's interface
+# is memory too - rings of 16-byte entries the controller reads and writes - so
+# the arithmetic over those entries, the descriptor walk and the HID report's
+# mapping are what a host test can argue with. The machine's half (the mapped
+# registers, the DMA pages, the polls) is the driver that names it.
+[package]
+name = "mpos-usb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lints]
+workspace = true

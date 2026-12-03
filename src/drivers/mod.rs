@@ -29,18 +29,33 @@
 pub mod ahci;
 pub mod devices;
 pub mod drm;
+pub mod e1000;
+pub mod fb;
 /// This module's suite for a test build: what a block device's read costs the
 /// rest of the machine, counted in the machine's own ticks. A child of the
 /// drivers so it reaches the block layer and the clock the way a driver does, and
 /// listed by the wiring layer's harness (`src/board/kunit.rs`).
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub mod kunit;
+pub mod net;
+/// The NVMe controller, as a block device - the real-machine disk behind the
+/// same [`crate::blk`] contract the virtio and AHCI disks serve. Compiled on
+/// both machines: PCI is on both (the aarch64 ECAM window), and a controller
+/// absent is the ordinary answer.
+pub mod nvme;
 /// PCI configuration space, and the snapshot of the bus behind it. On both
 /// machines now: the window is the device tree's ECAM when the firmware
 /// published no MCFG, and the port pair it falls back to is x86_64's alone
 /// (`ports`, inside the module) - a machine with no I/O address space has an
 /// absent-function answer there instead.
 pub mod pci;
+/// The i8042 keyboard: the PC's own input wire, behind [`crate::hal`]'s `Ps2`
+/// capability and IRQ1's line. Gated on the architecture rather than a
+/// capability flag because the question is one of *hardware* - a machine with
+/// no port pair cannot answer, and `enable_keyboard` reporting `false` is the
+/// ordinary, logged answer on one.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub mod ps2;
 /// The real-time clock's device node - `/dev/rtc0`, and the `RTC_*` ioctls'
 /// conversion between a Unix second and the nine fields `struct rtc_time` spells.
 /// Machine-neutral, and the only thing that was not was the `target_arch` gate
@@ -49,6 +64,7 @@ pub mod pci;
 /// is a machine (`NOTES.md` §13.15).
 #[cfg(target_os = "none")]
 pub mod rtc_dev;
+pub mod sdhci;
 /// The userspace input-device interface: a program that opens `/dev/uinput`
 /// creates virtual devices, and they land in the evdev registry beside the real
 /// ones. Gated on the *capability* rather than the architecture, like the
@@ -60,6 +76,11 @@ pub mod rtc_dev;
 pub mod uinput;
 pub mod video;
 pub mod virtio;
+/// The USB host controller and the HID keyboard behind it: the controller's
+/// rings are memory, the arithmetic over them is host-tested in `crates/usb`,
+/// and this is the half that maps the window. Compiled on both machines - PCI
+/// is on both - and a controller absent is the ordinary answer.
+pub mod xhci;
 
 /// Milliseconds since boot, for the block layer's counters.
 ///

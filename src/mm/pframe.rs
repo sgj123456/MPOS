@@ -734,6 +734,9 @@ mod tests {
             // Nor an ACPI root pointer, for the same reason: the host has no
             // firmware configuration table to find one in.
             rsdp_phys: 0,
+            // Nor a framebuffer: this test is about which regions the frame
+            // allocator may take, not about a screen.
+            framebuffer: None,
             regions: [MemRegion {
                 base: 0,
                 length: 0,

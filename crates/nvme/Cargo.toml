@@ -1,0 +1,15 @@
+# NVMe's pure half: the queue entries, the doorbells and the identify words,
+# as bytes - a controller whose whole interface is memory, so almost every
+# driver decision is arithmetic over the entries, and arithmetic is what a
+# host test can argue with. The machine's half (the mapped registers, the DMA
+# pages, the bounded polls) is the driver that names it. No external
+# dependency.
+[package]
+name = "mpos-nvme"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lints]
+workspace = true

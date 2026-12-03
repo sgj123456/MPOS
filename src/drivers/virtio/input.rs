@@ -74,6 +74,15 @@ type Devices = Vec<(Arc<dyn InputDevice>, Arc<EvdevNode>)>;
 /// The devices the boot found, in the order the bus answered them.
 static DEVICES: Mutex<RefCell<Devices>> = Mutex::new(RefCell::new(Vec::new()));
 
+/// The nodes for devices the bus did not answer with: the machine's own wire
+/// behind them - the i8042 keyboard first among them. The registry's pairs
+/// need a device to poll, and a wired device's events arrive on its own
+/// interrupt, so it carries no poll half and lives here as a node alone.
+/// Numbered after the bus's own, and published with them by the same
+/// [`publish_nodes`], so `/dev/input`, `/sys/class/input` and the uinput
+/// numbering all read one list.
+static WIRED: Mutex<RefCell<Vec<Arc<EvdevNode>>>> = Mutex::new(RefCell::new(Vec::new()));
+
 /// The device kinds the evdev ABI names by number, as far as the capability
 /// bitmap is walked. `EV_KEY`..`EV_FF_STATUS` sit in the low byte; 32 slots
 /// cover every type a virtio-input device may advertise.
@@ -1089,19 +1098,38 @@ pub fn init() -> Vec<(Arc<EvdevNode>, String)> {
     register(devices)
 }
 
-/// Every evdev node the boot built, in bus order - what the devfs builder
-/// registers as `/dev/input/event0`, `event1`, .... The devices themselves
-/// are already in the service table; this is the door the device names
-/// come out of.
+/// Every evdev node the boot built, in publish order: the bus's own devices
+/// first, the machine's wired ones after - what the devfs builder registers
+/// as `/dev/input/event0`, `event1`, .... The devices themselves are already
+/// in the service table; this is the door the device names come out of.
 pub fn nodes() -> Vec<Arc<EvdevNode>> {
     critical_section::with(|cs| {
-        DEVICES
+        let mut out: Vec<Arc<EvdevNode>> = DEVICES
             .borrow(cs)
             .borrow()
             .iter()
             .map(|(_, node)| node.clone())
-            .collect()
+            .collect();
+        out.extend(WIRED.borrow(cs).borrow().iter().cloned());
+        out
     })
+}
+
+/// The index the next wired device takes: after everything already in the
+/// registry, so a machine with two virtio input devices publishes its
+/// i8042 as `event2`.
+pub fn next_wired_index() -> usize {
+    critical_section::with(|cs| DEVICES.borrow(cs).borrow().len() + WIRED.borrow(cs).borrow().len())
+}
+
+/// Register a node for a device the bus did not answer with.
+///
+/// The node's records are the device driver's to fill - the wired device's
+/// events arrive on its own line, not on a ring a service task polls - so
+/// this is registration and nothing else. Called after the bus's own devices
+/// registered, which is what keeps the numbering above honest.
+pub fn register_wired(node: Arc<EvdevNode>) {
+    critical_section::with(|cs| WIRED.borrow(cs).borrow_mut().push(node));
 }
 
 /// The keyboard's console translation state - the latched shift/ctrl/caps - kept

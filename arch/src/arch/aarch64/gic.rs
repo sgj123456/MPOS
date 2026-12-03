@@ -23,13 +23,28 @@ pub const DIST_PHYS: usize = 0x0800_0000;
 /// The CPU interface's physical address, likewise.
 pub const CPU_PHYS: usize = 0x0801_0000;
 
+/// The distributor's address this boot uses: the device tree's when the record
+/// carried one (`super::discovery`), and [`DIST_PHYS`] otherwise.
+pub fn dist_phys() -> usize {
+    super::discovery::gic_dist().unwrap_or(DIST_PHYS)
+}
+
+/// The CPU interface's address this boot uses, likewise.
+pub fn cpu_phys() -> usize {
+    super::discovery::gic_cpu().unwrap_or(CPU_PHYS)
+}
+
 /// The distributor as this kernel reaches it: through the kernel half's device
 /// window. [`paging::DEVICE_VIRT`] says why the registers are not reached at the
 /// address they physically are; both are spelled as the window's base plus the
 /// frame's offset into it, so a window that moves takes them with it.
-pub const DIST: usize = paging::DEVICE_VIRT + (DIST_PHYS - paging::DEVICE_PHYS);
+fn dist() -> usize {
+    paging::DEVICE_VIRT + (dist_phys() - paging::DEVICE_PHYS)
+}
 /// The CPU interface, likewise: the second `reg` window of the same node.
-pub const CPU: usize = paging::DEVICE_VIRT + (CPU_PHYS - paging::DEVICE_PHYS);
+fn cpu() -> usize {
+    paging::DEVICE_VIRT + (cpu_phys() - paging::DEVICE_PHYS)
+}
 
 /// Distributor control: bit 0 enables group 0 (a FIQ), bit 1 group 1 (an IRQ).
 const GICD_CTLR: usize = 0x000;
@@ -97,9 +112,9 @@ fn set_bit(base: usize, offset: usize, intid: u32) {
 fn set_priority(intid: u32, priority: u8) {
     let word = GICD_IPRIORITYR + (intid as usize & !3);
     let shift = (intid % 4) * 8;
-    let old = read(DIST, word);
+    let old = read(dist(), word);
     let new = (old & !(0xff << shift)) | ((priority as u32) << shift);
-    write(DIST, word, new);
+    write(dist(), word, new);
 }
 
 /// Configure a runtime-named line for delivery: group and priority, the same
@@ -108,29 +123,68 @@ fn set_priority(intid: u32, priority: u8) {
 /// bring-up path exists to protect - a line that asserts into a half-written
 /// configuration is the interrupt that never gets delivered.
 pub fn configure_line(intid: u32) {
-    set_bit(DIST, GICD_IGROUPR, intid);
+    if v3() {
+        return super::gicv3::configure_line(intid);
+    }
+    set_bit(dist(), GICD_IGROUPR, intid);
     set_priority(intid, 0x80);
 }
 
 /// Let `intid` be delivered.
 pub fn enable(intid: u32) {
-    set_bit(DIST, GICD_ISENABLER, intid);
+    if v3() {
+        return super::gicv3::enable(intid);
+    }
+    set_bit(dist(), GICD_ISENABLER, intid);
 }
 
 /// Stop `intid` being delivered. [`enable`]'s inverse; a device that is about to
 /// be torn down masks its own line first so no interrupt lands on a driver that
 /// has let go of its rings.
 pub fn disable(intid: u32) {
+    if v3() {
+        return super::gicv3::disable(intid);
+    }
     let reg = GICD_ICENABLER + 4 * (intid / 32) as usize;
-    write(DIST, reg, 1 << (intid % 32));
+    write(dist(), reg, 1 << (intid % 32));
 }
 
 /// Whether `intid` is currently enabled, as the distributor says. [`enable`] and
 /// [`disable`] set the bit; this reads it back, which is what makes a mask that
 /// silently did nothing a failure rather than a line that quietly never fires.
 pub fn is_enabled(intid: u32) -> bool {
+    if v3() {
+        return super::gicv3::is_enabled(intid);
+    }
     let reg = GICD_ISENABLER + 4 * (intid / 32) as usize;
-    read(DIST, reg) & (1 << (intid % 32)) != 0
+    read(dist(), reg) & (1 << (intid % 32)) != 0
+}
+
+/// Which controller this boot found: 2 for the GICv2 this file drives, 3 when
+/// the device tree named `arm,gic-v3` and [`super::gicv3`] takes over.
+///
+/// One question, asked once at boot and answered from the record rather than
+/// from a feature of the binary: a port that carried only one controller would
+/// refuse the other machine instead of serving it, and this machine's tree is
+/// the only thing that says which it is.
+pub fn version() -> u8 {
+    super::discovery::gic_version()
+}
+
+fn v3() -> bool {
+    version() == 3
+}
+
+/// Say why the controller cannot be brought up and stop the machine.
+///
+/// A boot whose interrupt controller is misconfigured has no way to report it:
+/// every line that would say so is delivered by the controller. So this writes
+/// through the machine's own UART and halts, the same shape the boot checks use.
+pub(crate) fn report_failure(message: &str) {
+    use core::fmt::Write;
+    let mut out = super::pl011::Writer;
+    let _ = writeln!(out, "{message}");
+    super::halt();
 }
 
 /// Bring the controller up with the timer's line enabled.
@@ -160,6 +214,10 @@ pub fn is_enabled(intid: u32) -> bool {
 /// programs the same `0x7` (`GICC_CTLR_ENABLE_BITS`), which is what made the
 /// register value - rather than the group choice - the thing to suspect.
 pub fn init() {
+    if v3() {
+        super::gicv3::init();
+        return;
+    }
     // Both lines this kernel knows about are *configured* here and enabled by
     // the driver that wants one - the timer immediately, because nothing in this
     // machine runs without a clock, and the serial only later: its handler hands
@@ -167,8 +225,8 @@ pub fn init() {
     // existed would interrupt into a panic. Group and priority are set now
     // anyway, because changing a line's group while it could already be pending
     // is exactly the ordering the disable-then-write above exists to protect.
-    write(DIST, GICD_CTLR, 0);
-    set_bit(DIST, GICD_IGROUPR, TIMER_INTID);
+    write(dist(), GICD_CTLR, 0);
+    set_bit(dist(), GICD_IGROUPR, TIMER_INTID);
     set_priority(TIMER_INTID, 0x80);
     // The virtual timer's line is configured here too, for the same reason the
     // physical one is - a one-shot armed before the driver that wants it exists
@@ -176,7 +234,7 @@ pub fn init() {
     // its first wake on the first turn after the clock starts. The same
     // priority as the clock: a sub-tick wake is a scheduling event, no more and
     // no less urgent than the tick itself.
-    set_bit(DIST, GICD_IGROUPR, VTIMER_INTID);
+    set_bit(dist(), GICD_IGROUPR, VTIMER_INTID);
     set_priority(VTIMER_INTID, 0x80);
     // ... and *enabled*, the step the first cut of this line forgot: group and
     // priority are configuration, delivery is the enable bit, and a line with
@@ -185,23 +243,23 @@ pub fn init() {
     // register dump: ISTATUS set, count past the compare, ISENABLER0 with bit
     // 27 clear) before this sentence was.
     enable(VTIMER_INTID);
-    set_bit(DIST, GICD_IGROUPR, SERIAL_INTID);
+    set_bit(dist(), GICD_IGROUPR, SERIAL_INTID);
     // The same priority as the clock: the console input a person typed is not
     // worth less than a tick, and not worth more either - neither line can
     // starve the other, which is what two equal priorities buy.
     set_priority(SERIAL_INTID, 0x80);
     enable(TIMER_INTID);
     write(
-        DIST,
+        dist(),
         GICD_CTLR,
         GICD_CTLR_ENABLE_GRP0 | GICD_CTLR_ENABLE_GRP1,
     );
 
     // `0xff` accepts every priority; a lower mask would silently swallow the
     // timer's 0x80 as well as anything else.
-    write(CPU, GICC_PMR, 0xff);
+    write(cpu(), GICC_PMR, 0xff);
     write(
-        CPU,
+        cpu(),
         GICC_CTLR,
         GICC_CTLR_ENABLE_GRP0 | GICC_CTLR_ENABLE_GRP1 | GICC_CTLR_ACK_GRP1,
     );
@@ -209,7 +267,7 @@ pub fn init() {
 
 /// Read a distributor register word raw, for a failed bring-up's report.
 pub fn read_raw(offset: usize) -> u32 {
-    read(DIST, offset)
+    read(dist(), offset)
 }
 
 /// Group 0's enable bit, on both interfaces.
@@ -227,9 +285,12 @@ const GICC_CTLR_ACK_GRP1: u32 = 1 << 2;
 
 /// Which interrupt was taken, or [`SPURIOUS`].
 pub fn acknowledge() -> u32 {
+    if v3() {
+        return super::gicv3::acknowledge();
+    }
     // The register also carries the acknowledging CPU in bits 10-12, which is
     // always this one on a uniprocessor.
-    read(CPU, GICC_IAR) & 0x3ff
+    read(cpu(), GICC_IAR) & 0x3ff
 }
 
 /// Retire an acknowledged interrupt so the controller may deliver the next.
@@ -238,7 +299,10 @@ pub fn acknowledge() -> u32 {
 /// it has re-armed: a level-triggered line that is still asserted when this
 /// runs is delivered again immediately.
 pub fn end_of_interrupt(intid: u32) {
-    write(CPU, GICC_EOIR, intid);
+    if v3() {
+        return super::gicv3::end_of_interrupt(intid);
+    }
+    write(cpu(), GICC_EOIR, intid);
 }
 
 /// The registers a failed bring-up needs to see.
@@ -261,12 +325,15 @@ pub struct State {
 
 /// See [`State`].
 pub fn state() -> State {
+    if v3() {
+        return super::gicv3::state();
+    }
     State {
-        dist_control: read(DIST, GICD_CTLR),
-        enabled0: read(DIST, GICD_ISENABLER),
-        cpu_control: read(CPU, GICC_CTLR),
-        priority_mask: read(CPU, GICC_PMR),
+        dist_control: read(dist(), GICD_CTLR),
+        enabled0: read(dist(), GICD_ISENABLER),
+        cpu_control: read(cpu(), GICC_CTLR),
+        priority_mask: read(cpu(), GICC_PMR),
         // `GICC_HPPIR` sits between the ack and the end-of-interrupt registers.
-        highest_pending: read(CPU, 0x0018) & 0x3ff,
+        highest_pending: read(cpu(), 0x0018) & 0x3ff,
     }
 }

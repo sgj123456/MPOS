@@ -365,6 +365,7 @@ mod tests {
             // pointer for one to be found through.
             dtb: None,
             rsdp_phys: 0,
+            framebuffer: None,
             regions: [MemRegion {
                 base: 0,
                 length: 0,

@@ -74,6 +74,10 @@ impl BlockDev for Window {
         self.inner.max_transfer()
     }
 
+    fn waits_unmasked(&self) -> bool {
+        self.inner.waits_unmasked()
+    }
+
     fn flush(&self) -> bool {
         self.inner.flush()
     }

@@ -456,6 +456,12 @@ pub trait Kernel: Sync {
     /// or touch the device - the parked task retires the request itself.
     fn service_blk(&self);
 
+    /// One i8042 interrupt's work: drain the controller's buffer, decode the
+    /// scan codes and queue the key events on the keyboard's evdev node.
+    /// Runs in interrupt context, like [`Kernel::service_blk`] - no sleep, no
+    /// allocation beyond what the decode already avoided.
+    fn service_ps2(&self) {}
+
     /// Record the loader's command line, which `/proc/cmdline` reports and the
     /// initramfs's init reads to learn `root=`.
     fn set_cmdline(&self, cmdline: &'static str);
@@ -914,6 +920,11 @@ pub fn service_network() {
 /// Do one block completion's work. See [`Kernel::service_blk`].
 pub fn service_blk() {
     registered().service_blk()
+}
+
+/// Do one i8042 interrupt's work. See [`Kernel::service_ps2`].
+pub fn service_ps2() {
+    registered().service_ps2()
 }
 
 /// Record the loader's command line. See [`Kernel::set_cmdline`].

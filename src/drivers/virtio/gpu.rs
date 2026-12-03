@@ -67,6 +67,10 @@ pub struct Scanout {
     pub fb_phys: usize,
     /// The buffer's length in bytes.
     pub fb_len: usize,
+    /// Pixels from the start of one row to the start of the next. Equal to
+    /// `width` on the card's own resource; a firmware framebuffer may pad
+    /// its rows, and a program drawing rows must step by this, not by width.
+    pub stride: u32,
 }
 
 /// Pack a width and height into the single `usize` the desired size is stored
@@ -233,6 +237,7 @@ impl VirtioGpuDev {
                 height,
                 fb_phys,
                 fb_len,
+                stride: width,
             };
         });
     }
@@ -311,6 +316,7 @@ impl VirtioGpuDev {
                 height: dims.1,
                 fb_phys,
                 fb_len,
+                stride: dims.0,
             })),
             mapped: AtomicBool::new(false),
             desired: AtomicUsize::new(pack_dims(dims.0, dims.1)),
@@ -423,7 +429,22 @@ pub fn global() -> Option<Arc<VirtioGpuDev>> {
 /// rather than a `CharDevice`, because its face is bigger than a stream:
 /// reads and writes at offsets, `mmap` of the pixels themselves, and the
 /// two `FBIOGET_*` ioctls the fbdev ABI is entered through.
-pub struct FbDev(Arc<VirtioGpuDev>, crate::vfs::devfs::NodePerms);
+///
+/// Two machines reach this node by two roads: the first's virtio-gpu card,
+/// and a board whose firmware left a linear framebuffer and nothing else.
+/// The node's face is the same either way, so the difference is the
+/// [`Backing`] it holds, not a second framebuffer ABI.
+pub struct FbDev(Backing, crate::vfs::devfs::NodePerms);
+
+/// Where a framebuffer node's pixels come from.
+pub enum Backing {
+    /// The virtio card: pixels are DMA memory and a write must be flushed
+    /// through the render task before `write(2)` returns.
+    Virtio(Arc<VirtioGpuDev>),
+    /// The firmware's linear framebuffer: ordinary memory the CPU writes
+    /// directly, with no device to flush to.
+    Linear(Arc<crate::drivers::fb::LinearFb>),
+}
 
 impl FbDev {
     pub fn new(dev: Arc<VirtioGpuDev>) -> Self {
@@ -431,31 +452,74 @@ impl FbDev {
         // udev's queue frozen: `/dev/fb1` is strict at creation, then the
         // `graphics` rule hands it to group `video`.
         FbDev(
-            dev,
+            Backing::Virtio(dev),
+            crate::vfs::devfs::NodePerms::new(crate::vfs::devfs::BIRTH_RESTRICTED, 0, 0),
+        )
+    }
+
+    /// The firmware's own screen, when no card claimed `/dev/fb0`.
+    pub fn linear(dev: Arc<crate::drivers::fb::LinearFb>) -> Self {
+        FbDev(
+            Backing::Linear(dev),
             crate::vfs::devfs::NodePerms::new(crate::vfs::devfs::BIRTH_RESTRICTED, 0, 0),
         )
     }
 
     /// The resolution the framebuffer was built at.
     pub fn dims(&self) -> (u32, u32) {
-        self.0.dims()
+        match &self.0 {
+            Backing::Virtio(dev) => dev.dims(),
+            Backing::Linear(dev) => dev.dims(),
+        }
     }
 
     /// The size of the pixel buffer in bytes.
     pub fn fb_len(&self) -> usize {
-        self.0.fb_len()
+        match &self.0 {
+            Backing::Virtio(dev) => dev.fb_len(),
+            Backing::Linear(dev) => dev.fb_len(),
+        }
     }
 
     /// The physical address of the pixel buffer.
     pub fn fb_phys(&self) -> usize {
-        self.0.fb_phys()
+        match &self.0 {
+            Backing::Virtio(dev) => dev.fb_phys(),
+            Backing::Linear(dev) => dev.fb_phys(),
+        }
+    }
+
+    /// The name `FBIOGET_FSCREENINFO` reports - what a program sees in
+    /// `fb_fix_screeninfo.id`.
+    pub fn name(&self) -> &'static [u8] {
+        match &self.0 {
+            Backing::Virtio(_) => b"virtio-gpu",
+            Backing::Linear(_) => b"efi-fb",
+        }
     }
 
     /// The scanout as it is now, for a caller that needs more than one of its
     /// numbers to agree - `FBIOGET_FSCREENINFO` reports the address *and* the
     /// length of the buffer in one struct.
     pub fn scanout(&self) -> Scanout {
-        self.0.scanout()
+        match &self.0 {
+            Backing::Virtio(dev) => dev.scanout(),
+            Backing::Linear(dev) => dev.scanout(),
+        }
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> usize {
+        match &self.0 {
+            Backing::Virtio(dev) => dev.read(offset, buf),
+            Backing::Linear(dev) => dev.read(offset, buf),
+        }
+    }
+
+    fn write(&self, offset: u64, buf: &[u8]) -> usize {
+        match &self.0 {
+            Backing::Virtio(dev) => dev.write(offset, buf),
+            Backing::Linear(dev) => dev.write(offset, buf),
+        }
     }
 }
 
@@ -497,16 +561,16 @@ impl Inode for FbDev {
         Metadata {
             ino: 0x9001,
             kind: NodeKind::CharDev,
-            size: self.0.fb_len() as u64,
+            size: self.fb_len() as u64,
         }
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        Ok(self.0.read(offset, buf))
+        Ok(self.read(offset, buf))
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> VfsResult<usize> {
-        Ok(self.0.write(offset, buf))
+        Ok(self.write(offset, buf))
     }
 
     fn poll_ready(&self) -> Ready {
@@ -526,10 +590,14 @@ impl Inode for FbDev {
         let index = index as usize;
         let Scanout {
             fb_phys, fb_len, ..
-        } = self.0.scanout();
+        } = self.scanout();
         let pages = fb_len.div_ceil(PAGE_SIZE);
         (index < pages).then(|| {
-            self.0.mapped.store(true, Ordering::Relaxed);
+            // Only the card's block can be rebuilt; the firmware's screen is
+            // pinned for the machine's life, so recording it is a no-op there.
+            if let Backing::Virtio(dev) = &self.0 {
+                dev.mapped.store(true, Ordering::Relaxed);
+            }
             fb_phys + index * PAGE_SIZE
         })
     }

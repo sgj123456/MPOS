@@ -1100,6 +1100,12 @@ pub const VIRTIO_BLK_DEVPATH: &str = "/devices/virtio/block";
 /// kernel that numbered a SATA disk under 254 would be claiming it came from a
 /// driver it did not come from.
 pub const SCSI_DISK_MAJOR: u32 = 8;
+/// NVMe namespaces' block major - `259`, the dynamic block-extent major
+/// Linux numbers `nvme0n1` and its kind under (`BLOCK_EXT_MAJOR`).
+pub const NVME_BLOCK_MAJOR: u32 = 259;
+/// `mmcblk`'s block major: Linux's number for an eMMC/SD card behind a host
+/// controller. The device is `mmcblk0`; numbered partitions follow beside it.
+pub const MMC_BLOCK_MAJOR: u32 = 179;
 
 impl BlockEntry {
     /// The names one disk contributes to the numbering: the disk itself, then

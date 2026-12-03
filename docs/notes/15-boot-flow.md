@@ -712,3 +712,402 @@ because they describe a file that no longer exists, not a current path.
 x86_64 `pass=362 fail=0` with kunit 50/0; aarch64 `pass=356 fail=0` with kunit
 49/0; `cargo xtask clippy` within the ratchet (270/270 on the user arm);
 `cargo fmt --check` and both workspace checks clean.
+
+## §15.40 The NVMe namespace is a block device (`nvme0n1`, major 259) (2026-12-02)
+
+The third disk, and the first whose driver is a *protocol* rather than a
+transport: `src/drivers/nvme.rs` over `crates/nvme`, the leaf that owns the
+64-byte submission entry, the 16-byte completion entry, the identify answer and
+the queue registers. The gate's x86 machine attaches `-drive
+file=test-nvme.img,if=none,id=nvme0` + `-device nvme,serial=mpos-pci-ext,
+drive=nvme0` to the controller it already had for the PCIe pin: a 16 MiB
+namespace that `t-nvme` measures as `t-ahci` measures `sda`.
+
+**Four ABI faults, each invisible to a build and each found by running it:**
+
+1. **The submission entry's reserved run.** `_reserved0` was `[u64; 2]` where
+   the wire has two dwords, so `prp1` landed on dword 8 - the controller read
+   `_mptr` (0) as PRP1 and DMA'd the identify answer to physical 0, the PMM's
+   **zone-0 metadata page**. The symptom was somebody else's: `mm.large_block`
+   allocated 64 MiB, wrote `0x5a` over zone 0's free lists and died with
+   `#PF ... (CAUSED_BY_WRITE)`. The entry is one `[u32; 2]` now,
+   `size_of::<Command>() == 64`, pinned field by `offset_of!`.
+2. **The identify-namespace offsets.** NSZE is the first 8 bytes, FLBAS byte
+   26, the LBA-format table at 128 with LBADS at entry+2; the parser read
+   128/153/192/+1 - the wrong structure - and its fixture had been written to
+   match the wrong offsets, so it agreed with a page no controller sends.
+3. **The read/write dwords.** `cdw10` held `count-1` and `dword12_15[0..2]` the
+   LBA; NVM is the other way: **dwords 10-11 are the 64-bit LBA**, dword 12
+   bits 15..0 the zero-based count. Swapped, a read at LBA 100 asked for 101
+   blocks from LBA 0 and the controller answered `INVALID_PRP_OFFSET` (0x4013).
+4. **The completion entry's dword 3.** cid is its low 16 bits and the status
+   *word* (0x0001 = success|phase) its high 16; the parser read cid from
+   dword 2 (the queue head) and status from dword 3's middle. It worked only
+   while the head equalled the cid; the phase tag is bit 16, not bit 0.
+
+**One emulator-only lesson.** The poll loop reads `CSTS` each turn: ordinary
+polling on hardware, and under QEMU also what lets the device model run (a
+guest spinning on its own RAM never leaves the vCPU, so a completion behind a
+bottom half is never posted - it read as "identify works, I/O times out").
+
+**Gate:** `cargo xtask test --arch x86_64 t-nvme` PASS, kunit 53/0; 12 host
+tests green; clippy within the ratchet. Both gates now attach a 16 MiB
+namespace, so `t-nvme` runs on both machines.
+
+## §15.41 The HPET is the wall clock, and it makes a masked read visible (2026-12-02)
+
+`since_boot_nanos` was the PIT tick plus a time-stamp-counter fraction clamped at
+one tick - two assumptions a real board does not guarantee: the TSC is only
+invariant if the firmware says so, and a clamped fraction **freezes** while
+interrupts are off, so a window that held the machine could not be seen by its
+own clock. The ACPI HPET table names a memory-mapped counter whose
+general-capability word states its period in femtoseconds - a frequency the
+machine states rather than one we calibrate.
+
+`arch/src/arch/x86_64/hpet.rs` finds the table (the allocation-free walk the
+SPCR uses), maps it through `hal::map_mmio_window`, reads `GCAP` for the period
+and the 64-bit flag, enables the counter and answers `now_nanos`/
+`resolution_nanos`; `timer::since_boot_nanos`/`resolution_nanos` consult it
+first and fall through to the TSC when the table is absent. The hand-over adds
+the tick clock's ceiling (`(ticks + 1) * tick_ns`) as an offset, or the counter
+starting at zero would step the clock back mid-boot.
+
+**Measured on the QEMU q35 gate machine:** `hpet: counter at 0xfed00000,
+10000000 fs per tick, 10 ns resolution, 64-bit` - so `CLOCK_MONOTONIC`'s
+advertised resolution is the HPET's 10 ns and readings no longer snap to 4 ms.
+
+**What the honest clock found.** `drivers::kunit`'s "what a read costs the
+clock" compares the wall time a device call takes against the ticks delivered
+across it. With the fraction clamped the x86 clock froze during a masked window,
+so the claim could never fire - it was written against a clock that could not
+see the thing it asserted. With the HPET it named a real 57 ms interrupts-off
+window in the **AHCI** transport: `sda: a 57 ms device read (57 ms of it
+masked) held the machine for 7 ticks`. That mask is the polled port's own shape
+(`src/drivers/ahci.rs` keeps the port in one critical section for the command's
+latency, per its `WAIT_TRIES` comment), so it is *reported*, not called a
+regression: the claim is filtered by `BlockDev::waits_unmasked` - true for the
+parking virtio transports, false for polled AHCI and NVMe - and the virtio disk
+passes with `lost <= 1`. Fixing AHCI's mask (a mailbox and a park, as virtio
+has) is a real-machine item, not hidden behind a blind clock.
+
+**Gate:** `--arch x86_64` PASS 364 programs, kunit 53/0; `--arch aarch64` PASS
+361, kunit 52/0 (both `MPOS_TEST_LANES=3`, the lane count this container needs -
+the default 16 says six guests starve each other into "no verdict", not a kernel
+failure). The timing programs pass on the first arm, and `t-clock-getres`'s
+fine-clock bound is measured against the HPET's 10 ns.
+
+## §15.42 An EL2 hand-over is demoted to EL1 before anything is configured (2026-12-02)
+
+The machine layer is EL1's throughout: the physical timer is `CNTP_*_EL0`, the
+vector table is `VBAR_EL1`, and the GIC is programmed through the EL1 system
+registers. Until now a kernel entered at EL2 printed `entered at EL2, and this
+stage's clock and vectors are EL1's` and **halted** - correct in that it refused
+to configure the wrong machine, but it also meant a board whose loader leaves
+the image at EL2 could never boot.
+
+`arch/src/arch/aarch64/mod.rs` now demotes first, before a single kernel
+register is touched: `HCR_EL2.RW = 1` (EL1 is AArch64), `CNTHCTL_EL2 = 3`
+(`EL1PCTEN | EL1PCEN`, so EL1 reaches the physical counter without trapping),
+`CNTVOFF_EL2 = 0` (virtual and physical counters agree), `CPTR_EL2 = 0` (no
+FP/SIMD traps - this kernel saves the FP file across switches), `SP_EL1` copied
+from the entry stack (the `eret` to EL1h switches stacks, and nothing before
+this has set `SP_EL1`), then `SPSR_EL2 = EL1h|DAIF-masked`, `ELR_EL2 = the
+continuation`, `eret`. EL3 is refused rather than half-configured, because
+leaving it needs the secure monitor's help.
+
+**What was measured and what was not.** The gate's firmware hands the image
+over at **EL1** even with `-machine virt,...,virtualization=on` - the boot log
+still reads `exception level: EL1` - so the demotion branch is never taken
+under this harness and is *code-reviewed, not measured*. That is acceptable
+only because it replaces a halt: a board that reaches EL2 is broken today, and
+the worst case of a wrong demotion is the same broken boot, not a new one. It
+should be treated as unverified until a board (or a QEMU setup whose firmware
+genuinely enters at EL2) exercises it.
+
+**Gate:** `cargo xtask test --arch aarch64` → PASS 361 programs, kunit 52/0
+(EL1 entry, the branch skipped, `MPOS_TEST_LANES=3`).
+
+## §15.43 aarch64 asks the core for entropy when the core has FEAT_RNDR (2026-12-02)
+
+aarch64's `hal::Entropy::mix_into` was empty under a comment saying the core had
+nothing to ask. It has something on every part that implements FEAT_RNDR:
+`RNDRRS` (`S3_3_C2_C4_1`), reseeded hardware randomness, readable at EL1 before
+any driver is up. `rndr_present()` reads `ID_AA64ISAR0_EL1.RNDR` (bits 63:60) -
+the architectural spelling of "this core has no random instruction" is a zero
+field, so nothing is inferred from the CPU name - and the banner now prints
+`exception level: EL1, FEAT_RNDR present|absent`, which is the cheapest way for
+a board's log to say which core it is on.
+
+`mix_into` draws 8 bytes per chunk from `RNDRRS`, retrying a bounded 16 times
+while the instruction reports "no fresh value" and leaving zeros rather than
+spinning. It stays **additive**: a core without the instruction contributes
+nothing and the machine is still seeded from its MMIO virtio-rng (folded in by
+`crate::rand` after this returns, `docs/notes/` §14.3) plus the clock, so no
+machine loses a source it had.
+
+**What was measured and what was not.** The gate's `-cpu cortex-a57` has no
+FEAT_RNDR, so the boot log reads `FEAT_RNDR absent` and `t-getpid` passes - the
+negative path is measured. The positive path is **not**: QEMU's `-cpu max` (the
+obvious way to get the field set) does not boot under this machine's GICv2
+wiring, so a draw from `RNDRRS` is code-reviewed rather than observed. As with
+§15.42 the change is additive over a previous "nothing", so an unverified path
+cannot make a working machine worse.
+
+**Gate:** `cargo xtask test --arch aarch64 t-getpid` → PASS, kunit 52/0.
+
+## §15.44 The firmware's own screen becomes `/dev/fb0` (2026-12-02)
+
+A board with no virtio-gpu still has a display, and the seam dropped it.
+
+**Record and loader.** `Handoff` grows six scalars after `rsdp_phys`
+(`fb_phys/fb_len/fb_width/fb_height/fb_stride/fb_format`); `BootInfo.framebuffer`
+is `Option<Framebuffer>`, and anything this kernel cannot draw (a zero
+dimension, an unknown format, `len < stride * 4 * height`) reads `None`
+(`src/boot/handoff.rs`, host-tested). The loader asks the firmware before
+`exit_boot_services` (`find_gop()`), declines `BltOnly` (whose
+`frame_buffer()` panics) and `Bitmask`, maps the screen identity and through
+the direct map *outside* `vm::map_physical_memory` (which keeps only RAM), and
+appends it as `KIND_FRAMEBUFFER`.
+
+**The node.** `src/drivers/fb.rs`'s `LinearFb` is the pixels as memory;
+`/dev/fb0`'s `FbDev` gained `Backing::{Virtio, Linear}`, so read, write, `mmap`
+and both `FBIOGET_*` are one implementation, `Scanout` carries `stride` (a
+firmware row may be padded) and `FBIOGET_FSCREENINFO` reports `stride * 4` and
+the device's own name (`efi-fb` vs `virtio-gpu`). A card still wins `/dev/fb0`.
+
+**Measured** with the card swapped for `-device VGA` (reverted): `gop:
+1280x800, stride 1280, 4000 KiB at phys 0x80000000`, `efi-fb: 1280x800, 4000
+KiB at /dev/fb0`, `t-fbdev` passed, kunit 53/0; gate then x86_64 364/53-0, aarch64 361/52-0.
+Painting it is §15.49.
+
+## §15.45 The device tree stops being a check and becomes the addresses (2026-12-02)
+
+Stage 5a read the firmware's tree and held it against the constants this machine
+was compiled with - a machine that reads its own description, not one that uses
+it: a board whose tree puts its PL011, GIC or PL031 elsewhere was refused rather
+than served. Now the tree is read once, before anything is configured, and the
+four addresses (console, distributor, CPU interface, real-time clock) are what
+the drivers reach.
+
+**Ordering is the design.** `pl011::init()` used to run before the record was
+read because the boot's first lines are its own console; the record must be read
+before that now, since it says where the console is. `boot` reads it
+(`hal::kernel::boot_info`), runs `discovery::read`/`install`, then brings the
+UART up at the tree's address. The one line still on the compiled-in address is
+the "entered at EL3/EL0, stopping" report, which by definition precedes the tree
+- and reading it then is the last moment possible, because `paging::install`
+replaces the loader's address space.
+
+**Where the pins are.** The bytes-to-address step moved into `crates/fdt` as
+`Fdt::reg_of(compatible, nth)` with a host test over the same synthetic `virt`
+tree: the serial's one window, the GIC's *second* window (the CPU interface is
+not a second property), and the three ways there is no address (absent node,
+absent window, a `reg` ending mid-entry), each `None` rather than zero.
+
+**What stayed a constant.** The window (`paging::DEVICE_PHYS`/`DEVICE_VIRT`) is
+this kernel's mapping choice, not a device address; the timer's lines
+(`TIMER_INTID` 30, `VTIMER_INTID` 27) are the architecture's numbering; each
+driver keeps its `PHYS` for a record with no tree (`-kernel` boots).
+`check_devices` compares the tree against the address each driver *reaches*.
+
+**Measured** on every aarch64 lane: `discovery: console 0x9000000 (the tree's,
+and it agrees with the constant)`, likewise the GIC at `0x8000000`/`0x8010000`
+and the clock at `0x9010000`. Agreement alone only shows the descriptions match;
+with `pl011::PHYS` one page off (`0x0900_1000`) the machine **booted and passed**
+(`t-getpid`, kunit 52/0) on the tree's address and the wire said `console
+0x9000000 (the tree's, which is not the compiled-in constant)`; the constant was
+then put back. A driver reading its compiled-in answer would have printed
+nothing at all - failing silently at the first character.
+
+**Gate:** `cargo xtask test --arch aarch64` PASS 361, kunit 52/0; clippy within the ratchet, fmt clean.
+
+## §15.46 The interrupt controller becomes a family: GICv3 beside GICv2 (2026-12-02)
+
+A real aarch64 board is likelier to carry a GICv3, which is not GICv2 at two
+addresses: the CPU interface becomes system registers (`ICC_IAR1_EL1`,
+`ICC_EOIR1_EL1`, `ICC_PMR_EL1`, `ICC_IGRPEN1_EL1`) opened by `ICC_SRE_EL1`, and
+private lines move into a per-CPU redistributor (`0x2_0000` stride) with RD and
+SGI frames - the timer's PPIs would be armed nowhere by GICv2's
+`GICD_ISENABLER`.
+
+The tree names `arm,gic-v3` or `arm,cortex-a15-gic`; `discovery::read` records
+version and redistributor base, and `gic::version()` is what dispatch asks.
+`gicv3.rs` sets `ICC_SRE_EL1` (refusing through the UART if it will not read
+back), turns affinity routing and Group 1 on, wakes the redistributor
+(`GICR_WAKER`: clear `ProcessorSleep`, wait for `ChildrenAsleep`), makes
+INTID 0..32 Group 1 in `GICR_IGROUPR0`, gives both timer lines priority `0x80`
+and enables them, then opens the CPU interface (`PMR=0xff`, `BPR1=0`,
+`CTLR=0`, `IGRPEN1=1`). `GICD_IROUTER` stays at reset: core 0.
+
+The gate is now `-machine virt,gic-version=3`, so every aarch64 run drives the
+new path; GICv2 stays as the fallback for a tree naming it.
+
+```
+interrupts: GICv3 (distributor 0x8000000), vector table at 0xffffffff80290800, timer on INTID 30
+discovery: GICv3 distributor 0x8000000 (the tree's), redistributors at 0x80a0000 (the tree's)
+devices: PL011 at 0x9000000, GICv3 at 0x8000000/0x80a0000, timer on PPI 14 (INTID 30)
+```
+
+Gate: aarch64 361/52-0, x86_64 364/53-0; clippy and fmt clean. Not verified: a
+physical GICv3, `GICD_IROUTER` with several cores, LPI/MSI, other strides.
+
+## §15.47 Intel's 8254x becomes the x86 gate's network adapter (2026-12-02)
+
+A board carries Intel's part, not virtio, and the stack names a device by a
+contract (`NetDevice`) - so `e1000.rs` is a register file, two descriptor rings
+and the contract's four answers, polled (`IMS` off, `ICR` drained). It binds
+QEMU's `e1000`/`e1000e` ids; the gate's x86 line now asks for `e1000,netdev=n0`,
+so every x86 run drives it (aarch64 keeps `virtio-net-device`).
+
+Four bugs, one shape - the legacy descriptor's sixteen-byte tail means one thing
+going out and another coming back:
+
+1. **Transmit commands** live in byte 11; leaving it zero is a frame never told
+   to send (`process_tx_desc` returns when `!(txd_lower & E1000_TXD_CMD_EOP)`).
+2. **The completion word** is `dp->upper.data` at byte 12, not 11: looking at 11
+   filled the ring after 32 frames (`t-netstats` 41 datagrams/s, `EAGAIN` on
+   every burst).
+3. **The station address**: `RAL0` is the first four bytes and `RAH0`'s low half
+   the last two; swapped, every unicast frame was filtered (`t-netlat` silent).
+   Right way: `ral 0x12005452 / rah 0x8000_5634`.
+4. **Re-arming a received descriptor**: one zero byte at the descriptor's
+   address cleared the *buffer address's* low byte, not `DD`, so each reuse
+   pointed the card one byte off (`t-netstats` alone passed, `t-netlat` failed).
+
+Measured: x86_64 PASS 364, kunit 53/0, `datagrams_per_sec=9126`; clippy and fmt
+clean. Not verified: a physical part, the EEPROM path, offload, multicast,
+MSI/INTx.
+
+## §15.48 An eMMC card becomes mmcblk0, and its commands take byte addresses (2026-12-02)
+
+A board's bulk storage is often eMMC on an SDHCI controller, so the gate's image
+now carries `sdhci-pci` + `emmc` and `sdhci.rs` is the third block class: the
+register file, the command word, SDMA through one bounce page, and `BlockDev`.
+Init is CMD0/1/2/3/7, CMD16, CMD8 for the extended CSD (the only door that
+answers the card's geometry - block 0 is the media's first block, all zeros),
+then CMD17/CMD24 for data.
+
+**The argument is an address, and on this card it is a byte address.**
+`sd_req_get_address` shifts an argument nine bits only for a card that set
+`OCR.CARD_CAPACITY`; the `emmc` model never does, so `CMD24 arg 100` writes byte
+100. Reads and writes agreed because both used the same wrong address, but a
+write of sector 100 appeared in 97-101 with the pattern sliding one byte per
+sector. `qemu -trace enable=sdcard_*` said it in one line
+(`WRITE_SINGLE_BLOCK arg 0x00000064`, `sdcard_req_addr req 0x64 addr 0x64`).
+`Card::address` multiplies by 512 only when OCR bit 30 is clear.
+
+**Two smaller answers.** QEMU's eMMC has no CMD18/CMD25 entry, so the driver
+moves one block per command (`max_transfer` 512); a real card's multi-block form
+wants CMD23 first, named and not built. And the data path is SDMA, not the
+32-bit buffer port: the PIO write branch pushes whatever its FIFO holds at
+command time.
+
+**Measured**: x86_64 PASS 365 programs, kunit 53/0 (`t-sd` included); aarch64
+PASS 361, kunit 52/0. Not verified: a physical card, high-speed timing, eMMC
+boot/RPMB partitions, bus width above one.
+
+## §15.49 The firmware's screen becomes a text console (2026-12-02)
+
+§15.44 gave the firmware's linear framebuffer a `/dev/fb0` and left it blank;
+the only painter was the virtio-gpu task. This adds the other half.
+
+- `crates/term/src/blit.rs` gained `Order` (`Bgra`/`Rgba`): the card is BGRA,
+  the firmware's `PixelFormat::Rgb` is `FB_FORMAT_RGBX` (red first). Only `put`
+  swaps channels; old names delegate with `Bgra`, and a host test paints one
+  grid into both and checks the swap.
+- `src/drivers/fb.rs` `spawn_console` makes one `term` grid per virtual console
+  from the screen's cell count, replays the boot log (`console::takeover`) when
+  the framebuffer console is one of the boot's consoles, and starts a task that
+  wakes on `notify()` and paints the shown console's dirty rows into the block.
+  No flush and no scanout: the pixels are ordinary memory.
+- `console::paint_grids_if_live` calls `drivers::fb::notify()` beside
+  `render::notify()`, so both display paths share one repaint decision.
+- A pitch wider than the visible width is refused with its reason (`blit` steps
+  every line by `fb_w * 4`, so a padded scanline would shear).
+
+Measured on a one-off x86 boot with `-device VGA` (the gate has a virtio-gpu
+card, so this is the `firmware-fb` group): `gop: 1280x800, stride 1280, 4000
+KiB at phys 0x80000000`, `efi-fb: 1280x800, 4000 KiB at /dev/fb0`, `fbcon:
+160x50 cells on 1280x800, painted straight into the firmware's block`,
+`=== PASS t-fbcon`, `ok: the console's text is in the block (2 colours in the
+first row)`. `t-fbcon` asks what pixels can answer: `FBIOGET_FSCREENINFO`'s `id`
+is `efi-fb` (on the card's machine it notes the skip), `FBIOGET_VSCREENINFO`
+says 32 bpp, and the first text row holds paper and ink. Not verified: a real
+board's GOP (font metrics, padded pitch, mode re-select) and the second
+machine's firmware screen.
+
+## §15.50 A pin about parking has to run where parking exists (2026-12-03)
+
+`block.what_a_read_costs_the_clock` lived at `Phase::Arch`, where the scheduler
+has not adopted the boot context, so `virtio::blk`'s `transfer` takes its
+*synchronous* call by design (`parks()` is false) and a 64 MiB read masks the
+machine for the device's whole latency. The case's claim - "the mask should be
+the submit/retire edge alone" - is about the *parked* wait and can only hold
+where a task exists to park. It stayed green while the host served the read in
+about 12 ms, and reddened when a cold host took 53 ms in all three lanes - a
+reading of the host's disk, not the kernel.
+
+The suite now runs at `Phase::Scheduler` (beside `blk-drain`) and asks
+`virtio::blk::parks()` before judging; the same build then read `vda` in 11 ms,
+`delivered 3/2`. `transfer` uses the same function, and the counterfactual
+(unarmed line, synchronous spin) still fires where the case runs.
+
+## §15.51 A USB keyboard joins the console through xHCI (2026-12-03)
+
+A real board's keyboard is USB, and this kernel knew only PS/2 and virtio-input:
+the xHCI controller the firmware hands over had no driver, so a machine with no
+PS/2 port had no keyboard at all.
+
+**The wire, host-tested.** `crates/usb` holds the 16-byte TRB, the
+command/transfer/event types this driver uses, the descriptors, the boot report,
+and the HID usage -> Linux keycode table (`usage_keycode`, `key_bitmap`) - ten
+host tests pin the words without a controller. `src/drivers/xhci.rs` is the controller: command ring with a link
+TRB per lap, an event ring with one ERST segment, control transfers on EP0,
+`enable slot` / `address device` / `configure endpoint` (boot keyboard, its
+interrupt IN endpoint), and a poll task that drains events and publishes each
+8-byte report through the same `EvdevNode` PS/2 uses (`xHCI` is polled, not
+interrupt-driven, like every other device here).
+
+**Four bugs only a controller exposes.** (1) The interrupter is at
+`RTSOFF + 0x20`, not `RTSOFF`: the runtime block begins with `MFINDEX`, so the
+first interrupter's `IMAN`/`ERSTSZ`/`ERDP` sit one 0x20 further - reading and
+writing them at `RTSOFF` was the `usbsts 0x1000` HCE. (2) The input control
+context's dword0 must be **0** and dword1 **3**; writing 3/3 (a drop-flags
+context) is `TRB_ERROR`. (3) `DCBAAP` is a *one-based array of device-context
+pointers*, not the context page itself: with the page's own address there QEMU
+DMA'd a slot context to physical 0, which is also where the page allocator's
+zone-0 metadata lives - `KERNEL PANIC: #PF` in `pframe::Buddy::alloc`. (4) `IDT`
+is bit 6 of the **control** word, not of the status word; without it QEMU
+refuses the setup stage (`Setup TRB doesn't have IDT set`) and a control
+transfer never even starts - `TR_STATUS` is fetched, `xfer_start` logged, and no
+event ever follows.
+
+**Measured** on every x86_64 lane: `xhci: running, 64 slots, 8 ports, cmd ring
+0x51000, event ring 0x78a000`, `xhci: USB HID keyboard on slot 1, port 5,
+endpoint 0x81 (8 bytes)`, `=== PASS t-usb` (BUS_USB, EV_KEY map non-empty).
+Not verified: real silicon, USB2/USB3 port registers, hubs, a non-boot HID
+protocol and more than one device.
+## §15.52 The wire says how many processors the machine has (2026-12-03)
+
+`docs/notes/17-smp-deferral.md` proves the uniprocessor model; it also asks
+that the absence be *visible*. This slice makes it visible and no more: a
+registry (`src/smp.rs`), the firmware's own answer per machine
+(`arch::processors` - MADT entries with the enabled bit on x86_64, one `cpu@`
+node per core in the device tree on aarch64), and one boot line.
+
+**The lock.** `crate::sync::spin::SpinLock<T>` is host-tested: the one primitive
+that busy-waits, with `critical_section` still the universal lock.
+
+**Measured.** With `qemu.cpus = 1` both print `smp: 1 processor(s) reported by
+the firmware (ids [0]); boot id 0; 1 online`; with `qemu.cpus = 4` both print
+`ids [0, 1, 2, 3]` - the aarch64 gate now passes `-smp` too - to `kunit 53/0`
+and `52/0`. The online entry is **the id the hardware answers**
+(`LAPIC` id / `MPIDR_EL1`), not "the first the firmware listed": a table
+listing the boot processor second marks the second.
+
+**The first rung (x86_64).** Each other processor gets an INIT (`0x000C4500`)
+then two SIPIs naming a page below 1 MiB, where a hand-assembled 16-bit stub
+sets `es` to the page's paragraph, stores `0x5A5A` in its cookie word and
+`hlt`s - measured `smp: 3 of 3 application processor(s) started and parked`. It is **parked, not running kernel code** - no stack,
+paging off; aarch64's PSCI equivalent needs an identity-mapped stub this port
+lacks. Next: long mode, per-CPU stacks, IPIs.

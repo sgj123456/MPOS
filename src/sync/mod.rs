@@ -9,6 +9,11 @@
 //! `spin::Mutex` is deliberately never used: busy-waiting on a lock held
 //! by a task this same core just preempted would deadlock.
 //!
+//! [`spin::SpinLock`] is the one primitive that does busy-wait, and its module
+//! doc states the contract that keeps that safe: it may guard only state no
+//! preempted task on this core can hold - boot-time state, and later a second
+//! core's. It replaces no `critical_section` site today.
+//!
 //! `spin::Once` is used in exactly two places (`arch::x86_64::gdt` and
 //! `arch::x86_64::idt`) for one-time hardware initialization that must
 //! happen exactly once.
@@ -17,11 +22,12 @@
 //! provided by `arch::x86_64::critical` on the bare-metal target and by
 //! the standard library on the host test target.
 //!
-//! # TODO: higher-level synchronization
+//! # Higher-level synchronization
 //!
-//! When the kernel grows beyond a single core, consider adding:
-//! - `SpinLock<T>` — interrupt-disabled spin (same semantics, explicit API)
-//! - `Mutex<T>` — sleeping mutex (for preemption-safe critical sections)
-//! - `RwLock<T>` — reader-writer lock (for read-heavy VFS paths)
-//!
-//! For now, no project-specific lock wrappers are needed.
+//! [`spin::SpinLock`] exists now (host-tested), because the SMP tier-1 registry
+//! and a future application processor need a lock that does not mask and does
+//! not sleep. A sleeping `Mutex<T>` and an `RwLock<T>` remain future work: a
+//! sleeping lock needs the scheduler to exist and a wait queue per lock, which
+//! only pays for itself once more than one core contends.
+
+pub mod spin;

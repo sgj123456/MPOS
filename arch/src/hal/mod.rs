@@ -226,6 +226,11 @@ pub enum Line {
     /// window's own SPI, armed by its driver. The first machine delivers the
     /// same event by an MSI-X write and never names a line for it.
     Block,
+    /// The i8042's keyboard port (ISA IRQ1). A real machine's own input wire,
+    /// which on x86_64 routes through the I/O APIC when the MADT named one
+    /// and through the 8259 when it did not - that choice is the machine's,
+    /// which is exactly why the line is named and not a controller bit.
+    Keyboard,
 }
 
 /// The interrupt controller: masking a named line, acknowledging one. The
@@ -460,6 +465,30 @@ pub trait Msi {
     /// The IDT vector the block device's MSI-X entry points at, beside the
     /// network one it was modelled on.
     fn blk_msi_vector() -> u8;
+}
+
+/// The i8042 keyboard controller: the PC's own input wire.
+///
+/// A capability, not part of [`Interrupts`], because it is a *device* rather
+/// than a controller of interrupts - the machine whose board has one can
+/// answer, and the machine whose board does not (and has no port pair to
+/// pretend with) cannot. The scancode decode is not here: it is pure
+/// arithmetic over the bytes, and lives host-tested in `crates/evdev`. What
+/// is here is the register pair and the handshaking - the one part a host
+/// test cannot argue with.
+pub trait Ps2 {
+    /// Probe the controller and bring its keyboard port up: self-test, enable
+    /// the port and its clock, turn translation to scan code set 1, and ask
+    /// the keyboard to scan. `false` is a controller that did not answer -
+    /// which is an ordinary answer on a machine without one, and the caller
+    /// boots without the device.
+    fn enable_keyboard() -> bool;
+
+    /// Take one keyboard byte, if the controller holds one. A byte on the
+    /// second (mouse) port is consumed and swallowed rather than reported -
+    /// it is not this device's byte, and leaving it in the buffer would jam
+    /// the line. Bounded: one call drains at most what is in the buffer now.
+    fn take_byte() -> Option<u8>;
 }
 
 /// The x87 lazy-FPU ownership protocol: which task currently owns the live FP
@@ -1618,11 +1647,36 @@ pub fn exit_qemu(_code: u32) -> ! {
     <Current as MachineOff>::machine_off()
 }
 
-/// End the emulator with `code`. See [`TestExit`]; this machine has none, so it
-/// halts.
+/// ACPI's S5: the firmware's way off a real machine.
+///
+/// A capability, and the machine's *last* one consulted: the emulator paths
+/// (a debug-exit port, the second machine's PSCI) answer before it, because
+/// a run whose status the harness reads cannot spend that status on a sleep
+/// write. What is left - a real PC with no emulator exit - asks its tables,
+/// and this is the trait those tables serve. The plan is the FADT's fixed
+/// register (or the reduced-hardware machine's `SLEEP_CONTROL`) plus the
+/// sleep type the DSDT names, built once at boot and written once, never
+/// returned from.
+#[cfg(mpos_acpi_s5)]
+pub trait AcpiOff {
+    /// Write the S5 sleep. `true` is never returned - the write went out and
+    /// the machine is going down; `false` is a machine whose tables describe
+    /// no way off, and the caller keeps its halt.
+    fn power_off() -> bool;
+}
+
+/// End the machine with `code`. See [`TestExit`]; this machine has none, so it
+/// halts - unless its ACPI tables describe an S5, which is what a real
+/// machine's `poweroff` asks the firmware for.
 #[cfg(not(any(mpos_qemu_debug_exit, mpos_psci_off)))]
 #[inline]
 pub fn exit_qemu(_code: u32) -> ! {
+    #[cfg(mpos_acpi_s5)]
+    {
+        if <Current as AcpiOff>::power_off() {
+            unreachable!("the S5 write was made and the machine does not come back")
+        }
+    }
     halt()
 }
 
@@ -1710,6 +1764,20 @@ pub fn net_msi_vector() -> u8 {
 #[inline]
 pub fn blk_msi_vector() -> u8 {
     <Current as Msi>::blk_msi_vector()
+}
+
+/// Probe the machine's i8042 and bring its keyboard port up.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn ps2_enable_keyboard() -> bool {
+    <Current as Ps2>::enable_keyboard()
+}
+
+/// Take one keyboard byte from the i8042, if it holds one.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn ps2_take_byte() -> Option<u8> {
+    <Current as Ps2>::take_byte()
 }
 
 /// One process's address space, as this machine's page tables.

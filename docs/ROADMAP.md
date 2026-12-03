@@ -21,6 +21,43 @@ Legend: `[x]` done · `[~]` partial · `[ ]` todo · *(blocked: …)* = needs a 
 
 One-glance status of the whole roadmap.
 
+**Real-machine adaptation (2026-12, the "what does a real board still need" list)**
+
+- [x] ACPI tables beyond RSDP/XSDT — FADT/MADT/HPET/SPCR and `_S5`, with the x86_64
+  address rule (an X field is used only when it equals the 32-bit field or that field
+  is 0, because OVMF's rev-3 FADT carries a garbage `X_DSDT`) *(no evidence file yet)*
+- [x] IOAPIC with MADT interrupt-source overrides, the 8259 kept as the tick's
+  fallback *(no evidence file yet)*
+- [x] SPCR console discovery (COM1 fallback; the walk allocates nothing, so it runs
+  before the allocator) *(no evidence file yet)*
+- [x] x2APIC, falling back to xAPIC when `EEXD` is absent *(no evidence file yet)*
+- [x] PS/2 i8042 keyboard published on `/dev/input` beside the virtio one
+  *(no evidence file yet)*
+- [x] ACPI S5 power-off (`mpos_acpi_s5`), QEMU still leaving by `isa-debug-exit`
+  *(no evidence file yet)*
+- [x] NVMe namespace as `/dev/nvme0n1` (block major 259), `t-nvme` measuring it
+  (§15.40)
+- [x] HPET as the wall clock (`since_boot_nanos` reads its main counter; the PIT stays
+  the scheduler tick) (§15.41)
+- [x] GOP framebuffer (the loader reads GOP into `KIND_FRAMEBUFFER`, the screen
+      is `/dev/fb0` with an `efi-fb` backing, and the text console paints its
+      grids straight into the block, §15.44/§15.49)
+- [x] aarch64 device discovery from the device tree (the tree's serial, GIC and
+      clock addresses are what the drivers use; the compile-time constants are
+      only the no-tree fallback, §15.45)
+- [x] aarch64 GICv3 (`gicv3.rs`: distributor + per-CPU redistributors, `ICC_*_EL1` system registers; **the gate machine is now `gic-version=3`**, so every aarch64 run exercises it, §15.46)
+- [~] aarch64 EL2 entry/demotion (demotion implemented, **unverified**: this
+      gate's firmware hands over at EL1, §15.42)
+- [~] aarch64 `FEAT_RNDR` entropy (`RNDRRS` wired; absence measured,
+      present path unverified, §15.43)
+- [x] USB xHCI + HID (QEMU's `qemu-xhci` + `usb-kbd` on the x86 gate; a boot
+      keyboard is served as `/dev/input/eventN`, §15.51)
+- [x] e1000/e1000e (Intel 8254x as `eth0`; the x86 gate now runs on this part,
+      aarch64 keeps virtio-net, §15.47)
+- [x] SDHCI/eMMC (the gate's x86 image is an eMMC on a QEMU SDHCI controller,
+      `/dev/mmcblk0` (major 179), §15.48)
+- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs parked in real mode (§15.52); long mode, stacks, IPIs remain (`17-smp-deferral.md`)
+
 **Core (Phases 1–3)**
 
 - [x] P1 Syscall completion — epoll · timerfd · 67/68 other calls (§1)

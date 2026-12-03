@@ -35,7 +35,9 @@ pub mod console_list;
 // (`NOTES.md` §14 S2a). What stays here is what the kernel *does* with them:
 // translating the record (`handoff`), reading the command line, and the console
 // list.
-pub use mpos_bootinfo::{BootInfo, MAX_MEM_REGIONS, MemKind, MemRegion};
+pub use mpos_bootinfo::{
+    BootInfo, FB_FORMAT_BGRX, FB_FORMAT_RGBX, Framebuffer, MAX_MEM_REGIONS, MemKind, MemRegion,
+};
 
 /// The command line the bootloader was given, kept where the filesystems can
 /// read it: `/proc/cmdline` is how the initramfs's init learns `root=`.

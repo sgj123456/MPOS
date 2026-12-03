@@ -34,7 +34,30 @@ pub use mpos_bootinfo::{
     KIND_RESERVED, KIND_USABLE,
 };
 
-use super::{BootInfo, MAX_MEM_REGIONS, MemKind, MemRegion};
+use super::{BootInfo, Framebuffer, MAX_MEM_REGIONS, MemKind, MemRegion};
+
+/// The firmware's framebuffer, or `None` when the record carries no usable
+/// one: a zero length is the loader's spelling of "no screen", and a format
+/// this kernel has no name for is treated the same way rather than guessed at.
+fn framebuffer(raw: &Handoff) -> Option<Framebuffer> {
+    if raw.fb_len == 0 || raw.fb_width == 0 || raw.fb_height == 0 || raw.fb_stride == 0 {
+        return None;
+    }
+    if raw.fb_format != mpos_bootinfo::FB_FORMAT_RGBX
+        && raw.fb_format != mpos_bootinfo::FB_FORMAT_BGRX
+    {
+        return None;
+    }
+    let fb = Framebuffer {
+        phys: raw.fb_phys as usize,
+        len: raw.fb_len as usize,
+        width: raw.fb_width,
+        height: raw.fb_height,
+        stride: raw.fb_stride,
+        format: raw.fb_format,
+    };
+    fb.is_coherent().then_some(fb)
+}
 
 /// Read the loader's record into a `BootInfo`.
 ///
@@ -76,6 +99,7 @@ pub unsafe fn collect(at: *const Handoff) -> BootInfo {
         boot_stack_base: raw.boot_stack_base as usize,
         dtb: unsafe { slice(raw.dtb_phys, raw.dtb_len, hhdm_offset) },
         rsdp_phys: raw.rsdp_phys as usize,
+        framebuffer: framebuffer(raw),
     };
 
     for (slot, region) in info.regions[..info.region_count]
@@ -172,6 +196,7 @@ mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     use super::*;
+    use mpos_bootinfo::FB_FORMAT_BGRX;
 
     /// The loader's `Handoff` is `#[repr(C)]` and its twin lives in another
     /// crate, so the field offsets are the ABI: a field inserted in one copy
@@ -216,6 +241,16 @@ mod tests {
             offset_of!(Handoff, rsdp_phys),
             96 + MAX_MEM_REGIONS * size_of::<AbiRegion>()
         );
+        // The screen is appended after the ACPI pointer for the same reason,
+        // one scalar at a time so its geometry is one record with no padding
+        // between the halves a caller reads together.
+        let fb = 104 + MAX_MEM_REGIONS * size_of::<AbiRegion>();
+        assert_eq!(offset_of!(Handoff, fb_phys), fb);
+        assert_eq!(offset_of!(Handoff, fb_len), fb + 8);
+        assert_eq!(offset_of!(Handoff, fb_width), fb + 16);
+        assert_eq!(offset_of!(Handoff, fb_height), fb + 20);
+        assert_eq!(offset_of!(Handoff, fb_stride), fb + 24);
+        assert_eq!(offset_of!(Handoff, fb_format), fb + 28);
 
         // The loader zero-fills one page and writes the record into it, so a
         // record that has grown past a page is a boot that cannot happen.
@@ -315,6 +350,56 @@ mod tests {
         // The tail of the array is left alone: only what `region_count` names
         // is a region the loader described.
         assert_eq!(info.regions[2].length, 0);
+    }
+
+    /// The firmware's screen is six scalars, and the record has to refuse a
+    /// description that cannot be drawn: a buffer shorter than one stride
+    /// times its height would let a row copy write past its end.
+    #[test]
+    fn a_framebuffer_comes_out_of_the_record_only_when_it_is_coherent() {
+        let raw = Handoff {
+            magic: HANDOFF_MAGIC,
+            fb_phys: 0x1_0000_0000,
+            fb_len: 1920 * 1200 * 4,
+            fb_width: 1920,
+            fb_height: 1200,
+            fb_stride: 1920,
+            fb_format: FB_FORMAT_BGRX,
+            ..zeroed()
+        };
+        let info = unsafe { collect(&raw) };
+        let fb = info.framebuffer.expect("a coherent screen is a screen");
+        assert_eq!(fb.phys, 0x1_0000_0000);
+        assert_eq!(fb.dims(), (1920, 1200));
+        assert_eq!(fb.line_bytes(), 1920 * 4);
+        assert_eq!(fb.format, FB_FORMAT_BGRX);
+
+        // One row of padding the buffer does not have room for.
+        let short = Handoff {
+            fb_len: 1920 * 1200 * 4,
+            fb_stride: 2048,
+            ..raw
+        };
+        assert!(unsafe { collect(&short) }.framebuffer.is_none());
+
+        // A format this kernel has no blit for.
+        let blt = Handoff {
+            fb_format: 2,
+            ..raw
+        };
+        assert!(unsafe { collect(&blt) }.framebuffer.is_none());
+
+        // And an absent screen is None, not a screen at address zero.
+        assert!(
+            unsafe {
+                collect(&Handoff {
+                    magic: HANDOFF_MAGIC,
+                    ..zeroed()
+                })
+            }
+            .framebuffer
+            .is_none()
+        );
     }
 
     /// A loader that loaded no initramfs says so with a zero length rather

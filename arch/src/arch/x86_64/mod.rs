@@ -2,18 +2,25 @@
 //!
 //! Everything in here may touch x86 specifics; nothing outside `arch::` may.
 
+pub(crate) mod acpi;
+#[cfg(mpos_acpi_s5)]
+pub(crate) mod acpi_s5;
 pub(crate) mod context;
 pub(crate) mod critical;
 pub(crate) mod gdt;
+pub(crate) mod hpet;
 pub(crate) mod idt;
+pub(crate) mod ioapic;
 pub(crate) mod lapic;
 pub(crate) mod mmio;
 pub(crate) mod paging;
 pub(crate) mod pic;
+pub(crate) mod ps2;
 pub(crate) mod qemu;
 pub(crate) mod rtc;
 pub(crate) mod serial;
 pub(crate) mod signal;
+pub mod smp;
 pub(crate) mod syscall;
 pub(crate) mod timer;
 
@@ -179,6 +186,12 @@ pub unsafe fn boot(
     let info = unsafe { crate::hal::kernel::boot_info(handoff) };
     crate::hal::kernel::set_cmdline(info.cmdline);
 
+    // The firmware's answer about the console, before anything prints: which
+    // port the SPCR names, so even the earliest kernel line lands where the
+    // firmware was already talking. Allocation-free by contract (`acpi`'s
+    // module doc) - the allocator comes up below, at `start_memory`.
+    serial::discover_console(&info);
+
     // The console service, which lives above this crate: the wiring layer hands
     // the pointer down. After the record, because the command line that decides
     // *where* the kernel log goes is in it; before physical memory, because the
@@ -194,6 +207,20 @@ pub unsafe fn boot(
         stats.total,
         stats.total * PAGE_SIZE / (1024 * 1024),
     ));
+
+    // The I/O APIC's discovery, after the allocator is up (parsing the MADT
+    // builds its tables) and before interrupts are on: it is reads only -
+    // the firmware's tables, through the direct map - and what it finds is
+    // what the wired lines after the tick and the console route through.
+    // Nothing here can fail the boot; a machine with no MADT keeps the 8259.
+    ioapic::discover(&info);
+
+    // The firmware's way off a real machine, discovered beside the
+    // controllers: the FADT's fixed register and the DSDT's `_S5` sleep
+    // type. Reads only; the plan it builds is what `poweroff` writes, and a
+    // machine whose tables describe nothing keeps the halt it had.
+    #[cfg(mpos_acpi_s5)]
+    acpi_s5::discover(&info);
 
     init_interrupts();
     crate::hal::enable_interrupts();
@@ -214,6 +241,11 @@ pub unsafe fn boot(
         frames,
         frames * PAGE_SIZE / 1024
     ));
+
+    // The firmware's fine clock, now that the kernel's tables can map a device
+    // register file: the HPET counters the sub-tick detail the TSC used to
+    // guess at, from a frequency the firmware states rather than one measured.
+    hpet::discover(&info);
 
     // The machine's own devices, now that the kernel's tables reach them. On this
     // machine that is the PCI bus, which the wiring layer enumerates; a machine
@@ -434,17 +466,68 @@ impl crate::hal::Cpu for crate::hal::Current {
 impl crate::hal::Interrupts for crate::hal::Current {
     #[inline]
     fn unmask(line: crate::hal::Line) {
+        // The keyboard is the one line with a route to choose: through the
+        // I/O APIC when the MADT named a controller for its GSI, through the
+        // remapped 8259 when it did not. The choice is recorded once, so the
+        // handler's EOI lands on the controller that actually delivered.
+        if let crate::hal::Line::Keyboard = line {
+            if ioapic::present() && ioapic::route_isa(1, idt::PS2_IRQ_VECTOR) {
+                ioapic::note_keyboard_routed();
+                return;
+            }
+            pic::set_masked(1, false);
+            return;
+        }
         pic::set_masked(pic_line(line), false)
     }
 
     #[inline]
     fn mask(line: crate::hal::Line) {
+        if let crate::hal::Line::Keyboard = line {
+            if ioapic::keyboard_routed() {
+                ioapic::set_masked_isa(1, true);
+            } else {
+                pic::set_masked(1, true);
+            }
+            return;
+        }
         pic::set_masked(pic_line(line), true)
     }
 
     #[inline]
     fn eoi(line: crate::hal::Line) {
+        if let crate::hal::Line::Keyboard = line {
+            if ioapic::keyboard_routed() {
+                lapic::eoi();
+            } else {
+                pic::end_of_interrupt(1);
+            }
+            return;
+        }
         pic::end_of_interrupt(pic_line(line))
+    }
+}
+
+/// The i8042's two ports and its handshakes, on the machine whose board has
+/// them. This is the optional [`crate::hal::Ps2`] capability - a machine
+/// without the controller pair answers nothing, and the kernel's driver
+/// boots without the device.
+impl crate::hal::Ps2 for crate::hal::Current {
+    fn enable_keyboard() -> bool {
+        ps2::enable_keyboard()
+    }
+
+    fn take_byte() -> Option<u8> {
+        ps2::take_byte()
+    }
+}
+
+/// ACPI's S5, on the machine whose firmware describes one - the optional
+/// [`crate::hal::AcpiOff`] capability, `poweroff`'s way off a real board.
+#[cfg(mpos_acpi_s5)]
+impl crate::hal::AcpiOff for crate::hal::Current {
+    fn power_off() -> bool {
+        acpi_s5::power_off()
     }
 }
 
@@ -473,6 +556,9 @@ fn pic_line(line: crate::hal::Line) -> u8 {
     match line {
         crate::hal::Line::Timer => 0,
         crate::hal::Line::Serial => 4,
+        // The keyboard's line, on the machines whose route fell back to the
+        // PIC because no I/O APIC claimed its GSI.
+        crate::hal::Line::Keyboard => 1,
         // This machine's block completions are message-signalled (the MSI-X
         // entry the driver arms), never a wired PIC input - a Line::Block ask
         // here is a caller on the wrong machine's shape, and unreachable.

@@ -294,6 +294,21 @@ pub trait BlockDev: Send + Sync {
         PAGE_SIZE
     }
 
+    /// Whether a transfer on this device waits with interrupts **enabled**
+    /// (parks on a completion line, say) instead of holding them off while it
+    /// polls.
+    ///
+    /// This is the question `drivers::kunit`'s "what a read costs the clock"
+    /// asks, and it is the *transport's* answer, not a caller's: the virtio
+    /// transports wait by parking, while a polled transport (AHCI, NVMe) keeps
+    /// its port inside one critical section for the command's whole latency -
+    /// which is deliberate for their register sequences and is why a masked
+    /// window on such a disk is reported rather than called a defect. A driver
+    /// that says nothing is polled, so the claim is not made about it.
+    fn waits_unmasked(&self) -> bool {
+        false
+    }
+
     /// Ask the device to push whatever it has cached to stable media. A
     /// filesystem that promises a commit point - a journal, or even just
     /// "these bytes are on the disk" - says this between the writes whose
@@ -487,6 +502,10 @@ impl BlockDev for Counted {
     /// the one the numbers come from.
     fn max_transfer(&self) -> usize {
         self.inner.max_transfer()
+    }
+
+    fn waits_unmasked(&self) -> bool {
+        self.inner.waits_unmasked()
     }
 }
 
