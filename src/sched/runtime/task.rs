@@ -79,9 +79,9 @@ pub static LAST_SYSCALL: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; 
 /// Record `nr` as the running task's last syscall.
 pub fn note_syscall(nr: u32) {
     with_table(|t| {
-        if let Some(slot) = LAST_SYSCALL.get(t.current.0) {
+        if let Some(slot) = LAST_SYSCALL.get(t.cur().0) {
             let previous = slot.swap(nr, Ordering::Relaxed);
-            if let Some(prev) = PREV_SYSCALL.get(t.current.0) {
+            if let Some(prev) = PREV_SYSCALL.get(t.cur().0) {
                 prev.store(previous, Ordering::Relaxed);
             }
         }
@@ -105,7 +105,7 @@ pub fn prev_syscall(slot: usize) -> u32 {
 /// Record the call the running task has just entered.
 pub fn enter_syscall(nr: u64, args: [usize; 6], sp: u64, pc: u64) {
     with_table(|t| {
-        let slot = t.current;
+        let slot = t.cur();
         if let Some(task) = t.tasks.get_mut(slot.0).and_then(Option::as_mut) {
             let mut words = [0u64; 6];
             for (word, arg) in words.iter_mut().zip(args) {
@@ -124,7 +124,7 @@ pub fn enter_syscall(nr: u64, args: [usize; 6], sp: u64, pc: u64) {
 /// Forget it: the call returned (or the image it ran in was replaced).
 pub fn leave_syscall() {
     with_table(|t| {
-        let slot = t.current;
+        let slot = t.cur();
         if let Some(task) = t.tasks.get_mut(slot.0).and_then(Option::as_mut) {
             task.syscall = None;
         }
@@ -335,7 +335,7 @@ pub fn parks_of(slot: usize) -> u32 {
 
 /// Record that `t`'s running task is about to sleep at `site`.
 fn note_park(t: &Table, site: u8) {
-    if let Some(slot) = PARK_SITE.get(t.current.0) {
+    if let Some(slot) = PARK_SITE.get(t.cur().0) {
         slot.store(site, Ordering::Relaxed);
     }
 }
@@ -344,7 +344,7 @@ fn note_park(t: &Table, site: u8) {
 fn note_park_current(site: u8) {
     with_table(|t| {
         note_park(t, site);
-        if let Some(count) = PARKS.get(t.current.0) {
+        if let Some(count) = PARKS.get(t.cur().0) {
             count.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -515,7 +515,7 @@ pub(crate) fn new_layout(image: &Image<'_>, interp: Option<&Image<'_>>) -> Layou
 /// The current process's limit for `resource`.
 #[cfg(target_os = "none")]
 pub fn current_rlimit(resource: usize) -> Option<Rlimit> {
-    with_table(|t| t.task(t.current).rlimits.get(resource).copied())
+    with_table(|t| t.task(t.cur()).rlimits.get(resource).copied())
 }
 
 /// Set the current process's limit for `resource`, applying `setrlimit`'s rule
@@ -523,7 +523,7 @@ pub fn current_rlimit(resource: usize) -> Option<Rlimit> {
 #[cfg(target_os = "none")]
 pub fn set_current_rlimit(resource: usize, new: Rlimit, is_root: bool) -> Result<(), isize> {
     with_table(|t| {
-        let cur = t.current;
+        let cur = t.cur();
         let old = t.task(cur).rlimits[resource];
         match rlimit_admit(old, new, is_root) {
             Ok(v) => {
@@ -547,14 +547,14 @@ pub fn set_current_rlimit(resource: usize, new: Rlimit, is_root: bool) -> Result
 /// dispatch to decide whether a non-whitelisted call is fatal.
 #[cfg(target_os = "none")]
 pub fn current_is_seccomp_strict() -> bool {
-    with_table(|t| t.task(t.current).seccomp_strict)
+    with_table(|t| t.task(t.cur()).seccomp_strict)
 }
 
 /// Latch the current task into `SECCOMP_MODE_STRICT`: irreversible for its
 /// life, inherited across `fork`, kept across `exec`.
 #[cfg(target_os = "none")]
 pub fn set_seccomp_strict() {
-    with_table(|t| t.task_mut(t.current).seccomp_strict = true);
+    with_table(|t| t.task_mut(t.cur()).seccomp_strict = true);
 }
 
 /// Whether the current task has any `SECCOMP_MODE_FILTER` program - what
@@ -562,7 +562,7 @@ pub fn set_seccomp_strict() {
 /// asks whether it is confined.
 #[cfg(target_os = "none")]
 pub fn has_seccomp_filter() -> bool {
-    with_table(|t| !t.task(t.current).seccomp_filters.is_empty())
+    with_table(|t| !t.task(t.cur()).seccomp_filters.is_empty())
 }
 
 /// Install one filter on the current task.
@@ -578,7 +578,7 @@ pub fn set_seccomp_filter(program: crate::seccomp::Program) {
     // without knowing to look at it - the same ordering, and the same reason,
     // as `itimer_swap` setting `ITIMER_ARMED` before it stores the timer.
     crate::seccomp::arm();
-    with_table(|t| t.task_mut(t.current).seccomp_filters.push(program));
+    with_table(|t| t.task_mut(t.cur()).seccomp_filters.push(program));
 }
 
 /// Run the current task's filters over one call and answer the action to take,
@@ -593,7 +593,7 @@ pub fn set_seccomp_filter(program: crate::seccomp::Program) {
 #[cfg(target_os = "none")]
 pub fn run_seccomp_filters(data: &[u8; crate::seccomp::DATA_BYTES]) -> Option<u32> {
     with_table(|t| {
-        let filters = &t.task(t.current).seccomp_filters;
+        let filters = &t.task(t.cur()).seccomp_filters;
         if filters.is_empty() {
             return None;
         }
@@ -612,7 +612,7 @@ pub fn run_seccomp_filters(data: &[u8; crate::seccomp::DATA_BYTES]) -> Option<u3
 #[cfg(target_os = "none")]
 pub fn rlimits_of(pid: usize) -> Option<[Rlimit; RLIM_NLIMITS]> {
     with_table(|t| {
-        let id = if pid == 0 { t.current } else { TaskId(pid) };
+        let id = if pid == 0 { t.cur() } else { TaskId(pid) };
         t.tasks
             .get(id.0)
             .and_then(Option::as_ref)
@@ -2158,7 +2158,12 @@ impl Task {
 pub(crate) struct Table {
     pub(crate) tasks: [Option<Task>; MAX_TASKS],
     pub(crate) sched: Scheduler,
-    pub(crate) current: TaskId,
+    /// Where each core is executing, one slot per core. The scheduler is
+    /// still driven from the boot processor only, so every slot but the
+    /// boot's is `SCHED_ID`; per-core slots here are what let a second core
+    /// take a turn without the two reading each other's task (`docs/notes/`
+    /// §15.52).
+    pub(crate) currents: [TaskId; crate::percpu::MAX_CPUS],
     /// The number the slot's **current** tenant was given when it took the
     /// slot, and the counter that hands the next one out.
     ///
@@ -2182,7 +2187,7 @@ impl Table {
         Table {
             tasks: [const { None::<Task> }; MAX_TASKS],
             sched: Scheduler::new(),
-            current: SCHED_ID,
+            currents: [SCHED_ID; crate::percpu::MAX_CPUS],
             // Slot 1 (init) and the top slot (the scheduler) are the two
             // tenants that never come through `alloc_slot`: they are written
             // into their reserved slots directly. Giving every slot generation
@@ -2220,12 +2225,44 @@ impl Table {
     /// half-aimed state, and the CR3 write is safe before the switch itself
     /// because the kernel half is mapped in every address space - the outgoing
     /// task's stack and this code stay reachable until the last moment.
+    /// This core's slot in the table's per-core arrays.
+    ///
+    /// The boot processor is slot 0 on the host; on the machine the index is
+    /// the one the lock already uses (`CPUID.01H:EBX[31:24]` / `MPIDR_EL1`),
+    /// masked to the table's width, so a core that never started cannot
+    /// collide with one that did.
+    fn core_slot() -> usize {
+        #[cfg(target_os = "none")]
+        {
+            (crate::hal::core_index() as usize) % crate::percpu::MAX_CPUS
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    /// The task this core is running.
+    pub(crate) fn cur(&self) -> TaskId {
+        self.currents[Self::core_slot()]
+    }
+
+    /// Record that this core is now running `id`.
+    pub(crate) fn set_cur(&mut self, id: TaskId) {
+        let slot = Self::core_slot();
+        self.currents[slot] = id;
+    }
+
     pub(crate) fn enter(&mut self, id: TaskId) -> (*mut Context, *const Context) {
         self.prepare(id);
-        let from = self.current;
+        let from = self.cur();
         #[cfg(mpos_fpu_trap)]
         self.hand_over_fpu(from, id);
-        self.current = id;
+        self.set_cur(id);
+        // Publish it where another core can read it without the table lock -
+        // the per-processor block a cross-core wake or a debugger asks.
+        #[cfg(target_os = "none")]
+        crate::percpu::here().set_task(id.0 as u32);
         (self.context_of(from), self.context_of(id))
     }
 
@@ -2337,7 +2374,7 @@ impl Table {
         // Safe: the caller is the `#NM` handler, so the bit is set - clearing
         // it is what lets the faulting instruction be re-executed.
         unsafe { hal::claim_live_fpu() };
-        let id = self.current;
+        let id = self.cur();
         let task = self.task_mut(id);
         if !task.fpu_live {
             // Safe: the image is this task's own, 16-byte aligned because
@@ -2367,7 +2404,7 @@ impl Table {
     /// does not exist there.
     #[cfg(mpos_fpu_trap)]
     pub(crate) fn set_signal_fpu(&mut self, bytes: &[u8; hal::FPU_BYTES]) {
-        let id = self.current;
+        let id = self.cur();
         let task = self.task_mut(id);
         *task.context.fpu_mut() = hal::Fpu::from_bytes(bytes);
         if task.fpu_live {
@@ -2401,7 +2438,7 @@ impl Table {
         // same value written back. Kernel tasks are skipped - they have no TLS,
         // and recording a user task's base into one would be a lie the
         // read-back checks could later quote.
-        let outgoing = self.current;
+        let outgoing = self.cur();
         if outgoing != SCHED_ID
             && let Some(task) = self.tasks.get_mut(outgoing.0).and_then(Option::as_mut)
             && (task.space.is_some() || task.mm.root() != 0)
@@ -2431,7 +2468,7 @@ impl Table {
     /// Put the running task at the back of its own band. This is a yield, and it
     /// is also what the clock does to a task that has used up its slice.
     pub(crate) fn requeue_current(&mut self) {
-        let id = self.current;
+        let id = self.cur();
         let priority = self.task(id).priority;
         self.sched.push_ready(id, priority);
     }
@@ -2445,7 +2482,8 @@ impl Table {
     ) -> (*mut Context, *const Context) {
         prepare(self);
         assert_ne!(
-            self.current, SCHED_ID,
+            self.cur(),
+            SCHED_ID,
             "the scheduler runs its own loop and never yields"
         );
         self.charge_switch();
@@ -2470,7 +2508,7 @@ impl Table {
     /// a sleep is voluntary, a yield is involuntary - the task was runnable
     /// when it gave the CPU up - and 200 of the former gave `+200/+0`.
     fn charge_switch(&mut self) {
-        let id = self.current;
+        let id = self.cur();
         let Some(task) = self.tasks.get(id.0).and_then(|slot| slot.as_ref()) else {
             return;
         };
@@ -3414,16 +3452,13 @@ impl Table {
             u64,
             u64,
         )> = alloc::vec::Vec::new();
+        let current = self.cur();
         for (slot, entry) in self.tasks.iter_mut().enumerate() {
             let Some(task) = entry else { continue };
             if !task.exited {
                 continue;
             }
-            assert_ne!(
-                TaskId(slot),
-                self.current,
-                "reaping the task that is running"
-            );
+            assert_ne!(TaskId(slot), current, "reaping the task that is running");
             if exit_code_pending(TaskId(slot)) {
                 continue;
             }
@@ -3520,7 +3555,7 @@ impl Table {
     }
 }
 pub fn current() -> TaskId {
-    with_table(|t| t.current)
+    with_table(|t| t.cur())
 }
 
 /// The running task's slot generation - the second half of "which task is
@@ -3532,7 +3567,7 @@ pub fn current() -> TaskId {
 /// same one `pidfd_open` keeps (`docs/notes/` §6.8) and `AGENTS.md` §5 records
 /// for `setpriority`/`prlimit64`.
 pub fn current_generation() -> Option<u64> {
-    with_table(|t| t.generations.get(t.current.0).copied())
+    with_table(|t| t.generations.get(t.cur().0).copied())
 }
 
 /// Whether the task has already run its exit path - a task this kernel will
@@ -3628,7 +3663,7 @@ pub fn in_task() -> bool {
 /// task, whose stack the bootloader owns and the kernel never measured.
 pub fn current_stack_range() -> Option<(usize, usize)> {
     with_table(|t| {
-        let task = t.tasks.get(t.current.0)?.as_ref()?;
+        let task = t.tasks.get(t.cur().0)?.as_ref()?;
         let stack = task.stack.as_ref()?;
         Some((stack.base, stack.top()))
     })
@@ -3664,7 +3699,7 @@ pub fn current_fds() -> Arc<FdTable> {
 pub fn running_fd(fd: i32) -> Option<Arc<crate::vfs::file::File>> {
     let table = with_table(|t| {
         t.tasks
-            .get(t.current.0)
+            .get(t.cur().0)
             .and_then(|s| s.as_ref())
             .map(|task| task.fds.clone())
     })?;
@@ -3897,7 +3932,7 @@ fn sleep_until(deadline: u64) {
                 t.requeue_current();
                 return;
             }
-            let id = t.current;
+            let id = t.cur();
             let priority = t.task(id).priority;
             // What is *left* of the wait, so a wake that was not the deadline
             // does not start the whole sleep over.
@@ -3936,7 +3971,7 @@ pub fn block_until_code(id: TaskId) {
             if exit_code(id).is_some() {
                 t.requeue_current();
             } else {
-                let me = t.current;
+                let me = t.cur();
                 let priority = t.task(me).priority;
                 t.sched.sleep(me, priority, u64::MAX);
             }
@@ -3974,7 +4009,7 @@ fn block_until_on(cond: impl Fn(&Table) -> bool) {
             } else {
                 // u64::MAX means "until someone wakes me": the deadline
                 // saturates, and only an explicit wake can end the sleep.
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 t.sched.sleep(id, priority, u64::MAX);
             }
@@ -4007,7 +4042,7 @@ pub(crate) fn block_until_on_interruptible(cond: impl Fn(&Table) -> bool) -> Wai
             if cond(t) || table_has_deliverable(t) {
                 t.requeue_current();
             } else {
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 t.sched.sleep(id, priority, u64::MAX);
             }
@@ -4084,7 +4119,7 @@ pub fn block_until_nanos(cond: impl Fn() -> bool, deadline: u64) -> WaitEnd {
             if done {
                 t.requeue_current();
             } else {
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 // The deadline is absolute, the sleep's is relative: what is
                 // left of the wait is what the clock should run down, and a
@@ -4159,7 +4194,7 @@ pub fn block_until_interruptible_rolling_back(cond: impl Fn() -> bool) -> WaitEn
             if done {
                 t.requeue_current();
             } else {
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 t.sched.sleep(id, priority, u64::MAX);
             }
@@ -4220,7 +4255,7 @@ pub fn block_until_uninterruptible_until(site: u8, cond: impl Fn() -> bool, dead
             if cond() || hal::since_boot_nanos() >= deadline {
                 t.requeue_current();
             } else {
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 let now = hal::since_boot_nanos();
                 t.sched.advance(now);
@@ -4267,7 +4302,7 @@ pub fn block_until_uninterruptible_armed(site: u8, cond: impl Fn() -> bool, arm:
             if cond() {
                 t.requeue_current();
             } else {
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 t.sched.sleep_uninterruptible(id, priority, u64::MAX);
             }
@@ -4305,7 +4340,7 @@ pub fn block_until_uninterruptible_armed_until(
             if cond() || now >= deadline {
                 t.requeue_current();
             } else {
-                let id = t.current;
+                let id = t.cur();
                 let priority = t.task(id).priority;
                 t.sched.advance(now);
                 let remaining = deadline.saturating_sub(now).max(1);
@@ -4372,7 +4407,7 @@ pub fn itimer_swap(which: usize, new: Option<ItimerState>) -> Option<ItimerSnaps
         ITIMER_ARMED.store(true, Ordering::Relaxed);
     }
     with_table(|t| {
-        let task = t.task_mut(t.current);
+        let task = t.task_mut(t.cur());
         let old = task.itimers[which];
         task.itimers[which] = new;
         old.map(|state| ItimerSnapshot {
@@ -4385,7 +4420,7 @@ pub fn itimer_swap(which: usize, new: Option<ItimerState>) -> Option<ItimerSnaps
 /// Read the running task's timer `which` without disturbing it.
 pub fn itimer_snapshot(which: usize) -> Option<ItimerSnapshot> {
     with_table(|t| {
-        let state = t.task(t.current).itimers[which].as_ref()?;
+        let state = t.task(t.cur()).itimers[which].as_ref()?;
         Some(ItimerSnapshot {
             interval_ticks: state.interval_ticks,
             remaining_ticks: state.deadline.saturating_sub(hal::ticks()),
@@ -4423,14 +4458,14 @@ pub fn timer_alloc(
 ) -> Result<u32, isize> {
     with_table(|t| {
         if let TimerNotify::Thread(target) = notify {
-            let ok = task_ok_for_timer(t, target).is_some_and(|grp| grp == t.task(t.current).tgid);
+            let ok = task_ok_for_timer(t, target).is_some_and(|grp| grp == t.task(t.cur()).tgid);
             if !ok {
                 return Err(crate::err::EINVAL);
             }
         }
         // The group's table: `timer_create` by any thread, `timer_gettime`
         // from any thread, and an expiry fires the same table (`§2.11`).
-        let leader = t.task(t.current).tgid;
+        let leader = t.task(t.cur()).tgid;
         let task = t.task_mut(leader);
         let slot = (0..TIMER_SLOTS).find(|&s| task.timers[s].is_none());
         let Some(slot) = slot else {
@@ -4485,7 +4520,7 @@ fn self_task_cpu(t: &Table, id: TaskId, generation: u64) -> Option<u64> {
 /// only until the timer is deleted, and never comes back afterwards. Eight
 /// slots make the scan free.
 fn timer_slot(t: &Table, id: usize) -> Option<usize> {
-    let task = t.task(t.task(t.current).tgid);
+    let task = t.task(t.task(t.cur()).tgid);
     task.timers
         .iter()
         .position(|slot| slot.as_ref().is_some_and(|timer| timer.id as usize == id))
@@ -4537,7 +4572,7 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
         let Some(slot) = timer_slot(t, id) else {
             return TimerArm::NoSuchTimer;
         };
-        let leader = t.task(t.current).tgid;
+        let leader = t.task(t.cur()).tgid;
         // The clock's own reading first, while the borrow is shared: a
         // `CLOCK_THREAD_CPUTIME_ID` timer reads a thread that is usually not
         // the one whose table this is (`§6.168`).
@@ -4641,7 +4676,7 @@ pub fn latch_thread_clocks(t: &mut Table, id: TaskId) {
 pub fn timer_state(id: usize) -> Option<(u64, u64)> {
     with_table(|t| {
         let slot = timer_slot(t, id)?;
-        let leader = t.task(t.current).tgid;
+        let leader = t.task(t.cur()).tgid;
         // Both readings are `&self` reads of the table, so they are taken
         // before the timer is borrowed out of it (`§6.168`).
         let (utime, stime, _, _) = t.task(leader).mm.cpu_all();
@@ -4674,7 +4709,7 @@ pub fn timer_state(id: usize) -> Option<(u64, u64)> {
 pub fn timer_overrun(id: usize) -> Option<u32> {
     with_table(|t| {
         let slot = timer_slot(t, id)?;
-        let leader = t.task(t.current).tgid;
+        let leader = t.task(t.cur()).tgid;
         Some(t.task(leader).timers.get(slot)?.as_ref()?.last_overrun)
     })
 }
@@ -4688,7 +4723,7 @@ pub fn timer_remove(id: usize) -> bool {
             Some(slot) => slot,
             None => return false,
         };
-        let leader = t.task(t.current).tgid;
+        let leader = t.task(t.cur()).tgid;
         let task = t.task_mut(leader);
         let (signo, handle) = match task.timers.get(slot).and_then(Option::as_ref) {
             Some(timer) => (timer.signo, timer.id),

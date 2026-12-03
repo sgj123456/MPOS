@@ -556,7 +556,7 @@ pub fn child_visible_to(id: TaskId, kind: ChildKind) -> bool {
     with_table(|t| {
         t.tasks[id.0]
             .as_ref()
-            .is_some_and(|task| kind_visible(task, t.current, kind))
+            .is_some_and(|task| kind_visible(task, t.cur(), kind))
     })
 }
 
@@ -1251,13 +1251,13 @@ pub fn fault_stop(regs: &mut AbiRegs, sig: u8) -> bool {
 /// stop, which the tracer has already answered - so the door asks this question
 /// and nothing wider.
 pub fn released_fault() -> Option<u8> {
-    with_table(|t| t.task(t.current).trace.passed_on)
+    with_table(|t| t.task(t.cur()).trace.passed_on)
 }
 
 /// Spend [`released_fault`]: the delivery it licensed has happened, and the
 /// decision must not license a second one.
 pub fn clear_released_fault() {
-    with_table(|t| t.task_mut(t.current).trace.passed_on = None);
+    with_table(|t| t.task_mut(t.cur()).trace.passed_on = None);
 }
 
 /// The machine took a **single-step trap** (`#DB` on x86_64) for the running

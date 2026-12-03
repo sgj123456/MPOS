@@ -551,7 +551,7 @@ fn pi_tid_of(owner: TaskId) -> u32 {
     #[cfg(target_os = "none")]
     {
         super::with_table(|t| {
-            t.task(t.current)
+            t.task(t.cur())
                 .pid_ns
                 .number_of(owner.0)
                 .unwrap_or(owner.0 as u32)

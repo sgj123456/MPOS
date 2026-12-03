@@ -911,7 +911,7 @@ pub fn apply_undo(list: &UndoList, mut wake: impl FnMut(TaskId)) {
 #[cfg(target_os = "none")]
 pub fn unshare_undo() {
     super::with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let Some(shared) = t.task(me).sem_undo.clone() else {
             return;
         };
@@ -955,7 +955,7 @@ pub fn undo_stats() -> (usize, usize) {
 #[cfg(target_os = "none")]
 pub fn undo_list() -> Arc<UndoList> {
     super::with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         if let Some(list) = &t.task(me).sem_undo {
             return Arc::clone(list);
         }

@@ -437,7 +437,7 @@ pub(crate) fn populate_in(
         // field 10 is the faulting thread's, while `/proc/<pid>/stat`'s is the
         // group's (the r.c probe - one worker faulting 400
         // pages left the leader filing 4525 of its own and the group 5401).
-        let faulting = t.current;
+        let faulting = t.cur();
         if let Some(taker) = t.tasks[faulting.0].as_ref() {
             taker
                 .minflt
@@ -808,7 +808,7 @@ pub fn break_cow_at(root: usize, virt: usize) -> bool {
             split_cow(space, &mm, pframe::align_down(virt, PAGE_SIZE))
         };
         if split {
-            charge_thread_minor_fault(t, t.current);
+            charge_thread_minor_fault(t, t.cur());
         }
         split
     })
@@ -899,7 +899,7 @@ pub fn range_is_mapped(start: usize, end: usize) -> bool {
         return false;
     }
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         let mm = Arc::clone(&t.task(owner).mm);
         let mut page = pframe::align_down(start, PAGE_SIZE);
         while page < end {
@@ -917,14 +917,14 @@ pub fn range_is_mapped(start: usize, end: usize) -> bool {
 /// `PROT_READ` range does not arrive writable.
 pub(crate) fn prot_of_page(page: usize) -> Option<MapFlags> {
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         t.task(owner).mm.vma_at(page).map(|vma| vma.prot)
     })
 }
 
 /// The frame list and VMA table of the current task's group.
 pub(crate) fn current_mm() -> Arc<Mm> {
-    with_table(|t| Arc::clone(&t.task(t.space_owner(t.current)).mm))
+    with_table(|t| Arc::clone(&t.task(t.space_owner(t.cur())).mm))
 }
 
 /// Record a private anonymous mapping of `virt..virt + len`.
@@ -1198,7 +1198,7 @@ pub fn madvise_dontneed(virt: usize, len: usize) -> Result<(), isize> {
         return Err(crate::err::EPERM);
     }
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         let Some(task) = t.tasks[owner.0].as_mut() else {
             return;
         };
@@ -1243,7 +1243,7 @@ pub fn madvise_dontneed(virt: usize, len: usize) -> Result<(), isize> {
 /// address mapped?" and "is there a frame behind it?" are different questions.
 pub fn user_mapped(virt: usize) -> bool {
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         let task = t.task(owner);
         task.space
             .as_ref()
@@ -1311,7 +1311,7 @@ pub fn mapped_pages() -> usize {
 /// is Linux's answer too.
 pub fn vma_prot_at(virt: usize) -> Option<MapFlags> {
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         let mm = &t.task(owner).mm;
         let page = pframe::align_down(virt, PAGE_SIZE);
         // **Both sources, in the order that makes a fault report true.** A page
@@ -1346,7 +1346,7 @@ pub fn vma_prot_at(virt: usize) -> Option<MapFlags> {
 /// shared with somebody else.
 pub fn vma_kind_at(virt: usize) -> Option<&'static str> {
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         t.task(owner)
             .mm
             .vma_at(pframe::align_down(virt, PAGE_SIZE))
@@ -1371,7 +1371,7 @@ pub fn vma_kind_at(virt: usize) -> Option<&'static str> {
 pub fn mapping_name_at(addr: usize) -> Option<alloc::string::String> {
     let page = pframe::align_down(addr, PAGE_SIZE);
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         let mm = &t.task(owner).mm;
         // The *range* travels with the name, and that is not decoration: an
         // unnamed VMA over a page 2 MiB below `sp` says only "some anonymous
@@ -1459,7 +1459,7 @@ pub fn mapping_name_at(addr: usize) -> Option<alloc::string::String> {
 pub fn mapping_span_at(addr: usize) -> Option<(alloc::string::String, usize, usize)> {
     let page = pframe::align_down(addr, PAGE_SIZE);
     with_table(|t| {
-        let owner = t.space_owner(t.current);
+        let owner = t.space_owner(t.cur());
         let mm = &t.task(owner).mm;
         // Eager ranges first: the program image and every library the
         // interpreter mapped are eager, and those are the ranges a faulting
@@ -1795,12 +1795,12 @@ pub fn get_mmap_cursor() -> usize {
 /// every thread of the group use the barrier, which is the only sense in which
 /// a barrier over a process's threads can be asked for at all.
 pub fn membarrier_registrations() -> usize {
-    with_table(|t| t.task(t.current).mm.membarrier_registrations())
+    with_table(|t| t.task(t.cur()).mm.membarrier_registrations())
 }
 
 /// Record a `membarrier` registration for the running task's process.
 pub fn register_membarrier(barrier: usize) {
-    with_table(|t| t.task(t.current).mm.register_membarrier(barrier));
+    with_table(|t| t.task(t.cur()).mm.register_membarrier(barrier));
 }
 
 pub fn task_count() -> usize {
@@ -1900,7 +1900,7 @@ pub fn spawn_permanent(f: impl FnOnce() + Send + 'static, priority: Priority) ->
 /// deliver SIGSEGV.
 pub fn resolve_cow_fault(virt: usize) -> bool {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         // The space the running task *translates through*, which for a thread
         // is its group leader's, not its own - a thread has no space of its own
         // at all, and asking its slot would answer "no space" and hand every
@@ -1922,7 +1922,7 @@ pub fn resolve_cow_fault(virt: usize) -> bool {
         #[allow(dropping_references)]
         drop(space);
         if split {
-            charge_thread_minor_fault(t, t.current);
+            charge_thread_minor_fault(t, t.cur());
         }
         split
     })
@@ -1997,7 +1997,7 @@ pub(crate) fn charge_thread_minor_fault(t: &Table, id: TaskId) {
 pub fn resolve_stack_growth(addr: usize) -> bool {
     let page = addr & !(PAGE_SIZE - 1);
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         let stack_top = t.task(id).stack_top;
         let stack_max = t
             .task(id)

@@ -233,7 +233,14 @@ fn alternating(_info: &crate::boot::BootInfo) -> Result<(), String> {
         repeats <= 2,
         "two tasks at the same priority did not take turns: {got:?}"
     );
-    println!("two tasks alternated five slices each");
+    // The switch published this core's new task where a reader without the
+    // table lock can see it: the per-processor block must name the same task
+    // `current` does, or a cross-core wake would aim at the wrong one.
+    case_check!(
+        crate::percpu::here().task() == crate::sched::current().0 as u32,
+        "the per-processor block does not name the task this core is running"
+    );
+    println!("two tasks alternated five slices each, and the per-core block names the runner");
     Ok(())
 }
 

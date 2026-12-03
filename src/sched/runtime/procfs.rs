@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 pub fn current_cwd() -> Arc<dyn crate::vfs::Inode> {
-    with_table(|t| match t.task(t.current).fs.cwd() {
+    with_table(|t| match t.task(t.cur()).fs.cwd() {
         Some(dir) => dir,
         None => crate::vfs::global().root_inode(),
     })
@@ -26,7 +26,7 @@ pub fn current_cwd() -> Arc<dyn crate::vfs::Inode> {
 /// process - which is Linux's answer (`CLONE_FS` shares `fs_struct`) and what
 /// `unshare(CLONE_FS)` is for when it is not wanted.
 pub fn set_cwd(dir: Arc<dyn crate::vfs::Inode>) {
-    with_table(|t| t.task(t.current).fs.set_cwd(dir));
+    with_table(|t| t.task(t.cur()).fs.set_cwd(dir));
 }
 
 /// The directory this task's absolute paths begin at - the root `chroot(2)`
@@ -34,7 +34,7 @@ pub fn set_cwd(dir: Arc<dyn crate::vfs::Inode>) {
 /// is what lets a task exist before the VFS is mounted, exactly as `current_cwd`
 /// does.
 pub fn current_root() -> Arc<dyn crate::vfs::Inode> {
-    with_table(|t| match t.task(t.current).fs.root() {
+    with_table(|t| match t.task(t.cur()).fs.root() {
         Some(dir) => dir,
         None => crate::vfs::global().root_inode(),
     })
@@ -46,7 +46,7 @@ pub fn current_root() -> Arc<dyn crate::vfs::Inode> {
 /// and it lands on the process's shared [`crate::sched::FsStruct`], so a thread
 /// that `chroot`s re-homes its process, as Linux's does.
 pub fn set_root(dir: Arc<dyn crate::vfs::Inode>) {
-    with_table(|t| t.task(t.current).fs.set_root(dir));
+    with_table(|t| t.task(t.cur()).fs.set_root(dir));
 }
 
 /// The running task's mount context: the table its paths resolve through and
@@ -63,7 +63,7 @@ pub fn current_fs_context() -> (
     Option<Arc<dyn crate::vfs::Inode>>,
 ) {
     with_table(|t| {
-        let task = t.task(t.current);
+        let task = t.task(t.cur());
         (task.fs_ns.clone(), task.fs.root())
     })
 }
@@ -76,7 +76,7 @@ pub fn current_fs_context() -> (
 /// the only shape that can mean "unshare" here.
 pub fn unshare_fs() {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let copied = t.task(me).fs.copy();
         t.task_mut(me).fs = copied;
     });
@@ -90,7 +90,7 @@ pub fn unshare_fs() {
 /// sibling, but a read position still moves for both.
 pub fn unshare_files() {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let copied = Arc::new(t.task(me).fds.duplicate());
         t.task_mut(me).fds = copied;
     });
@@ -117,7 +117,7 @@ pub fn unshare_files() {
 /// once, in `docs/notes/` §6.5 (a dead process's orphans handed to the next
 /// occupant of its slot).
 pub fn thread_group_has_siblings() -> bool {
-    let tgid = with_table(|t| t.task(t.current).tgid);
+    let tgid = with_table(|t| t.task(t.cur()).tgid);
     process_members(tgid).len() > 1
 }
 
@@ -129,7 +129,7 @@ pub fn thread_group_has_siblings() -> bool {
 /// about to stop seeing. Same per-task rule as `unshare_uts` beside it.
 pub fn unshare_mnt() {
     with_table(|t| {
-        let fresh = t.task(t.current).fs_ns.clone();
+        let fresh = t.task(t.cur()).fs_ns.clone();
         // The copy belongs to the user namespace the caller stands in, which is
         // what a `setns` into it is asked about (Linux's
         // `ns_capable(mnt_ns->user_ns, CAP_SYS_ADMIN)`).
@@ -138,7 +138,7 @@ pub fn unshare_mnt() {
             Some(table) => table.copy(owner),
             None => crate::vfs::mount::global().copy(owner),
         };
-        t.task_mut(t.current).fs_ns = Some(copied);
+        t.task_mut(t.cur()).fs_ns = Some(copied);
     });
 }
 
@@ -146,7 +146,7 @@ pub fn unshare_mnt() {
 /// moved - the answer `getcwd` owes its caller.
 pub fn current_cwd_path() -> alloc::string::String {
     with_table(|t| {
-        t.task(t.current)
+        t.task(t.cur())
             .fs
             .cwd_path()
             .unwrap_or_else(|| alloc::string::String::from("/"))
@@ -156,7 +156,7 @@ pub fn current_cwd_path() -> alloc::string::String {
 /// Remember the path the running task's cwd was reached by. The caller
 /// normalizes it; this only stores.
 pub fn set_cwd_path(path: alloc::string::String) {
-    with_table(|t| t.task(t.current).fs.set_cwd_path(path));
+    with_table(|t| t.task(t.cur()).fs.set_cwd_path(path));
 }
 
 /// The group of the task that forked `task`: the parent every record *names*.
@@ -1349,13 +1349,13 @@ pub fn descriptor_numbers(pid: usize) -> alloc::vec::Vec<usize> {
 /// Map a physical frame at `virt` in the current task's address space with
 /// the given `flags`.  Returns the virtual address on success, or a negative
 pub fn robust_head() -> usize {
-    with_table(|t| t.task(t.current).mm.robust_head())
+    with_table(|t| t.task(t.cur()).mm.robust_head())
 }
 
 /// Record the robust-futex list head from `set_robust_list` for the running
 /// task's process.
 pub fn set_robust_head(head: usize) {
-    with_table(|t| t.task(t.current).mm.set_robust_head(head));
+    with_table(|t| t.task(t.cur()).mm.set_robust_head(head));
 }
 
 /// Set the mmap cursor for the current task.
@@ -1378,7 +1378,7 @@ pub fn current_tls() -> usize {
 /// two ways in.
 pub fn set_current_tls(base: usize) {
     with_table(|t| {
-        let id = t.current;
+        let id = t.cur();
         t.task_mut(id).tls = base;
     });
     // Stored per task as well, because `prepare` reinstalls it on every

@@ -69,7 +69,7 @@ pub fn root_ns() -> Arc<PidNs> {
 #[cfg(target_os = "none")]
 pub fn current_pid_number() -> u32 {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task(me).pid_ns.number_of(me.0).unwrap_or(me.0 as u32)
     })
 }
@@ -82,7 +82,7 @@ pub fn current_pid_number() -> u32 {
 /// directory from appearing for a reader that has no business seeing it.
 #[cfg(target_os = "none")]
 pub fn pid_number_of(slot: TaskId) -> Option<u32> {
-    with_table(|t| t.task(t.current).pid_ns.number_of(slot.0))
+    with_table(|t| t.task(t.cur()).pid_ns.number_of(slot.0))
 }
 
 /// The number `slot` has at **every level of its own chain**, each with the
@@ -114,7 +114,7 @@ pub fn pid_chain_of(_slot: TaskId) -> Vec<(u64, u32)> {
 /// and the number `fork` answers with.
 #[cfg(target_os = "none")]
 pub fn current_pid_ns_id() -> u64 {
-    with_table(|t| t.task(t.current).pid_ns.ns_id())
+    with_table(|t| t.task(t.cur()).pid_ns.ns_id())
 }
 
 #[cfg(not(target_os = "none"))]
@@ -160,7 +160,7 @@ pub fn resolve_pid(number: i64) -> Option<TaskId> {
         return None;
     }
     with_table(|t| {
-        let slot = t.task(t.current).pid_ns.task_of(number as u32)?;
+        let slot = t.task(t.cur()).pid_ns.task_of(number as u32)?;
         live(t, slot)?;
         Some(TaskId(slot))
     })
@@ -227,7 +227,7 @@ pub fn adopt_pid(slot: TaskId, ns: &Arc<PidNs>) -> u32 {
 /// some of it.
 pub fn unshare_pid() {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         let parent = Arc::clone(&t.task(me).pid_ns);
         // Its owner is the user namespace the caller stands in, for the reason
         // [`crate::vfs::ns::Namespace::owner`] gives: `setns` into it asks
@@ -256,7 +256,7 @@ pub fn unshare_pid() {
 /// the other side - there is nothing left of that namespace to make another
 /// inside - but that refusal is `ENOMEM` and belongs to task creation, not here.
 pub fn may_mint_pid_ns() -> bool {
-    with_table(|t| is_mintable(t.task(t.current)))
+    with_table(|t| is_mintable(t.task(t.cur())))
 }
 
 /// [`may_mint_pid_ns`]'s question about **one named task**, for the path that
@@ -277,7 +277,7 @@ pub(crate) fn is_mintable(task: &Task) -> bool {
 #[cfg(target_os = "none")]
 pub fn setns_pid(ns: Arc<PidNs>) {
     with_table(|t| {
-        let me = t.current;
+        let me = t.cur();
         t.task_mut(me).pid_ns_children = ns;
     });
 }
