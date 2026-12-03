@@ -109,6 +109,23 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
     if let Some(index) = index_of(cpu as u32) {
         mark_online(index);
     }
+    // One turn of the kernel's own code before the core parks: a counter per
+    // processor, the core's own CPUID id beside it, and an arrival count the
+    // boot processor reads back. A core that reaches here is running this
+    // crate's Rust on its own stack, which is what "started" has to mean.
+    let me = (cpu & 0xff) as usize;
+    let who = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            (core::arch::x86_64::__cpuid(1).ebx >> 24) as u32
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cpu as u32
+        }
+    };
+    LANDING[me].fetch_add(1, core::sync::atomic::Ordering::Release);
+    CPU_ID[me].store(who, core::sync::atomic::Ordering::Release);
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
     loop {
         unsafe {
@@ -116,6 +133,21 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
         }
     }
 }
+
+/// How many turns of kernel code the processor with this table id has run.
+pub fn landing_work(id: u32) -> u32 {
+    LANDING[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The APIC id that processor reported for itself, when it ran that turn.
+pub fn landing_cpu_id(id: u32) -> u32 {
+    CPU_ID[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
+}
+
+static LANDING: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+static CPU_ID: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
 
 /// How many processors this kernel started have reached [`ap_entry`].
 #[cfg(target_os = "none")]
