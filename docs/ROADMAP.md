@@ -56,7 +56,7 @@ One-glance status of the whole roadmap.
       aarch64 keeps virtio-net, §15.47)
 - [x] SDHCI/eMMC (the gate's x86 image is an eMMC on a QEMU SDHCI controller,
       `/dev/mmcblk0` (major 179), §15.48)
-- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and one answers under this gate's single-threaded TCG (§15.52). The rest - IPI answers from every core, work on an AP, per-core TSS - remains (`17-smp-deferral.md`)
+- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and **every core answers it** (§15.52 - the read was one of three until the per-core INIT was replaced by one broadcast INIT, its deassert and a SIPI to each; the heartbeat probe that named it is there). The rest - work on an AP, per-core `current`/TSS, distributed tasks - remains (`17-smp-deferral.md`)
 
 **Core (Phases 1–3)**
 

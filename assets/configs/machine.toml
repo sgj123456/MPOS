@@ -42,7 +42,7 @@
 qemu.memory = "2048"
 # Processors. One is QEMU's default; a second one is what exercises the kernel's
 # bring-up of another processor, which is why the option is here.
-qemu.cpus = 1
+qemu.cpus = 4
 # Appended to the QEMU command line verbatim, after everything the build
 # computes. One argument per element, and an element may not contain a comma -
 # the list is comma-separated on the way in.

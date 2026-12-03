@@ -1079,31 +1079,31 @@ registry (`src/smp.rs`), the firmware's own answer per machine
 (`arch::processors` - MADT entries with the enabled bit on x86_64, one `cpu@`
 node per core in the device tree on aarch64), and one boot line.
 
-**The lock.** `crate::sync::spin::SpinLock<T>` is host-tested: the one busy-wait, with `critical_section` still the universal lock.
-
-**Measured.** With `qemu.cpus = 1` both print `smp: 1 processor(s) reported by
-the firmware (ids [0]); boot id 0; 1 online`; with `qemu.cpus = 4` both print
-`ids [0, 1, 2, 3]` - the aarch64 gate now passes `-smp` too - to `kunit 53/0`
-and `52/0`. The online entry is **the id the hardware answers**
-(`LAPIC` id / `MPIDR_EL1`), not "the first the firmware listed": a table
-listing the boot processor second marks the second.
+**Measured.** `qemu.cpus = 1` prints `smp: 1 processor(s) ... ids [0]; 1
+online`, `qemu.cpus = 4` prints `ids [0, 1, 2, 3]` (aarch64 passes `-smp`
+too) to `kunit 53/0` and `52/0`, and the online entry is **the id the
+hardware answers** (`LAPIC`/`MPIDR_EL1`), not "the first it listed".
 
 **The long-mode rung (x86_64).** A far jump that sets `PE` carries a 16-bit
 offset, so the protected-mode code segment takes the page as its base; the stub
-then turns on PAE/LME, loads the kernel's own CR3, and jumps into a 64-bit
-segment whose offset is the page's address. `paging::map_identity_exec` leaves
-that page mapped for the running stub to mark itself. Each core takes its
-stack from HHDM and calls `smp::ap_entry`: `3 of 3 ... running in long mode on
-their own stacks and parked`, `4 online`, kunit 53/0.
+turns on PAE/LME, loads the kernel's CR3 and jumps into a 64-bit segment at the
+page's address (`paging::map_identity_exec` keeps it mapped). Each core takes
+its stack from HHDM and calls `smp::ap_entry`: `3 of 3 ... long mode on their
+own stacks and parked`, `4 online`, kunit 53/0.
 
 **The parked-core rung (2026-12-03).** `smp::ap_entry` runs one turn of kernel
-code before parking: `3 of 3 ... landing code (self-reported ids [1, 2, 3])`,
-`4 online`. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
+code before parking (`3 of 3 ... landing code (self-reported ids [1, 2, 3])`,
+`4 online`), after loading the GDT (no `ltr`: the TSS is the boot processor's),
+the IDT and its own APIC delivery, then `sti` (§15.53 for the IPI).
 
-**Per-core delivery and the IPI (2026-12-03).** A started core loads the GDT
-(no `ltr`: the TSS is the boot processor's), the IDT, its own APIC delivery
-(`enable_here`; `init` returns early once the page is mapped) and sets `sti`.
-With `qemu.cpus = 4`, `3 of 3 ... landing code`, all three `ready`, and the
-boot processor's `IPI_VECTOR` posted to each answers **one of three** - the same
-single-vCPU limit through a real interrupt. A core still in x2APIC mode is
-enabled through its MSR file (TPR `0x800`, SVR `0x80f`) - its MMIO page reads 0.
+**The IPI reaches every core (corrected 2026-12-03).** "One of three answers"
+was the bring-up sequence, not the gate: a heartbeat probe showed cores 1 and
+2 frozen at ~49k while core 3 ran on (`cpus = 3` was `1 of 2`, `cpus = 2`
+green) - every core started so far dies when the next is started. `start` sent
+`IPI_INIT_ASSERT` **inside the per-AP loop**, and an INIT is level-triggered,
+so re-issuing it without deasserting took the earlier cores out of service. One broadcast INIT (shorthand 11), held
+10 ms, deasserted (`IPI_INIT_DEASSERT = 0x000C_8500`), then a SIPI each: `3 of
+3 ready core(s) answered the wake-up (3 posted)` on every lane, `366 programs
+over 4 lanes`, `kunit 53/0`. Traps: ICR delivery mode `101` INIT / `110` SIPI
+(`100` is NMI, so "deassert" `0x8400` kills the core it names); a core with no
+INIT never runs (`0 of 3`).

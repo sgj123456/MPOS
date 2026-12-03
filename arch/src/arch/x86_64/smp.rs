@@ -269,6 +269,17 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     let hhdm = crate::hal::direct_map_offset();
     let vector = (page >> 12) as u8;
 
+    // One INIT for every application processor, then a startup request to each
+    // in turn (Intel MP 1.4 step B.4.3, and the shape a per-core INIT cannot
+    // replace: an INIT delivered to one core in the loop left the cores already
+    // started deaf to every later interrupt - measured, 1 of 3 answered, with
+    // their heartbeat counters frozen). Assert the level, wait the spec's 10 ms,
+    // deassert it, then the SIPIs below.
+    super::lapic::send_ipi(0, super::lapic::IPI_INIT_ASSERT);
+    spin_nanos(10_000_000);
+    super::lapic::send_ipi(0, super::lapic::IPI_INIT_DEASSERT);
+    spin_nanos(2_000_000);
+
     let mut arrived = 0usize;
     for id in processors.iter().filter(|id| **id != boot) {
         let Some(stack) = crate::hal::kernel::alloc_frames(0) else {
@@ -294,8 +305,6 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             stub_off(core::ptr::addr_of!(mpos_ap_stub_cookie)),
             &0u32.to_le_bytes(),
         );
-        super::lapic::send_ipi(*id as u8, super::lapic::IPI_INIT_ASSERT);
-        spin_nanos(10_000_000);
         super::lapic::send_ipi(*id as u8, super::lapic::startup_ipi(vector));
         spin_nanos(200_000);
         super::lapic::send_ipi(*id as u8, super::lapic::startup_ipi(vector));
