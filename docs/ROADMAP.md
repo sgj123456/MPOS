@@ -65,7 +65,7 @@ done: one TSS and one GDT descriptor per core (`gdt::install_tss_here`, the tabl
 processor's `swapgs` scratch is per core too, and the sweep reads `4 distinct TSS base(s) across 4 core(s)`
 (`smp::cores_have_their_own_tss`, kunit 55/0 - §15.52's tail). **Per-core `current`** landed too: `Table.current`
 is `currents: [TaskId; MAX_CPUS]` behind `cur()`/`set_cur()`, and the switch publishes it into the core's
-per-processor block (`alternating` asserts the two agree); a run queue and an AP that schedules remain
+per-processor block (`alternating` asserts the two agree). **A scheduler slot per core** is the groundwork under the run queue: `sched_slot(core) = TaskId(MAX_TASKS - 1 - core)`, so each core `hand_over` enters a context of its own, and every "nobody is running" reader asks `is_scheduler(id)` rather than comparing against the one top slot (`smp::each_core_has_its_own_scheduler_slot`, kunit 56/0 - §15.52's tail); a run queue and an AP that schedules remain
 
 **Core (Phases 1–3)**
 

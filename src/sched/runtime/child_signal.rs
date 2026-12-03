@@ -1443,7 +1443,7 @@ pub fn charge_cpu(in_user: bool) {
         // there), so a slot test alone would charge every idle tick to the
         // scheduler and `/proc/stat`'s idle column would stay zero on a sleeping
         // machine - which is the reading the pin caught on its first boot.
-        let running = t.cur() != super::SCHED_ID;
+        let running = !super::is_scheduler(t.cur());
         crate::sched::cpustat::charge(in_user, running);
         // The load average's sample, on Linux's own schedule: one tick in every
         // five seconds, not every tick. `active` is Linux's `nr_running +
@@ -1458,7 +1458,7 @@ pub fn charge_cpu(in_user: bool) {
             // The same identity `cpustat::charge` uses: the scheduler's loop is
             // not a runnable task, and counting it would floor an idle machine's
             // load at about 0.9 instead of letting it decay to zero.
-            let running = usize::from(t.cur() != super::SCHED_ID);
+            let running = usize::from(!super::is_scheduler(t.cur()));
             let active = t.sched.ready_count() + t.sched.uninterruptible_count() + running;
             crate::sched::loadavg::AVENRUN.update(active as u64);
         }
@@ -1480,7 +1480,7 @@ pub fn runnable_count() -> usize {
     with_table(|t| {
         // Linux's `nr_running` excludes the idle context, and this kernel's idle
         // context is the scheduler's own loop.
-        let running = usize::from(t.cur() != super::SCHED_ID);
+        let running = usize::from(!super::is_scheduler(t.cur()));
         t.sched.ready_count() + running
     })
 }

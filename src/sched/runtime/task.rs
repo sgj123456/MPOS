@@ -4,7 +4,6 @@ use super::ASLR_STACK_PAGES;
 use super::FIRST_ALLOC_SLOT;
 use super::ITIMER_ARMED;
 use super::POSIX_TIMERS_ARMED;
-use super::SCHED_ID;
 use super::STACK_CANARY;
 use super::STACK_ORDER;
 use super::STACK_SIZE;
@@ -12,6 +11,7 @@ use super::STARTED;
 use super::TABLE;
 use super::USER_STACK_TOP;
 use super::child_exit::{drop_retired, exit_code_pending, task_entry};
+use super::{SCHED_ID, is_scheduler, sched_slot};
 
 use super::child_exit::{die_of_fatal_signal, exit_code};
 use super::child_mm::{Mm, populate_in, split_cow};
@@ -2231,6 +2231,20 @@ impl Table {
     /// the one the lock already uses (`CPUID.01H:EBX[31:24]` / `MPIDR_EL1`),
     /// masked to the table's width, so a core that never started cannot
     /// collide with one that did.
+    /// The scheduler task **this** core hands over to and is resumed from.
+    ///
+    /// Slot `MAX_TASKS - 1 - core`, so each core owns a saved context of its
+    /// own: two cores switching at once do not write the same `Context`.
+    pub(crate) fn sched_id(&self) -> TaskId {
+        sched_slot(Self::core_slot())
+    }
+
+    /// Whether this core is running its own scheduler task - the state in
+    /// which no task of the machine is executing on it.
+    pub(crate) fn on_scheduler(&self) -> bool {
+        self.cur() == self.sched_id()
+    }
+
     fn core_slot() -> usize {
         #[cfg(target_os = "none")]
         {
@@ -2439,7 +2453,7 @@ impl Table {
         // and recording a user task's base into one would be a lie the
         // read-back checks could later quote.
         let outgoing = self.cur();
-        if outgoing != SCHED_ID
+        if outgoing != self.sched_id()
             && let Some(task) = self.tasks.get_mut(outgoing.0).and_then(Option::as_mut)
             && (task.space.is_some() || task.mm.root() != 0)
         {
@@ -2481,13 +2495,12 @@ impl Table {
         prepare: impl FnOnce(&mut Table),
     ) -> (*mut Context, *const Context) {
         prepare(self);
-        assert_ne!(
-            self.cur(),
-            SCHED_ID,
+        assert!(
+            !self.on_scheduler(),
             "the scheduler runs its own loop and never yields"
         );
         self.charge_switch();
-        self.enter(SCHED_ID)
+        self.enter(self.sched_id())
     }
 
     /// Count the switch this task is about to take, in the column Linux's
@@ -3649,7 +3662,7 @@ pub fn started() -> bool {
 /// and took the machine down with `there is no task 255` - measured 2026-11-12,
 /// on every lane of the aarch64 sweep, which is what this guard is for.
 pub fn in_task() -> bool {
-    STARTED.load(Ordering::Relaxed) && current() != SCHED_ID
+    STARTED.load(Ordering::Relaxed) && !is_scheduler(current())
 }
 
 /// The kernel stack the running task is on, as `(base, top)` - the low and
@@ -4767,7 +4780,7 @@ pub fn timer_remove(id: usize) -> bool {
 /// picked, so preempting it would leave it suspended halfway through a switch it
 /// had already committed to.
 pub fn preempt() {
-    if !STARTED.load(Ordering::Relaxed) || current() == SCHED_ID {
+    if !STARTED.load(Ordering::Relaxed) || is_scheduler(current()) {
         return;
     }
     preempt_now();
@@ -4783,7 +4796,7 @@ pub fn preempt() {
 /// it on the next tick is ended, because a span is instructions and never a
 /// millisecond (`crate::sched::rseq`'s header carries both measured readings).
 pub fn preempt_at(ip: usize) {
-    if !STARTED.load(Ordering::Relaxed) || current() == SCHED_ID {
+    if !STARTED.load(Ordering::Relaxed) || is_scheduler(current()) {
         return;
     }
     match crate::sched::rseq::tick(ip) {

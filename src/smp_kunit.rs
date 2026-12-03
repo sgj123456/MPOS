@@ -27,8 +27,51 @@ pub const SUITE: Suite = Suite {
             name: "cores_have_their_own_tss",
             run: cores_have_their_own_tss,
         },
+        Case {
+            name: "each_core_has_its_own_scheduler_slot",
+            run: each_core_has_its_own_scheduler_slot,
+        },
     ],
 };
+
+/// Every core owns the scheduler slot it hands over to, and no task's slot is
+/// mistaken for one.
+///
+/// [`sched_slot`](crate::sched::sched_slot) is what
+/// `hand_over` enters, so two cores sharing a slot would resume into each
+/// other's saved context - the boot processor's, for a core that had never
+/// run a task. The slots come off the top of the table and descend, and
+/// [`is_scheduler`](crate::sched::runtime::is_scheduler) is the predicate every
+/// "is anybody running on this core" reader now asks, so a slot that is not a
+/// scheduler task must not answer true.
+fn each_core_has_its_own_scheduler_slot(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    use crate::sched::{SCHED_ID, is_scheduler, sched_slot};
+    case_check!(
+        sched_slot(0) == SCHED_ID,
+        "the boot core's slot is not the top one"
+    );
+    case_check!(
+        is_scheduler(SCHED_ID),
+        "the scheduler slot is not read as one"
+    );
+    let mut core = 1;
+    while core < crate::percpu::MAX_CPUS {
+        case_check!(
+            sched_slot(core) != sched_slot(core - 1),
+            "two cores share one scheduler slot"
+        );
+        case_check!(
+            is_scheduler(sched_slot(core)),
+            "a core's scheduler slot is not read as one"
+        );
+        core += 1;
+    }
+    case_check!(
+        !is_scheduler(crate::sched::INIT_PID),
+        "init's slot is read as a scheduler"
+    );
+    Ok(())
+}
 
 /// Each started core installed a TSS of its own, not the boot's.
 ///
