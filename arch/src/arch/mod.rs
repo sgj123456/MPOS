@@ -221,8 +221,25 @@ pub fn bring_up_interrupts_here() {
     #[cfg(target_arch = "x86_64")]
     {
         x86_64::gdt::load_here();
+        // Its own TSS descriptor, and the syscall MSRs that name its own entry
+        // scratch: both are per-core state a started processor needs before it
+        // can take a trap or return to ring 3.
+        x86_64::gdt::install_tss_here();
+        x86_64::syscall::init();
         x86_64::idt::load_here();
         x86_64::lapic::enable_here();
+    }
+}
+
+/// This core's TSS base address, for a boot probe to compare across cores.
+pub fn tss_base() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::gdt::tss_base()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        0
     }
 }
 

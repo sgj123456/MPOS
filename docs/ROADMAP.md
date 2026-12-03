@@ -60,7 +60,10 @@ One-glance status of the whole roadmap.
 `MPIDR_EL1`) and spins a `compare_exchange_weak` on `TABLE_OWNER`, so two cores cannot be inside `&mut Table`
 at once while a recursive entry from the same core still passes (`smp::table_lock_holds_across_cores`: the boot
 plus 3 APs, 16000 entries, no increment lost, kunit 54/0 - §15.52's tail). The rest - work on an AP, per-core
-`current`/TSS/run queue, distributed tasks - remains (`17-smp-deferral.md`)
+`current`/TSS/run queue, distributed tasks - remains (`17-smp-deferral.md`); the **TSS** half of that list is
+done: one TSS and one GDT descriptor per core (`gdt::install_tss_here`, the table widened to 24 slots), a started
+processor's `swapgs` scratch is per core too, and the sweep reads `4 distinct TSS base(s) across 4 core(s)`
+(`smp::cores_have_their_own_tss`, kunit 55/0 - §15.52's tail)
 
 **Core (Phases 1–3)**
 

@@ -2351,6 +2351,11 @@ pub fn bring_up_interrupts_here() {
     crate::arch::bring_up_interrupts_here()
 }
 
+/// This core's TSS base address (x86_64); zero where the machine has none.
+pub fn tss_base() -> usize {
+    crate::arch::tss_base()
+}
+
 /// Post the wake-up vector to every started processor.
 #[inline]
 /// The hardware id of the processor running this code - the same numbering

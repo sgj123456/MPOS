@@ -18,11 +18,55 @@ use crate::println;
 pub const SUITE: Suite = Suite {
     name: "smp",
     phase: Phase::Scheduler,
-    cases: &[Case {
-        name: "table_lock_holds_across_cores",
-        run: table_lock_holds_across_cores,
-    }],
+    cases: &[
+        Case {
+            name: "table_lock_holds_across_cores",
+            run: table_lock_holds_across_cores,
+        },
+        Case {
+            name: "cores_have_their_own_tss",
+            run: cores_have_their_own_tss,
+        },
+    ],
 };
+
+/// Each started core installed a TSS of its own, not the boot's.
+///
+/// A ring-3 entry lands on `TSS.RSP0`, so two cores sharing one TSS would
+/// switch stacks on the wrong core the moment a program ran on either. `ltr`
+/// makes the descriptor busy, which is why the table carries one per core and
+/// why "distinct bases" is the property to assert rather than "a TSS exists".
+fn cores_have_their_own_tss(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let n = crate::smp::ids(&mut all);
+    let mut bases = [0usize; 8];
+    bases[0] = crate::hal::tss_base();
+    case_check!(bases[0] != 0, "the boot processor installed no TSS");
+    let mut seen = 1;
+    for id in &all[..n] {
+        if *id == boot {
+            continue;
+        }
+        let base = crate::smp::tss_base_of(*id);
+        case_check!(
+            base != 0,
+            "a started core reached its entry without installing a TSS"
+        );
+        case_check!(
+            bases[..seen].iter().all(|other| *other != base),
+            "two cores share one TSS: a ring-3 entry on one would land on the other's stack"
+        );
+        bases[seen] = base;
+        seen += 1;
+    }
+    case_check!(
+        seen > 1,
+        "no application processor is running, so the case is vacuous"
+    );
+    println!("{seen} core(s) each installed a distinct TSS");
+    Ok(())
+}
 
 /// Every core's table entry is serialised with every other core's.
 ///
