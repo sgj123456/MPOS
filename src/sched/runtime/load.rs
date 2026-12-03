@@ -1263,6 +1263,7 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
             priority: Priority::NORMAL,
             stack: Some(stack),
             exited: false,
+            ap_runnable: false,
             body: None,
             space: Some(space),
             user: true,
@@ -1495,6 +1496,7 @@ pub fn try_spawn_user(
             priority,
             stack: Some(stack),
             exited: false,
+            ap_runnable: false,
             body: None,
             space: Some(space),
             user: true,
@@ -1644,6 +1646,39 @@ pub fn init() {
 
 /// Start a new task running `body` at `priority`. It runs the next time the
 /// scheduler gets a turn, not before this returns.
+/// Give **this** core its own scheduler task and make it the core's current
+/// tenant - the door an AP calls before it runs [`run_scheduler_here`].
+pub(crate) fn init_core_scheduler() -> TaskId {
+    with_table(|t| t.init_core_scheduler())
+}
+
+/// Run this core's scheduler forever.
+///
+/// Called by a core that has just made its scheduler task (see
+/// [`init_core_scheduler`]). It does not return: the loop only leaves this
+/// frame when a task it dispatched yields, by resuming the context its first
+/// switch saved.
+pub(crate) fn run_scheduler_here() {
+    scheduler_loop()
+}
+
+/// Start a kernel task that a core other than the boot processor may run.
+///
+/// The only kind of task an AP is allowed to pick (`Task::ap_runnable`): the
+/// probe that shows a core's own scheduler dispatching from the ready queue.
+pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {
+    assert!(
+        STARTED.load(Ordering::Relaxed),
+        "spawn_ap_runnable() was called before sched::init()"
+    );
+    with_table(|t| {
+        let id = t.create(body, Priority::NORMAL, true);
+        t.task_mut(id).ap_runnable = true;
+        t.sched.push_ready(id, Priority::NORMAL);
+        id
+    })
+}
+
 pub fn spawn(body: impl FnOnce() + 'static, priority: Priority) -> TaskId {
     assert!(
         STARTED.load(Ordering::Relaxed),

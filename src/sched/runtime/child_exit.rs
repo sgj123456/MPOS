@@ -1446,6 +1446,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             priority: parent_priority,
             stack: Some(stack),
             exited: false,
+            ap_runnable: false,
             body: None,
             space: Some(child_space),
             user: true,
@@ -2248,6 +2249,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             priority,
             stack: Some(stack),
             exited: false,
+            ap_runnable: false,
             body: None,
             // No address space of its own: the group's root is what the
             // dispatcher loads for it.

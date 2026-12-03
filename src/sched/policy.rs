@@ -223,6 +223,23 @@ impl Scheduler {
             .find_map(|band| self.ready[band].pop_front())
     }
 
+    /// Pick the highest-band ready task `allowed` accepts, leaving every
+    /// entry it rejects where it is.
+    ///
+    /// A core that may run only part of the machine's work asks this instead
+    /// of [`pick`](Self::pick): `pick` pops the front of the highest
+    /// non-empty band, which for such a core can be a task it must not take -
+    /// and taking it would make the boot processor lose a task it was going to
+    /// run. The bands are searched in the same order `pick` uses.
+    pub fn pick_matching(&mut self, mut allowed: impl FnMut(TaskId) -> bool) -> Option<TaskId> {
+        for band in (0..BANDS).rev() {
+            if let Some(at) = self.ready[band].iter().position(|&id| allowed(id)) {
+                return self.ready[band].remove(at);
+            }
+        }
+        None
+    }
+
     /// Put a task at the back of its band's queue.
     pub fn push_ready(&mut self, id: TaskId, priority: Priority) {
         self.ready[priority.band()].push_back(id);

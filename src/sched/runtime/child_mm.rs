@@ -1877,7 +1877,18 @@ pub(crate) fn child_alive_for(t: &Table, parent: TaskId, sel: WaitFor, kind: Chi
 /// `drain` that kept the old figure would wait on it forever.
 #[cfg(feature = "selftest")]
 pub fn permanent_tasks() -> usize {
-    PERMANENT_TASKS + PERMANENT_EXTRA.load(Ordering::Relaxed)
+    // The boot task and each core's scheduler task never finish, so they must be
+    // counted here: `drain` waits while anything above this number is still
+    // alive, and a core that has entered its own loop adds a scheduler task the
+    // boot would otherwise wait for for ever (`vfs`'s multi-task case is the
+    // first `drain` after the APs start). `PERMANENT_TASKS` counts the boot's
+    // own scheduler, hence the `saturating_sub(1)`.
+    let schedulers = with_table(|t| {
+        (0..crate::percpu::MAX_CPUS)
+            .filter(|&core| t.tasks[super::sched_slot(core).0].is_some())
+            .count()
+    });
+    PERMANENT_TASKS + PERMANENT_EXTRA.load(Ordering::Relaxed) + schedulers.saturating_sub(1)
 }
 
 /// Start a task that is meant to run for the machine's whole life, and count it

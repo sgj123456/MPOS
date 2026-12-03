@@ -1315,6 +1315,17 @@ pub(crate) struct Task {
     /// Set when the body has returned. The task is not freed here: it is running
     /// on the stack that needs freeing, so the scheduler reaps it later.
     pub(crate) exited: bool,
+    /// Whether this task may be dispatched to a core other than the boot
+    /// processor.
+    ///
+    /// False for every task the kernel and its programs create, and that is
+    /// the safety property, not an optimisation: the VFS, the mount table and
+    /// much else are still serialised by a *local* critical section, so a task
+    /// that ran on an AP would race them. The boot turns it on for the one
+    /// probe task whose whole body is an atomic store, which is how a core's
+    /// own scheduler is shown picking from the ready queue without the rest of
+    /// the machine moving onto that core.
+    pub(crate) ap_runnable: bool,
     pub(crate) body: Option<Box<dyn FnOnce()>>,
     /// The ring-3 address space; `None` for tasks that only run kernel code.
     pub(crate) space: Option<AddressSpace>,
@@ -2057,6 +2068,7 @@ impl Task {
             priority: Priority::NORMAL,
             stack: None,
             exited: false,
+            ap_runnable: false,
             // The boot task has never run a floating-point instruction, and
             // nothing loaded registers for it - whatever the bootloader left in
             // them is not its state.
@@ -2231,6 +2243,27 @@ impl Table {
     /// the one the lock already uses (`CPUID.01H:EBX[31:24]` / `MPIDR_EL1`),
     /// masked to the table's width, so a core that never started cannot
     /// collide with one that did.
+    /// Give this core its own scheduler task, in the slot reserved for it, and
+    /// make it the core's current tenant.
+    ///
+    /// Idempotent: a core that runs this twice keeps the task it made. The
+    /// caller then runs [`scheduler_loop`](scheduler_loop) on this core - the
+    /// loop's first switch saves this core's live state into that slot, so the
+    /// task's own stack is never used and serves only as a place for `Context`
+    /// and the task record to live.
+    pub(crate) fn init_core_scheduler(&mut self) -> TaskId {
+        let id = sched_slot(Self::core_slot());
+        if self.tasks[id.0].is_none() {
+            let made = self.create_at(id.0, scheduler_loop, Priority::CRITICAL, false);
+            assert_eq!(
+                made, id,
+                "a core's scheduler did not land in its reserved slot"
+            );
+        }
+        self.set_cur(id);
+        id
+    }
+
     /// The scheduler task **this** core hands over to and is resumed from.
     ///
     /// Slot `MAX_TASKS - 1 - core`, so each core owns a saved context of its
@@ -2880,14 +2913,21 @@ impl Table {
     /// clock on, choose. `None` means there is nothing to run and the caller
     /// should idle.
     pub(crate) fn next_turn(&mut self) -> Option<(*mut Context, *const Context)> {
-        self.check_itimers();
-        self.check_posix_timers();
-        self.reap();
-        // The clock's finest reading, because a deadline is now a nanosecond
-        // one (§10.7). A tick-only reading would make every sub-tick wait wake
-        // at the tick above its deadline and waste the one-shot that fired here.
-        self.sched.advance(hal::since_boot_nanos());
-        self.arm_next_wake();
+        // The clock work below belongs to the core that owns the tick. An AP
+        // that ran it would arm the machine's one-shot with its own idea of the
+        // earliest deadline - cancelling the boot processor's arm - and would
+        // advance waits its timer never fires; so a core that is not the boot
+        // processor only picks, and only from what it may run.
+        if Self::core_slot() == 0 {
+            self.check_itimers();
+            self.check_posix_timers();
+            self.reap();
+            // The clock's finest reading, because a deadline is now a nanosecond
+            // one (§10.7). A tick-only reading would make every sub-tick wait wake
+            // at the tick above its deadline and waste the one-shot that fired here.
+            self.sched.advance(hal::since_boot_nanos());
+            self.arm_next_wake();
+        }
         // The picker hands back a queued id, and a queue can hold one that is
         // no longer a task: a task puts itself back when it yields or sleeps
         // without asking anything about itself first, and a slot the reaper
@@ -2899,16 +2939,35 @@ impl Table {
         // its slot went away is a pid the picker would dereference into
         // nothing", and `retire` is called for the siblings of a group exit
         // only - every other route to that state lands here.
-        while let Some(id) = self.sched.pick() {
-            match self.tasks[id.0].as_ref() {
-                Some(task) if !task.exited => {
-                    LAST_RAN_SLOT.store(id.0, core::sync::atomic::Ordering::Relaxed);
-                    return Some(self.enter(id));
-                }
-                _ => continue,
+        let picked = {
+            // Disjoint field borrows: the predicate reads `tasks` while the
+            // queue it filters is `sched`, and both are fields of `self`.
+            let Table { sched, tasks, .. } = self;
+            if Self::core_slot() == 0 {
+                // `ap_runnable` means "only a core other than this one may run
+                // it": the boot processor must leave such a task on the queue,
+                // or a probe meant to prove an AP dispatches would be run by
+                // the boot instead and nothing would be proven.
+                sched.pick_matching(|id| {
+                    tasks[id.0]
+                        .as_ref()
+                        .is_some_and(|task| !task.exited && !task.ap_runnable)
+                })
+            } else {
+                sched.pick_matching(|id| {
+                    tasks[id.0]
+                        .as_ref()
+                        .is_some_and(|task| task.ap_runnable && !task.exited)
+                })
             }
+        };
+        match picked {
+            Some(id) => {
+                LAST_RAN_SLOT.store(id.0, core::sync::atomic::Ordering::Relaxed);
+                Some(self.enter(id))
+            }
+            None => None,
         }
-        None
     }
 
     /// Arm the machine's one-shot for the earliest wait the next tick would be
@@ -2946,7 +3005,12 @@ impl Table {
     /// Slot 1 is left free on purpose - it is init's pid - and the top slot is
     /// the scheduler's. Everything between them is first come, first served.
     pub(crate) fn alloc_slot(&mut self) -> Option<usize> {
-        let slot = (FIRST_ALLOC_SLOT..MAX_TASKS - 1).find(|&slot| self.tasks[slot].is_none())?;
+        // The scheduler slots come off the top of the table, one per core, and
+        // are written into directly by `init_core_scheduler`: they must never
+        // be handed to a program, or a core would have no saved context of its
+        // own to hand over to.
+        let slot = (FIRST_ALLOC_SLOT..MAX_TASKS - crate::percpu::MAX_CPUS)
+            .find(|&slot| self.tasks[slot].is_none())?;
         // The new tenant's identity. Bumping here rather than on release means
         // a freed slot keeps the dead tenant's number until somebody takes it,
         // so a pidfd that outlives the task reads "gone" either way - the slot
@@ -3015,6 +3079,7 @@ impl Table {
             priority,
             stack: Some(stack),
             exited: false,
+            ap_runnable: false,
             body: Some(Box::new(body)),
             space: None,
             user: false,
@@ -4917,9 +4982,14 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
          `docs/notes/` 6.181 for the fault that did)",
     );
     critical_section::with(|cs| {
-        // Deliberately not `with_table`: the borrow has to be dead before the
-        // switch below, and a closure would hold it across.
+        // The machine-wide lock is held for the table work and released before
+        // the switch, so another core can take the table the moment this one
+        // yields. The switch itself stays inside the critical section: the two
+        // stacks are swapped here, and an interrupt landing between the release
+        // and the swap would run on a half-changed machine.
+        let outer = table_lock_take();
         let (from, to) = unsafe { (*TABLE.borrow(cs).get()).hand_over(prepare) };
+        table_lock_release(outer);
         // One switch, counted after the table borrow is dead and before the
         // stacks change: `/proc/stat`'s `ctxt` is this number, and Linux counts
         // every switch the same way - the count is the machine's, not a task's,
@@ -4994,24 +5064,49 @@ pub fn table_borrowed() -> bool {
 /// the same core sees its own token and only deepens the borrow, which the
 /// suite pins (`table_borrow_is_enforced`).
 pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
+    table_hold(f)
+}
+
+/// Borrow the table under the machine-wide lock, run `f`, release both.
+///
+/// The one implementation of the borrow: [`with_table`] and the two switch
+/// paths ([`schedule`], [`scheduler_loop`]) all come through here, so a switch
+/// cannot happen while a *second* core is inside the table - which is what the
+/// per-core `critical_section` alone allowed.
+fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     critical_section::with(|cs| {
-        let me = core_token();
-        let mut outer = false;
-        if TABLE_OWNER.load(Ordering::Acquire) != me {
-            while TABLE_OWNER
-                .compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                core::hint::spin_loop();
-            }
-            outer = true;
-        }
+        let outer = table_lock_take();
         let out = unsafe { f(&mut *TABLE.borrow(cs).get()) };
-        if outer {
-            TABLE_OWNER.store(0, Ordering::Release);
-        }
+        table_lock_release(outer);
         out
     })
+}
+
+/// Take the machine-wide table lock for this core. **Interrupts must be off**
+/// (every caller is inside a `critical_section`): a core that spins here cannot
+/// be interrupted, so the holder always makes progress.
+///
+/// Returns whether this call took it (the outermost on this core) or only
+/// deepened a borrow this core already holds.
+fn table_lock_take() -> bool {
+    let me = core_token();
+    if TABLE_OWNER.load(Ordering::Acquire) == me {
+        return false;
+    }
+    while TABLE_OWNER
+        .compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Release what [`table_lock_take`] took, and only the outermost.
+fn table_lock_release(outer: bool) {
+    if outer {
+        TABLE_OWNER.store(0, Ordering::Release);
+    }
 }
 
 /// [`with_table`], named for the boot suite.
@@ -5276,9 +5371,13 @@ fn heartbeat() {
 /// that belongs to no task and is therefore never freed underneath itself.
 pub(crate) fn scheduler_loop() {
     loop {
+        // As in `schedule`: the machine-wide lock covers the table work and is
+        // released before the stacks change, and the switch stays inside the
+        // critical section so no interrupt runs mid-swap.
         let switched = critical_section::with(|cs| {
-            // As in `schedule`: one statement, borrow dead before the switch.
+            let outer = table_lock_take();
             let next = unsafe { (*TABLE.borrow(cs).get()).next_turn() };
+            table_lock_release(outer);
             match next {
                 Some((from, to)) => {
                     unsafe { hal::switch_context(from, to) };
@@ -5300,7 +5399,13 @@ pub(crate) fn scheduler_loop() {
         } else {
             // Nothing to run. Halt with interrupts on so the next tick wakes us,
             // and let it turn them back off before the table is touched again.
-            wait_for_interrupt();
+            // An AP has no clock of its own yet, so it takes the plain idle
+            // path: `check_itimer` is the boot processor's clock work.
+            if Table::core_slot() == 0 {
+                wait_for_interrupt();
+            } else {
+                hal::idle();
+            }
         }
     }
 }

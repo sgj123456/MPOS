@@ -31,6 +31,10 @@ pub const SUITE: Suite = Suite {
             name: "each_core_has_its_own_scheduler_slot",
             run: each_core_has_its_own_scheduler_slot,
         },
+        Case {
+            name: "each_started_core_has_its_own_loop",
+            run: each_started_core_has_its_own_loop,
+        },
     ],
 };
 
@@ -121,64 +125,91 @@ fn cores_have_their_own_tss(_info: &crate::boot::BootInfo) -> Result<(), String>
 /// loses increments to the interleaving - and, because the closure is a plain
 /// `&mut Table` borrow, two cores inside at once is the data race itself.
 fn table_lock_holds_across_cores(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
-    static DONE: AtomicU32 = AtomicU32::new(0);
-    static TOTAL: AtomicU32 = AtomicU32::new(0);
     const ROUNDS: u32 = 4000;
 
-    fn stress_job() {
-        for _ in 0..ROUNDS {
-            crate::sched::with_table_public(|_| {
-                TOTAL.fetch_add(1, Ordering::Relaxed);
-            });
-        }
-        DONE.fetch_add(1, Ordering::Release);
-    }
-
-    let ready = crate::smp::ready_count();
+    let ready = crate::smp::ready_count() as u32;
     case_check!(
         ready > 0,
         "no application processor is ready, so the cross-core half of the lock \
          was never exercised (this case is vacuous on a single core)"
     );
-    DONE.store(0, Ordering::Relaxed);
-    TOTAL.store(0, Ordering::Relaxed);
+    // One kernel task per started core, each hammering the table from its own
+    // core: this is the shape a syscall takes, so it is the lock a real caller
+    // holds, not a private stand-in.
+    let total = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicU32::new(0));
+    for _ in 0..ready {
+        let total = total.clone();
+        let done = done.clone();
+        crate::sched::spawn_ap_runnable(move || {
+            for _ in 0..ROUNDS {
+                crate::sched::with_table_public(|_| {
+                    total.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            done.fetch_add(1, Ordering::Release);
+        });
+    }
     let mut all = [0u32; 8];
     let n = crate::smp::ids(&mut all);
     let boot = crate::smp::boot_id();
-    let mut posted = 0;
-    for id in &all[..n] {
-        if *id != boot && crate::smp::pcpu_block(*id) != usize::MAX {
-            crate::smp::post_job(*id, stress_job);
-            posted += 1;
-        }
-    }
-    crate::smp::wake_all();
+    crate::hal::wake_application_processors(&all[..n], boot);
     for _ in 0..ROUNDS {
         crate::sched::with_table_public(|_| {
-            TOTAL.fetch_add(1, Ordering::Relaxed);
+            total.fetch_add(1, Ordering::Relaxed);
         });
     }
-    // Generous bound on the event: the jobs are a few thousand short closures.
+    // Generous bound on the event: each AP task is a few thousand short
+    // closures, and this spins beside them rather than timing them.
     let mut spins = 0u64;
-    while DONE.load(Ordering::Acquire) < posted && spins < 400_000_000 {
+    while done.load(Ordering::Acquire) < ready && spins < 400_000_000 {
         core::hint::spin_loop();
         spins += 1;
     }
-    let done = DONE.load(Ordering::Acquire);
     case_check!(
-        done == posted,
+        done.load(Ordering::Acquire) == ready,
         "an application processor did not finish its table loop, so the total \
-         below would be short for a reason that is not the lock"
+         below would be short for a reason that is not the lock \
+         (done/spins/total: {}/{}/{})",
+        done.load(Ordering::Acquire),
+        spins,
+        total.load(Ordering::Acquire)
     );
-    let want = (posted + 1) * ROUNDS;
-    let got = TOTAL.load(Ordering::Acquire);
+    let want = (ready + 1) * ROUNDS;
+    let got = total.load(Ordering::Acquire);
     case_check!(
         got == want,
         "increments were lost, so two cores were inside `with_table` at once"
     );
-    println!(
-        "{posted} core(s) plus the boot entered the table {want} times with no increment lost"
-    );
+    println!("{ready} core(s) plus the boot entered the table {want} times with no increment lost");
+    Ok(())
+}
+
+/// Every started core is in a scheduler loop of its own.
+///
+/// The durable half of the boot's probe: the probe task proves one dispatch
+/// happened, and this asserts the state that makes it possible - each AP has a
+/// scheduler task and its loop, so a task queued for it is picked even after
+/// the probe's task is gone. A core that never got there is one the ready queue
+/// can never reach.
+fn each_started_core_has_its_own_loop(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    let mut checked = 0;
+    for &id in &all[..listed] {
+        if id == boot {
+            continue;
+        }
+        if crate::smp::scheduling(id) == 0 {
+            return Err(alloc::format!(
+                "core {id} never entered its own scheduler loop"
+            ));
+        }
+        checked += 1;
+    }
+    println!("smp: {checked} application processor(s) each entered a scheduler loop");
     Ok(())
 }
