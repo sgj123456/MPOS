@@ -126,6 +126,51 @@ pub fn smp_scheduler_probe() {
     }
 }
 
+/// Ask one application processor to interrupt a task that never yields.
+///
+/// The spinner and the reporter are both queued for application processors, and
+/// only **one** processor is woken, so both must be picked by that one core;
+/// the reporter can only run while the spinner is still turning if that core
+/// took its own timer interrupt. `preempt_spun` is how many turns the spinner
+/// had made at that instant, which is what makes the reading a proof and not a
+/// coincidence: a reporter that ran *first* records zero.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub fn smp_preempt_probe() {
+    let boot = mpos::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = mpos::smp::ids(&mut all);
+    let others: alloc::vec::Vec<u32> = all[..listed]
+        .iter()
+        .copied()
+        .filter(|&id| id != boot && mpos::smp::scheduling(id) != 0)
+        .collect();
+    let Some(&core) = others.last() else {
+        return;
+    };
+    mpos::smp::spawn_ap_spin_task();
+    mpos::smp::spawn_ap_preempt_task();
+    // Exactly one core is woken: the other application processors stay halted,
+    // so neither queued task can be run anywhere else.
+    mpos::hal::wake_application_processors(&[core], boot);
+    let mut spins = 0u64;
+    while !mpos::smp::preempt_seen() && spins < 400_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let verdict = mpos::smp::preempt_seen();
+    mpos::smp::note_preempt_verdict(verdict);
+    mpos::smp::end_spin();
+    if verdict {
+        let ran = mpos::smp::preempt_core();
+        let spun = mpos::smp::preempt_spun();
+        mpos::println!(
+            "smp: core {ran:x} preempted a spinning task so a second one ran (spun {spun} turns first)"
+        );
+    } else {
+        mpos::println!("smp: no core preempted a spinning task within the bound");
+    }
+}
+
 /// The boot task's filesystem: the standard file table over the tty table, and a
 /// ramfs as `/`.
 ///

@@ -1659,6 +1659,10 @@ pub(crate) fn init_core_scheduler() -> TaskId {
 /// frame when a task it dispatched yields, by resuming the context its first
 /// switch saved.
 pub(crate) fn run_scheduler_here() {
+    // The AP's own clock is armed on its **idle** turns (see `scheduler_loop`),
+    // never here: a tick delivered between this call and the loop's first turn
+    // would preempt a core that has not yet published its own scheduler as the
+    // running task.
     scheduler_loop()
 }
 

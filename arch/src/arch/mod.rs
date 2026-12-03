@@ -265,6 +265,23 @@ pub fn flush_local_tlb() {
     }
 }
 
+/// Give this core its own periodic preemption timer, where the machine has one.
+///
+/// The PIT's interrupt reaches one core; a started application processor has
+/// to preempt from its own local APIC timer instead, and the tick counter stays
+/// the PIT's alone (this arms preemption, not timekeeping).
+pub fn start_periodic_timer(period_ms: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::lapic::start_periodic_here(period_ms);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No port yet: an aarch64 AP does not run kernel code at all.
+        let _ = period_ms;
+    }
+}
+
 /// Post the wake-up vector to every started processor.
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     #[cfg(target_arch = "x86_64")]

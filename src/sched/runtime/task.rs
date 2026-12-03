@@ -5399,11 +5399,13 @@ pub(crate) fn scheduler_loop() {
         } else {
             // Nothing to run. Halt with interrupts on so the next tick wakes us,
             // and let it turn them back off before the table is touched again.
-            // An AP has no clock of its own yet, so it takes the plain idle
-            // path: `check_itimer` is the boot processor's clock work.
+            // The boot processor's clock is the PIT; an application processor
+            // re-arms its own local-APIC timer here (a calibration that landed
+            // after its first arming is picked up on this idle turn) and halts.
             if Table::core_slot() == 0 {
                 wait_for_interrupt();
             } else {
+                crate::hal::start_periodic_timer(4);
                 hal::idle();
             }
         }

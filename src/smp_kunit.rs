@@ -35,8 +35,44 @@ pub const SUITE: Suite = Suite {
             name: "each_started_core_has_its_own_loop",
             run: each_started_core_has_its_own_loop,
         },
+        Case {
+            name: "a_core_preempted_a_spinning_task",
+            run: a_core_preempted_a_spinning_task,
+        },
     ],
 };
+
+/// An application processor's own clock interrupts a task that never blocks.
+///
+/// The durable half of the boot's preemption probe: the spinner and the
+/// reporter were both queued for application processors, one core was woken,
+/// and the reporter ran while the spinner was still turning - which it can only
+/// do if that core took its own timer interrupt. A machine that never armed the
+/// AP's local APIC timer fails here, and so does one whose `preempt` still
+/// assumed a single core.
+fn a_core_preempted_a_spinning_task(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    case_check!(
+        crate::smp::preempt_verdict(),
+        "no application processor preempted the spinning task, so a task that \
+         never blocks would own its core for ever"
+    );
+    let boot = crate::smp::boot_id();
+    let ran = crate::smp::preempt_core();
+    case_check!(
+        ran != boot,
+        "the task reported running on the boot processor, so nothing crossed cores"
+    );
+    case_check!(
+        crate::smp::preempt_spun() > 0,
+        "the reporter ran before the spinner had made any progress, so this is \
+         not a preemption (the two may have simply been picked in that order)"
+    );
+    println!(
+        "core {ran:x} preempted a spinner after {} turns",
+        crate::smp::preempt_spun()
+    );
+    Ok(())
+}
 
 /// Every core owns the scheduler slot it hands over to, and no task's slot is
 /// mistaken for one.

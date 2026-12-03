@@ -14,7 +14,7 @@
 //! fixed array of atomics - written once during the boot, read afterwards -
 //! so it is correct on one core and ready for the day a second one reads it.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The most processors this registry carries. A machine with more boots; it
 /// just reports the first eight and says so.
@@ -277,6 +277,74 @@ pub fn spawn_ap_task_probe() {
         RAN_CORE.store(me, Ordering::Release);
         TASKS_RAN.fetch_add(1, Ordering::Release);
     });
+}
+
+static SPIN_STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "none")]
+static SPIN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+static PREEMPT_RAN: AtomicBool = AtomicBool::new(false);
+static PREEMPT_CORE: AtomicU32 = AtomicU32::new(u32::MAX);
+static PREEMPT_SPUN: AtomicU64 = AtomicU64::new(0);
+static PREEMPT_VERDICT: AtomicBool = AtomicBool::new(false);
+
+/// Start a kernel task that never yields: it spins until [`end_spin`] is called.
+///
+/// A core can only run a second task while this one is still spinning by
+/// interrupting it, so the pair is what preemption on an application processor
+/// looks like from the outside.
+#[cfg(target_os = "none")]
+pub fn spawn_ap_spin_task() {
+    crate::sched::spawn_ap_runnable(|| {
+        while !SPIN_STOP.load(Ordering::Acquire) {
+            SPIN_PROGRESS.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Start the task that records *where* and *after how much spinning* it ran.
+#[cfg(target_os = "none")]
+pub fn spawn_ap_preempt_task() {
+    crate::sched::spawn_ap_runnable(|| {
+        PREEMPT_CORE.store(
+            crate::percpu::here().id.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        PREEMPT_SPUN.store(SPIN_PROGRESS.load(Ordering::Acquire), Ordering::Release);
+        PREEMPT_RAN.store(true, Ordering::Release);
+    });
+}
+
+/// Record what the boot's probe saw *before* it let the spinner stop.
+///
+/// The reporter is still queued when the probe gives up, so it would run the
+/// moment the spinner exits and look like a preemption that never happened.
+pub fn note_preempt_verdict(seen: bool) {
+    PREEMPT_VERDICT.store(seen, Ordering::Release);
+}
+
+/// Whether the probe saw the second task run while the spinner still turned.
+pub fn preempt_verdict() -> bool {
+    PREEMPT_VERDICT.load(Ordering::Acquire)
+}
+
+/// Whether the second task ran at all.
+pub fn preempt_seen() -> bool {
+    PREEMPT_RAN.load(Ordering::Acquire)
+}
+
+/// The core the second task ran on.
+pub fn preempt_core() -> u32 {
+    PREEMPT_CORE.load(Ordering::Acquire)
+}
+
+/// How many turns the spinner had made when the second task ran.
+pub fn preempt_spun() -> u64 {
+    PREEMPT_SPUN.load(Ordering::Acquire)
+}
+
+/// Let the spinning probe task finish.
+pub fn end_spin() {
+    SPIN_STOP.store(true, Ordering::Release);
 }
 
 /// The id of the core the probe task last ran on, once it has run at all.

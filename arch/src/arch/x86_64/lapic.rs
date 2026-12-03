@@ -334,6 +334,52 @@ fn calibrate() -> Option<u64> {
     (1_000..=4_000_000).contains(&per_ms).then_some(per_ms)
 }
 
+/// Give **this** core a periodic timer of its own, so it can preempt a task
+/// that never blocks.
+///
+/// The machine's scheduling clock is the PIT, whose interrupt is routed to one
+/// core only; an application processor therefore never sees a tick and a task
+/// spinning on it is never interrupted. Each core's local APIC has a timer of
+/// its own, and this arms it in periodic mode on the scheduler's vector. The
+/// tick *count* is not touched here - `timer::tick` is the PIT's alone, and a
+/// second counter beside it would run the clock fast - so this is preemption
+/// without timekeeping, which is what a second core needs.
+///
+/// `period_ms` is a floor: the counter is calibrated in counts per millisecond
+/// by [`arm_one_shot`]'s first arming, which the boot core performs before any
+/// application processor reaches its scheduler.
+pub fn start_periodic_here(period_ms: u32) {
+    init();
+    let mut per_ms = COUNTS_PER_MS.load(Ordering::Relaxed);
+    if per_ms == 0 {
+        // The boot core calibrates on its first *armed* one-shot, and an idle
+        // machine may never arm one - so a core that reaches here first does
+        // the measurement itself rather than leaving its timer unarmed for
+        // ever (which reads exactly like a core that cannot be preempted).
+        match calibrate() {
+            Some(measured) => {
+                COUNTS_PER_MS.store(measured, Ordering::Relaxed);
+                per_ms = measured;
+            }
+            None => {
+                let failures = CALIBRATION_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+                if failures >= 3 {
+                    COUNTS_PER_MS.store(NOT_TICKING, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+    }
+    if per_ms == NOT_TICKING {
+        return;
+    }
+    let cycles = per_ms.saturating_mul(period_ms as u64).min(u32::MAX as u64) as u32;
+    write(APIC_TIMER_DIVIDE, DIVIDE_BY_ONE);
+    // Periodic (bit 17 set), unmasked, on the scheduler's vector.
+    write(APIC_LVT_TIMER, TIMER_VECTOR as u32 | (1 << 17));
+    write(APIC_TIMER_INITIAL, cycles.max(1));
+}
+
 /// Arm the one-shot at `deadline_ns`, or stop it when `None`.
 ///
 /// Called from the scheduler's turn with interrupts off. The first call is also
