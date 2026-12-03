@@ -47,6 +47,11 @@ pub(crate) mod delivery;
 #[cfg(target_os = "none")]
 mod runtime;
 
+/// The per-core scheduler slots: which task a core hands over to, and the
+/// predicate "this id is a core's scheduler, not a task that runs".
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::{SCHED_ID, is_scheduler, sched_slot};
+
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.
 ///
 /// The nine numbers are Linux's whole line - the number, the six arguments in

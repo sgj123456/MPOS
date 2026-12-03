@@ -136,6 +136,23 @@ pub(crate) const BOOT_SLOT: usize = 0;
 pub(crate) const FIRST_ALLOC_SLOT: usize = 2;
 pub(crate) const SCHED_ID: TaskId = TaskId(MAX_TASKS - 1);
 
+/// The scheduler task the core at `core` runs: the top slot for the boot
+/// processor, the next one down for each further core.
+///
+/// One scheduler *task* per core, all running the same
+/// [`scheduler_loop`](task::scheduler_loop) on a stack of their own, is what
+/// lets a second core hand its task over and pick the next one without
+/// treading on the boot processor's saved context. The slots come off the top
+/// of the table, so they can never be allocated to a program.
+pub(crate) const fn sched_slot(core: usize) -> TaskId {
+    TaskId(MAX_TASKS - 1 - core)
+}
+
+/// Whether `id` is any core's scheduler task rather than a task that runs.
+pub(crate) fn is_scheduler(id: TaskId) -> bool {
+    (0..crate::percpu::MAX_CPUS).any(|core| sched_slot(core) == id)
+}
+
 /// The first user process the kernel starts: init, and the parent every
 /// orphan ends up with.
 pub const INIT_PID: TaskId = TaskId(1);
