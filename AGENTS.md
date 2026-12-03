@@ -57,6 +57,10 @@ cargo fmt --manifest-path fuzz/Cargo.toml --all --check   # `cargo fmt --check` 
 cargo xtask clippy                                   # every arm, ratcheted; the gate runs this
 ```
 
+**Commits.** One commit per roadmap item, once `cargo xtask test` is green: the code, its pin
+and the `docs/notes/` + `docs/ROADMAP.md` entry together. A round that ends with a dirty tree is
+unfinished work, not a checkpoint.
+
 **Two build traps.** (1) **`--target` is mandatory for host work**: `.cargo/config.toml` pins
 `[build] target = "x86_64-unknown-none"`, so a bare `cargo test` builds for bare metal and cannot
 run. (2) **The aarch64 target links in `--release`
