@@ -1043,14 +1043,10 @@ has not adopted the boot context, so `virtio::blk`'s `transfer` takes its
 *synchronous* call by design (`parks()` is false) and a 64 MiB read masks the
 machine for the device's whole latency. The case's claim - "the mask should be
 the submit/retire edge alone" - is about the *parked* wait and can only hold
-where a task exists to park. It stayed green while the host served the read in
-about 12 ms, and reddened when a cold host took 53 ms in all three lanes - a
-reading of the host's disk, not the kernel.
+where a task exists to park. Green while the host served the read in 12 ms, red
+on a cold host's 53 ms - a reading of the host's disk, not the kernel.
 
-The suite now runs at `Phase::Scheduler` (beside `blk-drain`) and asks
-`virtio::blk::parks()` before judging; the same build then read `vda` in 11 ms,
-`delivered 3/2`. `transfer` uses the same function, and the counterfactual
-(unarmed line, synchronous spin) still fires where the case runs.
+The suite now runs at `Phase::Scheduler` (beside `blk-drain`), asks `virtio::blk::parks()` before judging, and read `vda` in 11 ms.
 
 ## §15.51 A USB keyboard joins the console through xHCI (2026-12-03)
 
