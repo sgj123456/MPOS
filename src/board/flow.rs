@@ -214,6 +214,31 @@ fn report_processors(info: &BootInfo) {
             ran,
             ready
         );
+        // A cross-core TLB shootdown: the boot changes nothing here, but asks
+        // every core to invalidate and to say it did. This is the shape an
+        // `mm::unmap` uses before reusing a frame another core may hold.
+        for &id in ids.iter().filter(|&&id| id != boot) {
+            mpos::smp::post_job(id, mpos::smp::tlb_shootdown_job);
+        }
+        mpos::hal::wake_application_processors(&ids, boot);
+        mpos::hal::flush_local_tlb();
+        mpos::smp::note_local_flush(boot);
+        let mut flushed = 0usize;
+        for _ in 0..500 {
+            flushed = ids
+                .iter()
+                .filter(|&&id| mpos::smp::tlb_flushes(id) != 0)
+                .count();
+            if flushed > ready {
+                break;
+            }
+            unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        }
+        mpos::println!(
+            "smp: {} of {} core(s) flushed their TLB on request (boot included)",
+            flushed,
+            ready + 1
+        );
     }
 }
 

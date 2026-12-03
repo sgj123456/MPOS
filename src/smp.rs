@@ -195,6 +195,32 @@ pub fn ap_job_probe() {
     AP_RAN[me].fetch_add(1, Ordering::Release);
 }
 
+static FLUSHED: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// A job that drops this processor's TLB entries and records that it did.
+///
+/// The whole of a cross-core shootdown on the far side: the caller posts it to
+/// every other core (after changing the page tables), wakes them, and can wait
+/// on [`tlb_flushes`] before reusing a frame another core may have mapped.
+#[cfg(target_os = "none")]
+pub fn tlb_shootdown_job() {
+    crate::hal::flush_local_tlb();
+    let me = (crate::hal::processor_id() & 0xff) as usize;
+    FLUSHED[me].fetch_add(1, Ordering::Release);
+}
+
+/// How many shootdowns the processor with this id has served (and the boot
+/// processor counted for itself).
+pub fn tlb_flushes(id: u32) -> u32 {
+    FLUSHED[(id & 0xff) as usize].load(Ordering::Acquire)
+}
+
+/// Count one flush the boot processor made for itself, so its own share shows
+/// up in the same ledger as the cores it asked.
+pub fn note_local_flush(id: u32) {
+    FLUSHED[(id & 0xff) as usize].fetch_add(1, Ordering::Release);
+}
+
 /// How many times the job probe has run on the processor with this id.
 pub fn ap_ran(id: u32) -> u32 {
     AP_RAN[(id & 0xff) as usize].load(Ordering::Acquire)
