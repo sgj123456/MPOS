@@ -41,6 +41,8 @@ pub(crate) const SUITES: &[Suite] = &[
     // print under the heap borrow can re-enter the allocator. `docs/notes/` §4ae.
     mpos::mm::kunit::LATE_SUITE,
     mpos::sched::kunit::SUITE,
+    #[cfg(target_arch = "x86_64")]
+    mpos::smp_kunit::SUITE,
     mpos::vfs::kunit::SUITE,
     mpos::syscall::kunit::SUITE,
     mpos::syscall::kunit::IPC_SUITE,

@@ -32,6 +32,28 @@ use mpos_vm::PAGE_SIZE;
 /// Where the linker script put each part of the kernel image, as virtual
 /// addresses. This is the x86_64 half of the seam: the plan in `mm::vm` says what
 /// permissions each section gets, and only here does anything know their names.
+/// The per-core index for the scheduler's table lock: the initial LAPIC id.
+///
+/// `CPUID.01H:EBX[31:24]` is readable from the first instruction on every
+/// x86_64, with no MMIO page to walk and nothing to plant - the two things the
+/// alternatives got wrong: `lapic::hardware_id()` walks the LAPIC, which is not
+/// mapped this early (it hung the boot), and `IA32_TSC_AUX` is not implemented
+/// by the emulated CPU (`rdmsr` took a general protection fault). The cost is
+/// one `cpuid` per table entry, which the gate's timings show is affordable.
+pub fn core_index() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (core::arch::x86_64::__cpuid(1).ebx >> 24) & 0xff
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// The index is the CPU's own id, so there is nothing to plant.
+pub fn set_core_index(_index: u32) {}
+
 pub fn kernel_sections() -> KernelSections {
     // These symbols are addresses, not objects - there is no `u8` behind them to
     // read, so take their address and never dereference it.

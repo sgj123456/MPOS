@@ -281,6 +281,12 @@ pub mod rand;
 ))]
 pub mod sched;
 pub mod smp;
+
+/// The cross-core case needs application processors, and only x86_64 brings
+/// any up yet (aarch64's PSCI start is a named gap in `docs/notes/17-smp-deferral.md`);
+/// an AP-less machine would make the case vacuous, so it is not registered.
+#[cfg(all(target_os = "none", feature = "selftest", target_arch = "x86_64"))]
+pub mod smp_kunit;
 /// `SECCOMP_MODE_FILTER`'s program: the classic-BPF interpreter, its validation
 /// and the action ordering. Its own leaf crate (nothing in it knows what a task
 /// is); the task table and the syscall gate decide who has one and when it runs.
