@@ -2344,3 +2344,21 @@ pub fn console_poll_input() -> Option<u8> {
 pub fn console_inject_input(byte: u8) {
     <Current as ConsoleInput>::inject_input(byte)
 }
+
+/// Turn this core's own interrupt delivery on (a started core's landing).
+#[inline]
+pub fn bring_up_interrupts_here() {
+    crate::arch::bring_up_interrupts_here()
+}
+
+/// Post the wake-up vector to every started processor.
+#[inline]
+pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
+    crate::arch::wake_application_processors(processors, boot)
+}
+
+/// Wake-ups the core with this id has answered.
+#[inline]
+pub fn work_count(id: u32) -> u32 {
+    crate::arch::work_count(id)
+}

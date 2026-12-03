@@ -127,12 +127,38 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
     LANDING[me].fetch_add(1, core::sync::atomic::Ordering::Release);
     CPU_ID[me].store(who, core::sync::atomic::Ordering::Release);
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
+    crate::hal::bring_up_interrupts_here();
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    READY[me].store(1, core::sync::atomic::Ordering::Release);
     loop {
         unsafe {
-            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+            core::arch::asm!("hlt", options(nomem, nostack));
         }
     }
 }
+
+/// How many started cores have turned their own delivery on.
+pub fn ready_count() -> usize {
+    READY
+        .iter()
+        .filter(|r| r.load(core::sync::atomic::Ordering::Acquire) != 0)
+        .count()
+}
+
+/// Wait until `wanted` cores are ready, sleeping between looks so the
+/// hypervisor can run them (a busy wait here holds the only vCPU).
+pub fn await_ready(wanted: usize) -> usize {
+    for _ in 0..500 {
+        if ready_count() >= wanted {
+            break;
+        }
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    }
+    ready_count()
+}
+
+static READY: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
 
 /// How many turns of kernel code the processor with this table id has run.
 pub fn landing_work(id: u32) -> u32 {

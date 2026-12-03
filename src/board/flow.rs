@@ -141,6 +141,25 @@ fn report_processors(info: &BootInfo) {
             started,
             selves
         );
+        let ready = mpos::smp::await_ready(started);
+        let sent = mpos::hal::wake_application_processors(&ids, boot);
+        let mut answered = 0usize;
+        for _ in 0..500 {
+            answered = ids
+                .iter()
+                .filter(|&&id| id != boot && mpos::hal::work_count(id) != 0)
+                .count();
+            if answered >= ready {
+                break;
+            }
+            unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        }
+        mpos::println!(
+            "smp: {} of {} ready core(s) answered the wake-up ({} posted)",
+            answered,
+            ready,
+            sent
+        );
     }
 }
 

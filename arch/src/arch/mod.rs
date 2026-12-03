@@ -190,3 +190,39 @@ pub use x86_64::idt::breakpoints_caught;
 /// `arch/x86_64/context.rs` for why the two tables are duplicated).
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::context::{ABI_REG_COUNT, ABI_REG_INDEX};
+
+/// Turn this core's own interrupt delivery on (a started core's landing).
+pub fn bring_up_interrupts_here() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::gdt::load_here();
+        x86_64::idt::load_here();
+        x86_64::lapic::enable_here();
+    }
+}
+
+/// Post the wake-up vector to every started processor.
+pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::smp::wake_all(processors, boot)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (processors, boot);
+        0
+    }
+}
+
+/// Wake-ups the core with this id has answered.
+pub fn work_count(id: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::smp::work_count(id)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = id;
+        0
+    }
+}

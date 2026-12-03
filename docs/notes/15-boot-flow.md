@@ -1092,17 +1092,18 @@ listing the boot processor second marks the second.
 offset, so the protected-mode code segment takes the page as its base; the stub
 then turns on PAE/LME, loads the kernel's own CR3, and jumps into a 64-bit
 segment whose offset is the page's address. `paging::map_identity_exec` leaves
-that one page mapped for the running stub to mark itself. Each core takes its
-stack from HHDM and calls `smp::ap_entry` (online, then parked with interrupts
-off): measured `smp: 3 of 3 ... running in long mode on their own stacks and
-parked`, `4 online`, kunit 53/0. aarch64's PSCI stub is still absent; next,
-IPIs and work for a parked core.
+that page mapped for the running stub to mark itself. Each core takes its
+stack from HHDM and calls `smp::ap_entry`: `3 of 3 ... running in long mode on
+their own stacks and parked`, `4 online`, kunit 53/0.
 
-**What the parked-core rung measured (2026-12-03).** `smp::ap_entry` now runs
-one turn of kernel code before parking: a per-processor counter and the core's
-own CPUID id; three cores answer `3 of 3 ... landing code (self-reported ids
-[1, 2, 3])`, `4 online`. A *cooperative* wake (a word the boot processor stores,
-the parked core polls) was also tried: all three marked the poll loop but only
-one answered, because a spin on the boot processor holds the only vCPU under
-single-threaded TCG - a polling word cannot stand in for the IPI, which stays
-the open slice. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
+**The parked-core rung (2026-12-03).** `smp::ap_entry` runs one turn of kernel
+code before parking: `3 of 3 ... landing code (self-reported ids [1, 2, 3])`,
+`4 online`. WIP: `docs/notes/probes/smp-ipi-wip.patch`.
+
+**Per-core delivery and the IPI (2026-12-03).** A started core loads the GDT
+(no `ltr`: the TSS is the boot processor's), the IDT, its own APIC delivery
+(`enable_here`; `init` returns early once the page is mapped) and sets `sti`.
+With `qemu.cpus = 4`, `3 of 3 ... landing code`, all three `ready`, and the
+boot processor's `IPI_VECTOR` posted to each answers **one of three** - the same
+single-vCPU limit through a real interrupt. `send_ipi` waits for each in-flight
+ICR request, or QEMU drops the next; the gate runs one core, unaffected.
