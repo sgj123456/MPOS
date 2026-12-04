@@ -27,6 +27,13 @@ static WORDS: AtomicUsize = AtomicUsize::new(0);
 /// The interrupted program's stack pointer, which is what the handler's frame
 /// was built on.
 static SP: AtomicUsize = AtomicUsize::new(0);
+/// The instruction pointer a delivery *planted* into the trap frame, and the
+/// stack pointer it moved to. The machine's tick stub compares the frame it
+/// found with the frame it left and reports a change as corruption; a delivery
+/// changes both on purpose, so the stub asks this record first and stays quiet
+/// when the change is exactly the one the signal made (`docs/notes/` §8.0.20).
+static PLANTED_IP: AtomicUsize = AtomicUsize::new(0);
+static PLANTED_SP: AtomicUsize = AtomicUsize::new(0);
 
 /// Record the buffer a trap delivery just captured, and the stack pointer it
 /// used. Called from the delivery door on every ring-3 tick.
@@ -34,6 +41,23 @@ pub(crate) fn note(start: usize, words: usize, interrupted_sp: usize) {
     START.store(start, Ordering::Relaxed);
     WORDS.store(words, Ordering::Relaxed);
     SP.store(interrupted_sp, Ordering::Relaxed);
+}
+
+/// Record the frame a delivery just planted: the handler's entry point and the
+/// stack it was built on.
+pub(crate) fn note_planted(ip: usize, sp: usize) {
+    PLANTED_IP.store(ip, Ordering::Relaxed);
+    PLANTED_SP.store(sp, Ordering::Relaxed);
+}
+
+/// The planted instruction pointer, or 0 before the first delivery.
+pub(crate) fn planted_ip() -> usize {
+    PLANTED_IP.load(Ordering::Relaxed)
+}
+
+/// The planted stack pointer, or 0 before the first delivery.
+pub(crate) fn planted_sp() -> usize {
+    PLANTED_SP.load(Ordering::Relaxed)
 }
 
 /// The last recorded delivery as `(start, words, interrupted_sp)`, or `None`
@@ -65,5 +89,19 @@ mod tests {
         assert_eq!(last(), Some((0x1000, 27, 0x2000)));
         note(0x3000, 27, 0x4000);
         assert_eq!(last(), Some((0x3000, 27, 0x4000)));
+    }
+
+    /// A planted frame is remembered word for word, so the tick stub's
+    /// corruption check can tell the signal's deliberate change from a broken
+    /// frame: a wrong or stale record would either hide real corruption or
+    /// re-report every delivery as one.
+    #[test]
+    fn a_planted_frame_is_remembered_word_for_word() {
+        note_planted(0x4001_2345, 0x7ffd_0000);
+        assert_eq!(planted_ip(), 0x4001_2345);
+        assert_eq!(planted_sp(), 0x7ffd_0000);
+        note_planted(0x4001_9999, 0x7ffd_0f00);
+        assert_eq!(planted_ip(), 0x4001_9999);
+        assert_eq!(planted_sp(), 0x7ffd_0f00);
     }
 }

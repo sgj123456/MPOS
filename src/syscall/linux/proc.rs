@@ -516,6 +516,17 @@ pub(super) fn deliver_at_trap(frame: *mut ()) -> bool {
     ) {
         crate::sched::die_of_fatal_signal(sig);
     }
+    // The machine's tick stub reports a frame that changed under it as
+    // corruption. This is the one door that changes it on purpose, so the two
+    // words it wrote are recorded here and the stub stays quiet about exactly
+    // them (`docs/notes/` §8.0.20).
+    // SAFETY: `frame` is the trap frame this call was handed.
+    unsafe {
+        crate::sched::delivery::note_planted(
+            crate::hal::trap_ip(frame) as usize,
+            crate::hal::trap_sp(frame) as usize,
+        );
+    }
     ra_changed("after build_frame_at");
     true
 }
