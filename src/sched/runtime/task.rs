@@ -1326,6 +1326,10 @@ pub(crate) struct Task {
     /// own scheduler is shown picking from the ready queue without the rest of
     /// the machine moving onto that core.
     pub(crate) ap_runnable: bool,
+    /// The core this task belongs to: the picker on any other core leaves it
+    /// alone. `u32::MAX` means "no core in particular" (a probe the boot queued
+    /// for whichever application processor comes first).
+    pub(crate) home_core: u32,
     pub(crate) body: Option<Box<dyn FnOnce()>>,
     /// The ring-3 address space; `None` for tasks that only run kernel code.
     pub(crate) space: Option<AddressSpace>,
@@ -2069,6 +2073,7 @@ impl Task {
             stack: None,
             exited: false,
             ap_runnable: false,
+            home_core: my_core(),
             // The boot task has never run a floating-point instruction, and
             // nothing loaded registers for it - whatever the bootloader left in
             // them is not its state.
@@ -2189,6 +2194,18 @@ pub(crate) struct Table {
     pub(crate) generations: [u64; MAX_TASKS],
     pub(crate) next_generation: u64,
 }
+
+pub(crate) fn my_core() -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        crate::hal::core_index() as u32
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
 impl Table {
     // Const-evaluated in the `TABLE` static's initializer and nowhere else, so
     // the ~2.3 MB `Table` this builds is a compile-time constant rather than a
@@ -2947,28 +2964,45 @@ impl Table {
         let picked = {
             // Disjoint field borrows: the predicate reads `tasks` while the
             // queue it filters is `sched`, and both are fields of `self`.
+            let slot = Self::core_slot();
+            // The task this core is running right now is not a candidate: a
+            // queue can name it while it is still on the core (a yield pushes
+            // it back before the switch), and switching a task to itself
+            // restores its context on whatever stack is live - which the
+            // machine reports as `rsp ... is outside this task's stack`.
+            let running = self.cur();
             let Table { sched, tasks, .. } = self;
-            if Self::core_slot() == 0 {
+            if slot == 0 {
                 // `ap_runnable` means "only a core other than this one may run
                 // it": the boot processor must leave such a task on the queue,
                 // or a probe meant to prove an AP dispatches would be run by
-                // the boot instead and nothing would be proven.
+                // the boot instead and nothing would be proven. Everything else
+                // is run only on the core it belongs to.
                 sched.pick_matching(|id| {
-                    tasks[id.0]
-                        .as_ref()
-                        .is_some_and(|task| !task.exited && !task.ap_runnable)
+                    tasks[id.0].as_ref().is_some_and(|task| {
+                        !task.exited
+                            && id != running
+                            && !task.ap_runnable
+                            && (task.home_core as usize).is_multiple_of(crate::percpu::MAX_CPUS)
+                    })
                 })
             } else {
-                // Every core may run any **kernel** task: the run queue is one
-                // queue, and a task that needs no address space of its own can
-                // be picked where it stands. A user task stays for now - it
-                // carries an address space and a trap frame this machine has
+                // Any **kernel** task that belongs to this core: the run queue
+                // is one queue, and a task that needs no address space of its
+                // own can be picked where it stands. A user task stays for now -
+                // it carries an address space and a trap frame this machine has
                 // only ever restored on the boot processor.
                 sched.pick_matching(|id| {
                     tasks[id.0].as_ref().is_some_and(|task| {
+                        if task.exited || id == running {
+                            return false;
+                        }
+                        if task.ap_runnable {
+                            return true;
+                        }
                         !task.user
-                            && !task.exited
-                            && (task.ap_runnable || crate::sched::ap_work_allowed())
+                            && crate::sched::ap_work_allowed()
+                            && (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
                     })
                 })
             }
@@ -3092,6 +3126,7 @@ impl Table {
             stack: Some(stack),
             exited: false,
             ap_runnable: false,
+            home_core: my_core(),
             body: Some(Box::new(body)),
             space: None,
             user: false,
@@ -3543,12 +3578,23 @@ impl Table {
             u64,
         )> = alloc::vec::Vec::new();
         let current = self.cur();
+        // Which task each core is running *right now*. A task is not freeable
+        // while **any** core still stands on its kernel stack: an exit path
+        // marks `exited` and then switches away, and with the table lock
+        // released for the switch (round 8's shape) this reaper, running on
+        // another core, used to free the stack out from under the dying task
+        // and hand it to the next task - measured as a user task resumed on a
+        // zeroed frame, `iretq` taking a garbage `cs` (§15.52).
+        let currents = self.currents;
         for (slot, entry) in self.tasks.iter_mut().enumerate() {
             let Some(task) = entry else { continue };
             if !task.exited {
                 continue;
             }
             assert_ne!(TaskId(slot), current, "reaping the task that is running");
+            if currents.contains(&TaskId(slot)) {
+                continue;
+            }
             if exit_code_pending(TaskId(slot)) {
                 continue;
             }
@@ -5136,6 +5182,7 @@ fn table_lock_release(outer: bool) {
 /// does not exist, so the gate's `dead_code` arm does not see it and no caller
 /// can.
 #[cfg(feature = "selftest")]
+#[allow(private_bounds)] // the table stays crate-private; only the suite gets this window
 pub fn with_table_public<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     with_table(f)
 }

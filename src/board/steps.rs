@@ -195,7 +195,9 @@ pub fn smp_work_probe() {
     if ready == 0 {
         return;
     }
-    mpos::smp::spawn_kernel_work(3);
+    // One task per core, dealt round-robin, so every core has work of its own
+    // and none waits on another's.
+    mpos::smp::spawn_kernel_work(ready + 1);
     mpos::hal::wake_application_processors(ids, boot);
     // Block the boot task rather than spinning: the scheduler's own turn is
     // where a finished task's stack is released, and a boot processor that
@@ -208,7 +210,8 @@ pub fn smp_work_probe() {
     }
     mpos::smp::allow_ap_work(false);
     let left = mpos::smp::work_left();
-    let cores = mpos::smp::cores_that_dispatched();
+    mpos::smp::record_own_cores();
+    let cores = mpos::smp::owned_work_cores();
     mpos::println!(
         "smp: ordinary kernel tasks were dispatched on {cores} of {} core(s) ({left} left)",
         ready + 1

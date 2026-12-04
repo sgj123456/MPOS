@@ -1264,6 +1264,7 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
             stack: Some(stack),
             exited: false,
             ap_runnable: false,
+            home_core: super::my_core(),
             body: None,
             space: Some(space),
             user: true,
@@ -1497,6 +1498,7 @@ pub fn try_spawn_user(
             stack: Some(stack),
             exited: false,
             ap_runnable: false,
+            home_core: super::my_core(),
             body: None,
             space: Some(space),
             user: true,
@@ -1698,6 +1700,23 @@ pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {
     with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
         t.task_mut(id).ap_runnable = true;
+        t.task_mut(id).home_core = u32::MAX;
+        t.sched.push_ready(id, Priority::NORMAL);
+        id
+    })
+}
+
+/// Start `body` as a task that belongs to `core`: no other core's picker will
+/// take it, and when it is armed this returns having already asked `core` to
+/// come and look. The one door that places work on a named processor.
+pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId {
+    assert!(
+        STARTED.load(Ordering::Relaxed),
+        "spawn_on_core() was called before sched::init()"
+    );
+    with_table(|t| {
+        let id = t.create(body, Priority::NORMAL, true);
+        t.task_mut(id).home_core = core;
         t.sched.push_ready(id, Priority::NORMAL);
         id
     })
