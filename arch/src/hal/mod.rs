@@ -175,6 +175,11 @@ pub trait Cpu {
     /// scheduler's idle path, which expects to be woken.
     fn idle();
 
+    /// Wait for the next interrupt and return with interrupts **on** - the
+    /// boot's own wait loops, which walk on the boot stack before any task
+    /// exists and expect the walk to continue unmasked.
+    fn idle_once();
+
     /// Turn on whatever SIMD/FP state userland assumes the kernel has enabled
     /// (on x86_64, `CR4.OSFXSR`/`OSXMMEXCPT`; a neutral name because the
     /// requirement is not x86's).
@@ -1684,6 +1689,13 @@ pub fn exit_qemu(_code: u32) -> ! {
 #[inline]
 pub fn idle() {
     <Current as Cpu>::idle()
+}
+
+/// Wait for one interrupt and hand control back with interrupts **on**. Use it
+/// in a boot-side poll loop (no task, no scheduler); use [`idle`] where the
+/// caller re-checks its condition under masked interrupts.
+pub fn idle_once() {
+    <Current as Cpu>::idle_once()
 }
 
 /// Turn on the SIMD/FP state userland expects.

@@ -93,8 +93,7 @@ pub fn start_application_processors(processors: &[u32], boot: u32, entry: usize)
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = (processors, boot, entry);
-        0
+        aarch64::smp::start(processors, boot, entry)
     }
 }
 

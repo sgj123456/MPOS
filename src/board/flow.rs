@@ -182,7 +182,7 @@ fn report_processors(info: &BootInfo) {
             if answered >= ready {
                 break;
             }
-            unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+            mpos::hal::idle_once();
         }
         mpos::println!(
             "smp: {} of {} ready core(s) answered the wake-up ({} posted)",
@@ -207,7 +207,7 @@ fn report_processors(info: &BootInfo) {
             if ran >= ready {
                 break;
             }
-            unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+            mpos::hal::idle_once();
         }
         mpos::println!(
             "smp: {} of {} core(s) ran a job posted from the boot processor",
@@ -232,7 +232,7 @@ fn report_processors(info: &BootInfo) {
             if flushed > ready {
                 break;
             }
-            unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+            mpos::hal::idle_once();
         }
         mpos::println!(
             "smp: {} of {} core(s) flushed their TLB on request (boot included)",
