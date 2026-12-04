@@ -430,6 +430,14 @@ impl Kernel for Services {
         console::force_serial()
     }
 
+    fn planted_trap_ip(&self) -> usize {
+        sched::delivery::planted_ip()
+    }
+
+    fn planted_trap_sp(&self) -> usize {
+        sched::delivery::planted_sp()
+    }
+
     fn route_console_input(&self, byte: u8) {
         vfs::vcmux::route_input(byte)
     }

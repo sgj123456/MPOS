@@ -437,6 +437,11 @@ pub trait Kernel: Sync {
     /// so the last-resort handlers ask for the wire first.
     fn force_serial(&self);
 
+    /// The trap-frame words the last signal delivery planted, so the tick
+    /// stub's corruption check can tell a deliberate frame from a broken one.
+    fn planted_trap_ip(&self) -> usize;
+    fn planted_trap_sp(&self) -> usize;
+
     /// Hand a byte the machine's receiver took to the console's input mux.
     ///
     /// Which terminal that byte belongs to is the mux's answer, not the
@@ -900,6 +905,16 @@ pub fn current_comm() -> [u8; 16] {
 
 /// Pull the console back onto the serial wire. See [`Kernel::force_serial`].
 #[inline]
+pub fn planted_trap_ip() -> usize {
+    registered().planted_trap_ip()
+}
+
+/// The stack pointer the last signal delivery planted. See
+/// [`Kernel::planted_trap_sp`].
+pub fn planted_trap_sp() -> usize {
+    registered().planted_trap_sp()
+}
+
 pub fn force_serial() {
     registered().force_serial()
 }

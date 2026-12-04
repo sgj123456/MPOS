@@ -486,7 +486,15 @@ unsafe extern "C" {
 /// interrupted task's own kernel stack and neither call has any business in it.
 /// See `docs/notes/` §8.0.20.
 extern "C" fn frame_changed(was: usize, now: usize, phase: u32) {
-    crate::hal::kernel::force_serial();
+    // A signal delivery moves the frame's `rip` to the handler and its `rsp` to
+    // the signal frame - on purpose. That is the one legitimate change, and the
+    // delivery door records the words it wrote so this check can tell it from
+    // corruption. Without this the diagnostic fired on every `SIGCHLD` and, worse,
+    // called `force_serial`, which pulled a mirror boot's console off the
+    // framebuffer for good (`docs/notes/` §8.0.20).
+    if now == crate::hal::kernel::planted_trap_ip() && now != 0 {
+        return;
+    }
     crate::hal::kernel::kprintln!(
         "mpos: timer frame rip changed in phase {phase}: was {was:#x} now {now:#x} (task {})",
         crate::hal::kernel::current()
@@ -502,7 +510,9 @@ extern "C" fn frame_changed(was: usize, now: usize, phase: u32) {
 /// (`docs/notes/` §8.0.20). Phase `1` is `rust_timer`, `2` is
 /// `rust_enter_user`.
 extern "C" fn frame_rsp_changed(was: usize, now: usize, phase: u32) {
-    crate::hal::kernel::force_serial();
+    if now == crate::hal::kernel::planted_trap_sp() && now != 0 {
+        return;
+    }
     crate::hal::kernel::kprintln!(
         "mpos: timer frame rsp changed in phase {phase}: was {was:#x} now {now:#x} (task {})",
         crate::hal::kernel::current()

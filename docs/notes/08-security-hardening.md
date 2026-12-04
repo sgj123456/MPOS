@@ -2798,6 +2798,35 @@ instruction, and `0x800336ac` is the return point of a `call *GOT[release]`
 whose `rdi` must be the restore state (0/1) while the fault's `rdi` is a stack
 pointer. They are stale words on a reused kernel stack.
 
+**And the instrument itself took the screen away (fixed 2026-12-04).** Both
+`frame_changed` and `frame_rsp_changed` called
+`crate::hal::kernel::force_serial()` before printing, on the reasoning that a
+report nobody sees is no report. But a **trap-door signal delivery** moves those
+two words *on purpose* - `rip` to the handler, `rsp` down by one `rt_sigframe`
+(`0x3c0` here) - so every `SIGCHLD` delivered on a timer tick fired both
+diagnostics, and `force_serial` put the console backend back on the wire for
+good: `console::grids_live()` (`gpu_mode() || GRIDS_LIVE`) then answered false
+and `paint_grids_if_live` stopped feeding the grid, so a `--mode mirror` boot
+kept every later byte on the serial wire while the framebuffer window froze on
+the last line painted before the flip. Measured on the guest with a raw-COM1
+heartbeat inside `paint_grids_if_live`: `DBG grid n=32 len=2 live=true active=1`
+then `n=64 live=false`, `n=96 live=false`, with no `paint_vc_if_live` call at
+all - and `Alt+F2` switching consoles from the serial side changed nothing on
+screen, because the backend, not the active console, was wrong. Four cores made
+it reproducible because the extra cores deliver the tick more often with a
+pending `SIGCHLD`; one core rarely lands one.
+
+The fix separates the two questions. `deliver_at_trap` records the exact frame it
+planted (`sched::delivery::note_planted(ip, sp)`, read through
+`hal::kernel::planted_trap_ip/sp`), and the stub returns **silently** when the
+change equals that record; and neither diagnostic calls `force_serial` any more,
+because neither is fatal - the panic report that follows a genuine jump-to-zero
+still pulls the console back (`force_serial` in `rust_trap_kernel`/`fatal`).
+Verified: a `--mode mirror` boot now shows `live=true` at every heartbeat through
+`mpos login:`, no `timer frame ... changed` line at all, and the window follows
+the boot. Pin: the host test `a_planted_frame_is_remembered_word_for_word` in
+`sched::delivery`, whose counterfactual is the measured `live=false` run above.
+
 **The walkable frames are the instrument now.** The x86_64 target builds with
 `force-frame-pointers`, and the ring-0 `#PF` report prints
 
