@@ -2219,6 +2219,23 @@ pub(crate) struct Table {
     /// Zero means "never allocated", which is why the first tenant gets one.
     pub(crate) generations: [u64; MAX_TASKS],
     pub(crate) next_generation: u64,
+    /// The task each core has just switched away from and may still be writing
+    /// its saved context onto, one slot per core.
+    ///
+    /// [`enter`](Table::enter) publishes the *incoming* task as the core's
+    /// current **before** `hal::switch_context` runs, and that switch saves the
+    /// outgoing task's callee-saved registers onto the outgoing task's own
+    /// stack. The table lock is released across the switch (round 8's shape), so
+    /// a `reap` on another core could see a task that is `exited`, absent from
+    /// `currents`, and free its stack in exactly that window - the next task
+    /// bootstrapped onto the page zeroes the top, and a resumed frame returns to
+    /// `rip 0` through a garbage `cs`
+    /// (`mpos: timer frame rip changed ... now 0x0`, `#GP` at `iretq`,
+    /// measured in the four-core sweep, `t-ptrace-attach`). This slot closes
+    /// that window: `reap` skips it, and the core clears it the moment the
+    /// switch has demonstrably completed (the scheduler loop's next turn, or the
+    /// next task this core publishes).
+    pub(crate) switching_from: [TaskId; crate::percpu::MAX_CPUS],
 }
 
 pub(crate) fn my_core() -> u32 {
@@ -2252,6 +2269,7 @@ impl Table {
             // and for the reserved ones (their tenant is the first forever).
             generations: [1; MAX_TASKS],
             next_generation: 2,
+            switching_from: [TaskId(usize::MAX); crate::percpu::MAX_CPUS],
         }
     }
 
@@ -2351,6 +2369,9 @@ impl Table {
         self.set_cur(id);
         // Publish it where another core can read it without the table lock -
         // the per-processor block a cross-core wake or a debugger asks.
+        // A task is running on this core now, so whatever this core switched
+        // away from has had its registers saved: its stack may be reaped.
+        self.switching_from[Self::core_slot()] = TaskId(usize::MAX);
         #[cfg(target_os = "none")]
         {
             crate::percpu::here().set_task(id.0 as u32);
@@ -2610,7 +2631,22 @@ impl Table {
             "the scheduler runs its own loop and never yields"
         );
         self.charge_switch();
-        self.enter(self.sched_id())
+        // What this core is abandoning, if it is dying: its stack must not be
+        // freed until the switch below has written its last registers
+        // (`reap`'s guard, and `switching_from`'s own note). Recorded *after*
+        // `enter`, which clears the slot for the switch that already
+        // completed.
+        let leaving = self.cur();
+        let dying = self
+            .tasks
+            .get(leaving.0)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|task| task.exited);
+        let pair = self.enter(self.sched_id());
+        if dying {
+            self.switching_from[Self::core_slot()] = leaving;
+        }
+        pair
     }
 
     /// Count the switch this task is about to take, in the column Linux's
@@ -3641,13 +3677,18 @@ impl Table {
         // and hand it to the next task - measured as a user task resumed on a
         // zeroed frame, `iretq` taking a garbage `cs` (§15.52).
         let currents = self.currents;
+        // And which task each core may still be writing its saved context onto
+        // (`switching_from`'s note): `currents` alone is published before the
+        // switch, so it stops naming the outgoing task a few instructions too
+        // early.
+        let abandoned = self.switching_from;
         for (slot, entry) in self.tasks.iter_mut().enumerate() {
             let Some(task) = entry else { continue };
             if !task.exited {
                 continue;
             }
             assert_ne!(TaskId(slot), current, "reaping the task that is running");
-            if currents.contains(&TaskId(slot)) {
+            if currents.contains(&TaskId(slot)) || abandoned.contains(&TaskId(slot)) {
                 continue;
             }
             if exit_code_pending(TaskId(slot)) {
@@ -5112,6 +5153,40 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
     });
 }
 
+/// Selftest door: an exited task survives one `reap` while the core that
+/// abandoned it still names it in `switching_from`, and is collected by the
+/// next one.
+///
+/// The window itself is nanoseconds wide and cannot be raced from a test - what
+/// a test *can* pin is the rule `reap` applies, which is the rule the window
+/// needs (`switching_from`'s own note has the measurement).
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn pin_reap_waits_for_switching_from() -> Result<(), &'static str> {
+    let id = crate::sched::spawn(|| {}, crate::sched::Priority::NORMAL);
+    let core = Table::core_slot();
+    let kept = with_table(|t| {
+        let Some(task) = t.tasks[id.0].as_mut() else {
+            return false;
+        };
+        task.exited = true;
+        t.switching_from[core] = id;
+        t.reap();
+        t.tasks[id.0].is_some()
+    });
+    if !kept {
+        return Err("reap collected a task the core had only just abandoned");
+    }
+    let gone = with_table(|t| {
+        t.switching_from[core] = TaskId(usize::MAX);
+        t.reap();
+        t.tasks[id.0].is_none()
+    });
+    if !gone {
+        return Err("reap never collected the abandoned task once the window closed");
+    }
+    Ok(())
+}
+
 /// The id of the processor that holds the table right now, or zero.
 ///
 /// A core's identity here is its **stack page**: the holder stores `rsp >> 14`,
@@ -5507,6 +5582,11 @@ pub(crate) fn scheduler_loop() {
         // critical section so no interrupt runs mid-swap.
         let switched = critical_section::with(|cs| {
             let outer = table_lock_take();
+            // Reaching this loop means the switch that brought this core here
+            // has finished: any task it was abandoning has its registers saved.
+            unsafe {
+                (*TABLE.borrow(cs).get()).switching_from[Table::core_slot()] = TaskId(usize::MAX);
+            }
             let next = unsafe { (*TABLE.borrow(cs).get()).next_turn() };
             table_lock_release(outer);
             match next {
