@@ -355,6 +355,12 @@ const IP_TTL: usize = 2;
 /// `SO_PEERCRED` asks for them directly (get-only, 12-byte `ucred`).
 const SO_PASSCRED: usize = 16;
 const SO_PEERCRED: usize = 17;
+/// The socket-filter pair (`socket(7)`): a BPF program a listener may attach to
+/// narrow what the kernel hands it. `src/uevent.rs` accepts both and runs
+/// neither - there is no BPF in this kernel - which is what keeps libudev's
+/// monitor bindable (see the note at the accept site).
+const SO_ATTACH_FILTER: usize = 26;
+const SO_DETACH_FILTER: usize = 27;
 /// `cmsg_type` values under `cmsg_level == SOL_SOCKET`.
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
@@ -5798,6 +5804,27 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
             }
             let val = unsafe { (optval as *const i32).read_unaligned() };
             crate::uevent::set_passcred(handle, val != 0);
+            return 0;
+        }
+        // `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`: libudev attaches a BPF program
+        // to a `NETLINK_KOBJECT_UEVENT` socket as soon as a monitor asks for one
+        // subsystem, and `udev_monitor_enable_receiving` applies it before the
+        // `bind` - so refusing the attach makes a whole monitor look unbound and
+        // a compositor sees no input devices at all (measured: weston 16 with
+        // libinput prints "udev: failed to bind the udev monitor", then
+        // "failed to create input devices", then dies; the same calls through
+        // `libudev.so.1` with no filter added succeed, and return `-ENOPROTOOPT`
+        // with one). This kernel has no BPF, so the program is accepted and
+        // **not run**: a subscriber receives every device event rather than the
+        // filtered subset, which is a superset its own userspace filter narrows.
+        // A named gap, and better than a refusal that hides every input device
+        // (`docs/notes/` §3.123).
+        if level == SOL_SOCKET && (optname == SO_ATTACH_FILTER || optname == SO_DETACH_FILTER) {
+            if optname == SO_ATTACH_FILTER
+                && (optlen < 2 || !crate::uaccess::buffer_ok(optval, 2, false, from_user))
+            {
+                return err::EFAULT;
+            }
             return 0;
         }
         let named = match crate::uevent::option_named(level, optname, true) {
