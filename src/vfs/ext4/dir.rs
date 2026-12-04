@@ -1,5 +1,13 @@
 use super::*;
 
+/// What an inline insert did: the entry lives in `i_block`, or the directory
+/// must be converted to blocks before this name can be added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FitIn {
+    Inline,
+    NeedsBlocks,
+}
+
 impl Core {
     // ---- directories ----
 
@@ -319,9 +327,10 @@ impl Core {
         Ok(())
     }
 
-    /// Insert `name -> child` into an inline directory's body in place. Answers
-    /// `true` when it fits in `i_block` (the caller then need do nothing more);
-    /// `false` when there is no room and the caller must convert to blocks.
+    /// Insert `name -> child` into an inline directory's body in place, or say
+    /// that `i_block` has no room for it — the answer *is* whether the caller
+    /// has to convert the directory to blocks, so it is a value with two names
+    /// and not a `bool` a reader has to decode.
     ///
     /// The split is the format's own: an entry whose `rec_len` is larger than
     /// its name needs has slack, and the slack becomes the new entry - the same
@@ -336,7 +345,7 @@ impl Core {
         name: &str,
         child: u32,
         ftype: u8,
-    ) -> VfsResult<bool> {
+    ) -> VfsResult<FitIn> {
         const INLINE: usize = mpos_ext4::inode::INLINE_BODY_LEN;
         let mut body = self.inline_dir_bytes(dir_ino, dir.size as usize)?;
         let need = 8 + ((name.len() + 3) & !3);
@@ -352,10 +361,10 @@ impl Core {
             if ino == 0 && rec_len >= need {
                 Self::write_inline_dirent(&mut body, at, child, rec_len, name, ftype)?;
                 if body.len() > INLINE {
-                    return Ok(false);
+                    return Ok(FitIn::NeedsBlocks);
                 }
                 self.store_inline_dir_body(dir, &body);
-                return Ok(true);
+                return Ok(FitIn::Inline);
             }
             if ino != 0 && rec_len >= used + need {
                 body[at + 4..at + 6].copy_from_slice(&(used as u16).to_le_bytes());
@@ -368,19 +377,19 @@ impl Core {
                     ftype,
                 )?;
                 self.store_inline_dir_body(dir, &body);
-                return Ok(true);
+                return Ok(FitIn::Inline);
             }
             at += rec_len;
         }
         // Nothing to carve: append past the last entry, if `i_block` holds it.
         let end = body.len();
         if end + need > INLINE {
-            return Ok(false);
+            return Ok(FitIn::NeedsBlocks);
         }
         body.resize(end + need, 0);
         Self::write_inline_dirent(&mut body, end, child, need, name, ftype)?;
         self.store_inline_dir_body(dir, &body);
-        Ok(true)
+        Ok(FitIn::Inline)
     }
 
     /// Drop `name` from an inline directory's body, answering the inode it
@@ -425,7 +434,7 @@ impl Core {
             "ext2 names are 1..=255 bytes"
         );
         if dir.flags & FS_INLINE_DATA_FL != 0
-            && self.inline_dir_insert(dir, dir_ino, name, child, ftype)?
+            && self.inline_dir_insert(dir, dir_ino, name, child, ftype)? == FitIn::Inline
         {
             return Ok(());
         }

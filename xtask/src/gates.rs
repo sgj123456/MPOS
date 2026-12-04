@@ -1287,6 +1287,104 @@ fn doc_walk(dir: &Path, root: &Path, out: &mut Vec<DocBudget>, total: &mut usize
     Ok(())
 }
 
+/// A caller obligation a comment states instead of the code enforcing it.
+pub struct CallerObligation {
+    pub file: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// The phrases that make a comment an obligation on its caller rather than a
+/// description of behaviour. Kept deliberately narrow: "must not fold" is a
+/// statement about what the code does, while "the caller must" is a rule the
+/// compiler cannot see - and a rule the compiler cannot see is one a reader
+/// has to remember.
+const OBLIGATION_PHRASES: &[&str] = &[
+    "the caller must",
+    "The caller must",
+    "every caller must",
+    "Every caller must",
+    "callers must",
+    "Callers must",
+    "not reentrant",
+    "Never call it",
+    "never call it",
+];
+
+/// Count the comments that tell a caller what to do.
+///
+/// This is the ratchet behind the 2026-12-05 round that turned four such
+/// sentences into types: `ap_entry` became private behind
+/// `ap_entry_address()`, an inline directory insert answers `FitIn` instead of
+/// a `bool` a reader had to decode, an inotify test's lock is a token
+/// `instance` requires, and a cursor command's ordering is stated as the
+/// structural guarantee it already was. The count only goes down: a new
+/// obligation must be enforced by the code and pinned by a test, or the
+/// ceiling is raised deliberately in the same commit with the measurement.
+///
+/// It is not a ban. Some obligations cannot be a type - "the caller must have
+/// made the wait condition true before" describes a protocol between two
+/// functions whose state lives in different tables - and for those the comment
+/// is the honest home. The ratchet is what makes that an argued case rather
+/// than a habit.
+pub fn caller_obligations(root: &Path) -> Result<Vec<CallerObligation>> {
+    let mut out = Vec::new();
+    for dir in ["src", "arch/src", "boot/src"] {
+        obligation_walk(&root.join(dir), root, &mut out)?;
+    }
+    let crates = root.join("crates");
+    if crates.exists() {
+        for entry in fs::read_dir(&crates)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                obligation_walk(&path.join("src"), root, &mut out)?;
+            }
+        }
+    }
+    out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    Ok(out)
+}
+
+fn obligation_walk(dir: &Path, root: &Path, out: &mut Vec<CallerObligation>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            obligation_walk(&path, root, out)?;
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        for (index, line) in text.lines().enumerate() {
+            if !line.trim_start().starts_with("//") {
+                continue;
+            }
+            if OBLIGATION_PHRASES
+                .iter()
+                .any(|phrase| line.contains(phrase))
+            {
+                out.push(CallerObligation {
+                    file: relative(&path, root),
+                    line: index + 1,
+                    text: line.trim().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How many comments may state an obligation on their caller.
+///
+/// Measured 2026-12-05 at 22, after four of them became types. Lower it when
+/// the count falls (the gate says so); raising it is a deliberate act with a
+/// measurement, never a way to make a red go away.
+pub const CALLER_OBLIGATION_CEILING: usize = 22;
+
 /// The total the documentation library may reach, and one file's share.
 ///
 /// Set 2026-11-28 at 78,000 lines total (the tree measured 77,970 that day) and
@@ -1301,6 +1399,33 @@ pub const DOC_TOTAL_CEILING: usize = 84_000;
 /// One file's share of [`DOC_TOTAL_CEILING`].
 pub const DOC_FILE_CEILING: usize = 21_000;
 
+#[cfg(test)]
+mod caller_obligation_tests {
+    use super::*;
+    use std::fs;
+
+    fn tree(body: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("mpos-obl-{nanos}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_obligation_is_counted_and_a_statement_about_the_code_is_not() {
+        let dir = tree(
+            "// The caller must hold the lock\n             // a gap must not fold into a neighbour\n             // the caller must not read this as one record\n",
+        );
+        let found = caller_obligations(&dir).unwrap();
+        let lines: Vec<usize> = found.iter().map(|row| row.line).collect();
+        assert_eq!(lines, vec![1, 3]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
 #[cfg(test)]
 mod doc_budget_tests {
     use super::*;

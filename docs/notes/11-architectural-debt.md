@@ -1047,3 +1047,41 @@ switched off.
 Shell transcripts inside fenced code blocks are exempt: `docs/notes/`'s case
 studies quote the commands that produced their numbers, and rewriting those
 would be forging the record.
+
+### Fourth gate: a comment may not carry a rule the code could (2026-12-05)
+
+Three gates now guard what the documentation *says*; the fourth guards what a
+**comment** asks of its reader. A sentence like "the caller must hold the task
+table" is a rule the compiler cannot see: every caller has to remember it, and
+the one that forgets gets a wrong answer instead of a refusal.
+
+Four were moved out this round, and each moved to a different shape because the
+rule itself was different in kind:
+
+- `smp::ap_entry` was a `pub` function documented "never call it from Rust".
+  It is private now, reached only through `ap_entry_address()`, so the rule is
+  the module's own privacy rather than a sentence.
+- `ext4::dir::inline_dir_insert` answered a `bool` whose meaning ("inserted
+  inline; the caller must convert to blocks otherwise") lived in a comment. It
+  answers `FitIn { Inline, NeedsBlocks }`, and the compiler will not let a
+  caller ignore it.
+- `inotify`'s test helper documented "callers must not already hold the lock".
+  The lock is now the argument, so a caller cannot hold it twice by accident.
+- `gpu_ctrl::update_cursor`'s "the caller must have created, attached and
+  transferred first" is a statement about *order* that the render task already
+  enforces by construction; the comment now says that, and stops asking.
+
+`gates::caller_obligations` counts the remainder - comments containing "the
+caller must", "callers must", "not reentrant" and their close neighbours, over
+`src/`, `arch/src/`, `boot/src/` and every `crates/*/src/`. **Measured at 22
+after the four moved**, ceiling `CALLER_OBLIGATION_CEILING = 22` in
+`xtask/src/gates.rs`; the gate prints the list when it is exceeded and the
+"lower the ceiling" line when the count falls, exactly as the clippy ratchet
+does.
+
+The ceiling is not zero on purpose: some obligations cannot be a type. "The
+caller must have made the wait condition true before" describes a protocol
+between two functions whose state lives in different tables; no signature
+expresses it, and the comment is the honest home. The ratchet is what makes
+that an argued case rather than a habit - the same rule the citation gate
+settled, that a check must be narrow enough to stay on.

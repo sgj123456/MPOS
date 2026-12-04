@@ -240,6 +240,7 @@ pub fn run(
     check_syscall_inventory()?;
     check_citations()?;
     check_doc_budget()?;
+    check_caller_obligations()?;
     check_fuzz_targets_declared()?;
 
     // Stage 1 starts here and is *joined* at the first arm's report. The two
@@ -581,6 +582,40 @@ fn check_doc_budget() -> Result<()> {
          repeats itself or records a measurement the code no longer has, to move a \
          superseded one to docs/notes/archive/, or to split a file that has outgrown \
          its phase (AGENTS.md \u{a7}7, `cargo xtask test`)"
+    );
+}
+
+/// The sixth structural check: a comment may not carry a rule the compiler
+/// could. The gate and its reasoning are
+/// [`crate::gates::caller_obligations`]'s; this is the report, which says what
+/// to do about one.
+fn check_caller_obligations() -> Result<()> {
+    println!("Target gates: comments do not carry caller obligations a type could");
+    let found = crate::gates::caller_obligations(&utils::project_root()?)?;
+    if found.len() <= crate::gates::CALLER_OBLIGATION_CEILING {
+        if found.len() < crate::gates::CALLER_OBLIGATION_CEILING {
+            println!(
+                "  {} obligation(s), below the ceiling {} - lower \
+                 CALLER_OBLIGATION_CEILING in xtask/src/gates.rs",
+                found.len(),
+                crate::gates::CALLER_OBLIGATION_CEILING
+            );
+        }
+        return Ok(());
+    }
+    eprintln!(
+        "  {} comment(s) state an obligation on their caller (ceiling {}):",
+        found.len(),
+        crate::gates::CALLER_OBLIGATION_CEILING
+    );
+    for row in found.iter().take(40) {
+        eprintln!("    {}:{}  {}", row.file, row.line, row.text);
+    }
+    bail!(
+        "a comment is carrying a rule the code could enforce; make it a type, a \
+         refusal or a pin (the round of 2026-12-05 turned four this way), or \
+         raise CALLER_OBLIGATION_CEILING in xtask/src/gates.rs in the same \
+         commit with the measurement that says why a type cannot express it"
     );
 }
 

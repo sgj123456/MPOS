@@ -122,11 +122,8 @@ fn report_processors(info: &BootInfo) {
     // `percpu` hands out must have the caller's slot filled first.
     mpos::percpu::attach(boot);
     mpos::smp::install(&ids, boot);
-    let started = mpos::arch::start_application_processors(
-        &ids,
-        boot,
-        mpos::smp::ap_entry as *const () as usize,
-    );
+    let started =
+        mpos::arch::start_application_processors(&ids, boot, mpos::smp::ap_entry_address());
     mpos::smp::report(started);
     if started > 0 {
         let ran = ids

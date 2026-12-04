@@ -90,22 +90,23 @@ pub fn mark_online(index: usize) -> bool {
 }
 
 /// How many processors the firmware's description named.
-/// Where a processor the kernel started itself lands.
+/// The address a processor the kernel started itself jumps to.
 ///
-/// The machine's bring-up hands this address to a core whose stack, page tables
-/// and privilege level are already the kernel's. It records the core online,
-/// counts it, and parks it with interrupts off: nothing schedules on it yet, so
-/// parking is the honest state - running it would mean two cores inside a
-/// design that still assumes one.
-///
-/// `cpu` is the processor id the firmware gave it (x86_64: the APIC id).
-///
-/// # Safety
-///
-/// Called only by a processor the boot path started, on its own stack, with
-/// the kernel's page tables installed. Never call it from Rust.
+/// The trampoline takes it as a value, so handing it out is the module's whole
+/// contract with the machine layer, and the landing function itself stays
+/// private: there is no name for a Rust caller to reach, so no caller can enter
+/// it by mistake. It records the core online, counts it, and parks it with
+/// interrupts off.
 #[cfg(target_os = "none")]
-pub extern "C" fn ap_entry(cpu: u64) -> ! {
+pub fn ap_entry_address() -> usize {
+    ap_landing as *const () as usize
+}
+
+/// Where a processor the kernel started itself lands. `cpu` is the processor id
+/// the firmware gave it (x86_64: the APIC id); the trampoline arrives with this
+/// core's stack, page tables and privilege level already installed.
+#[cfg(target_os = "none")]
+extern "C" fn ap_landing(cpu: u64) -> ! {
     // Plant this core's index for the scheduler's table lock before anything
     // that may take it: the boot's own index is the register's default zero.
     crate::hal::set_core_index(cpu as u32);
@@ -339,9 +340,6 @@ pub fn work_left() -> u32 {
     WORK_LEFT.load(Ordering::Acquire)
 }
 
-/// How many cores dispatched one of them (counted from before they were made).
-/// How many **application** processors (the boot one excluded) dispatched one of
-/// the ordinary kernel tasks the boot posted - the claim the work probe makes.
 pub fn applications_that_dispatched() -> usize {
     let boot = boot_id();
     SLOTS
@@ -574,7 +572,7 @@ static LANDING: [core::sync::atomic::AtomicU32; 256] =
 static CPU_ID: [core::sync::atomic::AtomicU32; 256] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 256];
 
-/// How many processors this kernel started have reached [`ap_entry`].
+/// How many processors this kernel started have reached [`ap_entry_address`].
 #[cfg(target_os = "none")]
 pub fn arrived() -> usize {
     ARRIVED.load(core::sync::atomic::Ordering::Acquire) as usize
