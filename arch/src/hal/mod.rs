@@ -2376,6 +2376,10 @@ pub fn set_core_index(index: u32) {
 }
 
 /// Drop this processor's TLB entries for the address space it runs in.
+pub fn bootstrap_bytes() -> usize {
+    crate::arch::bootstrap_bytes()
+}
+
 pub fn flush_local_tlb() {
     crate::arch::flush_local_tlb()
 }

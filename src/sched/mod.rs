@@ -50,7 +50,7 @@ mod runtime;
 /// The per-core scheduler slots: which task a core hands over to, and the
 /// predicate "this id is a core's scheduler, not a task that runs".
 #[cfg(all(target_os = "none", feature = "selftest"))]
-pub(crate) use runtime::{SCHED_ID, is_scheduler, sched_slot};
+pub(crate) use runtime::{SCHED_ID, irq_top_for, is_scheduler, sched_slot, stack_top_of};
 
 /// The per-core scheduler doors: an AP makes its own scheduler task and runs
 /// the loop, and the boot's probe starts a task only an AP may dispatch.
