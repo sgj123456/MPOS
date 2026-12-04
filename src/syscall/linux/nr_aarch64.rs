@@ -333,6 +333,12 @@ pub const RECVMMSG: u64 = 243; // 299 on x86_64
 // syscall numbers.
 pub const FUTEX_WAIT: usize = 0;
 pub const FUTEX_WAKE: usize = 1;
+/// The legacy handing-on pair, as *operation words* (not the 456 syscall
+/// number below): `REQUEUE` moves a word's sleepers to another word and
+/// `CMP_REQUEUE` does it only if the source still holds the value the caller
+/// names in the sixth argument. A libc's `pthread_cond_broadcast` is these.
+pub const FUTEX_REQUEUE_OP: usize = 3;
+pub const FUTEX_CMP_REQUEUE_OP: usize = 4;
 /// The priority-inheritance trio. The number is the same on both machines:
 /// the futex operations are a table, not a per-architecture ABI.
 pub const FUTEX_LOCK_PI: usize = 6;

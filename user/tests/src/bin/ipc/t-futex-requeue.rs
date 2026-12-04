@@ -40,6 +40,11 @@ const FUTEX2_NUMA: u32 = 0x04;
 
 const FUTEX_WAIT: c_int = 0;
 const FUTEX_WAKE: c_int = 1;
+/// The legacy handing-on opcodes, as *operation words*: `futex(2)`'s own
+/// `FUTEX_REQUEUE` (3) and `FUTEX_CMP_REQUEUE` (4), which is what a libc's
+/// `pthread_cond_broadcast` sends - not the futex2 `futex_requeue(2)` above.
+const FUTEX_REQUEUE_OP: c_int = 3;
+const FUTEX_CMP_REQUEUE_OP: c_int = 4;
 const FUTEX_PRIVATE_FLAG: c_int = 128;
 
 static WORD_A: AtomicU32 = AtomicU32::new(7);
@@ -90,6 +95,34 @@ fn futex(word: &'static AtomicU32, op: c_int, val: u32) -> Result<c_int, i32> {
             val as libc::c_int,
             0usize,
             0usize,
+            0usize,
+        )
+    };
+    if r < 0 {
+        Err(unsafe { *libc::__errno_location() })
+    } else {
+        Ok(r as c_int)
+    }
+}
+
+/// The legacy six-argument `futex(2)`: `val` is the wake count, the timeout
+/// slot carries the requeue count and the fifth argument the destination -
+/// Linux's own spelling, so the host build measures the same call.
+fn futex_six(
+    uaddr: usize,
+    op: c_int,
+    val: u32,
+    uaddr2: usize,
+    nr_requeue: u32,
+) -> Result<c_int, i32> {
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            uaddr,
+            op | FUTEX_PRIVATE_FLAG,
+            val as libc::c_int,
+            nr_requeue as usize,
+            uaddr2,
             0usize,
         )
     };
@@ -334,6 +367,74 @@ fn host_reference(r: &mut Report) {
             requeue(&shared, 0, 0, 0) == Err(libc::EOPNOTSUPP),
         );
     }
+
+    legacy_requeue(r);
+}
+
+/// The legacy opcodes, which is what a libc actually calls: before these were
+/// served, a program that exits a thread pool stopped at
+/// `mpos: futex op 0x3 -> ENOSYS` and the waiting thread never came back.
+fn legacy_requeue(r: &mut Report) {
+    println!("=== the legacy opcodes: FUTEX_REQUEUE and FUTEX_CMP_REQUEUE ===");
+    let word = |w: &'static AtomicU32| w as *const AtomicU32 as usize;
+
+    WORD_A.store(7, Ordering::SeqCst);
+    WORD_B.store(9, Ordering::SeqCst);
+    let first = sleeper(&WORD_A, 7);
+    let second = sleeper(&WORD_A, 7);
+    let_it_sleep();
+    r.check(
+        "FUTEX_REQUEUE answers the woken plus the moved",
+        futex_six(word(&WORD_A), FUTEX_REQUEUE_OP, 1, word(&WORD_B), 1) == Ok(2),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    r.check(
+        "a wake on the destination finds the moved sleeper",
+        futex(&WORD_B, FUTEX_WAKE, 8) == Ok(1),
+    );
+    r.check("the woken one returns", released(first));
+    r.check("and so does the moved one", released(second));
+
+    WORD_A.store(7, Ordering::SeqCst);
+    let keeper = sleeper(&WORD_A, 7);
+    let_it_sleep();
+    r.check(
+        "FUTEX_CMP_REQUEUE on a source word that moved is EAGAIN",
+        futex_six(word(&WORD_A), FUTEX_CMP_REQUEUE_OP, 0, word(&WORD_B), 0) == Err(libc::EAGAIN),
+    );
+    r.check(
+        "and nothing moved: the sleeper is still on the source word",
+        futex(&WORD_A, FUTEX_WAKE, 1) == Ok(1) && released(keeper),
+    );
+    r.check("FUTEX_CMP_REQUEUE with the word it holds moves it", {
+        WORD_A.store(7, Ordering::SeqCst);
+        let sleeper_one = sleeper(&WORD_A, 7);
+        let_it_sleep();
+        // `val3` is the expected value; the helper passes it as 0, so the
+        // comparison spelling needs its own call here.
+        let r0 = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word(&WORD_A),
+                FUTEX_CMP_REQUEUE_OP | FUTEX_PRIVATE_FLAG,
+                0i32,
+                1usize,
+                word(&WORD_B),
+                7usize,
+            )
+        };
+        let moved = r0 == 1;
+        let _ = futex(&WORD_B, FUTEX_WAKE, 8);
+        moved && released(sleeper_one)
+    });
+    r.check(
+        "a NULL destination is accepted: the private spelling never resolves it",
+        futex_six(word(&WORD_A), FUTEX_REQUEUE_OP, 0, 0, 0) == Ok(0),
+    );
+    r.check(
+        "a destination off its word boundary is EINVAL",
+        futex_six(word(&WORD_A), FUTEX_REQUEUE_OP, 0, word(&WORD_B) + 2, 0) == Err(libc::EINVAL),
+    );
 }
 
 /// The kernel build: the same claims, plus the guest-only refusals inside
