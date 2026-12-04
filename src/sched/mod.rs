@@ -60,6 +60,10 @@ pub(crate) use runtime::{
     run_scheduler_here, spawn_ap_runnable, spawn_on_core,
 };
 
+/// The selftest doors the boot's `smp` suite asks.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::pin_reap_waits_for_switching_from;
+
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.
 ///
 /// The nine numbers are Linux's whole line - the number, the six arguments in

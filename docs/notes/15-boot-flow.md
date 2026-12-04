@@ -694,3 +694,31 @@ frame too small makes the printer the thing that dies. When a fault's `rsp` can
 be matched to an allocation the boot printed (`smp: bootstrap stack for 1 at
 0x21000..0x22000`), that match is worth more than any amount of reading the
 dump.
+
+**A `reap` that frees a stack the switch is still writing (four-core
+`t-ptrace-attach`, `iretq` garbage `cs`, 2026-12-04).** The four-core sweep
+failed intermittently in one lane at `t-ptrace-attach`: `mpos: timer frame rip
+changed in phase 1: was 0x450660 now 0x0 (task 8)`, then `KERNEL PANIC: general
+protection fault (vector 13)`, `code 0xe910: gdt index 7458` with the `rip` on
+`iretq` - a return through a `cs` slot that had become garbage, on a frame whose
+`rip` slot had become zero. The frame lives on the task's own kernel stack, so
+the page had been freed and handed on: the next task bootstrapped onto it zeroes
+the top, and the abandoned frame resumes to `rip 0`. Three things had to be true
+at once, and two of them were already guarded. `reap` skips a slot some core's
+`currents` names (round 13's guard). It skips a task with a pending exit code
+and one whose group still runs. What was left was the *order* inside a switch:
+`Table::enter` publishes the **incoming** task as the core's current, and only
+then does `hal::switch_context` save the **outgoing** task's callee-saved
+registers onto the outgoing task's own stack - with the table lock released
+across that call (round 8's shape). For the few instructions in between, a dying
+task is `exited`, missing from `currents`, and its stack is being written by the
+switch: a `reap` on another core frees it. `Table::switching_from`, one slot per
+core, records the task a core has just been switched away from when it is
+`exited`; `reap` skips it, and the core clears the slot where the switch has
+demonstrably finished (the scheduler loop's next turn, or the next task the core
+publishes). Pin:
+`smp::reap_waits_for_the_switch_that_abandons_a_task`, a selftest door
+(`sched::pin_reap_waits_for_switching_from`) that marks a task `exited`, names
+it in `switching_from`, and asserts one `reap` leaves the slot alone and the
+next one collects it - the window itself is nanoseconds wide, so the rule is
+what a test can hold.

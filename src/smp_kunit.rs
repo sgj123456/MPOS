@@ -24,6 +24,10 @@ pub const SUITE: Suite = Suite {
             run: table_lock_holds_across_cores,
         },
         Case {
+            name: "reap_waits_for_the_switch_that_abandons_a_task",
+            run: reap_waits_for_the_switch_that_abandons_a_task,
+        },
+        Case {
             name: "cores_have_their_own_tss",
             run: cores_have_their_own_tss,
         },
@@ -203,6 +207,14 @@ fn cores_have_their_own_tss(_info: &crate::boot::BootInfo) -> Result<(), String>
 /// boot processor, and requires the exact total. A lock that is not exclusive
 /// loses increments to the interleaving - and, because the closure is a plain
 /// `&mut Table` borrow, two cores inside at once is the data race itself.
+/// A dying task's stack is not collected until the core that abandoned it has
+/// finished the switch - the four-core `iretq` corruption's window.
+fn reap_waits_for_the_switch_that_abandons_a_task(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    crate::sched::pin_reap_waits_for_switching_from().map_err(String::from)
+}
+
 fn table_lock_holds_across_cores(_info: &crate::boot::BootInfo) -> Result<(), String> {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
