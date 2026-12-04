@@ -764,6 +764,11 @@ impl crate::hal::Cpu for crate::hal::Current {
     }
 
     #[inline]
+    fn idle_once() {
+        vectors::idle_once()
+    }
+
+    #[inline]
     fn enable_user_simd() {
         vectors::enable_user_simd()
     }

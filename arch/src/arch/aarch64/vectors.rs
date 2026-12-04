@@ -1715,6 +1715,16 @@ pub fn disable_interrupts() {
 /// interrupts off so it does not get preempted mid-resume, and `wfi` returning is
 /// not itself a guarantee one is masked off after. This is `enable; wfi; disable`
 /// where x86_64's is `sti; hlt; cli`.
+pub fn idle_once() {
+    enable_interrupts();
+    // SAFETY: `wfi` parks the core until an interrupt (or an event); it has no
+    // other side effect. Interrupts stay on: the boot's poll loops continue
+    // unmasked once the wait ends.
+    unsafe {
+        core::arch::asm!("wfi", options(nomem, nostack));
+    }
+}
+
 pub fn idle() {
     enable_interrupts();
     // SAFETY: `wfi` parks the core until an interrupt (or an event); it has no

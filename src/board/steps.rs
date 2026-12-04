@@ -106,7 +106,7 @@ pub fn smp_scheduler_probe() {
         if inside > ready {
             break;
         }
-        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        mpos::hal::idle_once();
     }
     mpos::println!(
         "smp: {inside} of {} core(s) entered their own scheduler loop",
@@ -123,7 +123,7 @@ pub fn smp_scheduler_probe() {
         if core.is_some() {
             break;
         }
-        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        mpos::hal::idle_once();
     }
     match core {
         Some(id) => mpos::println!(

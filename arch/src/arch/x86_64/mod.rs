@@ -353,6 +353,15 @@ pub fn idle() {
     unsafe { core::arch::asm!("sti", "hlt", "cli") };
 }
 
+/// Park this core for exactly one interrupt and return with interrupts **on**.
+/// The boot's own poll loops need this shape: they run before any task exists,
+/// so the interrupt has nothing to switch to and the walk must continue
+/// unmasked. [`idle`] masks on return because its caller re-checks under the
+/// mask; using it here left the whole next phase running with `IF` clear.
+pub fn idle_once() {
+    unsafe { core::arch::asm!("sti", "hlt") };
+}
+
 /// The x86_64 machine, as the HAL sees it: this module implements the machine
 /// traits for `crate::hal::Current`, the platform tag `hal` owns.
 ///
@@ -430,6 +439,11 @@ impl crate::hal::Cpu for crate::hal::Current {
     #[inline]
     fn idle() {
         idle()
+    }
+
+    #[inline]
+    fn idle_once() {
+        idle_once()
     }
 
     #[inline]

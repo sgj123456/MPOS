@@ -34,6 +34,10 @@ use mpos_fdt as fdt;
 /// own table).
 const SYSTEM_OFF: u64 = 0x8400_0008;
 
+/// PSCI `CPU_ON`: start the core whose MPIDR is in `x1` at the entry point in
+/// `x2`, with `x3` as the argument it is handed. The 64-bit convention's id.
+const CPU_ON: u64 = 0xC400_0003;
+
 /// The conduit the tree named: 0 none, 1 `hvc`, 2 `smc`.
 static CONDUIT: AtomicU8 = AtomicU8::new(0);
 
@@ -65,6 +69,35 @@ pub fn init(info: &BootInfo) {
 /// Whether the firmware named a conduit, for the boot's own report.
 pub fn available() -> bool {
     CONDUIT.load(Ordering::Relaxed) != 0
+}
+
+/// Start the core `mpidr` at `entry` (a **physical** address: the core starts
+/// with its MMU off) and hand it `context`. Returns whether the firmware
+/// accepted the call (`0`), which says the core was told to start, not that it
+/// arrived - the caller reads the stub's own record for that.
+///
+/// The argument order is PSCI's, not this module's: `x1` is the target's
+/// affinity, `x2` the entry, `x3` the context. The conduit is the one the tree
+/// named, so a machine whose firmware sits at EL3 and one whose PSCI is
+/// emulated at EL2 both work without this code knowing which.
+pub fn cpu_on(mpidr: u64, entry: u64, context: u64) -> bool {
+    let function = CPU_ON;
+    let ret: u64 = match CONDUIT.load(Ordering::Relaxed) {
+        // SAFETY: as `system_off`'s arms: the function id and its three
+        // arguments in `x0..x3` are what PSCI's own calling convention states.
+        1 => unsafe {
+            let mut r = function;
+            asm!("hvc #0", inout("x0") r, in("x1") mpidr, in("x2") entry, in("x3") context, options(nomem));
+            r
+        },
+        2 => unsafe {
+            let mut r = function;
+            asm!("smc #0", inout("x0") r, in("x1") mpidr, in("x2") entry, in("x3") context, options(nomem));
+            r
+        },
+        _ => return false,
+    };
+    ret == 0
 }
 
 /// End the machine: `SYSTEM_OFF` through the conduit the tree named.
