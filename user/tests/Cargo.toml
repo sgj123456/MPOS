@@ -1549,6 +1549,10 @@ name = "t-umask"
 path = "src/bin/fs/t-umask.rs"
 
 [[bin]]
+name = "t-uevent-monitor"
+path = "src/bin/net/t-uevent-monitor.rs"
+
+[[bin]]
 name = "t-uname"
 path = "src/bin/misc/t-uname.rs"
 
