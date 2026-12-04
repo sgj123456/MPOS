@@ -1051,13 +1051,11 @@ impl<T: Transport> Gpu<T> {
     /// Load `resource_id` as the pointer image and place it at (`x`, `y`) with
     /// its hotspot at (`hot_x`, `hot_y`) - the cursor queue's `UPDATE_CURSOR`.
     ///
-    /// The caller must have already created, attached backing to and transferred
-    /// that resource on the **control** queue and seen those land; this command
-    /// reads the resource, it does not fill it. That ordering holds for free when
-    /// both halves run through the render task in push order (the control commands
-    /// are synchronous round trips that complete before the next job is drained),
-    /// which is how `drm.rs` posts them - see `Job::CreateCursor2d`/`TransferCursor`
-    /// there.
+    /// This command only *reads* the resource; filling it is the control
+    /// queue's job. The ordering holds for free because both halves run through
+    /// the render task in push order - the control commands are synchronous
+    /// round trips that complete before the next job is drained - which is how
+    /// `drm.rs` posts them (`Job::CreateCursor2d`/`TransferCursor`).
     ///
     /// A `resource_id` of zero hides the pointer, the same spelling `SET_SCANOUT`
     /// uses for a screen.

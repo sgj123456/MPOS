@@ -1085,11 +1085,15 @@ mod tests {
     /// lib is `no_std` even under the host test build.
     static TESTS: AtomicBool = AtomicBool::new(false);
     struct Guard;
-    fn lock_tests() -> Guard {
+    /// Held for the length of one test's creation, and the token [`instance`]
+    /// asks for.
+    struct TestLock(#[allow(dead_code)] Guard);
+
+    fn lock_tests() -> TestLock {
         while TESTS.swap(true, Ordering::Acquire) {
             core::hint::spin_loop();
         }
-        Guard
+        TestLock(Guard)
     }
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1112,10 +1116,10 @@ mod tests {
     /// needs a slot - which is exactly what it did, and what made this test
     /// fail on the days the parallel harness scheduled them together. The
     /// guard is held only for the creation; the slot, once taken, is the
-    /// test's own. It is *not* reentrant, so a caller must not already hold
-    /// it.
-    fn instance(ino: Ino, nonblock: bool) -> Arc<InotifyInstance> {
-        let _g = lock_tests();
+    /// test's own. `lock` is the token that says so, so a test that forgets to
+    /// take it does not compile.
+    fn instance(lock: &TestLock, ino: Ino, nonblock: bool) -> Arc<InotifyInstance> {
+        let _ = lock;
         InotifyInstance::try_new(ino, nonblock).expect("under the cap")
     }
 
@@ -1214,7 +1218,8 @@ mod tests {
     /// arriving cut.
     #[test]
     fn the_read_takes_whole_records_and_leaves_the_unfit_one() {
-        let fd = instance(1, true);
+        let lock = lock_tests();
+        let fd = instance(&lock, 1, true);
         assert_eq!(
             fd.read_at(0, &mut [0u8; 8]).err(),
             Some(VfsError::Invalid),
@@ -1249,7 +1254,8 @@ mod tests {
     /// never writable.
     #[test]
     fn poll_reports_readability_and_never_writability() {
-        let fd = instance(2, false);
+        let lock = lock_tests();
+        let fd = instance(&lock, 2, false);
         assert!(!fd.poll_ready().read);
         assert!(!fd.poll_ready().write);
         fd.push(self_event(1, IN_ATTRIB));
@@ -1261,7 +1267,8 @@ mod tests {
     /// resolves both ways, and a forgotten wd answers none.
     #[test]
     fn wds_start_at_one_and_map_back_to_their_key() {
-        let fd = instance(3, false);
+        let lock = lock_tests();
+        let fd = instance(&lock, 3, false);
         let wd = fd.alloc_wd();
         assert_eq!(wd, 1);
         fd.record_wd(wd, (0, 55));
@@ -1289,7 +1296,8 @@ mod tests {
     /// while the episode lasts.
     #[test]
     fn a_full_queue_reports_overflow_once() {
-        let fd = instance(4, false);
+        let lock = lock_tests();
+        let fd = instance(&lock, 4, false);
         for i in 0..max_queued_events() as u32 {
             fd.push(self_event(i as i32, IN_MODIFY));
         }
@@ -1686,7 +1694,8 @@ mod tests {
     /// and whoever does it has to give the watch the device in the same commit.
     #[test]
     fn an_inotify_block_is_refused_rather_than_borrowing_an_sdev() {
-        let fd = instance(9, false);
+        let lock = lock_tests();
+        let fd = instance(&lock, 9, false);
         assert_eq!(fd.fdinfo_lines(), None, "no watches, and no line to add");
 
         // A live watch, keyed exactly as the syscall layer keys one: the
