@@ -59,7 +59,10 @@ cargo xtask clippy                                   # every arm, ratcheted; the
 
 **Commits.** One commit per roadmap item, once `cargo xtask test` is green: the code, its pin
 and the `docs/notes/` + `docs/ROADMAP.md` entry together. A round that ends with a dirty tree is
-unfinished work, not a checkpoint.
+unfinished work, not a checkpoint. Subject is `type(scope): imperative summary` — `type` is one of
+`feat`/`fix`/`docs`/`test`/`refactor`/`chore`, `scope` the owning module (`smp`, `sched`, `vfs`,
+`console`, `net`, `fs`, `aarch64`, `uevent`, …), the summary imperative with no trailing period;
+the body says what was measured and why the alternative was refused.
 
 **Two build traps.** (1) **`--target` is mandatory for host work**: `.cargo/config.toml` pins
 `[build] target = "x86_64-unknown-none"`, so a bare `cargo test` builds for bare metal and cannot
