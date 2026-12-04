@@ -302,28 +302,48 @@ fn the_runnable_and_blocked_counts_read(r: &mut Report) {
 }
 
 fn the_one_cpu_is_the_whole_machine(r: &mut Report) {
-    // A uniprocessor's aggregate and its `cpu0` line are the same counters.
-    // Linux on many CPUs would not be, so this claim is the machine's own.
+    // One `cpuN` line per core, and none of them claiming counters this kernel
+    // does not attribute per core: `sched::cpustat` charges the machine, so the
+    // aggregate line carries the accounting and a per-core line is an honest
+    // zero. A reader counting lines (`nproc --all`, `os.cpu_count()`) then sees
+    // the real machine, and one that sums them cannot mistake a guess for a
+    // measurement (`docs/notes/` §6.100).
     if host_run() {
         return;
     }
-    let Some(stat) = read_stat() else {
-        r.check("the machine has a /proc/stat", false);
-        return;
-    };
-    let Some(first) = stat.cpu0 else {
-        r.check("the file has a cpu0 line beside the aggregate", false);
-        return;
+    let raw = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let mut cores = 0u32;
+    let mut nonzero = false;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("cpu")
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+        {
+            cores += 1;
+            nonzero |= rest.split_whitespace().skip(1).any(|v| v != "0");
+        }
+    }
+    r.check(
+        &format!("the file has one cpuN line per core ({cores})"),
+        cores >= 1,
+    );
+    r.check(
+        "a per-core line claims no time this kernel does not attribute",
+        !nonzero,
+    );
+    // `nproc` counts the bits of `sched_getaffinity`, so the two doors have to
+    // agree about how many cores this machine has.
+    let mut mask = [0u8; 8];
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0i32,
+            8usize,
+            mask.as_mut_ptr() as usize,
+        )
     };
     r.check(
-        &format!(
-            "the aggregate is cpu0, this being one CPU ({} against {})",
-            stat.cpu.busy(),
-            first.busy()
-        ),
-        stat.cpu.user == first.user
-            && stat.cpu.system == first.system
-            && stat.cpu.idle == first.idle,
+        &format!("sched_getaffinity names the same cores as the file ({cores})"),
+        n == 8 && u32::from(mask[0]).count_ones() == cores,
     );
 }
 

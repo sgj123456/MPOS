@@ -6709,8 +6709,12 @@ impl ProcFs {
         // line is **absent** rather than zero: this kernel does not keep a
         // per-vector interrupt count, and a zero there would claim no interrupt
         // had ever been taken - the one kind of lie `AGENTS.md` §3 forbids.
-        // `cpuN` repeats the aggregate because this is a uniprocessor: one CPU
-        // is the whole machine, which is also why the aggregate and `cpu0` agree.
+        // `cpuN` lines: one per core the machine brought up, which is what
+        // `nproc --all` and `os.cpu_count()` count. Their fields are **zero**
+        // rather than a copy of the aggregate: `sched::cpustat` charges the
+        // machine, not the core, so a per-core split is honestly unknown here -
+        // and an even split would be a number a monitor would faithfully report
+        // as fact. The aggregate line stays the machine's own counters.
         self.root.add(
             "stat",
             NodeKind::File,
@@ -6720,8 +6724,17 @@ impl ProcFs {
                     "{} 0 {} {} 0 0 0 0 0 0",
                     counters.user, counters.system, counters.idle
                 );
+                let mut per_core = alloc::string::String::new();
+                let mut cores = [0u32; crate::percpu::MAX_CPUS];
+                let n = crate::smp::ids(&mut cores);
+                for &core in &cores[..n] {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut per_core,
+                        format_args!("cpu{core} 0 0 0 0 0 0 0 0 0\n"),
+                    );
+                }
                 alloc::format!(
-                    "cpu  {cpu}\ncpu0 {cpu}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\n",
+                    "cpu  {cpu}\n{per_core}ctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\n",
                     counters.switches,
                     boot_seconds(),
                     counters.tasks,
