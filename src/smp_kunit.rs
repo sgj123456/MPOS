@@ -39,8 +39,31 @@ pub const SUITE: Suite = Suite {
             name: "a_core_preempted_a_spinning_task",
             run: a_core_preempted_a_spinning_task,
         },
+        Case {
+            name: "ordinary_work_reached_an_application_processor",
+            run: ordinary_work_reached_an_application_processor,
+        },
     ],
 };
+
+/// An ordinary kernel task - created the way `fork`'s kernel half is, not
+/// flagged `ap_runnable` - was picked up and run by an application processor.
+///
+/// The durable half of the boot's work probe: a machine whose picker hands a
+/// core only its own flagged probes, or whose run queue is still per-core,
+/// leaves the count at zero.
+fn ordinary_work_reached_an_application_processor(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    let ran = crate::smp::applications_that_dispatched();
+    case_check!(
+        ran > 0,
+        "no application processor dispatched an ordinary kernel task, so the run \
+         queue still belongs to the boot processor alone"
+    );
+    println!("{ran} application processor(s) dispatched an ordinary kernel task");
+    Ok(())
+}
 
 /// An application processor's own clock interrupts a task that never blocks.
 ///

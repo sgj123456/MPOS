@@ -53,6 +53,9 @@ pub struct Cpu {
     pub irq_depth: AtomicU32,
     /// Set by a wake aimed at this processor, cleared when it picks a task.
     pub need_resched: AtomicBool,
+    /// How many tasks this processor has dispatched (the scheduler excluded):
+    /// the measurement that ordinary work reaches more than one core.
+    pub dispatched: AtomicU32,
 }
 
 impl Cpu {
@@ -66,12 +69,23 @@ impl Cpu {
         self.task.store(id, Ordering::Release);
     }
 
+    /// One more task dispatched here.
+    pub fn bump_dispatched(&self) {
+        self.dispatched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many tasks this processor has dispatched.
+    pub fn dispatched(&self) -> u32 {
+        self.dispatched.load(Ordering::Acquire)
+    }
+
     const fn new() -> Cpu {
         Cpu {
             id: AtomicU32::new(NONE),
             task: AtomicU32::new(NONE),
             irq_depth: AtomicU32::new(0),
             need_resched: AtomicBool::new(false),
+            dispatched: AtomicU32::new(0),
         }
     }
 }

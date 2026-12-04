@@ -322,15 +322,21 @@ fn set_next(slot: usize, next: usize) {
     unsafe { (slot as *mut usize).write(next) };
 }
 
-pub struct KernelHeap(Mutex<RefCell<Slab>>);
+pub struct KernelHeap(Mutex<RefCell<Slab>>, crate::sync::spin::SpinLock<()>);
 
 impl KernelHeap {
     pub const fn empty() -> Self {
-        Self(Mutex::new(RefCell::new(Slab::empty())))
+        Self(
+            Mutex::new(RefCell::new(Slab::empty())),
+            crate::sync::spin::SpinLock::new(()),
+        )
     }
 
     pub fn stats(&self) -> HeapStats {
-        critical_section::with(|cs| self.0.borrow(cs).borrow().stats())
+        critical_section::with(|cs| {
+            let _cross = self.1.lock();
+            self.0.borrow(cs).borrow().stats()
+        })
     }
 }
 
@@ -406,8 +412,10 @@ fn say_refused(reason: Refusal) {
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut refused = None;
-        let ptr =
-            critical_section::with(|cs| self.0.borrow(cs).borrow_mut().alloc(layout, &mut refused));
+        let ptr = critical_section::with(|cs| {
+            let _cross = self.1.lock();
+            self.0.borrow(cs).borrow_mut().alloc(layout, &mut refused)
+        });
         // **Outside** the borrow: the line is gathered by hand and written
         // through the byte door, because a `println!` here would allocate and
         // re-enter this very function while the `RefCell` is still borrowed
@@ -426,7 +434,10 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        critical_section::with(|cs| self.0.borrow(cs).borrow_mut().dealloc(ptr as usize, layout))
+        critical_section::with(|cs| {
+            let _cross = self.1.lock();
+            self.0.borrow(cs).borrow_mut().dealloc(ptr as usize, layout)
+        })
     }
 }
 

@@ -187,10 +187,31 @@ fn reset_record() {
 /// belongs here regardless: the helper is about the scheduler's task table, which
 /// is this module's.
 pub fn drain() {
+    let mut turns = 0usize;
     while task_count() > permanent_tasks() {
         discard_codes();
         sleep_ticks(1);
+        turns += 1;
+        if turns == 400 {
+            let ids = occupied_slots();
+            println!(
+                "drain: {} slot(s) after 400 turns (permanent {}) {:?}",
+                task_count(),
+                permanent_tasks(),
+                ids
+            );
+            panic!("drain: tasks nobody collects");
+        }
     }
+}
+
+/// Which slots are occupied right now, for a diagnosis.
+fn occupied_slots() -> alloc::vec::Vec<usize> {
+    crate::sched::with_table(|t| {
+        (0..crate::sched::MAX_TASKS)
+            .filter(|&slot| t.tasks[slot].is_some())
+            .collect()
+    })
 }
 
 /// Wait until `id` has left an exit code, by polling rather than sleeping.

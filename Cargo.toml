@@ -72,6 +72,7 @@ heartbeat = []
 # V-14). Re-exported by `src/lib.rs` as `crate::err`, so every caller's path is
 # unchanged; the crate itself cannot name the kernel.
 mpos-err = { path = "crates/err" }
+mpos-spin = { path = "crates/spin" }
 # The ACPI table reader (`crates/acpi`): the root pointer, the RSDT/XSDT walk and
 # MCFG's memory-mapped configuration windows. Re-exported below as
 # `crate::acpi`, and used by `drivers::pci` to find the window this machine
