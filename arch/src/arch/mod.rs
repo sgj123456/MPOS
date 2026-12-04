@@ -248,6 +248,23 @@ pub fn tss_base() -> usize {
 /// The machine's whole-TLB invalidate: `CR3` reload on x86_64, `tlbi vmalle1`
 /// on aarch64. A cross-core shootdown runs this on every core and waits for
 /// the acks (`smp::tlb_shootdown_job`).
+/// Bytes a freshly bootstrapped task's trampoline occupies just below its
+/// stack top, on this machine.
+///
+/// A task entered by *calling* its entry point (a core's scheduler) keeps that
+/// trampoline live until its first context switch, so the interrupt stack of
+/// such a task must start below it.
+pub fn bootstrap_bytes() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::context::BOOTSTRAP_BYTES
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::context::BOOTSTRAP_BYTES
+    }
+}
+
 pub fn flush_local_tlb() {
     #[cfg(target_arch = "x86_64")]
     {

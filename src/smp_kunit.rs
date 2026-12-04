@@ -47,6 +47,10 @@ pub const SUITE: Suite = Suite {
             name: "every_started_core_ran_the_work_it_owned",
             run: every_started_core_ran_the_work_it_owned,
         },
+        Case {
+            name: "a_scheduler_task_keeps_its_trampoline_clear",
+            run: a_scheduler_task_keeps_its_trampoline_clear,
+        },
     ],
 };
 
@@ -286,5 +290,41 @@ fn each_started_core_has_its_own_loop(_info: &crate::boot::BootInfo) -> Result<(
         checked += 1;
     }
     println!("smp: {checked} application processor(s) each entered a scheduler loop");
+    Ok(())
+}
+
+/// A scheduler task's interrupt stack gives back the trampoline it resumes from.
+///
+/// The scheduler is entered by *calling* its loop, so the trampoline `bootstrap`
+/// wrote at the top of its stack is live until the core's first switch. This is
+/// the pin for the reserve `Table::irq_stack_top_for` puts below it: the TSS the
+/// core will run on must leave the whole trampoline, and an interrupt frame,
+/// under its stack top. Without the reserve an interrupt taken before that
+/// first switch writes its frame over the trampoline and the core resumes into
+/// a zeroed context - measured as `#PF at 0x0 (INSTRUCTION_FETCH) rip 0x0` on
+/// about one boot in four.
+fn a_scheduler_task_keeps_its_trampoline_clear(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    let trampoline = crate::hal::bootstrap_bytes();
+    let mut checked = 0;
+    for core in 0..crate::percpu::MAX_CPUS {
+        let id = crate::sched::sched_slot(core);
+        let Some(top) = crate::sched::irq_top_for(id) else {
+            continue;
+        };
+        let stack_top = match crate::sched::stack_top_of(id) {
+            Some(top) => top,
+            None => continue,
+        };
+        if stack_top - top < trampoline {
+            return Err(alloc::format!(
+                "core {core}'s scheduler runs on an interrupt stack {trampoline} bytes under its top, \
+                 so a trap taken before its first switch overwrites the trampoline"
+            ));
+        }
+        checked += 1;
+    }
+    println!("smp: {checked} scheduler task(s) leave their trampoline under the interrupt stack");
     Ok(())
 }

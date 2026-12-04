@@ -57,6 +57,10 @@ pub use load::{lazy_layout_rules, refused_load_returns_frames};
 pub use pid::*;
 pub use procfs::*;
 pub use task::*;
+/// Where the TSS points for `id`, and the top of its stack - the two numbers a
+/// pin compares to prove a scheduler task keeps its trampoline clear.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use task::{irq_top_for, stack_top_of};
 pub use trace::*;
 pub use trail::*;
 

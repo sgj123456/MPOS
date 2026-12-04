@@ -10,6 +10,32 @@ use super::STACK_SIZE;
 use super::STARTED;
 use super::TABLE;
 use super::USER_STACK_TOP;
+/// The interrupt stack `id` will run on, for a pin that compares it with the
+/// top of `id`'s stack. See [`Table::irq_stack_top_for`].
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn irq_top_for(id: TaskId) -> Option<usize> {
+    with_table(|t| t.irq_stack_top_for(id))
+}
+
+/// The top of `id`'s kernel stack, if it has one.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn stack_top_of(id: TaskId) -> Option<usize> {
+    with_table(|t| {
+        t.tasks
+            .get(id.0)
+            .and_then(Option::as_ref)?
+            .stack
+            .as_ref()
+            .map(|s| s.top())
+    })
+}
+
+/// Room left under a scheduler task's trampoline for an interrupt frame.
+///
+/// The frame a trap pushes is about 168 bytes on x86-64 and 336 on aarch64; the
+/// reserve is well past both so the trampoline a core's scheduler resumes from
+/// is never written over by an interrupt taken before its first switch.
+const IRQ_FRAME_RESERVE: usize = 1024;
 use super::child_exit::{drop_retired, exit_code_pending, task_entry};
 use super::{SCHED_ID, is_scheduler, sched_slot};
 
@@ -2528,13 +2554,39 @@ impl Table {
             None => hal::kernel_root(),
         };
         hal::switch_to_root(root);
-        if let Some(stack) = &task.stack {
-            hal::set_kernel_stack(stack.top());
+        if let Some(top) = self.irq_stack_top_for(id) {
+            hal::set_kernel_stack(top);
         }
         // FS.base is one register for the whole CPU, so every task that wants
         // its own thread-local storage has to reinstall it here. A process with
         // none gets a cleared base, which is the state a fresh image starts in.
         hal::set_thread_pointer(task.tls);
+    }
+
+    /// Where the TSS points while `id` runs: the top of its kernel stack, except
+    /// for a core's scheduler task, whose trampoline still has to be readable
+    /// when something switches back to it.
+    ///
+    /// A scheduler task is entered by *calling* its loop on the boot stack, so
+    /// the trampoline `bootstrap` wrote just below its stack top is still the
+    /// context a switch to it resumes. An interrupt pushes its frame down from
+    /// `rsp0`, so pointing the TSS at the very top writes that frame over the
+    /// trampoline: the core then resumes into a zeroed context and dies of a
+    /// null fetch (`#PF at 0x0 (INSTRUCTION_FETCH) rip 0x0`, an all-zero stack,
+    /// the core's own scheduler slot as "task") on about one boot in four.
+    /// Reserving the trampoline and a frame below it closes that window.
+    pub(crate) fn irq_stack_top_for(&self, id: TaskId) -> Option<usize> {
+        let stack = self
+            .tasks
+            .get(id.0)
+            .and_then(Option::as_ref)?
+            .stack
+            .as_ref()?;
+        Some(if super::is_scheduler(id) {
+            stack.top() - crate::hal::bootstrap_bytes() - IRQ_FRAME_RESERVE
+        } else {
+            stack.top()
+        })
     }
 
     /// Put the running task at the back of its own band. This is a yield, and it
