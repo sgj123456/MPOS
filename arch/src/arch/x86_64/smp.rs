@@ -197,6 +197,11 @@ fn write_at(page: usize, offset: usize, bytes: &[u8]) {
 /// `entry` must be a `extern "C" fn(u64) -> !` in the kernel's own address
 /// space that runs with interrupts off, takes no locks a parked task could
 /// hold, and never returns.
+/// Pages per application processor's own stack, as a power of two: 16 KiB, the
+/// same size a task's stack gets.
+const AP_STACK_ORDER: usize = 2;
+const AP_STACK_BYTES: usize = mpos_vm::PAGE_SIZE << AP_STACK_ORDER;
+
 pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     let others = processors.iter().filter(|id| **id != boot).count();
     if others == 0 {
@@ -264,6 +269,7 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
         stub_off(core::ptr::addr_of!(mpos_ap_stub_cr3)),
         &(super::paging::kernel_root() as u32).to_le_bytes(),
     );
+    super::print_args(format_args!("smp: trampoline page {:#x}\n", page));
     super::paging::map_identity_exec(page);
     let hhdm = crate::hal::direct_map_offset();
     let vector = (page >> 12) as u8;
@@ -281,13 +287,24 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
 
     let mut arrived = 0usize;
     for id in processors.iter().filter(|id| **id != boot) {
-        let Some(stack) = crate::hal::kernel::alloc_frames(0) else {
+        // A task-sized stack, not one page: the core parks on this stack, then
+        // runs its scheduler loop on it until the first switch hands it a
+        // task's. One page was enough to reach the park and not enough to hold
+        // the scheduler's own call chain, which is how an application
+        // processor died of a null fetch inside the panic printer instead of
+        // reporting the overflow (`docs/notes/` §15.52).
+        let Some(stack) = crate::hal::kernel::alloc_frames(AP_STACK_ORDER) else {
             break;
         };
+        super::print_args(format_args!(
+            "smp: bootstrap stack for {id} at {:#x}..{:#x}\n",
+            stack,
+            stack + AP_STACK_BYTES
+        ));
         write_at(
             page,
             stub_off(core::ptr::addr_of!(mpos_ap_stub_stack)),
-            &((hhdm + stack + mpos_vm::PAGE_SIZE) as u64).to_le_bytes(),
+            &((hhdm + stack + AP_STACK_BYTES) as u64).to_le_bytes(),
         );
         write_at(
             page,

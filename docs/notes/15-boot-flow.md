@@ -660,3 +660,37 @@ the `mov sp, {stack}; br {entry}` that follows executes at EL1 with the MMU on. 
 The kernel keeps its own EL2 path for a loader that hands over without demoting; what the flag buys
 is that the *loader's* demotion is on the gate's path from now on, so the branch cannot rot
 unnoticed again.
+
+## §15.54 An application processor's own stack is a task-sized stack (2026-12-04)
+
+**Measured, and it was the panic a `--mode mirror` session hit on the wire.** `smp:
+local-APIC timer measured at 997783 counts/ms` and then, one line later,
+`KERNEL PANIC: #PF at 0x0 (PageFaultErrorCode(INSTRUCTION_FETCH)) rip 0x0 cs
+0x8 rsp 0xffff800000021d30`, with `kernel stack top 0x0`, a return slot holding
+`0x10`, and every word above `rsp` zero. Three runs out of three panicked.
+
+**The address was the answer.** `smp: bootstrap stack for 1 at 0x21000..0x22000` -
+a *single page*, and the faulting `rsp` was `0x21d30`, inside it. Every
+application processor parked on, and then ran its whole scheduler loop on, one
+4 KiB frame: `ap_entry` reaches the park comfortably, but `scheduler_loop` →
+`critical_section::with` → `hand_over` → `next_turn` (`check_itimers`,
+`check_posix_timers`, `reap`, `sched.advance`, `arm_next_wake`, `pick_matching`)
+→ `switch_context` is a chain a task's 16 KiB stack is sized for. The overflow
+took the return address, and the `ret` landed at 0 - and because the first fault
+happened *inside* the panic printer's own call chain, the report said `rip 0x0`
+with the registers of the serial writer (`rdx 0x3f8`, `r12` pointing into
+"KERNEL PANIC"), hiding the real one.
+
+**The fix** is `AP_STACK_ORDER = 2` in `arch/src/arch/x86_64/smp.rs`: each
+processor's own stack is `1 << (12 + 2)` = 16 KiB, the size a task gets, and the
+trampoline writes that top. Measured after: six `--mode mirror` boots in a row
+reached `mpos login:`, none panicked, with `smp: 4 of 4 core(s) entered their
+own scheduler loop` and `smp: core 3 preempted a spinning task so a second one
+ran (spun 170658 turns first)` on the wire.
+
+**The lesson the report cost us.** A panic whose registers belong to the printer
+is a *second* fault; the first one is the one to fix, and a stack that is one
+frame too small makes the printer the thing that dies. When a fault's `rsp` can
+be matched to an allocation the boot printed (`smp: bootstrap stack for 1 at
+0x21000..0x22000`), that match is worth more than any amount of reading the
+dump.
