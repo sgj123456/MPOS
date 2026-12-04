@@ -109,6 +109,11 @@ impl Ring {
 
 static RING: Mutex<RefCell<Ring>> = Mutex::new(RefCell::new(Ring::new()));
 
+/// Cross-core exclusion for the queue: the mutex above masks interrupts on the
+/// core holding it, which is all one core needs; a second core sending or
+/// draining at the same time needs this too, or both borrow the ring at once.
+static RING_LOCK: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
+
 /// Whether the transmitter's interrupt may be used at all.
 ///
 /// Cleared until [`enable`], which is what the boot calls once the interrupt
@@ -139,7 +144,10 @@ pub fn capacity() -> usize {
 
 /// How many of them are free right now.
 pub fn space() -> usize {
-    critical_section::with(|cs| CAPACITY - RING.borrow(cs).borrow().bytes.len())
+    critical_section::with(|cs| {
+        let _cross = RING_LOCK.lock();
+        CAPACITY - RING.borrow(cs).borrow().bytes.len()
+    })
 }
 
 /// Take as much of `bytes` as there is room for and ask for the interrupt that
@@ -152,6 +160,7 @@ pub fn space() -> usize {
 /// one `extend`.
 pub fn submit<T: Transmitter>(bytes: &[u8]) -> usize {
     let n = critical_section::with(|cs| {
+        let _cross = RING_LOCK.lock();
         let mut ring = RING.borrow(cs).borrow_mut();
         let n = (CAPACITY - ring.bytes.len()).min(bytes.len());
         ring.bytes.extend(bytes[..n].iter().copied());
@@ -175,6 +184,7 @@ pub fn submit<T: Transmitter>(bytes: &[u8]) -> usize {
 /// transmitter shares a line with its receiver cannot be left asserting one.
 pub fn pump<T: Transmitter>() {
     let waiters = critical_section::with(|cs| {
+        let _cross = RING_LOCK.lock();
         let mut ring = RING.borrow(cs).borrow_mut();
         let mut moved = 0usize;
         while moved < BURST && T::tx_ready() {
@@ -208,6 +218,7 @@ pub fn pump<T: Transmitter>() {
 pub fn wait_now() {
     let me = crate::hal::kernel::current();
     critical_section::with(|cs| {
+        let _cross = RING_LOCK.lock();
         let mut waiters = RING.borrow(cs).borrow_mut();
         if !waiters.waiters.contains(&me) {
             waiters.waiters.push(me);
@@ -219,6 +230,7 @@ pub fn wait_now() {
 pub fn stop_waiting() {
     let me = crate::hal::kernel::current();
     critical_section::with(|cs| {
+        let _cross = RING_LOCK.lock();
         RING.borrow(cs).borrow_mut().waiters.retain(|w| *w != me);
     });
 }
@@ -238,6 +250,7 @@ pub struct Stats {
 /// See [`Stats`].
 pub fn stats() -> Stats {
     critical_section::with(|cs| {
+        let _cross = RING_LOCK.lock();
         let ring = RING.borrow(cs).borrow();
         Stats {
             queued: ring.queued,

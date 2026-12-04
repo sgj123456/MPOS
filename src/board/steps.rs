@@ -171,6 +171,63 @@ pub fn smp_preempt_probe() {
     }
 }
 
+/// Put ordinary kernel tasks - created the way a fork child's kernel half is,
+/// not flagged for any particular core - on the shared run queue and see how
+/// many processors pick them up.
+///
+/// The boot processor is the one running this function, so it dispatches none
+/// of them while it spins here: every core that shows up in the count is a
+/// processor that reached into the one run queue and took work of its own.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub fn smp_work_probe() {
+    let boot = mpos::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = mpos::smp::ids(&mut all);
+    let ids = &all[..listed];
+    let ready = mpos::smp::ready_count();
+    if ready == 0 {
+        return;
+    }
+    mpos::smp::spawn_kernel_work(3);
+    mpos::hal::wake_application_processors(ids, boot);
+    // Block the boot task rather than spinning: the scheduler's own turn is
+    // where a finished task's stack is released, and a boot processor that
+    // hogs itself here would leave every one of them held.
+    for _ in 0..4000 {
+        if mpos::smp::work_left() == 0 {
+            break;
+        }
+        mpos::sched::sleep_ticks(1);
+    }
+    mpos::smp::allow_ap_work(false);
+    let left = mpos::smp::work_left();
+    let cores = mpos::smp::cores_that_dispatched();
+    mpos::println!(
+        "smp: ordinary kernel tasks were dispatched on {cores} of {} core(s) ({left} left)",
+        ready + 1
+    );
+    // Whether the cores survived that work at all: a core whose task died where
+    // it should have exited stops answering, and the answer here says so before
+    // the rest of the boot blames the wrong subsystem.
+    let before = mpos::smp::tasks_ran();
+    mpos::smp::spawn_ap_task_probe();
+    mpos::hal::wake_application_processors(ids, boot);
+    for _ in 0..4000 {
+        if mpos::smp::tasks_ran() > before {
+            break;
+        }
+        mpos::sched::sleep_ticks(1);
+    }
+    let alive = if mpos::smp::tasks_ran() > before {
+        1
+    } else {
+        0
+    };
+    mpos::println!(
+        "smp: {alive} extra task(s) picked up after ordinary work on the application processors"
+    );
+}
+
 /// The boot task's filesystem: the standard file table over the tty table, and a
 /// ramfs as `/`.
 ///

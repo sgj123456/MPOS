@@ -608,6 +608,7 @@ dependencies = [
  "mpos-pidns",
  "mpos-sdhci",
  "mpos-seccomp",
+ "mpos-spin",
  "mpos-term",
  "mpos-timens",
  "mpos-uinput",
@@ -650,6 +651,7 @@ dependencies = [
  "mpos-date",
  "mpos-err",
  "mpos-fdt",
+ "mpos-spin",
  "mpos-vm",
  "spin",
  "uart_16550",
@@ -763,6 +765,10 @@ version = "0.1.0"
 
 [[package]]
 name = "mpos-seccomp"
+version = "0.1.0"
+
+[[package]]
+name = "mpos-spin"
 version = "0.1.0"
 
 [[package]]

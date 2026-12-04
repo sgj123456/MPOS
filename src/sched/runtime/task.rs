@@ -2309,7 +2309,12 @@ impl Table {
         // Publish it where another core can read it without the table lock -
         // the per-processor block a cross-core wake or a debugger asks.
         #[cfg(target_os = "none")]
-        crate::percpu::here().set_task(id.0 as u32);
+        {
+            crate::percpu::here().set_task(id.0 as u32);
+            if !is_scheduler(id) {
+                crate::percpu::here().bump_dispatched();
+            }
+        }
         (self.context_of(from), self.context_of(id))
     }
 
@@ -2954,10 +2959,17 @@ impl Table {
                         .is_some_and(|task| !task.exited && !task.ap_runnable)
                 })
             } else {
+                // Every core may run any **kernel** task: the run queue is one
+                // queue, and a task that needs no address space of its own can
+                // be picked where it stands. A user task stays for now - it
+                // carries an address space and a trap frame this machine has
+                // only ever restored on the boot processor.
                 sched.pick_matching(|id| {
-                    tasks[id.0]
-                        .as_ref()
-                        .is_some_and(|task| task.ap_runnable && !task.exited)
+                    tasks[id.0].as_ref().is_some_and(|task| {
+                        !task.user
+                            && !task.exited
+                            && (task.ap_runnable || crate::sched::ap_work_allowed())
+                    })
                 })
             }
         };

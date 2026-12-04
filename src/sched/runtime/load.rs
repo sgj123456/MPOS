@@ -26,7 +26,7 @@ use crate::vfs::file::FdTable;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Twenty (type, value) pairs, `AT_NULL` included. Sixteen was the count before
 /// `rseq`'s feature pair (`AT_RSEQ_FEATURE_SIZE`/`AT_RSEQ_ALIGN`) joined the
@@ -1670,6 +1670,26 @@ pub(crate) fn run_scheduler_here() {
 ///
 /// The only kind of task an AP is allowed to pick (`Task::ap_runnable`): the
 /// probe that shows a core's own scheduler dispatching from the ready queue.
+/// Whether an application processor may take an ordinary kernel task of the
+/// boot's own making.
+///
+/// Off until the boot asks: much of this kernel is still written for one core (a
+/// task that prints, a task that pumps a device), so a core is let into that work
+/// only for the turn that demonstrates the shared queue. The flag lives here, in
+/// the scheduler, because the picker is what reads it - the `smp` side only sets
+/// it, which is the direction of the one dependency between the two.
+static AP_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Let the application processors take ordinary kernel tasks, or stop them.
+pub(crate) fn allow_ap_work(allowed: bool) {
+    AP_WORK.store(allowed, Ordering::Release);
+}
+
+/// Whether they may right now.
+pub(crate) fn ap_work_allowed() -> bool {
+    AP_WORK.load(Ordering::Acquire)
+}
+
 pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {
     assert!(
         STARTED.load(Ordering::Relaxed),

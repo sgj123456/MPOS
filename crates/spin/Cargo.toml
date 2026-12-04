@@ -1,0 +1,12 @@
+# One primitive that busy-waits, in a leaf so both halves of the tree can name
+# it: the kernel's `sync` module and the machine layer's console queue share
+# this lock, and neither may depend on the other (ARCHITECTURE.md §3).
+[package]
+name = "mpos-spin"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lints]
+workspace = true

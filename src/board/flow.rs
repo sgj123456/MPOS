@@ -465,6 +465,8 @@ pub fn init(info: &BootInfo) -> ! {
     steps::smp_scheduler_probe();
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     steps::smp_preempt_probe();
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    steps::smp_work_probe();
     #[cfg(feature = "selftest")]
     kunit::reached(kunit::Phase::Scheduler, info);
 

@@ -41,6 +41,22 @@ use critical_section::Mutex;
 #[cfg(target_os = "none")]
 pub static PMM: Mutex<RefCell<Pmm>> = Mutex::new(RefCell::new(Pmm::empty()));
 
+/// Cross-core exclusion for the frame allocator. `PMM`'s mutex masks interrupts
+/// on the core holding it, which is all a uniprocessor needs; two cores taking
+/// frames at once need this as well, or both borrow the table at once and the
+/// free lists tear. Taken inside the critical section, never held across a park.
+#[cfg(target_os = "none")]
+static PMM_LOCK: crate::sync::spin::SpinLock<()> = crate::sync::spin::SpinLock::new(());
+
+/// Run `f` with the frame allocator held for this core alone.
+#[cfg(target_os = "none")]
+fn with_pmm<R>(f: impl FnOnce(&mut Pmm) -> R) -> R {
+    critical_section::with(|cs| {
+        let _cross = PMM_LOCK.lock();
+        f(&mut PMM.borrow(cs).borrow_mut())
+    })
+}
+
 // The direct map the bootloader built lives in `hal` (`crate::hal::phys_to_virt`
 // and friends), because the machine layer's own page-table code needs it and
 // `arch` cannot name `mm` after it becomes a crate of its own. This module keeps
@@ -113,7 +129,7 @@ pub fn virt_to_phys(virt: usize) -> usize {
 /// recorded by the zone that handed it out.
 #[cfg(target_os = "none")]
 pub fn alloc_frames(order: usize) -> Option<usize> {
-    critical_section::with(|cs| PMM.borrow(cs).borrow_mut().alloc(order))
+    with_pmm(|pmm| pmm.alloc(order))
 }
 
 /// Allocate the single frame a process's demand paging needs, or say the machine
@@ -125,7 +141,7 @@ pub fn alloc_frames(order: usize) -> Option<usize> {
 /// that used the machine up is being ended.
 #[cfg(target_os = "none")]
 pub fn alloc_user_frame() -> Option<usize> {
-    critical_section::with(|cs| PMM.borrow(cs).borrow_mut().alloc_for_user())
+    with_pmm(|pmm| pmm.alloc_for_user())
 }
 
 /// Return frames allocated by [`alloc_frames`] with the same order.
@@ -146,13 +162,12 @@ pub fn free_frames(phys: usize, order: usize) {
         return;
     }
     if order == 0 {
-        let should_free =
-            critical_section::with(|cs| PMM.borrow(cs).borrow_mut().free_frame_ref(phys));
+        let should_free = with_pmm(|pmm| pmm.free_frame_ref(phys));
         if !should_free {
             return;
         }
     }
-    critical_section::with(|cs| PMM.borrow(cs).borrow_mut().free(phys, order))
+    with_pmm(|pmm| pmm.free(phys, order))
 }
 
 /// Physical ranges that must never reach the free lists, because a device
@@ -218,20 +233,20 @@ fn is_pinned(phys: usize) -> bool {
 /// The reference count of a single page. Returns 0 for untracked pages.
 #[cfg(target_os = "none")]
 pub fn frame_refcount(phys: usize) -> u32 {
-    critical_section::with(|cs| PMM.borrow(cs).borrow().refcount(phys))
+    with_pmm(|pmm| pmm.refcount(phys))
 }
 
 /// Increment the reference count of a single page (fork shares a frame).
 #[cfg(target_os = "none")]
 pub fn clone_frame_ref(phys: usize) {
-    critical_section::with(|cs| PMM.borrow(cs).borrow_mut().clone_frame_ref(phys))
+    with_pmm(|pmm| pmm.clone_frame_ref(phys))
 }
 
 /// Decrement the reference count. Returns `true` when the frame should be
 /// freed back to the buddy allocator (refcount hit 0).
 #[cfg(target_os = "none")]
 pub fn free_frame_ref(phys: usize) -> bool {
-    critical_section::with(|cs| PMM.borrow(cs).borrow_mut().free_frame_ref(phys))
+    with_pmm(|pmm| pmm.free_frame_ref(phys))
 }
 
 /// [`alloc_frames`], returned at the address the kernel can actually use.
@@ -248,13 +263,10 @@ pub fn free_pages(virt: usize, order: usize) {
 
 #[cfg(target_os = "none")]
 pub fn frame_stats() -> FrameStats {
-    critical_section::with(|cs| {
-        let pmm = PMM.borrow(cs).borrow();
-        FrameStats {
-            zones: pmm.zone_count(),
-            free: pmm.free_frames(),
-            total: pmm.total_frames(),
-        }
+    with_pmm(|pmm| FrameStats {
+        zones: pmm.zone_count(),
+        free: pmm.free_frames(),
+        total: pmm.total_frames(),
     })
 }
 
@@ -280,7 +292,7 @@ pub fn heap_stats() -> heap::HeapStats {
 #[cfg(target_os = "none")]
 pub unsafe fn init(info: &BootInfo) -> FrameStats {
     crate::hal::set_direct_map_offset(info.hhdm_offset);
-    critical_section::with(|cs| unsafe { PMM.borrow(cs).borrow_mut().init(info) });
+    with_pmm(|pmm| unsafe { pmm.init(info) });
 
     let stats = frame_stats();
     assert!(

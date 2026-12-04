@@ -1,122 +1,16 @@
-//! A spinning mutual-exclusion lock, for the surface a second core would share.
+//! A spinning mutual-exclusion lock, for the surface two cores share.
 //!
-//! This kernel runs one core today, so the universal lock stays
-//! `critical_section::Mutex<RefCell<T>>` (masks interrupts, which *is* mutual
-//! exclusion on a uniprocessor). A spin lock is not that: it does not mask
-//! anything, so it may only guard state that no preempted task on this core can
-//! hold - state touched from an interrupt handler that has already masked, or
-//! from code that has no scheduler at all (the boot, and a future application
-//! processor). Written with Linux's `spinlock_t` contract in mind: acquire and
-//! release are `Acquire`/`Release`, so the protected writes are ordered around
-//! the lock and nothing else needs a fence.
+//! The implementation lives in the `mpos-spin` leaf crate, because the machine
+//! layer's console queue needs the same primitive and may not depend on the
+//! kernel. This module re-exports it so kernel code keeps naming
+//! `crate::sync::spin::SpinLock`, and keeps the tests that pin its contract
+//! inside the host-tested kernel library.
 //!
-//! It is deliberately not used to replace any `critical_section` site: doing so
-//! is the tier-2 conversion (a spin lock held across a preemption point on the
-//! same core deadlocks exactly as `spin::Mutex` would). What it buys today is a
-//! single home for the primitive, host-tested, ready for the first shared
-//! ledger that outlives the uniprocessor model.
+//! It is not `spin::Mutex`: busy-waiting on a lock a preempted task on the same
+//! core holds is still a deadlock. Its contract is unchanged — it may guard only
+//! state no preempted task can hold, and a holder masks interrupts first.
 
-use core::cell::UnsafeCell;
-use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
-
-/// A mutual-exclusion lock that spins instead of sleeping.
-///
-/// `T` must be `Send`, but not `Sync`: the lock is what makes it shareable.
-pub struct SpinLock<T> {
-    locked: AtomicBool,
-    value: UnsafeCell<T>,
-}
-
-// SAFETY: `value` is reachable only through a [`Guard`], and a guard exists
-// only while the one owner of `locked` holds it; the atomic orders every
-// access around the hand-off.
-unsafe impl<T: Send> Sync for SpinLock<T> {}
-
-impl<T> SpinLock<T> {
-    /// A lock holding `value`, unlocked.
-    pub const fn new(value: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            value: UnsafeCell::new(value),
-        }
-    }
-
-    /// Take the lock, spinning until it is free.
-    ///
-    /// Must not be called from a context a holder can be preempted out of: on
-    /// this core that means "callers mask interrupts first", the rule the
-    /// module doc states.
-    pub fn lock(&self) -> Guard<'_, T> {
-        loop {
-            if self
-                .locked
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Guard { lock: self };
-            }
-            // A relaxed read turns the retry into a load loop rather than a
-            // stream of read-modify-writes on the line the holder needs.
-            while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
-        }
-    }
-
-    /// Take the lock if it is free, `None` otherwise.
-    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| Guard { lock: self })
-    }
-
-    /// Whether the lock is held, for a diagnostic (never for a decision).
-    pub fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Relaxed)
-    }
-
-    /// The value, without locking. Only sound when the caller has exclusive
-    /// access by construction - a `&mut Self`, or before the first share.
-    pub fn get_mut(&mut self) -> &mut T {
-        // SAFETY: `&mut self` excludes every other reference.
-        unsafe { &mut *self.value.get() }
-    }
-
-    /// Give the value back.
-    pub fn into_inner(self) -> T {
-        self.value.into_inner()
-    }
-}
-
-/// Exclusive access to a [`SpinLock`]'s value; releases on drop.
-pub struct Guard<'a, T> {
-    lock: &'a SpinLock<T>,
-}
-
-impl<T> Deref for Guard<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        // SAFETY: holding the guard is holding the lock, and `T: Send` plus the
-        // atomic hand-off is what makes that exclusive.
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> DerefMut for Guard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: as `deref`, and the guard is the only path to the value.
-        unsafe { &mut *self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for Guard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
-    }
-}
+pub use mpos_spin::{Guard, SpinLock};
 
 #[cfg(test)]
 mod tests {

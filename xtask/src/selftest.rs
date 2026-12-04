@@ -714,6 +714,7 @@ const LEAF_CRATES: &[&str] = &[
     "mpos-link",
     "mpos-ext4",
     "mpos-contracts",
+    "mpos-spin",
 ];
 
 fn run_unit_tests() -> Result<String> {

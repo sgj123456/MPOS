@@ -258,6 +258,88 @@ pub fn enter_scheduler_job() {
     crate::sched::run_scheduler_here();
 }
 
+/// Let the application processors take ordinary kernel tasks, or stop them.
+/// Off by default: much of this kernel is still written for one core (a task
+/// that prints, a task that pumps a device), so a core is only let into that
+/// work while the boot asks it to demonstrate the shared queue.
+#[cfg(target_os = "none")]
+pub fn allow_ap_work(allowed: bool) {
+    crate::sched::allow_ap_work(allowed);
+}
+
+static WORK_LEFT: AtomicU32 = AtomicU32::new(0);
+static WORK_BASELINE: [AtomicU32; MAX_CPUS] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+/// Start `count` ordinary kernel tasks: created the way `fork`'s kernel half
+/// is, not flagged `ap_runnable`, so the run queue may hand them to any core.
+#[cfg(target_os = "none")]
+pub fn spawn_kernel_work(count: usize) {
+    allow_ap_work(true);
+    for (slot, baseline) in WORK_BASELINE.iter().enumerate() {
+        baseline.store(
+            crate::percpu::of(slot as u32).dispatched(),
+            Ordering::Release,
+        );
+    }
+    WORK_LEFT.store(count as u32, Ordering::Release);
+    for _ in 0..count {
+        crate::sched::spawn(
+            || {
+                for _ in 0..1_500_000 {
+                    core::hint::spin_loop();
+                }
+                WORK_LEFT.fetch_sub(1, Ordering::AcqRel);
+            },
+            crate::sched::Priority::NORMAL,
+        );
+    }
+}
+
+/// How many of the ordinary tasks above have not finished.
+pub fn work_left() -> u32 {
+    WORK_LEFT.load(Ordering::Acquire)
+}
+
+/// How many cores dispatched one of them (counted from before they were made).
+/// How many **application** processors (the boot one excluded) dispatched one of
+/// the ordinary kernel tasks the boot posted - the claim the work probe makes.
+pub fn applications_that_dispatched() -> usize {
+    let boot = boot_id();
+    SLOTS
+        .iter()
+        .filter(|slot| {
+            let id = slot.id.load(Ordering::Acquire);
+            id != EMPTY
+                && id != boot
+                && crate::percpu::of(id).dispatched()
+                    > WORK_BASELINE[(id & 0xff) as usize].load(Ordering::Acquire)
+        })
+        .count()
+}
+
+pub fn cores_that_dispatched() -> usize {
+    SLOTS
+        .iter()
+        .filter(|slot| {
+            let id = slot.id.load(Ordering::Acquire);
+            if id == EMPTY {
+                return false;
+            }
+            crate::percpu::of(id).dispatched()
+                > WORK_BASELINE[(id & 0xff) as usize].load(Ordering::Acquire)
+        })
+        .count()
+}
+
 /// Whether the processor with this id has entered its own scheduler loop.
 pub fn scheduling(id: u32) -> u32 {
     SCHEDULING[(id & 0xff) as usize].load(Ordering::Acquire)
@@ -348,6 +430,10 @@ pub fn end_spin() {
 }
 
 /// The id of the core the probe task last ran on, once it has run at all.
+pub fn tasks_ran() -> u32 {
+    TASKS_RAN.load(Ordering::Acquire)
+}
+
 pub fn task_ran_core() -> Option<u32> {
     if TASKS_RAN.load(Ordering::Acquire) == 0 {
         None
