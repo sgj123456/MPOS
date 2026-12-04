@@ -350,27 +350,13 @@ fn calibrate() -> Option<u64> {
 /// application processor reaches its scheduler.
 pub fn start_periodic_here(period_ms: u32) {
     init();
-    let mut per_ms = COUNTS_PER_MS.load(Ordering::Relaxed);
-    if per_ms == 0 {
-        // The boot core calibrates on its first *armed* one-shot, and an idle
-        // machine may never arm one - so a core that reaches here first does
-        // the measurement itself rather than leaving its timer unarmed for
-        // ever (which reads exactly like a core that cannot be preempted).
-        match calibrate() {
-            Some(measured) => {
-                COUNTS_PER_MS.store(measured, Ordering::Relaxed);
-                per_ms = measured;
-            }
-            None => {
-                let failures = CALIBRATION_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-                if failures >= 3 {
-                    COUNTS_PER_MS.store(NOT_TICKING, Ordering::Relaxed);
-                }
-                return;
-            }
-        }
-    }
-    if per_ms == NOT_TICKING {
+    let per_ms = COUNTS_PER_MS.load(Ordering::Relaxed);
+    // The measurement belongs to the boot core, made once by
+    // [`ensure_calibrated`] before any application processor arms its timer.
+    // A core that calibrates here has no clock to measure against on some
+    // machines and dies of a null fetch before its first turn - measured
+    // 2026-12-04, `docs/notes/` §15.52.
+    if per_ms == 0 || per_ms == NOT_TICKING {
         return;
     }
     let cycles = per_ms.saturating_mul(period_ms as u64).min(u32::MAX as u64) as u32;
@@ -378,6 +364,31 @@ pub fn start_periodic_here(period_ms: u32) {
     // Periodic (bit 17 set), unmasked, on the scheduler's vector.
     write(APIC_LVT_TIMER, TIMER_VECTOR as u32 | (1 << 17));
     write(APIC_TIMER_INITIAL, cycles.max(1));
+}
+
+/// Measure this LAPIC's timer rate, once, on the boot core.
+///
+/// Called by the boot processor before it wakes any application processor to
+/// arm its own timer. `COUNTS_PER_MS` is a machine-wide static, so one
+/// measurement serves every core - and it must be the *boot* core's: an
+/// application processor that calibrates before its scheduler runs has no
+/// usable clock and faults (measured 2026-12-04).
+pub fn ensure_calibrated() -> u64 {
+    init();
+    let had = COUNTS_PER_MS.load(Ordering::Relaxed);
+    if had != 0 {
+        return had;
+    }
+    match calibrate() {
+        Some(measured) => {
+            COUNTS_PER_MS.store(measured, Ordering::Relaxed);
+            measured
+        }
+        None => {
+            CALIBRATION_FAILURES.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+    }
 }
 
 /// Arm the one-shot at `deadline_ns`, or stop it when `None`.

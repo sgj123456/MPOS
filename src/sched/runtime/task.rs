@@ -5417,7 +5417,16 @@ pub(crate) fn scheduler_loop() {
             if Table::core_slot() == 0 {
                 wait_for_interrupt();
             } else {
-                crate::hal::start_periodic_timer(4);
+                // Arm this core's periodic timer once, not on every idle turn:
+                // a periodic timer re-arms itself, and rewriting the LVT from
+                // the idle path repeatedly is a needless window (measured
+                // 2026-12-04 against a null-fetch panic).
+                static ARMED: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
+                    [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
+                let slot = Table::core_slot();
+                if !ARMED[slot].swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    crate::hal::start_periodic_timer(4);
+                }
                 hal::idle();
             }
         }
