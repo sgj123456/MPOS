@@ -143,6 +143,18 @@ impl Core {
         // the index pages themselves carry the eight-byte `dx_tail` fold, so
         // they are read with `read_bytes` and never passed to `dir_page`'s
         // leaf checksum (§3.101). The root block's own `.`/`..` come first.
+        //
+        // The leaves arrive in **hash order**, not in block order, because
+        // that is what the index is sorted by. The cookies they produce are
+        // block offsets, so the list below is not ascending - and every reader
+        // of these cookies binary-searches them (`getdents64`'s
+        // `partition_point`, its successor chained from `entries[i + 1]`). An
+        // unsorted list there is a stream that never ends: the walk restarts
+        // from the first record and hands back the same bytes for ever
+        // (measured 2026-12-04: python's start-up listing of a large
+        // `site-packages` directory repeated `getdents64(fd, .., 2048) = 2032`
+        // without ever asking the REPL for input). Sorted by cookie, the
+        // position means what `d_off` means.
         if dir.flags & INODE_INDEX_FL != 0
             && let Some(leaves) = self.dx_leaf_blocks(dir, dir_ino)
         {
@@ -156,7 +168,7 @@ impl Core {
                 let page = self.dir_page(dir_ino, dir, disk)?;
                 collect(leaf, &page, &mut found);
             }
-            return Ok(found);
+            return Ok(in_cookie_order(found));
         }
 
         for logical in 0..dir.size / bs {
@@ -166,7 +178,9 @@ impl Core {
             let page = self.dir_page(dir_ino, dir, block)?;
             collect(logical, &page, &mut found);
         }
-        Ok(found)
+        // Ascending here already (blocks are walked in logical order), but the
+        // promise is stated once for both exits: see `in_cookie_order`.
+        Ok(in_cookie_order(found))
     }
 
     /// Append `name -> child` to a directory. The caller owns the inode
@@ -665,5 +679,67 @@ impl Core {
             self.bump_used_dirs(g, 1);
         }
         Ok(ino)
+    }
+}
+
+/// The listing a `readdir` stream may be built from: entries in **cookie
+/// order**.
+///
+/// Not a cosmetic sort. `getdents64` finds its place in this list with a
+/// binary search (`partition_point` on the cookie) and chains each record's
+/// `d_off` from the *successor* in the list, so the list must ascend. An
+/// indexed ext4 directory hands its leaves back in hash order, which is not
+/// block order, so without this the stream restarts at the first record and a
+/// caller's readdir loop never ends (measured 2026-12-04: python's start-up
+/// listing of a large `site-packages` directory repeated
+/// `getdents64(fd, .., 2048) = 2032` for ever and never reached the REPL).
+fn in_cookie_order(mut entries: Vec<(u64, String, NodeKind)>) -> Vec<(u64, String, NodeKind)> {
+    entries.sort_by_key(|(at, _, _)| *at);
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `dir_entries_positioned` publishes in **cookie order**, and that is a
+    /// contract, not tidiness: `getdents64` binary-searches the list
+    /// (`partition_point` on the cookie) and chains each record's `d_off` from
+    /// the successor. An indexed directory's leaves come out of the index in
+    /// hash order, so the list used to arrive unsorted - and then the walk
+    /// restarted at the first record and returned the same bytes for ever
+    /// (measured 2026-12-04: python's start-up listing repeated
+    /// `getdents64(fd, .., 2048) = 2032` without end). This pins the ordering
+    /// the two exits of `dir_entries_positioned` promise.
+    #[test]
+    fn a_listing_is_published_in_cookie_order() {
+        let hash_order = alloc::vec![
+            (2 * 1024 + 12, String::from("zzz"), NodeKind::File),
+            (12, String::from("."), NodeKind::Dir),
+            (1024 + 40, String::from("aaa"), NodeKind::File),
+        ];
+        let ordered = in_cookie_order(hash_order);
+        assert!(
+            ordered.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "cookies must ascend: {ordered:?}"
+        );
+        assert_eq!(ordered[0].1, ".");
+        // The shape the syscall walks: one record per call, the cursor taking
+        // the successor's cookie, ending exactly when every name has been read.
+        let mut pos = 0u64;
+        let mut steps = 0usize;
+        loop {
+            let first = ordered.partition_point(|(at, _, _)| *at < pos);
+            if first >= ordered.len() {
+                break;
+            }
+            steps += 1;
+            assert!(steps <= ordered.len(), "the walk restarted: {ordered:?}");
+            pos = ordered
+                .get(first + 1)
+                .map(|(at, _, _)| *at)
+                .unwrap_or(u64::MAX);
+        }
+        assert_eq!(steps, ordered.len());
     }
 }

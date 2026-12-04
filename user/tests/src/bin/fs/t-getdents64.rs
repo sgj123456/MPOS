@@ -251,6 +251,67 @@ fn main() {
     check_type(&mut r, types[1], "/bin");
     drop(root);
 
+    // The shape that stalled a real program: a caller whose buffer is smaller
+    // than the directory, reading until the stream ends. Python's start-up
+    // listing of a large directory looped for ever on
+    // `getdents64(fd, .., 2048) = 2032` and never reached the REPL, because an
+    // indexed ext4 directory hands its leaves back in hash order and the
+    // cookies the syscall binary-searches then never ascend. The directory is
+    // built here so the claim counts exactly what it made, on either machine.
+    let big_path = std::path::Path::new("gd64-big");
+    let _ = std::fs::remove_dir_all(big_path);
+    std::fs::create_dir(big_path).expect("creating the large directory");
+    const MADE: usize = 300;
+    for i in 0..MADE {
+        std::fs::File::create(big_path.join(format!("name-{i:04}"))).expect("a file");
+    }
+    let big = open(big_path.as_os_str(), OFlags::RDONLY, Mode::empty()).expect("opening it");
+    let mut buf = [0u8; 2048];
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut big_eof = false;
+    for _ in 0..PASS_LIMIT {
+        let n = getdents64(big.as_fd(), &mut buf);
+        if n <= 0 {
+            big_eof = n == 0;
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        let mut off = 0usize;
+        while off < chunk.len() {
+            match parse(&chunk[off..]) {
+                Some((d, reclen)) => {
+                    names.push(d.name.to_vec());
+                    off += reclen;
+                }
+                None => {
+                    off = chunk.len();
+                }
+            }
+        }
+    }
+    drop(big);
+    r.check(
+        "a directory larger than the buffer ends its readdir loop",
+        big_eof,
+    );
+    // A filesystem that stores `.`/`..` as real entries on the medium (ext4
+    // does; the ramfs does not) legitimately lists them, so the claim counts
+    // the names this test made.
+    let made: Vec<&Vec<u8>> = names
+        .iter()
+        .filter(|name| *name != b"." && *name != b"..")
+        .collect();
+    let unique: std::collections::HashSet<&&Vec<u8>> = made.iter().collect();
+    r.check(
+        &format!(
+            "every record is handed back exactly once ({} of {MADE} made, {} records)",
+            made.len(),
+            names.len()
+        ),
+        made.len() == MADE && unique.len() == MADE,
+    );
+    let _ = std::fs::remove_dir_all(big_path);
+
     let bin = open(c"/bin", OFlags::RDONLY, Mode::empty()).expect("opening /bin again");
     r.check(
         "/bin opens again on the lowest free fd",
