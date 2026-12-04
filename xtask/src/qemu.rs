@@ -806,8 +806,14 @@ pub fn virt_machine_args(
         // to say the same things; this port reads the first, because that is
         // the one an embedded machine has, and the second is named as a gap
         // rather than half-read.
+        //
+        // `virtualization=on` is the other half of the same question: without it
+        // the firmware hands the core over at EL1 and the port's EL2 demotion is
+        // never exercised - with it, every aarch64 boot starts at EL2 exactly as
+        // a board's firmware does, and the loader's demotion (see
+        // `arch/src/early/aarch64.rs::enter`) is what makes the machine boot.
         "-machine".into(),
-        "virt,gic-version=3,acpi=off".into(),
+        "virt,gic-version=3,acpi=off,virtualization=on".into(),
         // A named CPU rather than `max`, because the kernel's clock is the EL1
         // physical timer and `max` has been seen to bring a GTIMER the port
         // does not drive: both
@@ -1717,8 +1723,11 @@ mod tests {
 
         assert_eq!(
             after(&args, "-machine").as_deref(),
-            Some("virt,gic-version=3,acpi=off"),
-            "ACPI off is what makes AAVMF publish a device tree at all"
+            Some("virt,gic-version=3,acpi=off,virtualization=on"),
+            "ACPI off is what makes AAVMF publish a device tree at all;      \
+             `virtualization=on` hands the core to the kernel at EL2, which is      \
+             what a real board's firmware does and what the loader's demotion      \
+             exists for"
         );
         assert_eq!(after(&args, "-cpu").as_deref(), Some("cortex-a57"));
         assert_eq!(

@@ -46,8 +46,11 @@ One-glance status of the whole roadmap.
       clock addresses are what the drivers use; the compile-time constants are
       only the no-tree fallback, §15.45)
 - [x] aarch64 GICv3 (`gicv3.rs`: distributor + per-CPU redistributors, `ICC_*_EL1` system registers; **the gate machine is now `gic-version=3`**, so every aarch64 run exercises it, §15.46)
-- [~] aarch64 EL2 entry/demotion (demotion implemented, **unverified**: this
-      gate's firmware hands over at EL1, §15.42)
+- [x] aarch64 EL2 entry/demotion (the gate's firmware now hands over at **EL2**:
+      `virtualization=on` on the second machine's `-machine` line, and the loader
+      demotes to EL1 on its own stack before the jump - measured booting to
+      `mpos login:` with `Synchronous Exception at 0xFFFFFFFF8028835C` as the
+      counterfactual, §15.53)
 - [~] aarch64 `FEAT_RNDR` entropy (`RNDRRS` wired; absence measured,
       present path unverified, §15.43)
 - [x] USB xHCI + HID (QEMU's `qemu-xhci` + `usb-kbd` on the x86 gate; a boot

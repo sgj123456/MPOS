@@ -630,3 +630,33 @@ A real board's keyboard is USB; this kernel knew only PS/2 and virtio-input.
 **The scheduler's trampoline is not where an interrupt lands (2026-12-04).** The remaining miss above is now diagnosed and closed. A core's scheduler is entered by **calling** its loop on the boot stack (`load::run_scheduler_here`), so the `BOOTSTRAP_BYTES` trampoline `bootstrap` wrote at the top of that core's scheduler stack is still the context a switch *to* it resumes - `Table::prepare` pointed the TSS at that same top, and an interrupt pushes its frame **down** from `rsp0`, so a trap taken before the first switch wrote its frame over the trampoline. The core then resumed into a zeroed context: `#PF at 0x0 (INSTRUCTION_FETCH) rip 0x0 cs 0x8`, `kernel stack top 0x0`, an all-zero stack, `ret slot [rsp] = 0x10`, and the core's own scheduler slot named as "task" (254/255). Diagnosis by instrumentation: `ap-init made core_slot=1 id=254 stack_top=0xffff8000007b2000` printed by all three APs, then the panic. The fix is `Table::irq_stack_top_for`: a scheduler task's interrupt stack is `stack.top() - hal::bootstrap_bytes() - IRQ_FRAME_RESERVE` (1 KiB), so the frame lands below the trampoline that is still live; every other task keeps `stack.top()`. Measured: **six consecutive four-core boots clean at kunit 60/0** (the pre-fix shape panicked about one boot in six, and two attempts to instead *switch* into the scheduler before it ran returned and hit the `unreachable!`, `rsp … is outside this task's stack` in the panic report - so the direct call plus a reserved interrupt stack is the shape that works). Pinned by `smp::a_scheduler_task_keeps_its_trampoline_clear` (compares `irq_top_for` with `stack_top_of` for every core and demands the whole trampoline fits under the top; the boot prints `4 scheduler task(s) leave their trampoline under the interrupt stack`).
 
 **A wakeup is not lost between `sti` and `hlt` (2026-12-04).** Bringing an application processor's parking loop onto the portable door had it call `hal::enable_interrupts()` and then `hal::idle()`; that is not the same program as `sti; hlt`. With the two instructions separate, an interrupt posted between them is delivered *before* the `hlt` executes, so the `hlt` then stops a core with nothing pending - the waking post is consumed as an interrupt and the work it announced is never looked at. The x86 `hal::idle()` is `arch/src/arch/x86_64/mod.rs`'s `asm!("sti", "hlt", "cli")`, where the `sti` shadow covers exactly the `hlt`; the aarch64 one (`arch/src/arch/aarch64/vectors.rs::idle`) is `enable_interrupts(); wfi; disable_interrupts()`, and `wfi` wakes on a *pending* interrupt whatever `PSTATE.I` says, so the split is harmless there and the bug is x86-only. The shape is now one call - `crate::hal::idle()` with interrupts already masked - and the rule it states: an enable-and-park door owns the pair, and a caller that enables first has written a lost wakeup. Measured: with the split in place the four-core quick gate hung the lane at 700 s (the parking APs never served the jobs posted to them); with the pair restored, `t-getpid` passes at `kunit 61/0` on both machines' hosts. This is also the first concrete candidate for the `gui`-mode freeze a user reported on a four-core build (`* Setting system clock...`, the terminal half healthy while the display stops): every `sched::wake` from an interrupt - the console's `render::notify`/`fb::notify` included - is one post that a split pair can swallow. Not yet *shown* to be that freeze; the instrument that would show it is a wire that survives the framebuffer taking the console over, and `qemu.cpus = 1` is the one-line counterfactual.
+
+## §15.53 The second machine's firmware hands over at EL2 (2026-12-04)
+
+The aarch64 port carried an EL2 demotion that had never been exercised: the gate's firmware
+(AAVMF) hands the application over at EL1, so `arch/src/arch/aarch64/mod.rs`'s demotion branch was
+dead on every boot the gate ran, and the roadmap recorded it as *unverified*. The instrument is one
+flag: `virtualization=on` on the second machine's `-machine` line (`xtask/src/qemu.rs`), which makes
+AAVMF hand the core over at EL2 exactly as a board's firmware with a hypervisor enabled does, and a
+loader-side probe that logs which EL the loader itself runs at.
+
+**Measured.** With the flag and nothing else, the boot died at
+`Synchronous Exception at 0xFFFFFFFF8028835C` - the kernel's `_start`, to the byte - and the
+kernel's own demotion line never printed. The loader's new line said `loader is at EL2`. The
+mechanism follows from that: `arch/src/early/aarch64.rs::enter` installs the tables with
+`msr sctlr_el1` and then `br {entry}`, a higher-half virtual address. At EL2 `SCTLR_EL1` is a
+shadow and decides nothing, the EL2 regime is in charge, and `TTBR1_EL2` cannot be written on this
+target at all (`expected writable system register` from the assembler), so the branch fetches an
+address nothing maps. Three shapes were tried and failed, in order: writing `ttbr1_el2` (does not
+assemble); `msr elr_el2, entry; eret` (silent - `SCTLR_EL1.M` is not live until the drop); and a
+trampoline carried in `x19`/`x20` across the `eret` (`noreturn` forbids declaring the outputs, so
+the compiler is free to use those registers and the values do not survive).
+
+**The shape that works** is the kernel's own: after the tables are installed, an EL2 core writes
+`sp_el1 = sp`, `HCR_EL2.RW`, `CNTHCTL_EL2 = EL1PCTEN|EL1PCEN`, `CNTVOFF_EL2 = 0`, `CPTR_EL2 = 0`,
+`SPSR_EL2 = EL1h with DAIF masked`, `ELR_EL2 = 2f`, `eret`, and continues in Rust at the label - so
+the `mov sp, {stack}; br {entry}` that follows executes at EL1 with the MMU on. Measured: boots to
+`mpos login:`, with `smp: 4 processor(s) reported by the firmware (ids [0, 1, 2, 3])` on the wire.
+The kernel keeps its own EL2 path for a loader that hands over without demoting; what the flag buys
+is that the *loader's* demotion is on the gate's path from now on, so the branch cannot rot
+unnoticed again.
