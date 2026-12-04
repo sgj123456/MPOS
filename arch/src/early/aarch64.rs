@@ -433,6 +433,24 @@ pub unsafe fn enter(record: *const u8, entry: u64, stack_top: u64, root: u64) ->
     // into. The split is where it naturally falls: everything above the last
     // `isb` is the switch and arrives somewhere, and the instructions after it
     // do not.
+    // A board whose firmware leaves the core at EL2 (a hypervisor-enabled boot -
+    // `virt,...,virtualization=on` and several real loaders) cannot be branched
+    // to at the kernel's higher-half virtual address: `SCTLR_EL1` is a shadow at
+    // EL2, `TTBR1_EL2` is not writable on this target, so the `br` fetches an
+    // unmapped address and the core takes a synchronous exception at the entry
+    // point itself (measured: `Synchronous Exception at 0xFFFFFFFF8028835C`,
+    // exactly `_start`, with the kernel's own demotion line never printed). The
+    // loader therefore demotes first and returns to a trampoline of its own, which
+    // the tables just installed map identically, so at EL1 with the MMU on it can
+    // load the kernel's stack and branch to the kernel's virtual entry. `x19` and
+    // `x20` carry the two addresses across the `eret`, which they survive, and
+    // `adr` is PC-relative, so the trampoline's address is the one the core is
+    // already executing at. The kernel keeps its own EL2 path for a loader that
+    // hands the machine over without demoting.
+    let mut el: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack));
+    }
     unsafe {
         core::arch::asm!(
             "msr daifset, #0xf",
@@ -455,6 +473,31 @@ pub unsafe fn enter(record: *const u8, entry: u64, stack_top: u64, root: u64) ->
             bits = in(reg) SCTLR_ENABLE,
             sctlr = lateout(reg) _,
         );
+        if (el >> 2) == 2 {
+            // Return to EL1 on this same stack and carry on in Rust: the shape the
+            // kernel's own `drop_to_el1` uses, and the only one that works here,
+            // because a branch to the kernel's virtual entry has to run at EL1 with
+            // `SCTLR_EL1.M` live (see the note above the first block). Writes go
+            // through `x9` alone, so no live value is disturbed.
+            core::arch::asm!(
+                "mov x9, sp",
+                "msr sp_el1, x9",
+                "mov x9, #(1 << 31)", // HCR_EL2.RW: the EL1 we drop to is AArch64
+                "msr hcr_el2, x9",
+                "mov x9, #3", // CNTHCTL_EL2: EL1PCTEN | EL1PCEN
+                "msr cnthctl_el2, x9",
+                "msr cntvoff_el2, xzr",
+                "msr cptr_el2, xzr",
+                "mov x9, #0x3c5", // SPSR_EL2: EL1h, DAIF all masked
+                "msr spsr_el2, x9",
+                "adr x9, 2f",
+                "msr elr_el2, x9",
+                "eret",
+                "2:",
+                out("x9") _,
+                options(nomem, nostack),
+            );
+        }
         core::arch::asm!(
             // The record is *placed* in `x0` by the compiler rather than moved
             // there by an instruction, and that is a correctness requirement

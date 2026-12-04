@@ -470,6 +470,18 @@ pub fn run() -> Status {
     drop(after);
 
     let entry = vm::KERNEL_VIRT_BASE + kernel.entry;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut el: u64 = 0;
+        // SAFETY: `CurrentEL` is a read-only register, readable at every level.
+        unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
+        log(if (el >> 2) == 2 {
+            "jumping to the kernel (loader is at EL2)"
+        } else {
+            "jumping to the kernel (loader is at EL1)"
+        });
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     log("jumping to the kernel");
     // SAFETY: the record was filled in by the write above, which is the last
     // thing to touch it; `entry` is mapped executable by the tables whose root
