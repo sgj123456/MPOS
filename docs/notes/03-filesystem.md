@@ -8171,3 +8171,41 @@ exactly once (`.`/`..` are real entries on ext4 and are excluded by name).
 **Named.** `handle_getdents64` still writes the record's ordinal `+ 1` in
 `d_ino` rather than the entry's inode number; python reads only `d_name`, so it
 is left as a separate item.
+
+## §3.123 `setsockopt(SO_ATTACH_FILTER)` is accepted and not run — the udev monitor a compositor could not bind
+
+**Measured 2026-12-04, in the guest.** `weston` 16 with the libinput backend went
+`initializing drm backend` → `using /dev/dri/card0` → `GL renderer: virgl` →
+`udev: failed to bind the udev monitor` → `failed to create input devices` →
+`fatal: failed to create compositor backend`, then died of `SIGSEGV` inside
+`libgallium` while unwinding that failed start.
+
+**The chain, one call at a time.** The same `libudev.so.1` reached through
+`ctypes` answers everything the monitor needs - `udev_new()` non-null,
+`udev_monitor_new_from_netlink()` non-null, `enable_receiving()` `0`, `fd 3` - and
+the same calls with `udev_monitor_filter_add_match_subsystem_devtype(mon, "input",
+NULL)` inserted first return `enable_receiving() == -92`. `92` is
+`ENOPROTOOPT`: libudev applies the collected subsystem filter as a **kernel BPF
+program** (`setsockopt(SO_ATTACH_FILTER)`) on the way into
+`udev_monitor_enable_receiving`, and this kernel's `uevent::option_named` fell
+through to `_ => ENOPROTOOPT` for option 26 (`src/uevent.rs:534`). A monitor that
+cannot attach its filter is reported as unbound, so libinput creates no seat, so
+the compositor has no backend. `user/tests/src/bin/net/t-uevent-monitor.rs` had
+passed for months because it never added a filter - the refusal lived one option
+away from the five it did check.
+
+**The fix.** `src/net/socket.rs` accepts `SO_ATTACH_FILTER` (26) and
+`SO_DETACH_FILTER` (27) on a device-event socket and runs neither: there is no
+BPF here, so the subscriber receives **every** device event and its own userspace
+filter narrows the superset. That is a named gap, and a strictly better answer
+than a refusal that hides every input device. The attach still validates the
+`struct sock_fprog` header (`len` readable, `EFAULT` otherwise), so a bad pointer
+is still a bad pointer.
+
+**The counterfactual** is the measurement itself: with the accept in place,
+`weston` exits `0` twice in a row, logs
+`associating input device event0..event3 with output Virtual-1` and
+`Output 'Virtual-1' enabled with head(s) Virtual-1`, and the `libgallium`
+`SIGSEGV` disappears with it - the crash was the teardown of the failed start, not
+a renderer defect. The pin checks the option itself, one claim, so a regression
+reddens the probe rather than a compositor.

@@ -17,6 +17,24 @@ use mpos_user_tests::Report;
 
 /// `NETLINK_KOBJECT_UEVENT`.
 const NETLINK_KOBJECT_UEVENT: c_int = 15;
+/// The BPF program libudev attaches when a monitor asks for one subsystem -
+/// `struct sock_filter`/`struct sock_fprog` from `linux/filter.h`.
+const SO_ATTACH_FILTER: c_int = 26;
+
+#[repr(C)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
 /// `SO_PASSCRED` - libudev asks for it so a message carries the sender's
 /// credentials.
 const SO_PASSCRED: c_int = 16;
@@ -107,6 +125,33 @@ fn main() {
         let e = if rc == 0 { 0 } else { errno_now() };
         println!("  bind(nl_pid=0, nl_groups=1) = {rc} errno={e}");
         r.check("the monitor binds to the kernel event group", rc == 0);
+
+        // libudev attaches the monitor's subsystem filter as a kernel BPF
+        // program before it binds; a refusal reads as "failed to bind the udev
+        // monitor" and costs a compositor every input device (`docs/notes/`
+        // §3.123). One instruction: return "accept everything".
+        let prog = [SockFilter {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0xffff_ffff,
+        }];
+        let fprog = SockFprog {
+            len: 1,
+            filter: prog.as_ptr(),
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_ATTACH_FILTER,
+                &fprog as *const SockFprog as *const libc::c_void,
+                core::mem::size_of::<SockFprog>() as socklen_t,
+            )
+        };
+        let e = if rc == 0 { 0 } else { errno_now() };
+        println!("  setsockopt(SO_ATTACH_FILTER) = {rc} errno={e}");
+        r.check("the monitor may attach its subsystem filter", rc == 0);
 
         let mut got = SockaddrNl {
             nl_family: 0,
