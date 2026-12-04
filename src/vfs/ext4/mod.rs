@@ -9009,6 +9009,87 @@ mod tests {
         assert!(d.lookup("f00042").is_ok(), "a name in the index resolves");
     }
 
+    /// The decisive pin for the unsorted-listing bug, on real htree
+    /// geometry: two leaves are put out of block order in the index (hash
+    /// order says leaf 2 first, leaf 1 second), so a walk in index order
+    /// hands back cookies that do not ascend - which is exactly what a large
+    /// real directory does to `getdents64`. Before the listing was published
+    /// sorted, the syscall's binary search restarted at the first record on
+    /// every call and python's start-up listing never ended (measured
+    /// 2026-12-04: `getdents64(fd, .., 2048) = 2032` for ever, no REPL).
+    #[test]
+    fn two_out_of_order_leaves_are_still_listed_in_cookie_order() {
+        let Ok(path) = std::env::var("MPOS_EXT4_HTREE_IMG") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("the indexed image");
+        let blocks = bytes.len() / 1024;
+        let mem = Arc::new(MemDev {
+            bytes: Mutex::new(RefCell::new(bytes)),
+        });
+        let dev: Arc<dyn BlockDev> = mem.clone();
+        let bs = {
+            let fs = mounted(dev.clone());
+            let dir = fs.core.read_inode(12);
+            let root_disk = fs.core.bmap_lookup(&dir, 0).expect("the root block");
+            let mut page = alloc::vec![0u8; fs.core.block_size()];
+            fs.core.read_bytes(root_disk, 0, &mut page);
+            let root = dx::DxRoot::parse(&page).expect("an htree root");
+            let at = root.entries_at;
+            // Swap the first two children: the index now names the later
+            // leaf first, the way hash order does on a real directory.
+            let b0 = dx::dx_entry_block(&page, at, 0);
+            let b1 = dx::dx_entry_block(&page, at, 1);
+            assert_ne!(b0, b1, "the image has two distinct leaves");
+            put32(&mut page, at + 4, b1);
+            put32(&mut page, at + 12, b0);
+            fs.core.stamp_dx_tail(&mut page, at, 12, dir.generation);
+            let bs = fs.core.block_size();
+            critical_section::with(|cs| {
+                let mut disk = mem.bytes.borrow(cs).borrow_mut();
+                let off = root_disk as usize * bs;
+                disk[off..off + bs].copy_from_slice(&page);
+            });
+            bs
+        };
+        let _ = bs;
+        // A fresh mount reads the surgery; the walk must still ascend.
+        let fs = mounted(dev.clone());
+        let dir = fs.core.read_inode(12);
+        let leaves = fs.core.dx_leaf_blocks(&dir, 12).expect("the index walks");
+        assert!(
+            leaves.windows(2).any(|pair| pair[0] > pair[1]),
+            "the fixture really is out of block order: {leaves:?}"
+        );
+        let entries = fs
+            .core
+            .dir_entries_positioned(12, &dir)
+            .expect("a positioned listing");
+        assert!(
+            entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "cookies must ascend, the walk order is {}",
+            leaves.len()
+        );
+        let mut pos = 0u64;
+        let mut steps = 0usize;
+        loop {
+            let first = entries.partition_point(|(at, _, _)| *at < pos);
+            if first >= entries.len() {
+                break;
+            }
+            steps += 1;
+            assert!(
+                steps <= entries.len(),
+                "the walk restarted after {steps} steps"
+            );
+            pos = entries
+                .get(first + 1)
+                .map(|(at, _, _)| *at)
+                .unwrap_or(u64::MAX);
+        }
+        assert_eq!(steps, entries.len());
+    }
+
     /// §3.92: a name added to a real indexed directory is written into the
     /// leaf the index names for its hash, not appended past the end of the
     /// linear walk. Before the limit word matched, every insert took the

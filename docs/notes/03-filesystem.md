@@ -8135,3 +8135,39 @@ gives only 0 and its two named groups.
 `Group` parser); it prints `bg_flags` as hex rather than naming each bit beyond
 the three the crate defines; and it does not read file contents (that is `ls`
 and `inline`).
+
+## §3.122 An indexed directory's listing is published in cookie order — a readdir loop that never ended
+
+Reported from the guest: python never reached its REPL, and `strace` showed
+`getdents64(3, 0x7e000e086258 /* 60 entries */, 2048) = 2032` repeated for
+ever. The syscall was not looping on its own: `handle_getdents64` looks its
+place up with `entries.partition_point(|(at, _, _)| *at < start)` and chains the
+returned `d_off` from `entries[idx + 1]`, which is only correct when that list
+**ascends by cookie**. `Core::dir_entries_positioned` collects an indexed
+directory's leaves in the order the index names them — hash order — while the
+cookies it builds are block offsets, so the list arrived unsorted, `first` stayed
+`0`, and the same sixty records and 2032 bytes came back on every call. Linear
+directories were never affected (blocks are walked in logical order).
+
+Measured on the 3 000-name htree image `debugfs htree_dump` describes: its root
+names 58 leaves; swapping the first two children makes the walk order differ from
+block order, and the unsorted list then chains `d_off` backwards, so a caller
+that steps from each record's cookie to its successor's reads the first record
+again instead of advancing. The fix is one place,
+`dir::in_cookie_order`, applied at **both** exits of `dir_entries_positioned`
+(the index branch and the linear branch, so a hole or a future walk order cannot
+pass an unsorted list on).
+
+**Pins.** `vfs::ext4::dir::tests::a_listing_is_published_in_cookie_order` (host,
+always run) feeds a hash-ordered list and asserts ascending cookies plus a
+`getdents64`-shaped walk that ends in exactly `len` records; the env-gated
+`vfs::ext4::tests::two_out_of_order_leaves_are_still_listed_in_cookie_order`
+does the same against the real image with two leaves pulled out of block order
+(red without the fix: `cookies must ascend, the walk order is 58`);
+`t-getdents64` builds a 300-file directory and walks it with a **2048-byte**
+buffer — python's shape — asserting the loop ends and every name is handed back
+exactly once (`.`/`..` are real entries on ext4 and are excluded by name).
+
+**Named.** `handle_getdents64` still writes the record's ordinal `+ 1` in
+`d_ino` rather than the entry's inode number; python reads only `d_name`, so it
+is left as a separate item.
