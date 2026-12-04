@@ -593,6 +593,23 @@ pub fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire) as usize
 }
 
+/// The cores this machine brought up, as an affinity mask: bit `n` is CPU `n`.
+///
+/// What `sched_getaffinity` reports, and so what `nproc` counts. The boot core
+/// alone is always named, whatever else failed to start - an empty mask would
+/// promise there is nowhere to run. A core whose id is past the word's reach
+/// cannot be named in one word, so the shift is guarded rather than trusted.
+pub fn online_mask() -> u64 {
+    let mut bits = 0u64;
+    for slot in SLOTS.iter() {
+        let id = slot.id.load(Ordering::Acquire);
+        if id != EMPTY && (id as usize) < 64 {
+            bits |= 1 << (id as usize);
+        }
+    }
+    bits | 1
+}
+
 /// The registered ids, into `out`; returns how many were written.
 pub fn ids(out: &mut [u32]) -> usize {
     let mut written = 0;

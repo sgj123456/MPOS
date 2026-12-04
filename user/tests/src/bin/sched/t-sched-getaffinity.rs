@@ -49,15 +49,37 @@ fn main() {
         "the affinity answer is the byte count of the mask filled",
         n == 8,
     );
-    r.check("that CPU is CPU 0", mask[0] & 1 == 1);
-    // mpos answers its one-CPU mask in exactly eight bytes. A real Linux
+    r.check("that the boot core is named", mask[0] & 1 == 1);
+    // The mask has to name **every** core the machine brought up and no other:
+    // `nproc` counts exactly these bits, so a mask that missed a core printed a
+    // smaller machine than the one running (measured 2026-12-04: `nproc` said 1
+    // on a four-core guest). `/proc/stat` lists the same cores, one `cpuN` line
+    // each, so the two doors are compared rather than a fixed shape.
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let mut listed = 0u32;
+    for line in stat.lines() {
+        if let Some(rest) = line.strip_prefix("cpu")
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(n) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+        {
+            listed |= 1u32 << n;
+        }
+    }
+    r.check(
+        "the mask names exactly the cores /proc/stat lists",
+        mpos_user_tests::host_run() || (listed != 0 && mask[0] as u32 == listed),
+    );
+    // mpos answers its mask in exactly eight bytes. A real Linux
     // rounds a small request up to the kernel's own word size (measured: it
     // fills all 64 bytes of a caller's cpu_set_t and returns 64), so on a
     // hosted run this line compares against what *this* machine answered,
     // not a fixed width; the payload sweep pins the eight-byte shape.
     let width = if n > 8 { n as usize } else { 8 };
     r.check(
-        "the rest of the one-word mask is clear",
+        "the bytes past the first word are clear",
         mask.iter()
             .skip(1)
             .take(width.saturating_sub(1))

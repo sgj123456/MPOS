@@ -7762,6 +7762,25 @@ subtracts two readings and reports the difference. And "idle" is a context, not 
 the scheduler's own loop is a task on this machine, so every question about "is anything running" has to
 name it.
 
+**Updated 2026-12-04, when the machine became four cores.** Two files described
+"one CPU" as the machine and were the reason `nproc` printed `1` on a four-core
+guest: `sched_getaffinity` wrote the literal mask `1` (`src/syscall/linux/abi.rs`),
+and `/proc/stat` printed a single `cpu0` line. `nproc` counts the **bits of
+`sched_getaffinity`**, so the door, not the file, is what a user sees. The mask
+now comes from `smp::online_mask()` (every registered core, boot core always
+named), the setter serves any non-empty subset of them, and `/proc/stat` prints
+one `cpuN` line per core. Measured in the guest: `nproc` = `4`, `/proc/stat` has
+`cpu0..cpu3` beside the aggregate. Two things stay honest rather than
+approximated: a per-core line's fields are **zero** because `sched::cpustat`
+charges the machine and not the core (an even split would be a number a monitor
+would report as fact), and the affinity mask is **reported but not enforced** -
+the scheduler places a task by its `home_core`, so pinning is a named gap
+(`docs/uapi/05-work-list.md`), and what the setter guarantees is that the request
+is judged the way Linux judges it. Pins: `t-sched-getaffinity` (the mask equals
+the cores `/proc/stat` lists), `t-procstat` (one line per core, zeros, and the
+two doors agree), and the host case
+`affinity_masks_name_every_core_the_machine_brought_up`.
+
 ## §6.101 `/proc/<pid>/stat`'s nice pair were two literals (LANDED 2026-11-07)
 
 `/proc/<pid>/stat` fields 18 and 19 — `priority` and `nice` — were the string literals `"20"` and

@@ -3393,7 +3393,21 @@ pub(crate) fn handle_sched_getaffinity(args: [usize; crate::syscall::ARG_COUNT])
     if !buffer_ok(mask, len, true, true) {
         return err::EFAULT;
     }
-    unsafe { (mask as *mut u64).write_unaligned(1) };
+    // The mask names **every core this machine brought up**, which is the
+    // answer `nproc` reads: Linux's `nproc` counts the bits of
+    // `sched_getaffinity`, so a one-bit mask made a four-core guest print `1`
+    // (measured 2026-12-04). Linux fills all 64 bytes of a caller's `cpu_set_t`
+    // and answers 64 on a 16-core host; this kernel fills the one word it has
+    // cores for and answers 8, and zeroes the rest of whatever buffer the
+    // caller gave (`t-sched-getaffinity`).
+    let bits = crate::smp::online_mask();
+    unsafe {
+        // Zero only the word this machine fills: Linux left the rest of a
+        // caller's longer buffer untouched (measured, `r3.c`), and writing a
+        // zero there would be a write nobody asked for.
+        core::ptr::write_bytes(mask as *mut u8, 0, word.min(len));
+        (mask as *mut u64).write_unaligned(bits);
+    }
     word as isize
 }
 
@@ -3436,11 +3450,18 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
     if !affinity_may_retarget(pid) {
         return err::EPERM;
     }
-    // Only the first byte matters: CPU 0 is bit 0 of the lowest word, and a
-    // request shorter than a word still carries it. Reading one byte keeps
-    // this inside the buffer the caller actually gave, whatever `len` is.
-    let names_cpu0 = len > 0 && unsafe { (mask as *const u8).read() } & 1 == 1;
-    if !names_cpu0 {
+    // The request has to name at least one core this machine has. A request
+    // shorter than a word still carries the low cores, so only as many bytes as
+    // the caller gave are read, whatever `len` is. The mask is not remembered
+    // yet - the scheduler places a task by its `home_core`, so pinning is a
+    // named gap - and what this door guarantees is that the request is judged
+    // the way Linux judges it (`t-affinity-rules`).
+    let mut named = 0u64;
+    let bytes = len.min(core::mem::size_of::<u64>());
+    unsafe {
+        core::ptr::copy_nonoverlapping(mask as *const u8, (&raw mut named) as *mut u8, bytes);
+    }
+    if named & crate::smp::online_mask() == 0 {
         return err::EINVAL;
     }
     0
@@ -6587,14 +6608,21 @@ mod tests {
     /// whole number of words and writes only the words it fills, leaving the
     /// rest of the caller's buffer as it was.
     #[test]
-    fn affinity_masks_name_exactly_the_one_cpu() {
+    fn affinity_masks_name_every_core_the_machine_brought_up() {
+        // The registry is a module global other tests also fill, so this one
+        // owns it for the length of the case - and installs four processors, so
+        // "every core" is a number the test chose rather than whatever a
+        // neighbour left behind.
+        let _held = crate::sched::test_lock::take();
+        crate::smp::reset();
+        crate::smp::install(&[0, 1, 2, 3], 0);
         let mut mask = [0u8; 8];
-        // Get: bit 0 set, byte count is the answer.
+        // Get: every online core named, byte count is the answer.
         assert_eq!(
             handle_sched_getaffinity([0, 8, mask.as_mut_ptr() as usize, 0, 0, 0]),
             8
         );
-        assert_eq!(u64::from_le_bytes(mask), 1);
+        assert_eq!(u64::from_le_bytes(mask), 0b1111);
 
         // The getter's length is whole words: 4 is short, 12 is not a whole
         // number of them. Both are EINVAL, and both are judged before the pid.
@@ -6639,10 +6667,17 @@ mod tests {
             handle_sched_setaffinity([0, 8, keep.as_ptr() as usize, 0, 0, 0]),
             0
         );
-        let drop_zero = 2u64.to_le_bytes();
+        // A mask that names a core this machine does not have is refused, and
+        // one that names any of the four it does is served.
+        let elsewhere = (1u64 << 7).to_le_bytes();
         assert_eq!(
-            handle_sched_setaffinity([0, 8, drop_zero.as_ptr() as usize, 0, 0, 0]),
+            handle_sched_setaffinity([0, 8, elsewhere.as_ptr() as usize, 0, 0, 0]),
             crate::syscall::err::EINVAL
+        );
+        let core_two = 0b0100u64.to_le_bytes();
+        assert_eq!(
+            handle_sched_setaffinity([0, 8, core_two.as_ptr() as usize, 0, 0, 0]),
+            0
         );
 
         // A long mask is filled up to the words this machine has and **left
@@ -6654,7 +6689,7 @@ mod tests {
             handle_sched_getaffinity([0, 16, long.as_mut_ptr() as usize, 0, 0, 0]),
             8
         );
-        assert_eq!(u64::from_le_bytes(long[0..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(long[0..8].try_into().unwrap()), 0b1111);
         assert!(long[8..].iter().all(|&b| b == 0xAA));
 
         // A number that names no live task is ESRCH in both directions, and
