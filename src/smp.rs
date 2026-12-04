@@ -149,7 +149,7 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
     );
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
     crate::hal::bring_up_interrupts_here();
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    crate::hal::enable_interrupts();
     READY[me].store(1, core::sync::atomic::Ordering::Release);
     // The parking loop now also serves jobs the boot processor posts here.
     // Interrupts are masked around the check so a post cannot land in the
@@ -158,19 +158,22 @@ pub extern "C" fn ap_entry(cpu: u64) -> ! {
     // far as interrupts are concerned, so a post after the check is delivered
     // by the very `sti` that precedes the halt.
     loop {
+        // Mask the check on the machine whose `post` is an interrupt: a post
+        // that lands between "no job" and the halt would otherwise leave the
+        // wake-up sitting in the controller with the core asleep.
+        #[cfg(target_arch = "x86_64")]
         unsafe {
-            core::arch::asm!("cli", options(nomem, nostack));
-        }
+            core::arch::asm!("cli", options(nomem, nostack))
+        };
         if let Some(job) = take_job() {
-            unsafe {
-                core::arch::asm!("sti", options(nomem, nostack));
-            }
+            crate::hal::enable_interrupts();
             job();
             continue;
         }
-        unsafe {
-            core::arch::asm!("sti", "hlt", options(nomem, nostack));
-        }
+        // Straight into `idle`: its own `sti; hlt` pair must stay adjacent, or a
+        // post arriving between the two is taken as an interrupt and the `hlt`
+        // then sleeps on a core with nothing pending.
+        crate::hal::idle();
     }
 }
 
@@ -518,7 +521,13 @@ pub fn await_ready(wanted: usize) -> usize {
         if ready_count() >= wanted {
             break;
         }
-        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        #[cfg(target_os = "none")]
+        {
+            // `idle` owns the enable-and-wait pair (see `ap_entry`).
+            crate::hal::idle();
+        }
+        #[cfg(not(target_os = "none"))]
+        core::hint::spin_loop();
     }
     ready_count()
 }
