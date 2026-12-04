@@ -56,8 +56,8 @@ pub(crate) use runtime::{SCHED_ID, is_scheduler, sched_slot};
 /// the loop, and the boot's probe starts a task only an AP may dispatch.
 #[cfg(target_os = "none")]
 pub(crate) use runtime::{
-    allow_ap_work, ap_work_allowed, init_core_scheduler, run_scheduler_here, spawn_ap_runnable,
-    spawn_on_core,
+    allow_ap_timers, allow_ap_work, ap_timers_allowed, ap_work_allowed, init_core_scheduler,
+    run_scheduler_here, spawn_ap_runnable, spawn_on_core,
 };
 
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.

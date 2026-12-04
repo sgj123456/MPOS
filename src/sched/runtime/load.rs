@@ -1682,6 +1682,26 @@ pub(crate) fn run_scheduler_here() {
 /// it, which is the direction of the one dependency between the two.
 static AP_WORK: AtomicBool = AtomicBool::new(false);
 
+/// Whether an application processor may arm its own periodic timer.
+///
+/// Off until the boot asks, for the same reason [`AP_WORK`] is off: an
+/// application processor's clock interrupt runs a path the machine has not
+/// finished sorting out (a four-core boot has, once in about fifteen runs,
+/// faulted at `#PF at 0x0` on the first tick an application processor took),
+/// and steady-state cores have nothing to preempt. Only the turn that
+/// demonstrates preemption wants a tick.
+static AP_TICK: AtomicBool = AtomicBool::new(false);
+
+/// Let the application processors arm their periodic timers, or stop them.
+pub(crate) fn allow_ap_timers(allowed: bool) {
+    AP_TICK.store(allowed, Ordering::Release);
+}
+
+/// Whether they may right now.
+pub(crate) fn ap_timers_allowed() -> bool {
+    AP_TICK.load(Ordering::Acquire)
+}
+
 /// Let the application processors take ordinary kernel tasks, or stop them.
 pub(crate) fn allow_ap_work(allowed: bool) {
     AP_WORK.store(allowed, Ordering::Release);

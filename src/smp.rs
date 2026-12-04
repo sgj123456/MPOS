@@ -267,6 +267,12 @@ pub fn allow_ap_work(allowed: bool) {
     crate::sched::allow_ap_work(allowed);
 }
 
+/// Let the application processors arm their own periodic timers, or stop them.
+#[cfg(target_os = "none")]
+pub fn allow_ap_timers(allowed: bool) {
+    crate::sched::allow_ap_timers(allowed);
+}
+
 static WORK_LEFT: AtomicU32 = AtomicU32::new(0);
 static WORK_BASELINE: [AtomicU32; MAX_CPUS] = [
     AtomicU32::new(0),

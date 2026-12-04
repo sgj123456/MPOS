@@ -2330,6 +2330,9 @@ impl Table {
             crate::percpu::here().set_task(id.0 as u32);
             if !is_scheduler(id) {
                 crate::percpu::here().bump_dispatched();
+                if Self::core_slot() != 0 {
+                    arm_ap_timer_once(Self::core_slot());
+                }
             }
         }
         (self.context_of(from), self.context_of(id))
@@ -5428,6 +5431,23 @@ fn heartbeat() {
 
 /// The scheduler task's body. Every scheduling decision is made here, on a stack
 /// that belongs to no task and is therefore never freed underneath itself.
+/// Which cores have armed the local-APIC timer that preempts them.
+static AP_TIMER_ARMED: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
+
+/// Arm this core's periodic timer once, and only when the boot wants one.
+///
+/// Called where a core leaves its own scheduler rather than where it idles: a
+/// core woken for one spinning task may never take an idle turn before the
+/// task runs, and the tick has to be in place before then.
+fn arm_ap_timer_once(slot: usize) {
+    if crate::sched::ap_timers_allowed()
+        && !AP_TIMER_ARMED[slot].swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        crate::hal::start_periodic_timer(4);
+    }
+}
+
 pub(crate) fn scheduler_loop() {
     loop {
         // As in `schedule`: the machine-wide lock covers the table work and is
@@ -5464,16 +5484,10 @@ pub(crate) fn scheduler_loop() {
             if Table::core_slot() == 0 {
                 wait_for_interrupt();
             } else {
-                // Arm this core's periodic timer once, not on every idle turn:
-                // a periodic timer re-arms itself, and rewriting the LVT from
-                // the idle path repeatedly is a needless window (measured
-                // 2026-12-04 against a null-fetch panic).
-                static ARMED: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
-                    [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
-                let slot = Table::core_slot();
-                if !ARMED[slot].swap(true, core::sync::atomic::Ordering::Relaxed) {
-                    crate::hal::start_periodic_timer(4);
-                }
+                // A core with nothing to preempt has no use for a tick, and a
+                // periodic timer re-arms itself, so this arms at most once per
+                // core and only when the boot has asked for one.
+                arm_ap_timer_once(Table::core_slot());
                 hal::idle();
             }
         }
