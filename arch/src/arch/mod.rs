@@ -282,6 +282,23 @@ pub fn start_periodic_timer(period_ms: u32) {
     }
 }
 
+/// Measure this machine's local-APIC timer rate, once, on the boot core.
+///
+/// A machine-wide measurement: every core's LAPIC counts at the same rate, and
+/// an application processor must not make it itself (it has no clock before its
+/// scheduler runs). The boot processor calls this before it wakes any core to
+/// arm its own timer.
+pub fn ensure_timer_calibrated() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::lapic::ensure_calibrated()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        0
+    }
+}
+
 /// Post the wake-up vector to every started processor.
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     #[cfg(target_arch = "x86_64")]

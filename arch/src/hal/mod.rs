@@ -2385,6 +2385,11 @@ pub fn start_periodic_timer(period_ms: u32) {
     crate::arch::start_periodic_timer(period_ms)
 }
 
+/// Measure this machine's local-APIC timer rate, once, on the boot core.
+pub fn ensure_timer_calibrated() -> u64 {
+    crate::arch::ensure_timer_calibrated()
+}
+
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     crate::arch::wake_application_processors(processors, boot)
 }

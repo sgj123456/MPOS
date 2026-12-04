@@ -78,6 +78,13 @@ pub fn start_scheduler() {
 /// here (aarch64 has none until PSCI start).
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub fn smp_scheduler_probe() {
+    // The LAPIC timer rate is measured once, here, on the boot core, before any
+    // application processor arms its own: a core that calibrates before its
+    // scheduler runs has no clock and dies of a null fetch (2026-12-04). The
+    // value is machine-wide, and an idle core arms from it on its first idle
+    // turn - which this probe's polls give it before any spinning task exists.
+    let per_ms = mpos::hal::ensure_timer_calibrated();
+    mpos::println!("smp: local-APIC timer measured at {per_ms} counts/ms");
     let boot = mpos::smp::boot_id();
     let mut all = [0u32; 8];
     let listed = mpos::smp::ids(&mut all);
