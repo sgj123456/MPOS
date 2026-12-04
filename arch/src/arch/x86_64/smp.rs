@@ -145,7 +145,6 @@ pub fn work_count(id: u32) -> u32 {
     WORK[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Post the wake-up vector to every application processor.
 pub fn wake_all(processors: &[u32], boot: u32) -> usize {
     let mut sent = 0;
     for &id in processors {

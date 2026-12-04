@@ -299,7 +299,6 @@ pub fn ensure_timer_calibrated() -> u64 {
     }
 }
 
-/// Post the wake-up vector to every started processor.
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     #[cfg(target_arch = "x86_64")]
     {

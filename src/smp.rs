@@ -291,17 +291,38 @@ pub fn spawn_kernel_work(count: usize) {
         );
     }
     WORK_LEFT.store(count as u32, Ordering::Release);
-    for _ in 0..count {
-        crate::sched::spawn(
-            || {
-                for _ in 0..1_500_000 {
-                    core::hint::spin_loop();
-                }
-                WORK_LEFT.fetch_sub(1, Ordering::AcqRel);
-            },
-            crate::sched::Priority::NORMAL,
-        );
+    // Deal the work round-robin over the cores that are running, the boot one
+    // included: each task belongs to the core it is dealt to (`home_core`), so
+    // no other core's picker takes it, and the wake IPI tells that core there is
+    // something in its own queue.
+    let boot = boot_id();
+    let mut cores = [boot; MAX_CPUS];
+    let mut n = 1usize;
+    for slot in SLOTS.iter() {
+        let id = slot.id.load(Ordering::Acquire);
+        // The boot processor is already `cores[0]`; the registry holds it as a
+        // slot of its own, so skip it or the deal counts it twice and starves
+        // the last core of the round.
+        if id != EMPTY && id != boot && n < MAX_CPUS {
+            cores[n] = id;
+            n += 1;
+        }
     }
+    for i in 0..count {
+        let core = cores[i % n];
+        crate::sched::spawn_on_core(core, || {
+            for _ in 0..1_500_000 {
+                core::hint::spin_loop();
+            }
+            WORK_LEFT.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+    // One wake for the whole deal, not one IPI per task: every started core
+    // that is halted is woken once, so each looks at its own share of the
+    // queue. (A per-task `send_ipi` from inside the deal was measured to
+    // corrupt the boot's interrupt frame - `timer frame rip changed … now 0x0`
+    // then `iretq` with a garbage `cs` - §15.52.)
+    crate::hal::wake_application_processors(&cores[..n], boot);
 }
 
 /// How many of the ordinary tasks above have not finished.
@@ -324,6 +345,20 @@ pub fn applications_that_dispatched() -> usize {
                     > WORK_BASELINE[(id & 0xff) as usize].load(Ordering::Acquire)
         })
         .count()
+}
+
+/// The value `cores_that_dispatched` read at the moment the work probe
+/// finished, kept because a probe that runs later (an `ap_runnable` task wakes
+/// on whichever core is free) would otherwise add a core to the live count and
+/// make the claim true for the wrong reason.
+static OWN_WORK_CORES: AtomicU32 = AtomicU32::new(0);
+
+pub fn record_own_cores() {
+    OWN_WORK_CORES.store(cores_that_dispatched() as u32, Ordering::Release);
+}
+
+pub fn owned_work_cores() -> usize {
+    OWN_WORK_CORES.load(Ordering::Acquire) as usize
 }
 
 pub fn cores_that_dispatched() -> usize {

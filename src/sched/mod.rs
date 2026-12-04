@@ -57,6 +57,7 @@ pub(crate) use runtime::{SCHED_ID, is_scheduler, sched_slot};
 #[cfg(target_os = "none")]
 pub(crate) use runtime::{
     allow_ap_work, ap_work_allowed, init_core_scheduler, run_scheduler_here, spawn_ap_runnable,
+    spawn_on_core,
 };
 
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.

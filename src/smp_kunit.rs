@@ -43,6 +43,10 @@ pub const SUITE: Suite = Suite {
             name: "ordinary_work_reached_an_application_processor",
             run: ordinary_work_reached_an_application_processor,
         },
+        Case {
+            name: "every_started_core_ran_the_work_it_owned",
+            run: every_started_core_ran_the_work_it_owned,
+        },
     ],
 };
 
@@ -52,6 +56,18 @@ pub const SUITE: Suite = Suite {
 /// The durable half of the boot's work probe: a machine whose picker hands a
 /// core only its own flagged probes, or whose run queue is still per-core,
 /// leaves the count at zero.
+fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let want = 1 + crate::smp::ready_count();
+    let ran = crate::smp::owned_work_cores();
+    case_check!(
+        ran == want,
+        "not every core ran a task of its own: a task dealt to one core was run \
+         on another, or the wake IPI never reached it"
+    );
+    println!("{ran} core(s) each ran a task it owned");
+    Ok(())
+}
+
 fn ordinary_work_reached_an_application_processor(
     _info: &crate::boot::BootInfo,
 ) -> Result<(), String> {
