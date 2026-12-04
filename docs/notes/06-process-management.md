@@ -19646,3 +19646,44 @@ null store→`SIGSEGV`), `t-trap-at-trap` (aarch64: 8 children per class, handle
 `t-fault-at-trap` (aarch64: 8 children, data abort at the trap, `si_addr` the page,
 `mprotect` makes the store retry with x20 intact). All three left `tests.toml`'s
 `[aarch64] gaps`. Gate `build/gate-a64traps.log`: stage 1 1574 tests, 0 failed (host unit tests, 1574/0 in the same run); x86_64 PASS 363/0 (mpos-kunit 53/0); aarch64 PASS 360/0 (mpos-kunit 52/0) - the second machine's sweep grew from 357 to 360 programs as the three trap pins came back, and both arms are green.
+
+## §6.205 `FUTEX_REQUEUE`: the call node's `Ctrl+D` blocks on (item 279, LANDED 2026-12-05)
+
+### The observation
+
+A node REPL in the guest would not exit on `Ctrl+D`; a second `Ctrl+C` then printed
+`mpos: futex op 0x3 -> ENOSYS`. `0x3` is `FUTEX_REQUEUE`, and node's exit path is a libuv condvar
+broadcast: it must hand the sleepers parked on the condvar's futex word straight to the mutex's
+word, in one call, without waking them in between (wake-then-re-wait loses the lock race).
+
+### Measured on Linux 7.2.14 before writing anything
+
+| call (private spelling, which is what a libc sends) | answer |
+|---|---|
+| `FUTEX_REQUEUE(uaddr, 0, 0, NULL)` | `0` |
+| `FUTEX_REQUEUE(uaddr, 0, 1, NULL)` | `0` |
+| `FUTEX_REQUEUE(uaddr, 0, 0, uaddr2 + 2)` | `-1 EINVAL` |
+| `FUTEX_REQUEUE` with `uaddr` aligned, 3 sleepers, `1, 2` | `3` = one woken + two moved |
+
+The NULL row is the one that matters: **the private spelling never resolves the destination**, so
+a NULL `uaddr2` is not `EFAULT` (the moved sleepers become unreachable instead - the same shape the
+man page describes for a zero requeue count), while the *alignment* test still runs and answers
+`EINVAL`. A `buffer_ok` on `uaddr2` would have refused a call Linux serves; the first pin written
+here claimed `EFAULT` and failed on the host for exactly that reason.
+
+### What landed
+
+- `src/syscall/linux/nr_{x86_64,aarch64}.rs`: `FUTEX_REQUEUE_OP = 3`, `FUTEX_CMP_REQUEUE_OP = 4`
+  (operation words, not the 456 syscall number).
+- `src/sched/futex.rs::requeue_any(source, target, nr_wake, nr_requeue)` reuses `requeue_places`
+  and does the waking outside the critical section, as `wake` does.
+- `handle_futex` grew the `REQUEUE`/`CMP_REQUEUE` arm: alignment `EINVAL`, no destination
+  validation, `nr_wake = val`, `nr_requeue = timeout` slot, `CMP_REQUEUE`'s expected word in
+  `val3` answering `EAGAIN` with nothing touched. Both return woken + moved, as Linux does.
+- Pin `user/tests/src/bin/ipc/t-futex-requeue.rs` (10 claims): woken + moved count, a wake on the
+  destination finding the moved sleeper, `CMP_REQUEUE`'s `EAGAIN`, the NULL destination, the
+  off-boundary `EINVAL`. `MPOS_ON_HOST=1` and the guest both green.
+
+### What this does not do, named
+
+`FUTEX_WAKE_OP` (5) and the two PI requeue ops (12/13) still answer `ENOSYS`.

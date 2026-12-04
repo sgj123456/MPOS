@@ -215,6 +215,10 @@ A call absent from those is served as its phase section records.
 | `tkill` | 200 | proc | 130 |
 | `time` | 201 | proc | 64027 |
 | `futex` | 202 | proc | 98 |
+> Ops served: `WAIT`(0), `WAKE`(1), `REQUEUE`(3), `CMP_REQUEUE`(4), `LOCK_PI`(6),
+> `UNLOCK_PI`(7), `TRYLOCK_PI`(8); `WAKE_OP`(5), `WAIT_REQUEUE_PI`(13), `CMP_REQUEUE_PI`(12)
+> and `WAKE_BITSET`/`WAIT_BITSET` answer `ENOSYS`. The private spelling never resolves the
+> destination word, so a NULL `uaddr2` on `REQUEUE` is served (`docs/notes/` §6.205).
 | `sched_setaffinity` | 203 | abi | 122 |
 | `sched_getaffinity` | 204 | abi | 123 |
 | `epoll_create` | 213 | fs | 64028 | (legacy door; aarch64 has no number for it (`nr_aarch64.rs`))

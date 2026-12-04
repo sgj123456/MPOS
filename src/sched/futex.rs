@@ -310,6 +310,20 @@ pub fn requeue(
     (woken.len() + moved) as isize
 }
 
+/// `FUTEX_REQUEUE`: the same hand-on as `requeue` without the comparison -
+/// the legacy spelling, where the caller has either looked at the word itself
+/// or does not care. The counts mean what `requeue`'s do: the first
+/// `nr_wake` sleepers are woken, the next `nr_requeue` moved, and the answer
+/// counts both.
+#[cfg(target_os = "none")]
+pub fn requeue_any(source: usize, target: usize, nr_wake: usize, nr_requeue: usize) -> isize {
+    let (woken, moved) = requeue_places(source, target, nr_wake, nr_requeue);
+    for task in &woken {
+        super::wake(*task);
+    }
+    (woken.len() + moved) as isize
+}
+
 /// `FUTEX_WAKE`: wake up to `count` tasks sleeping on `address`.
 #[cfg(target_os = "none")]
 pub fn wake(address: usize, count: usize) -> usize {

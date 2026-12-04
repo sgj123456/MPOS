@@ -6088,7 +6088,8 @@ pub(super) fn handle_uname(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// answer `EINVAL` - the answer a libc's lock retries on, forever, which is
 /// how a program as lock-heavy as fish could spin before its first banner.
 pub(super) fn handle_futex(args: [usize; ARG_COUNT]) -> isize {
-    let (uaddr, op, val, timeout_ptr, val3) = (args[0], args[1], args[2], args[3], args[5]);
+    let (uaddr, op, val, timeout_ptr, uaddr2, val3) =
+        (args[0], args[1], args[2], args[3], args[4], args[5]);
     if !buffer_ok(uaddr, 4, false, true) {
         return err::EFAULT;
     }
@@ -6161,6 +6162,30 @@ pub(super) fn handle_futex(args: [usize; ARG_COUNT]) -> isize {
                 }
                 nr::FUTEX_TRYLOCK_PI => crate::sched::futex::trylock_pi(uaddr),
                 _ => crate::sched::futex::unlock_pi(uaddr),
+            }
+        }
+        // `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`: a libc's
+        // `pthread_cond_broadcast` hands its sleepers to a mutex in one step.
+        // Linux's own argument spelling puts the wake count in `val`, the
+        // requeue count in the timeout slot and the second word in `uaddr2`.
+        // The destination is **never resolved**: measured on Linux 7.2.14, the
+        // private spelling (which is what a libc sends) answers `0` for a NULL
+        // destination - the moved sleepers are simply unreachable, exactly the
+        // shape `requeue`'s docs describe - while an off-boundary one is still
+        // `EINVAL`, because that is `get_futex_key`'s alignment test and it
+        // runs before any table is looked at. So no `buffer_ok` on `uaddr2`:
+        // a check there would refuse a call Linux serves. A `shared` spelling
+        // is refused elsewhere (§6.36: the table is keyed by user address).
+        // The comparison spelling compares after that - a word that moved is
+        // `EAGAIN` with no place touched.
+        nr::FUTEX_REQUEUE_OP | nr::FUTEX_CMP_REQUEUE_OP => {
+            if uaddr % 4 != 0 || uaddr2 % 4 != 0 {
+                return err::EINVAL;
+            }
+            if command == nr::FUTEX_CMP_REQUEUE_OP {
+                crate::sched::futex::requeue(uaddr, val3 as u32, uaddr2, val, timeout_ptr)
+            } else {
+                crate::sched::futex::requeue_any(uaddr, uaddr2, val, timeout_ptr)
             }
         }
         // Linux has a dozen operations this kernel does not serve, and they are
