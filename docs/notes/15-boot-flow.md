@@ -722,3 +722,4 @@ publishes). Pin:
 it in `switching_from`, and asserts one `reap` leaves the slot alone and the
 next one collects it - the window itself is nanoseconds wide, so the rule is
 what a test can hold.
+**Four-lane sweeps after the split (2026-12-05):** the lane-contention reds this file used to chase - `sched.alternating` reading `[0, 1, 0, 0, 1, 1, 0, 0, 1, 1]` and `timer frame rip changed ... now 0x0 (task 8)` followed by a `#GP` at `iretq` - did not reproduce after every core got its own interrupt stack (`86131c6`) and the handler started reading `processor_id` (`5a5f0fa`): three four-lane sweeps on the first machine and one on the second all passed (`367 programs / kunit 62` and `366 / 62`), so the two are recorded here as symptoms of one defect rather than as a separate flake to chase.
