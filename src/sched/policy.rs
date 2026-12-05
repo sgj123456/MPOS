@@ -240,6 +240,19 @@ impl Scheduler {
         None
     }
 
+    /// Would [`pick_matching`](Self::pick_matching) find anything, without
+    /// taking it?
+    ///
+    /// A core that finds nothing of its own asks this before it goes looking in
+    /// another core's share: the question is what makes "steal" a second pass
+    /// rather than a second predicate, so a core never takes work it could have
+    /// left for the core that owns it.
+    pub fn has_matching(&self, mut allowed: impl FnMut(TaskId) -> bool) -> bool {
+        (0..BANDS)
+            .rev()
+            .any(|band| self.ready[band].iter().any(|&id| allowed(id)))
+    }
+
     /// Put a task at the back of its band's queue.
     pub fn push_ready(&mut self, id: TaskId, priority: Priority) {
         self.ready[priority.band()].push_back(id);
@@ -453,6 +466,19 @@ mod tests {
             order.push(id);
         }
         assert_eq!(order, vec![a, b, c, a, b, c, a]);
+    }
+
+    #[test]
+    fn asking_whether_work_is_queued_leaves_the_queue_alone() {
+        let mut s = Scheduler::new();
+        s.push_ready(task(1), Priority::NORMAL);
+        s.push_ready(task(2), Priority::NORMAL);
+        assert!(s.has_matching(|id| id == task(2)));
+        assert!(!s.has_matching(|id| id == task(3)));
+        // Both are still where they were, in the order they were pushed.
+        assert_eq!(s.pick(), Some(task(1)));
+        assert_eq!(s.pick(), Some(task(2)));
+        assert_eq!(s.pick(), None);
     }
 
     #[test]
