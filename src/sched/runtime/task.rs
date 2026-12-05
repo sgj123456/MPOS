@@ -859,20 +859,36 @@ pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 static RELEASE: Mutex<RefCell<Vec<crate::vfs::file::FileBatch>>> =
     Mutex::new(RefCell::new(Vec::new()));
 
+/// The cross-core half of `RELEASE`'s exclusion.
+///
+/// `critical_section::Mutex` excludes one core: two cores in `queue_release` at
+/// once both get the section and the second `borrow_mut` panics ("RefCell already
+/// borrowed", measured on the second machine the moment its application
+/// processors took timer interrupts). This guard is the machine-wide half. It is
+/// held across `Vec::push`/`pop` only, and the allocator never takes `RELEASE`,
+/// so the two locks cannot form a cycle.
+static RELEASE_CROSS: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
+
 /// Park a process's descriptors for dropping outside the table's borrow.
 ///
 /// The batch is what `FdTable::take_all` answered - blocks, not one vector - so
 /// parking it costs a pointer per block and nothing that grows with how many
 /// descriptors the process had open (`docs/notes/` §8.0.6).
 fn queue_release(files: crate::vfs::file::FileBatch) {
-    critical_section::with(|cs| RELEASE.borrow(cs).borrow_mut().push(files));
+    critical_section::with(|cs| {
+        let _cross = RELEASE_CROSS.lock();
+        RELEASE.borrow(cs).borrow_mut().push(files);
+    });
 }
 
 /// Drop whatever exited processes have handed over. Called by the scheduler
 /// outside its borrow of the task table.
 pub(crate) fn drain_release() {
     loop {
-        let next = critical_section::with(|cs| RELEASE.borrow(cs).borrow_mut().pop());
+        let next = critical_section::with(|cs| {
+            let _cross = RELEASE_CROSS.lock();
+            RELEASE.borrow(cs).borrow_mut().pop()
+        });
         match next {
             Some(files) => drop(files),
             None => break,

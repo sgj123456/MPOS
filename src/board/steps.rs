@@ -153,7 +153,7 @@ pub fn smp_scheduler_probe() {
 /// took its own timer interrupt. `preempt_spun` is how many turns the spinner
 /// had made at that instant, which is what makes the reading a proof and not a
 /// coincidence: a reporter that ran *first* records zero.
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 pub fn smp_preempt_probe() {
     let boot = mpos::smp::boot_id();
     let mut all = [0u32; 8];

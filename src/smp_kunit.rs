@@ -104,7 +104,6 @@ fn ordinary_work_reached_an_application_processor(
 /// do if that core took its own timer interrupt. A machine that never armed the
 /// AP's local APIC timer fails here, and so does one whose `preempt` still
 /// assumed a single core.
-#[cfg(target_arch = "x86_64")]
 fn a_core_preempted_a_spinning_task(_info: &crate::boot::BootInfo) -> Result<(), String> {
     case_check!(
         crate::smp::preempt_verdict(),
@@ -368,6 +367,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "each_core_has_its_own_scheduler_slot",
             run: each_core_has_its_own_scheduler_slot,
+        },
+        Case {
+            name: "a_core_preempted_a_spinning_task",
+            run: a_core_preempted_a_spinning_task,
         },
         Case {
             name: "every_started_core_answered_the_wake_up",

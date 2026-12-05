@@ -460,7 +460,7 @@ pub fn init(info: &BootInfo) -> ! {
     // the tasks those cases drive through this core.
     #[cfg(target_os = "none")]
     steps::smp_scheduler_probe();
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[cfg(target_os = "none")]
     steps::smp_preempt_probe();
     #[cfg(target_os = "none")]
     steps::smp_work_probe();
