@@ -182,6 +182,17 @@ pub fn smp_preempt_probe() {
     mpos::smp::note_preempt_verdict(verdict);
     mpos::smp::end_spin();
     mpos::smp::allow_ap_timers(false);
+    // A task this probe queued is the probe's to finish: when no core picked it
+    // up above (the verdict is false), wake every application processor once
+    // more and let the queue drain, so the task leaves through its own exit
+    // rather than sitting behind every later start-up step for ever.
+    if !verdict {
+        mpos::hal::wake_application_processors(&all[..listed], boot);
+        let _ = mpos::sched::block_until_nanos(
+            mpos::smp::preempt_seen,
+            mpos::hal::since_boot_nanos() + 500_000_000,
+        );
+    }
     if verdict {
         let ran = mpos::smp::preempt_core();
         let spun = mpos::smp::preempt_spun();
