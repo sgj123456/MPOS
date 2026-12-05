@@ -1372,6 +1372,9 @@ pub(crate) struct Task {
     /// alone. `u32::MAX` means "no core in particular" (a probe the boot queued
     /// for whichever application processor comes first).
     pub(crate) home_core: u32,
+    /// The core this task last entered on, or `u32::MAX` before its first
+    /// run - `/proc/<pid>/stat`'s field 39.
+    pub(crate) last_core: u32,
     pub(crate) body: Option<Box<dyn FnOnce()>>,
     /// The ring-3 address space; `None` for tasks that only run kernel code.
     pub(crate) space: Option<AddressSpace>,
@@ -2116,6 +2119,7 @@ impl Task {
             exited: false,
             ap_runnable: false,
             home_core: my_core(),
+            last_core: u32::MAX,
             // The boot task has never run a floating-point instruction, and
             // nothing loaded registers for it - whatever the bootloader left in
             // them is not its state.
@@ -2383,6 +2387,11 @@ impl Table {
         #[cfg(mpos_fpu_trap)]
         self.hand_over_fpu(from, id);
         self.set_cur(id);
+        // The core a task last entered on is a field a monitor reads back
+        // (`/proc/<pid>/stat`'s 39), so it is recorded where the entry is.
+        if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
+            task.last_core = Self::core_slot() as u32;
+        }
         // Publish it where another core can read it without the table lock -
         // the per-processor block a cross-core wake or a debugger asks.
         // A task is running on this core now, so whatever this core switched
@@ -3271,6 +3280,7 @@ impl Table {
             exited: false,
             ap_runnable: false,
             home_core: my_core(),
+            last_core: u32::MAX,
             body: Some(Box::new(body)),
             space: None,
             user: false,

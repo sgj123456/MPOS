@@ -2818,6 +2818,33 @@ fn user_hz_ticks(ticks: u64) -> u64 {
     ticks * 100 / hz
 }
 
+/// `/proc/<pid>/stat`'s field 39, on the machine: the core the task last
+/// entered on. A task
+/// that has never run reports 0, the processor a caller on the boot core sees.
+#[cfg(target_os = "none")]
+fn processor_field(last: u32) -> usize {
+    if last == u32::MAX {
+        0
+    } else {
+        (last as usize) % crate::percpu::MAX_CPUS
+    }
+}
+
+/// Field 39: the machine's snapshot carries the core the task last entered
+/// on; the host's `Process` has no scheduler behind it and answers the boot
+/// core, which is where every host test runs anyway.
+fn processor_of(task: &Process) -> usize {
+    #[cfg(target_os = "none")]
+    {
+        processor_field(task.last_core)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = task;
+        0
+    }
+}
+
 fn stat_line(pid: usize, tid: usize, whole: bool) -> Option<String> {
     let task = task(tid)?;
     Some(stat_text(&stat_fields(&task, tid, whole), pid))
@@ -2966,12 +2993,12 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
             "{}",
             exit_signal_field(task.exit_signal, task.tid != task.pid)
         )),
-        Cow::Borrowed("0"), // processor
-        Cow::Borrowed("0"), // rt_priority
-        Cow::Borrowed("0"), // policy
-        Cow::Borrowed("0"), // delayacct_blkio_ticks
-        Cow::Borrowed("0"), // guest_time
-        Cow::Borrowed("0"), // cguest_time
+        Cow::Owned(alloc::format!("{}", processor_of(task))), // processor
+        Cow::Borrowed("0"),                                   // rt_priority
+        Cow::Borrowed("0"),                                   // policy
+        Cow::Borrowed("0"),                                   // delayacct_blkio_ticks
+        Cow::Borrowed("0"),                                   // guest_time
+        Cow::Borrowed("0"),                                   // cguest_time
         // Fields 45-51: where the image was loaded and where its entry block's
         // strings sit, all recorded at load. Linux writes them from
         // `fs/binfmt_elf.c`'s program-header walk once per `exec` and prints

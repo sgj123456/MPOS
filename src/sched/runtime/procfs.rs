@@ -211,6 +211,9 @@ const COMM_MAX: usize = 15;
 /// the facts come out in one look and the file is built from the copy.
 #[derive(Clone)]
 pub struct TaskSnapshot {
+    /// The core this task last entered on, or `u32::MAX` before its first run.
+    /// `/proc/<pid>/stat`'s field 39 reads it back.
+    pub last_core: u32,
     /// The scheduler's own id for this thread.
     pub tid: usize,
     /// The process id - the thread group leader's tid, which is what `getpid`
@@ -839,6 +842,7 @@ pub(crate) fn snapshot_of(t: &Table, id: TaskId, task: &Task) -> TaskSnapshot {
     let (ignored, caught) = disposition_sets(task.dispositions.snapshot());
     let credentials = task.mm.credentials();
     TaskSnapshot {
+        last_core: task.last_core,
         tid: id.0,
         pid: task.tgid.0,
         parent: task.parent.map(|parent| parent.0),
