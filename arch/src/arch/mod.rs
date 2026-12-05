@@ -300,8 +300,10 @@ pub fn start_periodic_timer(period_ms: u32) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // No port yet: an aarch64 AP does not run kernel code at all.
+        // This core's own comparator, at the tick rate the boot measured: the
+        // second machine's slice boundary belongs to the core it interrupts.
         let _ = period_ms;
+        aarch64::timer::arm_periodic_here();
     }
 }
 

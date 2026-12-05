@@ -124,6 +124,15 @@ pub fn arm_next_period() {
     enable();
 }
 
+/// Arm this core's own comparator one period out, without touching the boot
+/// processor's `NEXT` or the machine's tick count: this is the second
+/// comparator's job (a slice boundary that belongs to the core it interrupts).
+pub fn arm_periodic_here() {
+    let deadline = read_cntpct().wrapping_add(PERIOD.load(Ordering::Relaxed));
+    set_deadline(deadline);
+    enable();
+}
+
 /// The counter's raw value, for callers that need the machine's own units.
 pub fn counter() -> u64 {
     read_cntpct()

@@ -823,7 +823,11 @@ extern "C" fn irq(frame: *mut ()) {
     let in_user = system_register("spsr") & 0b1111 == 0;
     let user_ip = system_register("elr") as usize;
     if intid == gic::TIMER_INTID {
-        timer::tick();
+        if crate::hal::core_index() == 0 {
+            timer::tick();
+        } else {
+            timer::arm_periodic_here();
+        }
         crate::hal::kernel::charge_cpu(in_user);
         ticked = true;
     } else if intid == gic::VTIMER_INTID {

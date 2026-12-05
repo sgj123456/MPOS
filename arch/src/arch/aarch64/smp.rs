@@ -91,6 +91,10 @@ struct Handoff {
     /// translation is on, which separates "the mapping is wrong" from "the
     /// landing address is wrong" when a core does not arrive.
     record: u64,
+    /// The landing address the stub actually loaded, written while translation
+    /// is off: a zero there says the record was read wrong, not that the jump
+    /// was refused.
+    jumped_to: u64,
     /// `CPACR_EL1` as the boot processor has it. A core that starts at EL2 with
     /// the reset value traps its first FP/SIMD instruction to EL2 - `movi v0.2d`
     /// in the kernel's own `Task` initialiser, which is the EC 0x07 that stopped
@@ -106,7 +110,8 @@ const _: () = assert!(core::mem::offset_of!(Handoff, sctlr) == 56);
 const _: () = assert!(core::mem::offset_of!(Handoff, sp) == 72);
 const _: () = assert!(core::mem::offset_of!(Handoff, entry) == 80);
 const _: () = assert!(core::mem::offset_of!(Handoff, record) == 88);
-const _: () = assert!(core::mem::offset_of!(Handoff, cpacr) == 96);
+const _: () = assert!(core::mem::offset_of!(Handoff, cpacr) == 104);
+const _: () = assert!(core::mem::offset_of!(Handoff, jumped_to) == 96);
 
 // The stub: record where we are, demote to EL1 if the firmware handed us the
 // core at EL2, install the boot processor's translation, and jump into the
@@ -184,7 +189,9 @@ core::arch::global_asm!(
     "ldr x8, [x19, #16]",
     "ldr x9, [x19, #88]", // `record`, see the const assertions below.
     "ldr x7, [x19, #56]",
-    "ldr x6, [x19, #96]",
+    "ldr x10, [x19, #80]",
+    "str x10, [x19, #96]",
+    "ldr x6, [x19, #104]",
     "msr cpacr_el1, x6",
     "isb",
     "mov x6, #2",
@@ -282,6 +289,7 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             sp: crate::hal::phys_to_virt(stack + 4 * mpos_vm::PAGE_SIZE) as u64,
             entry: entry as u64,
             record: crate::hal::phys_to_virt(page) as u64,
+            jumped_to: 0,
             cpacr,
         };
         unsafe { core::ptr::write(virt, record) };
@@ -311,19 +319,22 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
         let page = HANDOFF[slot].load(Ordering::Acquire);
         let id = HANDOFF_ID[slot].load(Ordering::Acquire);
         let virt = crate::hal::phys_to_virt(page) as *const Handoff;
-        let (stage, el, self_id) = unsafe {
+        let (stage, el, self_id, jumped) = unsafe {
             (
                 core::ptr::read_volatile(&(*virt).stage),
                 core::ptr::read_volatile(&(*virt).el),
                 core::ptr::read_volatile(&(*virt).self_id),
+                core::ptr::read_volatile(&(*virt).jumped_to),
             )
         };
+        let _ = jumped;
         crate::hal::kernel::kprintln!(
-            "smp: core {id:x} accepted={} stub stage {} el {} self {:x}",
+            "smp: core {id:x} accepted={} stub stage {} el {} self {:x} entry={:x}",
             if accepted > 0 { "yes" } else { "no" },
             stage,
             el,
-            self_id
+            self_id,
+            jumped
         );
     }
     accepted
