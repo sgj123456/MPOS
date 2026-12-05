@@ -11,7 +11,7 @@
 //! Registering the whole suite on a machine with no APs was the older shape:
 //! the cases were vacuous there, which is not evidence.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use alloc::string::String;
 
@@ -382,6 +382,32 @@ fn a_task_queued_for_a_core_runs_quickly(_info: &crate::boot::BootInfo) -> Resul
 /// Registered on the second machine, where the first machine's own suite
 /// already carries these two by the same names; the third is new on both.
 #[cfg(target_arch = "aarch64")]
+#[cfg(target_arch = "aarch64")]
+static STOLEN_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+#[cfg(target_arch = "aarch64")]
+fn a_task_queued_for_a_core_the_machine_lacks_runs(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    STOLEN_RAN.store(u32::MAX, Ordering::Release);
+    let start = crate::hal::since_boot_nanos();
+    let _ = crate::sched::spawn_on_core(7, || {
+        STOLEN_RAN.store(crate::hal::core_index(), Ordering::Release);
+    });
+    let _ = crate::sched::block_until_nanos(
+        || STOLEN_RAN.load(Ordering::Acquire) != u32::MAX,
+        start + 200_000_000,
+    );
+    let ran = STOLEN_RAN.load(Ordering::Acquire);
+    case_check!(
+        ran != u32::MAX,
+        "a task whose core this machine does not have was never picked up"
+    );
+    println!("smp: a task queued for core slot 7 ran on core {ran:x}");
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
 pub const PORTABLE_SUITE: Suite = Suite {
     name: "smp.portable",
     phase: Phase::Scheduler,
@@ -417,6 +443,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "a_task_queued_for_a_core_runs_quickly",
             run: a_task_queued_for_a_core_runs_quickly,
+        },
+        Case {
+            name: "a_task_queued_for_a_core_the_machine_lacks_runs",
+            run: a_task_queued_for_a_core_the_machine_lacks_runs,
         },
     ],
 };

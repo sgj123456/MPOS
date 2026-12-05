@@ -3101,7 +3101,20 @@ impl Table {
                 if sched.has_matching(&mut own) {
                     sched.pick_matching(&mut own)
                 } else {
-                    None
+                    // Nothing of this core's own: take a task another core was
+                    // handed, and let the core that runs it own it. Only kernel
+                    // work moves this way - a user task still needs a core this
+                    // machine has restored an address space on, which is the
+                    // next rung.
+                    sched.pick_matching(|id| {
+                        tasks[id.0].as_ref().is_some_and(|task| {
+                            !task.exited
+                                && id != running
+                                && !task.user
+                                && !task.ap_runnable
+                                && (task.home_core as usize) % crate::percpu::MAX_CPUS != slot
+                        })
+                    })
                 }
             } else {
                 // Any **kernel** task that belongs to this core: the run queue
@@ -3132,6 +3145,12 @@ impl Table {
                 }
             }
         };
+        if let Some(id) = picked
+            && let Some(task) = self.tasks[id.0].as_mut()
+            && (task.home_core as usize) % crate::percpu::MAX_CPUS != Self::core_slot()
+        {
+            task.home_core = Self::core_slot() as u32;
+        }
         match picked {
             Some(id) => {
                 LAST_RAN_SLOT.store(id.0, core::sync::atomic::Ordering::Relaxed);
