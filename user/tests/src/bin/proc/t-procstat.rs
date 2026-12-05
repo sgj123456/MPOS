@@ -347,6 +347,37 @@ fn the_one_cpu_is_the_whole_machine(r: &mut Report) {
     );
 }
 
+fn the_stat_record_names_a_processor_the_machine_has(r: &mut Report) {
+    // `/proc/<pid>/stat`'s field 39. Linux writes the processor the task is on;
+    // this kernel writes the core it last entered on, so a running task reads
+    // the core it is running on. A number outside the machine would send a
+    // monitor's per-core bookkeeping to a core that does not exist.
+    if host_run() {
+        return;
+    }
+    let raw = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The comm field may hold spaces; the fields are counted from the `)` that
+    // closes it, which is where every parser has to start (field 3 onward).
+    let Some((_, rest)) = raw.rsplit_once(") ") else {
+        r.check("the stat record parses", false);
+        return;
+    };
+    let fields: Vec<&str> = rest.split(' ').collect();
+    let processor: Option<u32> = fields.get(36).and_then(|word| word.parse().ok());
+    let cores = std::fs::read_to_string("/proc/stat")
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.strip_prefix("cpu")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .count() as u32;
+    r.check(
+        &format!("field 39 names a processor this machine has ({processor:?} of {cores})"),
+        processor.is_some_and(|p| p < cores.max(1)),
+    );
+}
+
 fn main() {
     let mut r = Report::new();
     the_cpu_line_is_ten_columns_of_counters(&mut r);
@@ -355,5 +386,6 @@ fn main() {
     the_task_and_switch_counters_count(&mut r);
     the_runnable_and_blocked_counts_read(&mut r);
     the_one_cpu_is_the_whole_machine(&mut r);
+    the_stat_record_names_a_processor_the_machine_has(&mut r);
     r.finish();
 }

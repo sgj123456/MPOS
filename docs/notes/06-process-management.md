@@ -7779,7 +7779,7 @@ the scheduler places a task by its `home_core`, so pinning is a named gap
 is judged the way Linux judges it. Pins: `t-sched-getaffinity` (the mask equals
 the cores `/proc/stat` lists), `t-procstat` (one line per core, zeros, and the
 two doors agree), and the host case
-`affinity_masks_name_every_core_the_machine_brought_up`.
+`affinity_masks_name_every_core_the_machine_brought_up`. Field 39 (`processor`) used to be the literal `0`; it now reads the core the task last entered on (`Table::enter` records it), and `t-procstat` claims it names a processor the machine has (`Some(0) of 4` on both arms, 2026-12-05).
 
 ## §6.101 `/proc/<pid>/stat`'s nice pair were two literals (LANDED 2026-11-07)
 
