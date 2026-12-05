@@ -3400,7 +3400,23 @@ pub(crate) fn handle_sched_getaffinity(args: [usize; crate::syscall::ARG_COUNT])
     // and answers 64 on a 16-core host; this kernel fills the one word it has
     // cores for and answers 8, and zeroes the rest of whatever buffer the
     // caller gave (`t-sched-getaffinity`).
-    let bits = crate::smp::online_mask();
+    // ...unless the task expressed a mask of its own, which is what a setter
+    // call is for: the two doors read the same field (`sched::affinity_of`), so
+    // a caller cannot write one mask and read the machine's.
+    #[cfg(target_os = "none")]
+    let bits = {
+        let target = if pid == 0 {
+            Some(crate::sched::current())
+        } else {
+            crate::sched::resolve_pid(pid as i64)
+        };
+        target.map_or_else(crate::smp::online_mask, crate::sched::affinity_of)
+    };
+    #[cfg(not(target_os = "none"))]
+    let bits = {
+        let _ = pid;
+        crate::smp::online_mask()
+    };
     unsafe {
         // Zero only the word this machine fills: Linux left the rest of a
         // caller's longer buffer untouched (measured, `r3.c`), and writing a
@@ -3452,10 +3468,14 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
     }
     // The request has to name at least one core this machine has. A request
     // shorter than a word still carries the low cores, so only as many bytes as
-    // the caller gave are read, whatever `len` is. The mask is not remembered
-    // yet - the scheduler places a task by its `home_core`, so pinning is a
-    // named gap - and what this door guarantees is that the request is judged
-    // the way Linux judges it (`t-affinity-rules`).
+    // the caller gave are read, whatever `len` is.
+    //
+    // The mask is remembered now: `sched::set_affinity` expresses it on the
+    // task, and the picker's one question becomes `may_run_on`, which the mask
+    // answers alone once expressed. A user task is still placed on the boot
+    // core whatever the mask says - this machine has not restored an address
+    // space on an application processor yet - and that is the named gap this
+    // door's paragraph is about, not a silent one.
     let mut named = 0u64;
     let bytes = len.min(core::mem::size_of::<u64>());
     unsafe {
@@ -3464,6 +3484,19 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
     if named & crate::smp::online_mask() == 0 {
         return err::EINVAL;
     }
+    #[cfg(target_os = "none")]
+    {
+        let target = if pid == 0 {
+            Some(crate::sched::current())
+        } else {
+            crate::sched::resolve_pid(pid as i64)
+        };
+        if let Some(target) = target {
+            crate::sched::set_affinity(target, named & crate::smp::online_mask());
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = named;
     0
 }
 

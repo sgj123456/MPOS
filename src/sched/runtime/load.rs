@@ -2007,26 +2007,3 @@ pub fn lazy_layout_rules() -> Result<(), String> {
     );
     Ok(())
 }
-
-/// Selftest door: express `mask` on the task another core was handed, so a
-/// case can move work between cores without a task identity to call from.
-#[cfg(feature = "selftest")]
-pub(crate) fn set_affinity(id: TaskId, mask: u64) {
-    crate::sched::with_table_public(|table| table.set_affinity_for_test(id, mask));
-    // A mask makes cores that could not take this task eligible, and a core
-    // asleep in its idle park is not looking at the queue: tell each one the
-    // mask names, except the core doing the talking.
-    #[cfg(target_os = "none")]
-    {
-        let me = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
-        for core in 0..crate::percpu::MAX_CPUS {
-            if core != me && mask & (1u64 << core) != 0 {
-                let _ = crate::hal::wake_core(core as u32);
-            }
-        }
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = (id, mask);
-    }
-}

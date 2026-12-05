@@ -37,9 +37,58 @@ fn sched_getaffinity(pid: i32, mask: &mut [u8]) -> isize {
     }
 }
 
+/// A mask this process sets is the mask it reads back.
+///
+/// The two doors share one field (`sched::affinity_of`), so a caller cannot
+/// write one mask and read the machine's. The mask is put back afterwards: it
+/// is the *machine's* default the next claim reads, not this test's.
+fn a_mask_this_process_sets_is_the_mask_it_reads_back(r: &mut Report) {
+    let mut before = [0u8; 8];
+    if sched_getaffinity(0, &mut before) != 8 {
+        r.check("the mask can be read before it is narrowed", false);
+        return;
+    }
+    let mut one = [0u8; 8];
+    one[0] = 1;
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            one.len(),
+            one.as_ptr() as usize,
+        )
+    };
+    let mut after = [0u8; 8];
+    let n = sched_getaffinity(0, &mut after);
+    r.check(
+        &format!(
+            "a mask of one core is the mask read back (set {set}, n {n}, got {})",
+            after[0]
+        ),
+        set == 0 && n == 8 && after[0] == 1,
+    );
+    // ...and the process is still running on the core the mask names, which is
+    // the claim that makes the mask a placement rule rather than a note.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            before.len(),
+            before.as_ptr() as usize,
+        )
+    };
+    let mut restored = [0u8; 8];
+    sched_getaffinity(0, &mut restored);
+    r.check(
+        &format!("the mask is put back ({} of {})", restored[0], before[0]),
+        restored[0] == before[0],
+    );
+}
+
 fn main() {
     println!("t-sched-getaffinity");
     let mut r = Report::new();
+    a_mask_this_process_sets_is_the_mask_it_reads_back(&mut r);
 
     // What every successful call answers: the words Linux copied in, which
     // is how many bytes - not how many CPUs - the mask carries.

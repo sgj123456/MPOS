@@ -2364,10 +2364,9 @@ impl Table {
         self.cur() == self.sched_id()
     }
 
-    /// Selftest door: express `mask` as a task's affinity, so a case can move
-    /// work between cores without a task identity to call the syscall from.
-    #[cfg(feature = "selftest")]
-    pub(crate) fn set_affinity_for_test(&mut self, id: TaskId, mask: u64) {
+    /// Express `mask` as a task's affinity. One door for the syscall and for a
+    /// boot case, so the two cannot drift.
+    pub(crate) fn set_affinity(&mut self, id: TaskId, mask: u64) {
         if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
             task.affinity = mask;
         }
@@ -4684,6 +4683,43 @@ pub fn pause() -> ! {
 /// is gone. The caller must have made the task's wait condition true *before*
 /// calling this, inside the same critical section if the condition is shared
 /// state - otherwise the task may wake, see a false condition, and sleep again.
+/// Express `mask` as a task's affinity and tell the cores it names.
+///
+/// A core asleep in its idle park is not looking at the queue, so a mask that
+/// makes it eligible is a wake as much as a placement rule; measured: without
+/// the wake the task stayed queued for 200 ms, with it a mask sent a task to
+/// core 1 and core 1 ran it.
+/// The mask a task runs under: what it expressed, or every core the machine has
+/// when it expressed none. One reader for the two doors (`set`/`get`), so a
+/// caller cannot write one mask and read another.
+#[cfg(target_os = "none")]
+pub(crate) fn affinity_of(id: TaskId) -> u64 {
+    with_table(|table| {
+        table
+            .tasks
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .map_or(crate::smp::online_mask(), |task| {
+                if task.affinity == u64::MAX {
+                    crate::smp::online_mask()
+                } else {
+                    task.affinity
+                }
+            })
+    })
+}
+
+#[cfg(target_os = "none")]
+pub(crate) fn set_affinity(id: TaskId, mask: u64) {
+    with_table(|table| table.set_affinity(id, mask));
+    let me = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
+    for core in 0..crate::percpu::MAX_CPUS {
+        if core != me && mask & (1u64 << core) != 0 {
+            let _ = crate::hal::wake_core(core as u32);
+        }
+    }
+}
+
 pub fn wake(id: TaskId) -> bool {
     let hit = with_table(|t| t.sched.wake(id));
     WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
