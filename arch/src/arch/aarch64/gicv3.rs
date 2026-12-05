@@ -369,8 +369,3 @@ pub fn send_sgi(id: u32, intid: u32) -> bool {
     isb();
     true
 }
-
-/// Wake-ups this core has answered, for the boot's probe to count.
-pub fn note_interrupt() {
-    super::smp::note_interrupt();
-}

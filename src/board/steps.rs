@@ -75,7 +75,8 @@ pub fn start_scheduler() {
 /// The probe task is `ap_runnable` - the only kind an AP may pick - so this
 /// reads the ready queue on another core without moving the rest of the boot
 /// off the boot processor. A machine whose APs never started does nothing
-/// here (aarch64 has none until PSCI start).
+/// here, and so does the second machine: its APs park in `ap_entry` until a
+/// scheduler loop of their own is wired (docs/notes/13-machine-seam.md 13.16).
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub fn smp_scheduler_probe() {
     // The LAPIC timer rate is measured once, here, on the boot core, before any
