@@ -1717,6 +1717,13 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
     let id = with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
         t.task_mut(id).home_core = core;
+        // A core this machine does not have cannot be named by the membership
+        // bit that decides where the task runs: it belongs to every core it
+        // has, so the caller's request is answered rather than swallowed.
+        let named = 1u64 << (core as usize % crate::percpu::MAX_CPUS);
+        if super::online_mask() & named == 0 {
+            t.task_mut(id).affinity = super::online_mask();
+        }
         t.sched.push_ready(id, Priority::NORMAL);
         id
     });
