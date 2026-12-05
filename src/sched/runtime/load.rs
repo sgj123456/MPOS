@@ -1264,7 +1264,6 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
             stack: Some(stack),
             exited: false,
             ap_runnable: false,
-            home_core: super::my_core(),
             last_core: u32::MAX,
             affinity: u64::MAX,
             body: None,
@@ -1500,7 +1499,6 @@ pub fn try_spawn_user(
             stack: Some(stack),
             exited: false,
             ap_runnable: false,
-            home_core: super::my_core(),
             last_core: u32::MAX,
             affinity: u64::MAX,
             body: None,
@@ -1700,7 +1698,6 @@ pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {
     with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
         t.task_mut(id).ap_runnable = true;
-        t.task_mut(id).home_core = u32::MAX;
         t.sched.push_ready(id, Priority::NORMAL);
         id
     })
@@ -1716,7 +1713,12 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
     );
     let id = with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
-        t.task_mut(id).home_core = core;
+        let named = 1u64 << (core as usize % crate::percpu::MAX_CPUS);
+        t.task_mut(id).affinity = if super::online_mask() & named == 0 {
+            super::online_mask()
+        } else {
+            named
+        };
         // A core this machine does not have cannot be named by the membership
         // bit that decides where the task runs: it belongs to every core it
         // has, so the caller's request is answered rather than swallowed.

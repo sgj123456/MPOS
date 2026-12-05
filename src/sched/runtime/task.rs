@@ -1371,7 +1371,6 @@ pub(crate) struct Task {
     /// The core this task belongs to: the picker on any other core leaves it
     /// alone. `u32::MAX` means "no core in particular" (a probe the boot queued
     /// for whichever application processor comes first).
-    pub(crate) home_core: u32,
     /// The core this task last entered on, or `u32::MAX` before its first
     /// run - `/proc/<pid>/stat`'s field 39.
     pub(crate) last_core: u32,
@@ -2122,7 +2121,6 @@ impl Task {
             stack: None,
             exited: false,
             ap_runnable: false,
-            home_core: my_core(),
             last_core: u32::MAX,
             affinity: {
                 let claimed = crate::percpu::here()
@@ -2385,7 +2383,7 @@ impl Table {
         if task.affinity != u64::MAX {
             return task.affinity & (1u64 << slot) != 0;
         }
-        (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
+        slot == 0
     }
 
     fn core_slot() -> usize {
@@ -3184,12 +3182,6 @@ impl Table {
                 }
             }
         };
-        if let Some(id) = picked
-            && let Some(task) = self.tasks[id.0].as_mut()
-            && (task.home_core as usize) % crate::percpu::MAX_CPUS != Self::core_slot()
-        {
-            task.home_core = Self::core_slot() as u32;
-        }
         match picked {
             Some(id) => {
                 LAST_RAN_SLOT.store(id.0, core::sync::atomic::Ordering::Relaxed);
@@ -3309,7 +3301,6 @@ impl Table {
             stack: Some(stack),
             exited: false,
             ap_runnable: false,
-            home_core: my_core(),
             last_core: u32::MAX,
             affinity: u64::MAX,
             body: Some(Box::new(body)),
