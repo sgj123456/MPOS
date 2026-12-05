@@ -81,6 +81,12 @@ pub fn available() -> bool {
 /// named, so a machine whose firmware sits at EL3 and one whose PSCI is
 /// emulated at EL2 both work without this code knowing which.
 pub fn cpu_on(mpidr: u64, entry: u64, context: u64) -> bool {
+    cpu_on_raw(mpidr, entry, context) == 0
+}
+
+/// The same call, with PSCI's own return word kept: `0` is success, and the
+/// negative codes are what a refused start actually says.
+pub fn cpu_on_raw(mpidr: u64, entry: u64, context: u64) -> u64 {
     let function = CPU_ON;
     let ret: u64 = match CONDUIT.load(Ordering::Relaxed) {
         // SAFETY: as `system_off`'s arms: the function id and its three
@@ -95,9 +101,9 @@ pub fn cpu_on(mpidr: u64, entry: u64, context: u64) -> bool {
             asm!("smc #0", inout("x0") r, in("x1") mpidr, in("x2") entry, in("x3") context, options(nomem));
             r
         },
-        _ => return false,
+        _ => return u64::MAX,
     };
-    ret == 0
+    ret
 }
 
 /// End the machine: `SYSTEM_OFF` through the conduit the tree named.

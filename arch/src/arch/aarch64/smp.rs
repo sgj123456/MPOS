@@ -50,7 +50,7 @@ pub fn processors(info: &BootInfo) -> Vec<u32> {
 // PSCI `CPU_ON`: starting the cores the tree names
 // ---------------------------------------------------------------------------
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// How many processors a bring-up keeps a hand-off page for.
 const MAX_AP: usize = 8;
@@ -304,7 +304,9 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
         HANDOFF[slot].store(page, Ordering::Release);
         HANDOFF_ID[slot].store(id as usize, Ordering::Release);
         HANDED.store(slot + 1, Ordering::Release);
-        if super::psci::cpu_on(id as u64, stub_phys as u64, page as u64) {
+        let ret = super::psci::cpu_on_raw(id as u64, stub_phys as u64, page as u64);
+        CPU_ON_RET[slot].store(ret, Ordering::Release);
+        if ret == 0 {
             accepted += 1;
         }
     }
@@ -328,9 +330,10 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             )
         };
         let _ = jumped;
+        let ret = CPU_ON_RET[slot].load(Ordering::Acquire);
         crate::hal::kernel::kprintln!(
-            "smp: core {id:x} accepted={} stub stage {} el {} self {:x} entry={:x}",
-            if accepted > 0 { "yes" } else { "no" },
+            "smp: core {id:x} cpu_on={ret:#x} accepted={} stub stage {} el {} self {:x} entry={:x}",
+            if ret == 0 { "yes" } else { "no" },
             stage,
             el,
             self_id,
@@ -339,6 +342,10 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     }
     accepted
 }
+
+/// PSCI's own return word for each core's start: a refused core leaves `0`
+/// here, which is what a "never arrived" core reads as.
+static CPU_ON_RET: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Wake-ups this core has answered, by core id.
 static WORK: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
