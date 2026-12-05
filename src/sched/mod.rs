@@ -64,7 +64,9 @@ pub(crate) use runtime::{
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;
 #[cfg(target_os = "none")]
-pub(crate) use runtime::{affinity_of, set_affinity};
+pub(crate) use runtime::set_online_mask;
+#[cfg(target_os = "none")]
+pub(crate) use runtime::{affinity_of, online_mask, set_affinity};
 
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.
 ///

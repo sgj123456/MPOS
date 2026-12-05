@@ -67,7 +67,7 @@ pub use trace::*;
 pub use trail::*;
 
 use crate::sched::policy::TaskId;
-use core::sync::atomic::{AtomicBool, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 /// Task stacks are `2^STACK_ORDER` pages. The kernel stack has to hold the trap
 /// frames that stack up above a task the clock preempted *and* whatever the
@@ -223,3 +223,21 @@ pub(crate) const ASLR_STACK_PAGES: usize = 1 << 11;
 /// randomising a fixed-address image's placement would break it, because the
 /// addresses in its own instructions are the ones it was linked to run at.
 pub(crate) const ASLR_REGION_PAGES: usize = 1 << 28;
+
+/// The cores this machine brought up, as a mask of per-core ids.
+///
+/// It lives here rather than in `smp` so the scheduler can answer the affinity
+/// doors without depending on the module that starts the cores; `smp::install`
+/// publishes the computed mask through [`set_online_mask`].
+static ONLINE_MASK: AtomicU64 = AtomicU64::new(1);
+
+/// Publish the mask `smp::install` measured.
+#[cfg(target_os = "none")]
+pub(crate) fn set_online_mask(mask: u64) {
+    ONLINE_MASK.store(mask, core::sync::atomic::Ordering::Release);
+}
+
+/// The cores this machine brought up.
+pub(crate) fn online_mask() -> u64 {
+    ONLINE_MASK.load(core::sync::atomic::Ordering::Acquire)
+}

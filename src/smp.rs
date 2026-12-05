@@ -593,6 +593,19 @@ pub fn online_count() -> usize {
 /// promise there is nowhere to run. A core whose id is past the word's reach
 /// cannot be named in one word, so the shift is guarded rather than trusted.
 pub fn online_mask() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        crate::sched::online_mask()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        compute_online_mask()
+    }
+}
+
+/// The same mask, computed from the registered ids - `install` publishes it so
+/// the scheduler can answer without depending on this module.
+fn compute_online_mask() -> u64 {
     let mut bits = 0u64;
     for slot in SLOTS.iter() {
         let id = slot.id.load(Ordering::Acquire);
@@ -601,6 +614,11 @@ pub fn online_mask() -> u64 {
         }
     }
     bits | 1
+}
+
+#[cfg(target_os = "none")]
+fn publish_online_mask() {
+    crate::sched::set_online_mask(compute_online_mask());
 }
 
 /// The registered ids, into `out`; returns how many were written.
@@ -638,6 +656,8 @@ pub fn install(processors: &[u32], boot: u32) {
     for id in processors {
         register(*id);
     }
+    #[cfg(target_os = "none")]
+    publish_online_mask();
     // The one running is the one whose id the hardware just answered - not
     // "the first the firmware listed". The two agree on every machine measured
     // so far, and a machine where they did not would otherwise mark a parked

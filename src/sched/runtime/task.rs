@@ -4699,9 +4699,9 @@ pub(crate) fn affinity_of(id: TaskId) -> u64 {
             .tasks
             .get(id.0)
             .and_then(Option::as_ref)
-            .map_or(crate::smp::online_mask(), |task| {
+            .map_or(super::online_mask(), |task| {
                 if task.affinity == u64::MAX {
-                    crate::smp::online_mask()
+                    super::online_mask()
                 } else {
                     task.affinity
                 }
