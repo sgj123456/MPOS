@@ -3107,9 +3107,12 @@ impl Table {
                         if task.ap_runnable {
                             return true;
                         }
-                        !task.user
-                            && crate::sched::ap_work_allowed()
-                            && (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
+                        // `home_core` scopes the work to one core already; the
+                        // global "may application processors work yet" flag that
+                        // used to stand here was a second door, and a closed one
+                        // hid a queued task from a core that had landed
+                        // (measured: quiet for 1 s, and 200 ms more after an SGI).
+                        !task.user && (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
                     })
                 })
             }

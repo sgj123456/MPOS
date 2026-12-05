@@ -1668,20 +1668,6 @@ pub(crate) fn run_scheduler_here() {
     scheduler_loop()
 }
 
-/// Start a kernel task that a core other than the boot processor may run.
-///
-/// The only kind of task an AP is allowed to pick (`Task::ap_runnable`): the
-/// probe that shows a core's own scheduler dispatching from the ready queue.
-/// Whether an application processor may take an ordinary kernel task of the
-/// boot's own making.
-///
-/// Off until the boot asks: much of this kernel is still written for one core (a
-/// task that prints, a task that pumps a device), so a core is let into that work
-/// only for the turn that demonstrates the shared queue. The flag lives here, in
-/// the scheduler, because the picker is what reads it - the `smp` side only sets
-/// it, which is the direction of the one dependency between the two.
-static AP_WORK: AtomicBool = AtomicBool::new(false);
-
 /// Whether an application processor may arm its own periodic timer.
 ///
 /// Off until the boot asks, for the same reason [`AP_WORK`] is off: an
@@ -1700,16 +1686,6 @@ pub(crate) fn allow_ap_timers(allowed: bool) {
 /// Whether they may right now.
 pub(crate) fn ap_timers_allowed() -> bool {
     AP_TICK.load(Ordering::Acquire)
-}
-
-/// Let the application processors take ordinary kernel tasks, or stop them.
-pub(crate) fn allow_ap_work(allowed: bool) {
-    AP_WORK.store(allowed, Ordering::Release);
-}
-
-/// Whether they may right now.
-pub(crate) fn ap_work_allowed() -> bool {
-    AP_WORK.load(Ordering::Acquire)
 }
 
 pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {

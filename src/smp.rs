@@ -267,10 +267,6 @@ pub fn enter_scheduler_job() {
 /// that prints, a task that pumps a device), so a core is only let into that
 /// work while the boot asks it to demonstrate the shared queue.
 #[cfg(target_os = "none")]
-pub fn allow_ap_work(allowed: bool) {
-    crate::sched::allow_ap_work(allowed);
-}
-
 /// Let the application processors arm their own periodic timers, or stop them.
 #[cfg(target_os = "none")]
 pub fn allow_ap_timers(allowed: bool) {
@@ -293,7 +289,6 @@ static WORK_BASELINE: [AtomicU32; MAX_CPUS] = [
 /// is, not flagged `ap_runnable`, so the run queue may hand them to any core.
 #[cfg(target_os = "none")]
 pub fn spawn_kernel_work(count: usize) {
-    allow_ap_work(true);
     for (slot, baseline) in WORK_BASELINE.iter().enumerate() {
         baseline.store(
             crate::percpu::of(slot as u32).dispatched(),

@@ -223,7 +223,6 @@ pub fn smp_work_probe() {
         }
         mpos::sched::sleep_ticks(1);
     }
-    mpos::smp::allow_ap_work(false);
     let left = mpos::smp::work_left();
     mpos::smp::record_own_cores();
     let cores = mpos::smp::owned_work_cores();
