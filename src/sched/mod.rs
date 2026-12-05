@@ -63,6 +63,8 @@ pub(crate) use runtime::{
 /// The selftest doors the boot's `smp` suite asks.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::set_affinity;
 
 /// One call a task is inside: what `/proc/<pid>/syscall` prints for it.
 ///

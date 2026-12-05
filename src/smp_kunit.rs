@@ -408,6 +408,36 @@ fn a_task_queued_for_a_core_the_machine_lacks_runs(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_arch = "aarch64")]
+static MASKED_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// An expressed affinity mask decides the core, and a core that may not run the
+/// task does not steal it: the task is queued on the boot's own core and taken
+/// by core 1 alone.
+#[cfg(target_arch = "aarch64")]
+fn a_mask_names_the_core_that_runs_the_work(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let boot = crate::smp::boot_id();
+    MASKED_RAN.store(u32::MAX, Ordering::Release);
+    let id = crate::sched::spawn_on_core(boot, || {
+        MASKED_RAN.store(crate::hal::core_index(), Ordering::Release);
+    });
+    crate::sched::set_affinity(id, 1u64 << 1);
+    let start = crate::hal::since_boot_nanos();
+    let _ = crate::sched::block_until_nanos(
+        || MASKED_RAN.load(Ordering::Acquire) != u32::MAX,
+        start + 200_000_000,
+    );
+    let ran = MASKED_RAN.load(Ordering::Acquire);
+    case_check!(
+        ran == 1,
+        "the task a mask sent to core 1 ran on a different core or never ran"
+    );
+    println!("smp: a mask sent a task to core 1 and core {ran:x} ran it");
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
 pub const PORTABLE_SUITE: Suite = Suite {
     name: "smp.portable",
     phase: Phase::Scheduler,
@@ -447,6 +477,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "a_task_queued_for_a_core_the_machine_lacks_runs",
             run: a_task_queued_for_a_core_the_machine_lacks_runs,
+        },
+        Case {
+            name: "a_mask_names_the_core_that_runs_the_work",
+            run: a_mask_names_the_core_that_runs_the_work,
         },
     ],
 };

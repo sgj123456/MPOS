@@ -48,6 +48,8 @@ pub use child_exit::{
 };
 pub use child_mm::*;
 pub use child_signal::*;
+#[cfg(feature = "selftest")]
+pub(crate) use load::set_affinity;
 pub(crate) use load::spawn_on_core;
 pub(crate) use load::{allow_ap_timers, ap_timers_allowed};
 pub use load::{init, resolve_script, spawn, spawn_init, spawn_user, try_spawn_user};

@@ -1375,6 +1375,10 @@ pub(crate) struct Task {
     /// The core this task last entered on, or `u32::MAX` before its first
     /// run - `/proc/<pid>/stat`'s field 39.
     pub(crate) last_core: u32,
+    /// The cores this task may run on, as a mask of per-core slots; `u64::MAX`
+    /// means "no restriction expressed yet", which keeps the older `home_core`
+    /// rule in charge. `sched_setaffinity` writes it.
+    pub(crate) affinity: u64,
     pub(crate) body: Option<Box<dyn FnOnce()>>,
     /// The ring-3 address space; `None` for tasks that only run kernel code.
     pub(crate) space: Option<AddressSpace>,
@@ -2120,6 +2124,7 @@ impl Task {
             ap_runnable: false,
             home_core: my_core(),
             last_core: u32::MAX,
+            affinity: u64::MAX,
             // The boot task has never run a floating-point instruction, and
             // nothing loaded registers for it - whatever the bootloader left in
             // them is not its state.
@@ -2357,6 +2362,26 @@ impl Table {
     /// which no task of the machine is executing on it.
     pub(crate) fn on_scheduler(&self) -> bool {
         self.cur() == self.sched_id()
+    }
+
+    /// Selftest door: express `mask` as a task's affinity, so a case can move
+    /// work between cores without a task identity to call the syscall from.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn set_affinity_for_test(&mut self, id: TaskId, mask: u64) {
+        if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
+            task.affinity = mask;
+        }
+    }
+
+    /// May `task` run on a core whose per-core slot is `slot`?
+    ///
+    /// An expressed affinity mask decides alone; before one is expressed the
+    /// older rule stands - a task runs where it was queued (`home_core`).
+    pub(crate) fn may_run_on(task: &Task, slot: usize) -> bool {
+        if task.affinity != u64::MAX {
+            return task.affinity & (1u64 << slot) != 0;
+        }
+        (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
     }
 
     fn core_slot() -> usize {
@@ -3099,7 +3124,7 @@ impl Table {
                         !task.exited
                             && id != running
                             && !task.ap_runnable
-                            && (task.home_core as usize).is_multiple_of(crate::percpu::MAX_CPUS)
+                            && (task.user || Self::may_run_on(task, 0))
                     })
                 };
                 // Ask before taking: the same question a second pass would ask
@@ -3121,7 +3146,8 @@ impl Table {
                                 && id != running
                                 && !task.user
                                 && !task.ap_runnable
-                                && (task.home_core as usize) % crate::percpu::MAX_CPUS != slot
+                                && task.affinity == u64::MAX
+                                && !Self::may_run_on(task, slot)
                         })
                     })
                 }
@@ -3144,7 +3170,7 @@ impl Table {
                         // used to stand here was a second door, and a closed one
                         // hid a queued task from a core that had landed
                         // (measured: quiet for 1 s, and 200 ms more after an SGI).
-                        !task.user && (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
+                        !task.user && Self::may_run_on(task, slot)
                     })
                 };
                 if sched.has_matching(&mut own) {
@@ -3281,6 +3307,7 @@ impl Table {
             ap_runnable: false,
             home_core: my_core(),
             last_core: u32::MAX,
+            affinity: u64::MAX,
             body: Some(Box::new(body)),
             space: None,
             user: false,
