@@ -194,11 +194,13 @@ pub fn drain() {
         turns += 1;
         if turns == 400 {
             let ids = occupied_slots();
+            let details = slot_details();
             println!(
-                "drain: {} slot(s) after 400 turns (permanent {}) {:?}",
+                "drain: {} slot(s) after 400 turns (permanent {}) {:?} {:?}",
                 task_count(),
                 permanent_tasks(),
-                ids
+                ids,
+                details
             );
             panic!("drain: tasks nobody collects");
         }
@@ -589,4 +591,18 @@ fn the_span_record_reads_as_percentiles(_info: &crate::boot::BootInfo) -> Result
         got.samples
     );
     Ok(())
+}
+
+/// Slot, `user`, `ap_runnable`, `affinity` per occupied slot - a stranded
+/// task's shape is what names it, since a name is not kept.
+fn slot_details() -> alloc::vec::Vec<(usize, bool, bool, u64)> {
+    crate::sched::with_table(|t| {
+        (0..crate::sched::MAX_TASKS)
+            .filter_map(|slot| {
+                t.tasks[slot]
+                    .as_ref()
+                    .map(|task| (slot, task.user, task.ap_runnable, task.affinity))
+            })
+            .collect()
+    })
 }
