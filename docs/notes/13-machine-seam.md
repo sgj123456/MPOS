@@ -123,3 +123,5 @@ resolver and a busy host leave it too. The board's `9.1` line above is stale whe
 
 ---
 
+
+**A user task on an application processor: the root is restored, the page is what is missing (2026-12-05).** Opened both pickers to the mask and placed a user task on core 3. Three faults, all on core 3, each with its *own* `TTBR0` (`0x4280a000`, `0x42a06000`, `0x42a08000`), so `prepare` -> `switch_to_root` does run there; the failure is a level-3 data translation fault (`ESR 0x92000007`) at one `pc`/address in `ld-musl`, identical across processes. The machine's fill path (`resolve_cow_fault`, `resolve_anon_fault`, `resolve_stack_growth`) refuses it and `vma_prot_at` is never asked about that address, which is the next thing to explain: a page the boot processor has present, the started core walks as absent. QEMU TCG models no caches, so this is not cache visibility.
