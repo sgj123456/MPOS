@@ -145,6 +145,15 @@ pub fn work_count(id: u32) -> u32 {
     WORK[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Wake one core with the posted-work vector.
+pub fn wake_core(id: u32) -> bool {
+    if id == super::lapic::hardware_id() as u32 {
+        return false;
+    }
+    super::lapic::send_ipi(id as u8, super::lapic::IPI_VECTOR as u32);
+    true
+}
+
 pub fn wake_all(processors: &[u32], boot: u32) -> usize {
     let mut sent = 0;
     for &id in processors {

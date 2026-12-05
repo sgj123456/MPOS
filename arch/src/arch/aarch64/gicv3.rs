@@ -90,9 +90,46 @@ fn rd() -> usize {
     redist_phys()
 }
 
+/// One core's stride through the redistributor region: its 64 KiB RD frame and
+/// the 64 KiB SGI frame after it.
+const REDIST_STRIDE: usize = 0x0002_0000;
+
+/// `GICR_TYPER`: the frame's affinity in the high word, `Last` in bit 4 of the
+/// low one. With one core the first frame *was* this core; with several, the
+/// frame that names it is the one whose hot lines a wake-up must go through.
+const GICR_TYPER: usize = 0x0008;
+
+/// This core's redistributor RD frame, found by the affinity it names.
+///
+/// The scan stops at the frame whose `Last` bit is set, so a machine whose
+/// region does not name this core falls back to the first frame rather than
+/// reading past the region.
+fn own_rd() -> usize {
+    let base = redist_phys();
+    let me = super::smp::processor_id();
+    let mut frame = base;
+    for _ in 0..16 {
+        let low = read(frame, GICR_TYPER);
+        let high = read(frame, GICR_TYPER + 4);
+        if (high & 0x00ff_ffff) == me {
+            return frame;
+        }
+        if low & (1 << 4) != 0 {
+            break;
+        }
+        frame += REDIST_STRIDE;
+    }
+    base
+}
+
+/// This core's SGI frame, the one that owns INTID 0..32.
+fn own_sgi() -> usize {
+    own_rd() + SGI_OFFSET
+}
+
 /// This core's SGI frame: the frame that owns INTID 0..32.
 fn sgi() -> usize {
-    rd() + SGI_OFFSET
+    own_sgi()
 }
 
 fn at(phys: usize, offset: usize) -> *mut u32 {
@@ -173,6 +210,18 @@ fn dist() -> usize {
 }
 
 pub fn init() {
+    // (2) The distributor: affinity routing on, group 1 enabled. Written in one
+    // store because the two bits are the controller's mode, not two states.
+    write(dist(), GICD_CTLR, 0);
+    write(dist(), GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS);
+    init_core();
+}
+
+/// The half of the interface that belongs to **this** core: the redistributor's
+/// wake, its private lines, and the CPU interface. A started processor calls
+/// this before it enables interrupts; the boot processor's `init` calls it
+/// after the distributor's one-time programming.
+pub fn init_core() {
     // (1) The system register interface. SRE is the bit that makes every
     // `ICC_*` access below legal; DIB/DFB are allowed but not required.
     let sre = read_sys!("ICC_SRE_EL1");
@@ -186,11 +235,6 @@ pub fn init() {
             "GICv3: ICC_SRE_EL1.SRE did not stay set; no system register interface",
         );
     }
-
-    // (2) The distributor: affinity routing on, group 1 enabled. Written in one
-    // store because the two bits are the controller's mode, not two states.
-    write(dist(), GICD_CTLR, 0);
-    write(dist(), GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS);
 
     // (3) This core's redistributor awake. `ProcessorSleep` clear is the
     // request; `ChildrenAsleep` clear is the hardware saying it has happened.
@@ -220,6 +264,9 @@ pub fn init() {
     set_priority(gic::VTIMER_INTID, 0x80);
     enable(gic::VTIMER_INTID);
     enable(gic::TIMER_INTID);
+    // The wake-up a posted job rides: an SGI, so it costs a private frame's
+    // enable bit and nothing in the distributor.
+    enable(gic::IPI_INTID);
 
     // The console's line is an SPI, so its group and priority live in the
     // distributor even though it is the same wire.
@@ -298,4 +345,32 @@ pub fn state() -> gic::State {
         priority_mask: read_sys!("ICC_PMR_EL1") as u32,
         highest_pending: read_sys!("ICC_HPPIR1_EL1") as u32 & 0x00ff_ffff,
     }
+}
+
+/// Send `intid` to the core whose MPIDR affinity is `id`.
+///
+/// `ICC_SGI1R_EL1` carries the target list for one Aff0 value plus the Aff1..3
+/// of the target's cluster, so a core is named by its affinity and not by an
+/// index. Returns `false` for an affinity this encoding cannot name (Aff3 is
+/// zero on every machine this port has run on, and a non-zero one would need
+/// `ICC_SGI1R_EL1`'s 1-of-N form).
+pub fn send_sgi(id: u32, intid: u32) -> bool {
+    let aff0 = id & 0xff;
+    let aff1 = (id >> 8) & 0xff;
+    let aff2 = (id >> 16) & 0xff;
+    if (id >> 24) & 0xff != 0 {
+        return false;
+    }
+    // [15:0] target list (bit N = Aff0 N), [23:16] IntID, [39:32] Aff1,
+    // [47:40] Aff2.
+    let value =
+        (1u64 << aff0) | ((intid as u64) << 24) | ((aff1 as u64) << 32) | ((aff2 as u64) << 40);
+    write_sys!("ICC_SGI1R_EL1", value);
+    isb();
+    true
+}
+
+/// Wake-ups this core has answered, for the boot's probe to count.
+pub fn note_interrupt() {
+    super::smp::note_interrupt();
 }

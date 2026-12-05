@@ -213,6 +213,38 @@ pub(crate) fn report_failure(message: &str) {
 /// interrupts, which reads from a distance as "the clock is very fast". Linux
 /// programs the same `0x7` (`GICC_CTLR_ENABLE_BITS`), which is what made the
 /// register value - rather than the group choice - the thing to suspect.
+/// The software interrupt a posted job rides: the first SGI, which is the one
+/// a wake-up wants (highest priority in the group on the controllers this port
+/// has met, and nothing else uses it).
+pub const IPI_INTID: u32 = 0;
+
+/// The half of the controller that belongs to this core, for a processor the
+/// kernel starts: the boot's `init` has already programmed the distributor.
+pub fn init_core() {
+    if v3() {
+        super::gicv3::init_core();
+        return;
+    }
+    // GICv2 has no redistributor: this core's CPU interface is the memory the
+    // boot's `init` enabled, and there is nothing else to do but accept every
+    // priority and open the door.
+    write(cpu(), GICC_PMR, 0xff);
+    write(
+        cpu(),
+        GICC_CTLR,
+        GICC_CTLR_ENABLE_GRP0 | GICC_CTLR_ENABLE_GRP1 | GICC_CTLR_ACK_GRP1,
+    );
+}
+
+/// Send `intid` to the core whose id is `id`; `false` where the machine's
+/// controller cannot name it.
+pub fn send_sgi(id: u32, intid: u32) -> bool {
+    if v3() {
+        return super::gicv3::send_sgi(id, intid);
+    }
+    false
+}
+
 pub fn init() {
     if v3() {
         super::gicv3::init();

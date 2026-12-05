@@ -6,6 +6,7 @@
 //! [`crate::smp`] for what the kernel does with it.
 
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU32;
 use mpos_bootinfo::BootInfo;
 
 /// The MPIDR affinity of the processor running this call.
@@ -125,6 +126,9 @@ core::arch::global_asm!(
     "lsr x1, x1, #2",
     "str x1, [x19, #8]",
     "mrs x2, mpidr_el1",
+    // The id the rest of the kernel speaks: the three affinity bytes the tree's
+    // `cpu@` nodes and `SGI1R` name, without MPIDR's U/MT bits.
+    "and x2, x2, #0xffffff",
     "str x2, [x19, #16]",
     "mov x3, #1",
     "str x3, [x19]",
@@ -309,4 +313,35 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
         );
     }
     accepted
+}
+
+/// Wake-ups this core has answered, by core id.
+static WORK: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// Account one wake-up on the core that took it. The second machine's door for
+/// the same question `x86_64/smp.rs` answers under the same name.
+pub fn note_interrupt() {
+    let me = (processor_id() & 0xff) as usize;
+    WORK[me].fetch_add(1, Ordering::Release);
+}
+
+/// Wake-ups the core with this id has answered.
+pub fn work_count(id: u32) -> u32 {
+    WORK[(id & 0xff) as usize].load(Ordering::Acquire)
+}
+
+/// Wake one core with the posted-work SGI.
+pub fn wake_core(id: u32) -> bool {
+    super::gic::send_sgi(id, super::gic::IPI_INTID)
+}
+
+/// Wake every core in `processors` but `boot`; the count that was sent.
+pub fn wake_all(processors: &[u32], boot: u32) -> usize {
+    let mut sent = 0;
+    for &id in processors {
+        if id != boot && wake_core(id) {
+            sent += 1;
+        }
+    }
+    sent
 }

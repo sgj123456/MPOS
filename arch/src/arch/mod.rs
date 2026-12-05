@@ -217,6 +217,13 @@ pub use x86_64::context::{ABI_REG_COUNT, ABI_REG_INDEX};
 
 /// Turn this core's own interrupt delivery on (a started core's landing).
 pub fn bring_up_interrupts_here() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // This core's own redistributor and CPU interface: the distributor was
+        // programmed once by the boot processor, and nothing below it is shared.
+        aarch64::gic::init_core();
+        aarch64::vectors::init();
+    }
     #[cfg(target_arch = "x86_64")]
     {
         x86_64::gdt::load_here();
@@ -315,6 +322,22 @@ pub fn ensure_timer_calibrated() -> u64 {
     }
 }
 
+/// Wake the core whose id is `id`, for a task that was queued for it.
+///
+/// `false` where the machine cannot name that core, so a caller can tell "sent"
+/// from "there is no such core here" rather than reporting a wake-up it did not
+/// make.
+pub fn wake_core(id: u32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::smp::wake_core(id)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        aarch64::smp::wake_core(id)
+    }
+}
+
 pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
@@ -322,8 +345,7 @@ pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (processors, boot);
-        0
+        aarch64::smp::wake_all(processors, boot)
     }
 }
 
@@ -335,7 +357,6 @@ pub fn work_count(id: u32) -> u32 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = id;
-        0
+        aarch64::smp::work_count(id)
     }
 }

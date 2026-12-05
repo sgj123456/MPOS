@@ -845,6 +845,11 @@ extern "C" fn irq(frame: *mut ()) {
         // the block layer's non-reentrant borrows safe. No clock and nothing
         // to charge: the tick above is the only thing that moves the clock.
         crate::hal::kernel::service_blk();
+    } else if intid == gic::IPI_INTID {
+        // A posted job's wake-up: no clock, nothing to charge, and no work in
+        // the handler - the parking loop reads the job table on its next turn,
+        // which is why the count is the whole of the handler's business.
+        super::smp::note_interrupt();
     } else if intid == gic::SERIAL_INTID {
         // One line, two directions: a keystroke that arrived and a transmit
         // queue that has room are the same wire on this machine, and both are
