@@ -964,6 +964,61 @@ fn device_attributes(flags: MapFlags) -> u64 {
     (attributes(flags) & !(0b111 << ATTR_SHIFT)) | (ATTR_DEVICE << ATTR_SHIFT)
 }
 
+/// Map one frame at its **own** address, executable, in the kernel's tables.
+///
+/// This exists for the one moment a core cannot avoid: it is fetching from
+/// physical addresses with the MMU off, and the instruction that turns
+/// translation on is followed by a fetch that the new tables must answer. A
+/// kernel whose only mapping of its own code is the higher half therefore needs
+/// this page, at this address - a boot processor does not, because its own
+/// `enable_mmu` switches to tables that already answer the address it is
+/// executing from (the loader's window), and an application processor started by
+/// `CPU_ON` inherits no such window.
+///
+/// The page is mapped read-and-execute only, so the W^X rule keeps it readable
+/// by EL1 alone. It is one page, at a low address, and it is a cost named rather
+/// than hidden: the low half of the kernel's root holds a frame no process can
+/// reach (the descriptor has no `AP_USER`) and nothing else gains by it.
+pub fn map_exec_identity(phys: usize) {
+    let root = kernel_root();
+    assert!(
+        root != 0,
+        "aarch64: no kernel root to give {phys:#x} an identity mapping"
+    );
+    let table = kernel_table_for(root, phys);
+    let attrs = attributes(MapFlags::READ | MapFlags::EXEC);
+    write_entry(
+        table,
+        index_of(phys, 3),
+        (phys as u64 & ADDR_PAGE) | VALID | TABLE | attrs,
+    );
+    // The walk is another core's: the descriptors are cleaned to the point of
+    // coherency before the `CPU_ON` that makes it read them.
+    let mut walk = root;
+    for level in 0..3 {
+        clean_table(walk);
+        walk = (read_entry(walk, index_of(phys, level)) & ADDR_PAGE) as usize;
+    }
+    clean_table(walk);
+    // SAFETY: the writes above are the caller's to publish, and the clean is
+    // what publishes them to a core that has not yet translated anything.
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// Clean a page table's own lines out to the point of coherency.
+fn clean_table(table: usize) {
+    let base = crate::hal::phys_to_virt(table);
+    let mut offset = 0;
+    while offset < PAGE_SIZE {
+        // SAFETY: `table` is a frame this build allocated, and the direct map
+        // reaches it; the operand is a byte address of that frame.
+        unsafe {
+            core::arch::asm!("dc civac, {}", in(reg) base + offset, options(nostack, preserves_flags));
+        }
+        offset += 64;
+    }
+}
+
 /// Point the machine at `root`, on both halves.
 ///
 /// The order is the architecture's and every step is load-bearing: `MAIR` and

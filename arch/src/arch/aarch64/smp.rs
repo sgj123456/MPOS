@@ -51,14 +51,6 @@ pub fn processors(info: &BootInfo) -> Vec<u32> {
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Words in one processor's hand-off page, as the stub writes them.
-///
-/// `[0]` is the stage (`1` = the stub ran), `[1]` the exception level it
-/// arrived at (`CurrentEL` >> 2) and `[2]` the `MPIDR_EL1` it read for itself -
-/// the last one is the proof that the core is this core and not another's
-/// record being read back.
-const HANDOFF_WORDS: usize = 3;
-
 /// How many processors a bring-up keeps a hand-off page for.
 const MAX_AP: usize = 8;
 
@@ -69,35 +61,147 @@ static HANDOFF_ID: [AtomicUsize; MAX_AP] = [const { AtomicUsize::new(0) }; MAX_A
 /// How many pages were handed out.
 static HANDED: AtomicUsize = AtomicUsize::new(0);
 
-// The stub runs with the MMU **off**, at the exception level PSCI starts a
-// core at - which is EL2 when the firmware was entered at EL2 and EL1
-// otherwise, and this code cannot know which. So it does the one thing that is
-// safe either way and then parks: record `CurrentEL`, record `MPIDR_EL1`, and
-// say it got there. Turning the MMU on and entering the kernel is the next
-// rung, and it needs this measurement first (the previous attempt stopped dead
-// at `msr sctlr_el1` with no record of which level it was running at).
+/// The record a started core reads, in the order the stub expects it.
+///
+/// The stub runs with the MMU off, so every field is a physical address except
+/// the three that name the kernel's own virtual addresses (`sp`, `entry` and
+/// `resume`): the core installs the boot processor's translation, then jumps.
+#[repr(C)]
+#[derive(Default)]
+struct Handoff {
+    /// `1` once the stub runs, `2` once the translation is on, `3` once the
+    /// kernel's own code has been entered. The report reads it back.
+    stage: u64,
+    /// The exception level the firmware started this core at.
+    el: u64,
+    /// `MPIDR_EL1` as the core itself reads it.
+    self_id: u64,
+    ttbr0: u64,
+    ttbr1: u64,
+    tcr: u64,
+    mair: u64,
+    sctlr: u64,
+    vbar: u64,
+    /// This core's kernel stack, top, in the higher-half mapping.
+    sp: u64,
+    /// `smp::ap_entry_address()`, the kernel's landing function.
+    entry: u64,
+    /// The record's own higher-half address: the first word written once
+    /// translation is on, which separates "the mapping is wrong" from "the
+    /// landing address is wrong" when a core does not arrive.
+    record: u64,
+}
+
+// The stub reads these by number, so the numbers are checked here rather than
+// remembered: a missing field moves every later one, and the failure reads as a
+// core that never arrives.
+const _: () = assert!(core::mem::offset_of!(Handoff, ttbr0) == 24);
+const _: () = assert!(core::mem::offset_of!(Handoff, sctlr) == 56);
+const _: () = assert!(core::mem::offset_of!(Handoff, sp) == 72);
+const _: () = assert!(core::mem::offset_of!(Handoff, entry) == 80);
+const _: () = assert!(core::mem::offset_of!(Handoff, record) == 88);
+
+// The stub: record where we are, demote to EL1 if the firmware handed us the
+// core at EL2, install the boot processor's translation, and jump into the
+// kernel.
+//
+// Two things are load-bearing and both were measured the hard way. The first
+// is the demotion: at EL2 with `HCR_EL2.E2H` clear, `SCTLR_EL1` does not
+// control the address translation the core is executing under (that is
+// `TTBR0_EL2`), so a stub that writes `SCTLR_EL1` and then jumps to a virtual
+// address faults into a vector table the core has not installed - measured as
+// a core that reports stage 1 and never stage 2 (`build/a64-ap2.log`). The
+// second is `resume`: the instruction after the `SCTLR_EL1` write is fetched
+// through the *new* translation, so it has to be an address that mapping
+// contains - the direct map of the stub's own bytes, which `start` computes.
 core::arch::global_asm!(
     ".section .text.mpos_ap_stub, \"ax\"",
     ".global mpos_ap_stub",
     ".p2align 2",
     "mpos_ap_stub:",
-    // x0 is the hand-off page's physical address, in PSCI's `x3`.
+    // x0 is the record's physical address, handed over in PSCI's `x3`.
+    "mov x19, x0",
     "mrs x1, CurrentEL",
     "lsr x1, x1, #2",
-    "str x1, [x0, #8]",
+    "str x1, [x19, #8]",
     "mrs x2, mpidr_el1",
-    "str x2, [x0, #16]",
+    "str x2, [x19, #16]",
     "mov x3, #1",
-    "str x3, [x0]",
+    "str x3, [x19]",
+    "cmp x1, #2",
+    "b.ne 2f",
+    // EL2: make EL1 AArch64, leave the counter and the FP unit to it, and
+    // return to EL1h with interrupts masked.
+    "mov x3, #0x80000000",
+    "msr hcr_el2, x3",
+    "mov x3, #3",
+    "msr cnthctl_el2, x3",
+    "msr cptr_el2, xzr",
+    "msr hstr_el2, xzr",
+    "mov x3, #0x3c5",
+    "msr spsr_el2, x3",
+    "adr x3, 2f",
+    "msr elr_el2, x3",
+    "isb",
+    "eret",
+    "2:",
+    // EL1, MMU off, executing at a physical address.
+    "ldr x3, [x19, #24]",
+    "msr ttbr0_el1, x3",
+    "ldr x3, [x19, #32]",
+    "msr ttbr1_el1, x3",
+    "ldr x3, [x19, #40]",
+    "msr tcr_el1, x3",
+    "ldr x3, [x19, #48]",
+    "msr mair_el1, x3",
+    "ldr x3, [x19, #64]",
+    "msr vbar_el1, x3",
+    "dsb sy",
+    "tlbi vmalle1",
+    "ic iallu",
     "dsb sy",
     "isb",
-    "1:",
-    "wfe",
-    "b 1b",
+    // Everything still read from the record is read *before* translation goes
+    // on: the record is addressed by its physical address, and the mapping this
+    // core is about to install has no identity map - a read after the `SCTLR`
+    // write faults, which is what stage 1 with no stage 2 measured.
+    // Everything the jump needs is read *before* translation goes on: the
+    // record is addressed by its physical address and the mapping has no
+    // identity map, so a read after the `SCTLR` write faults - which is what
+    // stage 1 with no stage 2 measured.
+    "ldr x4, [x19, #72]",
+    "ldr x5, [x19, #80]",
+    "ldr x8, [x19, #16]",
+    "ldr x9, [x19, #88]", // `record`, see the const assertions below.
+    "ldr x7, [x19, #56]",
+    "mov x6, #2",
+    "str x6, [x19]",
+    "mov sp, x4",
+    "mov x0, x8",
+    "msr sctlr_el1, x7",
+    "isb",
+    "mov x6, #3",
+    "str x6, [x9]",
+    // Straight into the kernel's own landing function, at its own address in
+    // its own `.text`: the stub has no code that executes after this point,
+    // which removes a label whose address the image would have to map
+    // executable twice.
+    "br x5",
 );
 
 unsafe extern "C" {
     fn mpos_ap_stub();
+}
+
+macro_rules! read_el1 {
+    ($reg:literal) => {{
+        let value: u64;
+        // SAFETY: an EL1 system register this core is allowed to read.
+        unsafe {
+            core::arch::asm!(concat!("mrs {}, ", $reg), out(reg) value, options(nomem, nostack))
+        };
+        value
+    }};
 }
 
 /// Start every processor the tree named, then report what each stub recorded.
@@ -107,7 +211,6 @@ unsafe extern "C" {
 /// the next rung (installing the MMU and calling `entry`) has to be written
 /// against.
 pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
-    let _ = entry;
     if !super::psci::available() {
         crate::hal::kernel::kprintln!(
             "smp: no PSCI conduit in the tree; no processor can be started"
@@ -119,6 +222,20 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
         crate::hal::kernel::kprintln!("smp: the bring-up stub has no physical address");
         return 0;
     };
+    // The stub's own resume label, in the frame it will execute in: the boot
+    // processor's direct map of the stub's bytes.
+    // Everything the translation needs, read off the core that has one.
+    let (ttbr0, ttbr1, tcr, mair, sctlr, vbar) = (
+        read_el1!("ttbr0_el1"),
+        read_el1!("ttbr1_el1"),
+        read_el1!("tcr_el1"),
+        read_el1!("mair_el1"),
+        read_el1!("sctlr_el1"),
+        read_el1!("vbar_el1"),
+    );
+    // The stub runs at its physical address until the `SCTLR` write, so that
+    // page must be executable under the tables it is about to switch to.
+    super::paging::map_exec_identity(stub_phys);
     let mut accepted = 0;
     for &id in processors.iter().filter(|&&id| id != boot) {
         let slot = HANDED.load(Ordering::Acquire);
@@ -129,9 +246,35 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             crate::hal::kernel::kprintln!("smp: no frame for a processor's hand-off page");
             break;
         };
-        let virt = crate::hal::phys_to_virt(page) as *mut u64;
-        // SAFETY: a frame of our own, just allocated, one page long.
-        unsafe { core::ptr::write_bytes(virt as *mut u8, 0, mpos_vm::PAGE_SIZE) };
+        let Some(stack) = crate::hal::kernel::alloc_frames(1) else {
+            crate::hal::kernel::kprintln!("smp: no stack for a processor");
+            break;
+        };
+        let virt = crate::hal::phys_to_virt(page) as *mut Handoff;
+        // SAFETY: a frame of our own, just allocated, one page long and aligned.
+        let record = Handoff {
+            stage: 0,
+            el: 0,
+            self_id: 0,
+            ttbr0,
+            ttbr1,
+            tcr,
+            mair,
+            sctlr,
+            vbar,
+            sp: crate::hal::phys_to_virt(stack + 2 * mpos_vm::PAGE_SIZE) as u64,
+            entry: entry as u64,
+            record: crate::hal::phys_to_virt(page) as u64,
+        };
+        unsafe { core::ptr::write(virt, record) };
+        // The stub reads this with the MMU off: write it through so the core
+        // sees it, and keep it out of the cache the stub is not using.
+        unsafe {
+            let line = virt as usize & !63;
+            for offset in (0..core::mem::size_of::<Handoff>()).step_by(64) {
+                core::arch::asm!("dc civac, {}", in(reg) (line + offset));
+            }
+        }
         HANDOFF[slot].store(page, Ordering::Release);
         HANDOFF_ID[slot].store(id as usize, Ordering::Release);
         HANDED.store(slot + 1, Ordering::Release);
@@ -149,12 +292,12 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     for slot in 0..n {
         let page = HANDOFF[slot].load(Ordering::Acquire);
         let id = HANDOFF_ID[slot].load(Ordering::Acquire);
-        let virt = crate::hal::phys_to_virt(page) as *const u64;
+        let virt = crate::hal::phys_to_virt(page) as *const Handoff;
         let (stage, el, self_id) = unsafe {
             (
-                core::ptr::read_volatile(virt),
-                core::ptr::read_volatile(virt.add(1)),
-                core::ptr::read_volatile(virt.add(2)),
+                core::ptr::read_volatile(&(*virt).stage),
+                core::ptr::read_volatile(&(*virt).el),
+                core::ptr::read_volatile(&(*virt).self_id),
             )
         };
         crate::hal::kernel::kprintln!(
@@ -165,6 +308,5 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             self_id
         );
     }
-    let _ = HANDOFF_WORDS;
     accepted
 }
