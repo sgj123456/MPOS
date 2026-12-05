@@ -3085,21 +3085,31 @@ impl Table {
                 // or a probe meant to prove an AP dispatches would be run by
                 // the boot instead and nothing would be proven. Everything else
                 // is run only on the core it belongs to.
-                sched.pick_matching(|id| {
+                let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         !task.exited
                             && id != running
                             && !task.ap_runnable
                             && (task.home_core as usize).is_multiple_of(crate::percpu::MAX_CPUS)
                     })
-                })
+                };
+                // Ask before taking: the same question a second pass would ask
+                // when a core has nothing of its own and goes looking in
+                // another core's share. Until that pass exists the answer only
+                // says whether `pick_matching` would find anything, so the
+                // choice is the one this arm made before.
+                if sched.has_matching(&mut own) {
+                    sched.pick_matching(&mut own)
+                } else {
+                    None
+                }
             } else {
                 // Any **kernel** task that belongs to this core: the run queue
                 // is one queue, and a task that needs no address space of its
                 // own can be picked where it stands. A user task stays for now -
                 // it carries an address space and a trap frame this machine has
                 // only ever restored on the boot processor.
-                sched.pick_matching(|id| {
+                let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         if task.exited || id == running {
                             return false;
@@ -3114,7 +3124,12 @@ impl Table {
                         // (measured: quiet for 1 s, and 200 ms more after an SGI).
                         !task.user && (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
                     })
-                })
+                };
+                if sched.has_matching(&mut own) {
+                    sched.pick_matching(&mut own)
+                } else {
+                    None
+                }
             }
         };
         match picked {
