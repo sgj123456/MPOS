@@ -1569,8 +1569,15 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
                 frame.sp as usize,
                 ((esr >> 6) & 0x3f) as usize,
             );
+            let mut mp: u64;
+            let mut tb: u64;
+            unsafe {
+                core::arch::asm!("mrs {}, mpidr_el1", out(reg) mp, options(nomem, nostack));
+                core::arch::asm!("mrs {}, ttbr0_el1", out(reg) tb, options(nomem, nostack));
+            }
+            let cc = mp & 0xff;
             crate::hal::kernel::kprintln!(
-                "user fault at {addr:#x} (ESR {esr:#x}, pc {:#x}, sp {:#x})",
+                "user fault at {addr:#x} (ESR {esr:#x}, pc {:#x}, sp {:#x}, core {cc}, ttbr0 {tb:#x})",
                 frame.pc,
                 frame.sp
             );
