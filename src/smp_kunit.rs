@@ -27,6 +27,21 @@ pub const SUITE: Suite = Suite {
             name: "table_lock_holds_across_cores",
             run: table_lock_holds_across_cores,
         },
+        #[cfg(target_arch = "x86_64")]
+        Case {
+            name: "each_started_core_has_its_own_loop",
+            run: each_started_core_has_its_own_loop,
+        },
+        #[cfg(target_arch = "x86_64")]
+        Case {
+            name: "ordinary_work_reached_an_application_processor",
+            run: ordinary_work_reached_an_application_processor,
+        },
+        #[cfg(target_arch = "x86_64")]
+        Case {
+            name: "every_started_core_ran_the_work_it_owned",
+            run: every_started_core_ran_the_work_it_owned,
+        },
         Case {
             name: "reap_waits_for_the_switch_that_abandons_a_task",
             run: reap_waits_for_the_switch_that_abandons_a_task,
@@ -40,20 +55,8 @@ pub const SUITE: Suite = Suite {
             run: each_core_has_its_own_scheduler_slot,
         },
         Case {
-            name: "each_started_core_has_its_own_loop",
-            run: each_started_core_has_its_own_loop,
-        },
-        Case {
             name: "a_core_preempted_a_spinning_task",
             run: a_core_preempted_a_spinning_task,
-        },
-        Case {
-            name: "ordinary_work_reached_an_application_processor",
-            run: ordinary_work_reached_an_application_processor,
-        },
-        Case {
-            name: "every_started_core_ran_the_work_it_owned",
-            run: every_started_core_ran_the_work_it_owned,
         },
         Case {
             name: "a_scheduler_task_keeps_its_trampoline_clear",
@@ -68,7 +71,6 @@ pub const SUITE: Suite = Suite {
 /// The durable half of the boot's work probe: a machine whose picker hands a
 /// core only its own flagged probes, or whose run queue is still per-core,
 /// leaves the count at zero.
-#[cfg(target_arch = "x86_64")]
 fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let want = 1 + crate::smp::ready_count();
     let ran = crate::smp::owned_work_cores();
@@ -81,7 +83,6 @@ fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Re
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
 fn ordinary_work_reached_an_application_processor(
     _info: &crate::boot::BootInfo,
 ) -> Result<(), String> {
@@ -294,7 +295,6 @@ fn table_lock_holds_across_cores(_info: &crate::boot::BootInfo) -> Result<(), St
 /// scheduler task and its loop, so a task queued for it is picked even after
 /// the probe's task is gone. A core that never got there is one the ready queue
 /// can never reach.
-#[cfg(target_arch = "x86_64")]
 fn each_started_core_has_its_own_loop(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let boot = crate::smp::boot_id();
     let mut all = [0u32; 8];
@@ -356,6 +356,7 @@ fn a_scheduler_task_keeps_its_trampoline_clear(
 ///
 /// Registered on the second machine, where the first machine's own suite
 /// already carries these two by the same names; the third is new on both.
+#[cfg(target_arch = "aarch64")]
 pub const PORTABLE_SUITE: Suite = Suite {
     name: "smp.portable",
     phase: Phase::Scheduler,
@@ -371,6 +372,18 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "every_started_core_answered_the_wake_up",
             run: every_started_core_answered_the_wake_up,
+        },
+        Case {
+            name: "each_started_core_has_its_own_loop",
+            run: each_started_core_has_its_own_loop,
+        },
+        Case {
+            name: "ordinary_work_reached_an_application_processor",
+            run: ordinary_work_reached_an_application_processor,
+        },
+        Case {
+            name: "every_started_core_ran_the_work_it_owned",
+            run: every_started_core_ran_the_work_it_owned,
         },
     ],
 };

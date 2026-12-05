@@ -458,11 +458,11 @@ pub fn init(info: &BootInfo) -> ! {
     // core is in its own loop, and an AP only ever picks the probe task (the
     // boot processor refuses `ap_runnable` work), so it cannot interfere with
     // the tasks those cases drive through this core.
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[cfg(target_os = "none")]
     steps::smp_scheduler_probe();
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     steps::smp_preempt_probe();
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[cfg(target_os = "none")]
     steps::smp_work_probe();
     #[cfg(feature = "selftest")]
     kunit::reached(kunit::Phase::Scheduler, info);

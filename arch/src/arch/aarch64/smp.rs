@@ -91,6 +91,11 @@ struct Handoff {
     /// translation is on, which separates "the mapping is wrong" from "the
     /// landing address is wrong" when a core does not arrive.
     record: u64,
+    /// `CPACR_EL1` as the boot processor has it. A core that starts at EL2 with
+    /// the reset value traps its first FP/SIMD instruction to EL2 - `movi v0.2d`
+    /// in the kernel's own `Task` initialiser, which is the EC 0x07 that stopped
+    /// this machine's AP loop (`ELR_EL1` one instruction past a `bl`).
+    cpacr: u64,
 }
 
 // The stub reads these by number, so the numbers are checked here rather than
@@ -101,6 +106,7 @@ const _: () = assert!(core::mem::offset_of!(Handoff, sctlr) == 56);
 const _: () = assert!(core::mem::offset_of!(Handoff, sp) == 72);
 const _: () = assert!(core::mem::offset_of!(Handoff, entry) == 80);
 const _: () = assert!(core::mem::offset_of!(Handoff, record) == 88);
+const _: () = assert!(core::mem::offset_of!(Handoff, cpacr) == 96);
 
 // The stub: record where we are, demote to EL1 if the firmware handed us the
 // core at EL2, install the boot processor's translation, and jump into the
@@ -178,6 +184,9 @@ core::arch::global_asm!(
     "ldr x8, [x19, #16]",
     "ldr x9, [x19, #88]", // `record`, see the const assertions below.
     "ldr x7, [x19, #56]",
+    "ldr x6, [x19, #96]",
+    "msr cpacr_el1, x6",
+    "isb",
     "mov x6, #2",
     "str x6, [x19]",
     "mov sp, x4",
@@ -229,13 +238,14 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     // The stub's own resume label, in the frame it will execute in: the boot
     // processor's direct map of the stub's bytes.
     // Everything the translation needs, read off the core that has one.
-    let (ttbr0, ttbr1, tcr, mair, sctlr, vbar) = (
+    let (ttbr0, ttbr1, tcr, mair, sctlr, vbar, cpacr) = (
         read_el1!("ttbr0_el1"),
         read_el1!("ttbr1_el1"),
         read_el1!("tcr_el1"),
         read_el1!("mair_el1"),
         read_el1!("sctlr_el1"),
         read_el1!("vbar_el1"),
+        read_el1!("cpacr_el1"),
     );
     // The stub runs at its physical address until the `SCTLR` write, so that
     // page must be executable under the tables it is about to switch to.
@@ -250,7 +260,10 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             crate::hal::kernel::kprintln!("smp: no frame for a processor's hand-off page");
             break;
         };
-        let Some(stack) = crate::hal::kernel::alloc_frames(1) else {
+        // The same depth the first machine gives an AP (`AP_STACK_ORDER`): the
+        // scheduler loop's first turn is deep enough that an 8 KiB stack is
+        // the wrong instrument to test for a fault with.
+        let Some(stack) = crate::hal::kernel::alloc_frames(2) else {
             crate::hal::kernel::kprintln!("smp: no stack for a processor");
             break;
         };
@@ -266,9 +279,10 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
             mair,
             sctlr,
             vbar,
-            sp: crate::hal::phys_to_virt(stack + 2 * mpos_vm::PAGE_SIZE) as u64,
+            sp: crate::hal::phys_to_virt(stack + 4 * mpos_vm::PAGE_SIZE) as u64,
             entry: entry as u64,
             record: crate::hal::phys_to_virt(page) as u64,
+            cpacr,
         };
         unsafe { core::ptr::write(virt, record) };
         // The stub reads this with the MMU off: write it through so the core

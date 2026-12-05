@@ -77,7 +77,7 @@ pub fn start_scheduler() {
 /// off the boot processor. A machine whose APs never started does nothing
 /// here, and so does the second machine: its APs park in `ap_entry` until a
 /// scheduler loop of their own is wired (docs/notes/13-machine-seam.md 13.16).
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 pub fn smp_scheduler_probe() {
     // The LAPIC timer rate is measured once, here, on the boot core, before any
     // application processor arms its own: a core that calibrates before its
@@ -119,6 +119,7 @@ pub fn smp_scheduler_probe() {
         }
         mpos::hal::idle_once();
     }
+
     mpos::println!(
         "smp: {inside} of {} core(s) entered their own scheduler loop",
         ready + 1
@@ -199,7 +200,7 @@ pub fn smp_preempt_probe() {
 /// The boot processor is the one running this function, so it dispatches none
 /// of them while it spins here: every core that shows up in the count is a
 /// processor that reached into the one run queue and took work of its own.
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 pub fn smp_work_probe() {
     let boot = mpos::smp::boot_id();
     let mut all = [0u32; 8];
