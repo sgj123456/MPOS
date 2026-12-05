@@ -1449,7 +1449,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             ap_runnable: false,
             home_core: super::my_core(),
             last_core: u32::MAX,
-            affinity: u64::MAX,
+            affinity: crate::sched::online_mask(),
             body: None,
             space: Some(child_space),
             user: true,
@@ -2255,7 +2255,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             ap_runnable: false,
             home_core: super::my_core(),
             last_core: u32::MAX,
-            affinity: u64::MAX,
+            affinity: crate::sched::online_mask(),
             body: None,
             // No address space of its own: the group's root is what the
             // dispatcher loads for it.
