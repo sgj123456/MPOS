@@ -11,6 +11,8 @@
 //! Registering the whole suite on a machine with no APs was the older shape:
 //! the cases were vacuous there, which is not evidence.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use alloc::string::String;
 
 use crate::case_check;
@@ -351,6 +353,30 @@ fn a_scheduler_task_keeps_its_trampoline_clear(
     Ok(())
 }
 
+static QUEUED_RAN: AtomicBool = AtomicBool::new(false);
+
+fn a_task_queued_for_a_core_runs_quickly(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    let Some(core) = all[..listed].iter().copied().find(|id| *id != boot) else {
+        return Ok(());
+    };
+    QUEUED_RAN.store(false, Ordering::Release);
+    let start = crate::hal::since_boot_nanos();
+    let _ = crate::sched::spawn_on_core(core, || {
+        QUEUED_RAN.store(true, Ordering::Release);
+    });
+    let _ =
+        crate::sched::block_until_nanos(|| QUEUED_RAN.load(Ordering::Acquire), start + 100_000_000);
+    case_check!(
+        QUEUED_RAN.load(Ordering::Acquire),
+        "the task queued for a core other than the boot's did not run within 100 ms"
+    );
+    println!("smp: a task queued for core {core:x} ran within 100 ms");
+    Ok(())
+}
+
 /// The cases both machines can answer.
 ///
 /// Registered on the second machine, where the first machine's own suite
@@ -387,6 +413,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "every_started_core_ran_the_work_it_owned",
             run: every_started_core_ran_the_work_it_owned,
+        },
+        Case {
+            name: "a_task_queued_for_a_core_runs_quickly",
+            run: a_task_queued_for_a_core_runs_quickly,
         },
     ],
 };

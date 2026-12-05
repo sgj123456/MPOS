@@ -1710,12 +1710,21 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
         STARTED.load(Ordering::Relaxed),
         "spawn_on_core() was called before sched::init()"
     );
-    with_table(|t| {
+    let id = with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
         t.task_mut(id).home_core = core;
         t.sched.push_ready(id, Priority::NORMAL);
         id
-    })
+    });
+    // The queue is not a door into a parked core: it is asleep in `idle_once`,
+    // and nothing between `push_ready` and here brings it back. One wake, for
+    // the queue's new head only - a wake per task was measured to land in
+    // another core's interrupt frame on this machine's first core.
+    let slot = core as usize % crate::percpu::MAX_CPUS;
+    if slot != super::my_core() as usize % crate::percpu::MAX_CPUS {
+        let _ = crate::hal::wake_core(core);
+    }
+    id
 }
 
 pub fn spawn(body: impl FnOnce() + 'static, priority: Priority) -> TaskId {

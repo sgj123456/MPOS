@@ -2382,6 +2382,14 @@ pub fn core_index() -> u32 {
     crate::arch::core_index()
 }
 
+/// Wake a core that may be parked in its idle loop.
+///
+/// The queue alone is not a door into a parked core: it is asleep in
+/// `idle_once` and nothing between `push_ready` and here will bring it back.
+pub fn wake_core(id: u32) -> bool {
+    crate::arch::wake_core(id)
+}
+
 /// Plant this core's index (x86_64 needs it; aarch64 reads `MPIDR_EL1`).
 pub fn set_core_index(index: u32) {
     crate::arch::set_core_index(index)
