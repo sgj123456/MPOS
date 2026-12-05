@@ -84,8 +84,18 @@ pub fn smp_scheduler_probe() {
     // scheduler runs has no clock and dies of a null fetch (2026-12-04). The
     // value is machine-wide, and an idle core arms from it on its first idle
     // turn - which this probe's polls give it before any spinning task exists.
-    let per_ms = mpos::hal::ensure_timer_calibrated();
-    mpos::println!("smp: local-APIC timer measured at {per_ms} counts/ms");
+    // The measurement is a bounded spin beside other cores, so a busy host can
+    // miss it; a boot that answered `0` would leave every core without a timer
+    // and report the absence as "nothing preempted", which is a different
+    // finding. Three tries, as the scheduler's own arming does.
+    let mut per_ms = mpos::hal::ensure_timer_calibrated();
+    let mut tries = 0;
+    while per_ms == 0 && tries < 3 {
+        mpos::hal::idle_once();
+        per_ms = mpos::hal::ensure_timer_calibrated();
+        tries += 1;
+    }
+    mpos::println!("smp: local-APIC timer measured at {per_ms} counts/ms (tries {tries})");
     let boot = mpos::smp::boot_id();
     let mut all = [0u32; 8];
     let listed = mpos::smp::ids(&mut all);

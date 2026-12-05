@@ -43,6 +43,8 @@ pub(crate) const SUITES: &[Suite] = &[
     mpos::sched::kunit::SUITE,
     #[cfg(target_arch = "x86_64")]
     mpos::smp_kunit::SUITE,
+    #[cfg(target_arch = "aarch64")]
+    mpos::smp_kunit::PORTABLE_SUITE,
     mpos::vfs::kunit::SUITE,
     mpos::syscall::kunit::SUITE,
     mpos::syscall::kunit::IPC_SUITE,

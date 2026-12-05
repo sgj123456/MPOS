@@ -4,9 +4,12 @@
 //! directory) so the `sched` module does not grow an edge to `smp`: the case
 //! below needs both, and the module graph's mutual pairs are ratcheted.
 //!
-//! x86_64 only: the case posts to application processors, and an aarch64 boot
-//! has none until PSCI start lands, so there it would be vacuous rather than
-//! evidence.
+//! Two suites: [`SUITE`] is the first machine's (per-core TSS, local-APIC
+//! preemption, the trampoline reserve - shapes only that port has), and
+//! [`PORTABLE_SUITE`] is the part both machines can answer now that aarch64
+//! starts its cores, takes their interrupts and lands them in the kernel.
+//! Registering the whole suite on a machine with no APs was the older shape:
+//! the cases were vacuous there, which is not evidence.
 
 use alloc::string::String;
 
@@ -15,6 +18,7 @@ use crate::kunit::{Case, Phase, Suite};
 use crate::println;
 
 /// The suite this module contributes to the boot's self-tests.
+#[cfg(target_arch = "x86_64")]
 pub const SUITE: Suite = Suite {
     name: "smp",
     phase: Phase::Scheduler,
@@ -64,6 +68,7 @@ pub const SUITE: Suite = Suite {
 /// The durable half of the boot's work probe: a machine whose picker hands a
 /// core only its own flagged probes, or whose run queue is still per-core,
 /// leaves the count at zero.
+#[cfg(target_arch = "x86_64")]
 fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let want = 1 + crate::smp::ready_count();
     let ran = crate::smp::owned_work_cores();
@@ -76,6 +81,7 @@ fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Re
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn ordinary_work_reached_an_application_processor(
     _info: &crate::boot::BootInfo,
 ) -> Result<(), String> {
@@ -97,6 +103,7 @@ fn ordinary_work_reached_an_application_processor(
 /// do if that core took its own timer interrupt. A machine that never armed the
 /// AP's local APIC timer fails here, and so does one whose `preempt` still
 /// assumed a single core.
+#[cfg(target_arch = "x86_64")]
 fn a_core_preempted_a_spinning_task(_info: &crate::boot::BootInfo) -> Result<(), String> {
     case_check!(
         crate::smp::preempt_verdict(),
@@ -166,6 +173,7 @@ fn each_core_has_its_own_scheduler_slot(_info: &crate::boot::BootInfo) -> Result
 /// switch stacks on the wrong core the moment a program ran on either. `ltr`
 /// makes the descriptor busy, which is why the table carries one per core and
 /// why "distinct bases" is the property to assert rather than "a TSS exists".
+#[cfg(target_arch = "x86_64")]
 fn cores_have_their_own_tss(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let boot = crate::smp::boot_id();
     let mut all = [0u32; 8];
@@ -215,6 +223,7 @@ fn reap_waits_for_the_switch_that_abandons_a_task(
     crate::sched::pin_reap_waits_for_switching_from().map_err(String::from)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn table_lock_holds_across_cores(_info: &crate::boot::BootInfo) -> Result<(), String> {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -285,6 +294,7 @@ fn table_lock_holds_across_cores(_info: &crate::boot::BootInfo) -> Result<(), St
 /// scheduler task and its loop, so a task queued for it is picked even after
 /// the probe's task is gone. A core that never got there is one the ready queue
 /// can never reach.
+#[cfg(target_arch = "x86_64")]
 fn each_started_core_has_its_own_loop(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let boot = crate::smp::boot_id();
     let mut all = [0u32; 8];
@@ -315,6 +325,7 @@ fn each_started_core_has_its_own_loop(_info: &crate::boot::BootInfo) -> Result<(
 /// first switch writes its frame over the trampoline and the core resumes into
 /// a zeroed context - measured as `#PF at 0x0 (INSTRUCTION_FETCH) rip 0x0` on
 /// about one boot in four.
+#[cfg(target_arch = "x86_64")]
 fn a_scheduler_task_keeps_its_trampoline_clear(
     _info: &crate::boot::BootInfo,
 ) -> Result<(), String> {
@@ -338,5 +349,52 @@ fn a_scheduler_task_keeps_its_trampoline_clear(
         checked += 1;
     }
     println!("smp: {checked} scheduler task(s) leave their trampoline under the interrupt stack");
+    Ok(())
+}
+
+/// The cases both machines can answer.
+///
+/// Registered on the second machine, where the first machine's own suite
+/// already carries these two by the same names; the third is new on both.
+pub const PORTABLE_SUITE: Suite = Suite {
+    name: "smp.portable",
+    phase: Phase::Scheduler,
+    cases: &[
+        Case {
+            name: "reap_waits_for_the_switch_that_abandons_a_task",
+            run: reap_waits_for_the_switch_that_abandons_a_task,
+        },
+        Case {
+            name: "each_core_has_its_own_scheduler_slot",
+            run: each_core_has_its_own_scheduler_slot,
+        },
+        Case {
+            name: "every_started_core_answered_the_wake_up",
+            run: every_started_core_answered_the_wake_up,
+        },
+    ],
+};
+
+/// Every core the firmware named answered the posted-work interrupt.
+///
+/// The durable half of the boot's wake-up probe, and the one claim that makes
+/// "a started core" mean more than "its landing code ran": a core that reached
+/// the kernel but whose controller line never fires is a core nothing can be
+/// given to. On the second machine this is the pin for the per-core
+/// redistributor and the SGI.
+fn every_started_core_answered_the_wake_up(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let ready = crate::smp::ready_count();
+    case_check!(
+        ready > 0,
+        "no started core answered the wake-up, so nothing but the boot processor \
+         can be given work"
+    );
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    case_check!(
+        ready == listed.saturating_sub(1),
+        "a core the firmware named never answered: started but unfeedable"
+    );
+    println!("{ready} application processor(s) answered the posted-work interrupt");
     Ok(())
 }

@@ -5162,12 +5162,25 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
 /// needs (`switching_from`'s own note has the measurement).
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) fn pin_reap_waits_for_switching_from() -> Result<(), &'static str> {
-    let id = crate::sched::spawn(|| {}, crate::sched::Priority::NORMAL);
+    // The body blocks rather than returns: a scheduler turn between the spawn
+    // and the window can pick this task, and a body that *finished* would leave
+    // a death record behind, which makes `reap` refuse the slot for a different
+    // reason and the claim read the wrong failure (measured on aarch64, where a
+    // boot with three landed cores loses that race).
+    let id = crate::sched::spawn(
+        || crate::sched::block_until(|| false),
+        crate::sched::Priority::NORMAL,
+    );
     let core = Table::core_slot();
     let kept = with_table(|t| {
         let Some(task) = t.tasks[id.0].as_mut() else {
             return false;
         };
+        // Out of every ready band first: the body is empty and a scheduler turn
+        // between this spawn and this window can pick it, run it and record its
+        // death, after which `reap` would refuse it for a *different* reason
+        // (`exit_code_pending`) and the claim would read the wrong failure.
+        t.sched.leave_ready(id);
         task.exited = true;
         t.switching_from[core] = id;
         t.reap();
