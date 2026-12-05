@@ -2124,7 +2124,12 @@ impl Task {
             ap_runnable: false,
             home_core: my_core(),
             last_core: u32::MAX,
-            affinity: u64::MAX,
+            affinity: {
+                let claimed = crate::percpu::here()
+                    .id
+                    .load(core::sync::atomic::Ordering::Acquire);
+                1u64 << (claimed as usize % crate::percpu::MAX_CPUS)
+            },
             // The boot task has never run a floating-point instruction, and
             // nothing loaded registers for it - whatever the bootloader left in
             // them is not its state.
