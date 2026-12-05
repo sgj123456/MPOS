@@ -1576,8 +1576,9 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
                 core::arch::asm!("mrs {}, ttbr0_el1", out(reg) tb, options(nomem, nostack));
             }
             let cc = mp & 0xff;
+            let walk = super::paging::translate(addr);
             crate::hal::kernel::kprintln!(
-                "user fault at {addr:#x} (ESR {esr:#x}, pc {:#x}, sp {:#x}, core {cc}, ttbr0 {tb:#x})",
+                "user fault at {addr:#x} (ESR {esr:#x}, pc {:#x}, sp {:#x}, core {cc}, ttbr0 {tb:#x}, walk {walk:?})",
                 frame.pc,
                 frame.sp
             );

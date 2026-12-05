@@ -59,6 +59,9 @@ use mpos_vm::{self as vm, KernelSections, MapError, MapFlags, Mapping};
 
 /// 4 KiB granule, matching the loader's and `mm`'s.
 const PAGE_SIZE: usize = 4096;
+/// Cores this machine's per-core tables cover (`arch::aarch64::gdt`'s twin on
+/// the first machine; the block table is the same width).
+const MAX_CORES: usize = 8;
 /// A level-2 block: the granule at 2 MiB. Nothing here *writes* one - every
 /// mapping goes in a page at a time - and the walk still understands them,
 /// because a decoder that quietly mis-read one would report a wrong frame rather
@@ -354,7 +357,27 @@ pub enum Memory {
 /// *same* frame as [`TTBR1`], which is why the kernel could run with one root
 /// for both registers; [`UserSpace::switch`] is what makes them differ, and
 /// after it this static follows `TTBR0_EL1` rather than the kernel.
-static TTBR0: AtomicUsize = AtomicUsize::new(0);
+/// One root per core: `switch_to_root` runs on whichever core is switching, so
+/// a single word here is another core's space as soon as two of them run
+/// different processes (measured 2026-12-05: a user fault on core 3 walked `None`
+/// for a page that core's own process could reach, and every uaccess answered
+/// from whichever space was installed last).
+static TTBR0S: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
+
+/// This core's slot in the per-core tables.
+fn core_slot() -> usize {
+    usize::try_from(super::core_index()).unwrap_or(0) % MAX_CORES
+}
+
+/// The root `TTBR0_EL1` names on this core.
+fn ttbr0() -> usize {
+    TTBR0S[core_slot()].load(Ordering::Relaxed)
+}
+
+/// Record that this core's `TTBR0_EL1` now names `root`.
+fn set_ttbr0(root: usize) {
+    TTBR0S[core_slot()].store(root, Ordering::Relaxed)
+}
 /// The root table `TTBR1_EL1` names - the kernel's own, where the image, the
 /// direct map and the device window live. Nothing moves it after `install`.
 static TTBR1: AtomicUsize = AtomicUsize::new(0);
@@ -422,13 +445,13 @@ pub unsafe fn adopt() {
     }
     // The low bits of a `TTBR` are `CnP`/`BADDR` attributes rather than address,
     // and the walk wants the frame.
-    TTBR0.store(ttbr0 & ADDR_PAGE as usize, Ordering::Relaxed);
+    set_ttbr0(ttbr0 & ADDR_PAGE as usize);
     TTBR1.store(ttbr1 & ADDR_PAGE as usize, Ordering::Relaxed);
 }
 
 /// The frame each base register names, for the boot log.
 pub fn roots() -> (usize, usize) {
-    (TTBR0.load(Ordering::Relaxed), TTBR1.load(Ordering::Relaxed))
+    (ttbr0(), TTBR1.load(Ordering::Relaxed))
 }
 
 /// The root the hardware walks `virt` through: `TTBR1` for the high half and
@@ -439,7 +462,7 @@ fn root_for(virt: usize) -> usize {
     if virt >> (usize::BITS - 1) != 0 {
         TTBR1.load(Ordering::Relaxed)
     } else {
-        TTBR0.load(Ordering::Relaxed)
+        ttbr0()
     }
 }
 
@@ -454,7 +477,7 @@ fn root_for(virt: usize) -> usize {
 
 /// The root of the address space currently active on this CPU (`TTBR0_EL1`).
 pub fn active_root() -> usize {
-    TTBR0.load(Ordering::Relaxed)
+    ttbr0()
 }
 
 /// The root of the kernel's own address space (`TTBR1_EL1`), which is also what
@@ -475,7 +498,7 @@ pub fn kernel_root() -> usize {
 pub unsafe fn switch_to_root(root: usize) {
     // SAFETY: the caller's contract, passed to `load_root0` unchanged.
     unsafe { load_root0(root) };
-    TTBR0.store(root, Ordering::Relaxed);
+    set_ttbr0(root);
 }
 
 /// Switch back to the kernel's own space by pointing `TTBR0_EL1` at its root.
@@ -488,7 +511,7 @@ pub fn switch_to_kernel() {
     // SAFETY: the kernel's own root is the one value always safe to install - its
     // low half is empty and everything the kernel runs from is in `TTBR1_EL1`.
     unsafe { load_root0(root) };
-    TTBR0.store(root, Ordering::Relaxed);
+    set_ttbr0(root);
 }
 
 /// The frame backing `virt` in the space rooted at `root`, if any.
@@ -1090,7 +1113,7 @@ pub fn translate(virt: usize) -> Option<(usize, MapFlags, Memory)> {
     let root = if virt >> (usize::BITS - 1) != 0 {
         TTBR1.load(Ordering::Relaxed)
     } else {
-        TTBR0.load(Ordering::Relaxed)
+        ttbr0()
     };
     walk_from(root, virt)
 }
@@ -1629,7 +1652,7 @@ impl UserSpace {
     /// that writes either, and a `mrs` in a hot path to learn something the
     /// static already says would be a second source of truth.
     fn is_active(&self) -> bool {
-        TTBR0.load(Ordering::Relaxed) == self.root
+        ttbr0() == self.root
     }
 
     /// Leave for the kernel's own root if this space is the installed one.
@@ -1647,7 +1670,7 @@ impl UserSpace {
         // code, its stack, the heap and the direct map live at is in `TTBR1_EL1`,
         // which this does not touch.
         unsafe { load_root0(kernel) };
-        TTBR0.store(kernel, Ordering::Relaxed);
+        set_ttbr0(kernel);
     }
 
     /// Make this space the one `TTBR0_EL1` names, and this core's translations
@@ -1657,7 +1680,7 @@ impl UserSpace {
         // address the machine is executing from or reading is in `TTBR1`, which
         // this does not touch.
         unsafe { load_root0(self.root) };
-        TTBR0.store(self.root, Ordering::Relaxed);
+        set_ttbr0(self.root);
     }
 
     /// What `virt` maps to in this space, with the permissions the walk reports
