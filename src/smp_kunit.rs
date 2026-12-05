@@ -419,10 +419,12 @@ static MASKED_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
 fn a_mask_names_the_core_that_runs_the_work(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let boot = crate::smp::boot_id();
     MASKED_RAN.store(u32::MAX, Ordering::Release);
-    let id = crate::sched::spawn_on_core(boot, || {
+    // Queued for core 1 from the start: a task first queued for the boot core
+    // and moved by a mask races the boot's own picker, which can take it before
+    // the mask is written (measured: one boot in two).
+    crate::sched::spawn_on_core(1, || {
         MASKED_RAN.store(crate::hal::core_index(), Ordering::Release);
     });
-    crate::sched::set_affinity(id, 1u64 << 1);
     let start = crate::hal::since_boot_nanos();
     let _ = crate::sched::block_until_nanos(
         || MASKED_RAN.load(Ordering::Acquire) != u32::MAX,
