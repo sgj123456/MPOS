@@ -971,6 +971,31 @@ global_asm!(
 /// bootstrapped rather than one already running.
 pub unsafe fn switch(from: *mut Context, to: *const Context) {
     unsafe { mpos_context_switch(from, to) }
+    /* The one window nobody has printed yet: a caller that has just been
+    *resumed* by the switch, on its own kernel stack. A resumed kernel context
+    must be in EL1 - if it is not, the frame the switch restored described
+    another mode, and naming it here is the only way to see the door that
+    wrote it. Gated, because every switch passes through this line. */
+    let spsr: u64;
+    let elr: u64;
+    let sp: u64;
+    // SAFETY: reading three registers has no side effect.
+    unsafe {
+        core::arch::asm!("mrs {}, spsr_el1", out(reg) spsr);
+        core::arch::asm!("mrs {}, elr_el1", out(reg) elr);
+        core::arch::asm!("mov {}, sp", out(reg) sp);
+    }
+    if spsr & 0xf != 1 {
+        crate::hal::kernel::kprintln!(
+            "mpos-dbg-resumed: core {} slot {} sp {:#x} spsr {:#x} (mode {}) elr {:#x}",
+            super::core_index(),
+            crate::hal::kernel::current(),
+            sp,
+            spsr,
+            spsr & 0xf,
+            elr
+        );
+    }
 }
 
 unsafe extern "C" {
