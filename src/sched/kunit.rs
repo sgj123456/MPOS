@@ -24,7 +24,7 @@ use crate::println;
 
 use super::{
     MAX_TASKS, Priority, TaskId, discard_exit_code, exit_code, permanent_tasks, sleep_ticks, spawn,
-    task_count, yield_now,
+    spawn_on_core, task_count, yield_now,
 };
 
 /// The suite this module contributes to the boot's self-tests.
@@ -235,17 +235,21 @@ fn discard_codes() {
 fn alternating(_info: &crate::boot::BootInfo) -> Result<(), String> {
     reset_record();
     critical_section::with(|_| {
+        // Skin in the game: the property is this core's rotation among equal
+        // priorities. Pin both tasks to the boot core, or a mask that lets any
+        // core run anything turns the check into a measurement of where the
+        // machine happened to place them.
         for who in [0u8, 1] {
-            spawn(
-                move || {
-                    for slice in 0..5 {
-                        record(who);
-                        println!("task {who} runs slice {slice}");
-                        yield_now();
-                    }
-                },
-                Priority::NORMAL,
-            );
+            spawn_on_core(0, move || {
+                for slice in 0..5 {
+                    record(who);
+                    println!(
+                        "task {who} runs slice {slice} on core {}",
+                        crate::hal::core_index()
+                    );
+                    yield_now();
+                }
+            });
         }
     });
     drain();
