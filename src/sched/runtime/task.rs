@@ -2393,6 +2393,19 @@ impl Table {
         if task.affinity != u64::MAX {
             return task.affinity & (1u64 << slot) != 0;
         }
+        // Never expressed: the core it was born on, not "any core". Linux's
+        // `cpus_allowed` starts as the online set, and this is the difference
+        // that keeps a boot green - the rule was written down as mask-only one
+        // round early, while this line still answered `home_core`, so two
+        // "mask-only" sweeps were really reading the staged fallback. Measured
+        // 2026-12-06 with the fallback open: `virtio-mmio`'s interrupt path met
+        // a `RefCell` borrow held on another core (`mmio.rs:547`, 357 of 366
+        // programs red), and with that driver converted the lane hung before
+        // its first `=== RUN` under an exception storm (`ELR_EL1`
+        // `0xffff80004209f000`, EC 0x21). So placement on a mask alone is
+        // blocked on more than shared records - the per-core kernel mapping
+        // and SIMD save state a stolen task needs - and it stays staged until
+        // that is solved (`docs/notes/` §13.16).
         (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
     }
 

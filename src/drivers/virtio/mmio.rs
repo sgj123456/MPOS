@@ -32,11 +32,9 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use critical_section::Mutex;
 use virtio_drivers::device::blk::{BlkReq, BlkResp, VirtIOBlk};
 use virtio_drivers::device::console::VirtIOConsole;
 use virtio_drivers::device::input::VirtIOInput;
@@ -70,7 +68,7 @@ use super::{
 /// They never hold it at once - a transfer's device sections run inside
 /// critical sections, which mask interrupts, and the transfer parks holding
 /// neither - so one lock serves both.
-type SharedBlk = Arc<Mutex<RefCell<VirtIOBlk<HalImpl, MmioTransport<'static>>>>>;
+type SharedBlk = Arc<crate::sync::spin::CsMutex<VirtIOBlk<HalImpl, MmioTransport<'static>>>>;
 
 pub struct MmioBlk {
     device: SharedBlk,
@@ -406,7 +404,7 @@ struct Mailbox {
     /// Tasks waiting for the device to go free, in arrival order. Touched
     /// only by task context under the critical section - the handler never
     /// reads it.
-    queue: Mutex<RefCell<Vec<usize>>>,
+    queue: crate::sync::spin::CsMutex<Vec<usize>>,
 }
 
 impl Mailbox {
@@ -417,7 +415,7 @@ impl Mailbox {
             busy: AtomicBool::new(false),
             holder_slot: AtomicUsize::new(usize::MAX),
             holder_gen: AtomicU64::new(u64::MAX),
-            queue: Mutex::new(RefCell::new(Vec::new())),
+            queue: crate::sync::spin::CsMutex::new(Vec::new()),
         }
     }
 
@@ -515,8 +513,8 @@ impl Mailbox {
 /// deassert, and the mailbox its parked submitter waits on. A machine boots
 /// with as many of these as it has virtio-blk windows whose tree node names a
 /// line - two here.
-static ARMED: Mutex<RefCell<alloc::vec::Vec<(u32, SharedBlk, Arc<Mailbox>)>>> =
-    Mutex::new(RefCell::new(alloc::vec::Vec::new()));
+static ARMED: crate::sync::spin::CsMutex<alloc::vec::Vec<(u32, SharedBlk, Arc<Mailbox>)>> =
+    crate::sync::spin::CsMutex::new(alloc::vec::Vec::new());
 
 /// Deassert one device's completion line: read the interrupt status and
 /// acknowledge what it names. The crate's own door for it, on the transport
@@ -569,7 +567,7 @@ pub fn blockdev(virt: usize, size: usize, line: u32) -> Option<Arc<dyn BlockDev>
     let transport = unsafe { MmioTransport::new(header, size) }.ok()?;
     let device = VirtIOBlk::<HalImpl, _>::new(transport).ok()?;
     let sectors = device.capacity();
-    let device: SharedBlk = Arc::new(Mutex::new(RefCell::new(device)));
+    let device: SharedBlk = Arc::new(crate::sync::spin::CsMutex::new(device));
     let mailbox = Arc::new(Mailbox::new());
     if line != 0 {
         // The tree named a line for this window: configure it (group and
@@ -681,7 +679,7 @@ const NET_BUFFER_BYTES: usize = 2048;
 /// machine therefore opens the adapter once, at the check that drives its data
 /// path ([`init_net_global`]), and hands that same handle to `net::init`.
 pub struct MmioNet {
-    device: Mutex<RefCell<VirtIONet<HalImpl, MmioTransport<'static>, NET_QUEUE_SIZE>>>,
+    device: crate::sync::spin::CsMutex<VirtIONet<HalImpl, MmioTransport<'static>, NET_QUEUE_SIZE>>,
     mac: [u8; 6],
 }
 
@@ -706,7 +704,7 @@ impl MmioNet {
             VirtIONet::<HalImpl, _, NET_QUEUE_SIZE>::new(transport, NET_BUFFER_BYTES).ok()?;
         let mac = device.mac_address();
         Some(Arc::new(MmioNet {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::CsMutex::new(device),
             mac,
         }))
     }
