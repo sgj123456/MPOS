@@ -528,6 +528,18 @@ __vec_el0_irq:
        in (the same ordering the FP state needs, one paragraph up). A delivery
        inside `irq` rewrites all three, which is how the handler gets the
        program's `pc`, `sp` and mode. */
+    /* The same question the sync stub's return asks: a frame an EL0 stub hands
+       back must carry a user status word. A kernel one here means an interrupt
+       was taken at EL1 into a user frame, and printing it is the only trace of
+       which door built it. */
+    ldr x9, [sp, #264]
+    and x10, x9, #0xf
+    cbz x10, 6f
+    mov x0, sp
+    mov x1, x9
+    ldr x2, [sp, #256]
+    bl {bad_user_frame}
+6:
     ldr x9, [sp, #248]
     msr sp_el0, x9
     ldr x9, [sp, #256]
