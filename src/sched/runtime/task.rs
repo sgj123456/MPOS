@@ -3278,6 +3278,19 @@ impl Table {
     /// Slot 1 is left free on purpose - it is init's pid - and the top slot is
     /// the scheduler's. Everything between them is first come, first served.
     pub(crate) fn alloc_slot(&mut self) -> Option<usize> {
+        // A slot's number is recycled; the core that ran the previous tenant
+        // may still have that number in `currents`. The picker now refuses any
+        // id a core's `currents` names (Linux's `on_cpu`), so a stale name
+        // would keep the next tenant off every queue for ever. Clearing the
+        // names of dead slots here is the one place that can do it before a
+        // new task is published.
+        let named: [TaskId; crate::percpu::MAX_CPUS] = self.currents;
+        for (core, id) in named.iter().enumerate() {
+            if *id != SCHED_ID && self.tasks[id.0].is_none() {
+                self.currents[core] = SCHED_ID;
+            }
+        }
+
         // The scheduler slots come off the top of the table, one per core, and
         // are written into directly by `init_core_scheduler`: they must never
         // be handed to a program, or a core would have no saved context of its
