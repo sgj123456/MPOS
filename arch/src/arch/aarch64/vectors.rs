@@ -347,9 +347,6 @@ __vec_sync:
        or a gate put behind this entry - would need the pair saved the same way,
        and the measurement that says so is on `TRAP_EL1_IRQ_STATUS_OFFSET`. */
     sub sp, sp, #176
-    mrs x9, elr_el1
-    mrs x10, spsr_el1
-    stp x9, x10, [sp, #160]
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -361,6 +358,13 @@ __vec_sync:
     stp x16, x17, [sp, #128]
     str x18, [sp, #144]
     str x30, [sp, #152]
+    /* After every register is on the frame, so the two words the save needs may
+       be read without stealing a live one: doing it above the save list let the
+       task's own `x9`/`x10` be clobbered by a status word, and the measured
+       counterfactual was a data abort with `FAR_EL1` equal to `SPSR_EL1`. */
+    mrs x9, elr_el1
+    mrs x10, spsr_el1
+    stp x9, x10, [sp, #160]
     bl {sync}
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
