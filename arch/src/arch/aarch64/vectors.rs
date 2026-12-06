@@ -772,6 +772,13 @@ __vec_el0_sync:
        delivered - so the frame below is dead, and touching it would put the
        program's registers back over a kernel that has stopped being one. */
 __vec_el0_leave:
+    /* The exit branch: the gate asked not to come back, and the words below are
+       the ones the Rust half set for the kernel. They are printed because this
+       eret takes them from the registers - a frame the stub never restores - so
+       this is the one return whose two status words no frame proves. */
+    mrs x0, elr_el1
+    mrs x1, spsr_el1
+    bl {leaved}
     eret
     "#,
     sync = sym sync,
@@ -779,6 +786,7 @@ __vec_el0_leave:
     unexpected = sym unexpected,
     el0_sync = sym el0_sync,
     bad_user_frame = sym bad_user_frame,
+    leaved = sym leaved,
 );
 
 /// Whether `intid` is one of the block device's armed completion lines: the
@@ -1017,6 +1025,18 @@ extern "C" fn sync() {
 /// bug, and the machine has no way back. It reports the three registers that
 /// say *what* and *where* and stops, rather than letting the CPU take a second
 /// fault and disappear without a word.
+/// Receives the two status words `__vec_el0_leave` is about to `eret` with.
+extern "C" fn leaved(elr: u64, spsr: u64) {
+    crate::hal::kernel::kprintln!(
+        "mpos-dbg-leave-exit: core {} slot {} elr {:#x} spsr {:#x} (mode {})",
+        super::core_index(),
+        crate::hal::kernel::current(),
+        elr,
+        spsr,
+        spsr & 0xf
+    );
+}
+
 /// Receives the frame `__vec_el0_sync` was about to hand back when its status
 /// word does not name EL0t. A frame the stub returns must be the *program's*,
 /// so a kernel word here is the machine about to drop into EL1 at an address
