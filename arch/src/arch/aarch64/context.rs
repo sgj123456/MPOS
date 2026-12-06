@@ -369,8 +369,29 @@ const PSTATE_EL1H: u64 = 0b0101;
 /// because the two ends are reached through the CPU's exception machinery: the
 /// gate runs on the vector with a stack the caller never sees, so there is no
 /// calling convention to carry anything in.
-static ON_EXIT: AtomicUsize = AtomicUsize::new(0);
-static KERNEL_SP: AtomicUsize = AtomicUsize::new(0);
+///
+/// One pair **per core**: every core that drops to EL0 arms its own, and the
+/// gate's `exit` arm reads the pair of the core it is running on. A single pair
+/// was only sound while one core ran user programs: two cores entering EL0 at
+/// once write the same two words, so one program's `eret` can resume at the
+/// other's handler, on the other's stack, or - through the zero `KERNEL_SP` that
+/// `enter_probe` uses as its whole discriminator - down the probe's return,
+/// which has no handler to call. The mask-only lane's dump is *consistent* with
+/// that (a resume at `ELR_EL1` 1, then 8, then a user address with `SPSR_EL1`
+/// saying `EL1h`, `docs/notes/` §13.16 2026-12-06k) but not evidence for it: no
+/// run has yet caught the pair in a wrong state, and the arm is made per core
+/// because a shared one cannot be right, not because it was convicted.
+const ENTRY_CORES: usize = 8;
+static ON_EXIT: [AtomicUsize; ENTRY_CORES] = [const { AtomicUsize::new(0) }; ENTRY_CORES];
+static KERNEL_SP: [AtomicUsize; ENTRY_CORES] = [const { AtomicUsize::new(0) }; ENTRY_CORES];
+
+/// The pair this core owns, or the boot core's for an index the machine cannot
+/// report (a core index beyond the table would be a wider machine than this
+/// array holds; folding it rather than panicking keeps a fault path a fault
+/// path).
+fn entry_core() -> usize {
+    usize::try_from(super::core_index()).unwrap_or(0) % ENTRY_CORES
+}
 
 /// Leave the user program for the kernel: never returns to EL0, and how it
 /// reaches the kernel depends on who dropped to EL0.
@@ -406,14 +427,15 @@ static KERNEL_SP: AtomicUsize = AtomicUsize::new(0);
 /// [`enter_user`] - it resumes the function that call recorded and restores the
 /// stack that call recorded.
 pub unsafe fn leave_for_kernel(code: u64) -> ! {
-    let sp = KERNEL_SP.load(Ordering::Relaxed);
-    let target = ON_EXIT.load(Ordering::Relaxed);
+    let core = entry_core();
+    let sp = KERNEL_SP[core].load(Ordering::Relaxed);
+    let target = ON_EXIT[core].load(Ordering::Relaxed);
     // Both readings are single-use: whoever armed them is the frame this `eret`
     // leaves, so nothing else may find them again. (A later EL0 program that
     // asks to leave after its own `enter_frame` re-arms them; one that somehow
     // reached EL0 without doing so hits the assert at the bottom.)
-    ON_EXIT.store(0, Ordering::Relaxed);
-    KERNEL_SP.store(0, Ordering::Relaxed);
+    ON_EXIT[core].store(0, Ordering::Relaxed);
+    KERNEL_SP[core].store(0, Ordering::Relaxed);
     // `enter_frame` always arms both statics, so a zero `KERNEL_SP` can only
     // mean the machine reached EL0 through `enter_probe`: that is this branch's
     // whole discriminator, and the empty `ON_EXIT` beside it is deliberate -
@@ -602,7 +624,7 @@ pub unsafe fn enter_probe(frame: &UserFrame) -> u64 {
     // The gate learns this was a probe - rather than a task's `resume` - from
     // `KERNEL_SP` being zero, which only this path ever stores; `ON_EXIT` is left
     // alone because there is no handler to call.
-    KERNEL_SP.store(0, Ordering::Relaxed);
+    KERNEL_SP[entry_core()].store(0, Ordering::Relaxed);
     unsafe {
         core::arch::asm!(
             // The save area, 240 bytes below the drop: where to resume, what to
@@ -770,8 +792,9 @@ pub unsafe fn enter_frame(frame: &UserFrame, on_exit: extern "C" fn(u64) -> !) -
     let sp: usize;
     // SAFETY: reading `sp` has no side effects.
     unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
-    KERNEL_SP.store(sp, Ordering::Relaxed);
-    ON_EXIT.store(on_exit as usize, Ordering::Relaxed);
+    let core = entry_core();
+    KERNEL_SP[core].store(sp, Ordering::Relaxed);
+    ON_EXIT[core].store(on_exit as usize, Ordering::Relaxed);
     // SAFETY: the caller's contract on the frame, passed to the restore verbatim.
     unsafe { mpos_enter_frame(frame) }
 }
