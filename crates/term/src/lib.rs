@@ -47,11 +47,10 @@ pub mod wire;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 use cursor::{Cursor, Scroll};
 
-use critical_section::Mutex;
+use mpos_spin::CsMutex;
 
 /// A resolved pixel colour. Cells carry the colour, not a palette index, so the
 /// blitter does no lookup and 24-bit colour costs nothing to add.
@@ -886,7 +885,7 @@ fn xterm_256(i: usize) -> Rgb {
 /// The screens the framebuffer renders. Index 0 is the kernel console - what
 /// `println!` paints once the GPU takes over; indices 1.. are the virtual
 /// consoles the mux feeds in a later phase. A fixed small array, filled lazily.
-static SCREENS: Mutex<RefCell<Vec<Option<Grid>>>> = Mutex::new(RefCell::new(Vec::new()));
+static SCREENS: CsMutex<Vec<Option<Grid>>> = CsMutex::new(Vec::new());
 
 /// Prepare the screen at `index`, replacing any screen there. The renderer
 /// calls this for the kernel console; the mux will for each virtual console.

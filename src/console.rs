@@ -6,11 +6,10 @@
 //! line discipline (echo output), and the syscall `write` handler.
 
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use crate::boot::console_list::ConsoleList;
 
@@ -165,8 +164,8 @@ pub fn init() {
 /// which Linux keeps *off* the console - an init that echoes its banner
 /// into `/dev/kmsg` and prints it to stdout would otherwise be on the
 /// screen twice, and every boot after this one has that init.
-static DMESG: Mutex<RefCell<alloc::collections::VecDeque<u8>>> =
-    Mutex::new(RefCell::new(alloc::collections::VecDeque::new()));
+static DMESG: CsMutex<alloc::collections::VecDeque<u8>> =
+    CsMutex::new(alloc::collections::VecDeque::new());
 const DMESG_CAP: usize = 16 * 1024;
 
 /// File bytes into the kernel log ring, oldest entries dropped first.
@@ -397,8 +396,8 @@ pub fn display_card_grabbed() -> bool {
 /// How far back the replayed boot log reaches. A screen is 25 rows; a few
 /// kilobytes covers the banner, the memory map and the milestone lines.
 const LOG_CAP: usize = 8 * 1024;
-static LOG: Mutex<RefCell<alloc::collections::VecDeque<u8>>> =
-    Mutex::new(RefCell::new(alloc::collections::VecDeque::new()));
+static LOG: CsMutex<alloc::collections::VecDeque<u8>> =
+    CsMutex::new(alloc::collections::VecDeque::new());
 
 /// File a byte-run into the replay ring, oldest bytes dropped first.
 fn record(bytes: &[u8]) {

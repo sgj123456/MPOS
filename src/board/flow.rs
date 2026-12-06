@@ -415,6 +415,12 @@ fn attach_nvme() {
 /// own page tables, with the record already turned into `BootInfo`, the console up
 /// and the machine's devices registered.
 pub fn init(info: &BootInfo) -> ! {
+    // The cross-core lock is a leaf crate (the terminal names it too), so the
+    // kernel hands it the machine's current-core read before any second core
+    // exists. A lock taken before this belongs to the boot core by default.
+    #[cfg(target_os = "none")]
+    mpos::sync::spin::install_core_index();
+
     // Logging comes up as soon as the heap does, because the subscriber it
     // installs allocates and the level it prints at is read from the command
     // line. Everything after this point is worth being able to turn on or off.
