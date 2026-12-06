@@ -75,6 +75,7 @@
 //! registers (the kernel's scratch) into the record as it goes past.
 
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use core::fmt::Write;
 
@@ -998,6 +999,7 @@ extern "C" fn sync() {
 /// say *what* and *where* and stops, rather than letting the CPU take a second
 /// fault and disappear without a word.
 extern "C" fn synchronous() -> ! {
+    claim_the_dump();
     let esr = system_register("esr");
     let elr = system_register("elr");
     let far = system_register("far");
@@ -1008,8 +1010,34 @@ extern "C" fn synchronous() -> ! {
     let _ = writeln!(out, "  ESR_EL1  {esr:#018x} (EC {:#04x})", esr >> 26);
     let _ = writeln!(out, "  ELR_EL1  {elr:#018x}");
     let _ = writeln!(out, "  FAR_EL1  {far:#018x}");
+    // Which core, and the status the return would have restored: the two
+    // fields that separate a fault in EL1h (a kernel fault) from one in EL0t (a
+    // user task), and the boot core from an application processor.
+    let _ = writeln!(out, "  SPSR_EL1 {:#018x}", system_register("spsr"));
+    let _ = writeln!(out, "  core     {}", super::core_index());
     walked_stack(&mut out);
     halt()
+}
+
+/// One core prints a fault report; a storm's other cores stop where they are.
+///
+/// A storm is not hypothetical on this machine: the mask-only lane printed many
+/// reports interleaved into unreadable text (2026-12-06), because every core
+/// whose own fault arrived while another was printing wrote into the same UART.
+/// The machine is already dead at this point, so the core that loses the claim
+/// has nothing left to do but halt - and the report that wins is one report, in
+/// order.
+static DUMP_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Take the right to print a fault report, and mask interrupts while holding it.
+fn claim_the_dump() {
+    // SAFETY: `daifset` writes the interrupt-mask field of PSTATE - a register
+    // write with no memory effect - and masking is the point: an IRQ taken
+    // mid-dump would print its own report inside this one.
+    unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
+    if DUMP_CLAIMED.swap(true, Ordering::Relaxed) {
+        halt()
+    }
 }
 
 /// How far above the faulting stack pointer the walk reads. 96 words is 768
@@ -1055,6 +1083,7 @@ fn walked_stack(out: &mut pl011::Writer) {
 /// FIQ or SError. Neither is enabled on this machine, so either one means an
 /// interrupt was raised that nothing here asked for.
 extern "C" fn unexpected() -> ! {
+    claim_the_dump();
     let esr = system_register("esr");
     let elr = system_register("elr");
     let spsr = system_register("spsr");
