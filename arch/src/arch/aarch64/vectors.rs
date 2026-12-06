@@ -346,10 +346,7 @@ __vec_sync:
        `preempt` and is preempted by construction. A resolver taught to block -
        or a gate put behind this entry - would need the pair saved the same way,
        and the measurement that says so is on `TRAP_EL1_IRQ_STATUS_OFFSET`. */
-    sub sp, sp, #176
-    mrs x9, elr_el1
-    mrs x10, spsr_el1
-    stp x9, x10, [sp, #160]
+    sub sp, sp, #160
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -373,17 +370,7 @@ __vec_sync:
     ldp x16, x17, [sp, #128]
     ldr x18, [sp, #144]
     ldr x30, [sp, #152]
-    /* The intercepted task's resume state, saved because `sync`'s page-fault
-       resolver **does** park: a fault on a `userfaultfd`-registered range waits
-       for the handler, which switches tasks - and while another task's traps
-       move `ELR_EL1`/`SPSR_EL1`, no `eret` here may read the live pair. The
-       frame grew by sixteen bytes for the same reason the IRQ stub carries two
-       words at `TRAP_EL1_IRQ_STATUS_OFFSET`. */
-    ldr x9, [sp, #160]
-    msr elr_el1, x9
-    ldr x9, [sp, #168]
-    msr spsr_el1, x9
-    add sp, sp, #176
+    add sp, sp, #160
     eret
 __vec_unexpected:
     b {unexpected}
