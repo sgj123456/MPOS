@@ -432,12 +432,14 @@ pub unsafe fn leave_for_kernel(code: u64) -> ! {
     let target = ON_EXIT[core].load(Ordering::Relaxed);
     // TEMP-DIAG: the leaving task's slot against the pair this core currently
     // holds - the `arm` print above says who put it there.
-    crate::hal::kernel::kprintln!(
-        "mpos-dbg-leave: slot {} sp {:#x} target {:#x}",
-        crate::hal::kernel::current(),
-        sp,
-        target
-    );
+    if !super::vectors::dump_claimed() {
+        crate::hal::kernel::kprintln!(
+            "mpos-dbg-leave: slot {} sp {:#x} target {:#x}",
+            crate::hal::kernel::current(),
+            sp,
+            target
+        );
+    }
     // Both readings are single-use: whoever armed them is the frame this `eret`
     // leaves, so nothing else may find them again. (A later EL0 program that
     // asks to leave after its own `enter_frame` re-arms them; one that somehow
@@ -806,14 +808,16 @@ pub unsafe fn enter_frame(frame: &UserFrame, on_exit: extern "C" fn(u64) -> !) -
     // TEMP-DIAG (mask-only ladder): which task armed this core's pair, and with
     // which values. Paired with the print in `leave_for_kernel`, a leaving task
     // whose slot never armed here is the defect in one line.
-    crate::hal::kernel::kprintln!(
-        "mpos-dbg-arm: slot {} sp {:#x} on_exit {:#x} pc {:#x} pstate {:#x}",
-        crate::hal::kernel::current(),
-        sp,
-        on_exit as usize,
-        frame.pc,
-        frame.pstate
-    );
+    if !super::vectors::dump_claimed() {
+        crate::hal::kernel::kprintln!(
+            "mpos-dbg-arm: slot {} sp {:#x} on_exit {:#x} pc {:#x} pstate {:#x}",
+            crate::hal::kernel::current(),
+            sp,
+            on_exit as usize,
+            frame.pc,
+            frame.pstate
+        );
+    }
     // SAFETY: the caller's contract on the frame, passed to the restore verbatim.
     unsafe { mpos_enter_frame(frame) }
 }
