@@ -173,6 +173,26 @@ fn stat_cpu(path: &str) -> Option<(u64, u64, u64, u64)> {
 const USER_HZ_TICK_US: i64 = 10_000;
 
 fn main() {
+    // The child half of the `exec` pin below: the image that was just loaded
+    // reads its own CPU and its group's and exits 0 only if the group's covers
+    // it. The ticks it burned before the `exec` are the ones Linux keeps in the
+    // group's `signal_struct`; a kernel that drops them when the image is
+    // replaced exits 1 here, and the parent reports that as the failure.
+    if std::env::args().nth(1).as_deref() == Some("--acct-child") {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let mut ok = false;
+        for _ in 0..20 {
+            let own = stat_cpu(&format!("/proc/self/task/{tid}/stat"))
+                .map_or(0, |(utime, _, _, _)| utime);
+            let group = stat_cpu("/proc/self/stat").map_or(0, |(utime, _, _, _)| utime);
+            if own > 0 && own <= group {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
     let mut r = Report::new();
 
     // The `times` record's size is the uapi's; `libc::tms` is that struct, and
@@ -397,9 +417,27 @@ fn main() {
             false,
         ),
     }
+    // This process may have *come here* through an `exec`, and `exec` keeps
+    // the record on Linux: the child totals live in the group's `signal_struct`,
+    // which outlives the image, so a runner that had already reaped a child
+    // leaves its numbers in this process's `RUSAGE_CHILDREN` (measured here:
+    // `ru_utime.tv_usec`, `ru_minflt` and `ru_nivcsw` came back nonzero after
+    // the carry was added, and Linux answers the same - `docs/notes/` §13.16).
+    // The claim is about a *fresh* process, so it asks a child, which inherits
+    // no wait history of its own.
+    let zero_pid = unsafe { libc::fork() };
+    if zero_pid == 0 {
+        let mut fresh: Rusage = unsafe { core::mem::zeroed() };
+        seed(&mut fresh, 0xAA);
+        let ok = getrusage(libc::RUSAGE_CHILDREN, &mut fresh).is_ok()
+            && bytes_of(&fresh).iter().all(|&b| b == 0);
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    let mut zero_status = 0i32;
+    let zero_reaped = unsafe { libc::waitpid(zero_pid, &mut zero_status, 0) };
     r.check(
         "and the whole record comes back zeroed - the kernel wrote every byte",
-        bytes_of(&rc0).iter().all(|&b| b == 0),
+        zero_reaped == zero_pid && (zero_status & 0x7f) == 0 && ((zero_status >> 8) & 0xff) == 0,
     );
     let cutime0 = micros(rc0.ru_utime);
 
@@ -577,5 +615,52 @@ fn main() {
         }
     }
 
+    // --- `exec` carries the process's CPU ---
+    //
+    // Linux keeps `utime`/`stime` in the group's `signal_struct`, so the ticks a
+    // task burns before it `exec`s stay in the process's CPU and a task's own
+    // file is never ahead of its group's. This kernel's home for that record is
+    // the `Mm`, which `exec` replaces: `Mm::carry_accounting` is what crosses
+    // the boundary. Without it the new image read its own counter ahead of its
+    // group's for the rest of its life (measured, aarch64 lane: a task that
+    // burned two ticks before `exec` then read `own=3 group=1` every tick), and
+    // the cause of `t-times`' "never more than its group's" red was a `fork`ed
+    // child that spent a tick between `fork` and `exec`. The child half
+    // (`--acct-child`) burns a tick here, execs itself, then asserts
+    // `own <= group` in the new image and reports through its exit status.
+    if !host_run()
+        && let Some(me) = std::env::args().next()
+    {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let _ = burn_until_grew(0i64, || {
+                let mut b: libc::tms = unsafe { core::mem::zeroed() };
+                times(Some(&mut b));
+                b.tms_utime
+            });
+            let me = std::ffi::CString::new(me).unwrap();
+            let mode = std::ffi::CString::new("--acct-child").unwrap();
+            let argv = [me.as_ptr(), mode.as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            unsafe { libc::execve(me.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            unsafe { libc::_exit(2) };
+        }
+        if pid > 0 {
+            let mut status = 0i32;
+            let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+            let code = if w == pid { (status >> 8) & 0xff } else { -1 };
+            r.check(
+                    &format!(
+                        "and a task's own CPU stays at most its group's across an exec (child exit {code})"
+                    ),
+                    w == pid && (status & 0x7f) == 0 && code == 0,
+                );
+        } else {
+            r.check(
+                "and a task's own CPU stays at most its group's across an exec (fork failed)",
+                false,
+            );
+        }
+    }
     r.finish()
 }

@@ -1953,6 +1953,10 @@ pub fn exec_replace(
         // process's from here on: Linux's `saved_auxv` is made once, at
         // `exec`, so a later `setuid` does not move the ids the file reports.
         next_mm.set_saved_auxv(loaded.auxv.clone());
+        // The process's CPU, switch and I/O accounting is `signal_struct`'s on
+        // Linux, so it crosses the image boundary; this kernel's home for it is
+        // the `Mm`, which `exec` replaces.
+        next_mm.carry_accounting(&task.mm);
         task.mm = next_mm;
         task.brk_base = loaded.brk;
         task.brk_pages = 0;

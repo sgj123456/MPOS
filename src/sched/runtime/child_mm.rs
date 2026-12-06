@@ -3316,6 +3316,44 @@ impl Mm {
 
     /// child-user, child-system)` - the four `times()` reports and the pair
     /// behind each `getrusage` direction.
+    /// Carry the process's accounting across an `exec`.
+    ///
+    /// `exec` replaces the address space but not the process, and Linux keeps
+    /// every one of these numbers in the group's `signal_struct` or the task's
+    /// `ioac` - never in the `mm` that the new image replaces. This kernel
+    /// keeps them on the `Mm`, so the new image's `Mm` inherits them here.
+    ///
+    /// Measured (2026-12-06, aarch64 lane, temporary diagnostic in
+    /// `sched::charge_cpu`): a task that had run two ticks before it `exec`ed
+    /// reported `own=3 group=1` from then on - its own file persistently two
+    /// ticks ahead of its group's - because the new image's `Mm` started both
+    /// at zero while `Task::cpu_user` crossed the boundary untouched. That
+    /// divergence is what reddened `t-times`' "never more than its group's"
+    /// claim whenever a `fork`ed child spent a tick between `fork` and `exec`.
+    /// A task's own CPU is bounded by its group's only while both count the
+    /// same ticks, so the group's record has to cross `exec` as Linux's does.
+    pub(crate) fn carry_accounting(&self, from: &Mm) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.cpu_utime.store(from.cpu_utime.load(Relaxed), Relaxed);
+        self.cpu_stime.store(from.cpu_stime.load(Relaxed), Relaxed);
+        self.cpu_cutime
+            .store(from.cpu_cutime.load(Relaxed), Relaxed);
+        self.cpu_cstime
+            .store(from.cpu_cstime.load(Relaxed), Relaxed);
+        self.nvcsw.store(from.nvcsw.load(Relaxed), Relaxed);
+        self.nivcsw.store(from.nivcsw.load(Relaxed), Relaxed);
+        self.cnvcsw.store(from.cnvcsw.load(Relaxed), Relaxed);
+        self.cnivcsw.store(from.cnivcsw.load(Relaxed), Relaxed);
+        self.minflt.store(from.minflt.load(Relaxed), Relaxed);
+        self.cminflt.store(from.cminflt.load(Relaxed), Relaxed);
+        // `ioac` is the task's on Linux, not the `mm`'s: read, written and
+        // raw-syscall counts cross an `exec` as surely as the CPU does.
+        self.rchar.store(from.rchar.load(Relaxed), Relaxed);
+        self.wchar.store(from.wchar.load(Relaxed), Relaxed);
+        self.syscr.store(from.syscr.load(Relaxed), Relaxed);
+        self.syscw.store(from.syscw.load(Relaxed), Relaxed);
+    }
+
     pub(crate) fn cpu_all(&self) -> (u64, u64, u64, u64) {
         (
             self.cpu_utime.load(core::sync::atomic::Ordering::Relaxed),
