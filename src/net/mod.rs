@@ -85,10 +85,9 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 use smoltcp::iface::{Config, Interface, Route, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::raw as raw_sock;
@@ -2194,8 +2193,7 @@ pub fn service() {
 /// daemon was asleep. A wake is allowed to be spurious (the woken task
 /// re-checks its own condition), so one flat list is enough and is less state
 /// to keep true than a waiter set per stack.
-static WAITERS: Mutex<RefCell<Vec<crate::sched::policy::TaskId>>> =
-    Mutex::new(RefCell::new(Vec::new()));
+static WAITERS: CsMutex<Vec<crate::sched::policy::TaskId>> = CsMutex::new(Vec::new());
 
 /// Register `id` to be woken after every stack poll and after every
 /// announcement, until the matching [`unsubscribe`]. The `poll_subscribe` on
@@ -3206,7 +3204,7 @@ fn ip_to_smoltcp_protocol(num: u8) -> IpProtocol {
 }
 
 /// The whole stack, behind the usual kernel lock. `None` until [`init`].
-static NET: Mutex<RefCell<Option<Stack>>> = Mutex::new(RefCell::new(None));
+static NET: CsMutex<Option<Stack>> = CsMutex::new(None);
 
 /// Run `f` with the machine's own stack - the one every boot path builds, and the
 /// init namespace's.
@@ -3225,11 +3223,14 @@ pub(crate) fn with_machine_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R
 /// one - a **named gap**, because the identity carries no reference count: a
 /// namespace whose last task left keeps its stack until the machine stops, where
 /// Linux frees it with the last `struct net`.
-static NAMESPACES: Mutex<RefCell<Vec<(u64, Stack)>>> = Mutex::new(RefCell::new(Vec::new()));
+static NAMESPACES: CsMutex<Vec<(u64, Stack)>> = CsMutex::new(Vec::new());
 
-// A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
-// state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
-// is the one thing a reader of a `static` must not have to go and look up.
+// A `type` alias here would hide the `CsMutex<..>` this tree's shared state is
+// *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which is the one
+// thing a reader of a `static` must not have to go and look up. It is `CsMutex`,
+// not `critical_section::Mutex<RefCell<..>>`, because the net-service task and a
+// user task's socket call can run on two cores at once, which a critical section
+// does not exclude (`docs/notes/` §13.16).
 #[allow(clippy::type_complexity)]
 /// Which namespace each socket descriptor's entry lives in, and where in that
 /// namespace's registry it sits.
@@ -3244,8 +3245,7 @@ static NAMESPACES: Mutex<RefCell<Vec<(u64, Stack)>>> = Mutex::new(RefCell::new(V
 /// here, so the address of the entry is a side table keyed by the handle, and
 /// the handles come from **one** counter so two namespaces can never mint the
 /// same number.
-static HOMES: Mutex<RefCell<BTreeMap<u64, (Option<u64>, usize)>>> =
-    Mutex::new(RefCell::new(BTreeMap::new()));
+static HOMES: CsMutex<BTreeMap<u64, (Option<u64>, usize)>> = CsMutex::new(BTreeMap::new());
 
 /// The next registry handle: one for the machine, not one per stack.
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
