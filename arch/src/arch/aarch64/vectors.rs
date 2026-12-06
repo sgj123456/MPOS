@@ -1015,6 +1015,7 @@ extern "C" fn synchronous() -> ! {
     // user task), and the boot core from an application processor.
     let _ = writeln!(out, "  SPSR_EL1 {:#018x}", system_register("spsr"));
     let _ = writeln!(out, "  core     {}", super::core_index());
+    live_registers(&mut out);
     walked_stack(&mut out);
     halt()
 }
@@ -1037,6 +1038,37 @@ fn claim_the_dump() {
     unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
     if DUMP_CLAIMED.swap(true, Ordering::Relaxed) {
         halt()
+    }
+}
+
+/// The registers a resume put in place, printed as the fault found them.
+///
+/// The walk says what the stack carried; these say what the *switch* restored.
+/// The two disagree when a context was resumed from a torn or stale record, and
+/// which side the failing value came from decides the investigation: a return
+/// address of `8` read off the stack is a stack that was reused under a saved
+/// context, while the same value in `x30` is a context record that was never
+/// written. Callee-saved only - the callers of a trap own the rest.
+fn live_registers(out: &mut pl011::Writer) {
+    let mut r = [0usize; 12];
+    // SAFETY: reading registers has no memory effect.
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, x19", "mov {1}, x20", "mov {2}, x21", "mov {3}, x22",
+            "mov {4}, x23", "mov {5}, x24", "mov {6}, x25", "mov {7}, x26",
+            "mov {8}, x27", "mov {9}, x28", "mov {10}, x29", "mov {11}, x30",
+            out(reg) r[0], out(reg) r[1], out(reg) r[2], out(reg) r[3],
+            out(reg) r[4], out(reg) r[5], out(reg) r[6], out(reg) r[7],
+            out(reg) r[8], out(reg) r[9], out(reg) r[10], out(reg) r[11],
+            options(nomem, nostack),
+        );
+    }
+    let sp_el0: usize;
+    // SAFETY: as above - a register read.
+    unsafe { core::arch::asm!("mrs {}, sp_el0", out(reg) sp_el0, options(nomem, nostack)) };
+    let _ = writeln!(out, "  sp_el0   {sp_el0:#018x}");
+    for (i, value) in r.iter().enumerate() {
+        let _ = writeln!(out, "  x{:<2}     {value:#018x}", 19 + i);
     }
 }
 
