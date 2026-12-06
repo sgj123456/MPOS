@@ -1129,10 +1129,6 @@ static DUMP_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// Whether a dying core has already claimed the report. A diagnostic print that
 /// consults this stays quiet once a report is being written, so one dump reads
 /// as one report instead of interleaving with another core's prints.
-pub(crate) fn dump_claimed() -> bool {
-    DUMP_CLAIMED.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 /// Take the right to print a fault report, and mask interrupts while holding it.
 fn claim_the_dump() {
     // SAFETY: `daifset` writes the interrupt-mask field of PSTATE - a register
