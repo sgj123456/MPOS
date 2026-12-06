@@ -988,7 +988,29 @@ fn system_register(name: &str) -> u64 {
 /// reported as a user fault is `far`'s half rather than the program counter's,
 /// because on this machine the resolvers *are* the space's own: an address the
 /// process never mapped has no VMA and is refused either way.
+/// The stub's entry, with the interrupted context's resume state carried across
+/// the handler: `sync_impl` can park (a `userfaultfd`-registered page waits for
+/// its handler), and a switch in the middle lets another task's traps overwrite
+/// `ELR_EL1`/`SPSR_EL1` - the live pair is measured to be a stale mix exactly so.
+/// Re-writing both before the stub's `eret` is what makes the resume this
+/// fault's own; the stub's frame is untouched, so no layout consumer moves.
 extern "C" fn sync() {
+    let spsr: u64;
+    let elr: u64;
+    // SAFETY: reading and writing the two status registers has no side effect
+    // beyond the resume itself, which is the point.
+    unsafe {
+        core::arch::asm!("mrs {}, spsr_el1", out(reg) spsr);
+        core::arch::asm!("mrs {}, elr_el1", out(reg) elr);
+    }
+    sync_impl();
+    unsafe {
+        core::arch::asm!("msr spsr_el1, {}", in(reg) spsr);
+        core::arch::asm!("msr elr_el1, {}", in(reg) elr);
+    }
+}
+
+extern "C" fn sync_impl() {
     let esr = system_register("esr");
     if esr >> 26 == EC_DATA_ABORT_EL1 {
         let addr = system_register("far") as usize;
