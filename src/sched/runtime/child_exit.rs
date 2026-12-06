@@ -1449,7 +1449,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             ap_runnable: false,
             home_core: super::my_core(),
             last_core: u32::MAX,
-            affinity: crate::sched::online_mask(),
+            affinity: t.task(parent_id).affinity,
             body: None,
             space: Some(child_space),
             user: true,
@@ -2183,6 +2183,12 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
         let seccomp_strict = parent.seccomp_strict;
         let seccomp_filters = parent.seccomp_filters.clone();
         let priority = parent.priority;
+        // A child inherits the mask its parent expressed; a parent that never
+        // expressed one leaves the child unexpressed too, so the child keeps
+        // the fallback (the core it was born on) rather than being free to run
+        // anywhere. Taking it here rather than in the literal keeps the
+        // parent borrow from outliving the table's mutable use below.
+        let inherited_affinity = parent.affinity;
         let dispositions = Arc::clone(&parent.dispositions);
         // The new thread's signal mask is its creator's, copied: POSIX says a
         // thread inherits the creating thread's mask, and musl's `SIGEV_THREAD`
@@ -2255,7 +2261,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             ap_runnable: false,
             home_core: super::my_core(),
             last_core: u32::MAX,
-            affinity: crate::sched::online_mask(),
+            affinity: inherited_affinity,
             body: None,
             // No address space of its own: the group's root is what the
             // dispatcher loads for it.

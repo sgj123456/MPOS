@@ -2670,6 +2670,18 @@ impl Table {
         let id = self.cur();
         let priority = self.task(id).priority;
         self.sched.push_ready(id, priority);
+        // A task an affinity mask confines to other cores cannot be picked
+        // here. The core that *can* run it is parked in `idle` and sleeps until
+        // an IPI, so wake it - but only once this core has finished switching
+        // away, because the task's context is not saved until then. The hint is
+        // taken at the top of `scheduler_loop`, which runs only after a switch
+        // to the scheduler has completed.
+        if let Some(task) = self.tasks.get(id.0).and_then(Option::as_ref) {
+            let here = Self::core_slot();
+            if task.affinity != u64::MAX && task.affinity & (1u64 << here) == 0 {
+                MIGRATE[here].fetch_or(task.affinity, Ordering::Release);
+            }
+        }
     }
 
     /// Let `prepare` decide where the running task goes, then hand the CPU to
@@ -3121,14 +3133,20 @@ impl Table {
                 // `ap_runnable` means "only a core other than this one may run
                 // it": the boot processor must leave such a task on the queue,
                 // or a probe meant to prove an AP dispatches would be run by
-                // the boot instead and nothing would be proven. Everything else
-                // is run only on the core it belongs to.
+                // the boot instead and nothing would be proven. A user task that
+                // never expressed a mask - and every child inherits its parent's,
+                // so that is the common case - runs on the core it was born on.
+                // One whose `sched_setaffinity` expressed a mask is left for the
+                // core that mask names, which is what lets a probe place a user
+                // task on an AP now that the machine restores a user address
+                // space there (`may_run_on`).
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         !task.exited
                             && id != running
                             && !task.ap_runnable
-                            && (task.user || Self::may_run_on(task, 0))
+                            && ((task.user && task.affinity == u64::MAX)
+                                || Self::may_run_on(task, 0))
                     })
                 };
                 // Ask before taking: the same question a second pass would ask
@@ -3156,11 +3174,15 @@ impl Table {
                     })
                 }
             } else {
-                // Any **kernel** task that belongs to this core: the run queue
-                // is one queue, and a task that needs no address space of its
-                // own can be picked where it stands. A user task stays for now -
-                // it carries an address space and a trap frame this machine has
-                // only ever restored on the boot processor.
+                // Any task whose mask names this core: the run queue is one
+                // queue, and a task that needs no address space of its own can
+                // be picked where it stands. A **user** task is picked here too
+                // now that this core restores its address space in `prepare`
+                // (`switch_to_root` is this core's, `docs/notes/` §13.16): an
+                // expressed mask decides alone, so a task `sched_setaffinity`
+                // named this core is dispatched here. A task that never
+                // expressed one falls back to its `home_core` - the core it was
+                // born on - so ordinary user work never lands here.
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         if task.exited || id == running {
@@ -3174,7 +3196,7 @@ impl Table {
                         // used to stand here was a second door, and a closed one
                         // hid a queued task from a core that had landed
                         // (measured: quiet for 1 s, and 200 ms more after an SGI).
-                        !task.user && Self::may_run_on(task, slot)
+                        (!task.user || task.affinity != u64::MAX) && Self::may_run_on(task, slot)
                     })
                 };
                 if sched.has_matching(&mut own) {
@@ -5719,8 +5741,42 @@ fn arm_ap_timer_once(slot: usize) {
     }
 }
 
+/// One bitmask per core: the set of cores a task this core just made runnable
+/// is confined to, when that excludes this core. Written by `requeue_current`
+/// (under the table lock), drained by `wake_confined_off` at the top of the
+/// scheduler loop - after the switch away from the task has saved its context.
+static MIGRATE: [core::sync::atomic::AtomicU64; crate::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::percpu::MAX_CPUS];
+
+/// Wake every other core named in this core's pending migrate mask, then clear
+/// it. Called only from the scheduler loop's top, where no task is running on
+/// this core and every task it abandoned has a saved context - the reason the
+/// wake is not done inline in `requeue_current`, where the context is not yet
+/// saved and a woken core could restore a half-written one.
+fn wake_confined_off(self_slot: usize) {
+    #[cfg(target_os = "none")]
+    {
+        let mask = MIGRATE[self_slot].swap(0, core::sync::atomic::Ordering::AcqRel);
+        if mask != 0 {
+            for core in 0..crate::percpu::MAX_CPUS {
+                if core != self_slot && mask & (1u64 << core) != 0 {
+                    let _ = crate::hal::wake_core(core as u32);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = self_slot;
+}
+
 pub(crate) fn scheduler_loop() {
     loop {
+        // Reaching the top of the loop means the switch that brought this core
+        // here has finished, so any task it abandoned has its context saved. A
+        // task an affinity mask confines to another core was left on the ready
+        // queue with a hint here; wake the core(s) that may run it so it is not
+        // stranded on a queue whose only owner is parked in `idle`.
+        wake_confined_off(Table::core_slot());
         // As in `schedule`: the machine-wide lock covers the table work and is
         // released before the stacks change, and the switch stays inside the
         // critical section so no interrupt runs mid-swap.

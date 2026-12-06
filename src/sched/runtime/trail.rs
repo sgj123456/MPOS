@@ -94,14 +94,17 @@ impl TrailEntry {
 /// The ring, and the slot the next record overwrites - the oldest entry once
 /// the ring has filled.
 ///
-/// `critical_section::Mutex<RefCell<_>>` is the house shape for shared state
+/// `CsMutex` ([`crate::sync::spin::CsMutex`]) is the house shape for shared
+/// state a second core may reach; the ring is written on every syscall return,
+/// including one that returns on an AP, so the one-core `critical_section`
+/// shape would let two cores borrow it at once
 /// (AGENTS.md "Concurrency"): the syscall-return path is reached from a task
 /// that another task's tick can preempt between the borrow and the stores, so
 /// the pair is taken with interrupts off. Never a `spin::Mutex`: a task that
 /// preempts the holder while it holds this would spin with the machine stopped
 /// on it.
-static TRAIL_RING: critical_section::Mutex<core::cell::RefCell<([TrailEntry; TRAIL], usize)>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(([TrailEntry::ZERO; TRAIL], 0)));
+static TRAIL_RING: crate::sync::spin::CsMutex<([TrailEntry; TRAIL], usize)> =
+    crate::sync::spin::CsMutex::new(([TrailEntry::ZERO; TRAIL], 0));
 
 /// How many listings have been printed this boot. See [`PRINT_LIMIT`].
 static PRINTED: AtomicUsize = AtomicUsize::new(0);

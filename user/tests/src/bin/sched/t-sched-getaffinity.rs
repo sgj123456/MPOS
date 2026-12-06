@@ -85,10 +85,104 @@ fn a_mask_this_process_sets_is_the_mask_it_reads_back(r: &mut Report) {
     );
 }
 
+/// Which core the kernel reports this task last ran on: field 39 of
+/// `/proc/self/stat` (`last_core`). The `comm` field is parenthesised and may
+/// itself contain spaces and `)`, so fields are counted from after the last
+/// `)`: field 3 (state) is token 0, so field 39 is token 36.
+fn processor_field() -> Option<usize> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(36).and_then(|n| n.parse().ok())
+}
+
+/// Every core `/proc/stat` lists, as a bitmask - the machine's whole set, which
+/// is what the mask is put back to afterwards.
+fn online_cores() -> u64 {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let mut set = 0u64;
+    for line in stat.lines() {
+        if let Some(rest) = line.strip_prefix("cpu")
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(n) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+            && n < 64
+        {
+            set |= 1u64 << n;
+        }
+    }
+    set
+}
+
+/// A mask of one core that is **not** the boot core makes this user task run on
+/// that core: `sched_setaffinity(2, …)` names core 1, a bounded run of
+/// `sched_yield` lets the picker move the task, and `/proc/self/stat` field 39
+/// must then say 1. This is the claim that makes the AP able to execute a user
+/// program, not just a kernel task.
+fn a_mask_places_a_user_task_on_the_core_it_names(r: &mut Report) {
+    // A hosted run is real Linux, whose placement is its own; the payload sweep
+    // is where this kernel's answer is pinned.
+    if mpos_user_tests::host_run() {
+        return;
+    }
+    let online = online_cores();
+    if online & 0b10 == 0 {
+        r.check("a machine with an application processor can be asked", true);
+        return;
+    }
+    let mut one = [0u8; 8];
+    one[0] = 0b10; // core 1
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            one.len(),
+            one.as_ptr() as usize,
+        )
+    };
+    // Yield a bounded number of times: after placing itself on core 1, the task
+    // is only moved when a core runs the picker, which a yield gives it.
+    let mut got = None;
+    for _ in 0..500 {
+        if processor_field() == Some(1) {
+            got = Some(1);
+            break;
+        }
+        unsafe {
+            libc::syscall(libc::SYS_sched_yield);
+        }
+    }
+    let field = got.or_else(processor_field);
+    r.check(
+        &format!(
+            "a mask of core one places this user task on core one (set {set}, field 39 = {field:?})"
+        ),
+        set == 0 && field == Some(1),
+    );
+    // Put the whole machine's mask back so the rest of the program is not
+    // confined to one core.
+    let bytes = online.to_le_bytes();
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            bytes.len(),
+            bytes.as_ptr() as usize,
+        )
+    };
+    for _ in 0..4 {
+        unsafe {
+            libc::syscall(libc::SYS_sched_yield);
+        }
+    }
+}
+
 fn main() {
     println!("t-sched-getaffinity");
     let mut r = Report::new();
     a_mask_this_process_sets_is_the_mask_it_reads_back(&mut r);
+    a_mask_places_a_user_task_on_the_core_it_names(&mut r);
 
     // What every successful call answers: the words Linux copied in, which
     // is how many bytes - not how many CPUs - the mask carries.

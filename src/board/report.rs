@@ -179,6 +179,7 @@ pub fn report_stack_use() {
 /// would have to repeat. Everything else on the stack is data, so it is skipped
 /// rather than dumped as noise.
 pub fn panic_context() {
+    println!("  noticed on core {}", hal::core_index());
     report_stack_use();
     mpos::syscall::trail::dump();
     let sections = arch::kernel_sections();
