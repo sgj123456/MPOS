@@ -1671,12 +1671,16 @@ pub fn handle_getcpu(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if failed { err::EFAULT } else { 0 }
 }
 
-/// Move the wall clock's anchor so it reads `epoch` now: the tick
+/// Move the wall clock's anchor so it reads `epoch` now: the free-running
 /// counter keeps running, the epoch it is measured from moves, and the
 /// timers that asked to hear about a set are told.
+///
+/// The subtraction is the *same* base every reader adds ([`crate::vfs::now_seconds`]):
+/// anchoring against the tick counter instead left a `settimeofday` off by every
+/// tick the machine had missed - the divergence `/proc/stat`'s `btime` and
+/// `t-procstat` were red on, in a second place.
 fn set_wall_clock(epoch: u64) {
-    let hz = crate::hal::TICK_HZ as u64;
-    let anchor = epoch.saturating_sub(crate::hal::ticks() / hz);
+    let anchor = epoch.saturating_sub(crate::hal::since_boot_nanos() / 1_000_000_000);
     crate::hal::set_boot_epoch(anchor);
     crate::vfs::timerfd::cancel_on_clock_set();
 }

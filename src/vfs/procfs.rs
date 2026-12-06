@@ -6094,23 +6094,25 @@ impl Inode for ProcConfig {
 
 /// `/proc/uptime`'s two numbers, each split the way the file spells them:
 /// whole seconds and centiseconds. The first is the machine's uptime from the
-/// tick counter; the second is the time the CPU spent idle, from the same
-/// `sched::cpustat` counters `/proc/stat` reads. Linux sums idle across CPUs,
-/// so on this uniprocessor the one idle counter is the whole sum. The host
-/// (where these generators are unit-tested) has no ticks, and reports zeros.
+/// **free-running** counter - the same base `clock_gettime` and `btime` use, so
+/// `btime == now - uptime` holds to the second the file prints; the second is
+/// the time the CPU spent idle, from the same `sched::cpustat` counters
+/// `/proc/stat` reads, and those count *ticks*, so that column keeps the tick
+/// domain it is charged in. Linux sums idle across CPUs, so on this
+/// uniprocessor the one idle counter is the whole sum. The host (where these
+/// generators are unit-tested) has no ticks, and reports zeros.
 ///
-/// Both columns are returned in the tick domain's own centiseconds, so the
-/// pure [`uptime_line`] below is the only place that decides their printed
-/// shape; the tick-to-centisecond conversion stays beside the `hal` tick
-/// source it belongs to.
+/// The first column used to be the tick counter too, which made `btime` and
+/// `now - uptime` two clocks the moment a masked window swallowed a tick
+/// (`t-procstat`: twelve seconds apart on the x86_64 arm, 2026-12-06).
 #[cfg(target_os = "none")]
 fn uptime() -> (u64, u64, u64, u64) {
     let hz = crate::hal::TICK_HZ as u64;
-    let ticks = crate::hal::ticks();
+    let elapsed = crate::hal::since_boot_nanos();
     let idle = crate::sched::cpustat::counters().idle;
     (
-        ticks / hz,
-        (ticks % hz) * 100 / hz,
+        elapsed / 1_000_000_000,
+        (elapsed % 1_000_000_000) / 10_000_000,
         idle / hz,
         (idle % hz) * 100 / hz,
     )

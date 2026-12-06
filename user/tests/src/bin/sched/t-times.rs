@@ -328,25 +328,37 @@ fn main() {
             false,
         ),
     }
-    let thread_before = micros(th.ru_utime);
+    // The window opens *after* the spawn, not before it. Everything between
+    // this read and the one after `join` is then the waiting thread's own
+    // work, which is what the claim is about: a one-lane TCG sweep measured
+    // the stack and the clone alone at 24 ms charged to this thread, so a
+    // bound read from before the spawn was measuring the runner's own setup.
+    let mut thread_before = micros(th.ru_utime);
 
     let mut sb: Rusage = unsafe { core::mem::zeroed() };
     let _ = getrusage(libc::RUSAGE_SELF, &mut sb);
     let self_before = micros(sb.ru_utime);
 
-    // The spinner is its own yardstick: it burns until the *group's* user time
-    // has grown 20 ms, so the claim does not depend on how fast this machine
-    // runs. A ceiling keeps a machine whose CPU is never charged from hanging
-    // the program; that shape reddens the growth claim instead.
-    let spinner = std::thread::spawn(move || {
+    // The spinner is its own yardstick, and its own record is what it watches:
+    // it burns until *its* `RUSAGE_THREAD` has grown 20 ms. Asking the group
+    // instead made the two claims share one number, so the one thing the pair
+    // exists to separate - the spinner's CPU landing in the group and *not* in
+    // the waiting thread - was being decided by whatever else grew the group
+    // (measured: the thread's own stack and clone cost 24 ms of it on a
+    // one-lane TCG sweep). A ceiling keeps a machine whose CPU is never charged
+    // from hanging the program; that shape reddens the growth claim instead.
+    let spinner = std::thread::spawn(|| {
+        let mut t0: Rusage = unsafe { core::mem::zeroed() };
+        let _ = getrusage(libc::RUSAGE_THREAD, &mut t0);
+        let mine = micros(t0.ru_utime);
         let mut chunks = 0u32;
         loop {
             burn_chunk();
             chunks += 1;
             if chunks % 8 == 0 {
                 let mut now: Rusage = unsafe { core::mem::zeroed() };
-                if getrusage(libc::RUSAGE_SELF, &mut now).is_ok()
-                    && micros(now.ru_utime) >= self_before + 20_000
+                if getrusage(libc::RUSAGE_THREAD, &mut now).is_ok()
+                    && micros(now.ru_utime) >= mine + 20_000
                 {
                     break;
                 }
@@ -356,6 +368,10 @@ fn main() {
             }
         }
     });
+    let mut tb: Rusage = unsafe { core::mem::zeroed() };
+    if getrusage(libc::RUSAGE_THREAD, &mut tb).is_ok() {
+        thread_before = micros(tb.ru_utime);
+    }
     spinner.join().unwrap();
 
     let mut sa: Rusage = unsafe { core::mem::zeroed() };

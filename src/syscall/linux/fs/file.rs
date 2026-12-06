@@ -1651,7 +1651,7 @@ pub fn xattr_list_fd(args: [usize; ARG_COUNT]) -> isize {
 /// Wall-clock seconds, the value `UTIME_NOW` resolves to - the same sum
 /// `gettimeofday` reports (the boot epoch plus elapsed ticks).
 fn wall_now() -> u64 {
-    crate::hal::boot_epoch() + crate::hal::ticks() / crate::hal::TICK_HZ as u64
+    crate::vfs::now_seconds()
 }
 
 /// `struct timespec` as `utimensat` reads it: seconds, nanoseconds.
@@ -8073,10 +8073,14 @@ pub fn handle_timerfd_settime(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         if flags & crate::vfs::timerfd::TFD_TIMER_ABSTIME == 0 {
             Some(now.saturating_add(at))
         } else if on_wall_clock {
-            // The wall clock is the RTC's boot anchor plus the tick
-            // count, so a point named on it is that many ticks past the
+            // This state machine paces itself on the tick counter, so a
+            // point named on the wall clock converts to ticks past the RTC
             // anchor - and one already past is a deadline of zero, which
-            // the state machine counts the next time it looks.
+            // the state machine counts the next time it looks. The readings
+            // around it no longer share this base (`vfs::now_seconds` rides
+            // the free-running counter, §13.16), so a tick the counter
+            // missed can only make such a deadline *late*, never a reading
+            // disagree with another.
             Some(at.saturating_sub(crate::hal::boot_epoch().saturating_mul(hz)))
         } else {
             // The monotonic clock *is* the tick count: an absolute point

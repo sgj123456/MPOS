@@ -154,23 +154,11 @@ pub(crate) use mpos_ext4::util::{bits_set, le16, le32, set16, set32};
 ///
 /// The format crate takes this as a `mpos_ext4::Clock` parameter rather than
 /// owning one, because a `static` clock in a `no_std` library is a decision its
-/// dependents cannot override. This is the kernel's answer: the RTC anchor plus
-/// the tick counter, which is the same sum `gettimeofday` reports.
-#[cfg(target_os = "none")]
+/// dependents cannot override. This is the kernel's answer, and it is
+/// [`crate::vfs::now_seconds`]'s - one body for the filesystem, the syscalls and
+/// `/proc`, so a file's `mtime` and `clock_gettime` cannot answer two clocks.
 pub(crate) fn now() -> u32 {
-    (crate::hal::boot_epoch() + crate::hal::ticks() / crate::hal::TICK_HZ as u64) as u32
-}
-
-/// The host's answer, for the unit tests: a counter that moves.
-///
-/// The host has no clock to read - and a test asserting "the mtime is near
-/// now()" would be a statement about the test machine rather than about the
-/// driver, so deterministic beats real here.
-#[cfg(not(target_os = "none"))]
-pub(crate) fn now() -> u32 {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    static HOST_NOW: AtomicU32 = AtomicU32::new(1_700_000_000);
-    HOST_NOW.fetch_add(1, Ordering::Relaxed)
+    crate::vfs::now_seconds() as u32
 }
 // The tests name these directly; no kernel path uses the bindings,
 // so they are re-exported for the test build only.

@@ -6696,7 +6696,7 @@ fn futex_deadline(ts: usize, relative: bool, realtime: bool) -> Result<Option<u6
 /// through as well as returned, which is the shape the man page specifies.
 pub(super) fn handle_time(args: [usize; ARG_COUNT]) -> isize {
     let tloc = args[0];
-    let secs = crate::hal::boot_epoch() + crate::hal::ticks() / crate::hal::TICK_HZ as u64;
+    let secs = crate::vfs::now_seconds();
     if tloc != 0 {
         if !buffer_ok(tloc, 8, true, true) {
             return err::EFAULT;

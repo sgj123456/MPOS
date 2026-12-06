@@ -21,13 +21,23 @@
 /// The wall clock in unix seconds, the one every filesystem stamps with.
 ///
 /// `ext2/ext4` and `ramfs` each carried this body before the read path needed
-/// it; they are one fact - the RTC anchor riding the tick counter, the same sum
-/// `gettimeofday` reports - so it lives above both. On the host there is no
-/// clock: a counter that moves is what the tests need, and deterministic beats
-/// real.
+/// it; they are one fact - the RTC anchor riding the **free-running** counter,
+/// the same sum `clock_gettime(CLOCK_REALTIME)` and `gettimeofday` report - so
+/// it lives above them all. On the host there is no clock: a counter that
+/// moves is what the tests need, and deterministic beats real.
+///
+/// The addend used to be the tick counter, and it is not the same clock. A tick
+/// is a number an interrupt adds, so it goes missing whenever that interrupt
+/// cannot be delivered - a masked window, a TCG vCPU the host did not schedule -
+/// while `since_boot_nanos` is the free-running counter (`CNTPCT` on aarch64, the
+/// TSC or the HPET on x86_64). Measured on the x86_64 arm (2026-12-06): `btime`
+/// read `1796534959` against a `now - uptime` of `1796534971` - twelve seconds
+/// of ticks the boot core never received over a 113-second sweep, and
+/// `t-procstat`/`t-starttime` both red because `time(2)` and `clock_gettime`
+/// answered two different clocks. Linux keeps one base for both; so does this.
 #[cfg(target_os = "none")]
 pub fn now_seconds() -> u64 {
-    crate::hal::boot_epoch() + crate::hal::ticks() / crate::hal::TICK_HZ as u64
+    crate::hal::boot_epoch() + crate::hal::since_boot_nanos() / 1_000_000_000
 }
 
 #[cfg(not(target_os = "none"))]

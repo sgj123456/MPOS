@@ -633,7 +633,7 @@ fn err_of_shm(e: ShmError) -> isize {
 
 /// The epoch seconds a segment's clocks are stamped with.
 fn now_secs() -> i64 {
-    (crate::hal::boot_epoch() + crate::hal::ticks() / crate::hal::TICK_HZ as u64) as i64
+    crate::vfs::now_seconds() as i64
 }
 
 /// The permission bits an `shmflg` asks for, folded into one triad the way
