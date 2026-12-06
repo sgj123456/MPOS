@@ -70,9 +70,8 @@
 //! armed, the address outside the span) is disarmed the way Linux does it on its
 //! way past: the word is cleared to zero.
 
+use crate::sync::spin::CsMutex;
 use alloc::collections::BTreeMap;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 #[cfg(target_os = "none")]
 use crate::err;
@@ -163,9 +162,9 @@ struct State {
     by_task: BTreeMap<usize, Registration>,
 }
 
-static REGISTRATIONS: Mutex<RefCell<State>> = Mutex::new(RefCell::new(State {
+static REGISTRATIONS: CsMutex<State> = CsMutex::new(State {
     by_task: BTreeMap::new(),
-}));
+});
 
 fn with<R>(f: impl FnOnce(&mut BTreeMap<usize, Registration>) -> R) -> R {
     critical_section::with(|cs| f(&mut REGISTRATIONS.borrow(cs).borrow_mut().by_task))

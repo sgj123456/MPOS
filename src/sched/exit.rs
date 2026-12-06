@@ -38,9 +38,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use crate::vfs::File;
 
@@ -52,7 +51,7 @@ use crate::vfs::File;
 pub type ExitHook = fn(files: &[Arc<File>], owner: u32);
 
 /// The registered hooks, in the order they run.
-static HOOKS: Mutex<RefCell<Vec<ExitHook>>> = Mutex::new(RefCell::new(Vec::new()));
+static HOOKS: CsMutex<Vec<ExitHook>> = CsMutex::new(Vec::new());
 
 /// Add a subsystem's hook. Called from the boot sequence, and append-only: the
 /// order the resources have to be released in *is* the registration order.
@@ -89,7 +88,7 @@ pub(crate) fn run(files: &[Arc<File>], owner: u32) {
 pub type CloexecHook = fn(files: &[Arc<File>], owner: u32);
 
 /// The registered `FD_CLOEXEC` hooks, in the order they run.
-static CLOEXEC_HOOKS: Mutex<RefCell<Vec<CloexecHook>>> = Mutex::new(RefCell::new(Vec::new()));
+static CLOEXEC_HOOKS: CsMutex<Vec<CloexecHook>> = CsMutex::new(Vec::new());
 
 /// Add a subsystem's `FD_CLOEXEC` hook. Boot-registered and append-only, exactly
 /// like [`register`]; the drivers that own this state say so here rather than
@@ -132,8 +131,7 @@ mod tests {
     /// What a test hook records. A hook is a plain `fn`, so it cannot capture -
     /// which is the same restriction the real hooks live under, and the reason
     /// this state is a static rather than a closure's environment.
-    static SEEN: Mutex<RefCell<Vec<(&'static str, usize, u32)>>> =
-        Mutex::new(RefCell::new(Vec::new()));
+    static SEEN: CsMutex<Vec<(&'static str, usize, u32)>> = CsMutex::new(Vec::new());
 
     fn note(tag: &'static str, files: &[Arc<File>], owner: u32) {
         critical_section::with(|cs| {

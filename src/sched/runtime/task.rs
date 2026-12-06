@@ -398,14 +398,14 @@ use crate::mm::elf::Image;
 use crate::mm::{self, PAGE_SIZE, pframe};
 use crate::sched::policy::{Priority, Scheduler, TaskId};
 use crate::sched::signal;
+use crate::sync::spin::CsMutex;
 use crate::vfs::RawFd;
 use crate::vfs::file::FdTable;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::{RefCell, UnsafeCell};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use critical_section::Mutex;
 /// A process's user and group identity: the real, effective and saved id of
 /// each, which is the whole of what `setuid(2)`'s family manipulates, plus
 /// the supplementary groups `setgroups(2)` names - what a `doas` rule for
@@ -846,7 +846,7 @@ pub(crate) struct Retired {
 /// the parent slept, then one `waitpid` each): this kernel heard `32 of 40
 /// deaths`, Linux `40 of 40`, and the eight it had forgotten were exactly the
 /// ones evicted (`docs/notes/` §6.81).
-pub(crate) static RETIRED: Mutex<RefCell<Vec<Retired>>> = Mutex::new(RefCell::new(Vec::new()));
+pub(crate) static RETIRED: CsMutex<Vec<Retired>> = CsMutex::new(Vec::new());
 pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 
 /// Descriptions an exited process held, waiting to be dropped.
@@ -856,8 +856,7 @@ pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 /// the files are parked here and dropped by the scheduler, which is the one
 /// place that holds no borrow while still running often enough that a released
 /// pipe reaches its reader promptly.
-static RELEASE: Mutex<RefCell<Vec<crate::vfs::file::FileBatch>>> =
-    Mutex::new(RefCell::new(Vec::new()));
+static RELEASE: CsMutex<Vec<crate::vfs::file::FileBatch>> = CsMutex::new(Vec::new());
 
 /// The cross-core half of `RELEASE`'s exclusion.
 ///

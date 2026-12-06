@@ -15,11 +15,10 @@
 //! the numbers are in [`crate::vfs::userfaultfd_abi`].
 
 use super::policy::TaskId;
+use crate::sync::spin::CsMutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
-use critical_section::Mutex;
 
 /// The most pagefaults one descriptor may have outstanding. A record is an
 /// allocation a user steers and the global allocator still panics on failure
@@ -74,12 +73,12 @@ struct State {
 pub struct UserfaultObject {
     id: u64,
     nonblocking: bool,
-    state: Mutex<RefCell<State>>,
+    state: CsMutex<State>,
 }
 
 /// Live descriptors, so the fault path can ask "is this page registered
 /// anywhere" without a descriptor in hand.
-static LIVE: Mutex<RefCell<Vec<Arc<UserfaultObject>>>> = Mutex::new(RefCell::new(Vec::new()));
+static LIVE: CsMutex<Vec<Arc<UserfaultObject>>> = CsMutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl UserfaultObject {
@@ -95,13 +94,13 @@ impl UserfaultObject {
             let object = Arc::new(UserfaultObject {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 nonblocking,
-                state: Mutex::new(RefCell::new(State {
+                state: CsMutex::new(State {
                     api_done: false,
                     ranges: Vec::new(),
                     pending: Vec::new(),
                     parked: Vec::new(),
                     readers: Vec::new(),
-                })),
+                }),
             });
             live.push(Arc::clone(&object));
             made = Some(object);

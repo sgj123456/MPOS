@@ -1008,7 +1008,48 @@ extern "C" fn synchronous() -> ! {
     let _ = writeln!(out, "  ESR_EL1  {esr:#018x} (EC {:#04x})", esr >> 26);
     let _ = writeln!(out, "  ELR_EL1  {elr:#018x}");
     let _ = writeln!(out, "  FAR_EL1  {far:#018x}");
+    walked_stack(&mut out);
     halt()
+}
+
+/// How far above the faulting stack pointer the walk reads. 96 words is 768
+/// bytes, which is several frames of this kernel's own code - enough to see the
+/// caller chain a fault came up through - and small enough that every word it
+/// touches is inside a frame that already exists.
+const WALKED_WORDS: usize = 96;
+
+/// The words above the faulting stack pointer that name the kernel's own code.
+///
+/// A fault report of three registers says *what* went wrong and *where*, and
+/// the question that follows - "who was calling" - had no answer here: the
+/// mask-only lane's death (`ELR_EL1` `0xffff80004209f000`, `ESR` EC 0x21) named
+/// an address in the linear map, which is a data page rather than a function,
+/// and the chain that reached it was unreadable. `x29` is not a reliable
+/// yardstick: this kernel is built release, where LLVM omits frame pointers
+/// wherever it can, so a chain walk would print a plausible lie.
+///
+/// What is reliable is the stack itself. Every return address a call left
+/// behind is, by construction, inside the kernel's text range, and the range is
+/// exact - `kernel_sections().text` is the linker's own boundary, the same one
+/// the boot prints when it maps the image. So the walk reads a bounded window
+/// of words and prints the ones that can only be return addresses. A wrong
+/// guess cannot appear: a data value inside the text range is a pointer into
+/// code, and printing it costs nothing but a line.
+fn walked_stack(out: &mut pl011::Writer) {
+    let sp: usize;
+    // SAFETY: reading the stack pointer changes nothing; `nostack` says the
+    // read neither pushes nor pops.
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let text = super::kernel_sections().text;
+    let _ = writeln!(out, "  sp       {sp:#018x}");
+    for i in 0..WALKED_WORDS {
+        // SAFETY: the window starts at the faulting `sp` and climbs into frames
+        // the trap's own callers built, which are mapped by definition.
+        let word = unsafe { core::ptr::read_volatile((sp + i * 8) as *const usize) };
+        if text.contains(&word) {
+            let _ = writeln!(out, "  stack+{:#05x} {word:#018x}", i * 8);
+        }
+    }
 }
 
 /// FIQ or SError. Neither is enabled on this machine, so either one means an

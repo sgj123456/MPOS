@@ -54,11 +54,12 @@
 //! - A keyring holds at most 256 links (`EDQUOT` past it); Linux's bound is the
 //!   same shape, different number.
 
+use crate::sync::spin::CsMutex;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use critical_section::Mutex;
 
@@ -221,10 +222,10 @@ struct Key {
     serial: Serial,
     ty: KeyType,
     desc: String,
-    owner: Mutex<RefCell<(u32, u32)>>,
-    perm: Mutex<RefCell<u32>>,
+    owner: CsMutex<(u32, u32)>,
+    perm: CsMutex<u32>,
     state: Mutex<Cell<State>>,
-    payload: Mutex<RefCell<Payload>>,
+    payload: CsMutex<Payload>,
 }
 
 /// A key's payload: bytes for a user key, link serials for a keyring.
@@ -243,10 +244,10 @@ impl Key {
             serial,
             ty,
             desc,
-            owner: Mutex::new(RefCell::new(owner)),
-            perm: Mutex::new(RefCell::new(DEFAULT_PERM)),
+            owner: CsMutex::new(owner),
+            perm: CsMutex::new(DEFAULT_PERM),
             state: Mutex::new(Cell::new(State::Live)),
-            payload: Mutex::new(RefCell::new(payload)),
+            payload: CsMutex::new(payload),
         })
     }
 
@@ -364,15 +365,12 @@ struct Usage {
     bytes: u32,
 }
 
-static KEYS: Mutex<RefCell<BTreeMap<Serial, Arc<Key>>>> = Mutex::new(RefCell::new(BTreeMap::new()));
+static KEYS: CsMutex<BTreeMap<Serial, Arc<Key>>> = CsMutex::new(BTreeMap::new());
 static NEXT_SERIAL: AtomicU32 = AtomicU32::new(1);
-static THREAD_RINGS: Mutex<RefCell<BTreeMap<usize, Serial>>> =
-    Mutex::new(RefCell::new(BTreeMap::new()));
-static GROUP_RINGS: Mutex<RefCell<BTreeMap<usize, GroupRings>>> =
-    Mutex::new(RefCell::new(BTreeMap::new()));
-static USER_RINGS: Mutex<RefCell<BTreeMap<u32, UserRings>>> =
-    Mutex::new(RefCell::new(BTreeMap::new()));
-static USAGE: Mutex<RefCell<BTreeMap<u32, Usage>>> = Mutex::new(RefCell::new(BTreeMap::new()));
+static THREAD_RINGS: CsMutex<BTreeMap<usize, Serial>> = CsMutex::new(BTreeMap::new());
+static GROUP_RINGS: CsMutex<BTreeMap<usize, GroupRings>> = CsMutex::new(BTreeMap::new());
+static USER_RINGS: CsMutex<BTreeMap<u32, UserRings>> = CsMutex::new(BTreeMap::new());
+static USAGE: CsMutex<BTreeMap<u32, Usage>> = CsMutex::new(BTreeMap::new());
 
 fn next_serial() -> Serial {
     NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
