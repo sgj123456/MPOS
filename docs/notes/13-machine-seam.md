@@ -1,3 +1,18 @@
+**And the duplicate entry was a requeue, not a register (2026-12-07a).** The mask-only ladder's next
+red was `src/sched/runtime/child_exit.rs:2737 panic!("task {slot} has neither a body nor a user image")`
+on core 3, reached from a seven-program slice (`t-mmap-count t-oom-kill t-ptrace-attach t-oom-score
+t-loadavg t-signal-park t-getpid`), while `t-signal-park t-iret` alone and a fourteen-program slice were
+green. A read-only probe at `task_entry`'s head printed `slot live body false user false resume true
+current 1` twice for one slot: the image was intact, the slot live, exactly one core's `currents` named
+it — so the entry was **dispatched twice**, and the second arrival met the `body`/`user` the first had
+`take()`n. The door is `requeue_current` (`src/sched/runtime/task.rs:2691`): it pushes the current task
+back into a ready band on every requeue, invisible while an unexpressed mask keeps it on `home_core`
+(only the core already running it could pick it), fatal once the mask is open and another core's picker
+finds it in `ready`. The fix is Linux's `on_cpu`: `Table::pick`'s three predicates (boot own, AP own,
+steal) now refuse an id any core's `currents` names, so a task that is running somewhere is not picked
+again. Anchors: the destructuring `let Table { sched, tasks, currents, .. } = self;` and
+`!currents.contains(&id)` in each predicate.
+
 # §13 Phase 13: Machine-seam purity and aarch64 parity — **13.1 AND 13.3–13.18 LANDED, 13.19–13.31 LANDED, 13.2 IN PROGRESS**
 
 Part of the split `docs/notes/` evidence library — routing for every `§N.M` pointer is in

@@ -3148,7 +3148,12 @@ impl Table {
             // restores its context on whatever stack is live - which the
             // machine reports as `rsp ... is outside this task's stack`.
             let running = self.cur();
-            let Table { sched, tasks, .. } = self;
+            let Table {
+                sched,
+                tasks,
+                currents,
+                ..
+            } = self;
             if slot == 0 {
                 // `ap_runnable` means "only a core other than this one may run
                 // it": the boot processor must leave such a task on the queue,
@@ -3162,6 +3167,7 @@ impl Table {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         !task.exited
                             && id != running
+                            && !currents.contains(&id)
                             && !task.ap_runnable
                             && Self::may_run_on(task, 0)
                     })
@@ -3183,6 +3189,7 @@ impl Table {
                         tasks[id.0].as_ref().is_some_and(|task| {
                             !task.exited
                                 && id != running
+                                && !currents.contains(&id)
                                 && !task.user
                                 && !task.ap_runnable
                                 && task.affinity == u64::MAX
@@ -3200,7 +3207,7 @@ impl Table {
                 // one may run wherever there is room, as on Linux.
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
-                        if task.exited || id == running {
+                        if task.exited || id == running || currents.contains(&id) {
                             return false;
                         }
                         if task.ap_runnable {
