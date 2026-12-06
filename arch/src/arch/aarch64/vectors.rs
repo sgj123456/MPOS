@@ -673,6 +673,24 @@ __vec_el0_sync:
     bl {el0_sync}
     cbnz x0, __vec_el0_leave
 
+    /* A frame this stub hands back must be a **user** frame: its status word
+       names EL0t (mode bits 0). When it does not, the trap was taken at EL1 and
+       the frame is the kernel's own, so restoring it would drop the machine into
+       the kernel's mode at whatever address the frame holds. The measured shape
+       that needs the check: `ELR_EL1` a user address, `SPSR_EL1` a kernel word
+       (mode 0101) - and the frames the builders wrote were all EL0t, so the word
+       came from somewhere else. Print the frame (its ELR and status word), the
+       core and the call site, then return as the frame says: a wrong frame stays
+       visible instead of being quietly repaired. */
+    ldr x9, [sp, #264]
+    and x10, x9, #0xf
+    cbz x10, 7f
+    mov x0, sp
+    mov x1, x9
+    ldr x2, [sp, #256]
+    bl {bad_user_frame}
+7:
+
     /* The status words go back first, through a scratch register the restore
        chain below is about to overwrite from the frame - which is the only
        window in which they can be used, and the reason this block is here and
@@ -760,6 +778,7 @@ __vec_el0_leave:
     irq = sym irq,
     unexpected = sym unexpected,
     el0_sync = sym el0_sync,
+    bad_user_frame = sym bad_user_frame,
 );
 
 /// Whether `intid` is one of the block device's armed completion lines: the
@@ -998,6 +1017,28 @@ extern "C" fn sync() {
 /// bug, and the machine has no way back. It reports the three registers that
 /// say *what* and *where* and stops, rather than letting the CPU take a second
 /// fault and disappear without a word.
+/// Receives the frame `__vec_el0_sync` was about to hand back when its status
+/// word does not name EL0t. A frame the stub returns must be the *program's*,
+/// so a kernel word here is the machine about to drop into EL1 at an address
+/// that is not a kernel entry; print it and let the return happen so the fault
+/// is the reading rather than a crash the dump has to guess at.
+extern "C" fn bad_user_frame(frame: *const UserFrame, spsr: u64, elr: u64) {
+    let core = super::core_index();
+    // SAFETY: `frame` is the stub's own frame on this core's stack, which the
+    // caller is about to restore; the three fields read are the status words.
+    let f = unsafe { &*frame };
+    crate::hal::kernel::kprintln!(
+        "mpos-dbg-badframe: core {} slot {} frame {:#x} sp {:#x} elr {:#x} spsr {:#x} (mode {})",
+        core,
+        crate::hal::kernel::current(),
+        frame as usize,
+        f.sp,
+        if elr != f.pc { elr } else { f.pc },
+        if spsr != f.pstate { spsr } else { f.pstate },
+        spsr & 0xf
+    );
+}
+
 extern "C" fn synchronous() -> ! {
     claim_the_dump();
     let esr = system_register("esr");
