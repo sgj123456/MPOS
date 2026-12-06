@@ -807,10 +807,12 @@ pub unsafe fn enter_frame(frame: &UserFrame, on_exit: extern "C" fn(u64) -> !) -
     // which values. Paired with the print in `leave_for_kernel`, a leaving task
     // whose slot never armed here is the defect in one line.
     crate::hal::kernel::kprintln!(
-        "mpos-dbg-arm: slot {} sp {:#x} on_exit {:#x}",
+        "mpos-dbg-arm: slot {} sp {:#x} on_exit {:#x} pc {:#x} pstate {:#x}",
         crate::hal::kernel::current(),
         sp,
-        on_exit as usize
+        on_exit as usize,
+        frame.pc,
+        frame.pstate
     );
     // SAFETY: the caller's contract on the frame, passed to the restore verbatim.
     unsafe { mpos_enter_frame(frame) }
