@@ -1716,14 +1716,20 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
     );
     let id = with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
-        t.task_mut(id).home_core = core;
-        // A core this machine does not have cannot be named by the membership
-        // bit that decides where the task runs: it belongs to every core it
-        // has, so the caller's request is answered rather than swallowed.
+        // The mask is expressed here, not just `home_core`: a task born with
+        // `u64::MAX` is one that "never expressed a mask", which every core may
+        // run wherever it finds room (`Table::may_run_on`), and this door's
+        // promise is the opposite - "no other core's picker will take it". A
+        // core this machine does not have cannot be named by the membership
+        // bit, so then the task belongs to every core it has: the caller's
+        // request is answered rather than swallowed.
         let named = 1u64 << (core as usize % crate::percpu::MAX_CPUS);
-        if super::online_mask() & named == 0 {
-            t.task_mut(id).affinity = super::online_mask();
-        }
+        t.task_mut(id).home_core = core;
+        t.task_mut(id).affinity = if super::online_mask() & named == 0 {
+            super::online_mask()
+        } else {
+            named
+        };
         t.sched.push_ready(id, Priority::NORMAL);
         id
     });

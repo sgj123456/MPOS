@@ -2379,8 +2379,16 @@ impl Table {
 
     /// May `task` run on a core whose per-core slot is `slot`?
     ///
-    /// An expressed affinity mask decides alone; before one is expressed the
-    /// older rule stands - a task runs where it was queued (`home_core`).
+    /// Which core may run this task: the mask it expressed, or any core when it
+    /// never expressed one.
+    ///
+    /// Linux's answer for a task that has not called `sched_setaffinity` is
+    /// "every online core" - `cpus_allowed` starts as the machine's set and
+    /// only a `set` narrows it - so a task that never expressed a mask is dealt
+    /// wherever the queue has room. A door that must place work on one
+    /// processor says so in the mask rather than in `home_core`
+    /// (`spawn_on_core`): `home_core` is where `fork` queues a child and what
+    /// `sched_getaffinity` falls back to, not a restriction.
     pub(crate) fn may_run_on(task: &Task, slot: usize) -> bool {
         if task.affinity != u64::MAX {
             return task.affinity & (1u64 << slot) != 0;
@@ -3133,20 +3141,17 @@ impl Table {
                 // `ap_runnable` means "only a core other than this one may run
                 // it": the boot processor must leave such a task on the queue,
                 // or a probe meant to prove an AP dispatches would be run by
-                // the boot instead and nothing would be proven. A user task that
-                // never expressed a mask - and every child inherits its parent's,
-                // so that is the common case - runs on the core it was born on.
-                // One whose `sched_setaffinity` expressed a mask is left for the
-                // core that mask names, which is what lets a probe place a user
-                // task on an AP now that the machine restores a user address
-                // space there (`may_run_on`).
+                // the boot instead and nothing would be proven. Otherwise the
+                // task's mask decides - `may_run_on` asks it - and a user task
+                // whose mask names this core is the boot's to run, since the
+                // boot restores a user address space as every core does
+                // (`docs/notes/` §13.16).
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         !task.exited
                             && id != running
                             && !task.ap_runnable
-                            && ((task.user && task.affinity == u64::MAX)
-                                || Self::may_run_on(task, 0))
+                            && Self::may_run_on(task, 0)
                     })
                 };
                 // Ask before taking: the same question a second pass would ask
@@ -3177,12 +3182,10 @@ impl Table {
                 // Any task whose mask names this core: the run queue is one
                 // queue, and a task that needs no address space of its own can
                 // be picked where it stands. A **user** task is picked here too
-                // now that this core restores its address space in `prepare`
-                // (`switch_to_root` is this core's, `docs/notes/` §13.16): an
-                // expressed mask decides alone, so a task `sched_setaffinity`
-                // named this core is dispatched here. A task that never
-                // expressed one falls back to its `home_core` - the core it was
-                // born on - so ordinary user work never lands here.
+                // because this core restores its address space in `prepare`
+                // (`switch_to_root` is this core's, `docs/notes/` §13.16), and
+                // the mask is the only question - a task that never expressed
+                // one may run wherever there is room, as on Linux.
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         if task.exited || id == running {
@@ -3196,7 +3199,7 @@ impl Table {
                         // used to stand here was a second door, and a closed one
                         // hid a queued task from a core that had landed
                         // (measured: quiet for 1 s, and 200 ms more after an SGI).
-                        (!task.user || task.affinity != u64::MAX) && Self::may_run_on(task, slot)
+                        Self::may_run_on(task, slot)
                     })
                 };
                 if sched.has_matching(&mut own) {
@@ -5320,11 +5323,15 @@ pub(crate) fn pin_reap_waits_for_switching_from() -> Result<(), &'static str> {
     // a death record behind, which makes `reap` refuse the slot for a different
     // reason and the claim read the wrong failure (measured on aarch64, where a
     // boot with three landed cores loses that race).
-    let id = crate::sched::spawn(
-        || crate::sched::block_until(|| false),
-        crate::sched::Priority::NORMAL,
-    );
+    // Confined to this core by `spawn_on_core`: a probe task that any core may
+    // steal can be picked by an application processor between the spawn and
+    // the window, land in *that* core's `switching_from`, and then the last
+    // claim below asks about a different core's switch (measured: with the
+    // mask alone placing a task, this check read `reap never collected the
+    // abandoned task once the window closed`). The property this case pins is
+    // the rule one core applies, not how another core's switch ends.
     let core = Table::core_slot();
+    let id = crate::sched::spawn_on_core(core as u32, || crate::sched::block_until(|| false));
     let kept = with_table(|t| {
         let Some(task) = t.tasks[id.0].as_mut() else {
             return false;
