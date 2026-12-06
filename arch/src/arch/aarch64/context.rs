@@ -985,7 +985,7 @@ pub unsafe fn switch(from: *mut Context, to: *const Context) {
         core::arch::asm!("mrs {}, elr_el1", out(reg) elr);
         core::arch::asm!("mov {}, sp", out(reg) sp);
     }
-    if spsr & 0xf != 1 {
+    if spsr & 0xf != 5 {
         crate::hal::kernel::kprintln!(
             "mpos-dbg-resumed: core {} slot {} sp {:#x} spsr {:#x} (mode {}) elr {:#x}",
             super::core_index(),
