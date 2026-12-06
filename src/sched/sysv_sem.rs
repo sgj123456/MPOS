@@ -49,10 +49,9 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use super::TaskId;
 use crate::mm::ipc_id;
@@ -153,7 +152,7 @@ struct Inner {
 
 /// One semaphore set.
 pub struct Set {
-    inner: Mutex<RefCell<Inner>>,
+    inner: CsMutex<Inner>,
     /// `IPC_RMID` has been asked for. The set leaves the table at once - a
     /// number that named it is `EINVAL` from then on - but a waiter already
     /// asleep holds this `Arc` and reads this flag to answer `EIDRM`.
@@ -358,7 +357,7 @@ impl Table {
     }
 }
 
-static TABLE: Mutex<RefCell<Table>> = Mutex::new(RefCell::new(Table::empty()));
+static TABLE: CsMutex<Table> = CsMutex::new(Table::empty());
 
 /// Find a live set by the number that names it in namespace `ns`, checking the
 /// generation.
@@ -480,7 +479,7 @@ fn create_set(ns: Option<u64>, new: New) -> Result<Arc<Set>, SemError> {
         let seq = space.seqs[slot as usize];
         let id = ipc_id::build(slot, seq);
         let set = Arc::new(Set {
-            inner: Mutex::new(RefCell::new(Inner {
+            inner: CsMutex::new(Inner {
                 perm: Perm {
                     key: new.key,
                     id,
@@ -497,7 +496,7 @@ fn create_set(ns: Option<u64>, new: New) -> Result<Arc<Set>, SemError> {
                 otime: 0,
                 ctime: new.now,
                 lpid: 0,
-            })),
+            }),
             removed: AtomicBool::new(false),
         });
         space.sets[slot as usize] = Some(Arc::clone(&set));
@@ -577,7 +576,7 @@ struct Waiter {
     woken: bool,
 }
 
-static WAITERS: Mutex<RefCell<Vec<Waiter>>> = Mutex::new(RefCell::new(Vec::new()));
+static WAITERS: CsMutex<Vec<Waiter>> = CsMutex::new(Vec::new());
 
 /// Register the running task as asleep on `sem`, *before* the condition is
 /// re-checked: the other order has a window in which a raise goes to nobody and
@@ -796,7 +795,7 @@ pub fn park(task: TaskId, deadline: Option<u64>) -> super::WaitEnd {
 /// adjustments. The last holder's exit applies the list, which is Linux's
 /// `exit_sem` and its `refcount_dec_and_test`.
 pub struct UndoList {
-    records: Mutex<RefCell<Vec<Undo>>>,
+    records: CsMutex<Vec<Undo>>,
 }
 
 /// One adjustment: the set **object**, the slot in it, and what to add back at
@@ -816,7 +815,7 @@ struct Undo {
 impl Default for UndoList {
     fn default() -> UndoList {
         UndoList {
-            records: Mutex::new(RefCell::new(Vec::new())),
+            records: CsMutex::new(Vec::new()),
         }
     }
 }
