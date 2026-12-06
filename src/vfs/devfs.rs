@@ -19,9 +19,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::sync::spin::CsMutex;
 use critical_section::Mutex;
 
 use super::{Clocks, FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
@@ -121,8 +122,8 @@ pub trait CharDevice: Send + Sync {
 /// instead is the mount's or the driver's moment, and this filesystem has
 /// neither to hand a node that arrives when its driver registers it.
 pub struct NodePerms {
-    mode: Mutex<RefCell<u32>>,
-    owner: Mutex<RefCell<(u32, u32)>>,
+    mode: CsMutex<u32>,
+    owner: CsMutex<(u32, u32)>,
     atime: Mutex<Cell<u64>>,
     mtime: Mutex<Cell<u64>>,
 }
@@ -134,8 +135,8 @@ impl NodePerms {
     /// belong to [`Metadata::kind`].
     pub const fn new(mode: u32, uid: u32, gid: u32) -> NodePerms {
         NodePerms {
-            mode: Mutex::new(RefCell::new(mode)),
-            owner: Mutex::new(RefCell::new((uid, gid))),
+            mode: CsMutex::new(mode),
+            owner: CsMutex::new((uid, gid)),
             atime: Mutex::new(Cell::new(0)),
             mtime: Mutex::new(Cell::new(0)),
         }
@@ -504,7 +505,7 @@ fn check_empty_dir(node: &Arc<dyn Inode>) -> VfsResult<()> {
 /// The one directory, holding every device by name.
 struct DevRoot {
     clocks: Clocks,
-    inodes: Mutex<RefCell<BTreeMap<String, Arc<dyn Inode>>>>,
+    inodes: CsMutex<BTreeMap<String, Arc<dyn Inode>>>,
     next_ino: Arc<AtomicU64>,
 }
 
@@ -592,7 +593,7 @@ impl Inode for DevRoot {
                 Arc::new(DevDirNode {
                     ino,
                     clocks: Clocks::new(),
-                    children: Mutex::new(RefCell::new(BTreeMap::new())),
+                    children: CsMutex::new(BTreeMap::new()),
                     next_ino: self.next_ino.clone(),
                 })
             } else {
@@ -762,7 +763,7 @@ impl Inode for DevSocketNode {
 pub(crate) struct DevDirNode {
     ino: u64,
     clocks: Clocks,
-    children: Mutex<RefCell<BTreeMap<String, Arc<dyn Inode>>>>,
+    children: CsMutex<BTreeMap<String, Arc<dyn Inode>>>,
     next_ino: Arc<AtomicU64>,
 }
 
@@ -863,7 +864,7 @@ impl Inode for DevDirNode {
                 Arc::new(DevDirNode {
                     ino,
                     clocks: Clocks::new(),
-                    children: Mutex::new(RefCell::new(BTreeMap::new())),
+                    children: CsMutex::new(BTreeMap::new()),
                     next_ino: self.next_ino.clone(),
                 })
             } else {
@@ -940,7 +941,7 @@ impl DevFs {
         Arc::new(DevFs {
             root: Arc::new(DevRoot {
                 clocks: Clocks::new(),
-                inodes: Mutex::new(RefCell::new(BTreeMap::new())),
+                inodes: CsMutex::new(BTreeMap::new()),
                 next_ino: Arc::new(AtomicU64::new(1)),
             }),
         })
@@ -989,7 +990,7 @@ impl DevFs {
         let node = Arc::new(DevDirNode {
             ino,
             clocks: Clocks::new(),
-            children: Mutex::new(RefCell::new(BTreeMap::new())),
+            children: CsMutex::new(BTreeMap::new()),
             next_ino: self.root.next_ino.clone(),
         });
         critical_section::with(|cs| {

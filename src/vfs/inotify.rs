@@ -55,10 +55,9 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
@@ -280,7 +279,7 @@ pub struct InotifyInstance {
     /// The next watch descriptor to hand out. Linux's first is 1 - tools
     /// print wds and people diff them - so the counter starts there.
     next_wd: AtomicU32,
-    state: Mutex<RefCell<InstanceState>>,
+    state: CsMutex<InstanceState>,
 }
 
 /// Instances that exist, for the system-wide cap. Dropped in [`Drop`], so
@@ -301,12 +300,12 @@ impl InotifyInstance {
             ino,
             nonblock: AtomicBool::new(nonblock),
             next_wd: AtomicU32::new(1),
-            state: Mutex::new(RefCell::new(InstanceState {
+            state: CsMutex::new(InstanceState {
                 queue: Vec::new(),
                 dropped: false,
                 waiters: Vec::new(),
                 watches: Vec::new(),
-            })),
+            }),
         }))
     }
 
@@ -722,7 +721,7 @@ impl RegistryState {
     }
 }
 
-static REGISTRY: Mutex<RefCell<RegistryState>> = Mutex::new(RefCell::new(RegistryState::new()));
+static REGISTRY: CsMutex<RegistryState> = CsMutex::new(RegistryState::new());
 
 /// The watch key of an inode: its mount's id and its own number - the same
 /// pair the lock table keys on, because it answers the same question

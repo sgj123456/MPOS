@@ -51,9 +51,8 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 /// Linux's `XATTR_NAME_MAX`: one byte of the name budget is the terminating
 /// NUL, so a caller may pass 255 bytes of name and no more.
@@ -183,7 +182,7 @@ struct Entry {
 /// a `set` (the one operation that allocates) happens between the checks and
 /// the push, with no user memory touched while it is held.
 pub struct Vault {
-    entries: Mutex<RefCell<Vec<Entry>>>,
+    entries: CsMutex<Vec<Entry>>,
     /// The room these bytes come out of, when the filesystem has one.
     budget: Option<Arc<dyn Budget>>,
 }
@@ -192,7 +191,7 @@ impl Vault {
     /// An empty store. `const` so a filesystem may build one in a static.
     pub const fn new() -> Vault {
         Vault {
-            entries: Mutex::new(RefCell::new(Vec::new())),
+            entries: CsMutex::new(Vec::new()),
             budget: None,
         }
     }
@@ -201,7 +200,7 @@ impl Vault {
     /// `RamFs` node uses, so a mount's room covers what its attributes keep.
     pub fn with_budget(budget: Arc<dyn Budget>) -> Vault {
         Vault {
-            entries: Mutex::new(RefCell::new(Vec::new())),
+            entries: CsMutex::new(Vec::new()),
             budget: Some(budget),
         }
     }

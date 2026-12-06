@@ -17,11 +17,9 @@
 //! The owner is what decides both who a request contends with and which close
 //! releases it: see [`drop_on_close`] and [`drop_with_description`].
 
+#[cfg(target_os = "none")]
+use crate::sync::spin::CsMutex;
 use alloc::vec::Vec;
-#[cfg(target_os = "none")]
-use core::cell::RefCell;
-#[cfg(target_os = "none")]
-use critical_section::Mutex;
 
 /// `l_type` / `F_*LCK` values, in the `fcntl.h` numbering.
 pub const F_RDLCK: i16 = 0;
@@ -246,7 +244,7 @@ pub fn apply_set(
 /// caller), so they exist only on the kernel - the pure logic above is what the
 /// host tests exercise.
 #[cfg(target_os = "none")]
-static FILE_LOCKS: Mutex<RefCell<Vec<Lock>>> = Mutex::new(RefCell::new(Vec::new()));
+static FILE_LOCKS: CsMutex<Vec<Lock>> = CsMutex::new(Vec::new());
 
 /// Drop every lock whose `owner` no longer names a live task.
 #[cfg(target_os = "none")]
@@ -438,7 +436,7 @@ struct Waiter {
 }
 
 #[cfg(target_os = "none")]
-static LOCK_WAITERS: Mutex<RefCell<Vec<Waiter>>> = Mutex::new(RefCell::new(Vec::new()));
+static LOCK_WAITERS: CsMutex<Vec<Waiter>> = CsMutex::new(Vec::new());
 
 /// Is the caller's request currently free (non-mutating)? The sleep condition.
 #[cfg(target_os = "none")]

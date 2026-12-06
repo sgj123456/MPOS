@@ -24,7 +24,6 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{FileSystem, Inode, Metadata, NodeKind, VfsError, VfsResult};
@@ -75,7 +74,7 @@ struct State {
 /// One `fsopen(2)` descriptor.
 pub struct FsContext {
     fstype: String,
-    state: critical_section::Mutex<RefCell<State>>,
+    state: crate::sync::spin::CsMutex<State>,
     ino: u64,
 }
 
@@ -83,12 +82,12 @@ impl FsContext {
     pub fn new(fstype: String) -> Arc<FsContext> {
         Arc::new(FsContext {
             fstype: fstype.clone(),
-            state: critical_section::Mutex::new(RefCell::new(State {
+            state: crate::sync::spin::CsMutex::new(State {
                 source: String::new(),
                 options: Vec::new(),
                 created: None,
                 mounted: false,
-            })),
+            }),
             ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
         })
     }

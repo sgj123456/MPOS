@@ -44,10 +44,9 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
@@ -135,9 +134,9 @@ pub struct Queue {
     pub charge: u64,
     /// The uid the charge belongs to.
     pub uid: u32,
-    messages: Mutex<RefCell<VecDeque<Message>>>,
-    registration: Mutex<RefCell<Option<Registration>>>,
-    waiters: Mutex<RefCell<Vec<crate::sched::TaskId>>>,
+    messages: CsMutex<VecDeque<Message>>,
+    registration: CsMutex<Option<Registration>>,
+    waiters: CsMutex<Vec<crate::sched::TaskId>>,
 }
 
 impl Queue {
@@ -152,9 +151,9 @@ impl Queue {
             // creation is `EMFILE`, and nothing else is refused).
             charge: (maxmsg as u64).saturating_mul(msgsize as u64),
             uid,
-            messages: Mutex::new(RefCell::new(VecDeque::new())),
-            registration: Mutex::new(RefCell::new(None)),
-            waiters: Mutex::new(RefCell::new(Vec::new())),
+            messages: CsMutex::new(VecDeque::new()),
+            registration: CsMutex::new(None),
+            waiters: CsMutex::new(Vec::new()),
         })
     }
 
@@ -315,14 +314,14 @@ fn owner_alive(_owner: usize) -> bool {
 /// is *not* per namespace: Linux charges `RLIMIT_MSGQUEUE` per user across the
 /// machine (`user->mq_bytes`), and a namespace does not give a user a second
 /// budget.
-static REGISTRY: Mutex<RefCell<Vec<RegistryRow>>> = Mutex::new(RefCell::new(Vec::new()));
+static REGISTRY: CsMutex<Vec<RegistryRow>> = CsMutex::new(Vec::new());
 
 /// One row: the namespace the queue belongs to (`None` for the machine's own)
 /// beside the queue itself.
 type RegistryRow = (Option<u64>, Arc<Queue>);
 
 /// Per-uid byte usage, so `RLIMIT_MSGQUEUE` can be the bound Linux makes it.
-static USAGE: Mutex<RefCell<Vec<(u32, u64)>>> = Mutex::new(RefCell::new(Vec::new()));
+static USAGE: CsMutex<Vec<(u32, u64)>> = CsMutex::new(Vec::new());
 
 impl Queue {
     fn release_budget(&self) {

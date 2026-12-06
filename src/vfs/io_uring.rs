@@ -37,10 +37,9 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use crate::mm::{PAGE_SIZE, alloc_frames, clone_frame_ref, free_frames, phys_to_virt};
 use crate::vfs::{Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
@@ -58,7 +57,7 @@ pub struct IoUring {
     cq_entries: u32,
     ring_frames: Vec<usize>,
     sqe_frames: Vec<usize>,
-    waiters: Mutex<RefCell<Vec<crate::sched::TaskId>>>,
+    waiters: CsMutex<Vec<crate::sched::TaskId>>,
 }
 
 static LIVE_RINGS: AtomicUsize = AtomicUsize::new(0);
@@ -109,7 +108,7 @@ impl IoUring {
             cq_entries,
             ring_frames,
             sqe_frames,
-            waiters: Mutex::new(RefCell::new(Vec::new())),
+            waiters: CsMutex::new(Vec::new()),
         });
         // The counts and masks the caller reads: populated here, so the words
         // `params_words` publishes and the pages the caller maps agree.

@@ -8,21 +8,20 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use super::{Arrivals, Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
 /// One eventfd.
 pub struct EventFd {
     ino: Ino,
-    counter: Mutex<RefCell<u64>>,
+    counter: CsMutex<u64>,
     /// Who is asleep waiting for the counter to move. A blocked task sleeps
     /// until someone wakes it - the deadline is "never" - so a writer has to
     /// name the readers it made a difference to.
-    waiters: Mutex<RefCell<Vec<crate::sched::TaskId>>>,
+    waiters: CsMutex<Vec<crate::sched::TaskId>>,
     /// `EFD_NONBLOCK`, as the fd's `F_SETFL` keeps it in sync: a read of an
     /// empty counter answers `EAGAIN` instead of sleeping. Without this a
     /// caller that drains the change-signaller after a poll *timeout* - fish's
@@ -79,8 +78,8 @@ impl EventFd {
     ) -> Arc<EventFd> {
         Arc::new(EventFd {
             ino,
-            counter: Mutex::new(RefCell::new(initial)),
-            waiters: Mutex::new(RefCell::new(Vec::new())),
+            counter: CsMutex::new(initial),
+            waiters: CsMutex::new(Vec::new()),
             nonblocking: AtomicBool::new(nonblocking),
             semaphore,
             // A counter born non-zero is readable *now*, and Linux reports that

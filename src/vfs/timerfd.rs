@@ -29,9 +29,8 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
@@ -169,7 +168,7 @@ pub struct TimerFd {
     /// descriptor's status word is set to match, so a `fcntl` caller reads
     /// back what it does.
     nonblock: core::sync::atomic::AtomicBool,
-    state: Mutex<RefCell<TimerState>>,
+    state: CsMutex<TimerState>,
 }
 
 impl TimerFd {
@@ -180,14 +179,14 @@ impl TimerFd {
             ino,
             clockid,
             nonblock: core::sync::atomic::AtomicBool::new(nonblock),
-            state: Mutex::new(RefCell::new(TimerState {
+            state: CsMutex::new(TimerState {
                 deadline: None,
                 interval: 0,
                 expirations: 0,
                 canceled: false,
                 cancel_on_set: false,
                 settime_flags: 0,
-            })),
+            }),
         });
         register(timer.clone());
         timer
@@ -348,7 +347,7 @@ fn expire_up_to(state: &mut TimerState, now: u64) {
 
 /// Every timer that exists, weakly: a timer drops out when its last
 /// descriptor goes, and the walk prunes the tombstones.
-static TIMERS: Mutex<RefCell<Vec<Weak<TimerFd>>>> = Mutex::new(RefCell::new(Vec::new()));
+static TIMERS: CsMutex<Vec<Weak<TimerFd>>> = CsMutex::new(Vec::new());
 
 fn register(timer: Arc<TimerFd>) {
     critical_section::with(|cs| {

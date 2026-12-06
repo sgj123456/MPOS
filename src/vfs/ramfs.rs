@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The twelve bits a mode word may hold. A filesystem that stores modes
@@ -48,6 +48,7 @@ fn birth_mode(kind: NodeKind) -> Option<u32> {
     Some(base & !crate::sched::current_umask() & MODE_BITS)
 }
 
+use crate::sync::spin::CsMutex;
 use critical_section::Mutex;
 
 use super::xattr::Vault;
@@ -478,7 +479,7 @@ struct RamFile {
     /// The extended attributes, on the `user.*` shape Linux allows a regular
     /// file (see `crate::vfs::xattr` for the measured family).
     xattrs: Vault,
-    data: Mutex<RefCell<Chunked>>,
+    data: CsMutex<Chunked>,
 }
 
 impl RamFile {
@@ -1160,7 +1161,7 @@ pub(crate) struct RamDir {
     /// Extended attributes. Linux's tmpfs lets a directory carry `user.*` the
     /// same way it lets a file - measured, the probe_xattr3.c probe.
     xattrs: Vault,
-    entries: Mutex<RefCell<BTreeMap<String, Arc<dyn Inode>>>>,
+    entries: CsMutex<BTreeMap<String, Arc<dyn Inode>>>,
 }
 
 /// A directory's inode is charged on creation and given back when the last
@@ -1319,7 +1320,7 @@ impl Inode for RamDir {
                 ctime: Mutex::new(Cell::new(at)),
                 flags: NodeFlags::new(),
                 xattrs: xattr_store(&self.fs),
-                data: Mutex::new(RefCell::new(Chunked::new())),
+                data: CsMutex::new(Chunked::new()),
             }),
             NodeKind::Dir => Arc::new(RamDir {
                 fs: self.fs.clone(),
@@ -1329,7 +1330,7 @@ impl Inode for RamDir {
                 mtime: Mutex::new(Cell::new(at)),
                 flags: NodeFlags::new(),
                 xattrs: xattr_store(&self.fs),
-                entries: Mutex::new(RefCell::new(BTreeMap::new())),
+                entries: CsMutex::new(BTreeMap::new()),
             }),
             // A device node `mknod` made. The number is the whole of why this
             // arm exists rather than being a node with nothing in it: `mknod`
@@ -1962,7 +1963,7 @@ impl RamFs {
             mtime: Mutex::new(Cell::new(now())),
             flags: NodeFlags::new(),
             xattrs: xattr_store(&fs),
-            entries: Mutex::new(RefCell::new(BTreeMap::new())),
+            entries: CsMutex::new(BTreeMap::new()),
         });
         Arc::new(RamFs { root })
     }

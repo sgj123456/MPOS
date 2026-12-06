@@ -42,12 +42,11 @@
 //! number for a namespace that does not exist.
 
 use alloc::format;
-use core::cell::RefCell;
 
+use crate::sync::spin::CsMutex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use critical_section::Mutex;
 
 /// The kinds `/proc/<pid>/ns` names here.
 ///
@@ -615,8 +614,8 @@ pub fn machine_net_id() -> u64 {
 /// The table's bound is the count of distinct roots a boot has seen - the
 /// moves a caller steered - each one small; a root whose last holder went
 /// is pruned by nothing and costs its own entry.
-static CGROUP_NS_IDS: Mutex<RefCell<alloc::collections::BTreeMap<alloc::sync::Arc<str>, u64>>> =
-    Mutex::new(RefCell::new(alloc::collections::BTreeMap::new()));
+static CGROUP_NS_IDS: CsMutex<alloc::collections::BTreeMap<alloc::sync::Arc<str>, u64>> =
+    CsMutex::new(alloc::collections::BTreeMap::new());
 
 fn cgroup_ns_id(root: &alloc::sync::Arc<str>) -> u64 {
     critical_section::with(|cs| {

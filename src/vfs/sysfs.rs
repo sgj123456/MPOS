@@ -24,10 +24,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 use crate::pci::Device;
@@ -53,7 +52,7 @@ const SYS_RW_ATTR_MODE: u32 = 0o644;
 /// be a second device registry.
 struct SysDir {
     ino: Ino,
-    entries: Mutex<RefCell<BTreeMap<String, Arc<dyn Inode>>>>,
+    entries: CsMutex<BTreeMap<String, Arc<dyn Inode>>>,
     /// The permission bits Linux gives *this* directory - `0755` unless the
     /// tree's own root passed `0555` - and the place a `chmod` leaves its word,
     /// as Linux's kernfs keeps it on the inode (`docs/notes/` §3.23).
@@ -77,7 +76,7 @@ impl SysDir {
     fn own(ino: Ino, mode: u32) -> Arc<SysDir> {
         Arc::new(SysDir {
             ino,
-            entries: Mutex::new(RefCell::new(BTreeMap::new())),
+            entries: CsMutex::new(BTreeMap::new()),
             mode: AtomicU32::new(mode),
         })
     }

@@ -20,10 +20,9 @@
 //! never while a scanout still points into it.
 
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use crate::mm::{clone_frame_ref, free_frames};
 use crate::vfs::{Inode, Metadata, NodeKind, Ready};
@@ -46,7 +45,7 @@ pub struct DmaBuf {
     height: u32,
     pitch: u32,
     size: usize,
-    frames: Mutex<RefCell<Vec<usize>>>,
+    frames: CsMutex<Vec<usize>>,
 }
 
 impl DmaBuf {
@@ -60,7 +59,7 @@ impl DmaBuf {
             height,
             pitch,
             size: pitch as usize * height as usize,
-            frames: Mutex::new(RefCell::new(frames)),
+            frames: CsMutex::new(frames),
         }
     }
 

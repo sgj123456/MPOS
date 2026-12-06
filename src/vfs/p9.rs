@@ -48,13 +48,11 @@ use crate::vfs::{NodeKind, VfsError};
 // module is the wire format and its parsers only, so the types the *filesystem*
 // is built from would be dead weight there.
 #[cfg(target_os = "none")]
+use crate::sync::spin::CsMutex;
+#[cfg(target_os = "none")]
 use crate::vfs::{FileSystem, Inode, Metadata, VfsResult};
 #[cfg(target_os = "none")]
 use alloc::sync::{Arc, Weak};
-#[cfg(target_os = "none")]
-use core::cell::RefCell;
-#[cfg(target_os = "none")]
-use critical_section::Mutex;
 
 // ---------------------------------------------------------------------------
 // The wire: message types, and the encoder/decoder helpers. Pure code,
@@ -322,17 +320,17 @@ mod device {
         dev: Arc<dyn crate::drivers::virtio::P9Device>,
         /// The message size the handshake settled on: ours, or the host's
         /// smaller answer.
-        msize: Mutex<RefCell<u32>>,
+        msize: CsMutex<u32>,
         /// The next tag - a number to match an answer by. It only has to be
         /// unique among the requests in flight, and there is exactly one of
         /// those at a time (the transport posts and waits), but the answer
         /// is still checked against it: a reply that carries another tag
         /// is not this conversation's reply, and honouring it would be
         /// trusting the server to interleave for us.
-        next_tag: Mutex<RefCell<u16>>,
+        next_tag: CsMutex<u16>,
         /// The next fid. Fid zero is the root's and is skipped.
-        next_fid: Mutex<RefCell<u32>>,
-        root: Mutex<RefCell<Option<Arc<P9Inode>>>>,
+        next_fid: CsMutex<u32>,
+        root: CsMutex<Option<Arc<P9Inode>>>,
         /// The one answer buffer every round trip borrows.
         ///
         /// A `call` used to allocate a fresh `msize`-sized (128 KiB) zeroed
@@ -349,7 +347,7 @@ mod device {
         /// `Vec` rather than a fixed array because the length in force is the
         /// *host's* answer to our `msize` ask, which is read at handshake time;
         /// the buffer is grown to cover it and never shrunk.
-        reply: Mutex<RefCell<Option<Vec<u8>>>>,
+        reply: CsMutex<Option<Vec<u8>>>,
     }
 
     impl P9fs {
@@ -366,24 +364,24 @@ mod device {
 
             let fs = Arc::new(P9fs {
                 dev,
-                msize: Mutex::new(RefCell::new(PROPOSED_MSIZE)),
-                next_tag: Mutex::new(RefCell::new(0)),
-                next_fid: Mutex::new(RefCell::new(1)),
-                root: Mutex::new(RefCell::new(None)),
-                reply: Mutex::new(RefCell::new(None)),
+                msize: CsMutex::new(PROPOSED_MSIZE),
+                next_tag: CsMutex::new(0),
+                next_fid: CsMutex::new(1),
+                root: CsMutex::new(None),
+                reply: CsMutex::new(None),
             });
 
             fs.version()?;
             fs.attach()?;
             let root = Arc::new(P9Inode {
                 fs: Arc::downgrade(&fs),
-                fid: Mutex::new(RefCell::new(Some(0))),
+                fid: CsMutex::new(Some(0)),
                 // The attach answer is the root's qid: type says directory,
                 // which is the only fact about the root that is not asked
                 // for afresh by whoever stats it.
                 kind: NodeKind::Dir,
-                open: Mutex::new(RefCell::new(None)),
-                size: Mutex::new(RefCell::new(0)),
+                open: CsMutex::new(None),
+                size: CsMutex::new(0),
             });
             critical_section::with(|cs| {
                 *fs.root.borrow(cs).borrow_mut() = Some(root);
@@ -810,28 +808,28 @@ mod device {
     /// One file or directory of the share, reached by the fid a walk left.
     pub struct P9Inode {
         fs: Weak<P9fs>,
-        fid: Mutex<RefCell<Option<u32>>>,
+        fid: CsMutex<Option<u32>>,
         kind: NodeKind,
         /// The open state: `Some((mode, iounit))` once a `Topen` succeeded
         /// on the fid. A file opened for reading that is asked to write
         /// answers `ReadOnly` rather than re-opening - the server turned
         /// the fid into a read-only handle, and a second open on it is an
         /// error the protocol has no way to take back.
-        open: Mutex<RefCell<Option<(u8, u32)>>>,
+        open: CsMutex<Option<(u8, u32)>>,
         /// The size the last `stat` reported. Kept so `metadata` can answer
         /// without a round trip when the filesystem is gone, and updated by
         /// writes so a `stat` right after one does not have to ask.
-        size: Mutex<RefCell<u64>>,
+        size: CsMutex<u64>,
     }
 
     impl P9Inode {
         fn new(fs: Weak<P9fs>, fid: u32, kind: NodeKind) -> Arc<Self> {
             Arc::new(P9Inode {
                 fs,
-                fid: Mutex::new(RefCell::new(Some(fid))),
+                fid: CsMutex::new(Some(fid)),
                 kind,
-                open: Mutex::new(RefCell::new(None)),
-                size: Mutex::new(RefCell::new(0)),
+                open: CsMutex::new(None),
+                size: CsMutex::new(0),
             })
         }
 
