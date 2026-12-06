@@ -149,6 +149,10 @@ extern "C" fn ap_landing(cpu: u64) -> ! {
         core::sync::atomic::Ordering::Release,
     );
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
+    // A per-core SSE/FP enable: x86 sets CR4.OSFXSR/OSXMMEXCPT per core, so an
+    // AP executing a task-context restore (`ldmxcsr`) with them clear takes a
+    // #UD. The boot core does this in `enable_user_sse`; every core must.
+    crate::hal::enable_user_simd();
     crate::hal::bring_up_interrupts_here();
     crate::hal::enable_interrupts();
     READY[me].store(1, core::sync::atomic::Ordering::Release);
