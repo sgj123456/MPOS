@@ -840,7 +840,31 @@ pub(super) fn handle_wait(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if !crate::sched::is_child(id, me, kind) {
         return err::ECHILD;
     }
+    // The record was looked for one look ago, and a child on another core can
+    // die in between: it is a child (the slot still holds it, exited) yet its
+    // record landed after that look. `WNOHANG` must report a child that has
+    // already exited, so the record is looked for again before the zero is
+    // answered - a *second* look is not a wider window, it is the same window
+    // asked from the other side, and the pair cannot both miss: whichever
+    // order the death falls in, one of the two looks sees it. Only the
+    // non-blocking arm needs this; the parking arm re-tests `exit_code` in its
+    // own predicate, under the table the park uses.
     if no_hang {
+        if let Some(retired) = crate::sched::take_retired_current(id) {
+            return finish_wait(
+                id,
+                &retired.numbers,
+                retired.code,
+                retired.dumped,
+                (retired.utime, retired.stime),
+                retired.maxrss,
+                (retired.nvcsw, retired.nivcsw),
+                retired.minflt,
+                status,
+                rusage,
+                from_user,
+            );
+        }
         return 0;
     }
 

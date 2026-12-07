@@ -19606,3 +19606,52 @@ here claimed `EFAULT` and failed on the host for exactly that reason.
 ### What this does not do, named
 
 `FUTEX_WAKE_OP` (5) and the two PI requeue ops (12/13) still answer `ENOSYS`.
+
+## §6.206 two doors asked one question and answered it differently, and a cross-core child fell between them (item 342, LANDED 2026-12-07)
+
+### The observation
+
+The mask-only ladder's fourth full sweep reddened one program and nothing else:
+`t-forkcost`, whose child `fork`s and exits at once, answered `ECHILD` for a child it had just
+made. The program is the smallest thing that can ask: sixteen rounds of `fork`, the child
+`leave(0)`s immediately, the parent `sleep(2ms)`s and asks `waitpid(pid, WNOHANG)`.
+
+### The mechanism, and why one core could never see it
+
+`handle_wait` asks two questions in two separate borrows of the task table: `take_retired_current`
+(look for the death record) and `is_child` (is this mine?). A child on another core can die
+**between** them, and the two doors then disagree about the same task:
+
+- `is_child`'s predicate was
+  `(!task.exited || (task.tgid == id && group_has_live_task(t, task.tgid))) && waitable(...)`.
+  An exited process - a zombie, which is exactly what `wait` exists to collect - fails the first
+  clause, so the door answered "not a child".
+- Its twin `block_until_child_event`, which the parking arm uses, asks
+  `waitable(...) || exit_code(id).is_some()` - the same concept, answered differently.
+
+With one core the child can only run after the parent parks, so the record check always saw the
+death first and the disagreement was invisible. With four it is certain within a few rounds:
+measured `exited true, recorded true` yet `is_child` false.
+
+`waitable` already excludes a non-leader thread - the case the removed clause was written for, since
+a thread's death notifies nobody - so nothing is lost by asking it alone. `is_child` asks `waitable`
+and only `waitable` now.
+
+The other half of the window is the `WNOHANG` arm: it answered `0` for "nothing to report" without
+re-looking for the record. A **second** look is not a wider window - it is the same window asked
+from the other side, and the pair cannot both miss: whichever order the death falls in, one of the
+two looks sees it. `handle_wait` re-takes `take_retired_current` before answering zero.
+
+### What landed
+
+- `src/sched/runtime/trace.rs::is_child` - the predicate is `waitable(t, id, parent, kind)`.
+- `src/syscall/linux/proc.rs::handle_wait` - the `WNOHANG` arm re-checks the record before `0`.
+- Pin `user/tests/src/bin/mm/t-forkcost.rs`: sixteen rounds, accumulating `collected`, and the claim
+  `a child that exited before the question is collected, never ECHILD` asserts `collected == 16`.
+  A single round would pass by luck; sixteen makes the window's near side the common case.
+
+### The rule
+
+Two doors over one concept must give one answer. When a handler's verdict is assembled from two
+independent looks at a table two cores write, the *pair* is the measurement, not either look: name
+which one can miss and prove the other cannot miss the same case.

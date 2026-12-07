@@ -113,6 +113,10 @@ fn one_cycle(fork_ns: &mut i64, reap_ns: &mut i64) -> bool {
     let pid = unsafe { libc::fork() };
     let forked_at = now();
     if pid < 0 {
+        println!(
+            "note: fork answered {pid} (errno {})",
+            std::io::Error::last_os_error()
+        );
         return false;
     }
     if pid == 0 {
@@ -126,7 +130,10 @@ fn one_cycle(fork_ns: &mut i64, reap_ns: &mut i64) -> bool {
     let want = Pid::from_raw(pid);
     let reaped = match waitpid(want, WaitOptions::empty()) {
         Ok(Some((got, status))) if Some(got) == want => status.exited(),
-        _ => false,
+        other => {
+            println!("note: waitpid({pid}) answered {other:?} for want {want:?}");
+            false
+        }
     };
     let reaped_at = now();
     if !reaped {
@@ -249,6 +256,48 @@ fn main() {
         status
             .as_ref()
             .is_some_and(|(_, st)| st.exit_status() == Some(FILL as i32)),
+    );
+
+    // --- a child that dies before its parent asks is still a child ---
+    //
+    // The window this pins is invisible on one core and inevitable on several.
+    // `wait4(pid, WNOHANG)` answers in three shapes - the child, `0` for
+    // "nothing ready", `ECHILD` for "not my child" - and a child that exited
+    // between the caller's own look at the death record and its look at the
+    // parentage relation used to fall into the third: two separate table
+    // borrows, and a child on another core dies in between. The record check
+    // then saw nothing and the relation check saw an exited task, which the
+    // clause "and it has not exited" read as a stranger (`docs/notes/` §6.105).
+    //
+    // The claim is a *state*, not a poll: a child that has already exited is
+    // one of the two answers a `WNOHANG` may report, so `ECHILD` is wrong and
+    // `0` is wrong too - `0` means "still running", and this one is not. The
+    // nap is what puts the death before the question rather than racing it;
+    // the claim does not depend on how long the nap was.
+    let mut collected = 0u32;
+    for round in 0..16 {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            leave(0);
+        }
+        if pid < 0 {
+            println!("note: round {round} fork answered {pid}");
+            break;
+        }
+        // Long enough that the child's exit is a fact, not a race: the child
+        // is a `fork`-and-leave, and this is thousands of times that.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let want = Pid::from_raw(pid);
+        match waitpid(want, WaitOptions::NOHANG) {
+            Ok(Some((got, status))) if want == Some(got) && status.exited() => {
+                collected += 1;
+            }
+            other => println!("note: round {round} WNOHANG({pid}) answered {other:?}"),
+        }
+    }
+    r.check(
+        "a child that exited before the question is collected, never ECHILD",
+        collected == 16,
     );
 
     // --- phase 2: the same loop with the arena given back ---

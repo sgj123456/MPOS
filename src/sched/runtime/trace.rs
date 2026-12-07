@@ -563,17 +563,22 @@ pub fn child_visible_to(id: TaskId, kind: ChildKind) -> bool {
 /// Whether `id` is a child of `parent` - the check that keeps a `wait` from
 /// blocking on someone else's child.
 pub fn is_child(id: TaskId, parent: TaskId, kind: ChildKind) -> bool {
+    // The same question `block_until_child_event` asks before it parks, and
+    // deliberately the *whole* of it: this door used to add "and it has not
+    // exited, unless it is a leader whose group still runs", which made an
+    // exited process - a zombie, the one thing a `wait` exists to collect -
+    // answer "not a child". With one core the record check that precedes this
+    // call always saw the death first, so the two doors never disagreed
+    // visibly; with two the child can die *between* them and the caller was
+    // told `ECHILD` for a child it had just forked (`t-forkcost`, measured:
+    // `exited true, recorded true` yet `is_child` false). `waitable` already
+    // excludes a non-leader thread, which is the case the removed clause was
+    // written for - a thread's death notifies nobody - so nothing is lost by
+    // asking it alone.
     with_table(|t| {
-        t.tasks[id.0].as_ref().is_some_and(|task| {
-            // A group leader that has exited while its threads still run is
-            // the process's zombie: not reportable yet, but still a child a
-            // wait may park on - Linux's `waitpid(leader, WNOHANG)` answers
-            // `0` there, and the blocking form waits for the group's last
-            // thread (`docs/notes/probes/probe_exit_group_thread.c`, C/C2). A thread
-            // that exited is nothing at all, and stays invisible.
-            (!task.exited || (task.tgid == id && group_has_live_task(t, task.tgid)))
-                && waitable(t, id, parent, kind)
-        })
+        t.tasks[id.0]
+            .as_ref()
+            .is_some_and(|_| waitable(t, id, parent, kind))
     })
 }
 
