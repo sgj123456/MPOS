@@ -14,7 +14,7 @@ drawn from intent. Where the code and the intended layering disagree, §8 says s
 - [4. Boot and handoff](#4-boot-and-handoff)
 - [5. The syscall path](#5-the-syscall-path)
 - [6. Measured edges and cycles](#6-measured-edges-and-cycles)
-- [7. Concurrency model](#7-concurrency-model)
+- [7. Concurrency model (the SMP model, in three layers)](#7-concurrency-model-the-smp-model-in-three-layers)
 - [8. Target gating and host testability](#8-target-gating-and-host-testability)
 - [9. Known layering violations](#9-known-layering-violations)
 
@@ -700,23 +700,70 @@ the 9 the nine `as_*` downcasts of V-1 cost, so a *single* new reference there f
 
 ---
 
-## 7. Concurrency model
+## 7. Concurrency model (the SMP model, in three layers)
 
-MPOS is **uniprocessor by construction**, and that decision explains most of the code shape.
+The machine is **not** uniprocessor any more, and the model it follows is best read as three
+layers at three different stages. Which layer a rule belongs to is what stops a change from being
+applied at the wrong one — the recurring bug in this area is a rule written for layer B while the
+code that needs it lives in layer C, or a lock chosen for one core's exclusion applied to state two
+cores touch.
+
+### A. The physical layer — landed
+
+Every core the firmware names runs the kernel. `arch::start_application_processors` jumps each one
+through `smp::ap_entry_address` into the landing code, and a core that lands enters its own
+`scheduler_loop`. Per core: one `percpu::Cpu` block (`id`, `task`, `irq_depth`, `need_resched`,
+`dispatched`), its own interrupt stack (`ENTRY_CORES`), its own `currents[slot]`, its own
+`scheduler_loop` frame, and its own scheduler task (`sched_slot(core) = MAX_TASKS - 1 - core`).
+
+What is **not** per core is the task table. There is one `TABLE`, and its cross-core exclusion is
+`TABLE_OWNER` + `table_lock_take`/`table_lock_release`, wrapped by the single borrow implementation
+`table_hold`; `critical_section` masks *this* core's interrupts and provides no exclusion across
+cores. `schedule()` asserts it was not called inside a `with_table` closure, because a switch inside
+a borrow would hand another core a half-written `&mut Table`.
+
+### B. The placement layer — partly landed, one named stopgap
+
+A task carries `affinity: u64`, where `u64::MAX` means "never expressed one". `may_run_on` is the
+only placement predicate. An expressed mask is the whole answer. An unexpressed one answers
+`home_core`, **not** Linux's online set — that is the stopgap, and it is also written by the picker
+when a core steals a task, so the field carries two meanings (born-here, last-ran-here). Deleting it
+for a per-core run queue is the next rung; until then a task that never called
+`sched_setaffinity` does *not* float, whatever `sched_getaffinity` reports.
+
+There is one global run queue, not one per core: `pick_matching`/`has_matching` scan it with a
+predicate rather than a core reading its own queue.
+
+### C. The userspace layer — the gap
+
+`sched_getaffinity` answers the online mask and `sched_setaffinity` narrows a mask, but a **user**
+task is still only placed on a core the machine has restored an address space on. Opening the
+predicate to "any online core" was measured and refused: `virtio-mmio`'s interrupt path met a
+`RefCell` borrow held on another core (357 of 366 programs red), and with that driver converted the
+lane hung under an exception storm before its first `=== RUN`. The blocker is the per-core kernel
+mapping and SIMD save state a stolen task needs (`docs/notes/` §13.16), not the lock type.
+
+### The rules
 
 | Rule | Why |
 |---|---|
-| Interrupts off **is** mutual exclusion | There is no second core to contend with, so a critical section is the whole mechanism |
-| All shared state is `critical_section::Mutex<RefCell<T>>` | Disables interrupts on acquire, restores on release; no `unsafe` for interior mutability |
+| **R1** State two cores may touch is `sync::spin::CsMutex<T>`, never `critical_section::Mutex<RefCell<T>>` | The critical section masks one core. A re-entrant spin lock alone does not stop two cores holding the *same* `RefMut`, so `CsMutex::borrow` keeps the `critical_section` call shape and holds its `Reentrant` guard until the borrow ends |
+| **R2** A wake that could land on a parked core must call `hal::wake_core`; `push_ready` is not a door | A core asleep in `idle`/`wfi` is not looking at the queue, and on this machine an AP has no periodic tick unless the boot asked for one, so nothing else will bring it back |
+| **R3** A door that takes an id **resolves** it — `core_slot()` is `core_index() % MAX_CPUS`, and a pid goes through `resolve_pid` | `core_index()` is the machine's id and `core_slot()` is an index into per-core arrays; mixing them indexes another core's state. The pid rule is §6.91's, the same mistake one layer down |
+| **R4** `home_core` carries no affinity semantics; it is a stopgap | It is a placement rule and a mutable last-ran record at once, so a predicate written against it cannot become "any online core" without deleting the field |
+| **R5** `SpinLock` is never held across a preemption point; it replaces no `critical_section` site | A spin lock held across a preemption on its own core deadlocks exactly as `spin::Mutex` would — that conversion is tier 2 |
+| Interrupts off **is** mutual exclusion **on one core** | Which is why the universal lock is still `critical_section::Mutex<RefCell<T>>` for state only one core can reach |
 | `spin::Mutex` is never used | Busy-waiting on a lock held by a task this same core just preempted would deadlock |
-| `spin::Once` only in `gdt`/`idt` one-time hardware init | The two places where "exactly once" must survive |
+| `spin::Once` only for one-time hardware init (`gdt`, `idt`, `board::x86_64::DATA_DEV`) | The places where "exactly once" must survive |
 | Never sleep while holding a lock | The hanging protocol is *lock, poll, try, unlock, park* — see `src/net/mod.rs` |
 | A woken task must be made runnable, and the idle halt lives in the scheduler's own loop | The boot task's `park()` blocks rather than `hlt`-ing while runnable; that one call site was a tick of latency on every blocking wait (`docs/notes/` §10.2) |
 
-The firewall is only as good as the discipline around it: because everything shares one core
-and one lock type, nothing in the type system stops a driver from taking a VFS lock, and
-nothing stops a syscall handler from being called from a driver. That is exactly how several
-of §9's violations arose.
+The firewall is only as good as the discipline around it. With one core and one lock type, nothing
+in the type system stopped a driver from taking a VFS lock, and nothing stopped a syscall handler
+from being called from a driver — that is how several of §9's violations arose. More than one core
+adds a second, sharper version of the same hole: the compiler cannot tell a `critical_section`
+section (this core only) from a cross-core section, so R1 is a review rule, and the tell that it was
+missed is `RefCell already borrowed` on a core that never took the borrow.
 
 ---
 

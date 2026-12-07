@@ -2054,28 +2054,25 @@ it exists even so - a reader that parses it gets an empty list rather than `ENOE
 directory itself is `0755`, and each CPU has a `cpuN` directory beside the lists.
 
 **What landed**: `/sys/devices/system` and `/sys/devices/system/cpu` in the tree, with the four
-attributes as fixed read-only files. The value is this machine's: the scheduler is **uniprocessor by
-design** (which is why `/proc/stat` prints `cpu` and `cpu0` for the same figure), so `online`,
-`present` and `possible` hold `0` and `offline` is empty - nothing can be offlined when the one CPU
-is the one running. The shape is a list, so a reader that parses one is ready for a machine that
-ever ran more.
+attributes as read-only files rendered **on each read** (`SysLiveFile`): `online` is
+`smp::online_mask()` as a Linux list, `present`/`possible` are `smp::possible_mask()` and `offline`
+is `possible & !online`. The first version held the literal `0` - the scheduler *was* uniprocessor
+when it was written, and the sentence "the values are this machine's one CPU" outlived the four-core
+boot by two rounds. It is a rendering now because a stored copy of the online set is a copy that
+drifts: the same landing taught that lesson in `t-cpu-view`, which reads all five CPU doors and
+requires them to agree.
 
-**Pins**: a host unit test walks the built tree (`the_cpu_class_names_the_one_cpu_this_machine_runs`)
-and asserts the directory, the four contents and the `0444` word; `user/tests/src/bin/drivers/t-sysfs-cpu.rs`
-(14 claims) checks the same **in the guest**, plus that `/proc/stat`'s `cpu0` line agrees with the
-list - the two doors are the same fact read twice. `MPOS_ON_HOST=1` runs the shape claims against
-the host's own list (a parseable non-empty list, `0444`, every online CPU also present and
-possible) and prints a note that the values are the host's.
-
-**Counterfactual**: with the class removed from the tree, the unit test reds and the guest pin
-reddens **12** claims (every CPU claim) and ends `FAILED` - then the crashpad line comes back.
-
-**Gate** `build/gate-sysfscpu.log` exit 0: stage 1 **1326** host tests, 0 failed (51.41 s); x86_64 `pass=317 fail=0`; aarch64 `pass=316 fail=0`; `mpos-kunit 35 passed, 0 failed` per arm; lint ratcheted, formatting clean in both workspaces, fuzz 23 targets; `t-sysfs-cpu` green on both arms (0 ms / 272 ms).
+**Pins**: `vfs::sysfs::tests::the_cpu_class_lists_the_cpus_the_scheduler_would_place_work_on`
+installs a four-core registry, reads `0-3`, re-installs a two-core one and reads `0-1` - a tree that
+stored the list instead of rendering it reddens on the second read; `t-sysfs-cpu` (14 claims) checks
+the same in the guest, and `t-cpu-view` checks that `online` agrees with `/proc/stat`, `/proc/cpuinfo`,
+`/proc/<pid>/status` and `sched_getaffinity`. `MPOS_ON_HOST=1` runs the shape claims against the
+host's own list.
 
 **What this does not do.** No `cpuN` directories (no `topology/`, `cpufreq/`, `cpuidle/`, `cache/`,
 `uevent` per CPU), no `isolated`/`nohz_full`/`smt` lists, and no hotplug: this kernel cannot online
-or offline anything, so the lists are the machine's and never change. A program that walks
-`cpu0..cpuN` for per-CPU attributes will find only the lists.
+or offline anything, so `offline` is always empty. A program that walks `cpu0..cpuN` for per-CPU
+attributes will find only the lists.
 
 ### 3.32 The write contract before any write-back: what a crash may lose, and what it may not
 

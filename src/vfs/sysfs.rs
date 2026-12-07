@@ -47,6 +47,11 @@ use crate::uevent::{Event, Numbering};
 const SYS_RO_ATTR_MODE: u32 = 0o444;
 const SYS_RW_ATTR_MODE: u32 = 0o644;
 
+/// One `/sys/devices/system/cpu` list's body, rendered on each read: the
+/// machine's online set can change (`smp::set_online_mask`), so the tree stores
+/// the question rather than the answer.
+type CpuListRender = fn() -> String;
+
 /// A sysfs directory. Its entries are fixed at mount time: what the kernel
 /// has is what the kernel has, and a directory that grew one on demand would
 /// be a second device registry.
@@ -846,28 +851,64 @@ impl SysFs {
         // current host, all four are `0444` and their contents are a Linux
         // CPU list (`0-15` on this 16-way machine) with `offline` empty.
         //
-        // This kernel runs **one** CPU - the scheduler is uniprocessor by
-        // design, which is why `/proc/stat` prints `cpu` and `cpu0` for the
-        // same figure - so the list is the single entry `0` and `offline` is
-        // empty: nothing can be offlined when the one CPU is the one running.
-        // A machine that ever ran more would make these values a count; the
-        // shape is the list, so a reader that parses one is ready for it.
+        // The four lists are **live**, not words stored when the tree was
+        // built: which processors this machine brought up is a fact the boot
+        // establishes and nothing can change afterwards, so a stored word would
+        // be right - but the same four files are the ones a reader consults to
+        // size a thread pool, and the value they must carry is the one the
+        // *scheduler* would place work on (`smp::online_mask`), not a second
+        // copy of it that can drift. `SysLiveFile` is the shape for exactly
+        // that: the tree stores the question, the read answers it.
+        //
+        // What the four mean, in Linux's terms:
+        //
+        //   online    the processors that are running this kernel
+        //   present   the processors the machine physically has (Linux's
+        //             `present` is `cpu_present_mask`, which `possible` bounds)
+        //   possible  the processors that could ever be online, i.e. the
+        //             firmware's list - this kernel never takes one away
+        //   offline   `present - online`, which is empty here because every
+        //             processor the firmware listed is started. **Empty, not
+        //             absent and not `0`**: a machine with nothing offline
+        //             prints a bare newline, measured on a current host.
+        //
+        // The three non-empty lists read `0-15` on a 16-way host and `0` on a
+        // uniprocessor - the compressed form `smp::cpu_list` produces, which is
+        // also what `/proc/<pid>/status`'s `Cpus_allowed_list` carries, so the
+        // two doors spell one fact one way.
         let system = devices.add_dir("system", next);
         next += 1;
         let cpus = system.add_dir("cpu", next);
         next += 1;
-        for (name, content) in [
-            ("online", "0\n"),
-            ("present", "0\n"),
-            ("possible", "0\n"),
-            ("offline", "\n"),
-        ] {
+        // The four CPU lists, as (name, renderer) pairs. The type is named
+        // rather than spelled inline so clippy's `type_complexity` does not
+        // have to be argued away at the site.
+        let lists: [(&str, CpuListRender); 4] = [
+            ("online", || {
+                alloc::format!("{}\n", crate::smp::cpu_list(crate::smp::online_mask()))
+            }),
+            ("present", || {
+                alloc::format!("{}\n", crate::smp::cpu_list(crate::smp::possible_mask()))
+            }),
+            ("possible", || {
+                alloc::format!("{}\n", crate::smp::cpu_list(crate::smp::possible_mask()))
+            }),
+            ("offline", || {
+                // `possible & !online`: the processors that exist but are not
+                // running. Empty on every machine this kernel boots, and
+                // computed rather than stored so a port that could park a
+                // processor would not have to remember to edit this line.
+                let offline = crate::smp::possible_mask() & !crate::smp::online_mask();
+                alloc::format!("{}\n", crate::smp::cpu_list(offline))
+            }),
+        ];
+        for (name, render) in lists {
             cpus.add(
                 name,
-                Arc::new(SysFile {
-                    mode: AtomicU32::new(SYS_RO_ATTR_MODE),
+                Arc::new(SysLiveFile {
                     ino: next,
-                    content,
+                    mode: AtomicU32::new(SYS_RO_ATTR_MODE),
+                    render: Arc::new(render),
                 }),
             );
             next += 1;
@@ -3304,29 +3345,66 @@ mod tests {
         crate::uevent::close(watcher);
     }
 
-    /// The CPU class is Linux's list shape, and the machine it describes is the
-    /// one this kernel runs: a uniprocessor, which is why the list has one
-    /// entry and `offline` is empty.
+    /// The CPU class is Linux's list shape, and the lists are **live**: the
+    /// value a read answers is the machine's own set (`smp::online_mask`), not a
+    /// word stored when the tree was built.
     ///
     /// Measured on a current host first: all four attributes are `0444`, and
     /// `online`/`present`/`possible` hold a Linux CPU list (`0-15` there) with
     /// `offline` empty. crashpad opens `online` before it can size its thread
     /// list, and a `ENOENT` there is the "no such file" it falls back from.
+    ///
+    /// The pin is a **movement**, not a constant: the registry is changed after
+    /// the tree was built, and the very next read follows it - so a tree that
+    /// stored `0` (or stored its boot-time word) reddens, and a tree that asks
+    /// the registry passes on a one-core host and a four-core guest alike. A
+    /// constant pin here would pass for the literal it is meant to catch.
     #[test]
-    fn the_cpu_class_names_the_one_cpu_this_machine_runs() {
+    fn the_cpu_class_lists_the_cpus_the_scheduler_would_place_work_on() {
+        let _held = crate::sched::test_lock::take();
+        // A machine of four, because a one-CPU fixture cannot tell a live list
+        // from a stored `0`: the registry is the host's stand-in for the
+        // firmware's list, and it is put back empty at the end.
+        crate::smp::reset();
+        crate::smp::install(&[0, 1, 2, 3], 0);
         let fs = fs();
         let cpu = resolve(&fs, "/sys/devices/system/cpu");
         assert_eq!(cpu.metadata().kind, NodeKind::Dir, "the class directory");
-        // The four lists, in their Linux spellings.
-        for name in ["online", "present", "possible"] {
+        for name in ["online", "present", "possible", "offline"] {
             let node = cpu.lookup(name).expect(name);
-            assert_eq!(text(&node), "0\n", "{name}");
             assert_eq!(node.mode(), SYS_RO_ATTR_MODE, "{name}'s word");
         }
-        let offline = cpu.lookup("offline").expect("offline");
-        assert_eq!(text(&offline), "\n", "nothing is offline");
-        // And the aggregate `/proc/stat` line this list agrees with names one
-        // CPU too - the two doors are the same fact.
-        assert!(text(&cpu.lookup("online").expect("online")).starts_with('0'));
+        // The shape every read must have: a Linux CPU list and a newline, with
+        // no spaces - `cpu_list` owns the spelling and pins it itself, so what
+        // is checked here is that the file *uses* it.
+        for name in ["online", "present", "possible"] {
+            let body = text(&cpu.lookup(name).expect(name));
+            assert!(body.ends_with('\n'), "{name} ends in a newline: {body:?}");
+            assert!(!body.contains(' '), "{name} has no spaces: {body:?}");
+            assert_eq!(body, "0-3\n", "{name} names the machine's four CPUs");
+        }
+        // `offline` is empty on this machine - nothing is parked - and an empty
+        // list is a bare newline, not `0` and not an empty file.
+        assert_eq!(text(&cpu.lookup("offline").expect("offline")), "\n");
+        // The live half: the registry is narrowed *after* the tree was built,
+        // and the next reads follow it. A tree that stored its word at build
+        // time reddens here.
+        crate::smp::reset();
+        crate::smp::install(&[0, 1], 0);
+        assert_eq!(
+            text(&cpu.lookup("online").expect("online")),
+            "0-1\n",
+            "the read asks the registry, not the build"
+        );
+        assert_eq!(
+            text(&cpu.lookup("possible").expect("possible")),
+            "0-1\n",
+            "possible follows the same list"
+        );
+        // `offline` is `possible & !online`, and this kernel starts every
+        // processor it lists, so the difference is empty on both machines -
+        // the honest answer, and the one Linux prints when nothing is parked.
+        assert_eq!(text(&cpu.lookup("offline").expect("offline")), "\n");
+        crate::smp::reset();
     }
 }

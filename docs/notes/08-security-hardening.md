@@ -1030,17 +1030,20 @@ lower ceiling: it is **make the attempt, and answer the attempt's failure** - an
 one place this kernel can do that exactly is the admission point, because a
 `BTreeMap` insert cannot hand back the node it failed to get.
 
-The way to keep it honest on a uniprocessor is to make the attempt a reservation:
-disable interrupts (`critical_section::with`), allocate one node's worth from the
-global allocator with a raw `alloc::alloc::alloc` (never `alloc_zeroed`, never
-anything that can abort - a null is the answer, not a panic), keep that block until
-the insert has happened, then free it. With interrupts off nothing else can consume
-the room between the probe and the insert, so the probe is not advisory. Two
-numbers have to be measured before the code is written: what one `Vma` plus its
-`BTreeMap` node actually costs (today's `size_of::<Vma>()` and the map's
-`node` layout are both reachable from a host test), and whether the mmap door is the
-only insertion point that matters (`VmaTable` also splits and grows at faults -
-`brk`, stack growth and `MAP_FIXED` all insert descriptions after admission).
+The way to keep it honest is to make the attempt a reservation: allocate one node's
+worth from the global allocator with a raw `alloc::alloc::alloc` (never
+`alloc_zeroed`, never anything that can abort - a null is the answer, not a panic),
+keep that block until the insert has happened, then free it. **The exclusion has to
+be cross-core** (`sync::spin::CsMutex`, `ARCHITECTURE.md` §7 R1), not a
+`critical_section::with`: the critical section masks only this core's interrupts, so
+on a machine running four cores a peer allocates out of the room between the probe
+and the insert and the probe becomes advisory again - the shape this paragraph was
+first written in, when the kernel was uniprocessor. Two numbers have to be measured
+before the code is written: what one `Vma` plus its `BTreeMap` node actually costs
+(today's `size_of::<Vma>()` and the map's `node` layout are both reachable from a
+host test), and whether the mmap door is the only insertion point that matters
+(`VmaTable` also splits and grows at faults - `brk`, stack growth and `MAP_FIXED`
+all insert descriptions after admission).
 
 Until that lands, the measured state stands as above: the *body* chain is fallible,
 the *table* is not, and a program that pushes the table into a full heap still stops

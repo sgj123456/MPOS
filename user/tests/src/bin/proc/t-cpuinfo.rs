@@ -12,6 +12,12 @@
 //! *shape* and that the identification word is a real ARM implementer value -
 //! it cannot know which core the host's QEMU was built as, and a pin that
 //! hardcoded `part` would be a pin about the runner rather than the kernel.
+//!
+//! The **count** is a claim of its own: Linux prints one block per online CPU,
+//! and `lscpu`/`fastfetch` count `processor` lines to size the machine. This
+//! file printed exactly one block while the kernel ran four cores, so the
+//! count is pinned against the same set `sched_getaffinity` answers - never
+//! against a constant, which would be a pin about the machine's size.
 
 use mpos_user_tests::Report;
 
@@ -38,6 +44,41 @@ fn main() {
     r.check(
         "the first line names processor 0",
         text.lines().next() == Some("processor\t: 0"),
+    );
+
+    // One block per core, and the numbers are the machine's own set - the same
+    // one `sched_getaffinity` answers. A file with a single block passes on a
+    // one-core machine and reddens on a four-core guest, which is the reading
+    // this claim exists for (`nproc` said 1 there).
+    let mut mask = [0u8; 8];
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0i32,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    let cores = if n == 8 { u64::from_le_bytes(mask) } else { 0 };
+    let mut printed = 0u64;
+    let mut blocks = 0u32;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("processor")
+            && let Some(value) = rest.trim_start().strip_prefix(':')
+            && let Ok(cpu) = value.trim().parse::<u32>()
+            && cpu < 64
+        {
+            printed |= 1u64 << cpu;
+            blocks += 1;
+        }
+    }
+    r.check(
+        &format!("there is one `processor` block per online core ({blocks})"),
+        cores != 0 && blocks == cores.count_ones(),
+    );
+    r.check(
+        &format!("and the numbers are the syscall's own set ({printed:#x} vs {cores:#x})"),
+        printed == cores,
     );
     if cfg!(target_arch = "aarch64") {
         r.check(

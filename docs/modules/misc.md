@@ -21,8 +21,10 @@ What it replaces is documented in the file itself: a xorshift64 seeded from the 
 call*, where two calls inside one tick returned the same bytes - repeated randomness, not merely weak
 randomness.
 
-It is one `ChaCha20Rng` behind the usual `critical_section::Mutex<RefCell<Option<...>>>` (`RNG`),
-seeded once and re-keyed on demand. `init` seeds idempotently; `fill` seeds on first use so a syscall
+It is one `ChaCha20Rng` behind a `CsMutex<Option<...>>` (`RNG`), seeded once and re-keyed on
+demand. (It was a `critical_section::Mutex<RefCell<...>>` — one core's shape — while the pool is
+reachable from every core a task can run on, so it took the cross-core lock: `docs/ARCHITECTURE.md`
+§7 R1, and the fix that closed a `RefCell already borrowed` panic there.) `init` seeds idempotently; `fill` seeds on first use so a syscall
 or a device read need not know the boot order; `reseed` is what `RNDRESEEDCRNG` asks for and mixes a
 draw from the *current* stream into the new seed so the re-key is not a reset to a fixed point. The
 seed itself (`seed()`) is the machine's own sources through `hal::Entropy` (via `hal::mix_entropy`),

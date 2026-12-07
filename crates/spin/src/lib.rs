@@ -2,21 +2,37 @@
 
 //! A spinning mutual-exclusion lock, for the surface two cores share.
 //!
-//! This kernel runs one core today, so the universal lock stays
-//! `critical_section::Mutex<RefCell<T>>` (masks interrupts, which *is* mutual
-//! exclusion on a uniprocessor). A spin lock is not that: it does not mask
-//! anything, so it may only guard state that no preempted task on this core can
-//! hold - state touched from an interrupt handler that has already masked, or
-//! from code that has no scheduler at all (the boot, and a future application
-//! processor). Written with Linux's `spinlock_t` contract in mind: acquire and
-//! release are `Acquire`/`Release`, so the protected writes are ordered around
-//! the lock and nothing else needs a fence.
+//! Three shapes live here, and the distinction between them is the whole
+//! doctrine (`docs/ARCHITECTURE.md` §7):
 //!
-//! It is deliberately not used to replace any `critical_section` site: doing so
-//! is the tier-2 conversion (a spin lock held across a preemption point on the
-//! same core deadlocks exactly as `spin::Mutex` would). What it buys today is a
-//! single home for the primitive, host-tested, ready for the first shared
-//! ledger that outlives the uniprocessor model.
+//! **`CsMutex<T>`** is the standard one for state an application processor can
+//! reach. It keeps the `critical_section::Mutex<RefCell<T>>` call shape
+//! (`borrow(cs)`), but its borrow stays exclusive until the borrow ends rather
+//! than only until the interrupt mask lifts, and a second core spins for it.
+//! The masking alone is *not* enough across cores: the compiler cannot tell a
+//! one-core section from a cross-core one, so a plain `RefCell` in a
+//! `critical_section::Mutex` still hands a second core the same `RefMut` - the
+//! symptom is `RefCell already borrowed` on a core that never took the borrow.
+//! [`Reentrant`] is what makes the same-core case free (a core that already
+//! holds the lock does not spin on itself) and reports a violation when a
+//! section is entered twice without ending the first.
+//!
+//! **`SpinLock<T>`** does not mask anything, so it may only guard state that no
+//! preempted task on this core can hold - state touched from an interrupt
+//! handler that has already masked, or from code that has no scheduler at all
+//! (the boot, and an application processor before it has tasks). Written with
+//! Linux's `spinlock_t` contract in mind: acquire and release are
+//! `Acquire`/`Release`, so the protected writes are ordered around the lock and
+//! nothing else needs a fence. It is deliberately not used to replace any
+//! `critical_section` site: doing so is the tier-2 conversion, and a spin lock
+//! held across a preemption point on the same core deadlocks exactly as
+//! `spin::Mutex` would (`docs/ARCHITECTURE.md` §7 R5).
+//!
+//! **`Once<T>`** is for one-time hardware initialization that must happen
+//! exactly once, and is used in exactly two places (the x86_64 `gdt` and `idt`).
+//!
+//! `spin::Mutex` - a lock that busy-waits without masking - is never used: a
+//! task preempted while holding one would deadlock its own core.
 
 use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::{Deref, DerefMut};
@@ -195,9 +211,21 @@ impl Reentrant {
                     return ReentrantGuard { lock: self };
                 }
                 // Somebody else holds it: wait for the word to free, then retry.
-                Err(_) => {
+                Err(holder) => {
+                    let mut spins = 0u32;
                     while self.owner.load(Ordering::Relaxed) != 0 {
                         core::hint::spin_loop();
+                        spins = spins.wrapping_add(1);
+                        // A lock held across a preemption point on its own core
+                        // is a deadlock, and the shape that produces one is a
+                        // spin with no report: say who holds it, once, so the
+                        // machine's silence names a core rather than nothing.
+                        // The report goes through an injected hook for the same
+                        // reason every other kernel service here is injected -
+                        // this crate cannot name a console.
+                        if spins == SPIN_REPORT_AFTER {
+                            report_held(holder);
+                        }
                     }
                 }
             }
@@ -224,6 +252,35 @@ impl Drop for ReentrantGuard<'_> {
         if self.lock.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
             self.lock.owner.store(0, Ordering::Release);
         }
+    }
+}
+
+/// How many spins a waiter makes before it says who holds the lock.
+///
+/// Not a timeout - nothing is given up - but a machine that stops scheduling
+/// otherwise reports nothing at all, and "core 3 has held this word for
+/// several seconds" is the one fact that turns a silence into a diagnosis.
+pub const SPIN_REPORT_AFTER: u32 = 40_000_000;
+
+/// Where [`Reentrant`]'s report goes, or 0 for nowhere.
+///
+/// A function pointer rather than a call, so this crate stays free of any
+/// console: the kernel installs its printer at boot with [`set_report_hook`],
+/// and a host test leaves it unset.
+static REPORT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the report hook - a `fn(holder: usize)`.
+pub fn set_report_hook(hook: fn(usize)) {
+    REPORT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+fn report_held(holder: usize) {
+    let hook = REPORT_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: the word was stored from a `fn(usize)` by `set_report_hook`,
+        // and a function's address is valid for the life of the image.
+        let hook: fn(usize) = unsafe { core::mem::transmute(hook) };
+        hook(holder);
     }
 }
 

@@ -1452,6 +1452,22 @@ fn file(generate: impl Fn() -> String + Send + Sync + 'static) -> Arc<dyn Inode>
 /// x86-shaped file answers "Unknown CPU" on the second machine. The id fields
 /// are read from `MIDR_EL1` rather than invented, so the name a reader derives
 /// is the core the machine is actually running on.
+///
+/// One block per CPU the machine brought up, because the *count* is what a
+/// reader takes from this file: `lscpu` and `nproc`-shaped tools count
+/// `processor` lines, and a four-core guest that printed one block described a
+/// machine a quarter of its size. Linux prints one block per **online** CPU, in
+/// CPU order, each with its own `processor` number - the set is
+/// `smp::online_mask`, the same one `/sys/devices/system/cpu/online` lists and
+/// `sched_getaffinity` answers.
+///
+/// The identification fields are read from the running core's registers, which
+/// is the only core this code can read them on, and repeated for each block.
+/// That is true of every homogeneous machine - Linux prints identical blocks
+/// for identical cores - and it is the honest limit of what one core can
+/// observe: a machine with mismatched cores would be described by its boot
+/// core here, and the alternative (leaving the other blocks out) describes a
+/// machine with one core, which is worse.
 #[cfg(target_arch = "aarch64")]
 fn cpuinfo_text() -> String {
     let midr: u64;
@@ -1497,26 +1513,59 @@ fn cpuinfo_text() -> String {
     }
     let features = features.trim_end();
 
-    alloc::format!(
-        "processor\t: 0\n\
-         Features\t: {features}\n\
-         CPU implementer\t: {implementer:#04x}\n\
-         CPU architecture: 8\n\
-         CPU variant\t: 0x{variant:x}\n\
-         CPU part\t: 0x{part:03x}\n\
-         CPU revision\t: {revision}\n\
-         \n"
-    )
+    let mut out = String::new();
+    for cpu in online_cpus() {
+        let _ = core::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "processor\t: {cpu}\n\
+                 Features\t: {features}\n\
+                 CPU implementer\t: {implementer:#04x}\n\
+                 CPU architecture: 8\n\
+                 CPU variant\t: 0x{variant:x}\n\
+                 CPU part\t: 0x{part:03x}\n\
+                 CPU revision\t: {revision}\n\
+                 \n"
+            ),
+        );
+    }
+    out
+}
+
+/// The CPUs this file prints a block for: the machine's online set, in CPU
+/// order, and `[0]` when the registry is empty (a host build, where there is no
+/// machine to ask - the file still has to render one block so its shape is
+/// testable).
+fn online_cpus() -> alloc::vec::Vec<u32> {
+    let mut ids = [0u32; crate::percpu::MAX_CPUS];
+    let n = crate::smp::ids(&mut ids);
+    if n == 0 {
+        return alloc::vec![0];
+    }
+    let mut out = alloc::vec::Vec::with_capacity(n);
+    for &id in &ids[..n] {
+        out.push(id);
+    }
+    out.sort_unstable();
+    out
 }
 
 /// `/proc/cpuinfo` on a machine that is not AArch64. See the AArch64 twin above
-/// for why the shape belongs to the machine.
+/// for why the shape belongs to the machine, and for why there is one block per
+/// online CPU rather than one block for the machine.
 #[cfg(not(target_arch = "aarch64"))]
 fn cpuinfo_text() -> String {
-    alloc::format!(
-        "processor\t: 0\ncpu family\t: x86_64\nmodel name\t: {} x86_64 processor\n\n",
-        env!("CARGO_PKG_NAME")
-    )
+    let mut out = String::new();
+    for cpu in online_cpus() {
+        let _ = core::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "processor\t: {cpu}\ncpu family\t: x86_64\nmodel name\t: {} x86_64 processor\n\n",
+                env!("CARGO_PKG_NAME")
+            ),
+        );
+    }
+    out
 }
 
 /// A file whose access is the **ptrace** question about `slot`, and whose body
@@ -4497,6 +4546,49 @@ fn vm_block(
     )
 }
 
+/// The two affinity lines `/proc/<pid>/status` prints, and the two NUMA ones.
+///
+/// Four lines that used to be the literals `1`/`0`, and the promise they make
+/// is the same one `sched_getaffinity` keeps: a reader that asks which CPUs
+/// this task may run on gets the mask the *scheduler* would use, not a
+/// constant. `crashpad` and `nproc`-shaped readers take the list form and
+/// size a thread pool from it; told `0` on a four-core machine they start one
+/// worker, and told `1` in hex where the machine has four cores they count one
+/// bit and agree - so a literal here is not a cosmetic divergence, it is the
+/// machine reporting a smaller size than it has (measured 2026-12-04: `nproc`
+/// said 1 on a four-core guest, and the same constant is why).
+///
+/// `Mems_allowed` stays `1`/`0`: this kernel has one NUMA node and no notion
+/// of a second, so the node mask is a one-bit set and printing it from a
+/// constant is the whole truth about it. What it must not do is print the
+/// *CPU* mask there, which is what a shared helper would eventually do.
+///
+/// The mask is read for the task the file names, not for the caller: Linux's
+/// `cpus_allowed` is per-task, and a task that called `sched_setaffinity`
+/// reads its own narrow mask back here as surely as through the syscall.
+#[cfg(target_os = "none")]
+fn affinity_lines(slot: usize) -> (String, String) {
+    let mask = crate::sched::affinity_of(crate::sched::TaskId(slot));
+    let bits = crate::smp::cpu_mask_bits();
+    (
+        crate::smp::cpu_mask_hex(mask, bits),
+        crate::smp::cpu_list(mask),
+    )
+}
+
+/// A host build has no task table and no machine, so the two affinity lines
+/// describe the fixture's own single-CPU world: one bit, spelled the way a
+/// one-CPU machine spells it (`1`/`0`). The shape tests below check the
+/// *rendering* of a mask, which is [`crate::smp::cpu_mask_hex`]'s job and is
+/// pinned by its own unit tests; here the fixture has no mask to render.
+#[cfg(not(target_os = "none"))]
+fn affinity_lines(_slot: usize) -> (String, String) {
+    (
+        alloc::string::String::from("1"),
+        alloc::string::String::from("0"),
+    )
+}
+
 fn status_of(slot: usize) -> Option<String> {
     let mut task = task(slot)?;
     // The split walks one `phys_for_virt` per resident page, so it runs here,
@@ -4570,6 +4662,9 @@ fn status_of(slot: usize) -> Option<String> {
     let leader_pending = crate::sched::snapshot(leader).map_or(task.pending, |s| s.pending);
     #[cfg(not(target_os = "none"))]
     let leader_pending = task.pending;
+    // The mask this task may run on, and the one NUMA node it may allocate
+    // from, in Linux's two spellings each (see [`affinity_lines`]).
+    let (cpus_allowed, cpus_allowed_list) = affinity_lines(slot);
     Some(alloc::format!(
         "Name:\t{name}\n\
          Umask:\t{umask}\n\
@@ -4604,8 +4699,8 @@ fn status_of(slot: usize) -> Option<String> {
          NoNewPrivs:\t{no_new_privs}\n\
          Seccomp:\t{seccomp_mode}\n\
          Seccomp_filters:\t{seccomp_filters}\n\
-         Cpus_allowed:\t1\n\
-         Cpus_allowed_list:\t0\n\
+         Cpus_allowed:\t{cpus_allowed}\n\
+         Cpus_allowed_list:\t{cpus_allowed_list}\n\
          Mems_allowed:\t1\n\
          Mems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t{voluntary}\n\
@@ -4667,6 +4762,8 @@ fn status_of(slot: usize) -> Option<String> {
         no_new_privs = u8::from(task.no_new_privs),
         seccomp_mode = task.seccomp_mode,
         seccomp_filters = task.seccomp_filters,
+        cpus_allowed = cpus_allowed,
+        cpus_allowed_list = cpus_allowed_list,
     ))
 }
 

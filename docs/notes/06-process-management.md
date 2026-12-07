@@ -5770,94 +5770,33 @@ state and use the poll only to establish that nothing was *collected*. A poll al
 "still waiting" from "wrong", and the load that makes the two look alike is exactly the load a gate
 runs under.
 
-### 6.79 A detach handed back a tracee the user had stopped — observation, not yet a diagnosis (2026-11-04)
+### 6.79 A detach handed back a tracee the user had stopped (2026-11-04, closed by §6.88)
 
 `t-ptrace-attach`'s "a detach leaves a stop the user asked for alone" reddened twice in one afternoon on
-the **second** machine's six-lane sweep, and the evidence the claim now prints says the two readings are
-not the same event:
+the **second** machine's six-lane sweep, printing `(state "", collected true)` - `waitpid(WNOHANG)`
+collected the child inside the 200 ms window, so the detach had resumed a tracee the user stopped. Not
+reproducible alone on either machine (8/8 green in one boot), and not caused by the signal fix that
+happened to be in the tree (a control run with it stashed was green here).
 
-```
-FAIL:  a detach leaves a stop the user asked for alone (state "", collected true)
-```
+Two candidate mechanisms were named by reading, and **§6.88 found which**: `trace::park` published the
+stop record and then slept **once**, so any unrelated wake (an interval timer's `check_itimers`, any
+`sched.wake`) took the stopped task out of the park and back into delivery -
+`mpos-dbg: PARKWAKE id=6 stop_now=true`. The other candidate, an attach's `SIGSTOP` overwriting a user's
+group stop in a task's one stop object, was not what the failing interleaving was.
 
-`collected true` is the sharp one: `waitpid(WNOHANG)` collected the child inside the 200 ms window, so
-the detach resumed a tracee the user had stopped with `kill -STOP`. `state ""` is the weaker one — the
-`/proc/<pid>/stat` read itself failed, which can also happen because the pid was already gone.
+**The probes that pinned Linux's side** (`p2.c`/`p3.c`, `gcc -O1`, and `t-stoptimer.c` booted by
+`one-test-boot.sh`): a child asking for 2500 ms of `nanosleep` and `SIGSTOP`ped 150 ms in is `T` 2600 ms
+later - a second past the deadline it armed - with nothing collected, and `SIGCONT` is what resumes it;
+the same holds when four of the child's own 200 ms interval ticks fire inside the stop. This machine
+answers the same, so **the stop park's own shape was the defect and the probes were not its pin** - the
+pin had to be whether the task *ran* (§6.88's fixture). The 20 × 10 ms `waitpid` window was the second
+half: §6.78a replaced it with the `T` state assertion.
 
-What is measured so far:
-
-* **not reproducible alone, on either machine.** Eight sequential runs in one x86_64 boot: 8/8
-  `ok:    a detach leaves a stop the user asked for alone (state "T", collected false)`. The same claim
-  is green on both arms of every full gate run in the session that was not one of these two.
-* **not caused by the signal fix that happened to be in the tree.** A control run with that fix stashed
-  (`build/gate-control.log`) was green here and red on the futex claims the fix is meant to flip.
-* the shape the kernel reports for a *green* detach of a user-stopped task, from the instrumented serial
-  run (`build/gate-dbg-serial.log`): `mpos-dbg: detach id=7 sig=0 stop=true group=Some(true)
-  delivering=None pending=0x40000 blocked=0xfffffffffffbfeff` — kept, not cleared, no wake.
-
-The suspect, by reading rather than by measurement: **`PTRACE_ATTACH` injects its stop as the same
-`SIGSTOP` bit a user's `kill -STOP` sets** (`src/syscall/linux/proc.rs`'s attach path does
-`set_tracer(id, me)` then `send_signal(id, SIGSTOP)`), and a task has **one** stop object. `detach_traced`
-(`src/sched/runtime/trace.rs`) drops the attach's stop by clearing the pending `SIGSTOP`/`SIGTSTP`/
-`SIGTTIN`/`SIGTTOU` bits and then waking the task when no stop object is left — so if the attach's stop
-overwrote a user's group stop, or the user's stop was still only *pending*, the detach clears the user's
-stop too and the task runs. The Linux-shaped fix candidate is to make an attach to an already-stopped
-task *report that stop to the tracer* instead of queuing a second `SIGSTOP`, so nothing needs clearing.
-That is a hypothesis; a failing run has not yet been caught with the instrument in place (the one attempt
-hung its lane before the program ran).
-
-**Owed:** catch the failing shape with the detach instrument, then decide between "one stop object per
-task" and Linux's separate group-stop accounting.
-
-#### What the stop's own park does with a wake (measured 2026-11-04, still not a diagnosis)
-
-Reading `trace::park` (`src/sched/runtime/trace.rs`) turned up a mechanism that would be enough to explain
-the observation and is *not* the same thing as the hypothesis above: **the stop park sleeps once and
-returns on the first wake of any kind**, and it does not ask on the way out whether the stop is over.
-Instrumented with one print after the sleep, on a child held in a `SIGSTOP` while its own 200 ms
-`setitimer(ITIMER_REAL)` kept firing:
-
-```
-mpos-dbg: PARKWAKE id=6 stop_now=true
-```
-
-so the park does return while `trace.stop` is still set — the interval timer's `check_itimers` wake
-(`src/sched/runtime/task.rs`'s `self.sched.wake(TaskId(i))`) is enough to take a stopped task out of the
-park and back into the signal-delivery path. A stop that is ended by a wake rather than by a *resume* is
-the shape Linux does not have, and it is what a later spurious wake plus a cleared record could turn into
-`collected true`.
-
-The two probes were written to make that differential visible and **both shapes hold on this machine as
-they do on Linux**, so neither is a pin for it:
-
-* Linux first (`p2.c`, `gcc -O1`): a child asking for 2500 ms of `nanosleep` and
-  `SIGSTOP`ped 150 ms in is `T` 2600 ms later — a second past the deadline it had already armed — with
-  nothing collected, and `SIGCONT` is what gets it running again. The same shape on the machine's own
-  probe (`t-stoptimer.c`, musl static, booted by `one-test-boot.sh`)
-  reads `reported stopped = 1` / `after four of its own ticks inside the stop: state=T collected=0` /
-  `collected after SIGCONT = no`.
-* Linux's interval-timer shape (`p3.c`): `state=T collected=0` after four of the
-  child's own 200 ms ticks fire inside the stop. The machine answers the same, with the `PARKWAKE` line
-  above sitting between the stop and the reading.
-* The claim written for it (`t-signal-park`'s "a stopped process stays stopped while its own timer
-  expires", phase-free: a single 2500 ms sleep, stop at 150 ms, read at 2600 ms) **passed with and
-  without a re-park loop in `park`** — so it satisfies Linux's answer and pins nothing about the fix.
-  It was therefore not shipped: `AGENTS.md` §3 rule 4 refuses a claim that is green either way, and a
-  fix whose pin cannot be made to fail is a fix nobody has measured.
-
-A re-park loop (`while trace.stop.is_some() { sleep again }`, with the check under the same lock as the
-sleep so a resumer's clear-then-wake cannot be missed) was written, built for both machines, and reverted
-unshipped, for that reason alone. The record of it is here so the next attempt starts from the
-measurement instead of the guess.
-
-**Owed now:** catch a failing detach run with the `PARKWAKE` print *and* a print on whichever path clears
-`trace.stop`, so the observation's interleaving is read rather than reasoned; the re-park loop is the
-candidate fix and its pin has to be the failing interleaving, not a stationary stop.
-
-### 6.80 A one-lane sweep ran out of the 64 task slots — observation, not yet a diagnosis (2026-11-04)
+### 6.80 A one-lane sweep ran out of the 64 task slots (2026-11-04, closed by §6.81 and §6.84)
 
 The first full sweep attempted on a single lane (`MPOS_TEST_LANES=1 cargo xtask test --arch aarch64`,
-the shape a serial debugging run wants) died in the kernel:
+the shape a serial debugging run wants) died in the kernel, immediately after `=== RUN t-stdspawn` /
+`ok:   /bin/true ran and exited 0`:
 
 ```
 KERNEL PANIC: panicked at src/sched/runtime/task.rs:2156:32:
@@ -5865,40 +5804,20 @@ all 64 task slots are in use
   kernel stack: sp 0xffff80008c5ad960 of [0xffff80008c5a9000..0xffff80008c5b1000), 13984 bytes in use, 18784 bytes to spare
 ```
 
-immediately after `=== RUN t-stdspawn` / `t-stdspawn: a std program is running` /
-`ok:   /bin/true ran and exited 0`. The same run also reported `the sweep staged t-netstats but its
-NETSTAT line never reached the log` and `no summary line - the run did not get to the end`.
+The same run also reported `the sweep staged t-netstats but its NETSTAT line never reached the log` and
+`no summary line - the run did not get to the end`.
 
-`alloc_slot` (`src/sched/runtime/task.rs:2156`) panicked rather than refusing, so the answer the *caller*
-got was a dead machine where Linux answers `EAGAIN` from `clone`/`fork` at its own task limit.
-
-**The panic is closed** (2026-11-04): `alloc_slot` now answers `Option<usize>`, every spawn door returns
-`crate::err::EAGAIN` at the limit, and `spawn_user`'s `SpawnError::NoSlot` maps to the same errno — with
-`t-fork-limit` asserting Linux's pair (`forked 196 children before it refused: errno=11` / `after reaping
-them all, fork answers 208`). `docs/notes/` §6.81 and item 198 carry it.
-
-**The leak itself is measured but not explained.** Counting live slots across a one-lane sweep
-(`MPOS_TEST_LANES=1 cargo xtask test --arch aarch64`, six runs) shows the table filling at about one slot
-per program until the limit: 53 of the 64 slots at the panic are `comm=busybox`, `ex=0`,
-`parent=Some(1)`, parked in aarch64's **`nanosleep` (`nr=101`)** with `parks` counts climbing. One is left
-per program by that program's own `busybox timeout -s KILL …` wrapper (the runner's shape in
-`xtask/src/selftest.rs`'s `TEST_INIT`); each is forked by the program's slot (`clone child=N parent=7
-flags=0x0` or `0x7d0f00`), is reparented to init when its forker exits, and **never execs** — the only
-`exec` line for a leaked slot is the runner's own `/usr/bin/tr`. Their `mpos-dbg: long sleep id=N
-ms=1000 at=…` timestamps rise by ~1.004 s per iteration, so the `nanosleep` itself returns and it is the
-loop around it that never ends. On Linux the same `busybox timeout -s KILL 120 /bin/true` returns in
-3 ms, and on this kernel's **x86_64** arm the same three wrapper shapes answer at once
-(`to-boot.sh`: `=== A exit=0`, `=== B exit=1` — the program's own argv rule — `=== C
-exit=137`), so the loop is aarch64-only and is not the wrapper's normal path.
-
-**Owed:** the aarch64 `busybox timeout` loop's own mechanism — read what the wrapper does after its child
-dies on that machine (`` probes and the six `build/gate-slots*.log` runs are the record).
+Two faults, one panic. `alloc_slot` panicked rather than refusing, where Linux answers `EAGAIN` at its
+own task limit - **§6.81** made it an `Option` with every spawn door answering the errno. The table also
+filled at about one slot per program across a one-lane sweep (53 of the 64 slots `comm=busybox`,
+`ex=0`, `parent=Some(1)`, parked in `nanosleep`), which read as a leak and was not: it is `busybox
+timeout`'s own **watchdog**, one per program, sleeping out the whole budget - **§6.84** measured that
+and widened the table to 256.
 
 ## §6.81 A machine with no room for another task answers `EAGAIN`, not a panic (LANDED 2026-11-04)
 
-§6.80 left a panic and two candidates, and said the answer the *caller* would have got was a dead
-machine where Linux answers `EAGAIN`. That half needed no further measurement to act on, so it landed
-first and the leak stayed named. Linux's own answer, measured on this host before the fix
+§6.80 left a panic and two candidates. The panic's half needed no further measurement to act on, so it
+landed first. Linux's own answer, measured on this host before the fix
 (`p.c`, `gcc -O1 -o p p.c`: every child parks on a pipe read, the parent counts
 until `fork()` fails, then kills and reaps them all and forks once more):
 
@@ -5950,9 +5869,8 @@ pipe's *write* end, so closing the parent's copy left the read end with a writer
 `EOF`. A child must close the write end it inherited before it parks. A fixture that only works because
 one side of a pipe happens to die is not a fixture.
 
-**What is still open is §6.80's own question**: which `busybox` loop the lane leaves one of per program,
-which is what makes this limit reachable inside a single lane's sweep. Fixing the answer's *shape* does
-not fix the leak.
+§6.80's own question — which `busybox` loop the lane leaves one of per program — is §6.84's answer: the
+`timeout` wrapper's watchdog, and the table was widened for it.
 
 ## §6.82 A death was dropped when the store of deaths was full (LANDED 2026-11-04)
 
@@ -7704,7 +7622,8 @@ four lines every monitor wants were absent (a reader's parse error, not a zero).
 average samples on), `TASKS_MADE` bumped in `Table::alloc_slot` (the one door a task enters through, so
 threads count exactly as Linux counts them), and `SWITCHES` bumped in `schedule` after `hand_over` and
 before the stacks change. `/proc/stat` prints them in Linux's order and shape: an aggregate `cpu` line
-with ten columns, a `cpu0` line (a uniprocessor's aggregate *is* its one CPU), `ctxt`, `btime`
+with ten columns, one `cpuN` line per online core (the counters are charged to the machine, so each
+per-core line repeats them zeroed rather than inventing a split), `ctxt`, `btime`
 (`hal::boot_epoch`, which is what the wall clock anchors on), `processes`, `procs_running`
 (`sched::runnable_count`) and `procs_blocked` (a new `sched::blocked_count`, the uninterruptible
 sleepers the load average already folds into `active`).
@@ -7721,8 +7640,8 @@ for the same reason, and its idle time is the idle task's own.
 **What is still not counted, and is named rather than faked.** The `cpu` line's other seven columns -
 nice, iowait, irq, softirq, steal, guest, guest_nice - print zero because this kernel keeps no such
 dimension: interrupt time is charged to whatever the interrupt interrupted (Linux takes `irq`/`softirq`
-*out* of system and times handlers separately, a measurement this kernel does not make), and a
-uniprocessor with no steal or guest notion has nothing to put in the last four. The `intr` line is
+*out* of system and times handlers separately, a measurement this kernel does not make), and a machine
+with no virtualisation has nothing to put in the last four. The `intr` line is
 **absent** rather than zero: there is no per-vector interrupt count, and a zero would claim the machine
 had never taken an interrupt - the one kind of lie `AGENTS.md` §3 forbids. Both are recorded in
 `docs/ROADMAP.md` with what each needs (per-handler time accounting, a per-vector dispatch count).

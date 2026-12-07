@@ -4,7 +4,10 @@
 
 ## What it owns
 
-`sched` owns the *task*: the thing the kernel multiplexes the one CPU between. It is split along the
+`sched` owns the *task*: the thing the kernel multiplexes the machine's processors between. On one
+core that sentence is the whole story; with more than one it splits in two, and the split is the one
+`docs/ARCHITECTURE.md` §7 draws — **which task runs next** (this module, one global ready set) and
+**which processor may run it** (the placement predicate, `may_run_on`). It is split along the
 same line every other module is, and the split is chosen for host testability: `policy.rs` decides
 which task runs next and "has no idea what a register is" — a set of ready queues and a sleep queue
 driven by a tick count the caller owns — so it is unit-tested on the host. `runtime.rs` below it
@@ -25,7 +28,9 @@ of the table is ever alive across `context::switch`; every access is either insi
 closure (which cannot switch) or a single statement at one of the two switch sites. Second, a
 `Context` must never move, because a suspended task's saved stack pointer lives in it — which is why
 the table is a fixed-size array rather than a `Vec`, and why the count is a hard limit (`MAX_TASKS`,
-64). Third, and this is the "why" the module opens with: a task that gives up the CPU switches to
+256 — 8 MiB of stacks on a 2 GiB machine, sized so a lane's watchdogs plus a program's own threads
+plus a hand run's shells fit; `task.rs:69` carries the reasoning). Third, and this is the "why" the
+module opens with: a task that gives up the CPU switches to
 the *scheduler task*, not directly to its successor, because a task cannot free the stack it is
 standing on — the exiting task hands over, and the scheduler buries it from a stack of its own.
 
@@ -156,6 +161,24 @@ and reads and writes it through the leaf's `default_rlimits`/`rlimit_admit`. `sc
 semantics those rows promise: which task a signal lands on, in what order, and what a blocked task
 does when it wakes.
 
+### Placement: which processor may run a task
+
+What this module owns here is one word and one predicate; the model, the stopgap and the rules are
+`docs/ARCHITECTURE.md` §7's, and the five user-visible doors are `docs/modules/smp.md`'s.
+
+- **`Task::affinity: u64`**, where `u64::MAX` means *never expressed*. `affinity_of` answers the
+  online set for that value, which is what `nproc` counts. `set_affinity` narrows an expressed mask to
+  the online set and refuses (`EINVAL`) a mask naming no online core.
+- **`may_run_on(task, slot)`** is the only placement predicate. For an unexpressed mask it answers
+  `home_core % MAX_CPUS == slot` — **not** "any online core". Opening it was measured and refused:
+  `virtio-mmio`'s interrupt path met a `RefCell` borrow held on another core (357 of 366 programs
+  red), and with that driver converted the lane hung before its first `=== RUN`. The blocker is the
+  per-core kernel mapping and SIMD save state a stolen user task needs, not a lock conversion
+  (`docs/notes/` §13.16) — so `home_core` is a stopgap (§7 R4) and a per-core run queue replaces it.
+- **A wake does not cross a core boundary by itself** (§7 R2). `Scheduler::wake` and `push_ready`
+  only fill the ready set; exactly `set_affinity`, `spawn_on_core` and `wake_confined_off` call
+  `hal::wake_core`.
+
 ## Pins
 
 | Pin | Kind | What it would fail on |
@@ -165,13 +188,10 @@ does when it wakes.
 | `src/sched/futex.rs` `mod tests` — `a_wake_reaches_only_the_address_it_names_and_only_as_many_as_asked`, `a_bitset_wake_reaches_only_intersecting_sleepers`, `a_wake_that_arrives_before_the_sleep_is_not_lost`, `a_task_that_never_waited_is_never_woken` | host | The address-scoped, count-bounded and bitset-filtered wake, and the register-before-recheck ordering |
 | `src/sched/exit.rs` `mod tests` — `hooks_run_in_registration_order_and_an_empty_list_is_not_a_special_case` | host | Registration order, the empty-list no-op, and the exit/cloexec list separation |
 | `src/sched/mod.rs` `mod tests` — `unshare_gives_a_copy_of_the_names_and_not_the_names_themselves` | host | The one-process `unshare(CLONE_NEWUTS)` copy semantics |
-| `user/tests/src/bin/` — `t-futex.rs`, `t-clone.rs`, `t-fork.rs`, `t-exit-group.rs`, `t-wait4.rs`, `t-waitid.rs`, `t-wait-eintr.rs`, `t-kill.rs`, `t-sigaltstack.rs`, `t-signal-delivery.rs`, `t-signal-frame.rs`, `t-signal-inherit.rs`, `t-sigpipe.rs`, `t-signalfd.rs`, `t-sa-restart.rs`, `t-rt-sigaction.rs`, `t-rt-signal-queue.rs`, `t-rt-sigprocmask.rs`, `t-rt-sigtimedwait.rs`, `t-segv.rs`, `t-set-robust-list.rs`, `t-set-tid-address.rs`, `t-nanosleep.rs`, `t-priority.rs`, `t-sched-getaffinity.rs`, `t-timer-create.rs`, `t-timerfd.rs`, `t-ptrace.rs`, `t-ptrace-attach.rs`, `t-times.rs`, `t-fpu-across-switch.rs`, `t-regs-across-syscall.rs`, `t-getpid.rs`, `t-ns-uts.rs`, `t-caps.rs` | `t-*` (std) | The runtime's task, signal, futex, wait, timer and ptrace behaviour end to end on a booted machine — the only pins `runtime.rs` has, since it is machine-gated |
-| `user/abitest/src/bin/integration/t-forkcost.rs` | `t-*` (no_std) | Not a contract pin — a `slow`-group instrument whose numbers are `docs/notes/` §10.2's subject |
-
-There is no `t-*` program under `user/abitest` that pins `sched`'s contract: the `no_std` suite's
-live programs are `src/bin/integration/*`, and the closest, `t-forkcost`, is a measurement rather
-than an assertion (`tests.toml`'s `slow` group says so). So `sched`'s runtime is pinned entirely by
-the std-side programs above, and its pure half entirely by the host tests.
+| `user/tests/src/bin/` — `t-sched-policy.rs`, `t-affinity-rules.rs`, `t-futex.rs`, `t-clone.rs`, `t-fork.rs`, `t-exit-group.rs`, `t-wait4.rs`, `t-waitid.rs`, `t-wait-eintr.rs`, `t-kill.rs`, `t-sigaltstack.rs`, `t-signal-delivery.rs`, `t-signal-frame.rs`, `t-signal-inherit.rs`, `t-sigpipe.rs`, `t-signalfd.rs`, `t-sa-restart.rs`, `t-rt-sigaction.rs`, `t-rt-signal-queue.rs`, `t-rt-sigprocmask.rs`, `t-rt-sigtimedwait.rs`, `t-segv.rs`, `t-set-robust-list.rs`, `t-set-tid-address.rs`, `t-nanosleep.rs`, `t-priority.rs`, `t-sched-getaffinity.rs`, `t-timer-create.rs`, `t-timerfd.rs`, `t-ptrace.rs`, `t-ptrace-attach.rs`, `t-times.rs`, `t-fpu-across-switch.rs`, `t-regs-across-syscall.rs`, `t-getpid.rs`, `t-ns-uts.rs`, `t-caps.rs` | `t-*` (std) | The runtime's task, signal, futex, wait, timer and ptrace behaviour end to end on a booted machine — the only pins `runtime.rs` has, since it is machine-gated |
+So `sched`'s runtime is pinned entirely by the std-side programs above, and its pure half entirely
+by the host tests. (The `no_std` suite that used to sit in `user/abitest` finished moving across and
+was deleted — `docs/notes/` §15.11's last batch — so there is no second arm to pin anything.)
 ## Evidence and open work
 
 The reasoning and the measurements live elsewhere and are not restated here. The task-switch/fork

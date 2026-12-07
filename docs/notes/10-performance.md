@@ -149,7 +149,7 @@ fix's effect where it was largest.
 **Why PCID is not done, and it is a decision rather than an oversight.** Three
 things have to be true before `CR4.PCIDE` pays for itself, and only the first is
 straightforward. (1) Each address space needs a stable PCID and a way to
-invalidate a *recycled* one - manageable, with 4096 of them and 64 task slots.
+invalidate a *recycled* one - manageable, with 4096 of them and 256 task slots.
 (2) The kernel half must be mapped `GLOBAL`, or every process carries its own
 copy of the kernel's translations in the TLB: the `G` bit is only honoured on
 the entry that maps a page, so making the kernel half global means setting it on
@@ -170,7 +170,7 @@ rather than from the idea.
 
 ### 10.3 Syscall Path — **PARTIAL** (the cheap half landed)
 
-**Why**: every scheduler turn and every clock tick scanned all 64 task slots
+**Why**: every scheduler turn and every clock tick scanned every task slot
 for an armed interval timer whether any process had armed one, and every
 user-buffer operation walked four page-table levels per page.
 

@@ -9163,13 +9163,11 @@ at 32: `(32 of 40)` and `(25 of 40)`. `docs/notes/` §6.82.
 ### Item 200 - the task table is wider than the machine's own runner needs (2026-11-04, landed)
 
 `MAX_TASKS` is a static table, not a count the machine grows, and it was 64 - which the shipped test
-runner could not live inside. `busybox timeout -s KILL <budget> <program>` forks a watchdog child that
-sleeps until the budget expires and then kills the program's group, so it outlives a program that finishes
-early, by design; measured with twelve wrappers and a 5 s budget the twelve watchers were still there at
-+3 s and gone by +8 s, and with `tests.toml`'s 120 s budgets one slot per program is held for two minutes.
-A lane is ~50 programs, so the lane filled the table and every program after that answered
-`timeout: fork: Resource temporarily unavailable` - honest `EAGAIN` (item 198) rather than the panic of
-`docs/notes/` §6.80, which is how the ladder became readable.
+runner could not live inside: `busybox timeout -s KILL <budget> <program>` forks a watchdog child that
+sleeps until the budget expires, so it outlives a program that finishes early and holds one slot per
+program for `tests.toml`'s 120 s. A lane is ~50 programs, so the lane filled the table and every program
+after that answered `timeout: fork: Resource temporarily unavailable` - honest `EAGAIN` (item 198) rather
+than the panic of `docs/notes/` §6.80. The watchdog measurement is `docs/notes/` §6.84's.
 
 Linux's limit is memory; a machine whose limit is a table should be wider than a normal runner's
 playground. The table is 256 now, at `256 × 32 KiB = 8 MiB` of stacks. Pinned by `t-fork-limit`'s *the
@@ -9178,20 +9176,15 @@ arms green after: `pass=258 fail=0` and `pass=257 fail=0`. `docs/notes/` §6.84.
 
 ### Item 201 - a stop the tracer has not answered survives a wake that is not a resume (2026-11-06, landed)
 
-`trace::park` published a stop record, woke the tracer and then slept **once**. The task was still in the
-ready queue the picker pops from, so the picker handed it straight back, `sleep` returned, and the stop was
-over while the record stood. In the isolated fixtures no wake arrived inside that window, so everything
-looked right; under the sweep's six concurrent machines one did, and a task the user had `SIGSTOP`ed ran on
-- measured as `t-ptrace-attach`'s `a detach leaves a stop the user asked for alone (state "", collected
-true)`, once on an aarch64 lane. Linux (`s.c`, `t.c`) keeps the stop: repeated
-`SIGSTOP` adds no second report, a `SIGTERM` stays pending at state `T`, a stopped task's own timer expiring
-does not release it, and only `SIGCONT` delivers the pending signal.
+**Linux's answer, measured** (`s.c`, `t.c`): a stop is kept until a resume. Repeated `SIGSTOP` adds no
+second report, a `SIGTERM` stays pending at state `T`, a stopped task's own timer expiring does not
+release it, and only `SIGCONT` delivers the pending signal.
 
-Fixed in two halves that must move together: `policy::leave_ready` takes the parking task out of every ready
-band (a park waits on a record, not on a condition, so the picker must not reach it), and `park` re-checks
-the record after each wake and re-parks while it stands. `SIGKILL` is the one wake that ends it, taken
-through `die_of_fatal_signal` under the same table lock - the piece every earlier attempt missed, and the
-reason those loops hung `t-waitid`, which kills a stopped child and then blocks in `waitid(WEXITED)`.
+**This kernel had** a park that slept **once** while the task was still in the ready queue the picker
+pops from, so any wake ended the stop while the record stood; under the sweep's load a task the user had
+`SIGSTOP`ed ran on. **Served by** `policy::leave_ready` (a park waits on a record, not a condition, so
+the picker must not reach it) plus a `park` that re-checks the record after each wake, with `SIGKILL`
+the one wake that ends it through `die_of_fatal_signal` under the same table lock.
 
 Pinned by `t-seccomp`'s *a stop outlives a timer the tracee armed for itself* plus *and the tracee has not
 run past it*: the tracee arms a 50 ms `ITIMER_REAL` before a `SECCOMP_RET_TRACE` stop, the tracer waits
@@ -9894,9 +9887,10 @@ Pin: `user/tests/src/bin/proc/t-status-counts.rs` (9 claims; eight red on the un
 `build/boot-counts-cf1.log` — green with it, `build/boot-counts1.log`/`build/boot-counts2.log`), and
 host test `vfs::procfs::tests::fd_size_grows_by_the_slot_high_water_and_sigq_keeps_two_books`.
 Linux's `SigQ` numerator has a baseline of 1 that this kernel does not have, so the pin asserts
-movement, not that baseline. `Ngid`, `CoreDumping`, `Cpus_allowed*`, `Mems_allowed*` and the
-remaining `Vm*` lines stay a named gap (item 222). Mechanism and all six Linux readings:
-`docs/notes/` §6.110.
+movement, not that baseline. `Cpus_allowed`/`Cpus_allowed_list` are served now from the task's own
+mask (item 277's renderers); `Mems_allowed`/`Mems_allowed_list` are `1`/`0` because there is one NUMA
+node, which is the whole truth rather than a gap. `Ngid`, `CoreDumping` and the remaining `Vm*` lines
+stay a named gap (item 222). Mechanism and all six Linux readings: `docs/notes/` §6.110.
 
 ### Item 224 - `/proc/<pid>/stat`'s `rsslim` is `RLIMIT_RSS`'s soft row (2026-11-07, landed)
 
@@ -12441,18 +12435,22 @@ directory`; it falls back to guessing its thread list and the rest of its report
 
 | path | before | now |
 |---|---|---|
-| `/sys/devices/system/cpu/online` | `ENOENT` | `0\n` (`0444`) |
-| `/sys/devices/system/cpu/present` | `ENOENT` | `0\n` |
-| `/sys/devices/system/cpu/possible` | `ENOENT` | `0\n` |
+| `/sys/devices/system/cpu/online` | `ENOENT` | the online CPU list (`0444`), e.g. `0-3\n` |
+| `/sys/devices/system/cpu/present` | `ENOENT` | the same list (see below) |
+| `/sys/devices/system/cpu/possible` | `ENOENT` | the same list |
 | `/sys/devices/system/cpu/offline` | `ENOENT` | `\n` (empty, and present) |
 
 Linux measured first: all four are `0444`, the contents are a CPU list (`0-15` on the host), and
-`offline` is empty but exists. This kernel runs one CPU (uniprocessor by design, which is why
-`/proc/stat` prints `cpu` and `cpu0` for the same figure), so the lists name `0`.
+`offline` is empty but exists. The lists were literals (`0`) while the machine ran four cores —
+`nproc` answered 1 — so they are rendered from `smp::online_mask`/`possible_mask` **on each read**
+(`SysLiveFile`, `src/vfs/sysfs.rs`), in Linux's `%*pbl` spelling (ascending, runs folded to
+`first-last`, comma-separated). `offline` is `possible & !online`, empty on a machine with no
+hotplug.
 
-Pins: a host unit test over the built tree plus `t-sysfs-cpu` (14 claims in the guest, including
-that `/proc/stat`'s `cpu0` line agrees). Counterfactual: class removed, unit test red and 12 guest
-claims red.
+Pins: a host unit test over the built tree (`the_cpu_class_lists_the_cpus_the_scheduler_would_place_work_on`,
+which installs a four-core registry, reads, then re-installs a two-core one and reads again — a tree
+that stored the list instead of rendering it reddens on the second read), `t-sysfs-cpu` (14 claims in
+the guest) and `t-cpu-view`, which pins all five CPU doors against each other.
 
 **Gate** `build/gate-sysfscpu.log` exit 0: stage 1 **1326** host tests, 0 failed (51.41 s); x86_64 `pass=317 fail=0`; aarch64 `pass=316 fail=0`; `mpos-kunit 35 passed, 0 failed` per arm; lint ratcheted, formatting clean in both workspaces, fuzz 23 targets; `t-sysfs-cpu` green on both arms (0 ms / 272 ms).
 **What this does not do.** No `cpuN` directories (`topology`, `cpufreq`, `cpuidle`, `cache`,

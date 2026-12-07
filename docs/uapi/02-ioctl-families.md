@@ -47,7 +47,7 @@ these arrives as `futex`. Served commands, measured in `src/syscall/linux/proc.r
 | `FUTEX_WAIT_BITSET` | 9 | Served — an empty bitset is `EINVAL`, which is Linux's answer and the claim `t-futex` opens with | `t-futex` |
 | `FUTEX_WAKE_BITSET` | 10 | Served | `t-futex` |
 | `FUTEX_CMP_REQUEUE_PI` / `WAIT_REQUEUE_PI` | 12, 13 | Refused `ENOSYS` | " |
-| `FUTEX_PRIVATE_FLAG` | +128 | Accepted on any command — this kernel is uniprocessor, so shared and private are one table | `t-futex` |
+| `FUTEX_PRIVATE_FLAG` | +128 | Accepted, and **not part of the key** — one table keyed by user address, so a shared wake reaches a private waiter where Linux keeps two key spaces (named divergence, `docs/notes/` §6.34) | `t-futex` |
 | `FUTEX_CLOCK_REALTIME` | +256 | Honoured on the wait forms (measured above) | `t-futex` |
 
 The wake side is `crate::sched::futex`; a caller that needs only mutex/condvar traffic never

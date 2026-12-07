@@ -25,7 +25,9 @@ does not repeat them:
 | [mm](mm.md) | `src/mm/` | physical frames, the slab heap, mapping plans, the ELF loader |
 | [net](net.md) | `src/net/` | smoltcp over the device seam, the socket registry, AF_INET/AF_UNIX/AF_PACKET/netlink/vsock |
 | [sched](sched.md) | `src/sched/` | tasks: policy, runtime, signals, futex, exit |
-| [sync](sync.md) | `src/sync/` | the locking doctrine (`critical_section`, never `spin`) |
+| [percpu](percpu.md) | `src/percpu.rs` | the block each processor owns, and how code on that processor finds it |
+| [smp](smp.md) | `src/smp.rs`, `src/smp_kunit.rs`, `arch/src/arch/<machine>/smp.rs` | the processor registry, the landing/job protocol between cores, and the measurements that say more than one core is running |
+| [sync](sync.md) | `src/sync/` | the locking doctrine: `critical_section` for one core's state, `CsMutex` for state two cores touch, never `spin::Mutex` |
 | [syscall](syscall.md) | `src/syscall/` | the ABI gate: numbers, dispatch, argument validation, errno shapes |
 | [vfs](vfs.md) | `src/vfs/` | inodes, mounts and path resolution; the filesystems and the pseudo-filesystems |
 | [misc](misc.md) | `src/{rand,uevent,uaccess,kernel_services}.rs` | the kernel's odd corners: entropy, kobject events, user-memory access, the service table |

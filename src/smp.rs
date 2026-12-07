@@ -1,18 +1,29 @@
-//! The processors this machine reports, and how many are running this kernel.
+//! The processors this machine reports, how many are running this kernel, and
+//! the jobs those processors run.
 //!
-//! This kernel is uniprocessor, and that is a design with its own proof
-//! (`docs/notes/17-smp-deferral.md`). What it must not be is *silent*: a board
-//! whose firmware says it has four cores booted as if it had one, because
-//! nothing ever read the count. This module is the first tier-1 step - the
-//! registry the boot fills from the firmware's own description (ACPI's MADT on
-//! x86_64, the device tree's `cpu@` nodes on aarch64), so the wire says how
-//! many cores the machine has and how many of them are online, which is
-//! exactly one until application processors are started.
+//! What it must not be is *silent*: a board whose firmware says it has four
+//! cores booted as if it had one, because nothing ever read the count. This
+//! module is the registry the boot fills from the firmware's own description
+//! (ACPI's MADT on x86_64, the device tree's `cpu@` nodes on aarch64), and it
+//! is what "online" means for the rest of the kernel: `sched::online_mask` is
+//! published from here at boot, `sched_getaffinity` answers it,
+//! `/sys/devices/system/cpu/online` lists it and `/proc/cpuinfo` prints one
+//! block per core in it.
 //!
-//! Nothing here starts a processor, and no shared ledger moves onto a
-//! [`crate::sync::spin::SpinLock`] because of it. The registry itself is a
-//! fixed array of atomics - written once during the boot, read afterwards -
-//! so it is correct on one core and ready for the day a second one reads it.
+//! It also carries the *landing* an application processor arrives on, the job
+//! queue it drains, and the boot-time probes that prove a second core really
+//! executes kernel code (`docs/modules/smp.md`). The registry itself is a fixed
+//! array of atomics - written once during the boot, read afterwards - so a
+//! reader on any core sees a settled value without a lock.
+//!
+//! The one rule that is easy to get wrong: publishing a job or pushing a task
+//! into a parked core's queue does **not** wake it. Only `hal::wake_core` does,
+//! and there are exactly three callers (`spawn_on_core`, `set_affinity`,
+//! `wake_confined_off`) - see `docs/modules/smp.md`.
+//!
+//! Nothing here starts a processor by itself: the boot does, through
+//! `start_application_processors`, and a machine whose firmware describes more
+//! cores than it can start says so on the wire.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -661,6 +672,19 @@ pub fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire) as usize
 }
 
+/// The CPUs the machine *has*, as a mask: every id the firmware listed.
+///
+/// The same set [`online_mask`] answers today, and deliberately a second door
+/// rather than one: a machine that could park a processor spells `offline` as
+/// the difference between the two (`/sys/devices/system/cpu/offline`), and the
+/// difference is only meaningful if both sides are asked for. This kernel runs
+/// every processor its firmware lists, so the difference is empty - which is
+/// exactly what a Linux machine with nothing offlined prints, and what a
+/// reader of `offline` expects to find empty rather than missing.
+pub fn possible_mask() -> u64 {
+    compute_online_mask()
+}
+
 /// The cores this machine brought up, as an affinity mask: bit `n` is CPU `n`.
 ///
 /// What `sched_getaffinity` reports, and so what `nproc` counts. The boot core
@@ -710,6 +734,92 @@ pub fn ids(out: &mut [u32]) -> usize {
         }
     }
     written
+}
+
+/// The width of this machine's CPU mask in bits: Linux's `nr_cpu_ids`, which
+/// is the highest CPU number the machine can have plus one.
+///
+/// Read off the registry rather than off `MAX_CPUS`, because the two answer
+/// different questions and the width is the machine's: a four-core guest
+/// spells its mask in one hex digit on Linux, and a `MAX_CPUS`-wide word would
+/// spell it in two - a reader that compares the word with `nproc` would then
+/// see a machine twice the size of the one running. The registered ids are the
+/// firmware's list, which is what `possible` is built from, so the two doors
+/// agree. An empty registry answers 1: a mask with no bit to name still needs
+/// one digit, and an empty field is not a spelling Linux has.
+pub fn cpu_mask_bits() -> usize {
+    let mut top = 0u32;
+    let mut any = false;
+    for slot in SLOTS.iter() {
+        let id = slot.id.load(Ordering::Acquire);
+        if id != EMPTY {
+            any = true;
+            top = top.max(id);
+        }
+    }
+    if any { (top as usize + 1).min(64) } else { 1 }
+}
+
+/// A CPU mask in the hex spelling `/proc/<pid>/status`'s `Cpus_allowed` carries.
+///
+/// Linux prints `%*pb` with the field width set to `nr_cpu_ids`, so the word is
+/// `ceil(bits / 4)` lowercase hex digits, **zero-padded**: measured on a
+/// current 16-way host (the cpufmt.c probe), a task allowed CPU 0 alone reads
+/// `0001`, CPU 15 alone `8000`, and the whole machine `ffff` - four digits for
+/// sixteen CPUs, and no leading zero stripped. The padding is load-bearing:
+/// a reader that compares this word against another machine's (or against a
+/// mask it read before a core was offlined) counts digits, and a stripped word
+/// would look like a different machine.
+///
+/// `bits` is [`cpu_mask_bits`]. Bits at or above it are not part of the mask
+/// and are dropped, which is Linux's own rule - a `nr_cpu_ids`-wide bitmap has
+/// no bit past its width.
+pub fn cpu_mask_hex(mask: u64, bits: usize) -> alloc::string::String {
+    let bits = bits.clamp(1, 64);
+    let digits = bits.div_ceil(4);
+    let value = if bits >= 64 {
+        mask
+    } else {
+        mask & ((1u64 << bits) - 1)
+    };
+    alloc::format!("{value:0digits$x}")
+}
+
+/// A CPU mask in the list spelling `/proc/<pid>/status`'s `Cpus_allowed_list`
+/// and every `/sys/devices/system/cpu/*` list carry.
+///
+/// Linux prints `%*pbl`: the set bits **ascending**, consecutive runs collapsed
+/// to `first-last`, separated by commas, with no spaces - measured on a current
+/// 16-way host (the cpufmt.c probe): `0,1` reads `0-1`, `0,2` reads `0,2`,
+/// `0,1,2,4,5,6` reads `0-2,4-6`, and the empty set reads an empty line (which
+/// is what `offline` holds when nothing is offline).
+///
+/// Ascending order is not cosmetic: the set is a *set*, and a reader that
+/// diffs two readings of the same file expects the same spelling for the same
+/// set. A single bit is its own number, never a one-long range.
+pub fn cpu_list(mask: u64) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    let mut bit = 0u32;
+    while bit < 64 {
+        if mask & (1u64 << bit) == 0 {
+            bit += 1;
+            continue;
+        }
+        let first = bit;
+        while bit + 1 < 64 && mask & (1u64 << (bit + 1)) != 0 {
+            bit += 1;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if first == bit {
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{first}"));
+        } else {
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{first}-{bit}"));
+        }
+        bit += 1;
+    }
+    out
 }
 
 /// Clear the registry. Host tests only: the bare-metal build calls
@@ -859,5 +969,75 @@ mod tests {
         let mut out = [0u32; MAX_CPUS];
         assert_eq!(ids(&mut out), 3);
         assert_eq!(&out[..3], &[9, 4, 11]);
+    }
+
+    /// The hex spelling is Linux's `%*pb`: `ceil(bits/4)` lowercase digits,
+    /// zero-padded, cut at the machine's width. Every expected word here was
+    /// measured on a current 16-way host (the cpufmt.c probe) and then narrowed
+    /// to the width the same mask would carry on a four-core machine.
+    #[test]
+    fn a_mask_is_spelled_in_the_machines_width() {
+        // Sixteen CPUs: four digits, and the padding is what says so.
+        assert_eq!(cpu_mask_hex(0xffff, 16), "ffff");
+        assert_eq!(cpu_mask_hex(0x1, 16), "0001");
+        assert_eq!(cpu_mask_hex(0x8000, 16), "8000");
+        assert_eq!(cpu_mask_hex(0x3, 16), "0003");
+        assert_eq!(cpu_mask_hex(0x5, 16), "0005");
+        assert_eq!(cpu_mask_hex(0x77, 16), "0077");
+        assert_eq!(cpu_mask_hex(0x7, 16), "0007");
+        assert_eq!(cpu_mask_hex(0x8, 16), "0008");
+        // The same masks on a four-core machine: one digit.
+        assert_eq!(cpu_mask_hex(0b1111, 4), "f");
+        assert_eq!(cpu_mask_hex(0b1011, 4), "b");
+        // Bits past the width are not part of the mask - Linux's bitmap has no
+        // bit past `nr_cpu_ids` - so they are dropped rather than printed.
+        assert_eq!(cpu_mask_hex(u64::MAX, 4), "f");
+        assert_eq!(cpu_mask_hex(0x10, 4), "0");
+        // A one-digit machine's word still needs its digit: an empty field is
+        // not a spelling any reader parses.
+        assert_eq!(cpu_mask_hex(0, 1), "0");
+        assert_eq!(cpu_mask_hex(1, 1), "1");
+    }
+
+    /// The list spelling is Linux's `%*pbl`: ascending, runs collapsed, commas
+    /// between them and nothing else. Measured against the host's own
+    /// `/proc/self/status` after a `sched_setaffinity` (the cpufmt.c probe).
+    #[test]
+    fn a_mask_is_listed_as_ascending_ranges() {
+        assert_eq!(cpu_list(0xffff), "0-15");
+        assert_eq!(cpu_list(0b11), "0-1");
+        assert_eq!(cpu_list(0b1), "0");
+        assert_eq!(cpu_list(1 << 15), "15");
+        assert_eq!(cpu_list(0b101), "0,2");
+        assert_eq!(cpu_list(0b1110111), "0-2,4-6");
+        assert_eq!(cpu_list(0b111), "0-2");
+        assert_eq!(cpu_list(0b1000), "3");
+        // The empty set is an empty field, which is exactly what an `offline`
+        // file holds on a machine with nothing offline - not a `0` and not a
+        // `none`.
+        assert_eq!(cpu_list(0), "");
+        // The last bit is a one-long range's edge case: the loop must not read
+        // past it looking for a successor.
+        assert_eq!(cpu_list(1u64 << 63), "63");
+        assert_eq!(cpu_list((1u64 << 63) | 1), "0,63");
+    }
+
+    /// The width is the machine's, read off the ids the firmware listed - not
+    /// `MAX_CPUS`, which would spell a four-core mask in two digits where Linux
+    /// spells it in one.
+    #[test]
+    fn the_mask_width_is_the_highest_id_the_firmware_listed() {
+        let _held = crate::sched::test_lock::take();
+        reset();
+        // An empty registry still needs a width: one digit, never zero.
+        assert_eq!(cpu_mask_bits(), 1);
+        install(&[0, 1, 2, 3], 0);
+        assert_eq!(cpu_mask_bits(), 4);
+        // The ids are the firmware's, so a machine whose cores are not numbered
+        // from zero gets a word wide enough to name the highest one.
+        reset();
+        install(&[0, 4, 8, 12], 0);
+        assert_eq!(cpu_mask_bits(), 13);
+        assert_eq!(cpu_mask_hex(online_mask(), cpu_mask_bits()).len(), 4);
     }
 }

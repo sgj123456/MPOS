@@ -1203,8 +1203,8 @@ really has.
 
 The controller's interrupt is not wired to anything, and `BlockDev` has no
 interrupt-driven path: the driver polls `PxCI`. That is honest rather than
-temporary - a uniprocessor kernel driving one command at a time has nothing to do
-while it waits - and it is the same choice `virtio`'s synchronous paths already
+temporary - one command in flight per device is the contract the block layer's
+mailbox already states - and it is the same choice `virtio`'s synchronous paths
 make.
 
 #### What was built, and the two things the machine corrected

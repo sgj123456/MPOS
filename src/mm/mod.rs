@@ -36,15 +36,15 @@ use core::cell::RefCell;
 use critical_section::Mutex;
 
 /// The physical memory manager. A `static` because it must exist before the heap
-/// does, and because on a single core `critical_section` is all the exclusion it
-/// needs - no lock that could be held across a preemption.
+/// does, and because the boot has no task to own it.
 #[cfg(target_os = "none")]
 pub static PMM: Mutex<RefCell<Pmm>> = Mutex::new(RefCell::new(Pmm::empty()));
 
 /// Cross-core exclusion for the frame allocator. `PMM`'s mutex masks interrupts
-/// on the core holding it, which is all a uniprocessor needs; two cores taking
-/// frames at once need this as well, or both borrow the table at once and the
-/// free lists tear. Taken inside the critical section, never held across a park.
+/// on the core holding it, which stops this core's tasks and handlers but says
+/// nothing to another core; two cores taking frames at once need this as well,
+/// or both borrow the table at once and the free lists tear. Taken inside the
+/// critical section, never held across a park (`docs/ARCHITECTURE.md` §7 R5).
 #[cfg(target_os = "none")]
 static PMM_LOCK: crate::sync::spin::SpinLock<()> = crate::sync::spin::SpinLock::new(());
 
@@ -206,6 +206,7 @@ pub fn frame_history(phys: usize) -> alloc::string::String {
 }
 
 #[cfg(target_os = "none")]
+#[track_caller]
 pub fn free_frames(phys: usize, order: usize) {
     note_free(phys, core::panic::Location::caller());
     // A pinned range is never handed back, whatever path asks. The pages in

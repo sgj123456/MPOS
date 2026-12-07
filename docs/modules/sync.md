@@ -1,105 +1,100 @@
 # sync
 
-**Home:** `src/sync/` · **Owns:** the locking doctrine (`critical_section`, never `spin`)
+**Home:** `src/sync/` (implementation in the `mpos-spin` leaf, `crates/spin/`) · **Owns:** the lock
+primitives, and the one rule each shape keeps
 
 ## What it owns
 
-`src/sync/mod.rs` is unusual among these pages: it is almost entirely a *written contract*, not a
-body of code. The module holds no types of its own. What it owns is the doctrine the rest of the tree
-follows, and the value of the page is that the doctrine has one home a reader and a reviewer can
-point at.
+`src/sync/` is unusual among these pages: it is almost entirely a *written contract*, not a body of
+code. `src/sync/mod.rs` holds no types; `src/sync/spin.rs` re-exports the `mpos-spin` leaf crate, so
+kernel code keeps naming `crate::sync::spin::…` while the primitive itself lives where the pure crates
+and the machine layer can also reach it (the terminal's screen grid names the same lock, and neither
+of those may depend on the kernel).
 
-The doctrine is short, and each clause is a direct consequence of the machine. **This kernel is
-uniprocessor, so disabling interrupts *is* the mutual-exclusion mechanism** - there is no second core
-to contend with, and a lock that spins on a holder this same core just preempted is a deadlock with
-the machine stopped on it. So the universal pattern is `critical_section::Mutex<RefCell<T>>`: the
-mutex disables interrupts on acquire and restores them on release, and the `RefCell` gives interior
-mutability without `unsafe`. `spin::Mutex` is deliberately never used. The one exception is
-`spin::Once`, for one-time hardware initialisation that must happen exactly once - the module comment
-names `arch::x86_64::gdt` and `arch::x86_64::idt`.
+Three shapes live in the leaf, and *which* shape a call site needs is the only question this module
+asks. The model they serve — the three layers, the five rules R1–R5, and the measurements behind them
+— is `docs/ARCHITECTURE.md` §7; this page does not restate it.
 
-Every lock acquisition in the tree goes through `critical_section::with`, whose implementation is the
-machine's. On bare metal each port supplies one: `arch/src/arch/x86_64/critical.rs` masks RFLAGS'
-interrupt bit with `cli` and reads whether it was already set, and `arch/src/arch/aarch64/critical.rs`
-does the same on `DAIF` with `msr daifset, #2`. Both read the flag *before* masking it, so a nested
-section records "interrupts were off" correctly and only the outermost section re-enables them. On the
-host test target the standard library provides the implementation, which is what lets the host suite
-run the same `critical_section::with` call sites the machine does.
+| Shape | Guards | Its rule |
+|---|---|---|
+| `critical_section::Mutex<RefCell<T>>` | one core's state: the run queue, a device's registers, the console, a task's own fields | masks this core's interrupts, which *is* exclusion on one core. Each port supplies it: `arch/src/arch/{x86_64,aarch64}/critical.rs` read the flag *before* masking, so a nested section records "interrupts were off" and only the outermost re-enables |
+| `sync::spin::CsMutex<T>` | state two cores may touch: the task table, a filesystem cache, a socket's receive queue, the entropy pool | keeps the `critical_section::Mutex` call shape (`borrow(cs)`) but the `CsRef` carries a `Reentrant` guard, so the exclusion lasts until the borrow **ends**. A re-entrant lock alone does not stop two cores holding the same `RefMut` — that is R1 |
+| `SpinLock<T>` | four *sequences* rather than values: `mm`'s `PMM_LOCK` and `KernelHeap`'s second field, `sched`'s `RELEASE_CROSS`, `arch`'s `tx_ring::RING_LOCK` | masks nothing, so it may only be held where no preempted task on this core can already hold it, and it is taken **inside** a critical section, never instead of one (R5) |
 
-What this module deliberately does **not** own is the *blocking* half of concurrency. `sched` owns
-`block_until` and `block_until_deadline`, and the discipline that goes with them - *lock, poll, try,
-unlock, park* - is stated in `src/net/mod.rs` and `docs/ARCHITECTURE.md` §7 rather than here, because
-a sleeping wait is the scheduler's business and this module is the lock's. What the two share is the
-one rule the repo paid for: **never sleep holding a lock.** A section that parks while holding a
-`critical_section::Mutex` has stopped the only core that could ever release it.
+`spin::Mutex` is never used: busy-waiting on a lock held by a task this same core just preempted would
+deadlock. `spin::Once` is for one-time hardware initialisation that must happen exactly once —
+`arch::x86_64::gdt`, `arch::x86_64::idt`, and `src/board/x86_64.rs`'s `DATA_DEV`.
 
-The comments in the source are the authoritative statements here, and two of them have drifted from
-the tree. The module header says `spin::Once` is used "in exactly two places", but a grep of the tree
-also finds `src/board/x86_64.rs`'s `DATA_DEV: spin::Once<Arc<dyn mpos::blk::BlockDev>>` - a third use.
-And it names `arch::x86_64::critical` as *the* bare-metal implementation, while aarch64 now has its
-own `arch/src/arch/aarch64/critical.rs`. Both are observations from reading the tree, not claims the
-code makes; neither changes the doctrine, but a reader following the header alone would be misled, so
-they are named here rather than silently corrected.
+## How the leaf is built
+
+`Reentrant` is re-entrant by owner word and depth: `lock()` takes a free word, and a second take from
+the same core increments a depth instead of spinning. The "same core" answer comes from an injected
+hook (`set_core_index`, installed by `src/board/flow.rs` before any second core exists) because this
+is a leaf crate and cannot read `hal`; until it is installed every context is the boot core's. A
+waiter that spins past `SPIN_REPORT_AFTER` calls an injected report hook **once**, so a machine that
+has stopped scheduling names the core holding the word instead of saying nothing at all — the hook is
+a function pointer for the same reason: this crate cannot name a console.
+
+`SpinLock` and `Reentrant` are written to Linux's `spinlock_t` contract: acquire and release are
+`Acquire`/`Release`, so the protected writes are ordered around the lock and nothing else needs a
+fence.
+
+## What this module deliberately does not own
+
+The *blocking* half of concurrency. `sched` owns `block_until`, `block_until_on` and
+`block_until_nanos`, and the discipline that goes with them — *lock, poll, try, unlock, park* — is
+stated in `src/net/mod.rs` and `docs/ARCHITECTURE.md` §7, because a sleeping wait is the scheduler's
+business and this module is the lock's. The rule they share is **never sleep holding a lock**; a
+section that parks while holding one has stopped the core that could release it, and with two cores
+the *other* core may be the one that needs the word.
 
 ## Key files
 
 | File | What lives there |
 |---|---|
-| `src/sync/mod.rs` | the doctrine in prose: uniprocessor mutual exclusion, `critical_section::Mutex<RefCell<T>>`, never `spin::Mutex`, `spin::Once` for one-time init |
-| `arch/src/arch/x86_64/critical.rs` | the x86_64 `critical_section::Impl` (`cli`/`sti`, RFLAGS read before masking) |
-| `arch/src/arch/aarch64/critical.rs` | the aarch64 `critical_section::Impl` (`msr daifset`/`daifclr`, `DAIF` read before masking) |
-| `docs/ARCHITECTURE.md` §7 | the concurrency model, including the *lock, poll, try, unlock, park* pattern and where it is exemplified |
-| `src/net/mod.rs` | the working copy of that pattern (the file the doctrine points at) |
+| `src/sync/mod.rs` | the doctrine in prose: which lock for which state, never `spin::Mutex`, `spin::Once` for one-time init |
+| `src/sync/spin.rs` | the re-export of `mpos-spin`, `install_core_index`, and the host tests that pin the primitive's contract inside the kernel library |
+| `crates/spin/src/lib.rs` | the implementation: `SpinLock`, `Reentrant`, `CsMutex` and its `CsRef` guards |
+| `arch/src/arch/{x86_64,aarch64}/critical.rs` | each machine's `critical_section::Impl` |
+| `docs/ARCHITECTURE.md` §7 | the model and R1–R5, which this page points at instead of repeating |
+| `src/net/mod.rs` | the working copy of *lock, poll, try, unlock, park* |
 
-The tree-wide picture is not a file: `critical_section::with` and `critical_section::Mutex` appear
-throughout `src/` - the VFS node tables, the scheduler's task/waiter lists, the virtio device state,
-`drivers/drm/`, `net/*`, `uevent`, `rand`, and `src/console.rs`'s log rings are all built on them.
-`spin::Mutex` appears nowhere outside the module's own prohibition (grep).
-
-## Contracts
-
-The contract is a set of rules rather than a callable API, and a new call site keeps all of them:
-
-- Shared state is `critical_section::Mutex<RefCell<T>>`; access is only inside `critical_section::with`.
-- `spin::Mutex` is never used. `spin::Once` is reserved for one-time initialisation.
-- Never sleep (or park, or call anything that may park) holding a lock; the pattern is *lock, poll,
-  try, unlock, park* (see `src/net/mod.rs`, `docs/ARCHITECTURE.md` §7).
-- Interrupt context does none of: sleep, allocate, or walk an unbounded structure (`AGENTS.md` §3).
-- The idle halt belongs to the scheduler's loop, not to a task that stays runnable.
-
-The edges - who may call this module and whom it may call - are `docs/ARCHITECTURE.md` §2/§3, and the
-concurrency invariant of the shape above is §7. There is no trait or entry point here that another
-module links against; the "contract" is the invariant each caller of `critical_section::with` keeps.
+The edges — who may call this module and whom it may call — are `docs/ARCHITECTURE.md` §2/§3. There
+is no trait or entry point here that another module links against; the "contract" is the invariant
+each caller of `critical_section::with` or `CsMutex::borrow` keeps, and §7 states it.
 
 ## What userspace sees
 
-Nothing. This section is empty on purpose: `sync` is a purely kernel-internal concern, and a lock
-bug in it surfaces to userspace as a hang, a lost wakeup, or a stall rather than as any errno. There
-is no row here for `docs/uapi/` to own.
+Nothing. `sync` is a purely kernel-internal concern, and a lock bug in it surfaces to userspace as a
+hang, a lost wakeup or a stall rather than as any errno. There is no row here for `docs/uapi/` to own.
 
 ## Pins
 
-There is no host test in `src/sync/mod.rs` (grep: no `#[cfg(test)]`), and no `t-*` program in
-`user/tests/src/bin` or `user/abitest` names a lock - the doctrine is not pinned by a test of its
-own. That is worth stating plainly rather than papering over: the rule is enforced by review and by
-the fact that a `spin::Mutex` would be visible in a diff, not by a check that goes red. The same is
-true of the two `critical_section::Impl`s, which are exercised only indirectly - every one of the
-many host tests that uses `critical_section::with` runs the host implementation, and the machine
-implementations are exercised by every boot.
+The leaf's own contract is pinned by four host tests in `src/sync/spin.rs`, and they pin the *shape*
+rather than the machine's contention:
 
-What is pinned is the *behaviour that depends on the doctrine*: the blocking primitives this module
-defers to are covered by `user/tests`' `t-futex`, `t-epoll`, `t-tty-eintr`, `t-tty-vtime`,
-`t-eventfd` and `t-pipe2`, and the console's transmit-ring parking path (which exists precisely so a
-writer does not spin for room) is covered by `t-tty-*` and the boot's own serial checks. Those tests
-would fail if a wait deadlocked, but they are tests of `sched`/`console`, not of `src/sync` - so the
-pin list here is genuinely an indirect one, and no test would fail if the module's *documentation*
-stopped matching the tree.
+- `a_lock_is_free_until_it_is_taken_and_free_again_after`
+- `a_second_taker_is_told_the_lock_is_busy`
+- `the_guard_is_the_only_way_in_and_it_releases_on_drop`
+- `a_cross_core_cell_reads_and_writes_inside_a_critical_section` — the `CsMutex` call shape the kernel
+  uses, run under the host's `critical_section` implementation.
+
+What is *not* pinned by a test of its own is the doctrine: a `spin::Mutex` or a mis-shaped lock is
+visible in a diff, not in a red gate. What is pinned is the behaviour that depends on it — `t-futex`,
+`t-epoll`, `t-tty-eintr`, `t-tty-vtime`, `t-eventfd`, `t-pipe2` and the console's transmit-ring parking
+path (`t-tty-*`), plus the boot's own serial checks. Those tests would fail if a wait deadlocked, but
+they are tests of `sched`/`console`, so the pin list here is genuinely an indirect one.
+
+The cross-core half is pinned where it broke: the `RefCell already borrowed` sites became `CsMutex`
+one at a time, each with the boot that caught it (`docs/notes/` §13.16 for the ext4 cache and the
+primitive's origin; the later conversions — `vcmux`, `uevent`, `packet`, `rand` — carry their own
+measurements in the same ledger).
 
 ## Evidence and open work
 
-The idle-halt-cost measurement and the "a wake that nobody re-reads is a wait that never ends"
-reasoning are `docs/notes/` §10.2 and §12.4a; the concurrency model, including the *lock, poll,
-try, unlock, park* pattern, is `docs/ARCHITECTURE.md` §7. `docs/ROADMAP.md` owns the
-remaining work of the phase that keeps the graph honest. If this module ever grows a
-project-specific lock wrapper, the place it would be documented is here, in the section the module
-header currently marks with a `TODO` about higher-level synchronization.
+`docs/ARCHITECTURE.md` §7 is the model and the rules. The measurement that a re-entrant spin lock is
+not enough on its own, the ext4 cache's `CsMutex` + `with_mount` shape, and the per-processor blocks
+that came with the same landing are `docs/notes/` §13.16. The idle-halt cost and the "a wake nobody
+re-reads is a wait that never ends" reasoning are `docs/notes/` §10.2 and §12.4a. `docs/ROADMAP.md`
+owns the remaining work: the tier-2 conversion that would let a `SpinLock` replace a
+`critical_section` site, which needs the preemption-point audit §7's rules are the precondition for.

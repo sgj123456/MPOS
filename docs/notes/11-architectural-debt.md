@@ -820,8 +820,8 @@ feature lands *cheaper* after B and C, which is the argument for having done the
   with the platform tag owned by `hal` so the seam adds no dependency cycle. The reasoning
   against indirection still holds and is honoured: the forwards are static, there is no `dyn`
   and no allocation, and a call monomorphises to the direct one it replaced.
-- **A message bus or an async runtime.** The kernel is uniprocessor and synchronous by design,
-  and `ARCHITECTURE.md` §7's locking rules exist because that is what makes the design legible.
+- **A message bus or an async runtime.** The kernel is synchronous by design, and
+  `ARCHITECTURE.md` §7's locking rules exist because that is what makes the design legible.
   This phase is about *who names whom*, not about adding indirection.
 - **Splitting files because they are long.** `vfs/ext4/mod.rs` (3 391 lines) stays as it is.
 - **Restructuring `src/main.rs` (1 625 lines).** The boot sequence, the milestone checks and the

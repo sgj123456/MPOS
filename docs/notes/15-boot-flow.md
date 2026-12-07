@@ -599,7 +599,10 @@ A real board's keyboard is USB; this kernel knew only PS/2 and virtio-input.
 **Measured** on every x86_64 lane: `xhci: USB HID keyboard on slot 1, port 5, endpoint 0x81`, `=== PASS t-usb` (BUS_USB, EV_KEY non-empty). Not verified: real silicon, USB2/3 port registers, hubs, non-boot HID, two devices.
 ## §15.52 The wire says how many processors the machine has (2026-12-03)
 
-`docs/notes/17-smp-deferral.md` proves the uniprocessor model; it also asks that the absence be *visible*. This slice makes it visible and no more: a registry (`src/smp.rs`), the firmware's own answer per machine (`arch::processors` - MADT entries with the enabled bit on x86_64, one `cpu@` node per core in the device tree on aarch64), and one boot line.
+`docs/notes/17-smp-deferral.md` prices the deferral this rung begins to pay off; it also asks that the
+absence of a processor be *visible*. This slice makes it visible and no more: a registry (`src/smp.rs`),
+the firmware's own answer per machine (`arch::processors` - MADT entries with the enabled bit on x86_64,
+one `cpu@` node per core in the device tree on aarch64), and one boot line.
 
 **Measured.** `qemu.cpus = 1` prints `smp: 1 processor(s) ... ids [0]; 1 online`, `qemu.cpus = 4` prints `ids [0, 1, 2, 3]` (aarch64 passes `-smp` too) to `kunit 53/0` and `52/0`, and the online entry is **the id the hardware answers** (`LAPIC`/`MPIDR_EL1`), not "the first it listed".
 

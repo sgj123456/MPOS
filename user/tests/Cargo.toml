@@ -238,6 +238,10 @@ name = "t-cpuinfo"
 path = "src/bin/proc/t-cpuinfo.rs"
 
 [[bin]]
+name = "t-cpu-view"
+path = "src/bin/proc/t-cpu-view.rs"
+
+[[bin]]
 name = "t-dev-birth"
 path = "src/bin/drm/t-dev-birth.rs"
 

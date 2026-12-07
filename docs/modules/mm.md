@@ -80,6 +80,14 @@ the fault path use. `Buddy::free` panics, in the shipping build, on a double fre
 allocator chooses to be loud rather than quiet, because a double free corrupts unrelated memory later
 and the diagnosis is impossible by then.
 
+Two locks, and they answer two questions. `PMM`'s `critical_section::Mutex` masks interrupts on the
+core holding it — that is what stops this core's own handler from re-entering the allocator. It says
+nothing to another core, so `PMM_LOCK` (a `SpinLock<()>`, taken *inside* the critical section) is what
+stops two cores borrowing the table at once and tearing the free lists. The lock order is therefore
+fixed and one-way: mask first, then spin. Neither is held across a park — an allocation is a lookup
+and a bit flip, and the boot's own bulk requests happen before any task exists
+(`docs/ARCHITECTURE.md` §7 R5).
+
 **The global allocator (`src/mm/heap.rs`).** `KernelHeap` implements `GlobalAlloc` over a
 `Slab`. The invariant worth naming is the alignment one: a run starts page-aligned and every slot is
 a power-of-two multiple of the class size from it, so a slot is always aligned to at least its own
