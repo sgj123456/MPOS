@@ -176,6 +176,16 @@ pub fn of(id: u32) -> &'static Cpu {
     &CPUS[(id as usize) % MAX_CPUS]
 }
 
+/// The id in each slot, for a reader that has to walk the table rather than
+/// name a processor.
+pub fn slot_ids() -> [u32; MAX_CPUS] {
+    let mut ids = [0u32; MAX_CPUS];
+    for (slot, cpu) in CPUS.iter().enumerate() {
+        ids[slot] = cpu.id.load(Ordering::Acquire);
+    }
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

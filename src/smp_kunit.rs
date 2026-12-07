@@ -11,9 +11,12 @@
 //! Registering the whole suite on a machine with no APs was the older shape:
 //! the cases were vacuous there, which is not evidence.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::AtomicBool;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::Ordering;
+#[cfg(target_arch = "aarch64")]
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use alloc::format;
 use alloc::string::String;
 
 use crate::case_check;
@@ -435,7 +438,6 @@ static MASKED_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
 /// by core 1 alone.
 #[cfg(target_arch = "aarch64")]
 fn a_mask_names_the_core_that_runs_the_work(_info: &crate::boot::BootInfo) -> Result<(), String> {
-    let boot = crate::smp::boot_id();
     if crate::smp::online_mask() & (1 << 1) == 0 {
         println!("smp: no core 1 on this machine, so no mask sends work to it");
         return Ok(());
@@ -506,6 +508,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
             name: "a_mask_names_the_core_that_runs_the_work",
             run: a_mask_names_the_core_that_runs_the_work,
         },
+        Case {
+            name: "every_core_the_boot_drove_is_still_running",
+            run: every_core_the_boot_drove_is_still_running,
+        },
     ],
 };
 
@@ -516,6 +522,27 @@ pub const PORTABLE_SUITE: Suite = Suite {
 /// the kernel but whose controller line never fires is a core nothing can be
 /// given to. On the second machine this is the pin for the per-core
 /// redistributor and the SGI.
+/// Every core the boot started and drove is still running its own loop.
+///
+/// The claims above are about *arrivals*: a core reached the kernel, entered a
+/// scheduler loop, ran a task it owned. None of them says a core is still
+/// alive afterwards, and the failure that costs the most is the one where it
+/// is not - the sweep that ran 244 programs and then stopped dead with no dump
+/// and no line had a boot whose every arrival claim passed
+/// (`docs/notes/` §15.54). This reads `percpu`'s dispatch count, which needs
+/// no lock and no cooperation from the core: a core that took work from the
+/// boot's own probes and has taken none since, while nothing has told it to
+/// stop, has stopped.
+fn every_core_the_boot_drove_is_still_running(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let ran = crate::smp::cores_still_running()?;
+    if ran == 0 {
+        println!("smp: no application processor to keep running, so nothing is claimed");
+        return Ok(());
+    }
+    println!("smp: {ran} started core(s) are still running the work the boot gave them");
+    Ok(())
+}
+
 fn every_started_core_answered_the_wake_up(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let ready = crate::smp::ready_count();
     let boot = crate::smp::boot_id();

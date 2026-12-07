@@ -231,6 +231,55 @@ pub(crate) const ASLR_REGION_PAGES: usize = 1 << 28;
 /// publishes the computed mask through [`set_online_mask`].
 static ONLINE_MASK: AtomicU64 = AtomicU64::new(1);
 
+/// What this machine looks like, as one line, for a console asked while it is
+/// alive or dead in the middle of a boot.
+///
+/// Built here because this is the scheduler's own public surface and the fact it
+/// prints is the scheduler's: which task each core is running and what each core
+/// last *entered*. The processors' half - which started core is still in its own
+/// loop, how much work it has taken, how far its bring-up got - would make this
+/// module name `smp`, which the module graph does not allow in both directions
+/// (`xtask/src/depgraph.rs`), so it is the console's own line instead: both
+/// doors that answer `^A s`/`state` print `smp`'s report first and this one
+/// second.
+///
+/// Nothing in it takes a lock a caller might already hold: the per-task reads go
+/// through `with_table`, which is recursive per core, and everything else is an
+/// atomic.
+#[cfg(target_os = "none")]
+pub fn machine_state() -> alloc::string::String {
+    let me = super::current();
+    let ids = crate::percpu::slot_ids();
+    let mut line = alloc::string::String::new();
+    for (core, &id) in ids.iter().enumerate() {
+        // A slot nothing has attached reads zero: no processor of this machine
+        // is id 0 unless it said so, and a machine whose boot processor *is*
+        // id 0 has attached it.
+        if id == 0 && core != 0 {
+            continue;
+        }
+        let cur = with_table(|t| t.currents[core]);
+        let dispatched = crate::percpu::of(id).dispatched();
+        let marked = if cur == me { "*" } else { "" };
+        line.push_str(&alloc::format!(
+            " core {core} (id {id:x}): current slot {}{marked} dispatched={dispatched};",
+            cur.0
+        ));
+    }
+    let tasks = with_table(|t| t.tasks.iter().filter(|slot| slot.is_some()).count());
+    line.push_str(&alloc::format!(" {tasks} task slot(s) in use;"));
+    let mut gates = alloc::string::String::new();
+    for core in 0..crate::percpu::MAX_CPUS {
+        let Some(age) = super::latency::gate_age_ms(core) else {
+            continue;
+        };
+        let (task, nr, _) = super::latency::last_gate(core);
+        gates.push_str(&alloc::format!(" {core}: slot {task}/nr {nr}/{age}ms;"));
+    }
+    line.push_str(&alloc::format!("\n  last gate per core:{gates}"));
+    line
+}
+
 /// Publish the mask `smp::install` measured.
 #[cfg(target_os = "none")]
 pub(crate) fn set_online_mask(mask: u64) {

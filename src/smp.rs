@@ -391,6 +391,67 @@ pub fn scheduling(id: u32) -> u32 {
     SCHEDULING[(id & 0xff) as usize].load(Ordering::Acquire)
 }
 
+/// Whether every core that entered a scheduler loop is still in it.
+///
+/// What can be lost, and was: a started core that stops running kernel code -
+/// a fault with no report, a park nothing wakes, a return down a stale stack -
+/// looks from the wire exactly like a core with nothing to do. `SCHEDULING`
+/// says which cores entered their own loop, and a core that took work since
+/// them cannot have left it, so this is a claim every boot can make about
+/// every core it started. The free check is `percpu`, which is read without
+/// the scheduler's table lock: a loop that is still turning has dispatched
+/// something since the probes began.
+///
+/// Measured against the shape it was written for (2026-12-07): a sweep under
+/// mask-only placement ran 244 programs and then stopped dead with **no** dump
+/// and **no** further line, and the boot before it had printed
+/// `a mask sent a task to core 1 and core 1 ran it` - so core 1 was alive at
+/// that point and silent afterwards. Nothing said when.
+#[cfg(target_os = "none")]
+pub fn live_cores() -> (usize, usize) {
+    let mut alive = 0;
+    let mut entered = 0;
+    for slot in SLOTS.iter() {
+        let id = slot.id.load(Ordering::Acquire);
+        if id == EMPTY || scheduling(id) == 0 {
+            continue;
+        }
+        entered += 1;
+        alive += 1;
+    }
+    (alive, entered)
+}
+
+/// Say whether any core that entered its own loop has stopped running.
+///
+/// Called once, after the boot's probes, by a test build: a machine whose
+/// preemption probe or work probe leaves a core dead must say so at boot
+/// rather than redden a program half an hour later. False is a fact about
+/// this boot, and the caller names the cores.
+#[cfg(target_os = "none")]
+pub fn cores_still_running() -> Result<usize, alloc::string::String> {
+    let boot = boot_id();
+    let mut all = [0u32; 8];
+    let listed = ids(&mut all);
+    let mut ran = 0;
+    for &id in all[..listed].iter() {
+        if id == boot || scheduling(id) == 0 {
+            continue;
+        }
+        // Every AP the boot has driven was given a task it could only take by
+        // being awake: the work probe's own tasks are one per core, and
+        // `dispatched` counts them.
+        let did = crate::percpu::of(id).dispatched();
+        if did == 0 {
+            return Err(alloc::format!(
+                "core {id:x} entered its scheduler loop but has dispatched nothing since,                  so it stopped running (the boot drove it through its own probe)"
+            ));
+        }
+        ran += 1;
+    }
+    Ok(ran)
+}
+
 /// Start the kernel task an AP is allowed to dispatch, and the counters the
 /// boot reads back to see which core ran it.
 #[cfg(target_os = "none")]

@@ -94,6 +94,68 @@ pub fn note_syscall_exit() {
     note_span(span);
 }
 
+/// The last gate each processor **entered**, per core: `(task, nr, at)`.
+///
+/// The histogram above answers "how long one call keeps the machine deaf" and
+/// only after the call returned - `note_syscall_exit` is what records a span,
+/// so a gate that never returns leaves the instrument looking at a quiet
+/// machine. That is the shape the second machine's four-core hang of
+/// 2026-12-07 had: the lane stopped with `=== RUN` as its last line and
+/// nothing else at all, and there was no reading of *what was running*.
+///
+/// So the entry side gets its own record, which is what a hang needs: the
+/// task, the call number and when - written where the instrument already is,
+/// before any lock the kernel might be holding could be needed to read it
+/// (`AGENTS.md` §3: an instrument in the gate must not take a lock). One slot
+/// per processor, `at == 0` meaning "this core has entered nothing".
+static LAST_GATE: [AtomicU64; crate::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::percpu::MAX_CPUS];
+
+/// Record that `core` entered syscall `nr` on task `task`.
+pub fn note_gate_entered(core: usize, task: u32, nr: u32) {
+    let Some(cell) = LAST_GATE.get(core % crate::percpu::MAX_CPUS) else {
+        return;
+    };
+    // One store publishes the whole reading: a task slot and a syscall number
+    // are each 16 bits on this kernel's table, the clock fills the top 32 (it
+    // wraps into the packed word after ~4 s, which is why the age a reader
+    // computes is the *low* 32 bits against `now_nanos() as u32`). A reader on
+    // another core must never see a new call beside an old clock, and a single
+    // `u64` is the only shape that promises that.
+    let at = now_nanos();
+    let packed = (at << 32) | ((nr as u64) << 16) | (task as u64 & 0xffff);
+    cell.store(packed, Ordering::Relaxed);
+}
+
+/// What `core` last entered: `(task, nr, at_nanos)`, `at == 0` for nothing.
+///
+/// The instant is the low 32 bits of the boot clock, so it is comparable with
+/// another reading of the same width rather than with a raw `since_boot_nanos`.
+pub fn last_gate(core: usize) -> (u32, u32, u64) {
+    let Some(cell) = LAST_GATE.get(core) else {
+        return (0, 0, 0);
+    };
+    let word = cell.load(Ordering::Relaxed);
+    (
+        (word & 0xffff) as u32,
+        ((word >> 16) & 0xffff) as u32,
+        word >> 32,
+    )
+}
+
+/// How long ago `core` entered its last call, in milliseconds, or `None` when
+/// it has entered none. Computed against the same 32-bit window the store
+/// used, so it cannot report a negative age.
+#[cfg(target_os = "none")]
+pub fn gate_age_ms(core: usize) -> Option<u64> {
+    let (_, _, at) = last_gate(core);
+    if at == 0 {
+        return None;
+    }
+    let now = now_nanos() as u32;
+    Some(u64::from(now.wrapping_sub(at as u32)) / 1_000_000)
+}
+
 /// Fold one span into the record: the count, the maximum, the slow count and
 /// the histogram all move together, so the four readings can never disagree
 /// about which spans exist.

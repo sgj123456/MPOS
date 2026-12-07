@@ -324,7 +324,20 @@ impl Kernel for Services {
     }
 
     fn note_syscall_enter(&self) {
-        sched::latency::note_syscall_enter()
+        sched::latency::note_syscall_enter();
+        // Beside the span, not inside it: the span is a pair of clock readings
+        // and says nothing until the call returns, so a gate that never returns
+        // leaves the instrument looking at a quiet machine. This word is what a
+        // hang reads (which core, which task, which call, how long ago), and it
+        // takes no lock - `docs/notes/` §15.54's four-core stop had no reading
+        // of this shape and could not be attributed.
+        sched::latency::note_gate_entered(
+            crate::percpu::here()
+                .id
+                .load(core::sync::atomic::Ordering::Relaxed) as usize,
+            sched::current().0 as u32,
+            sched::last_syscall(sched::current().0),
+        )
     }
 
     fn note_syscall_exit(&self) {
@@ -423,7 +436,20 @@ impl Kernel for Services {
     /// lands - so a machine's fault report reads the same as any other line, and
     /// reaches whichever console the boot has pointed at.
     fn print_line(&self, args: core::fmt::Arguments<'_>) {
-        console::print_args(args)
+        console::print_args(args);
+        let text = alloc::fmt::format(args);
+        // The machine's own report, on request: `echo state > /proc/sysrq-trigger`
+        // (and the console mux's `^A s`, which is what a person watching a
+        // stall has). Nothing else in this kernel can say which core is still
+        // running, and a stop with no panic and no fault - the four-core sweep
+        // that ended after 244 programs with `RUN` as its last line - has no
+        // other way to be read (`docs/notes/` §15.54). Trimmed rather than
+        // matched exactly, because the console's own paths add a newline and
+        // the file's writer may too.
+        let name = text.trim();
+        if name == "state" || name == "t" {
+            crate::hal::kernel::print_line(format_args!("{}", sched::machine_state()));
+        }
     }
 
     fn force_serial(&self) {

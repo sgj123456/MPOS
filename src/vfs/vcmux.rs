@@ -804,6 +804,16 @@ pub fn input(byte: u8) {
             b'1'..=b'6' => {
                 begin_activate((byte - b'0') as u32);
             }
+            // `^A s`: the machine's own report - which cores are alive, how far
+            // each one's bring-up got and which syscall each last entered. The
+            // one way to read a machine that stopped with no panic and no
+            // fault, which is what a four-core sweep did on 2026-12-07 after
+            // 244 programs (`docs/notes/` §15.54). Linux's equivalent is
+            // SysRq's `t`, and this is the same request through the one
+            // sequence a serial line can carry.
+            b's' => {
+                crate::hal::kernel::print_line(format_args!("{}", crate::sched::machine_state()))
+            }
             // `^A` twice is one `^A` at the shell, the way screen does it.
             0x01 => forward(0x01),
             // Any other follower: the `^A` was itself, and goes through too.

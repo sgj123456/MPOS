@@ -5578,6 +5578,35 @@ fn heartbeat() {
         return;
     }
     LAST_BEAT_NS.store(now, Ordering::Relaxed);
+    // The processors, first, because a hang that has no panic and no fault in
+    // it is a hang in a task *or in a core*, and nothing above this line makes
+    // that distinction: `age` near zero with a live core means a task is
+    // spinning, and an age that grows with a core that stopped answering means
+    // the core left the boot without saying why (measurement 2026-12-07: a
+    // sweep stopped dead after 244 programs, its last line `RUN`, and the dump
+    // had no way to name the core that stopped).
+    // The processors first, because a hang in a *core* and a hang in a *task*
+    // look identical from the wire, and the line this replaces could not tell
+    // them apart (measurement 2026-12-07: a sweep stopped dead after 244
+    // programs, its last line `RUN`, with no dump of any kind). The ledgers
+    // behind it are `smp`'s and this module may not name that one - the pair
+    // `sched <-> smp` is not in the module graph's allowance
+    // (`xtask/src/depgraph.rs`) - so a reader elsewhere prints them; this keeps
+    // the one reading whose owner *is* `sched`: what each core last entered,
+    // which is the shape a stop with no panic needs, because the span record
+    // below only moves when a call returns.
+    #[cfg(target_os = "none")]
+    {
+        let mut gates = alloc::string::String::new();
+        for core in 0..crate::percpu::MAX_CPUS {
+            let Some(age) = crate::sched::latency::gate_age_ms(core) else {
+                continue;
+            };
+            let (task, nr, _) = crate::sched::latency::last_gate(core);
+            gates.push_str(&alloc::format!(" {core}: slot {task}/nr {nr}/{age}ms;"));
+        }
+        crate::hal::kernel::print_line(format_args!("mpos:   last gate per core:{gates}\n"));
+    }
     let progress = LAST_PROGRESS_NS.load(Ordering::Relaxed);
     let age = now.saturating_sub(progress) / 1_000_000;
     let running = LAST_RAN_SLOT.load(Ordering::Relaxed);

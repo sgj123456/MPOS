@@ -60,6 +60,8 @@ pub(crate) use runtime::{
     spawn_on_core,
 };
 
+#[cfg(target_os = "none")]
+pub(crate) use runtime::machine_state;
 /// The selftest doors the boot's `smp` suite asks.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;
