@@ -67,6 +67,9 @@ const MAX_AP: usize = 8;
 pub const STAGE_NEVER: u32 = 0;
 pub const STAGE_LANDED: u32 = 5;
 static REACHED: [AtomicU32; MAX_AP] = [const { AtomicU32::new(STAGE_NEVER) }; MAX_AP];
+/// How many started cores have reported their landing code finished, so the
+/// wait in [`start`] is on the event rather than on a host's patience.
+static LANDED: AtomicU32 = AtomicU32::new(0);
 
 /// Copy every stub's stage into the durable record. Called once, after the
 /// wait, by [`start`] itself.
@@ -103,6 +106,7 @@ pub fn note_landed() {
     for slot in 0..HANDED.load(Ordering::Acquire) {
         if HANDOFF_ID[slot].load(Ordering::Acquire) == me as usize {
             REACHED[slot].store(STAGE_LANDED, Ordering::Release);
+            LANDED.fetch_add(1, Ordering::Release);
             return;
         }
     }
@@ -366,7 +370,21 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     // The stubs write to memory with the MMU off; a short wait past the call is
     // enough for a core QEMU starts in microseconds, and a core that never
     // arrives simply leaves its page zeroed.
+    //
+    // Bounded on the *event*, not on a count. A count is a deadline in units of
+    // the host's willingness to run this core, and the reading it produced was
+    // measured on 2026-12-07: under a busy host (`MPOS_CPUS=4`, three guests'
+    // worth of TCG on one core) every AP was still `stage 2` when the count ran
+    // out, so the boot reported `0 of 3 ran the kernel's landing code` and then
+    // ran a whole sweep on one processor - the same build booting three of
+    // three on a calm host. A core QEMU starts takes microseconds; a machine
+    // whose core never arrives leaves its stage at 1 and the bound still ends.
+    // AGBENTS.md's rule for a claim about an event applies to a wait inside the
+    // kernel too: wait for the event, and let the count only bound it.
     for _ in 0..20_000_000u32 {
+        if LANDED.load(Ordering::Acquire) >= HANDED.load(Ordering::Acquire) as u32 {
+            break;
+        }
         core::hint::spin_loop();
     }
     record_stages();
