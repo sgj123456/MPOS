@@ -2423,3 +2423,17 @@ pub fn wake_application_processors(processors: &[u32], boot: u32) -> usize {
 pub fn work_count(id: u32) -> u32 {
     crate::arch::work_count(id)
 }
+
+/// What the port's bring-up of the core with this id reached (`0` = the
+/// hand-off page was never written, `5` = the kernel's landing code ran to its
+/// end there); see `crate::arch::ap_reached`.
+#[inline]
+pub fn ap_reached(id: u32) -> u32 {
+    crate::arch::ap_reached(id)
+}
+
+/// Say that the kernel's landing code has run to its end on the calling core.
+#[inline]
+pub fn note_ap_landed() {
+    crate::arch::note_ap_landed()
+}

@@ -55,6 +55,59 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// How many processors a bring-up keeps a hand-off page for.
 const MAX_AP: usize = 8;
 
+/// What each core's stub actually reached, kept past [`start`]'s report.
+///
+/// The hand-off pages are the firmware's frames, one per core, and the boot's
+/// own report prints them read *after* a fixed wait - which is a reading of the
+/// moment, not of the boot. A core that lands a millisecond later prints the
+/// same zero as a core that never lands, and that is the ambiguity the silent
+/// stops of this port's bring-up kept leaving (`docs/notes/` §13.16). So the
+/// stage is copied here (5 = the kernel's landing code returned, written by
+/// [`note_landed`]), and the boot's own check reads this word instead.
+pub const STAGE_NEVER: u32 = 0;
+pub const STAGE_LANDED: u32 = 5;
+static REACHED: [AtomicU32; MAX_AP] = [const { AtomicU32::new(STAGE_NEVER) }; MAX_AP];
+
+/// Copy every stub's stage into the durable record. Called once, after the
+/// wait, by [`start`] itself.
+fn record_stages() {
+    let n = HANDED.load(Ordering::Acquire);
+    for slot in 0..n {
+        let page = HANDOFF[slot].load(Ordering::Acquire);
+        if page == 0 {
+            continue;
+        }
+        let virt = crate::hal::phys_to_virt(page) as *const Handoff;
+        // SAFETY: the page `start` allocated for this core, still ours.
+        let stage = unsafe { core::ptr::read_volatile(&(*virt).stage) };
+        REACHED[slot].store(stage as u32, Ordering::Release);
+    }
+}
+
+/// What the stub of the core with this id reached: `1` (running), `2`
+/// (translation on), `3` (jumped) or [`STAGE_LANDED`] once the kernel's own
+/// landing function had run on it. Zero says the page was never written.
+pub fn reached(id: u32) -> u32 {
+    for slot in 0..HANDED.load(Ordering::Acquire) {
+        if HANDOFF_ID[slot].load(Ordering::Acquire) == id as usize {
+            return REACHED[slot].load(Ordering::Acquire);
+        }
+    }
+    STAGE_NEVER
+}
+
+/// The kernel's landing code ran to its end on this core: the one statement a
+/// started core can make about itself that the boot cannot make for it.
+pub fn note_landed() {
+    let me = processor_id();
+    for slot in 0..HANDED.load(Ordering::Acquire) {
+        if HANDOFF_ID[slot].load(Ordering::Acquire) == me as usize {
+            REACHED[slot].store(STAGE_LANDED, Ordering::Release);
+            return;
+        }
+    }
+}
+
 /// Where each processor's hand-off page lives (physical), for the report.
 static HANDOFF: [AtomicUsize; MAX_AP] = [const { AtomicUsize::new(0) }; MAX_AP];
 /// The processor's affinity, so the report names the core rather than a slot.
@@ -316,6 +369,7 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
     for _ in 0..20_000_000u32 {
         core::hint::spin_loop();
     }
+    record_stages();
     let n = HANDED.load(Ordering::Acquire);
     for slot in 0..n {
         let page = HANDOFF[slot].load(Ordering::Acquire);

@@ -41,7 +41,11 @@
 # (`NOTES.md` §9.1's device RAM cost) - it is in `[aarch64]` below.
 qemu.memory = "2048"
 # Processors. One is QEMU's default; a second one is what exercises the kernel's
-# bring-up of another processor, which is why the option is here.
+# bring-up of another processor, which is why the option is here. This is the
+# number `cargo xtask run` boots a person into - the *sweep* pins one on both
+# machines instead (`xtask/src/selftest.rs`), because a suite that measured a
+# different machine depending on this line is a suite with two meanings
+# (`docs/notes/` §15.54).
 qemu.cpus = 4
 # Appended to the QEMU command line verbatim, after everything the build
 # computes. One argument per element, and an element may not contain a comma -

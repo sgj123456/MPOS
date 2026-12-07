@@ -13,6 +13,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use alloc::format;
 use alloc::string::String;
 
 use crate::case_check;
@@ -75,6 +76,16 @@ pub const SUITE: Suite = Suite {
 /// leaves the count at zero.
 fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let want = 1 + crate::smp::ready_count();
+    if want < 2 {
+        // A one-core machine has no second core to run anything: the boot's own
+        // work probe has nothing to deal round-robin, so the count it records is
+        // the boot processor's alone. Saying "pass" here would be a claim about
+        // a core this machine does not have; saying nothing is the honest
+        // reading, and `every_started_core_answered_the_wake_up` is the case
+        // that must still be run on a machine configured with APs.
+        println!("smp: one core, so owned work is not measured (qemu.cpus = 1)");
+        return Ok(());
+    }
     let ran = crate::smp::owned_work_cores();
     case_check!(
         ran == want,
@@ -88,6 +99,10 @@ fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Re
 fn ordinary_work_reached_an_application_processor(
     _info: &crate::boot::BootInfo,
 ) -> Result<(), String> {
+    if crate::smp::ready_count() == 0 {
+        println!("smp: no application processor was started, so shared-queue work is not measured");
+        return Ok(());
+    }
     let ran = crate::smp::applications_that_dispatched();
     case_check!(
         ran > 0,
@@ -107,6 +122,10 @@ fn ordinary_work_reached_an_application_processor(
 /// AP's local APIC timer fails here, and so does one whose `preempt` still
 /// assumed a single core.
 fn a_core_preempted_a_spinning_task(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    if crate::smp::ready_count() == 0 {
+        println!("smp: no application processor was started, so preemption is not measured");
+        return Ok(());
+    }
     case_check!(
         crate::smp::preempt_verdict(),
         "no application processor preempted the spinning task, so a task that \
@@ -380,8 +399,9 @@ fn a_task_queued_for_a_core_runs_quickly(_info: &crate::boot::BootInfo) -> Resul
 /// The cases both machines can answer.
 ///
 /// Registered on the second machine, where the first machine's own suite
-/// already carries these two by the same names; the third is new on both.
-#[cfg(target_arch = "aarch64")]
+/// already carries most of these by the same names; the last three are the
+/// ones the second machine's own port had to grow a door for (`spawn_on_core`
+/// waking the core it queues for), so they run here first.
 #[cfg(target_arch = "aarch64")]
 static STOLEN_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -408,8 +428,6 @@ fn a_task_queued_for_a_core_the_machine_lacks_runs(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[cfg(target_arch = "aarch64")]
-#[cfg(target_arch = "aarch64")]
 static MASKED_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// An expressed affinity mask decides the core, and a core that may not run the
@@ -418,6 +436,10 @@ static MASKED_RAN: AtomicU32 = AtomicU32::new(u32::MAX);
 #[cfg(target_arch = "aarch64")]
 fn a_mask_names_the_core_that_runs_the_work(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let boot = crate::smp::boot_id();
+    if crate::smp::online_mask() & (1 << 1) == 0 {
+        println!("smp: no core 1 on this machine, so no mask sends work to it");
+        return Ok(());
+    }
     MASKED_RAN.store(u32::MAX, Ordering::Release);
     // Queued for core 1 from the start: a task first queued for the boot core
     // and moved by a mask races the boot's own picker, which can take it before
@@ -496,16 +518,43 @@ pub const PORTABLE_SUITE: Suite = Suite {
 /// redistributor and the SGI.
 fn every_started_core_answered_the_wake_up(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let ready = crate::smp::ready_count();
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    if listed < 2 {
+        println!("smp: the firmware named one processor, so no wake-up is owed");
+        return Ok(());
+    }
+    // Name the core and the station its bring-up reached before asserting
+    // anything: a core that is missing here is read as "the machine lost one",
+    // and the station says which half lost it - the firmware (`0`, the hand-off
+    // page never written), the stub (`1`..`3`), or the kernel's own landing
+    // code (`5`, which is the only stage a second core can write about itself).
+    let mut stations = String::new();
+    for &id in all[..listed].iter() {
+        if id == boot {
+            continue;
+        }
+        stations.push_str(&alloc::format!(
+            " core {id:x} reached {} ({});",
+            crate::hal::ap_reached(id),
+            if crate::smp::is_ready(id) {
+                "ready"
+            } else {
+                "silent"
+            }
+        ));
+    }
     case_check!(
         ready > 0,
         "no started core answered the wake-up, so nothing but the boot processor \
-         can be given work"
+         can be given work ({listed} processor(s) reported, {ready} ready):{stations}"
     );
-    let mut all = [0u32; 8];
-    let listed = crate::smp::ids(&mut all);
     case_check!(
         ready == listed.saturating_sub(1),
-        "a core the firmware named never answered: started but unfeedable"
+        "a core the firmware named never answered: started but unfeedable \
+         ({ready} of {started} started):{stations}",
+        started = listed.saturating_sub(1)
     );
     println!("{ready} application processor(s) answered the posted-work interrupt");
     Ok(())

@@ -362,3 +362,30 @@ pub fn work_count(id: u32) -> u32 {
         aarch64::smp::work_count(id)
     }
 }
+
+/// What the bring-up of the core with this id reached, as the port recorded it.
+///
+/// `0` is "the firmware's hand-off page was never written", `5` is "the
+/// kernel's landing code ran to its end on that core". The numbers between are
+/// the stub's own stations, so a core that stops halfway names where.
+pub fn ap_reached(id: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = id;
+        0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        aarch64::smp::reached(id)
+    }
+}
+
+/// Say that the kernel's landing code has run to its end on the calling core.
+pub fn note_ap_landed() {
+    #[cfg(target_arch = "x86_64")]
+    {}
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        aarch64::smp::note_landed()
+    }
+}

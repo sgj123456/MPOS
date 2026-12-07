@@ -149,6 +149,11 @@ extern "C" fn ap_landing(cpu: u64) -> ! {
         core::sync::atomic::Ordering::Release,
     );
     ARRIVED.fetch_add(1, core::sync::atomic::Ordering::Release);
+    // The port's own record of this core: the stub's stage becomes "the
+    // kernel's landing code ran to its end here", which is what a boot check
+    // reads back - the hand-off page alone cannot tell a core that never
+    // landed from one that landed after the boot stopped watching.
+    crate::hal::note_ap_landed();
     // A per-core SSE/FP enable: x86 sets CR4.OSFXSR/OSXMMEXCPT per core, so an
     // AP executing a task-context restore (`ldmxcsr`) with them clear takes a
     // #UD. The boot core does this in `enable_user_sse`; every core must.
@@ -501,6 +506,11 @@ fn take_job() -> Option<Job> {
     // SAFETY: only `post_job` writes this word, and it writes a `Job`'s
     // address; the swap above is what makes this the one reader of it.
     Some(unsafe { core::mem::transmute::<usize, Job>(entry) })
+}
+
+/// Whether the processor with this id has turned its own delivery on.
+pub fn is_ready(id: u32) -> bool {
+    READY[(id & 0xff) as usize].load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
 /// How many started cores have turned their own delivery on.

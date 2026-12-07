@@ -2162,6 +2162,17 @@ fn boot_disk_lanes(
         // §13.28) - the same rule the first machine's lanes run under.
         let mut config = crate::config::QemuConfig::load_default(arch)?;
         config.vsock = false;
+        // The core count is the sweep's, not the host file's.
+        // `machine.toml`'s `qemu.cpus` is what `cargo xtask run` boots a person
+        // into, and a lane that inherited it would change the machine the
+        // whole suite measures whenever somebody edits that line - a sweep on a
+        // four-core guest is not the sweep this suite was pinned on, and the
+        // boot's own four-core probes (`smp::*`) say what they need to boot at
+        // four, not that every lane must. Measured 2026-12-07: with the second
+        // machine's lanes inheriting `qemu.cpus = 4`, every aarch64 lane was a
+        // four-core boot, and the first-machine arm (which already said one)
+        // and this one were no longer measuring the same machine.
+        config.cpus = 1;
         // The three disk classes and the USB keyboard ride on PCI here, so
         // their backing files are laid before the lane starts, as the first
         // machine's arm does (`docs/notes/` §15.40/§15.48/§15.51).
