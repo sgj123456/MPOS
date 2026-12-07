@@ -62,6 +62,31 @@ pub(crate) use runtime::{
 
 #[cfg(target_os = "none")]
 pub(crate) use runtime::machine_state;
+
+/// [`machine_state`], for the boot flow's own report: the wiring layer may not
+/// reach into `sched::runtime`, and a stop with no panic has no other reader.
+#[cfg(target_os = "none")]
+pub fn runtime_machine_state() -> alloc::string::String {
+    runtime::machine_state()
+}
+
+/// Start `body` as an ordinary-priority kernel task that lives for the whole
+/// boot.
+///
+/// The one door a boot step needs for work that is not the boot flow itself: the
+/// wiring layer cannot name `sched::runtime`, and `spawn` is not public because
+/// every in-kernel caller so far has gone through a named door that says what
+/// the task is for. This one's name is its purpose - a report that outlives the
+/// boot - and it is registered as **permanent**, which is the half that is not
+/// decoration: `drain`, the boot's own "every task I started is finished",
+/// panics on a task it does not know is meant to sit there for ever. Measured
+/// 2026-12-07: a heartbeat spawned as an ordinary task turned the mask-only
+/// ladder's silent stop into `drain: tasks nobody collects` before a single
+/// program ran, which is the same trap `spawn_permanent` exists for.
+#[cfg(target_os = "none")]
+pub fn runtime_spawn_report(body: impl FnOnce() + Send + 'static) -> TaskId {
+    runtime::spawn_permanent(body, policy::Priority::LOW)
+}
 /// The selftest doors the boot's `smp` suite asks.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;

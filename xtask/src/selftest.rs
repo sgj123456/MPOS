@@ -50,6 +50,9 @@ struct GuestLane {
     text: String,
     status: Option<i32>,
     timed_out: bool,
+    /// How long the lane had been silent when it was stopped (`timed_out` says
+    /// it produced no verdict; this says *why*).
+    quiet_ms: Option<u64>,
     millis: u64,
 }
 
@@ -2254,6 +2257,7 @@ fn run_lanes(
             text: lane.log,
             status: lane.status,
             timed_out: lane.timed_out,
+            quiet_ms: lane.quiet_ms,
             millis: lane.lane_ms,
         })
         .collect();
@@ -2261,6 +2265,25 @@ fn run_lanes(
     // A lane that ran out of time names its own log: the tail a reader needs is
     // that lane's, and the sweep-wide deadline cannot say which one hung.
     if let Some(lane) = lanes.iter().find(|lane| lane.timed_out) {
+        // Two ways a lane produces no verdict, and the difference is the whole
+        // reading: a lane that stopped *writing* has hung, and one that only ran
+        // past the deadline is slow. The first is stopped in a minute by
+        // `capture_many`'s quiet rule (`MPOS_TEST_QUIET`), so a rung of a
+        // bisect costs a minute rather than the budget - measured 2026-12-07:
+        // the mask-only stop held every rung for its full 2400 s while the log
+        // had not grown by a byte.
+        let quiet = qemu::quiet_limit_for_display();
+        if let Some(quiet_ms) = lane.quiet_ms {
+            bail!(
+                "lane {} ({} programs) said nothing at all for {} ms and was stopped; the quiet \
+                 limit is {} s (`MPOS_TEST_QUIET`); its serial output is at {}",
+                lane.index,
+                lane.names.len(),
+                quiet_ms,
+                quiet.as_secs(),
+                lane_logs[lane.index].display()
+            );
+        }
         bail!(
             "lane {} ({} programs) did not finish within {}s; its serial output is at {}",
             lane.index,
@@ -3160,6 +3183,7 @@ test result: ok. 130 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; fi
                 text: "=== RUN t-broken\n=== FAIL t-broken exit=1\n".into(),
                 status: Some(33),
                 timed_out: false,
+                quiet_ms: None,
                 millis: 1200,
             }],
             log: "mpos-kunit: 53 passed, 0 failed\n=== RUN t-broken\n=== FAIL t-broken exit=1\n=== SUMMARY pass=0 fail=1\n".into(),

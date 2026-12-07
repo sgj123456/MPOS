@@ -52,9 +52,17 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
+// Every cell of a packet socket is behind the **cross-core** lock, not the
+// one-core `critical_section::Mutex<RefCell<T>>`. The reason is one sentence
+// and it is this file's whole topology: a socket's queue is written from the
+// NIC's receive seam (interrupt context, on whichever core took the line) and
+// read by the program that owns the socket (a task, on whichever core runs it),
+// and on a machine with more than one processor those are routinely different
+// cores. Measured 2026-12-07 on the second machine's four-core lane:
+// `RefCell already mutably borrowed` at this file's `holds` while the tap
+// pushed a frame, in `t-dhcp`, at program 368 of 381.
+use crate::sync::spin::CsMutex;
 
 use crate::link::{Frame, SockaddrLl};
 use crate::sched::policy::TaskId;
@@ -80,9 +88,9 @@ pub struct PacketSock {
     raw: bool,
     /// The `sll_ifindex` a `bind` recorded. Recorded, not enforced: one
     /// interface exists, and see the module header for the claim.
-    bound: Mutex<RefCell<i32>>,
-    rx: Mutex<RefCell<crate::link::Frames>>,
-    waiters: Mutex<RefCell<Vec<TaskId>>>,
+    bound: CsMutex<i32>,
+    rx: CsMutex<crate::link::Frames>,
+    waiters: CsMutex<Vec<TaskId>>,
 }
 
 impl PacketSock {
@@ -90,9 +98,9 @@ impl PacketSock {
         Arc::new(PacketSock {
             protocol,
             raw,
-            bound: Mutex::new(RefCell::new(0)),
-            rx: Mutex::new(RefCell::new(crate::link::Frames::new())),
-            waiters: Mutex::new(RefCell::new(Vec::new())),
+            bound: CsMutex::new(0),
+            rx: CsMutex::new(crate::link::Frames::new()),
+            waiters: CsMutex::new(Vec::new()),
         })
     }
 
@@ -231,7 +239,7 @@ impl Inode for PacketSock {
 
 /// The live sockets, so the tap can hand a frame to each that wants it.
 /// Weak, because the last close is the retirement and nothing else.
-static SOCKETS: Mutex<RefCell<Vec<Weak<PacketSock>>>> = Mutex::new(RefCell::new(Vec::new()));
+static SOCKETS: CsMutex<Vec<Weak<PacketSock>>> = CsMutex::new(Vec::new());
 
 /// Open a packet socket: `socket(AF_PACKET, typ, protocol)`. The protocol
 /// arrives in *network* order, as every caller spells it; the filter compares

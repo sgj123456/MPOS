@@ -263,6 +263,52 @@ pub fn smp_work_probe() {
     );
 }
 
+/// A progress line for a machine that has stopped without saying why.
+///
+/// One line every second and a quarter, and a fuller one when nothing has
+/// entered a syscall for a long while. It exists because a stop with **no panic
+/// and no fault** has no instrument at all: the panic path never runs, so the
+/// one report that would name a core, a slot and a syscall never prints.
+/// Measured twice on 2026-12-07 - a four-core lane under mask-only placement ran
+/// 244 programs and then stopped dead with `=== RUN` as its last byte, and
+/// neither run could say whether a task was spinning or a core had left its
+/// loop.
+///
+/// A test build only: a production boot must not print this, and the gate is the
+/// same `selftest` feature that puts the suites in the image.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub fn arm_progress_heartbeat() {
+    const QUIET_LIMIT: u64 = 8_000;
+    mpos::sched::runtime_spawn_report(|| {
+        loop {
+            mpos::sched::sleep_ticks(250);
+            let quiet = mpos::sched::latency::quiet_ms();
+            let (turns, since_turn) = mpos::sched::latency::turn_record();
+            if quiet > QUIET_LIMIT {
+                mpos::println!(
+                    "mpos: quiet for {quiet}ms, {turns} scheduler turn(s), last {since_turn}ms ago"
+                );
+                mpos::println!("{}", mpos::sched::runtime_machine_state());
+                for id in 0..mpos::percpu::MAX_CPUS as u32 {
+                    let cpu = mpos::percpu::of(id);
+                    let named = cpu.id.load(core::sync::atomic::Ordering::Acquire);
+                    if named == id {
+                        mpos::println!(
+                            "mpos:   core {named:x} task={} dispatched={}",
+                            cpu.task.load(core::sync::atomic::Ordering::Acquire),
+                            cpu.dispatched()
+                        );
+                    }
+                }
+            } else {
+                mpos::println!(
+                    "mpos: alive, quiet for {quiet}ms, {turns} turn(s), last {since_turn}ms ago"
+                );
+            }
+        }
+    });
+}
+
 /// The boot task's filesystem: the standard file table over the tty table, and a
 /// ramfs as `/`.
 ///

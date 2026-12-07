@@ -156,6 +156,25 @@ pub fn gate_age_ms(core: usize) -> Option<u64> {
     Some(u64::from(now.wrapping_sub(at as u32)) / 1_000_000)
 }
 
+/// How long since **any** processor entered a syscall, in milliseconds.
+///
+/// The reading a stall needs: a machine whose gates keep being entered is
+/// working on *something*, and a machine where this grows has either stopped
+/// scheduling or stopped entirely. It walks the per-core words
+/// [`note_gate_entered`] already keeps, so it costs a handful of loads and
+/// takes no lock - the two properties an instrument asked for by a hung machine
+/// cannot do without.
+#[cfg(target_os = "none")]
+pub fn quiet_ms() -> u64 {
+    let mut quiet = u64::MAX;
+    for core in 0..crate::percpu::MAX_CPUS {
+        if let Some(age) = gate_age_ms(core) {
+            quiet = quiet.min(age);
+        }
+    }
+    quiet
+}
+
 /// Fold one span into the record: the count, the maximum, the slow count and
 /// the histogram all move together, so the four readings can never disagree
 /// about which spans exist.
@@ -316,4 +335,37 @@ mod tests {
         reset_for_test();
         assert_eq!(percentile(50), None);
     }
+}
+
+/// Scheduler turns taken on any core, and the last one: the difference between
+/// "the kernel is running" and "a program is making progress".
+///
+/// A turn happens whenever a core has nothing else to do, so a machine in a
+/// livelock - a task that wakes another, which wakes it back - turns its
+/// schedulers thousands of times a second while no program advances a line.
+/// The syscall ledger cannot see this: nothing enters a gate. Measured
+/// 2026-12-07 on the second machine's four-core lane: `t-exec-concurrent`
+/// stopped after its first claim, the heartbeat kept printing `quiet for 0ms`
+/// for ninety seconds, and the log never grew again.
+static SCHED_TURNS: AtomicU64 = AtomicU64::new(0);
+static LAST_TURN_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Note one scheduler turn on this core.
+pub fn note_scheduler_turn() {
+    SCHED_TURNS.fetch_add(1, Ordering::Relaxed);
+    LAST_TURN_NS.store(now_nanos(), Ordering::Relaxed);
+}
+
+/// How many scheduler turns have been taken, and how long ago the last one was.
+pub fn turn_record() -> (u64, u64) {
+    let now = now_nanos();
+    let last = LAST_TURN_NS.load(Ordering::Relaxed);
+    (
+        SCHED_TURNS.load(Ordering::Relaxed),
+        if last == 0 {
+            0
+        } else {
+            now.saturating_sub(last) / 1_000_000
+        },
+    )
 }

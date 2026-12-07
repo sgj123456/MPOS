@@ -536,6 +536,9 @@ pub fn init(info: &BootInfo) -> ! {
     #[cfg(feature = "selftest")]
     kunit::reached(kunit::Phase::ConsoleInput, info);
     steps::arm_console();
+    // DIAGNOSTIC (uncommitted): a stop with no panic has nothing else to read.
+    #[cfg(all(target_os = "none", feature = "selftest"))]
+    steps::arm_progress_heartbeat();
     #[cfg(feature = "selftest")]
     kunit::reached(kunit::Phase::ConsoleTx, info);
 

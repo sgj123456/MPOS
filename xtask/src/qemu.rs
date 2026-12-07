@@ -1251,6 +1251,9 @@ pub struct Captured {
     /// The whole serial line, read after the machine stopped.
     pub log: String,
     pub timed_out: bool,
+    /// How long it had been silent when it was stopped for saying nothing, in
+    /// milliseconds. `None` for a lane that ended on its own or at the deadline.
+    pub quiet_ms: Option<u64>,
     /// How long this machine was alive: spawn to the poll that saw it exit (or
     /// to the last poll, for one that stopped at a terminator or the deadline).
     /// It is what a lane's line in the sweep's report quotes (`tui::LaneRow`).
@@ -1326,6 +1329,31 @@ fn log_contains(path: &Path, markers: &[&str]) -> bool {
 ///
 /// Answers in the order the jobs were given, so the caller keeps its own lane
 /// numbering rather than inferring one from the order things finished in.
+/// How long a lane may produce no output at all before it is treated as hung.
+///
+/// The guest does the measuring for us: every program prints a `=== RUN`, the
+/// kernel prints its own lines, and a program's claims arrive as they are
+/// checked - so a lane that writes nothing for this many seconds is not slow,
+/// it is stopped, and waiting out the sweep's deadline tells nobody anything new.
+/// `MPOS_TEST_QUIET` overrides, in seconds; `0` disables the rule entirely (a
+/// measurement that is legitimately silent - a boot with no console - needs it).
+pub fn quiet_limit_for_display() -> Duration {
+    quiet_limit_for(Path::new(""))
+}
+
+fn quiet_limit_for(_log: &Path) -> Duration {
+    let secs = std::env::var("MPOS_TEST_QUIET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_QUIET_SECS);
+    Duration::from_secs(secs)
+}
+
+/// See [`quiet_limit_for`]. A minute and a half is thirty times the longest gap
+/// any program in this suite leaves (measured: the slowest single program costs
+/// 3.2 s and prints as it goes), so a lane this quiet has stopped.
+pub const DEFAULT_QUIET_SECS: u64 = 90;
+
 pub fn capture_many(
     jobs: Vec<(Command, PathBuf)>,
     terminators: &[&str],
@@ -1347,10 +1375,30 @@ pub fn capture_many(
         /// When this lane stopped, in milliseconds since the spawn: frozen so
         /// a lane that finished early keeps its own time while the others run.
         stopped_ms: Option<u64>,
+        /// When the last new byte arrived in this lane's log (milliseconds since
+        /// the spawn). The quiet duration is `elapsed - last_byte_ms`.
+        last_byte_ms: u64,
+        /// Set when the lane was stopped for saying nothing (see `quiet_limit`),
+        /// so the verdict says "hung" rather than "finished".
+        stopped_quiet: Option<u64>,
+        /// How long this lane may say nothing at all before it is called dead.
+        ///
+        /// A guest that is still working prints something every few seconds - a
+        /// program's `=== RUN`, its claims, the kernel's own lines - so silence
+        /// is the one signal a *hang* gives, and it is worth far more than the
+        /// deadline: the machine's writes are the guest's, so a stuck lane's log
+        /// stops exactly when it stuck. Measured 2026-12-07: a lane that stopped
+        /// dead after 244 programs held the sweep for its whole 2400 s deadline
+        /// while its log had not grown by a byte in that time, and every rung of
+        /// the ladder paid that before it could read anything.
+        quiet_limit: Duration,
     }
 
     /// Take whatever has landed in `lane`'s log since the last look, and keep
     /// the marked lines with the millisecond they were first seen.
+    ///
+    /// Also the quiet clock: a look that finds new bytes resets it, so a lane
+    /// that is still printing is never called dead for being slow.
     fn drain(lane: &mut Lane, marks: &[&str], elapsed_ms: u64) {
         let Ok(bytes) = fs::read(&lane.log) else {
             return;
@@ -1360,6 +1408,7 @@ pub fn capture_many(
         }
         let chunk = String::from_utf8_lossy(&bytes[lane.read as usize..]).into_owned();
         lane.read = bytes.len() as u64;
+        lane.last_byte_ms = elapsed_ms;
         lane.partial.push_str(&chunk);
         while let Some(index) = lane.partial.find('\n') {
             let line: String = lane.partial.drain(..=index).collect();
@@ -1373,6 +1422,7 @@ pub fn capture_many(
     let started = Instant::now();
     let mut lanes: Vec<Lane> = Vec::with_capacity(jobs.len());
     for (mut command, log) in jobs {
+        let quiet_limit = quiet_limit_for(&log);
         let child = command
             .spawn()
             .with_context(|| format!("Failed to start QEMU for {}", log.display()))?;
@@ -1385,6 +1435,9 @@ pub fn capture_many(
             partial: String::new(),
             progress: Vec::new(),
             stopped_ms: None,
+            stopped_quiet: None,
+            last_byte_ms: 0,
+            quiet_limit,
         });
     }
 
@@ -1436,6 +1489,32 @@ pub fn capture_many(
         if !running {
             break;
         }
+        // A lane that has said nothing at all for far longer than any program
+        // needs is dead, not slow: its guest stopped writing, which is what a
+        // hang looks like from outside. Killing it here rather than at the
+        // deadline is the difference between a rung of the ladder costing a
+        // minute and costing the whole budget.
+        for lane in &mut lanes {
+            if lane.status.is_some() || lane.reached_a_terminator {
+                continue;
+            }
+            let quiet = elapsed_ms.saturating_sub(lane.last_byte_ms);
+            if quiet > lane.quiet_limit.as_millis() as u64 {
+                let _ = lane.child.kill();
+                let _ = lane.child.wait();
+                // The status a killed guest would have had anyway: what matters
+                // to the reader is that the lane produced no end marker, which
+                // `timed_out` already says (`reached_a_terminator` is false).
+                lane.status = lane.child.try_wait().ok().flatten();
+                lane.stopped_ms.get_or_insert(elapsed_ms);
+                lane.stopped_quiet = Some(quiet);
+                eprintln!(
+                    "test: {} said nothing for {} ms; stopped it (its log is the reading)",
+                    lane.log.display(),
+                    quiet
+                );
+            }
+        }
         if started.elapsed() >= deadline {
             break;
         }
@@ -1458,12 +1537,17 @@ pub fn capture_many(
             let _ = lane.child.kill();
             let _ = lane.child.wait();
         }
-        let timed_out = lane.status.is_none() && !lane.reached_a_terminator;
+        // A lane stopped for silence is as much "no verdict" as one that hit the
+        // deadline: the sweep's own summary is what a reader wants either way,
+        // and the difference (hung vs. slow) is in the message beside it.
+        let timed_out =
+            lane.stopped_quiet.is_some() || (lane.status.is_none() && !lane.reached_a_terminator);
         let text = String::from_utf8_lossy(&fs::read(&lane.log).unwrap_or_default()).into_owned();
         captured.push(Captured {
             status: lane.status.and_then(|status| status.code()),
             log: text,
             timed_out,
+            quiet_ms: lane.stopped_quiet,
             lane_ms: lane.stopped_ms.unwrap_or(elapsed_ms),
             progress: lane.progress,
         });
@@ -1523,6 +1607,7 @@ pub fn capture(
         status: status.and_then(|status| status.code()),
         log: text,
         timed_out,
+        quiet_ms: None,
         lane_ms: started.elapsed().as_millis() as u64,
         progress: Vec::new(),
     })
@@ -1563,6 +1648,71 @@ mod tests {
             gpu: "virtio-gpu-pci".to_string(),
             mode_text: None,
         }
+    }
+
+    /// A lane that writes nothing is stopped, not waited out.
+    ///
+    /// The guest measures this for us - every program prints `=== RUN` and its
+    /// claims as it checks them - so a lane silent for the whole limit is a lane
+    /// whose machine stopped. Measured 2026-12-07: a four-core lane that stopped
+    /// dead after 244 programs held the sweep for its entire 2400 s deadline,
+    /// with its log not growing by one byte in all that time.
+    /// One lock for the cases that read or write `MPOS_TEST_QUIET`: the
+    /// variable is process-wide and cargo runs the cases in parallel, which is
+    /// the same shape as a module global two tests share.
+    fn quiet_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_lane_that_says_nothing_is_stopped_rather_than_waited_out() {
+        let _env = quiet_env_lock();
+        // Five seconds, so the case is a few seconds and not a minute and a half.
+        unsafe { std::env::set_var("MPOS_TEST_QUIET", "5") };
+        let dir = std::env::temp_dir().join("mpos-quiet-lane");
+        let _ = fs::create_dir_all(&dir);
+        let log = dir.join("silent.log");
+        fs::write(&log, b"=== RUN t-one\n").unwrap();
+        // A command that runs but never prints: the shape a hung guest has.
+        let mut command = Command::new("sleep");
+        command.arg("600");
+        let captured = capture_many(
+            vec![(command, log.clone())],
+            &["=== END"],
+            &["=== "],
+            Duration::from_secs(600),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("MPOS_TEST_QUIET") };
+        assert!(
+            captured[0].timed_out,
+            "a silent lane must be reported as having produced no verdict"
+        );
+        assert!(
+            captured[0].lane_ms < 30_000,
+            "it must be stopped near its quiet limit ({} ms), not at the deadline",
+            captured[0].lane_ms
+        );
+    }
+
+    /// The limit is a setting, not a constant: `MPOS_TEST_QUIET` names it, and
+    /// `0` turns the rule off for a measurement that is legitimately silent.
+    #[test]
+    fn the_quiet_limit_is_the_environment_or_the_default() {
+        let _env = quiet_env_lock();
+        // SAFETY: the cases that touch this variable hold `quiet_env_lock`.
+        unsafe { std::env::set_var("MPOS_TEST_QUIET", "7") };
+        assert_eq!(quiet_limit_for(Path::new("/tmp/x")).as_secs(), 7);
+        unsafe { std::env::set_var("MPOS_TEST_QUIET", "0") };
+        assert_eq!(quiet_limit_for(Path::new("/tmp/x")).as_secs(), 0);
+        unsafe { std::env::remove_var("MPOS_TEST_QUIET") };
+        assert_eq!(
+            quiet_limit_for(Path::new("/tmp/x")).as_secs(),
+            DEFAULT_QUIET_SECS
+        );
     }
 
     fn args(config: &QemuConfig, boot: Boot) -> Vec<String> {

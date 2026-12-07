@@ -148,8 +148,66 @@ pub fn alloc_user_frame() -> Option<usize> {
 /// For order-0 (single page) allocations, the reference count is decremented
 /// first; the frame is only returned to the buddy allocator when no owners
 /// remain.
+/// Where a frame was last handed back, as the call site that did it.
+///
+/// A double free is a page two paths both believed they owned, and the *first*
+/// release is the one that can say which path it was: by the time the second
+/// arrives the frame sits on a free list and nothing in it remembers who put it
+/// there. Measured 2026-12-07: the panic named the frame, its state and the
+/// core, and the release that put it on the list had happened an unknown number
+/// of turns earlier - so the report could not be acted on.
+///
+/// So every release through [`free_frames`] records its own call site, keyed by
+/// frame number in a fixed table. `core::panic::Location::caller()` is a
+/// compile-time constant per call site, so this costs three stores per release
+/// and no allocation; the file name is a `&'static str` in the image, which is
+/// why only its pointer is kept.
+#[cfg(target_os = "none")]
+const FREE_SITES: usize = 8192;
+#[cfg(target_os = "none")]
+static FREE_SITE_FILE: [core::sync::atomic::AtomicUsize; FREE_SITES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; FREE_SITES];
+#[cfg(target_os = "none")]
+static FREE_SITE_LINE: [core::sync::atomic::AtomicUsize; FREE_SITES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; FREE_SITES];
+
+/// Record that `phys` was released from `site`.
+#[cfg(target_os = "none")]
+fn note_free(phys: usize, site: &'static core::panic::Location<'static>) {
+    let index = (phys >> 12) % FREE_SITES;
+    FREE_SITE_FILE[index].store(
+        site.file().as_ptr() as usize,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    FREE_SITE_LINE[index].store(site.line() as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The site that last released `phys`, as `file:line`, or `"never recorded"`.
+#[cfg(target_os = "none")]
+pub fn frame_history(phys: usize) -> alloc::string::String {
+    let index = (phys >> 12) % FREE_SITES;
+    let file = FREE_SITE_FILE[index].load(core::sync::atomic::Ordering::Relaxed);
+    let line = FREE_SITE_LINE[index].load(core::sync::atomic::Ordering::Relaxed);
+    if file == 0 {
+        return alloc::string::String::from("never recorded");
+    }
+    // SAFETY: `file` is the pointer of a `&'static str`'s bytes stored by
+    // `note_free` from a call site's `Location`, and the string lives in the
+    // image for as long as the kernel runs.
+    let name = unsafe {
+        let ptr = file as *const u8;
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len))
+    };
+    alloc::format!("{name}:{line}")
+}
+
 #[cfg(target_os = "none")]
 pub fn free_frames(phys: usize, order: usize) {
+    note_free(phys, core::panic::Location::caller());
     // A pinned range is never handed back, whatever path asks. The pages in
     // one belong to a device the kernel cannot reclaim: the GPU's
     // framebuffer, whose DMA pages userland maps directly, so that a

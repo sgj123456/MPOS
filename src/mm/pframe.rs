@@ -220,6 +220,23 @@ impl Buddy {
         // compiled out of a release kernel, and a release kernel is the one a
         // double free kills.
         if self.state(frame) != 0 {
+            // The frame's own history, so the report names *both* owners: a
+            // double free is one page two paths both believed they had, and the
+            // first release is the one that can say which path it was. Without
+            // this the report is the symptom (a page already on a free list)
+            // and the cause is invisible - measured 2026-12-07: the panic named
+            // the frame and the core and nothing else, and the release that put
+            // it on the list had happened an unknown number of turns earlier.
+            #[cfg(target_os = "none")]
+            {
+                panic!(
+                    "double free of {phys:#x} (frame {frame}, state {}, order {order}); \
+                     an earlier release recorded itself at {}",
+                    self.state(frame),
+                    crate::mm::frame_history(phys),
+                );
+            }
+            #[cfg(not(target_os = "none"))]
             panic!(
                 "double free of {phys:#x} (frame {frame}, state {}, order {order})",
                 self.state(frame)
