@@ -1111,6 +1111,35 @@ pub fn trace_signal_stop(regs: &mut AbiRegs) {
     let Some(sig) = with_table(|t| deliverable(t.task(id))) else {
         return;
     };
+    // **A signal this tracer has already answered must not be offered again.**
+    // `resume_traced_with` re-queues the signal a `PTRACE_CONT` names - that is
+    // what makes "pass it on" mean anything - and records the release in
+    // `trace.passed_on`. Without this guard the very next syscall boundary
+    // found the same signal still pending and parked a *second* delivery stop
+    // for it, so the group stop the tracer had just asked for was reported as a
+    // plain `0x13` instead of the seized `0x8013` (`t-ptrace-seize`'s "and the
+    // group stop follows").
+    //
+    // `fault_stop` has the mirror-image guard for the same reason, and the two
+    // must agree: this is one record with one reader per door, and a signal the
+    // tracer released is the delivery path's to act on, not a stop's to report
+    // twice. The licence is spent here so it cannot answer for the *next*
+    // signal either (`fault_stop`'s doc has the measured shape of that bug).
+    // One borrow, not a check and then a clear: `passed_on` is written by the
+    // *tracer's* core (`resume_traced_with`) and read by the tracee's, so two
+    // borrows would be a window the tracer could refill between them.
+    let already_released = with_table(|t| {
+        let task = t.task_mut(id);
+        if task.trace.passed_on == Some(sig) {
+            task.trace.passed_on = None;
+            true
+        } else {
+            false
+        }
+    });
+    if already_released {
+        return;
+    }
     // Not a syscall stop, and it must not be reported as one: a tracer that
     // asked about the syscall will find nothing and say so, rather than
     // reading the previous call's arguments back and calling them this stop's.

@@ -19711,3 +19711,57 @@ kunit 64/0` with it shut (`build/gate-a64-committed2.log`).
 A `disown`/`take` that can find nothing must say so; a caller that frees unconditionally is a double
 free the moment another task may have taken the record first. And a `retain` over a list that may
 hold the same key twice is a leak - remove what you matched, one entry per reference.
+
+## §6.208 a released signal was offered as a stop a second time, and the event bit was lost (item 344, LANDED 2026-12-07)
+
+### The observation
+
+Mask-only sweep r6 reddened one program and nothing else: `t-ptrace-seize`'s
+`FAIL: and the group stop follows (sh=0x13)`. Everything around it passed, including `LISTEN of a
+group-stopped seized tracee is served (0)` - so the tracee really was in a group stop, and only the
+**event bit** was missing: `0x13` is the delivery stop (`PTRACE_EVENT_NONE`), `0x8013` the group stop
+of a seized tracee. It passed on one core and on a quiet four-core lane, and reddened under load.
+
+### The mechanism
+
+`trace_signal_stop` had no `passed_on` guard, and `fault_stop` - its mirror - had one. After the
+tracer `PTRACE_CONT`s naming `SIGSTOP`, `resume_traced_with` re-queues that signal and records the
+release in `trace.passed_on`. The very next syscall boundary then found the same signal still
+pending and parked a *second* delivery stop for it (`event: PTRACE_EVENT_NONE`), instead of letting
+it fall through to the delivery path, whose default `Stop` action is `group_stop` - and `group_stop`
+gives a seized tracee `PTRACE_EVENT_STOP` (`0x8013`) and an attached one `PTRACE_EVENT_NONE`
+(`0x13`), the shape l6.c measured on Linux.
+
+The nondeterminism is which door arrives first. A tick takes `deliver_at_trap` -> `released_fault()`
+matching -> clears the licence -> `group_stop` -> `0x8013` (right). A syscall exit takes
+`trace_signal_stop` -> no licence check -> re-reports -> `0x13` (wrong). One core almost always has
+the tick first; four cores often have the syscall boundary first.
+
+### What landed
+
+- `src/sched/runtime/trace.rs::trace_signal_stop` - a guard before the stop is built: if
+  `trace.passed_on == Some(sig)`, the licence is **spent** (`passed_on = None`) and the function
+  returns, leaving the signal to the delivery path.
+- The check and the clear are **one `with_table` borrow**, not two. `passed_on` is written by the
+  *tracer's* core (`resume_traced_with`) and read by the tracee's, so a check-then-clear pair is a
+  window the tracer can refill between them - the first version of this guard had exactly that shape
+  and was replaced before it was measured.
+
+### Why the licence is spent, not merely read
+
+`passed_on` is a one-shot permit: it says "this tracer has already answered for this signal". A
+reader that leaves it set swallows the *next* signal of the same number, which is the bug
+`fault_stop`'s own doc records (measured there, `docs/notes/07-chromium-analysis.md` §4). Spending it
+is what makes the two doors agree: one record, one reader per door, one consumption.
+
+### Measured
+
+A five-program ptrace slice answered 5/5 with `ok: and the group stop follows (sh=0x8013)`, and the
+mask-only full sweep then read `PASS 380 programs, kunit 64 passed, 0 failed`, `EXIT=0`
+(`build/gate-a64-maskonly-r7.log`; §6.207's note says which of these runs is the staged experiment).
+
+### The rule
+
+A guard written for one door must be written for its mirror in the same commit; two doors over one
+record that disagree is how a defect becomes a coin toss between cores. And when a guard's state is
+written by one core and read by another, the check and the consumption are one borrow.
