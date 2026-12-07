@@ -227,14 +227,48 @@ fn now() -> u64 {
 /// The handover table. `None` until [`init`] has run, which is before any
 /// session exists: a `VT_GETMODE` that finds no table is a console that has not
 /// been created yet, and answers the same `VT_AUTO` a fresh one would.
-static VT: CsMutex<core::cell::RefCell<Option<vtmode::Table>>> =
-    CsMutex::new(core::cell::RefCell::new(None));
+/// The mode table, behind the **cross-core** cell rather than the one-core
+/// `critical_section::Mutex<RefCell<T>>` the rest of this file's cells use.
+///
+/// Measured on the second machine's four-core lane (2026-12-07): `RefCell
+/// already borrowed` at `vt_with`, `noticed on core 3`, under `t-seat`'s
+/// `VT_ACTIVATE`. The `critical_section` mutex excludes one core only, so two
+/// cores in a `'V'` ioctl borrow the same `RefCell` at once - and the ioctl is
+/// reachable from any core, because a user task's own console descriptor goes
+/// with it. `CsMutex` is the shape the rest of the kernel's cross-core records
+/// took (`docs/notes/` §13.16's ladder), and it keeps the call shape this file
+/// already uses: `VT.borrow(cs).borrow_mut()`.
+static VT: crate::sync::spin::CsMutex<Option<vtmode::Table>> =
+    crate::sync::spin::CsMutex::new(None);
 
 /// Run `f` over the table, if there is one. Every read of a console's mode goes
 /// through here, and every write leaves its *effect* to the caller: this returns
 /// a value, it never signals, switches or parks.
 fn vt_with<T: Copy>(f: impl FnOnce(&mut vtmode::Table) -> T) -> Option<T> {
-    critical_section::with(|cs| VT.borrow(cs).borrow_mut().as_mut().map(f))
+    // **The table is taken, not borrowed**, and that is the second half of the
+    // fix for what the second machine's four-core lane measured (2026-12-07:
+    // `RefCell already borrowed` at this line, `noticed on core 3`, in `t-seat`).
+    // The cell is a `CsMutex` now, so two cores exclude each other - but one
+    // core still reaches this function *twice at once*, because `request_activate`
+    // holds the borrow across `apply`, and `apply` -> `complete_switch` ->
+    // `promise`/`complete_switch` calls straight back in. A re-entrant lock lets
+    // that second entry through by design (the shape 130 `vfs::ext4` call sites
+    // needed), and a `RefCell` inside it then refuses: re-entrancy of the *lock*
+    // is not re-entrancy of one `RefMut`.
+    //
+    // Taking the table out for the body is what makes the nesting mean what the
+    // uniprocessor version meant - the inner call reads what the outer one has
+    // already changed, and leaves it for the outer to write back - and the
+    // window where the cell is `None` is inside the same critical section, so no
+    // other core can observe it. A `None` seen from outside still answers "no
+    // console mux yet".
+    critical_section::with(|cs| {
+        let mut cell = VT.borrow(cs).borrow_mut();
+        let mut table = cell.take()?;
+        let out = f(&mut table);
+        *cell = Some(table);
+        Some(out)
+    })
 }
 
 /// `VT_SETMODE`: record what console `vc`'s session promises about the screen,
