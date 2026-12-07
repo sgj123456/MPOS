@@ -19765,3 +19765,18 @@ mask-only full sweep then read `PASS 380 programs, kunit 64 passed, 0 failed`, `
 A guard written for one door must be written for its mirror in the same commit; two doors over one
 record that disagree is how a defect becomes a coin toss between cores. And when a guard's state is
 written by one core and read by another, the check and the consumption are one borrow.
+
+## §6.209 a pin asserted the machine, not the file, and the cross-check replaced the literal (item 345, LANDED 2026-12-07)
+
+### `t-sysfs-cpu` asserted the machine, not the file
+
+Its `/sys/devices/system/cpu/online` claim read `online == [0]`, written when this kernel ran one CPU.
+A mask-only lane with four cores online reddened it, and the file was right: `/proc/stat`'s aggregate
+`cpu  ...` row had been parsed as a `cpuN` line too, so the *list* was correct and the *pin* encoded a
+world the port was leaving. The claims now cross-check the file against `sched_getaffinity(0, ...)` -
+the kernel's own answer, from a door that does not read sysfs, so it is a cross-check rather than a
+second reading of the same file - and compare `bit_list(mask)` with the parsed list.
+
+A literal that happens to match today's machine cannot tell a correct list from a hardcoded one, and
+cannot survive the machine it describes changing. That is the same rule §6.101 states for a procfs
+field: the pin must name the record, not the value.

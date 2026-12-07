@@ -6,10 +6,16 @@
 //! on a current host first: all four attributes are `0444`, each holds a CPU
 //! list (`0-15` on that 16-way machine), and `offline` is empty.
 //!
-//! This kernel runs one CPU, so the list has the single entry `0`. The claims
-//! below therefore split: the *shape* (a parseable list, the `0444` word) is
-//! checked on both machines, and the *value* only on the guest, because the
-//! host this test may run on has however many CPUs it has.
+//! The claims below split: the *shape* (a parseable list, the `0444` word) is
+//! checked on both machines, and the *value* against `sched_getaffinity`, which
+//! is the kernel's own answer to "which CPUs does this task run on".
+//!
+//! That cross-check is the pin, and it is deliberately not a literal: an earlier
+//! version asserted `online == [0]` because the scheduler was uniprocessor, and
+//! it went red the moment a lane ran with four cores online - the file was
+//! right and the pin was a stale premise. A literal that happens to match
+//! today's machine cannot tell a correct list from a hardcoded one, and cannot
+//! survive the machine it describes changing.
 
 use mpos_user_tests::Report;
 
@@ -43,6 +49,29 @@ fn parse_cpu_list(text: &str) -> Option<Vec<u32>> {
 
 fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
+}
+
+/// The CPUs this task may run on, as the kernel answers it.
+///
+/// `sched_getaffinity` is the door that does not go through sysfs, which is what
+/// makes it a cross-check rather than a second reading of the same file.
+fn online_cpus() -> u64 {
+    let mut mask = [0u8; 8];
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0i32,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    if n == 8 { u64::from_le_bytes(mask) } else { 0 }
+}
+
+/// A bitmask as the ascending CPU numbers it names - the same set a CPU list
+/// spells out, so the two shapes can be compared directly.
+fn bit_list(mask: u64) -> Vec<u32> {
+    (0..64).filter(|cpu| mask & (1 << cpu) != 0).collect()
 }
 
 fn mode_of(path: &str) -> Option<u32> {
@@ -95,21 +124,50 @@ fn main() {
                 })
             }),
         );
-        println!("note: the values checked here are this host's; the guest's are one CPU");
-    } else {
-        report.check(
-            "online names the one CPU this machine runs",
-            online == Some(vec![0]),
+        println!(
+            "note: the values checked here are this host's; the guest's are sched_getaffinity's"
         );
-        report.check("present names it too", present == Some(vec![0]));
-        report.check("possible names it too", possible == Some(vec![0]));
-        report.check("nothing is offline", offline == Some(Vec::new()));
-        // The other door that answers the same question: `/proc/stat` prints a
-        // `cpu0` line, and the two files are the same fact read twice.
-        let stat = read("/proc/stat").unwrap_or_default();
+    } else {
+        // The kernel's own answer, from a door that does not read sysfs: the
+        // affinity mask a task is born with is every online CPU.
+        let running = online_cpus();
         report.check(
-            "/proc/stat agrees there is a cpu0",
-            stat.lines().any(|line| line.starts_with("cpu0 ")),
+            &format!("sched_getaffinity names the cores this machine runs ({running:#x})"),
+            running != 0,
+        );
+        report.check(
+            "online names exactly those cores",
+            online.as_deref() == Some(bit_list(running).as_slice()),
+        );
+        report.check(
+            "present names them too",
+            present.as_deref() == Some(bit_list(running).as_slice()),
+        );
+        report.check(
+            "possible names them too",
+            possible.as_deref() == Some(bit_list(running).as_slice()),
+        );
+        report.check("nothing is offline", offline == Some(Vec::new()));
+        // The other door that answers the same question: `/proc/stat` prints one
+        // `cpuN` line per core, and the two files are the same fact read twice.
+        //
+        // The first line is the machine's own total, spelled `cpu ` - a word and
+        // then a space - while a core's is `cpuN`, the number flush against the
+        // prefix. Reading the total as a core is not a harmless off-by-one: its
+        // first field is the machine's age in ticks, so the list came out
+        // `[23590, 0, 1, 2, 3]` and the claim was comparing an uptime with a CPU
+        // set (measured, this machine's `cpu` line twelve seconds in).
+        let stat = read("/proc/stat").unwrap_or_default();
+        let lines: Vec<u32> = stat
+            .lines()
+            .filter_map(|line| line.strip_prefix("cpu"))
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        report.check(
+            &format!("/proc/stat prints one cpuN line per core ({lines:?})"),
+            lines == bit_list(running),
         );
     }
 
