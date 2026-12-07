@@ -288,12 +288,40 @@ fn main() {
         );
     }
     if !host {
-        // The measuring host has many CPUs and moves a task between them; this
-        // kernel has one and keeps the field at 0 for every task.
+        // The measuring host has many CPUs and moves a task between them, so the
+        // pinned value there is not this kernel's. What this kernel promises is
+        // *which* core `stat` names: one the mask allows - the premise the
+        // original `processor == Some(0)` recorded ("this kernel has one and
+        // keeps the field at 0 for every task") stopped being true once a
+        // second machine's cores could run a user task, and a pin may not
+        // outlive its premise. Linux's own answer for a task placed anywhere is
+        // a core in `cpus_allowed`, so that is what is asked here; on a
+        // one-core machine the only allowed core is 0 and the claim is the old
+        // one word for word.
         let processor = stat_field(&stat, 39);
+        let allowed = {
+            let mut mask = [0u8; 8];
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_sched_getaffinity,
+                    0,
+                    mask.len(),
+                    mask.as_mut_ptr() as usize,
+                )
+            };
+            let mut word = 0u64;
+            let asked = usize::try_from(n.max(0)).unwrap_or(0).min(8);
+            for (i, byte) in mask.iter().enumerate().take(asked) {
+                word |= (*byte as u64) << (8 * i);
+            }
+            word
+        };
+        let named_an_allowed_core = processor.is_some_and(|p| p < 64 && allowed & (1u64 << p) != 0);
         report.check(
-            &format!("and its processor is 0 on a machine with one CPU ({processor:?})"),
-            processor == Some(0),
+            &format!(
+                "and its processor is a core its affinity allows ({processor:?} of mask {allowed:#x})"
+            ),
+            named_an_allowed_core,
         );
     }
 

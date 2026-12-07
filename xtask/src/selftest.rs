@@ -2172,7 +2172,14 @@ fn boot_disk_lanes(
         // machine's lanes inheriting `qemu.cpus = 4`, every aarch64 lane was a
         // four-core boot, and the first-machine arm (which already said one)
         // and this one were no longer measuring the same machine.
-        config.cpus = 1;
+        // `MPOS_CPUS` overrides the sweep's one for a measurement that is about
+        // the second core itself (the mask-only ladder): the four-core boot a
+        // person gets from `machine.toml` can then be the boot a rung measures
+        // without making it the boot every lane measures.
+        config.cpus = std::env::var("MPOS_CPUS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1);
         // The three disk classes and the USB keyboard ride on PCI here, so
         // their backing files are laid before the lane starts, as the first
         // machine's arm does (`docs/notes/` §15.40/§15.48/§15.51).
