@@ -51,10 +51,9 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use critical_section::Mutex;
+use crate::sync::spin::CsMutex;
 
 use crate::err;
 
@@ -393,16 +392,25 @@ pub const AF_NETLINK: u16 = 16;
 pub const SOCK_RAW: i32 = 3;
 pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
 
-static SUBSCRIBERS: Mutex<RefCell<Vec<Subscriber>>> = Mutex::new(RefCell::new(Vec::new()));
-static NEXT_ID: Mutex<RefCell<usize>> = Mutex::new(RefCell::new(NETLINK_ID_BASE));
+/// The listeners, behind the **cross-core** cell.
+///
+/// These were `critical_section::Mutex<RefCell<T>>`, which excludes only the
+/// core it masks: a device's `uevent` write can be made from any core (a user
+/// task's own write goes with it), and the publisher runs from device
+/// registration on whichever core got there. Measured 2026-12-07 on the second
+/// machine's four-core lane: `RefCell already mutably borrowed` at
+/// `src/uevent.rs:982` (`exists`, a reader) while another core held the
+/// publisher's `borrow_mut`, `noticed on core 0`. Every call site is unchanged -
+/// all sixteen were already `SUBSCRIBERS.borrow(cs).borrow[_mut]()`.
+static SUBSCRIBERS: CsMutex<Vec<Subscriber>> = CsMutex::new(Vec::new());
+static NEXT_ID: CsMutex<usize> = CsMutex::new(NETLINK_ID_BASE);
 
 /// Open a netlink socket for device events. Returns the handle the fd table
 /// keeps, which is this table's id. Nothing here needs the network stack: a
 /// machine with no network card still has devices to announce.
 pub fn open() -> usize {
     critical_section::with(|cs| {
-        let seq = NEXT_ID.borrow(cs);
-        let mut seq = seq.borrow_mut();
+        let mut seq = NEXT_ID.borrow(cs).borrow_mut();
         let id = *seq;
         *seq += 1;
         SUBSCRIBERS.borrow(cs).borrow_mut().push(Subscriber {
