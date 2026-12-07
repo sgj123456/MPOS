@@ -52,6 +52,7 @@ A bare `§N` (no `.M`) means the whole phase — file N's top section. A `(§N)`
   after `§3`/`§4` (and `§5a`-style neighbours) routes there. A `§N.M` - two numbers - is the phase
   files' numbering, and a letter may follow it (`§12.4a` does). The distinction matters because
   `§4af`/`§4ag` are cited from `ROADMAP.md`, `t-oom-kill`'s own comment and `08-security-hardening.md`.
+  §3m, §3n, §3p, §3r and §3s are **archived** (nothing cites them): [archive/07-chromium-negative-results.md](archive/07-chromium-negative-results.md).
 - **R.\<n\>** headings at the end of a file are evidence moved out of `ROADMAP.md`'s status board when
   it was compressed; they keep the roadmap item's subject but carry an `R.` prefix so they cannot
   collide with a real `§N.M`.
