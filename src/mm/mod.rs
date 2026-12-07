@@ -172,28 +172,116 @@ static FREE_SITE_LINE: [core::sync::atomic::AtomicUsize; FREE_SITES] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; FREE_SITES];
 
 /// Record that `phys` was released from `site`.
+///
+/// Called **after** the release is known to be legitimate, never before: the
+/// record exists to name the *first* release when a second arrives, so a write
+/// made on the way in would overwrite the very history the panic needs and
+/// report the second call site as though it were the earlier one. That is not
+/// hypothetical - measured 2026-12-07, the report named
+/// `child_mm.rs:246` (the frame's own `release_user_frames`) as the earlier
+/// owner of a frame whose double free was noticed somewhere else entirely.
+/// How many times one group has taken the same frame, and from where.
+///
+/// A frame's reference count and the number of times it appears in its group's
+/// `frames` list are **the same number**: a fresh frame starts at one, and every
+/// claim of an object page takes a reference (`clone_frame_ref`) and pushes one
+/// entry. The reaper's loop therefore releases exactly as many references as the
+/// list holds. A second entry with no second reference is the double free
+/// itself, and it is provable at the moment it is *created*, which is what this
+/// table is for: at the reaper the page is already gone and the report can only
+/// name the symptom.
+///
+/// Measured 2026-12-07: a full mask-only sweep died of `double free of
+/// 0x419ea000` after 222 programs, and every `own` call site read as balanced by
+/// hand, so the question "which call site took a second entry without a second
+/// reference" had no answer that reading the source could give.
+///
+/// A slot that names another frame is a **collision, not a history**: it is
+/// cleared rather than compared, so the guard can only miss a duplicate, never
+/// invent one. `note_free` clears the slot as well, so a frame recycled after a
+/// legitimate release starts at zero rather than inheriting its last life's
+/// count.
 #[cfg(target_os = "none")]
-fn note_free(phys: usize, site: &'static core::panic::Location<'static>) {
-    let index = (phys >> 12) % FREE_SITES;
-    FREE_SITE_FILE[index].store(
+const OWN_SITES: usize = 4096;
+#[cfg(target_os = "none")]
+static OWN_TAG: [core::sync::atomic::AtomicUsize; OWN_SITES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; OWN_SITES];
+#[cfg(target_os = "none")]
+static OWN_COUNT: [core::sync::atomic::AtomicU32; OWN_SITES] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; OWN_SITES];
+#[cfg(target_os = "none")]
+static OWN_SITE_FILE: [core::sync::atomic::AtomicUsize; OWN_SITES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; OWN_SITES];
+#[cfg(target_os = "none")]
+static OWN_SITE_LINE: [core::sync::atomic::AtomicUsize; OWN_SITES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; OWN_SITES];
+
+/// Record that a group has taken `phys` again, from `site`.
+///
+/// Called from [`Mm::own`](crate::sched::Mm::own) - the one door that adds an
+/// entry to a group's list of frames to return. The check runs only when a slot
+/// already names this frame, so an ordinary fault pays one relaxed load; the
+/// reference count is read (and the machine-wide allocator lock taken) only on
+/// the duplicate path, which is the one under investigation.
+#[cfg(target_os = "none")]
+pub fn note_own(phys: usize, site: &'static core::panic::Location<'static>) {
+    let index = (phys >> 12) % OWN_SITES;
+    if OWN_TAG[index].load(core::sync::atomic::Ordering::Relaxed) != phys {
+        OWN_TAG[index].store(phys, core::sync::atomic::Ordering::Relaxed);
+        OWN_COUNT[index].store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    let count = OWN_COUNT[index].fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    OWN_SITE_FILE[index].store(
         site.file().as_ptr() as usize,
         core::sync::atomic::Ordering::Relaxed,
     );
-    FREE_SITE_LINE[index].store(site.line() as usize, core::sync::atomic::Ordering::Relaxed);
+    OWN_SITE_LINE[index].store(site.line() as usize, core::sync::atomic::Ordering::Relaxed);
+    if count < 2 {
+        return;
+    }
+    let refs = frame_refcount(phys);
+    if count > refs {
+        panic!(
+            "frame {phys:#x} owned {count} times but held {refs} time(s); \
+             the last owner recorded itself at {} and the last release at {}",
+            own_history(phys),
+            frame_history(phys),
+        );
+    }
 }
 
-/// The site that last released `phys`, as `file:line`, or `"never recorded"`.
+/// Forget what `note_own` knew about `phys`: the group no longer holds it.
 #[cfg(target_os = "none")]
-pub fn frame_history(phys: usize) -> alloc::string::String {
-    let index = (phys >> 12) % FREE_SITES;
-    let file = FREE_SITE_FILE[index].load(core::sync::atomic::Ordering::Relaxed);
-    let line = FREE_SITE_LINE[index].load(core::sync::atomic::Ordering::Relaxed);
+pub fn forget_own(phys: usize) {
+    let index = (phys >> 12) % OWN_SITES;
+    if OWN_TAG[index].load(core::sync::atomic::Ordering::Relaxed) == phys {
+        OWN_COUNT[index].store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The site that last took `phys`, as `file:line`, or `"never recorded"`.
+#[cfg(target_os = "none")]
+pub fn own_history(phys: usize) -> alloc::string::String {
+    let index = (phys >> 12) % OWN_SITES;
+    if OWN_TAG[index].load(core::sync::atomic::Ordering::Relaxed) != phys {
+        return alloc::string::String::from("never recorded");
+    }
+    site_name(
+        OWN_SITE_FILE[index].load(core::sync::atomic::Ordering::Relaxed),
+        OWN_SITE_LINE[index].load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Render a recorded `file:line` pair, or the honest answer when nothing was
+/// recorded.
+#[cfg(target_os = "none")]
+fn site_name(file: usize, line: usize) -> alloc::string::String {
     if file == 0 {
         return alloc::string::String::from("never recorded");
     }
-    // SAFETY: `file` is the pointer of a `&'static str`'s bytes stored by
-    // `note_free` from a call site's `Location`, and the string lives in the
-    // image for as long as the kernel runs.
+    // SAFETY: `file` is the pointer of a `&'static str`'s bytes stored from a
+    // call site's `Location`, and the string lives in the image for as long as
+    // the kernel runs.
     let name = unsafe {
         let ptr = file as *const u8;
         let mut len = 0usize;
@@ -206,9 +294,38 @@ pub fn frame_history(phys: usize) -> alloc::string::String {
 }
 
 #[cfg(target_os = "none")]
+fn note_free(phys: usize, site: &'static core::panic::Location<'static>) {
+    // The frame is the allocator's again, so whatever a group owned before is
+    // no longer a fact about it: a recycled frame must not inherit its last
+    // life's count.
+    forget_own(phys);
+    let index = (phys >> 12) % FREE_SITES;
+    FREE_SITE_FILE[index].store(
+        site.file().as_ptr() as usize,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    FREE_SITE_LINE[index].store(site.line() as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The site that last released `phys`, as `file:line`, or `"never recorded"`.
+#[cfg(target_os = "none")]
+pub fn frame_history(phys: usize) -> alloc::string::String {
+    let index = (phys >> 12) % FREE_SITES;
+    site_name(
+        FREE_SITE_FILE[index].load(core::sync::atomic::Ordering::Relaxed),
+        FREE_SITE_LINE[index].load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(target_os = "none")]
 #[track_caller]
 pub fn free_frames(phys: usize, order: usize) {
-    note_free(phys, core::panic::Location::caller());
+    // The record is written only once this call is known to hand the frame
+    // back for real - see `note_free`'s own note. Every early return below
+    // (a pinned page, a page another owner still holds) is a release that did
+    // *not* happen, and recording it would erase the history of the one that
+    // did.
+    let site = core::panic::Location::caller();
     // A pinned range is never handed back, whatever path asks. The pages in
     // one belong to a device the kernel cannot reclaim: the GPU's
     // framebuffer, whose DMA pages userland maps directly, so that a
@@ -226,7 +343,14 @@ pub fn free_frames(phys: usize, order: usize) {
             return;
         }
     }
-    with_pmm(|pmm| pmm.free(phys, order))
+    // Recorded **after** the allocator accepted the block, so the history a
+    // double-free report reads is always the last release that really
+    // happened. A write before `free` would be overwritten by the very call
+    // that is about to panic - the record would name the second release as
+    // though it were the first, which is the one thing this table exists to
+    // prevent.
+    with_pmm(|pmm| pmm.free(phys, order));
+    note_free(phys, site);
 }
 
 /// Physical ranges that must never reach the free lists, because a device

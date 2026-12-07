@@ -242,8 +242,11 @@ pub fn release_user_frames(frames: alloc::vec::Vec<usize>) {
         let owner = t.space_owner(id);
         let task = t.task_mut(owner);
         for frame in frames {
-            task.mm.disown(frame);
-            crate::mm::free_frames(frame, 0);
+            // Only the path that took the entry out of the group's list hands
+            // the frame back; see [`Mm::disown`] for the race this closes.
+            if task.mm.disown(frame) {
+                crate::mm::free_frames(frame, 0);
+            }
         }
     });
 }
@@ -1227,8 +1230,9 @@ pub fn madvise_dontneed(virt: usize, len: usize) -> Result<(), isize> {
         // frame-backed page it is one of several, and the object's copy is what
         // the next fault finds.
         for frame in dropped {
-            mm.disown(frame);
-            crate::mm::free_frames(frame, 0);
+            if mm.disown(frame) {
+                crate::mm::free_frames(frame, 0);
+            }
         }
     });
     Ok(())
@@ -1695,8 +1699,9 @@ pub fn brk(addr: usize) -> isize {
                 None => alloc::vec::Vec::new(),
             };
             for frame in dropped {
-                task.mm.disown(frame);
-                crate::mm::free_frames(frame, 0);
+                if task.mm.disown(frame) {
+                    crate::mm::free_frames(frame, 0);
+                }
             }
         }
 
@@ -3259,6 +3264,15 @@ impl Mm {
         self.hwm_frames.load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many frame entries this group holds **now** - the list's length,
+    /// which is the same number as the sum of its frames' reference counts.
+    /// A read, not a `take_frames`: the reaper's take is a move that empties
+    /// the list, and a reader that only wants the count must not do that.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn held_frames(&self) -> usize {
+        critical_section::with(|cs| self.frames.borrow(cs).borrow().len())
+    }
+
     /// This group's own resident-set high water in KB - `ru_maxrss`'s own
     /// half. A frame is `PAGE_SIZE` bytes and Linux's field is KB, so the
     /// conversion is a single multiply off the recorded peak, not a second
@@ -3531,7 +3545,17 @@ impl Mm {
     }
 
     /// A frame this group now owns.
+    ///
+    /// The list's length and the frame's reference count are **the same
+    /// number** - one entry, one claim - which is why the reaper's loop can
+    /// release exactly as many references as the list holds. `#[track_caller]`
+    /// is what lets the diagnostic in [`crate::mm::note_own`] name the caller
+    /// that broke that equality rather than this function, which every path
+    /// comes through.
+    #[track_caller]
     pub(crate) fn own(&self, frame: usize) {
+        #[cfg(target_os = "none")]
+        crate::mm::note_own(frame, core::panic::Location::caller());
         critical_section::with(|cs| {
             let mut frames = self.frames.borrow(cs).borrow_mut();
             frames.push(frame);
@@ -3541,13 +3565,49 @@ impl Mm {
     }
 
     /// Forget a frame without giving it back: whoever took it owns it now.
-    pub(crate) fn disown(&self, frame: usize) {
-        critical_section::with(|cs| {
-            self.frames
-                .borrow(cs)
-                .borrow_mut()
-                .retain(|&held| held != frame)
+    ///
+    /// Answers whether this call is the one that took the entry out of the
+    /// group's list, and that answer is what makes the release single-owner.
+    /// A caller that frees a frame it disowned must free it **only** when this
+    /// says `true`: the list is the one authority for who owns a frame, and the
+    /// path that removes the entry is the path that hands the frame back.
+    ///
+    /// Without it the release was written as an unconditional pair -
+    /// `disown(frame); free_frames(frame)` - and that pair is two independent
+    /// borrows of the table, so a `munmap` on one core could pass its
+    /// `unmap_user` (which returns the frames the PTEs held) while the group's
+    /// **last thread** reaped on another core and `take_frames` took the same
+    /// frame out of the list and freed it. The `munmap` then found nothing to
+    /// disown, freed it again, and the machine died of `double free` naming a
+    /// frame whose list entry was gone before the second release arrived
+    /// (measured on a 4-core mask-only sweep, 2026-12-07).
+    pub(crate) fn disown(&self, frame: usize) -> bool {
+        let removed = critical_section::with(|cs| {
+            let mut frames = self.frames.borrow(cs).borrow_mut();
+            // **One** entry, not every entry naming this frame. A frame the
+            // group owns twice is ordinary: the same object page mapped at two
+            // addresses is two `own`s and two `clone_frame_ref`s, so the list
+            // holds the number twice and the count is two. `retain` would take
+            // both, release one reference, and leak the other - the list's
+            // length and the frame's count are the same number, and a removal
+            // that is not one-for-one breaks that equality in the direction
+            // nothing notices until the machine runs out of memory.
+            match frames.iter().position(|&held| held == frame) {
+                Some(at) => {
+                    frames.swap_remove(at);
+                    true
+                }
+                None => false,
+            }
         });
+        // Only the path that actually removed the entry forgets the diagnostic:
+        // a frame already taken (and possibly recycled by a new owner) must not
+        // have *that* owner's history erased by this one.
+        #[cfg(target_os = "none")]
+        if removed {
+            crate::mm::forget_own(frame);
+        }
+        removed
     }
 
     /// Take every frame out, for the last thread's exit to release.
@@ -3610,6 +3670,66 @@ pub fn taken_page_returns_claimed_frame() -> Result<(), alloc::string::String> {
         after == before,
         "the redundant claimed frame was not returned: {before} free before, {after} after"
     );
+    Ok(())
+}
+
+/// One `disown` takes one entry, and answers whether it took anything.
+///
+/// Both halves are load-bearing, and they fail in opposite directions. A frame
+/// the group holds **twice** (one object page mapped at two addresses: two
+/// `own`s, two `clone_frame_ref`s) must lose exactly one entry per `disown`, or
+/// the list and the reference count stop being the same number and the surplus
+/// reference leaks. A frame the group no longer holds must answer `false`, so
+/// the caller does not free what another path already took - the race that
+/// killed a 4-core sweep (`double free`, 2026-12-07). The counterfactual for
+/// each: `retain` for the first, an unconditional `()` for the second.
+#[cfg(feature = "selftest")]
+pub fn one_disown_takes_one_entry_and_says_so() -> Result<(), alloc::string::String> {
+    use crate::case_check;
+
+    let Some(frame) = mm::alloc_user_frame() else {
+        return Err("no frame available to run the disown probe".into());
+    };
+    // The list's length and the frame's count are the same number, so the
+    // fixture takes a second reference for the second entry it records.
+    mm::clone_frame_ref(frame);
+    let mm = Mm::new(TaskId(0), 0, alloc::vec![frame, frame]);
+    case_check!(
+        mm::frame_refcount(frame) == 2,
+        "the fixture should hold the frame twice, holds it {} time(s)",
+        mm::frame_refcount(frame)
+    );
+
+    case_check!(mm.disown(frame), "the first disown took nothing");
+    case_check!(
+        mm::frame_refcount(frame) == 2,
+        "a disown must not move the reference count; it is {} after one",
+        mm::frame_refcount(frame)
+    );
+    case_check!(
+        mm.held_frames() == 1,
+        "one disown took {} entries, not one",
+        2 - mm.held_frames()
+    );
+
+    case_check!(mm.disown(frame), "the second disown took nothing");
+    case_check!(
+        mm.held_frames() == 0,
+        "two disowns left {} entries",
+        mm.held_frames()
+    );
+
+    // The whole point: a third call names a frame the group no longer holds,
+    // and answering `true` there is the double free the sweep died of.
+    case_check!(
+        !mm.disown(frame),
+        "a frame the group does not hold was reported as taken"
+    );
+
+    // Hand the fixture's references back so the case leaves the allocator as
+    // it found it.
+    crate::mm::free_frames(frame, 0);
+    crate::mm::free_frames(frame, 0);
     Ok(())
 }
 

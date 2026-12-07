@@ -231,9 +231,11 @@ impl Buddy {
             {
                 panic!(
                     "double free of {phys:#x} (frame {frame}, state {}, order {order}); \
-                     an earlier release recorded itself at {}",
+                     an earlier release recorded itself at {}, and the last claim of it was \
+                     taken at {}",
                     self.state(frame),
                     crate::mm::frame_history(phys),
+                    crate::mm::own_history(phys),
                 );
             }
             #[cfg(not(target_os = "none"))]

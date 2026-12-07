@@ -19655,3 +19655,59 @@ two looks sees it. `handle_wait` re-takes `take_retired_current` before answerin
 Two doors over one concept must give one answer. When a handler's verdict is assembled from two
 independent looks at a table two cores write, the *pair* is the measurement, not either look: name
 which one can miss and prove the other cannot miss the same case.
+
+## §6.207 a frame that had already been taken was released again, and `retain` leaked its twin (item 343, LANDED 2026-12-07)
+
+### The observation
+
+Under mask-only placement the machine died with
+`double free of 0xbe668000 (frame 484607, state 1, order 0); an earlier release recorded itself at
+src/sched/runtime/child_mm.rs:246`, noticed on an application processor, after `t-thread-join`.
+
+### The mechanism
+
+`munmap_user` is two independent `with_table` borrows: `unmap_user` takes the frames out of the
+mapping, `release_user_frames` disowns and frees them. Between the two, the reaper can `take_frames`
+(`core::mem::take`) the whole list and free it. `disown`'s `retain` deleted the entry
+**unconditionally and returned `()`**, so the second half could not tell "I took a record" from "it
+was already gone" and called `free_frames` on a frame the reaper had released - the second release.
+
+`disown` answers `bool` now (`position` + `swap_remove`, `forget_own` only when `removed`), and the
+four call sites release only when it says yes: `release_user_frames`, `madvise_dontneed`, the `brk`
+shrink, and `munmap`'s own arm.
+
+### The second defect in the same function
+
+`retain` was also wrong in the ordinary case. One frame can legitimately appear **twice** in a
+group's list - the same `memfd` page mapped at two addresses is two `own` calls and two reference
+counts - and `retain` deleted both entries while releasing one reference: a leak, not a double free.
+The function removes entries one at a time with `swap_remove` now, so each removal is one reference.
+
+### The instrument that made it readable
+
+`pframe.rs`'s double-free panic names the history now (`and the last claim of it was taken at {}`,
+`crate::mm::own_history(phys)`), which is what pointed at `child_mm.rs:432` rather than at the
+mapping code that had been suspected. `Mm::held_frames()` (`#[cfg(feature = "selftest")]`) and the
+kunit case `sched.one_disown_takes_one_entry_and_says_so` pin the contract: `refcount == 2`, first
+`disown` true, one entry left, second true, none left, third **false** - the kunit count moved 63 to
+64.
+
+### Measured
+
+A 41-program multi-threaded slice that had reproduced the panic ran 41/41 with zero panics, and the
+mask-only full sweep then read `PASS 380 programs, kunit 64 passed, 0 failed`, `EXIT=0` - its first
+fully green run (`build/gate-a64-maskonly-r5.log`, repeated as r7 after §6.208's stop fix).
+
+Both of those sweeps are the *staged* experiment: `build/maskonly-big.sh` opens `may_run_on`'s
+fallback for the length of one run and restores it on exit, because placement on a mask alone is
+still blocked on the per-core kernel mapping and SIMD save state a stolen user task needs (§13.16).
+So a reading here is "these programs are green under mask-only placement", not "the committed kernel
+places by mask". The committed tree was swept afterwards on both shapes - `PASS 380 programs, kunit
+64/0` with the fallback open (`build/gate-a64-maskonly-r8.log`) and `PASS 367 programs, 6 lanes,
+kunit 64/0` with it shut (`build/gate-a64-committed2.log`).
+
+### The rule
+
+A `disown`/`take` that can find nothing must say so; a caller that frees unconditionally is a double
+free the moment another task may have taken the record first. And a `retain` over a list that may
+hold the same key twice is a leak - remove what you matched, one entry per reference.

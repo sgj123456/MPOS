@@ -81,6 +81,10 @@ pub const SUITE: Suite = Suite {
             run: a_missing_page_table_frame_ends_the_process_case,
         },
         Case {
+            name: "one_disown_takes_one_entry_and_says_so",
+            run: one_disown_takes_one_entry_and_says_so_case,
+        },
+        Case {
             name: "syscall_spans_are_recorded_through_the_bridge",
             run: syscall_spans_are_recorded_through_the_bridge,
         },
@@ -104,6 +108,22 @@ fn a_missing_page_table_frame_ends_the_process_case(
 ) -> Result<(), String> {
     super::runtime::a_missing_page_table_frame_ends_the_process()?;
     println!("a page table with no frame left is answered as memory, and the frame goes back");
+    Ok(())
+}
+
+/// One `disown` takes one list entry and answers whether it took one.
+///
+/// The decision lives in `child_mm`, so this case only reports the verdict the
+/// module's own test door reaches. Two counterfactuals, one per half: `retain`
+/// (which takes every entry naming the frame, so a frame held twice loses one
+/// entry and one reference - a leak) and an unconditional `()` (which lets a
+/// `munmap` free a frame the last thread's reaper already took - the double
+/// free a 4-core mask-only sweep died of, `docs/notes/` §10.5).
+fn one_disown_takes_one_entry_and_says_so_case(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    super::runtime::one_disown_takes_one_entry_and_says_so()?;
+    println!("one disown took exactly one entry, and a frame already gone answered so");
     Ok(())
 }
 
