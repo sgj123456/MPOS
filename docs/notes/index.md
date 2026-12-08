@@ -1,13 +1,10 @@
 # MPOS Notes and Evidence — index
 
-The record behind the roadmap: every measurement, gate run, lesson and trap this
-project has paid for, in the words it was learned in. Nothing here is a plan - the
-plan is [`ROADMAP.md`](../ROADMAP.md) - and nothing here is decoration either:
-a claim in the code or in the roadmap that reads arbitrary should have a number here
-beside it, and section numbers (`§13.29`, `§7.4`) are what the source comments cite.
-
-This library used to be one file, `docs/NOTES.md`. It is now split per phase; the
-`§N.M` numbering is **unchanged**, so an old pointer still names its exact place.
+The evidence behind the roadmap, condensed: one entry per `§N.M` - a title and the
+conclusion it reached - with the traps, named gaps and open work kept in full where
+they still bite. A claim in the code or the roadmap carries a `§N.M` pointer here.
+This library was one file, `docs/NOTES.md`; the numbering is unchanged, so an old
+pointer still names its place. Long measurement narratives were pruned, not moved.
 
 ## Routing: a `§N.M` pointer lives in file N
 

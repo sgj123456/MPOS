@@ -13410,6 +13410,24 @@ nothing else from the census's legacy block is served: `uselib`, `ustat`,
 too, so `ENOSYS` is the right answer and they stay declared-missing rather than
 implemented.
 
+## Item 454 — the processor's identity is read, not walked (LANDED 2026-12-08)
+
+| | |
+|---|---|
+| **Where it came from** | `cargo xtask run --mode terminal` on x86_64 stopped booting: `MK: after init_interrupts` was the last line, then a `CPU Reset` and QEMU exiting `0`. Bisected to the hunk of item 450's work that made `current()` answer from the per-processor block. |
+| **The defect** | `percpu::here()` addresses the block by `hal::processor_id()`, which on x86_64 was `lapic::hardware_id()` - and that calls `lapic::init()`, which lazily maps the LAPIC register page. An allocation, from inside the first PIT tick after `sti`. `core_index()`, the *other* door to the same question, had already been written to use `CPUID` for exactly this reason. |
+| **The fix** | `processor_id()` reads `CPUID.01H:EBX[31:24]` on x86_64 (`x86_64::apic_id()`, now shared with `core_index()`): the same number, no page to walk, safe in a handler. aarch64 already answered with one `mrs mpidr_el1`. |
+| **Measured** | Full WIP boots to `mpos: handing the machine to /init` and stays up (`build/exp-fix.log`); aarch64 mask-only unchanged, `pass=2 fail=0`, `kunit 65/0`. `docs/notes/` §6.212. |
+
+## Item 450 — a ready task wakes the core that may run it (LANDED 2026-12-08)
+
+| | |
+|---|---|
+| **Where it came from** | `t-tlb-shared` hung in 3 of 6 four-core boots. Instrumented through atomics (core 0 printing only), the wake *found* the sleeper (`woke=1`) and the sleeper still never ran (`rc=-1 ms=0`). |
+| **The defect** | `Scheduler::wake` queues; `Table::next_turn` runs its clocks only on slot 0, so an application processor in `hal::idle` has no timer; and the picker only hands out what `may_run_on` allows. Two cores each queued the other's work and slept. `wake_core` was correct and only `set_affinity` called it. |
+| **The fix** | `Scheduler.recently_ready` records every door that makes a task ready (`push_ready`, `advance`, `wake`), `Table::ready_wake_mask` answers which cores `may_run_on` allows, and `wake_cores` sends the IPI after the table lock is released. `ap_runnable` is not decided here: those doors wake the one core they mean. |
+| **Measured** | 11 of 11 boots green where 3 of 6 hung, cost 132 s to 34 s, `kunit 64/0`; `t-exec-concurrent` leaves aarch64's `gaps`. `docs/notes/` §6.210. |
+
 ## Item 346 — a dirent naming a deleted inode is `EUCLEAN`, and `stat` no longer hides the state (LANDED 2026-11-24)
 
 | | |
