@@ -108,6 +108,80 @@ impl<T> SpinLock<T> {
     }
 }
 
+/// A value behind a cross-core lock that **cannot be borrowed out**.
+///
+/// `CsMutex` keeps the `critical_section::Mutex<RefCell<T>>` call shape, and that
+/// shape is its one remaining hole: `state.borrow(cs).borrow_mut()` hands the
+/// `RefMut` to the caller, who takes it wherever they like - across a park, into
+/// an interrupt handler, or out of the critical section entirely. Three defects
+/// in this tree were exactly that: `PMM` read through a bare borrow while the
+/// allocator mutated it, `render`'s queues pushed from a user task's core while
+/// the render task popped on another, and `net`'s four globals before them. Each
+/// was a `critical_section` that excluded one core while the value was reached
+/// from two.
+///
+/// This type closes it by construction: the only way to the value is a closure,
+/// the lock cannot outlive the call, and the closure cannot return a reference
+/// to the value (`F: FnOnce(&T) -> R` with `R` free of the borrow - the compiler
+/// enforces that, not a comment). A caller therefore cannot hold the borrow
+/// while parking, and cannot carry it to a second core.
+///
+/// It is `SpinLock` + interrupt masking, the same pair `CsMutex` uses, so a
+/// conversion from `CsMutex` changes the call sites and nothing else.
+pub struct Cell<T> {
+    lock: Reentrant,
+    cell: RefCell<T>,
+}
+
+// SAFETY: the `RefCell` is reachable only inside a closure run while this core
+// holds `lock`; `T: Send` plus the atomic hand-off makes that exclusive across
+// cores, and the closure's `R` cannot borrow the value.
+unsafe impl<T: Send> Sync for Cell<T> {}
+
+impl<T> Cell<T> {
+    /// A cell holding `value`, unlocked.
+    pub const fn new(value: T) -> Self {
+        Self {
+            lock: Reentrant::new(),
+            cell: RefCell::new(value),
+        }
+    }
+
+    /// Run `f` with shared access to the value, holding both locks for the
+    /// whole call.
+    ///
+    /// **This type masks interrupts itself.** That is the difference from
+    /// [`CsMutex::borrow`], which takes a `cs` the caller already holds and so
+    /// still leaves "did I remember the critical section" to the caller. A
+    /// `Cell` takes no `cs`: the mask and the cross-core lock are both acquired
+    /// here and released before `f` returns, so there is no state in which a
+    /// caller can hold the value unprotected. The closure is the only path to
+    /// the value, and its return type cannot borrow from it.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        critical_section::with(|_cs| {
+            let _guard = self.lock.lock();
+            f(&self.cell.borrow())
+        })
+    }
+
+    /// [`Cell::with`] with exclusive access.
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        critical_section::with(|_cs| {
+            let _guard = self.lock.lock();
+            f(&mut self.cell.borrow_mut())
+        })
+    }
+
+    /// Build the whole value once, at boot, through a mutable reference.
+    ///
+    /// The one door a `static` can still reach, and it needs `&mut self`: a
+    /// caller holding `&mut` is the only owner, so nothing else can be reading.
+    pub fn get_mut(&mut self) -> &mut T {
+        // SAFETY: `&mut self` excludes every other reference.
+        unsafe { &mut *self.cell.as_ptr() }
+    }
+}
+
 /// Exclusive access to a [`SpinLock`]'s value; releases on drop.
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,

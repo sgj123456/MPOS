@@ -11,7 +11,7 @@
 //! only state no preempted task can hold, and a holder masks interrupts first.
 
 pub use mpos_spin::{
-    CsMutex, CsRef, CsRefRead, CsRefWrite, Guard, Reentrant, ReentrantGuard, SpinLock,
+    Cell, CsMutex, CsRef, CsRefRead, CsRefWrite, Guard, Reentrant, ReentrantGuard, SpinLock,
 };
 
 /// Install the machine's "which core is this" answer into the leaf lock.
