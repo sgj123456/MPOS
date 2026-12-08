@@ -37,8 +37,21 @@ use critical_section::Mutex;
 
 /// The physical memory manager. A `static` because it must exist before the heap
 /// does, and because the boot has no task to own it.
+///
+/// **Private on purpose.** It is reachable only through [`with_pmm`] and
+/// [`with_pmm_read`], which take [`PMM_LOCK`] as well as the interrupt mask.
+/// It used to be `pub`, and four callers outside this module read it with a bare
+/// `PMM.borrow(cs).borrow()` - interrupt masking on *one* core, no cross-core
+/// exclusion - while the allocator itself mutated the same `Buddy` free lists
+/// under both. `critical_section` cannot tell a one-core section from a cross-core
+/// one (the same shortfall `crate::sync`'s header records for `CsMutex`), so those
+/// reads were a second `&` handed to a core that never took the lock, racing a
+/// `&mut`: `Pmm`'s fields are plain `usize`s, not atomics, so it is undefined
+/// behaviour and its symptom is `RefCell already borrowed` on a core that did
+/// nothing wrong. All four now go through [`frame_stats`], and making the static
+/// private is what keeps the fifth from being written.
 #[cfg(target_os = "none")]
-pub static PMM: Mutex<RefCell<Pmm>> = Mutex::new(RefCell::new(Pmm::empty()));
+static PMM: Mutex<RefCell<Pmm>> = Mutex::new(RefCell::new(Pmm::empty()));
 
 /// Cross-core exclusion for the frame allocator. `PMM`'s mutex masks interrupts
 /// on the core holding it, which stops this core's tasks and handlers but says
@@ -52,8 +65,26 @@ static PMM_LOCK: crate::sync::spin::SpinLock<()> = crate::sync::spin::SpinLock::
 #[cfg(target_os = "none")]
 fn with_pmm<R>(f: impl FnOnce(&mut Pmm) -> R) -> R {
     critical_section::with(|cs| {
+        // `R5`'s order: the mask first, then the cross-core lock, and both
+        // released before the closure returns - this door never parks.
         let _cross = PMM_LOCK.lock();
         f(&mut PMM.borrow(cs).borrow_mut())
+    })
+}
+
+/// [`with_pmm`] for a reader: the same two locks, a shared borrow.
+///
+/// A read still needs the cross-core lock, and that is the part worth naming:
+/// the allocator mutates `Buddy`'s free lists through `with_pmm`, so a reader
+/// holding only this core's interrupt mask aliases a writer on another core.
+/// Read-only does not mean lock-free unless the field is an atomic, and these
+/// are not - so a reader takes the same lock, and pays for it with
+/// [`PMM_LOCK`] held for the length of one closure rather than a mutation.
+#[cfg(target_os = "none")]
+fn with_pmm_read<R>(f: impl FnOnce(&Pmm) -> R) -> R {
+    critical_section::with(|cs| {
+        let _cross = PMM_LOCK.lock();
+        f(&PMM.borrow(cs).borrow())
     })
 }
 
@@ -446,7 +477,7 @@ pub fn free_pages(virt: usize, order: usize) {
 
 #[cfg(target_os = "none")]
 pub fn frame_stats() -> FrameStats {
-    with_pmm(|pmm| FrameStats {
+    with_pmm_read(|pmm| FrameStats {
         zones: pmm.zone_count(),
         free: pmm.free_frames(),
         total: pmm.total_frames(),

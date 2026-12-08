@@ -5462,16 +5462,14 @@ fn write_statfs(buf: usize, name: &str, fsid: u64, stats: Option<crate::vfs::FsS
     } else {
         let memory_backed = matches!(name, "ramfs" | "tmpfs" | "devfs" | "devtmpfs");
         if memory_backed {
-            critical_section::with(|cs| {
-                let pmm = crate::mm::PMM.borrow(cs).borrow();
-                (
-                    4096u64,
-                    (pmm.total_frames() * 4) as u64,
-                    (pmm.free_frames() * 4) as u64,
-                    0u64,
-                    0u64,
-                )
-            })
+            let stats = crate::mm::frame_stats();
+            (
+                4096u64,
+                (stats.total * 4) as u64,
+                (stats.free * 4) as u64,
+                0u64,
+                0u64,
+            )
         } else {
             (4096, 0, 0, 0, 0)
         }

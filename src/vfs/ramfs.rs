@@ -130,7 +130,7 @@ impl Usage {
     /// pages).
     #[cfg(target_os = "none")]
     pub fn new() -> Arc<Usage> {
-        let frames = critical_section::with(|cs| crate::mm::PMM.borrow(cs).borrow().total_frames());
+        let frames = crate::mm::frame_stats().total;
         Usage::with_limits((frames as u64) * 4096 / 4, (frames as u64) / 2)
     }
 
@@ -1887,7 +1887,7 @@ fn parse_size(text: &str) -> VfsResult<u64> {
 /// The memory `size=N%` is a percentage of: Linux's `totalram_pages` in bytes.
 #[cfg(target_os = "none")]
 fn total_ram_bytes() -> u64 {
-    let frames = critical_section::with(|cs| crate::mm::PMM.borrow(cs).borrow().total_frames());
+    let frames = crate::mm::frame_stats().total;
     (frames as u64) * 4096
 }
 

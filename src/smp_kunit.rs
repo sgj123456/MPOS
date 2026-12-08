@@ -21,6 +21,7 @@ use alloc::string::String;
 
 use crate::case_check;
 use crate::kunit::{Case, Phase, Suite};
+use crate::mm::{alloc_frames, frame_stats, free_frames};
 use crate::println;
 
 /// The suite this module contributes to the boot's self-tests.
@@ -68,6 +69,10 @@ pub const SUITE: Suite = Suite {
             name: "a_scheduler_task_keeps_its_trampoline_clear",
             run: a_scheduler_task_keeps_its_trampoline_clear,
         },
+        Case {
+            name: "frame_stats_race_no_already_borrowed",
+            run: frame_stats_race_no_already_borrowed,
+        },
     ],
 };
 
@@ -77,6 +82,84 @@ pub const SUITE: Suite = Suite {
 /// The durable half of the boot's work probe: a machine whose picker hands a
 /// core only its own flagged probes, or whose run queue is still per-core,
 /// leaves the count at zero.
+/// A reader of the frame counters, on one core, against an allocator running on
+/// another - the shape that used to hand a second `&mut` to a core that never
+/// took the cross-core lock.
+///
+/// `PMM` is a `critical_section::Mutex<RefCell<Pmm>>`, so its mask stops this
+/// core's tasks and handlers and says nothing to another core. Four callers read
+/// it with a bare `PMM.borrow(cs).borrow()` while `with_pmm` mutated the same
+/// `Buddy` free lists under `PMM_LOCK` - a shared and an exclusive reference to
+/// one `RefCell` at once. `Pmm`'s fields are plain `usize`s, so it is undefined
+/// behaviour, and its symptom is `RefCell already borrowed` on a core that did
+/// nothing wrong. All four now go through `frame_stats`, which takes the same
+/// lock as the allocator, and `PMM` is private so a fifth cannot be written.
+///
+/// This case pins the *lock*: it would go red as the panic above if
+/// `frame_stats` ever stopped taking `PMM_LOCK`, and it also catches a leaked
+/// frame, since the reader compares before and after a churn of the allocator.
+fn frame_stats_race_no_already_borrowed(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let ready = crate::smp::ready_count();
+    if ready == 0 {
+        // One core has no second core to race with, and `critical_section`
+        // alone is honest there - the defect this pins only exists across
+        // cores. The gate boots lane 0 at four cores, so the claim is measured
+        // on the machine that can break it.
+        println!("mm: one core, so a cross-core stats read is not measured");
+        return Ok(());
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU32::new(0));
+    let reader = {
+        let stop = stop.clone();
+        let reads = reads.clone();
+        crate::sched::spawn_ap_runnable(move || {
+            while !stop.load(Ordering::Acquire) {
+                // The question the four callers asked, asked on a core that
+                // does not hold the allocator: this takes the cross-core lock.
+                let s = frame_stats();
+                let _ = s.total;
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    let mut all = [0u32; 8];
+    let n = crate::smp::ids(&mut all);
+    let boot = crate::smp::boot_id();
+    crate::hal::wake_application_processors(&all[..n], boot);
+
+    let before = frame_stats().free;
+    let mut churn = 0u32;
+    for _ in 0..2000 {
+        if let Some(frame) = alloc_frames(0) {
+            free_frames(frame, 0);
+            churn += 1;
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let _ = reader;
+    let after = frame_stats().free;
+
+    case_check!(
+        reads.load(Ordering::Relaxed) > 0,
+        "the application processor never read the frame counters, so nothing raced"
+    );
+    case_check!(
+        before == after,
+        "frames leaked across the churn: {before} free before, {after} after ({churn} pairs)"
+    );
+    println!(
+        "{} stats read(s) on another core against {churn} alloc/free pairs, no leak",
+        reads.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
+
 fn every_started_core_ran_the_work_it_owned(_info: &crate::boot::BootInfo) -> Result<(), String> {
     let want = 1 + crate::smp::ready_count();
     if want < 2 {
@@ -506,6 +589,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "every_started_core_ran_the_work_it_owned",
             run: every_started_core_ran_the_work_it_owned,
+        },
+        Case {
+            name: "frame_stats_race_no_already_borrowed",
+            run: frame_stats_race_no_already_borrowed,
         },
         Case {
             name: "a_task_queued_for_a_core_runs_quickly",

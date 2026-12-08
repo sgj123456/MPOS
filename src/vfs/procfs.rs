@@ -6239,10 +6239,8 @@ fn uptime_line(secs: u64, centis: u64, idle_secs: u64, idle_centis: u64) -> allo
 /// management would say.
 #[cfg(target_os = "none")]
 fn meminfo_kb() -> (u64, u64) {
-    let (total, free) = critical_section::with(|cs| {
-        let pmm = crate::mm::PMM.borrow(cs).borrow();
-        (pmm.total_frames(), pmm.free_frames())
-    });
+    let stats = crate::mm::frame_stats();
+    let (total, free) = (stats.total, stats.free);
     let kb = |frames: usize| (frames as u64) * 4096 / 1024;
     (kb(total), kb(free))
 }
