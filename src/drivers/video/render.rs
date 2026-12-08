@@ -51,8 +51,7 @@ static RENDER_PID: AtomicU32 = AtomicU32::new(0);
 /// screens' critical section: it is its own, and it never holds the device.
 static REQ: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
-static WAITERS: crate::sync::spin::CsMutex<Vec<TaskId>> =
-    crate::sync::spin::CsMutex::new(Vec::new());
+static WAITERS: crate::sync::spin::Cell<Vec<TaskId>> = crate::sync::spin::Cell::new(Vec::new());
 
 /// A screen changed and needs repainting. Set by whoever feeds a grid, so the
 /// render task wakes on the next keystroke instead of waiting out its beat -
@@ -93,8 +92,8 @@ static RESIZE_TARGET: AtomicUsize = AtomicUsize::new(0);
 static RESIZE_SEQ: AtomicU32 = AtomicU32::new(0);
 static RESIZE_ACK: AtomicU32 = AtomicU32::new(0);
 static RESIZE_OK: AtomicBool = AtomicBool::new(false);
-static RESIZE_WAITERS: crate::sync::spin::CsMutex<Vec<TaskId>> =
-    crate::sync::spin::CsMutex::new(Vec::new());
+static RESIZE_WAITERS: crate::sync::spin::Cell<Vec<TaskId>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
 /// Re-present the DRM master's current framebuffer onto the scanout. Set by
 /// `drm::grant_and_resent` when the screen moves back onto the master's console:
@@ -273,10 +272,9 @@ struct Pending {
 }
 
 /// The jobs waiting for the render task, in the order they were posted.
-static JOBS: crate::sync::spin::CsMutex<VecDeque<Arc<Pending>>> =
-    crate::sync::spin::CsMutex::new(VecDeque::new());
-static JOB_WAITERS: crate::sync::spin::CsMutex<Vec<TaskId>> =
-    crate::sync::spin::CsMutex::new(Vec::new());
+static JOBS: crate::sync::spin::Cell<VecDeque<Arc<Pending>>> =
+    crate::sync::spin::Cell::new(VecDeque::new());
+static JOB_WAITERS: crate::sync::spin::Cell<Vec<TaskId>> = crate::sync::spin::Cell::new(Vec::new());
 
 /// Ask the render task to perform a device command, and park until it has.
 ///
@@ -298,9 +296,7 @@ pub fn job(kind: Job) -> isize {
         done: AtomicBool::new(false),
         result: AtomicIsize::new(crate::err::EIO),
     });
-    critical_section::with(|cs| {
-        JOBS.borrow(cs).borrow_mut().push_back(pending.clone());
-    });
+    JOBS.with_mut(|jobs| jobs.push_back(pending.clone()));
     let me = crate::sched::current();
     // A task that has already run its exit path is never scheduled again, so
     // parking for the job's result would park forever - the completion wake
@@ -314,17 +310,14 @@ pub fn job(kind: Job) -> isize {
         wake_task();
         return 0;
     }
-    critical_section::with(|cs| {
-        let mut waiters = JOB_WAITERS.borrow(cs).borrow_mut();
+    JOB_WAITERS.with_mut(|waiters| {
         if !waiters.contains(&me) {
             waiters.push(me);
         }
     });
     wake_task();
     crate::sched::block_until(|| pending.done.load(Ordering::Relaxed));
-    critical_section::with(|cs| {
-        JOB_WAITERS.borrow(cs).borrow_mut().retain(|&w| w != me);
-    });
+    JOB_WAITERS.with_mut(|waiters| waiters.retain(|&w| w != me));
     pending.result.load(Ordering::Relaxed)
 }
 
@@ -332,14 +325,13 @@ pub fn job(kind: Job) -> isize {
 /// a requester that posted a job and woke this task needs the task to look, and
 /// nothing else in the loop would make it.
 fn jobs_pending() -> bool {
-    critical_section::with(|cs| !JOBS.borrow(cs).borrow().is_empty())
+    JOBS.with(|jobs| !jobs.is_empty())
 }
 
 /// Perform every queued job, in order, and wake whoever asked.
 fn drain_jobs(device: &mut dyn GpuDevice) {
     loop {
-        let Some(pending) = critical_section::with(|cs| JOBS.borrow(cs).borrow_mut().pop_front())
-        else {
+        let Some(pending) = JOBS.with_mut(|jobs| jobs.pop_front()) else {
             return;
         };
         let result = perform(device, &pending.kind);
@@ -348,8 +340,7 @@ fn drain_jobs(device: &mut dyn GpuDevice) {
         // release/acquire ordering behind `block_until` is about.
         pending.result.store(result, Ordering::Relaxed);
         pending.done.store(true, Ordering::Relaxed);
-        let waiters =
-            critical_section::with(|cs| core::mem::take(&mut *JOB_WAITERS.borrow(cs).borrow_mut()));
+        let waiters = JOB_WAITERS.with_mut(core::mem::take);
         for id in waiters {
             crate::sched::wake(id);
         }
@@ -529,8 +520,7 @@ pub fn resize_blocking(width: u32, height: u32) -> bool {
         Ordering::Relaxed,
     );
     let seq = RESIZE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    critical_section::with(|cs| {
-        let mut waiters = RESIZE_WAITERS.borrow(cs).borrow_mut();
+    RESIZE_WAITERS.with_mut(|waiters| {
         if !waiters.contains(&me) {
             waiters.push(me);
         }
@@ -540,9 +530,7 @@ pub fn resize_blocking(width: u32, height: u32) -> bool {
     // that sees `RESIZE_SEQ` advanced has a target to build.
     wake_task();
     crate::sched::block_until(|| RESIZE_ACK.load(Ordering::Relaxed) >= seq);
-    critical_section::with(|cs| {
-        RESIZE_WAITERS.borrow(cs).borrow_mut().retain(|&w| w != me);
-    });
+    RESIZE_WAITERS.with_mut(|waiters| waiters.retain(|&w| w != me));
     RESIZE_OK.load(Ordering::Relaxed)
 }
 
@@ -719,9 +707,7 @@ fn task() {
             let ok = resize_to(&mut *device, &view, width, height);
             RESIZE_OK.store(ok, Ordering::Relaxed);
             RESIZE_ACK.store(RESIZE_SEQ.load(Ordering::Relaxed), Ordering::Relaxed);
-            let waiters = critical_section::with(|cs| {
-                core::mem::take(&mut *RESIZE_WAITERS.borrow(cs).borrow_mut())
-            });
+            let waiters = RESIZE_WAITERS.with_mut(core::mem::take);
             for id in waiters {
                 crate::sched::wake(id);
             }
@@ -903,8 +889,7 @@ fn task() {
             // is woken by, and what `FBIO_WAITFORVSYNC` waits for.
             LANDINGS.fetch_add(1, Ordering::Relaxed);
             DONE.store(req, Ordering::Relaxed);
-            let waiters =
-                critical_section::with(|cs| core::mem::take(&mut *WAITERS.borrow(cs).borrow_mut()));
+            let waiters = WAITERS.with_mut(core::mem::take);
             for id in waiters {
                 crate::sched::wake(id);
             }
@@ -1130,8 +1115,7 @@ pub fn request_flush_blocking() {
     }
     let me = crate::sched::current();
     let seq = REQ.fetch_add(1, Ordering::Relaxed) + 1;
-    critical_section::with(|cs| {
-        let mut waiters = WAITERS.borrow(cs).borrow_mut();
+    WAITERS.with_mut(|waiters| {
         if !waiters.contains(&me) {
             waiters.push(me);
         }
@@ -1141,9 +1125,7 @@ pub fn request_flush_blocking() {
     // is read at all.
     wake_task();
     crate::sched::block_until(|| DONE.load(Ordering::Relaxed) >= seq);
-    critical_section::with(|cs| {
-        WAITERS.borrow(cs).borrow_mut().retain(|&w| w != me);
-    });
+    WAITERS.with_mut(|waiters| waiters.retain(|&w| w != me));
 }
 
 /// The render task's id, so a producer that just changed a screen can nudge it
