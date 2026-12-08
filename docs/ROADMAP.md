@@ -60,6 +60,9 @@ One-glance status of the whole roadmap.
 - [x] SDHCI/eMMC (the gate's x86 image is an eMMC on a QEMU SDHCI controller,
       `/dev/mmcblk0` (major 179), §15.48)
 - [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and **every core answers it** (§15.52 - the read was one of three until the per-core INIT was replaced by one broadcast INIT, its deassert and a SIPI to each; the heartbeat probe that named it is there). **Per-processor blocks** are the next rung: `src/percpu.rs`'s `Cpu` table (`task`/`irq_depth`/`need_resched`), attached by the boot and every AP, indexed by the machine's own id, proven distinct (`3 distinct of 3`, §15.52's tail); the register base is deferred because `swapgs` already owns GS in ring 0, and each core serves jobs posted from the boot (`3 of 3` ran one); a cross-core TLB shootdown rides the same post-and-wake (`4 of 4` flushed, §15.52's tail). The scheduler's table is one lock now: `with_table` takes a per-core token (`CPUIndex`: `CPUID.01H:EBX[31:24]` / What remains is the design under it: `home_core` is a stopgap, and the next rung removes it for per-core run queues with an idle core taking a task another queue holds - a user task can then be picked anywhere its address space can be restored, which `prepare` already does per core. **Measured on the way (2026-12-05):** deleting `home_core` cannot be done by making the visible mask "born narrow" - the mask is what `sched_getaffinity` answers and what `nproc` counts, so a task born with one bit turned a four-core guest back into one (`t-procstat`, `t-sched-getaffinity`) and took the second machine down before its self-test printed; the two questions are placement (which core may pick it) and the mask (what userspace is told), and only Linux's answer - any core picks, the mask starts whole and narrows on request - closes the gap.
+**Measured 2026-12-08:** mask-only hung 10 of 12 four-core `run` boots (pid 1 in `mount(2)`); one
+died `#PF rbp-0x48` in `sleep_until`. Both half-rules are green, so it needs a kernel task *and* a
+user task roaming; `lane_cpus` boots lane 0 at four now (§6.213). Placement stays `home_core`.
 `MPIDR_EL1`) and spins a `compare_exchange_weak` on `TABLE_OWNER`, so two cores cannot be inside `&mut Table`
 at once while a recursive entry from the same core still passes (`smp::table_lock_holds_across_cores`: the boot
 plus 3 APs, 16000 entries, no increment lost, kunit 54/0 - §15.52's tail). The rest - work on an AP, per-core
@@ -1110,9 +1113,18 @@ artifact and no `mpos.elf` - which is §15's `run()` and costs none of the three
 (`docs/notes/17-smp-deferral.md`); the tree then grew the pieces a second core needs rung by rung,
 and the model is `docs/ARCHITECTURE.md` §7's three layers. The instrument it built survives and is
 still worth reading (`sched::latency`: `syscall max`/p99 per span, the per-core last-syscall ledger,
-`machine_state()` behind `^A s`). What remains is one named gap, not a tier: a task that never
-expressed an affinity mask stays on the core it was born on, because a stolen user task needs a
-per-core kernel mapping and SIMD save state this machine does not restore yet (`docs/notes/` §13.16).
+`machine_state()` behind `^A s`). The two things this line used to blame are landed, checked rather
+than assumed: each core has the kernel mapping (`ttbr1_el1`/`tcr_el1`/`mair_el1` in the aarch64 AP
+handoff) and its own SIMD state (`cpacr_el1` there, `enable_user_simd` on x86). Two defects were the
+rest. A page-table edit on one core was never broadcast - every aarch64 flush was the local `tlbi
+vmalle1` - so two threads of one `CLONE_VM` process on two cores walked stale descriptors; it is
+`vmalle1is` now, and `load_root0` keeps the local form because it runs on every dispatch (§13.16).
+And a task made ready on another core's behalf never woke that core: the policy layer queues and the
+runtime places, so nothing joined them, and two cores could each hold the other's work and sleep.
+`Scheduler.recently_ready` records every door that makes a task ready, `Table::ready_wake_mask`
+answers which cores may run it with the picker's own predicate, and the IPI goes after the table
+lock is released (§6.210). What remains is load balancing and cross-core signal delivery, not
+placement: a task whose mask allows several cores still runs where it was queued.
 
 1. **namespaces** (§6.3) — **complete** (2026-10-25): all eight kinds of `namespaces(7)` are served, each with its pin, CGROUP last with the tree it views (§6.25). What remains in the family is parity work, not kinds — the mount's re-rooting inside a cgroup namespace, controllers behind the tree if a caller ever needs one. The original text follows for the record of how each rung landed: UTS, MNT, PID, NET and TIME are landed, and the ladder's remaining work  
    is named per rung: a **wire that can move** into a namespace has landed (2026-10-16) -  

@@ -1662,11 +1662,22 @@ pub fn handle_getcpu(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             failed = true;
             continue;
         }
-        // Zero is the honest answer, not a placeholder: these boards boot one
-        // CPU (the image says `qemu.cpus = 1`) and no machine model here has a
-        // NUMA node, so the processor that ran the caller is 0 and its node is
-        // 0. A caller that needs to see the numbers move needs a second CPU.
-        unsafe { (ptr as *mut u32).write_unaligned(0) };
+        // `cpu` is the core that ran the caller, `node` is 0 - no machine model
+        // here has a NUMA node, and Linux answers 0 for a machine with one node
+        // rather than refusing the half it has nothing to say about. The core
+        // is read from the machine (`hal::core_index`), not written as a zero:
+        // a literal 0 was the boot core's answer on a uniprocessor and is a lie
+        // the moment `qemu.cpus` names more than one - `sched_getaffinity`
+        // beside it already placed a task on core 1 while this door told the
+        // same caller it was on core 0, and `/proc/<pid>/stat`'s field 39 read
+        // the third answer. Two doors over one question must read one record
+        // (`docs/notes/` §6.100's rule, measured here as the pin's own red).
+        let value = if ptr == cpu {
+            crate::hal::core_index() % crate::percpu::MAX_CPUS as u32
+        } else {
+            0
+        };
+        unsafe { (ptr as *mut u32).write_unaligned(value) };
     }
     if failed { err::EFAULT } else { 0 }
 }

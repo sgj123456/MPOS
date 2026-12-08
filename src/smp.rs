@@ -282,17 +282,6 @@ pub fn enter_scheduler_job() {
     crate::sched::run_scheduler_here();
 }
 
-/// Let the application processors take ordinary kernel tasks, or stop them.
-/// Off by default: much of this kernel is still written for one core (a task
-/// that prints, a task that pumps a device), so a core is only let into that
-/// work while the boot asks it to demonstrate the shared queue.
-#[cfg(target_os = "none")]
-/// Let the application processors arm their own periodic timers, or stop them.
-#[cfg(target_os = "none")]
-pub fn allow_ap_timers(allowed: bool) {
-    crate::sched::allow_ap_timers(allowed);
-}
-
 static WORK_LEFT: AtomicU32 = AtomicU32::new(0);
 static WORK_BASELINE: [AtomicU32; MAX_CPUS] = [
     AtomicU32::new(0),

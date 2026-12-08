@@ -1454,19 +1454,26 @@ pub fn charge_cpu(in_user: bool) {
         // (the p.c probe): the three figures move only at
         // 5-second boundaries, and four spinners lift the one-minute average
         // from 1.94 to 2.27 at the next one.
-        if crate::sched::loadavg::sample_tick(crate::hal::TICK_HZ) {
+        //
+        // Only the boot processor's tick counts: `sample_tick` counts *calls*,
+        // and every core now takes a periodic tick of its own, so four cores
+        // sampling would resample four times per five seconds. `TICKS` is the
+        // machine's one clock and only core 0 moves it (`timer::tick`), so
+        // gating here makes the interval the machine's, not the fleet's.
+        if crate::hal::core_index() == 0 && crate::sched::loadavg::sample_tick(crate::hal::TICK_HZ)
+        {
             // The same identity `cpustat::charge` uses: the scheduler's loop is
             // not a runnable task, and counting it would floor an idle machine's
             // load at about 0.9 instead of letting it decay to zero.
-            let running = usize::from(!super::is_scheduler(t.cur()));
-            let active = t.sched.ready_count() + t.sched.uninterruptible_count() + running;
+            let active =
+                t.sched.ready_count() + t.sched.uninterruptible_count() + t.running_count();
             crate::sched::loadavg::AVENRUN.update(active as u64);
         }
     });
 }
 
-/// How many tasks could run right now: the ready queues plus the one task
-/// holding the CPU.
+/// How many tasks could run right now: the ready queues plus every task a core
+/// is holding.
 ///
 /// This is `/proc/loadavg`'s fourth field's numerator - Linux's `nr_running`,
 /// which a shell reads as "how many jobs are waiting" - and deliberately not
@@ -1477,12 +1484,7 @@ pub fn charge_cpu(in_user: bool) {
 /// while the averages change once per five seconds.
 #[cfg(target_os = "none")]
 pub fn runnable_count() -> usize {
-    with_table(|t| {
-        // Linux's `nr_running` excludes the idle context, and this kernel's idle
-        // context is the scheduler's own loop.
-        let running = usize::from(!super::is_scheduler(t.cur()));
-        t.sched.ready_count() + running
-    })
+    with_table(|t| t.sched.ready_count() + t.running_count())
 }
 
 /// How many tasks are in an **uninterruptible** wait right now: Linux's

@@ -264,10 +264,21 @@ core::arch::global_asm!(
     // which removes a label whose address the image would have to map
     // executable twice.
     "br x5",
+    // The stub's end, so the boot can map every page it *spans* rather than the
+    // one page its first instruction sits on. The stub is a few hundred bytes
+    // and its start is wherever the linker put it: `map_exec_identity` maps one
+    // frame, and a start near the end of a page leaves the fetch after `msr
+    // sctlr_el1` in the next frame, which no identity mapping answers. Measured
+    // as an application processor that reports stage 2 and never stage 3
+    // (`docs/notes/` §13.34).
+    ".global mpos_ap_stub_end",
+    "mpos_ap_stub_end:",
 );
 
 unsafe extern "C" {
     fn mpos_ap_stub();
+    /// One past the stub's last instruction; only its address is used.
+    fn mpos_ap_stub_end();
 }
 
 macro_rules! read_el1 {
@@ -311,9 +322,24 @@ pub fn start(processors: &[u32], boot: u32, entry: usize) -> usize {
         read_el1!("vbar_el1"),
         read_el1!("cpacr_el1"),
     );
-    // The stub runs at its physical address until the `SCTLR` write, so that
-    // page must be executable under the tables it is about to switch to.
-    super::paging::map_exec_identity(stub_phys);
+    // The stub runs at its physical address until the `SCTLR` write, so every
+    // page it *spans* must be executable under the tables it is about to switch
+    // to - not just the one its entry point sits on. The stub is a few hundred
+    // bytes and the linker places it wherever the section lands, so a start near
+    // the end of a frame leaves the fetch after `msr sctlr_el1` in a frame no
+    // identity mapping answers: the core stops at stage 2 and the boot reports
+    // `0 of 3 ran the kernel's landing code`, which is a placement accident, not
+    // a machine that cannot start cores (`docs/notes/` §13.34).
+    let stub_len = mpos_ap_stub_end as *const () as usize - mpos_ap_stub as *const () as usize;
+    let last_phys = stub_phys + stub_len.saturating_sub(1);
+    let mut phys = stub_phys & !(mpos_vm::PAGE_SIZE - 1);
+    loop {
+        super::paging::map_exec_identity(phys);
+        if phys >= last_phys {
+            break;
+        }
+        phys += mpos_vm::PAGE_SIZE;
+    }
     let mut accepted = 0;
     for &id in processors.iter().filter(|&&id| id != boot) {
         let slot = HANDED.load(Ordering::Acquire);

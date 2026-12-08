@@ -26,7 +26,7 @@ use crate::vfs::file::FdTable;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 /// Twenty (type, value) pairs, `AT_NULL` included. Sixteen was the count before
 /// `rseq`'s feature pair (`AT_RSEQ_FEATURE_SIZE`/`AT_RSEQ_ALIGN`) joined the
@@ -1371,6 +1371,7 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
             next_timer_id: 0,
             trace: Tracing::default(),
         });
+        t.publish_tenant(slot);
         t.sched.push_ready(INIT_PID, Priority::NORMAL);
         Ok(INIT_PID)
     })
@@ -1601,6 +1602,7 @@ pub fn try_spawn_user(
             next_timer_id: 0,
             trace: Tracing::default(),
         });
+        t.publish_tenant(slot);
         let id = TaskId(slot);
         t.sched.push_ready(id, priority);
         // A parent waiting for a child wakes here, in the same critical
@@ -1631,6 +1633,7 @@ pub fn init() {
 
     with_table(|t| {
         t.tasks[BOOT_SLOT] = Some(Task::adopted());
+        t.publish_tenant(BOOT_SLOT);
         t.set_cur(TaskId(BOOT_SLOT));
 
         // The scheduler is a task like any other except that its body never
@@ -1670,26 +1673,6 @@ pub(crate) fn run_scheduler_here() {
     // would preempt a core that has not yet published its own scheduler as the
     // running task.
     scheduler_loop()
-}
-
-/// Whether an application processor may arm its own periodic timer.
-///
-/// Off until the boot asks, for the same reason [`AP_WORK`] is off: an
-/// application processor's clock interrupt runs a path the machine has not
-/// finished sorting out (a four-core boot has, once in about fifteen runs,
-/// faulted at `#PF at 0x0` on the first tick an application processor took),
-/// and steady-state cores have nothing to preempt. Only the turn that
-/// demonstrates preemption wants a tick.
-static AP_TICK: AtomicBool = AtomicBool::new(false);
-
-/// Let the application processors arm their periodic timers, or stop them.
-pub(crate) fn allow_ap_timers(allowed: bool) {
-    AP_TICK.store(allowed, Ordering::Release);
-}
-
-/// Whether they may right now.
-pub(crate) fn ap_timers_allowed() -> bool {
-    AP_TICK.load(Ordering::Acquire)
 }
 
 pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {

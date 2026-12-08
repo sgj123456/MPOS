@@ -12,6 +12,7 @@
 //! aging pass can be added here without touching any assembly.
 
 use alloc::collections::{BinaryHeap, VecDeque};
+use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
 
 /// How many priority bands exist. A `Priority` is an index into them, so this
@@ -157,6 +158,19 @@ impl PartialOrd for Sleeper {
 pub struct Scheduler {
     ready: [VecDeque<TaskId>; BANDS],
     sleeping: BinaryHeap<Reverse<Sleeper>>,
+    /// The ids this scheduler put on a ready queue since the last
+    /// [`drain_recently_ready`](Self::drain_recently_ready).
+    ///
+    /// A queue entry is not a delivery: a core with nothing to do sits parked
+    /// with no timer of its own, so the task is only *reachable* until some
+    /// core is told to come and look. The policy owns no cores and cannot ask
+    /// whether one is parked, so it records **what** it made runnable and the
+    /// runtime answers **who** to wake - once per borrow, from a mask, rather
+    /// than at each of the doors that make a task ready.
+    ///
+    /// Nothing else reads it, and the outermost table borrow empties it, so it
+    /// never outlives the wake it describes.
+    recently_ready: Vec<TaskId>,
     /// The clock as this scheduler last saw it, updated by [`Scheduler::advance`].
     /// Nanoseconds since boot; the policy never reads a clock itself.
     now: u64,
@@ -169,6 +183,7 @@ impl Scheduler {
         Scheduler {
             ready: [const { VecDeque::new() }; BANDS],
             sleeping: BinaryHeap::new(),
+            recently_ready: Vec::new(),
             now: 0,
         }
     }
@@ -253,9 +268,34 @@ impl Scheduler {
             .any(|band| self.ready[band].iter().any(|&id| allowed(id)))
     }
 
-    /// Put a task at the back of its band's queue.
+    /// Put a task at the back of its band's queue, and record that some core
+    /// has to be told about it.
     pub fn push_ready(&mut self, id: TaskId, priority: Priority) {
+        self.push_ready_deferred(id, priority);
+        self.recently_ready.push(id);
+    }
+
+    /// [`push_ready`](Self::push_ready) with no wake-up recorded.
+    ///
+    /// One door needs this and only one: a task that yields puts **itself**
+    /// back on the queue, and its registers are still in the live frame until
+    /// the switch away from it has run. Waking the core that may run it from
+    /// here would let that core restore a half-written context, so the fact is
+    /// handed over instead as the `MIGRATE` hint the scheduler loop drains once
+    /// the switch has completed (`Table::requeue_current`).
+    pub fn push_ready_deferred(&mut self, id: TaskId, priority: Priority) {
         self.ready[priority.band()].push_back(id);
+    }
+
+    /// Hand every id made ready since the last call to `f`, and forget them.
+    ///
+    /// The buffer is drained rather than taken so its allocation survives the
+    /// pass: this runs inside the task table's own borrow, on the path every
+    /// syscall takes.
+    pub fn drain_recently_ready(&mut self, mut f: impl FnMut(TaskId)) {
+        for id in self.recently_ready.drain(..) {
+            f(id);
+        }
     }
 
     /// Take a task out of every queue - ready and sleeping. It will never run
@@ -376,7 +416,7 @@ impl Scheduler {
         self.sleeping = rebuilt;
         match woken {
             Some(sleeper) => {
-                self.ready[sleeper.priority.band()].push_back(id);
+                self.push_ready(id, sleeper.priority);
                 true
             }
             None => false,
@@ -402,7 +442,7 @@ impl Scheduler {
             .is_some_and(|Reverse(next)| next.deadline <= now)
         {
             let Reverse(sleeper) = self.sleeping.pop().expect("peeked");
-            self.ready[sleeper.priority.band()].push_back(sleeper.id);
+            self.push_ready(sleeper.id, sleeper.priority);
             woken += 1;
         }
         woken
@@ -622,6 +662,46 @@ mod tests {
         let picked = sched.pick();
         assert_eq!(picked, Some(a));
         assert!(!sched.wake(a));
+    }
+
+    /// A queue entry is not a delivery. A core with nothing to do parks with no
+    /// timer of its own, so the only thing that can bring it back is a wake-up
+    /// addressed to it - and the runtime can only send one if it is told *what*
+    /// became runnable. Every door that makes a task ready therefore has to
+    /// record it here, and a door that forgets is a task nobody ever runs.
+    ///
+    /// Measured as a hang: a thread pinned to core 1 by `sched_setaffinity` and
+    /// woken by a futex on core 0 stayed parked for the rest of the program's
+    /// budget (`t-tlb-shared`, `docs/notes/` §6.210).
+    #[test]
+    fn every_door_that_makes_a_task_ready_reports_it() {
+        let (a, b, c) = (task(0), task(1), task(2));
+        let mut sched = Scheduler::new();
+        let mut told = Vec::new();
+
+        // The three doors that make a task ready: a fresh queue entry, the
+        // clock reaching a deadline, and a condition's owner waking a sleeper.
+        sched.push_ready(a, Priority::NORMAL);
+        sched.sleep(b, Priority::NORMAL, 10);
+        sched.advance(10);
+        sched.sleep(c, Priority::LOW, u64::MAX);
+        assert!(sched.wake(c), "c is parked until woken");
+
+        sched.drain_recently_ready(|id| told.push(id));
+        told.sort_by_key(|id| id.0);
+        assert_eq!(told, vec![a, b, c], "every new ready id is named once");
+
+        // Drained, not merely read: a second pass has nothing left to send.
+        let mut again = Vec::new();
+        sched.drain_recently_ready(|id| again.push(id));
+        assert!(again.is_empty());
+
+        // The one door that must *not* report is a task requeueing itself: its
+        // registers are still live until the switch away from it has run.
+        sched.push_ready_deferred(a, Priority::NORMAL);
+        let mut none = Vec::new();
+        sched.drain_recently_ready(|id| none.push(id));
+        assert!(none.is_empty(), "a yield is handed over, not woken");
     }
 
     #[test]

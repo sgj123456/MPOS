@@ -102,6 +102,63 @@ pub fn park_site(slot: usize) -> u8 {
 /// it by (`docs/notes/` §7 R.9), and the number names the loop.
 pub static LAST_SYSCALL: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 
+/// One word per slot: its tenant's generation, and whether that tenant is
+/// still alive - published so that "which task is this, and is it still there?"
+/// is answered **without the task table's lock**.
+///
+/// The lock it replaces was a genuine inversion, measured with a symbolised
+/// `gdb` attach on the four-core aarch64 sweep (`t-exec-concurrent`, two cores
+/// parked for ever): the ext4 block cache's `CsMutex` is taken *outside* the
+/// table lock by every claim, and three of the questions a claim asks about its
+/// owner (`crate::sched::current`, `current_generation`, `slot_tenant`) went
+/// back *into* the table lock from inside that borrow. One core therefore held
+/// the cache lock and wanted the table, another held the table and wanted the
+/// cache, and neither could be broken by a retry because neither side was
+/// wrong about anything. Both directions are load-bearing - a waker sets its
+/// condition and then needs the table lock to queue the waiter, so the
+/// table-then-cache side cannot go - which leaves the identity reads to stop
+/// asking the table at all.
+///
+/// The layout is `generation << 1 | dead`, with `0` meaning "no tenant": a
+/// generation is never zero for an occupied slot (the table starts at 1), so
+/// zero is free to mean empty. Bit 0 is the liveness half because the one
+/// writer that does not know the generation - a task marking itself `exited`
+/// from inside a `&mut` borrow of the table - can then set it with `fetch_or`
+/// and leave the number alone.
+///
+/// Written wherever the table's own answer changes (an install, a death, a
+/// release), always under the table lock, so it is a *publication* of that
+/// answer rather than a second book that could disagree with it.
+pub static TENANTS: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
+
+/// The liveness bit of a [`TENANTS`] word: set once the tenant has exited.
+const TENANT_DEAD: u64 = 1;
+
+/// The word [`TENANTS`] holds for a tenant, from the two facts the table keeps.
+const fn tenant_word(generation: u64, alive: bool) -> u64 {
+    (generation << 1) | if alive { 0 } else { TENANT_DEAD }
+}
+
+/// Publish that the tenant in `slot` has exited, for a caller already holding
+/// the table's own answer.
+///
+/// A read-modify-write rather than a store because the generation is not
+/// carried here: the death sites are inside `&mut` borrows of the table that
+/// cannot reach it, and the number does not change at a death anyway.
+pub(crate) fn note_tenant_exited(slot: usize) {
+    if let Some(word) = TENANTS.get(slot) {
+        word.fetch_or(TENANT_DEAD, Ordering::Release);
+    }
+}
+
+/// Publish that `slot` holds nobody, for the release pass - which walks
+/// `tasks` through `iter_mut` and so cannot borrow the table again to ask.
+pub(crate) fn note_tenant_released(slot: usize) {
+    if let Some(word) = TENANTS.get(slot) {
+        word.store(0, Ordering::Release);
+    }
+}
+
 /// Record `nr` as the running task's last syscall.
 pub fn note_syscall(nr: u32) {
     with_table(|t| {
@@ -405,7 +462,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 /// A process's user and group identity: the real, effective and saved id of
 /// each, which is the whole of what `setuid(2)`'s family manipulates, plus
 /// the supplementary groups `setgroups(2)` names - what a `doas` rule for
@@ -2378,34 +2435,95 @@ impl Table {
 
     /// May `task` run on a core whose per-core slot is `slot`?
     ///
-    /// Which core may run this task: the mask it expressed, or any core when it
-    /// never expressed one.
+    /// Which core may run this task: the mask it expressed, or - when it never
+    /// expressed one - the core it was born on.
     ///
     /// Linux's answer for a task that has not called `sched_setaffinity` is
-    /// "every online core" - `cpus_allowed` starts as the machine's set and
-    /// only a `set` narrows it - so a task that never expressed a mask is dealt
-    /// wherever the queue has room. A door that must place work on one
-    /// processor says so in the mask rather than in `home_core`
-    /// (`spawn_on_core`): `home_core` is where `fork` queues a child and what
-    /// `sched_getaffinity` falls back to, not a restriction.
+    /// "every online core", and that is *not* this line. The mask-only rule was
+    /// measured and refused: it wedges a four-core boot. Two of the three doors
+    /// are missing, and each is a separate piece of work rather than a line:
+    ///
+    /// * a page-table edit on one core is not broadcast to the others (x86 has
+    ///   no invalidate instruction, only an IPI, and its edit sites run inside
+    ///   the table lock, where waiting on a core that needs that lock is a
+    ///   deadlock - `flush_if_active` is still the local form, §13.16);
+    /// * the console write path is not serialized across cores, so two cores
+    ///   printing at once interleave byte by byte;
+    /// * and, measured 2026-12-08 on the four-core `cargo xtask run` boot, the
+    ///   combination strands a task on the virtio-blk completion mailbox and
+    ///   leaves every core idle with an empty ready queue: `switch_root` parked
+    ///   uninterruptibly in `mount(2)`, nothing left to deliver its wake
+    ///   (2 of 12 boots reached `mpos login:`, against 10 of 10 with this rule).
+    ///   The `#PF` at `rbp - 0x48` inside `sleep_until` (§6.213) is the same
+    ///   rule's second face.
+    ///
+    /// So placement is `home_core` until the per-core kernel mapping, the
+    /// broadcast flush, the console serialization and per-core run queues land.
+    /// A door that must place work on one processor says so in the mask rather
+    /// than in `home_core` (`spawn_on_core`): `home_core` is where `fork` queues
+    /// a child and what `sched_getaffinity` falls back to, not a restriction.
     pub(crate) fn may_run_on(task: &Task, slot: usize) -> bool {
         if task.affinity != u64::MAX {
             return task.affinity & (1u64 << slot) != 0;
         }
-        // Never expressed: the core it was born on, not "any core". Linux's
-        // `cpus_allowed` starts as the online set, and this is the difference
-        // that keeps a boot green - the rule was written down as mask-only one
-        // round early, while this line still answered `home_core`, so two
-        // "mask-only" sweeps were really reading the staged fallback. Measured
-        // 2026-12-06 with the fallback open: `virtio-mmio`'s interrupt path met
-        // a `RefCell` borrow held on another core (`mmio.rs:547`, 357 of 366
-        // programs red), and with that driver converted the lane hung before
-        // its first `=== RUN` under an exception storm (`ELR_EL1`
-        // `0xffff80004209f000`, EC 0x21). So placement on a mask alone is
-        // blocked on more than shared records - the per-core kernel mapping
-        // and SIMD save state a stolen task needs - and it stays staged until
-        // that is solved (`docs/notes/` §13.16).
+        // Never expressed: the core it was born on. The earlier measurements
+        // behind this line are the method's own note - `virtio-mmio` met a
+        // `RefCell` borrow held on another core (`mmio.rs:547`, 357 of 366
+        // programs red) when the fallback was open on the sweep, and the
+        // four-core session boot stranded a task on the block mailbox
+        // (`docs/notes/` §13.16, §6.213).
         (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
+    }
+
+    /// The cores that have to be told a task just became ready, as a bitmask.
+    ///
+    /// A queue entry is not a delivery. A core with nothing to run parks in
+    /// `idle` with no timer of its own, and only an interrupt brings it back -
+    /// so a task made ready for a parked core is a task nobody runs. The policy
+    /// records *what* it made ready (it owns no cores and cannot ask whether
+    /// one is parked); this is the other half, *who* may run it, and it is the
+    /// same question the picker asks (`may_run_on`), so a wake can never name a
+    /// core that would then refuse the task.
+    ///
+    /// This core is included when it may run the task: it is awake by
+    /// definition, and the sender filters itself out rather than the mask.
+    ///
+    /// Measured as a hang: a thread pinned to core 1 by `sched_setaffinity`
+    /// and woken by a futex on core 0 stayed parked for the rest of the
+    /// program's budget while the waker's own `FUTEX_WAKE` answered `1`, and
+    /// the same wait on core 0 returned on time (`docs/notes/` §6.210,
+    /// `t-tlb-shared`).
+    fn ready_wake_mask(&mut self) -> u64 {
+        let online = super::online_mask();
+        let tasks = &self.tasks;
+        let mut mask = 0u64;
+        self.sched.drain_recently_ready(|id| {
+            let Some(task) = tasks.get(id.0).and_then(Option::as_ref) else {
+                return;
+            };
+            if task.exited {
+                return;
+            }
+            // `ap_runnable` is deliberately not decided here. Those tasks are
+            // the boot's own probes (`smp::spawn_ap_task_probe` and the two
+            // preemption probes), and the door that starts one wakes exactly
+            // the core(s) it means - the preemption probe's whole premise is
+            // that **one** processor is woken so both of its tasks land on it,
+            // and a fan-out from here would put them on two and make the
+            // measurement read a coincidence. Their `home_core` is
+            // `u32::MAX`, which no slot answers, so `may_run_on` cannot place
+            // them either - the picker handles the flag before it asks
+            // (`next_turn`'s slot-0 arm). No user task carries the flag.
+            if task.ap_runnable {
+                return;
+            }
+            for slot in 0..crate::percpu::MAX_CPUS {
+                if online & (1u64 << slot) != 0 && Self::may_run_on(task, slot) {
+                    mask |= 1u64 << slot;
+                }
+            }
+        });
+        mask
     }
 
     fn core_slot() -> usize {
@@ -2424,10 +2542,56 @@ impl Table {
         self.currents[Self::core_slot()]
     }
 
+    /// How many tasks a core is holding right now, this one included.
+    ///
+    /// `nr_running` is a machine-wide number, and so is this kernel's ready
+    /// queue - one `Scheduler` per table, not per core. Reading only *this*
+    /// core's [`cur`](Table::cur) therefore under-counts by one per busy core:
+    /// measured on the four-core mask-only sweep, where the placement rule (the
+    /// mask alone) put the three spinner threads of `t-loadavg` on three other
+    /// cores and `/proc/loadavg` answered `1/16` where Linux answers `4/…`.
+    /// The same number is `procs_running`'s, and `t-procstat` read `1` for the
+    /// same reason.
+    ///
+    /// A core running its own scheduler loop is idle, not a runnable task - the
+    /// rule `cpustat::charge` states for one core, applied to every one.
+    pub(crate) fn running_count(&self) -> usize {
+        self.currents
+            .iter()
+            .filter(|id| !is_scheduler(**id))
+            .count()
+    }
+
     /// Record that this core is now running `id`.
+    ///
+    /// Two records, one write: the table's `currents` (read by *other* cores,
+    /// under this lock) and the per-processor block (read by this core with no
+    /// lock at all). [`current`] reads the second, which is what keeps an
+    /// identity question off the table lock from inside a claim's borrow - the
+    /// inversion [`TENANTS`] records. Publishing both here rather than only in
+    /// [`enter`](Table::enter) is what makes the two agree at every instant, so
+    /// the lock-free answer is the locked one and not a near miss.
     pub(crate) fn set_cur(&mut self, id: TaskId) {
         let slot = Self::core_slot();
         self.currents[slot] = id;
+        #[cfg(target_os = "none")]
+        crate::percpu::here().set_task(id.0 as u32);
+    }
+
+    /// Publish what this table says about `slot` into [`TENANTS`].
+    ///
+    /// Called at every point the answer changes: a task installed, a task
+    /// marked `exited`, a slot released. It derives both halves from the table
+    /// rather than taking them from its caller, so a future writer that forgets
+    /// one of them cannot make the two records disagree.
+    pub(crate) fn publish_tenant(&self, slot: usize) {
+        let word = match self.tasks.get(slot).and_then(Option::as_ref) {
+            Some(task) => tenant_word(self.generations[slot], !task.exited),
+            None => 0,
+        };
+        if let Some(cell) = TENANTS.get(slot) {
+            cell.store(word, Ordering::Release);
+        }
     }
 
     pub(crate) fn enter(&mut self, id: TaskId) -> (*mut Context, *const Context) {
@@ -2689,7 +2853,10 @@ impl Table {
     pub(crate) fn requeue_current(&mut self) {
         let id = self.cur();
         let priority = self.task(id).priority;
-        self.sched.push_ready(id, priority);
+        // Deferred, not `push_ready`: this task's registers are still in the
+        // live frame until the switch away from it has run, so the wake-up is
+        // handed over as the `MIGRATE` hint below rather than sent from here.
+        self.sched.push_ready_deferred(id, priority);
         // A task an affinity mask confines to other cores cannot be picked
         // here. The core that *can* run it is parked in `idle` and sleeps until
         // an IPI, so wake it - but only once this core has finished switching
@@ -3460,6 +3627,7 @@ impl Table {
             next_timer_id: 0,
             trace: Tracing::default(),
         });
+        self.publish_tenant(slot);
         TaskId(slot)
     }
 
@@ -3922,6 +4090,9 @@ impl Table {
             // would name whatever task next took the slot.
             super::release_pid(task, slot);
             *entry = None;
+            // The slot holds nobody now, and a claim's `slot_tenant` must read
+            // that without the lock this loop is inside.
+            note_tenant_released(slot);
         }
         // The table borrow is released, so the parent's `super::mm::Mm` is reachable now.
         // Saturating, so a child cannot wrap the parent's counter; a parent whose
@@ -3937,7 +4108,29 @@ impl Table {
         }
     }
 }
+/// The task this core is running - the machine's cheapest and most-asked
+/// identity question, answered without the table lock.
+///
+/// [`set_cur`](Table::set_cur) publishes the same id to this core's
+/// per-processor block as it writes the table's `currents`, so the two records
+/// hold the same value at every instant and reading the block is reading the
+/// table. That is not an optimisation: three of the questions a block-cache
+/// claim asks about its owner are asked **inside** the cache's own lock, and
+/// answering them from the table lock is the inversion [`TENANTS`] documents.
+///
+/// The fallback is the boot context, which runs before any task is entered on
+/// this core and whose block therefore still reads [`crate::percpu::NONE`].
+/// Nothing on that path is inside a claim (the kernel mounts only the ramfs
+/// itself; the disk's filesystems are mounted by pid 1), so it may take the
+/// lock.
 pub fn current() -> TaskId {
+    #[cfg(target_os = "none")]
+    {
+        let id = crate::percpu::here().task();
+        if id != crate::percpu::NONE {
+            return TaskId(id as usize);
+        }
+    }
     with_table(|t| t.cur())
 }
 
@@ -3950,7 +4143,12 @@ pub fn current() -> TaskId {
 /// same one `pidfd_open` keeps (`docs/notes/` §6.8) and `AGENTS.md` §5 records
 /// for `setpriority`/`prlimit64`.
 pub fn current_generation() -> Option<u64> {
-    with_table(|t| t.generations.get(t.cur().0).copied())
+    let slot = current().0;
+    let word = TENANTS.get(slot)?.load(Ordering::Acquire);
+    // A running task's slot always holds a tenant, so this is the same answer
+    // the table gives; `None` is kept for the one shape that can ask about an
+    // empty slot without being a bug (a caller that already reaped itself).
+    (word != 0).then_some(word >> 1)
 }
 
 /// Whether the task has already run its exit path - a task this kernel will
@@ -3964,13 +4162,7 @@ pub fn current_generation() -> Option<u64> {
 /// them read their results back.
 /// Whether `id` still names a live task: non-panicking, unlike [`is_exited`].
 pub fn task_alive(id: TaskId) -> bool {
-    with_table(|t| {
-        t.tasks
-            .get(id.0)
-            .and_then(|task| task.as_ref())
-            .map(|task| !task.exited)
-            .unwrap_or(false)
-    })
+    slot_tenant(id).is_some_and(|(_, alive)| alive)
 }
 
 /// What the slot `id` names **now**: the generation of its tenant and whether
@@ -3986,11 +4178,11 @@ pub fn task_alive(id: TaskId) -> bool {
 /// `pidfd`'s generation answer the same question the same way, and `AGENTS.md`
 /// §5 records the class (`docs/notes/` §6.90).
 pub fn slot_tenant(id: TaskId) -> Option<(u64, bool)> {
-    with_table(|t| {
-        let generation = *t.generations.get(id.0)?;
-        let task = t.tasks.get(id.0)?.as_ref()?;
-        Some((generation, !task.exited))
-    })
+    let word = TENANTS.get(id.0)?.load(Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    Some((word >> 1, word & TENANT_DEAD == 0))
 }
 
 /// [`is_exited`] that answers `false` for a slot with no task instead of
@@ -5331,7 +5523,9 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
         // and the swap would run on a half-changed machine.
         let outer = table_lock_take();
         let (from, to) = unsafe { (*TABLE.borrow(cs).get()).hand_over(prepare) };
+        let woken = unsafe { (*TABLE.borrow(cs).get()).ready_wake_mask() };
         table_lock_release(outer);
+        wake_cores(woken);
         // One switch, counted after the table borrow is dead and before the
         // stacks change: `/proc/stat`'s `ctxt` is this number, and Linux counts
         // every switch the same way - the count is the machine's, not a task's,
@@ -5374,6 +5568,7 @@ pub(crate) fn pin_reap_waits_for_switching_from() -> Result<(), &'static str> {
         // (`exit_code_pending`) and the claim would read the wrong failure.
         t.sched.leave_ready(id);
         task.exited = true;
+        note_tenant_exited(id.0);
         t.switching_from[core] = id;
         t.reap();
         t.tasks[id.0].is_some()
@@ -5456,6 +5651,7 @@ pub fn table_borrowed() -> bool {
 /// Interrupts are off, so the holder always makes progress. A nested call on
 /// the same core sees its own token and only deepens the borrow, which the
 /// suite pins (`table_borrow_is_enforced`).
+#[track_caller]
 pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     table_hold(f)
 }
@@ -5466,13 +5662,48 @@ pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 /// paths ([`schedule`], [`scheduler_loop`]) all come through here, so a switch
 /// cannot happen while a *second* core is inside the table - which is what the
 /// per-core `critical_section` alone allowed.
+#[track_caller]
 fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     critical_section::with(|cs| {
         let outer = table_lock_take();
-        let out = unsafe { f(&mut *TABLE.borrow(cs).get()) };
+        let table = unsafe { &mut *TABLE.borrow(cs).get() };
+        let out = f(table);
+        // Waking is the **outermost** borrow's business: a nested one belongs
+        // to a caller that will do it, and doing it here too would send the
+        // same interrupt once per nesting level.
+        let woken = if outer { table.ready_wake_mask() } else { 0 };
         table_lock_release(outer);
+        // After the release, never before: the core being woken needs this
+        // lock to pick the very task it is being woken for.
+        wake_cores(woken);
         out
     })
+}
+
+/// Tell every core in `mask` but this one to come and look at the ready queue.
+///
+/// One door for the three places a borrow of the table ends (`table_hold`,
+/// `schedule`, `scheduler_loop`), so a task made ready cannot be left on a
+/// queue whose only owner is parked. Deliberately unconditional per target
+/// core: a core is skipped only when it is this one. Filtering by "is that core
+/// parked" would need a state read that races the very window it is meant to
+/// close - a core that has decided to park but not yet executed `wfi` reads as
+/// running, and the wake that would have reached it is the one not sent.
+///
+/// `wfi` and `hlt` both return on a pending interrupt, so an interrupt that
+/// arrives in that window is not lost: it is latched and ends the park at once.
+fn wake_cores(mask: u64) {
+    #[cfg(target_os = "none")]
+    {
+        let here = (crate::hal::core_index() as usize) % crate::percpu::MAX_CPUS;
+        for core in 0..crate::percpu::MAX_CPUS {
+            if core != here && mask & (1u64 << core) != 0 {
+                let _ = crate::hal::wake_core(core as u32);
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = mask;
 }
 
 /// Take the machine-wide table lock for this core. **Interrupts must be off**
@@ -5796,15 +6027,35 @@ fn heartbeat() {
 static AP_TIMER_ARMED: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
 
-/// Arm this core's periodic timer once, and only when the boot wants one.
+/// Give this core a periodic tick of its own, once.
 ///
 /// Called where a core leaves its own scheduler rather than where it idles: a
 /// core woken for one spinning task may never take an idle turn before the
 /// task runs, and the tick has to be in place before then.
+///
+/// **Unconditional, and that is the fix.** This used to wait for a boot-time
+/// switch (`sched::allow_ap_timers`) that only `steps::smp_preempt_probe`
+/// turned on, on the reasoning that "steady-state cores have nothing to
+/// preempt" - true while every ordinary task was confined to the boot
+/// processor. The placement rule that lets a task run on any core in its mask
+/// (Linux's own) ends that premise: measured on the four-core sweep, a task
+/// picked up by an application processor ran with no clock over it at all, so
+/// it was never preempted, never took the tick that hands a signal over at a
+/// trap, and never had its CPU time charged. Five programs said so at once -
+/// `t-iret` (`count exhaustion` where the loop should have been cut short by
+/// the signal), `t-signal-trap-door` (an interrupted `rip`/`sp` of `0x0`,
+/// because no tick ever built the frame), `t-proc-syscall` and `t-rr-interval`
+/// (both killed at their 120 s budget) - and the two `nr_running` readers
+/// (`t-loadavg`, `t-procstat`) under-counted beside them.
+///
+/// The `#PF at 0x0` this switch was originally shielding against is closed and
+/// was never about the tick: `Table::irq_stack_top_for` keeps an interrupt
+/// frame from landing on a scheduler task's still-live trampoline
+/// (`docs/notes/` §15.53). A second comparator per core is what
+/// `timer::arm_periodic_here` already is - it moves that core's deadline and
+/// leaves the machine's tick count to the boot processor.
 fn arm_ap_timer_once(slot: usize) {
-    if crate::sched::ap_timers_allowed()
-        && !AP_TIMER_ARMED[slot].swap(true, core::sync::atomic::Ordering::Relaxed)
-    {
+    if !AP_TIMER_ARMED[slot].swap(true, core::sync::atomic::Ordering::Relaxed) {
         crate::hal::start_periodic_timer(4);
     }
 }
@@ -5856,7 +6107,12 @@ pub(crate) fn scheduler_loop() {
                 (*TABLE.borrow(cs).get()).switching_from[Table::core_slot()] = TaskId(usize::MAX);
             }
             let next = unsafe { (*TABLE.borrow(cs).get()).next_turn() };
+            // The clock's own wakes land here too: `advance` and the two timer
+            // checks make sleepers ready under this borrow, and a sleeper whose
+            // mask names another core is as stranded as any other.
+            let woken = unsafe { (*TABLE.borrow(cs).get()).ready_wake_mask() };
             table_lock_release(outer);
+            wake_cores(woken);
             match next {
                 Some((from, to)) => {
                     unsafe { hal::switch_context(from, to) };
@@ -5884,9 +6140,11 @@ pub(crate) fn scheduler_loop() {
             if Table::core_slot() == 0 {
                 wait_for_interrupt();
             } else {
-                // A core with nothing to preempt has no use for a tick, and a
-                // periodic timer re-arms itself, so this arms at most once per
-                // core and only when the boot has asked for one.
+                // A periodic timer re-arms itself, so this arms at most once
+                // per core. Unconditional now: a core that takes an ordinary
+                // task from the shared queue needs a clock over it, or the task
+                // is never preempted and never charged CPU time (the four-core
+                // measurement in `arm_ap_timer_once`'s own note).
                 arm_ap_timer_once(Table::core_slot());
                 hal::idle();
             }

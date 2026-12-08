@@ -293,6 +293,7 @@ pub fn exit(code: isize) -> ! {
             t.task_mut(id).left_group = true;
         }
         t.task_mut(id).exited = true;
+        super::task::note_tenant_exited(id.0);
 
         // Whether this is the **process's** death or only a thread's. Linux's
         // `group_dead` is the group's last thread leaving, and the parent hears
@@ -1704,6 +1705,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             next_timer_id: 0,
             trace: Tracing::default(),
         });
+        t.publish_tenant(slot);
 
         // Where a process child's `clear_child_tid` word lives. Linux records it
         // for **any** `clone` that names `CLONE_CHILD_CLEARTID`, the fork-shaped
@@ -2391,6 +2393,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             released: false,
             tgid,
         });
+        t.publish_tenant(slot);
 
         if request.flags & crate::abi::CLONE_CHILD_CLEARTID != 0 {
             // Where a joiner sleeps. The thread clears it on the way out, and
@@ -2606,6 +2609,7 @@ pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: T
         // dead pid: the memory it accounted for is released by the pass,
         // not by a turn it never gets.
         task.exited = true;
+        super::task::note_tenant_exited(slot);
         // A sibling ended here never runs the exit path, so its hold on the
         // group's undo list has to go now: the last thread's `exit` applies
         // the list, and a stale `Arc` would keep it from being the last.

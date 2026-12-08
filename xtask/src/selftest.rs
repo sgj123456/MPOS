@@ -1672,6 +1672,38 @@ fn lane_count_in(asked: usize, staged: usize) -> usize {
     asked.clamp(1, staged.max(1))
 }
 
+/// How many cores lane `index` boots.
+///
+/// Every lane stays one core *except lane 0*, which boots the machine
+/// `machine.toml` names for `cargo xtask run` (the status board's "what a
+/// person is booted into"). The split is deliberate:
+///
+/// * a lane of one core is the machine the whole suite was pinned and measured
+///   on, so a program's own verdict does not change meaning because the host had
+///   a spare CPU (`docs/notes/` §15.54);
+/// * and lane 0 is the *only* machine that can catch a multi-core defect, which
+///   the one-core sweep structurally cannot see. Measured 2026-12-08: the
+///   mask-only placement rule in `may_run_on` wedged two of three four-core
+///   `cargo xtask run` boots and stranded a task on the virtio-blk mailbox,
+///   while `cargo xtask test` was green because every lane was one core
+///   (`docs/notes/` §6.213). A gate that never boots what a person boots cannot
+///   report on it.
+///
+/// The count is a *floor* question, not a preference: a program that needs one
+/// core still gets a correct answer on four (the suite's own `t-procstat`
+/// asserts the core number is in the affinity set rather than a literal), and
+/// the deal already keeps lane 0's program count ordinary. A lane whose machine
+/// cannot start that many cores is the architecture's own business - the second
+/// machine boots four as the first does.
+fn lane_cpus(index: usize) -> u32 {
+    if index == 0 { DEFAULT_LANE_CPUS } else { 1 }
+}
+
+/// The core count lane 0 boots when nothing overrides it: four, QEMU's own
+/// `machine.toml` value on this host, so the gate's multi-core machine is the
+/// one a session boots rather than a number invented here.
+const DEFAULT_LANE_CPUS: u32 = 4;
+
 /// Deal the staged programs across `lanes` lanes, heaviest first, each to the
 /// lane that is carrying the least.
 ///
@@ -1977,6 +2009,14 @@ fn boot_archive_lanes(
         // included: a second guest claiming a live CID aborts QEMU before the
         // guest starts (`docs/notes/` §13.28). Leave it off here; `run` keeps it.
         config.vsock = false;
+        // The core count is `lane_cpus`' answer on this arm as on the other: one
+        // core per lane except lane 0, which boots the multi-core machine a
+        // session boots so a placement defect cannot pass a gate that never
+        // boots one (`docs/notes/` §6.213).
+        config.cpus = std::env::var("MPOS_CPUS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| lane_cpus(index));
         // And the card is the 2D one, whatever `machine.toml` ships. The GL card
         // is what a human boots (`docs/notes/` §7.4), but *this* boot cannot
         // carry it: measured 2026-10-14, the guest half is green and QEMU then
@@ -2842,6 +2882,31 @@ mod tests {
             1,
             "an empty payload is still one"
         );
+    }
+
+    /// One lane boots the machine a session boots, and the rest stay one core.
+    ///
+    /// The claim is about *which* lane and *why*: lane 0 is the multi-core
+    /// machine because it is the only place a placement defect can be caught by
+    /// the gate at all (`docs/notes/` §6.213), and every other lane is one core
+    /// because that is the machine the suite's verdicts were measured on. A
+    /// sweep whose every lane was four cores would change what every program's
+    /// verdict means; one whose every lane was one core cannot see the defect
+    /// this test exists beside.
+    #[test]
+    fn only_the_first_lane_boots_a_multi_core_machine() {
+        assert_eq!(
+            super::lane_cpus(0),
+            4,
+            "lane 0 is the machine `cargo xtask run` boots"
+        );
+        for lane in 1..8 {
+            assert_eq!(
+                super::lane_cpus(lane),
+                1,
+                "lane {lane} is the one-core machine the suite was measured on"
+            );
+        }
     }
 
     /// The report's stage-1 numbers are cargo's own `test result:` lines summed

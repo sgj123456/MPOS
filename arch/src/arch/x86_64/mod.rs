@@ -41,6 +41,25 @@ use mpos_vm::PAGE_SIZE;
 /// by the emulated CPU (`rdmsr` took a general protection fault). The cost is
 /// one `cpuid` per table entry, which the gate's timings show is affordable.
 pub fn core_index() -> u32 {
+    apic_id()
+}
+
+/// This core's APIC id, read from `CPUID.01H:EBX[31:24]`.
+///
+/// The number the firmware's MADT lists and the LAPIC's own ID register reports,
+/// available from the first instruction on every x86_64 - no MMIO page to walk
+/// and nothing to plant. [`lapic::hardware_id`] answers the same number, but it
+/// maps the LAPIC's register page first, and that is a decision an interrupt
+/// handler cannot make: the mapping allocates page-table frames.
+///
+/// Measured, and it cost a boot: the per-processor block is addressed by this id
+/// (`percpu::here`), so making `current()` answer from the block instead of the
+/// task table put this read on the clock's own path - the first PIT tick after
+/// `sti` asked which task was running, `hardware_id` lazily called `lapic::init`
+/// from inside the handler, and the machine triple-faulted before the boot
+/// printed another line (`docs/notes/` §6.212). The aarch64 half never had the
+/// shape: its id is one `mrs` of `MPIDR_EL1`, mapped or not.
+pub fn apic_id() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
         (core::arch::x86_64::__cpuid(1).ebx >> 24) & 0xff

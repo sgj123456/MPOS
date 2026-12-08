@@ -56,8 +56,7 @@ pub(crate) use runtime::{SCHED_ID, irq_top_for, is_scheduler, sched_slot, stack_
 /// the loop, and the boot's probe starts a task only an AP may dispatch.
 #[cfg(target_os = "none")]
 pub(crate) use runtime::{
-    allow_ap_timers, ap_timers_allowed, init_core_scheduler, run_scheduler_here, spawn_ap_runnable,
-    spawn_on_core,
+    init_core_scheduler, run_scheduler_here, spawn_ap_runnable, spawn_on_core,
 };
 
 #[cfg(target_os = "none")]

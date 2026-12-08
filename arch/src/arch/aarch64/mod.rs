@@ -996,6 +996,11 @@ impl crate::hal::Contexts for crate::hal::Current {
 /// on, and what the panic path uses afterwards. The machine's PL011 also has an
 /// interrupting transmitter the GIC routes to INTID 33, so it is a
 /// [`SerialRing`](crate::hal::SerialRing) too - see below.
+/// The machine-wide wire lock for the **polled** console write - see
+/// [`write_bytes`](crate::hal::Console::write_bytes). A leaf `SpinLock` (the
+/// crate in `crates/spin`), safe here because the guarded run parks nothing.
+static WIRE_WRITER: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
+
 impl crate::hal::Console for crate::hal::Current {
     #[inline]
     fn init() {
@@ -1003,6 +1008,19 @@ impl crate::hal::Console for crate::hal::Current {
     }
 
     fn write_bytes(bytes: &[u8]) {
+        // One writer at a time on the wire. This loop writes the UART's data
+        // register a byte at a time with no critical section - it cannot take
+        // one, because the interrupt-driven path hands the line to a ring whose
+        // drain *is* the serial interrupt - so two cores entering here at once
+        // interleaved their bytes, measured 2026-12-08 as
+        // `console mux: svhiertlilos- gopnu ...` (the mux banner and a
+        // virtio-gpu line sharing one line character by character).
+        //
+        // A leaf `SpinLock` rather than a `critical_section`: this path parks
+        // nothing and allocates nothing, so a holder cannot be preempted out of
+        // it, and the lock does not mask the very interrupt the queued path
+        // needs. Taken around the whole run, so a line stays contiguous.
+        let _wire = WIRE_WRITER.lock();
         // The polled wire expands a bare `\n` to `\r\n` - the same rule
         // `pl011::write_str` applies to text, spelled over arbitrary bytes because
         // a byte sink cannot assume its input is UTF-8. A kernel `println!`'s

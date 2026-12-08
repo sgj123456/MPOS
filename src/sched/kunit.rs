@@ -65,6 +65,10 @@ pub const SUITE: Suite = Suite {
             run: stacks_returned,
         },
         Case {
+            name: "the_tenant_ledger_agrees_with_the_table",
+            run: the_tenant_ledger_agrees_with_the_table,
+        },
+        Case {
             name: "refused_load_returns_frames",
             run: refused_load_returns_frames_case,
         },
@@ -473,6 +477,128 @@ fn stacks_returned(_info: &crate::boot::BootInfo) -> Result<(), String> {
         heap_growth
     );
     println!("every stack returned to the frame allocator");
+    Ok(())
+}
+
+/// The lock-free tenant ledger says what the table says, slot for slot.
+///
+/// `TENANTS` exists so that a block-cache claim can ask "which task is this,
+/// and is it still there?" without the table lock - the inversion a four-core
+/// mask-only sweep hung on (`docs/notes/` §6.210). A ledger that could drift
+/// from the table would be worse than the lock it replaced: a claim would give
+/// a live holder's work away, or wait for ever on one that is gone. So the
+/// agreement is a claim, not an assumption, and it is checked on every slot
+/// rather than on a sample - an empty slot reading as occupied is the failure
+/// that never shows up in a happy-path test.
+///
+/// The counterfactual is a `publish_tenant` that skips the `exited` half: the
+/// released-slot claim stays green (a release writes zero) while the
+/// exited-but-unreaped claim goes red, which is why both halves are walked.
+fn the_tenant_ledger_agrees_with_the_table(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    // An exited-but-unreaped slot does not exist on a healthy machine for long:
+    // `reap` collects it on the next turn. So the case *makes* one, with the
+    // same window `pin_reap_waits_for_switching_from` uses - a task confined to
+    // this core, taken out of the ready bands, marked `exited` while the core
+    // still names it as the one it is switching from, which is exactly the
+    // shape `reap` must leave alone.
+    // `Table::core_slot()`'s own arithmetic, which is private: the index of
+    // this core into the table's per-core arrays.
+    let core = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
+    let dead_id = crate::sched::spawn_on_core(core as u32, || crate::sched::block_until(|| false));
+
+    // The whole comparison runs **inside** one table borrow, which is the point:
+    // the ledger answers while the lock is held, because it does not want it.
+    // A `slot_tenant` that still took the table lock here would deadlock the
+    // machine rather than fail the case - the same inversion the ledger exists
+    // to remove, caught at its most obvious.
+    let outcome = crate::sched::with_table_public(|t| {
+        let Some(task) = t.tasks[dead_id.0].as_mut() else {
+            return Err(alloc::format!(
+                "the probe task {dead_id:?} was gone before the window"
+            ));
+        };
+        t.sched.leave_ready(dead_id);
+        task.exited = true;
+        crate::sched::runtime::note_tenant_exited(dead_id.0);
+        t.switching_from[core] = dead_id;
+
+        let mut checked = 0usize;
+        let mut disagreements: Vec<(usize, Option<(u64, bool)>, Option<(u64, bool)>)> = Vec::new();
+        for slot in 0..MAX_TASKS {
+            let table_answer = t.tasks[slot]
+                .as_ref()
+                .map(|task| (t.generations[slot], !task.exited));
+            let ledger_answer = crate::sched::slot_tenant(TaskId(slot));
+            if table_answer != ledger_answer {
+                disagreements.push((slot, table_answer, ledger_answer));
+            }
+            checked += 1;
+        }
+        // The two shapes a claim actually asks about, named rather than inferred
+        // from the walk: a live slot answers `Some((_, true))` and an exited one
+        // `Some((_, false))` - never `None`, which would read as "nobody here"
+        // and let a live claim be given away.
+        let dead_reads = crate::sched::slot_tenant(dead_id);
+        let live_reads = crate::sched::slot_tenant(t.cur());
+        // The identity door this ledger was built for: what this core is
+        // running, answered without the lock, must be what the table says.
+        let current_agrees = t.cur() == crate::sched::current();
+        Ok((
+            checked,
+            disagreements,
+            dead_reads,
+            live_reads,
+            current_agrees,
+            t.cur(),
+            t.generations[dead_id.0],
+        ))
+    });
+
+    // Close the window whatever the comparison said, so a red case does not
+    // leave a task nobody can reap.
+    let closed = crate::sched::with_table_public(|t| {
+        t.switching_from[core] = TaskId(usize::MAX);
+        t.reap();
+        t.tasks[dead_id.0].is_none()
+    });
+    case_check!(
+        closed,
+        "the probe task outlived its window and nobody could reap it"
+    );
+
+    let (checked, disagreements, dead_reads, live_reads, current_agrees, running, generation) =
+        outcome?;
+    case_check!(
+        disagreements.is_empty(),
+        "the tenant ledger disagreed with the table on {} of {checked} slot(s): {:?}",
+        disagreements.len(),
+        disagreements
+    );
+    case_check!(
+        dead_reads == Some((generation, false)),
+        "an exited, unreaped slot read as {dead_reads:?}, not Some(({generation}, false))"
+    );
+    case_check!(
+        live_reads.is_some_and(|(_, alive)| alive),
+        "the running task's slot read as {live_reads:?} rather than live"
+    );
+    case_check!(
+        current_agrees,
+        "`current` answered a different task than the table names for this core"
+    );
+    // An empty slot is the third shape, and the one a happy-path test never
+    // reaches: it must read `None`, not `Some((_, false))`.
+    let free =
+        crate::sched::with_table_public(|t| (0..MAX_TASKS).find(|&slot| t.tasks[slot].is_none()));
+    if let Some(slot) = free {
+        case_check!(
+            crate::sched::slot_tenant(TaskId(slot)).is_none(),
+            "the empty slot {slot} read as occupied"
+        );
+    }
+    let _ = running;
+
+    println!("the tenant ledger agreed with the table on all {checked} slots");
     Ok(())
 }
 

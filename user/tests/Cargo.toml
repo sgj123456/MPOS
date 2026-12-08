@@ -758,6 +758,10 @@ name = "t-munmap"
 path = "src/bin/mm/t-munmap.rs"
 
 [[bin]]
+name = "t-tlb-shared"
+path = "src/bin/mm/t-tlb-shared.rs"
+
+[[bin]]
 name = "t-nanosleep"
 path = "src/bin/time/t-nanosleep.rs"
 

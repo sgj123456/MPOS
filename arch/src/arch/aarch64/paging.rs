@@ -1263,12 +1263,28 @@ unsafe fn load_root0(root: usize) {
     }
 }
 
-/// Drop this core's cached translations.
+/// Drop every core's cached translations of the walk.
 ///
 /// `vmalle1` rather than an address-tagged invalidation for the same reason
 /// [`load_root0`] uses it: this machine does not use ASIDs yet, so there is no
 /// tag to name. Over-broad and correct is the trade this port makes until there
 /// is more than one space to tell apart.
+///
+/// The `is` suffix is the difference from [`load_root0`]'s inline invalidation
+/// and it is not a detail: this is called when *tables changed*, and the space
+/// they describe may be installed on more than one core at that moment. A
+/// process's threads share one `TTBR0_EL1` root (`clone(CLONE_VM)` shares the
+/// `Mm`), so a `munmap`/`mprotect`/COW break on one core leaves the others
+/// holding translations for pages that no longer exist there - they would then
+/// walk a stale descriptor and take a translation fault at a *mapped* address,
+/// which is the hardest kind of fault to read. `vmalle1` drops only the local
+/// core's copy, so the other cores' entries survive the edit; `vmalle1is`
+/// broadcasts to every core in the inner-shareable domain, which is the domain
+/// `TCR_EL1` already names for the walks themselves.
+///
+/// `load_root0` deliberately keeps the *local* form: it runs on every context
+/// switch, where only the switching core's low half has changed, and
+/// broadcasting there would cost every core a full re-walk per dispatch.
 ///
 /// # Safety
 ///
@@ -1276,6 +1292,31 @@ unsafe fn load_root0(root: usize) {
 /// executing from unreachable - true for everything in `TTBR1_EL1`, which is
 /// where the kernel's own code, stack, heap and direct map live.
 unsafe fn flush_tlb() {
+    // SAFETY: the caller's contract.
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nomem, nostack),
+        );
+    }
+}
+
+/// Drop *this* core's cached translations, and only this core's.
+///
+/// The other half of [`flush_tlb`]: a space installed on this core alone is
+/// correctly served by the local form, and it is the form every edit took until
+/// a task could run somewhere other than where it was born.
+///
+/// # Safety
+///
+/// The same reason [`flush_tlb`] is unsafe: everything this drops is a low-half
+/// translation, and a caller that is executing from the low half would lose the
+/// instruction it is standing on. `TTBR1_EL1` is untouched, so a kernel caller
+/// is safe by construction.
+unsafe fn flush_local_tlb() {
     // SAFETY: the caller's contract.
     unsafe {
         core::arch::asm!(
@@ -1625,18 +1666,35 @@ impl UserSpace {
         }
     }
 
-    /// Drop this space's translations if it is the one the CPU is using.
+    /// Drop this space's translations if it is the one any core is using.
     ///
     /// The one flush a batch of [`set_cow_bit_quietly`](Self::set_cow_bit_quietly)
-    /// calls owes. Nothing happens when the space is not the active one, which is
-    /// the common case: no CPU is translating through those tables, so there is
-    /// nothing cached to drop.
+    /// calls owes. Nothing happens when no core has this space installed, which
+    /// is the common case: nothing is translating through those tables, so there
+    /// is nothing cached to drop.
+    ///
+    /// "Any core" and not "this core": a process's threads share one root, so
+    /// the core calling this is often not the only one walking the tables it has
+    /// just edited. Asking only [`is_active`](Self::is_active) made the flush a
+    /// no-op in exactly that case - the caller's own core did not have the space
+    /// installed, so the edit went out with every *other* core still holding the
+    /// old translation (`docs/notes/` §13.16).
     pub fn flush_if_active(&self) {
-        if self.is_active() {
-            // SAFETY: `TTBR0_EL1` already names this root, so the invalidation
-            // cannot make the address this is executing from unreachable - the
-            // kernel's own mappings are all in `TTBR1_EL1`.
+        if self.is_active_elsewhere() {
+            // Another core is walking these tables, so only a broadcast reaches
+            // it. This is the case a single-threaded process never pays for and
+            // a threaded one cannot do without.
+            //
+            // SAFETY: the invalidation cannot make the address this is executing
+            // from unreachable - the kernel's own mappings are all in
+            // `TTBR1_EL1`, which is re-walked from the tables rather than from
+            // the TLB.
             unsafe { flush_tlb() };
+        } else if self.is_active() {
+            // This core alone: its own copy is the only one there is to drop, and
+            // a broadcast would cost every other core a full re-walk for nothing.
+            // SAFETY: as above, and this core has the space installed.
+            unsafe { flush_local_tlb() };
         }
     }
 
@@ -1653,6 +1711,19 @@ impl UserSpace {
     /// static already says would be a second source of truth.
     fn is_active(&self) -> bool {
         ttbr0() == self.root
+    }
+
+    /// Whether a core other than this one has this space installed.
+    ///
+    /// The pair with [`is_active`](Self::is_active) is what makes an edit to a
+    /// *shared* space safe: the flush is owed when either answers yes, and only
+    /// the second can be true for a thread that is not the one making the call.
+    fn is_active_elsewhere(&self) -> bool {
+        let me = core_slot();
+        TTBR0S
+            .iter()
+            .enumerate()
+            .any(|(slot, root)| slot != me && root.load(Ordering::Relaxed) == self.root)
     }
 
     /// Leave for the kernel's own root if this space is the installed one.

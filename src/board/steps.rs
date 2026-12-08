@@ -168,8 +168,6 @@ pub fn smp_preempt_probe() {
     };
     mpos::smp::spawn_ap_spin_task();
     mpos::smp::spawn_ap_preempt_task();
-    // The one place a tick on an application processor is wanted.
-    mpos::smp::allow_ap_timers(true);
     // Exactly one core is woken: the other application processors stay halted,
     // so neither queued task can be run anywhere else.
     mpos::hal::wake_application_processors(&[core], boot);
@@ -181,7 +179,6 @@ pub fn smp_preempt_probe() {
     let verdict = mpos::smp::preempt_seen();
     mpos::smp::note_preempt_verdict(verdict);
     mpos::smp::end_spin();
-    mpos::smp::allow_ap_timers(false);
     // A task this probe queued is the probe's to finish: when no core picked it
     // up above (the verdict is false), wake every application processor once
     // more and let the queue drain, so the task leaves through its own exit

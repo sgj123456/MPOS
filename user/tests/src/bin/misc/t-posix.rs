@@ -172,6 +172,35 @@ fn tgkill(tgid: libc::pid_t, tid: libc::pid_t, sig: libc::c_int) -> libc::c_int 
     }
 }
 
+/// The cores this task may run on, as a set: `sched_getaffinity(0, ...)`.
+///
+/// A `getcpu` answer is a claim about *where the caller was*, so the only
+/// check that survives the machine it runs on is membership in this set - on a
+/// one-core machine that is `{0}` and the claim is the literal it used to be.
+fn allowed_cores() -> [bool; 64] {
+    let mut mask = [0u8; 8];
+    let mut allowed = [false; 64];
+    // SAFETY: a plain byte buffer of the size the call is told, and the pid
+    // argument 0 means "the caller".
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    let asked = usize::try_from(n.max(0)).unwrap_or(0).min(8);
+    for (i, byte) in mask.iter().enumerate().take(asked) {
+        for bit in 0..8 {
+            if byte & (1 << bit) != 0 {
+                allowed[i * 8 + bit] = true;
+            }
+        }
+    }
+    allowed
+}
+
 fn main() {
     println!("t-posix");
     let mut r = Report::new();
@@ -606,9 +635,13 @@ fn main() {
     );
     r.check("the priority is 0", param.sched_priority == 0);
 
-    // The machine: one core, node zero, the default persona. The cpu is the
-    // one divergence the probe measured here: the host's answer is the core
-    // it really ran on, so a host run accepts whatever it was given.
+    // The machine: node zero, the default persona. The cpu is the one
+    // divergence the probe measured here, and it is no longer a divergence at
+    // all: the host answers the core the caller really ran on, and so does
+    // this kernel now (it pinned 0 while the image booted one core, which was
+    // true and stopped being true the moment `qemu.cpus` named more than one).
+    // The claim is therefore the *relation* - the number is a core the caller
+    // is allowed to be on - rather than the literal 0 it used to be.
     let mut cpu: u32 = 99;
     let mut node: u32 = 99;
     r.check(
@@ -619,7 +652,10 @@ fn main() {
             &mut node as *mut u32 as usize,
         ) == 0,
     );
-    r.check("the cpu is 0", cpu == 0 || host_run());
+    r.check(
+        &format!("the cpu is a core this task may run on ({cpu})"),
+        allowed_cores().get(cpu as usize).copied().unwrap_or(false),
+    );
     r.check("the node is 0", node == 0);
     r.check(
         "the persona query answers the default",

@@ -35,14 +35,21 @@ pub(crate) mod aarch64;
 
 /// The hardware id of the processor running this code.
 ///
-/// The same numbering [`processors`] returns: LAPIC id on x86_64, the MPIDR
+/// The same numbering [`processors`] returns: the APIC id on x86_64, the MPIDR
 /// affinity bytes on aarch64. A caller compares it against the firmware's list
 /// to find out which entry is the one executing - the question an AP bring-up
 /// has to answer about itself.
+///
+/// **Read without touching a device.** On x86_64 this is `CPUID`, not the
+/// LAPIC's own ID register: [`x86_64::apic_id`] carries the measurement (a boot
+/// that triple-faulted because the identity question reached `lapic::init`
+/// from inside the clock handler). A caller of this function may be an
+/// interrupt handler, so it may not map a page - and the two spellings answer
+/// the same number.
 pub fn processor_id() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        x86_64::lapic::hardware_id() as u32
+        x86_64::apic_id()
     }
     #[cfg(target_arch = "aarch64")]
     {
