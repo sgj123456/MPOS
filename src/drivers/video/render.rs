@@ -51,7 +51,8 @@ static RENDER_PID: AtomicU32 = AtomicU32::new(0);
 /// screens' critical section: it is its own, and it never holds the device.
 static REQ: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
-static WAITERS: Mutex<RefCell<Vec<TaskId>>> = Mutex::new(RefCell::new(Vec::new()));
+static WAITERS: crate::sync::spin::CsMutex<Vec<TaskId>> =
+    crate::sync::spin::CsMutex::new(Vec::new());
 
 /// A screen changed and needs repainting. Set by whoever feeds a grid, so the
 /// render task wakes on the next keystroke instead of waiting out its beat -
@@ -92,7 +93,8 @@ static RESIZE_TARGET: AtomicUsize = AtomicUsize::new(0);
 static RESIZE_SEQ: AtomicU32 = AtomicU32::new(0);
 static RESIZE_ACK: AtomicU32 = AtomicU32::new(0);
 static RESIZE_OK: AtomicBool = AtomicBool::new(false);
-static RESIZE_WAITERS: Mutex<RefCell<Vec<TaskId>>> = Mutex::new(RefCell::new(Vec::new()));
+static RESIZE_WAITERS: crate::sync::spin::CsMutex<Vec<TaskId>> =
+    crate::sync::spin::CsMutex::new(Vec::new());
 
 /// Re-present the DRM master's current framebuffer onto the scanout. Set by
 /// `drm::grant_and_resent` when the screen moves back onto the master's console:
@@ -271,8 +273,10 @@ struct Pending {
 }
 
 /// The jobs waiting for the render task, in the order they were posted.
-static JOBS: Mutex<RefCell<VecDeque<Arc<Pending>>>> = Mutex::new(RefCell::new(VecDeque::new()));
-static JOB_WAITERS: Mutex<RefCell<Vec<TaskId>>> = Mutex::new(RefCell::new(Vec::new()));
+static JOBS: crate::sync::spin::CsMutex<VecDeque<Arc<Pending>>> =
+    crate::sync::spin::CsMutex::new(VecDeque::new());
+static JOB_WAITERS: crate::sync::spin::CsMutex<Vec<TaskId>> =
+    crate::sync::spin::CsMutex::new(Vec::new());
 
 /// Ask the render task to perform a device command, and park until it has.
 ///
