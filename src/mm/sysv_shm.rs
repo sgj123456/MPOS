@@ -41,10 +41,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-
-use critical_section::Mutex;
 
 use crate::mm::ipc_id;
 use crate::mm::pframe::{PAGE_SIZE, align_up};
@@ -140,12 +137,12 @@ pub struct Times {
 
 /// One segment.
 pub struct Segment {
-    perm: Mutex<RefCell<Perm>>,
-    times: Mutex<RefCell<Times>>,
+    perm: crate::sync::spin::Cell<Perm>,
+    times: crate::sync::spin::Cell<Times>,
     /// The frames of the pages that have been touched, `0` for a page that has
     /// not. Grown to the index asked for, so a caller faulting the last page of
     /// a large segment costs one frame and one `Vec` growth, not the whole run.
-    frames: Mutex<RefCell<Vec<usize>>>,
+    frames: crate::sync::spin::Cell<Vec<usize>>,
     /// `IPC_RMID` has been asked for. The segment lives until its last
     /// attachment goes, and a number that names it stays valid until then.
     destroyed: AtomicBool,
@@ -155,7 +152,7 @@ impl Segment {
     /// A copy of the immutable-ish facts, for a handler that wants to read them
     /// without holding the table's lock across a user copy.
     pub fn perm(&self) -> Perm {
-        critical_section::with(|cs| *self.perm.borrow(cs).borrow())
+        self.perm.with(|p| *p)
     }
 
     /// The id that names this segment.
@@ -179,13 +176,12 @@ impl Segment {
     }
 
     pub fn times(&self) -> Times {
-        critical_section::with(|cs| *self.times.borrow(cs).borrow())
+        self.times.with(|t| *t)
     }
 
     /// Record an attach: `shm_atime` and the attaching task.
     pub fn touch_attach(&self, pid: u32, now: i64) {
-        critical_section::with(|cs| {
-            let mut t = self.times.borrow(cs).borrow_mut();
+        self.times.with_mut(|t| {
             t.atime = now;
             t.lpid = pid;
         });
@@ -193,8 +189,7 @@ impl Segment {
 
     /// Record a detach: `shm_dtime` and the detaching task.
     pub fn touch_detach(&self, pid: u32, now: i64) {
-        critical_section::with(|cs| {
-            let mut t = self.times.borrow(cs).borrow_mut();
+        self.times.with_mut(|t| {
             t.dtime = now;
             t.lpid = pid;
         });
@@ -202,9 +197,7 @@ impl Segment {
 
     /// Record a change - `IPC_SET`, `SHM_LOCK`/`SHM_UNLOCK`: `shm_ctime`.
     pub fn touch_change(&self, now: i64) {
-        critical_section::with(|cs| {
-            self.times.borrow(cs).borrow_mut().ctime = now;
-        });
+        self.times.with_mut(|t| t.ctime = now);
     }
 
     /// Rewrite the parts of the permission record an `IPC_SET` owns: the owner,
@@ -214,8 +207,7 @@ impl Segment {
     /// That split is Linux's `ipc_update_perm`, and it is why an `IPC_SET` that
     /// carries `mode = 0666` over a locked segment does not silently unlock it.
     pub fn set_perm(&self, uid: u32, gid: u32, mode: u32) {
-        critical_section::with(|cs| {
-            let mut p = self.perm.borrow(cs).borrow_mut();
+        self.perm.with_mut(|p| {
             p.uid = uid;
             p.gid = gid;
             p.mode = (p.mode & !MODE_MASK) | (mode & MODE_MASK);
@@ -224,8 +216,7 @@ impl Segment {
 
     /// Set or clear `SHM_LOCKED`.
     pub fn set_locked(&self, locked: bool) {
-        critical_section::with(|cs| {
-            let mut p = self.perm.borrow(cs).borrow_mut();
+        self.perm.with_mut(|p| {
             if locked {
                 p.mode |= SHM_LOCKED;
             } else {
@@ -239,7 +230,7 @@ impl Segment {
     /// one is still attached. Measured on a current host: `IPC_STAT` after the
     /// `IPC_RMID` reports `key = 0` (`IPC_PRIVATE`) while `nattch` is unchanged.
     pub fn clear_key(&self) {
-        critical_section::with(|cs| self.perm.borrow(cs).borrow_mut().key = IPC_PRIVATE);
+        self.perm.with_mut(|p| p.key = IPC_PRIVATE);
     }
 
     /// Mark the segment for destruction. `false` means it already was.
@@ -261,14 +252,8 @@ impl Segment {
     /// `madvise(MADV_DONTNEED)` on an attachment drops a page and a fault brings
     /// it back; a counter would drift where this cannot.
     pub fn resident_pages(&self) -> usize {
-        critical_section::with(|cs| {
-            self.frames
-                .borrow(cs)
-                .borrow()
-                .iter()
-                .filter(|frame| **frame != 0)
-                .count()
-        })
+        self.frames
+            .with(|frames| frames.iter().filter(|frame| **frame != 0).count())
     }
 }
 
@@ -287,8 +272,7 @@ impl crate::mm::vma::MappedObject for Segment {
         if idx >= self.pages() {
             return None;
         }
-        critical_section::with(|cs| {
-            let mut frames = self.frames.borrow(cs).borrow_mut();
+        self.frames.with_mut(|frames| {
             if idx >= frames.len() {
                 frames.resize(idx + 1, 0);
             }
@@ -335,8 +319,7 @@ impl Drop for Segment {
         // The last reference (a table entry or a VMA) is gone: every page comes
         // back to the allocator. A mapping still alive would be a reference, so
         // this only runs when nothing can reach the frames.
-        let frames: Vec<usize> =
-            critical_section::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()));
+        let frames: Vec<usize> = self.frames.with_mut(core::mem::take);
         for frame in frames {
             if frame != 0 {
                 crate::mm::free_frames(frame, 0);
@@ -461,14 +444,17 @@ impl Table {
     }
 }
 
-static TABLE: Mutex<RefCell<Table>> = Mutex::new(RefCell::new(Table::empty()));
+/// The segment table, behind its own lock. `shmget`/`shmat`/`shmctl` reach it
+/// from whichever core a task is placed on, so a `critical_section` alone would
+/// exclude only one of them: [`Cell`] takes the cross-core lock too, and its
+/// closure is the only way to the value.
+static TABLE: crate::sync::spin::Cell<Table> = crate::sync::spin::Cell::new(Table::empty());
 
 /// Find a live segment by the number that names it in namespace `ns`, checking
 /// the generation.
 pub fn lookup(ns: Option<u64>, id: i64) -> Option<Arc<Segment>> {
     let (slot, seq) = ipc_id::decode(id)?;
-    critical_section::with(|cs| {
-        let table = TABLE.borrow(cs).borrow();
+    TABLE.with(|table| {
         let space = table.space(ns)?;
         // A slot whose generation differs names an object this one replaced.
         if space.seqs.get(slot as usize).copied()? != seq {
@@ -482,17 +468,14 @@ pub fn lookup(ns: Option<u64>, id: i64) -> Option<Arc<Segment>> {
 /// `SHM_STAT_ANY`, whose argument is an index `ipcs` walks rather than a number
 /// a caller holds.
 pub fn by_slot(ns: Option<u64>, index: u64) -> Option<Arc<Segment>> {
-    critical_section::with(|cs| TABLE.borrow(cs).borrow().space(ns)?.slot(index).cloned())
+    TABLE.with(|t| t.space(ns)?.slot(index).cloned())
 }
 
 /// Every segment a reader in namespace `ns` may see, in slot order: what
 /// `/proc/sysvipc/shm` walks.
 pub fn all(ns: Option<u64>) -> Vec<Arc<Segment>> {
-    critical_section::with(|cs| {
-        TABLE
-            .borrow(cs)
-            .borrow()
-            .space(ns)
+    TABLE.with(|t| {
+        t.space(ns)
             .map(|space| space.slots.iter().flatten().cloned().collect())
             .unwrap_or_default()
     })
@@ -501,8 +484,7 @@ pub fn all(ns: Option<u64>) -> Vec<Arc<Segment>> {
 /// The highest slot index a live segment of `ns` occupies, which is the
 /// `IPC_INFO` and `SHM_INFO` return value `ipcs` walks (Linux's `ipc_get_maxid`).
 pub fn highest_slot(ns: Option<u64>) -> u64 {
-    critical_section::with(|cs| {
-        let table = TABLE.borrow(cs).borrow();
+    TABLE.with(|table| {
         match table
             .space(ns)
             .and_then(|space| space.slots.iter().rposition(|slot| slot.is_some()))
@@ -516,8 +498,7 @@ pub fn highest_slot(ns: Option<u64>) -> u64 {
 /// How many segments are live in `ns` and how many pages they claim, for
 /// `SHM_INFO`.
 pub fn totals(ns: Option<u64>) -> (usize, usize) {
-    critical_section::with(|cs| {
-        let table = TABLE.borrow(cs).borrow();
+    TABLE.with(|table| {
         let Some(space) = table.space(ns) else {
             return (0, 0);
         };
@@ -576,13 +557,7 @@ pub fn get_or_create(
 /// moment it marks the segment, so a `shmget` naming that key creates a fresh
 /// segment (and Linux's own does - the dying one keeps only its id).
 fn find_any(ns: Option<u64>, key: i32) -> Option<Arc<Segment>> {
-    critical_section::with(|cs| {
-        TABLE
-            .borrow(cs)
-            .borrow()
-            .space(ns)
-            .and_then(|space| space.find_key(key))
-    })
+    TABLE.with(|t| t.space(ns).and_then(|space| space.find_key(key)))
 }
 
 /// Make a segment unconditionally.
@@ -591,8 +566,7 @@ fn create_segment(ns: Option<u64>, new: New) -> Result<Arc<Segment>, ShmError> {
         return Err(ShmError::BadSize);
     }
     let pages = align_up(new.size, PAGE_SIZE) / PAGE_SIZE;
-    critical_section::with(|cs| {
-        let mut table = TABLE.borrow(cs).borrow_mut();
+    TABLE.with_mut(|table| {
         let space = table.space_mut(ns);
         if space.pages + pages > SHMALL {
             return Err(ShmError::Full);
@@ -601,7 +575,7 @@ fn create_segment(ns: Option<u64>, new: New) -> Result<Arc<Segment>, ShmError> {
         let seq = space.seqs[slot as usize];
         let id = ipc_id::build(slot, seq);
         let segment = Arc::new(Segment {
-            perm: Mutex::new(RefCell::new(Perm {
+            perm: crate::sync::spin::Cell::new(Perm {
                 key: new.key,
                 id,
                 uid: new.uid,
@@ -612,12 +586,12 @@ fn create_segment(ns: Option<u64>, new: New) -> Result<Arc<Segment>, ShmError> {
                 seq,
                 size: new.size,
                 cpid: new.cpid,
-            })),
-            times: Mutex::new(RefCell::new(Times {
+            }),
+            times: crate::sync::spin::Cell::new(Times {
                 ctime: new.now,
                 ..Times::default()
-            })),
-            frames: Mutex::new(RefCell::new(Vec::new())),
+            }),
+            frames: crate::sync::spin::Cell::new(Vec::new()),
             destroyed: AtomicBool::new(false),
         });
         space.install(slot, Arc::clone(&segment));
@@ -637,8 +611,7 @@ pub fn reap(segment: &Arc<Segment>, attachments: usize) -> bool {
     if attachments != 0 || !segment.is_reapable() {
         return false;
     }
-    critical_section::with(|cs| {
-        let mut table = TABLE.borrow(cs).borrow_mut();
+    TABLE.with_mut(|table| {
         let Some((space_index, slot)) = table.find_segment(segment) else {
             return false;
         };
@@ -670,8 +643,7 @@ pub fn reap(segment: &Arc<Segment>, attachments: usize) -> bool {
 /// exactly when the last user of them goes - Linux's `shm_file` refcount
 /// doing the same job.
 pub fn forget(ns: Option<u64>) {
-    critical_section::with(|cs| {
-        let mut table = TABLE.borrow(cs).borrow_mut();
+    TABLE.with_mut(|table| {
         if let Some(at) = table.spaces.iter().position(|space| space.ns == ns) {
             // Marked destroyed so that a `shmget` cannot name one of them again
             // through a reused number, and so the table's own sweep would skip
@@ -687,14 +659,11 @@ pub fn forget(ns: Option<u64>) {
 /// Every destroyed segment still in the table, for a sweep that computes their
 /// attachment counts and reaps the ones at zero.
 pub fn destroyed() -> Vec<Arc<Segment>> {
-    critical_section::with(|cs| {
-        // Every space, not the reader's: a segment marked for destruction in a
-        // namespace nobody is standing in still has frames to give back, and the
-        // sweep is the machine's.
-        TABLE
-            .borrow(cs)
-            .borrow()
-            .spaces
+    // Every space, not the reader's: a segment marked for destruction in a
+    // namespace nobody is standing in still has frames to give back, and the
+    // sweep is the machine's.
+    TABLE.with(|t| {
+        t.spaces
             .iter()
             .flat_map(|space| space.slots.iter().flatten())
             .filter(|segment| segment.is_reapable())
