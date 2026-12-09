@@ -3,7 +3,7 @@
 //! The implementation lives in the `mpos-spin` leaf crate, because the pure
 //! crates (`term` paints the screen) and the machine layer name the same
 //! primitive and may not depend on the kernel. This module re-exports it so
-//! kernel code keeps naming `crate::sync::spin::CsMutex`, and keeps the tests
+//! kernel code keeps naming `crate::sync::spin::RefLock`, and keeps the tests
 //! that pin its contract inside the host-tested kernel library.
 //!
 //! It is not `spin::Mutex`: busy-waiting on a lock a preempted task on the same
@@ -11,7 +11,8 @@
 //! only state no preempted task can hold, and a holder masks interrupts first.
 
 pub use mpos_spin::{
-    Cell, CsMutex, CsRef, CsRefRead, CsRefWrite, Guard, Reentrant, ReentrantGuard, SpinLock,
+    Guard, Locked, MAX_HELD_AT_SWITCH, Reentrant, ReentrantGuard, RefBorrow, RefLock, RefRead,
+    RefWrite, SpinLock, held_on_this_core, note_switch_held,
 };
 
 /// Install the machine's "which core is this" answer into the leaf lock.
@@ -68,7 +69,7 @@ mod tests {
         // The `std` critical-section implementation runs the body at once, so
         // this pins the shape the kernel calls: `borrow(cs)` then a value.
         critical_section::with(|cs| {
-            let cell = Arc::new(CsMutex::new(1u32));
+            let cell = Arc::new(RefLock::new(1u32));
             let read = cell.borrow(cs).borrow();
             assert_eq!(*read, 1);
             drop(read);

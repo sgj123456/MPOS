@@ -74,7 +74,7 @@ struct VsockStack {
     next_ephemeral: u32,
 }
 
-static STACK: crate::sync::spin::Cell<Option<VsockStack>> = crate::sync::spin::Cell::new(None);
+static STACK: crate::sync::spin::Locked<Option<VsockStack>> = crate::sync::spin::Locked::new(None);
 
 /// The guest's own CID, if the family is up.
 pub fn guest_cid() -> Option<u32> {

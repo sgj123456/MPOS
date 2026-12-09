@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 use crate::mm::vm::MapFlags;
@@ -85,7 +85,7 @@ type TextGenerator = Box<dyn Fn() -> Option<String> + Send + Sync>;
 type Writer = Box<dyn Fn(&str) -> VfsResult<()> + Send + Sync>;
 
 /// A directory's fixed children: each entry with the kind it was added with.
-type Entries = CsMutex<BTreeMap<String, (Arc<dyn Inode>, NodeKind)>>;
+type Entries = RefLock<BTreeMap<String, (Arc<dyn Inode>, NodeKind)>>;
 
 /// One generated file. Its size is its content's, recomputed on every
 /// `stat` - a file whose contents are "how long has the machine been up"
@@ -102,13 +102,13 @@ type Entries = CsMutex<BTreeMap<String, (Arc<dyn Inode>, NodeKind)>>;
 /// process; until then it is root's, which is what a node outside `/<pid>`
 /// is.
 struct Inherited {
-    owner: CsMutex<(u32, u32)>,
+    owner: RefLock<(u32, u32)>,
 }
 
 impl Inherited {
     fn new() -> Inherited {
         Inherited {
-            owner: CsMutex::new((0, 0)),
+            owner: RefLock::new((0, 0)),
         }
     }
 
@@ -164,7 +164,7 @@ struct ProcFile {
     /// (`docs/notes/` §6.68). Linux materialises a seq_file once per open for
     /// exactly this reason; here the snapshot is refreshed when a read starts at
     /// offset zero (a fresh open) and reused by the chunks that follow.
-    rendered: CsMutex<Option<Arc<alloc::vec::Vec<u8>>>>,
+    rendered: RefLock<Option<Arc<alloc::vec::Vec<u8>>>>,
 }
 
 impl Inode for ProcFile {
@@ -1141,7 +1141,7 @@ struct ProcDir {
     owner: Inherited,
     /// The process this directory names, kept so the nodes it lists can be
     /// told the same ids as they are handed out.
-    process: CsMutex<Option<(crate::cred::Ids, u8)>>,
+    process: RefLock<Option<(crate::cred::Ids, u8)>>,
     /// Each entry with its kind, recorded as it is added: a listing must not
     /// have to ask a node what it is, because asking a generated file is what
     /// generates it.
@@ -1232,14 +1232,14 @@ impl ProcDir {
     fn own(dynamic: Option<Arc<dyn Dynamic>>, mode: u32, size_is_count: bool) -> Arc<ProcDir> {
         Arc::new(ProcDir {
             ino: next_ino(),
-            entries: CsMutex::new(BTreeMap::new()),
+            entries: RefLock::new(BTreeMap::new()),
             dynamic,
             mode,
             size_is_count,
             mirror: false,
             links: Links::Children,
             owner: Inherited::new(),
-            process: CsMutex::new(None),
+            process: RefLock::new(None),
         })
     }
 
@@ -1438,7 +1438,7 @@ fn file(generate: impl Fn() -> String + Send + Sync + 'static) -> Arc<dyn Inode>
         size: 0,
         describes: None,
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1587,7 +1587,7 @@ fn task_body_file(
         mode: 0,
         size: 0,
         describes: Some(slot),
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1605,7 +1605,7 @@ fn maybe_body_file(
         mode: 0,
         size: 0,
         describes: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1619,7 +1619,7 @@ fn maybe_file(generate: impl Fn() -> Option<String> + Send + Sync + 'static) -> 
         size: 0,
         describes: None,
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1642,7 +1642,7 @@ fn owner_file(generate: impl Fn() -> Option<String> + Send + Sync + 'static) -> 
         size: 0,
         describes: None,
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1688,7 +1688,7 @@ fn memory_file(
         size: 0,
         describes: None,
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1731,7 +1731,7 @@ fn memory_body_file(
         mode: 0,
         size: 0,
         describes: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -1757,7 +1757,7 @@ fn file_of_size(
         size,
         describes: None,
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -5239,7 +5239,7 @@ fn syscall_file(pid: usize, slot: usize) -> Arc<dyn Inode> {
         size: 0,
         describes: Some(pid),
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -5274,7 +5274,7 @@ fn personality_file(pid: usize) -> Arc<dyn Inode> {
         size: 0,
         describes: None,
         large: None,
-        rendered: CsMutex::new(None),
+        rendered: RefLock::new(None),
     })
 }
 
@@ -7214,7 +7214,7 @@ fn boot_id() -> String {
     })
 }
 
-static BOOT_ID: CsMutex<Option<String>> = CsMutex::new(None);
+static BOOT_ID: RefLock<Option<String>> = RefLock::new(None);
 
 /// `/proc/sys/net`: the protocol knobs OpenRC's `/etc/sysctl.conf` writes.
 ///
@@ -8975,7 +8975,7 @@ mod tests {
             mode: 0,
             size: 0,
             describes: None,
-            rendered: CsMutex::new(None),
+            rendered: RefLock::new(None),
         };
         let mut buf = [0u8; 8];
         assert_eq!(
@@ -8993,7 +8993,7 @@ mod tests {
             mode: 0,
             size: 0,
             describes: None,
-            rendered: CsMutex::new(None),
+            rendered: RefLock::new(None),
         };
         assert_eq!(served.read_at(0, &mut buf), Ok(6));
         assert_eq!(&buf[..6], b"large\n");

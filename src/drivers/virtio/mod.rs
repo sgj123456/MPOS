@@ -303,8 +303,8 @@ pub(crate) trait SelftestBlk: crate::blk::BlockDev {
 
 /// The recorded driver, for the self-test suite.
 #[cfg(all(target_os = "none", feature = "selftest"))]
-static SELFTEST_DEV: crate::sync::spin::Cell<Option<alloc::sync::Arc<dyn SelftestBlk>>> =
-    crate::sync::spin::Cell::new(None);
+static SELFTEST_DEV: crate::sync::spin::Locked<Option<alloc::sync::Arc<dyn SelftestBlk>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Record a driver instance for the drain suite. Called by whichever block
 /// transport this machine's boot probed.

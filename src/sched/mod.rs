@@ -433,8 +433,8 @@ pub fn ns_capable_of(ns: &alloc::sync::Arc<crate::userns::UserNs>, cap: u32) -> 
 /// `capget`/`capset` and ptrace unit tests want to manipulate, and it reduces
 /// to the machine's behaviour when there is one process.
 #[cfg(not(target_os = "none"))]
-static HOST_CREDENTIALS: crate::sync::spin::Cell<crate::cred::Credentials> =
-    crate::sync::spin::Cell::new(crate::cred::Credentials::initial());
+static HOST_CREDENTIALS: crate::sync::spin::Locked<crate::cred::Credentials> =
+    crate::sync::spin::Locked::new(crate::cred::Credentials::initial());
 
 #[cfg(not(target_os = "none"))]
 pub fn current_credentials() -> crate::cred::Credentials {

@@ -30,7 +30,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
@@ -168,7 +168,7 @@ pub struct TimerFd {
     /// descriptor's status word is set to match, so a `fcntl` caller reads
     /// back what it does.
     nonblock: core::sync::atomic::AtomicBool,
-    state: CsMutex<TimerState>,
+    state: RefLock<TimerState>,
 }
 
 impl TimerFd {
@@ -179,7 +179,7 @@ impl TimerFd {
             ino,
             clockid,
             nonblock: core::sync::atomic::AtomicBool::new(nonblock),
-            state: CsMutex::new(TimerState {
+            state: RefLock::new(TimerState {
                 deadline: None,
                 interval: 0,
                 expirations: 0,
@@ -347,7 +347,7 @@ fn expire_up_to(state: &mut TimerState, now: u64) {
 
 /// Every timer that exists, weakly: a timer drops out when its last
 /// descriptor goes, and the walk prunes the tombstones.
-static TIMERS: CsMutex<Vec<Weak<TimerFd>>> = CsMutex::new(Vec::new());
+static TIMERS: RefLock<Vec<Weak<TimerFd>>> = RefLock::new(Vec::new());
 
 fn register(timer: Arc<TimerFd>) {
     critical_section::with(|cs| {

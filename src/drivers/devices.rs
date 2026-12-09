@@ -190,8 +190,8 @@ pub struct Publisher {
 }
 
 /// The publishers drivers registered, in the order the drivers came up.
-static PUBLISHERS: crate::sync::spin::Cell<Vec<Publisher>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static PUBLISHERS: crate::sync::spin::Locked<Vec<Publisher>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Publish a driver's nodes to every device set built from now on.
 ///

@@ -104,7 +104,7 @@ impl Ring {
     }
 }
 
-static RING: mpos_spin::Cell<Ring> = mpos_spin::Cell::new(Ring::new());
+static RING: mpos_spin::Locked<Ring> = mpos_spin::Locked::new(Ring::new());
 
 /// Whether the transmitter's interrupt may be used at all.
 ///

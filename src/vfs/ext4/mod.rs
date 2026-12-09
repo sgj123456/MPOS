@@ -42,7 +42,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::blk::BlockDev;
 
@@ -391,15 +391,15 @@ struct Core {
     dev: Arc<dyn BlockDev>,
     sb: Super,
     groups: u32,
-    cache: CsMutex<Cache>,
-    // A `type` alias here would hide the `CsMutex<..>` this tree's shared state
+    cache: RefLock<Cache>,
+    // A `type` alias here would hide the `RefLock<..>` this tree's shared state
     // is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which is
     // the one thing a reader of a `static` must not have to go and look up. It
-    // is `CsMutex`, not `critical_section::Mutex<RefCell<..>>`, because a user
+    // is `RefLock`, not `critical_section::Mutex<RefCell<..>>`, because a user
     // task on an application processor reaches this mount from a second core,
     // which a critical section does not exclude (`docs/notes/` §13.16).
     #[allow(clippy::type_complexity)]
-    inodes: CsMutex<BTreeMap<(u32, u32), Arc<dyn Inode>>>,
+    inodes: RefLock<BTreeMap<(u32, u32), Arc<dyn Inode>>>,
     /// The incarnation of every inode number this mount has handed out a
     /// handle for. A handle is `(ino, generation)`, and a lookup asks whether
     /// the number still holds the generation the handle was made with - which
@@ -413,7 +413,7 @@ struct Core {
     /// (`docs/notes/` §6.71a). The generation is bumped on allocation, so a
     /// handle that outlived its name is refused instead of answering about its
     /// replacement.
-    generations: CsMutex<BTreeMap<u32, u32>>,
+    generations: RefLock<BTreeMap<u32, u32>>,
     /// The hidden attribute inodes this mount has seen, by value hash.
     ///
     /// Sharing is a cache question, not a format one: the format can carry a
@@ -421,7 +421,7 @@ struct Core {
     /// count, `docs/notes/` §3.52d) and `e2fsck -fn` accepts it, but nothing
     /// on disk indexes those inodes by value. This is that index for one
     /// mount, bounded by `MAX_CACHED_EA_INODES`.
-    ea_inodes: CsMutex<BTreeMap<u32, u32>>,
+    ea_inodes: RefLock<BTreeMap<u32, u32>>,
     /// How many live mappings of each number exist, and which of those
     /// numbers have lost their last name while still being mapped.
     ///
@@ -443,9 +443,9 @@ struct Core {
     /// critical section and therefore must not do block I/O, so it only
     /// records. The next allocator call - which is in task context by
     /// construction - drains `ready` and does the freeing.
-    pinned: CsMutex<BTreeMap<u32, u32>>,
-    orphaned: CsMutex<alloc::collections::BTreeSet<u32>>,
-    ready: CsMutex<alloc::collections::BTreeSet<u32>>,
+    pinned: RefLock<BTreeMap<u32, u32>>,
+    orphaned: RefLock<alloc::collections::BTreeSet<u32>>,
+    ready: RefLock<alloc::collections::BTreeSet<u32>>,
     /// Whether this filesystem was mounted read-only. It lives here, on the
     /// one piece of state every inode of the mount shares, because "read-only"
     /// is a property of the mount and not of a file - and because it has to be
@@ -474,7 +474,7 @@ struct Core {
     /// re-reading it there would park on a claim only this task can end. The
     /// driver never writes the journal inode, so its shape is the mount's
     /// constant (§3.62).
-    journal_meta: CsMutex<Option<(InodeData, u64)>>,
+    journal_meta: RefLock<Option<(InodeData, u64)>>,
     /// The blocks one syscall operation edited, in the order the edits happened,
     /// while that operation is open (`begin_operation`); `None` otherwise.
     ///
@@ -484,7 +484,7 @@ struct Core {
     /// then hand exactly them to one transaction (`end_operation`), or a pass
     /// that runs between the edits splits them across transactions - the torn
     /// rename whose states §3.80 measured. This is that hold.
-    edits: CsMutex<Option<Vec<u64>>>,
+    edits: RefLock<Option<Vec<u64>>>,
 }
 
 impl Core {
@@ -779,18 +779,18 @@ impl Core {
             recovery_failed: core::sync::atomic::AtomicBool::new(false),
             orphan_failed: core::sync::atomic::AtomicBool::new(false),
             journaling: core::sync::atomic::AtomicBool::new(false),
-            journal_meta: CsMutex::new(None),
-            edits: CsMutex::new(None),
+            journal_meta: RefLock::new(None),
+            edits: RefLock::new(None),
             dev,
             sb,
             groups,
-            cache: CsMutex::new(Cache::new()),
-            inodes: CsMutex::new(BTreeMap::new()),
-            generations: CsMutex::new(BTreeMap::new()),
-            ea_inodes: CsMutex::new(BTreeMap::new()),
-            pinned: CsMutex::new(BTreeMap::new()),
-            orphaned: CsMutex::new(alloc::collections::BTreeSet::new()),
-            ready: CsMutex::new(alloc::collections::BTreeSet::new()),
+            cache: RefLock::new(Cache::new()),
+            inodes: RefLock::new(BTreeMap::new()),
+            generations: RefLock::new(BTreeMap::new()),
+            ea_inodes: RefLock::new(BTreeMap::new()),
+            pinned: RefLock::new(BTreeMap::new()),
+            orphaned: RefLock::new(alloc::collections::BTreeSet::new()),
+            ready: RefLock::new(alloc::collections::BTreeSet::new()),
         };
         // Checksummed volumes are verified at mount, the way the kernel's
         // initial-group-descriptor check is: a descriptor table whose own
@@ -5056,13 +5056,13 @@ mod tests {
 
     /// An in-memory disk for host tests: a `Vec<u8>` behind the house lock.
     struct MemDev {
-        bytes: CsMutex<Vec<u8>>,
+        bytes: RefLock<Vec<u8>>,
     }
 
     impl MemDev {
         fn new(blocks: usize) -> MemDev {
             MemDev {
-                bytes: CsMutex::new(vec![0u8; blocks * 1024]),
+                bytes: RefLock::new(vec![0u8; blocks * 1024]),
             }
         }
     }
@@ -5338,7 +5338,7 @@ mod tests {
     /// has to keep.
     struct CachedDev {
         inner: Arc<MemDev>,
-        pending: CsMutex<Vec<(u64, Vec<u8>)>>,
+        pending: RefLock<Vec<(u64, Vec<u8>)>>,
         flushes: AtomicUsize,
     }
 
@@ -5346,7 +5346,7 @@ mod tests {
         fn new(inner: Arc<MemDev>) -> CachedDev {
             CachedDev {
                 inner,
-                pending: CsMutex::new(Vec::new()),
+                pending: RefLock::new(Vec::new()),
                 flushes: AtomicUsize::new(0),
             }
         }
@@ -9015,7 +9015,7 @@ mod tests {
         let bytes = std::fs::read(&path).expect("the indexed image");
         let blocks = bytes.len() / 1024;
         let mem = Arc::new(MemDev {
-            bytes: CsMutex::new(bytes),
+            bytes: RefLock::new(bytes),
         });
         let dev: Arc<dyn BlockDev> = mem.clone();
         let bs = {

@@ -1094,7 +1094,7 @@ impl Registry {
     }
 }
 
-static UNIX: crate::sync::spin::Cell<Registry> = crate::sync::spin::Cell::new(Registry::new());
+static UNIX: crate::sync::spin::Locked<Registry> = crate::sync::spin::Locked::new(Registry::new());
 
 /// A fresh socket and its registry slot. Slot numbers are never reused, so
 /// a stale id can only fail its own liveness check, never answer to a

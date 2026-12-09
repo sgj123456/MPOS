@@ -53,7 +53,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::err;
 
@@ -402,8 +402,8 @@ pub const NETLINK_KOBJECT_UEVENT: u32 = 15;
 /// `src/uevent.rs:982` (`exists`, a reader) while another core held the
 /// publisher's `borrow_mut`, `noticed on core 0`. Every call site is unchanged -
 /// all sixteen were already `SUBSCRIBERS.borrow(cs).borrow[_mut]()`.
-static SUBSCRIBERS: CsMutex<Vec<Subscriber>> = CsMutex::new(Vec::new());
-static NEXT_ID: CsMutex<usize> = CsMutex::new(NETLINK_ID_BASE);
+static SUBSCRIBERS: RefLock<Vec<Subscriber>> = RefLock::new(Vec::new());
+static NEXT_ID: RefLock<usize> = RefLock::new(NETLINK_ID_BASE);
 
 /// Open a netlink socket for device events. Returns the handle the fd table
 /// keeps, which is this table's id. Nothing here needs the network stack: a

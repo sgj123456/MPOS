@@ -41,9 +41,9 @@ type PendingMagic = (u32, u64);
 /// reason a token here is *global* rather than per-master: it names a
 /// description, and only the master's right to spend it is checked at
 /// `AUTH_MAGIC`.
-static MAGICS: crate::sync::spin::Cell<Vec<PendingMagic>> =
-    crate::sync::spin::Cell::new(Vec::new());
-static AUTH_OFD: crate::sync::spin::Cell<Vec<u64>> = crate::sync::spin::Cell::new(Vec::new());
+static MAGICS: crate::sync::spin::Locked<Vec<PendingMagic>> =
+    crate::sync::spin::Locked::new(Vec::new());
+static AUTH_OFD: crate::sync::spin::Locked<Vec<u64>> = crate::sync::spin::Locked::new(Vec::new());
 /// The next token to hand out. Non-zero, and never reused within a boot, so a
 /// token is unambiguous even after its description has closed.
 static NEXT_MAGIC: AtomicU32 = AtomicU32::new(1);
@@ -301,8 +301,8 @@ pub(crate) fn queue_flip_event(sequence: u32, user_data: u64) {
 }
 
 /// The tasks parked on the card fd's readability.
-static CARD_WAITERS: crate::sync::spin::Cell<Vec<crate::sched::policy::TaskId>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static CARD_WAITERS: crate::sync::spin::Locked<Vec<crate::sched::policy::TaskId>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Put `id` on the card's readability list, once.
 pub(crate) fn card_wait(id: crate::sched::policy::TaskId) {
@@ -355,8 +355,8 @@ pub(crate) fn leased(lease: Option<&LeaseSet>, id: u32) -> bool {
 /// when the lease is revoked; one whose descriptor is closed without a revoke
 /// leaves its id behind, which is the same shape as a Linux `lessee_id` whose
 /// file nobody can name any more.
-static LESSEES: crate::sync::spin::Cell<Vec<(u32, Arc<LeaseSet>)>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static LESSEES: crate::sync::spin::Locked<Vec<(u32, Arc<LeaseSet>)>> =
+    crate::sync::spin::Locked::new(Vec::new());
 /// The next lessee id. Linux's is a per-file counter too, and nothing outside
 /// this file compares them for anything but equality.
 static NEXT_LESSEE: AtomicU32 = AtomicU32::new(1);

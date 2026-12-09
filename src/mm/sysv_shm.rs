@@ -137,12 +137,12 @@ pub struct Times {
 
 /// One segment.
 pub struct Segment {
-    perm: crate::sync::spin::Cell<Perm>,
-    times: crate::sync::spin::Cell<Times>,
+    perm: crate::sync::spin::Locked<Perm>,
+    times: crate::sync::spin::Locked<Times>,
     /// The frames of the pages that have been touched, `0` for a page that has
     /// not. Grown to the index asked for, so a caller faulting the last page of
     /// a large segment costs one frame and one `Vec` growth, not the whole run.
-    frames: crate::sync::spin::Cell<Vec<usize>>,
+    frames: crate::sync::spin::Locked<Vec<usize>>,
     /// `IPC_RMID` has been asked for. The segment lives until its last
     /// attachment goes, and a number that names it stays valid until then.
     destroyed: AtomicBool,
@@ -448,7 +448,7 @@ impl Table {
 /// from whichever core a task is placed on, so a `critical_section` alone would
 /// exclude only one of them: [`Cell`] takes the cross-core lock too, and its
 /// closure is the only way to the value.
-static TABLE: crate::sync::spin::Cell<Table> = crate::sync::spin::Cell::new(Table::empty());
+static TABLE: crate::sync::spin::Locked<Table> = crate::sync::spin::Locked::new(Table::empty());
 
 /// Find a live segment by the number that names it in namespace `ns`, checking
 /// the generation.
@@ -575,7 +575,7 @@ fn create_segment(ns: Option<u64>, new: New) -> Result<Arc<Segment>, ShmError> {
         let seq = space.seqs[slot as usize];
         let id = ipc_id::build(slot, seq);
         let segment = Arc::new(Segment {
-            perm: crate::sync::spin::Cell::new(Perm {
+            perm: crate::sync::spin::Locked::new(Perm {
                 key: new.key,
                 id,
                 uid: new.uid,
@@ -587,11 +587,11 @@ fn create_segment(ns: Option<u64>, new: New) -> Result<Arc<Segment>, ShmError> {
                 size: new.size,
                 cpid: new.cpid,
             }),
-            times: crate::sync::spin::Cell::new(Times {
+            times: crate::sync::spin::Locked::new(Times {
                 ctime: new.now,
                 ..Times::default()
             }),
-            frames: crate::sync::spin::Cell::new(Vec::new()),
+            frames: crate::sync::spin::Locked::new(Vec::new()),
             destroyed: AtomicBool::new(false),
         });
         space.install(slot, Arc::clone(&segment));

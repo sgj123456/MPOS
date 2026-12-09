@@ -15,7 +15,7 @@
 //! the numbers are in [`crate::vfs::userfaultfd_abi`].
 
 use super::policy::TaskId;
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -73,12 +73,12 @@ struct State {
 pub struct UserfaultObject {
     id: u64,
     nonblocking: bool,
-    state: CsMutex<State>,
+    state: RefLock<State>,
 }
 
 /// Live descriptors, so the fault path can ask "is this page registered
 /// anywhere" without a descriptor in hand.
-static LIVE: CsMutex<Vec<Arc<UserfaultObject>>> = CsMutex::new(Vec::new());
+static LIVE: RefLock<Vec<Arc<UserfaultObject>>> = RefLock::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl UserfaultObject {
@@ -94,7 +94,7 @@ impl UserfaultObject {
             let object = Arc::new(UserfaultObject {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 nonblocking,
-                state: CsMutex::new(State {
+                state: RefLock::new(State {
                     api_done: false,
                     ranges: Vec::new(),
                     pending: Vec::new(),

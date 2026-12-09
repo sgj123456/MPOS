@@ -375,8 +375,8 @@ fn rate_hz(rate: PcmRate) -> u32 {
 }
 
 /// The device the boot found, if it found one.
-static GLOBAL: crate::sync::spin::Cell<Option<Arc<dyn SoundCard>>> =
-    crate::sync::spin::Cell::new(None);
+static GLOBAL: crate::sync::spin::Locked<Option<Arc<dyn SoundCard>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Make `card` the machine's sound card, and hand it back.
 ///

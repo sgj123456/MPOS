@@ -1,48 +1,73 @@
-//! Synchronization primitives: the two lock shapes this kernel uses, and the
-//! one it refuses.
+//! Synchronization primitives, and the rules that decide which one a site gets.
 //!
-//! # Two shapes, because there are two kinds of state
+//! # The one distinction that matters
 //!
-//! **One core's state** - the run queue, a device's registers, the console, a
-//! task's own fields - is guarded by `critical_section::Mutex<RefCell<T>>`.
-//! The mutex masks interrupts on acquire and restores them on release, and on
-//! one core that *is* mutual exclusion: a preempting interrupt cannot reach the
-//! state, and neither can a task, because there is nowhere else to run. The
-//! `RefCell` gives interior mutability without `unsafe`.
+//! Two questions look alike and are not:
 //!
-//! **State two cores touch** - the task table, a filesystem's cache, a socket's
-//! receive queue, the entropy pool - needs the masking *plus* something the
-//! other core will see. That is [`spin::CsMutex`], and it is the standard shape
-//! for any record an application processor can reach. It keeps the
-//! `critical_section::Mutex` call shape (`borrow(cs)`), but the borrow stays
-//! exclusive until it ends rather than only until the interrupt mask lifts, and
-//! a second core spins for it. Why a plain `RefCell` inside a
-//! `critical_section::Mutex` is **not** enough: the compiler cannot tell a
-//! one-core section from a cross-core one, so a section that looks single-core
-//! still hands a second core the same `RefMut` - the symptom is
-//! `RefCell already borrowed` on a core that never took the borrow
-//! (`docs/notes/` §12.4a, `docs/ARCHITECTURE.md` §7 R1).
+//! * **Per-core atomicity** - "no interrupt on *this* core runs the middle of
+//!   this sequence". A flag, a context swap, a park, an IPI send. The answer is
+//!   `critical_section::with` and nothing else: it masks this core and needs no
+//!   cross-core word, because no other core is looking.
+//! * **Cross-core exclusion** - "no *other* core is inside this record". The
+//!   answer is a lock with an owner, and its release is tied to the running
+//!   context, so it may not outlive a switch.
 //!
-//! `spin::Mutex` is deliberately never used: busy-waiting on a lock held by a
-//! task this same core just preempted would deadlock. [`spin::SpinLock`] is the
-//! one primitive that busy-waits, and it is safe only under a contract its
-//! module doc states - it guards state no preempted task on this core can hold,
-//! and it is taken *inside* a critical section, never across a park
-//! (`docs/ARCHITECTURE.md` §7 R5).
+//! Using the first for the second is what the four-core lane found: a
+//! `critical_section::Mutex<RefCell<T>>` hands a second core the same `RefMut`
+//! (the symptom is `RefCell already borrowed` on a core that never took the
+//! borrow), because `critical_section` only ever bound the *compiler* to mask,
+//! never the hardware to exclude. `docs/notes/` §12.4a, `docs/ARCHITECTURE.md`
+//! §7 R1.
 //!
-//! `spin::Once` is used in exactly two places (`arch::x86_64::gdt` and
-//! `arch::x86_64::idt`) for one-time hardware initialization that must
-//! happen exactly once.
+//! # The shapes
 //!
-//! All `critical_section` acquisitions go through `critical_section::with`,
-//! provided by each machine's `critical` module on the bare-metal targets and by
-//! the standard library on the host test target.
+//! | shape | buys | may cross a park? | where |
+//! |---|---|---|---|
+//! | `critical_section::with` | this core's mask only | yes (it *is* the park/swap idiom) | swap, `park`, `idle`, IPI send |
+//! | [`spin::Locked`] | mask + per-object cross-core lock, closure-scoped | no | a record a user task can reach |
+//! | [`spin::RefLock`] | the same, in the `borrow(cs)` shape a field wants | no | field-level (`Arc<RefLock<T>>` inside a struct) |
+//! | [`spin::SpinLock`] | cross-core exclusion, long hold, **no** mask | no, and no blocking at all | state no preempted task on this core can hold |
+//! | [`spin::Once`] | one-time init | - | GDT/IDT |
+//!
+//! `spin::Mutex` is deliberately absent: busy-waiting on a lock a preempted task
+//! on this core holds is a deadlock, and a sleeping mutex needs a wait queue the
+//! scheduler parks on, which no measured site has asked for yet.
+//!
+//! [`spin::Locked`] is the default for cross-core state. It is one object: a
+//! `Reentrant` (owner word + depth, so a second core spins and a same-core retake
+//! nests) around a `RefCell`, entered only through `with`/`with_mut`. The closure
+//! cannot leak the guard, and the mask is taken by the lock itself, so a caller
+//! does not need to have arranged a critical section first. `RefLock` keeps the
+//! older `borrow(cs)` call shape for a field whose holder already has a `cs`;
+//! its borrow's lifetime is tied to that `cs`, so it cannot escape the mask
+//! either.
+//!
+//! # The rules (each one has a measurement behind it)
+//!
+//! 1. **A cross-core lock is never held across a park, sleep, switch, IPI wait,
+//!    faulting allocation, or a return to user mode.** The release is tied to
+//!    the running context: a task that parks holding one has it released by
+//!    nobody or by the next task. Enforced by `MAX_HELD_AT_SWITCH`, written by
+//!    every switch path, and the `smp.portable::no_lock_is_held_across_a_switch`
+//!    case.
+//! 2. **Cross-core state gets `Locked` (or `RefLock`), never
+//!    `critical_section::Mutex<RefCell<T>>`.** A site that reaches user space
+//!    can run on an application processor (`docs/ROADMAP.md`'s seam item).
+//! 3. **`critical_section` alone is for this core's atomicity**, and a site that
+//!    uses it holds no lock across the section's end.
+//! 4. **An interrupt handler takes no cross-core lock.** It touches this core's
+//!    structures, or queues work for a task.
+//! 5. **Lock order is the class order below**, so two locks never form an ABBA.
+//! 6. **A guard belongs to the core that took it** (`Guard`/`ReentrantGuard` are
+//!    `!Send`): dropping it elsewhere would free someone else's lock.
+//!
+//! Lock classes (ascending): 10 scheduler, 20 task table, 30 inode/cache,
+//! 40 device queue, 50 frame allocator, 60 console.
 //!
 //! # What this module is not
 //!
-//! There is no sleeping `Mutex<T>` and no `RwLock<T>`. A sleeping lock needs a
-//! wait queue per lock and the scheduler to park on it; the shapes above cover
-//! every site today, and a lock that can sleep is a decision to make when a
-//! measurement asks for one (`docs/modules/sync.md` has the site counts).
+//! There is no `RwLock<T>`; every reader here also writes often enough that the
+//! shared/exclusive split would buy nothing. `docs/modules/sync.md` has the site
+//! counts.
 
 pub mod spin;

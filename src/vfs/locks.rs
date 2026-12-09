@@ -18,7 +18,7 @@
 //! releases it: see [`drop_on_close`] and [`drop_with_description`].
 
 #[cfg(target_os = "none")]
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use alloc::vec::Vec;
 
 /// `l_type` / `F_*LCK` values, in the `fcntl.h` numbering.
@@ -244,7 +244,7 @@ pub fn apply_set(
 /// caller), so they exist only on the kernel - the pure logic above is what the
 /// host tests exercise.
 #[cfg(target_os = "none")]
-static FILE_LOCKS: CsMutex<Vec<Lock>> = CsMutex::new(Vec::new());
+static FILE_LOCKS: RefLock<Vec<Lock>> = RefLock::new(Vec::new());
 
 /// Drop every lock whose `owner` no longer names a live task.
 #[cfg(target_os = "none")]
@@ -436,7 +436,7 @@ struct Waiter {
 }
 
 #[cfg(target_os = "none")]
-static LOCK_WAITERS: CsMutex<Vec<Waiter>> = CsMutex::new(Vec::new());
+static LOCK_WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 
 /// Is the caller's request currently free (non-mutating)? The sleep condition.
 #[cfg(target_os = "none")]

@@ -22,7 +22,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::mm::{clone_frame_ref, free_frames};
 use crate::vfs::{Inode, Metadata, NodeKind, Ready};
@@ -45,7 +45,7 @@ pub struct DmaBuf {
     height: u32,
     pitch: u32,
     size: usize,
-    frames: CsMutex<Vec<usize>>,
+    frames: RefLock<Vec<usize>>,
 }
 
 impl DmaBuf {
@@ -59,7 +59,7 @@ impl DmaBuf {
             height,
             pitch,
             size: pitch as usize * height as usize,
-            frames: CsMutex::new(frames),
+            frames: RefLock::new(frames),
         }
     }
 

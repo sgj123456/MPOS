@@ -60,3 +60,55 @@ ratchets (the sweep's 32 `needless_borrow` sites - a closure's `&mut DrmState` r
 48-file diff, +844/-1065. The x86_64 gate's one remaining red, `block.what_a_read_costs_the_clock`, also
 reddens on clean HEAD c9d5f0a with the identical reading (`vda: a 28 ms device read (28 ms of it masked)`),
 so it predates this change and is tracked separately.
+
+## One lock per object: the model written down, and the holes the type layer had (2026-12-09)
+
+The per-object conversion above left three things that are not locks being wrong, and the names lying
+about what each primitive is. Both are closed now; the code that changed is `crates/spin/src/lib.rs`,
+`src/sync/{mod,spin}.rs`, `src/sched/runtime/{mod,task}.rs`, `src/smp_kunit.rs`.
+
+**The distinction in one line.** Two questions look alike: *per-core atomicity* ("no interrupt on this core
+runs the middle of this sequence" - a context swap, a park, an IPI send) and *cross-core exclusion* ("no
+other core is inside this record"). `critical_section::with` answers only the first. Its `Impl` on this
+machine is `pushfq; cli`, and a `RefCell` borrow flag is a plain `Cell<isize>`: with four cores and no
+cross-core word, two cores pass the check and alias one `&mut` (UB, with `RefCell already borrowed` as the
+polite half). So `critical_section` here is the mask, in the same way Linux's `local_irq_save` is; it is
+not and cannot be the lock. `src/sync/mod.rs` now states the four shapes and their rules, and lock classes
+(10 scheduler, 20 task table, 30 inode, 40 device queue, 50 frame allocator, 60 console).
+
+**Three holes the audit found, and their fixes.**
+1. *A borrow could escape its mask.* `RefLock::borrow<'a>(&'a self, _cs: CriticalSection<'_>)` returned a
+   guard whose lifetime was tied only to `&'a self` - `'static` for a static - so
+   `let g = critical_section::with(|cs| X.borrow(cs).borrow());` compiled and carried the lock out of the
+   section (a park away from a deadlock). The signature is `CriticalSection<'a>` now; the guard cannot
+   outlive the token, and no call site changed.
+2. *The one raw deref outside the type system.* `sched::runtime::TABLE` is private now, and its value is
+   reached only through `table_mut(cs, f)` in `src/sched/runtime/mod.rs:196`; the raw
+   `unsafe { &mut *TABLE.borrow(cs).get() }` lives in that door alone. The caller still takes `TABLE_OWNER`
+   itself, because `scheduler_loop` must let it go before `switch_context` - a door that took it would hold
+   it across the swap, which is the 2026-12-09 global-lock failure in a smaller shape.
+3. *A guard could be sent to another core.* `Guard`/`ReentrantGuard` held `&'a SpinLock<T>` and were
+   therefore `Send`; dropping a `ReentrantGuard` on a core that did not own it would decrement a depth it
+   did not hold. Both carry `_pin: PhantomData<*const ()>` now (the lock belongs to the core that took it),
+   and `ReentrantGuard::drop` debug-asserts the owner word before releasing.
+
+**The measurement that keeps it true.** Every switch path records the per-core hold count
+(`mpos_spin::note_switch_held` writes `MAX_HELD_AT_SWITCH`), and the portable SMP suite reads it:
+`smp.portable::no_lock_is_held_across_a_switch` yields eight times and requires the maximum to be zero. A
+lock whose release is tied to the running context cannot survive a park, so this is the invariant, not an
+extra check.
+
+**The names said the wrong thing, and one collided.** The closure lock was `Cell<T>`; the tree already
+spells `core::cell::Cell` as `Cell` in a hundred fields (`Mutex<Cell<u64>>` in `src/vfs/ramfs.rs:453`,
+`src/vfs/devfs.rs:127`), and Rust's `Cell` is single-threaded interior mutability - the opposite property.
+It is `Locked<T>` now. `CsMutex/CsRef*` described the `cs` call shape, not the primitive, and hid the
+escape above; they are `RefLock`/`RefBorrow`/`RefRead`/`RefWrite`. The API is unchanged
+(`new`/`with`/`with_mut`/`get_mut`; `borrow`/`borrow_mut`), so the rename is mechanical: 82 files, no
+call-site rewrite.
+
+**Still open, named rather than implied.** `critical_section::Mutex<RefCell<T>>` at *struct-field* tier (the
+mount table, device nodes, `Uts`'s three strings) and the 49 `CsMutex` fields stay as they are: converting
+them is the same doctrine one tier down, and deleting the `critical_section` dependency waits on it. The
+x86_64 gate's `block.what_a_read_costs_the_clock` remains red for a 64 MiB read - a shape the filesystem
+never asks for (its runs are 64 KiB) - and reddens identically on clean HEAD c9d5f0a; the driver's
+multi-request path, not the mask doctrine, is where that one lives.

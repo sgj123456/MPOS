@@ -40,10 +40,10 @@ const FRAME_TICKS: u64 = 8;
 
 /// The device, parked here for the task to take at its start. After the take
 /// nothing else can reach it, which is what keeps `flush` single-caller.
-static DEVICE: crate::sync::spin::Cell<Option<Box<dyn GpuDevice>>> =
-    crate::sync::spin::Cell::new(None);
-static VIEW: crate::sync::spin::Cell<Option<Arc<VirtioGpuDev>>> =
-    crate::sync::spin::Cell::new(None);
+static DEVICE: crate::sync::spin::Locked<Option<Box<dyn GpuDevice>>> =
+    crate::sync::spin::Locked::new(None);
+static VIEW: crate::sync::spin::Locked<Option<Arc<VirtioGpuDev>>> =
+    crate::sync::spin::Locked::new(None);
 static RENDER_PID: AtomicU32 = AtomicU32::new(0);
 
 /// The `/dev/fb0` write-through handshake. A writer bumps `REQ` and parks until
@@ -51,7 +51,7 @@ static RENDER_PID: AtomicU32 = AtomicU32::new(0);
 /// screens' critical section: it is its own, and it never holds the device.
 static REQ: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
-static WAITERS: crate::sync::spin::Cell<Vec<TaskId>> = crate::sync::spin::Cell::new(Vec::new());
+static WAITERS: crate::sync::spin::Locked<Vec<TaskId>> = crate::sync::spin::Locked::new(Vec::new());
 
 /// A screen changed and needs repainting. Set by whoever feeds a grid, so the
 /// render task wakes on the next keystroke instead of waiting out its beat -
@@ -92,8 +92,8 @@ static RESIZE_TARGET: AtomicUsize = AtomicUsize::new(0);
 static RESIZE_SEQ: AtomicU32 = AtomicU32::new(0);
 static RESIZE_ACK: AtomicU32 = AtomicU32::new(0);
 static RESIZE_OK: AtomicBool = AtomicBool::new(false);
-static RESIZE_WAITERS: crate::sync::spin::Cell<Vec<TaskId>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static RESIZE_WAITERS: crate::sync::spin::Locked<Vec<TaskId>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Re-present the DRM master's current framebuffer onto the scanout. Set by
 /// `drm::grant_and_resent` when the screen moves back onto the master's console:
@@ -272,9 +272,10 @@ struct Pending {
 }
 
 /// The jobs waiting for the render task, in the order they were posted.
-static JOBS: crate::sync::spin::Cell<VecDeque<Arc<Pending>>> =
-    crate::sync::spin::Cell::new(VecDeque::new());
-static JOB_WAITERS: crate::sync::spin::Cell<Vec<TaskId>> = crate::sync::spin::Cell::new(Vec::new());
+static JOBS: crate::sync::spin::Locked<VecDeque<Arc<Pending>>> =
+    crate::sync::spin::Locked::new(VecDeque::new());
+static JOB_WAITERS: crate::sync::spin::Locked<Vec<TaskId>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Ask the render task to perform a device command, and park until it has.
 ///

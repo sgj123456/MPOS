@@ -74,7 +74,7 @@ struct State {
 /// One `fsopen(2)` descriptor.
 pub struct FsContext {
     fstype: String,
-    state: crate::sync::spin::CsMutex<State>,
+    state: crate::sync::spin::RefLock<State>,
     ino: u64,
 }
 
@@ -82,7 +82,7 @@ impl FsContext {
     pub fn new(fstype: String) -> Arc<FsContext> {
         Arc::new(FsContext {
             fstype: fstype.clone(),
-            state: crate::sync::spin::CsMutex::new(State {
+            state: crate::sync::spin::RefLock::new(State {
                 source: String::new(),
                 options: Vec::new(),
                 created: None,

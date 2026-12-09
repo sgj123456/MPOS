@@ -803,8 +803,8 @@ fn read_slots(doors: usize, base: usize) -> u32 {
 }
 
 /// The controller's published node, once `init` built it.
-static DEVICE: crate::sync::spin::Cell<Option<Arc<XhciHandle>>> =
-    crate::sync::spin::Cell::new(None);
+static DEVICE: crate::sync::spin::Locked<Option<Arc<XhciHandle>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// The half of the driver the poll task holds: the state and the node.
 struct XhciHandle {

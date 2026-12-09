@@ -8,7 +8,7 @@ use super::{USER_STACK_MAX, USER_STACK_PAGES};
 use crate::mm::vma::{
     ImageBounds, MappedObject, MappedRange, Vma, VmaKind, VmaTable, merge_ranges,
 };
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::task::{ChildKind, STACK_GROWTH_SLACK, Table, WaitFor, current};
 use crate::hal;
@@ -2127,7 +2127,7 @@ pub struct Mm {
     /// Physical frames behind the group's user mappings - program pages,
     /// stack and heap. Dropping the address space frees its tables but never
     /// these, so the reaper returns them by hand.
-    pub(crate) frames: CsMutex<Vec<usize>>,
+    pub(crate) frames: RefLock<Vec<usize>>,
     /// The largest number of frames this group has ever held at once - Linux's
     /// `VmHWM`, the high-water resident set. It is recorded where the frames
     /// table grows ([`Self::own`]) and nowhere derived: a process that mapped 4
@@ -2158,11 +2158,11 @@ pub struct Mm {
     /// the [`crate::mm::vma`] entry instead of by SIGSEGV. The per-group
     /// placement is deliberate - threads share one address space, so they
     /// share one table, and `fork` copies it.
-    pub(crate) vmas: CsMutex<VmaTable>,
+    pub(crate) vmas: RefLock<VmaTable>,
     /// The ranges mapped *eagerly* - every page filled as it was mapped, so no
     /// address in one ever faults. Here rather than in `vmas` for the reason
     /// [`MappedRange`] gives. Only `/proc/<pid>/maps` reads this.
-    pub(crate) eager: CsMutex<Vec<MappedRange>>,
+    pub(crate) eager: RefLock<Vec<MappedRange>>,
     /// The thread that started the process: its id is the group's pid, and
     /// `getpid` answers it from any of the threads.
     pub(crate) leader: TaskId,
@@ -2196,7 +2196,7 @@ pub struct Mm {
     /// the threads in step, so a group-wide copy is the same state without the
     /// bookkeeping. The policy itself is [`crate::cred`], which is pure and
     /// host-tested; this is only where it is stored.
-    pub(crate) credentials: CsMutex<crate::cred::Credentials>,
+    pub(crate) credentials: RefLock<crate::cred::Credentials>,
     /// CPU time the group has spent with the core executing *its* tasks, in
     /// internal clock ticks (the 250 Hz tick), split user / system by the ring
     /// the timer interrupt took the core out of. On the group, not the task,
@@ -2299,7 +2299,7 @@ pub struct Mm {
     /// parent's, and Linux's `copy_mm` takes these with it
     /// (the inherit2.c probe) - while `execve` replaces it with
     /// the new image's. A task with no user address space keeps zeros.
-    pub(crate) image: CsMutex<ImageBounds>,
+    pub(crate) image: RefLock<ImageBounds>,
     /// The auxiliary vector this address space was handed, in the bytes the
     /// initial stack carries: what `/proc/<pid>/auxv` reports.
     ///
@@ -2311,7 +2311,7 @@ pub struct Mm {
     ///
     /// Empty for a group that has no image of its own; the readers treat that
     /// as "nothing to report" rather than as an empty file.
-    pub(crate) saved_auxv: CsMutex<alloc::vec::Vec<u8>>,
+    pub(crate) saved_auxv: RefLock<alloc::vec::Vec<u8>>,
     /// Whether `mlockall(MCL_FUTURE)` is in force: for this group every mapping
     /// made from now on is locked as it is made, which is Linux's
     /// `mm->def_vma_flags`' `VM_LOCKED` bit.
@@ -2449,17 +2449,17 @@ impl Mm {
         Arc::new(Mm {
             live: core::sync::atomic::AtomicUsize::new(1),
             root_value: root,
-            frames: CsMutex::new(frames),
+            frames: RefLock::new(frames),
             hwm_frames: core::sync::atomic::AtomicUsize::new(held_frames),
             peak_pages: core::sync::atomic::AtomicUsize::new(eager_pages),
             cmaxrss: core::sync::atomic::AtomicU64::new(0),
-            vmas: CsMutex::new(table),
-            eager: CsMutex::new(eager),
+            vmas: RefLock::new(table),
+            eager: RefLock::new(eager),
             leader,
             membarrier: core::sync::atomic::AtomicUsize::new(0),
             robust_head: core::sync::atomic::AtomicUsize::new(0),
             comm_name: [const { core::sync::atomic::AtomicU8::new(0) }; 16],
-            credentials: CsMutex::new(crate::cred::Credentials::initial()),
+            credentials: RefLock::new(crate::cred::Credentials::initial()),
             cpu_utime: core::sync::atomic::AtomicU64::new(0),
             cpu_stime: core::sync::atomic::AtomicU64::new(0),
             cpu_cutime: core::sync::atomic::AtomicU64::new(0),
@@ -2474,8 +2474,8 @@ impl Mm {
             wchar: core::sync::atomic::AtomicU64::new(0),
             syscr: core::sync::atomic::AtomicU64::new(0),
             syscw: core::sync::atomic::AtomicU64::new(0),
-            image: CsMutex::new(image),
-            saved_auxv: CsMutex::new(alloc::vec::Vec::new()),
+            image: RefLock::new(image),
+            saved_auxv: RefLock::new(alloc::vec::Vec::new()),
             lock_future: core::sync::atomic::AtomicBool::new(false),
         })
     }

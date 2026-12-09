@@ -165,8 +165,8 @@ const MAX_MARKS: usize = 4_096;
 static LIVE_GROUPS: AtomicUsize = AtomicUsize::new(0);
 /// Every live group, for the emit path to walk. `Weak` because a closed
 /// descriptor must retire its group (and its marks) without a sweep.
-static GROUPS: crate::sync::spin::CsMutex<Vec<Weak<FanotifyGroup>>> =
-    crate::sync::spin::CsMutex::new(Vec::new());
+static GROUPS: crate::sync::spin::RefLock<Vec<Weak<FanotifyGroup>>> =
+    crate::sync::spin::RefLock::new(Vec::new());
 
 /// One mark: the object's `(dev, ino)` key and the mask the group asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,7 +204,7 @@ pub struct FanotifyGroup {
     /// set it on, hence the allow.
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     event_cloexec: bool,
-    state: crate::sync::spin::CsMutex<GroupState>,
+    state: crate::sync::spin::RefLock<GroupState>,
 }
 
 impl FanotifyGroup {
@@ -214,7 +214,7 @@ impl FanotifyGroup {
         Arc::new(FanotifyGroup {
             nonblock: AtomicBool::new(nonblock),
             event_cloexec,
-            state: crate::sync::spin::CsMutex::new(GroupState {
+            state: crate::sync::spin::RefLock::new(GroupState {
                 queue: Vec::new(),
                 dropped: false,
                 waiters: Vec::new(),

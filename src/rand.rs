@@ -13,7 +13,7 @@
 //! one ChaCha20 stream, seeded once from the machine and re-keyed on demand by
 //! `RNDRESEEDCRNG` ([`reseed`]).
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
@@ -63,7 +63,7 @@ impl Generator {
 /// The generator, behind the usual kernel lock. `None` until the first use:
 /// seeding touches the CPU and the clock, and neither is up as early as this
 /// module is compiled.
-static RNG: CsMutex<Option<Generator>> = CsMutex::new(None);
+static RNG: RefLock<Option<Generator>> = RefLock::new(None);
 
 /// Seed the generator. Idempotent, so a caller may ask at any point in the
 /// boot without having to know whether it is the first to arrive.
@@ -89,7 +89,7 @@ type DeviceEntropy = fn() -> Option<[u8; 32]>;
 /// here). `cargo xtask depgraph` counts that as a new mutual pair, and it is
 /// right to: which device a machine has is the wiring layer's fact, and
 /// `main/<arch>.rs` is where it is said (`NOTES.md` §14.3).
-static DEVICE_SOURCE: CsMutex<Option<DeviceEntropy>> = CsMutex::new(None);
+static DEVICE_SOURCE: RefLock<Option<DeviceEntropy>> = RefLock::new(None);
 
 /// Register the machine's rng device. Called once, from `main/<arch>.rs`,
 /// before anything can draw from this generator.

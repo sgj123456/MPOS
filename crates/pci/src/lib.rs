@@ -683,7 +683,7 @@ impl Device {
 }
 
 /// Every PCI function the boot found, in bus order.
-static DEVICES: mpos_spin::Cell<Vec<Device>> = mpos_spin::Cell::new(Vec::new());
+static DEVICES: mpos_spin::Locked<Vec<Device>> = mpos_spin::Locked::new(Vec::new());
 
 /// Replace the device list. Called once, by the boot's enumeration.
 ///

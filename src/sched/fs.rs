@@ -33,13 +33,13 @@
 //! the calling task's - which is why the scheduler keeps that slot beside this
 //! handle rather than in it.
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use alloc::string::String;
 use alloc::sync::Arc;
 
 /// One process's filesystem context, shared by reference and split by copy.
 pub struct FsStruct {
-    state: CsMutex<FsState>,
+    state: RefLock<FsState>,
 }
 
 struct FsState {
@@ -64,7 +64,7 @@ impl FsStruct {
     /// root with nothing to unwind.
     pub fn new(umask: u32) -> Arc<FsStruct> {
         Arc::new(FsStruct {
-            state: CsMutex::new(FsState {
+            state: RefLock::new(FsState {
                 root: None,
                 cwd: None,
                 cwd_path: None,
@@ -81,7 +81,7 @@ impl FsStruct {
         critical_section::with(|cs| {
             let state = self.state.borrow(cs).borrow();
             Arc::new(FsStruct {
-                state: CsMutex::new(FsState {
+                state: RefLock::new(FsState {
                     root: state.root.clone(),
                     cwd: state.cwd.clone(),
                     cwd_path: state.cwd_path.clone(),

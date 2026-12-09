@@ -62,7 +62,7 @@ use alloc::vec::Vec;
 // cores. Measured 2026-12-07 on the second machine's four-core lane:
 // `RefCell already mutably borrowed` at this file's `holds` while the tap
 // pushed a frame, in `t-dhcp`, at program 368 of 381.
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::link::{Frame, SockaddrLl};
 use crate::sched::policy::TaskId;
@@ -88,9 +88,9 @@ pub struct PacketSock {
     raw: bool,
     /// The `sll_ifindex` a `bind` recorded. Recorded, not enforced: one
     /// interface exists, and see the module header for the claim.
-    bound: CsMutex<i32>,
-    rx: CsMutex<crate::link::Frames>,
-    waiters: CsMutex<Vec<TaskId>>,
+    bound: RefLock<i32>,
+    rx: RefLock<crate::link::Frames>,
+    waiters: RefLock<Vec<TaskId>>,
 }
 
 impl PacketSock {
@@ -98,9 +98,9 @@ impl PacketSock {
         Arc::new(PacketSock {
             protocol,
             raw,
-            bound: CsMutex::new(0),
-            rx: CsMutex::new(crate::link::Frames::new()),
-            waiters: CsMutex::new(Vec::new()),
+            bound: RefLock::new(0),
+            rx: RefLock::new(crate::link::Frames::new()),
+            waiters: RefLock::new(Vec::new()),
         })
     }
 
@@ -239,7 +239,7 @@ impl Inode for PacketSock {
 
 /// The live sockets, so the tap can hand a frame to each that wants it.
 /// Weak, because the last close is the retirement and nothing else.
-static SOCKETS: CsMutex<Vec<Weak<PacketSock>>> = CsMutex::new(Vec::new());
+static SOCKETS: RefLock<Vec<Weak<PacketSock>>> = RefLock::new(Vec::new());
 
 /// Open a packet socket: `socket(AF_PACKET, typ, protocol)`. The protocol
 /// arrives in *network* order, as every caller spells it; the filter compares

@@ -113,8 +113,8 @@ fn publish_nodes(dev: &DevFs) {
 /// The device the boot found, if it found one. Set once by [`install`], read
 /// by the devfs builder and by the random seed. The contract erases the
 /// transport above this line, so one global serves either bus.
-static GLOBAL: crate::sync::spin::Cell<Option<Arc<dyn EntropySource>>> =
-    crate::sync::spin::Cell::new(None);
+static GLOBAL: crate::sync::spin::Locked<Option<Arc<dyn EntropySource>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Make `source` the machine's entropy source, and hand it back.
 ///

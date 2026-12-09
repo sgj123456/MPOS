@@ -17,7 +17,7 @@
 
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::TaskId;
 
@@ -42,7 +42,7 @@ struct Waiter {
     bitset: u32,
 }
 
-static WAITERS: CsMutex<Vec<Waiter>> = CsMutex::new(Vec::new());
+static WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 
 /// Take a place in the queue for `address`, before the value is re-checked.
 fn register(address: usize, task: TaskId, bitset: u32) {
@@ -502,13 +502,13 @@ struct PiWaiter {
 }
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
-static PI_WAITERS: CsMutex<Vec<PiWaiter>> = CsMutex::new(Vec::new());
+static PI_WAITERS: RefLock<Vec<PiWaiter>> = RefLock::new(Vec::new());
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 /// The PI words each task holds. The word in the caller's memory says who
 /// owns it, but a task's exit cannot find those words by scanning memory: it
 /// needs the list, the same way Linux's robust list works.
-static PI_HELD: CsMutex<Vec<(usize, TaskId)>> = CsMutex::new(Vec::new());
+static PI_HELD: RefLock<Vec<(usize, TaskId)>> = RefLock::new(Vec::new());
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 /// Remember that `task` holds the word at `address`.

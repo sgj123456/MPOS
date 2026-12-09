@@ -194,7 +194,7 @@ impl Uts {
 /// calls `unshare` has. It is created on first use rather than at a fixed point
 /// in the boot because the first task to ask for it may be the boot task
 /// itself, which exists before anything that could own a table of namespaces.
-static INIT: mpos_spin::Cell<Option<Arc<Uts>>> = mpos_spin::Cell::new(None);
+static INIT: mpos_spin::Locked<Option<Arc<Uts>>> = mpos_spin::Locked::new(None);
 
 /// The namespace a boot starts in, created on first use.
 pub fn init(ns_id: u64) -> Arc<Uts> {

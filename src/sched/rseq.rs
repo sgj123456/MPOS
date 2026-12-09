@@ -70,7 +70,7 @@
 //! armed, the address outside the span) is disarmed the way Linux does it on its
 //! way past: the word is cleared to zero.
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use alloc::collections::BTreeMap;
 
 #[cfg(target_os = "none")]
@@ -162,7 +162,7 @@ struct State {
     by_task: BTreeMap<usize, Registration>,
 }
 
-static REGISTRATIONS: CsMutex<State> = CsMutex::new(State {
+static REGISTRATIONS: RefLock<State> = RefLock::new(State {
     by_task: BTreeMap::new(),
 });
 

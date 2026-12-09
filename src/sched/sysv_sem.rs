@@ -51,7 +51,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::TaskId;
 use crate::mm::ipc_id;
@@ -152,7 +152,7 @@ struct Inner {
 
 /// One semaphore set.
 pub struct Set {
-    inner: CsMutex<Inner>,
+    inner: RefLock<Inner>,
     /// `IPC_RMID` has been asked for. The set leaves the table at once - a
     /// number that named it is `EINVAL` from then on - but a waiter already
     /// asleep holds this `Arc` and reads this flag to answer `EIDRM`.
@@ -357,7 +357,7 @@ impl Table {
     }
 }
 
-static TABLE: CsMutex<Table> = CsMutex::new(Table::empty());
+static TABLE: RefLock<Table> = RefLock::new(Table::empty());
 
 /// Find a live set by the number that names it in namespace `ns`, checking the
 /// generation.
@@ -479,7 +479,7 @@ fn create_set(ns: Option<u64>, new: New) -> Result<Arc<Set>, SemError> {
         let seq = space.seqs[slot as usize];
         let id = ipc_id::build(slot, seq);
         let set = Arc::new(Set {
-            inner: CsMutex::new(Inner {
+            inner: RefLock::new(Inner {
                 perm: Perm {
                     key: new.key,
                     id,
@@ -576,7 +576,7 @@ struct Waiter {
     woken: bool,
 }
 
-static WAITERS: CsMutex<Vec<Waiter>> = CsMutex::new(Vec::new());
+static WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 
 /// Register the running task as asleep on `sem`, *before* the condition is
 /// re-checked: the other order has a window in which a raise goes to nobody and
@@ -795,7 +795,7 @@ pub fn park(task: TaskId, deadline: Option<u64>) -> super::WaitEnd {
 /// adjustments. The last holder's exit applies the list, which is Linux's
 /// `exit_sem` and its `refcount_dec_and_test`.
 pub struct UndoList {
-    records: CsMutex<Vec<Undo>>,
+    records: RefLock<Vec<Undo>>,
 }
 
 /// One adjustment: the set **object**, the slot in it, and what to add back at
@@ -815,7 +815,7 @@ struct Undo {
 impl Default for UndoList {
     fn default() -> UndoList {
         UndoList {
-            records: CsMutex::new(Vec::new()),
+            records: RefLock::new(Vec::new()),
         }
     }
 }

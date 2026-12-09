@@ -102,8 +102,8 @@ impl<T: Transport + Send> ConsolePort for VirtioHvc<T> {
 
 /// The port the boot found, if it found one. Set once by [`install`], read by
 /// the devfs builder.
-static GLOBAL: crate::sync::spin::Cell<Option<Arc<dyn ConsolePort>>> =
-    crate::sync::spin::Cell::new(None);
+static GLOBAL: crate::sync::spin::Locked<Option<Arc<dyn ConsolePort>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Make `port` the machine's console port, and hand it back.
 ///

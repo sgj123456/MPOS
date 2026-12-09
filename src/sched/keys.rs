@@ -54,7 +54,7 @@
 //! - A keyring holds at most 256 links (`EDQUOT` past it); Linux's bound is the
 //!   same shape, different number.
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -222,10 +222,10 @@ struct Key {
     serial: Serial,
     ty: KeyType,
     desc: String,
-    owner: CsMutex<(u32, u32)>,
-    perm: CsMutex<u32>,
+    owner: RefLock<(u32, u32)>,
+    perm: RefLock<u32>,
     state: Mutex<Cell<State>>,
-    payload: CsMutex<Payload>,
+    payload: RefLock<Payload>,
 }
 
 /// A key's payload: bytes for a user key, link serials for a keyring.
@@ -244,10 +244,10 @@ impl Key {
             serial,
             ty,
             desc,
-            owner: CsMutex::new(owner),
-            perm: CsMutex::new(DEFAULT_PERM),
+            owner: RefLock::new(owner),
+            perm: RefLock::new(DEFAULT_PERM),
             state: Mutex::new(Cell::new(State::Live)),
-            payload: CsMutex::new(payload),
+            payload: RefLock::new(payload),
         })
     }
 
@@ -365,12 +365,12 @@ struct Usage {
     bytes: u32,
 }
 
-static KEYS: CsMutex<BTreeMap<Serial, Arc<Key>>> = CsMutex::new(BTreeMap::new());
+static KEYS: RefLock<BTreeMap<Serial, Arc<Key>>> = RefLock::new(BTreeMap::new());
 static NEXT_SERIAL: AtomicU32 = AtomicU32::new(1);
-static THREAD_RINGS: CsMutex<BTreeMap<usize, Serial>> = CsMutex::new(BTreeMap::new());
-static GROUP_RINGS: CsMutex<BTreeMap<usize, GroupRings>> = CsMutex::new(BTreeMap::new());
-static USER_RINGS: CsMutex<BTreeMap<u32, UserRings>> = CsMutex::new(BTreeMap::new());
-static USAGE: CsMutex<BTreeMap<u32, Usage>> = CsMutex::new(BTreeMap::new());
+static THREAD_RINGS: RefLock<BTreeMap<usize, Serial>> = RefLock::new(BTreeMap::new());
+static GROUP_RINGS: RefLock<BTreeMap<usize, GroupRings>> = RefLock::new(BTreeMap::new());
+static USER_RINGS: RefLock<BTreeMap<u32, UserRings>> = RefLock::new(BTreeMap::new());
+static USAGE: RefLock<BTreeMap<u32, Usage>> = RefLock::new(BTreeMap::new());
 
 fn next_serial() -> Serial {
     NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)

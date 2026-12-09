@@ -19,7 +19,8 @@ use crate::mm::{self, PAGE_SIZE};
 use super::virtio::gpu::{FbDev, Scanout};
 
 /// The one screen a firmware describes, recorded by whichever boot found it.
-static GLOBAL: crate::sync::spin::Cell<Option<Arc<LinearFb>>> = crate::sync::spin::Cell::new(None);
+static GLOBAL: crate::sync::spin::Locked<Option<Arc<LinearFb>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Whether the text console paints onto the firmware's screen, and the task
 /// that does the painting. Off until [`spawn_console`] has made the grid and
@@ -212,8 +213,8 @@ pub fn spawn_console(fb: Arc<LinearFb>) {
 }
 
 /// The screen the paint task draws on, parked where the task can find it.
-static CONSOLE_FB: crate::sync::spin::Cell<Option<Arc<LinearFb>>> =
-    crate::sync::spin::Cell::new(None);
+static CONSOLE_FB: crate::sync::spin::Locked<Option<Arc<LinearFb>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// The paint task: wake on [`notify`], copy the shown console's dirty rows into
 /// the block with the channel order the firmware's format names.

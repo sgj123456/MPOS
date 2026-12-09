@@ -74,7 +74,8 @@ const PROBE_WAIT_TICKS: u64 = crate::hal::TICK_HZ as u64;
 /// section - the same reason `packet.rs`'s tap keeps its own list - and
 /// because there is one NIC: a per-interface cache would be a place to get
 /// the interface wrong.
-static CACHE: crate::sync::spin::Cell<Vec<Neighbour>> = crate::sync::spin::Cell::new(Vec::new());
+static CACHE: crate::sync::spin::Locked<Vec<Neighbour>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Learn from one frame the NIC handed the seam. Only ARP.
 ///

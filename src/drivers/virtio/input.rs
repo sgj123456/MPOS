@@ -72,7 +72,7 @@ use crate::evdev::{RECORD, Records};
 type Devices = Vec<(Arc<dyn InputDevice>, Arc<EvdevNode>)>;
 
 /// The devices the boot found, in the order the bus answered them.
-static DEVICES: crate::sync::spin::Cell<Devices> = crate::sync::spin::Cell::new(Vec::new());
+static DEVICES: crate::sync::spin::Locked<Devices> = crate::sync::spin::Locked::new(Vec::new());
 
 /// The nodes for devices the bus did not answer with: the machine's own wire
 /// behind them - the i8042 keyboard first among them. The registry's pairs
@@ -81,8 +81,8 @@ static DEVICES: crate::sync::spin::Cell<Devices> = crate::sync::spin::Cell::new(
 /// Numbered after the bus's own, and published with them by the same
 /// [`publish_nodes`], so `/dev/input`, `/sys/class/input` and the uinput
 /// numbering all read one list.
-static WIRED: crate::sync::spin::Cell<Vec<Arc<EvdevNode>>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static WIRED: crate::sync::spin::Locked<Vec<Arc<EvdevNode>>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// The device kinds the evdev ABI names by number, as far as the capability
 /// bitmap is walked. `EV_KEY`..`EV_FF_STATUS` sit in the low byte; 32 slots
@@ -1126,8 +1126,8 @@ pub fn register_wired(node: Arc<EvdevNode>) {
 
 /// The keyboard's console translation state - the latched shift/ctrl/caps - kept
 /// across ticks so a `Shift` press on one event colours the letter that follows.
-static KEYMAP: crate::sync::spin::Cell<crate::term::keymap::Keymap> =
-    crate::sync::spin::Cell::new(crate::term::keymap::Keymap::new());
+static KEYMAP: crate::sync::spin::Locked<crate::term::keymap::Keymap> =
+    crate::sync::spin::Locked::new(crate::term::keymap::Keymap::new());
 
 /// `EV_KEY`, the event type a keyboard press is.
 const EV_KEY: u16 = 1;

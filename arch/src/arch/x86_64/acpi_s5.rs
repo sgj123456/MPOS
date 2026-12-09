@@ -47,7 +47,7 @@ struct Plan {
     slp_typ_a: u8,
 }
 
-static PLAN: mpos_spin::Cell<Option<Plan>> = mpos_spin::Cell::new(None);
+static PLAN: mpos_spin::Locked<Option<Plan>> = mpos_spin::Locked::new(None);
 
 /// Read the FADT and the DSDT, and build the plan `power_off` writes.
 ///

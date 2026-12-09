@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::{Inode, Metadata, NodeKind, VfsError, VfsResult, resolve};
 
@@ -225,7 +225,7 @@ pub struct File {
     /// recovering it later means searching the whole tree for the inode, which
     /// is both slow and, on a path that cannot be reached from the root, has
     /// no answer at all.
-    label: CsMutex<Option<alloc::string::String>>,
+    label: RefLock<Option<alloc::string::String>>,
     /// The device number this description lives on, recorded at open from the
     /// same path the label keeps. `DEV_UNSET` until then.
     ///
@@ -312,7 +312,7 @@ impl File {
             access: AtomicU8::new(ACC_RDWR as u8),
             status: core::sync::atomic::AtomicU32::new(0),
             born: core::sync::atomic::AtomicU32::new(0),
-            label: CsMutex::new(None),
+            label: RefLock::new(None),
             dev: core::sync::atomic::AtomicU64::new(DEV_UNSET),
             f_owner: core::sync::atomic::AtomicI32::new(0),
         }
@@ -798,11 +798,11 @@ impl File {
 /// reused lowest-first, which is what the fd contract promises callers may
 /// assume.
 pub struct FdTable {
-    slots: CsMutex<Slots>,
+    slots: RefLock<Slots>,
     /// The `RLIMIT_NOFILE` soft ceiling: no descriptor may be allocated at a
     /// number at or above it. Seeded from the default and lifted by
     /// `setrlimit`; inherited whole across `fork`.
-    nofile: CsMutex<usize>,
+    nofile: RefLock<usize>,
 }
 
 /// How many descriptors one block of the table describes.
@@ -973,8 +973,8 @@ const DEFAULT_NOFILE: usize = 1024;
 impl FdTable {
     pub fn new() -> FdTable {
         FdTable {
-            slots: CsMutex::new(Slots::new()),
-            nofile: CsMutex::new(DEFAULT_NOFILE),
+            slots: RefLock::new(Slots::new()),
+            nofile: RefLock::new(DEFAULT_NOFILE),
         }
     }
 
@@ -1305,7 +1305,7 @@ impl Default for FdTable {
 /// The table every kernel task shares. Kernel code has no process identity,
 /// and one task handing an fd to another - a pipe end, in m11 - only works if
 /// the numbers mean the same thing on both sides.
-static KERNEL_FDS: CsMutex<Option<Arc<FdTable>>> = CsMutex::new(None);
+static KERNEL_FDS: RefLock<Option<Arc<FdTable>>> = RefLock::new(None);
 
 pub fn kernel_fds() -> Arc<FdTable> {
     critical_section::with(|cs| {

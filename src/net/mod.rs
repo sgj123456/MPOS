@@ -2191,8 +2191,8 @@ pub fn service() {
 /// daemon was asleep. A wake is allowed to be spurious (the woken task
 /// re-checks its own condition), so one flat list is enough and is less state
 /// to keep true than a waiter set per stack.
-static WAITERS: crate::sync::spin::Cell<Vec<crate::sched::policy::TaskId>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static WAITERS: crate::sync::spin::Locked<Vec<crate::sched::policy::TaskId>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Register `id` to be woken after every stack poll and after every
 /// announcement, until the matching [`unsubscribe`]. The `poll_subscribe` on
@@ -3200,7 +3200,7 @@ fn ip_to_smoltcp_protocol(num: u8) -> IpProtocol {
 }
 
 /// The whole stack, behind the usual kernel lock. `None` until [`init`].
-static NET: crate::sync::spin::Cell<Option<Stack>> = crate::sync::spin::Cell::new(None);
+static NET: crate::sync::spin::Locked<Option<Stack>> = crate::sync::spin::Locked::new(None);
 
 /// Run `f` with the machine's own stack - the one every boot path builds, and the
 /// init namespace's.
@@ -3216,8 +3216,8 @@ pub(crate) fn with_machine_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R
 /// one - a **named gap**, because the identity carries no reference count: a
 /// namespace whose last task left keeps its stack until the machine stops, where
 /// Linux frees it with the last `struct net`.
-static NAMESPACES: crate::sync::spin::Cell<Vec<(u64, Stack)>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static NAMESPACES: crate::sync::spin::Locked<Vec<(u64, Stack)>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 // These are `Cell`s, not `critical_section::Mutex<RefCell<..>>`: the net-service
 // task and a user task's socket call can run on two cores at once, which a
@@ -3238,8 +3238,8 @@ static NAMESPACES: crate::sync::spin::Cell<Vec<(u64, Stack)>> =
 /// here, so the address of the entry is a side table keyed by the handle, and
 /// the handles come from **one** counter so two namespaces can never mint the
 /// same number.
-static HOMES: crate::sync::spin::Cell<BTreeMap<u64, (Option<u64>, usize)>> =
-    crate::sync::spin::Cell::new(BTreeMap::new());
+static HOMES: crate::sync::spin::Locked<BTreeMap<u64, (Option<u64>, usize)>> =
+    crate::sync::spin::Locked::new(BTreeMap::new());
 
 /// The next registry handle: one for the machine, not one per stack.
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);

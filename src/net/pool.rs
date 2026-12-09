@@ -220,7 +220,8 @@ const POOL_BYTES: usize = 2048;
 /// no user steers the count or the width.
 const POOL_SLOTS: usize = 16;
 
-static POOL: crate::sync::spin::Cell<FramePool> = crate::sync::spin::Cell::new(FramePool::EMPTY);
+static POOL: crate::sync::spin::Locked<FramePool> =
+    crate::sync::spin::Locked::new(FramePool::EMPTY);
 
 /// Two fixed-size free lists of owned frame buffers, TX and RX apart.
 ///

@@ -26,7 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 use crate::pci::Device;
@@ -57,7 +57,7 @@ type CpuListRender = fn() -> String;
 /// be a second device registry.
 struct SysDir {
     ino: Ino,
-    entries: CsMutex<BTreeMap<String, Arc<dyn Inode>>>,
+    entries: RefLock<BTreeMap<String, Arc<dyn Inode>>>,
     /// The permission bits Linux gives *this* directory - `0755` unless the
     /// tree's own root passed `0555` - and the place a `chmod` leaves its word,
     /// as Linux's kernfs keeps it on the inode (`docs/notes/` §3.23).
@@ -81,7 +81,7 @@ impl SysDir {
     fn own(ino: Ino, mode: u32) -> Arc<SysDir> {
         Arc::new(SysDir {
             ino,
-            entries: CsMutex::new(BTreeMap::new()),
+            entries: RefLock::new(BTreeMap::new()),
             mode: AtomicU32::new(mode),
         })
     }

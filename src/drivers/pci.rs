@@ -92,7 +92,7 @@ struct Window {
     slices: [usize; 256],
 }
 
-static WINDOW: crate::sync::spin::Cell<Option<Window>> = crate::sync::spin::Cell::new(None);
+static WINDOW: crate::sync::spin::Locked<Option<Window>> = crate::sync::spin::Locked::new(None);
 
 /// The kernel-half address of `bus`'s mebibyte of the window, mapping it if this
 /// is the first access to that bus.

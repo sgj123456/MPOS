@@ -66,7 +66,7 @@ fn with_pmm_read<R>(f: impl FnOnce(&Pmm) -> R) -> R {
 /// are what make "read it without the cross-core lock" unspellable rather than
 /// merely discouraged.
 #[cfg(target_os = "none")]
-static CELL: crate::sync::spin::Cell<Pmm> = crate::sync::spin::Cell::new(Pmm::empty());
+static CELL: crate::sync::spin::Locked<Pmm> = crate::sync::spin::Locked::new(Pmm::empty());
 
 // The direct map the bootloader built lives in `hal` (`crate::hal::phys_to_virt`
 // and friends), because the machine layer's own page-table code needs it and
@@ -370,8 +370,8 @@ pub fn free_frames(phys: usize, order: usize) {
 /// because a second device with a user-mapped DMA region would be a second
 /// entry, not a redesign.
 #[cfg(target_os = "none")]
-static PINNED: crate::sync::spin::Cell<alloc::vec::Vec<(usize, usize)>> =
-    crate::sync::spin::Cell::new(alloc::vec::Vec::new());
+static PINNED: crate::sync::spin::Locked<alloc::vec::Vec<(usize, usize)>> =
+    crate::sync::spin::Locked::new(alloc::vec::Vec::new());
 
 /// Mark `phys..phys + len` as device-owned for good: the allocator will
 /// refuse the range no matter who asks to free it or through which path.

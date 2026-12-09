@@ -45,8 +45,8 @@ const DEVICE_NET: u16 = 0x1000;
 /// other ran. A machine whose card never probed leaves this `None`, and the
 /// socket calls answer `ENETDOWN` - which is what a `None` from [`device`] means
 /// to `net::init`.
-static ADAPTER: crate::sync::spin::Cell<Option<Arc<dyn NetDevice>>> =
-    crate::sync::spin::Cell::new(None);
+static ADAPTER: crate::sync::spin::Locked<Option<Arc<dyn NetDevice>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Publish `dev` as this machine's network adapter. Called by the probe.
 pub fn install(dev: Arc<dyn NetDevice>) {

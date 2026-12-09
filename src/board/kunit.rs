@@ -114,7 +114,7 @@ pub(crate) const SUITES: &[Suite] = &[
 ];
 
 /// How many cases have answered, so far.
-static TALLY: mpos_spin::Cell<(usize, usize)> = mpos_spin::Cell::new((0, 0));
+static TALLY: mpos_spin::Locked<(usize, usize)> = mpos_spin::Locked::new((0, 0));
 
 /// Run the suites that belong to `phase`, and report at [`Phase::Done`].
 ///

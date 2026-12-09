@@ -71,7 +71,7 @@ pub struct Disk {
 /// the paravirtual block device is what the image builder attaches, and a real
 /// SATA controller is what a second driver is for. Nothing above this cares
 /// which came first except the boot path, which asks for the boot disk by name.
-static DISKS: mpos_spin::Cell<Vec<Disk>> = mpos_spin::Cell::new(Vec::new());
+static DISKS: mpos_spin::Locked<Vec<Disk>> = mpos_spin::Locked::new(Vec::new());
 
 /// Record a disk the kernel has, under the name, number and tree position its
 /// driver gives it. Called once per disk, by the driver that brought it up.
@@ -152,8 +152,8 @@ pub fn partition_window(disk: &str, minor: u32) -> Option<Arc<dyn BlockDev>> {
 #[allow(clippy::type_complexity)]
 /// Every partition's counter, in registration order: `(disk, major, minor,
 /// counted)`.
-static PARTITIONS: mpos_spin::Cell<Vec<(String, u32, u32, Arc<Counted>)>> =
-    mpos_spin::Cell::new(Vec::new());
+static PARTITIONS: mpos_spin::Locked<Vec<(String, u32, u32, Arc<Counted>)>> =
+    mpos_spin::Locked::new(Vec::new());
 
 /// What one block device has done, in the numbers `/proc/diskstats` prints.
 ///
@@ -507,7 +507,7 @@ impl BlockDev for Counted {
 /// whole set, and the only readers are the door that reports the counts
 /// (`uname(2)`'s private `release` word - see `abi::DISKSTAT_OSRELEASE_MAGIC`)
 /// and a host test checking the shape.
-static COUNTED: mpos_spin::Cell<Vec<Arc<Counted>>> = mpos_spin::Cell::new(Vec::new());
+static COUNTED: mpos_spin::Locked<Vec<Arc<Counted>>> = mpos_spin::Locked::new(Vec::new());
 
 /// The disks the kernel has, with their counters: `(name, reads, writes)`, in
 /// registration order.

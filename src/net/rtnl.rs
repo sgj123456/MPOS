@@ -127,8 +127,8 @@ struct Session {
     queue: VecDeque<Vec<u8>>,
 }
 
-static TABLE: crate::sync::spin::Cell<Vec<(usize, Session)>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static TABLE: crate::sync::spin::Locked<Vec<(usize, Session)>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Open a route-netlink session, as `socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)`
 /// does, and answer the handle that names it.

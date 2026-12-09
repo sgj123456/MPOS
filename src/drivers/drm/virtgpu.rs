@@ -27,11 +27,12 @@ struct Published {
     capsets: Vec<crate::gpu::virtgpu::Capset>,
 }
 
-static PUBLISHED: crate::sync::spin::Cell<Published> = crate::sync::spin::Cell::new(Published {
-    card: crate::gpu::virtgpu::Card::NONE,
-    num_capsets: 0,
-    capsets: Vec::new(),
-});
+static PUBLISHED: crate::sync::spin::Locked<Published> =
+    crate::sync::spin::Locked::new(Published {
+        card: crate::gpu::virtgpu::Card::NONE,
+        num_capsets: 0,
+        capsets: Vec::new(),
+    });
 
 /// Hand the DRM layer what the GPU driver negotiated.
 ///
@@ -116,7 +117,8 @@ pub(crate) struct Context {
 }
 
 /// The contexts on the card, one per file description that needed one.
-static CONTEXTS: crate::sync::spin::Cell<Vec<Context>> = crate::sync::spin::Cell::new(Vec::new());
+static CONTEXTS: crate::sync::spin::Locked<Vec<Context>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Run `f` against the card's 3D contexts, exclusive across cores. The closure
 /// cannot return a borrow, so no caller can carry a context past the call.

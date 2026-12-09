@@ -40,7 +40,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::vfs::VfsError;
 use crate::vfs::file::RawFd;
@@ -76,7 +76,7 @@ pub struct Event {
 
 /// One AIO context: the completion queue and the identity the caller holds.
 pub struct AioContext {
-    events: CsMutex<Vec<Event>>,
+    events: RefLock<Vec<Event>>,
 }
 
 impl AioContext {
@@ -120,8 +120,8 @@ impl AioContext {
 /// an index: a slot reused after a destroy must not answer for the context that
 /// used to be there, which is the class of bug `docs/notes/` §6.90 records for
 /// a table keyed on a recyclable number. Handles are never reused.
-static CONTEXTS: CsMutex<alloc::collections::BTreeMap<u64, Arc<AioContext>>> =
-    CsMutex::new(alloc::collections::BTreeMap::new());
+static CONTEXTS: RefLock<alloc::collections::BTreeMap<u64, Arc<AioContext>>> =
+    RefLock::new(alloc::collections::BTreeMap::new());
 
 /// The next handle to hand out. Starts at 1 so that zero — the value a caller's
 /// `aio_context_t` has before `io_setup` writes it — is never a live context,
@@ -147,7 +147,7 @@ pub fn setup(nr_events: usize) -> Result<u64, VfsError> {
         table.insert(
             id,
             Arc::new(AioContext {
-                events: CsMutex::new(Vec::new()),
+                events: RefLock::new(Vec::new()),
             }),
         );
         Ok(id)

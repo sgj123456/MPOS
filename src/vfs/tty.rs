@@ -43,7 +43,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::termios::{
     ECHO, ECHOCTL, ICANON, ICRNL, IGNCR, INLCR, ISIG, ISTRIP, IXON, ONLCR, OPOST, Termios, VEOF,
@@ -1475,19 +1475,19 @@ impl Default for TtyArrivals {
 }
 
 pub struct Tty {
-    ld: CsMutex<LineDiscipline>,
+    ld: RefLock<LineDiscipline>,
     /// Tasks blocked in [`Tty::read`]. A producer cannot name them, but the
     /// tty can: a completed line is worthless if the only reader stays asleep.
-    waiters: CsMutex<Vec<TaskId>>,
+    waiters: RefLock<Vec<TaskId>>,
     /// Who an interrupt belongs to: the last task to have asked this tty for
     /// input, standing in for the foreground process group. There is no
     /// process group yet, and a keyboard cannot say whose job a Ctrl-C is
     /// aimed at, so the most recent reader is the best guess there is - and
     /// the shell, waiting on a child, is not it.
-    foreground: CsMutex<Option<TaskId>>,
+    foreground: RefLock<Option<TaskId>>,
     /// Where output goes: the echo of what is typed, and everything a
     /// `write(2)` sends.
-    output: CsMutex<TtyOutput>,
+    output: RefLock<TtyOutput>,
     /// What `st_rdev` reports.
     dev_id: (u32, u32),
     /// The node's mode and owner: `chmod`/`chown` on a real terminal - and
@@ -1502,7 +1502,7 @@ pub struct Tty {
     /// terminal nobody has sized, and the only honest one: see
     /// [`Tty::window_size`]. A virtual console stores it too but is answered
     /// from its screen instead.
-    winsize: CsMutex<(u16, u16)>,
+    winsize: RefLock<(u16, u16)>,
     /// `O_NONBLOCK` on the description that opened this terminal - the bit the
     /// read consults before it parks. Mirrored from the description the way a
     /// pipe's and an eventfd's is (`sync_nonblocking`), because the flag lives
@@ -1533,13 +1533,13 @@ impl Tty {
     /// udev, which is what this kernel's test sweeps do.
     pub fn new(dev_id: (u32, u32), output: TtyOutput, mode: u32) -> Tty {
         Tty {
-            ld: CsMutex::new(LineDiscipline::new()),
-            waiters: CsMutex::new(Vec::new()),
-            foreground: CsMutex::new(None),
-            output: CsMutex::new(output),
+            ld: RefLock::new(LineDiscipline::new()),
+            waiters: RefLock::new(Vec::new()),
+            foreground: RefLock::new(None),
+            output: RefLock::new(output),
             dev_id,
             perms: super::devfs::NodePerms::new(mode, 0, 0),
-            winsize: CsMutex::new((0, 0)),
+            winsize: RefLock::new((0, 0)),
             nonblocking: core::sync::atomic::AtomicBool::new(false),
             shared: Arc::new(TtyArrivals::new()),
         }
@@ -2608,7 +2608,7 @@ fn input_prefix(input: &[u8], written: usize) -> usize {
 /// shells' terminals are not here: `tty1`..`tty6` are the slave ends of pty
 /// pairs (`pty::init` mints them), and the console multiplexer carries their
 /// traffic over this one serial wire.
-static TTYS: CsMutex<Vec<Arc<Tty>>> = CsMutex::new(Vec::new());
+static TTYS: RefLock<Vec<Arc<Tty>>> = RefLock::new(Vec::new());
 
 /// The device numbers the terminals report, from Linux's `tty` major: minor 64
 /// is the first serial port. `tty1`..`tty6` carry `(4, n)` instead, and a pty

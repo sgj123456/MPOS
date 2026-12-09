@@ -2,34 +2,43 @@
 
 //! A spinning mutual-exclusion lock, for the surface two cores share.
 //!
-//! Three shapes live here, and the distinction between them is the whole
-//! doctrine (`docs/ARCHITECTURE.md` §7):
+//! Four shapes live here, and the distinction between them is the whole
+//! doctrine (`docs/ARCHITECTURE.md` §7, and `crate::sync` on the kernel side).
 //!
-//! **`CsMutex<T>`** is the standard one for state an application processor can
-//! reach. It keeps the `critical_section::Mutex<RefCell<T>>` call shape
-//! (`borrow(cs)`), but its borrow stays exclusive until the borrow ends rather
-//! than only until the interrupt mask lifts, and a second core spins for it.
+//! **`Locked<T>`** is the default for state an application processor can reach:
+//! one object combining a [`Reentrant`] cross-core lock (owner word + depth, so
+//! another core spins and a same-core retake nests) with a `RefCell`, entered
+//! only through `with`/`with_mut`. The closure cannot leak the guard, and the
+//! interrupt mask is taken by the lock itself, so a caller need not have
+//! arranged a critical section first. What a closure may not do is park: the
+//! release is tied to the running context, so a task that sleeps inside one has
+//! its lock released by nobody (`crate::sync`'s rules carry the rest).
+//!
+//! **`RefLock<T>`** is the same exclusion in the older
+//! `critical_section::Mutex<RefCell<T>>` call shape (`borrow(cs)`), for a field
+//! whose holder already has a `cs`. Its borrow's lifetime is tied to that `cs`,
+//! so the guard cannot escape the mask (the earlier signature tied it only to
+//! `&self` and let a borrow outlive its section - a deadlock waiting to happen).
 //! The masking alone is *not* enough across cores: the compiler cannot tell a
 //! one-core section from a cross-core one, so a plain `RefCell` in a
 //! `critical_section::Mutex` still hands a second core the same `RefMut` - the
 //! symptom is `RefCell already borrowed` on a core that never took the borrow.
-//! [`Reentrant`] is what makes the same-core case free (a core that already
-//! holds the lock does not spin on itself) and reports a violation when a
-//! section is entered twice without ending the first.
 //!
 //! **`SpinLock<T>`** does not mask anything, so it may only guard state that no
 //! preempted task on this core can hold - state touched from an interrupt
 //! handler that has already masked, or from code that has no scheduler at all
 //! (the boot, and an application processor before it has tasks). Written with
 //! Linux's `spinlock_t` contract in mind: acquire and release are
-//! `Acquire`/`Release`, so the protected writes are ordered around the lock and
-//! nothing else needs a fence. It is deliberately not used to replace any
-//! `critical_section` site: doing so is the tier-2 conversion, and a spin lock
-//! held across a preemption point on the same core deadlocks exactly as
-//! `spin::Mutex` would (`docs/ARCHITECTURE.md` §7 R5).
+//! `Acquire`/`Release`. A spin lock held across a preemption point on the same
+//! core deadlocks exactly as `spin::Mutex` would (`docs/ARCHITECTURE.md` §7 R5).
 //!
 //! **`Once<T>`** is for one-time hardware initialization that must happen
 //! exactly once, and is used in exactly two places (the x86_64 `gdt` and `idt`).
+//!
+//! A guard belongs to the core that took it: `Guard` and `ReentrantGuard` are
+//! `!Send`, and the per-core hold count (`held_on_this_core`) is what
+//! `note_switch_held` records at every switch so the kernel can assert that no
+//! lock crossed one.
 //!
 //! `spin::Mutex` - a lock that busy-waits without masking - is never used: a
 //! task preempted while holding one would deadlock its own core.
@@ -72,7 +81,11 @@ impl<T> SpinLock<T> {
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return Guard { lock: self };
+                held_add();
+                return Guard {
+                    lock: self,
+                    _pin: core::marker::PhantomData,
+                };
             }
             // A relaxed read turns the retry into a load loop rather than a
             // stream of read-modify-writes on the line the holder needs.
@@ -87,7 +100,13 @@ impl<T> SpinLock<T> {
         self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| Guard { lock: self })
+            .map(|_| {
+                held_add();
+                Guard {
+                    lock: self,
+                    _pin: core::marker::PhantomData,
+                }
+            })
     }
 
     /// Whether the lock is held, for a diagnostic (never for a decision).
@@ -110,7 +129,7 @@ impl<T> SpinLock<T> {
 
 /// A value behind a cross-core lock that **cannot be borrowed out**.
 ///
-/// `CsMutex` keeps the `critical_section::Mutex<RefCell<T>>` call shape, and that
+/// `RefLock` keeps the `critical_section::Mutex<RefCell<T>>` call shape, and that
 /// shape is its one remaining hole: `state.borrow(cs).borrow_mut()` hands the
 /// `RefMut` to the caller, who takes it wherever they like - across a park, into
 /// an interrupt handler, or out of the critical section entirely. Three defects
@@ -126,9 +145,9 @@ impl<T> SpinLock<T> {
 /// enforces that, not a comment). A caller therefore cannot hold the borrow
 /// while parking, and cannot carry it to a second core.
 ///
-/// It is `SpinLock` + interrupt masking, the same pair `CsMutex` uses, so a
-/// conversion from `CsMutex` changes the call sites and nothing else.
-pub struct Cell<T> {
+/// It is `SpinLock` + interrupt masking, the same pair `RefLock` uses, so a
+/// conversion from `RefLock` changes the call sites and nothing else.
+pub struct Locked<T> {
     lock: Reentrant,
     cell: RefCell<T>,
 }
@@ -136,9 +155,9 @@ pub struct Cell<T> {
 // SAFETY: the `RefCell` is reachable only inside a closure run while this core
 // holds `lock`; `T: Send` plus the atomic hand-off makes that exclusive across
 // cores, and the closure's `R` cannot borrow the value.
-unsafe impl<T: Send> Sync for Cell<T> {}
+unsafe impl<T: Send> Sync for Locked<T> {}
 
-impl<T> Cell<T> {
+impl<T> Locked<T> {
     /// A cell holding `value`, unlocked.
     pub const fn new(value: T) -> Self {
         Self {
@@ -151,9 +170,9 @@ impl<T> Cell<T> {
     /// whole call.
     ///
     /// **This type masks interrupts itself.** That is the difference from
-    /// [`CsMutex::borrow`], which takes a `cs` the caller already holds and so
+    /// [`RefLock::borrow`], which takes a `cs` the caller already holds and so
     /// still leaves "did I remember the critical section" to the caller. A
-    /// `Cell` takes no `cs`: the mask and the cross-core lock are both acquired
+    /// `Locked` takes no `cs`: the mask and the cross-core lock are both acquired
     /// here and released before `f` returns, so there is no state in which a
     /// caller can hold the value unprotected. The closure is the only path to
     /// the value, and its return type cannot borrow from it.
@@ -164,7 +183,7 @@ impl<T> Cell<T> {
         })
     }
 
-    /// [`Cell::with`] with exclusive access.
+    /// [`Locked::with`] with exclusive access.
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         critical_section::with(|_cs| {
             let _guard = self.lock.lock();
@@ -185,6 +204,10 @@ impl<T> Cell<T> {
 /// Exclusive access to a [`SpinLock`]'s value; releases on drop.
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
+    /// A guard is a *thread of control's* ownership claim: it must be released
+    /// by the context that took it. `*const ()` is neither `Send` nor `Sync`,
+    /// so the compiler refuses to carry one to another task or core.
+    _pin: core::marker::PhantomData<*const ()>,
 }
 
 impl<T> Deref for Guard<'_, T> {
@@ -207,6 +230,7 @@ impl<T> DerefMut for Guard<'_, T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        held_sub();
     }
 }
 
@@ -239,6 +263,47 @@ pub fn core_token() -> usize {
     // that this same program defined; the `Release`/`Acquire` pair publishes it.
     let f: fn() -> usize = unsafe { core::mem::transmute::<usize, fn() -> usize>(raw) };
     f() + 1
+}
+
+/// How many spin locks (a [`Reentrant`] hold or a [`SpinLock`] guard) the
+/// current core is holding right now.
+///
+/// This exists so a context that may never hold one - the scheduler at a switch,
+/// the return to userspace - can say so with a measurement instead of a rule in
+/// a comment. It is per core (indexed by [`core_token`]) and costs one relaxed
+/// increment per acquire.
+const CORES_MAX: usize = 16;
+
+static HELD: [AtomicUsize; CORES_MAX] = [const { AtomicUsize::new(0) }; CORES_MAX];
+
+fn held_slot() -> usize {
+    let token = core_token();
+    if token < CORES_MAX { token } else { 0 }
+}
+
+fn held_add() {
+    HELD[held_slot()].fetch_add(1, Ordering::Relaxed);
+}
+
+fn held_sub() {
+    HELD[held_slot()].fetch_sub(1, Ordering::Relaxed);
+}
+
+/// The number of locks this core holds. Zero is what a scheduling point and a
+/// return to userspace require.
+pub fn held_on_this_core() -> usize {
+    HELD[held_slot()].load(Ordering::Relaxed)
+}
+
+/// The largest held count seen at a scheduling point, for the pin that asserts
+/// no lock is held across a switch.
+pub static MAX_HELD_AT_SWITCH: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the held count at a scheduling point and return it.
+pub fn note_switch_held() -> usize {
+    let held = held_on_this_core();
+    MAX_HELD_AT_SWITCH.fetch_max(held, Ordering::Relaxed);
+    held
 }
 
 /// A spin lock that the **same** context may take again.
@@ -277,12 +342,20 @@ impl Reentrant {
                 // We just took it from nobody.
                 Ok(_) => {
                     self.depth.store(1, Ordering::Relaxed);
-                    return ReentrantGuard { lock: self };
+                    held_add();
+                    return ReentrantGuard {
+                        lock: self,
+                        _pin: core::marker::PhantomData,
+                    };
                 }
                 // We already hold it: nest.
                 Err(cur) if cur == me => {
                     self.depth.fetch_add(1, Ordering::Relaxed);
-                    return ReentrantGuard { lock: self };
+                    held_add();
+                    return ReentrantGuard {
+                        lock: self,
+                        _pin: core::marker::PhantomData,
+                    };
                 }
                 // Somebody else holds it: wait for the word to free, then retry.
                 Err(holder) => {
@@ -316,6 +389,8 @@ impl Default for Reentrant {
 /// The hold on a [`Reentrant`]; the innermost `drop` is what frees the word.
 pub struct ReentrantGuard<'a> {
     lock: &'a Reentrant,
+    /// See [`Guard::_pin`]: a lock is released only by the context that took it.
+    _pin: core::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ReentrantGuard<'_> {
@@ -324,8 +399,18 @@ impl Drop for ReentrantGuard<'_> {
         // the `Release` store of the owner word is what publishes the protected
         // writes to the next taker's `Acquire` load.
         if self.lock.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // A guard released by a context that does not own the lock frees it
+            // while the real owner still believes it holds it - the aliasing
+            // hole a `Send` guard would open. `_pin` makes that unreachable
+            // without `unsafe`; this names it if it ever happens.
+            debug_assert_eq!(
+                self.lock.owner.load(Ordering::Relaxed),
+                core_token(),
+                "a Reentrant guard was released on a core that does not own it"
+            );
             self.lock.owner.store(0, Ordering::Release);
         }
+        held_sub();
     }
 }
 
@@ -363,20 +448,20 @@ fn report_held(holder: usize) {
 /// This is the drop-in for `critical_section::Mutex<RefCell<T>>` on a datum two
 /// cores can reach at once. `borrow(cs)` keeps the same call shape - it still
 /// takes the critical-section token so a caller's interrupt masking is
-/// unchanged - but the returned [`CsRef`] carries the `Reentrant` guard, so the
+/// unchanged - but the returned [`RefBorrow`] carries the `Reentrant` guard, so the
 /// exclusion lasts as long as the borrow, not just the statement.
-pub struct CsMutex<T> {
+pub struct RefLock<T> {
     lock: Reentrant,
     cell: RefCell<T>,
 }
 
-// SAFETY: the `RefCell` is reachable only through a [`CsRef`], and a `CsRef`
+// SAFETY: the `RefCell` is reachable only through a [`RefBorrow`], and a `RefBorrow`
 // exists only while its `ReentrantGuard` holds the lock; `T: Send` plus the
 // atomic hand-off is what makes that exclusive. (This mirrors
 // `critical_section::Mutex`'s own `unsafe impl<T: Send> Sync`.)
-unsafe impl<T: Send> Sync for CsMutex<T> {}
+unsafe impl<T: Send> Sync for RefLock<T> {}
 
-impl<T> CsMutex<T> {
+impl<T> RefLock<T> {
     /// A lock holding `value`, unlocked.
     pub const fn new(value: T) -> Self {
         Self {
@@ -385,59 +470,59 @@ impl<T> CsMutex<T> {
         }
     }
 
-    /// Borrow the cell for as long as the returned [`CsRef`] lives.
+    /// Borrow the cell for as long as the returned [`RefBorrow`] lives.
     ///
     /// `_cs` is accepted and dropped for source compatibility with the
     /// `critical_section::Mutex<RefCell<T>>` it replaces: the caller is still
     /// inside `critical_section::with`, which is what keeps a same-core task
     /// from being preempted while it holds the lock.
-    pub fn borrow<'a>(&'a self, _cs: critical_section::CriticalSection<'_>) -> CsRef<'a, T> {
-        CsRef {
+    pub fn borrow<'a>(&'a self, _cs: critical_section::CriticalSection<'a>) -> RefBorrow<'a, T> {
+        RefBorrow {
             guard: self.lock.lock(),
             cell: &self.cell,
         }
     }
 }
 
-/// A [`CsMutex`] borrow, still holding its lock. Read it with [`CsRef::borrow`]
-/// or [`CsRef::borrow_mut`], which move the lock into the returned guard so the
+/// A [`RefLock`] borrow, still holding its lock. Read it with [`RefBorrow::borrow`]
+/// or [`RefBorrow::borrow_mut`], which move the lock into the returned guard so the
 /// lock cannot outlive the borrow that needs it.
-pub struct CsRef<'a, T> {
+pub struct RefBorrow<'a, T> {
     guard: ReentrantGuard<'a>,
     cell: &'a RefCell<T>,
 }
 
-impl<'a, T> CsRef<'a, T> {
+impl<'a, T> RefBorrow<'a, T> {
     /// The cell, shared, holding the lock for the borrow's whole life.
-    pub fn borrow(self) -> CsRefRead<'a, T> {
-        let CsRef { guard, cell } = self;
+    pub fn borrow(self) -> RefRead<'a, T> {
+        let RefBorrow { guard, cell } = self;
         let value = cell.borrow();
         // `value` first: fields drop in declaration order, so the `RefMut` is
         // released before the lock that guards it.
-        CsRefRead {
+        RefRead {
             value,
             _guard: guard,
         }
     }
 
     /// The cell, exclusive, holding the lock for the borrow's whole life.
-    pub fn borrow_mut(self) -> CsRefWrite<'a, T> {
-        let CsRef { guard, cell } = self;
+    pub fn borrow_mut(self) -> RefWrite<'a, T> {
+        let RefBorrow { guard, cell } = self;
         let value = cell.borrow_mut();
-        CsRefWrite {
+        RefWrite {
             value,
             _guard: guard,
         }
     }
 }
 
-/// A shared borrow of a [`CsMutex`], carrying its lock.
-pub struct CsRefRead<'a, T> {
+/// A shared borrow of a [`RefLock`], carrying its lock.
+pub struct RefRead<'a, T> {
     value: Ref<'a, T>,
     _guard: ReentrantGuard<'a>,
 }
 
-impl<T> Deref for CsRefRead<'_, T> {
+impl<T> Deref for RefRead<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -447,13 +532,13 @@ impl<T> Deref for CsRefRead<'_, T> {
     }
 }
 
-/// An exclusive borrow of a [`CsMutex`], carrying its lock.
-pub struct CsRefWrite<'a, T> {
+/// An exclusive borrow of a [`RefLock`], carrying its lock.
+pub struct RefWrite<'a, T> {
     value: RefMut<'a, T>,
     _guard: ReentrantGuard<'a>,
 }
 
-impl<T> Deref for CsRefWrite<'_, T> {
+impl<T> Deref for RefWrite<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -461,7 +546,7 @@ impl<T> Deref for CsRefWrite<'_, T> {
     }
 }
 
-impl<T> DerefMut for CsRefWrite<'_, T> {
+impl<T> DerefMut for RefWrite<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         // `&mut self.value` deref-coerces `&mut RefMut<T>` to `&mut T`.
         &mut self.value

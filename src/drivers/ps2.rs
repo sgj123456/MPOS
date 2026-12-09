@@ -36,13 +36,14 @@ const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 
 /// The keyboard's node, once the boot published it.
-static NODE: crate::sync::spin::Cell<Option<Arc<EvdevNode>>> = crate::sync::spin::Cell::new(None);
+static NODE: crate::sync::spin::Locked<Option<Arc<EvdevNode>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// One keyboard's decode state, kept across interrupts: the `0xE0` escape
 /// and the `Pause` sequence's tail are state of the *stream*, and a key
 /// split across two interrupts decodes only if the state survived.
-static DECODER: crate::sync::spin::Cell<scan1::Decoder> =
-    crate::sync::spin::Cell::new(scan1::Decoder::new());
+static DECODER: crate::sync::spin::Locked<scan1::Decoder> =
+    crate::sync::spin::Locked::new(scan1::Decoder::new());
 
 /// Probe the controller and publish its keyboard, if it answers.
 ///

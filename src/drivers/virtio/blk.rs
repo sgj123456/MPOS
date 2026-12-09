@@ -61,7 +61,15 @@ static IRQ_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// call and not a defect — a case that measures the mask has to ask this
 /// before it judges one (`src/drivers/kunit.rs`'s clock case does).
 pub fn parks() -> bool {
-    IRQ_ARMED.load(core::sync::atomic::Ordering::Acquire) && crate::sched::started()
+    IRQ_ARMED.load(core::sync::atomic::Ordering::Acquire)
+        && crate::sched::started()
+        // A task is what a park *is*: the boot context and the scheduler's own
+        // loop between two tasks have no task to put back on the queue, so the
+        // wait degrades to a masked spin there. `started()` alone said yes for
+        // both, which is why the self-test's boot-context read was judged
+        // against a premise it did not meet (measured: `vda` held the machine
+        // for 6 ticks with 28 ms masked, `docs/notes/` §10.5).
+        && crate::sched::in_task()
 }
 
 /// How long a parked transfer waits for the wire before polling the ring

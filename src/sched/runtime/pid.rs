@@ -33,7 +33,7 @@
 use super::task::{Table, Task, with_table};
 use crate::pidns::PidNs;
 use crate::sched::policy::TaskId;
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 /// created without an `unshare` in its ancestry holds this one, so a machine
 /// that never unshares cannot tell this module from the line it replaced -
 /// [`PidNs::root`] answers by identity and stores nothing.
-static ROOT: CsMutex<Option<Arc<PidNs>>> = CsMutex::new(None);
+static ROOT: RefLock<Option<Arc<PidNs>>> = RefLock::new(None);
 
 /// The init namespace, created on first use.
 pub fn root_ns() -> Arc<PidNs> {

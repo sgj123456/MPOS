@@ -28,7 +28,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::devfs::NodePerms;
 use super::tty::{Tty, TtyOutput};
@@ -66,7 +66,7 @@ pub struct Pty {
     /// slave, `(136, n)` for one from `/dev/ptmx`. `ttyname(3)` tells the
     /// two apart by exactly this.
     slave_dev_id: (u32, u32),
-    state: CsMutex<State>,
+    state: RefLock<State>,
     /// The slave's terminal: its line discipline, its termios, its editing.
     /// The master has no line discipline of its own here - it is the wire.
     slave: Arc<Tty>,
@@ -122,7 +122,7 @@ impl Pty {
             // leftover.
             slave: Arc::new(Tty::new(slave_dev_id, TtyOutput::Pty(number), slave_mode)),
             perm,
-            state: CsMutex::new(State {
+            state: RefLock::new(State {
                 to_master: VecDeque::new(),
                 locked: true,
                 waiters: Vec::new(),
@@ -464,7 +464,7 @@ impl Pty {
 /// The pair registry: every live pair, by number. The virtual consoles are
 /// minted into it at boot and never leave it; `/dev/ptmx` adds to it as long
 /// as there are numbers left.
-static PAIRS: CsMutex<BTreeMap<u32, Arc<Pty>>> = CsMutex::new(BTreeMap::new());
+static PAIRS: RefLock<BTreeMap<u32, Arc<Pty>>> = RefLock::new(BTreeMap::new());
 static NEXT_NUMBER: AtomicU32 = AtomicU32::new(1);
 
 /// The numbers a devpts mount publishes for the pairs minted after it.
@@ -501,7 +501,7 @@ impl DevPtsOptions {
     };
 }
 
-static DEVPTS_OPTIONS: CsMutex<DevPtsOptions> = CsMutex::new(DevPtsOptions::DEFAULT);
+static DEVPTS_OPTIONS: RefLock<DevPtsOptions> = RefLock::new(DevPtsOptions::DEFAULT);
 
 /// Apply a devpts mount's options as the machine's minting defaults.
 pub(crate) fn set_devpts_options(options: DevPtsOptions) {

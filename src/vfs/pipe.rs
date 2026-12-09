@@ -24,7 +24,7 @@ use mpos_cred::UCred;
 
 use super::{Arrivals, Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 use crate::sched::policy::TaskId;
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 /// Writes up to this many bytes never split across a blocking point, which is
 /// what lets two processes use a pipe as a record channel. POSIX's minimum.
@@ -275,7 +275,7 @@ struct Scm {
 /// One end of a pipe, as an inode. Reads and writes ignore their offset: a
 /// pipe is a stream, and the cursor an fd keeps is meaningless for it.
 pub struct PipeEnd {
-    state: Arc<crate::sync::spin::CsMutex<PipeState>>,
+    state: Arc<crate::sync::spin::RefLock<PipeState>>,
     /// Which directions this end is open in - what its `read`/`write` will do,
     /// which count it took on the way in, and which count its drop gives back.
     role: Role,
@@ -332,7 +332,7 @@ pub fn pair() -> (Arc<PipeEnd>, Arc<PipeEnd>) {
 /// 219264 with no signal. The zero-byte case raises for both, and that raise
 /// belongs to the syscall door, where `MSG_NOSIGNAL` is visible.
 fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
-    let state = Arc::new(CsMutex::new(PipeState {
+    let state = Arc::new(RefLock::new(PipeState {
         data: Ring::new(),
         capacity: CAPACITY,
         scm: VecDeque::new(),
@@ -375,7 +375,7 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
 /// its count on the way in, gives it back on drop, and its reads and writes see
 /// the same EOF and `EPIPE` a pipe's do.
 pub struct Channel {
-    state: Arc<crate::sync::spin::CsMutex<PipeState>>,
+    state: Arc<crate::sync::spin::RefLock<PipeState>>,
     kind: NodeKind,
     ino: Ino,
 }
@@ -385,7 +385,7 @@ impl Channel {
     /// is the one that finds no peer and may park.
     pub fn new(kind: NodeKind, ino: Ino) -> Channel {
         Channel {
-            state: Arc::new(CsMutex::new(PipeState {
+            state: Arc::new(RefLock::new(PipeState {
                 data: Ring::new(),
                 capacity: CAPACITY,
                 scm: VecDeque::new(),

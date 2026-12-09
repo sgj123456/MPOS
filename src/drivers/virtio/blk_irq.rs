@@ -115,8 +115,8 @@ static HOLDER_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The list's bound is the task table's own: a task registers once per wait,
 /// and the table is a fixed-size array the kernel already bounds, so this
 /// list cannot outgrow it whatever a caller does.
-static QUEUE: crate::sync::spin::CsMutex<alloc::vec::Vec<usize>> =
-    crate::sync::spin::CsMutex::new(alloc::vec::Vec::new());
+static QUEUE: crate::sync::spin::RefLock<alloc::vec::Vec<usize>> =
+    crate::sync::spin::RefLock::new(alloc::vec::Vec::new());
 
 /// The line's gate: whether the machine's transports carry a completion
 /// interrupt. Driven by each driver's bring-up after its wiring succeeds.

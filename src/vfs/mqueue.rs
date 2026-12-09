@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
@@ -134,9 +134,9 @@ pub struct Queue {
     pub charge: u64,
     /// The uid the charge belongs to.
     pub uid: u32,
-    messages: CsMutex<VecDeque<Message>>,
-    registration: CsMutex<Option<Registration>>,
-    waiters: CsMutex<Vec<crate::sched::TaskId>>,
+    messages: RefLock<VecDeque<Message>>,
+    registration: RefLock<Option<Registration>>,
+    waiters: RefLock<Vec<crate::sched::TaskId>>,
 }
 
 impl Queue {
@@ -151,9 +151,9 @@ impl Queue {
             // creation is `EMFILE`, and nothing else is refused).
             charge: (maxmsg as u64).saturating_mul(msgsize as u64),
             uid,
-            messages: CsMutex::new(VecDeque::new()),
-            registration: CsMutex::new(None),
-            waiters: CsMutex::new(Vec::new()),
+            messages: RefLock::new(VecDeque::new()),
+            registration: RefLock::new(None),
+            waiters: RefLock::new(Vec::new()),
         })
     }
 
@@ -314,14 +314,14 @@ fn owner_alive(_owner: usize) -> bool {
 /// is *not* per namespace: Linux charges `RLIMIT_MSGQUEUE` per user across the
 /// machine (`user->mq_bytes`), and a namespace does not give a user a second
 /// budget.
-static REGISTRY: CsMutex<Vec<RegistryRow>> = CsMutex::new(Vec::new());
+static REGISTRY: RefLock<Vec<RegistryRow>> = RefLock::new(Vec::new());
 
 /// One row: the namespace the queue belongs to (`None` for the machine's own)
 /// beside the queue itself.
 type RegistryRow = (Option<u64>, Arc<Queue>);
 
 /// Per-uid byte usage, so `RLIMIT_MSGQUEUE` can be the bound Linux makes it.
-static USAGE: CsMutex<Vec<(u32, u64)>> = CsMutex::new(Vec::new());
+static USAGE: RefLock<Vec<(u32, u64)>> = RefLock::new(Vec::new());
 
 impl Queue {
     fn release_budget(&self) {

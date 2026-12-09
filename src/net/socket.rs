@@ -162,7 +162,8 @@ struct RawDoor {
 /// Every open wildcard door. Small, and emptied by the seam itself: a door
 /// whose channel has been freed is the only holder of its queue left, so a
 /// strong count of one is "the registry entry is gone" and the door goes.
-static RAW_DOORS: crate::sync::spin::Cell<Vec<RawDoor>> = crate::sync::spin::Cell::new(Vec::new());
+static RAW_DOORS: crate::sync::spin::Locked<Vec<RawDoor>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Put the channel `handle` names on the seam's door list, so arriving IPv4
 /// packets reach its queue without the stack lock. Only a wildcard door has

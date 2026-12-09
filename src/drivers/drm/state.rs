@@ -411,7 +411,7 @@ pub(crate) mod drm_event {
     }
 }
 
-static STATE: crate::sync::spin::Cell<DrmState> = crate::sync::spin::Cell::new(DrmState {
+static STATE: crate::sync::spin::Locked<DrmState> = crate::sync::spin::Locked::new(DrmState {
     dumb: Vec::new(),
     fbs: Vec::new(),
     current_fb: 0,

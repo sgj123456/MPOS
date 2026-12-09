@@ -36,7 +36,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::file::{FdTable, File, RawFd};
 use super::{Arrivals, Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
@@ -203,7 +203,7 @@ pub struct Reported {
 /// child the same one - which is Linux's answer to both.
 pub struct Epoll {
     ino: Ino,
-    state: CsMutex<Vec<Entry>>,
+    state: RefLock<Vec<Entry>>,
     /// The tasks parked in a wait on this instance right now.
     ///
     /// Linux's epoll wakes its waiters when a descriptor **joins** the
@@ -215,7 +215,7 @@ pub struct Epoll {
     /// descriptor at all - measured as `rustup`'s download stalling for its
     /// whole timeout with the socket connected the entire time
     /// (`docs/notes/` §8.0.19, `t-connect-ready`).
-    waiters: CsMutex<Vec<crate::sched::policy::TaskId>>,
+    waiters: RefLock<Vec<crate::sched::policy::TaskId>>,
 }
 
 impl Epoll {
@@ -223,8 +223,8 @@ impl Epoll {
     pub fn new(ino: Ino) -> Arc<Epoll> {
         Arc::new(Epoll {
             ino,
-            state: CsMutex::new(Vec::new()),
-            waiters: CsMutex::new(Vec::new()),
+            state: RefLock::new(Vec::new()),
+            waiters: RefLock::new(Vec::new()),
         })
     }
 

@@ -184,8 +184,27 @@ pub(crate) static PERMANENT_EXTRA: AtomicUsize = AtomicUsize::new(0);
 /// which is what lets every milestone before this one keep working unchanged.
 pub(crate) static STARTED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) static TABLE: critical_section::Mutex<Shared> =
+static TABLE: critical_section::Mutex<Shared> =
     critical_section::Mutex::new(Shared::new(Table::new()));
+
+/// Run `f` on the machine's one task table, inside the caller's interrupt mask.
+///
+/// The table is private because its value is reached through `get()`, an
+/// `UnsafeCell` deref that no `RefCell` checks: the cross-core half is
+/// `TABLE_OWNER` in `task.rs`, and a site that derefs without taking it aliases
+/// a `&mut` with no panic to catch it. The raw deref lives in this door alone, so "who can touch the table" is one audit point.
+///
+/// The caller still takes and releases `TABLE_OWNER` itself: `scheduler_loop`
+/// must let the lock go **before** `switch_context`, and a door that took it
+/// here would hold it across the switch.
+pub(crate) fn table_mut<'cs, R>(
+    cs: critical_section::CriticalSection<'cs>,
+    f: impl FnOnce(&'cs mut Table) -> R,
+) -> R {
+    // SAFETY: the caller holds the machine-wide table lock (`table_lock_take`),
+    // and the `&mut` cannot outlive this closure, hence cannot outlive a switch.
+    f(unsafe { &mut *TABLE.borrow(cs).get() })
+}
 
 /// Where a user stack ends. Programs are linked around 0x400000, so 1 GiB
 /// leaves the whole image below it and everything in between for a heap once

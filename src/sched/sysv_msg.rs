@@ -49,7 +49,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::TaskId;
 use crate::mm::ipc_id;
@@ -144,7 +144,7 @@ struct Inner {
 
 /// One message queue.
 pub struct Queue {
-    inner: CsMutex<Inner>,
+    inner: RefLock<Inner>,
     /// `IPC_RMID` has been asked for. The queue leaves the table at once, but
     /// a waiter already asleep holds this `Arc` and reads this flag to answer
     /// `EIDRM` - the same shape the semaphore sets use.
@@ -294,7 +294,7 @@ impl Table {
     }
 }
 
-static TABLE: CsMutex<Table> = CsMutex::new(Table::empty());
+static TABLE: RefLock<Table> = RefLock::new(Table::empty());
 
 /// Find a live queue by the number that names it in namespace `ns`, checking the
 /// generation.
@@ -414,7 +414,7 @@ fn create_queue(ns: Option<u64>, new: New) -> Result<Arc<Queue>, MsgError> {
         let seq = space.seqs[slot as usize];
         let id = ipc_id::build(slot, seq);
         let queue = Arc::new(Queue {
-            inner: CsMutex::new(Inner {
+            inner: RefLock::new(Inner {
                 perm: Perm {
                     key: new.key,
                     id,
@@ -505,7 +505,7 @@ struct Waiter {
     woken: bool,
 }
 
-static WAITERS: CsMutex<Vec<Waiter>> = CsMutex::new(Vec::new());
+static WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 
 /// Register the running task, *before* the condition is re-checked: the other
 /// order has a window in which the opposite number goes through and the

@@ -66,7 +66,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use critical_section::Mutex as CsMutex;
+use critical_section::Mutex as RefLock;
 
 use crate::sched::policy::TaskId;
 use crate::term::vc::{K_XLATE, KD_GRAPHICS, KD_TEXT, VC_COUNT, active, set_active};
@@ -235,11 +235,11 @@ fn now() -> u64 {
 /// `VT_ACTIVATE`. The `critical_section` mutex excludes one core only, so two
 /// cores in a `'V'` ioctl borrow the same `RefCell` at once - and the ioctl is
 /// reachable from any core, because a user task's own console descriptor goes
-/// with it. `CsMutex` is the shape the rest of the kernel's cross-core records
+/// with it. `RefLock` is the shape the rest of the kernel's cross-core records
 /// took (`docs/notes/` §13.16's ladder), and it keeps the call shape this file
 /// already uses: `VT.borrow(cs).borrow_mut()`.
-static VT: crate::sync::spin::CsMutex<Option<vtmode::Table>> =
-    crate::sync::spin::CsMutex::new(None);
+static VT: crate::sync::spin::RefLock<Option<vtmode::Table>> =
+    crate::sync::spin::RefLock::new(None);
 
 /// Run `f` over the table, if there is one. Every read of a console's mode goes
 /// through here, and every write leaves its *effect* to the caller: this returns
@@ -248,7 +248,7 @@ fn vt_with<T: Copy>(f: impl FnOnce(&mut vtmode::Table) -> T) -> Option<T> {
     // **The table is taken, not borrowed**, and that is the second half of the
     // fix for what the second machine's four-core lane measured (2026-12-07:
     // `RefCell already borrowed` at this line, `noticed on core 3`, in `t-seat`).
-    // The cell is a `CsMutex` now, so two cores exclude each other - but one
+    // The cell is a `RefLock` now, so two cores exclude each other - but one
     // core still reaches this function *twice at once*, because `request_activate`
     // holds the borrow across `apply`, and `apply` -> `complete_switch` ->
     // `promise`/`complete_switch` calls straight back in. A re-entrant lock lets
@@ -398,8 +398,8 @@ pub fn wait_active(want: u32) {
 /// entry for a `VT_EVENT_SWITCH`, which is the one wait the console layer really
 /// does sleep in. `VT_ACTIVATE` is not on that list, because Linux's
 /// `VT_ACTIVATE` never sleeps - see [`request_activate`].
-static ACTIVE_WAITERS: CsMutex<core::cell::RefCell<Vec<(u32, TaskId)>>> =
-    CsMutex::new(core::cell::RefCell::new(Vec::new()));
+static ACTIVE_WAITERS: RefLock<core::cell::RefCell<Vec<(u32, TaskId)>>> =
+    RefLock::new(core::cell::RefCell::new(Vec::new()));
 
 fn add_active_waiter(want: u32, id: TaskId) {
     critical_section::with(|cs| {

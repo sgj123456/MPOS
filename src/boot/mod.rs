@@ -41,7 +41,7 @@ pub use mpos_bootinfo::{
 
 /// The command line the bootloader was given, kept where the filesystems can
 /// read it: `/proc/cmdline` is how the initramfs's init learns `root=`.
-static CMDLINE: crate::sync::spin::Cell<&'static str> = crate::sync::spin::Cell::new("");
+static CMDLINE: crate::sync::spin::Locked<&'static str> = crate::sync::spin::Locked::new("");
 
 /// Record the boot command line. Called once, from the boot task.
 pub fn set_cmdline(line: &'static str) {

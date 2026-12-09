@@ -378,8 +378,8 @@ pub fn take_display_event() -> bool {
 
 /// The device the boot found, if it found one - the buffer view only. The
 /// render task holds the live device; this is what `/dev/fb0` reaches.
-static GLOBAL: crate::sync::spin::Cell<Option<Arc<VirtioGpuDev>>> =
-    crate::sync::spin::Cell::new(None);
+static GLOBAL: crate::sync::spin::Locked<Option<Arc<VirtioGpuDev>>> =
+    crate::sync::spin::Locked::new(None);
 
 /// Probe the PCI bus for the card and bring it up - the first machine's door
 /// into [`VirtioGpuDev::install`].

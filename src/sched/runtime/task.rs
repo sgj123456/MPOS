@@ -8,8 +8,8 @@ use super::STACK_CANARY;
 use super::STACK_ORDER;
 use super::STACK_SIZE;
 use super::STARTED;
-use super::TABLE;
 use super::USER_STACK_TOP;
+use super::table_mut;
 /// The interrupt stack `id` will run on, for a pin that compares it with the
 /// top of `id`'s stack. See [`Table::irq_stack_top_for`].
 #[cfg(all(target_os = "none", feature = "selftest"))]
@@ -108,7 +108,7 @@ pub static LAST_SYSCALL: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; 
 ///
 /// The lock it replaces was a genuine inversion, measured with a symbolised
 /// `gdb` attach on the four-core aarch64 sweep (`t-exec-concurrent`, two cores
-/// parked for ever): the ext4 block cache's `CsMutex` is taken *outside* the
+/// parked for ever): the ext4 block cache's `RefLock` is taken *outside* the
 /// table lock by every claim, and three of the questions a claim asks about its
 /// owner (`crate::sched::current`, `current_generation`, `slot_tenant`) went
 /// back *into* the table lock from inside that borrow. One core therefore held
@@ -455,7 +455,7 @@ use crate::mm::elf::Image;
 use crate::mm::{self, PAGE_SIZE, pframe};
 use crate::sched::policy::{Priority, Scheduler, TaskId};
 use crate::sched::signal;
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 use crate::vfs::RawFd;
 use crate::vfs::file::FdTable;
 use alloc::boxed::Box;
@@ -903,7 +903,7 @@ pub(crate) struct Retired {
 /// the parent slept, then one `waitpid` each): this kernel heard `32 of 40
 /// deaths`, Linux `40 of 40`, and the eight it had forgotten were exactly the
 /// ones evicted (`docs/notes/` §6.81).
-static RETIRED: CsMutex<Vec<Retired>> = CsMutex::new(Vec::new());
+static RETIRED: RefLock<Vec<Retired>> = RefLock::new(Vec::new());
 
 /// Run `f` against the deaths nobody has collected yet, exclusive across cores.
 ///
@@ -926,7 +926,7 @@ pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 /// the files are parked here and dropped by the scheduler, which is the one
 /// place that holds no borrow while still running often enough that a released
 /// pipe reaches its reader promptly.
-static RELEASE: CsMutex<Vec<crate::vfs::file::FileBatch>> = CsMutex::new(Vec::new());
+static RELEASE: RefLock<Vec<crate::vfs::file::FileBatch>> = RefLock::new(Vec::new());
 
 /// The cross-core half of `RELEASE`'s exclusion.
 ///
@@ -5528,6 +5528,10 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
          must not park, sleep or yield (see `with_table`'s doc, and \
          `docs/notes/` 6.181 for the fault that did)",
     );
+    // The invariant the door's doc states, measured rather than asked for: if
+    // anything held a cross-core lock across the switch this records a non-zero
+    // figure, and `no_lock_is_held_across_a_switch` in the self-test reads it.
+    let _ = mpos_spin::note_switch_held();
     critical_section::with(|cs| {
         // The machine-wide lock is held for the table work and released before
         // the switch, so another core can take the table the moment this one
@@ -5535,8 +5539,8 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
         // stacks are swapped here, and an interrupt landing between the release
         // and the swap would run on a half-changed machine.
         let outer = table_lock_take();
-        let (from, to) = unsafe { (*TABLE.borrow(cs).get()).hand_over(prepare) };
-        let woken = unsafe { (*TABLE.borrow(cs).get()).ready_wake_mask() };
+        let (from, to) = table_mut(cs, |table| table.hand_over(prepare));
+        let woken = table_mut(cs, |table| table.ready_wake_mask());
         table_lock_release(outer);
         wake_cores(woken);
         // One switch, counted after the table borrow is dead and before the
@@ -5679,12 +5683,15 @@ pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     critical_section::with(|cs| {
         let outer = table_lock_take();
-        let table = unsafe { &mut *TABLE.borrow(cs).get() };
-        let out = f(table);
+        let out = table_mut(cs, f);
         // Waking is the **outermost** borrow's business: a nested one belongs
         // to a caller that will do it, and doing it here too would send the
         // same interrupt once per nesting level.
-        let woken = if outer { table.ready_wake_mask() } else { 0 };
+        let woken = if outer {
+            table_mut(cs, |table| table.ready_wake_mask())
+        } else {
+            0
+        };
         table_lock_release(outer);
         // After the release, never before: the core being woken needs this
         // lock to pick the very task it is being woken for.
@@ -6116,18 +6123,19 @@ pub(crate) fn scheduler_loop() {
             let outer = table_lock_take();
             // Reaching this loop means the switch that brought this core here
             // has finished: any task it was abandoning has its registers saved.
-            unsafe {
-                (*TABLE.borrow(cs).get()).switching_from[Table::core_slot()] = TaskId(usize::MAX);
-            }
-            let next = unsafe { (*TABLE.borrow(cs).get()).next_turn() };
+            table_mut(cs, |table| {
+                table.switching_from[Table::core_slot()] = TaskId(usize::MAX)
+            });
+            let next = table_mut(cs, |table| table.next_turn());
             // The clock's own wakes land here too: `advance` and the two timer
             // checks make sleepers ready under this borrow, and a sleeper whose
             // mask names another core is as stranded as any other.
-            let woken = unsafe { (*TABLE.borrow(cs).get()).ready_wake_mask() };
+            let woken = table_mut(cs, |table| table.ready_wake_mask());
             table_lock_release(outer);
             wake_cores(woken);
             match next {
                 Some((from, to)) => {
+                    let _ = mpos_spin::note_switch_held();
                     unsafe { hal::switch_context(from, to) };
                     true
                 }

@@ -71,7 +71,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 
@@ -88,15 +88,15 @@ pub(crate) const DESCENDANTS_CEILING: u64 = 256;
 /// entry per slot that ever moved. The generation beside the node is the
 /// slot's tenant when the write was made: a lookup whose generation has
 /// moved on is a stale entry for a reused pid, and reads as *root*.
-type Members = CsMutex<BTreeMap<usize, (u64, Arc<CgDir>)>>;
-static MEMBERS: Members = CsMutex::new(BTreeMap::new());
+type Members = RefLock<BTreeMap<usize, (u64, Arc<CgDir>)>>;
+static MEMBERS: Members = RefLock::new(BTreeMap::new());
 
 /// The machine's one hierarchy root, created the first time anything asks -
 /// a mount, a `/proc/<pid>/cgroup` read, a membership move. `None` only
 /// before that, which no reader can observe for long: the question the tree
 /// answers ("which group is this process in?") has Linux's answer the moment
 /// the question exists.
-static TREE: CsMutex<Option<Arc<CgDir>>> = CsMutex::new(None);
+static TREE: RefLock<Option<Arc<CgDir>>> = RefLock::new(None);
 
 /// The next inode number a node or file of this tree takes.
 static NEXT_INO: AtomicUsize = AtomicUsize::new(1);
@@ -154,10 +154,10 @@ fn the_tree() -> Arc<CgDir> {
             ino: next_ino(),
             name: String::new(),
             parent: None,
-            children: CsMutex::new(BTreeMap::new()),
+            children: RefLock::new(BTreeMap::new()),
             is_root: true,
-            max_depth: CsMutex::new(None),
-            max_descendants: CsMutex::new(None),
+            max_depth: RefLock::new(None),
+            max_descendants: RefLock::new(None),
         });
         *TREE.borrow(cs).borrow_mut() = Some(root.clone());
         root
@@ -430,13 +430,13 @@ pub struct CgDir {
     ino: Ino,
     name: String,
     parent: Option<Weak<CgDir>>,
-    children: CsMutex<BTreeMap<String, Arc<CgDir>>>,
+    children: RefLock<BTreeMap<String, Arc<CgDir>>>,
     /// The root is the one group with no `cgroup.type` and the one whose
     /// listing gathers the tasks that never moved.
     is_root: bool,
     /// The written limit, where the file answers a number rather than `max`.
-    max_depth: CsMutex<Option<u64>>,
-    max_descendants: CsMutex<Option<u64>>,
+    max_depth: RefLock<Option<u64>>,
+    max_descendants: RefLock<Option<u64>>,
 }
 
 impl CgDir {
@@ -508,7 +508,7 @@ impl CgDir {
 
     /// Parse one `max.*` write: `max` keeps the default, a number sets it,
     /// anything else is `EINVAL`.
-    fn set_limit(word: &str, at: &CsMutex<Option<u64>>) -> VfsResult<()> {
+    fn set_limit(word: &str, at: &RefLock<Option<u64>>) -> VfsResult<()> {
         let word = word.trim_matches(|c: char| c == '\n' || c == ' ');
         let limit = match word {
             "max" => None,
@@ -523,7 +523,7 @@ impl CgDir {
         Ok(())
     }
 
-    fn read_limit(&self, at: &CsMutex<Option<u64>>) -> Option<u64> {
+    fn read_limit(&self, at: &RefLock<Option<u64>>) -> Option<u64> {
         critical_section::with(|cs| *at.borrow(cs).borrow())
     }
 
@@ -819,10 +819,10 @@ impl Inode for CgDir {
             ino: next_ino(),
             name: String::from(name),
             parent: Some(Arc::downgrade(&parent)),
-            children: CsMutex::new(BTreeMap::new()),
+            children: RefLock::new(BTreeMap::new()),
             is_root: false,
-            max_depth: CsMutex::new(None),
-            max_descendants: CsMutex::new(None),
+            max_depth: RefLock::new(None),
+            max_descendants: RefLock::new(None),
         });
         let inserted = critical_section::with(|cs| {
             parent

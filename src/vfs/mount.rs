@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use super::path;
 use super::{FileSystem, Inode, NodeKind, VfsError, VfsResult, resolve_opt};
@@ -192,44 +192,44 @@ struct Mount {
 
 /// A set of mounts with a root, and the resolver over them.
 pub struct MountTable {
-    root: CsMutex<Option<Arc<dyn Inode>>>,
-    mounts: CsMutex<Vec<Mount>>,
+    root: RefLock<Option<Arc<dyn Inode>>>,
+    mounts: RefLock<Vec<Mount>>,
     /// What `/` is, for /proc/mounts. The root is not in the mount table - it
     /// is reached directly - so its own record lives here, filled in by
     /// `pivot_root` from the mount that carried the new root in.
-    root_fstype: CsMutex<Option<alloc::string::String>>,
-    root_source: CsMutex<Option<alloc::string::String>>,
+    root_fstype: RefLock<Option<alloc::string::String>>,
+    root_source: RefLock<Option<alloc::string::String>>,
     /// The filesystem that *is* `/`, once `pivot_root` has promoted one, and
     /// its read-only promise. `mount -o remount,rw /` names the root, which is
     /// not in the mount table to find - these two fields are where that call
     /// lands - and `/proc/mounts` reports the promise, which a hardcoded "rw"
     /// turned into a lie the moment an init mounted the root read-only.
-    root_fs: CsMutex<Option<Arc<dyn FileSystem>>>,
-    root_read_only: CsMutex<bool>,
+    root_fs: RefLock<Option<Arc<dyn FileSystem>>>,
+    root_read_only: RefLock<bool>,
     /// What `stat`'s `st_dev` reports for paths on the root filesystem, on the
     /// same terms as [`Mount::dev`]: the device behind it when it was mounted
     /// from one, else an anonymous number. It lives outside the table for the
     /// same reason `root_fstype` does - the root is reached directly and is not
     /// an entry to look itself up in.
-    root_dev: CsMutex<u64>,
+    root_dev: RefLock<u64>,
     /// The root's own [`Mount::mount_id`], for mountinfo's first two fields:
     /// the root is a mount like any other to a reader of that file, and the one
     /// that hangs under nothing.
-    root_mount_id: CsMutex<u64>,
+    root_mount_id: RefLock<u64>,
     /// The source of mount ids: one per attachment, never reused.
-    mount_seq: CsMutex<u64>,
+    mount_seq: RefLock<u64>,
     /// The source of filesystem instance ids. Ids start at 1: 0 is the root's.
-    fs_seq: CsMutex<u64>,
+    fs_seq: RefLock<u64>,
     /// The source of *anonymous device numbers*, for a filesystem with no
     /// device behind it. A separate counter from `fs_seq` because the two are
     /// different facts about a mount - an attachment order and a reported
     /// number - and one mount may have the first without the second being
     /// expressible by it.
-    anon_seq: CsMutex<u64>,
+    anon_seq: RefLock<u64>,
     /// Mountpoint path -> which filesystem serves it, refreshed whenever the
     /// table changes. `stat` answers per path, and recomputing the mountpoint
     /// paths on every stat would be a tree walk per call.
-    mount_points: CsMutex<Vec<MountPoint>>,
+    mount_points: RefLock<Vec<MountPoint>>,
     /// The number this namespace is known by (`mnt:[<id>]`), minted from
     /// `crate::ns`'s one pool the first time somebody asks.
     ///
@@ -239,7 +239,7 @@ pub struct MountTable {
     /// (`unshare`, `clone` with the flag) starts at zero again and so gets a
     /// number of its own, which is what makes it a namespace rather than a
     /// name for one.
-    ns_id: CsMutex<u64>,
+    ns_id: RefLock<u64>,
 }
 
 /// One mountpoint, as the readers that answer by path need it.
@@ -256,19 +256,19 @@ struct MountPoint {
 impl MountTable {
     pub const fn new() -> MountTable {
         MountTable {
-            root: CsMutex::new(None),
-            mounts: CsMutex::new(Vec::new()),
-            root_fstype: CsMutex::new(None),
-            root_source: CsMutex::new(None),
-            root_fs: CsMutex::new(None),
-            root_read_only: CsMutex::new(false),
-            root_dev: CsMutex::new(0),
-            root_mount_id: CsMutex::new(0),
-            mount_seq: CsMutex::new(1),
-            fs_seq: CsMutex::new(1),
-            anon_seq: CsMutex::new(1),
-            mount_points: CsMutex::new(Vec::new()),
-            ns_id: CsMutex::new(0),
+            root: RefLock::new(None),
+            mounts: RefLock::new(Vec::new()),
+            root_fstype: RefLock::new(None),
+            root_source: RefLock::new(None),
+            root_fs: RefLock::new(None),
+            root_read_only: RefLock::new(false),
+            root_dev: RefLock::new(0),
+            root_mount_id: RefLock::new(0),
+            mount_seq: RefLock::new(1),
+            fs_seq: RefLock::new(1),
+            anon_seq: RefLock::new(1),
+            mount_points: RefLock::new(Vec::new()),
+            ns_id: RefLock::new(0),
         }
     }
 
@@ -2192,7 +2192,7 @@ impl Default for MountTable {
 /// module keeps everywhere else is `critical_section::with` — a mutex on both
 /// targets, reentrant-kind on the host — and a second kind of lock here would be
 /// a second thing to reason about for a value that is written exactly once.
-static STATIC: CsMutex<Option<Arc<MountTable>>> = CsMutex::new(None);
+static STATIC: RefLock<Option<Arc<MountTable>>> = RefLock::new(None);
 
 /// The machine's table, initializing it on first use. Every free function here
 /// answers "the caller's table, or this one" through this call, which is what

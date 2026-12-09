@@ -73,6 +73,10 @@ pub const SUITE: Suite = Suite {
             name: "frame_stats_race_no_already_borrowed",
             run: frame_stats_race_no_already_borrowed,
         },
+        Case {
+            name: "no_lock_is_held_across_a_switch",
+            run: no_lock_is_held_across_a_switch,
+        },
     ],
 };
 
@@ -682,5 +686,30 @@ fn every_started_core_answered_the_wake_up(_info: &crate::boot::BootInfo) -> Res
         started = listed.saturating_sub(1)
     );
     println!("{ready} application processor(s) answered the posted-work interrupt");
+    Ok(())
+}
+
+/// A cross-core lock must never be held across a switch.
+///
+/// A lock's release is tied to the running context, so a task that parks (or a
+/// table borrow left open) while a core owns a lock can have it released by
+/// nobody, or released twice - the two shapes that took the four-core lane down
+/// before item 301. `note_switch_held` is written by every switch path with the
+/// per-core hold count, so this reads the machine's own answer rather than
+/// asking the code to promise it.
+fn no_lock_is_held_across_a_switch(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    // Let the machine switch (and every other core switch) a few times. The
+    // figure is a maximum since boot, so the loop only has to guarantee that
+    // switches have happened, not that this task caused them.
+    for _ in 0..8 {
+        crate::sched::yield_now();
+    }
+    let held = mpos_spin::MAX_HELD_AT_SWITCH.load(core::sync::atomic::Ordering::Relaxed);
+    case_check!(
+        held == 0,
+        "a task switch ran with {held} cross-core lock(s) held on its core: a lock's \
+         release is tied to the running context, so it must not outlive a park \
+         (see src/sync/mod.rs's rules)"
+    );
     Ok(())
 }

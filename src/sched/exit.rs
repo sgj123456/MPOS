@@ -39,7 +39,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::vfs::File;
 
@@ -51,7 +51,7 @@ use crate::vfs::File;
 pub type ExitHook = fn(files: &[Arc<File>], owner: u32);
 
 /// The registered hooks, in the order they run.
-static HOOKS: CsMutex<Vec<ExitHook>> = CsMutex::new(Vec::new());
+static HOOKS: RefLock<Vec<ExitHook>> = RefLock::new(Vec::new());
 
 /// Add a subsystem's hook. Called from the boot sequence, and append-only: the
 /// order the resources have to be released in *is* the registration order.
@@ -88,7 +88,7 @@ pub(crate) fn run(files: &[Arc<File>], owner: u32) {
 pub type CloexecHook = fn(files: &[Arc<File>], owner: u32);
 
 /// The registered `FD_CLOEXEC` hooks, in the order they run.
-static CLOEXEC_HOOKS: CsMutex<Vec<CloexecHook>> = CsMutex::new(Vec::new());
+static CLOEXEC_HOOKS: RefLock<Vec<CloexecHook>> = RefLock::new(Vec::new());
 
 /// Add a subsystem's `FD_CLOEXEC` hook. Boot-registered and append-only, exactly
 /// like [`register`]; the drivers that own this state say so here rather than
@@ -131,7 +131,7 @@ mod tests {
     /// What a test hook records. A hook is a plain `fn`, so it cannot capture -
     /// which is the same restriction the real hooks live under, and the reason
     /// this state is a static rather than a closure's environment.
-    static SEEN: CsMutex<Vec<(&'static str, usize, u32)>> = CsMutex::new(Vec::new());
+    static SEEN: RefLock<Vec<(&'static str, usize, u32)>> = RefLock::new(Vec::new());
 
     fn note(tag: &'static str, files: &[Arc<File>], owner: u32) {
         critical_section::with(|cs| {

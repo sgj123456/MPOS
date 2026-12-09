@@ -80,6 +80,14 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       scheduler swaps context inside its critical section, so that lock would be held by a task parked in
       `hal::idle()` (4-core: aarch64 sweep 196 s vs 87 s, x86_64 lane 0 silent 90 s)
       ([§17](notes/17-smp-deferral.md))
+
+- [x] The lock model is written down and the type layer closes its holes: `critical_section` = this
+      core's mask, never the cross-core lock; the closure lock is `Locked` (was `Cell`, a name it shared
+      with `core::cell::Cell`) and `CsMutex` is `RefLock` (its borrow's lifetime is now tied to the `cs`,
+      so it cannot escape the mask); `sched::runtime::TABLE`'s only deref is `table_mut(cs, f)`; guards are
+      `!Send`; and every switch records the per-core hold count that
+      `smp.portable::no_lock_is_held_across_a_switch` requires to be zero
+      ([§17](notes/17-smp-deferral.md))
 **Core (Phases 1–3)**
 
 - [x] P1 Syscall completion — epoll · timerfd · 67/68 other calls (§1)

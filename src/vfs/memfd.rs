@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::sync::spin::CsMutex;
+use crate::sync::spin::RefLock;
 
 use crate::mm::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::vfs::{Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
@@ -52,7 +52,7 @@ const MAX_PAGES: usize = 1 << 16;
 pub struct Memfd {
     ino: u64,
     /// One physical page frame per page of the buffer, grown as needed.
-    frames: CsMutex<Vec<usize>>,
+    frames: RefLock<Vec<usize>>,
     size: AtomicUsize,
     seals: AtomicU32,
 }
@@ -68,7 +68,7 @@ impl Memfd {
         };
         Arc::new(Memfd {
             ino,
-            frames: CsMutex::new(Vec::new()),
+            frames: RefLock::new(Vec::new()),
             size: AtomicUsize::new(0),
             seals: AtomicU32::new(seals),
         })

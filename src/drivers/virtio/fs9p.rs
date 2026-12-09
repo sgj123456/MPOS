@@ -97,8 +97,8 @@ impl<T: Transport + Send> P9Device for Virtio9p<T> {
 
 /// The devices the boot found, tags and all. Set by [`install`]; read by
 /// [`devices`] and [`by_tag`], which the mount layer asks.
-static DEVICES: crate::sync::spin::Cell<Vec<Arc<dyn P9Device>>> =
-    crate::sync::spin::Cell::new(Vec::new());
+static DEVICES: crate::sync::spin::Locked<Vec<Arc<dyn P9Device>>> =
+    crate::sync::spin::Locked::new(Vec::new());
 
 /// Record every share a machine opened, and hand them back.
 ///
