@@ -176,6 +176,26 @@ pub struct Scheduler {
     now: u64,
 }
 
+/// May a task with `affinity` run on the core whose per-core slot is `slot`?
+///
+/// The affinity rule on its own, with the machine's online set passed in, so a
+/// host test can state it over four cores the host does not have. `u64::MAX`
+/// means "never expressed", and that is the online set - Linux's default - not
+/// the core the task was born on (the placement stopgap removed 2026-12-09).
+#[cfg_attr(
+    not(target_os = "none"),
+    allow(
+        dead_code,
+        reason = "the bare-metal picker is its only caller; the host reads it through its tests"
+    )
+)]
+pub(crate) fn may_run_within(affinity: u64, slot: usize, online: u64) -> bool {
+    if affinity != u64::MAX {
+        return affinity & (1u64 << slot) != 0;
+    }
+    online & (1u64 << slot) != 0
+}
+
 impl Scheduler {
     /// Const so the runtime can put one in a `static`. Neither queue allocates
     /// until it is used.
@@ -716,5 +736,33 @@ mod tests {
         assert_eq!(sched.pick(), None);
         assert!(sched.wake(id));
         assert_eq!(sched.pick(), Some(id));
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::may_run_within;
+
+    /// A task that never called `sched_setaffinity` may run on every core the
+    /// machine brought up - Linux's default. Before 2026-12-09 the answer was
+    /// "the core it was born on", the placement stopgap.
+    #[test]
+    fn unexpressed_affinity_may_run_on_any_online_core() {
+        for slot in 0..4 {
+            assert!(may_run_within(u64::MAX, slot, 0b1111), "slot {slot}");
+        }
+        assert!(!may_run_within(u64::MAX, 4, 0b1111));
+        assert!(!may_run_within(u64::MAX, 0, 0b1110));
+    }
+
+    /// An expressed mask stays the only answer: not widened by the online set,
+    /// not overridden by where the task was born.
+    #[test]
+    fn an_expressed_mask_is_the_only_answer() {
+        assert!(!may_run_within(0b0100, 0, 0b1111));
+        assert!(may_run_within(0b0100, 2, 0b1111));
+        // Not intersected with the online set: Linux keeps a mask bit for a
+        // core that is offline, so it is honoured when that core comes up.
+        assert!(may_run_within(0b0100, 2, 0b0011));
     }
 }

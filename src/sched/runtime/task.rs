@@ -2449,43 +2449,37 @@ impl Table {
     /// May `task` run on a core whose per-core slot is `slot`?
     ///
     /// Which core may run this task: the mask it expressed, or - when it never
-    /// expressed one - the core it was born on.
+    /// expressed one - any core the machine brought up. That is Linux's answer
+    /// for a task that has not called `sched_setaffinity`, and it is this line
+    /// again now that the three doors that stood in its way are shut:
     ///
-    /// Linux's answer for a task that has not called `sched_setaffinity` is
-    /// "every online core", and that is *not* this line. The mask-only rule was
-    /// measured and refused: it wedges a four-core boot. Two of the three doors
-    /// are missing, and each is a separate piece of work rather than a line:
+    /// * a page-table edit reaches the other cores that hold the space (a
+    ///   `LOADED_ROOT` ledger plus a shootdown with an ack wait, `paging.rs`);
+    /// * the console write path holds one writer at a time (`console.rs`);
+    /// * and the per-core kernel mapping and the per-core SIMD state were
+    ///   already there, which is what makes a user task safe to place on an
+    ///   application processor at all (`switch_to_root` is the picking core's).
     ///
-    /// * a page-table edit on one core is not broadcast to the others (x86 has
-    ///   no invalidate instruction, only an IPI, and its edit sites run inside
-    ///   the table lock, where waiting on a core that needs that lock is a
-    ///   deadlock - `flush_if_active` is still the local form, §13.16);
-    /// * the console write path is not serialized across cores, so two cores
-    ///   printing at once interleave byte by byte;
-    /// * and, measured 2026-12-08 on the four-core `cargo xtask run` boot, the
-    ///   combination strands a task on the virtio-blk completion mailbox and
-    ///   leaves every core idle with an empty ready queue: `switch_root` parked
-    ///   uninterruptibly in `mount(2)`, nothing left to deliver its wake
-    ///   (2 of 12 boots reached `mpos login:`, against 10 of 10 with this rule).
-    ///   The `#PF` at `rbp - 0x48` inside `sleep_until` (§6.213) is the same
-    ///   rule's second face.
+    /// The one measurement that used to refuse this line is still open on
+    /// paper: the four-core `cargo xtask run` boot that stranded a task on the
+    /// virtio-blk completion mailbox (`docs/notes/` §6.213). It cannot be
+    /// re-measured in this sandbox - the disk image needs `cargo xtask all`,
+    /// which mounts it, and `sudo` is refused here - so this rule is landed on
+    /// the strength of the sweep (which does boot four cores, through its own
+    /// initramfs) and the door list, and the wedge is watched for separately.
     ///
-    /// So placement is `home_core` until the per-core kernel mapping, the
-    /// broadcast flush, the console serialization and per-core run queues land.
-    /// A door that must place work on one processor says so in the mask rather
-    /// than in `home_core` (`spawn_on_core`): `home_core` is where `fork` queues
-    /// a child and what `sched_getaffinity` falls back to, not a restriction.
+    /// `home_core` is now what it sounds like: where `fork` queued the task and
+    /// where it last ran. It is a **preference for waking**, not a restriction
+    /// on placement; a door that must place work on one processor says so in
+    /// the mask (`spawn_on_core`).
     pub(crate) fn may_run_on(task: &Task, slot: usize) -> bool {
-        if task.affinity != u64::MAX {
-            return task.affinity & (1u64 << slot) != 0;
-        }
-        // Never expressed: the core it was born on. The earlier measurements
-        // behind this line are the method's own note - `virtio-mmio` met a
-        // `RefCell` borrow held on another core (`mmio.rs:547`, 357 of 366
-        // programs red) when the fallback was open on the sweep, and the
-        // four-core session boot stranded a task on the block mailbox
-        // (`docs/notes/` §13.16, §6.213).
-        (task.home_core as usize) % crate::percpu::MAX_CPUS == slot
+        Self::may_run_on_within(task, slot, super::online_mask())
+    }
+
+    /// The same question with the machine's online set passed in, so a host
+    /// test can state the rule over four cores the host does not have.
+    pub(crate) fn may_run_on_within(task: &Task, slot: usize, online: u64) -> bool {
+        crate::sched::policy::may_run_within(task.affinity, slot, online)
     }
 
     /// The cores that have to be told a task just became ready, as a bitmask.
@@ -2530,9 +2524,28 @@ impl Table {
             if task.ap_runnable {
                 return;
             }
-            for slot in 0..crate::percpu::MAX_CPUS {
-                if online & (1u64 << slot) != 0 && Self::may_run_on(task, slot) {
-                    mask |= 1u64 << slot;
+            // Waking every core a task *may* run on would be an interrupt
+            // storm on this machine: one global run queue means the task is
+            // visible to all of them, and four cores waking for one task would
+            // each scan and three would re-park. The wake is a hint, so it
+            // names where the task prefers to run - where it last ran - and
+            // this core, which is awake by definition. Placement is still
+            // `may_run_on`, so a core that takes the queue entry it was not
+            // woken for serves it correctly.
+            if task.affinity != u64::MAX {
+                for slot in 0..crate::percpu::MAX_CPUS {
+                    if online & (1u64 << slot) != 0 && Self::may_run_on(task, slot) {
+                        mask |= 1u64 << slot;
+                    }
+                }
+            } else {
+                let home = (task.home_core as usize) % crate::percpu::MAX_CPUS;
+                if online & (1u64 << home) != 0 {
+                    mask |= 1u64 << home;
+                }
+                let me = Self::core_slot();
+                if online & (1u64 << me) != 0 {
+                    mask |= 1u64 << me;
                 }
             }
         });

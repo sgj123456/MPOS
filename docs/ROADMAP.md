@@ -115,6 +115,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       `smp.no_two_cores_write_the_wire_at_once`, which drives two APs and requires every maximal run in
       the recorded wire to be one writer's line ([§17](notes/17-smp-deferral.md))
 
+- [x] A task that never called `sched_setaffinity` runs on every core the machine brought up, as on
+      Linux - the placement stopgap (`home_core` as a restriction) is gone. `home_core` is now only
+      where `fork` queued the task and where it last ran, a preference for waking rather than a limit on
+      placement; `ready_wake_mask` names that core and this one rather than every core the task may run
+      on, because one global run queue is visible to all of them. Host-pinned in
+      `sched::policy::may_run_within` ([§17](notes/17-smp-deferral.md))
+
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)
       and a new `Kernel::tlb_shootdown` row that posts the existing shootdown job to each core on the same

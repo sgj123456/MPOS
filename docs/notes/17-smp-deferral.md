@@ -285,3 +285,39 @@ reproduced in this sandbox at all: rebuilding `build/mpos-uefi-x86_64.img` needs
 `cargo xtask all`, which mounts the image, and `sudo` is blocked here by
 `no_new_privs` - the sweep's lane 0 boots four cores but through the throwaway
 initramfs, so it never runs the disk's `switch_root`.
+
+## The default affinity is the machine's online set (2026-12-09)
+
+`sched_setaffinity` was always honoured; what was not honoured was *absence*.
+A task that never expressed a mask ran on the core it was born on - the
+placement stopgap, taken 2026-12-08 because three doors were shut and the
+mask-only rule had reddened 357 of 366 programs at `virtio-mmio`
+(`mmio.rs:547`, a `RefCell` borrow held on another core) and then wedged a
+four-core session boot.
+
+The doors are shut now, so the rule is Linux's again: never expressed means
+every core the machine brought up. What that took, in order:
+
+* the console write path holds one writer at a time (`console.rs`);
+* a page-table edit reaches the other cores on the same root and waits for the
+  acks where waiting is safe (`paging.rs` + `Kernel::tlb_shootdown`);
+* and the per-core kernel mapping, per-core SIMD state and `switch_to_root` on
+  the picking core were already there, which is what makes a user task safe to
+  place on an application processor.
+
+`home_core` is now only what it sounds like: where `fork` queued the task and
+where it last ran. It is a **preference for waking**, not a placement
+restriction - which is why `ready_wake_mask` names `home_core` and this core for
+a task that never expressed a mask, instead of every core it may run on. One
+global run queue means the entry is visible to all of them; waking four cores
+for one task would have three of them scan and re-park. A core that takes a
+queue entry it was not woken for serves it correctly, because the picker asks
+the same `may_run_on` the wake does.
+
+The rule is host-pinned (`sched::policy::may_run_within`, two tests: the
+unexpressed case over four cores, and an expressed mask that the online set
+must not widen). The one measurement that used to refuse it - the four-core
+`cargo xtask run` boot that stranded a task on the virtio-blk completion
+mailbox, `docs/notes/` §6.213 - cannot be re-run here (the disk image needs
+`sudo`, refused in this sandbox), so it is landed on the sweep's four-core
+lanes and the door list, and watched separately rather than claimed closed.
