@@ -2449,7 +2449,12 @@ impl Table {
             .iter()
             .take(crate::percpu::MAX_CPUS)
             .position(|current| *current == id);
-        crate::sched::policy::displaced_by(mask, runner, super::online_mask())
+        let home_core = self
+            .tasks
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .map_or(0, |task| task.home_core);
+        crate::sched::policy::displaced_by(mask, home_core, runner, super::online_mask())
     }
 
     /// May `task` run on a core whose per-core slot is `slot`?
@@ -2485,7 +2490,7 @@ impl Table {
     /// The same question with the machine's online set passed in, so a host
     /// test can state the rule over four cores the host does not have.
     pub(crate) fn may_run_on_within(task: &Task, slot: usize, online: u64) -> bool {
-        crate::sched::policy::may_run_within(task.affinity, slot, online)
+        crate::sched::policy::may_run_within(task.affinity, task.home_core, slot, online)
     }
 
     /// The cores that have to be told a task just became ready, as a bitmask.

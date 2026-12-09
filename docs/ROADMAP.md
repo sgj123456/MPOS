@@ -127,12 +127,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       idle mask and the online set, so the rule is stated in one place and host-tested; a spurious wake
       costs a look at an empty queue, a missed one costs a core ([§17](notes/17-smp-deferral.md))
 
-- [x] A task that never called `sched_setaffinity` runs on every core the machine brought up, as on
-      Linux - the placement stopgap (`home_core` as a restriction) is gone. `home_core` is now only
-      where `fork` queued the task and where it last ran, a preference for waking rather than a limit on
-      placement; `ready_wake_mask` names that core and this one rather than every core the task may run
-      on, because one global run queue is visible to all of them. Host-pinned in
-      `sched::policy::may_run_within` ([§17](notes/17-smp-deferral.md))
+- [~] A task that never called `sched_setaffinity` should run on every core the machine brought up, as
+      on Linux. Landed as `59703e07` and **taken back**: the four-core disk boot it could not be measured on
+      at the time (`cargo xtask run`, now runnable here) stops after `MPOS_SWITCH_ROOT_OK` and never prints
+      `mpos login:`, bisected to that commit, with one run faulting at `rip 0x1b` - the ring-3 code selector
+      in a return frame read off a stack that never held it. The born-core answer is back in
+      `sched::policy::may_run_within`, and the default returns only when a four-core disk boot is green with
+      it ([§17](notes/17-smp-deferral.md))
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)

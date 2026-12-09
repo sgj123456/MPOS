@@ -227,8 +227,9 @@ pub(crate) fn wake_mask(
 ///
 /// The affinity rule on its own, with the machine's online set passed in, so a
 /// host test can state it over four cores the host does not have. `u64::MAX`
-/// means "never expressed", and that is the online set - Linux's default - not
-/// the core the task was born on (the placement stopgap removed 2026-12-09).
+/// means "never expressed", and that answer is the core the task was born on
+/// (`home_core`) again - the placement stopgap, restored 2026-12-09 because
+/// the online-set default hung the disk-root boot (see the note below).
 #[cfg_attr(
     not(target_os = "none"),
     allow(
@@ -236,11 +237,17 @@ pub(crate) fn wake_mask(
         reason = "the bare-metal picker is its only caller; the host reads it through its tests"
     )
 )]
-pub(crate) fn may_run_within(affinity: u64, slot: usize, online: u64) -> bool {
+pub(crate) fn may_run_within(affinity: u64, home_core: u32, slot: usize, _online: u64) -> bool {
     if affinity != u64::MAX {
         return affinity & (1u64 << slot) != 0;
     }
-    online & (1u64 << slot) != 0
+    // Never expressed: the core it was born on, and nothing else. The
+    // online-set answer is Linux's and is what this returns once a user task
+    // survives being placed on an application processor - measured 2026-12-09
+    // as: `83e4da47` boots to `mpos login:`, `59703e07` (this rule) stops after
+    // `MPOS_SWITCH_ROOT_OK`, and at four cores it can fault at `rip 0x1b`,
+    // which is the ring-3 code selector where an instruction pointer belongs.
+    (home_core as usize) % 64 == slot
 }
 
 /// Which core has to give a task up when its mask stops naming that core?
@@ -258,9 +265,14 @@ pub(crate) fn may_run_within(affinity: u64, slot: usize, online: u64) -> bool {
         reason = "its only caller runs on a machine with more than one core"
     )
 )]
-pub(crate) fn displaced_by(affinity: u64, runner: Option<usize>, online: u64) -> Option<usize> {
+pub(crate) fn displaced_by(
+    affinity: u64,
+    home_core: u32,
+    runner: Option<usize>,
+    online: u64,
+) -> Option<usize> {
     let slot = runner?;
-    if may_run_within(affinity, slot, online) {
+    if may_run_within(affinity, home_core, slot, online) {
         None
     } else {
         Some(slot)
@@ -831,38 +843,46 @@ mod placement_tests {
         assert_eq!(wake_mask(0b0100, 0, 1, online, 1 << 3), 0b0100);
     }
 
-    /// A task that never called `sched_setaffinity` may run on every core the
-    /// machine brought up - Linux's default. Before 2026-12-09 the answer was
-    /// "the core it was born on", the placement stopgap.
+    /// A task that never called `sched_setaffinity` runs on the core it was
+    /// born on and nowhere else.
+    ///
+    /// This is the placement stopgap, and it is measured rather than assumed:
+    /// with the online set as the default (`59703e07`) the disk-root boot
+    /// reached `MPOS_SWITCH_ROOT_OK` and then stopped, on a machine whose
+    /// one-core boot reaches `mpos login:`. The parent commit (`83e4da47`)
+    /// reaches login. So absence means `home_core` until a user task is safe on
+    /// an application processor.
     #[test]
-    fn unexpressed_affinity_may_run_on_any_online_core() {
-        for slot in 0..4 {
-            assert!(may_run_within(u64::MAX, slot, 0b1111), "slot {slot}");
+    fn unexpressed_affinity_runs_only_where_the_task_was_born() {
+        assert!(may_run_within(u64::MAX, 2, 2, 0b1111));
+        for slot in [0usize, 1, 3] {
+            assert!(!may_run_within(u64::MAX, 2, slot, 0b1111), "slot {slot}");
         }
-        assert!(!may_run_within(u64::MAX, 4, 0b1111));
-        assert!(!may_run_within(u64::MAX, 0, 0b1110));
+        // Born on core 1, offline: the answer is still core 1, because a mask
+        // is not the offline set (Linux keeps the bit for the core coming up).
+        assert!(may_run_within(u64::MAX, 1, 1, 0b1101));
     }
 
     /// An expressed mask stays the only answer: not widened by the online set,
     /// not overridden by where the task was born.
     #[test]
     fn an_expressed_mask_is_the_only_answer() {
-        assert!(!may_run_within(0b0100, 0, 0b1111));
-        assert!(may_run_within(0b0100, 2, 0b1111));
+        assert!(!may_run_within(0b0100, 0, 0, 0b1111));
+        assert!(may_run_within(0b0100, 0, 2, 0b1111));
         // Not intersected with the online set: Linux keeps a mask bit for a
         // core that is offline, so it is honoured when that core comes up.
-        assert!(may_run_within(0b0100, 2, 0b0011));
+        assert!(may_run_within(0b0100, 0, 2, 0b0011));
     }
     #[test]
     fn a_mask_that_drops_the_running_core_displaces_that_core_only() {
         let online = 0b1111;
         // Running on core 0, and 0 leaves the mask: core 0 has to reschedule.
-        assert_eq!(super::displaced_by(0b0010, Some(0), online), Some(0));
+        assert_eq!(super::displaced_by(0b0010, 0, Some(0), online), Some(0));
         // Still named: nobody is displaced, so no core is poked.
-        assert_eq!(super::displaced_by(0b0011, Some(0), online), None);
+        assert_eq!(super::displaced_by(0b0011, 0, Some(0), online), None);
         // Not running anywhere: a queued or sleeping task needs no poke.
-        assert_eq!(super::displaced_by(0b0010, None, online), None);
+        assert_eq!(super::displaced_by(0b0010, 0, None, online), None);
         // Running on a core the machine does not have is not a mask question.
-        assert_eq!(super::displaced_by(0b0010, Some(5), online), Some(5));
+        assert_eq!(super::displaced_by(0b0010, 0, Some(5), online), Some(5));
     }
 }
