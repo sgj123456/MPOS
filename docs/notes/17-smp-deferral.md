@@ -187,3 +187,54 @@ the contract host tests were already written against.
 `cargo test -p mpos --lib` = 953 passed, 0 failed; `cargo fmt --check` (both
 workspaces), `cargo xtask clippy` and `cargo xtask depgraph` are within their
 ratchets.
+
+## Two cores, one console (2026-12-09)
+
+A console write is a sequence of smaller writes - the record ring, the screen
+grids, then the transmit queue - and nothing in it was exclusive. On one core
+that is invisible. With a task on each of two cores, `println!` from both put
+each core's 192-byte line into the other's, and the guest's own log was the
+proof: a line arrived cut in two with the other core's bytes in the gap.
+
+The fix is Linux's split, `console_lock` and `console_trylock`: `console`'s
+`claim_wire` takes ownership for the **whole** `write_bytes` call, the owner
+keeps it across the parks a long line needs, and a context that may not park
+(an interrupt handler, the panic path) writes anyway rather than waiting.
+
+Three things the measurements taught, none of them obvious:
+
+* A task queued for an AP is not a task running. The first version put one
+  writer on the boot core and one on an AP; the boot core's writer never ran
+  while the case waited, and the case's own `drain` then panicked with
+  `drain: tasks nobody collects`. A task spawned onto the core that is running
+  the test is not picked while that test parks - **unless it is on another
+  core**. Both writers moved to APs.
+* One wake for the head of a queue can land before the second core reached its
+  `idle`, and an AP here has no tick of its own to come back on, so the second
+  writer sat ready for ever. The frame-counter case already knew this door:
+  spawn, then `hal::wake_application_processors` once.
+* A wait whose condition takes the wire's own lock deadlocks against the wake:
+  the waiter evaluates its condition under the scheduler's table lock, and the
+  wake needs the table, so a release that woke while holding the wire would take
+  the two locks in the opposite order. The condition reads one `AtomicBool`
+  instead (`WIRE_BUSY`), which is the same shape `tx_ring` uses for room in the
+  transmit queue.
+
+And one the debug counters had to say out loud: wakes were not always honoured
+(`wake delta calls=2 hits=1 misses=1`, one task still parked with the wire free).
+A task woken by one release, rescheduled, and then sleeping again can miss the
+next release - "wake every waiter" is a hint, not a handoff. The wait is
+therefore **bounded** (4 ms, one tick), which turns a lost wake from a console
+that never speaks again into one tick of extra latency under contention, the
+same trade `submit_and_park` makes for room in the ring.
+
+The gauge stays in production code (`LIVE_WRITERS` / `MAX_LIVE_WRITERS`): two
+atomics beside a write that already crosses the machine, and
+`max_concurrent_writers()` is the number the case asserts is one.
+
+**Measured.** New portable case `smp.no_two_cores_write_the_wire_at_once`:
+two AP writers, six 192-byte lines each, and every maximal same-byte run in the
+recorded wire exactly 192 long with six of each - so no byte of one core's line
+sits inside the other's. `x86_64` sweep: PASS 369 programs, kunit 67/0 (67 s);
+`aarch64`: PASS 368, kunit 67/0; `cargo test -p mpos --lib` 953/0; `fmt`,
+`clippy` and `depgraph` within their ratchets.

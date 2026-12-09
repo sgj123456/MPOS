@@ -108,6 +108,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       `Mutex<Cell<..>>` inode fields in `ramfs`/`devfs`/`keys`
       ([§17](notes/17-smp-deferral.md))
 
+- [x] Two cores can write the console without the other's bytes landing in the middle of a line: a
+      `write_bytes` takes the wire for the whole call (owner kept across a long line's parks), a context
+      that may not park - an interrupt, the panic path - writes anyway, and the wait for a busy wire is
+      bounded so a missed wake costs a tick rather than the console. Pinned by
+      `smp.no_two_cores_write_the_wire_at_once`, which drives two APs and requires every maximal run in
+      the recorded wire to be one writer's line ([§17](notes/17-smp-deferral.md))
+
 - [x] The `critical-section` crate itself is replaced by `crates/irq`: the mask is an
       `IrqGuard` value (`mask()`), the closure keeps a `Cs<'a>` token so a `RefLock` borrow
       still cannot outlive it, and the machine body is two `extern "Rust"` symbols per port

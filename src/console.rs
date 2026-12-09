@@ -7,9 +7,9 @@
 
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use crate::sync::spin::RefLock;
+use crate::sync::spin::{Locked, RefLock};
 
 use crate::boot::console_list::ConsoleList;
 
@@ -239,12 +239,162 @@ fn wire_bytes(bytes: &[u8]) {
 }
 
 pub fn write_bytes(bytes: &[u8]) {
+    // One core's line at a time on the wire. Everything below this line is the
+    // console's shared state - the recorded ring, the grids a second core may be
+    // painting, and the transmit ring itself - so the claim is taken once, for
+    // the whole call, rather than around each byte.
+    let _wire = claim_wire();
     // Keep a copy of what the console has said, so the framebuffer can be
     // brought up to a screen that already shows the boot log rather than born
     // mid-story. Fixed-size, never allocates, safe from the interrupt path.
     record(bytes);
     paint_grids_if_live(bytes);
     wire_bytes(bytes);
+}
+
+/// The task that owns the wire right now, so two cores' lines cannot interleave.
+///
+/// A console write has two kinds of caller. A **task** may park - a line larger
+/// than the transmit ring sleeps until the hardware drains - and it must keep
+/// the wire for the whole line, or the second core's line lands in the middle of
+/// the first. An **interrupt handler** and the **panic path** may not park:
+/// waiting there can wait on the task this very core interrupted. Linux's split
+/// is the same pair (`console_lock` and `console_trylock`), and so is the rule
+/// this file follows: the owner keeps the wire across its parks, and a context
+/// that cannot park writes anyway rather than waiting.
+static WIRE_OWNER: Locked<Option<crate::sched::TaskId>> = Locked::new(None);
+/// Whether the wire is taken, as one word a waiter may read *without* a lock.
+///
+/// The wait below runs its condition under the scheduler's table lock, so a
+/// condition that took `WIRE_OWNER`'s own lock would take two locks in an order
+/// the release path takes in the other (the releaser would have to wake with the
+/// wire locked, and a wake takes the table). Reading one atomic keeps the two
+/// apart, and it is the same shape `tx_ring` uses for room in the queue.
+static WIRE_BUSY: AtomicBool = AtomicBool::new(false);
+static WIRE_WAITERS: Locked<Vec<crate::sched::TaskId>> = Locked::new(Vec::new());
+
+/// How many writers hold the wire, and the most that ever did at once.
+///
+/// The invariant is one. They are kept on every machine because the cost is two
+/// atomics beside a write that already crosses the machine, and the `smp` suite
+/// reads the maximum after driving two cores at the same time.
+static LIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
+static MAX_LIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// The most writers ever held the wire at once since the gauge was last reset.
+pub fn max_concurrent_writers() -> usize {
+    MAX_LIVE_WRITERS.load(Ordering::Acquire)
+}
+
+/// Start the gauge from what is live now, so a case measures its own window.
+pub fn reset_max_concurrent_writers() {
+    MAX_LIVE_WRITERS.store(LIVE_WRITERS.load(Ordering::Acquire), Ordering::Release);
+}
+
+/// Owning the wire, released on drop.
+struct WireOwner {
+    me: crate::sched::TaskId,
+    /// `false` when this is a nested call under a claim this task already
+    /// holds: the outer one releases, not this one.
+    releasable: bool,
+}
+
+impl Drop for WireOwner {
+    fn drop(&mut self) {
+        if !self.releasable {
+            return;
+        }
+        WIRE_OWNER.with_mut(|owner| {
+            if *owner == Some(self.me) {
+                *owner = None;
+            }
+        });
+        WIRE_BUSY.store(false, Ordering::Release);
+        LIVE_WRITERS.fetch_sub(1, Ordering::AcqRel);
+        // After the release: a waiter woken here must find the wire free when it
+        // looks, and the wake itself takes the task table.
+        let waiters = WIRE_WAITERS.with_mut(core::mem::take);
+        for id in waiters {
+            let _ = crate::sched::wake(id);
+        }
+    }
+}
+
+/// Claim the wire, parking while a task on another core holds it.
+///
+/// `None` when there is no scheduler yet (the boot's own first lines) or when
+/// this context may not park (an interrupt handler, the panic path): those
+/// write straight through, as they must.
+fn claim_wire() -> Option<WireOwner> {
+    if !crate::sched::started() {
+        return None;
+    }
+    let me = crate::sched::current();
+    loop {
+        if WIRE_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            WIRE_OWNER.with_mut(|owner| *owner = Some(me));
+            let live = LIVE_WRITERS.fetch_add(1, Ordering::AcqRel) + 1;
+            MAX_LIVE_WRITERS.fetch_max(live, Ordering::AcqRel);
+            return Some(WireOwner {
+                me,
+                releasable: true,
+            });
+        }
+        if WIRE_OWNER.with(|owner| *owner == Some(me)) {
+            // A print inside a write this task already owns.
+            return Some(WireOwner {
+                me,
+                releasable: false,
+            });
+        }
+        if !may_park() {
+            return None;
+        }
+        // On the list *before* the check that parks, so a release that lands
+        // between the two sees us and wakes us.
+        WIRE_WAITERS.with_mut(|waiters| {
+            if !waiters.contains(&me) {
+                waiters.push(me);
+            }
+        });
+        // Bounded, one tick at a time. The release wakes every waiter, and a
+        // wake is a hint: a task that was made ready by one release and sleeps
+        // again on the next turn can miss the following one, which would be a
+        // console that never speaks again. A deadline turns that from a hang
+        // into one tick of extra latency under contention - the same choice
+        // `submit_and_park` makes for room in the transmit queue.
+        let deadline = crate::hal::since_boot_nanos() + 4_000_000;
+        let _ = crate::sched::block_until_nanos(|| !WIRE_BUSY.load(Ordering::Acquire), deadline);
+        WIRE_WAITERS.with_mut(|waiters| waiters.retain(|id| *id != me));
+    }
+}
+
+/// The bytes actually handed to the wire, for the `smp` suite's interleaving
+/// case. Test builds only: a production kernel keeps the gauges and not this.
+#[cfg(feature = "selftest")]
+static TEST_WIRE: Locked<Vec<u8>> = Locked::new(Vec::new());
+#[cfg(feature = "selftest")]
+const TEST_WIRE_CAP: usize = 256 * 1024;
+
+#[cfg(feature = "selftest")]
+fn note_wire_bytes(bytes: &[u8]) {
+    TEST_WIRE.with_mut(|ring| {
+        let room = TEST_WIRE_CAP.saturating_sub(ring.len());
+        ring.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    });
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_wire_reset() {
+    TEST_WIRE.with_mut(|ring| ring.clear());
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_wire_snapshot() -> Vec<u8> {
+    TEST_WIRE.with(|ring| ring.clone())
 }
 
 /// Paint the kernel console's bytes onto the foreground virtual console and tell
@@ -277,6 +427,7 @@ fn paint_grids_if_live(_bytes: &[u8]) {}
 /// window as well. On a boot whose only console is the wire, the wire is the
 /// only sink.
 pub fn vc_output(vc: u32, bytes: &[u8]) {
+    let _wire = claim_wire();
     if !grids_live() {
         wire_bytes(bytes);
         return;
@@ -519,6 +670,8 @@ fn serial_bytes(bytes: &[u8]) {
         const CHUNK: usize = 64;
         for piece in bytes.chunks(CHUNK) {
             crate::sync::irq::with(|_| crate::hal::console_write_bytes(piece));
+            #[cfg(feature = "selftest")]
+            note_wire_bytes(piece);
         }
         return;
     }
@@ -535,7 +688,10 @@ fn serial_bytes(bytes: &[u8]) {
 fn submit_and_park(bytes: &[u8]) {
     let mut at = 0;
     while at < bytes.len() {
-        at += crate::hal::serial_tx_submit(&bytes[at..]);
+        let taken = crate::hal::serial_tx_submit(&bytes[at..]);
+        #[cfg(feature = "selftest")]
+        note_wire_bytes(&bytes[at..at + taken]);
+        at += taken;
         if at == bytes.len() {
             break;
         }

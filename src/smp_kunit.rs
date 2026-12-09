@@ -11,9 +11,9 @@
 //! Registering the whole suite on a machine with no APs was the older shape:
 //! the cases were vacuous there, which is not evidence.
 
-use core::sync::atomic::AtomicBool;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 #[cfg(target_arch = "aarch64")]
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -76,6 +76,10 @@ pub const SUITE: Suite = Suite {
         Case {
             name: "no_lock_is_held_across_a_switch",
             run: no_lock_is_held_across_a_switch,
+        },
+        Case {
+            name: "no_two_cores_write_the_wire_at_once",
+            run: no_two_cores_write_the_wire_at_once,
         },
     ],
 };
@@ -614,6 +618,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
             name: "every_core_the_boot_drove_is_still_running",
             run: every_core_the_boot_drove_is_still_running,
         },
+        Case {
+            name: "no_two_cores_write_the_wire_at_once",
+            run: no_two_cores_write_the_wire_at_once,
+        },
     ],
 };
 
@@ -711,5 +719,119 @@ fn no_lock_is_held_across_a_switch(_info: &crate::boot::BootInfo) -> Result<(), 
          release is tied to the running context, so it must not outlive a park \
          (see src/sync/mod.rs's rules)"
     );
+    Ok(())
+}
+
+/// One core's line at a time on the console wire.
+///
+/// Every core in this machine prints - the boot's own log, a task's `write(2)`
+/// on `/dev/tty`, the panic path. Nothing joined two cores' writes before this
+/// case existed: `print_args` gathers a line so one core's own formatting cannot
+/// interleave with itself, but two cores each submit chunks to the same transmit
+/// ring, so a line larger than the ring was split by whichever core spoke next.
+/// Linux's answer is one console owner held for the whole write (`console_lock`,
+/// with `console_trylock` for the atomic contexts), and that is what
+/// `console::write_bytes` does now.
+///
+/// The reading is the wire's own bytes, not a promise: the test build records
+/// every chunk as it is handed to the transmitter, two cores each write `LINES`
+/// lines of one repeated byte, and a maximal run of that byte must be exactly
+/// `LEN` long. One interleaved chunk shows as a short run, a lost line as a
+/// missing run, and the live-writer gauge must never have exceeded one.
+static WIRE_LINES_A: AtomicUsize = AtomicUsize::new(0);
+static WIRE_LINES_B: AtomicUsize = AtomicUsize::new(0);
+
+fn no_two_cores_write_the_wire_at_once(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    const LINES: usize = 6;
+    const LEN: usize = 192;
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    let mut writers = all[..listed].iter().copied().filter(|id| *id != boot);
+    let (Some(first), Some(second)) = (writers.next(), writers.next()) else {
+        println!("smp: fewer than two application processors, so two cores cannot write at once");
+        return Ok(());
+    };
+    WIRE_LINES_A.store(0, Ordering::Release);
+    WIRE_LINES_B.store(0, Ordering::Release);
+
+    crate::console::test_wire_reset();
+    crate::console::reset_max_concurrent_writers();
+    let start = crate::hal::since_boot_nanos();
+    // Two application processors, so the boot core is free to reap them and no
+    // task is left queued behind the case that started it.
+    let _ = crate::sched::spawn_on_core(first, || {
+        let mut line = [b'A'; LEN + 1];
+        line[LEN] = b'\n';
+        for _ in 0..LINES {
+            crate::console::write_bytes(&line);
+            WIRE_LINES_A.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+    let _ = crate::sched::spawn_on_core(second, || {
+        let mut line = [b'B'; LEN + 1];
+        line[LEN] = b'\n';
+        for _ in 0..LINES {
+            crate::console::write_bytes(&line);
+            WIRE_LINES_B.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+    // A queue entry is not a delivery: one wake for the head of the queue can
+    // land before the second core has reached its `idle`, and then nothing
+    // brings it back on this machine (an AP has no tick of its own). The same
+    // door the frame-counter case uses wakes every started core once.
+    crate::hal::wake_application_processors(&all[..listed], boot);
+    let done =
+        || WIRE_LINES_A.load(Ordering::Acquire) + WIRE_LINES_B.load(Ordering::Acquire) >= 2 * LINES;
+    let _ = crate::sched::block_until_nanos(done, start + 3_000_000_000);
+    let (a, b) = (
+        WIRE_LINES_A.load(Ordering::Acquire),
+        WIRE_LINES_B.load(Ordering::Acquire),
+    );
+    case_check!(
+        a == LINES && b == LINES,
+        "the two writers did not both finish: {a} A-line(s) and {b} B-line(s) of {LINES} each"
+    );
+    let live = crate::console::max_concurrent_writers();
+    case_check!(
+        live == 1,
+        "{live} writers held the console wire at once: two cores' lines can interleave"
+    );
+    let wire = crate::console::test_wire_snapshot();
+    let (mut runs_a, mut runs_b) = (0usize, 0usize);
+    let mut at = 0usize;
+    while at < wire.len() {
+        let byte = wire[at];
+        let mut end = at;
+        while end < wire.len() && wire[end] == byte {
+            end += 1;
+        }
+        let len = end - at;
+        match byte {
+            b'A' => {
+                case_check!(
+                    len == LEN,
+                    "a line of A's reached the wire {len} bytes long, not {LEN}: another \
+                     core's bytes were spliced into it"
+                );
+                runs_a += 1;
+            }
+            b'B' => {
+                case_check!(
+                    len == LEN,
+                    "a line of B's reached the wire {len} bytes long, not {LEN}: another \
+                     core's bytes were spliced into it"
+                );
+                runs_b += 1;
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    case_check!(
+        runs_a == LINES && runs_b == LINES,
+        "the wire carried {runs_a} intact A-line(s) and {runs_b} B-line(s), not {LINES} of each"
+    );
+    println!("smp: two cores wrote {LINES} lines each and every line reached the wire whole");
     Ok(())
 }
