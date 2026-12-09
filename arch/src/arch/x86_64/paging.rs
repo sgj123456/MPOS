@@ -148,6 +148,38 @@ pub unsafe fn install(info: &BootInfo, sections: &vm::KernelSections) -> usize {
 /// Writing CR3 flushes every non-global TLB entry, so no stale translation from
 /// whatever was loaded before survives this. No entry sets `GLOBAL`, so nothing
 /// is left behind either.
+/// The root frame each core is translating through, so a page-table edit on
+/// one core can name the others that hold a translation of the same space.
+///
+/// Keyed by root frame rather than by `AddressSpace`, because a thread owns no
+/// space of its own - it runs on its group's root - and fork copies spaces
+/// (an `AddressSpace` cannot be the shared thing both cores consult).
+static LOADED_ROOT: [core::sync::atomic::AtomicUsize; 16] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
+
+/// Record that this core is now translating through `root`.
+fn note_loaded(root: usize) {
+    let core = (crate::hal::processor_id() & 0xff) as usize;
+    if core < LOADED_ROOT.len() {
+        LOADED_ROOT[core].store(root, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The cores, other than this one, that are translating through `root`.
+fn cores_loaded_with(root: usize) -> u64 {
+    let me = (crate::hal::processor_id() & 0xff) as usize;
+    let mut mask = 0u64;
+    for (core, slot) in LOADED_ROOT.iter().enumerate() {
+        if core == me {
+            continue;
+        }
+        if slot.load(core::sync::atomic::Ordering::Acquire) == root {
+            mask |= 1u64 << core;
+        }
+    }
+    mask
+}
+
 fn activate(root: usize) {
     unsafe {
         Cr3::write(
@@ -271,6 +303,10 @@ pub fn switch_to_root(root: usize) {
     if active_root() != root {
         activate(root);
     }
+    // Recorded even when the CR3 write was skipped, because the ledger answers
+    // "which cores hold a translation of this space", not "when did this core
+    // last write CR3".
+    note_loaded(root);
 }
 
 /// One process's view of memory: its own lower half, sharing the kernel's upper
@@ -725,6 +761,13 @@ impl AddressSpace {
     pub fn flush_if_active(&self) {
         if self.root == active_root() {
             activate(self.root);
+        }
+        // The other half: a translation of this space may live on another core.
+        // x86 has no broadcast invalidate, so the machine names the cores that
+        // are translating through this root and the kernel posts the flush.
+        let others = cores_loaded_with(self.root);
+        if others != 0 {
+            crate::hal::kernel::tlb_shootdown(others);
         }
     }
 

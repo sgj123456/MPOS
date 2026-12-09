@@ -115,6 +115,14 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       `smp.no_two_cores_write_the_wire_at_once`, which drives two APs and requires every maximal run in
       the recorded wire to be one writer's line ([§17](notes/17-smp-deferral.md))
 
+- [~] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
+      a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)
+      and a new `Kernel::tlb_shootdown` row that posts the existing shootdown job to each core on the same
+      root. Half a door still open, and said so: the delivery is asynchronous, so a core that has not yet
+      taken its interrupt can still translate through a just-removed mapping - closing that needs the
+      ack-wait moved outside the table lock, the same `table_hold` shape `ready_wake_mask` uses
+      ([§17](notes/17-smp-deferral.md))
+
 - [x] The `critical-section` crate itself is replaced by `crates/irq`: the mask is an
       `IrqGuard` value (`mask()`), the closure keeps a `Cs<'a>` token so a `RefLock` borrow
       still cannot outlive it, and the machine body is two `extern "Rust"` symbols per port

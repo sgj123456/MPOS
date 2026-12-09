@@ -239,34 +239,33 @@ sits inside the other's. `x86_64` sweep: PASS 369 programs, kunit 67/0 (67 s);
 `aarch64`: PASS 368, kunit 67/0; `cargo test -p mpos --lib` 953/0; `fmt`,
 `clippy` and `depgraph` within their ratchets.
 
-## The doors still shut, and why the TLB one is not a one-liner (2026-12-09)
+## The TLB door: what landed, and the half that is still async (2026-12-09)
 
-`may_run_on`'s comment names three doors that keep the default affinity on
-`home_core`. The console one shut (see above). The TLB one is next, and reading
-it before writing it saved a bad afternoon:
+`may_run_on`'s comment named three doors that keep the default affinity on
+`home_core`. The console one shut (above). The TLB one is now half open:
 
-* `arch/src/arch/x86_64/paging.rs`'s `flush_if_active` asks only this core's
-  `CR3`; `src/smp.rs` already has the far half of a shootdown
-  (`tlb_shootdown_job`, `tlb_flushes`, `note_local_flush`) and `src/board/flow.rs`
-  uses it as a boot check. What is missing is the *near* half: knowing which
-  cores have this address space loaded.
-* The obvious wiring — broadcast a `wake_core` and let the far core's IPI
-  handler flush — is **asynchronous**, and asynchronous is unsound for the case
-  that matters: the edit path frees page-table frames and unmaps data pages, so
-  a core that has not yet taken its IPI translates through a frame that is
-  already back in the allocator. Linux waits for the acks (`flush_tlb_mm_range`),
-  and defers the *page-table-page* free behind RCU precisely so it can.
-* A simultaneous wait is not available where the flush is asked for: the edit
-  sites run inside the scheduler's table lock (`may_run_on`'s comment, §13.16),
-  and a core that needs that lock to make progress is a deadlock. So the wait
-  has to be deferred to a point outside the lock — the same shape
-  `table_hold` already uses for `ready_wake_mask` (record inside, act after the
-  release) — and that is a real piece of plumbing, not a line.
+* `arch/src/arch/x86_64/paging.rs` kept a `LOADED_ROOT` ledger, filled at the
+  one place a core changes what it translates through (`switch_to_root`, which
+  also covers `switch_to_kernel`). Keyed by **root frame**, not by
+  `AddressSpace`: a thread owns no space of its own, and `fork` copies spaces, so
+  an `AddressSpace` cannot be the shared object two cores consult.
+* `flush_if_active` flushes this core as before, then asks `cores_loaded_with`
+  for the other cores on the same root and calls `hal::kernel::tlb_shootdown`.
+  That is a new row on the `Kernel` trait (the machine layer cannot call
+  `src/smp`), implemented in `src/kernel_services.rs` as
+  `post_job(tlb_shootdown_job)` + `wake_core` per listed core - posting and
+  waking only, never waiting, so it is safe under the scheduler's table lock,
+  where every page-table edit lives.
 
-`arch` also cannot call `src/smp`: `flush_if_active` lives in the machine layer,
-which reaches the kernel only through `arch/src/hal/kernel.rs`'s `Kernel` trait
-(one `impl` in `src/kernel_services.rs`). So the near half is a new trait row
-`tlb_shootdown(mask)`, implemented kernel-side as post-and-wake per listed core.
+**What is still missing, and it is not cosmetic:** the delivery is
+*asynchronous*. A core that has not yet taken its interrupt can translate
+through a mapping this core just removed - and, worse, through a frame already
+returned to the allocator. Linux closes that by waiting for the acks
+(`flush_tlb_mm_range`) and deferring page-table-page frees behind RCU. A
+simultaneous wait is unavailable where the flush is asked for (the table lock is
+held), so closing it needs the `table_hold` shape: record inside, wait after the
+release. That is the next rung, and the ledger and the far-side job it will
+reuse are the ones landed here.
 
 **Measured against this, and not to be re-measured as a fix:** a per-core ledger
 plus a reload was tried on 2026-12-08 and left the four-core `switch_root` wedge
@@ -274,5 +273,5 @@ exactly as it was (8/8 still hung, `docs/notes/archive/landed-records.md`
 §6.213), so TLB staleness and that wedge are two defects. And the wedge cannot be
 reproduced in this sandbox at all: rebuilding `build/mpos-uefi-x86_64.img` needs
 `cargo xtask all`, which mounts the image, and `sudo` is blocked here by
-`no_new_privs` — the sweep's lane 0 boots four cores but through the throwaway
+`no_new_privs` - the sweep's lane 0 boots four cores but through the throwaway
 initramfs, so it never runs the disk's `switch_root`.

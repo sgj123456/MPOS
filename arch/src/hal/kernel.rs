@@ -81,6 +81,16 @@ pub trait Kernel: Sync {
     /// taken before the first task is a kernel bug rather than a process's.
     fn started(&self) -> bool;
 
+    /// Ask every core in `mask` to drop its TLB entries, the other half of a
+    /// page-table edit that this core has already flushed for itself.
+    ///
+    /// A page-table edit is this core's, but the translations it invalidates
+    /// may be another core's: two threads of one address space on two cores is
+    /// the reachable case. x86 has no broadcast invalidate instruction, so the
+    /// machine layer can only name the cores; posting the job and waking them
+    /// is the kernel's (the job queue and the far-side flush are both here).
+    fn tlb_shootdown(&self, mask: u64);
+
     /// The task running on this CPU, as its pid. Zero-ish before the scheduler
     /// starts; carried as a plain integer because `TaskId` is the kernel's type
     /// and this boundary is the reason a machine never sees it.
@@ -618,6 +628,11 @@ pub fn registered_words() -> (usize, usize) {
 
 /// Whether the scheduler is running. See [`Kernel::started`].
 #[inline]
+/// Ask the cores in `mask` to drop their TLB entries. See [`Kernel::tlb_shootdown`].
+pub fn tlb_shootdown(mask: u64) {
+    registered().tlb_shootdown(mask)
+}
+
 pub fn started() -> bool {
     registered().started()
 }

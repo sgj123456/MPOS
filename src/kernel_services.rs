@@ -48,6 +48,19 @@ impl Kernel for Services {
         sched::current_comm_bytes()
     }
 
+    fn tlb_shootdown(&self, mask: u64) {
+        // A posted job, not an immediate `wake_core`: the far side must run the
+        // flush *in its own context*, and a core that is in user mode has to
+        // take an interrupt to do it at all. `src/board/flow.rs` proved the
+        // machinery (job, flush, ledger) on four cores before this door used it.
+        for core in 0..crate::percpu::MAX_CPUS {
+            if mask & (1u64 << core) != 0 {
+                crate::smp::post_job(core as u32, crate::smp::tlb_shootdown_job);
+                crate::hal::wake_core(core as u32);
+            }
+        }
+    }
+
     fn log_line(&self, args: core::fmt::Arguments<'_>) {
         // A `Vec` because the ring takes slices: the line is formatted once,
         // then filed. This runs on the fault path, where the allocator is the
