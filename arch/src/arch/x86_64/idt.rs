@@ -1091,6 +1091,16 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     // boot the console is the framebuffer, so force it back to the wire before
     // the machine stops.
     let kernel_stack = frame as usize + 160;
+    {
+        // One dump at a time.  Two cores faulting together interleave this
+        // report character by character, so neither copy is readable - and the
+        // stack below is the only witness a ring-0 fault leaves.
+        static DUMP_GATE: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        while DUMP_GATE.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+    }
     crate::hal::kernel::force_serial();
     crate::hal::kernel::kprintln!(
         "\nKERNEL PANIC: #PF at {:#x} ({:?}) rip {rip:#x} cs {cs:#x} rsp {rsp:#x}",
