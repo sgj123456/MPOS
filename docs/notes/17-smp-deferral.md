@@ -470,3 +470,38 @@ reports the second core. The counterfactual is the old door: it never pokes the
 core the task stands on, so the task keeps spinning on the forbidden core and
 the case times out. Host pin for the predicate:
 `policy::tests::a_mask_that_drops_the_running_core_displaces_that_core_only`.
+
+## Open: two numbers name a processor, and one wake path confuses them (2026-12-09)
+
+`hal::wake_core` addresses the **firmware id** (X2APIC id, MPIDR): aarch64's
+`send_sgi` and x86's `send_ipi` both take it straight. But an affinity mask's
+bits index the **per-core slot** (`core_index() % MAX_CPUS`, `sched_slot`).
+Four places in `src/` feed one to the other:
+
+* `src/sched/runtime/task.rs::wake_cores` - `wake_core(core as u32)` for every
+  slot bit in the mask;
+* `src/sched/runtime/task.rs::wake_confined_off` - the same shape on the
+  migrate mask;
+* `sched::set_affinity` - `wake_core(slot as u32)` for the displaced runner;
+* `src/smp.rs::request_shootdown` - `wake_core(core as u32)` and, worse,
+  `(core as u32) != hal::processor_id()` comparing a slot with a firmware id,
+  so on a machine whose ids are not `0..n` a core can request a shootdown
+  **from itself** and wait for its own ack.
+
+`spawn_on_core` is the mirror image: it takes a firmware id and writes
+`affinity = 1 << (core % MAX_CPUS)`, a slot bit.
+
+These coincide on a machine whose firmware ids happen to be `0..n`, which is
+why every gate is green; they do not coincide in the four-core prototype that
+staged 368 programs and printed 0 verdicts (see "A per-CPU run queue cannot
+land alone"), where `smp::ids()` and the slot number disagreed.
+
+The fix is a single pair of doors (`smp::id_of(slot)` / `smp::slot_of(id)`,
+routed through `hal::kernel` so `sched` does not name `smp`), and it was
+written and reverted: with it, the x86 selftest kernel faults at the first
+user program, `KERNEL PANIC: #PF at 0x18 (PageFaultErrorCode(0x0)) rip
+0xffffffff8000252e`, disassembling to `jmp *0x18(%rax)` - a call through a
+null vtable word, i.e. one of the new `Kernel` rows dispatched through a table
+that was not there yet at that point in the boot. Until that is understood the
+slot/id translations that are already correct stay, and the four sites above
+stay as they are with this note as the reason.
