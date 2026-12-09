@@ -534,9 +534,8 @@ pub fn set_seccomp_strict() {
 /// targets. Without this the whole install path would be kernel-only and no
 /// host test could argue with it.
 #[cfg(not(target_os = "none"))]
-static HOST_SECCOMP_FILTERS: critical_section::Mutex<
-    core::cell::RefCell<alloc::vec::Vec<crate::seccomp::Program>>,
-> = critical_section::Mutex::new(core::cell::RefCell::new(alloc::vec::Vec::new()));
+static HOST_SECCOMP_FILTERS: crate::sync::spin::RefLock<alloc::vec::Vec<crate::seccomp::Program>> =
+    crate::sync::spin::RefLock::new(alloc::vec::Vec::new());
 
 #[cfg(not(target_os = "none"))]
 pub fn has_seccomp_filter() -> bool {
@@ -811,9 +810,9 @@ pub fn blocked_count() -> usize {
 /// copy is independent; nothing on the host drives a per-task table, because the
 /// VFS tests resolve through explicit `MountTable` values instead.
 #[cfg(not(target_os = "none"))]
-static HOST_MNT: critical_section::Mutex<
-    core::cell::RefCell<Option<alloc::sync::Arc<crate::vfs::mount::MountTable>>>,
-> = critical_section::Mutex::new(core::cell::RefCell::new(None));
+static HOST_MNT: crate::sync::spin::RefLock<
+    Option<alloc::sync::Arc<crate::vfs::mount::MountTable>>,
+> = crate::sync::spin::RefLock::new(None);
 
 /// The host build's mount context: `(table, root)`, with the machine's own
 /// table standing in until something unshares. The root half answers the
@@ -859,9 +858,8 @@ pub fn unshare_mnt() {
 /// `uts::init()`, the namespace a boot's first task holds on the machine, so a
 /// host test and the machine agree about where the names come from.
 #[cfg(not(target_os = "none"))]
-static HOST_UTS: critical_section::Mutex<
-    core::cell::RefCell<Option<alloc::sync::Arc<crate::uts::Uts>>>,
-> = critical_section::Mutex::new(core::cell::RefCell::new(None));
+static HOST_UTS: crate::sync::spin::RefLock<Option<alloc::sync::Arc<crate::uts::Uts>>> =
+    crate::sync::spin::RefLock::new(None);
 
 /// Whatever namespace the host build's single process is in. A host test that
 /// names it is naming the process the whole host build *is*, which is what makes

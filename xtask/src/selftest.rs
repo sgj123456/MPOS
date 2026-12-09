@@ -240,6 +240,7 @@ pub fn run(
     let gate_started = Instant::now();
     check_target_gates()?;
     check_boot_openings()?;
+    check_masked_mutex()?;
     check_syscall_inventory()?;
     check_citations()?;
     check_doc_budget()?;
@@ -534,6 +535,27 @@ fn check_target_gates() -> Result<()> {
         "{} test module(s) can never run; host-compile the file or move the pins \
          to a program that boots (NOTES.md §11.2 Step F)",
         dead.len()
+    );
+}
+
+/// The third structural check: a critical section is a mask, not a lock, so a
+/// `critical_section::Mutex` outside the two single-owner exceptions is the
+/// cross-core aliasing shape the four-core port measured. Textual, like the
+/// other two, and it runs on every sweep (`docs/notes/17-smp-deferral.md`).
+fn check_masked_mutex() -> Result<()> {
+    println!("Target gates: a critical section is a mask, not a lock");
+    let found = crate::gates::masked_mutex_uses(&utils::project_root()?)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    for use_ in &found {
+        eprintln!("  {}:{} {}", use_.file, use_.line, use_.text);
+    }
+    bail!(
+        "{} use(s) of `critical_section::Mutex`; it masks this core and excludes \
+         no other, so a datum two cores can reach through one aliases - use \
+         `Locked`/`RefLock`/`SpinLock` (docs/notes/17-smp-deferral.md)",
+        found.len()
     );
 }
 

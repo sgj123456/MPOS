@@ -121,3 +121,28 @@ re-entry (allocation inside an allocation) into a panic instead of a second `&mu
 not a lock's. Converting it would either lose that catch or nest a `Locked` inside a `SpinLock` for no
 gain. What remains before the `critical_section` dependency can go: the 49 `RefLock` fields and the arch
 and leaf crates that name `critical_section` directly.
+
+
+**The mask was still holding data, and the shape was a `Cell` under it.** The field tier closed the
+`Mutex<RefCell<T>>` fields but left a sibling: `Mutex<core::cell::Cell<T>>`, twenty-eight fields in
+`src/vfs/ramfs.rs`, `src/vfs/devfs.rs` and `src/sched/keys.rs` plus `Clocks`' pair in `src/vfs/mod.rs`.
+The mask excluded this core's interrupts and nothing else, so two cores could both hold `&Cell<u64>` and
+`set` it - a non-atomic read-modify-write, which is undefined behaviour rather than the `RefCell already
+borrowed` panic the `RefCell` fields at least gave. Four more cross-core datums were reached through a
+`critical_section::Mutex` for the same non-reason: `vfs::ns`'s owner table and two machine-user slots, the
+raw-socket echo queue (`Arc<Mutex<RefCell<VecDeque<Vec<u8>>>>>`, pushed from the receive path and popped
+from `recvfrom`), and `SignalHand`'s dispositions, which belong to the thread group and so to every core
+that task ran on. All of them are `Locked`/`RefLock` now (`Locked` grew `get`/`set` for the scalar
+fields, where a `with` closure would have held only `*value`), and the name `RefLock` on `vcmux`'s
+`ACTIVE_WAITERS` turned out to be an alias of the mask (`use critical_section::Mutex as RefLock;`) with a
+`RefCell` inside - a shape the earlier rename could not see because it looked right.
+
+**The gate, because the type system cannot name this one.** `critical_section::Mutex<T>` is a legitimate
+`Sync` container; what makes it wrong is the core count, which no signature carries. `cargo xtask test`
+now runs `gates::masked_mutex_uses` on every sweep, and the allowlist is three files, each with its reason
+at the constant: `crates/spin` (builds the lock shapes), `src/mm/heap.rs` (the `SpinLock` is the cross-core
+half; the mask only makes a same-core re-entry panic), and `src/sched/runtime/mod.rs` (the task table one
+core owns, `table_mut` its only door). A new naming outside them fails the sweep with the file and line.
+The checker's own test builds a three-file tree - one allowlisted, one allowlisted-but-comment-only, one
+bare - and requires exactly the bare one to be reported, so a checker that stopped telling a comment from
+a use fails on its own pin rather than reporting a clean tree.

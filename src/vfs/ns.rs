@@ -542,9 +542,7 @@ impl crate::vfs::Inode for NsFile {
 /// One entry per namespace ever minted: the number, and whose it is. Its own
 /// alias because the type is three deep and the two readers below are clearer
 /// for it.
-type OwnerTable = critical_section::Mutex<
-    core::cell::RefCell<alloc::vec::Vec<(u64, Arc<crate::userns::UserNs>)>>,
->;
+type OwnerTable = crate::sync::spin::RefLock<alloc::vec::Vec<(u64, Arc<crate::userns::UserNs>)>>;
 
 /// Whose each namespace is, by the number it was given.
 ///
@@ -552,8 +550,7 @@ type OwnerTable = critical_section::Mutex<
 /// writer - and read by [`Namespace::owner`]. One entry per namespace ever
 /// minted, which is the same lifetime the number has: a namespace outlives the
 /// process that made it, because a descriptor can hold it open.
-static OWNERS: OwnerTable =
-    critical_section::Mutex::new(core::cell::RefCell::new(alloc::vec::Vec::new()));
+static OWNERS: OwnerTable = crate::sync::spin::RefLock::new(alloc::vec::Vec::new());
 
 /// Mint a number for a namespace made by a caller standing in `owner`.
 pub fn mint_owned(owner: Arc<crate::userns::UserNs>) -> u64 {
@@ -704,9 +701,8 @@ impl Drop for IpcNs {
 /// namespace `init` is already in: writing `/proc/self/timens_offsets` on a
 /// machine that has never unshared answers `EACCES`, and the file reads two zero
 /// lines (§6.3).
-static MACHINE_TIME: critical_section::Mutex<
-    core::cell::RefCell<Option<Arc<crate::timens::TimeNs>>>,
-> = critical_section::Mutex::new(core::cell::RefCell::new(None));
+static MACHINE_TIME: crate::sync::spin::RefLock<Option<Arc<crate::timens::TimeNs>>> =
+    crate::sync::spin::RefLock::new(None);
 
 pub fn machine_time_ns() -> Arc<crate::timens::TimeNs> {
     critical_section::with(|cs| {
@@ -727,9 +723,8 @@ pub fn machine_time_ns() -> Arc<crate::timens::TimeNs> {
 /// reports here) and it is **already written**, so every id translates to itself
 /// and a write to its map is `EPERM`: the machine's ids are not a namespace's to
 /// rename.
-static MACHINE_USER: critical_section::Mutex<
-    core::cell::RefCell<Option<Arc<crate::userns::UserNs>>>,
-> = critical_section::Mutex::new(core::cell::RefCell::new(None));
+static MACHINE_USER: crate::sync::spin::RefLock<Option<Arc<crate::userns::UserNs>>> =
+    crate::sync::spin::RefLock::new(None);
 
 pub fn machine_user_ns() -> Arc<crate::userns::UserNs> {
     critical_section::with(|cs| {

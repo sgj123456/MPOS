@@ -348,8 +348,10 @@ pub struct Metadata {
 /// (§15.33): the note is printed once per *number*, so a second refusing node
 /// stays silent behind the first.
 pub struct Clocks {
-    atime: critical_section::Mutex<core::cell::Cell<u64>>,
-    mtime: critical_section::Mutex<core::cell::Cell<u64>>,
+    /// `(atime, mtime)`, both under the one lock so `utimensat`'s pair lands
+    /// as one step - and `Locked` rather than a shared `Cell`, because an
+    /// inode is reachable from every core.
+    stamps: crate::sync::spin::Locked<(u64, u64)>,
 }
 
 impl Default for Clocks {
@@ -363,25 +365,21 @@ impl Clocks {
     /// named by `utimensat` reports.
     pub fn new() -> Self {
         Clocks {
-            atime: critical_section::Mutex::new(core::cell::Cell::new(0)),
-            mtime: critical_section::Mutex::new(core::cell::Cell::new(0)),
+            stamps: crate::sync::spin::Locked::new((0, 0)),
         }
     }
 
     /// Both clocks at once, which is all `utimensat` ever asks for.
     pub fn set(&self, atime: u64, mtime: u64) {
-        critical_section::with(|cs| {
-            self.atime.borrow(cs).set(atime);
-            self.mtime.borrow(cs).set(mtime);
-        });
+        self.stamps.with_mut(|stamps| *stamps = (atime, mtime));
     }
 
     pub fn atime(&self) -> u64 {
-        critical_section::with(|cs| self.atime.borrow(cs).get())
+        self.stamps.with(|stamps| stamps.0)
     }
 
     pub fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        self.stamps.with(|stamps| stamps.1)
     }
 }
 

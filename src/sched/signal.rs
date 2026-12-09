@@ -302,13 +302,15 @@ impl Actions {
 /// The handle is one `Arc` because that is the ABI's shape rather than four
 /// fields happening to agree: `CLONE_SIGHAND` is the promise that two tasks
 /// share *one object*, and a fork is the promise that the child got its own.
-/// The lock is a leaf `critical_section::Mutex` for the reason
+/// The lock is a leaf [`crate::sync::spin::RefLock`] for the reason
 /// [`crate::sched::FsStruct`]'s is - the table is read from inside a task-table
-/// borrow and from outside it, so it cannot borrow the table for storage. The
-/// critical section is re-entrant by construction (`arch/*/critical.rs` reads
-/// the mask before disabling it), which is what makes a nested read safe.
+/// borrow and from outside it, so it cannot borrow the table for storage. It is
+/// a `RefLock` and not a `critical_section::Mutex` because the dispositions are
+/// the thread group's: any core can reach them through its own task, and a
+/// mask only keeps *this* core from re-entering. The lock is re-entrant on its
+/// owner, which is what makes a nested read safe.
 pub struct SignalHand {
-    actions: critical_section::Mutex<core::cell::RefCell<Actions>>,
+    actions: crate::sync::spin::RefLock<Actions>,
 }
 
 impl SignalHand {
@@ -316,7 +318,7 @@ impl SignalHand {
     /// copied its parent's.
     pub fn new(actions: Actions) -> alloc::sync::Arc<SignalHand> {
         alloc::sync::Arc::new(SignalHand {
-            actions: critical_section::Mutex::new(core::cell::RefCell::new(actions)),
+            actions: crate::sync::spin::RefLock::new(actions),
         })
     }
 

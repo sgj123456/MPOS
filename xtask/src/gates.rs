@@ -1478,3 +1478,127 @@ mod doc_budget_tests {
         assert!(doc_budget(&dir).unwrap().is_empty());
     }
 }
+
+// --- The mask is not a lock ----------------------------------------------
+
+/// One use of `critical_section::Mutex` in a file that may not carry one.
+#[derive(Debug)]
+pub struct MaskedMutex {
+    /// The file, relative to the workspace root.
+    pub file: String,
+    /// 1-based line of the naming.
+    pub line: usize,
+    /// The line itself, trimmed.
+    pub text: String,
+}
+
+/// The files that may name `critical_section::Mutex`, each for its own reason.
+///
+/// A critical section is a *mask* - `Impl::acquire` is `pushfq; cli` - and a
+/// mask excludes nothing but this core's own interrupt handlers. Reaching a
+/// datum two cores can touch through one is the `RefCell` alias the four-core
+/// port measured; [`crate::gates::masked_mutex_uses`] keeps the shape from
+/// coming back. The three entries are the shapes where a mask *is* the whole
+/// answer, or where the whole answer is documented beside the use:
+///
+/// - `crates/spin` builds the lock shapes and takes the mask directly;
+/// - `src/mm/heap.rs` keeps `SpinLock` as the cross-core half and the mask only
+///   to turn a same-core re-entrant allocation into a panic instead of a second
+///   `&mut`;
+/// - `src/sched/runtime/mod.rs` keeps the scheduler's task table, which one
+///   core owns by construction (`table_mut` is its only door).
+pub const MASKED_MUTEX_ALLOWED: &[&str] = &[
+    "crates/spin/src/lib.rs",
+    "src/mm/heap.rs",
+    "src/sched/runtime/mod.rs",
+];
+
+/// Every use of `critical_section::Mutex` outside [`MASKED_MUTEX_ALLOWED`].
+///
+/// Textual on purpose: it runs on every sweep, and the thing it is preventing is
+/// a *shape* a type system cannot see through (the container is a legitimate
+/// `Sync` type; only the core count makes it wrong).
+pub fn masked_mutex_uses(root: &Path) -> Result<Vec<MaskedMutex>> {
+    let mut out = Vec::new();
+    for dir in ["src", "crates", "arch", "boot"] {
+        walk_masked_mutex(&root.join(dir), root, &mut out)?;
+    }
+    out.sort_by(|a, b| (a.file.as_str(), a.line).cmp(&(b.file.as_str(), b.line)));
+    Ok(out)
+}
+
+fn walk_masked_mutex(dir: &Path, root: &Path, out: &mut Vec<MaskedMutex>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A checkout without `boot/` is still a checkout worth checking.
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "target" || name == "build" || name == "build-test" || name == ".git" {
+            continue;
+        }
+        if path.is_dir() {
+            walk_masked_mutex(&path, root, out)?;
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let file = relative(&path, root);
+        if MASKED_MUTEX_ALLOWED.contains(&file.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        for (index, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if !line.contains("critical_section::Mutex") {
+                continue;
+            }
+            out.push(MaskedMutex {
+                file: file.clone(),
+                line: index + 1,
+                text: line.trim().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod masked_mutex_tests {
+    use super::*;
+
+    #[test]
+    fn an_allowed_file_is_not_reported_and_a_bare_one_is() {
+        let dir = std::env::temp_dir().join(format!("mpos-xtask-masked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/mm")).unwrap();
+        fs::create_dir_all(dir.join("crates/spin/src")).unwrap();
+        fs::write(
+            dir.join("crates/spin/src/lib.rs"),
+            "static A: critical_section::Mutex<u8> = critical_section::Mutex::new(0);\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/mm/heap.rs"),
+            "// critical_section::Mutex only in a comment\nstatic B: critical_section::Mutex<u8> = critical_section::Mutex::new(0);\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/bad.rs"),
+            "static C: critical_section::Mutex<u8> = critical_section::Mutex::new(0);\n",
+        )
+        .unwrap();
+        let found = masked_mutex_uses(&dir).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].file, "src/bad.rs");
+        assert_eq!(found[0].line, 1);
+    }
+}

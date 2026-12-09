@@ -14,7 +14,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The twelve bits a mode word may hold. A filesystem that stores modes
@@ -48,8 +47,7 @@ fn birth_mode(kind: NodeKind) -> Option<u32> {
     Some(base & !crate::sched::current_umask() & MODE_BITS)
 }
 
-use crate::sync::spin::RefLock;
-use critical_section::Mutex;
+use crate::sync::spin::{Locked, RefLock};
 
 use super::xattr::Vault;
 use super::{FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
@@ -450,7 +448,7 @@ struct RamFile {
     /// answers `1` for. An unlinked file still held open therefore reports the
     /// one name it was created under rather than Linux's `0`, the price of a
     /// getter whose zero is a sentinel.
-    links: Mutex<Cell<u64>>,
+    links: Locked<u64>,
     /// The permission bits, once anybody set them. `None` until then - which
     /// `abi::mode_of` reads as "this filesystem keeps none" and answers the
     /// kind's default for - and `Some(0)` after a `chmod 000`, which is a
@@ -458,11 +456,11 @@ struct RamFile {
     /// that sets them: an archive's whole `/bin` is executable, and a kernel
     /// that forgets that answers `EACCES` to the `test -x` an init asks
     /// before running anything.
-    mode: Mutex<Cell<Option<u32>>>,
+    mode: Locked<Option<u32>>,
     /// Who owns it, when anybody said. `(0, 0)` - root - until a create or a
     /// `chown` writes it, which is what a memory filesystem the kernel built
     /// for itself used to answer for everything.
-    owner: Mutex<Cell<(u32, u32)>>,
+    owner: Locked<(u32, u32)>,
     /// The file's three clocks, in unix seconds, stamped at creation and moved
     /// by the door each one belongs to: a write moves mtime and ctime, a read
     /// moves atime under `relatime`, `utimensat` moves the two it names and
@@ -470,9 +468,9 @@ struct RamFile {
     /// does, and a fresh file's first read is exactly the case that tells it
     /// from the old one-clock shape (`docs/notes/probes/probe_atime.c`: the three are
     /// equal at creation, and a read moves only atime).
-    atime: Mutex<Cell<u64>>,
-    mtime: Mutex<Cell<u64>>,
-    ctime: Mutex<Cell<u64>>,
+    atime: Locked<u64>,
+    mtime: Locked<u64>,
+    ctime: Locked<u64>,
     /// The attribute flags: `lsattr`'s word, and what makes a file immutable
     /// or append-only.
     flags: NodeFlags,
@@ -513,13 +511,13 @@ impl Drop for RamFile {
 macro_rules! counts_its_names {
     () => {
         fn nlink(&self) -> Option<u64> {
-            Some(critical_section::with(|cs| self.links.borrow(cs).get()))
+            Some(critical_section::with(|_cs| self.links.get()))
         }
         fn name_is_gone(&self) -> bool {
-            critical_section::with(|cs| self.links.borrow(cs).get()) == 0
+            critical_section::with(|_cs| self.links.get()) == 0
         }
         fn set_nlink(&self, links: u64) {
-            critical_section::with(|cs| self.links.borrow(cs).set(links));
+            critical_section::with(|_cs| self.links.set(links));
         }
     };
 }
@@ -597,39 +595,39 @@ impl Inode for RamFile {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).unwrap_or(0) & MODE_BITS
+        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| {
-            self.mode.borrow(cs).set(Some(mode & MODE_BITS));
+        critical_section::with(|_cs| {
+            self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     /// A mode is kept only once somebody set one: `chmod 000` and "nobody
     /// said" are different answers, and the cell has to hold both.
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).is_some()
+        critical_section::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).get())
+        critical_section::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).set((uid, gid)));
+        critical_section::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     fn atime(&self) -> u64 {
-        critical_section::with(|cs| self.atime.borrow(cs).get())
+        critical_section::with(|_cs| self.atime.get())
     }
 
     fn ctime(&self) -> u64 {
-        critical_section::with(|cs| self.ctime.borrow(cs).get())
+        critical_section::with(|_cs| self.ctime.get())
     }
 
     /// `utimensat`: both clocks are kept, and the metadata change stamps ctime -
@@ -637,10 +635,10 @@ impl Inode for RamFile {
     /// `UTIME_NOW`/`UTIME_OMIT` against what this node reports.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
         let at = now();
-        critical_section::with(|cs| {
-            self.atime.borrow(cs).set(atime);
-            self.mtime.borrow(cs).set(mtime);
-            self.ctime.borrow(cs).set(at);
+        critical_section::with(|_cs| {
+            self.atime.set(atime);
+            self.mtime.set(mtime);
+            self.ctime.set(at);
         });
         Ok(())
     }
@@ -656,7 +654,7 @@ impl Inode for RamFile {
     /// file, wherever it is mounted.
     fn touch_atime(&self, now: u64) -> VfsResult<()> {
         if self.flags.get() & crate::vfs::FS_NOATIME_FL == 0 {
-            critical_section::with(|cs| self.atime.borrow(cs).set(now));
+            critical_section::with(|_cs| self.atime.set(now));
         }
         Ok(())
     }
@@ -686,8 +684,8 @@ impl Inode for RamFile {
                 .borrow(cs)
                 .borrow_mut()
                 .write_at(offset as usize, buf);
-            self.mtime.borrow(cs).set(at);
-            self.ctime.borrow(cs).set(at);
+            self.mtime.set(at);
+            self.ctime.set(at);
             Ok(buf.len())
         })
     }
@@ -709,8 +707,8 @@ impl Inode for RamFile {
         }
         critical_section::with(|cs| {
             self.data.borrow(cs).borrow_mut().set_len(len);
-            self.mtime.borrow(cs).set(at);
-            self.ctime.borrow(cs).set(at);
+            self.mtime.set(at);
+            self.ctime.set(at);
         });
         Ok(())
     }
@@ -727,19 +725,19 @@ struct RamSymlink {
     fs: Arc<Usage>,
     ino: Ino,
     /// How many names reach it: one, plus one per `link` of the link itself.
-    links: Mutex<Cell<u64>>,
+    links: Locked<u64>,
     /// The link's clock: the moment it was made, and then whatever
     /// `utimensat` was asked for - Linux keeps a symlink's clocks, and
     /// `touch -h` is a caller that names one.
-    mtime: Mutex<Cell<u64>>,
+    mtime: Locked<u64>,
     target: String,
     /// Linux's birth mode (`0777` under `S_IFLNK`), stored rather than left
     /// unset so `stat` of the link reads what an ext2 link carries and a
     /// check that ever consults a link's word sees permission bits, not a
     /// `chmod 000`. Nothing follows a link asking its mode; `chmod` on one
     /// writes through to the target, as it does on Linux.
-    mode: Mutex<Cell<Option<u32>>>,
-    owner: Mutex<Cell<(u32, u32)>>,
+    mode: Locked<Option<u32>>,
+    owner: Locked<(u32, u32)>,
 }
 
 /// The mount's inode count drops with the last reference, as it does for a
@@ -760,12 +758,12 @@ impl Inode for RamSymlink {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).unwrap_or(0) & MODE_BITS
+        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| {
-            self.mode.borrow(cs).set(Some(mode & MODE_BITS));
+        critical_section::with(|_cs| {
+            self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
@@ -773,7 +771,7 @@ impl Inode for RamSymlink {
     /// states, and the reason `chmod 000` on a link stays distinguishable
     /// from "a node born before this field had an answer".
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).is_some()
+        critical_section::with(|_cs| self.mode.get()).is_some()
     }
 
     /// The creator's pair, which `stat` used to read as root's because no
@@ -781,15 +779,15 @@ impl Inode for RamSymlink {
     /// `lchown` on one is the call that would change it, and it now has a
     /// place to land (`Inode::set_owner`'s default still keeps nothing).
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).get())
+        critical_section::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).set((uid, gid)));
+        critical_section::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`, on the shape Linux keeps: a symlink's and a socket's
@@ -797,7 +795,7 @@ impl Inode for RamSymlink {
     /// is accepted and dropped here for the same reason a file's is - one
     /// clock stands for all three in this filesystem.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|cs| self.mtime.borrow(cs).set(mtime));
+        critical_section::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
@@ -841,16 +839,16 @@ struct RamDev {
     /// The permission bits and the ids, which `mknod` hands the node it makes
     /// exactly as `open(O_CREAT)` hands them a file - masked by the caller's
     /// umask, and reported back by `stat` rather than invented from the kind.
-    mode: Mutex<Cell<Option<u32>>>,
-    owner: Mutex<Cell<(u32, u32)>>,
+    mode: Locked<Option<u32>>,
+    owner: Locked<(u32, u32)>,
     /// The clock `utimensat` hands it - a device node made by `mknod` keeps one
     /// on Linux, the same as one devtmpfs published does. Like every node in
     /// this filesystem it keeps *one* word: the atime is accepted and dropped
     /// into the mtime, the rule the file and the directory already follow.
-    mtime: Mutex<Cell<u64>>,
+    mtime: Locked<u64>,
     /// How many names reach it: a `mknod` placeholder can be linked like any
     /// other node.
-    links: Mutex<Cell<u64>>,
+    links: Locked<u64>,
 }
 
 /// The mount's inode count drops with the last reference, as it does for a
@@ -878,25 +876,25 @@ impl Inode for RamDev {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).unwrap_or(0) & MODE_BITS
+        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| {
-            self.mode.borrow(cs).set(Some(mode & MODE_BITS));
+        critical_section::with(|_cs| {
+            self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).is_some()
+        critical_section::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).get())
+        critical_section::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).set((uid, gid)));
+        critical_section::with(|_cs| self.owner.set((uid, gid)));
     }
 
     /// None of the file doors reach a node no driver answers for, and `open(2)`
@@ -916,14 +914,14 @@ impl Inode for RamDev {
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`: kept rather than refused, which is what Linux's `mknod`ed
     /// device nodes do (measured on a host, `docs/notes/probes/utimensat_host.c`) -
     /// and folded into one clock, the shape every node here has.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|cs| self.mtime.borrow(cs).set(mtime));
+        critical_section::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
@@ -942,12 +940,12 @@ struct RamSocket {
     fs: Arc<Usage>,
     ino: Ino,
     /// How many names reach it - the bound path, and any `link` of it.
-    links: Mutex<Cell<u64>>,
+    links: Locked<u64>,
     /// The socket's clock: the moment `bind` planted the name, and then
     /// whatever `utimensat` was asked for.
-    mtime: Mutex<Cell<u64>>,
-    mode: Mutex<Cell<Option<u32>>>,
-    owner: Mutex<Cell<(u32, u32)>>,
+    mtime: Locked<u64>,
+    mode: Locked<Option<u32>>,
+    owner: Locked<(u32, u32)>,
     flags: NodeFlags,
     /// Extended attributes. Measured: a unix socket on a tmpfs takes `user.*`
     /// where a FIFO and a device node answer `EPERM`
@@ -985,7 +983,7 @@ impl Inode for RamSocket {
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`, on the shape Linux keeps: a symlink's and a socket's
@@ -993,30 +991,30 @@ impl Inode for RamSocket {
     /// is accepted and dropped here for the same reason a file's is - one
     /// clock stands for all three in this filesystem.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|cs| self.mtime.borrow(cs).set(mtime));
+        critical_section::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).unwrap_or(0) & MODE_BITS
+        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| {
-            self.mode.borrow(cs).set(Some(mode & MODE_BITS));
+        critical_section::with(|_cs| {
+            self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).is_some()
+        critical_section::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).get())
+        critical_section::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).set((uid, gid)));
+        critical_section::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> VfsResult<usize> {
@@ -1053,10 +1051,10 @@ struct RamFifo {
     fs: Arc<Usage>,
     ino: Ino,
     /// How many names reach it - the `mknod`ed name, and any `link` of it.
-    links: Mutex<Cell<u64>>,
-    mode: Mutex<Cell<Option<u32>>>,
-    owner: Mutex<Cell<(u32, u32)>>,
-    mtime: Mutex<Cell<u64>>,
+    links: Locked<u64>,
+    mode: Locked<Option<u32>>,
+    owner: Locked<(u32, u32)>,
+    mtime: Locked<u64>,
     flags: NodeFlags,
     /// The channel every open of this name joins. It lives exactly as long as
     /// the name does; each open takes a count on the way in and gives it back
@@ -1090,34 +1088,34 @@ impl Inode for RamFifo {
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|cs| self.mtime.borrow(cs).set(mtime));
+        critical_section::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).unwrap_or(0) & MODE_BITS
+        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| {
-            self.mode.borrow(cs).set(Some(mode & MODE_BITS));
+        critical_section::with(|_cs| {
+            self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).is_some()
+        critical_section::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).get())
+        critical_section::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).set((uid, gid)));
+        critical_section::with(|_cs| self.owner.set((uid, gid)));
     }
 
     /// Opening a FIFO's name is opening one end of its channel, and the open's
@@ -1149,11 +1147,11 @@ pub(crate) struct RamDir {
     /// shares one room.
     fs: Arc<Usage>,
     ino: Ino,
-    mode: Mutex<Cell<Option<u32>>>,
-    owner: Mutex<Cell<(u32, u32)>>,
+    mode: Locked<Option<u32>>,
+    owner: Locked<(u32, u32)>,
     /// Stamped when an entry is added or removed, as a directory's mtime is
     /// on every real filesystem.
-    mtime: Mutex<Cell<u64>>,
+    mtime: Locked<u64>,
     /// The attribute flags. A directory's matter as much as a file's here: an
     /// append-only directory takes new names and gives none up, and an
     /// immutable one takes nothing at all.
@@ -1234,35 +1232,35 @@ impl Inode for RamDir {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).unwrap_or(0) & MODE_BITS
+        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| {
-            self.mode.borrow(cs).set(Some(mode & MODE_BITS));
+        critical_section::with(|_cs| {
+            self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     /// A directory is in the same position as a file: the bits are kept once
     /// somebody sets them, and the initramfs unpacker is what sets them.
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|cs| self.mode.borrow(cs).get()).is_some()
+        critical_section::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).get())
+        critical_section::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| self.owner.borrow(cs).set((uid, gid)));
+        critical_section::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|cs| self.mtime.borrow(cs).set(mtime));
+        critical_section::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
@@ -1312,12 +1310,12 @@ impl Inode for RamDir {
             NodeKind::File => Arc::new(RamFile {
                 fs: self.fs.clone(),
                 ino: fresh_ino(),
-                links: Mutex::new(Cell::new(1)),
-                mode: Mutex::new(Cell::new(birth)),
-                owner: Mutex::new(Cell::new(owner)),
-                atime: Mutex::new(Cell::new(at)),
-                mtime: Mutex::new(Cell::new(at)),
-                ctime: Mutex::new(Cell::new(at)),
+                links: Locked::new(1),
+                mode: Locked::new(birth),
+                owner: Locked::new(owner),
+                atime: Locked::new(at),
+                mtime: Locked::new(at),
+                ctime: Locked::new(at),
                 flags: NodeFlags::new(),
                 xattrs: xattr_store(&self.fs),
                 data: RefLock::new(Chunked::new()),
@@ -1325,9 +1323,9 @@ impl Inode for RamDir {
             NodeKind::Dir => Arc::new(RamDir {
                 fs: self.fs.clone(),
                 ino: fresh_ino(),
-                mode: Mutex::new(Cell::new(birth)),
-                owner: Mutex::new(Cell::new(owner)),
-                mtime: Mutex::new(Cell::new(at)),
+                mode: Locked::new(birth),
+                owner: Locked::new(owner),
+                mtime: Locked::new(at),
                 flags: NodeFlags::new(),
                 xattrs: xattr_store(&self.fs),
                 entries: RefLock::new(BTreeMap::new()),
@@ -1343,10 +1341,10 @@ impl Inode for RamDir {
                 ino: fresh_ino(),
                 kind,
                 dev: rdev.unwrap_or((0, 0)),
-                links: Mutex::new(Cell::new(1)),
-                mode: Mutex::new(Cell::new(birth)),
-                owner: Mutex::new(Cell::new(owner)),
-                mtime: Mutex::new(Cell::new(at)),
+                links: Locked::new(1),
+                mode: Locked::new(birth),
+                owner: Locked::new(owner),
+                mtime: Locked::new(at),
             }),
             // A socket name, made by `bind` alone. Its clock is the bind;
             // `connect` looks up the node's identity, never its bytes. The
@@ -1355,10 +1353,10 @@ impl Inode for RamDir {
             NodeKind::Socket => Arc::new(RamSocket {
                 fs: self.fs.clone(),
                 ino: fresh_ino(),
-                links: Mutex::new(Cell::new(1)),
-                mtime: Mutex::new(Cell::new(now())),
-                mode: Mutex::new(Cell::new(birth)),
-                owner: Mutex::new(Cell::new(owner)),
+                links: Locked::new(1),
+                mtime: Locked::new(now()),
+                mode: Locked::new(birth),
+                owner: Locked::new(owner),
                 flags: NodeFlags::new(),
                 xattrs: xattr_store(&self.fs),
             }),
@@ -1370,10 +1368,10 @@ impl Inode for RamDir {
                 Arc::new(RamFifo {
                     fs: self.fs.clone(),
                     ino,
-                    links: Mutex::new(Cell::new(1)),
-                    mode: Mutex::new(Cell::new(birth)),
-                    owner: Mutex::new(Cell::new(owner)),
-                    mtime: Mutex::new(Cell::new(at)),
+                    links: Locked::new(1),
+                    mode: Locked::new(birth),
+                    owner: Locked::new(owner),
+                    mtime: Locked::new(at),
                     flags: NodeFlags::new(),
                     channel: Arc::new(crate::vfs::pipe::Channel::new(NodeKind::Fifo, ino)),
                 })
@@ -1399,7 +1397,7 @@ impl Inode for RamDir {
                 return Err(VfsError::Exists);
             }
             entries.insert(String::from(name), node.clone());
-            self.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
             Ok(node)
         })
     }
@@ -1417,11 +1415,11 @@ impl Inode for RamDir {
         let node: Arc<dyn Inode> = Arc::new(RamSymlink {
             fs: self.fs.clone(),
             ino: fresh_ino(),
-            links: Mutex::new(Cell::new(1)),
-            mtime: Mutex::new(Cell::new(at)),
+            links: Locked::new(1),
+            mtime: Locked::new(at),
             target: String::from(target),
-            mode: Mutex::new(Cell::new(birth_mode(NodeKind::Symlink))),
-            owner: Mutex::new(Cell::new(crate::sched::current_fs_owner())),
+            mode: Locked::new(birth_mode(NodeKind::Symlink)),
+            owner: Locked::new(crate::sched::current_fs_owner()),
         });
         // A link keeps both its name and the path it points at; the inode's own
         // bytes are already charged by `charge_inode`.
@@ -1436,7 +1434,7 @@ impl Inode for RamDir {
                 return Err(VfsError::Exists);
             }
             entries.insert(String::from(name), node.clone());
-            self.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
             Ok(node)
         })
     }
@@ -1459,7 +1457,7 @@ impl Inode for RamDir {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             entries.remove(name).map(|_| ()).ok_or(VfsError::NoEntry)?;
             self.fs.release_name(name.len());
-            self.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
             Ok(())
         })?;
         // The name is gone, so one fewer reaches the node - `st_nlink` follows
@@ -1490,7 +1488,7 @@ impl Inode for RamDir {
                 return Err(VfsError::Exists);
             }
             entries.insert(alloc::string::String::from(name), target.clone());
-            self.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
             Ok(())
         })?;
         // The second edge is up, so `st_nlink` is one more for both names -
@@ -1520,7 +1518,7 @@ impl Inode for RamDir {
             let second = entries.get(b).cloned().ok_or(VfsError::NoEntry)?;
             entries.insert(alloc::string::String::from(a), second);
             entries.insert(alloc::string::String::from(b), first);
-            self.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
             Ok(())
         })
     }
@@ -1553,7 +1551,7 @@ impl Inode for RamDir {
                 // `mknod`'s own mode for a whiteout: `0000`, measured on Linux
                 // (`wout2.c` read back `mode=00`).
                 node.set_mode(0);
-                critical_section::with(|cs| self.mtime.borrow(cs).set(at));
+                critical_section::with(|_cs| self.mtime.set(at));
                 Ok(())
             }
             // The move stands and the name is empty, which is a rename without
@@ -1596,8 +1594,8 @@ impl Inode for RamDir {
                 .borrow(cs)
                 .borrow_mut()
                 .insert(alloc::string::String::from(b), mine);
-            self.mtime.borrow(cs).set(at);
-            dst.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
+            dst.mtime.set(at);
             Ok(())
         })
     }
@@ -1649,7 +1647,7 @@ impl Inode for RamDir {
                 let mut entries = dst.entries.borrow(cs).borrow_mut();
                 entries.remove(to_name);
                 entries.insert(alloc::string::String::from(to_name), moved.clone());
-                dst.mtime.borrow(cs).set(at);
+                dst.mtime.set(at);
                 Ok(())
             }
             None => {
@@ -1711,7 +1709,7 @@ impl Inode for RamDir {
                         return Err(VfsError::Exists);
                     }
                     entries.insert(alloc::string::String::from(to_name), moved.clone());
-                    dst.mtime.borrow(cs).set(at);
+                    dst.mtime.set(at);
                     Ok(())
                 }
                 // Not a ramfs directory: the name is already out of this one, so
@@ -1728,7 +1726,7 @@ impl Inode for RamDir {
             return placed;
         }
         self.fs.release_name(name.len());
-        critical_section::with(|cs| self.mtime.borrow(cs).set(at));
+        critical_section::with(|_cs| self.mtime.set(at));
         Ok(())
     }
 
@@ -1751,7 +1749,7 @@ impl Inode for RamDir {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             entries.remove(name).map(|_| ()).ok_or(VfsError::NoEntry)?;
             self.fs.release_name(name.len());
-            self.mtime.borrow(cs).set(at);
+            self.mtime.set(at);
             Ok(())
         })
     }
@@ -1958,9 +1956,9 @@ impl RamFs {
         let root = Arc::new(RamDir {
             fs: fs.clone(),
             ino: fresh_ino(),
-            mode: Mutex::new(Cell::new(None)),
-            owner: Mutex::new(Cell::new(crate::sched::current_fs_owner())),
-            mtime: Mutex::new(Cell::new(now())),
+            mode: Locked::new(None),
+            owner: Locked::new(crate::sched::current_fs_owner()),
+            mtime: Locked::new(now()),
             flags: NodeFlags::new(),
             xattrs: xattr_store(&fs),
             entries: RefLock::new(BTreeMap::new()),

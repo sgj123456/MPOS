@@ -66,8 +66,6 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use critical_section::Mutex as RefLock;
-
 use crate::sched::policy::TaskId;
 use crate::term::vc::{K_XLATE, KD_GRAPHICS, KD_TEXT, VC_COUNT, active, set_active};
 use crate::term::vtmode::{self, Decision, VtMode};
@@ -398,8 +396,8 @@ pub fn wait_active(want: u32) {
 /// entry for a `VT_EVENT_SWITCH`, which is the one wait the console layer really
 /// does sleep in. `VT_ACTIVATE` is not on that list, because Linux's
 /// `VT_ACTIVATE` never sleeps - see [`request_activate`].
-static ACTIVE_WAITERS: RefLock<core::cell::RefCell<Vec<(u32, TaskId)>>> =
-    RefLock::new(core::cell::RefCell::new(Vec::new()));
+static ACTIVE_WAITERS: crate::sync::spin::RefLock<Vec<(u32, TaskId)>> =
+    crate::sync::spin::RefLock::new(Vec::new());
 
 fn add_active_waiter(want: u32, id: TaskId) {
     critical_section::with(|cs| {

@@ -300,20 +300,19 @@ fn gpt_entries(dev: &dyn BlockDev) -> Vec<(u64, u64)> {
 mod tests {
     use super::*;
     use alloc::vec;
-    use core::cell::RefCell;
-    use critical_section::Mutex;
+    use mpos_spin::RefLock;
 
     /// An in-memory disk, so a table and the filesystems on it can be laid
     /// out and then read back the way boot reads them.
     struct Fake {
-        bytes: Mutex<RefCell<Vec<u8>>>,
+        bytes: RefLock<Vec<u8>>,
         sectors: u64,
     }
 
     impl Fake {
         fn new(sectors: u64) -> Fake {
             Fake {
-                bytes: Mutex::new(RefCell::new(vec![0u8; (sectors * SECTOR) as usize])),
+                bytes: RefLock::new(vec![0u8; (sectors * SECTOR) as usize]),
                 sectors,
             }
         }

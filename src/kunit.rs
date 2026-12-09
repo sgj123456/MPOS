@@ -98,9 +98,8 @@ pub struct Suite {
 const VERDICT_SLOTS: usize = 4;
 
 /// What a spawned task found, one slot per suite.
-static VERDICTS: critical_section::Mutex<
-    core::cell::RefCell<[Option<Result<(), String>>; VERDICT_SLOTS]>,
-> = critical_section::Mutex::new(core::cell::RefCell::new([None, None, None, None]));
+static VERDICTS: crate::sync::spin::RefLock<[Option<Result<(), String>>; VERDICT_SLOTS]> =
+    crate::sync::spin::RefLock::new([None, None, None, None]);
 
 /// Store what a task found, for the case that spawned it.
 ///

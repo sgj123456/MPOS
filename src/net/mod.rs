@@ -202,9 +202,8 @@ fn udp_rx_slots(bytes: usize) -> usize {
 /// 576-byte BOOTP reply whole. The bound is the *count* (`socket::RAW_ECHO_
 /// FRAMES`), which is the one that says how much memory a stopped reader can
 /// cost the kernel.
-pub(crate) type EchoQueue = alloc::sync::Arc<
-    critical_section::Mutex<core::cell::RefCell<alloc::collections::VecDeque<alloc::vec::Vec<u8>>>>,
->;
+pub(crate) type EchoQueue =
+    alloc::sync::Arc<crate::sync::spin::RefLock<alloc::collections::VecDeque<alloc::vec::Vec<u8>>>>;
 
 /// Datagrams a datagram socket's ring can hold at once, and the shared byte
 /// pool behind them.
@@ -1836,8 +1835,8 @@ pub(crate) fn alloc_socket(family: u16, typ: u16, protocol: u32) -> Result<usize
                 home: Home::Eth,
                 handle: stack.add_raw(Home::Eth, protocol as u8),
                 protocol: protocol as u8,
-                echoed: alloc::sync::Arc::new(critical_section::Mutex::new(
-                    core::cell::RefCell::new(alloc::collections::VecDeque::new()),
+                echoed: alloc::sync::Arc::new(crate::sync::spin::RefLock::new(
+                    alloc::collections::VecDeque::new(),
                 )),
             },
             // The IPv6 stub: an entry with no smoltcp socket behind it.

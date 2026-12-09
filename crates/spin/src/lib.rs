@@ -191,6 +191,25 @@ impl<T> Locked<T> {
         })
     }
 
+    /// The value, copied out under the lock.
+    ///
+    /// For the scalars an inode keeps - `links`, `mode`, the three clocks - where
+    /// a `with` closure around `*value` would be the only thing in it.
+    pub fn get(&self) -> T
+    where
+        T: Copy,
+    {
+        self.with(|value| *value)
+    }
+
+    /// Overwrite the value under the lock.
+    pub fn set(&self, value: T)
+    where
+        T: Copy,
+    {
+        self.with_mut(|slot| *slot = value);
+    }
+
     /// Build the whole value once, at boot, through a mutable reference.
     ///
     /// The one door a `static` can still reach, and it needs `&mut self`: a

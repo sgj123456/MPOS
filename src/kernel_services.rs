@@ -69,11 +69,8 @@ impl Kernel for Services {
         // (`docs/notes/07-chromium-analysis.md` §4ae). The cap and its reasoning are
         // in [`crate::sched::signal::FaultRepeats`]; the state is one site at a
         // time, under the usual lock-free-of-a-spin shape.
-        static REPEATS: critical_section::Mutex<
-            core::cell::RefCell<crate::sched::signal::FaultRepeats>,
-        > = critical_section::Mutex::new(core::cell::RefCell::new(
-            crate::sched::signal::FaultRepeats::new(),
-        ));
+        static REPEATS: crate::sync::spin::RefLock<crate::sched::signal::FaultRepeats> =
+            crate::sync::spin::RefLock::new(crate::sched::signal::FaultRepeats::new());
         let (comm, tid) = fault_identity();
         let repeat =
             critical_section::with(|cs| REPEATS.borrow(cs).borrow_mut().note(tid as usize, ip));

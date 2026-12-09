@@ -54,14 +54,12 @@
 //! - A keyring holds at most 256 links (`EDQUOT` past it); Linux's bound is the
 //!   same shape, different number.
 
-use crate::sync::spin::RefLock;
+use crate::sync::spin::{Locked, RefLock};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
-use critical_section::Mutex;
 
 use super::TaskId;
 use crate::err::{
@@ -224,7 +222,7 @@ struct Key {
     desc: String,
     owner: RefLock<(u32, u32)>,
     perm: RefLock<u32>,
-    state: Mutex<Cell<State>>,
+    state: Locked<State>,
     payload: RefLock<Payload>,
 }
 
@@ -246,7 +244,7 @@ impl Key {
             desc,
             owner: RefLock::new(owner),
             perm: RefLock::new(DEFAULT_PERM),
-            state: Mutex::new(Cell::new(State::Live)),
+            state: Locked::new(State::Live),
             payload: RefLock::new(payload),
         })
     }
@@ -260,7 +258,7 @@ impl Key {
     }
 
     fn state(&self) -> State {
-        critical_section::with(|cs| self.state.borrow(cs).get())
+        critical_section::with(|_cs| self.state.get())
     }
 
     fn mode(&self) -> u32 {
@@ -757,7 +755,7 @@ pub fn keyctl_revoke(caller: &Caller, serial: Serial) -> Result<(), isize> {
     if !may(&key, caller, PERM_WRITE, possessed(serial, caller)) {
         return Err(EACCES);
     }
-    critical_section::with(|cs| key.state.borrow(cs).set(State::Revoked));
+    critical_section::with(|_cs| key.state.set(State::Revoked));
     Ok(())
 }
 
@@ -770,7 +768,7 @@ pub fn keyctl_invalidate(caller: &Caller, serial: Serial) -> Result<(), isize> {
     if !may(&key, caller, PERM_WRITE, possessed(serial, caller)) {
         return Err(EACCES);
     }
-    critical_section::with(|cs| key.state.borrow(cs).set(State::Invalidated));
+    critical_section::with(|_cs| key.state.set(State::Invalidated));
     key.set_bytes(Vec::new());
     // Unlink it from every keyring that holds it: a dead key should not appear
     // in a listing, and Linux's invalidate does the same.

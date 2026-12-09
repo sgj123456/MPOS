@@ -97,6 +97,16 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       keeps its mask on purpose - its `SpinLock` is the cross-core exclusion and the mask only catches a
       same-core re-entry, which is Rule 1's allowed shape
       ([§17](notes/17-smp-deferral.md))
+
+- [x] The mask is not a lock anywhere a second core can reach the datum, and the sweep now says so:
+      `critical_section::Mutex` survives only in `KernelHeap` (its documented same-core re-entry catch) and
+      the scheduler's single-owner `TABLE`, and `cargo xtask test`'s third structural gate refuses a new
+      use outside that allowlist. Closed with it: `Clocks`' two `Mutex<core::cell::Cell<u64>>` (a
+      non-atomic read-modify-write two cores could enter, which is UB rather than a panic), the namespace
+      owner table and `MACHINE_TIME`/`MACHINE_USER`, the raw-socket echo queues, `SignalHand`'s
+      dispositions, `kunit`'s verdict slots and the fault-repeat counter, and the last 28
+      `Mutex<Cell<..>>` inode fields in `ramfs`/`devfs`/`keys`
+      ([§17](notes/17-smp-deferral.md))
 **Core (Phases 1–3)**
 
 - [x] P1 Syscall completion — epoll · timerfd · 67/68 other calls (§1)

@@ -19,11 +19,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::RefLock;
-use critical_section::Mutex;
+use crate::sync::spin::{Locked, RefLock};
 
 use super::{Clocks, FileSystem, Ino, Inode, Metadata, NodeKind, VfsError, VfsResult};
 
@@ -124,8 +122,8 @@ pub trait CharDevice: Send + Sync {
 pub struct NodePerms {
     mode: RefLock<u32>,
     owner: RefLock<(u32, u32)>,
-    atime: Mutex<Cell<u64>>,
-    mtime: Mutex<Cell<u64>>,
+    atime: Locked<u64>,
+    mtime: Locked<u64>,
 }
 
 impl NodePerms {
@@ -137,8 +135,8 @@ impl NodePerms {
         NodePerms {
             mode: RefLock::new(mode),
             owner: RefLock::new((uid, gid)),
-            atime: Mutex::new(Cell::new(0)),
-            mtime: Mutex::new(Cell::new(0)),
+            atime: Locked::new(0),
+            mtime: Locked::new(0),
         }
     }
 
@@ -166,11 +164,11 @@ impl NodePerms {
     }
 
     pub fn atime(&self) -> u64 {
-        critical_section::with(|cs| self.atime.borrow(cs).get())
+        critical_section::with(|_cs| self.atime.get())
     }
 
     pub fn mtime(&self) -> u64 {
-        critical_section::with(|cs| self.mtime.borrow(cs).get())
+        critical_section::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`: keep both clocks the caller gave.
@@ -183,9 +181,9 @@ impl NodePerms {
     /// device node's `ctime` is not a number any caller here reads, and inventing
     /// one would be the approximation this file's rules refuse.
     pub fn set_times(&self, atime: u64, mtime: u64) {
-        critical_section::with(|cs| {
-            self.atime.borrow(cs).set(atime);
-            self.mtime.borrow(cs).set(mtime);
+        critical_section::with(|_cs| {
+            self.atime.set(atime);
+            self.mtime.set(mtime);
         });
     }
 }
@@ -1154,7 +1152,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use critical_section::Mutex;
+    use crate::sync::spin::RefLock;
 
     use super::{CharDevice, DevFs};
     use crate::vfs::{File, FileSystem, Inode, NodeKind, VfsError, VfsResult};
@@ -1183,7 +1181,7 @@ mod tests {
 
     /// Keeps everything written to it, for the test to inspect.
     struct Sink {
-        got: Mutex<core::cell::RefCell<Vec<u8>>>,
+        got: RefLock<Vec<u8>>,
     }
 
     impl CharDevice for Sink {
@@ -1201,7 +1199,7 @@ mod tests {
 
     fn sink() -> Arc<Sink> {
         Arc::new(Sink {
-            got: Mutex::new(core::cell::RefCell::new(Vec::new())),
+            got: RefLock::new(Vec::new()),
         })
     }
 
