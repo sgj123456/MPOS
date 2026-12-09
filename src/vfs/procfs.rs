@@ -6833,11 +6833,10 @@ impl ProcFs {
         // per-vector interrupt count, and a zero there would claim no interrupt
         // had ever been taken - the one kind of lie `AGENTS.md` §3 forbids.
         // `cpuN` lines: one per core the machine brought up, which is what
-        // `nproc --all` and `os.cpu_count()` count. Their fields are **zero**
-        // rather than a copy of the aggregate: `sched::cpustat` charges the
-        // machine, not the core, so a per-core split is honestly unknown here -
-        // and an even split would be a number a monitor would faithfully report
-        // as fact. The aggregate line stays the machine's own counters.
+        // `nproc --all` and `os.cpu_count()` count. Their fields are the core's
+        // own ticks (`sched::cpustat` charges the core that took the tick), and
+        // the aggregate line is the sum of them - so a monitor that adds the
+        // per-core lines back up lands on the `cpu` line, as on Linux.
         self.root.add(
             "stat",
             NodeKind::File,
@@ -6851,9 +6850,10 @@ impl ProcFs {
                 let mut cores = [0u32; crate::percpu::MAX_CPUS];
                 let n = crate::smp::ids(&mut cores);
                 for &core in &cores[..n] {
+                    let (user, system, idle) = crate::sched::cpustat::core_ticks(core as usize);
                     let _ = core::fmt::Write::write_fmt(
                         &mut per_core,
-                        format_args!("cpu{core} 0 0 0 0 0 0 0 0 0\n"),
+                        format_args!("cpu{core} {user} 0 {system} {idle} 0 0 0 0 0 0\n"),
                     );
                 }
                 alloc::format!(

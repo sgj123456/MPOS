@@ -301,25 +301,47 @@ fn the_runnable_and_blocked_counts_read(r: &mut Report) {
     );
 }
 
-fn the_one_cpu_is_the_whole_machine(r: &mut Report) {
-    // One `cpuN` line per core, and none of them claiming counters this kernel
-    // does not attribute per core: `sched::cpustat` charges the machine, so the
-    // aggregate line carries the accounting and a per-core line is an honest
-    // zero. A reader counting lines (`nproc --all`, `os.cpu_count()`) then sees
-    // the real machine, and one that sums them cannot mistake a guess for a
-    // measurement (`docs/notes/` §6.100).
+fn the_core_lines_add_up_to_the_machine(r: &mut Report) {
+    // One `cpuN` line per core, each carrying that core's own ticks, and the
+    // `cpu` line being their sum - the way Linux's file is laid out. A monitor
+    // that reads the per-core picture (`top`, `htop`, `mpstat`) is then reading
+    // a measurement rather than a placeholder, and one that adds the cores back
+    // up lands on the aggregate.
+    //
+    // Summed with a slack of one tick per core: the lines are built from two
+    // separate reads inside one file body, so a tick that lands between them is
+    // in the aggregate and not in a core line (or the other way round) - which
+    // is a race in the reading, not a lost tick.
     if host_run() {
         return;
     }
     let raw = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let mut cores = 0u32;
     let mut nonzero = false;
+    let mut per_core_total = CpuLine::default();
+    let mut aggregate: Option<CpuLine> = None;
     for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("cpu")
-            && rest.starts_with(|c: char| c.is_ascii_digit())
-        {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        // "cpu  1 2 3" leaves an empty name (the aggregate); "cpu0 1 2 3"
+        // leaves "0" (one core). Splitting on the first space is what tells the
+        // two shapes apart without trusting column widths.
+        let Some((name, values)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let fields: Vec<&str> = values.split_whitespace().collect();
+        let Some(parsed) = CpuLine::parse(&fields) else {
+            continue;
+        };
+        if name.is_empty() {
+            aggregate = Some(parsed);
+        } else if name.chars().all(|c| c.is_ascii_digit()) {
             cores += 1;
-            nonzero |= rest.split_whitespace().skip(1).any(|v| v != "0");
+            nonzero |= fields.iter().any(|v| *v != "0");
+            per_core_total.user += parsed.user;
+            per_core_total.system += parsed.system;
+            per_core_total.idle += parsed.idle;
         }
     }
     r.check(
@@ -327,9 +349,29 @@ fn the_one_cpu_is_the_whole_machine(r: &mut Report) {
         cores >= 1,
     );
     r.check(
-        "a per-core line claims no time this kernel does not attribute",
-        !nonzero,
+        "a per-core line carries the core's own ticks, not a placeholder zero",
+        nonzero,
     );
+    if let Some(aggregate) = aggregate {
+        let slack = u64::from(cores);
+        let close = |core: u64, machine: u64| core <= machine && machine - core <= slack;
+        r.check(
+            &format!(
+                "the per-core lines add up to the aggregate (user {}+system {}+idle {} against {} {} {})",
+                per_core_total.user,
+                per_core_total.system,
+                per_core_total.idle,
+                aggregate.user,
+                aggregate.system,
+                aggregate.idle
+            ),
+            close(per_core_total.user, aggregate.user)
+                && close(per_core_total.system, aggregate.system)
+                && close(per_core_total.idle, aggregate.idle),
+        );
+    } else {
+        r.check("the aggregate cpu line is present", false);
+    }
     // `nproc` counts the bits of `sched_getaffinity`, so the two doors have to
     // agree about how many cores this machine has.
     let mut mask = [0u8; 8];
@@ -385,7 +427,7 @@ fn main() {
     the_second_line_of_the_file_is_the_boot_instant(&mut r);
     the_task_and_switch_counters_count(&mut r);
     the_runnable_and_blocked_counts_read(&mut r);
-    the_one_cpu_is_the_whole_machine(&mut r);
+    the_core_lines_add_up_to_the_machine(&mut r);
     the_stat_record_names_a_processor_the_machine_has(&mut r);
     r.finish();
 }

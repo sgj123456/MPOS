@@ -321,3 +321,23 @@ must not widen). The one measurement that used to refuse it - the four-core
 mailbox, `docs/notes/` §6.213 - cannot be re-run here (the disk image needs
 `sudo`, refused in this sandbox), so it is landed on the sweep's four-core
 lanes and the door list, and watched separately rather than claimed closed.
+
+## Per-core CPU accounting (2026-12-09)
+
+`/proc/stat` printed `cpuN` lines with zeros and said why: `sched::cpustat`
+charged the machine, not the core, so a split would have been a guess. That was
+honest but it is not Linux's file, and a monitor reading the per-core picture
+(`top`, `htop`, `mpstat`) or a userspace scheduler pacing per core got nothing.
+
+The tick now carries the core that took it - `charge` asks
+`hal::processor_id()` and lands in that core's column of `USER_TICKS`/
+`SYSTEM_TICKS`/`IDLE_TICKS` (arrays, `CORES_MAX = 16`). The aggregate `cpu` line
+is the **sum** of the columns, so the two readings cannot disagree: a reader that
+adds the `cpuN` lines back up lands on `cpu`, which is the property `t-procstat`
+now claims (with a slack of one tick per core, because the file body reads the
+aggregate and the core lines in two separate loads and a tick can land between
+them - a race in the reading, not a lost tick).
+
+Host-pinned on the one core a host has: `a_tick_is_charged_to_the_core_that_took_it_and_the_total_is_the_sum`
+charges slots 3 and 1 directly and asserts both the per-core reading and the
+aggregate.

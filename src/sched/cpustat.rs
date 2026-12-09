@@ -44,12 +44,22 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// One tick charged in user mode.
-static USER_TICKS: AtomicU64 = AtomicU64::new(0);
-/// One tick charged in kernel mode, the machine's own work included.
-static SYSTEM_TICKS: AtomicU64 = AtomicU64::new(0);
-/// One tick where no task was running: the idle loop's own time.
-static IDLE_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The widest machine this table has room for. A per-core split that silently
+/// dropped a core's ticks would be worse than the zeros it replaces.
+const CORES_MAX: usize = 16;
+
+/// Ticks charged in user mode, one column per core.
+///
+/// Per core, not one machine-wide number: `/proc/stat` prints a `cpuN` line for
+/// every core the machine brought up, and a monitor reads those as the per-core
+/// picture. Printing zeros there because only the sum was kept was an honest
+/// gap, but it is not Linux's answer, and `nproc`-driven pacing in a userspace
+/// scheduler needs the real split.
+static USER_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
+/// Ticks charged in kernel mode, the machine's own work included.
+static SYSTEM_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
+/// Ticks where no task was running: the idle loop's own time.
+static IDLE_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
 /// Tasks created since boot - Linux's `processes`, which counts threads too.
 static TASKS_MADE: AtomicU64 = AtomicU64::new(0);
 /// Context switches since boot.
@@ -60,14 +70,33 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// Called from the tick interrupt, so: no allocation, no walking, three adds at
 /// most - the discipline `sched::loadavg`'s sampling already keeps.
 pub fn charge(in_user: bool, running: bool) {
-    let counter = if !running {
+    charge_on(this_core(), in_user, running);
+}
+
+/// Which column a tick belongs to, on the core that took the tick.
+fn this_core() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        crate::hal::processor_id() as usize % CORES_MAX
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Charge one tick to `core`'s column. Split out so a host test can state the
+/// per-core rule on the one core the host has.
+fn charge_on(core: usize, in_user: bool, running: bool) {
+    let slot = core % CORES_MAX;
+    let column = if !running {
         &IDLE_TICKS
     } else if in_user {
         &USER_TICKS
     } else {
         &SYSTEM_TICKS
     };
-    counter.fetch_add(1, Ordering::Relaxed);
+    column[slot].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A task slot was taken: one more task exists (Linux counts threads here, and
@@ -99,26 +128,40 @@ pub struct Counters {
 
 /// Read every counter.
 pub fn counters() -> Counters {
-    Counters {
-        user: USER_TICKS.load(Ordering::Relaxed),
-        system: SYSTEM_TICKS.load(Ordering::Relaxed),
-        idle: IDLE_TICKS.load(Ordering::Relaxed),
+    let mut total = Counters {
+        user: 0,
+        system: 0,
+        idle: 0,
         tasks: TASKS_MADE.load(Ordering::Relaxed),
         switches: SWITCHES.load(Ordering::Relaxed),
+    };
+    for slot in 0..CORES_MAX {
+        total.user += USER_TICKS[slot].load(Ordering::Relaxed);
+        total.system += SYSTEM_TICKS[slot].load(Ordering::Relaxed);
+        total.idle += IDLE_TICKS[slot].load(Ordering::Relaxed);
     }
+    total
+}
+
+/// One core's three columns, for `/proc/stat`'s `cpuN` line.
+pub fn core_ticks(core: usize) -> (u64, u64, u64) {
+    let slot = core % CORES_MAX;
+    (
+        USER_TICKS[slot].load(Ordering::Relaxed),
+        SYSTEM_TICKS[slot].load(Ordering::Relaxed),
+        IDLE_TICKS[slot].load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
-    for counter in [
-        &USER_TICKS,
-        &SYSTEM_TICKS,
-        &IDLE_TICKS,
-        &TASKS_MADE,
-        &SWITCHES,
-    ] {
-        counter.store(0, Ordering::Relaxed);
+    for slot in 0..CORES_MAX {
+        USER_TICKS[slot].store(0, Ordering::Relaxed);
+        SYSTEM_TICKS[slot].store(0, Ordering::Relaxed);
+        IDLE_TICKS[slot].store(0, Ordering::Relaxed);
     }
+    TASKS_MADE.store(0, Ordering::Relaxed);
+    SWITCHES.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -129,6 +172,22 @@ mod tests {
     /// three CPU columns, so the sum of the columns is the ticks the machine has
     /// had, and a tick with no task running is idle rather than charged to
     /// whoever happened to hold the CPU last.
+    /// The split is per core, and the aggregate is the sum - a core's ticks are
+    /// never folded into the machine's line and lost, and never counted twice.
+    #[test]
+    fn a_tick_is_charged_to_the_core_that_took_it_and_the_total_is_the_sum() {
+        let _lock = crate::sched::test_lock::take();
+        reset_for_test();
+        charge_on(3, false, true);
+        charge_on(3, true, true);
+        charge_on(1, false, false);
+        assert_eq!(core_ticks(3), (1, 1, 0));
+        assert_eq!(core_ticks(1), (0, 0, 1));
+        assert_eq!(counters().user, 1);
+        assert_eq!(counters().system, 1);
+        assert_eq!(counters().idle, 1);
+    }
+
     #[test]
     fn a_tick_lands_in_one_mode_and_idle_means_nobody_was_running() {
         let _lock = crate::sched::test_lock::take();
