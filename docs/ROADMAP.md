@@ -86,7 +86,9 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       with `core::cell::Cell`) and `CsMutex` is `RefLock` (its borrow's lifetime is now tied to the `cs`,
       so it cannot escape the mask); `sched::runtime::TABLE`'s only deref is `table_mut(cs, f)`; guards are
       `!Send`; and every switch records the per-core hold count that
-      `smp.portable::no_lock_is_held_across_a_switch` requires to be zero
+      `smp.portable::no_lock_is_held_across_a_switch` requires to be zero; and a
+      block read wider than the queue now waits in the park, one `max_transfer`
+      per request, so `block.what_a_read_costs_the_clock` is green on both machines
       ([§17](notes/17-smp-deferral.md))
 **Core (Phases 1–3)**
 

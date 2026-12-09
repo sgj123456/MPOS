@@ -109,6 +109,10 @@ call-site rewrite.
 **Still open, named rather than implied.** `critical_section::Mutex<RefCell<T>>` at *struct-field* tier (the
 mount table, device nodes, `Uts`'s three strings) and the 49 `CsMutex` fields stay as they are: converting
 them is the same doctrine one tier down, and deleting the `critical_section` dependency waits on it. The
-x86_64 gate's `block.what_a_read_costs_the_clock` remains red for a 64 MiB read - a shape the filesystem
-never asks for (its runs are 64 KiB) - and reddens identically on clean HEAD c9d5f0a; the driver's
-multi-request path, not the mask doctrine, is where that one lives.
+x86_64 gate's `block.what_a_read_costs_the_clock` was red before this work (identically on clean HEAD
+c9d5f0a) and is green now: it reads 64 MiB in one `read_at`, and the queue holds one `max_transfer`
+(32 pages), so the crate answered `QueueFull`, the driver fell back to `transfer_sync`, and that held the
+mask for the whole window (`vda: a 24-31 ms read, all of it masked, 3-6 ticks lost`). `read_at`/`write_at`
+in `src/drivers/virtio/blk.rs` and `mmio.rs` now split the window at `max_transfer` and submit one parked
+request per piece, so the trait's bound is enforced by the driver rather than assumed of its caller;
+measured on both machines (`kunit 66/0` on each).

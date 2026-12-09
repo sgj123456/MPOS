@@ -335,13 +335,36 @@ impl BlockDev for MmioBlk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) {
-        assert_reachable(buf);
-        self.transfer((offset / SECTOR as u64) as usize, Xfer::Read(buf));
+        // Same split as the PCI sibling: one request per `max_transfer`, so a
+        // window larger than the queue can hold still waits in the park rather
+        // than falling back to a masked synchronous call.
+        let step = self.max_transfer().max(SECTOR);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = step.min(buf.len() - done);
+            let part = &mut buf[done..done + n];
+            assert_reachable(part);
+            self.transfer(
+                ((offset + done as u64) / SECTOR as u64) as usize,
+                Xfer::Read(part),
+            );
+            done += n;
+        }
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) {
-        assert_reachable(buf);
-        self.transfer((offset / SECTOR as u64) as usize, Xfer::Write(buf));
+        let step = self.max_transfer().max(SECTOR);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = step.min(buf.len() - done);
+            let part = &buf[done..done + n];
+            assert_reachable(part);
+            self.transfer(
+                ((offset + done as u64) / SECTOR as u64) as usize,
+                Xfer::Write(part),
+            );
+            done += n;
+        }
     }
 
     fn flush(&self) -> bool {

@@ -369,11 +369,24 @@ impl BlockDev for VirtioBlk {
             "virtio-blk read of {count} sectors at {first} runs past the {}-sector device",
             self.sectors
         );
-        if !Self::reaches(buf) {
-            self.read_at_bounced(offset, buf);
-            return;
+        // One request carries what the queue can hold, and `max_transfer` is
+        // that size. A caller that hands a larger window (the self-test's
+        // 64 MiB read is one) gets it split here rather than one `QueueFull`
+        // falling back to the synchronous path - which held the machine for
+        // the whole window and is what `block.what_a_read_costs_the_clock`
+        // caught (`docs/notes/` §10.5).
+        let step = self.max_transfer().max(SECTOR as usize);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = step.min(buf.len() - done);
+            let part = &mut buf[done..done + n];
+            if !Self::reaches(part) {
+                self.read_at_bounced(offset + done as u64, part);
+            } else {
+                self.read_dma(offset + done as u64, part);
+            }
+            done += n;
         }
-        self.read_dma(offset, buf);
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) {
@@ -382,11 +395,18 @@ impl BlockDev for VirtioBlk {
             "virtio-blk write {offset:#x}+{} breaks the sector contract",
             buf.len()
         );
-        if !Self::reaches(buf) {
-            self.write_at_bounced(offset, buf);
-            return;
+        let step = self.max_transfer().max(SECTOR as usize);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = step.min(buf.len() - done);
+            let part = &buf[done..done + n];
+            if !Self::reaches(part) {
+                self.write_at_bounced(offset + done as u64, part);
+            } else {
+                self.write_dma(offset + done as u64, part);
+            }
+            done += n;
         }
-        self.write_dma(offset, buf);
     }
 
     fn flush(&self) -> bool {
