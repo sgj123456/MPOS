@@ -341,3 +341,29 @@ them - a race in the reading, not a lost tick).
 Host-pinned on the one core a host has: `a_tick_is_charged_to_the_core_that_took_it_and_the_total_is_the_sum`
 charges slots 3 and 1 directly and asserts both the per-core reading and the
 aggregate.
+
+## An idle core is woken for work it may run (2026-12-09)
+
+Per-core accounting landed; the wake policy it exposed did not use it.
+
+`ready_wake_mask` named a task's home core and the waking core, on the argument
+that one global run queue is visible to every core and waking four for one task
+would have three of them scan and re-park. True as far as it goes, and it was
+also half a load balancer missing: a task whose home core was busy and whose
+mask allowed another core sat in the queue while an idle core slept, which is
+exactly what Linux's `select_task_rq` prevents.
+
+The mask is now `sched::policy::wake_mask(affinity, home, this_slot, online,
+idle)`: the preferred cores, plus every online core that is **idle** and may run
+the task. A spurious wake costs a look at an empty queue; a missed one costs a
+core. An expressed mask is still honoured exactly - the caller named a set, so a
+busy member is the caller's choice, not this door's second-guessing.
+
+`idle` is read under the table lock from the per-core `currents` vector (a core
+in its own scheduler loop is idle) and used only as a hint: a core between
+"decided to park" and "executed `wfi`" can read as busy, and the cost of that
+race is one missed hint, not a missed task.
+
+Host-pinned (`an_idle_core_that_may_run_the_task_is_woken`): an unexpressed task
+at home 0 with core 2 idle wakes 0 and 2; with nothing idle falls back to the
+preferred pair; an expressed mask is not widened by idleness.

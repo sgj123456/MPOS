@@ -115,6 +115,12 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       `smp.no_two_cores_write_the_wire_at_once`, which drives two APs and requires every maximal run in
       the recorded wire to be one writer's line ([§17](notes/17-smp-deferral.md))
 
+- [x] A wake names the idle cores that may run the task, not just its home core and the waker - the
+      half of load balancing that was missing while the ready queue is one global queue: a task whose
+      home core was busy sat queued while an idle processor slept. `sched::policy::wake_mask` takes the
+      idle mask and the online set, so the rule is stated in one place and host-tested; a spurious wake
+      costs a look at an empty queue, a missed one costs a core ([§17](notes/17-smp-deferral.md))
+
 - [x] A task that never called `sched_setaffinity` runs on every core the machine brought up, as on
       Linux - the placement stopgap (`home_core` as a restriction) is gone. `home_core` is now only
       where `fork` queued the task and where it last ran, a preference for waking rather than a limit on

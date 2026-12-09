@@ -2502,6 +2502,7 @@ impl Table {
     /// `t-tlb-shared`).
     fn ready_wake_mask(&mut self) -> u64 {
         let online = super::online_mask();
+        let idle = self.idle_mask();
         let tasks = &self.tasks;
         let mut mask = 0u64;
         self.sched.drain_recently_ready(|id| {
@@ -2532,23 +2533,36 @@ impl Table {
             // this core, which is awake by definition. Placement is still
             // `may_run_on`, so a core that takes the queue entry it was not
             // woken for serves it correctly.
-            if task.affinity != u64::MAX {
-                for slot in 0..crate::percpu::MAX_CPUS {
-                    if online & (1u64 << slot) != 0 && Self::may_run_on(task, slot) {
-                        mask |= 1u64 << slot;
-                    }
-                }
-            } else {
-                let home = (task.home_core as usize) % crate::percpu::MAX_CPUS;
-                if online & (1u64 << home) != 0 {
-                    mask |= 1u64 << home;
-                }
-                let me = Self::core_slot();
-                if online & (1u64 << me) != 0 {
-                    mask |= 1u64 << me;
-                }
-            }
+            mask |= crate::sched::policy::wake_mask(
+                task.affinity,
+                task.home_core,
+                Self::core_slot(),
+                online,
+                idle,
+            );
         });
+        mask
+    }
+
+    /// Which cores are in their own scheduler loop right now - the ones a wake
+    /// can put straight to work.
+    ///
+    /// Read under the table lock, and only used as a wake *hint*: a core that is
+    /// between "decided to park" and "executed `wfi`" may read as busy here, and
+    /// the cost of that race is one missed hint, not a missed task - the entry
+    /// is on the global queue either way and every picker sees it.
+    fn idle_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (slot, current) in self
+            .currents
+            .iter()
+            .take(crate::percpu::MAX_CPUS)
+            .enumerate()
+        {
+            if super::is_scheduler(*current) {
+                mask |= 1u64 << slot;
+            }
+        }
         mask
     }
 

@@ -176,6 +176,53 @@ pub struct Scheduler {
     now: u64,
 }
 
+/// Which cores to wake for a task that has just been made ready.
+///
+/// Not "every core it may run on": one global run queue is visible to all of
+/// them, and four cores waking for one task would have three scan and re-park.
+/// And not "its home core alone", which is what this was before per-core
+/// accounting landed: a task whose home core is busy and whose mask allows
+/// another core would sit in the queue while an idle core slept - the imbalance
+/// Linux's `select_task_rq` exists to prevent.
+///
+/// So: the cores it prefers (home, and this one, awake by definition), plus
+/// every online core that is **idle** and may run it. A spurious wake costs a
+/// look at an empty queue; a missed one costs a core.
+///
+/// `affinity == u64::MAX` is "never expressed", i.e. every online core.
+#[cfg_attr(
+    not(target_os = "none"),
+    allow(
+        dead_code,
+        reason = "the bare-metal picker is its only caller; the host reads it through its tests"
+    )
+)]
+pub(crate) fn wake_mask(
+    affinity: u64,
+    home_core: u32,
+    this_slot: usize,
+    online: u64,
+    idle: u64,
+) -> u64 {
+    let may = if affinity == u64::MAX {
+        online
+    } else {
+        // An expressed mask is honoured exactly, and every core it names is
+        // woken: the caller asked for that set, so a busy member is the
+        // caller's choice rather than this door's second-guessing.
+        return affinity & online;
+    };
+    let home = (home_core as usize) % 64;
+    let preferred = (1u64 << this_slot) | (1u64 << home);
+    let mask = may & (idle | preferred);
+    if mask != 0 {
+        return mask;
+    }
+    // Nothing idle and not where it would prefer: still wake the cores it would
+    // rather use, because a wake is only a hint and their pickers will find it.
+    may & preferred
+}
+
 /// May a task with `affinity` run on the core whose per-core slot is `slot`?
 ///
 /// The affinity rule on its own, with the machine's online set passed in, so a
@@ -741,7 +788,24 @@ mod tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::may_run_within;
+    use super::{may_run_within, wake_mask};
+
+    /// A task's wake is a hint that never costs it a core: an idle processor
+    /// that may run it is woken even when the task would have preferred its
+    /// home core. Before per-core accounting this door named only home and the
+    /// waker, so a busy home core left the task queued while a core slept.
+    #[test]
+    fn an_idle_core_that_may_run_the_task_is_woken() {
+        let online = 0b1111;
+        // Never expressed: may run anywhere. Home is 0, this is 0, and core 2
+        // is idle - so the mask must name 2 as well as the preferred cores.
+        let mask = wake_mask(u64::MAX, 0, 0, online, 1 << 2);
+        assert_eq!(mask, 0b0101, "preferred 0 and idle 2");
+        // Nothing idle: fall back to the preferred pair rather than no wake.
+        assert_eq!(wake_mask(u64::MAX, 0, 1, online, 0), 0b0011);
+        // An expressed mask is not widened by idleness, as Linux does not.
+        assert_eq!(wake_mask(0b0100, 0, 1, online, 1 << 3), 0b0100);
+    }
 
     /// A task that never called `sched_setaffinity` may run on every core the
     /// machine brought up - Linux's default. Before 2026-12-09 the answer was
