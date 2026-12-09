@@ -3306,10 +3306,12 @@ pub(crate) fn handle_setrlimit(args: [usize; crate::syscall::ARG_COUNT], from_us
 /// stranger's, `-1`, which is *not* "the caller" here even though `wait4`
 /// gives that number a different meaning) is `None`.
 ///
-/// Nothing about *which* task comes back is used: this machine schedules on
-/// one CPU, so every task's affinity is the same one bit. What the answer is
-/// needed for is the question a caller can see - whether the number named
-/// anything at all - which is the half this kernel used to skip entirely.
+/// Nothing about *which* task comes back is used: the mask's answer is
+/// [`crate::sched::affinity_of`]'s, and this door only needs the question a
+/// caller can see - whether the number named anything at all - which is the
+/// half this kernel used to skip entirely. (It read "this machine schedules
+/// on one CPU, so every task's affinity is the same one bit", which stopped
+/// being true when the second core started taking ordinary tasks.)
 fn affinity_target(pid: usize) -> Option<()> {
     if pid == 0 {
         return Some(());
@@ -3368,8 +3370,9 @@ fn affinity_may_retarget(_pid: usize) -> bool {
 
 /// `sched_getaffinity(pid, len, mask)` — which CPUs the caller may run on.
 ///
-/// One CPU, so the mask is bit 0 and the answer is the byte count Linux
-/// returns: the words a caller scans for bits. Three rules come straight from
+/// The mask names every core this machine brought up (or the mask the task
+/// expressed), and the answer is the byte count Linux returns: the words a
+/// caller scans for bits. Three rules come straight from
 /// the host's own answers (the q2.c probe, `r3.c`):
 ///
 /// * `len` must be a whole number of words - `12` is `EINVAL` while `8` and
@@ -3470,12 +3473,14 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
     // shorter than a word still carries the low cores, so only as many bytes as
     // the caller gave are read, whatever `len` is.
     //
-    // The mask is remembered now: `sched::set_affinity` expresses it on the
-    // task, and the picker's one question becomes `may_run_on`, which the mask
-    // answers alone once expressed. A user task is still placed on the boot
-    // core whatever the mask says - this machine has not restored an address
-    // space on an application processor yet - and that is the named gap this
-    // door's paragraph is about, not a silent one.
+    // The mask is remembered: `sched::set_affinity` expresses it on the task,
+    // and the picker's one question becomes `may_run_on`, which the mask
+    // answers alone once expressed - so a task that names another core is
+    // picked up there (`t-sched-getaffinity` reads the core back out of
+    // `/proc/<pid>/stat`). What is *not* Linux's rule yet is the other half:
+    // a task that never expressed a mask is still placed on the core it was
+    // born on (`may_run_on`'s comment has the three measurements behind that
+    // stopgap), and that is the named gap this door's paragraph is about.
     let mut named = 0u64;
     let bytes = len.min(core::mem::size_of::<u64>());
     unsafe {
