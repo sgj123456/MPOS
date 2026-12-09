@@ -143,6 +143,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       which is now there: `REQUESTED`/`FLUSHED` counter pairs, the wait at the outermost
       `table_hold` release, bounded at 10 ms ([§17](notes/17-smp-deferral.md))
 
+- [x] A narrowed affinity mask moves the task standing on the old core:
+  `Table::set_affinity` answers which core is running a task the new mask forbids
+  (`policy::displaced_by` over `may_run_within` and `currents`), and the door
+  pokes only that core — what Linux's `set_cpus_allowed_ptr` migrates. Waking
+  every core the mask named, which stood here, was an interrupt storm for a
+  change the global queue already honours. Pinned on four cores by
+  `smp.a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core`.
 - [x] The `critical-section` crate itself is replaced by `crates/irq`: the mask is an
       `IrqGuard` value (`mask()`), the closure keeps a `Cs<'a>` token so a `RefLock` borrow
       still cannot outlive it, and the machine body is two `extern "Rust"` symbols per port
