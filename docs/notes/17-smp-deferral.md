@@ -339,6 +339,71 @@ the per-core user entry path (the frame at `rip 0x1b` says the exit path, not
 the queue, is where it breaks), and the online-set default goes back in only
 once a four-core disk boot is measured green with it.
 
+## The init task's last syscall (2026-12-10)
+
+The markers in `exec_inode` (`/sbin/switch_root` and its result) and one line in
+the syscall dispatcher, printing `nr` and the core for pid 1 only, turn the hang
+into a window - and the first reading of them was wrong, which is recorded here
+because the correction is the finding.
+
+**Before the exec, pid 1 is at home on every core.** 1 467 syscalls of pid 1
+came back with `core 0` 326 times, `core 1` 453, `core 2` 413 and `core 3` 271 -
+so a user task's syscalls on an application processor are not the problem, and
+neither is the trap return path in general.
+
+**The exec of `switch_root` crosses to an application processor and keeps
+going.** The exec runs on core 3, `exec_replace` and `set_exec_return` both
+complete, the frame is rewritten (`mpos-ex: ... frame set on core 3`), and the
+applet *does* run afterwards: the twelve syscalls numbered 87, 217, 3, 6, 2, 72,
+217, 3, 217, 3, 11 and 165 follow it, all recorded `core 0`. So both the exec
+return and the migration of that task to another core work.
+
+**The last one is a `mount`.** `nr 165` = `mount` on core 0, and then the log
+stops. `MPOS_SWITCH_ROOT_OK: / is /dev/vda2 (ext4)` has already been printed
+(earlier, line 354 of that log), so this is a later mount in the `switch_root`
+sequence - `/proc`, `/sys`, `/dev` - and the machine hangs inside it, on a task
+that is running on an application processor.
+
+**Stage markers narrow it to one call, and then to one walk.** Printing
+`fstype source -> target` at `handle_mount`'s entry and `resolved`/`built`/
+`mounting` around `mount_new` ends like this:
+
+```
+mpos-m1:  . -> /            (MS_MOVE onto /, the root move)
+mpos-m2: move_root
+mpos-m3: mount_new tmpfs
+mpos-m4: tmpfs at /dev/shm resolved
+mpos-m5: tmpfs built
+mpos-m6: tmpfs mounting
+```
+
+So the root move returns, and the machine hangs in `vfs::mount::mount_at_opt`
+for the first mount after it - a pure in-memory tmpfs on `/dev/shm`. That call is
+`resolve_opt` plus the mount table's own edit.
+
+**The walk that stops is `path_of`, and it stops in `/sysroot/etc/user`.** Markers
+inside `MountTable::move_root` (`path_of`, then before the promoting edit) print
+`mpos-r1: move_root path_of` and `mpos-r2: named true` and never `mpos-r3`, so the
+hang is in the *naming* pass - the `irq::with` that maps over every mount and
+calls `path_of` on its mount point. Numbering every directory `path_of` pops off
+its BFS queue gives 152 visits, the last being
+
+```
+mpos-p152: /sysroot/etc/user
+```
+
+and the log stops inside that directory's `read_dir`/`lookup` loop. So the
+window is a VFS directory read on the ext4 root, taken during the naming pass of
+the root move, on a four-core boot - the mount table lock and the exec return are
+both out of it.
+
+The next discriminator is whether that core parks (the block mailbox) or spins:
+read `runtime_machine_state()` at the watchdog and ask whether the frozen
+`current slot` is the task's own or the idle loop's (`253`/`252` on that core).
+If it is the task's, the read never yields, which puts the ext4 cache's claim and
+mailbox path under the lens rather than the block wait.
+
+
 ## What the four-core hang looks like from inside (2026-12-09)
 
 Three measurements, taken on the installed image with `-accel kvm -smp 4`, make
