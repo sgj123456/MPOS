@@ -1706,7 +1706,12 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
         // core this machine does not have cannot be named by the membership
         // bit, so then the task belongs to every core it has: the caller's
         // request is answered rather than swallowed.
-        let named = 1u64 << (core as usize % crate::percpu::MAX_CPUS);
+        #[cfg(target_os = "none")]
+        let slot = crate::hal::kernel::slot_of_core(core)
+            .unwrap_or(core as usize % crate::percpu::MAX_CPUS);
+        #[cfg(not(target_os = "none"))]
+        let slot = core as usize % crate::percpu::MAX_CPUS;
+        let named = 1u64 << slot;
         t.task_mut(id).home_core = core;
         t.task_mut(id).affinity = if super::online_mask() & named == 0 {
             super::online_mask()
@@ -1720,6 +1725,10 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
     // and nothing between `push_ready` and here brings it back. One wake, for
     // the queue's new head only - a wake per task was measured to land in
     // another core's interrupt frame on this machine's first core.
+    #[cfg(target_os = "none")]
+    let slot =
+        crate::hal::kernel::slot_of_core(core).unwrap_or(core as usize % crate::percpu::MAX_CPUS);
+    #[cfg(not(target_os = "none"))]
     let slot = core as usize % crate::percpu::MAX_CPUS;
     if slot != super::my_core() as usize % crate::percpu::MAX_CPUS {
         let _ = crate::hal::wake_core(core);

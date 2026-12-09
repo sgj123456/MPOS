@@ -5019,7 +5019,7 @@ pub(crate) fn set_affinity(id: TaskId, mask: u64) {
     // takes it at its next pick. Waking every named core, which stood here,
     // was an interrupt storm for a mask change.
     if let Some(slot) = displaced {
-        let _ = crate::hal::wake_core(slot as u32);
+        let _ = crate::hal::kernel::wake_core_slot(slot);
     }
 }
 
@@ -5772,10 +5772,12 @@ fn wake_cores(mask: u64) {
     #[cfg(target_os = "none")]
     {
         let here = (crate::hal::core_index() as usize) % crate::percpu::MAX_CPUS;
-        for core in 0..crate::percpu::MAX_CPUS {
-            if core != here && mask & (1u64 << core) != 0 {
-                let _ = crate::hal::wake_core(core as u32);
-            }
+        // A mask bit is a per-core slot; the IPI address is a firmware id.
+        let mut pending = mask & !(1u64 << here);
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let _ = crate::hal::kernel::wake_core_slot(slot);
         }
     }
     #[cfg(not(target_os = "none"))]
@@ -6153,10 +6155,11 @@ fn wake_confined_off(self_slot: usize) {
     {
         let mask = MIGRATE[self_slot].swap(0, core::sync::atomic::Ordering::AcqRel);
         if mask != 0 {
-            for core in 0..crate::percpu::MAX_CPUS {
-                if core != self_slot && mask & (1u64 << core) != 0 {
-                    let _ = crate::hal::wake_core(core as u32);
-                }
+            let mut pending = mask & !(1u64 << self_slot);
+            while pending != 0 {
+                let slot = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let _ = crate::hal::kernel::wake_core_slot(slot);
             }
         }
     }

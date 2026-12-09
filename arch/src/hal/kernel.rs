@@ -94,6 +94,14 @@ pub trait Kernel: Sync {
     /// edit asked for while it held a lock that the answering cores may need.
     fn settle_deferred_tlb_shootdowns(&self);
 
+    /// Wake the core in per-core `slot`, if one is running there.
+    ///
+    /// A mask names slots and a controller addresses firmware ids; the kernel
+    /// owns both numbers, so the translation is the kernel's.
+    fn wake_core_slot(&self, slot: usize) -> bool;
+    /// The per-core slot a firmware id was started on.
+    fn slot_of_core(&self, id: u32) -> Option<usize>;
+
     /// Serve this core's own pending TLB flush, if a shootdown asked for one.
     ///
     /// The kernel names the cores that hold a translation; the machine is the
@@ -642,6 +650,18 @@ pub fn registered_words() -> (usize, usize) {
 /// Ask the cores in `mask` to drop their TLB entries. See [`Kernel::tlb_shootdown`].
 pub fn tlb_shootdown(mask: u64) {
     registered().tlb_shootdown(mask)
+}
+
+/// Wake the core in `slot`. See [`Kernel::wake_core_slot`].
+#[inline]
+pub fn wake_core_slot(slot: usize) -> bool {
+    registered().wake_core_slot(slot)
+}
+
+/// The slot a firmware id runs in. See [`Kernel::slot_of_core`].
+#[inline]
+pub fn slot_of_core(id: u32) -> Option<usize> {
+    registered().slot_of_core(id)
 }
 
 /// Wait for the shootdowns a page-table edit deferred; see the trait row.

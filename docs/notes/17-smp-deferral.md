@@ -516,3 +516,23 @@ it happens after `mpos: handing the machine to /init` with `r15` holding the
 user pc. So the next question is narrower: which call site reaches a
 `&dyn`-shaped value whose object word is zero on the handoff path, not which
 vtable entry moved.
+
+**Resolved and landed (same day).** The two doors now exist (`smp::id_of` /
+`smp::slot_of`, routed through `hal::kernel::wake_core_slot` / `slot_of_core`
+so `sched` still does not name `smp`), and the five sites above go through them.
+Both gate arms print `ids [0, 1, 2, 3]`, so on either target the translation is
+the identity and the change is a behavioural no-op there - it is a fix for a
+machine whose firmware ids are not `0..n`, which is exactly what the four-core
+prototype measured.
+
+**A correction, with the measurement that forced it.** The `#PF at 0x18` this
+section used to blame on the patch is a **flake of this host under load**, not a
+regression: a build carrying *only* the two new `Kernel` rows and no call site
+at all - provably no semantic change - reddened `smp.a_core_preempted_a_spinning_task`
+and `sched.alternating`, and the same x86 gate failed twice with two *different*
+failure modes (a kunit timing case; lane 4 silent for 90 s) while the unpatched
+control passed. The aarch64 arm likewise failed once (`mpos-kunit`) and then
+passed twice. So: these SMP timing cases carry a high flake rate on a loaded
+host, and **a single red from either arm is not evidence of a regression** - re-run
+before believing it. Worth its own pass: a couple of the cases assert progress
+counts without a slack window.

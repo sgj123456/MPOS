@@ -48,6 +48,14 @@ impl Kernel for Services {
         sched::current_comm_bytes()
     }
 
+    fn wake_core_slot(&self, slot: usize) -> bool {
+        crate::smp::id_of(slot).is_some_and(crate::hal::wake_core)
+    }
+
+    fn slot_of_core(&self, id: u32) -> Option<usize> {
+        crate::smp::slot_of(id)
+    }
+
     fn tlb_shootdown(&self, mask: u64) {
         // A posted job, not an immediate `wake_core`: the far side must run the
         // flush *in its own context*, and a core that is in user mode has to

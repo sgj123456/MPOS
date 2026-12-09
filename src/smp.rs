@@ -282,11 +282,14 @@ static REQUESTED: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 /// ack from each. Never waits: the caller has to decide where waiting is safe.
 #[cfg(target_os = "none")]
 pub fn request_shootdown(mask: u64) {
-    for (core, requested) in REQUESTED.iter().enumerate() {
-        if mask & (1u64 << core) != 0 && (core as u32) != crate::hal::processor_id() {
+    let here = (crate::hal::core_index() as usize) % crate::percpu::MAX_CPUS;
+    for (slot, requested) in REQUESTED.iter().enumerate() {
+        if mask & (1u64 << slot) != 0 && slot != here {
             requested.fetch_add(1, Ordering::AcqRel);
-            FLUSH_PENDING[core].store(true, Ordering::Release);
-            crate::hal::wake_core(core as u32);
+            FLUSH_PENDING[slot].store(true, Ordering::Release);
+            if let Some(id) = id_of(slot) {
+                crate::hal::wake_core(id);
+            }
         }
     }
 }
@@ -826,6 +829,23 @@ fn compute_online_mask() -> u64 {
 #[cfg(target_os = "none")]
 fn publish_online_mask() {
     crate::sched::set_online_mask(compute_online_mask());
+}
+
+/// The firmware id of the core running in per-core `slot`, when one is.
+///
+/// A mask bit indexes the **per-core slot** (`core_index() % MAX_CPUS`); the
+/// interrupt controllers address the **firmware id** (X2APIC id, MPIDR). A mask
+/// bit fed to `wake_core` posts at whichever core owns that small number.
+pub fn id_of(slot: usize) -> Option<u32> {
+    let id = SLOTS.get(slot)?.id.load(Ordering::Acquire);
+    (id != EMPTY).then_some(id)
+}
+
+/// The per-core slot `id` was started on.
+pub fn slot_of(id: u32) -> Option<usize> {
+    SLOTS
+        .iter()
+        .position(|slot| slot.id.load(Ordering::Acquire) == id)
 }
 
 /// The registered ids, into `out`; returns how many were written.
