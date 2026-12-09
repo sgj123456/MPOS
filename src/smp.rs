@@ -648,6 +648,16 @@ pub fn preempt_core() -> u32 {
     PREEMPT_CORE.load(Ordering::Acquire)
 }
 
+/// How many turns the spinning probe has made so far.
+///
+/// The boot waits on this before queueing the reporter: a reporter picked
+/// before the spinner's first turn is two tasks in pick order, not a
+/// preemption, and on a loaded host that is what a single red used to mean.
+#[cfg(target_os = "none")]
+pub fn spin_progress() -> u64 {
+    SPIN_PROGRESS.load(Ordering::Acquire)
+}
+
 /// How many turns the spinner had made when the second task ran.
 pub fn preempt_spun() -> u64 {
     PREEMPT_SPUN.load(Ordering::Acquire)

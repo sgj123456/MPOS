@@ -167,9 +167,22 @@ pub fn smp_preempt_probe() {
         return;
     };
     mpos::smp::spawn_ap_spin_task();
-    mpos::smp::spawn_ap_preempt_task();
     // Exactly one core is woken: the other application processors stay halted,
     // so neither queued task can be run anywhere else.
+    mpos::hal::wake_application_processors(&[core], boot);
+    // Wait until the spinner is demonstrably turning before the reporter is
+    // queued. A reporter picked *first* is two tasks in pick order and not a
+    // preemption - the reading `preempt_spun` exists to refuse - and on a
+    // loaded host that ordering used to redden this case. The proof is not
+    // weakened: a spinner that never turned ends the wait with no reporter.
+    let start = mpos::hal::since_boot_nanos();
+    while mpos::smp::spin_progress() == 0 {
+        if mpos::hal::since_boot_nanos() - start > 100_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    mpos::smp::spawn_ap_preempt_task();
     mpos::hal::wake_application_processors(&[core], boot);
     let mut spins = 0u64;
     while !mpos::smp::preempt_seen() && spins < 400_000_000 {
