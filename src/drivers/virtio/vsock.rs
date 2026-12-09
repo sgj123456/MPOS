@@ -33,9 +33,7 @@
 //! lines that name a bus are the two probes that open it (`NOTES.md` §13.28).
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::socket::{VirtIOSocket, VsockAddr, VsockConnectionManager, VsockEvent};
 use virtio_drivers::transport::Transport;
 
@@ -61,7 +59,7 @@ const DEVICE_VSOCK: &[u16] = &[0x1053];
 pub struct VirtioVsock<T: Transport> {
     /// The connection manager, behind a lock: every operation it offers
     /// takes `&mut`, and one device serves every socket in the family.
-    manager: Mutex<RefCell<VsockConnectionManager<HalImpl, T>>>,
+    manager: crate::sync::spin::Locked<VsockConnectionManager<HalImpl, T>>,
     guest_cid: u64,
 }
 
@@ -77,7 +75,7 @@ impl<T: Transport> VirtioVsock<T> {
         let manager =
             VsockConnectionManager::new_with_capacity(driver, VSOCK_PER_CONNECTION_BUFFER);
         VirtioVsock {
-            manager: Mutex::new(RefCell::new(manager)),
+            manager: crate::sync::spin::Locked::new(manager),
             guest_cid,
         }
     }
@@ -97,31 +95,22 @@ impl<T: Transport + Send> VsockDevice for VirtioVsock<T> {
     /// are answered by the manager, and the event is handed to the socket
     /// family to queue for `accept`.
     fn listen(&self, port: u32) {
-        critical_section::with(|cs| {
-            self.manager.borrow(cs).borrow_mut().listen(port);
-        });
+        self.manager.with_mut(|manager| manager.listen(port));
     }
 
     /// Stop listening: a port nobody is serving has its requests refused
     /// by the manager, which is the refusal the host expects from a
     /// port with no listener behind it.
     fn unlisten(&self, port: u32) {
-        critical_section::with(|cs| {
-            self.manager.borrow(cs).borrow_mut().unlisten(port);
-        });
+        self.manager.with_mut(|manager| manager.unlisten(port));
     }
 
     /// Ask the host for a connection to `peer` from local `port`. The
     /// request is sent and the call returns; the `Connected` event that
     /// finishes the handshake arrives on a later poll.
     fn connect(&self, peer: VsockAddr, port: u32) -> bool {
-        critical_section::with(|cs| {
-            self.manager
-                .borrow(cs)
-                .borrow_mut()
-                .connect(peer, port)
-                .is_ok()
-        })
+        self.manager
+            .with_mut(|manager| manager.connect(peer, port).is_ok())
     }
 
     /// Send one packet. `false` when the peer's receive window is full -
@@ -129,38 +118,23 @@ impl<T: Transport + Send> VsockDevice for VirtioVsock<T> {
     /// the caller sleeps and retries, or reports its failure, as the
     /// socket's blocking rules decide.
     fn send(&self, peer: VsockAddr, port: u32, data: &[u8]) -> bool {
-        critical_section::with(|cs| {
-            self.manager
-                .borrow(cs)
-                .borrow_mut()
-                .send(peer, port, data)
-                .is_ok()
-        })
+        self.manager
+            .with_mut(|manager| manager.send(peer, port, data).is_ok())
     }
 
     /// Drain received bytes into `out`. The count is how many the
     /// connection had buffered; zero is "nothing yet", not end of file -
     /// the end is a `Disconnected` event, which the socket layer sees.
     fn recv(&self, peer: VsockAddr, port: u32, out: &mut [u8]) -> usize {
-        critical_section::with(|cs| {
-            self.manager
-                .borrow(cs)
-                .borrow_mut()
-                .recv(peer, port, out)
-                .unwrap_or(0)
-        })
+        self.manager
+            .with_mut(|manager| manager.recv(peer, port, out).unwrap_or(0))
     }
 
     /// How many bytes are buffered on the connection - the answer `poll(2)`
     /// reads and a non-blocking `recv` sizes itself by.
     fn recv_available(&self, peer: VsockAddr, port: u32) -> usize {
-        critical_section::with(|cs| {
-            self.manager
-                .borrow(cs)
-                .borrow_mut()
-                .recv_buffer_available_bytes(peer, port)
-                .unwrap_or(0)
-        })
+        self.manager
+            .with_mut(|manager| manager.recv_buffer_available_bytes(peer, port).unwrap_or(0))
     }
 
     /// Take one event off the wire, if the host has one. The manager has
@@ -169,33 +143,23 @@ impl<T: Transport + Send> VsockDevice for VirtioVsock<T> {
     /// port is already answered - so what comes back here is the *socket
     /// family's* half of the news.
     fn poll_event(&self) -> Option<VsockEvent> {
-        critical_section::with(|cs| self.manager.borrow(cs).borrow_mut().poll().ok().flatten())
+        self.manager.with_mut(|__v| __v.poll().ok().flatten())
     }
 
     /// Ask the peer to stop sending and us to stop receiving - the
     /// protocol's clean shutdown, which the peer acknowledges with its own
     /// event and the manager finishes by closing.
     fn shutdown(&self, peer: VsockAddr, port: u32) -> bool {
-        critical_section::with(|cs| {
-            self.manager
-                .borrow(cs)
-                .borrow_mut()
-                .shutdown(peer, port)
-                .is_ok()
-        })
+        self.manager
+            .with_mut(|manager| manager.shutdown(peer, port).is_ok())
     }
 
     /// Close the connection now, without waiting for the peer: the reset
     /// the protocol spells `RST`, which is what a closing descriptor sends
     /// and what a refused connection is answered with.
     fn force_close(&self, peer: VsockAddr, port: u32) -> bool {
-        critical_section::with(|cs| {
-            self.manager
-                .borrow(cs)
-                .borrow_mut()
-                .force_close(peer, port)
-                .is_ok()
-        })
+        self.manager
+            .with_mut(|manager| manager.force_close(peer, port).is_ok())
     }
 }
 

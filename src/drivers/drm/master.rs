@@ -15,7 +15,6 @@ use super::state::{drm_event, read_state, with_state};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static MASTER_PID: AtomicU64 = AtomicU64::new(0);
@@ -851,26 +850,26 @@ pub fn revoked() -> bool {
 /// leased object, which is a property set this virtual card does not have, and a
 /// kernel that pretended to seal would be refusing requests it cannot explain.
 pub struct LeaseSet {
-    objects: critical_section::Mutex<RefCell<Vec<u32>>>,
+    objects: crate::sync::spin::Locked<Vec<u32>>,
     sealed: u32,
 }
 
 impl LeaseSet {
     pub(crate) fn new(objects: Vec<u32>, sealed: u32) -> LeaseSet {
         LeaseSet {
-            objects: critical_section::Mutex::new(RefCell::new(objects)),
+            objects: crate::sync::spin::Locked::new(objects),
             sealed,
         }
     }
 
     /// Whether this lease permits the KMS object `id`.
     pub fn holds(&self, id: u32) -> bool {
-        critical_section::with(|cs| self.objects.borrow(cs).borrow().contains(&id))
+        self.objects.with(|objects| objects.contains(&id))
     }
 
     /// The object ids, as `MODE_GET_LEASE` and `MODE_LIST_LESSES` report them.
     pub fn objects(&self) -> Vec<u32> {
-        critical_section::with(|cs| self.objects.borrow(cs).borrow().clone())
+        self.objects.with(|objects| objects.clone())
     }
 
     pub fn sealed(&self) -> u32 {
@@ -884,6 +883,6 @@ impl LeaseSet {
     /// every object it names refused, which is the same practical effect on the
     /// one card this kernel has.
     pub(crate) fn revoke(&self) {
-        critical_section::with(|cs| self.objects.borrow(cs).borrow_mut().clear());
+        self.objects.with_mut(|objects| objects.clear());
     }
 }

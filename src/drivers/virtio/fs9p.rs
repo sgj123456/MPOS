@@ -28,9 +28,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::virtio_9p::VirtIO9p;
 use virtio_drivers::transport::Transport;
 
@@ -57,7 +55,7 @@ const DEVICE_9P: &[u16] = &[0x1009, 0x1049];
 pub struct Virtio9p<T: Transport> {
     /// The device, behind a lock: one request may be in flight, and the
     /// crate's interface takes `&mut` for even the read-only parts.
-    device: Mutex<RefCell<VirtIO9p<HalImpl, T>>>,
+    device: crate::sync::spin::Locked<VirtIO9p<HalImpl, T>>,
     mount_tag: String,
 }
 
@@ -70,7 +68,7 @@ impl<T: Transport> Virtio9p<T> {
     pub fn new(device: VirtIO9p<HalImpl, T>) -> Self {
         let mount_tag = String::from(device.mount_tag());
         Virtio9p {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
             mount_tag,
         }
     }
@@ -85,13 +83,8 @@ impl<T: Transport + Send> P9Device for Virtio9p<T> {
     }
 
     fn request(&self, req: &[u8], resp: &mut [u8]) -> bool {
-        critical_section::with(|cs| {
-            self.device
-                .borrow(cs)
-                .borrow_mut()
-                .request(req, resp)
-                .is_ok()
-        })
+        self.device
+            .with_mut(|device| device.request(req, resp).is_ok())
     }
 }
 

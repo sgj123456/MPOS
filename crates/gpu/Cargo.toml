@@ -12,6 +12,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# `Locked<_>`: a sync object's fence state and waiter list, one lock each.
+mpos-spin = { path = "../spin" }
 # The errno table, for the answers the `DRM_VIRTGPU_*` family gives - the same
 # leaf every other layer refuses in Linux's language with.
 mpos-err = { path = "../err" }

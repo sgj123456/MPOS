@@ -17,6 +17,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# `Locked<_>`: the two offsets, one lock per namespace (see `src/sync/mod.rs`).
+mpos-spin = { path = "../spin" }
 # The errno table: the offsets file answers with negated errnos, and the three
 # refusals are the leaf's rather than a string the syscall layer maps back.
 mpos-err = { path = "../err" }

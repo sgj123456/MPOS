@@ -90,6 +90,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       block read wider than the queue now waits in the park, one `max_transfer`
       per request, so `block.what_a_read_costs_the_clock` is green on both machines
       ([§17](notes/17-smp-deferral.md))
+
+- [x] The field tier is `Locked` too, so a per-socket or per-device record a user task can reach from any
+      core is no longer a bare `RefCell` behind a one-core mask: about thirty fields across the leaf
+      crates and the device drivers, `src/net/unix.rs`'s 58 sites and its `Drop` included. `KernelHeap`
+      keeps its mask on purpose - its `SpinLock` is the cross-core exclusion and the mask only catches a
+      same-core re-entry, which is Rule 1's allowed shape
+      ([§17](notes/17-smp-deferral.md))
 **Core (Phases 1–3)**
 
 - [x] P1 Syscall completion — epoll · timerfd · 67/68 other calls (§1)

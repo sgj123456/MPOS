@@ -735,6 +735,7 @@ dependencies = [
  "bitflags 2.13.2",
  "critical-section",
  "mpos-err",
+ "mpos-spin",
  "virtio-drivers",
 ]
 
@@ -759,6 +760,7 @@ name = "mpos-pidns"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "mpos-spin",
 ]
 
 [[package]]
@@ -790,6 +792,7 @@ version = "0.1.0"
 dependencies = [
  "critical-section",
  "mpos-err",
+ "mpos-spin",
 ]
 
 [[package]]
@@ -825,6 +828,7 @@ dependencies = [
  "critical-section",
  "mpos-cred",
  "mpos-err",
+ "mpos-spin",
 ]
 
 [[package]]

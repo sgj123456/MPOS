@@ -44,10 +44,9 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
-use critical_section::Mutex;
+use mpos_spin::Locked;
 
 /// The id an unmapped id reads back as.
 ///
@@ -99,8 +98,8 @@ impl MapLine {
 /// One user namespace: the two maps its members' ids are translated through, the
 /// number it is known by, and the two flags the map files turn on.
 ///
-/// The maps are behind the ordinary `critical_section::Mutex<RefCell<_>>`
-/// because a namespace is *shared*: every task in it reads the same table, so a
+/// The maps are behind the ordinary `Locked<_>` because a namespace is
+/// *shared*: every task in it reads the same table, so a
 /// write - which happens once, before most of them exist - has to be visible to
 /// all of them and not merely to the writer.
 pub struct UserNs {
@@ -123,8 +122,8 @@ pub struct UserNs {
     /// or not its own effective set carries the bit - the clause
     /// [`Caller::capable_in`] spells out.
     owner: u32,
-    uid: Mutex<RefCell<Vec<MapLine>>>,
-    gid: Mutex<RefCell<Vec<MapLine>>>,
+    uid: Locked<Vec<MapLine>>,
+    gid: Locked<Vec<MapLine>>,
     /// Whether `setgroups(2)` is still permitted for the members.
     ///
     /// Starts `true` (the file reads `allow`), because that is Linux's state for
@@ -153,8 +152,8 @@ impl UserNs {
             id,
             parent: Some(parent),
             owner,
-            uid: Mutex::new(RefCell::new(Vec::new())),
-            gid: Mutex::new(RefCell::new(Vec::new())),
+            uid: Locked::new(Vec::new()),
+            gid: Locked::new(Vec::new()),
             setgroups_allowed: AtomicBool::new(true),
             uid_written: AtomicBool::new(false),
             gid_written: AtomicBool::new(false),
@@ -176,8 +175,8 @@ impl UserNs {
             // there is no parent to walk up to and no owner to consult.
             parent: None,
             owner: 0,
-            uid: Mutex::new(RefCell::new(Vec::new())),
-            gid: Mutex::new(RefCell::new(Vec::new())),
+            uid: Locked::new(Vec::new()),
+            gid: Locked::new(Vec::new()),
             setgroups_allowed: AtomicBool::new(true),
             uid_written: AtomicBool::new(false),
             gid_written: AtomicBool::new(false),
@@ -187,10 +186,8 @@ impl UserNs {
             outside: 0,
             len: ID_SPAN,
         };
-        critical_section::with(|cs| {
-            *ns.uid.borrow(cs).borrow_mut() = alloc::vec![identity];
-            *ns.gid.borrow(cs).borrow_mut() = alloc::vec![identity];
-        });
+        ns.uid.with_mut(|slot| *slot = alloc::vec![identity]);
+        ns.gid.with_mut(|slot| *slot = alloc::vec![identity]);
         ns.uid_written.store(true, Ordering::Relaxed);
         ns.gid_written.store(true, Ordering::Relaxed);
         ns
@@ -212,11 +209,11 @@ impl UserNs {
     }
 
     fn uid_snapshot(&self) -> Vec<MapLine> {
-        critical_section::with(|cs| self.uid.borrow(cs).borrow().clone())
+        self.uid.with(|slot| slot.clone())
     }
 
     fn gid_snapshot(&self) -> Vec<MapLine> {
-        critical_section::with(|cs| self.gid.borrow(cs).borrow().clone())
+        self.gid.with(|slot| slot.clone())
     }
 
     /// The id a stored (parent-numbered) uid reads back as *here*.
@@ -333,7 +330,7 @@ impl UserNs {
 
     fn write_map(
         &self,
-        slot: &Mutex<RefCell<Vec<MapLine>>>,
+        slot: &Locked<Vec<MapLine>>,
         written: &AtomicBool,
         text: &str,
         privileged: bool,
@@ -352,7 +349,7 @@ impl UserNs {
                 _ => return Err(mpos_err::EPERM),
             }
         }
-        critical_section::with(|cs| *slot.borrow(cs).borrow_mut() = lines);
+        slot.with_mut(|slot| *slot = lines);
         written.store(true, Ordering::Relaxed);
         Ok(())
     }

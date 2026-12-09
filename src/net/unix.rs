@@ -81,9 +81,6 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 use crate::sched::TaskId;
 use crate::vfs::pipe::DuplexEnd;
@@ -188,7 +185,7 @@ pub struct UnixSock {
     /// `None` is the machine's own namespace, normalized on the way in, so a
     /// task that `setns`ed back into it is the same key as one that never left.
     net_ns: Option<u64>,
-    state: Mutex<RefCell<UnixState>>,
+    state: crate::sync::spin::Locked<UnixState>,
 }
 
 /// One connection waiting in a listener's queue, in the shape its family
@@ -335,7 +332,7 @@ impl UnixSock {
             id,
             typ,
             net_ns,
-            state: Mutex::new(RefCell::new(UnixState {
+            state: crate::sync::spin::Locked::new(UnixState {
                 local: None,
                 peer_name: None,
                 backlog: None,
@@ -352,7 +349,7 @@ impl UnixSock {
                 nonblocking: false,
                 rcvtimeo: (0, 0),
                 sndtimeo: (0, 0),
-            })),
+            }),
         })
     }
 
@@ -363,39 +360,39 @@ impl UnixSock {
     /// The peer's credentials this socket learned at connect, if it is
     /// connected - `SO_PEERCRED`'s answer and `SCM_CREDENTIALS`' payload.
     pub fn peer_cred(&self) -> Option<UCred> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().peer)
+        self.state.with(|st| st.peer)
     }
 
     /// Whether `SO_PASSCRED` is set - whether a read should attach the peer's
     /// credentials.
     pub fn passcred(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().passcred)
+        self.state.with(|st| st.passcred)
     }
 
     /// Set `SO_PASSCRED`, so the next `recvmsg` with room carries a
     /// `SCM_CREDENTIALS`.
     pub fn set_passcred(&self, on: bool) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().passcred = on);
+        self.state.with_mut(|st| st.passcred = on);
     }
 
     /// `SO_RCVTIMEO`, as the pair `setsockopt` stored.
     pub fn rcvtimeo(&self) -> (i32, i32) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().rcvtimeo)
+        self.state.with(|st| st.rcvtimeo)
     }
 
     /// Set `SO_RCVTIMEO` - the bound a blocking read on this socket honours.
     pub fn set_rcvtimeo(&self, tv: (i32, i32)) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().rcvtimeo = tv);
+        self.state.with_mut(|st| st.rcvtimeo = tv);
     }
 
     /// `SO_SNDTIMEO`, as the pair `setsockopt` stored.
     pub fn sndtimeo(&self) -> (i32, i32) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().sndtimeo)
+        self.state.with(|st| st.sndtimeo)
     }
 
     /// Set `SO_SNDTIMEO` - the bound a blocking send on this socket honours.
     pub fn set_sndtimeo(&self, tv: (i32, i32)) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().sndtimeo = tv);
+        self.state.with_mut(|st| st.sndtimeo = tv);
     }
 
     /// Whether this is a datagram socket - the branch the *name* rules route
@@ -457,7 +454,7 @@ impl UnixSock {
     /// The descriptor's `O_NONBLOCK`, carried onto the socket the way the
     /// pipe carries it: the doors answer EAGAIN instead of parking.
     pub fn set_nonblocking(&self, on: bool) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().nonblocking = on);
+        self.state.with_mut(|st| st.nonblocking = on);
     }
 
     /// The receiver's half of a datagram send: queue one whole message and
@@ -471,8 +468,7 @@ impl UnixSock {
         cred: UCred,
         fds: Vec<Arc<crate::vfs::File>>,
     ) -> bool {
-        let waiters = critical_section::with(|cs| {
-            let mut st = self.state.borrow(cs).borrow_mut();
+        let waiters = self.state.with_mut(|st| {
             if st.recvq.len() >= RECVQ_MAX {
                 return None;
             }
@@ -495,14 +491,8 @@ impl UnixSock {
 
     /// The socket `connect` aimed a datagram sender at, while it lives.
     fn dgram_peer(&self) -> Option<Arc<UnixSock>> {
-        critical_section::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow()
-                .dgram_peer
-                .as_ref()
-                .and_then(|w| w.upgrade())
-        })
+        self.state
+            .with(|st| st.dgram_peer.as_ref().and_then(|w| w.upgrade()))
     }
 
     /// The peer a message send aims at with no name given, with Linux's three
@@ -524,8 +514,7 @@ impl UnixSock {
         if let Some(peer) = self.dgram_peer() {
             return Ok(peer);
         }
-        let connected = critical_section::with(|cs| {
-            let mut st = self.state.borrow(cs).borrow_mut();
+        let connected = self.state.with_mut(|st| {
             let was = st.dgram_peer.is_some();
             if was && self.typ == SOCK_DGRAM {
                 st.dgram_peer = None;
@@ -547,7 +536,7 @@ impl UnixSock {
     /// aims at. It is deliberately not a `connect` gate: a datagram socket may
     /// connect again, and each connect moves this.
     fn dgram_connected(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().dgram_peer.is_some())
+        self.state.with(|st| st.dgram_peer.is_some())
     }
 
     /// Whether a *connected* message socket's peer has died, read off the weak
@@ -567,8 +556,7 @@ impl UnixSock {
         if self.typ != SOCK_SEQPACKET {
             return false;
         }
-        critical_section::with(|cs| {
-            let st = self.state.borrow(cs).borrow();
+        self.state.with(|st| {
             st.dgram_peer
                 .as_ref()
                 .is_some_and(|w| w.upgrade().is_none())
@@ -589,8 +577,7 @@ impl UnixSock {
     /// [`Self::message_peer_gone`]).
     pub(crate) fn take_dgram(&self) -> Result<Option<RecvDgram>, VfsError> {
         loop {
-            let (taken, peer_gone) = critical_section::with(|cs| {
-                let mut st = self.state.borrow(cs).borrow_mut();
+            let (taken, peer_gone) = self.state.with_mut(|st| {
                 let taken = st.recvq.pop_front().map(|g| RecvDgram {
                     data: g.data,
                     from: g.from,
@@ -614,7 +601,7 @@ impl UnixSock {
             if peer_gone {
                 return Ok(None);
             }
-            let nonblock = critical_section::with(|cs| self.state.borrow(cs).borrow().nonblocking);
+            let nonblock = self.state.with(|st| st.nonblocking);
             if nonblock {
                 return Err(VfsError::Again);
             }
@@ -640,8 +627,7 @@ impl UnixSock {
     /// too; same probe).
     pub(crate) fn peek_dgram(&self) -> Result<Option<RecvDgram>, VfsError> {
         loop {
-            let (front, peer_gone) = critical_section::with(|cs| {
-                let st = self.state.borrow(cs).borrow();
+            let (front, peer_gone) = self.state.with(|st| {
                 let front = st.recvq.front().map(|g| RecvDgram {
                     data: g.data.clone(),
                     from: g.from.clone(),
@@ -661,7 +647,7 @@ impl UnixSock {
             if peer_gone {
                 return Ok(None);
             }
-            let nonblock = critical_section::with(|cs| self.state.borrow(cs).borrow().nonblocking);
+            let nonblock = self.state.with(|st| st.nonblocking);
             if nonblock {
                 return Err(VfsError::Again);
             }
@@ -682,8 +668,7 @@ impl UnixSock {
     #[cfg(target_os = "none")]
     fn wait_for_dgram(&self) -> VfsResult<()> {
         let me = crate::sched::current();
-        critical_section::with(|cs| {
-            let mut st = self.state.borrow(cs).borrow_mut();
+        self.state.with_mut(|st| {
             if !st.read_waiters.contains(&me) {
                 st.read_waiters.push(me);
             }
@@ -697,12 +682,8 @@ impl UnixSock {
             None => crate::sched::block_until_interruptible(|| self.dgram_ready()),
             Some(deadline) => crate::sched::block_until_nanos(|| self.dgram_ready(), deadline),
         };
-        critical_section::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow_mut()
-                .read_waiters
-                .retain(|&w| w != me);
+        self.state.with_mut(|st| {
+            st.read_waiters.retain(|&w| w != me);
         });
         match end {
             crate::sched::WaitEnd::Interrupted => Err(VfsError::Interrupted),
@@ -722,8 +703,7 @@ impl UnixSock {
     /// wake parks again.
     #[cfg(target_os = "none")]
     fn dgram_ready(&self) -> bool {
-        critical_section::with(|cs| {
-            let st = self.state.borrow(cs).borrow();
+        self.state.with(|st| {
             !st.recvq.is_empty()
                 || (self.typ == SOCK_SEQPACKET
                     && st
@@ -736,20 +716,20 @@ impl UnixSock {
     /// The connected channel, if there is one - the downcast the file
     /// doors and the message syscalls route by.
     fn end_of(&self) -> Option<Arc<DuplexEnd>> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().end.clone())
+        self.state.with(|st| st.end.clone())
     }
 
     /// Whether `connect` has reached this listener's door since the last
     /// `accept` - `poll_ready`'s whole answer for a listening socket.
     fn pending_nonempty(&self) -> bool {
-        critical_section::with(|cs| !self.state.borrow(cs).borrow().pending.is_empty())
+        self.state.with(|st| !st.pending.is_empty())
     }
 
     /// Whether `listen` has been called on this socket - `FIONREAD` tells a
     /// listener (which refuses) from a fresh, unconnected socket (which
     /// answers 0), the two both having no channel.
     pub fn is_listening(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().backlog.is_some())
+        self.state.with(|st| st.backlog.is_some())
     }
 
     /// Whether this socket already answers a name, which is what makes a
@@ -759,7 +739,7 @@ impl UnixSock {
     /// `SOCK_STREAM` end answers `EINVAL`, while the client end of the same
     /// connection - which answers the *unnamed* address - binds happily).
     pub fn is_bound(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().local.is_some())
+        self.state.with(|st| st.local.is_some())
     }
 
     /// The address `getsockname` answers - in whichever namespace it lives.
@@ -769,7 +749,7 @@ impl UnixSock {
     /// ends of a `socketpair`, answer two bytes of `family` alone, where a
     /// `bind` of an empty path answers three - the family and a NUL).
     pub(crate) fn local_addr(&self) -> Option<UnixAddr> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().local.clone())
+        self.state.with(|st| st.local.clone())
     }
 
     /// Whether this socket has a peer at all - the question `getpeername`
@@ -777,17 +757,15 @@ impl UnixSock {
     /// never bound anything still answers (the bare family), while a socket
     /// that never dialled is `ENOTCONN`.
     pub fn is_connected(&self) -> bool {
-        critical_section::with(|cs| {
-            let st = self.state.borrow(cs).borrow();
-            st.end.is_some() || st.dgram_peer.is_some()
-        })
+        self.state
+            .with(|st| st.end.is_some() || st.dgram_peer.is_some())
     }
 
     /// The address of the peer this socket dialled, as the connect recorded
     /// it - what `getpeername` answers, and `None` for a socket that never
     /// dialled anything (a listener, a fresh socket, a bound one).
     pub(crate) fn peer_addr(&self) -> Option<UnixAddr> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().peer_name.clone())
+        self.state.with(|st| st.peer_name.clone())
     }
 }
 
@@ -832,15 +810,9 @@ impl Inode for UnixSock {
     /// (`probe_unixinq.c`, Linux 7.2.9).
     fn fionread(&self) -> Option<VfsResult<usize>> {
         if self.carries_messages() {
-            let queued = critical_section::with(|cs| {
-                self.state
-                    .borrow(cs)
-                    .borrow()
-                    .recvq
-                    .front()
-                    .map(|d| d.data.len())
-                    .unwrap_or(0)
-            });
+            let queued = self
+                .state
+                .with(|st| st.recvq.front().map(|d| d.data.len()).unwrap_or(0));
             return Some(Ok(queued));
         }
         if let Some(end) = self.end_of() {
@@ -921,8 +893,7 @@ impl Inode for UnixSock {
         // and a `MSG_DONTWAIT` receive consults this answer before the take,
         // so a false here would answer `EAGAIN` where Linux answers 0.
         if self.carries_messages() {
-            let (queued, gone) = critical_section::with(|cs| {
-                let st = self.state.borrow(cs).borrow();
+            let (queued, gone) = self.state.with(|st| {
                 (
                     !st.recvq.is_empty(),
                     self.typ == SOCK_SEQPACKET
@@ -984,8 +955,7 @@ impl Inode for UnixSock {
     fn poll_subscribe(&self, id: TaskId) {
         // A message reader waits on the message queue, not the accept one.
         if self.carries_messages() {
-            critical_section::with(|cs| {
-                let mut st = self.state.borrow(cs).borrow_mut();
+            self.state.with_mut(|st| {
                 if !st.read_waiters.contains(&id) {
                     st.read_waiters.push(id);
                 }
@@ -999,8 +969,7 @@ impl Inode for UnixSock {
             end.poll_subscribe(id);
             return;
         }
-        critical_section::with(|cs| {
-            let mut st = self.state.borrow(cs).borrow_mut();
+        self.state.with_mut(|st| {
             if st.end.is_none() && !st.accept_waiters.contains(&id) {
                 st.accept_waiters.push(id);
             }
@@ -1011,8 +980,7 @@ impl Inode for UnixSock {
         if let Some(end) = self.end_of() {
             end.poll_unsubscribe(id);
         }
-        critical_section::with(|cs| {
-            let mut st = self.state.borrow(cs).borrow_mut();
+        self.state.with_mut(|st| {
             st.accept_waiters.retain(|&w| w != id);
             st.read_waiters.retain(|&w| w != id);
         });
@@ -1146,19 +1114,15 @@ fn alloc_in(net_ns: Option<u64>, typ: u16) -> Arc<UnixSock> {
 pub(crate) fn pair(typ: u16) -> (Arc<UnixSock>, Arc<UnixSock>) {
     let first = alloc(typ);
     let second = alloc(typ);
-    critical_section::with(|cs| {
-        let first_cred = first.state.borrow(cs).borrow().owner;
-        let second_cred = second.state.borrow(cs).borrow().owner;
-        {
-            let mut st = first.state.borrow(cs).borrow_mut();
-            st.dgram_peer = Some(Arc::downgrade(&second));
-            st.peer = Some(second_cred);
-        }
-        {
-            let mut st = second.state.borrow(cs).borrow_mut();
-            st.dgram_peer = Some(Arc::downgrade(&first));
-            st.peer = Some(first_cred);
-        }
+    let first_cred = first.state.with(|st| st.owner);
+    let second_cred = second.state.with(|st| st.owner);
+    first.state.with_mut(|st| {
+        st.dgram_peer = Some(Arc::downgrade(&second));
+        st.peer = Some(second_cred);
+    });
+    second.state.with_mut(|st| {
+        st.dgram_peer = Some(Arc::downgrade(&first));
+        st.peer = Some(first_cred);
     });
     (first, second)
 }
@@ -1166,20 +1130,20 @@ pub(crate) fn pair(typ: u16) -> (Arc<UnixSock>, Arc<UnixSock>) {
 /// The outcome `bind` answers: the errno an already-taken name gets, the
 /// table key a successful one records.
 pub(crate) fn bind(sock: &Arc<UnixSock>, _node: Arc<dyn Inode>, path: String, key: (u64, u64)) {
-    critical_section::with(|cs| {
+    critical_section::with(|_cs| {
         UNIX.with_mut(|reg| {
             if let Some(Some(slot)) = reg.slots.get_mut(sock.id - 1) {
                 slot.key = Some(key);
             }
             reg.by_node.insert(key, sock.id);
         });
-        let mut st = sock.state.borrow(cs).borrow_mut();
         // The two facts `bind` records: the table key the name retires by, and
         // the address the fd now answers with. `local` is what `getsockname`
         // reads, and it outlives the name - a listener that `unlink`s its own
         // path still answers it (measured: `getsockname` keeps the bound path
         // after the node is gone, on both ends of a live connection).
-        st.local = Some(UnixAddr::Path(path.clone()));
+        sock.state
+            .with_mut(|st| st.local = Some(UnixAddr::Path(path.clone())));
     });
 }
 
@@ -1202,7 +1166,7 @@ pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
     if sock.is_bound() {
         return err::EINVAL;
     }
-    critical_section::with(|cs| {
+    critical_section::with(|_cs| {
         UNIX.with_mut(|reg| {
             let key = (sock.net_ns, name.clone(), sock.typ);
             if reg.by_name.contains_key(&key) {
@@ -1212,8 +1176,8 @@ pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
             if let Some(Some(slot)) = reg.slots.get_mut(sock.id - 1) {
                 slot.name = Some(key);
             }
-            let mut st = sock.state.borrow(cs).borrow_mut();
-            st.local = Some(UnixAddr::Abstract(name.clone()));
+            sock.state
+                .with_mut(|st| st.local = Some(UnixAddr::Abstract(name.clone())));
             0
         })
     })
@@ -1326,7 +1290,7 @@ pub(crate) fn unbind_node(node: &Arc<dyn Inode>) {
 /// while something names it.
 impl Drop for UnixSock {
     fn drop(&mut self) {
-        let (pending, waiters, peer_waiters) = critical_section::with(|cs| {
+        let (pending, waiters, peer_waiters) = critical_section::with(|_cs| {
             UNIX.with_mut(|reg| {
                 let (node_key, name_key) = match reg.slots.get_mut(self.id - 1) {
                     Some(Some(slot)) => (slot.key.take(), slot.name.take()),
@@ -1339,14 +1303,13 @@ impl Drop for UnixSock {
                     reg.by_name.remove(&name);
                 }
                 reg.slots[self.id - 1] = None;
-                let (pending, waiters, peer) = {
-                    let mut st = self.state.borrow(cs).borrow_mut();
+                let (pending, waiters, peer) = self.state.with_mut(|st| {
                     let pending = core::mem::take(&mut st.pending);
                     let mut waiters = core::mem::take(&mut st.accept_waiters);
                     waiters.append(&mut st.room_waiters);
                     waiters.append(&mut st.read_waiters);
                     (pending, waiters, st.dgram_peer.clone())
-                };
+                });
                 // The far end of a *sequenced-packet* connection is told by its
                 // own weak reference failing, but nothing would make it look:
                 // its pollers sit in its `read_waiters`, and a `DuplexEnd` drop
@@ -1358,10 +1321,9 @@ impl Drop for UnixSock {
                 // timeout (measured in the guest and against a current host:
                 // `docs/notes/probes/probe_unix_close.c`).
                 let peer_waiters = match (self.typ, peer.and_then(|w| w.upgrade())) {
-                    (SOCK_SEQPACKET, Some(peer)) => {
-                        let mut pst = peer.state.borrow(cs).borrow_mut();
-                        core::mem::take(&mut pst.read_waiters)
-                    }
+                    (SOCK_SEQPACKET, Some(peer)) => peer
+                        .state
+                        .with_mut(|pst| core::mem::take(&mut pst.read_waiters)),
                     _ => Vec::new(),
                 };
                 (pending, waiters, peer_waiters)
@@ -1427,20 +1389,19 @@ fn connect_to(
         if !listener.is_dgram() {
             return Err(ConnectRefused::WrongType);
         }
-        critical_section::with(|cs| {
-            let lst = listener.state.borrow(cs).borrow();
-            let cred = lst.owner;
-            let name = lst.local.clone();
-            let mut st = sock.state.borrow(cs).borrow_mut();
-            st.dgram_peer = Some(Arc::downgrade(listener));
-            st.peer = Some(cred);
-            // The name `getpeername` answers, recorded at the connect: it
-            // outlives the peer's death and its node's `unlink` (measured -
-            // a datagram sender still names its peer after the peer is
-            // closed), because Linux keeps it on the socket and not on the
-            // peer.
-            st.peer_name = name;
-        });
+        {
+            let (cred, name) = listener.state.with(|lst| (lst.owner, lst.local.clone()));
+            sock.state.with_mut(|st| {
+                st.dgram_peer = Some(Arc::downgrade(listener));
+                st.peer = Some(cred);
+                // The name `getpeername` answers, recorded at the connect: it
+                // outlives the peer's death and its node's `unlink` (measured -
+                // a datagram sender still names its peer after the peer is
+                // closed), because Linux keeps it on the socket and not on the
+                // peer.
+                st.peer_name = name;
+            });
+        }
         return Ok(());
     }
     // The two ends must agree on what the connection carries. Linux refuses
@@ -1463,9 +1424,8 @@ fn connect_to(
         return connect_messages(sock, listener, nonblock);
     }
     loop {
-        let outcome = critical_section::with(|cs| {
+        let outcome = listener.state.with_mut(|stl| {
             {
-                let mut stl = listener.state.borrow(cs).borrow_mut();
                 let backlog = match stl.backlog {
                     Some(b) => b,
                     None => return ConnectOutcome::Refused,
@@ -1486,9 +1446,8 @@ fn connect_to(
                 // space existed). It also records who it dialed into - the
                 // listener's credentials are this socket's peer from now on.
                 let listener_name = stl.local.clone();
-                let connector_addr = sock.state.borrow(cs).borrow().local.clone();
-                let connector_cred = {
-                    let mut stc = sock.state.borrow(cs).borrow_mut();
+                let connector_addr = sock.state.with(|st| st.local.clone());
+                let connector_cred = sock.state.with_mut(|stc| {
                     let cred = stc.owner;
                     stc.end = Some(client);
                     stc.peer = Some(listener_cred);
@@ -1499,7 +1458,7 @@ fn connect_to(
                     // after the listener `unlink`ed it and closed).
                     stc.peer_name = listener_name.clone();
                     cred
-                };
+                });
                 // The connector's own credentials ride the queued half, so the
                 // socket `accept` mints can report them as its peer - and so
                 // does the connector's address, which an accepted end inherits
@@ -1558,8 +1517,7 @@ fn connect_messages(
 ) -> Result<(), ConnectRefused> {
     loop {
         let server = alloc_in(listener.net_ns, SOCK_SEQPACKET);
-        let (outcome, unqueued) = critical_section::with(|cs| {
-            let mut stl = listener.state.borrow(cs).borrow_mut();
+        let (outcome, unqueued) = listener.state.with_mut(|stl| {
             let backlog = match stl.backlog {
                 Some(b) => b,
                 None => return (ConnectOutcome::Refused, Some(server)),
@@ -1570,23 +1528,21 @@ fn connect_messages(
             let listener_cred = stl.owner;
             let listener_name = stl.local.clone();
             let waiters = stl.accept_waiters.clone();
-            let connector_cred = sock.state.borrow(cs).borrow().owner;
-            let connector_name = sock.state.borrow(cs).borrow().local.clone();
+            let (connector_cred, connector_name) =
+                sock.state.with(|st| (st.owner, st.local.clone()));
             // The connector owns its end immediately, as a stream connector
             // does: connect is not a rendezvous. Its peer is the listener, and
             // both names are recorded on the sockets that answer for them.
-            {
-                let mut stc = sock.state.borrow(cs).borrow_mut();
+            sock.state.with_mut(|stc| {
                 stc.dgram_peer = Some(Arc::downgrade(&server));
                 stc.peer = Some(listener_cred);
                 stc.peer_name = listener_name.clone();
-            }
+            });
             // The accepted end belongs to the listener, not to whichever
             // task happened to call `connect`: `SO_PEERCRED` on the client
             // must read the listener's owner, the same number a stream
             // accept leaves there.
-            {
-                let mut sts = server.state.borrow(cs).borrow_mut();
+            server.state.with_mut(|sts| {
                 sts.owner = listener_cred;
                 sts.dgram_peer = Some(Arc::downgrade(sock));
                 sts.peer = Some(connector_cred);
@@ -1594,7 +1550,7 @@ fn connect_messages(
                 // the connector - the same pair a stream accept leaves.
                 sts.local = listener_name.clone();
                 sts.peer_name = connector_name;
-            }
+            });
             stl.pending.push_back(Pending::Messages(server));
             (ConnectOutcome::Connected(waiters), None)
         });
@@ -1661,29 +1617,22 @@ enum ConnectOutcome {
 #[cfg(target_os = "none")]
 fn room_wait(listener: &Arc<UnixSock>) -> VfsResult<()> {
     let me = crate::sched::current();
-    critical_section::with(|cs| {
-        let mut st = listener.state.borrow(cs).borrow_mut();
+    listener.state.with_mut(|st| {
         if !st.room_waiters.contains(&me) {
             st.room_waiters.push(me);
         }
     });
     let end = crate::sched::block_until_interruptible(|| {
-        critical_section::with(|cs| {
-            let st = listener.state.borrow(cs).borrow();
+        listener.state.with(|st| {
             match st.backlog {
                 Some(b) => admits_one_more(b, st.pending.len()),
                 None => true, // the listener died while we waited
             }
         })
     });
-    critical_section::with(|cs| {
-        listener
-            .state
-            .borrow(cs)
-            .borrow_mut()
-            .room_waiters
-            .retain(|&w| w != me);
-    });
+    listener
+        .state
+        .with_mut(|st| st.room_waiters.retain(|&w| w != me));
     match end {
         crate::sched::WaitEnd::Interrupted => Err(VfsError::Interrupted),
         _ => Ok(()),
@@ -1696,8 +1645,7 @@ fn room_wait(listener: &Arc<UnixSock>) -> VfsResult<()> {
 /// exactly like the pipe's wait is.
 pub(crate) fn accept_once(sock: &UnixSock, nonblock: bool) -> Result<Pending, isize> {
     loop {
-        let popped = critical_section::with(|cs| {
-            let mut st = sock.state.borrow(cs).borrow_mut();
+        let popped = sock.state.with_mut(|st| {
             match st.pending.pop_front() {
                 Some(conn) => {
                     // Room for a blocked connect, if any waits.
@@ -1749,8 +1697,7 @@ enum AcceptStep {
 #[cfg(target_os = "none")]
 fn accept_blocking_step(sock: &UnixSock) -> AcceptStep {
     let me = crate::sched::current();
-    critical_section::with(|cs| {
-        let mut st = sock.state.borrow(cs).borrow_mut();
+    sock.state.with_mut(|st| {
         if !st.accept_waiters.contains(&me) {
             st.accept_waiters.push(me);
         }
@@ -1761,8 +1708,7 @@ fn accept_blocking_step(sock: &UnixSock) -> AcceptStep {
         None => crate::sched::block_until_interruptible(|| sock.pending_nonempty()),
         Some(deadline) => crate::sched::block_until_nanos(|| sock.pending_nonempty(), deadline),
     };
-    critical_section::with(|cs| {
-        let mut st = sock.state.borrow(cs).borrow_mut();
+    sock.state.with_mut(|st| {
         st.accept_waiters.retain(|&w| w != me);
     });
     match end {
@@ -1806,8 +1752,7 @@ pub(crate) fn listen(sock: &UnixSock, backlog: i32) -> Result<(), isize> {
         return Err(err::EINVAL);
     }
     let cap = clamp_backlog(backlog);
-    critical_section::with(|cs| {
-        let mut st = sock.state.borrow(cs).borrow_mut();
+    sock.state.with_mut(|st| {
         st.backlog = Some(cap);
     });
     Ok(())
@@ -2395,8 +2340,7 @@ impl UnixSock {
         name: Option<UnixAddr>,
         peer_name: Option<UnixAddr>,
     ) {
-        critical_section::with(|cs| {
-            let mut st = self.state.borrow(cs).borrow_mut();
+        self.state.with_mut(|st| {
             st.end = Some(end);
             st.peer = Some(peer);
             // The accepted end's own address is the listener's, and it is what

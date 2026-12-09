@@ -33,9 +33,6 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 use super::virtio::NetDevice;
 use crate::mm::{alloc_frames, free_frames, phys_to_virt};
@@ -174,8 +171,8 @@ pub struct E1000 {
     /// BAR0's registers, mapped into the device window.
     base: usize,
     mac: [u8; 6],
-    rx: Mutex<RefCell<RxRing>>,
-    tx: Mutex<RefCell<TxRing>>,
+    rx: crate::sync::spin::Locked<RxRing>,
+    tx: crate::sync::spin::Locked<TxRing>,
 }
 
 struct RxRing {
@@ -335,18 +332,18 @@ impl E1000 {
         Some(Arc::new(E1000 {
             base,
             mac,
-            rx: Mutex::new(RefCell::new(RxRing {
+            rx: crate::sync::spin::Locked::new(RxRing {
                 ring: rx_ring,
                 buffers: rx_buffers,
                 next: 0,
-            })),
-            tx: Mutex::new(RefCell::new(TxRing {
+            }),
+            tx: crate::sync::spin::Locked::new(TxRing {
                 ring: tx_ring,
                 buffers: tx_buffers,
                 next: 0,
                 head: 0,
                 in_flight: 0,
-            })),
+            }),
         }))
     }
 
@@ -360,12 +357,9 @@ impl E1000 {
 
     /// One frame the card has received, if there is one.
     pub fn poll(&self) -> Option<Vec<u8>> {
-        critical_section::with(|cs| {
-            // A quiet tick is when the card's retired descriptors are noticed:
-            // the send path only looks when it needs a slot, and this is the
-            // other half that keeps the ring from filling under a burst.
-            self.tx.borrow(cs).borrow_mut().retire();
-            let mut ring = self.rx.borrow(cs).borrow_mut();
+        // Lock order: rx, then tx.
+        self.rx.with_mut(|ring| {
+            self.tx.with_mut(|tx| tx.retire());
             let index = ring.next;
             // SAFETY: `index` is below `RX_DESCRIPTORS` and the descriptor page
             // holds that many entries.
@@ -416,8 +410,7 @@ impl E1000 {
         if frame.len() > RX_BUFFER_BYTES {
             return false;
         }
-        critical_section::with(|cs| {
-            let mut ring = self.tx.borrow(cs).borrow_mut();
+        self.tx.with_mut(|ring| {
             ring.retire();
 
             let index = ring.next;

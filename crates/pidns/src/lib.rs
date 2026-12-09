@@ -81,9 +81,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-use critical_section::Mutex;
 
 /// One PID namespace: a two-way map between task slots and the numbers this
 /// namespace knows them by.
@@ -117,7 +115,7 @@ pub struct PidNs {
     /// cursor only moves forward, and this flag says why that is not merely a
     /// property of the counter.
     sealed: AtomicBool,
-    numbers: Mutex<RefCell<Numbers>>,
+    numbers: mpos_spin::Locked<Numbers>,
 }
 
 /// The maps and the cursor, behind one lock: they are only ever read or written
@@ -157,7 +155,7 @@ impl PidNs {
             ns_id,
             parent: None,
             sealed: AtomicBool::new(false),
-            numbers: Mutex::new(RefCell::new(Numbers::default())),
+            numbers: mpos_spin::Locked::new(Numbers::default()),
         })
     }
 
@@ -176,7 +174,7 @@ impl PidNs {
             ns_id,
             parent: Some(parent.clone()),
             sealed: AtomicBool::new(false),
-            numbers: Mutex::new(RefCell::new(Numbers::default())),
+            numbers: mpos_spin::Locked::new(Numbers::default()),
         })
     }
 
@@ -237,19 +235,14 @@ impl PidNs {
     /// `getppid(2)` a 0 for a task whose parent stayed outside, and that stops
     /// `kill` from acting on a number it does not have.
     pub fn number_of(&self, slot: usize) -> Option<u32> {
-        critical_section::with(|cs| self.numbers.borrow(cs).borrow().by_slot.get(&slot).copied())
+        self.numbers
+            .with(|numbers| numbers.by_slot.get(&slot).copied())
     }
 
     /// The task this namespace knows `number` as, if it has one.
     pub fn task_of(&self, number: u32) -> Option<usize> {
-        critical_section::with(|cs| {
-            self.numbers
-                .borrow(cs)
-                .borrow()
-                .by_number
-                .get(&number)
-                .copied()
-        })
+        self.numbers
+            .with(|numbers| numbers.by_number.get(&number).copied())
     }
 
     /// Whether `slot` is this namespace's **init** - the task it knows by the
@@ -351,8 +344,7 @@ impl PidNs {
     /// One level's half of [`PidNs::allocate`]: a number this level has not
     /// spent, at every level including the root.
     fn insert(&self, slot: usize) -> u32 {
-        critical_section::with(|cs| {
-            let mut numbers = self.numbers.borrow(cs).borrow_mut();
+        self.numbers.with_mut(|numbers| {
             if let Some(&already) = numbers.by_slot.get(&slot) {
                 return already;
             }
@@ -368,8 +360,7 @@ impl PidNs {
     /// back. The counter is never rewound, which is the whole property - a
     /// caller holding an old number must not see it resolve to somebody else.
     fn forget(&self, slot: usize) {
-        critical_section::with(|cs| {
-            let mut numbers = self.numbers.borrow(cs).borrow_mut();
+        self.numbers.with_mut(|numbers| {
             if let Some(number) = numbers.by_slot.remove(&slot) {
                 numbers.by_number.remove(&number);
             }

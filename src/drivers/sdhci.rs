@@ -19,8 +19,6 @@
 //! polls.
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 use crate::sdhci::{self as sdhci, ExtCsd, ResponseType};
 use sdhci::regs;
@@ -407,12 +405,12 @@ impl Card {
 
 /// The card as the block layer sees it.
 pub struct SdDisk {
-    card: Mutex<RefCell<Card>>,
+    card: crate::sync::spin::Locked<Card>,
 }
 
 impl SdDisk {
     fn with<T>(&self, f: impl FnOnce(&mut Card) -> T) -> T {
-        critical_section::with(|cs| f(&mut self.card.borrow(cs).borrow_mut()))
+        self.card.with_mut(f)
     }
 }
 
@@ -511,6 +509,6 @@ fn bring_up_controller(device: &crate::pci::Device) -> Option<Arc<dyn crate::blk
         csd.bus_width + 1
     );
     Some(Arc::new(SdDisk {
-        card: Mutex::new(RefCell::new(card)),
+        card: crate::sync::spin::Locked::new(card),
     }))
 }

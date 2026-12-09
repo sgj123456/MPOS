@@ -28,9 +28,6 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 use crate::drivers::virtio::input::{EvdevCaps, EvdevNode, INPUT_MAJOR, input_minor};
 use crate::evdev::RECORD;
@@ -83,7 +80,7 @@ pub struct Uinput {
     /// Where a created device's node has to appear: the same `/dev/input` the
     /// bus's own devices are in, because that is where an evdev reader looks.
     input_dir: Arc<DevDirNode>,
-    state: Mutex<RefCell<State>>,
+    state: crate::sync::spin::Locked<State>,
     /// The node's mode and owner, kept so `chmod`/`chown` stick (see
     /// `crate::vfs::devfs::NodePerms`).
     perms: crate::vfs::devfs::NodePerms,
@@ -101,30 +98,23 @@ impl Uinput {
             // have a static rule for it, so what a caller finds at the node is
             // the birth mode unless somebody writes a rule.
             perms: crate::vfs::devfs::NodePerms::new(crate::vfs::devfs::BIRTH_RESTRICTED, 0, 0),
-            state: Mutex::new(RefCell::new(State {
+            state: crate::sync::spin::Locked::new(State {
                 clients: Vec::new(),
                 next_index: first_index,
-            })),
+            }),
         })
     }
 
     /// `UI_SET_*BIT`: declare one bit on the device `ofd` is building. `false`
     /// is the `EINVAL` Linux answers for a bit the request cannot carry.
     pub fn set_bit(&self, ofd: u64, set: BitSet, code: usize) -> bool {
-        critical_section::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow_mut()
-                .client(ofd)
-                .device
-                .set_bit(set, code)
-        })
+        self.state
+            .with_mut(|state| state.client(ofd).device.set_bit(set, code))
     }
 
     /// `UI_DEV_SETUP`: the name and identity the device will report.
     pub fn setup(&self, ofd: u64, name: String, id: [u16; 4]) {
-        critical_section::with(|cs| {
-            let mut state = self.state.borrow(cs).borrow_mut();
+        self.state.with_mut(|state| {
             let device = &mut state.client(ofd).device;
             device.name = name;
             device.id = id;
@@ -139,8 +129,7 @@ impl Uinput {
     /// and a nameless one is one no reader can tell from any other. Asking
     /// twice is not an error and not a second device - it is the same claim.
     pub fn create(&self, ofd: u64) -> bool {
-        let made = critical_section::with(|cs| {
-            let mut state = self.state.borrow(cs).borrow_mut();
+        let made = self.state.with_mut(|state| {
             if state
                 .clients
                 .iter()
@@ -192,8 +181,7 @@ impl Uinput {
     /// ended. The description itself survives, which is Linux's contract: the
     /// descriptor outlives the device it made, and can make another.
     pub fn destroy(&self, ofd: u64) {
-        let gone = critical_section::with(|cs| {
-            let mut state = self.state.borrow(cs).borrow_mut();
+        let gone = self.state.with_mut(|state| {
             let client = state.clients.iter_mut().find(|c| c.ofd == ofd)?;
             Some((client.node.take()?, client.name.take()?))
         });
@@ -214,13 +202,8 @@ impl Uinput {
     /// inherit a device it never made.
     pub fn forget(&self, ofd: u64) {
         self.destroy(ofd);
-        critical_section::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow_mut()
-                .clients
-                .retain(|c| c.ofd != ofd);
-        });
+        self.state
+            .with_mut(|state| state.clients.retain(|c| c.ofd != ofd));
     }
 
     /// The `'U'`-typed requests: the whole of `/dev/uinput`'s contract.
@@ -305,10 +288,8 @@ impl Uinput {
     /// `None` is a description with no device behind it yet - a write before
     /// `UI_DEV_CREATE`, which Linux also refuses.
     fn inject(&self, ofd: u64, bytes: &[u8]) -> Option<usize> {
-        let node = critical_section::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow()
+        let node = self.state.with(|state| {
+            state
                 .clients
                 .iter()
                 .find(|c| c.ofd == ofd)

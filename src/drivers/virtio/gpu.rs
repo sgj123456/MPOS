@@ -24,10 +24,7 @@
 //! and `fb_fix_screeninfo` every fbdev program starts by reading.
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-use critical_section::Mutex;
 
 use crate::mm::{self, PAGE_SIZE};
 use crate::vfs::{Inode, Metadata, NodeKind, Ready, VfsResult};
@@ -90,7 +87,7 @@ pub struct VirtioGpuDev {
     /// fullscreen toggle is exactly that - and the driver follows by rebuilding
     /// the resource ([`VirtioGpuDev::resized`], and the resize step in
     /// `drivers::video::render`).
-    scanout: Mutex<RefCell<Scanout>>,
+    scanout: crate::sync::spin::Locked<Scanout>,
     /// Whether userland has ever mapped the pixels. A resize would like to
     /// hand the old block back to the allocator, and must not while a mapping
     /// of it may still exist: a program writing through a mapping that stopped
@@ -123,7 +120,7 @@ pub struct VirtioGpuDev {
     /// back believes its mode is already set, never commits one, and has every
     /// frame it then sends refused for not fitting the size the card is
     /// actually driving.
-    presented: Mutex<RefCell<Option<(u32, u32)>>>,
+    presented: crate::sync::spin::Locked<Option<(u32, u32)>>,
 }
 
 impl VirtioGpuDev {
@@ -179,7 +176,7 @@ impl VirtioGpuDev {
     /// snapshot - see [`Scanout`] for the write that reading them separately
     /// would allow.
     pub fn scanout(&self) -> Scanout {
-        critical_section::with(|cs| *self.scanout.borrow(cs).borrow())
+        self.scanout.with(|scanout| *scanout)
     }
 
     /// The resolution the framebuffer is driving - what `FBIOGET_VSCREENLINFO`
@@ -231,8 +228,8 @@ impl VirtioGpuDev {
     /// A new scanout: the geometry and the block it lives in, as
     /// `drivers::video::render` set them up after a resize.
     pub fn resized(&self, width: u32, height: u32, fb_phys: usize, fb_len: usize) {
-        critical_section::with(|cs| {
-            *self.scanout.borrow(cs).borrow_mut() = Scanout {
+        self.scanout.with_mut(|scanout| {
+            *scanout = Scanout {
                 width,
                 height,
                 fb_phys,
@@ -249,17 +246,14 @@ impl VirtioGpuDev {
     /// scanout, the driver's private framebuffer's geometry is a fact about a
     /// buffer nobody is showing.
     pub fn presenting_client(&self, width: u32, height: u32) {
-        critical_section::with(|cs| {
-            *self.presented.borrow(cs).borrow_mut() = Some((width, height));
-        });
+        self.presented
+            .with_mut(|presented| *presented = Some((width, height)));
     }
 
     /// The scanout is back on this driver's own framebuffer, so its geometry is
     /// the answer again.
     pub fn presenting_own_framebuffer(&self) {
-        critical_section::with(|cs| {
-            *self.presented.borrow(cs).borrow_mut() = None;
-        });
+        self.presented.with_mut(|presented| *presented = None);
     }
 
     /// The size the screen is *actually* driving: the presented resource's when
@@ -270,7 +264,7 @@ impl VirtioGpuDev {
     /// against - so it must be the size a viewer of the screen would measure,
     /// which is the presented resource's, not the private buffer's.
     pub fn driven_dims(&self) -> (u32, u32) {
-        match critical_section::with(|cs| *self.presented.borrow(cs).borrow()) {
+        match self.presented.with(|presented| *presented) {
             Some(dims) => dims,
             None => self.dims(),
         }
@@ -311,16 +305,16 @@ impl VirtioGpuDev {
         let pages = fb_len.div_ceil(PAGE_SIZE);
 
         let dev = Arc::new(VirtioGpuDev {
-            scanout: Mutex::new(RefCell::new(Scanout {
+            scanout: crate::sync::spin::Locked::new(Scanout {
                 width: dims.0,
                 height: dims.1,
                 fb_phys,
                 fb_len,
                 stride: dims.0,
-            })),
+            }),
             mapped: AtomicBool::new(false),
             desired: AtomicUsize::new(pack_dims(dims.0, dims.1)),
-            presented: Mutex::new(RefCell::new(None)),
+            presented: crate::sync::spin::Locked::new(None),
         });
 
         // The pages now have more than one kind of owner: the device DMAes

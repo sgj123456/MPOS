@@ -17,9 +17,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::input::{AbsInfo, InputEvent, VirtIOInput};
 use virtio_drivers::device::socket::{VsockAddr, VsockEvent};
 use virtio_drivers::transport::Transport;
@@ -585,28 +583,26 @@ pub trait InputDevice: Send + Sync {
 /// `Hal`), which is what lets `VirtioInputDev<T>` satisfy the contract's own
 /// `Send + Sync`.
 pub struct VirtioInputDev<T: Transport> {
-    device: Mutex<RefCell<VirtIOInput<HalImpl, T>>>,
+    device: crate::sync::spin::Locked<VirtIOInput<HalImpl, T>>,
 }
 
 impl<T: Transport> VirtioInputDev<T> {
     /// The device, parked behind the lock the contract's methods take.
     pub fn new(device: VirtIOInput<HalImpl, T>) -> Self {
         VirtioInputDev {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
         }
     }
 }
 
 impl<T: Transport + Send> InputDevice for VirtioInputDev<T> {
     fn name(&self) -> Option<String> {
-        critical_section::with(|cs| self.device.borrow(cs).borrow_mut().name().ok())
+        self.device.with_mut(|__v| __v.name().ok())
     }
 
     fn ev_bits(&self, event_type: u8) -> Vec<u8> {
-        critical_section::with(|cs| {
-            self.device
-                .borrow(cs)
-                .borrow_mut()
+        self.device.with_mut(|device| {
+            device
                 .ev_bits(event_type)
                 .map(|bits| bits.into_vec())
                 .unwrap_or_default()
@@ -614,14 +610,12 @@ impl<T: Transport + Send> InputDevice for VirtioInputDev<T> {
     }
 
     fn abs_info(&self, axis: u8) -> Option<AbsInfo> {
-        critical_section::with(|cs| self.device.borrow(cs).borrow_mut().abs_info(axis).ok())
+        self.device.with_mut(|__v| __v.abs_info(axis).ok())
     }
 
     fn prop_bits(&self) -> Vec<u8> {
-        critical_section::with(|cs| {
-            self.device
-                .borrow(cs)
-                .borrow_mut()
+        self.device.with_mut(|device| {
+            device
                 .prop_bits()
                 .map(|bits| bits.into_vec())
                 .unwrap_or_default()
@@ -629,10 +623,8 @@ impl<T: Transport + Send> InputDevice for VirtioInputDev<T> {
     }
 
     fn ids(&self) -> Option<[u16; 4]> {
-        critical_section::with(|cs| {
-            self.device
-                .borrow(cs)
-                .borrow_mut()
+        self.device.with_mut(|device| {
+            device
                 .ids()
                 .ok()
                 .map(|ids| [ids.bustype, ids.vendor, ids.product, ids.version])
@@ -640,7 +632,7 @@ impl<T: Transport + Send> InputDevice for VirtioInputDev<T> {
     }
 
     fn pop_pending_event(&self) -> Option<InputEvent> {
-        critical_section::with(|cs| self.device.borrow(cs).borrow_mut().pop_pending_event())
+        self.device.with_mut(|__v| __v.pop_pending_event())
     }
 }
 

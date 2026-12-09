@@ -322,6 +322,9 @@ fn set_next(slot: usize, next: usize) {
     unsafe { (slot as *mut usize).write(next) };
 }
 
+// The `SpinLock` is the cross-core exclusion; the inner `critical_section::Mutex<RefCell<Slab>>` only
+// catches a same-core re-entry (allocation inside allocation), which is a mask's job, not a lock's
+// (`docs/notes/17-smp-deferral.md`'s Rule 1 shape).
 pub struct KernelHeap(Mutex<RefCell<Slab>>, crate::sync::spin::SpinLock<()>);
 
 impl KernelHeap {

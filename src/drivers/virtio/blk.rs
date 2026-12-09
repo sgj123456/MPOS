@@ -13,9 +13,7 @@
 //! device cannot tell the difference.
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::blk::{BlkReq, BlkResp, VirtIOBlk};
 use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::DeviceFunction;
@@ -82,7 +80,7 @@ pub struct VirtioBlk {
     /// The device, behind a lock: a request needs the crate's `&mut`, and
     /// [`BlockDev`] hands out `&self` because a filesystem takes the whole
     /// device and shares it with everyone it mounts it for.
-    device: Mutex<RefCell<VirtIOBlk<HalImpl, PciTransport>>>,
+    device: crate::sync::spin::Locked<VirtIOBlk<HalImpl, PciTransport>>,
     sectors: u64,
 }
 
@@ -191,9 +189,8 @@ impl VirtioBlk {
         // also what lets the drain below run: it proves any completed entry
         // already in the ring has no living owner, and ours is submitted
         // behind a clean head.
-        let token = critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            super::drain_abandoned(&mut device);
+        let token = self.device.with_mut(|device| {
+            super::drain_abandoned(device);
             // SAFETY: the buffers are borrowed by the device from here until
             // the matching `complete_*` below; this task parks inside the call
             // holding neither reference, which is the crate's own contract.
@@ -236,8 +233,7 @@ impl VirtioBlk {
             if blk_irq::completed() {
                 break;
             }
-            let done = critical_section::with(|cs| {
-                let mut device = self.device.borrow(cs).borrow_mut();
+            let done = self.device.with_mut(|device| {
                 match device.peek_used() {
                     // The wire lost the wake but the work is done: mark the
                     // mailbox and finish now.
@@ -269,8 +265,7 @@ impl VirtioBlk {
             deadline = crate::hal::since_boot_nanos() + WAIT_NS;
         }
 
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
+        self.device.with_mut(|device| {
             while device.peek_used() != Some(token) {
                 core::hint::spin_loop();
             }
@@ -310,9 +305,8 @@ impl VirtioBlk {
     /// drain carries, so the drain runs first and the pop lands on a clean
     /// ring.
     fn transfer_sync(&self, block: usize, xfer: Xfer<'_>) {
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            super::drain_abandoned(&mut device);
+        self.device.with_mut(|device| {
+            super::drain_abandoned(device);
             let result = match xfer {
                 Xfer::Read(buf) => device.read_blocks(block, buf),
                 Xfer::Write(buf) => device.write_blocks(block, buf),
@@ -413,10 +407,7 @@ impl BlockDev for VirtioBlk {
         // The Flush request carries no data; an error answer (or a device
         // that never advertised VIRTIO_BLK_F_FLUSH) says the transport
         // promises no ordering beyond what it already gave the writes.
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            device.flush().is_ok()
-        })
+        self.device.with_mut(|device| device.flush().is_ok())
     }
 }
 
@@ -477,7 +468,7 @@ impl VirtioBlk {
         }
 
         let dev = Arc::new(VirtioBlk {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
             sectors,
         });
         // The boot self-test drives the concrete driver - the trait's shape
@@ -507,9 +498,8 @@ impl super::SelftestBlk for VirtioBlk {
         }
         let mut req = BlkReq::default();
         let mut resp = BlkResp::default();
-        let token = critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            super::drain_abandoned(&mut device);
+        let token = self.device.with_mut(|device| {
+            super::drain_abandoned(device);
             // SAFETY: the buffers are lent to the device for the transfer, and
             // the suite's buf outlives this call.
             unsafe { device.read_blocks_nb(block, &mut req, buf, &mut resp) }.ok()
@@ -524,10 +514,9 @@ impl super::SelftestBlk for VirtioBlk {
         // order past any real latency; `None` is the suite's "report it".
         let deadline = crate::hal::since_boot_nanos() + 2_000_000_000;
         while crate::hal::since_boot_nanos() < deadline {
-            let done = critical_section::with(|cs| {
-                let mut device = self.device.borrow(cs).borrow_mut();
-                device.peek_used() == Some(token)
-            });
+            let done = self
+                .device
+                .with_mut(|device| device.peek_used() == Some(token));
             if done {
                 // The abandoned half: the claim goes back, the entry stays.
                 blk_irq::finish_request();

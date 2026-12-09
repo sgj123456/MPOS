@@ -42,10 +42,9 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::cell::RefCell;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
-use critical_section::Mutex;
+use mpos_spin::Locked;
 
 /// One end of an offset, in the two halves `struct timespec` is written in:
 /// whole seconds and a non-negative nanosecond remainder.
@@ -89,8 +88,8 @@ pub const NAMES: [&str; 2] = ["monotonic", "boottime"];
 /// One time namespace: the pair of offsets its members read their monotonic
 /// clocks through, the number it is known by, and whether it has been entered.
 ///
-/// The offsets are behind the ordinary `critical_section::Mutex<RefCell<_>>`
-/// because a namespace is *shared*: every child of the process that made it
+/// The offsets are behind the ordinary `Locked<_>` because a namespace is
+/// *shared*: every child of the process that made it
 /// points at the same object, so what the offsets file writes has to be visible
 /// to all of them and not merely to the writer. In practice they are written
 /// once, before any of those children exist, and the freeze below is what keeps
@@ -100,7 +99,7 @@ pub struct TimeNs {
     /// The number this namespace is known by: `time:[<id>]` in
     /// `/proc/<pid>/ns/time`, and what `setns` compares two of them by.
     id: u64,
-    offsets: Mutex<RefCell<[Offset; 2]>>,
+    offsets: Locked<[Offset; 2]>,
     /// Whether a task has been created in this namespace yet.
     ///
     /// Linux's `timens_offsets_write` refuses the write the moment one has, and
@@ -124,7 +123,7 @@ impl TimeNs {
     pub fn fresh(id: u64) -> Arc<TimeNs> {
         Arc::new(TimeNs {
             id,
-            offsets: Mutex::new(RefCell::new([Offset::default(); 2])),
+            offsets: Locked::new([Offset::default(); 2]),
             frozen: AtomicBool::new(false),
         })
     }
@@ -158,7 +157,7 @@ impl TimeNs {
     }
 
     fn snapshot(&self) -> [Offset; 2] {
-        critical_section::with(|cs| *self.offsets.borrow(cs).borrow())
+        self.offsets.with(|offsets| *offsets)
     }
 
     /// The pair as nanoseconds, `(monotonic, boottime)`. What the clock reader
@@ -213,7 +212,7 @@ impl TimeNs {
         if parse_offsets(text, &mut next).is_err() {
             return Err(mpos_err::EINVAL);
         }
-        critical_section::with(|cs| *self.offsets.borrow(cs).borrow_mut() = next);
+        self.offsets.with_mut(|offsets| *offsets = next);
         Ok(())
     }
 }

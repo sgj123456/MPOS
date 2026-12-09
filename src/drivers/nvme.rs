@@ -35,8 +35,6 @@
 //! this disk existing.
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 use crate::mm::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::nvme as regs;
@@ -190,7 +188,7 @@ struct NvmeDisk {
     base: usize,
     /// The doorbell stride, from the capability.
     stride: u32,
-    q: Mutex<RefCell<Queues>>,
+    q: crate::sync::spin::Locked<Queues>,
     nsid: u32,
     lba_shift: u8,
     sectors: u64,
@@ -291,8 +289,7 @@ impl NvmeDisk {
             return false;
         }
         let count_lbas = (within + bytes).div_ceil(lba_bytes).max(1) as u16;
-        critical_section::with(|cs| {
-            let mut q = self.q.borrow(cs).borrow_mut();
+        self.q.with_mut(|q| {
             let q = &mut *q;
             let bounce = q.bounce.virt();
             if write {
@@ -325,8 +322,7 @@ impl NvmeDisk {
 
     /// The admin ring's submit-and-wait, for the bring-up sequence.
     fn admin(&self, command: regs::Command) -> Option<regs::Completion> {
-        critical_section::with(|cs| {
-            let mut q = self.q.borrow(cs).borrow_mut();
+        self.q.with_mut(|q| {
             let q = &mut *q;
             self.submit_and_wait(&mut q.admin_sq, &mut q.admin_cq, 0, 0, command)
         })
@@ -380,8 +376,7 @@ impl crate::blk::BlockDev for NvmeDisk {
     /// for "push the volatile cache down", which is what the block layer's
     /// commit points ask for.
     fn flush(&self) -> bool {
-        critical_section::with(|cs| {
-            let mut q = self.q.borrow(cs).borrow_mut();
+        self.q.with_mut(|q| {
             let q = &mut *q;
             let command = regs::Command::flush(self.nsid);
             match self.submit_and_wait(&mut q.io_sq, &mut q.io_cq, IO_QID, IO_QID, command) {
@@ -497,7 +492,7 @@ fn bring_up_controller(device: &crate::pci::Device) -> Option<Arc<dyn crate::blk
     let disk = NvmeDisk {
         base,
         stride: caps.stride_bytes,
-        q: Mutex::new(RefCell::new(Queues {
+        q: crate::sync::spin::Locked::new(Queues {
             // The admin ring: submissions on one page, completions on the
             // other - the controller writes the latter with its phase bit
             // set on the first lap, which is what the completion builder
@@ -509,7 +504,7 @@ fn bring_up_controller(device: &crate::pci::Device) -> Option<Arc<dyn crate::blk
             io_sq: Queue::submission(core::ptr::null_mut(), 1),
             io_cq: Queue::completion(core::ptr::null_mut(), 1),
             bounce,
-        })),
+        }),
         nsid: NSID,
         lba_shift: 9,
         sectors: 0,
@@ -585,8 +580,7 @@ fn bring_up_controller(device: &crate::pci::Device) -> Option<Arc<dyn crate::blk
         return None;
     }
     {
-        critical_section::with(|cs| {
-            let mut q = disk.q.borrow(cs).borrow_mut();
+        disk.q.with_mut(|q| {
             q.io_cq = Queue::completion(io_cq_page.virt(), IO_QDEPTH);
             q.io_sq = Queue::submission(io_sq_page.virt(), IO_QDEPTH);
         });

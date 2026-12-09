@@ -16,9 +16,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::net::VirtIONet;
 use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::DeviceFunction;
@@ -75,7 +73,7 @@ const BUFFER_BYTES: usize = 2048;
 pub struct VirtioNet {
     /// The device, behind a lock: every operation the crate offers needs
     /// `&mut`, and the network stack holds the device by `Arc` and shares it.
-    device: Mutex<RefCell<VirtIONet<HalImpl, PciTransport, QUEUE_SIZE>>>,
+    device: crate::sync::spin::Locked<VirtIONet<HalImpl, PciTransport, QUEUE_SIZE>>,
     mac: [u8; 6],
 }
 
@@ -101,8 +99,7 @@ impl VirtioNet {
     /// is a buffer the device cannot fill, and the queue would shrink by one
     /// every time a frame arrived.
     pub fn poll(&self) -> Option<Vec<u8>> {
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
+        self.device.with_mut(|device| {
             if !device.can_recv() {
                 return None;
             }
@@ -119,8 +116,7 @@ impl VirtioNet {
 
     /// Hand one frame to the device.
     pub fn transmit(&self, frame: &[u8]) -> bool {
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
+        self.device.with_mut(|device| {
             if !device.can_send() {
                 return false;
             }
@@ -146,8 +142,8 @@ impl VirtioNet {
     /// drained what the frames there was to drain, and this clears the
     /// interrupt status so the next arrival can raise its vector again.
     pub fn ack_interrupt(&self) {
-        critical_section::with(|cs| {
-            let _ = self.device.borrow(cs).borrow_mut().ack_interrupt();
+        self.device.with_mut(|device| {
+            let _ = device.ack_interrupt();
         });
     }
 
@@ -210,7 +206,7 @@ impl VirtioNet {
         pci::claim(&func, super::PCI_DRIVER);
 
         Some(Arc::new(VirtioNet {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
             mac,
         }))
     }

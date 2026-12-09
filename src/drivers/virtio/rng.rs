@@ -22,9 +22,7 @@
 //! to this class).
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::rng::VirtIORng;
 use virtio_drivers::transport::Transport;
 
@@ -47,14 +45,14 @@ const DEVICE_RNG: &[u16] = &[0x1005, 0x1045];
 /// the arrangement each transport had when it owned its own wrapper type,
 /// stated once.
 pub struct VirtioRng<T: Transport> {
-    device: Mutex<RefCell<VirtIORng<HalImpl, T>>>,
+    device: crate::sync::spin::Locked<VirtIORng<HalImpl, T>>,
 }
 
 impl<T: Transport> VirtioRng<T> {
     /// Wrap a device the machine's bus already opened.
     pub fn new(device: VirtIORng<HalImpl, T>) -> Self {
         VirtioRng {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
         }
     }
 }
@@ -66,10 +64,8 @@ impl<T: Transport + Send> EntropySource for VirtioRng<T> {
     /// answer means: the seed mixer skips its mix, and `/dev/hwrng` reports
     /// the count as the read it was.
     fn fill(&self, out: &mut [u8]) -> usize {
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            device.request_entropy(out).unwrap_or(0)
-        })
+        self.device
+            .with_mut(|device| device.request_entropy(out).unwrap_or(0))
     }
 }
 

@@ -28,9 +28,6 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 use crate::drivers::virtio::VsockDevice;
 use crate::err;
@@ -232,21 +229,21 @@ struct VsockState {
 
 pub struct VsockSock {
     id: usize,
-    state: Mutex<RefCell<VsockState>>,
+    state: crate::sync::spin::Locked<VsockState>,
 }
 
 impl VsockSock {
     fn new(id: usize) -> Arc<Self> {
         Arc::new(VsockSock {
             id,
-            state: Mutex::new(RefCell::new(VsockState {
+            state: crate::sync::spin::Locked::new(VsockState {
                 phase: Phase::Fresh,
                 local_port: None,
                 peer: None,
                 backlog: VecDeque::new(),
                 shut_read: false,
                 shut_write: false,
-            })),
+            }),
         })
     }
 
@@ -257,27 +254,26 @@ impl VsockSock {
     }
 
     fn port(&self) -> Option<u32> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().local_port)
+        self.state.with(|state| state.local_port)
     }
 
     fn peer(&self) -> Option<VsockAddr> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().peer)
+        self.state.with(|state| state.peer)
     }
 
     fn phase(&self) -> Phase {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().phase)
+        self.state.with(|state| state.phase)
     }
 
     fn set_phase(&self, phase: Phase) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().phase = phase);
+        self.state.with_mut(|state| state.phase = phase);
     }
 
     /// Queue one accepted connection for `accept`. The backlog's bound is
     /// the same clamp Linux applies: a `listen` backlog is a hint, and the
     /// host has already been told yes, so the queue holds what arrived.
     fn enqueue(&self, peer: VsockAddr) {
-        critical_section::with(|cs| {
-            let mut state = self.state.borrow(cs).borrow_mut();
+        self.state.with_mut(|state| {
             if state.backlog.len() < 4096 {
                 state.backlog.push_back(peer);
             }
@@ -285,7 +281,7 @@ impl VsockSock {
     }
 
     fn take_pending(&self) -> Option<VsockAddr> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().backlog.pop_front())
+        self.state.with_mut(|state| state.backlog.pop_front())
     }
 
     /// The socket's own readiness, for `poll(2)` and the file doors: a
@@ -295,8 +291,7 @@ impl VsockSock {
     /// connected socket that is not shut for writing can take bytes.
     fn readiness(&self) -> Ready {
         let phase = self.phase();
-        critical_section::with(|cs| {
-            let state = self.state.borrow(cs).borrow();
+        self.state.with(|state| {
             let dev = STACK.with(|st| st.as_ref().map(|st| st.dev.clone()));
             let read = match phase {
                 Phase::Listening => !state.backlog.is_empty(),
@@ -395,7 +390,7 @@ pub fn alloc(typ: u16) -> Option<Arc<VsockSock>> {
 /// the guest's own is the only one the device answers to - and a port of
 /// zero asks for an ephemeral one, as on Linux.
 pub fn bind(sock: &VsockSock, port: u32) -> isize {
-    critical_section::with(|cs| {
+    critical_section::with(|_cs| {
         STACK.with_mut(|stack| {
             let Some(stack) = stack.as_mut() else {
                 return err::EBADF;
@@ -404,10 +399,9 @@ pub fn bind(sock: &VsockSock, port: u32) -> isize {
             // the scan below reads every socket's state, this one's included -
             // it is in the table - and a borrow held across that scan would
             // collide with itself.
-            let (phase, bound) = {
-                let state = sock.state.borrow(cs).borrow();
-                (state.phase, state.local_port.is_some())
-            };
+            let (phase, bound) = sock
+                .state
+                .with(|state| (state.phase, state.local_port.is_some()));
             match phase {
                 Phase::Fresh | Phase::Listening | Phase::Connecting => {}
                 _ => return err::EINVAL,
@@ -441,7 +435,7 @@ pub fn bind(sock: &VsockSock, port: u32) -> isize {
             if taken {
                 return err::EADDRINUSE;
             }
-            sock.state.borrow(cs).borrow_mut().local_port = Some(port);
+            sock.state.with_mut(|state| state.local_port = Some(port));
             0
         })
     })
@@ -484,7 +478,7 @@ pub fn connect(sock: &VsockSock, cid: u32, port: u32, nonblock: bool) -> isize {
     // where the ephemeral allocation lives - and the one pass that sets
     // them is also the one that rules out the states a connect cannot
     // start from.
-    let local_port = critical_section::with(|cs| {
+    let local_port = critical_section::with(|_cs| {
         STACK.with_mut(|stack| {
             let Some(stack) = stack.as_mut() else {
                 return Err(err::EBADF);
@@ -493,10 +487,7 @@ pub fn connect(sock: &VsockSock, cid: u32, port: u32, nonblock: bool) -> isize {
             // below reads every socket's state - this one's included, it is in
             // the table - and a borrow held across that scan would collide
             // with itself.
-            let phase = {
-                let state = sock.state.borrow(cs).borrow();
-                state.phase
-            };
+            let phase = sock.state.with(|state| state.phase);
             match phase {
                 Phase::Connected | Phase::Connecting => return Err(err::EISCONN),
                 // A listener has a role already; connected-to is not it.
@@ -505,10 +496,7 @@ pub fn connect(sock: &VsockSock, cid: u32, port: u32, nonblock: bool) -> isize {
             }
             // The autobind a connect on a fresh socket performs, so
             // `getsockname` can answer before the peer does.
-            let bound = {
-                let state = sock.state.borrow(cs).borrow();
-                state.local_port
-            };
+            let bound = sock.state.with(|state| state.local_port);
             let port = match bound {
                 Some(port) => port,
                 None => loop {
@@ -525,19 +513,20 @@ pub fn connect(sock: &VsockSock, cid: u32, port: u32, nonblock: bool) -> isize {
                     }
                 },
             };
-            let mut state = sock.state.borrow(cs).borrow_mut();
-            state.local_port = Some(port);
-            // The device's VsockAddr carries the CID as the protocol spells it -
-            // 64 bits - while the sockaddr this kernel's callers parse is the
-            // 32-bit `sockaddr_vm`. The cast is the ABI's own narrowing: a CID
-            // that did not fit a u32 is not one this guest can be told about.
-            state.peer = Some(VsockAddr {
-                cid: cid as u64,
-                port,
+            sock.state.with_mut(|state| {
+                state.local_port = Some(port);
+                // The device's VsockAddr carries the CID as the protocol spells it -
+                // 64 bits - while the sockaddr this kernel's callers parse is the
+                // 32-bit `sockaddr_vm`. The cast is the ABI's own narrowing: a CID
+                // that did not fit a u32 is not one this guest can be told about.
+                state.peer = Some(VsockAddr {
+                    cid: cid as u64,
+                    port,
+                });
+                state.phase = Phase::Connecting;
+                state.shut_read = false;
+                state.shut_write = false;
             });
-            state.phase = Phase::Connecting;
-            state.shut_read = false;
-            state.shut_write = false;
             Ok(port)
         })
     });
@@ -606,8 +595,7 @@ pub fn accept(listener: &VsockSock, nonblock: bool) -> Result<(Arc<VsockSock>, V
             let Some(sock) = alloc(super::socket::SOCK_STREAM) else {
                 return Err(err::EBADF);
             };
-            critical_section::with(|cs| {
-                let mut state = sock.state.borrow(cs).borrow_mut();
+            sock.state.with_mut(|state| {
                 state.phase = Phase::Connected;
                 state.peer = Some(peer);
                 state.local_port = Some(listener.port().unwrap_or(0));
@@ -643,7 +631,7 @@ pub(crate) fn send_blocking(sock: &VsockSock, data: &[u8], nonblock: bool) -> Re
         }
         return Err(err::ENOTCONN);
     }
-    if critical_section::with(|cs| sock.state.borrow(cs).borrow().shut_write) {
+    if sock.state.with(|state| state.shut_write) {
         return Err(err::EPIPE);
     }
 
@@ -689,7 +677,7 @@ pub(crate) fn recv_blocking(
     let Some(port) = sock.port() else {
         return Err(err::ENOTCONN);
     };
-    if critical_section::with(|cs| sock.state.borrow(cs).borrow().shut_read) {
+    if sock.state.with(|state| state.shut_read) {
         return Ok(0);
     }
 
@@ -733,10 +721,10 @@ pub fn shutdown(sock: &VsockSock, how: usize) -> isize {
         _ => return err::ENOTCONN,
     };
     if how == SHUT_RD || how == SHUT_RDWR {
-        critical_section::with(|cs| sock.state.borrow(cs).borrow_mut().shut_read = true);
+        sock.state.with_mut(|state| state.shut_read = true);
     }
     if how == SHUT_WR || how == SHUT_RDWR {
-        critical_section::with(|cs| sock.state.borrow(cs).borrow_mut().shut_write = true);
+        sock.state.with_mut(|state| state.shut_write = true);
         // The packet the protocol offers says both directions; the local
         // bits are the half the caller actually asked for.
         if !dev.shutdown(peer, port) {
@@ -750,22 +738,24 @@ pub fn shutdown(sock: &VsockSock, how: usize) -> isize {
 /// connection - if one was ever made - is reset rather than shut, because
 /// nobody is left to read the peer's farewell.
 pub fn release(id: usize) {
-    critical_section::with(|cs| {
+    critical_section::with(|_cs| {
         STACK.with_mut(|stack| {
             let Some(stack) = stack.as_mut() else { return };
             let Some(sock) = stack.sockets.get(id.wrapping_sub(1)).cloned().flatten() else {
                 return;
             };
             stack.sockets[id - 1] = None;
-            let state = sock.state.borrow(cs).borrow();
-            match state.phase {
+            let (phase, local_port, peer) = sock
+                .state
+                .with(|state| (state.phase, state.local_port, state.peer));
+            match phase {
                 Phase::Listening => {
-                    if let Some(port) = state.local_port {
+                    if let Some(port) = local_port {
                         stack.dev.unlisten(port);
                     }
                 }
                 Phase::Connected | Phase::Connecting => {
-                    if let (Some(peer), Some(port)) = (state.peer, state.local_port) {
+                    if let (Some(peer), Some(port)) = (peer, local_port) {
                         let _ = stack.dev.force_close(peer, port);
                     }
                 }

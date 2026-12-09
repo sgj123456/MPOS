@@ -23,9 +23,7 @@
 //! line that names a bus is the probe that opens it.
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::console::VirtIOConsole;
 use virtio_drivers::transport::Transport;
 
@@ -45,13 +43,13 @@ pub struct VirtioHvc<T: Transport> {
     /// The device, behind a lock: every operation the crate offers takes
     /// `&mut`, and the console is one device however many processes have
     /// `/dev/hvc0` open.
-    device: Mutex<RefCell<VirtIOConsole<HalImpl, T>>>,
+    device: crate::sync::spin::Locked<VirtIOConsole<HalImpl, T>>,
 }
 
 impl<T: Transport> VirtioHvc<T> {
     pub fn new(device: VirtIOConsole<HalImpl, T>) -> Self {
         VirtioHvc {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
         }
     }
 }
@@ -61,10 +59,8 @@ impl<T: Transport + Send> ConsolePort for VirtioHvc<T> {
     /// host that wired the port to something with a shape. `None` when the
     /// device does not know or the read failed.
     fn size(&self) -> Option<(u16, u16)> {
-        critical_section::with(|cs| {
-            self.device
-                .borrow(cs)
-                .borrow_mut()
+        self.device.with_mut(|device| {
+            device
                 .size()
                 .ok()
                 .flatten()
@@ -78,8 +74,7 @@ impl<T: Transport + Send> ConsolePort for VirtioHvc<T> {
     /// receive buffer the device filled since the last call.
     fn drain(&self, buf: &mut [u8]) -> usize {
         let mut done = 0;
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
+        self.device.with_mut(|device| {
             while done < buf.len() {
                 match device.recv(true) {
                     Ok(Some(byte)) => {
@@ -96,7 +91,7 @@ impl<T: Transport + Send> ConsolePort for VirtioHvc<T> {
     /// Hand `buf` to the host. The device consumes the chain synchronously,
     /// so the whole buffer goes as one request however large it is.
     fn send(&self, buf: &[u8]) -> bool {
-        critical_section::with(|cs| self.device.borrow(cs).borrow_mut().send_bytes(buf).is_ok())
+        self.device.with_mut(|__v| __v.send_bytes(buf).is_ok())
     }
 }
 

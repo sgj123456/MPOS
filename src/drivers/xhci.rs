@@ -26,8 +26,6 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 use crate::drivers::virtio::input::{self, EvdevCaps, EvdevNode};
 use crate::mm::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
@@ -808,7 +806,7 @@ static DEVICE: crate::sync::spin::Locked<Option<Arc<XhciHandle>>> =
 
 /// The half of the driver the poll task holds: the state and the node.
 struct XhciHandle {
-    xhci: Mutex<RefCell<Xhci>>,
+    xhci: crate::sync::spin::Locked<Xhci>,
 }
 
 /// Probe the bus for an xHCI controller and publish its keyboard, if one answers.
@@ -868,10 +866,10 @@ pub fn init() {
         return;
     };
     let handle = Arc::new(XhciHandle {
-        xhci: Mutex::new(RefCell::new(state)),
+        xhci: crate::sync::spin::Locked::new(state),
     });
     // The whole bring-up runs under the lock; the probe is the only writer then.
-    let published = critical_section::with(|cs| handle.xhci.borrow(cs).borrow_mut().start());
+    let published = handle.xhci.with_mut(|xhci| xhci.start());
     if !published {
         crate::println!("xhci: no keyboard on the controller");
         return;
@@ -941,10 +939,7 @@ impl Xhci {
 pub fn service() {
     let handle = DEVICE.with(|d| d.clone());
     let Some(handle) = handle else { return };
-    critical_section::with(|cs| {
-        let mut xhci = handle.xhci.borrow(cs).borrow_mut();
-        xhci.service();
-    });
+    handle.xhci.with_mut(|xhci| xhci.service());
 }
 
 /// Start the poll task. Called once the scheduler has adopted the boot context

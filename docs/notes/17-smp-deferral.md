@@ -106,13 +106,18 @@ escape above; they are `RefLock`/`RefBorrow`/`RefRead`/`RefWrite`. The API is un
 (`new`/`with`/`with_mut`/`get_mut`; `borrow`/`borrow_mut`), so the rename is mechanical: 82 files, no
 call-site rewrite.
 
-**Still open, named rather than implied.** `critical_section::Mutex<RefCell<T>>` at *struct-field* tier (the
-mount table, device nodes, `Uts`'s three strings) and the 49 `CsMutex` fields stay as they are: converting
-them is the same doctrine one tier down, and deleting the `critical_section` dependency waits on it. The
-x86_64 gate's `block.what_a_read_costs_the_clock` was red before this work (identically on clean HEAD
-c9d5f0a) and is green now: it reads 64 MiB in one `read_at`, and the queue holds one `max_transfer`
-(32 pages), so the crate answered `QueueFull`, the driver fell back to `transfer_sync`, and that held the
-mask for the whole window (`vda: a 24-31 ms read, all of it masked, 3-6 ticks lost`). `read_at`/`write_at`
-in `src/drivers/virtio/blk.rs` and `mmio.rs` now split the window at `max_transfer` and submit one parked
-request per piece, so the trait's bound is enforced by the driver rather than assumed of its caller;
-measured on both machines (`kunit 66/0` on each).
+**The field tier followed, and one exception is deliberate.** The struct-field locks a user task can
+reach from any core are `Locked` now too: the `Uts`/`UtSName` strings and diskstat flag, `userns`'s two
+maps, `timens`'s offsets, `pidns`'s numbers, `gpu`'s fence slots, every virtio device's inner state
+(blk, console, rng, 9p, vsock, net, input, gpu, sound), `nvme`'s queues, `ahci`'s port, `e1000`'s two
+rings, `sdhci`'s card, `uinput`'s client table, `xhci`'s controller, and a DRM lease's object list. The
+largest is `src/net/unix.rs`: 58 `borrow(cs)` sites, `Drop for UnixSock` included, are closure doors
+now, so no state edit can outlive the mask it took - and the spots that deliberately dropped a borrow
+before scanning the registry say so in a comment, which a closure keeps honest by construction.
+
+`src/mm/heap.rs:325` stays, and the reason is Rule 1: `KernelHeap`'s `SpinLock<()>` is taken first and is
+the cross-core exclusion; the inner `critical_section::Mutex<RefCell<Slab>>` is there to turn a same-core
+re-entry (allocation inside an allocation) into a panic instead of a second `&mut`, which is a mask's job,
+not a lock's. Converting it would either lose that catch or nest a `Locked` inside a `SpinLock` for no
+gain. What remains before the `critical_section` dependency can go: the 49 `RefLock` fields and the arch
+and leaf crates that name `critical_section` directly.

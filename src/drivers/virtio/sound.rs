@@ -33,9 +33,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use virtio_drivers::device::sound::{PcmFormat, PcmRate, VirtIOSound};
 use virtio_drivers::transport::Transport;
 
@@ -101,7 +99,7 @@ pub struct VirtioSnd<T: Transport> {
     /// `&mut`, and one stream serves however many writers `/dev/dsp` has. Which
     /// transport it arrived on is the type parameter and nothing else - see
     /// [`SoundCard`] for why the card is erased above this line.
-    device: Mutex<RefCell<VirtIOSound<HalImpl, T>>>,
+    device: crate::sync::spin::Locked<VirtIOSound<HalImpl, T>>,
     /// The output stream the parameters are set on.
     stream: u32,
     /// The rates, in Hz, the device offered at probe - what a requested
@@ -114,7 +112,7 @@ pub struct VirtioSnd<T: Transport> {
     /// What the stream is running: `(rate Hz, channels)`. The sample format
     /// is always little-endian S16 in this driver - the one format the
     /// device was required to have at probe - so it needs no half here.
-    params: Mutex<RefCell<(u32, u8)>>,
+    params: crate::sync::spin::Locked<(u32, u8)>,
     /// The DMA-able staging buffer, one period of bytes, allocated once at
     /// probe from the kernel's own heap.
     ///
@@ -131,7 +129,7 @@ pub struct VirtioSnd<T: Transport> {
     /// the DMA ring rather than mapping the caller's pages. The copy is one
     /// period at a time, so its size is a constant of this driver and not a
     /// number the caller steers.
-    stage: Mutex<RefCell<Vec<u8>>>,
+    stage: crate::sync::spin::Locked<Vec<u8>>,
 }
 
 impl<T: Transport> VirtioSnd<T> {
@@ -148,11 +146,12 @@ impl<T: Transport> VirtioSnd<T> {
         let mut sent = 0;
         while sent < buf.len() {
             let want = (buf.len() - sent).min(period);
-            let accepted = critical_section::with(|cs| {
-                let mut stage = self.stage.borrow(cs).borrow_mut();
-                stage[..want].copy_from_slice(&buf[sent..sent + want]);
-                let mut device = self.device.borrow(cs).borrow_mut();
-                device.pcm_xfer(self.stream, &stage[..want]).is_ok()
+            // lock order: device, then stage, then params
+            let accepted = self.device.with_mut(|device| {
+                self.stage.with_mut(|stage| {
+                    stage[..want].copy_from_slice(&buf[sent..sent + want]);
+                    device.pcm_xfer(self.stream, &stage[..want]).is_ok()
+                })
             });
             if !accepted {
                 break;
@@ -165,7 +164,7 @@ impl<T: Transport> VirtioSnd<T> {
     /// The rate and channel count the stream runs at right now - what a
     /// parameter query answers, and the base a change is computed against.
     pub fn format(&self) -> (u32, u8) {
-        critical_section::with(|cs| *self.params.borrow(cs).borrow())
+        self.params.with(|params| *params)
     }
 
     /// Rebuild the stream at `rate` Hz and `channels`, rounding the rate onto
@@ -184,9 +183,8 @@ impl<T: Transport> VirtioSnd<T> {
         if channels < self.ch_min || channels > self.ch_max {
             return Err(crate::err::EINVAL);
         }
-        critical_section::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            let old = *self.params.borrow(cs).borrow();
+        let old = self.params.with(|params| *params);
+        let ok = self.device.with_mut(|device| {
             // The running stream must be stopped before its parameters are
             // re-issued - the protocol's own state machine - and the old
             // parameters go back on any refusal, so a failed negotiation
@@ -211,13 +209,18 @@ impl<T: Transport> VirtioSnd<T> {
                     && device.pcm_start(self.stream).is_ok()
             };
             if apply(actual, channels) {
-                *self.params.borrow(cs).borrow_mut() = (actual, channels);
-                Ok((actual, channels))
+                true
             } else {
                 let _ = apply(old.0, old.1);
-                Err(crate::err::EINVAL)
+                false
             }
-        })
+        });
+        if ok {
+            self.params.with_mut(|params| *params = (actual, channels));
+            Ok((actual, channels))
+        } else {
+            Err(crate::err::EINVAL)
+        }
     }
 
     /// Bring up a card the machine has already opened: its first output stream,
@@ -287,13 +290,13 @@ impl<T: Transport> VirtioSnd<T> {
         device.pcm_start(stream).map_err(|_| Probe::Params)?;
 
         Ok(Arc::new(VirtioSnd {
-            device: Mutex::new(RefCell::new(device)),
+            device: crate::sync::spin::Locked::new(device),
             stream,
             rates,
             ch_min,
             ch_max,
-            params: Mutex::new(RefCell::new((rate, channels))),
-            stage: Mutex::new(RefCell::new(alloc::vec![0u8; PERIOD_BYTES as usize])),
+            params: crate::sync::spin::Locked::new((rate, channels)),
+            stage: crate::sync::spin::Locked::new(alloc::vec![0u8; PERIOD_BYTES as usize]),
         }))
     }
 }

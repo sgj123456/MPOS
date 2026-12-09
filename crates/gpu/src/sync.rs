@@ -43,10 +43,9 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use critical_section::Mutex;
+use mpos_spin::Locked;
 
 /// One `dma_fence`, as far as this card can have one.
 ///
@@ -109,11 +108,11 @@ struct Inner {
 
 /// One sync object: the card's side of a `drm_syncobj` handle.
 pub struct SyncObj {
-    inner: Mutex<RefCell<Inner>>,
+    inner: Locked<Inner>,
     /// Tasks parked in a `WAIT_FOR_SUBMIT`. A sync object's readiness changes
     /// when *another task submits a fence to it*, so a waiter has to be named and
     /// woken - the same shape `vfs::eventfd`'s counter has, for the same reason.
-    waiters: Mutex<RefCell<Vec<WaiterId>>>,
+    waiters: Locked<Vec<WaiterId>>,
 }
 
 /// Who a parked waiter is, as a number this crate never interprets.
@@ -141,12 +140,12 @@ impl SyncObj {
     /// gets an object every request about a fence will refuse.
     pub fn new(signaled: bool) -> Arc<SyncObj> {
         Arc::new(SyncObj {
-            inner: Mutex::new(RefCell::new(Inner {
+            inner: Locked::new(Inner {
                 fence: signaled.then(Fence::retired),
                 timeline: false,
                 point: 0,
-            })),
-            waiters: Mutex::new(RefCell::new(Vec::new())),
+            }),
+            waiters: Locked::new(Vec::new()),
         })
     }
 
@@ -154,24 +153,24 @@ impl SyncObj {
     /// nothing else to go on is really asking, and the one the measured card
     /// refuses on.
     pub fn has_fence(&self) -> bool {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().fence.is_some())
+        self.inner.with(|inner| inner.fence.is_some())
     }
 
     /// Whether a point has ever been submitted, which is what makes this object a
     /// timeline.
     pub fn is_timeline(&self) -> bool {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().timeline)
+        self.inner.with(|inner| inner.timeline)
     }
 
     /// The highest point submitted - what `QUERY` reports, and 0 for an object
     /// that never had one.
     pub fn point(&self) -> u64 {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().point)
+        self.inner.with(|inner| inner.point)
     }
 
     /// The fence itself, for the `sync_file` descriptor an export builds over it.
     pub fn fence(&self) -> Option<Arc<Fence>> {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().fence.clone())
+        self.inner.with(|inner| inner.fence.clone())
     }
 
     /// Whether this object would satisfy a wait, asked in the shape the request
@@ -184,8 +183,7 @@ impl SyncObj {
     /// why the card answers `ok` to a point it has never reached as soon as
     /// something is behind the object.
     pub fn ready(&self, point: Option<u64>, for_submit: bool) -> bool {
-        critical_section::with(|cs| {
-            let inner = self.inner.borrow(cs).borrow();
+        self.inner.with(|inner| {
             if inner.fence.is_none() {
                 return false;
             }
@@ -207,9 +205,7 @@ impl SyncObj {
     /// two that carry one; it makes the object a timeline and moves the
     /// high-water mark forward, never back.
     pub fn submit(&self, fence: Arc<Fence>, point: Option<u64>, waker: &mut dyn Waker) {
-        critical_section::with(|cs| {
-            self.inner.borrow(cs).borrow_mut().fence = Some(fence);
-        });
+        self.inner.with_mut(|inner| inner.fence = Some(fence));
         match point {
             Some(p) => self.submit_point(p, waker),
             None => self.wake_waiters(waker),
@@ -222,8 +218,7 @@ impl SyncObj {
     /// destination keeps its own fence - which is the fence that made the request
     /// legal in the first place - and learns the point it was told about.
     pub fn submit_point(&self, point: u64, waker: &mut dyn Waker) {
-        critical_section::with(|cs| {
-            let mut inner = self.inner.borrow(cs).borrow_mut();
+        self.inner.with_mut(|inner| {
             inner.timeline = true;
             if point > inner.point {
                 inner.point = point;
@@ -240,8 +235,7 @@ impl SyncObj {
     /// on a wrong shape rather than one told to try again - the unrecoverable
     /// direction `AGENTS.md` §4.2 is about.
     pub fn reset(&self) {
-        critical_section::with(|cs| {
-            let mut inner = self.inner.borrow(cs).borrow_mut();
+        self.inner.with_mut(|inner| {
             inner.fence = None;
             inner.point = 0;
         });
@@ -271,8 +265,7 @@ impl SyncObj {
     /// does *not* come here - it names its point and raises, like every other
     /// writer, which is [`SyncObj::submit`]'s `Some(p)`.
     pub fn replace(&self, fence: Arc<Fence>, point: u64, waker: &mut dyn Waker) {
-        critical_section::with(|cs| {
-            let mut inner = self.inner.borrow(cs).borrow_mut();
+        self.inner.with_mut(|inner| {
             inner.fence = Some(fence);
             inner.timeline = true;
             inner.point = point;
@@ -282,8 +275,7 @@ impl SyncObj {
 
     /// Register a task to be woken when a fence is submitted here.
     pub fn subscribe(&self, id: WaiterId) {
-        critical_section::with(|cs| {
-            let mut waiters = self.waiters.borrow(cs).borrow_mut();
+        self.waiters.with_mut(|waiters| {
             if !waiters.contains(&id) {
                 waiters.push(id);
             }
@@ -291,9 +283,8 @@ impl SyncObj {
     }
 
     pub fn unsubscribe(&self, id: WaiterId) {
-        critical_section::with(|cs| {
-            self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
-        });
+        self.waiters
+            .with_mut(|waiters| waiters.retain(|&w| w != id));
     }
 
     /// Wake every parked waiter, through the caller's [`Waker`].
@@ -304,7 +295,7 @@ impl SyncObj {
     /// the same reason `vfs::eventfd` wakes from a snapshot rather than from
     /// inside `critical_section`.
     fn wake_waiters(&self, waker: &mut dyn Waker) {
-        let waiters = critical_section::with(|cs| self.waiters.borrow(cs).borrow().clone());
+        let waiters = self.waiters.with(|waiters| waiters.clone());
         for id in waiters {
             waker.wake(id);
         }
@@ -510,10 +501,10 @@ mod tests {
         let me: WaiterId = 7;
         obj.subscribe(me);
         obj.subscribe(me);
-        let count = critical_section::with(|cs| obj.waiters.borrow(cs).borrow().len());
+        let count = obj.waiters.with(|waiters| waiters.len());
         assert_eq!(count, 1, "a task that waits twice is one waiter");
         obj.unsubscribe(me);
-        let count = critical_section::with(|cs| obj.waiters.borrow(cs).borrow().len());
+        let count = obj.waiters.with(|waiters| waiters.len());
         assert_eq!(count, 0);
         // Submitting with nobody waiting is the ordinary case, not a special one.
         obj.submit(Fence::retired(), None, &mut Recorder::default());

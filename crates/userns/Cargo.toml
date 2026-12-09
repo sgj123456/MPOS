@@ -21,6 +21,9 @@ mpos-err = { path = "../err" }
 # owns the number rather than repeating it. `mpos-cred` is dependency-free and
 # stays that way - the dependency runs this way round.
 mpos-cred = { path = "../cred" }
+# `Locked<_>`: the two map tables, one lock per namespace rather than one per
+# machine (see `src/sync/mod.rs`'s model).
+mpos-spin = { path = "../spin" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 critical-section = { version = "1.2", features = ["restore-state-bool"] }

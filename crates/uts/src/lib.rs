@@ -35,8 +35,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::cell::RefCell;
-use critical_section::Mutex;
+use mpos_spin::Locked;
 
 /// The name a namespace reports until somebody sets one.
 ///
@@ -55,8 +54,8 @@ pub const DEFAULT_DOMAINNAME: &str = "(none)";
 
 /// One UTS namespace: the pair of names `uname(2)` reports.
 ///
-/// The two names are behind the kernel's ordinary
-/// `critical_section::Mutex<RefCell<_>>` because a namespace is shared: a parent
+/// The three facts are behind the kernel's ordinary `Locked<_>` because a
+/// namespace is shared: a parent
 /// and every child that has not unshared point at the same object, so a
 /// `sethostname` must be visible to all of them and not merely to the caller,
 /// and it must be visible without any of them having to ask the scheduler who
@@ -68,13 +67,13 @@ pub const DEFAULT_DOMAINNAME: &str = "(none)";
 /// read as a named machine (`mpos`) rather than as a machine that failed to
 /// find its own name.
 pub struct Uts {
-    nodename: Mutex<RefCell<String>>,
-    domainname: Mutex<RefCell<String>>,
+    nodename: Locked<String>,
+    domainname: Locked<String>,
     /// The armed side of §10.5's disk-counter protocol, kept beside the names
     /// because `uname(2)`'s handler reads it through the caller's namespace -
     /// one door, one holder. `false` is every ordinary boot; only a machine
     /// booted with `mpos.diskstat` arms it, from the kernel's own boot step.
-    diskstat: Mutex<RefCell<bool>>,
+    diskstat: Locked<bool>,
     /// The number this namespace is known by: `uts:[<id>]` in
     /// `/proc/<pid>/ns/uts`, and what `setns` compares two of them by.
     ///
@@ -93,9 +92,9 @@ impl Uts {
     /// namespace holds.
     fn unnamed(ns_id: u64) -> Arc<Uts> {
         Arc::new(Uts {
-            nodename: Mutex::new(RefCell::new(String::new())),
-            domainname: Mutex::new(RefCell::new(String::new())),
-            diskstat: Mutex::new(RefCell::new(false)),
+            nodename: Locked::new(String::new()),
+            domainname: Locked::new(String::new()),
+            diskstat: Locked::new(false),
             ns_id,
         })
     }
@@ -109,8 +108,7 @@ impl Uts {
     /// The name this namespace goes by - `uname`'s `nodename`, `hostname(1)`'s
     /// answer, and `/proc/sys/kernel/hostname`'s contents.
     pub fn nodename(&self) -> String {
-        critical_section::with(|cs| {
-            let name = self.nodename.borrow(cs).borrow();
+        self.nodename.with(|name| {
             if name.is_empty() {
                 String::from(DEFAULT_NODENAME)
             } else {
@@ -122,8 +120,7 @@ impl Uts {
     /// The domain this namespace belongs to. `(none)` until somebody names it,
     /// which is what Linux reports for a machine nobody has named.
     pub fn domainname(&self) -> String {
-        critical_section::with(|cs| {
-            let name = self.domainname.borrow(cs).borrow();
+        self.domainname.with(|name| {
             if name.is_empty() {
                 String::from(DEFAULT_DOMAINNAME)
             } else {
@@ -135,17 +132,13 @@ impl Uts {
     /// Name this namespace. `sethostname(2)` and a write to
     /// `/proc/sys/kernel/hostname` are the two spellings, and both land here.
     pub fn set_nodename(&self, name: &str) {
-        critical_section::with(|cs| {
-            *self.nodename.borrow(cs).borrow_mut() = String::from(name);
-        });
+        self.nodename.with_mut(|slot| *slot = String::from(name));
     }
 
     /// Name this namespace's domain: `setdomainname(2)` and a write to
     /// `/proc/sys/kernel/domainname`.
     pub fn set_domainname(&self, name: &str) {
-        critical_section::with(|cs| {
-            *self.domainname.borrow(cs).borrow_mut() = String::from(name);
-        });
+        self.domainname.with_mut(|slot| *slot = String::from(name));
     }
 
     /// A fresh namespace holding a copy of these names - Linux's
@@ -158,17 +151,13 @@ impl Uts {
     /// the truth, and it must then be free to diverge, so that the next
     /// `sethostname` is invisible to the namespace it came from.
     pub fn copied(&self, ns_id: u64) -> Arc<Uts> {
-        let (nodename, domainname, diskstat) = critical_section::with(|cs| {
-            (
-                self.nodename.borrow(cs).borrow().clone(),
-                self.domainname.borrow(cs).borrow().clone(),
-                *self.diskstat.borrow(cs).borrow(),
-            )
-        });
+        let nodename = self.nodename.with(|slot| slot.clone());
+        let domainname = self.domainname.with(|slot| slot.clone());
+        let diskstat = self.diskstat.with(|slot| *slot);
         Arc::new(Uts {
-            nodename: Mutex::new(RefCell::new(nodename)),
-            domainname: Mutex::new(RefCell::new(domainname)),
-            diskstat: Mutex::new(RefCell::new(diskstat)),
+            nodename: Locked::new(nodename),
+            domainname: Locked::new(domainname),
+            diskstat: Locked::new(diskstat),
             ns_id,
         })
     }
@@ -176,14 +165,14 @@ impl Uts {
     /// Whether this namespace answers `uname`'s `release`/`version` with
     /// §10.5's private disk-counter protocol instead of the build banner.
     pub fn diskstat(&self) -> bool {
-        critical_section::with(|cs| *self.diskstat.borrow(cs).borrow())
+        self.diskstat.with(|slot| *slot)
     }
 
     /// Arm the protocol on this namespace. Called only from the kernel's boot
     /// step - there is no syscall door that arms it, which is part of why a
     /// userland program can neither trigger nor spoof the protocol.
     pub fn set_diskstat(&self, armed: bool) {
-        critical_section::with(|cs| *self.diskstat.borrow(cs).borrow_mut() = armed);
+        self.diskstat.with_mut(|slot| *slot = armed);
     }
 }
 

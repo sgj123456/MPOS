@@ -43,9 +43,6 @@
 //! where a pin goes.
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 use crate::ahci::{PortStatus, signature_is_atapi};
 use crate::blk::BlockDev;
@@ -437,7 +434,7 @@ impl AhciPort {
 
 /// One SATA disk, as the block layer sees it.
 pub struct AhciDisk {
-    port: Mutex<RefCell<AhciPort>>,
+    port: crate::sync::spin::Locked<AhciPort>,
     sectors: u64,
 }
 
@@ -448,22 +445,14 @@ impl BlockDev for AhciDisk {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) {
         check_span(offset, buf.len());
-        critical_section::with(|cs| {
-            self.port
-                .borrow(cs)
-                .borrow()
-                .read(offset / SECTOR as u64, buf)
-        });
+        self.port
+            .with(|port| port.read(offset / SECTOR as u64, buf));
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) {
         check_span(offset, buf.len());
-        critical_section::with(|cs| {
-            self.port
-                .borrow(cs)
-                .borrow()
-                .write(offset / SECTOR as u64, buf)
-        });
+        self.port
+            .with(|port| port.write(offset / SECTOR as u64, buf));
     }
 
     /// One command's transfer, which is what a caller may ask for in one call.
@@ -490,9 +479,7 @@ impl BlockDev for AhciDisk {
     /// so keep the ordering you already had", which is not what a device that
     /// was asked and refused has told the caller.
     fn flush(&self) -> bool {
-        critical_section::with(|cs| {
-            let port = self.port.borrow(cs);
-            let port = port.borrow();
+        self.port.with(|port| {
             if !port.flush() {
                 panic!(
                     "ahci: FLUSH CACHE EXT was refused: PxTFD {:#010x}",
@@ -660,7 +647,7 @@ fn bring_up_controller(device: &crate::pci::Device) -> Option<Arc<dyn BlockDev>>
             continue;
         };
         return Some(Arc::new(AhciDisk {
-            port: Mutex::new(RefCell::new(port)),
+            port: crate::sync::spin::Locked::new(port),
             sectors,
         }));
     }

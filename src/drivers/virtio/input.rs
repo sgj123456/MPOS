@@ -34,10 +34,8 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use critical_section::Mutex;
 use virtio_drivers::device::input::AbsInfo;
 use virtio_drivers::device::input::VirtIOInput;
 
@@ -210,7 +208,7 @@ pub struct EvdevNode {
     /// [`crate::evdev`], which is where the policy lives and where it is
     /// tested. One lock covers the whole of it, so a read cannot see a window
     /// where one client's position was moved and another's was not.
-    records: Mutex<RefCell<Records>>,
+    records: crate::sync::spin::Locked<Records>,
     caps: EvdevCaps,
     /// `O_NONBLOCK` on the description that opened this node: a read with no
     /// record waiting answers `EAGAIN` rather than parking. It is not a nicety
@@ -247,7 +245,7 @@ impl EvdevNode {
             name,
             ino: 0x9000 + index as u64,
             index,
-            records: Mutex::new(RefCell::new(Records::new())),
+            records: crate::sync::spin::Locked::new(Records::new()),
             caps,
             nonblocking: AtomicBool::new(false),
             rep_delay: AtomicU32::new(250),
@@ -815,8 +813,11 @@ impl EvdevNode {
 /// One lock covers the window, the client positions and the grab together,
 /// because a read that saw half of them would be a read of a state that never
 /// existed - a position advanced for one client while another's was not.
-fn with_records<R>(records: &Mutex<RefCell<Records>>, op: impl FnOnce(&mut Records) -> R) -> R {
-    critical_section::with(|cs| op(&mut records.borrow(cs).borrow_mut()))
+fn with_records<R>(
+    records: &crate::sync::spin::Locked<Records>,
+    op: impl FnOnce(&mut Records) -> R,
+) -> R {
+    records.with_mut(op)
 }
 
 impl Inode for EvdevNode {
