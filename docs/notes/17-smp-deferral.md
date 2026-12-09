@@ -696,3 +696,23 @@ mailbox.
 
 Process note: the host tooling segfaulted during the last run (`cargo xtask run`
 dumped core), so no counter from that build is a reading.
+
+**The stop is inside `schedule`'s pre-switch region.**  Markers `s1`-`s11` in
+`Table::schedule` (`src/sched/runtime/task.rs:5562`) print `s4: take` and
+`s5: got` - the machine-wide table lock is obtained - and then the log stops, at
+one of two places depending on the run:
+
+- `s5: got`, never `s6: handed` - inside `table_mut(cs, |t| t.hand_over(prepare))`,
+  i.e. in the park's own prepare closure before its `sleep_uninterruptible` line
+  prints, or
+- `s1: flush`, `s2: flushed`, never `s3: settled` - inside
+  `settle_deferred_tlb_shootdowns` (`src/kernel_services.rs:85`), which waits for
+  the deferred shootdown's acks with `block_until_nanos`.
+
+Both are the part of `schedule` that used to be wait-free, and both are four-core
+boots.  A second run reached `s11: back`, so the switch itself works and the stop
+is not in `switch_context`.  The next question is written down: does the settle
+half need to wait at all - a core that flushes its own deferred mask has nothing
+to wait *for*, only the initiator of a shootdown does - and does the park's
+prepare closure need to run under the table while the deadline has already
+expired?
