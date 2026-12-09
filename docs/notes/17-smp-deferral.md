@@ -411,3 +411,38 @@ one core in a deliberate spin (so its picker cannot come back), spawns a task,
 expresses a mask naming that busy core and one with room, and asserts the task
 ran on the second. The counterfactual is the bounded wait timing out - under the
 `home_core` rule the core with room never saw the task at all.
+
+## A per-CPU run queue cannot land alone (2026-12-09)
+
+The remaining tier is load balancing, and the obvious shape is Linux's: one
+ready queue per CPU, a core takes its own and pulls from another when idle
+(`newidle_balance`). I prototyped exactly that - `Scheduler::ready` became
+`[[VecDeque<TaskId>; BANDS]; MAX_CPUS]`, `push_ready`/`pick`/`has_matching` took
+a core slot, a new `steal` walked the other slots - and **reverted it after the
+gate**, because the measurements say the queue is not the piece that is missing;
+the pieces around it are.
+
+**Measurement 1 - a slot is not a core id.** Pushing `spawn_on_core(core)`'s
+task straight at slot `core % MAX_CPUS` made the aarch64 arm stage 368 programs
+and print **0 verdicts**: the firmware id the callers pass (`smp::ids()`, MPIDR
+bytes) and the per-core slot the picker indexes (`hal::core_index() % MAX_CPUS`)
+are not the same number on that machine, so the task sat on a queue no core
+owns. Pushing to the current core and letting the named core *pull* it - the
+mask already says only that core may run it - restored the arm.
+
+**Measurement 2 - co-location is an affinity statement, not a queue property.**
+With the pull in place, the x86 arm came back with
+`smp.a_core_preempted_a_spinning_task` red (`the reporter ran before the spinner
+had made any progress`) and lane 0 dying of `#DB`. That probe's premise is "one
+processor is woken, so both of its tasks land on it" - true of a single queue,
+false of one queue per core, where the reporter is pulled first. Linux gets the
+same co-location by naming one CPU in the mask, which is what the probe would
+have to say once the queue is per-CPU.
+
+So the tier is three changes that have to land together: (1) `select_task_rq` at
+wake/spawn, honouring `cpus_allowed`; (2) the pull pass, which the prototype
+measured as cheap and correct; (3) the probes (and any other caller that relies
+on "one wake = both tasks here") expressed as affinity instead of queue shape -
+plus the handoff a steal needs for `currents`, `dispatched`, `need_resched` and
+the FPU save slot. Landing the queue alone is the regression the two
+measurements above are, which is why the tree still has one queue.
