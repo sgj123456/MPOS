@@ -2440,10 +2440,16 @@ impl Table {
 
     /// Express `mask` as a task's affinity. One door for the syscall and for a
     /// boot case, so the two cannot drift.
-    pub(crate) fn set_affinity(&mut self, id: TaskId, mask: u64) {
+    pub(crate) fn set_affinity(&mut self, id: TaskId, mask: u64) -> Option<usize> {
         if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
             task.affinity = mask;
         }
+        let runner = self
+            .currents
+            .iter()
+            .take(crate::percpu::MAX_CPUS)
+            .position(|current| *current == id);
+        crate::sched::policy::displaced_by(mask, runner, super::online_mask())
     }
 
     /// May `task` run on a core whose per-core slot is `slot`?
@@ -5005,12 +5011,15 @@ pub(crate) fn affinity_of(id: TaskId) -> u64 {
 
 #[cfg(target_os = "none")]
 pub(crate) fn set_affinity(id: TaskId, mask: u64) {
-    with_table(|table| table.set_affinity(id, mask));
-    let me = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
-    for core in 0..crate::percpu::MAX_CPUS {
-        if core != me && mask & (1u64 << core) != 0 {
-            let _ = crate::hal::wake_core(core as u32);
-        }
+    let displaced = with_table(|table| table.set_affinity(id, mask));
+    // Only the core a running task is displaced from is poked, which is what
+    // Linux's `set_cpus_allowed_ptr` does: a task that is no longer allowed
+    // where it stands is migrated, and a task that is only queued needs no
+    // wake at all because the ready queue is global - any core the mask names
+    // takes it at its next pick. Waking every named core, which stood here,
+    // was an interrupt storm for a mask change.
+    if let Some(slot) = displaced {
+        let _ = crate::hal::wake_core(slot as u32);
     }
 }
 

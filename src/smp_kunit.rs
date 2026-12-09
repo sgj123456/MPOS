@@ -85,6 +85,10 @@ pub const SUITE: Suite = Suite {
             name: "a_mask_naming_two_cores_is_honoured_by_the_one_with_room",
             run: a_mask_naming_two_cores_is_honoured_by_the_one_with_room,
         },
+        Case {
+            name: "a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core",
+            run: a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core,
+        },
     ],
 };
 
@@ -630,6 +634,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
             name: "a_mask_naming_two_cores_is_honoured_by_the_one_with_room",
             run: a_mask_naming_two_cores_is_honoured_by_the_one_with_room,
         },
+        Case {
+            name: "a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core",
+            run: a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core,
+        },
     ],
 };
 
@@ -847,6 +855,9 @@ fn no_two_cores_write_the_wire_at_once(_info: &crate::boot::BootInfo) -> Result<
 /// Static flags the work-stealing case shares with the closures it spawns: a
 /// closure cannot hand a local back to the case, and a `static` is the one place
 /// both ends can see.
+static MOVE_SEEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MOVE_STOP: AtomicBool = AtomicBool::new(false);
+static MOVE_FINISHED: AtomicBool = AtomicBool::new(false);
 static STEAL_SPINNING: AtomicBool = AtomicBool::new(false);
 static STEAL_STOP: AtomicBool = AtomicBool::new(false);
 static STEAL_FINISHED: AtomicBool = AtomicBool::new(false);
@@ -939,5 +950,76 @@ fn a_mask_naming_two_cores_is_honoured_by_the_one_with_room(
         "the task ran on core {seen}, not on the one with room ({taker}); \
          the busy core {busy_core} must not be where a mask-naming task lands"
     );
+    Ok(())
+}
+
+/// Narrowing a running task's mask must move it off the core it stands on.
+///
+/// A mask is a permission, not a preference: after `sched_setaffinity` names
+/// another core, the task must not keep running where it was. Linux gets there
+/// by migrating a task that is no longer allowed where it stands
+/// (`set_cpus_allowed_ptr`), and that is the one case in which a core has to be
+/// poked at all - the ready queue is global, so a merely queued task is already
+/// taken by whatever core the mask permits.
+fn a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    use core::sync::atomic::Ordering;
+
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    let mut others = all[..listed].iter().copied().filter(|id| *id != boot);
+    let (Some(first), Some(second)) = (others.next(), others.next()) else {
+        println!("smp: fewer than three cores, so a narrowed mask is not measured");
+        return Ok(());
+    };
+
+    MOVE_SEEN.store(usize::MAX, Ordering::Release);
+    MOVE_STOP.store(false, Ordering::Release);
+    MOVE_FINISHED.store(false, Ordering::Release);
+
+    let id = crate::sched::spawn_on_core(first, || {
+        while !MOVE_STOP.load(Ordering::Acquire) {
+            MOVE_SEEN.store(crate::hal::processor_id() as usize, Ordering::Release);
+            crate::sched::yield_now();
+        }
+        MOVE_FINISHED.store(true, Ordering::Release);
+    });
+
+    // Wait until it is actually running there: a queued task is a different
+    // question, and only a running one has a core to be displaced from.
+    let start = crate::hal::since_boot_nanos();
+    while MOVE_SEEN.load(Ordering::Acquire) != first as usize {
+        if crate::hal::since_boot_nanos() - start > 1_000_000_000 {
+            MOVE_STOP.store(true, Ordering::Release);
+            return Err(alloc::format!("the task never got to core {first}"));
+        }
+        crate::sched::yield_now();
+    }
+
+    // It may run on `second` only from now on, and it is standing on `first`.
+    crate::sched::set_affinity(id, 1u64 << (second as usize % crate::percpu::MAX_CPUS));
+
+    let start = crate::hal::since_boot_nanos();
+    while MOVE_SEEN.load(Ordering::Acquire) != second as usize {
+        if crate::hal::since_boot_nanos() - start > 3_000_000_000 {
+            let seen = MOVE_SEEN.load(Ordering::Acquire);
+            MOVE_STOP.store(true, Ordering::Release);
+            return Err(alloc::format!(
+                "a task whose mask names only core {second} kept running on core {seen}: \
+                 narrowing a mask must move a running task"
+            ));
+        }
+        crate::sched::yield_now();
+    }
+    MOVE_STOP.store(true, Ordering::Release);
+    let start = crate::hal::since_boot_nanos();
+    while !MOVE_FINISHED.load(Ordering::Acquire) {
+        if crate::hal::since_boot_nanos() - start > 1_000_000_000 {
+            return Err("the spinning task never stopped".into());
+        }
+        crate::sched::yield_now();
+    }
     Ok(())
 }

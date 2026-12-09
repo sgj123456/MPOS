@@ -446,3 +446,27 @@ on "one wake = both tasks here") expressed as affinity instead of queue shape -
 plus the handoff a steal needs for `currents`, `dispatched`, `need_resched` and
 the FPU save slot. Landing the queue alone is the regression the two
 measurements above are, which is why the tree still has one queue.
+
+## A narrowed mask moves the task that was standing on the old core (2026-12-09)
+
+`sched_setaffinity` is a permission, not a hint, but the door only wrote the
+field: a task running on a core the new mask stopped naming kept running there
+until it blocked. Linux migrates exactly that task
+(`set_cpus_allowed_ptr`), and the same door here woke *every* core the mask
+named - an interrupt storm for a mask change the queue already honours.
+
+The door now answers the one question that needs an answer: which core, if any,
+is running a task the mask has just forbidden. `Table::set_affinity` returns
+that per-core slot, `policy::displaced_by` decides it from `may_run_within` and
+the core currently running the task, and the free `set_affinity` pokes exactly
+that core - the same poke `requeue_current` already relies on, after which the
+affinity-confined yield wakes a core the mask permits. Nothing is woken for a
+queued task, because the ready queue is global.
+
+Pin: `smp.a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core`
+(4-core, both arms). A task is placed on one non-boot core, spins there, and its
+mask is narrowed to a second non-boot core; the case waits until the task
+reports the second core. The counterfactual is the old door: it never pokes the
+core the task stands on, so the task keeps spinning on the forbidden core and
+the case times out. Host pin for the predicate:
+`policy::tests::a_mask_that_drops_the_running_core_displaces_that_core_only`.

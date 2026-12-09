@@ -243,6 +243,30 @@ pub(crate) fn may_run_within(affinity: u64, slot: usize, online: u64) -> bool {
     online & (1u64 << slot) != 0
 }
 
+/// Which core has to give a task up when its mask stops naming that core?
+///
+/// Linux's `set_cpus_allowed_ptr` migrates a task that is no longer allowed
+/// where it stands; it does not kick every CPU the new mask names. Making the
+/// same distinction here is what keeps a mask change from being an interrupt
+/// storm, and it is the only case in which a core has to be poked at all: the
+/// ready queue is global, so any core the mask permits already takes the task
+/// at its next pick.
+#[cfg_attr(
+    not(target_os = "none"),
+    allow(
+        dead_code,
+        reason = "its only caller runs on a machine with more than one core"
+    )
+)]
+pub(crate) fn displaced_by(affinity: u64, runner: Option<usize>, online: u64) -> Option<usize> {
+    let slot = runner?;
+    if may_run_within(affinity, slot, online) {
+        None
+    } else {
+        Some(slot)
+    }
+}
+
 impl Scheduler {
     /// Const so the runtime can put one in a `static`. Neither queue allocates
     /// until it is used.
@@ -828,5 +852,17 @@ mod placement_tests {
         // Not intersected with the online set: Linux keeps a mask bit for a
         // core that is offline, so it is honoured when that core comes up.
         assert!(may_run_within(0b0100, 2, 0b0011));
+    }
+    #[test]
+    fn a_mask_that_drops_the_running_core_displaces_that_core_only() {
+        let online = 0b1111;
+        // Running on core 0, and 0 leaves the mask: core 0 has to reschedule.
+        assert_eq!(super::displaced_by(0b0010, Some(0), online), Some(0));
+        // Still named: nobody is displaced, so no core is poked.
+        assert_eq!(super::displaced_by(0b0011, Some(0), online), None);
+        // Not running anywhere: a queued or sleeping task needs no poke.
+        assert_eq!(super::displaced_by(0b0010, None, online), None);
+        // Running on a core the machine does not have is not a mask question.
+        assert_eq!(super::displaced_by(0b0010, Some(5), online), Some(5));
     }
 }
