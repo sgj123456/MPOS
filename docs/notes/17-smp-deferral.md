@@ -381,27 +381,41 @@ So the root move returns, and the machine hangs in `vfs::mount::mount_at_opt`
 for the first mount after it - a pure in-memory tmpfs on `/dev/shm`. That call is
 `resolve_opt` plus the mount table's own edit.
 
-**The walk that stops is `path_of`, and it stops in `/sysroot/etc/user`.** Markers
-inside `MountTable::move_root` (`path_of`, then before the promoting edit) print
-`mpos-r1: move_root path_of` and `mpos-r2: named true` and never `mpos-r3`, so the
-hang is in the *naming* pass - the `irq::with` that maps over every mount and
-calls `path_of` on its mount point. Numbering every directory `path_of` pops off
-its BFS queue gives 152 visits, the last being
+**The walk that stops is `path_of`, and the block that never completes is a
+directory block.**  Markers inside `MountTable::move_root` (`path_of`, then before
+the promoting edit) print `mpos-r1: move_root path_of` and `mpos-r2: named true`
+and never `mpos-r3`, so the hang is in the *naming* pass - the `irq::with` that
+maps over every mount and calls `path_of` on its mount point.  Numbering every
+directory `path_of` pops off its BFS queue ends at
 
 ```
 mpos-p152: /sysroot/etc/user
 ```
 
-and the log stops inside that directory's `read_dir`/`lookup` loop. So the
-window is a VFS directory read on the ext4 root, taken during the naming pass of
-the root move, on a four-core boot - the mount table lock and the exec return are
-both out of it.
+and the log stops inside that directory's `read_dir`/`lookup` loop.  Markers in
+`Ext4::read_dir_positioned` and `Ext4::dir_entries_positioned` then show the walk
+reaching `mpos-e6: ino 73777 logical 0` - the linear path of `/sysroot/etc/user`
+- before the block read it names (`mpos-r0: block .. len 4096`), and the marker
+pair in `virtio::blk::transfer` prints
 
-The next discriminator is whether that core parks (the block mailbox) or spins:
-read `runtime_machine_state()` at the watchdog and ask whether the frozen
-`current slot` is the task's own or the idle loop's (`253`/`252` on that core).
-If it is the task's, the read never yields, which puts the ext4 cache's claim and
-mailbox path under the lens rather than the block wait.
+```
+mpos-r1: transfer block ..
+mpos-r3: claimed
+mpos-r4: submitted 0
+```
+
+and then nothing.  So the mailbox was claimed and the request submitted, and the
+**completion wait** is where the four-core boot stops: the reply for this token
+never retires the transfer, and the watchdog shows the core still naming the
+task's own slot (not its idle loop), i.e. the wait is not parking.
+
+The next question is written down: which side of that wait is wrong - does the
+completion interrupt for that token never run (`complete_irq` and the mailbox's
+`finish_request`), or does the park return without the condition ever having
+been set?  The inline marker for a spinning completion loop exists in the last
+run's build (`mpos-r5: spin`, every 2000 turns) but the host tooling segfaulted
+before it printed (`cargo xtask run` dumped core at pid 1796629), so the counter
+is not yet a reading.
 
 
 ## What the four-core hang looks like from inside (2026-12-09)
