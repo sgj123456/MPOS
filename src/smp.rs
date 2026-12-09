@@ -263,6 +263,82 @@ pub fn note_local_flush(id: u32) {
     FLUSHED[(id & 0xff) as usize].fetch_add(1, Ordering::Release);
 }
 
+/// How many shootdowns this core has been *asked* for. Paired with
+/// [`tlb_flushes`], the pair is what a caller waits on: a request is served
+/// when the far side's served count catches up with what was asked. Counters
+/// rather than a bitmap, because two edits can be in flight at once and a bit
+/// cannot say how many acks are still owed.
+#[cfg(target_os = "none")]
+static REQUESTED: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// Ask every core in `mask` to flush, and remember that this core is owed an
+/// ack from each. Never waits: the caller has to decide where waiting is safe.
+#[cfg(target_os = "none")]
+pub fn request_shootdown(mask: u64) {
+    for (core, requested) in REQUESTED.iter().enumerate() {
+        if mask & (1u64 << core) != 0 && (core as u32) != crate::hal::processor_id() {
+            requested.fetch_add(1, Ordering::AcqRel);
+            post_job(core as u32, tlb_shootdown_job);
+            crate::hal::wake_core(core as u32);
+        }
+    }
+}
+
+/// Have all the cores in `mask` served the shootdowns asked of them?
+#[cfg(target_os = "none")]
+pub fn shootdowns_settled(mask: u64) -> bool {
+    for (core, flushed) in FLUSHED.iter().enumerate() {
+        if mask & (1u64 << core) != 0
+            && flushed.load(Ordering::Acquire) < REQUESTED[core].load(Ordering::Acquire)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// A shootdown that was asked for where waiting was not allowed.
+///
+/// Every page-table edit runs under the scheduler's table lock, and a core that
+/// needs that lock to take its interrupt is a deadlock - so the edit only
+/// records the mask, and the outermost table release (where `wake_cores`
+/// already runs) does the waiting.
+#[cfg(target_os = "none")]
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// A host build has no cores and no page tables of its own; both halves are
+/// no-ops rather than a second implementation that would never be exercised.
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code, reason = "the host has no cores to shoot down")]
+pub fn defer_shootdown(_mask: u64) {}
+
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code, reason = "the host has no cores to shoot down")]
+pub fn shootdowns_settled(_mask: u64) -> bool {
+    true
+}
+
+/// Remember that `mask` still owes acks.
+#[cfg(target_os = "none")]
+pub fn defer_shootdown(mask: u64) {
+    DEFERRED.fetch_or(mask, Ordering::AcqRel);
+}
+
+/// Take (and clear) the mask of shootdowns a page-table editor asked for where
+/// waiting was not allowed. The caller knows the safe place to wait; this side
+/// only owns the ledger, so it does not need the scheduler and the module graph
+/// keeps its shape.
+#[cfg(target_os = "none")]
+pub fn take_deferred_shootdown() -> u64 {
+    DEFERRED.swap(0, Ordering::AcqRel)
+}
+
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code, reason = "the host has no cores to shoot down")]
+pub fn take_deferred_shootdown() -> u64 {
+    0
+}
+
 static SCHEDULING: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 static RAN_CORE: AtomicU32 = AtomicU32::new(u32::MAX);
 static TASKS_RAN: AtomicU32 = AtomicU32::new(0);

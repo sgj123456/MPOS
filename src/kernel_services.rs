@@ -53,12 +53,31 @@ impl Kernel for Services {
         // flush *in its own context*, and a core that is in user mode has to
         // take an interrupt to do it at all. `src/board/flow.rs` proved the
         // machinery (job, flush, ledger) on four cores before this door used it.
-        for core in 0..crate::percpu::MAX_CPUS {
-            if mask & (1u64 << core) != 0 {
-                crate::smp::post_job(core as u32, crate::smp::tlb_shootdown_job);
-                crate::hal::wake_core(core as u32);
-            }
+        crate::smp::request_shootdown(mask);
+        // Waiting is only safe where no table lock is held and this context may
+        // park; everywhere else the mask is left for the outermost release.
+        if crate::sched::table_borrowed()
+            || !crate::sched::started()
+            || !crate::hal::interrupts_enabled()
+        {
+            crate::smp::defer_shootdown(mask);
+            return;
         }
+        let deadline = crate::hal::since_boot_nanos() + 10_000_000;
+        let _ = crate::sched::block_until_nanos(|| crate::smp::shootdowns_settled(mask), deadline);
+    }
+
+    fn settle_deferred_tlb_shootdowns(&self) {
+        let mask = crate::smp::take_deferred_shootdown();
+        if mask == 0 {
+            return;
+        }
+        if !crate::sched::started() || !crate::hal::interrupts_enabled() {
+            crate::smp::defer_shootdown(mask);
+            return;
+        }
+        let deadline = crate::hal::since_boot_nanos() + 10_000_000;
+        let _ = crate::sched::block_until_nanos(|| crate::smp::shootdowns_settled(mask), deadline);
     }
 
     fn log_line(&self, args: core::fmt::Arguments<'_>) {

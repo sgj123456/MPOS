@@ -257,15 +257,25 @@ sits inside the other's. `x86_64` sweep: PASS 369 programs, kunit 67/0 (67 s);
   waking only, never waiting, so it is safe under the scheduler's table lock,
   where every page-table edit lives.
 
-**What is still missing, and it is not cosmetic:** the delivery is
-*asynchronous*. A core that has not yet taken its interrupt can translate
-through a mapping this core just removed - and, worse, through a frame already
-returned to the allocator. Linux closes that by waiting for the acks
-(`flush_tlb_mm_range`) and deferring page-table-page frees behind RCU. A
-simultaneous wait is unavailable where the flush is asked for (the table lock is
-held), so closing it needs the `table_hold` shape: record inside, wait after the
-release. That is the next rung, and the ledger and the far-side job it will
-reuse are the ones landed here.
+**The ack wait, closed the way `ready_wake_mask` closes its own window.** The
+edit cannot wait where it is asked for (the table lock is held, and the cores
+that owe the ack may need that very lock), so it records and the wait happens
+at the outermost table release, next to `wake_cores`:
+
+* a per-core pair of counters, `REQUESTED` and `FLUSHED` (`src/smp.rs`); the
+  far side's job already increments `FLUSHED`. A counter pair, not a bitmap:
+  two edits can be in flight and a bit cannot say how many acks are still owed.
+* `Kernel::tlb_shootdown` posts, then waits only if no table lock is held and
+  this context may park; otherwise it leaves the mask in `DEFERRED`.
+* `table_hold`'s outermost release takes `DEFERRED` and waits - bounded at
+  10 ms, because a core that never takes its interrupt must not hang the
+  machine, and a tick of extra latency is the honest price of a missed wake
+  (the same trade `submit_and_park` makes).
+
+The ledger stays in `src/smp.rs` and the waiting moved to the `Kernel` row and
+`table_hold`, so `smp` still does not call the scheduler and the module graph
+keeps its shape (a `smp` -> `sched` call for the wait was the ninth mutual pair
+when it was tried).
 
 **Measured against this, and not to be re-measured as a fix:** a per-core ledger
 plus a reload was tried on 2026-12-08 and left the four-core `switch_root` wedge

@@ -5696,6 +5696,13 @@ fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
         // After the release, never before: the core being woken needs this
         // lock to pick the very task it is being woken for.
         wake_cores(woken);
+        // A page-table edit that asked for a shootdown while it held this lock
+        // could not wait for the acks here - the cores that owe them may need
+        // this very lock. The outermost release is the first point where
+        // waiting is safe.
+        if outer {
+            crate::hal::kernel::settle_deferred_tlb_shootdowns();
+        }
         out
     })
 }

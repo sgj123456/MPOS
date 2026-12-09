@@ -132,6 +132,10 @@ pub use policy::{ARGS_BYTES_MAX, ARGV_MAX, Priority, TaskId, TaskMemory};
 pub(crate) use runtime::permanent_tasks;
 #[cfg(target_os = "none")]
 pub use runtime::spawn_init;
+/// Whether the scheduler's task table is borrowed right now - the question a
+/// door asks before it waits for something that needs that table.
+#[cfg(target_os = "none")]
+pub use runtime::table_borrowed;
 #[cfg(target_os = "none")]
 #[cfg(feature = "selftest")]
 pub use runtime::with_table_public;

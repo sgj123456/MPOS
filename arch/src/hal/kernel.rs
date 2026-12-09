@@ -90,6 +90,9 @@ pub trait Kernel: Sync {
     /// machine layer can only name the cores; posting the job and waking them
     /// is the kernel's (the job queue and the far-side flush are both here).
     fn tlb_shootdown(&self, mask: u64);
+    /// Wait, at a point where waiting is safe, for the shootdowns a page-table
+    /// edit asked for while it held a lock that the answering cores may need.
+    fn settle_deferred_tlb_shootdowns(&self);
 
     /// The task running on this CPU, as its pid. Zero-ish before the scheduler
     /// starts; carried as a plain integer because `TaskId` is the kernel's type
@@ -631,6 +634,11 @@ pub fn registered_words() -> (usize, usize) {
 /// Ask the cores in `mask` to drop their TLB entries. See [`Kernel::tlb_shootdown`].
 pub fn tlb_shootdown(mask: u64) {
     registered().tlb_shootdown(mask)
+}
+
+/// Wait for the shootdowns a page-table edit deferred; see the trait row.
+pub fn settle_deferred_tlb_shootdowns() {
+    registered().settle_deferred_tlb_shootdowns()
 }
 
 pub fn started() -> bool {
