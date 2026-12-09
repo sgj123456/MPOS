@@ -505,3 +505,14 @@ null vtable word, i.e. one of the new `Kernel` rows dispatched through a table
 that was not there yet at that point in the boot. Until that is understood the
 slot/id translations that are already correct stay, and the four sites above
 stay as they are with this note as the reason.
+
+Two measurements narrow it. The same `--arch x86_64` gate on the unpatched
+tree is green twice (79 s, 74 s, 369 programs, kunit 69/0), so the panic is the
+patch and not the lane. And the dump prints the table as registered -
+`table data 0xffffffff803e7a33 vtable 0xffffffff8044f548` - while `rax` is
+`0x0` at the `jmp *0x18(%rax)`: the call went through a **null data word**
+(`0xffffffff8044f548` is a plausible vtable), not through a shifted slot, and
+it happens after `mpos: handing the machine to /init` with `r15` holding the
+user pc. So the next question is narrower: which call site reaches a
+`&dyn`-shaped value whose object word is zero on the handoff path, not which
+vtable entry moved.
