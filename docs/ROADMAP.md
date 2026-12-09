@@ -1200,8 +1200,11 @@ And a task made ready on another core's behalf never woke that core: the policy 
 runtime places, so nothing joined them, and two cores could each hold the other's work and sleep.
 `Scheduler.recently_ready` records every door that makes a task ready, `Table::ready_wake_mask`
 answers which cores may run it with the picker's own predicate, and the IPI goes after the table
-lock is released (§6.210). What remains is load balancing and cross-core signal delivery, not
-placement: a task whose mask allows several cores still runs where it was queued.
+lock is released (§6.210). A task whose mask names several cores now reaches all of them: the core
+with room takes it and the busy one does not, pinned on four cores by
+`a_mask_naming_two_cores_is_honoured_by_the_one_with_room` (2026-12-09). What is left is the
+**partition** - one global queue with every core scanning it - rather than the placement decision:
+a per-core run queue and a balancer over them.
 
 1. **namespaces** (§6.3) — **complete** (2026-10-25): all eight kinds of `namespaces(7)` are served, each with its pin, CGROUP last with the tree it views (§6.25). What remains in the family is parity work, not kinds — the mount's re-rooting inside a cgroup namespace, controllers behind the tree if a caller ever needs one. The original text follows for the record of how each rung landed: UTS, MNT, PID, NET and TIME are landed, and the ladder's remaining work  
    is named per rung: a **wire that can move** into a namespace has landed (2026-10-16) -  

@@ -398,3 +398,16 @@ table release. An edit outside the task table (a COW break in the fault path, a
 and both go through a `hal::kernel` row, so `sched` keeps its edge to `hal` and
 never names `smp` (the module graph's ratchet caught the first draft of this,
 which called `crate::smp` from `schedule`).
+
+## A mask is a set of cores, and the one with room runs it (2026-12-09)
+
+The wake door learnt in `e178534` to ask "is some idle core allowed to run this
+task?" and the placement predicate learnt in `bca25c8` that a task which never
+expressed a mask belongs to the online set. Neither was pinned on more than one
+real core, so the two halves could drift apart without a lane noticing.
+
+`a_mask_naming_two_cores_is_honoured_by_the_one_with_room` closes that: it holds
+one core in a deliberate spin (so its picker cannot come back), spawns a task,
+expresses a mask naming that busy core and one with room, and asserts the task
+ran on the second. The counterfactual is the bounded wait timing out - under the
+`home_core` rule the core with room never saw the task at all.

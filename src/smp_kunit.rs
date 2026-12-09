@@ -81,6 +81,10 @@ pub const SUITE: Suite = Suite {
             name: "no_two_cores_write_the_wire_at_once",
             run: no_two_cores_write_the_wire_at_once,
         },
+        Case {
+            name: "a_mask_naming_two_cores_is_honoured_by_the_one_with_room",
+            run: a_mask_naming_two_cores_is_honoured_by_the_one_with_room,
+        },
     ],
 };
 
@@ -622,6 +626,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
             name: "no_two_cores_write_the_wire_at_once",
             run: no_two_cores_write_the_wire_at_once,
         },
+        Case {
+            name: "a_mask_naming_two_cores_is_honoured_by_the_one_with_room",
+            run: a_mask_naming_two_cores_is_honoured_by_the_one_with_room,
+        },
     ],
 };
 
@@ -833,5 +841,103 @@ fn no_two_cores_write_the_wire_at_once(_info: &crate::boot::BootInfo) -> Result<
         "the wire carried {runs_a} intact A-line(s) and {runs_b} B-line(s), not {LINES} of each"
     );
     println!("smp: two cores wrote {LINES} lines each and every line reached the wire whole");
+    Ok(())
+}
+
+/// Static flags the work-stealing case shares with the closures it spawns: a
+/// closure cannot hand a local back to the case, and a `static` is the one place
+/// both ends can see.
+static STEAL_SPINNING: AtomicBool = AtomicBool::new(false);
+static STEAL_STOP: AtomicBool = AtomicBool::new(false);
+static STEAL_FINISHED: AtomicBool = AtomicBool::new(false);
+static STEAL_SEEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static STEAL_DONE: AtomicBool = AtomicBool::new(false);
+
+/// A task whose mask names two cores belongs to both: the one with room runs it,
+/// the one that is busy does not. Until 2026-12-09 the picker's answer to "where
+/// does a task with no expressed mask belong" was `home_core`, so a task waited
+/// on the core it was queued on whatever its mask allowed - Linux's rule is the
+/// online set, and this pins the door that made it so.
+///
+/// The counterfactual is the sleep: under the old rule the core with room never
+/// sees the task and the wait below times out. `busy_core` is held in a spin on
+/// purpose - it is the core whose picker must *not* get the task, and a core that
+/// is looping cannot come back for it by accident.
+fn a_mask_naming_two_cores_is_honoured_by_the_one_with_room(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    use core::sync::atomic::Ordering;
+
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    let mut others = all[..listed].iter().copied().filter(|id| *id != boot);
+    let (Some(busy_core), Some(taker)) = (others.next(), others.next()) else {
+        println!("smp: fewer than three cores, so work stealing is not measured");
+        return Ok(());
+    };
+
+    STEAL_SPINNING.store(false, Ordering::Release);
+    STEAL_STOP.store(false, Ordering::Release);
+    STEAL_FINISHED.store(false, Ordering::Release);
+    STEAL_SEEN.store(usize::MAX, Ordering::Release);
+    STEAL_DONE.store(false, Ordering::Release);
+
+    let _ = crate::sched::spawn_on_core(busy_core, || {
+        STEAL_SPINNING.store(true, Ordering::Release);
+        while !STEAL_STOP.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        STEAL_FINISHED.store(true, Ordering::Release);
+    });
+    // The queue is not a door into a parked core: this is the same one-wake
+    // shape `spawn_on_core`'s own comment describes.
+    let start = crate::hal::since_boot_nanos();
+    while !STEAL_SPINNING.load(Ordering::Acquire) {
+        if crate::hal::since_boot_nanos() - start > 1_000_000_000 {
+            return Err("the core that was meant to be busy never started".into());
+        }
+        crate::sched::yield_now();
+    }
+
+    // No core may run it yet: the mask names only the busy core and the one with
+    // room, so the boot core (which is running this case) is out.
+    let id = crate::sched::spawn(
+        || {
+            STEAL_SEEN.store(crate::hal::processor_id() as usize, Ordering::Release);
+            STEAL_DONE.store(true, Ordering::Release);
+        },
+        crate::sched::Priority::NORMAL,
+    );
+    let named = (1u64 << (busy_core as usize % crate::percpu::MAX_CPUS))
+        | (1u64 << (taker as usize % crate::percpu::MAX_CPUS));
+    crate::sched::set_affinity(id, named);
+    let _ = crate::hal::wake_core(taker);
+
+    let start = crate::hal::since_boot_nanos();
+    while !STEAL_DONE.load(Ordering::Acquire) {
+        if crate::hal::since_boot_nanos() - start > 3_000_000_000 {
+            STEAL_STOP.store(true, Ordering::Release);
+            return Err(alloc::format!(
+                "a task whose mask names cores {busy_core} and {taker} never ran: \
+                 the core with room did not take it"
+            ));
+        }
+        crate::sched::yield_now();
+    }
+    let seen = STEAL_SEEN.load(Ordering::Acquire);
+    STEAL_STOP.store(true, Ordering::Release);
+    let start = crate::hal::since_boot_nanos();
+    while !STEAL_FINISHED.load(Ordering::Acquire) {
+        if crate::hal::since_boot_nanos() - start > 1_000_000_000 {
+            return Err("the core that was meant to be busy never stopped".into());
+        }
+        crate::sched::yield_now();
+    }
+    case_check!(
+        seen == taker as usize,
+        "the task ran on core {seen}, not on the one with room ({taker}); \
+         the busy core {busy_core} must not be where a mask-naming task lands"
+    );
     Ok(())
 }

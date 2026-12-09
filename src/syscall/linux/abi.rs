@@ -3477,10 +3477,11 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
     // and the picker's one question becomes `may_run_on`, which the mask
     // answers alone once expressed - so a task that names another core is
     // picked up there (`t-sched-getaffinity` reads the core back out of
-    // `/proc/<pid>/stat`). What is *not* Linux's rule yet is the other half:
-    // a task that never expressed a mask is still placed on the core it was
-    // born on (`may_run_on`'s comment has the three measurements behind that
-    // stopgap), and that is the named gap this door's paragraph is about.
+    // `/proc/<pid>/stat`, and `a_mask_naming_two_cores_is_honoured_by_the_one_with_room`
+    // pins it on the boot's four cores). The other half is Linux's rule too
+    // now: a task that never expressed a mask belongs to every core the machine
+    // brought up, not to the one it was born on (`may_run_on`'s comment has the
+    // three doors that used to refuse that line, each since shut).
     let mut named = 0u64;
     let bytes = len.min(core::mem::size_of::<u64>());
     unsafe {
