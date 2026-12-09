@@ -97,7 +97,8 @@ impl<T: Transport + Send> P9Device for Virtio9p<T> {
 
 /// The devices the boot found, tags and all. Set by [`install`]; read by
 /// [`devices`] and [`by_tag`], which the mount layer asks.
-static DEVICES: Mutex<RefCell<Vec<Arc<dyn P9Device>>>> = Mutex::new(RefCell::new(Vec::new()));
+static DEVICES: crate::sync::spin::Cell<Vec<Arc<dyn P9Device>>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
 /// Record every share a machine opened, and hand them back.
 ///
@@ -108,12 +109,7 @@ static DEVICES: Mutex<RefCell<Vec<Arc<dyn P9Device>>>> = Mutex::new(RefCell::new
 /// because a host may export several shares and each is a filesystem waiting for
 /// its tag to be named.
 pub fn install(devices: Vec<Arc<dyn P9Device>>) -> Vec<Arc<dyn P9Device>> {
-    critical_section::with(|cs| {
-        DEVICES
-            .borrow(cs)
-            .borrow_mut()
-            .extend(devices.iter().cloned());
-    });
+    DEVICES.with_mut(|d| d.extend(devices.iter().cloned()));
     devices
 }
 
@@ -136,7 +132,7 @@ pub fn init_global() -> Vec<Arc<dyn P9Device>> {
 
 /// Every 9p device on the bus, in probe order.
 pub fn devices() -> Vec<Arc<dyn P9Device>> {
-    critical_section::with(|cs| DEVICES.borrow(cs).borrow().clone())
+    DEVICES.with(|d| d.clone())
 }
 
 /// The device exported under `tag`, or the only device there is when the

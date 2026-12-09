@@ -162,8 +162,7 @@ struct RawDoor {
 /// Every open wildcard door. Small, and emptied by the seam itself: a door
 /// whose channel has been freed is the only holder of its queue left, so a
 /// strong count of one is "the registry entry is gone" and the door goes.
-static RAW_DOORS: critical_section::Mutex<core::cell::RefCell<Vec<RawDoor>>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(Vec::new()));
+static RAW_DOORS: crate::sync::spin::Cell<Vec<RawDoor>> = crate::sync::spin::Cell::new(Vec::new());
 
 /// Put the channel `handle` names on the seam's door list, so arriving IPv4
 /// packets reach its queue without the stack lock. Only a wildcard door has
@@ -172,8 +171,8 @@ fn open_raw_door(handle: usize) {
     let Some(queue) = raw_echo_queue(handle) else {
         return;
     };
-    critical_section::with(|cs| {
-        RAW_DOORS.borrow(cs).borrow_mut().push(RawDoor {
+    RAW_DOORS.with_mut(|doors| {
+        doors.push(RawDoor {
             queue,
             waiters: Vec::new(),
         });
@@ -193,8 +192,8 @@ fn echo_park(handle: usize, id: crate::sched::policy::TaskId, register: bool) {
     let Some(queue) = raw_echo_queue(handle) else {
         return;
     };
-    critical_section::with(|cs| {
-        for door in RAW_DOORS.borrow(cs).borrow_mut().iter_mut() {
+    RAW_DOORS.with_mut(|doors| {
+        for door in doors.iter_mut() {
             if !Arc::ptr_eq(&door.queue, &queue) {
                 continue;
             }
@@ -262,8 +261,7 @@ pub(crate) fn echo_to_raw_doors(frame: &[u8]) {
     // collect the tasks parked on it. Never the stack's lock - this is called
     // from `NicDevice::receive`, which is called from inside `poll_once`,
     // which every caller reaches already holding `NET` borrowed.
-    let woke: alloc::vec::Vec<crate::sched::policy::TaskId> = critical_section::with(|cs| {
-        let mut doors = RAW_DOORS.borrow(cs).borrow_mut();
+    let woke: alloc::vec::Vec<crate::sched::policy::TaskId> = RAW_DOORS.with_mut(|doors| {
         // A door whose channel is gone leaves with the next frame: the list is
         // then the only holder of its queue.
         doors.retain(|door| Arc::strong_count(&door.queue) > 1);

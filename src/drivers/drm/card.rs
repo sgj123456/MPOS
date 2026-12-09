@@ -1,7 +1,7 @@
 use super::abi::{DRM_MAJOR, MAX_HANDLES, PAGES_PER_BUFFER};
 use super::ioctl::libc_einval;
-use super::master::{CARD_WAITERS, LeaseSet, revoked};
-use super::state::{Dumb, STATE, drm_event};
+use super::master::{LeaseSet, card_unwait, card_wait, revoked};
+use super::state::{Dumb, drm_event, read_state, with_state};
 
 use crate::mm::{PAGE_SIZE, clone_frame_ref};
 use crate::vfs::{Inode, Metadata, NodeKind, Ready, VfsResult};
@@ -18,8 +18,7 @@ pub(crate) fn create_dumb(arg: usize, ofd: u64) -> isize {
     if bpp == 0 || width == 0 || height == 0 {
         return libc_einval();
     }
-    let handle = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let handle = with_state(|st| {
         let idx = st.dumb.len();
         if idx >= MAX_HANDLES {
             return 0usize;
@@ -31,8 +30,7 @@ pub(crate) fn create_dumb(arg: usize, ofd: u64) -> isize {
     if handle == 0 {
         return -28; // ENOSPC
     }
-    critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    read_state(|st| {
         let d = st.dumb[handle - 1].as_ref().unwrap();
         unsafe {
             ((arg + 16) as *mut u32).write_unaligned(handle as u32);
@@ -133,7 +131,7 @@ impl DrmCard {
 
     /// Whether a `read` would return an event now.
     pub(crate) fn has_event() -> bool {
-        critical_section::with(|cs| !STATE.borrow(cs).borrow().events.is_empty())
+        read_state(|st| !st.events.is_empty())
     }
 }
 
@@ -194,7 +192,7 @@ impl Inode for DrmCard {
     /// blocking read is left to the caller's poll loop (this node's readiness
     /// is polled at tick granularity like other event nodes).
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        let ev = critical_section::with(|cs| STATE.borrow(cs).borrow_mut().events.pop_front());
+        let ev = with_state(|st| st.events.pop_front());
         match ev {
             Some(ev) => {
                 let bytes: &[u8] = unsafe {
@@ -239,18 +237,11 @@ impl Inode for DrmCard {
     /// its event, which is what takes this node off the "readiness nobody can
     /// announce" list `poll_select`'s comment describes.
     fn poll_subscribe(&self, id: crate::sched::policy::TaskId) {
-        critical_section::with(|cs| {
-            let mut v = CARD_WAITERS.borrow(cs).borrow_mut();
-            if !v.contains(&id) {
-                v.push(id);
-            }
-        });
+        card_wait(id);
     }
 
     fn poll_unsubscribe(&self, id: crate::sched::policy::TaskId) {
-        critical_section::with(|cs| {
-            CARD_WAITERS.borrow(cs).borrow_mut().retain(|&w| w != id);
-        });
+        card_unwait(id);
     }
 
     /// Map a dumb buffer's page. The buffer is chosen from the absolute page
@@ -264,13 +255,13 @@ impl Inode for DrmCard {
         if handle == 0 {
             return None;
         }
-        let frame = critical_section::with(|cs| {
-            let mut st = STATE.borrow(cs).borrow_mut();
-            match st.dumb.get_mut(handle - 1).and_then(|slot| slot.as_mut()) {
-                Some(d) => d.ensure_page(local),
-                None => 0,
-            }
-        });
+        let frame =
+            with_state(
+                |st| match st.dumb.get_mut(handle - 1).and_then(|slot| slot.as_mut()) {
+                    Some(d) => d.ensure_page(local),
+                    None => 0,
+                },
+            );
         if frame == 0 {
             return None;
         }

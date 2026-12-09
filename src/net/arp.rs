@@ -40,9 +40,7 @@
 //! worst kind of answer (`AGENTS.md` §3.2).
 
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use critical_section::Mutex;
 use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetAddress, Ipv4Address};
 
 /// One learned mapping, with the tick past which it is stale.
@@ -76,7 +74,7 @@ const PROBE_WAIT_TICKS: u64 = crate::hal::TICK_HZ as u64;
 /// section - the same reason `packet.rs`'s tap keeps its own list - and
 /// because there is one NIC: a per-interface cache would be a place to get
 /// the interface wrong.
-static CACHE: Mutex<RefCell<Vec<Neighbour>>> = Mutex::new(RefCell::new(Vec::new()));
+static CACHE: crate::sync::spin::Cell<Vec<Neighbour>> = crate::sync::spin::Cell::new(Vec::new());
 
 /// Learn from one frame the NIC handed the seam. Only ARP.
 ///
@@ -119,8 +117,7 @@ pub(crate) fn observe(frame: &[u8]) {
 /// The link address for `ip`, if one is cached and unexpired.
 pub(crate) fn lookup(ip: [u8; 4]) -> Option<[u8; 6]> {
     let now = crate::hal::ticks();
-    critical_section::with(|cs| {
-        let mut cache = CACHE.borrow(cs).borrow_mut();
+    CACHE.with_mut(|cache| {
         // Expiry is a read's job, not a sweeper's: a stale entry is the same
         // as an absent one and drops here.
         cache.retain(|n| n.expires > now);
@@ -130,8 +127,7 @@ pub(crate) fn lookup(ip: [u8; 4]) -> Option<[u8; 6]> {
 
 fn learn(ip: [u8; 4], mac: [u8; 6]) {
     let expires = crate::hal::ticks().saturating_add(ENTRY_TTL_TICKS);
-    critical_section::with(|cs| {
-        let mut cache = CACHE.borrow(cs).borrow_mut();
+    CACHE.with_mut(|cache| {
         if let Some(existing) = cache.iter_mut().find(|n| n.ip == ip) {
             existing.mac = mac;
             existing.expires = expires;

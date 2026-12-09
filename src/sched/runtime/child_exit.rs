@@ -9,8 +9,9 @@ use super::child_mm::{
 use super::child_signal::{current_credentials, force_signal, notify_parent_of_death};
 use super::load::{initial_stack_rsp, interpreter_source, load_user, write_arg_block};
 use super::task::{
-    ChildKind, RETIRED, RETIRED_CAP, Retired, SpawnError, Stack, TIMER_SLOTS, Table, Task, Tracing,
-    WaitFor, block_until_on_interruptible, current, new_layout, schedule, with_table,
+    ChildKind, RETIRED_CAP, Retired, SpawnError, Stack, TIMER_SLOTS, Table, Task, Tracing, WaitFor,
+    block_until_on_interruptible, current, new_layout, read_retired, schedule, with_retired,
+    with_table,
 };
 use super::trace::{attach_new_child, fork_event, kind_visible, unreported_stop, waitable};
 use crate::abi::PTRACE_EVENT_CLONE;
@@ -659,8 +660,8 @@ pub fn exit(code: isize) -> ! {
                 .and_then(Option::as_ref)
                 .map(|task| task.tgid);
             if let Some(adopter) = adopter {
-                critical_section::with(|cs| {
-                    for retired in RETIRED.borrow(cs).borrow_mut().iter_mut() {
+                with_retired(|retired| {
+                    for retired in retired.iter_mut() {
                         if retired.parent == Some(tgid) {
                             retired.parent = Some(adopter);
                         }
@@ -695,8 +696,8 @@ pub fn exit(code: isize) -> ! {
         // record still owned by a dead tracer is uncollectable for ever - the
         // real parent's `wait` would pass over it every tick while the corpse
         // it names is already gone.
-        critical_section::with(|cs| {
-            for retired in RETIRED.borrow(cs).borrow_mut().iter_mut() {
+        with_retired(|retired| {
+            for retired in retired.iter_mut() {
                 if retired.tracer == Some(id) {
                     retired.tracer = None;
                 }
@@ -771,10 +772,8 @@ fn alive_thread_of(t: &Table, tgid: TaskId, dying: TaskId) -> Option<TaskId> {
 /// `wait_child_event` (which consumes the record) or [`take_exit_code`] for the
 /// pid it named.
 pub fn exit_code(id: TaskId) -> Option<isize> {
-    critical_section::with(|cs| {
-        RETIRED
-            .borrow(cs)
-            .borrow()
+    read_retired(|retired| {
+        retired
             .iter()
             .rev()
             .find(|retired| retired.id == id)
@@ -794,10 +793,8 @@ pub fn exit_code(id: TaskId) -> Option<isize> {
 /// the record. `exit_code` above answers only the raw code; the core-dump bit
 /// is the other half of the word, so this accessor reads both.
 pub fn retired_status(id: TaskId) -> Option<i32> {
-    critical_section::with(|cs| {
-        RETIRED
-            .borrow(cs)
-            .borrow()
+    read_retired(|retired| {
+        retired
             .iter()
             .rev()
             .find(|retired| retired.id == id)
@@ -823,8 +820,7 @@ pub(crate) fn take_retired_for(t: &Table, id: TaskId, me: TaskId) -> Option<Reti
         .get(me.0)
         .and_then(Option::as_ref)
         .map(|task| task.tgid);
-    critical_section::with(|cs| {
-        let mut retired = RETIRED.borrow(cs).borrow_mut();
+    with_retired(|retired| {
         let at = retired.iter().rposition(|retired| retired.id == id)?;
         if retired[at].tracer.is_some_and(|tracer| tracer != me) {
             return None;
@@ -853,8 +849,7 @@ pub(crate) fn take_retired_for(t: &Table, id: TaskId, me: TaskId) -> Option<Reti
 /// Collect `id`'s exit code regardless of tracer ownership. The boot task's
 /// use for init, whose death nobody reaps, and nothing else.
 pub fn take_exit_code(id: TaskId) -> Option<isize> {
-    critical_section::with(|cs| {
-        let mut retired = RETIRED.borrow(cs).borrow_mut();
+    with_retired(|retired| {
         let at = retired.iter().rposition(|retired| retired.id == id)?;
         Some(retired.remove(at).code)
     })
@@ -881,10 +876,8 @@ pub(crate) fn any_child_code(
         .get(parent.0)
         .and_then(Option::as_ref)
         .map(|task| task.tgid);
-    critical_section::with(|cs| {
-        RETIRED
-            .borrow(cs)
-            .borrow()
+    read_retired(|retired| {
+        retired
             .iter()
             .rev()
             .find(|retired| {
@@ -914,8 +907,7 @@ pub fn discard_exit_code(id: TaskId) {
 }
 
 fn record_retired(record: Retired) {
-    critical_section::with(|cs| {
-        let mut retired = RETIRED.borrow(cs).borrow_mut();
+    with_retired(|retired| {
         if retired.len() == RETIRED_CAP {
             retired.remove(0);
         }
@@ -925,13 +917,7 @@ fn record_retired(record: Retired) {
 
 /// Whether a code is still waiting to be collected for `id`.
 pub(crate) fn exit_code_pending(id: TaskId) -> bool {
-    critical_section::with(|cs| {
-        RETIRED
-            .borrow(cs)
-            .borrow()
-            .iter()
-            .any(|retired| retired.id == id)
-    })
+    read_retired(|retired| retired.iter().any(|retired| retired.id == id))
 }
 
 /// Forget every retired code recorded for `id`.
@@ -941,11 +927,8 @@ pub(crate) fn exit_code_pending(id: TaskId) -> bool {
 /// must never see them - an old death would otherwise pass for the new
 /// task's exit before it has even run.
 pub(crate) fn drop_retired(id: TaskId) {
-    critical_section::with(|cs| {
-        RETIRED
-            .borrow(cs)
-            .borrow_mut()
-            .retain(|retired| retired.id != id);
+    with_retired(|retired| {
+        retired.retain(|retired| retired.id != id);
     });
 }
 
@@ -2801,10 +2784,8 @@ fn scan_child_event(
     if !exited {
         return None;
     }
-    critical_section::with(|cs| {
-        RETIRED
-            .borrow(cs)
-            .borrow()
+    read_retired(|retired| {
+        retired
             .iter()
             .rev()
             .find(|retired| {
@@ -3017,8 +2998,8 @@ pub fn has_matching_children(parent: TaskId, sel: WaitFor, kind: ChildKind, exit
             .map(|task| task.tgid);
         child_alive_for(t, parent, sel, kind)
             || (exited
-                && critical_section::with(|cs| {
-                    RETIRED.borrow(cs).borrow().iter().any(|retired| {
+                && read_retired(|retired| {
+                    retired.iter().any(|retired| {
                         let id = retired.id;
                         let ours = retired.parent == my_group;
                         ours && id != parent

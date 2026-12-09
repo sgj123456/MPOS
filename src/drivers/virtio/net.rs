@@ -45,18 +45,17 @@ const DEVICE_NET: u16 = 0x1000;
 /// other ran. A machine whose card never probed leaves this `None`, and the
 /// socket calls answer `ENETDOWN` - which is what a `None` from [`device`] means
 /// to `net::init`.
-static ADAPTER: Mutex<RefCell<Option<Arc<dyn NetDevice>>>> = Mutex::new(RefCell::new(None));
+static ADAPTER: crate::sync::spin::Cell<Option<Arc<dyn NetDevice>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// Publish `dev` as this machine's network adapter. Called by the probe.
 pub fn install(dev: Arc<dyn NetDevice>) {
-    critical_section::with(|cs| {
-        *ADAPTER.borrow(cs).borrow_mut() = Some(dev);
-    });
+    ADAPTER.with_mut(|a| *a = Some(dev));
 }
 
 /// The adapter the probe published, if it found one.
 pub fn device() -> Option<Arc<dyn NetDevice>> {
-    critical_section::with(|cs| ADAPTER.borrow(cs).borrow().clone())
+    ADAPTER.with(|a| a.clone())
 }
 
 /// Slots in each queue. The receive side keeps this many buffers posted, so a

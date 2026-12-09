@@ -22,11 +22,9 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::drivers::virtio::gpu_ctrl::GpuDevice;
-use critical_section::Mutex;
 
 use crate::drivers::virtio::gpu::VirtioGpuDev;
 use crate::mm;
@@ -42,8 +40,10 @@ const FRAME_TICKS: u64 = 8;
 
 /// The device, parked here for the task to take at its start. After the take
 /// nothing else can reach it, which is what keeps `flush` single-caller.
-static DEVICE: Mutex<RefCell<Option<Box<dyn GpuDevice>>>> = Mutex::new(RefCell::new(None));
-static VIEW: Mutex<RefCell<Option<Arc<VirtioGpuDev>>>> = Mutex::new(RefCell::new(None));
+static DEVICE: crate::sync::spin::Cell<Option<Box<dyn GpuDevice>>> =
+    crate::sync::spin::Cell::new(None);
+static VIEW: crate::sync::spin::Cell<Option<Arc<VirtioGpuDev>>> =
+    crate::sync::spin::Cell::new(None);
 static RENDER_PID: AtomicU32 = AtomicU32::new(0);
 
 /// The `/dev/fb0` write-through handshake. A writer bumps `REQ` and parks until
@@ -574,10 +574,8 @@ pub fn running() -> bool {
 /// lets the boot have one call site for "a display was found" instead of one per
 /// transport - and the task holds it as a box anyway, so nothing is added here.
 pub fn spawn(device: Box<dyn GpuDevice>, view: Arc<VirtioGpuDev>) {
-    critical_section::with(|cs| {
-        *DEVICE.borrow(cs).borrow_mut() = Some(device);
-        *VIEW.borrow(cs).borrow_mut() = Some(view);
-    });
+    DEVICE.with_mut(|d| *d = Some(device));
+    VIEW.with_mut(|v| *v = Some(view));
     let id = crate::sched::spawn_permanent(task, crate::sched::Priority::NORMAL);
     RENDER_PID.store(id.0 as u32, Ordering::Relaxed);
 }
@@ -591,8 +589,8 @@ fn pending() -> bool {
 }
 
 fn task() {
-    let device = critical_section::with(|cs| DEVICE.borrow(cs).borrow_mut().take());
-    let view = critical_section::with(|cs| VIEW.borrow(cs).borrow().clone());
+    let device = DEVICE.with_mut(|d| d.take());
+    let view = VIEW.with(|v| v.clone());
     let (Some(mut device), Some(view)) = (device, view) else {
         return;
     };

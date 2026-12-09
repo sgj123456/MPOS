@@ -127,15 +127,15 @@ struct Session {
     queue: VecDeque<Vec<u8>>,
 }
 
-static TABLE: critical_section::Mutex<core::cell::RefCell<Vec<(usize, Session)>>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(Vec::new()));
+static TABLE: crate::sync::spin::Cell<Vec<(usize, Session)>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
 /// Open a route-netlink session, as `socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)`
 /// does, and answer the handle that names it.
 pub fn open() -> usize {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    critical_section::with(|cs| {
-        TABLE.borrow(cs).borrow_mut().push((
+    TABLE.with_mut(|table| {
+        table.push((
             handle,
             Session {
                 portid: 0,
@@ -158,8 +158,7 @@ pub fn bind(handle: usize, requested: u32) -> isize {
     // The sender's **number**: this id is stamped into every answer's
     // `nlmsg_pid`, and a reader matches that against its own `getpid()`.
     let tgid = crate::sched::current_pid_number();
-    critical_section::with(|cs| {
-        let mut table = TABLE.borrow(cs).borrow_mut();
+    TABLE.with_mut(|table| {
         if requested != 0
             && table
                 .iter()
@@ -181,7 +180,7 @@ pub fn bind(handle: usize, requested: u32) -> isize {
         let pid = if requested != 0 {
             requested
         } else {
-            auto_portid(&table, handle, tgid)
+            auto_portid(table, handle, tgid)
         };
         match table.iter_mut().find(|(h, _)| *h == handle) {
             Some((_, session)) => session.portid = pid,
@@ -228,7 +227,7 @@ pub fn portid(handle: usize) -> Option<u32> {
 /// Whether `handle` names a route session - how the syscall layer tells this
 /// family's descriptors from the network stack's and the uevent socket's.
 pub fn exists(handle: usize) -> bool {
-    critical_section::with(|cs| TABLE.borrow(cs).borrow().iter().any(|(h, _)| *h == handle))
+    TABLE.with(|table| table.iter().any(|(h, _)| *h == handle))
 }
 
 /// Whether something is waiting to be read.
@@ -287,8 +286,7 @@ pub fn send(handle: usize, msg: &[u8]) -> isize {
     // The sender's **number**: this id is stamped into every answer's
     // `nlmsg_pid`, and a reader matches that against its own `getpid()`.
     let tgid = crate::sched::current_pid_number();
-    let portid = critical_section::with(|cs| {
-        let mut table = TABLE.borrow(cs).borrow_mut();
+    let portid = TABLE.with_mut(|table| {
         let unbound = table
             .iter()
             .find(|(h, _)| *h == handle)
@@ -296,7 +294,7 @@ pub fn send(handle: usize, msg: &[u8]) -> isize {
         if unbound {
             // Draw the id before taking the mutable borrow: the scan that
             // looks for a free one reads the whole table.
-            let fresh = auto_portid(&table, handle, tgid);
+            let fresh = auto_portid(table, handle, tgid);
             table
                 .iter_mut()
                 .find(|(h, _)| *h == handle)
@@ -343,13 +341,8 @@ pub fn send(handle: usize, msg: &[u8]) -> isize {
             }
         }
     };
-    critical_section::with(|cs| {
-        if let Some((_, session)) = TABLE
-            .borrow(cs)
-            .borrow_mut()
-            .iter_mut()
-            .find(|(h, _)| *h == handle)
-        {
+    TABLE.with_mut(|table| {
+        if let Some((_, session)) = table.iter_mut().find(|(h, _)| *h == handle) {
             for answer in answers {
                 session.queue.push_back(answer);
             }
@@ -360,10 +353,8 @@ pub fn send(handle: usize, msg: &[u8]) -> isize {
 
 /// Run `f` against `handle`'s session.
 fn with_session<R>(handle: usize, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
-    critical_section::with(|cs| {
-        TABLE
-            .borrow(cs)
-            .borrow_mut()
+    TABLE.with_mut(|table| {
+        table
             .iter_mut()
             .find(|(h, _)| *h == handle)
             .map(|(_, session)| f(session))

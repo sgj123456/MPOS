@@ -102,7 +102,8 @@ impl<T: Transport + Send> ConsolePort for VirtioHvc<T> {
 
 /// The port the boot found, if it found one. Set once by [`install`], read by
 /// the devfs builder.
-static GLOBAL: Mutex<RefCell<Option<Arc<dyn ConsolePort>>>> = Mutex::new(RefCell::new(None));
+static GLOBAL: crate::sync::spin::Cell<Option<Arc<dyn ConsolePort>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// Make `port` the machine's console port, and hand it back.
 ///
@@ -111,9 +112,7 @@ static GLOBAL: Mutex<RefCell<Option<Arc<dyn ConsolePort>>>> = Mutex::new(RefCell
 /// window opened, and everything above - the devfs node, the stream face - is
 /// the same either way.
 pub fn install(port: Arc<dyn ConsolePort>) -> Arc<dyn ConsolePort> {
-    critical_section::with(|cs| {
-        *GLOBAL.borrow(cs).borrow_mut() = Some(port.clone());
-    });
+    GLOBAL.with_mut(|g| *g = Some(port.clone()));
     crate::drivers::devices::publish("virtio-console", publish_nodes);
     port
 }
@@ -134,7 +133,7 @@ fn publish_nodes(dev: &crate::vfs::devfs::DevFs) {
 
 /// The port, if the machine has one.
 pub fn global() -> Option<Arc<dyn ConsolePort>> {
-    critical_section::with(|cs| GLOBAL.borrow(cs).borrow().clone())
+    GLOBAL.with(|g| g.clone())
 }
 
 /// Probe the PCI bus for the virtio console port and record it under the name

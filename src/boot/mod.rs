@@ -41,17 +41,16 @@ pub use mpos_bootinfo::{
 
 /// The command line the bootloader was given, kept where the filesystems can
 /// read it: `/proc/cmdline` is how the initramfs's init learns `root=`.
-static CMDLINE: critical_section::Mutex<core::cell::RefCell<&'static str>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(""));
+static CMDLINE: crate::sync::spin::Cell<&'static str> = crate::sync::spin::Cell::new("");
 
 /// Record the boot command line. Called once, from the boot task.
 pub fn set_cmdline(line: &'static str) {
-    critical_section::with(|cs| *CMDLINE.borrow(cs).borrow_mut() = line);
+    CMDLINE.with_mut(|c| *c = line);
 }
 
 /// The boot command line, as the bootloader was given it.
 pub fn cmdline() -> &'static str {
-    critical_section::with(|cs| *CMDLINE.borrow(cs).borrow())
+    CMDLINE.with(|c| *c)
 }
 
 /// Whether the command line carries `word`, as a whole word.

@@ -32,10 +32,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-
-use critical_section::Mutex;
 
 /// What the ring needs of the hardware, and all it needs.
 ///
@@ -107,12 +104,7 @@ impl Ring {
     }
 }
 
-static RING: Mutex<RefCell<Ring>> = Mutex::new(RefCell::new(Ring::new()));
-
-/// Cross-core exclusion for the queue: the mutex above masks interrupts on the
-/// core holding it, which is all one core needs; a second core sending or
-/// draining at the same time needs this too, or both borrow the ring at once.
-static RING_LOCK: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
+static RING: mpos_spin::Cell<Ring> = mpos_spin::Cell::new(Ring::new());
 
 /// Whether the transmitter's interrupt may be used at all.
 ///
@@ -144,10 +136,7 @@ pub fn capacity() -> usize {
 
 /// How many of them are free right now.
 pub fn space() -> usize {
-    critical_section::with(|cs| {
-        let _cross = RING_LOCK.lock();
-        CAPACITY - RING.borrow(cs).borrow().bytes.len()
-    })
+    RING.with(|ring| CAPACITY - ring.bytes.len())
 }
 
 /// Take as much of `bytes` as there is room for and ask for the interrupt that
@@ -159,9 +148,7 @@ pub fn space() -> usize {
 /// masked: no amount of host slowness can widen the window, only the length of
 /// one `extend`.
 pub fn submit<T: Transmitter>(bytes: &[u8]) -> usize {
-    let n = critical_section::with(|cs| {
-        let _cross = RING_LOCK.lock();
-        let mut ring = RING.borrow(cs).borrow_mut();
+    let n = RING.with_mut(|ring| {
         let n = (CAPACITY - ring.bytes.len()).min(bytes.len());
         ring.bytes.extend(bytes[..n].iter().copied());
         ring.queued += n;
@@ -183,9 +170,7 @@ pub fn submit<T: Transmitter>(bytes: &[u8]) -> usize {
 /// it here rather than in each gate's return path, so a machine whose
 /// transmitter shares a line with its receiver cannot be left asserting one.
 pub fn pump<T: Transmitter>() {
-    let waiters = critical_section::with(|cs| {
-        let _cross = RING_LOCK.lock();
-        let mut ring = RING.borrow(cs).borrow_mut();
+    let waiters = RING.with_mut(|ring| {
         let mut moved = 0usize;
         while moved < BURST && T::tx_ready() {
             let Some(byte) = ring.bytes.pop_front() else {
@@ -217,11 +202,9 @@ pub fn pump<T: Transmitter>() {
 /// Put the running task on the room-in-the-queue wait list, before it parks.
 pub fn wait_now() {
     let me = crate::hal::kernel::current();
-    critical_section::with(|cs| {
-        let _cross = RING_LOCK.lock();
-        let mut waiters = RING.borrow(cs).borrow_mut();
-        if !waiters.waiters.contains(&me) {
-            waiters.waiters.push(me);
+    RING.with_mut(|ring| {
+        if !ring.waiters.contains(&me) {
+            ring.waiters.push(me);
         }
     });
 }
@@ -229,10 +212,7 @@ pub fn wait_now() {
 /// Take the running task back off it - however the wait ended.
 pub fn stop_waiting() {
     let me = crate::hal::kernel::current();
-    critical_section::with(|cs| {
-        let _cross = RING_LOCK.lock();
-        RING.borrow(cs).borrow_mut().waiters.retain(|w| *w != me);
-    });
+    RING.with_mut(|ring| ring.waiters.retain(|w| *w != me));
 }
 
 /// What the queue has moved since boot, for the bring-up check that proves the
@@ -249,13 +229,9 @@ pub struct Stats {
 
 /// See [`Stats`].
 pub fn stats() -> Stats {
-    critical_section::with(|cs| {
-        let _cross = RING_LOCK.lock();
-        let ring = RING.borrow(cs).borrow();
-        Stats {
-            queued: ring.queued,
-            moved: ring.moved,
-            visits: ring.visits,
-        }
+    RING.with(|ring| Stats {
+        queued: ring.queued,
+        moved: ring.moved,
+        visits: ring.visits,
     })
 }

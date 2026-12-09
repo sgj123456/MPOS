@@ -375,7 +375,8 @@ fn rate_hz(rate: PcmRate) -> u32 {
 }
 
 /// The device the boot found, if it found one.
-static GLOBAL: Mutex<RefCell<Option<Arc<dyn SoundCard>>>> = Mutex::new(RefCell::new(None));
+static GLOBAL: crate::sync::spin::Cell<Option<Arc<dyn SoundCard>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// Make `card` the machine's sound card, and hand it back.
 ///
@@ -383,9 +384,7 @@ static GLOBAL: Mutex<RefCell<Option<Arc<dyn SoundCard>>>> = Mutex::new(RefCell::
 /// second with the card its MMIO window opened, and everything above - the devfs
 /// node, the OSS ioctls, the boot's line - is the same either way.
 pub fn install(card: Arc<dyn SoundCard>) -> Arc<dyn SoundCard> {
-    critical_section::with(|cs| {
-        *GLOBAL.borrow(cs).borrow_mut() = Some(card.clone());
-    });
+    GLOBAL.with_mut(|g| *g = Some(card.clone()));
     crate::drivers::devices::publish("virtio-sound", publish_nodes);
     card
 }
@@ -429,7 +428,7 @@ pub fn init_global() -> Option<Arc<dyn SoundCard>> {
 
 /// The card, if the machine has one.
 pub fn global() -> Option<Arc<dyn SoundCard>> {
-    critical_section::with(|cs| GLOBAL.borrow(cs).borrow().clone())
+    GLOBAL.with(|g| g.clone())
 }
 
 /// The `CharDevice` face of the stream, for the devfs builder: writes play,

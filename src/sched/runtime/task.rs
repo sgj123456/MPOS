@@ -903,7 +903,20 @@ pub(crate) struct Retired {
 /// the parent slept, then one `waitpid` each): this kernel heard `32 of 40
 /// deaths`, Linux `40 of 40`, and the eight it had forgotten were exactly the
 /// ones evicted (`docs/notes/` §6.81).
-pub(crate) static RETIRED: CsMutex<Vec<Retired>> = CsMutex::new(Vec::new());
+static RETIRED: CsMutex<Vec<Retired>> = CsMutex::new(Vec::new());
+
+/// Run `f` against the deaths nobody has collected yet, exclusive across cores.
+///
+/// The vector is private and this is the only door to it: the closure cannot
+/// return a borrow, so no caller can carry a record past the call.
+pub(crate) fn with_retired<R>(f: impl FnOnce(&mut Vec<Retired>) -> R) -> R {
+    critical_section::with(|cs| f(&mut RETIRED.borrow(cs).borrow_mut()))
+}
+
+/// Look at the uncollected deaths without the right to change them.
+pub(crate) fn read_retired<R>(f: impl FnOnce(&Vec<Retired>) -> R) -> R {
+    critical_section::with(|cs| f(&RETIRED.borrow(cs).borrow()))
+}
 pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 
 /// Descriptions an exited process held, waiting to be dropped.

@@ -370,15 +370,15 @@ pub fn free_frames(phys: usize, order: usize) {
 /// because a second device with a user-mapped DMA region would be a second
 /// entry, not a redesign.
 #[cfg(target_os = "none")]
-static PINNED: critical_section::Mutex<core::cell::RefCell<alloc::vec::Vec<(usize, usize)>>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(alloc::vec::Vec::new()));
+static PINNED: crate::sync::spin::Cell<alloc::vec::Vec<(usize, usize)>> =
+    crate::sync::spin::Cell::new(alloc::vec::Vec::new());
 
 /// Mark `phys..phys + len` as device-owned for good: the allocator will
 /// refuse the range no matter who asks to free it or through which path.
 #[cfg(target_os = "none")]
 pub fn pin_frames(phys: usize, len: usize) {
-    critical_section::with(|cs| {
-        PINNED.borrow(cs).borrow_mut().push((
+    PINNED.with_mut(|pinned| {
+        pinned.push((
             phys,
             phys.checked_add(len).expect("a pinned range does not wrap"),
         ));
@@ -402,11 +402,8 @@ pub fn pin_frames(phys: usize, len: usize) {
 #[cfg(target_os = "none")]
 pub fn unpin_frames(phys: usize, len: usize) {
     let end = phys.checked_add(len).expect("a pinned range does not wrap");
-    critical_section::with(|cs| {
-        PINNED
-            .borrow(cs)
-            .borrow_mut()
-            .retain(|&(start, stop)| !(start == phys && stop == end));
+    PINNED.with_mut(|pinned| {
+        pinned.retain(|&(start, stop)| !(start == phys && stop == end));
     });
 }
 
@@ -415,10 +412,8 @@ pub fn unpin_frames(phys: usize, len: usize) {
 /// answer it protects is a screen's worth of DMA memory.
 #[cfg(target_os = "none")]
 fn is_pinned(phys: usize) -> bool {
-    critical_section::with(|cs| {
-        PINNED
-            .borrow(cs)
-            .borrow()
+    PINNED.with(|pinned| {
+        pinned
             .iter()
             .any(|&(start, end)| phys >= start && phys < end)
     })

@@ -12,17 +12,14 @@
 
 use alloc::sync::Arc;
 use alloc::vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-use critical_section::Mutex;
 
 use crate::mm::{self, PAGE_SIZE};
 
 use super::virtio::gpu::{FbDev, Scanout};
 
 /// The one screen a firmware describes, recorded by whichever boot found it.
-static GLOBAL: Mutex<RefCell<Option<Arc<LinearFb>>>> = Mutex::new(RefCell::new(None));
+static GLOBAL: crate::sync::spin::Cell<Option<Arc<LinearFb>>> = crate::sync::spin::Cell::new(None);
 
 /// Whether the text console paints onto the firmware's screen, and the task
 /// that does the painting. Off until [`spawn_console`] has made the grid and
@@ -70,7 +67,7 @@ impl LinearFb {
             len: fb.len,
             format: fb.format,
         });
-        critical_section::with(|cs| *GLOBAL.borrow(cs).borrow_mut() = Some(dev.clone()));
+        GLOBAL.with_mut(|g| *g = Some(dev.clone()));
         crate::drivers::devices::publish("efi-fb", publish_nodes);
         Some(dev)
     }
@@ -201,7 +198,7 @@ pub fn spawn_console(fb: Arc<LinearFb>) {
         // releases must have a picture to show.
         crate::console::set_grids_live();
     }
-    critical_section::with(|cs| *CONSOLE_FB.borrow(cs).borrow_mut() = Some(fb.clone()));
+    CONSOLE_FB.with_mut(|c| *c = Some(fb.clone()));
     CONSOLE_LIVE.store(true, Ordering::Relaxed);
     let id = crate::sched::spawn_permanent(paint_task, crate::sched::Priority::NORMAL);
     CONSOLE_TASK.store(id.0 as u32, Ordering::Relaxed);
@@ -215,7 +212,8 @@ pub fn spawn_console(fb: Arc<LinearFb>) {
 }
 
 /// The screen the paint task draws on, parked where the task can find it.
-static CONSOLE_FB: Mutex<RefCell<Option<Arc<LinearFb>>>> = Mutex::new(RefCell::new(None));
+static CONSOLE_FB: crate::sync::spin::Cell<Option<Arc<LinearFb>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// The paint task: wake on [`notify`], copy the shown console's dirty rows into
 /// the block with the channel order the firmware's format names.
@@ -228,7 +226,7 @@ fn paint_task() {
     use crate::term::font::{CELL_H, CELL_W};
     use crate::term::{Cell, DEFAULT_BG, DEFAULT_FG};
 
-    let fb = match critical_section::with(|cs| CONSOLE_FB.borrow(cs).borrow().clone()) {
+    let fb = match CONSOLE_FB.with(|c| c.clone()) {
         Some(fb) => fb,
         None => return,
     };
@@ -291,7 +289,7 @@ fn paint_task() {
 
 /// The screen, if this machine's firmware described one.
 pub fn global() -> Option<Arc<LinearFb>> {
-    critical_section::with(|cs| GLOBAL.borrow(cs).borrow().clone())
+    GLOBAL.with(|g| g.clone())
 }
 
 /// The page size a mapping of the screen is made of - the same `PAGE_SIZE`

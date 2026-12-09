@@ -1094,7 +1094,7 @@ impl Registry {
     }
 }
 
-static UNIX: Mutex<RefCell<Registry>> = Mutex::new(RefCell::new(Registry::new()));
+static UNIX: crate::sync::spin::Cell<Registry> = crate::sync::spin::Cell::new(Registry::new());
 
 /// A fresh socket and its registry slot. Slot numbers are never reused, so
 /// a stale id can only fail its own liveness check, never answer to a
@@ -1118,8 +1118,7 @@ pub(crate) fn alloc(typ: u16) -> Arc<UnixSock> {
 /// in the wrong table.
 fn alloc_in(net_ns: Option<u64>, typ: u16) -> Arc<UnixSock> {
     let owner = self_cred();
-    critical_section::with(|cs| {
-        let mut reg = UNIX.borrow(cs).borrow_mut();
+    UNIX.with_mut(|reg| {
         let id = reg.slots.len() + 1;
         let sock = UnixSock::new(id, typ, owner, net_ns);
         reg.slots.push(Some(Slot {
@@ -1168,13 +1167,12 @@ pub(crate) fn pair(typ: u16) -> (Arc<UnixSock>, Arc<UnixSock>) {
 /// table key a successful one records.
 pub(crate) fn bind(sock: &Arc<UnixSock>, _node: Arc<dyn Inode>, path: String, key: (u64, u64)) {
     critical_section::with(|cs| {
-        {
-            let mut reg = UNIX.borrow(cs).borrow_mut();
+        UNIX.with_mut(|reg| {
             if let Some(Some(slot)) = reg.slots.get_mut(sock.id - 1) {
                 slot.key = Some(key);
             }
             reg.by_node.insert(key, sock.id);
-        }
+        });
         let mut st = sock.state.borrow(cs).borrow_mut();
         // The two facts `bind` records: the table key the name retires by, and
         // the address the fd now answers with. `local` is what `getsockname`
@@ -1205,18 +1203,19 @@ pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
         return err::EINVAL;
     }
     critical_section::with(|cs| {
-        let mut reg = UNIX.borrow(cs).borrow_mut();
-        let key = (sock.net_ns, name.clone(), sock.typ);
-        if reg.by_name.contains_key(&key) {
-            return err::EADDRINUSE;
-        }
-        reg.by_name.insert(key.clone(), sock.id);
-        if let Some(Some(slot)) = reg.slots.get_mut(sock.id - 1) {
-            slot.name = Some(key);
-        }
-        let mut st = sock.state.borrow(cs).borrow_mut();
-        st.local = Some(UnixAddr::Abstract(name.clone()));
-        0
+        UNIX.with_mut(|reg| {
+            let key = (sock.net_ns, name.clone(), sock.typ);
+            if reg.by_name.contains_key(&key) {
+                return err::EADDRINUSE;
+            }
+            reg.by_name.insert(key.clone(), sock.id);
+            if let Some(Some(slot)) = reg.slots.get_mut(sock.id - 1) {
+                slot.name = Some(key);
+            }
+            let mut st = sock.state.borrow(cs).borrow_mut();
+            st.local = Some(UnixAddr::Abstract(name.clone()));
+            0
+        })
     })
 }
 
@@ -1226,8 +1225,7 @@ pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
 /// the value is not part of the contract - the *shape* is, and it is what the
 /// caller can see.
 pub(crate) fn bind_autobind(sock: &UnixSock) -> isize {
-    let name = critical_section::with(|cs| {
-        let mut reg = UNIX.borrow(cs).borrow_mut();
+    let name = UNIX.with_mut(|reg| {
         let mut n = reg.autobinds;
         loop {
             n = n.wrapping_add(1);
@@ -1254,8 +1252,7 @@ pub(crate) fn bind_autobind(sock: &UnixSock) -> isize {
 /// lookup, so a datagram connector cannot find a stream listener here at all;
 /// Linux refuses that pair too.
 fn live_named(ns: Option<u64>, name: &[u8], typ: u16) -> Option<Arc<UnixSock>> {
-    critical_section::with(|cs| {
-        let reg = UNIX.borrow(cs).borrow();
+    UNIX.with(|reg| {
         let id = *reg.by_name.get(&(ns, name.to_vec(), typ))?;
         reg.slots
             .get(id - 1)?
@@ -1297,8 +1294,7 @@ pub(crate) fn connect_named(sock: &UnixSock, name: &[u8], nonblock: bool) -> isi
 /// the table key retires.
 pub(crate) fn unbind_node(node: &Arc<dyn Inode>) {
     let key = (crate::vfs::mount::fs_id_of_inode(node), node.metadata().ino);
-    critical_section::with(|cs| {
-        let mut reg = UNIX.borrow(cs).borrow_mut();
+    UNIX.with_mut(|reg| {
         reg.by_node.remove(&key);
         for slot in reg.slots.iter_mut().flatten() {
             if slot.key == Some(key) {
@@ -1331,44 +1327,45 @@ pub(crate) fn unbind_node(node: &Arc<dyn Inode>) {
 impl Drop for UnixSock {
     fn drop(&mut self) {
         let (pending, waiters, peer_waiters) = critical_section::with(|cs| {
-            let mut reg = UNIX.borrow(cs).borrow_mut();
-            let (node_key, name_key) = match reg.slots.get_mut(self.id - 1) {
-                Some(Some(slot)) => (slot.key.take(), slot.name.take()),
-                _ => (None, None),
-            };
-            if let Some(key) = node_key {
-                reg.by_node.remove(&key);
-            }
-            if let Some(name) = name_key {
-                reg.by_name.remove(&name);
-            }
-            reg.slots[self.id - 1] = None;
-            let (pending, waiters, peer) = {
-                let mut st = self.state.borrow(cs).borrow_mut();
-                let pending = core::mem::take(&mut st.pending);
-                let mut waiters = core::mem::take(&mut st.accept_waiters);
-                waiters.append(&mut st.room_waiters);
-                waiters.append(&mut st.read_waiters);
-                (pending, waiters, st.dgram_peer.clone())
-            };
-            // The far end of a *sequenced-packet* connection is told by its
-            // own weak reference failing, but nothing would make it look:
-            // its pollers sit in its `read_waiters`, and a `DuplexEnd` drop
-            // wakes the equivalent list through the pipe counters while this
-            // shape has no pipe to do it. udev's `udevadm settle` is the
-            // waiter this cost - udevd accepts its control ping, closes the
-            // connection, and Linux wakes the client with `POLLIN|POLLHUP`
-            // where this kernel let it sleep out the whole 120-second
-            // timeout (measured in the guest and against a current host:
-            // `docs/notes/probes/probe_unix_close.c`).
-            let peer_waiters = match (self.typ, peer.and_then(|w| w.upgrade())) {
-                (SOCK_SEQPACKET, Some(peer)) => {
-                    let mut pst = peer.state.borrow(cs).borrow_mut();
-                    core::mem::take(&mut pst.read_waiters)
+            UNIX.with_mut(|reg| {
+                let (node_key, name_key) = match reg.slots.get_mut(self.id - 1) {
+                    Some(Some(slot)) => (slot.key.take(), slot.name.take()),
+                    _ => (None, None),
+                };
+                if let Some(key) = node_key {
+                    reg.by_node.remove(&key);
                 }
-                _ => Vec::new(),
-            };
-            (pending, waiters, peer_waiters)
+                if let Some(name) = name_key {
+                    reg.by_name.remove(&name);
+                }
+                reg.slots[self.id - 1] = None;
+                let (pending, waiters, peer) = {
+                    let mut st = self.state.borrow(cs).borrow_mut();
+                    let pending = core::mem::take(&mut st.pending);
+                    let mut waiters = core::mem::take(&mut st.accept_waiters);
+                    waiters.append(&mut st.room_waiters);
+                    waiters.append(&mut st.read_waiters);
+                    (pending, waiters, st.dgram_peer.clone())
+                };
+                // The far end of a *sequenced-packet* connection is told by its
+                // own weak reference failing, but nothing would make it look:
+                // its pollers sit in its `read_waiters`, and a `DuplexEnd` drop
+                // wakes the equivalent list through the pipe counters while this
+                // shape has no pipe to do it. udev's `udevadm settle` is the
+                // waiter this cost - udevd accepts its control ping, closes the
+                // connection, and Linux wakes the client with `POLLIN|POLLHUP`
+                // where this kernel let it sleep out the whole 120-second
+                // timeout (measured in the guest and against a current host:
+                // `docs/notes/probes/probe_unix_close.c`).
+                let peer_waiters = match (self.typ, peer.and_then(|w| w.upgrade())) {
+                    (SOCK_SEQPACKET, Some(peer)) => {
+                        let mut pst = peer.state.borrow(cs).borrow_mut();
+                        core::mem::take(&mut pst.read_waiters)
+                    }
+                    _ => Vec::new(),
+                };
+                (pending, waiters, peer_waiters)
+            })
         });
         // Outside every borrow: a queued half's drop can wake whoever
         // blocked on it, and a wake needs locks no drop may hold.
@@ -1384,8 +1381,7 @@ impl Drop for UnixSock {
 /// test - or a stale key all mean the same thing to a connector.
 fn live_listener(node: &Arc<dyn Inode>) -> Option<Arc<UnixSock>> {
     let key = (crate::vfs::mount::fs_id_of_inode(node), node.metadata().ino);
-    critical_section::with(|cs| {
-        let reg = UNIX.borrow(cs).borrow();
+    UNIX.with(|reg| {
         let id = *reg.by_node.get(&key)?;
         reg.slots
             .get(id - 1)?
@@ -2108,17 +2104,14 @@ pub(crate) fn bind_path(sock: &UnixSock, path: &str) -> isize {
 /// treats as no entry at all, so it holds nothing.
 fn is_held(node: &Arc<dyn Inode>) -> bool {
     let key = (crate::vfs::mount::fs_id_of_inode(node), node.metadata().ino);
-    critical_section::with(|cs| {
-        let reg = UNIX.borrow(cs).borrow();
-        match reg.by_node.get(&key) {
-            Some(id) => reg
-                .slots
-                .get(*id - 1)
-                .and_then(|slot| slot.as_ref())
-                .and_then(|slot| slot.socket.upgrade())
-                .is_some(),
-            None => false,
-        }
+    UNIX.with(|reg| match reg.by_node.get(&key) {
+        Some(id) => reg
+            .slots
+            .get(*id - 1)
+            .and_then(|slot| slot.as_ref())
+            .and_then(|slot| slot.socket.upgrade())
+            .is_some(),
+        None => false,
     })
 }
 
@@ -2128,8 +2121,7 @@ fn is_held(node: &Arc<dyn Inode>) -> bool {
 /// the registry is the one place that can turn "the socket this fd names"
 /// back into the Arc itself.
 fn sock_arc(sock: &UnixSock) -> Arc<UnixSock> {
-    critical_section::with(|cs| {
-        let reg = UNIX.borrow(cs).borrow();
+    UNIX.with(|reg| {
         reg.slots
             .get(sock.id - 1)
             .and_then(|slot| slot.as_ref())
@@ -2423,10 +2415,8 @@ impl UnixSock {
 /// that can turn "slot number" back into an `Arc`, and the accept path
 /// needs the arc to queue onto and to hand out.
 pub(crate) fn by_id(id: usize) -> Option<Arc<UnixSock>> {
-    critical_section::with(|cs| {
-        UNIX.borrow(cs)
-            .borrow()
-            .slots
+    UNIX.with(|reg| {
+        reg.slots
             .get(id - 1)
             .and_then(|slot| slot.as_ref())
             .and_then(|slot| slot.socket.upgrade())

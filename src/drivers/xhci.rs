@@ -803,7 +803,8 @@ fn read_slots(doors: usize, base: usize) -> u32 {
 }
 
 /// The controller's published node, once `init` built it.
-static DEVICE: Mutex<RefCell<Option<Arc<XhciHandle>>>> = Mutex::new(RefCell::new(None));
+static DEVICE: crate::sync::spin::Cell<Option<Arc<XhciHandle>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// The half of the driver the poll task holds: the state and the node.
 struct XhciHandle {
@@ -876,7 +877,7 @@ pub fn init() {
         return;
     }
     crate::pci::claim(device.bus, device.dev, device.func, PCI_DRIVER);
-    critical_section::with(|cs| *DEVICE.borrow(cs).borrow_mut() = Some(handle));
+    DEVICE.with_mut(|d| *d = Some(handle));
 }
 
 impl Xhci {
@@ -938,7 +939,7 @@ impl Xhci {
 /// One poll turn: drain the event ring and, if a report arrived, re-arm the
 /// endpoint.
 pub fn service() {
-    let handle = critical_section::with(|cs| DEVICE.borrow(cs).borrow().clone());
+    let handle = DEVICE.with(|d| d.clone());
     let Some(handle) = handle else { return };
     critical_section::with(|cs| {
         let mut xhci = handle.xhci.borrow(cs).borrow_mut();
@@ -949,7 +950,7 @@ pub fn service() {
 /// Start the poll task. Called once the scheduler has adopted the boot context
 /// (the probe runs before it, where there is no task to park one on).
 pub fn spawn_poll() {
-    if critical_section::with(|cs| DEVICE.borrow(cs).borrow().is_none()) {
+    if DEVICE.with(|d| d.is_none()) {
         return;
     }
     crate::sched::spawn_permanent(poll_task, crate::sched::Priority::NORMAL);

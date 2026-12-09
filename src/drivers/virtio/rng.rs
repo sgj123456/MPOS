@@ -113,7 +113,8 @@ fn publish_nodes(dev: &DevFs) {
 /// The device the boot found, if it found one. Set once by [`install`], read
 /// by the devfs builder and by the random seed. The contract erases the
 /// transport above this line, so one global serves either bus.
-static GLOBAL: Mutex<RefCell<Option<Arc<dyn EntropySource>>>> = Mutex::new(RefCell::new(None));
+static GLOBAL: crate::sync::spin::Cell<Option<Arc<dyn EntropySource>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// Make `source` the machine's entropy source, and hand it back.
 ///
@@ -121,9 +122,7 @@ static GLOBAL: Mutex<RefCell<Option<Arc<dyn EntropySource>>>> = Mutex::new(RefCe
 /// second with the device its MMIO window opened, and everything above -
 /// `/dev/hwrng`, the seed mix, the boot's line - is the same either way.
 pub fn install(source: Arc<dyn EntropySource>) -> Arc<dyn EntropySource> {
-    critical_section::with(|cs| {
-        *GLOBAL.borrow(cs).borrow_mut() = Some(source.clone());
-    });
+    GLOBAL.with_mut(|g| *g = Some(source.clone()));
     crate::drivers::devices::publish("virtio-rng", publish_nodes);
     source
 }
@@ -144,7 +143,7 @@ pub fn init_global() -> Option<Arc<dyn EntropySource>> {
 
 /// The device, if the machine has one.
 pub fn global() -> Option<Arc<dyn EntropySource>> {
-    critical_section::with(|cs| GLOBAL.borrow(cs).borrow().clone())
+    GLOBAL.with(|g| g.clone())
 }
 
 /// Thirty-two bytes of hardware entropy, or `None` on a machine without the

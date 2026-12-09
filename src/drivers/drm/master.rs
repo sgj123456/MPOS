@@ -11,13 +11,12 @@ use super::card::DrmCard;
 use super::fb::{BufferGone, drop_fb_hold, hide_host_cursor, tell_buffer_gone};
 use super::ioctl::user_array;
 use super::props::copy_to_scanout;
-use super::state::{STATE, drm_event};
+use super::state::{drm_event, read_state, with_state};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use critical_section::Mutex;
 
 static MASTER_PID: AtomicU64 = AtomicU64::new(0);
 /// The console master was taken on lives in `crate::vfs::vcmux`, not here: it
@@ -42,10 +41,9 @@ type PendingMagic = (u32, u64);
 /// reason a token here is *global* rather than per-master: it names a
 /// description, and only the master's right to spend it is checked at
 /// `AUTH_MAGIC`.
-static MAGICS: critical_section::Mutex<RefCell<Vec<PendingMagic>>> =
-    critical_section::Mutex::new(RefCell::new(Vec::new()));
-static AUTH_OFD: critical_section::Mutex<RefCell<Vec<u64>>> =
-    critical_section::Mutex::new(RefCell::new(Vec::new()));
+static MAGICS: crate::sync::spin::Cell<Vec<PendingMagic>> =
+    crate::sync::spin::Cell::new(Vec::new());
+static AUTH_OFD: crate::sync::spin::Cell<Vec<u64>> = crate::sync::spin::Cell::new(Vec::new());
 /// The next token to hand out. Non-zero, and never reused within a boot, so a
 /// token is unambiguous even after its description has closed.
 static NEXT_MAGIC: AtomicU32 = AtomicU32::new(1);
@@ -82,7 +80,7 @@ pub(crate) fn master_request(nr: u32, minor: u32, ofd: u64) -> isize {
             // master, and Linux's `DROP_MASTER` keeps those lists too.
             let previous = MASTER_OFD.swap(ofd, Ordering::Relaxed);
             if previous != 0 && previous != ofd {
-                critical_section::with(|cs| AUTH_OFD.borrow(cs).borrow_mut().clear());
+                AUTH_OFD.with_mut(|a| a.clear());
             }
             let vc = current_console().unwrap_or_else(crate::term::vc::active);
             MASTER_PID.store(crate::sched::current_tgid().0 as u64, Ordering::Relaxed);
@@ -150,8 +148,7 @@ pub(crate) fn take_magic(minor: u32, ofd: u64, arg: usize) -> isize {
         return -13; // EACCES
     }
     let token = NEXT_MAGIC.fetch_add(1, Ordering::Relaxed);
-    critical_section::with(|cs| {
-        let mut m = MAGICS.borrow(cs).borrow_mut();
+    MAGICS.with_mut(|m| {
         m.retain(|&(_, owner)| owner != ofd);
         m.push((token, ofd));
     });
@@ -167,16 +164,14 @@ pub(crate) fn auth_magic(caller: u64, token: u32) -> isize {
     if !is_master(caller) {
         return -13; // EACCES: only the master may let someone else in
     }
-    let named = critical_section::with(|cs| {
-        let mut m = MAGICS.borrow(cs).borrow_mut();
+    let named = MAGICS.with_mut(|m| {
         m.iter()
             .position(|&(t, _)| t == token)
             .map(|at| m.remove(at).1)
     });
     match named {
         Some(owner) => {
-            critical_section::with(|cs| {
-                let mut a = AUTH_OFD.borrow(cs).borrow_mut();
+            AUTH_OFD.with_mut(|a| {
                 if !a.contains(&owner) {
                     a.push(owner);
                 }
@@ -236,7 +231,7 @@ pub fn is_master(ofd: u64) -> bool {
 /// compositor (a `weston-simple-dmabuf-egl`, an XWayland) can page-flip without
 /// ever being a master of its own.
 fn is_authorized(ofd: u64) -> bool {
-    is_master(ofd) || critical_section::with(|cs| AUTH_OFD.borrow(cs).borrow().contains(&ofd))
+    is_master(ofd) || AUTH_OFD.with(|a| a.contains(&ofd))
 }
 
 /// Refuse a presentation request from a description that is neither the master
@@ -289,20 +284,16 @@ pub(crate) fn master_ok(nr: u32, minor: u32, ofd: u64) -> bool {
 /// in blank, only a frame that has gone and one that has not.
 pub(crate) fn queue_flip_event(sequence: u32, user_data: u64) {
     let now = crate::hal::since_boot_nanos();
-    critical_section::with(|cs| {
-        STATE
-            .borrow(cs)
-            .borrow_mut()
-            .events
-            .push_back(drm_event::Vblank {
-                type_: EVENT_FLIP_COMPLETE,
-                length: 32,
-                user_data,
-                time_sec: (now / 1_000_000_000) as u32,
-                time_usec: ((now % 1_000_000_000) / 1000) as u32,
-                sequence,
-                crtc: CRTC_ID,
-            });
+    with_state(|st| {
+        st.events.push_back(drm_event::Vblank {
+            type_: EVENT_FLIP_COMPLETE,
+            length: 32,
+            user_data,
+            time_sec: (now / 1_000_000_000) as u32,
+            time_usec: ((now % 1_000_000_000) / 1000) as u32,
+            sequence,
+            crtc: CRTC_ID,
+        });
     });
     // A reader parked in `poll`/`select` on the card fd was waiting for this
     // byte; say so, rather than leaving it to the next tick's re-check.
@@ -310,15 +301,28 @@ pub(crate) fn queue_flip_event(sequence: u32, user_data: u64) {
 }
 
 /// The tasks parked on the card fd's readability.
-pub(crate) static CARD_WAITERS: critical_section::Mutex<
-    RefCell<Vec<crate::sched::policy::TaskId>>,
-> = critical_section::Mutex::new(RefCell::new(Vec::new()));
+static CARD_WAITERS: crate::sync::spin::Cell<Vec<crate::sched::policy::TaskId>> =
+    crate::sync::spin::Cell::new(Vec::new());
+
+/// Put `id` on the card's readability list, once.
+pub(crate) fn card_wait(id: crate::sched::policy::TaskId) {
+    CARD_WAITERS.with_mut(|waiters| {
+        if !waiters.contains(&id) {
+            waiters.push(id);
+        }
+    });
+}
+
+/// Take `id` back off it.
+pub(crate) fn card_unwait(id: crate::sched::policy::TaskId) {
+    CARD_WAITERS.with_mut(|waiters| waiters.retain(|&w| w != id));
+}
 
 /// Wake whoever is polling the card. Called on every frame boundary as well as
 /// on a queued event, because the two questions a card reader asks - "is there
 /// an event?" and "has my flip landed?" - are answered at the same moment.
 fn wake_card_readers() {
-    let waiters = critical_section::with(|cs| CARD_WAITERS.borrow(cs).borrow().clone());
+    let waiters = CARD_WAITERS.with(|waiters| waiters.clone());
     for id in waiters {
         crate::sched::wake(id);
     }
@@ -351,7 +355,8 @@ pub(crate) fn leased(lease: Option<&LeaseSet>, id: u32) -> bool {
 /// when the lease is revoked; one whose descriptor is closed without a revoke
 /// leaves its id behind, which is the same shape as a Linux `lessee_id` whose
 /// file nobody can name any more.
-static LESSEES: Mutex<RefCell<Vec<(u32, Arc<LeaseSet>)>>> = Mutex::new(RefCell::new(Vec::new()));
+static LESSEES: crate::sync::spin::Cell<Vec<(u32, Arc<LeaseSet>)>> =
+    crate::sync::spin::Cell::new(Vec::new());
 /// The next lessee id. Linux's is a per-file counter too, and nothing outside
 /// this file compares them for anything but equality.
 static NEXT_LESSEE: AtomicU32 = AtomicU32::new(1);
@@ -421,7 +426,7 @@ pub(crate) fn create_lease(card: &DrmCard, minor: u32, caller: u64, arg: usize) 
         let _ = crate::sched::current_fds().fd_flags_set(fd, crate::vfs::file::FD_CLOEXEC);
     }
     let lessee = NEXT_LESSEE.fetch_add(1, Ordering::Relaxed);
-    critical_section::with(|cs| LESSEES.borrow(cs).borrow_mut().push((lessee, lease)));
+    LESSEES.with_mut(|all| all.push((lessee, lease)));
     // The header's order: `lessee_id` at 16, `fd` at 20.
     unsafe { ((arg + 16) as *mut u32).write_unaligned(lessee) };
     unsafe { ((arg + 20) as *mut u32).write_unaligned(fd as u32) };
@@ -492,14 +497,7 @@ pub(crate) fn list_lessees(card: &DrmCard, arg: usize) -> isize {
         unsafe { (arg as *mut u32).write_unaligned(0) };
         return 0;
     }
-    let ids: Vec<u32> = critical_section::with(|cs| {
-        LESSEES
-            .borrow(cs)
-            .borrow()
-            .iter()
-            .map(|(lessee, _)| *lessee)
-            .collect()
-    });
+    let ids: Vec<u32> = LESSEES.with(|all| all.iter().map(|(lessee, _)| *lessee).collect());
     // The same shared field as `get_lease`'s, so the same order: read the room
     // the caller brought, write the total there is, copy the smaller. (This one
     // read its capacity back *after* writing the answer, which made the
@@ -536,8 +534,7 @@ pub(crate) fn revoke_lease(_card: &DrmCard, caller: u64, arg: usize) -> isize {
         return -13; // EACCES
     }
     let lessee = unsafe { (arg as *const u32).read_unaligned() };
-    let Some(lease) = critical_section::with(|cs| {
-        let mut all = LESSEES.borrow(cs).borrow_mut();
+    let Some(lease) = LESSEES.with_mut(|all| {
         let at = all.iter().position(|(id, _)| *id == lessee)?;
         Some(all.remove(at).1)
     }) else {
@@ -579,7 +576,7 @@ pub(crate) fn revoke() {
     // events it already waited for are read: it would sit there with its frames
     // never landing and its session never ending. Empty the queue first and let
     // the hang-up close it.
-    critical_section::with(|cs| STATE.borrow(cs).borrow_mut().events.clear());
+    with_state(|st| st.events.clear());
 }
 
 /// The screen moved onto a console that is not the master's: take the
@@ -667,7 +664,7 @@ pub fn grant_and_resent() {
     }
     // The hang-up was because it lost the console; the console is back.
     REVOKED.store(false, Ordering::Relaxed);
-    if critical_section::with(|cs| STATE.borrow(cs).borrow().current_fb) != 0 {
+    if read_state(|st| st.current_fb) != 0 {
         crate::drivers::video::render::request_re_present();
     }
     // A reader parked in `poll` on the card fd now sees the fd live again, not
@@ -682,10 +679,9 @@ pub fn grant_and_resent() {
 /// back. Returns 0 on success, the `copy_to_scanout` error if there is no frame
 /// to show.
 pub fn re_present_now() -> isize {
-    critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    read_state(|st| {
         let fb = st.current_fb;
-        if fb == 0 { 0 } else { copy_to_scanout(&st, fb) }
+        if fb == 0 { 0 } else { copy_to_scanout(st, fb) }
     })
 }
 
@@ -700,16 +696,8 @@ pub fn master_closed(ofd: u64) {
     if ofd == 0 {
         return;
     }
-    critical_section::with(|cs| {
-        MAGICS
-            .borrow(cs)
-            .borrow_mut()
-            .retain(|&(_, owner)| owner != ofd);
-        AUTH_OFD
-            .borrow(cs)
-            .borrow_mut()
-            .retain(|&owner| owner != ofd);
-    });
+    MAGICS.with_mut(|m| m.retain(|&(_, owner)| owner != ofd));
+    AUTH_OFD.with_mut(|a| a.retain(|&owner| owner != ofd));
     if MASTER_OFD.load(Ordering::Relaxed) == ofd {
         MASTER_OFD.store(0, Ordering::Relaxed);
         MASTER_PID.store(0, Ordering::Relaxed);
@@ -727,8 +715,7 @@ pub fn master_closed(ofd: u64) {
     // list would hand some other client the atomic properties it never asked
     // for, which is the use-after-free of `master_closed`'s own header, one
     // table over.
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    with_state(|st| {
         st.syncobjs
             .retain(|rec| rec.as_ref().is_none_or(|rec| rec.owner != ofd));
         st.atomic_ofds.retain(|&owner| owner != ofd);
@@ -791,8 +778,7 @@ pub(crate) fn release_framebuffers(ofd: u64) {
     // the buffers the going framebuffers held. Gathered under the lock and acted
     // on outside it, because every one of these is a device command and a command
     // parks - parking here would be parking in the close path holding `STATE`.
-    let (cursor_died, buffers_gone) = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let (cursor_died, buffers_gone) = with_state(|st| {
         let leaving: Vec<(u32, u32)> = st
             .fbs
             .iter()
@@ -812,7 +798,7 @@ pub(crate) fn release_framebuffers(ofd: u64) {
         // `RMFB` does, on the other door out.
         let buffers_gone: Vec<BufferGone> = leaving
             .iter()
-            .filter_map(|&(_, handle)| drop_fb_hold(&mut st, cs, handle))
+            .filter_map(|&(_, handle)| drop_fb_hold(st, handle))
             .collect();
         // The cursor framebuffer going means the host pointer is now drawn from a
         // resource whose backing this client no longer owns. Take the binding down

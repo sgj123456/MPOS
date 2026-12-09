@@ -87,8 +87,7 @@ pub(crate) fn set_client_cap(arg: usize, ofd: u64) -> isize {
         // weston makes on teardown - and takes the description out again, which
         // is why this pushes rather than only inserting.
         super::abi::CLIENT_CAP_ATOMIC => {
-            critical_section::with(|cs| {
-                let mut st = STATE.borrow(cs).borrow_mut();
+            with_state(|st| {
                 st.atomic_ofds.retain(|&owner| owner != ofd);
                 if value == 1 {
                     st.atomic_ofds.push(ofd);
@@ -107,8 +106,7 @@ pub(crate) fn set_client_cap(arg: usize, ofd: u64) -> isize {
         // a non-virtualized amdgpu measurement - §7.4 records why that was the wrong
         // instrument.
         super::abi::CLIENT_CAP_CURSOR_PLANE_HOTSPOT => {
-            critical_section::with(|cs| {
-                let mut st = STATE.borrow(cs).borrow_mut();
+            with_state(|st| {
                 st.hotspot_ofds.retain(|&owner| owner != ofd);
                 if value == 1 {
                     st.hotspot_ofds.push(ofd);
@@ -178,8 +176,7 @@ pub(crate) fn get_resources(arg: usize, ofd: u64) -> isize {
     // (os error 14)"), measured in the guest: the card has no framebuffers
     // before the first commit, so `count_fbs` is 0 on that card's first
     // `GETRESOURCES` and nothing else was wrong.
-    let fault = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let fault = read_state(|st| {
         let mut fault = false;
         unsafe {
             let put_ids = |ptr_off: usize, count_off: usize, ids: &[u32], fault: &mut bool| {
@@ -316,7 +313,7 @@ use super::abi::{
 use super::flip::show_cursor;
 use super::ioctl::{libc_einval, user_array};
 use super::master::{LeaseSet, leased, queue_flip_event};
-use super::state::{DrmState, STATE};
+use super::state::{DrmState, read_state, with_state};
 use super::sync::SyncFileFd;
 use super::virtgpu::card;
 
@@ -541,9 +538,8 @@ fn fb_pixels_are_the_devices(st: &DrmState, fb_id: u32) -> bool {
 /// cached somewhere it could go stale, and `None` is the answer for every state the
 /// task can be in except that one.
 pub fn client_scanout() -> Option<(u32, u32, u32)> {
-    critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        if !fb_pixels_are_the_devices(&st, st.current_fb) {
+    read_state(|st| {
+        if !fb_pixels_are_the_devices(st, st.current_fb) {
             return None;
         }
         let fb = st
@@ -730,8 +726,7 @@ pub(crate) fn get_crtc(arg: usize) -> isize {
     // programmed=1280x800 advertised=(1910, 1135) mode_blob=None` on every commit,
     // four `TEST_ONLY` then the real ones, with the compositor's own
     // "got error from kernel - expect bad rendering 2" underneath.
-    critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    read_state(|st| {
         let (w, h) = programmed_mode_dims();
         unsafe {
             let p = arg as *mut u8;
@@ -785,18 +780,15 @@ pub(crate) fn set_crtc(arg: usize, lease: Option<&LeaseSet>) -> isize {
     // other id must be a framebuffer the card made, whose pixels are put
     // on the scanout before the call returns.
     let rc = if fb_id == 0 {
-        critical_section::with(|cs| STATE.borrow(cs).borrow_mut().current_fb = 0);
+        with_state(|st| st.current_fb = 0);
         0
     } else {
-        critical_section::with(|cs| {
-            let mut st = STATE.borrow(cs).borrow_mut();
-            match copy_to_scanout(&st, fb_id) {
-                0 => {
-                    st.current_fb = fb_id;
-                    0
-                }
-                e => e,
+        with_state(|st| match copy_to_scanout(st, fb_id) {
+            0 => {
+                st.current_fb = fb_id;
+                0
             }
+            e => e,
         })
     };
     // Present: flush the scanout if a render engine is running.
@@ -840,9 +832,8 @@ pub(crate) fn get_connector(arg: usize, ofd: u64) -> isize {
     // `drmModeGetConnector`. The EDID's *bytes* are built here too, so that a
     // client which reads the property and then fetches the blob finds it; the
     // immutable ones report the one value they have.
-    let (crtc_value, dpms_value, atomic) = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
-        let _ = edid_blob_bytes(&mut st);
+    let (crtc_value, dpms_value, atomic) = with_state(|st| {
+        let _ = edid_blob_bytes(st);
         (
             st.conn_crtc as u64,
             st.dpms as u64,
@@ -946,14 +937,8 @@ pub(crate) fn get_plane(arg: usize) -> isize {
     // `drm_plane_find` refuses one.
     let want = unsafe { (arg as *const u32).read_unaligned() };
     let (formats, fb_id) = match want {
-        PLANE_ID => (
-            &PLANE_FORMATS[..],
-            critical_section::with(|cs| STATE.borrow(cs).borrow().current_fb),
-        ),
-        CURSOR_PLANE_ID => (
-            &CURSOR_FORMATS[..],
-            critical_section::with(|cs| STATE.borrow(cs).borrow().cursor_fb),
-        ),
+        PLANE_ID => (&PLANE_FORMATS[..], read_state(|st| st.current_fb)),
+        CURSOR_PLANE_ID => (&CURSOR_FORMATS[..], read_state(|st| st.cursor_fb)),
         // No plane has that id, which is `ENOENT` - the answer the rest of this
         // file gives for an object id it does not know.
         _ => return -2,
@@ -1325,10 +1310,7 @@ fn set_object_prop(st: &mut DrmState, obj: u32, prop_id: u32, value: u64) -> isi
 /// locks are its own, and a number that is not one of this object's properties
 /// is still `EINVAL`.
 fn set_connector_prop(prop_id: u32, value: u64) -> isize {
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
-        set_object_prop(&mut st, CONNECTOR_ID, prop_id, value)
-    })
+    with_state(|st| set_object_prop(st, CONNECTOR_ID, prop_id, value))
 }
 
 /// `SETPROPERTY`: the connector's property, by the legacy connector-typed
@@ -1395,14 +1377,13 @@ pub(crate) fn obj_set_property(arg: usize) -> isize {
     // copying the cursor image over the whole scanout.
     let shown = prop_id == PROP_PLANE_FB_ID && obj_id == PLANE_ID;
     let cursor_image = prop_id == PROP_PLANE_FB_ID && obj_id == CURSOR_PLANE_ID;
-    let rc = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let rc = with_state(|st| {
         // `DRM_MODE_OBJECT_ANY` is the id deciding rather than the kind, so it
         // is resolved first - Linux's `drm_mode_obj_set_property_ioctl` asks
         // `drm_mode_object_find` the same way, and a write under that tag is a
         // write to whatever the id names.
         let obj_type = match obj_type {
-            super::abi::OBJECT_ANY => match object_kind(&st, obj_id) {
+            super::abi::OBJECT_ANY => match object_kind(st, obj_id) {
                 Some(kind) => kind,
                 None => return libc_einval(),
             },
@@ -1428,15 +1409,15 @@ pub(crate) fn obj_set_property(arg: usize) -> isize {
             // is on the screen, so it is validated as a buffer before the
             // state that names it moves.
             let fb = value as u32;
-            if fb != 0 && !fb_fits(&st, fb) {
+            if fb != 0 && !fb_fits(st, fb) {
                 return libc_einval();
             }
-            match copy_to_scanout(&st, fb) {
+            match copy_to_scanout(st, fb) {
                 0 => st.current_fb = fb,
                 e => return e,
             }
         }
-        set_object_prop(&mut st, obj_id, prop_id, value)
+        set_object_prop(st, obj_id, prop_id, value)
     });
     if rc == 0 && shown {
         crate::drivers::video::render::request_flush_blocking();
@@ -1452,12 +1433,11 @@ pub(crate) fn obj_set_property(arg: usize) -> isize {
         if host_cursor_live() {
             let _ = show_cursor();
         } else {
-            let rc = critical_section::with(|cs| {
-                let st = STATE.borrow(cs).borrow();
+            let rc = read_state(|st| {
                 if st.current_fb == 0 {
                     return 0;
                 }
-                copy_to_scanout(&st, st.current_fb)
+                copy_to_scanout(st, st.current_fb)
             });
             if rc == 0 {
                 crate::drivers::video::render::request_flush_blocking();
@@ -1628,12 +1608,11 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
     // on the render task, so it cannot happen inside a critical section. This
     // first section answers "can this commit be honoured" and, when it can and
     // it moves the geometry, names the size to drive the scanout to.
-    let (rc, resize_to) = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let (rc, resize_to) = read_state(|st| {
         let mut resize_to: Option<(u32, u32)> = None;
         // A mode this card cannot show is refused before anything moves.
         if let Some(blob) = plan.mode_blob.filter(|b| *b != 0) {
-            match (mode_fits(&st, blob), mode_size(&st, blob)) {
+            match (mode_fits(st, blob), mode_size(st, blob)) {
                 (true, Some(dims)) => resize_to = Some(dims),
                 // The one refusal a compositor cannot tell from any other: it
                 // named a mode this card will not show, and the answer is `EINVAL`
@@ -1643,7 +1622,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
                     crate::println!(
                         "mpos-dbg: EINVAL from mode_fits blob={blob} size={:?} \
                          advertised={:?} programmed={:?}",
-                        mode_size(&st, blob),
+                        mode_size(st, blob),
                         advertised_mode_dims(),
                         programmed_mode_dims(),
                     );
@@ -1658,7 +1637,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
         let (cur_w, cur_h) = programmed_mode_dims();
         let (fit_w, fit_h) = resize_to.unwrap_or((cur_w, cur_h));
         if let Some(fb) = plan.plane_fb.filter(|f| *f != 0)
-            && !fb_fits_at(&st, fb, fit_w, fit_h)
+            && !fb_fits_at(st, fb, fit_w, fit_h)
         {
             // This refusal is the one a compositor cannot see the reason for: its
             // commit comes back `EINVAL` and its own log can only say so. The
@@ -1673,7 +1652,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
                 .iter()
                 .filter_map(|f| f.as_ref())
                 .find(|f| f.id == fb);
-            let live = rec.is_some_and(|f| handle_is_dumb(&st, f.handle));
+            let live = rec.is_some_and(|f| handle_is_dumb(st, f.handle));
             crate::println!(
                 "mpos-dbg: EINVAL from fb_fits_at fb={fb} fit={fit_w}x{fit_h} \
                  programmed={cur_w}x{cur_h} advertised={:?} mode_blob={:?} test_only={} \
@@ -1687,7 +1666,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
         }
         // The cursor's rectangle, which has to be the identity for the image
         // the commit is binding - see `Commit::cursor_rect_ok`.
-        if !plan.cursor_rect_ok(&st) {
+        if !plan.cursor_rect_ok(st) {
             crate::println!(
                 "mpos-dbg: EINVAL from cursor_rect_ok src={:?} dst={:?} cfb={:?}",
                 plan.cursor_src,
@@ -1724,8 +1703,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
     // though it carried no new frame: the pointer is drawn *in* that rebuild, so
     // a move that did not re-copy would leave it where it was.
     let mut cursor_touched = false;
-    let rc = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let rc = with_state(|st| {
         // The plane's buffer is the one entry that moves pixels; the rest is
         // the state a compositor reads back, recorded exactly as the
         // single-property ioctls record it.
@@ -1733,7 +1711,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
             if obj == PLANE_ID && prop == PROP_PLANE_FB_ID {
                 let fb = value as u32;
                 if fb != 0
-                    && let e @ 1.. = copy_to_scanout(&st, fb)
+                    && let e @ 1.. = copy_to_scanout(st, fb)
                 {
                     crate::println!(
                         "mpos-dbg: commit refused copying framebuffer {fb} to the scanout: {e}"
@@ -1751,7 +1729,7 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
             if obj == PLANE_ID && matches!(prop, PROP_IN_FENCE_FD | PROP_OUT_FENCE_PTR) {
                 continue;
             }
-            let rc = set_object_prop(&mut st, obj, prop, value);
+            let rc = set_object_prop(st, obj, prop, value);
             if rc != 0 {
                 crate::println!(
                     "mpos-dbg: commit refused property obj={obj} prop={prop} value={value}: {rc}"
@@ -1787,10 +1765,9 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
             if host_cursor_live() {
                 let _ = show_cursor();
             } else {
-                critical_section::with(|cs| {
-                    let st = STATE.borrow(cs).borrow();
+                read_state(|st| {
                     if st.current_fb != 0 {
-                        let _ = copy_to_scanout(&st, st.current_fb);
+                        let _ = copy_to_scanout(st, st.current_fb);
                     }
                 });
             }
@@ -2062,8 +2039,7 @@ pub(crate) fn create_blob(arg: usize) -> isize {
         return -14; // EFAULT
     }
     let bytes = unsafe { core::slice::from_raw_parts(data, length) }.to_vec();
-    let id = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let id = with_state(|st| {
         // A freed slot is reused before the table grows, the same
         // lowest-first rule every id space here follows.
         match st.blobs.iter().position(|b| b.is_none()) {
@@ -2148,14 +2124,13 @@ pub(crate) fn get_propblob(arg: usize) -> isize {
     let id = unsafe { (arg as *const u32).read_unaligned() };
     let want = unsafe { ((arg + 4) as *const u32).read_unaligned() };
     let data = unsafe { ((arg + 8) as *const u64).read_unaligned() } as *mut u8;
-    let Some(bytes) = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let Some(bytes) = with_state(|st| {
         match id {
             // The card's own blobs, built on demand: a client that asks for the
             // EDID before anything has asked for the property still gets it.
-            DRIVER_BLOB_EDID => Some(edid_blob_bytes(&mut st).to_vec()),
-            DRIVER_BLOB_IN_FORMATS => Some(in_formats_blob_bytes(&mut st).to_vec()),
-            DRIVER_BLOB_CURSOR_IN_FORMATS => Some(cursor_in_formats_blob_bytes(&mut st).to_vec()),
+            DRIVER_BLOB_EDID => Some(edid_blob_bytes(st).to_vec()),
+            DRIVER_BLOB_IN_FORMATS => Some(in_formats_blob_bytes(st).to_vec()),
+            DRIVER_BLOB_CURSOR_IN_FORMATS => Some(cursor_in_formats_blob_bytes(st).to_vec()),
             _ => st
                 .blobs
                 .get(id.wrapping_sub(1) as usize)
@@ -2192,15 +2167,12 @@ pub(crate) fn destroy_blob(arg: usize) -> isize {
     {
         return 0;
     }
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
-        match st.blobs.get_mut(id.wrapping_sub(1) as usize) {
-            Some(slot @ Some(_)) => {
-                *slot = None;
-                0
-            }
-            _ => libc_einval(),
+    with_state(|st| match st.blobs.get_mut(id.wrapping_sub(1) as usize) {
+        Some(slot @ Some(_)) => {
+            *slot = None;
+            0
         }
+        _ => libc_einval(),
     })
 }
 
@@ -2249,8 +2221,7 @@ pub(crate) fn obj_get_properties(arg: usize, ofd: u64) -> isize {
     // (ids, values, count) - the arrays are fixed-size so the lock only
     // guards a few word reads. Sixteen slots is the longest list any object
     // here carries, and the count is what says how much of it is real.
-    let Some((ids, values, count)) = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let Some((ids, values, count)) = read_state(|st| {
         // `DRM_MODE_OBJECT_ANY` is the id deciding rather than the kind, so a
         // caller that named only an id is answered for whatever that id is -
         // Linux's `__drm_mode_object_find`, and the shape a client reads a
@@ -2258,7 +2229,7 @@ pub(crate) fn obj_get_properties(arg: usize, ofd: u64) -> isize {
         // from that same lookup, and this door's answer to it is the `EINVAL` a
         // wrong kind has always got.
         let obj_type = match obj_type {
-            super::abi::OBJECT_ANY => match object_kind(&st, obj_id) {
+            super::abi::OBJECT_ANY => match object_kind(st, obj_id) {
                 Some(kind) => kind,
                 None => return None,
             },
@@ -2424,7 +2395,7 @@ pub(crate) fn obj_get_properties(arg: usize, ofd: u64) -> isize {
             // choice: a real card's cursor planes carry it nowhere, because a
             // cursor is always premultiplied.
             (OBJECT_PLANE, CURSOR_PLANE_ID) => {
-                let (iw, ih) = cursor_image_dims(&st, st.cursor_fb);
+                let (iw, ih) = cursor_image_dims(st, st.cursor_fb);
                 Some((
                     [
                         PROP_TYPE,

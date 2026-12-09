@@ -34,9 +34,6 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 /// Linux's `IORESOURCE_IO`: the resource decodes the port address space.
 pub const IORESOURCE_IO: u32 = 0x0000_0100;
@@ -686,7 +683,7 @@ impl Device {
 }
 
 /// Every PCI function the boot found, in bus order.
-static DEVICES: Mutex<RefCell<Vec<Device>>> = Mutex::new(RefCell::new(Vec::new()));
+static DEVICES: mpos_spin::Cell<Vec<Device>> = mpos_spin::Cell::new(Vec::new());
 
 /// Replace the device list. Called once, by the boot's enumeration.
 ///
@@ -694,14 +691,12 @@ static DEVICES: Mutex<RefCell<Vec<Device>>> = Mutex::new(RefCell::new(Vec::new()
 /// taken in one pass while the bus is quiescent, and a caller that could add
 /// to it one device at a time could also publish half a machine.
 pub fn publish(devices: Vec<Device>) {
-    critical_section::with(|cs| {
-        *DEVICES.borrow(cs).borrow_mut() = devices;
-    });
+    DEVICES.with_mut(|slot| *slot = devices);
 }
 
 /// The devices, as a copy. The tree builders walk this once at mount time.
 pub fn devices() -> Vec<Device> {
-    critical_section::with(|cs| DEVICES.borrow(cs).borrow().clone())
+    DEVICES.with(|devices| devices.clone())
 }
 
 /// Record that `driver` bound the function at `(bus, dev, func)`.
@@ -713,8 +708,7 @@ pub fn devices() -> Vec<Device> {
 /// never made shows as a device with no driver, which is the truth for one
 /// nothing bound.
 pub fn claim(bus: u8, dev: u8, func: u8, driver: &'static str) {
-    critical_section::with(|cs| {
-        let mut devices = DEVICES.borrow(cs).borrow_mut();
+    DEVICES.with_mut(|devices| {
         if let Some(entry) = devices
             .iter_mut()
             .find(|d| d.bus == bus && d.dev == dev && d.func == func)
@@ -736,8 +730,7 @@ pub fn claim(bus: u8, dev: u8, func: u8, driver: &'static str) {
 /// allows; a direct `drivers -> vfs` registration would be a new back edge the
 /// graph forbids.
 pub fn mark_drm_card(bus: u8, dev: u8, func: u8) {
-    critical_section::with(|cs| {
-        let mut devices = DEVICES.borrow(cs).borrow_mut();
+    DEVICES.with_mut(|devices| {
         if let Some(entry) = devices
             .iter_mut()
             .find(|d| d.bus == bus && d.dev == dev && d.func == func)

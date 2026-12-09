@@ -6,13 +6,11 @@
 use super::abi::{MAX_HANDLES, PAGES_PER_BUFFER};
 use super::ioctl::libc_einval;
 use super::props::handle_names_buffer;
-use super::state::{Dumb, Resource, STATE};
+use super::state::{Dumb, Resource, read_state, with_state};
 
 use crate::mm::{PAGE_SIZE, free_frames, phys_to_virt};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
-use critical_section::Mutex;
 
 struct Published {
     /// The card, as `drm_virtgpu::Card` describes it.
@@ -29,11 +27,11 @@ struct Published {
     capsets: Vec<crate::gpu::virtgpu::Capset>,
 }
 
-static PUBLISHED: Mutex<RefCell<Published>> = Mutex::new(RefCell::new(Published {
+static PUBLISHED: crate::sync::spin::Cell<Published> = crate::sync::spin::Cell::new(Published {
     card: crate::gpu::virtgpu::Card::NONE,
     num_capsets: 0,
     capsets: Vec::new(),
-}));
+});
 
 /// Hand the DRM layer what the GPU driver negotiated.
 ///
@@ -45,8 +43,7 @@ pub fn publish_card(
     num_capsets: u32,
     capsets: &[crate::gpu::virtgpu::Capset],
 ) {
-    critical_section::with(|cs| {
-        let mut published = PUBLISHED.borrow(cs).borrow_mut();
+    PUBLISHED.with_mut(|published| {
         published.card = card;
         published.num_capsets = num_capsets;
         published.capsets.clear();
@@ -56,12 +53,12 @@ pub fn publish_card(
 
 /// The card to answer a `DRM_VIRTGPU_*` request from.
 pub(crate) fn card() -> crate::gpu::virtgpu::Card {
-    critical_section::with(|cs| PUBLISHED.borrow(cs).borrow().card)
+    PUBLISHED.with(|published| published.card)
 }
 
 /// How many cap sets the device claimed - see [`Published::num_capsets`].
 fn num_capsets() -> u32 {
-    critical_section::with(|cs| PUBLISHED.borrow(cs).borrow().num_capsets)
+    PUBLISHED.with(|published| published.num_capsets)
 }
 
 /// The cap set `id` offers at `version`, or `None` if it offers neither.
@@ -72,10 +69,8 @@ fn num_capsets() -> u32 {
 /// not there, or a version past what it has, is `EINVAL` - which is what `None`
 /// becomes at the one place that asks.
 fn capset(id: u32, version: u32) -> Option<crate::gpu::virtgpu::Capset> {
-    critical_section::with(|cs| {
-        PUBLISHED
-            .borrow(cs)
-            .borrow()
+    PUBLISHED.with(|published| {
+        published
             .capsets
             .iter()
             .find(|c| c.id == id && c.max_version >= version)
@@ -121,7 +116,18 @@ pub(crate) struct Context {
 }
 
 /// The contexts on the card, one per file description that needed one.
-pub(crate) static CONTEXTS: Mutex<RefCell<Vec<Context>>> = Mutex::new(RefCell::new(Vec::new()));
+static CONTEXTS: crate::sync::spin::Cell<Vec<Context>> = crate::sync::spin::Cell::new(Vec::new());
+
+/// Run `f` against the card's 3D contexts, exclusive across cores. The closure
+/// cannot return a borrow, so no caller can carry a context past the call.
+pub(crate) fn with_contexts<R>(f: impl FnOnce(&mut Vec<Context>) -> R) -> R {
+    CONTEXTS.with_mut(f)
+}
+
+/// Look at the contexts without the right to change them.
+pub(crate) fn read_contexts<R>(f: impl FnOnce(&Vec<Context>) -> R) -> R {
+    CONTEXTS.with(f)
+}
 
 /// The next context id. Never reused within a boot, so an id names one context
 /// for the life of the machine.
@@ -133,8 +139,7 @@ static NEXT_CTX_ID: AtomicU32 = AtomicU32::new(1);
 /// context is what has to be told, and it is `ensure_context` that does the
 /// telling.
 fn context_of(ofd: u64) -> (u32, bool) {
-    critical_section::with(|cs| {
-        let mut contexts = CONTEXTS.borrow(cs).borrow_mut();
+    with_contexts(|contexts| {
         if let Some(existing) = contexts.iter().find(|c| c.ofd == ofd) {
             return (existing.id, existing.created);
         }
@@ -178,13 +183,8 @@ fn ensure_context(ofd: u64, context_init: u32, name: &[u8]) -> Result<u32, isize
     if made != 0 {
         return Err(made);
     }
-    critical_section::with(|cs| {
-        if let Some(context) = CONTEXTS
-            .borrow(cs)
-            .borrow_mut()
-            .iter_mut()
-            .find(|c| c.ofd == ofd)
-        {
+    with_contexts(|contexts| {
+        if let Some(context) = contexts.iter_mut().find(|c| c.ofd == ofd) {
             context.created = true;
         }
     });
@@ -197,8 +197,7 @@ fn ensure_context(ofd: u64, context_init: u32, name: &[u8]) -> Result<u32, isize
 /// just been through [`ensure_context`] - and zero is the protocol's "no fence",
 /// so a mistake there is a missing fence rather than a wrong one.
 fn take_fence(ofd: u64) -> u64 {
-    critical_section::with(|cs| {
-        let mut contexts = CONTEXTS.borrow(cs).borrow_mut();
+    with_contexts(|contexts| {
         let Some(context) = contexts.iter_mut().find(|c| c.ofd == ofd) else {
             return 0;
         };
@@ -267,8 +266,7 @@ fn attach_resources(ofd: u64, ids: &[u32]) -> isize {
     // What this context has not been told about. Read, not remembered: the ids
     // are marked only once the device has taken them, so a command the device
     // refused is sent again by the next request rather than assumed done.
-    let todo: Vec<u32> = critical_section::with(|cs| {
-        let contexts = CONTEXTS.borrow(cs).borrow();
+    let todo: Vec<u32> = read_contexts(|contexts| {
         let Some(context) = contexts.iter().find(|c| c.ofd == ofd) else {
             return Vec::new();
         };
@@ -287,13 +285,8 @@ fn attach_resources(ofd: u64, ids: &[u32]) -> isize {
     if made != 0 {
         return made;
     }
-    critical_section::with(|cs| {
-        if let Some(context) = CONTEXTS
-            .borrow(cs)
-            .borrow_mut()
-            .iter_mut()
-            .find(|c| c.ofd == ofd)
-        {
+    with_contexts(|contexts| {
+        if let Some(context) = contexts.iter_mut().find(|c| c.ofd == ofd) {
             context.attached.extend_from_slice(&todo);
         }
     });
@@ -557,8 +550,7 @@ pub(crate) fn virtgpu_execbuffer(arg: usize, ofd: u64) -> isize {
         // failed, so the difference between "you named a name you released" and
         // "this buffer is not a device resource" decides what the fix is.
         let mut refused: Option<(u32, &'static str)> = None;
-        let known = critical_section::with(|cs| {
-            let st = STATE.borrow(cs).borrow();
+        let known = read_state(|st| {
             for index in 0..num_handles as usize {
                 let handle =
                     unsafe { ((handles + index * 4) as *const u32).read_unaligned() } as usize;
@@ -669,8 +661,7 @@ pub(crate) fn virtgpu_transfer_from_host(arg: usize, ofd: u64) -> isize {
     if !card().virgl {
         return crate::gpu::virtgpu::TRANSFER_FROM_HOST;
     }
-    let found = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let found = read_state(|st| {
         st.dumb
             .get(handle.wrapping_sub(1))
             .and_then(|slot| slot.as_ref())
@@ -819,8 +810,7 @@ pub(crate) fn virtgpu_resource_create(arg: usize, ofd: u64) -> isize {
     // A freed slot is reused before the table grows, the lowest-first rule the
     // blob table follows: without it the table fills with holes and every later
     // create answers `ENOSPC` for a card holding a handful of live resources.
-    let handle = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let handle = with_state(|st| {
         let slot = match st.dumb.iter().position(|d| d.is_none()) {
             Some(slot) => slot,
             None if st.dumb.len() < MAX_HANDLES => {
@@ -861,8 +851,7 @@ pub(crate) fn virtgpu_resource_create(arg: usize, ofd: u64) -> isize {
     // before a command went out or had its one create command refused, so the
     // device holds nothing to let go of.
     let give_slot_back = |handle: usize| {
-        critical_section::with(|cs| {
-            let mut st = STATE.borrow(cs).borrow_mut();
+        with_state(|st| {
             if let Some(mut d) = st.dumb[handle - 1].take() {
                 d.release();
             }
@@ -966,8 +955,7 @@ pub(crate) fn virtgpu_resource_create(arg: usize, ofd: u64) -> isize {
 /// never made. Idempotent: a buffer that already has one answers with it, which
 /// is also what a second caller finds if two race.
 pub(crate) fn back_dumb_with_a_resource(handle: usize) -> Result<(u32, u64), isize> {
-    let existing = critical_section::with(|cs| -> Result<Option<(u32, u64)>, isize> {
-        let st = STATE.borrow(cs).borrow();
+    let existing = read_state(|st| -> Result<Option<(u32, u64)>, isize> {
         let Some(d) = st
             .dumb
             .get(handle.wrapping_sub(1))
@@ -986,8 +974,7 @@ pub(crate) fn back_dumb_with_a_resource(handle: usize) -> Result<(u32, u64), isi
     // trip below happens with no lock held, because the task that answers it is
     // the render task and a caller parked holding this lock would be waiting for
     // something it is itself preventing (`RESOURCE_CREATE` says the same).
-    let prepared = critical_section::with(|cs| -> Result<Option<_>, isize> {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let prepared = with_state(|st| -> Result<Option<_>, isize> {
         let Some(d) = st
             .dumb
             .get_mut(handle.wrapping_sub(1))
@@ -1039,8 +1026,7 @@ pub(crate) fn back_dumb_with_a_resource(handle: usize) -> Result<(u32, u64), isi
         return Err(made);
     }
 
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    with_state(|st| {
         if let Some(d) = st
             .dumb
             .get_mut(handle.wrapping_sub(1))
@@ -1100,8 +1086,7 @@ pub(crate) fn virtgpu_resource_info(arg: usize) -> isize {
 pub(crate) fn virtgpu_map(arg: usize) -> isize {
     // struct drm_virtgpu_map: offset@0 (u64), handle@8, pad@12.
     let handle = unsafe { ((arg + 8) as *const u32).read_unaligned() } as usize;
-    let known =
-        critical_section::with(|cs| handle_names_buffer(&STATE.borrow(cs).borrow(), handle));
+    let known = read_state(|st| handle_names_buffer(st, handle));
     if !known {
         return -2; // ENOENT
     }
@@ -1126,8 +1111,7 @@ pub(crate) fn virtgpu_map(arg: usize) -> isize {
 pub(crate) fn virtgpu_wait(arg: usize) -> isize {
     // struct drm_virtgpu_3d_wait: handle@0, flags@4.
     let handle = unsafe { (arg as *const u32).read_unaligned() } as usize;
-    let known =
-        critical_section::with(|cs| handle_names_buffer(&STATE.borrow(cs).borrow(), handle));
+    let known = read_state(|st| handle_names_buffer(st, handle));
     if known { 0 } else { -2 } // ENOENT
 }
 
@@ -1171,8 +1155,7 @@ pub(crate) fn virtgpu_transfer_to_host(arg: usize, ofd: u64) -> isize {
         field(36),
         field(40),
     );
-    let found = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let found = read_state(|st| {
         let d = st
             .dumb
             .get(handle.wrapping_sub(1))

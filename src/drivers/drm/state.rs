@@ -113,8 +113,6 @@ use crate::mm::{PAGE_SIZE, free_frames, phys_to_virt};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 impl Dumb {
     pub(crate) fn new(width: u32, height: u32, bpp: u32) -> Dumb {
@@ -413,7 +411,7 @@ pub(crate) mod drm_event {
     }
 }
 
-pub(crate) static STATE: Mutex<RefCell<DrmState>> = Mutex::new(RefCell::new(DrmState {
+static STATE: crate::sync::spin::Cell<DrmState> = crate::sync::spin::Cell::new(DrmState {
     dumb: Vec::new(),
     fbs: Vec::new(),
     current_fb: 0,
@@ -441,4 +439,19 @@ pub(crate) static STATE: Mutex<RefCell<DrmState>> = Mutex::new(RefCell::new(DrmS
     syncobjs: Vec::new(),
     atomic_ofds: Vec::new(),
     hotspot_ofds: Vec::new(),
-}));
+});
+
+/// Run `f` against the card's state, exclusive across cores.
+///
+/// The state is one value behind one lock, and this is the only way to it: the
+/// closure cannot return a borrow, so no caller can carry the state past the
+/// call and into a park or another core. `read_state` is the same door for a
+/// caller that only looks.
+pub(crate) fn with_state<R>(f: impl FnOnce(&mut DrmState) -> R) -> R {
+    STATE.with_mut(f)
+}
+
+/// Look at the card's state without the right to change it.
+pub(crate) fn read_state<R>(f: impl FnOnce(&DrmState) -> R) -> R {
+    STATE.with(f)
+}

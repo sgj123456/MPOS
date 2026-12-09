@@ -194,16 +194,11 @@ impl Uts {
 /// calls `unshare` has. It is created on first use rather than at a fixed point
 /// in the boot because the first task to ask for it may be the boot task
 /// itself, which exists before anything that could own a table of namespaces.
-static INIT: Mutex<RefCell<Option<Arc<Uts>>>> = Mutex::new(RefCell::new(None));
+static INIT: mpos_spin::Cell<Option<Arc<Uts>>> = mpos_spin::Cell::new(None);
 
 /// The namespace a boot starts in, created on first use.
 pub fn init(ns_id: u64) -> Arc<Uts> {
-    critical_section::with(|cs| {
-        INIT.borrow(cs)
-            .borrow_mut()
-            .get_or_insert_with(|| Uts::unnamed(ns_id))
-            .clone()
-    })
+    INIT.with_mut(|cell| cell.get_or_insert_with(|| Uts::unnamed(ns_id)).clone())
 }
 
 /// Arm §10.5's disk-counter protocol on the init namespace itself.

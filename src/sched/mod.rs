@@ -433,17 +433,17 @@ pub fn ns_capable_of(ns: &alloc::sync::Arc<crate::userns::UserNs>, cap: u32) -> 
 /// `capget`/`capset` and ptrace unit tests want to manipulate, and it reduces
 /// to the machine's behaviour when there is one process.
 #[cfg(not(target_os = "none"))]
-static HOST_CREDENTIALS: critical_section::Mutex<core::cell::RefCell<crate::cred::Credentials>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(crate::cred::Credentials::initial()));
+static HOST_CREDENTIALS: crate::sync::spin::Cell<crate::cred::Credentials> =
+    crate::sync::spin::Cell::new(crate::cred::Credentials::initial());
 
 #[cfg(not(target_os = "none"))]
 pub fn current_credentials() -> crate::cred::Credentials {
-    critical_section::with(|cs| *HOST_CREDENTIALS.borrow(cs).borrow())
+    HOST_CREDENTIALS.with(|c| *c)
 }
 
 #[cfg(not(target_os = "none"))]
 pub fn with_current_credentials<R>(f: impl FnOnce(&mut crate::cred::Credentials) -> R) -> R {
-    critical_section::with(|cs| f(&mut HOST_CREDENTIALS.borrow(cs).borrow_mut()))
+    HOST_CREDENTIALS.with_mut(f)
 }
 
 /// On the host there is one process, and it is the caller: every pid names it,

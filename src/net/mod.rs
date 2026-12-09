@@ -87,7 +87,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::CsMutex;
 use smoltcp::iface::{Config, Interface, Route, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::raw as raw_sock;
@@ -1614,8 +1613,7 @@ pub(crate) fn with_namespace<R>(ns: Option<u64>, f: impl FnOnce(&mut Stack) -> R
         // The machine's own number names the machine's own stack: a `setns` back
         // to it is a way *back*, not a lookup that cannot succeed.
         Some(id) if id == crate::vfs::ns::machine_net_id() => with_machine_stack(f),
-        Some(id) => critical_section::with(|cs| {
-            let mut stacks = NAMESPACES.borrow(cs).borrow_mut();
+        Some(id) => NAMESPACES.with_mut(|stacks| {
             stacks
                 .iter_mut()
                 .find(|(number, _)| *number == id)
@@ -2169,8 +2167,8 @@ pub fn service() {
     // Then each namespace's, under the one lock that names them. A namespace
     // with no wire has no interrupt to acknowledge and no frame to receive;
     // its loopback still has to progress, which is the whole point.
-    critical_section::with(|cs| {
-        for (_, stack) in NAMESPACES.borrow(cs).borrow_mut().iter_mut() {
+    NAMESPACES.with_mut(|stacks| {
+        for (_, stack) in stacks.iter_mut() {
             stack.poll_once();
             record_arrivals(stack);
         }
@@ -2193,7 +2191,8 @@ pub fn service() {
 /// daemon was asleep. A wake is allowed to be spurious (the woken task
 /// re-checks its own condition), so one flat list is enough and is less state
 /// to keep true than a waiter set per stack.
-static WAITERS: CsMutex<Vec<crate::sched::policy::TaskId>> = CsMutex::new(Vec::new());
+static WAITERS: crate::sync::spin::Cell<Vec<crate::sched::policy::TaskId>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
 /// Register `id` to be woken after every stack poll and after every
 /// announcement, until the matching [`unsubscribe`]. The `poll_subscribe` on
@@ -2201,8 +2200,7 @@ static WAITERS: CsMutex<Vec<crate::sched::policy::TaskId>> = CsMutex::new(Vec::n
 /// here; the blocked socket calls in `socket.rs` use it directly. A task
 /// already registered is not added twice.
 pub(crate) fn subscribe(id: crate::sched::policy::TaskId) {
-    critical_section::with(|cs| {
-        let mut waiters = WAITERS.borrow(cs).borrow_mut();
+    WAITERS.with_mut(|waiters| {
         if !waiters.contains(&id) {
             waiters.push(id);
         }
@@ -2213,9 +2211,7 @@ pub(crate) fn subscribe(id: crate::sched::policy::TaskId) {
 /// ended, however it ended. A task that is not registered is a no-op, which
 /// is what makes an interrupted wait's cleanup unconditional.
 pub(crate) fn unsubscribe(id: crate::sched::policy::TaskId) {
-    critical_section::with(|cs| {
-        WAITERS.borrow(cs).borrow_mut().retain(|w| *w != id);
-    });
+    WAITERS.with_mut(|w| w.retain(|x| *x != id));
 }
 
 /// Wake everything parked on a socket, without touching the network.
@@ -2229,7 +2225,7 @@ pub(crate) fn unsubscribe(id: crate::sched::policy::TaskId) {
 /// `udevd` ended up with an empty database here: the events were queued, the
 /// daemon was asleep, and `udevadm trigger` returned having changed nothing.
 pub(crate) fn wake_waiters() {
-    let waiters = critical_section::with(|cs| WAITERS.borrow(cs).borrow().clone());
+    let waiters = WAITERS.with(|w| w.clone());
     for id in waiters {
         crate::sched::wake(id);
     }
@@ -3080,8 +3076,8 @@ pub fn init(dev: Arc<dyn NetDevice>) {
         let _ = addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
     });
 
-    critical_section::with(|cs| {
-        *NET.borrow(cs).borrow_mut() = Some(Stack {
+    NET.with_mut(|net| {
+        *net = Some(Stack {
             eth: Wire {
                 iface: Some(iface),
                 device: Some(device),
@@ -3204,15 +3200,12 @@ fn ip_to_smoltcp_protocol(num: u8) -> IpProtocol {
 }
 
 /// The whole stack, behind the usual kernel lock. `None` until [`init`].
-static NET: CsMutex<Option<Stack>> = CsMutex::new(None);
+static NET: crate::sync::spin::Cell<Option<Stack>> = crate::sync::spin::Cell::new(None);
 
 /// Run `f` with the machine's own stack - the one every boot path builds, and the
 /// init namespace's.
 pub(crate) fn with_machine_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
-    critical_section::with(|cs| {
-        let mut net = NET.borrow(cs).borrow_mut();
-        net.as_mut().map(f)
-    })
+    NET.with_mut(|net| net.as_mut().map(f))
 }
 
 /// Every network namespace but the machine's own, keyed by the number the
@@ -3223,14 +3216,14 @@ pub(crate) fn with_machine_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R
 /// one - a **named gap**, because the identity carries no reference count: a
 /// namespace whose last task left keeps its stack until the machine stops, where
 /// Linux frees it with the last `struct net`.
-static NAMESPACES: CsMutex<Vec<(u64, Stack)>> = CsMutex::new(Vec::new());
+static NAMESPACES: crate::sync::spin::Cell<Vec<(u64, Stack)>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
-// A `type` alias here would hide the `CsMutex<..>` this tree's shared state is
-// *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which is the one
-// thing a reader of a `static` must not have to go and look up. It is `CsMutex`,
-// not `critical_section::Mutex<RefCell<..>>`, because the net-service task and a
-// user task's socket call can run on two cores at once, which a critical section
-// does not exclude (`docs/notes/` §13.16).
+// These are `Cell`s, not `critical_section::Mutex<RefCell<..>>`: the net-service
+// task and a user task's socket call can run on two cores at once, which a
+// critical section does not exclude (`docs/notes/` §13.16). The `Cell` also owns
+// the mask, so a caller cannot forget it - 3472c49 put these four behind a
+// cross-core lock by hand after `RefCell already borrowed` on the second core.
 #[allow(clippy::type_complexity)]
 /// Which namespace each socket descriptor's entry lives in, and where in that
 /// namespace's registry it sits.
@@ -3245,7 +3238,8 @@ static NAMESPACES: CsMutex<Vec<(u64, Stack)>> = CsMutex::new(Vec::new());
 /// here, so the address of the entry is a side table keyed by the handle, and
 /// the handles come from **one** counter so two namespaces can never mint the
 /// same number.
-static HOMES: CsMutex<BTreeMap<u64, (Option<u64>, usize)>> = CsMutex::new(BTreeMap::new());
+static HOMES: crate::sync::spin::Cell<BTreeMap<u64, (Option<u64>, usize)>> =
+    crate::sync::spin::Cell::new(BTreeMap::new());
 
 /// The next registry handle: one for the machine, not one per stack.
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -3270,32 +3264,25 @@ pub(crate) fn normalize(ns: Option<u64>) -> Option<u64> {
 fn attach(ns: Option<u64>, local: usize) -> usize {
     let ns = normalize(ns);
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    critical_section::with(|cs| {
-        HOMES.borrow(cs).borrow_mut().insert(handle, (ns, local));
-    });
+    HOMES.with_mut(|h| h.insert(handle, (ns, local)));
     handle as usize
 }
 
 /// Where a handle's entry lives, or `None` for a handle nobody minted.
 fn home_of_handle(handle: usize) -> Option<(Option<u64>, usize)> {
-    critical_section::with(|cs| HOMES.borrow(cs).borrow().get(&(handle as u64)).copied())
+    HOMES.with(|h| h.get(&(handle as u64)).copied())
 }
 
 /// Forget a handle, at the end of its socket's life.
 fn detach(handle: usize) {
-    critical_section::with(|cs| {
-        HOMES.borrow(cs).borrow_mut().remove(&(handle as u64));
-    });
+    HOMES.with_mut(|h| h.remove(&(handle as u64)));
 }
 
 /// Every handle and where it lives - what `/proc/net` walks, one row per socket
 /// of the reader's namespace.
 fn all_homes() -> Vec<(u64, Option<u64>, usize)> {
-    critical_section::with(|cs| {
-        HOMES
-            .borrow(cs)
-            .borrow()
-            .iter()
+    HOMES.with(|h| {
+        h.iter()
             .map(|(handle, (ns, idx))| (*handle, *ns, *idx))
             .collect()
     })
@@ -3317,12 +3304,7 @@ fn all_homes() -> Vec<(u64, Option<u64>, usize)> {
 /// `docs/notes/probes/probe_ns_owner.c`).
 pub fn mint_namespace(owner: Arc<crate::userns::UserNs>) -> u64 {
     let id = crate::vfs::ns::mint_owned(owner);
-    critical_section::with(|cs| {
-        NAMESPACES
-            .borrow(cs)
-            .borrow_mut()
-            .push((id, Stack::deviceless()));
-    });
+    NAMESPACES.with_mut(|s| s.push((id, Stack::deviceless())));
     id
 }
 

@@ -26,9 +26,6 @@ pub mod part;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 /// The **default** transfer bound: [`BlockDev::max_transfer`] answers with this
 /// until a driver says otherwise, and it is the bound the rest of the kernel was
@@ -74,7 +71,7 @@ pub struct Disk {
 /// the paravirtual block device is what the image builder attaches, and a real
 /// SATA controller is what a second driver is for. Nothing above this cares
 /// which came first except the boot path, which asks for the boot disk by name.
-static DISKS: Mutex<RefCell<Vec<Disk>>> = Mutex::new(RefCell::new(Vec::new()));
+static DISKS: mpos_spin::Cell<Vec<Disk>> = mpos_spin::Cell::new(Vec::new());
 
 /// Record a disk the kernel has, under the name, number and tree position its
 /// driver gives it. Called once per disk, by the driver that brought it up.
@@ -118,8 +115,7 @@ pub fn add_disk(
             )
         })
         .collect();
-    critical_section::with(|cs| {
-        let mut disks = DISKS.borrow(cs).borrow_mut();
+    DISKS.with_mut(|disks| {
         assert!(
             !disks.iter().any(|disk| disk.name == name),
             "disk {name} was added twice"
@@ -130,21 +126,20 @@ pub fn add_disk(
             devpath,
             dev: counted.clone(),
         });
-        COUNTED.borrow(cs).borrow_mut().push(counted);
-        let mut parts = PARTITIONS.borrow(cs).borrow_mut();
-        for (index, window) in windows.into_iter().enumerate() {
-            parts.push((String::from(name), major, (index + 1) as u32, window));
-        }
+        COUNTED.with_mut(|list| list.push(counted));
+        PARTITIONS.with_mut(|parts| {
+            for (index, window) in windows.into_iter().enumerate() {
+                parts.push((String::from(name), major, (index + 1) as u32, window));
+            }
+        });
     });
 }
 
 /// One partition's counted window: the device `/dev/<disk><n>` must hand out so
 /// the partition's counters are the ones userland's I/O moves.
 pub fn partition_window(disk: &str, minor: u32) -> Option<Arc<dyn BlockDev>> {
-    critical_section::with(|cs| {
-        PARTITIONS
-            .borrow(cs)
-            .borrow()
+    PARTITIONS.with(|parts| {
+        parts
             .iter()
             .find(|(owner, _, m, _)| owner == disk && *m == minor)
             .map(|(_, _, _, dev)| dev.clone() as Arc<dyn BlockDev>)
@@ -157,8 +152,8 @@ pub fn partition_window(disk: &str, minor: u32) -> Option<Arc<dyn BlockDev>> {
 #[allow(clippy::type_complexity)]
 /// Every partition's counter, in registration order: `(disk, major, minor,
 /// counted)`.
-static PARTITIONS: Mutex<RefCell<Vec<(String, u32, u32, Arc<Counted>)>>> =
-    Mutex::new(RefCell::new(Vec::new()));
+static PARTITIONS: mpos_spin::Cell<Vec<(String, u32, u32, Arc<Counted>)>> =
+    mpos_spin::Cell::new(Vec::new());
 
 /// What one block device has done, in the numbers `/proc/diskstats` prints.
 ///
@@ -210,27 +205,30 @@ pub struct DeviceStats {
 /// Every block device the kernel counts - each disk, then each partition - with
 /// its numbers taken at one moment.
 pub fn stats() -> Vec<DeviceStats> {
-    critical_section::with(|cs| {
-        let mut out: Vec<DeviceStats> = DISKS
-            .borrow(cs)
-            .borrow()
-            .iter()
-            .zip(COUNTED.borrow(cs).borrow().iter())
-            .map(|(disk, counted)| DeviceStats {
-                name: disk.name.clone(),
-                major: disk.major,
-                minor: 0,
-                counters: counted.counters(),
-            })
-            .collect();
-        for (_, major, minor, counted) in PARTITIONS.borrow(cs).borrow().iter() {
-            out.push(DeviceStats {
-                name: counted.name.clone(),
-                major: *major,
-                minor: *minor,
-                counters: counted.counters(),
-            });
-        }
+    DISKS.with(|disks| {
+        let mut out: Vec<DeviceStats> = Vec::new();
+        COUNTED.with(|counted| {
+            out = disks
+                .iter()
+                .zip(counted.iter())
+                .map(|(disk, counted)| DeviceStats {
+                    name: disk.name.clone(),
+                    major: disk.major,
+                    minor: 0,
+                    counters: counted.counters(),
+                })
+                .collect();
+        });
+        PARTITIONS.with(|parts| {
+            for (_, major, minor, counted) in parts.iter() {
+                out.push(DeviceStats {
+                    name: counted.name.clone(),
+                    major: *major,
+                    minor: *minor,
+                    counters: counted.counters(),
+                });
+            }
+        });
         out
     })
 }
@@ -244,7 +242,7 @@ fn sectors_of(bytes: usize) -> u64 {
 /// The disks the kernel has, for the callers that name them to userland: the
 /// devfs builder, `/proc/partitions` and `/sys/class/block`.
 pub fn disks() -> Vec<Disk> {
-    critical_section::with(|cs| DISKS.borrow(cs).borrow().iter().map(clone_disk).collect())
+    DISKS.with(|disks| disks.iter().map(clone_disk).collect())
 }
 
 fn clone_disk(disk: &Disk) -> Disk {
@@ -259,13 +257,7 @@ fn clone_disk(disk: &Disk) -> Disk {
 /// The disk the kernel booted from: the first one brought up. The boot path
 /// looking for its data partition asks here rather than keeping its own copy.
 pub fn raw_disk() -> Option<Arc<dyn BlockDev>> {
-    critical_section::with(|cs| {
-        DISKS
-            .borrow(cs)
-            .borrow()
-            .first()
-            .map(|disk| disk.dev.clone())
-    })
+    DISKS.with(|disks| disks.first().map(|disk| disk.dev.clone()))
 }
 
 pub trait BlockDev: Send + Sync {
@@ -515,15 +507,13 @@ impl BlockDev for Counted {
 /// whole set, and the only readers are the door that reports the counts
 /// (`uname(2)`'s private `release` word - see `abi::DISKSTAT_OSRELEASE_MAGIC`)
 /// and a host test checking the shape.
-static COUNTED: Mutex<RefCell<Vec<Arc<Counted>>>> = Mutex::new(RefCell::new(Vec::new()));
+static COUNTED: mpos_spin::Cell<Vec<Arc<Counted>>> = mpos_spin::Cell::new(Vec::new());
 
 /// The disks the kernel has, with their counters: `(name, reads, writes)`, in
 /// registration order.
 pub fn io_stats() -> Vec<(String, u64, u64)> {
-    critical_section::with(|cs| {
-        COUNTED
-            .borrow(cs)
-            .borrow()
+    COUNTED.with(|counted| {
+        counted
             .iter()
             .map(|disk| (disk.name.clone(), disk.reads(), disk.writes()))
             .collect()

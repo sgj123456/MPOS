@@ -16,7 +16,7 @@ use super::abi::{
     SYNCOBJ_WAIT_AVAILABLE, SYNCOBJ_WAIT_DEADLINE, SYNCOBJ_WAIT_FOR_SUBMIT,
 };
 use super::ioctl::{libc_einval, user_array};
-use super::state::{DrmState, STATE};
+use super::state::{DrmState, read_state, with_state};
 
 use crate::vfs::{Inode, Metadata, NodeKind, Ready};
 use alloc::sync::Arc;
@@ -365,8 +365,7 @@ pub(crate) fn syncobj_create(owner: u64, arg: usize) -> isize {
     if flags & !SYNCOBJ_CREATE_SIGNALED != 0 {
         return libc_einval();
     }
-    let handle = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let handle = with_state(|st| {
         let st = &mut *st;
         if st.syncobjs.len() >= MAX_SYNCOBJS {
             return 0;
@@ -401,8 +400,7 @@ pub(crate) fn syncobj_create(owner: u64, arg: usize) -> isize {
 /// point nobody will reach.
 pub(crate) fn syncobj_destroy(owner: u64, arg: usize) -> isize {
     let handle = unsafe { (arg as *const u32).read_unaligned() };
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    with_state(|st| {
         let st = &mut *st;
         // A handle that names nothing is `EINVAL` here and `ENOENT` from the
         // requests that *operate* on an object. Both were measured that way.
@@ -456,10 +454,7 @@ pub(crate) fn syncobj_handle_to_fd(owner: u64, arg: usize) -> isize {
     if point != 0 && flags & SYNCOBJ_EXPORT_SYNC_FILE == 0 {
         return libc_einval();
     }
-    let obj = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_lookup(&st, owner, handle)
-    });
+    let obj = read_state(|st| syncobj_lookup(st, owner, handle));
     let Some(obj) = obj else {
         return -2; // ENOENT
     };
@@ -532,10 +527,7 @@ pub(crate) fn syncobj_fd_to_handle(owner: u64, arg: usize) -> isize {
     if flags & SYNCOBJ_IMPORT_SYNC_FILE != 0 {
         // The object is named first, so that a caller which has neither hears
         // the same answer the measured card gives rather than the fd's.
-        let Some(target) = critical_section::with(|cs| {
-            let st = STATE.borrow(cs).borrow();
-            syncobj_lookup(&st, owner, handle)
-        }) else {
+        let Some(target) = read_state(|st| syncobj_lookup(st, owner, handle)) else {
             return -2; // ENOENT
         };
         let Some(sync_file) = inode.as_any().downcast_ref::<SyncFileFd>() else {
@@ -559,9 +551,8 @@ pub(crate) fn syncobj_fd_to_handle(owner: u64, arg: usize) -> isize {
         } else {
             target.replace(sync_file.fence(), sync_file.point(), &mut SchedWaker);
         }
-        critical_section::with(|cs| {
-            let mut st = STATE.borrow(cs).borrow_mut();
-            sync_events_left(&mut st, owner, handle);
+        with_state(|st| {
+            sync_events_left(st, owner, handle);
         });
         return 0;
     }
@@ -573,8 +564,7 @@ pub(crate) fn syncobj_fd_to_handle(owner: u64, arg: usize) -> isize {
         return libc_einval();
     };
     let object = syncobj_fd.object();
-    let handle = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let handle = with_state(|st| {
         let st = &mut *st;
         if st.syncobjs.len() >= MAX_SYNCOBJS {
             return 0;
@@ -625,10 +615,7 @@ pub(crate) fn syncobj_wait(owner: u64, arg: usize) -> isize {
     if handles.is_empty() {
         return 0;
     }
-    let objs = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_resolve(&st, owner, &handles)
-    });
+    let objs = read_state(|st| syncobj_resolve(st, owner, &handles));
     let objs = match objs {
         Ok(objs) => objs,
         Err(e) => return e,
@@ -687,10 +674,7 @@ pub(crate) fn syncobj_timeline_wait(owner: u64, arg: usize) -> isize {
         return -14; // EFAULT
     }
     let points = unsafe { core::slice::from_raw_parts(points_ptr as *const u64, count) }.to_vec();
-    let objs = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_resolve(&st, owner, &handles)
-    });
+    let objs = read_state(|st| syncobj_resolve(st, owner, &handles));
     let objs = match objs {
         Ok(objs) => objs,
         Err(e) => return e,
@@ -731,10 +715,7 @@ pub(crate) fn syncobj_reset(owner: u64, arg: usize) -> isize {
         Ok(handles) => handles,
         Err(e) => return e,
     };
-    let objs = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_resolve(&st, owner, &handles)
-    });
+    let objs = read_state(|st| syncobj_resolve(st, owner, &handles));
     let objs = match objs {
         Ok(objs) => objs,
         Err(e) => return e,
@@ -757,10 +738,7 @@ pub(crate) fn syncobj_signal(owner: u64, arg: usize) -> isize {
         Ok(handles) => handles,
         Err(e) => return e,
     };
-    let objs = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_resolve(&st, owner, &handles)
-    });
+    let objs = read_state(|st| syncobj_resolve(st, owner, &handles));
     let objs = match objs {
         Ok(objs) => objs,
         Err(e) => return e,
@@ -768,10 +746,9 @@ pub(crate) fn syncobj_signal(owner: u64, arg: usize) -> isize {
     for obj in &objs {
         obj.submit(crate::gpu::sync::Fence::retired(), None, &mut SchedWaker);
     }
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    with_state(|st| {
         for &handle in &handles {
-            sync_events_left(&mut st, owner, handle);
+            sync_events_left(st, owner, handle);
         }
     });
     0
@@ -804,10 +781,7 @@ pub(crate) fn syncobj_timeline_signal(owner: u64, arg: usize) -> isize {
         return -14; // EFAULT
     }
     let points = unsafe { core::slice::from_raw_parts(points_ptr as *const u64, count) }.to_vec();
-    let objs = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_resolve(&st, owner, &handles)
-    });
+    let objs = read_state(|st| syncobj_resolve(st, owner, &handles));
     let objs = match objs {
         Ok(objs) => objs,
         Err(e) => return e,
@@ -819,10 +793,9 @@ pub(crate) fn syncobj_timeline_signal(owner: u64, arg: usize) -> isize {
             &mut SchedWaker,
         );
     }
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    with_state(|st| {
         for &handle in &handles {
-            sync_events_left(&mut st, owner, handle);
+            sync_events_left(st, owner, handle);
         }
     });
     0
@@ -852,10 +825,7 @@ pub(crate) fn syncobj_query(owner: u64, arg: usize) -> isize {
     if points_ptr == 0 || !user_array(points_ptr, count, 8, true) {
         return -14; // EFAULT
     }
-    let objs = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
-        syncobj_resolve(&st, owner, &handles)
-    });
+    let objs = read_state(|st| syncobj_resolve(st, owner, &handles));
     let objs = match objs {
         Ok(objs) => objs,
         Err(e) => return e,
@@ -887,11 +857,10 @@ pub(crate) fn syncobj_transfer(owner: u64, arg: usize) -> isize {
     if flags != 0 {
         return libc_einval();
     }
-    let (src_obj, dst_obj) = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let (src_obj, dst_obj) = read_state(|st| {
         (
-            syncobj_lookup(&st, owner, src),
-            syncobj_lookup(&st, owner, dst),
+            syncobj_lookup(st, owner, src),
+            syncobj_lookup(st, owner, dst),
         )
     });
     let (Some(src_obj), Some(dst_obj)) = (src_obj, dst_obj) else {
@@ -915,9 +884,8 @@ pub(crate) fn syncobj_transfer(owner: u64, arg: usize) -> isize {
             }
         }
     }
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
-        sync_events_left(&mut st, owner, dst);
+    with_state(|st| {
+        sync_events_left(st, owner, dst);
     });
     0
 }
@@ -951,8 +919,7 @@ pub(crate) fn syncobj_eventfd(owner: u64, arg: usize) -> isize {
     if counter.as_eventfd().is_none() {
         return libc_einval(); // not a counter anything could increment
     }
-    critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    with_state(|st| {
         let st = &mut *st;
         let Some(rec) = st
             .syncobjs

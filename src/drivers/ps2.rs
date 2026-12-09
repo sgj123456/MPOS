@@ -26,8 +26,6 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 use crate::drivers::virtio::input::{self, EvdevCaps, EvdevNode};
 use crate::evdev::scan1;
@@ -38,12 +36,13 @@ const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 
 /// The keyboard's node, once the boot published it.
-static NODE: Mutex<RefCell<Option<Arc<EvdevNode>>>> = Mutex::new(RefCell::new(None));
+static NODE: crate::sync::spin::Cell<Option<Arc<EvdevNode>>> = crate::sync::spin::Cell::new(None);
 
 /// One keyboard's decode state, kept across interrupts: the `0xE0` escape
 /// and the `Pause` sequence's tail are state of the *stream*, and a key
 /// split across two interrupts decodes only if the state survived.
-static DECODER: Mutex<RefCell<scan1::Decoder>> = Mutex::new(RefCell::new(scan1::Decoder::new()));
+static DECODER: crate::sync::spin::Cell<scan1::Decoder> =
+    crate::sync::spin::Cell::new(scan1::Decoder::new());
 
 /// Probe the controller and publish its keyboard, if it answers.
 ///
@@ -74,7 +73,7 @@ pub fn register() {
     let index = input::next_wired_index();
     let node = EvdevNode::new(String::from("AT Translated Set 2 keyboard"), index, caps);
     input::register_wired(node.clone());
-    critical_section::with(|cs| *NODE.borrow(cs).borrow_mut() = Some(node));
+    NODE.with_mut(|n| *n = Some(node));
     crate::hal::unmask(crate::hal::Line::Keyboard);
     crate::println!("ps2: i8042 keyboard on irq 1, published as event{index}");
 }
@@ -92,8 +91,7 @@ pub fn register() {
 pub fn service_irq() {
     let mut codes = [(0u16, false); 16];
     let mut count = 0usize;
-    critical_section::with(|cs| {
-        let mut decoder = DECODER.borrow(cs).borrow_mut();
+    DECODER.with_mut(|decoder| {
         while count < codes.len() {
             let Some(byte) = crate::hal::ps2_take_byte() else {
                 break;
@@ -108,7 +106,7 @@ pub fn service_irq() {
     if count == 0 {
         return;
     }
-    let node = critical_section::with(|cs| NODE.borrow(cs).borrow().clone());
+    let node = NODE.with(|n| n.clone());
     let Some(node) = node else {
         // A keystroke before the boot published the node: the line is
         // unmasked only after the node exists, so this is not a race this

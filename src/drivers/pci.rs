@@ -41,8 +41,6 @@
 //! machine about any function is not one this kernel reads the bus through.
 
 use alloc::vec::Vec;
-use core::cell::RefCell;
-use critical_section::Mutex;
 
 use crate::acpi::EcamRange;
 use crate::boot::BootInfo;
@@ -94,7 +92,7 @@ struct Window {
     slices: [usize; 256],
 }
 
-static WINDOW: Mutex<RefCell<Option<Window>>> = Mutex::new(RefCell::new(None));
+static WINDOW: crate::sync::spin::Cell<Option<Window>> = crate::sync::spin::Cell::new(None);
 
 /// The kernel-half address of `bus`'s mebibyte of the window, mapping it if this
 /// is the first access to that bus.
@@ -115,8 +113,7 @@ fn slice(bus: u8) -> Option<usize> {
     // `use_window` and `use_ports` run at most once each and only at boot, and a
     // task preempted here could only find the entry still zero and map the bus a
     // second time - a mapping nothing hands back, of the same bytes either way.
-    let (mapped, range) = critical_section::with(|cs| {
-        let window = WINDOW.borrow(cs).borrow();
+    let (mapped, range) = WINDOW.with(|window| {
         let window = window.as_ref()?;
         // A bus outside the window has no slice, and reading the table anyway
         // would hand back the *wrong* bus's memory.
@@ -129,8 +126,8 @@ fn slice(bus: u8) -> Option<usize> {
 
     let phys = range.base + (bus - range.start_bus) as u64 * crate::acpi::ECAM_BUS_BYTES;
     let virt = crate::hal::map_mmio_window(phys as usize, crate::acpi::ECAM_BUS_BYTES as usize)?;
-    critical_section::with(|cs| {
-        if let Some(window) = WINDOW.borrow(cs).borrow_mut().as_mut() {
+    WINDOW.with_mut(|window| {
+        if let Some(window) = window.as_mut() {
             window.slices[bus as usize] = virt;
         }
     });
@@ -153,8 +150,8 @@ fn window_byte(bus: u8, dev: u8, func: u8, off: u16) -> Option<usize> {
 
 /// Read configuration space through this window from here on.
 fn use_window(range: EcamRange) {
-    critical_section::with(|cs| {
-        *WINDOW.borrow(cs).borrow_mut() = Some(Window {
+    WINDOW.with_mut(|window| {
+        *window = Some(Window {
             range,
             slices: [0; 256],
         });
@@ -166,7 +163,7 @@ fn use_window(range: EcamRange) {
 /// The slices a window mapped are left where they are rather than unmapped: this
 /// machine never hands a mapping back, and a page nothing reads costs nothing.
 fn use_ports() {
-    critical_section::with(|cs| *WINDOW.borrow(cs).borrow_mut() = None);
+    WINDOW.with_mut(|window| *window = None);
 }
 
 // ---------------------------------------------------------------------------

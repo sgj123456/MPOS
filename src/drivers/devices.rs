@@ -8,9 +8,6 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
-
-use critical_section::Mutex;
 
 use crate::vfs::VfsResult;
 use crate::vfs::devfs::{CharDevice, DevFs};
@@ -193,7 +190,8 @@ pub struct Publisher {
 }
 
 /// The publishers drivers registered, in the order the drivers came up.
-static PUBLISHERS: Mutex<RefCell<Vec<Publisher>>> = Mutex::new(RefCell::new(Vec::new()));
+static PUBLISHERS: crate::sync::spin::Cell<Vec<Publisher>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
 /// Publish a driver's nodes to every device set built from now on.
 ///
@@ -203,12 +201,9 @@ static PUBLISHERS: Mutex<RefCell<Vec<Publisher>>> = Mutex::new(RefCell::new(Vec:
 /// Idempotent per `owner`, because a driver that retries, or comes up on two
 /// buses, must not produce two nodes under one name.
 pub fn publish(owner: &'static str, nodes: fn(&DevFs)) {
-    critical_section::with(|cs| {
-        let mut list = PUBLISHERS.borrow(cs).borrow_mut();
-        match list.iter_mut().find(|p| p.owner == owner) {
-            Some(slot) => slot.nodes = nodes,
-            None => list.push(Publisher { owner, nodes }),
-        }
+    PUBLISHERS.with_mut(|list| match list.iter_mut().find(|p| p.owner == owner) {
+        Some(slot) => slot.nodes = nodes,
+        None => list.push(Publisher { owner, nodes }),
     });
 }
 
@@ -310,8 +305,7 @@ pub fn standard_devfs() -> Arc<DevFs> {
     // *name* is the interface - `/dev/hwrng` is the entropy pipe on either bus -
     // and a driver that never came up is simply not in the list, so a node for a
     // device this machine does not have is never created.
-    let publishers =
-        critical_section::with(|cs| -> Vec<Publisher> { PUBLISHERS.borrow(cs).borrow().to_vec() });
+    let publishers = PUBLISHERS.with(|l| l.to_vec());
     for publisher in publishers {
         (publisher.nodes)(&dev);
     }

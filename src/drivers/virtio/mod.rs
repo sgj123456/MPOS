@@ -303,20 +303,20 @@ pub(crate) trait SelftestBlk: crate::blk::BlockDev {
 
 /// The recorded driver, for the self-test suite.
 #[cfg(all(target_os = "none", feature = "selftest"))]
-static SELFTEST_DEV: Mutex<RefCell<Option<alloc::sync::Arc<dyn SelftestBlk>>>> =
-    Mutex::new(RefCell::new(None));
+static SELFTEST_DEV: crate::sync::spin::Cell<Option<alloc::sync::Arc<dyn SelftestBlk>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// Record a driver instance for the drain suite. Called by whichever block
 /// transport this machine's boot probed.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) fn record_selftest_dev(dev: alloc::sync::Arc<dyn SelftestBlk>) {
-    critical_section::with(|cs| *SELFTEST_DEV.borrow(cs).borrow_mut() = Some(dev));
+    SELFTEST_DEV.with_mut(|d| *d = Some(dev));
 }
 
 /// The recorded driver, for the self-test suite.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) fn selftest_device() -> Option<alloc::sync::Arc<dyn SelftestBlk>> {
-    critical_section::with(|cs| SELFTEST_DEV.borrow(cs).borrow().clone())
+    SELFTEST_DEV.with(|d| d.clone())
 }
 
 /// The name a virtio function's driver has in `/sys`, and the one `lspci -k`

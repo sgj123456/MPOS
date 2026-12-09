@@ -21,8 +21,6 @@
 //! chipsets take a moment to cut the power, and a return from here would be
 //! a kernel running on after it was told to leave.
 
-use core::cell::RefCell;
-use critical_section::Mutex;
 use mpos_bootinfo::BootInfo;
 
 /// The cap on how much DSDT the S5 scan will read. The walker's own
@@ -49,7 +47,7 @@ struct Plan {
     slp_typ_a: u8,
 }
 
-static PLAN: Mutex<RefCell<Option<Plan>>> = Mutex::new(RefCell::new(None));
+static PLAN: mpos_spin::Cell<Option<Plan>> = mpos_spin::Cell::new(None);
 
 /// Read the FADT and the DSDT, and build the plan `power_off` writes.
 ///
@@ -113,7 +111,7 @@ pub fn discover(info: &BootInfo) {
             return;
         }
     }
-    critical_section::with(|cs| *PLAN.borrow(cs).borrow_mut() = Some(plan));
+    PLAN.with_mut(|slot| *slot = Some(plan));
 }
 
 /// Write the S5 sleep, and never return.
@@ -122,7 +120,7 @@ pub fn discover(info: &BootInfo) {
 /// register to write - and the caller halts. `true` is never returned: the
 /// write was made, and the machine is on its way down.
 pub fn power_off() -> bool {
-    let plan = critical_section::with(|cs| PLAN.borrow(cs).borrow().clone());
+    let plan = PLAN.with(|plan| plan.clone());
     let Some(plan) = plan else {
         return false;
     };

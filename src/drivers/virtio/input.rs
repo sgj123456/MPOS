@@ -72,7 +72,7 @@ use crate::evdev::{RECORD, Records};
 type Devices = Vec<(Arc<dyn InputDevice>, Arc<EvdevNode>)>;
 
 /// The devices the boot found, in the order the bus answered them.
-static DEVICES: Mutex<RefCell<Devices>> = Mutex::new(RefCell::new(Vec::new()));
+static DEVICES: crate::sync::spin::Cell<Devices> = crate::sync::spin::Cell::new(Vec::new());
 
 /// The nodes for devices the bus did not answer with: the machine's own wire
 /// behind them - the i8042 keyboard first among them. The registry's pairs
@@ -81,7 +81,8 @@ static DEVICES: Mutex<RefCell<Devices>> = Mutex::new(RefCell::new(Vec::new()));
 /// Numbered after the bus's own, and published with them by the same
 /// [`publish_nodes`], so `/dev/input`, `/sys/class/input` and the uinput
 /// numbering all read one list.
-static WIRED: Mutex<RefCell<Vec<Arc<EvdevNode>>>> = Mutex::new(RefCell::new(Vec::new()));
+static WIRED: crate::sync::spin::Cell<Vec<Arc<EvdevNode>>> =
+    crate::sync::spin::Cell::new(Vec::new());
 
 /// The device kinds the evdev ABI names by number, as far as the capability
 /// bitmap is walked. `EV_KEY`..`EV_FF_STATUS` sit in the low byte; 32 slots
@@ -1009,10 +1010,7 @@ pub fn register(devices: Vec<Arc<dyn InputDevice>>) -> Vec<(Arc<EvdevNode>, Stri
         table.push((device, node.clone()));
         nodes.push((node, name));
     }
-    critical_section::with(|cs| {
-        let mut devices = DEVICES.borrow(cs).borrow_mut();
-        devices.extend(table);
-    });
+    DEVICES.with_mut(|devices| devices.extend(table));
     // The nodes are this driver's to publish: the registry is up, so the device
     // set userland is handed should carry them. `devices::publish` states the
     // arrangement; this is the input half of it.
@@ -1103,23 +1101,17 @@ pub fn init() -> Vec<(Arc<EvdevNode>, String)> {
 /// as `/dev/input/event0`, `event1`, .... The devices themselves are already
 /// in the service table; this is the door the device names come out of.
 pub fn nodes() -> Vec<Arc<EvdevNode>> {
-    critical_section::with(|cs| {
-        let mut out: Vec<Arc<EvdevNode>> = DEVICES
-            .borrow(cs)
-            .borrow()
-            .iter()
-            .map(|(_, node)| node.clone())
-            .collect();
-        out.extend(WIRED.borrow(cs).borrow().iter().cloned());
-        out
-    })
+    let mut out: Vec<Arc<EvdevNode>> = Vec::new();
+    DEVICES.with(|d| out.extend(d.iter().map(|(_, node)| node.clone())));
+    WIRED.with(|w| out.extend(w.iter().cloned()));
+    out
 }
 
 /// The index the next wired device takes: after everything already in the
 /// registry, so a machine with two virtio input devices publishes its
 /// i8042 as `event2`.
 pub fn next_wired_index() -> usize {
-    critical_section::with(|cs| DEVICES.borrow(cs).borrow().len() + WIRED.borrow(cs).borrow().len())
+    DEVICES.with(|d| d.len()) + WIRED.with(|w| w.len())
 }
 
 /// Register a node for a device the bus did not answer with.
@@ -1129,13 +1121,13 @@ pub fn next_wired_index() -> usize {
 /// this is registration and nothing else. Called after the bus's own devices
 /// registered, which is what keeps the numbering above honest.
 pub fn register_wired(node: Arc<EvdevNode>) {
-    critical_section::with(|cs| WIRED.borrow(cs).borrow_mut().push(node));
+    WIRED.with_mut(|w| w.push(node));
 }
 
 /// The keyboard's console translation state - the latched shift/ctrl/caps - kept
 /// across ticks so a `Shift` press on one event colours the letter that follows.
-static KEYMAP: Mutex<RefCell<crate::term::keymap::Keymap>> =
-    Mutex::new(RefCell::new(crate::term::keymap::Keymap::new()));
+static KEYMAP: crate::sync::spin::Cell<crate::term::keymap::Keymap> =
+    crate::sync::spin::Cell::new(crate::term::keymap::Keymap::new());
 
 /// `EV_KEY`, the event type a keyboard press is.
 const EV_KEY: u16 = 1;
@@ -1184,113 +1176,113 @@ pub fn service() {
     let session_active = crate::vfs::vcmux::session_active();
     let mut routed = [0u8; 64];
     let mut n = 0usize;
-    critical_section::with(|cs| {
-        let devices = DEVICES.borrow(cs).borrow();
-        let mut keymap = KEYMAP.borrow(cs).borrow_mut();
-        for (dev, node) in devices.iter() {
-            // A grabbed device belongs to whoever grabbed it. libinput takes
-            // the grab the moment it opens an evdev node, and this check is
-            // what that means here: the keystrokes stop being *also* console
-            // input, so a compositor's typing does not land on the shell
-            // sitting behind it. The node still gets every event - that is
-            // where the compositor reads them from - *while its session holds
-            // the screen*. After a switch the claim is all that is left, and a
-            // claim outlived its screen must not swallow the machine's input,
-            // so the events go to the console instead; they are dropped for
-            // the grabbed node rather than queued, which is what a compositor
-            // that comes back to its seat expects anyway - a stream of frames
-            // from a session nobody was looking at is not a resume point, it
-            // is a backlog of stale motion.
-            let grabbed = node.is_grabbed();
-            // A claim on the device keeps the keyboard off the console for
-            // exactly as long as the claimer's session is on the screen. That
-            // conjunction - not the grab alone - is the hand-over: a test or a
-            // console program that grabs a device, and a compositor that has
-            // released its screen, must not swallow the machine's input.
-            let compositor_holds = grabbed && session_active;
-            // The node keeps the event unless the claim is stale: while the
-            // compositor is on the screen (so it reads it), and when nobody has
-            // grabbed at all (so a future evdev reader finds it). A grab
-            // outlived by its screen drops the event rather than queueing it,
-            // because a backlog of frames from a session nobody was watching is
-            // stale motion, not a resume point.
-            let delivers = !grabbed || session_active;
-            // The console's turn is *not* the complement of the node's: with no
-            // grab on the device both happen, which is what a plain GUI console
-            // needs - the keystroke reaches the shell *and* sits on the node for
-            // anyone reading evdev. It is the complement of the compositor's
-            // hold, and only that, that takes the keyboard from the shell.
-            //
-            // `KDSKBMODE(K_OFF)` then takes the keys away from *this* console's
-            // session as well, which is what it is for on Linux - the mode
-            // belongs to the virtual console's keyboard, not to the machine's.
-            // The serial line is the machine's, and it is unaffected: a
-            // compositor must be able to silence the console it is drawing on
-            // without silencing the only wire a person can still type into.
-            let keymap_on =
-                crate::vfs::vcmux::kb_mode(crate::term::vc::active()) != crate::term::vc::K_OFF;
-            // Whether the console on the screen has been put in graphics mode by
-            // the session driving it - which is the compositor's own word, via
-            // `KDSETMODE`, that the screen is its to draw and the text shell
-            // underneath is not to be typed at. This - not the grab, and not the
-            // master/console binding, which `delivers` above still uses to decide
-            // whether a grabbed node is fed or dropped - is what takes the
-            // keyboard off the shell: while the active console is graphics, a
-            // keystroke belongs to the compositor and only to it, whether or not
-            // libinput has taken `EVIOCGRAB` on the node yet. A `--mode mirror`
-            // text console is `KD_TEXT`, so this is false there and the shell keeps
-            // its keyboard exactly as the plain-console case requires.
-            let graphics = crate::vfs::vcmux::kd_mode(crate::term::vc::active())
-                == crate::term::vc::KD_GRAPHICS;
-            let console_wants = screen_live && !compositor_holds && !graphics && keymap_on;
-            // Whether the mux just saw a `^A` and is waiting for the byte that
-            // completes it. Read once a tick, outside the per-event loop, since
-            // the mux consumes the latch asynchronously and the whole escape
-            // sequence normally arrives within this one batch.
-            let mux_wants = crate::vfs::vcmux::mux_wants();
-            while let Some(event) = dev.pop_pending_event() {
-                // The node is fed first and independently of the console, so a
-                // mouse (`EV_REL`) event is never lost to the console-routing
-                // check below - only keyboard events are ever routed to a shell.
-                if delivers {
-                    node.push(&event);
-                }
-                if event.event_type != EV_KEY {
-                    continue;
-                }
-                let Some((bytes, cnt)) = keymap.event(event.code, event.value as i32) else {
-                    continue;
-                };
-                // What the keyboard owes the console mux. `console_wants` is the
-                // shell's ordinary turn - the console not held by a compositor,
-                // in text mode, keyboard not off. On top of it the operator's
-                // escape must always reach the mux on a screen boot, even while a
-                // compositor owns the keyboard: `^A` itself, and the byte right
-                // after it once the mux has latched the `^A` (`mux_wants`) - which
-                // is how `^A <digit>` completes. An escape hatch that only works
-                // when the compositor agrees is no hatch, and a machine wedged on
-                // the compositor has no compositor left to let you out; the serial
-                // line already reaches the mux unconditionally, and this is the
-                // keyboard's half of that door. Every other byte honours
-                // `console_wants`, so a compositor's typing stays off the shell.
-                if !console_wants && !screen_live {
-                    continue;
-                }
-                let escape = screen_live && (mux_wants || bytes[..cnt].contains(&0x01));
-                if !(console_wants || escape) {
-                    continue;
-                }
-                for &b in &bytes[..cnt] {
-                    if !console_wants && b != 0x01 && !mux_wants {
+    DEVICES.with(|devices| {
+        KEYMAP.with_mut(|keymap| {
+            for (dev, node) in devices.iter() {
+                // A grabbed device belongs to whoever grabbed it. libinput takes
+                // the grab the moment it opens an evdev node, and this check is
+                // what that means here: the keystrokes stop being *also* console
+                // input, so a compositor's typing does not land on the shell
+                // sitting behind it. The node still gets every event - that is
+                // where the compositor reads them from - *while its session holds
+                // the screen*. After a switch the claim is all that is left, and a
+                // claim outlived its screen must not swallow the machine's input,
+                // so the events go to the console instead; they are dropped for
+                // the grabbed node rather than queued, which is what a compositor
+                // that comes back to its seat expects anyway - a stream of frames
+                // from a session nobody was looking at is not a resume point, it
+                // is a backlog of stale motion.
+                let grabbed = node.is_grabbed();
+                // A claim on the device keeps the keyboard off the console for
+                // exactly as long as the claimer's session is on the screen. That
+                // conjunction - not the grab alone - is the hand-over: a test or a
+                // console program that grabs a device, and a compositor that has
+                // released its screen, must not swallow the machine's input.
+                let compositor_holds = grabbed && session_active;
+                // The node keeps the event unless the claim is stale: while the
+                // compositor is on the screen (so it reads it), and when nobody has
+                // grabbed at all (so a future evdev reader finds it). A grab
+                // outlived by its screen drops the event rather than queueing it,
+                // because a backlog of frames from a session nobody was watching is
+                // stale motion, not a resume point.
+                let delivers = !grabbed || session_active;
+                // The console's turn is *not* the complement of the node's: with no
+                // grab on the device both happen, which is what a plain GUI console
+                // needs - the keystroke reaches the shell *and* sits on the node for
+                // anyone reading evdev. It is the complement of the compositor's
+                // hold, and only that, that takes the keyboard from the shell.
+                //
+                // `KDSKBMODE(K_OFF)` then takes the keys away from *this* console's
+                // session as well, which is what it is for on Linux - the mode
+                // belongs to the virtual console's keyboard, not to the machine's.
+                // The serial line is the machine's, and it is unaffected: a
+                // compositor must be able to silence the console it is drawing on
+                // without silencing the only wire a person can still type into.
+                let keymap_on =
+                    crate::vfs::vcmux::kb_mode(crate::term::vc::active()) != crate::term::vc::K_OFF;
+                // Whether the console on the screen has been put in graphics mode by
+                // the session driving it - which is the compositor's own word, via
+                // `KDSETMODE`, that the screen is its to draw and the text shell
+                // underneath is not to be typed at. This - not the grab, and not the
+                // master/console binding, which `delivers` above still uses to decide
+                // whether a grabbed node is fed or dropped - is what takes the
+                // keyboard off the shell: while the active console is graphics, a
+                // keystroke belongs to the compositor and only to it, whether or not
+                // libinput has taken `EVIOCGRAB` on the node yet. A `--mode mirror`
+                // text console is `KD_TEXT`, so this is false there and the shell keeps
+                // its keyboard exactly as the plain-console case requires.
+                let graphics = crate::vfs::vcmux::kd_mode(crate::term::vc::active())
+                    == crate::term::vc::KD_GRAPHICS;
+                let console_wants = screen_live && !compositor_holds && !graphics && keymap_on;
+                // Whether the mux just saw a `^A` and is waiting for the byte that
+                // completes it. Read once a tick, outside the per-event loop, since
+                // the mux consumes the latch asynchronously and the whole escape
+                // sequence normally arrives within this one batch.
+                let mux_wants = crate::vfs::vcmux::mux_wants();
+                while let Some(event) = dev.pop_pending_event() {
+                    // The node is fed first and independently of the console, so a
+                    // mouse (`EV_REL`) event is never lost to the console-routing
+                    // check below - only keyboard events are ever routed to a shell.
+                    if delivers {
+                        node.push(&event);
+                    }
+                    if event.event_type != EV_KEY {
                         continue;
                     }
-                    if n < routed.len() {
-                        routed[n] = b;
-                        n += 1;
+                    let Some((bytes, cnt)) = keymap.event(event.code, event.value as i32) else {
+                        continue;
+                    };
+                    // What the keyboard owes the console mux. `console_wants` is the
+                    // shell's ordinary turn - the console not held by a compositor,
+                    // in text mode, keyboard not off. On top of it the operator's
+                    // escape must always reach the mux on a screen boot, even while a
+                    // compositor owns the keyboard: `^A` itself, and the byte right
+                    // after it once the mux has latched the `^A` (`mux_wants`) - which
+                    // is how `^A <digit>` completes. An escape hatch that only works
+                    // when the compositor agrees is no hatch, and a machine wedged on
+                    // the compositor has no compositor left to let you out; the serial
+                    // line already reaches the mux unconditionally, and this is the
+                    // keyboard's half of that door. Every other byte honours
+                    // `console_wants`, so a compositor's typing stays off the shell.
+                    if !console_wants && !screen_live {
+                        continue;
+                    }
+                    let escape = screen_live && (mux_wants || bytes[..cnt].contains(&0x01));
+                    if !(console_wants || escape) {
+                        continue;
+                    }
+                    for &b in &bytes[..cnt] {
+                        if !console_wants && b != 0x01 && !mux_wants {
+                            continue;
+                        }
+                        if n < routed.len() {
+                            routed[n] = b;
+                            n += 1;
+                        }
                     }
                 }
             }
-        }
+        });
     });
     for &b in &routed[..n] {
         crate::vfs::vcmux::route_input(b);

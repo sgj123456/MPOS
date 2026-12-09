@@ -2,7 +2,7 @@ use super::abi::{CRTC_ID, CURSOR_BO, CURSOR_FLAGS, CURSOR_MOVE, PAGE_FLIP_EVENT}
 use super::ioctl::libc_einval;
 use super::master::{LeaseSet, leased, queue_flip_event};
 use super::props::{copy_to_scanout, cursor_fb_ok, host_cursor_live};
-use super::state::STATE;
+use super::state::{read_state, with_state};
 
 use crate::mm::PAGE_SIZE;
 use alloc::vec::Vec;
@@ -19,9 +19,8 @@ pub(crate) fn page_flip(arg: usize, lease: Option<&LeaseSet>) -> isize {
     let flags = unsafe { ((arg + 8) as *const u32).read_unaligned() };
     let user_data = unsafe { ((arg + 16) as *const u64).read_unaligned() };
     let want_event = flags & PAGE_FLIP_EVENT != 0;
-    let (rc, seq, gone) = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
-        let rc = copy_to_scanout(&st, fb_id);
+    let (rc, seq, gone) = with_state(|st| {
+        let rc = copy_to_scanout(st, fb_id);
         let mut seq = 0;
         let mut gone = Vec::new();
         if rc == 0 {
@@ -31,7 +30,7 @@ pub(crate) fn page_flip(arg: usize, lease: Option<&LeaseSet>) -> isize {
             // The plane has moved on: a framebuffer a client closed with
             // `MODE_CLOSEFB` while this one still showed is released here, and
             // only here - it stayed alive for exactly this long.
-            gone = super::fb::drop_closed_fbs(&mut st, cs);
+            gone = super::fb::drop_closed_fbs(st);
         }
         (rc, seq, gone)
     });
@@ -111,11 +110,10 @@ pub(crate) fn mode_cursor(arg: usize, hot: bool, lease: Option<&LeaseSet>) -> is
         // A zero-sized image is "turn the cursor off", which is how Linux spells
         // it and how libdrm's `drmModeSetCursor(fd, crtc, 0, 0, 0)` says it.
         if width == 0 && height == 0 {
-            critical_section::with(|cs| STATE.borrow(cs).borrow_mut().cursor_fb = 0);
+            with_state(|st| st.cursor_fb = 0);
         } else {
-            let showable = critical_section::with(|cs| {
-                let st = STATE.borrow(cs).borrow();
-                cursor_fb_ok(&st, handle)
+            let showable = read_state(|st| {
+                cursor_fb_ok(st, handle)
                     && st
                         .fbs
                         .iter()
@@ -125,8 +123,7 @@ pub(crate) fn mode_cursor(arg: usize, hot: bool, lease: Option<&LeaseSet>) -> is
             if !showable {
                 return libc_einval();
             }
-            critical_section::with(|cs| {
-                let mut st = STATE.borrow(cs).borrow_mut();
+            with_state(|st| {
                 st.cursor_fb = handle;
             });
         }
@@ -134,8 +131,7 @@ pub(crate) fn mode_cursor(arg: usize, hot: bool, lease: Option<&LeaseSet>) -> is
     // A move carries the position whether or not it also carried an image, and
     // `MODE_CURSOR2`'s hotspot moves with the pointer for the same reason.
     if flags & CURSOR_MOVE != 0 {
-        critical_section::with(|cs| {
-            let mut st = STATE.borrow(cs).borrow_mut();
+        with_state(|st| {
             st.cursor_pos = (x, y);
             st.cursor_hotspot = hotspot;
         });
@@ -143,8 +139,8 @@ pub(crate) fn mode_cursor(arg: usize, hot: bool, lease: Option<&LeaseSet>) -> is
         // An image and no move: the pointer stays where it was and the new image
         // lands under it, but a hotspot that was only just supplied still has to
         // be taken, or the image would sit at the old one's offset.
-        critical_section::with(|cs| {
-            STATE.borrow(cs).borrow_mut().cursor_hotspot = hotspot;
+        with_state(|st| {
+            st.cursor_hotspot = hotspot;
         });
     }
 
@@ -160,15 +156,14 @@ pub(crate) fn mode_cursor(arg: usize, hot: bool, lease: Option<&LeaseSet>) -> is
         let _ = show_cursor();
         return 0;
     }
-    let rc = critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    let rc = read_state(|st| {
         if st.current_fb == 0 {
             // Nothing is on the screen to draw a pointer over. The image and
             // position are recorded, so the pointer appears with the next commit -
             // the honest outcome rather than inventing a screen to draw on.
             return 0;
         }
-        copy_to_scanout(&st, st.current_fb)
+        copy_to_scanout(st, st.current_fb)
     });
     if rc == 0 {
         crate::drivers::video::render::request_flush_blocking();
@@ -231,8 +226,7 @@ pub(crate) fn show_cursor() -> isize {
             hot_y: u32,
         },
     }
-    let want = critical_section::with(|cs| -> Result<Want, isize> {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let want = with_state(|st| -> Result<Want, isize> {
         if st.cursor_fb == 0 {
             return Ok(Want::Hide);
         }
@@ -320,10 +314,7 @@ pub(crate) fn show_cursor() -> isize {
 
     match want {
         Want::Hide => {
-            let old = critical_section::with(|cs| {
-                let mut st = STATE.borrow(cs).borrow_mut();
-                st.cursor_resource.take()
-            });
+            let old = with_state(|st| st.cursor_resource.take());
             // Hide the host pointer first, then release its resource - the device
             // must never be left naming a resource it no longer has.
             let _ =
@@ -363,8 +354,7 @@ pub(crate) fn show_cursor() -> isize {
             // enough because the discipline below is destroy-before-create: the
             // device holds at most one cursor resource at a time, and the next
             // image reuses the same id the moment the old one is gone.
-            let (id, old) = critical_section::with(|cs| {
-                let mut st = STATE.borrow(cs).borrow_mut();
+            let (id, old) = with_state(|st| {
                 let old = st.cursor_resource.take();
                 (crate::gpu::abi::RESOURCE_CURSOR, old)
             });
@@ -406,8 +396,8 @@ pub(crate) fn show_cursor() -> isize {
                     hot_y,
                 });
             if rc == 0 {
-                critical_section::with(|cs| {
-                    STATE.borrow(cs).borrow_mut().cursor_resource = Some((id, fb_id));
+                with_state(|st| {
+                    st.cursor_resource = Some((id, fb_id));
                 });
             } else {
                 let _ = crate::drivers::video::render::job(

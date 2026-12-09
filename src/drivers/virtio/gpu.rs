@@ -334,9 +334,7 @@ impl VirtioGpuDev {
         // The view the devfs builder publishes as `/dev/fb0`, recorded here
         // because there is one card per machine and this is the call that built
         // it - whichever bus it arrived on.
-        critical_section::with(|cs| {
-            *GLOBAL.borrow(cs).borrow_mut() = Some(dev.clone());
-        });
+        GLOBAL.with_mut(|g| *g = Some(dev.clone()));
 
         crate::drivers::devices::publish("virtio-gpu", publish_nodes);
 
@@ -380,7 +378,8 @@ pub fn take_display_event() -> bool {
 
 /// The device the boot found, if it found one - the buffer view only. The
 /// render task holds the live device; this is what `/dev/fb0` reaches.
-static GLOBAL: Mutex<RefCell<Option<Arc<VirtioGpuDev>>>> = Mutex::new(RefCell::new(None));
+static GLOBAL: crate::sync::spin::Cell<Option<Arc<VirtioGpuDev>>> =
+    crate::sync::spin::Cell::new(None);
 
 /// Probe the PCI bus for the card and bring it up - the first machine's door
 /// into [`VirtioGpuDev::install`].
@@ -422,7 +421,7 @@ fn publish_nodes(dev: &crate::vfs::devfs::DevFs) {
 }
 
 pub fn global() -> Option<Arc<VirtioGpuDev>> {
-    critical_section::with(|cs| GLOBAL.borrow(cs).borrow().clone())
+    GLOBAL.with(|g| g.clone())
 }
 
 /// `/dev/fb0`: the framebuffer as the fd table sees it. A device node

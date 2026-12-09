@@ -10,6 +10,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+mpos-spin = { path = "../spin" }
 
 [features]
 # Exposes the test fixtures (`Device::fixture`, `test_lock`) to dependents. The

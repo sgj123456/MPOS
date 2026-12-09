@@ -114,8 +114,7 @@ pub(crate) const SUITES: &[Suite] = &[
 ];
 
 /// How many cases have answered, so far.
-static TALLY: critical_section::Mutex<core::cell::RefCell<(usize, usize)>> =
-    critical_section::Mutex::new(core::cell::RefCell::new((0, 0)));
+static TALLY: mpos_spin::Cell<(usize, usize)> = mpos_spin::Cell::new((0, 0));
 
 /// Run the suites that belong to `phase`, and report at [`Phase::Done`].
 ///
@@ -145,8 +144,7 @@ pub(crate) fn reached(phase: Phase, info: &BootInfo) {
 
 /// Add one case's answer to the tally.
 fn count(passed: bool) {
-    critical_section::with(|cs| {
-        let mut tally = TALLY.borrow(cs).borrow_mut();
+    TALLY.with_mut(|tally| {
         if passed {
             tally.0 += 1;
         } else {
@@ -161,6 +159,6 @@ fn count(passed: bool) {
 /// than a hope: a suite that silently never ran leaves its cases out of the count,
 /// and the count is asserted from outside.
 fn finish() {
-    let (passed, failed) = critical_section::with(|cs| *TALLY.borrow(cs).borrow());
+    let (passed, failed) = TALLY.with(|t| *t);
     println!("mpos-kunit: {passed} passed, {failed} failed");
 }

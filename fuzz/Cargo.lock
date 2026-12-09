@@ -300,6 +300,7 @@ name = "mpos-blk"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "mpos-spin",
 ]
 
 [[package]]
@@ -383,6 +384,7 @@ name = "mpos-pci"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "mpos-spin",
 ]
 
 [[package]]
@@ -448,6 +450,7 @@ name = "mpos-uts"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "mpos-spin",
 ]
 
 [[package]]

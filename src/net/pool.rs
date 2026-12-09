@@ -220,8 +220,7 @@ const POOL_BYTES: usize = 2048;
 /// no user steers the count or the width.
 const POOL_SLOTS: usize = 16;
 
-static POOL: critical_section::Mutex<core::cell::RefCell<FramePool>> =
-    critical_section::Mutex::new(core::cell::RefCell::new(FramePool::EMPTY));
+static POOL: crate::sync::spin::Cell<FramePool> = crate::sync::spin::Cell::new(FramePool::EMPTY);
 
 /// Two fixed-size free lists of owned frame buffers, TX and RX apart.
 ///
@@ -298,8 +297,7 @@ fn fill_slots() -> Vec<Vec<u8>> {
 /// Fill the pool. Called once from `net::init`, before the stack exists, so no
 /// frame can race the fill and every later take finds slots.
 pub(crate) fn init() {
-    critical_section::with(|cs| {
-        let mut pool = POOL.borrow_ref_mut(cs);
+    POOL.with_mut(|pool| {
         pool.tx_free = fill_slots();
         pool.rx_free = fill_slots();
     });
@@ -309,25 +307,25 @@ pub(crate) fn init() {
 /// zeroed `Vec` otherwise. The caller always gets a buffer of exactly `len`;
 /// only its provenance differs, and the counters say which.
 pub(crate) fn take_tx(len: usize) -> Vec<u8> {
-    critical_section::with(|cs| FramePool::take(&mut POOL.borrow_ref_mut(cs).tx_free, len))
+    POOL.with_mut(|pool| FramePool::take(&mut pool.tx_free, len))
         .unwrap_or_else(|| vec![0u8; len])
 }
 
 /// Take an incoming frame buffer to copy the driver's frame into. Same
 /// contract as [`take_tx`], separate list for the reason on [`FramePool`].
 pub(crate) fn take_rx(len: usize) -> Vec<u8> {
-    critical_section::with(|cs| FramePool::take(&mut POOL.borrow_ref_mut(cs).rx_free, len))
+    POOL.with_mut(|pool| FramePool::take(&mut pool.rx_free, len))
         .unwrap_or_else(|| vec![0u8; len])
 }
 
 /// Return an outgoing buffer.
 pub(crate) fn put_tx(buf: Vec<u8>) {
-    critical_section::with(|cs| FramePool::put(&mut POOL.borrow_ref_mut(cs).tx_free, buf));
+    POOL.with_mut(|pool| FramePool::put(&mut pool.tx_free, buf));
 }
 
 /// Return an incoming buffer.
 pub(crate) fn put_rx(buf: Vec<u8>) {
-    critical_section::with(|cs| FramePool::put(&mut POOL.borrow_ref_mut(cs).rx_free, buf));
+    POOL.with_mut(|pool| FramePool::put(&mut pool.rx_free, buf));
 }
 
 /// One arrived frame, carrying its pool slot.

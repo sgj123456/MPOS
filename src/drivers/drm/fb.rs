@@ -3,8 +3,8 @@ use super::abi::{
 };
 use super::ioctl::libc_einval;
 use super::props::host_cursor_live;
-use super::state::{DrmState, Dumb, Framebuffer, PrimeRecord, STATE};
-use super::virtgpu::CONTEXTS;
+use super::state::{DrmState, Dumb, Framebuffer, PrimeRecord, read_state, with_state};
+use super::virtgpu::with_contexts;
 
 use crate::mm::{PAGE_SIZE, clone_frame_ref};
 use alloc::sync::Arc;
@@ -99,9 +99,9 @@ pub(crate) fn add_fb(arg: usize, owner: u64) -> isize {
     let bpp = unsafe { ((arg + 16) as *const u32).read_unaligned() };
     let depth = unsafe { ((arg + 20) as *const u32).read_unaligned() };
     let handle = unsafe { ((arg + 24) as *const u32).read_unaligned() };
-    let id = critical_section::with(|cs| {
+    let id = with_state(|st| {
         insert_fb(
-            &mut STATE.borrow(cs).borrow_mut(),
+            st,
             handle,
             FbShape {
                 width,
@@ -174,9 +174,9 @@ pub(crate) fn add_fb2(arg: usize, owner: u64) -> isize {
         DRM_FORMAT_ARGB8888 => (32, 32),
         _ => return libc_einval(),
     };
-    let id = critical_section::with(|cs| {
+    let id = with_state(|st| {
         insert_fb(
-            &mut STATE.borrow(cs).borrow_mut(),
+            st,
             handle,
             FbShape {
                 width,
@@ -204,8 +204,7 @@ pub(crate) fn add_fb2(arg: usize, owner: u64) -> isize {
 pub(crate) fn get_fb(arg: usize) -> isize {
     // struct drm_mode_fb_cmd again: fb_id@0 selects, the rest comes back.
     let id = unsafe { (arg as *const u32).read_unaligned() };
-    critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    read_state(|st| {
         let Some(fb) = st
             .fbs
             .iter()
@@ -261,8 +260,7 @@ pub(crate) fn get_fb2(arg: usize) -> isize {
     // flags@16, handles[4]@20, pitches[4]@36, offsets[4]@52, modifier[4]@72 -
     // the offsets `add_fb2` reads, which this answers in the other direction.
     let id = unsafe { (arg as *const u32).read_unaligned() };
-    critical_section::with(|cs| {
-        let st = STATE.borrow(cs).borrow();
+    read_state(|st| {
         let Some(fb) = st
             .fbs
             .iter()
@@ -320,8 +318,7 @@ pub(crate) fn close_fb(arg: usize, owner: u64) -> isize {
     if pad != 0 {
         return libc_einval();
     }
-    let (answer, gone) = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let (answer, gone) = with_state(|st| {
         let Some(idx) = st.fbs.iter().position(|f| {
             f.as_ref()
                 .is_some_and(|f| f.id == id && f.owner == owner && !f.closed)
@@ -341,7 +338,7 @@ pub(crate) fn close_fb(arg: usize, owner: u64) -> isize {
         }
         let handle = st.fbs[idx].as_ref().map(|f| f.handle).unwrap_or(0);
         st.fbs[idx] = None;
-        (0, drop_fb_hold(&mut st, cs, handle))
+        (0, drop_fb_hold(st, handle))
     });
     if let Some(gone) = gone {
         tell_buffer_gone(gone);
@@ -353,10 +350,7 @@ pub(crate) fn close_fb(arg: usize, owner: u64) -> isize {
 /// of `MODE_CLOSEFB`. Called where the plane moves on (a page flip, a cursor
 /// rebind, a new `ADDFB2`): the ids stay out of reach for the client from the
 /// close onwards, so this is only the moment the pixels can be released.
-pub(crate) fn drop_closed_fbs(
-    st: &mut DrmState,
-    cs: critical_section::CriticalSection,
-) -> Vec<BufferGone> {
+pub(crate) fn drop_closed_fbs(st: &mut DrmState) -> Vec<BufferGone> {
     let (current, cursor) = (st.current_fb, st.cursor_fb);
     let leaving: Vec<(usize, u32)> = st
         .fbs
@@ -371,7 +365,7 @@ pub(crate) fn drop_closed_fbs(
     let mut gone = Vec::new();
     for (i, handle) in leaving {
         st.fbs[i] = None;
-        if let Some(g) = drop_fb_hold(st, cs, handle) {
+        if let Some(g) = drop_fb_hold(st, handle) {
             gone.push(g);
         }
     }
@@ -457,11 +451,7 @@ pub(crate) struct BufferGone {
 /// reference count on the GEM object - the file's handle is one holder and
 /// `drm_framebuffer_init` is another - and the difference between "the handle is
 /// gone" and "the buffer is gone" is exactly what [`destroy_handle`] records.
-fn take_buffer(
-    st: &mut DrmState,
-    cs: critical_section::CriticalSection<'_>,
-    handle: u32,
-) -> BufferGone {
+fn take_buffer(st: &mut DrmState, handle: u32) -> BufferGone {
     let res = st
         .dumb
         .get(handle as usize - 1)
@@ -484,16 +474,16 @@ fn take_buffer(
     // about id N" would then never send the attach for the resource that lands on
     // N - the same dropped batch this card was fixed for, one reuse later.
     let holders = match res {
-        Some(id) => CONTEXTS
-            .borrow(cs)
-            .borrow_mut()
-            .iter_mut()
-            .filter_map(|context| {
-                let held = context.attached.contains(&id);
-                context.attached.retain(|attached| *attached != id);
-                held.then_some(context.id)
-            })
-            .collect(),
+        Some(id) => with_contexts(|contexts| {
+            contexts
+                .iter_mut()
+                .filter_map(|context| {
+                    let held = context.attached.contains(&id);
+                    context.attached.retain(|attached| *attached != id);
+                    held.then_some(context.id)
+                })
+                .collect()
+        }),
         None => Vec::new(),
     };
     BufferGone { res, holders }
@@ -530,17 +520,13 @@ pub(crate) fn tell_buffer_gone(gone: BufferGone) {
 /// framebuffer that named it goes, *provided* the client has already released the
 /// handle. `None` means something still holds it - either another framebuffer, or
 /// the client's own name.
-pub(crate) fn drop_fb_hold(
-    st: &mut DrmState,
-    cs: critical_section::CriticalSection<'_>,
-    handle: u32,
-) -> Option<BufferGone> {
+pub(crate) fn drop_fb_hold(st: &mut DrmState, handle: u32) -> Option<BufferGone> {
     let slot = st.dumb.get_mut(handle.checked_sub(1)? as usize)?.as_mut()?;
     slot.fb_refs = slot.fb_refs.saturating_sub(1);
     if slot.fb_refs > 0 || !slot.holders.is_empty() {
         return None;
     }
-    Some(take_buffer(st, cs, handle))
+    Some(take_buffer(st, handle))
 }
 
 /// Take the host pointer down for a cursor resource that is going away: the
@@ -602,8 +588,7 @@ pub(crate) fn destroy_handle(handle: usize, ofd: u64) -> isize {
     // with a buffer is the buffer leaving, which is what the caller has to tell
     // the device about.
     let mut closed_a_held_name: Option<usize> = None;
-    let found = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let found = with_state(|st| {
         // What the number is, before anything else: a handle this card never made,
         // and a name *this file* does not hold, are the same answer (`EINVAL`),
         // because Linux asks the file's own handle table - a released name is not
@@ -660,7 +645,7 @@ pub(crate) fn destroy_handle(handle: usize, ofd: u64) -> isize {
         if cursor_died.is_some() {
             st.cursor_fb = 0;
         }
-        Some((cursor_died, Some(take_buffer(&mut st, cs, handle as u32))))
+        Some((cursor_died, Some(take_buffer(st, handle as u32))))
     });
     let Some((cursor_died, gone)) = found else {
         return libc_einval();
@@ -697,8 +682,7 @@ pub(crate) fn prime_handle_to_fd(arg: usize, ofd: u64) -> isize {
     // struct drm_prime_handle: handle@0, flags@4, fd@8.
     let handle = unsafe { (arg as *const u32).read_unaligned() } as usize;
     let flags = unsafe { ((arg + 4) as *const u32).read_unaligned() };
-    let buf = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let buf = with_state(|st| {
         let st = &mut *st;
         // A handle out of range, or one the card never made, answers nothing.
         if handle == 0 || handle > MAX_HANDLES {
@@ -790,8 +774,7 @@ pub(crate) fn prime_fd_to_handle(arg: usize, ofd: u64) -> isize {
     let Some(buf) = inode.as_dmabuf() else {
         return libc_einval(); // not a dma-buf descriptor
     };
-    let (handle, reused) = critical_section::with(|cs| {
-        let mut st = STATE.borrow(cs).borrow_mut();
+    let (handle, reused) = with_state(|st| {
         let st = &mut *st;
         // The same object the card already knows: its handle, so repeated
         // imports never stack up aliases of one buffer - and the importing file

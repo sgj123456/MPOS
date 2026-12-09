@@ -14,7 +14,7 @@ use super::props::{
     get_propblob, get_property, get_resources, mode_atomic, obj_get_properties, obj_set_property,
     set_client_cap, set_crtc, set_property, set_version,
 };
-use super::state::STATE;
+use super::state::with_state;
 use super::sync::{
     syncobj_create, syncobj_destroy, syncobj_eventfd, syncobj_fd_to_handle, syncobj_handle_to_fd,
     syncobj_query, syncobj_reset, syncobj_signal, syncobj_timeline_signal, syncobj_timeline_wait,
@@ -236,8 +236,7 @@ pub fn drm_request(fd: i32, nr: u32, arg: usize) -> isize {
         super::abi::NR_CLOSEFB => close_fb(arg, ofd),
         NR_RMFB => {
             let id = unsafe { (arg as *const u32).read_unaligned() };
-            let outcome = critical_section::with(|cs| {
-                let mut st = STATE.borrow(cs).borrow_mut();
+            let outcome = with_state(|st| {
                 // A framebuffer `MODE_CLOSEFB` already closed is out of reach, and
                 // Linux answers `ENOENT` for it - the same answer as an id that was
                 // never made (measured on 7.2.11).
@@ -266,7 +265,7 @@ pub fn drm_request(fd: i32, nr: u32, arg: usize) -> isize {
                 }
                 let gone: Vec<BufferGone> = held
                     .iter()
-                    .filter_map(|&handle| drop_fb_hold(&mut st, cs, handle))
+                    .filter_map(|&handle| drop_fb_hold(st, handle))
                     .collect();
                 // Removing the framebuffer the host pointer is drawn from takes the
                 // binding down and hands back the resource, so the caller can hide +
