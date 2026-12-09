@@ -681,3 +681,18 @@ passed twice. So: these SMP timing cases carry a high flake rate on a loaded
 host, and **a single red from either arm is not evidence of a regression** - re-run
 before believing it. Worth its own pass: a couple of the cases assert progress
 counts without a slack window.
+
+**A 4 ms recovery period rules out the lost-wake reading of that wait.** `WAIT_NS`
+is 4 ms (`src/drivers/virtio/blk.rs:77`), so a completion that landed before the
+park would cost one period and the boot would go on. The boot does not go on, and
+the watchdog keeps naming the task's own slot, so the stop is *inside* the park:
+`block_until_uninterruptible_until` (`src/sched/runtime/task.rs:4874`) loops on
+`cond() || since_boot_nanos() >= deadline` and sleeps only in `schedule`'s else
+arm (`t.sched.sleep_uninterruptible(id, priority, remaining)`). If the task were
+really asleep the scheduler would be running its idle loop and the watchdog would
+say so; it says the task, so the park never leaves `current` - the next markers
+belong in that loop and in `Scheduler::sleep_uninterruptible`, not in the
+mailbox.
+
+Process note: the host tooling segfaulted during the last run (`cargo xtask run`
+dumped core), so no counter from that build is a reading.
