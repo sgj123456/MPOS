@@ -56,7 +56,7 @@ static HOOKS: RefLock<Vec<ExitHook>> = RefLock::new(Vec::new());
 /// Add a subsystem's hook. Called from the boot sequence, and append-only: the
 /// order the resources have to be released in *is* the registration order.
 pub fn register(hook: ExitHook) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         HOOKS.borrow(cs).borrow_mut().push(hook);
     });
 }
@@ -68,7 +68,7 @@ pub fn register(hook: ExitHook) {
 /// own, and calling one with this one held is how one lock comes to depend on
 /// another), so the snapshot is taken first.
 pub(crate) fn run(files: &[Arc<File>], owner: u32) {
-    let hooks: Vec<ExitHook> = critical_section::with(|cs| HOOKS.borrow(cs).borrow().clone());
+    let hooks: Vec<ExitHook> = crate::sync::irq::with(|cs| HOOKS.borrow(cs).borrow().clone());
     for hook in hooks {
         hook(files, owner);
     }
@@ -94,7 +94,7 @@ static CLOEXEC_HOOKS: RefLock<Vec<CloexecHook>> = RefLock::new(Vec::new());
 /// like [`register`]; the drivers that own this state say so here rather than
 /// leaving `sched` to name them, which is the edge that kept `sched` x86-only.
 pub fn register_cloexec(hook: CloexecHook) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         CLOEXEC_HOOKS.borrow(cs).borrow_mut().push(hook);
     });
 }
@@ -104,7 +104,7 @@ pub fn register_cloexec(hook: CloexecHook) {
 /// discipline, for the same lock reason.
 pub(crate) fn run_cloexec(files: &[Arc<File>], owner: u32) {
     let hooks: Vec<CloexecHook> =
-        critical_section::with(|cs| CLOEXEC_HOOKS.borrow(cs).borrow().clone());
+        crate::sync::irq::with(|cs| CLOEXEC_HOOKS.borrow(cs).borrow().clone());
     for hook in hooks {
         hook(files, owner);
     }
@@ -117,7 +117,7 @@ pub(crate) fn run_cloexec(files: &[Arc<File>], owner: u32) {
 /// able to leave either list.
 #[cfg(test)]
 pub(crate) fn clear() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         HOOKS.borrow(cs).borrow_mut().clear();
         CLOEXEC_HOOKS.borrow(cs).borrow_mut().clear();
     });
@@ -134,7 +134,7 @@ mod tests {
     static SEEN: RefLock<Vec<(&'static str, usize, u32)>> = RefLock::new(Vec::new());
 
     fn note(tag: &'static str, files: &[Arc<File>], owner: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             SEEN.borrow(cs).borrow_mut().push((tag, files.len(), owner));
         });
     }
@@ -148,7 +148,7 @@ mod tests {
     }
 
     fn recorded() -> Vec<(&'static str, usize, u32)> {
-        critical_section::with(|cs| SEEN.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| SEEN.borrow(cs).borrow().clone())
     }
 
     #[test]
@@ -162,7 +162,7 @@ mod tests {
         // the host build registers nothing and the walk is therefore a no-op
         // rather than a special case the teardown has to ask about.
         clear();
-        critical_section::with(|cs| SEEN.borrow(cs).borrow_mut().clear());
+        crate::sync::irq::with(|cs| SEEN.borrow(cs).borrow_mut().clear());
 
         run(&[], 1);
         assert!(
@@ -186,7 +186,7 @@ mod tests {
         // one test above rather than becoming a second one, because both registries
         // and what the hooks record are process-global - two tests over them race.
         clear();
-        critical_section::with(|cs| SEEN.borrow(cs).borrow_mut().clear());
+        crate::sync::irq::with(|cs| SEEN.borrow(cs).borrow_mut().clear());
 
         fn on_exit(files: &[Arc<File>], owner: u32) {
             note("exit", files, owner);
@@ -204,7 +204,7 @@ mod tests {
             "the execve pass runs only the cloexec hook, never the exit one"
         );
 
-        critical_section::with(|cs| SEEN.borrow(cs).borrow_mut().clear());
+        crate::sync::irq::with(|cs| SEEN.borrow(cs).borrow_mut().clear());
         run(&[], 8);
         assert_eq!(
             recorded(),

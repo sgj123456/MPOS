@@ -6,11 +6,12 @@ name = "mpos-spin"
 version = "0.1.0"
 edition = "2024"
 
-[target.'cfg(target_os = "none")'.dependencies]
-critical-section = { version = "1.2", features = ["restore-state-bool"] }
-
-[target.'cfg(not(target_os = "none"))'.dependencies]
-critical-section = { version = "1.2", features = ["std"] }
+# The mask the `Locked` and `RefLock` shapes take for themselves: an `IrqGuard`
+# value, not a foreign crate's global implementation hook. One entry, because
+# `mpos-irq` chooses its body by target (`extern "Rust"` symbols on bare metal,
+# a process mutex on the host).
+[dependencies]
+mpos-irq = { path = "../irq" }
 
 [lints]
 workspace = true

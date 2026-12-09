@@ -146,7 +146,7 @@ mod tasks {
 
 /// The tree's root, made on first ask.
 fn the_tree() -> Arc<CgDir> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         if let Some(root) = TREE.borrow(cs).borrow().clone() {
             return root;
         }
@@ -186,7 +186,7 @@ fn upward(node: &Arc<CgDir>) -> (u64, Vec<String>) {
 fn resolve(path: &str) -> Option<Arc<CgDir>> {
     let mut at = the_tree();
     for name in path.split('/').filter(|part| !part.is_empty()) {
-        at = critical_section::with(|cs| at.children.borrow(cs).borrow().get(name).cloned())?;
+        at = crate::sync::irq::with(|cs| at.children.borrow(cs).borrow().get(name).cloned())?;
     }
     Some(at)
 }
@@ -196,7 +196,7 @@ fn resolve(path: &str) -> Option<Arc<CgDir>> {
 /// answer for a task that never moved is the root.
 pub(crate) fn group_of(tid: usize) -> Arc<CgDir> {
     let generation = tasks::generation_of(tid);
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let members = MEMBERS.borrow(cs).borrow();
         match members.get(&tid) {
             // The entry's generation must be this slot's own: a stale entry
@@ -379,7 +379,7 @@ pub(crate) fn clone_target(inode: &Arc<dyn Inode>) -> VfsResult<Arc<CgDir>> {
 /// with it.
 fn set_member(tid: usize, node: &Arc<CgDir>) {
     if let Some(tenant) = tasks::generation_of(tid) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             MEMBERS
                 .borrow(cs)
                 .borrow_mut()
@@ -396,7 +396,7 @@ fn set_member(tid: usize, node: &Arc<CgDir>) {
 fn members_of(node: &Arc<CgDir>) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for (tid, pid) in tasks::all() {
-        let member = critical_section::with(|cs| {
+        let member = crate::sync::irq::with(|cs| {
             let members = MEMBERS.borrow(cs).borrow();
             match members.get(&tid) {
                 Some((tenant, at)) if tasks::generation_of(tid) == Some(*tenant) => {
@@ -468,7 +468,7 @@ impl CgDir {
 
     /// How many groups live beneath this one, counting the whole subtree.
     fn live_descendants(&self) -> u64 {
-        let subtree: Vec<Arc<CgDir>> = critical_section::with(|cs| {
+        let subtree: Vec<Arc<CgDir>> = crate::sync::irq::with(|cs| {
             self.children
                 .borrow(cs)
                 .borrow()
@@ -493,14 +493,14 @@ impl CgDir {
 
     /// The `max.depth` file's word: the written limit or Linux's default.
     fn depth_word(&self) -> String {
-        match critical_section::with(|cs| *self.max_depth.borrow(cs).borrow()) {
+        match crate::sync::irq::with(|cs| *self.max_depth.borrow(cs).borrow()) {
             Some(limit) => format!("{}\n", limit),
             None => String::from("max\n"),
         }
     }
 
     fn descendants_word(&self) -> String {
-        match critical_section::with(|cs| *self.max_descendants.borrow(cs).borrow()) {
+        match crate::sync::irq::with(|cs| *self.max_descendants.borrow(cs).borrow()) {
             Some(limit) => format!("{}\n", limit),
             None => String::from("max\n"),
         }
@@ -517,18 +517,18 @@ impl CgDir {
                 Err(_) => return Err(VfsError::Invalid),
             },
         };
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             *at.borrow(cs).borrow_mut() = limit;
         });
         Ok(())
     }
 
     fn read_limit(&self, at: &RefLock<Option<u64>>) -> Option<u64> {
-        critical_section::with(|cs| *at.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *at.borrow(cs).borrow())
     }
 
     fn put_back(&self, name: &str, node: Arc<CgDir>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.children
                 .borrow(cs)
                 .borrow_mut()
@@ -758,7 +758,7 @@ impl Inode for CgDir {
                 which: kind,
             }));
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.children
                 .borrow(cs)
                 .borrow()
@@ -774,7 +774,7 @@ impl Inode for CgDir {
             .into_iter()
             .map(|name| (String::from(name), NodeKind::File))
             .collect();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for name in self.children.borrow(cs).borrow().keys() {
                 out.push((name.clone(), NodeKind::Dir));
             }
@@ -824,7 +824,7 @@ impl Inode for CgDir {
             max_depth: RefLock::new(None),
             max_descendants: RefLock::new(None),
         });
-        let inserted = critical_section::with(|cs| {
+        let inserted = crate::sync::irq::with(|cs| {
             parent
                 .children
                 .borrow(cs)
@@ -846,11 +846,11 @@ impl Inode for CgDir {
     /// children (`ENOTEMPTY`) and no processes (`EBUSY`), both Linux's own
     /// answers and both measured.
     fn rmdir(&self, name: &str) -> VfsResult<()> {
-        let taken = critical_section::with(|cs| self.children.borrow(cs).borrow_mut().remove(name));
+        let taken = crate::sync::irq::with(|cs| self.children.borrow(cs).borrow_mut().remove(name));
         let Some(node) = taken else {
             return Err(VfsError::NoEntry);
         };
-        let childless = critical_section::with(|cs| node.children.borrow(cs).borrow().is_empty());
+        let childless = crate::sync::irq::with(|cs| node.children.borrow(cs).borrow().is_empty());
         if !childless {
             // Put it back: the name must not vanish over a refusal.
             self.put_back(name, node);

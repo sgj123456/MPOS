@@ -123,7 +123,7 @@ impl PacketSock {
     }
 
     fn holds(&self) -> bool {
-        critical_section::with(|cs| !self.rx.borrow(cs).borrow().is_empty())
+        crate::sync::irq::with(|cs| !self.rx.borrow(cs).borrow().is_empty())
     }
 
     /// Pop one queued frame: payload, source MAC, Ethernet type - parked
@@ -139,14 +139,14 @@ impl PacketSock {
         {
             return Err(VfsError::Interrupted);
         }
-        Ok(critical_section::with(|cs| {
+        Ok(crate::sync::irq::with(|cs| {
             let mut q = self.rx.borrow(cs).borrow_mut();
             q.pop().unwrap_or_default()
         }))
     }
 
     pub(crate) fn try_recv(&self) -> Option<Frame> {
-        critical_section::with(|cs| self.rx.borrow(cs).borrow_mut().pop())
+        crate::sync::irq::with(|cs| self.rx.borrow(cs).borrow_mut().pop())
     }
 
     /// Look at the front frame without taking it - the packet socket's half of
@@ -160,20 +160,20 @@ impl PacketSock {
         {
             return Err(VfsError::Interrupted);
         }
-        Ok(critical_section::with(|cs| {
+        Ok(crate::sync::irq::with(|cs| {
             self.rx.borrow(cs).borrow().peek().unwrap_or_default()
         }))
     }
 
     pub(crate) fn try_peek(&self) -> Option<Frame> {
-        critical_section::with(|cs| self.rx.borrow(cs).borrow().peek())
+        crate::sync::irq::with(|cs| self.rx.borrow(cs).borrow().peek())
     }
 
     /// `bind` on a packet socket is one-time on Linux - a second bind of a
     /// different index is `EBUSY` - and one interface exists here, so the
     /// record is kept and re-checks answer from it.
     pub(crate) fn set_bound(&self, index: i32) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut bound = self.bound.borrow(cs).borrow_mut();
             if *bound != 0 && *bound != index {
                 return false;
@@ -205,7 +205,7 @@ impl Inode for PacketSock {
     }
 
     fn poll_subscribe(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut w = self.waiters.borrow(cs).borrow_mut();
             if !w.contains(&id) {
                 w.push(id);
@@ -214,7 +214,7 @@ impl Inode for PacketSock {
     }
 
     fn poll_unsubscribe(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
         });
     }
@@ -248,7 +248,7 @@ static SOCKETS: RefLock<Vec<Weak<PacketSock>>> = RefLock::new(Vec::new());
 /// than `SOCK_DGRAM`, the only thing the two shapes differ in.
 pub(crate) fn open(protocol_be: u16, raw: bool) -> Arc<PacketSock> {
     let sock = PacketSock::new(protocol_be, raw);
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut v = SOCKETS.borrow(cs).borrow_mut();
         if let Some(dead) = v.iter_mut().find(|w| w.weak_count() == 0) {
             *dead = Arc::downgrade(&sock);
@@ -263,7 +263,7 @@ pub(crate) fn open(protocol_be: u16, raw: bool) -> Arc<PacketSock> {
 /// clean themselves at delivery; this keeps the list from carrying corpses
 /// between one delivery and the next.)
 pub(crate) fn retire_for(sock: &PacketSock) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut v = SOCKETS.borrow(cs).borrow_mut();
         let target = sock as *const PacketSock as usize;
         v.retain(|w| w.as_ptr() as usize != target);
@@ -286,7 +286,7 @@ pub(crate) fn deliver(frame: &[u8]) {
     };
     let ethertype = eth.ethertype;
     let src = eth.src;
-    let woke: Vec<TaskId> = critical_section::with(|cs| {
+    let woke: Vec<TaskId> = crate::sync::irq::with(|cs| {
         let mut woke = Vec::new();
         let mut v = SOCKETS.borrow(cs).borrow_mut();
         v.retain(|w| w.strong_count() > 0);

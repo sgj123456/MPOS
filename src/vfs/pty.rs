@@ -154,7 +154,7 @@ impl Pty {
     }
 
     fn push_master(&self, bytes: &[u8]) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -179,7 +179,7 @@ impl Pty {
     /// takes some - see [`push_master_backpressure`](Self::push_master_backpressure).
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     fn push_master_bounded(&self, bytes: &[u8]) -> usize {
-        let n = critical_section::with(|cs| {
+        let n = crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             let room = TO_MASTER_MAX.saturating_sub(state.to_master.len());
             let n = room.min(bytes.len());
@@ -199,13 +199,13 @@ impl Pty {
     /// back-pressure wait turns on, and what `take_master` makes true.
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     fn master_room(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().to_master.len() < TO_MASTER_MAX)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().to_master.len() < TO_MASTER_MAX)
     }
 
     /// Mirror the master description's `O_NONBLOCK` onto the pair, where its
     /// read (and a slave's write that would park) consults it.
     pub fn set_master_nonblocking(&self, on: bool) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state.borrow(cs).borrow_mut().master_nonblocking = on;
         });
     }
@@ -213,7 +213,7 @@ impl Pty {
     /// Whether the master's description asked not to wait.
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     pub fn master_nonblocking(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().master_nonblocking)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().master_nonblocking)
     }
 
     /// Push a slave's printed bytes, parking the writing task when the buffer
@@ -275,7 +275,7 @@ impl Pty {
     /// Add the running task to the writers' wait list, before it parks on room.
     #[cfg(target_os = "none")]
     fn subscribe_writer(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             if !state.write_waiters.contains(&id) {
                 state.write_waiters.push(id);
@@ -286,7 +286,7 @@ impl Pty {
     /// Take the running task back off the list - the wait ended however it ended.
     #[cfg(target_os = "none")]
     fn unsubscribe_writer(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -298,7 +298,7 @@ impl Pty {
     /// Tell the writers that the master took some bytes and room appeared.
     fn wake_writer_waiters(&self) {
         let waiters =
-            critical_section::with(|cs| self.state.borrow(cs).borrow().write_waiters.clone());
+            crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().write_waiters.clone());
         for id in waiters {
             #[cfg(target_os = "none")]
             crate::sched::wake(id);
@@ -314,7 +314,7 @@ impl Pty {
     /// would drop every reader after its first wake, and an output pipe that
     /// works exactly once is not a pipe.
     fn wake_master_waiters(&self) {
-        let waiters = critical_section::with(|cs| self.state.borrow(cs).borrow().waiters.clone());
+        let waiters = crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().waiters.clone());
         for id in waiters {
             #[cfg(target_os = "none")]
             crate::sched::wake(id);
@@ -326,7 +326,7 @@ impl Pty {
     /// Whether the master has bytes waiting - the mux's parking condition,
     /// and `poll(2)`'s read half for a master descriptor.
     pub fn master_ready(&self) -> bool {
-        critical_section::with(|cs| !self.state.borrow(cs).borrow().to_master.is_empty())
+        crate::sync::irq::with(|cs| !self.state.borrow(cs).borrow().to_master.is_empty())
     }
 
     /// The bytes `FIONREAD` reports on a pty **master**: what the slave has
@@ -334,12 +334,12 @@ impl Pty {
     /// the host (`docs/notes/probes/probe_ttyinq.c`, Linux 7.2.9): three bytes written
     /// to the slave answer 3 on the master.
     pub fn master_buffered(&self) -> usize {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().to_master.len())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().to_master.len())
     }
 
     /// Take up to `want` bytes the slave printed, if any.
     pub fn take_master(&self, want: usize) -> Option<Vec<u8>> {
-        let taken: Option<Vec<u8>> = critical_section::with(|cs| {
+        let taken: Option<Vec<u8>> = crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             if state.to_master.is_empty() {
                 return None;
@@ -368,7 +368,7 @@ impl Pty {
 
     /// Join the list `master_input` wakes when the slave has printed something.
     pub fn subscribe_master(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             if !state.waiters.contains(&id) {
                 state.waiters.push(id);
@@ -377,7 +377,7 @@ impl Pty {
     }
 
     pub fn unsubscribe_master(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -387,12 +387,12 @@ impl Pty {
     }
 
     fn locked(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().locked)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().locked)
     }
 
     /// `TIOCSPTLCK`: zero unlocks the pair, anything else locks it again.
     pub fn set_locked(&self, locked: bool) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state.borrow(cs).borrow_mut().locked = locked;
         });
     }
@@ -505,12 +505,12 @@ static DEVPTS_OPTIONS: RefLock<DevPtsOptions> = RefLock::new(DevPtsOptions::DEFA
 
 /// Apply a devpts mount's options as the machine's minting defaults.
 pub(crate) fn set_devpts_options(options: DevPtsOptions) {
-    critical_section::with(|cs| *DEVPTS_OPTIONS.borrow(cs).borrow_mut() = options);
+    crate::sync::irq::with(|cs| *DEVPTS_OPTIONS.borrow(cs).borrow_mut() = options);
 }
 
 /// The numbers the next dynamic pair is born with.
 pub(crate) fn devpts_options() -> DevPtsOptions {
-    critical_section::with(|cs| *DEVPTS_OPTIONS.borrow(cs).borrow())
+    crate::sync::irq::with(|cs| *DEVPTS_OPTIONS.borrow(cs).borrow())
 }
 
 /// The uid a pair is born with when its devpts mount named none: the id the
@@ -542,7 +542,7 @@ pub fn init() {
 /// numbers. `slave_mode` is the birth mode of the `/dev` node the slave end
 /// backs - the caller names it for the same reason [`Pty::new`] takes it.
 pub(crate) fn allocate(number: u32, slave_dev_id: (u32, u32), slave_mode: u32) -> Arc<Pty> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut pairs = PAIRS.borrow(cs).borrow_mut();
         pairs
             .entry(number)
@@ -581,7 +581,7 @@ pub fn allocate_dynamic() -> VfsResult<Arc<Pty>> {
         if number > MAX {
             return Err(VfsError::NoSpace);
         }
-        if critical_section::with(|cs| {
+        if crate::sync::irq::with(|cs| {
             let mut pairs = PAIRS.borrow(cs).borrow_mut();
             if pairs.contains_key(&number) {
                 return false;
@@ -593,7 +593,7 @@ pub fn allocate_dynamic() -> VfsResult<Arc<Pty>> {
             );
             true
         }) {
-            let pty = critical_section::with(|cs| PAIRS.borrow(cs).borrow()[&number].clone());
+            let pty = crate::sync::irq::with(|cs| PAIRS.borrow(cs).borrow()[&number].clone());
             return Ok(pty);
         }
     }
@@ -601,13 +601,13 @@ pub fn allocate_dynamic() -> VfsResult<Arc<Pty>> {
 
 /// The pair by number, if it lives.
 pub fn lookup(number: u32) -> Option<Arc<Pty>> {
-    critical_section::with(|cs| PAIRS.borrow(cs).borrow().get(&number).cloned())
+    crate::sync::irq::with(|cs| PAIRS.borrow(cs).borrow().get(&number).cloned())
 }
 
 /// Every live pair, in number order. The console multiplexer subscribes to
 /// each new one, and `/dev/pts` lists the dynamic ones.
 pub fn pairs() -> alloc::vec::Vec<Arc<Pty>> {
-    critical_section::with(|cs| PAIRS.borrow(cs).borrow().values().cloned().collect())
+    crate::sync::irq::with(|cs| PAIRS.borrow(cs).borrow().values().cloned().collect())
 }
 
 /// How many pairs are open, for `/proc/sys/kernel/pty/nr`.

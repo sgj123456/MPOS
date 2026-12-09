@@ -646,7 +646,7 @@ fn hand_to_init(info: &BootInfo) -> ! {
     // sweep polls for would never be written. The line goes out through the
     // machine's *polled* writer for the same reason: `println!`'s queue can park a
     // writer, and parking with interrupts off is a deadlock.
-    let pid = critical_section::with(|_| {
+    let pid = mpos::sync::irq::with(|_| {
         let pid = steps::hand_to_init();
         mpos::arch::print_args(format_args!("mpos: handing the machine to /init\n"));
         pid

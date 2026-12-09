@@ -6,11 +6,11 @@ pub(crate) mod acpi;
 #[cfg(mpos_acpi_s5)]
 pub(crate) mod acpi_s5;
 pub(crate) mod context;
-pub(crate) mod critical;
 pub(crate) mod gdt;
 pub(crate) mod hpet;
 pub(crate) mod idt;
 pub(crate) mod ioapic;
+pub(crate) mod irq;
 pub(crate) mod lapic;
 pub(crate) mod mmio;
 pub(crate) mod paging;

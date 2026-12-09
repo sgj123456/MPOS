@@ -483,7 +483,7 @@ struct RamFile {
 impl RamFile {
     /// Bytes held, which is what the mount's room is charged in.
     fn len(&self) -> usize {
-        critical_section::with(|cs| self.data.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.data.borrow(cs).borrow().len())
     }
 }
 
@@ -511,13 +511,13 @@ impl Drop for RamFile {
 macro_rules! counts_its_names {
     () => {
         fn nlink(&self) -> Option<u64> {
-            Some(critical_section::with(|_cs| self.links.get()))
+            Some(crate::sync::irq::with(|_cs| self.links.get()))
         }
         fn name_is_gone(&self) -> bool {
-            critical_section::with(|_cs| self.links.get()) == 0
+            crate::sync::irq::with(|_cs| self.links.get()) == 0
         }
         fn set_nlink(&self, links: u64) {
-            critical_section::with(|_cs| self.links.set(links));
+            crate::sync::irq::with(|_cs| self.links.set(links));
         }
     };
 }
@@ -590,16 +590,16 @@ impl Inode for RamFile {
         Metadata {
             ino: self.ino,
             kind: NodeKind::File,
-            size: critical_section::with(|cs| self.data.borrow(cs).borrow().len() as u64),
+            size: crate::sync::irq::with(|cs| self.data.borrow(cs).borrow().len() as u64),
         }
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
+        crate::sync::irq::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.mode.set(Some(mode & MODE_BITS));
         });
     }
@@ -607,27 +607,27 @@ impl Inode for RamFile {
     /// A mode is kept only once somebody set one: `chmod 000` and "nobody
     /// said" are different answers, and the cell has to hold both.
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|_cs| self.mode.get()).is_some()
+        crate::sync::irq::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|_cs| self.owner.get())
+        crate::sync::irq::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|_cs| self.owner.set((uid, gid)));
+        crate::sync::irq::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     fn atime(&self) -> u64 {
-        critical_section::with(|_cs| self.atime.get())
+        crate::sync::irq::with(|_cs| self.atime.get())
     }
 
     fn ctime(&self) -> u64 {
-        critical_section::with(|_cs| self.ctime.get())
+        crate::sync::irq::with(|_cs| self.ctime.get())
     }
 
     /// `utimensat`: both clocks are kept, and the metadata change stamps ctime -
@@ -635,7 +635,7 @@ impl Inode for RamFile {
     /// `UTIME_NOW`/`UTIME_OMIT` against what this node reports.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
         let at = now();
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.atime.set(atime);
             self.mtime.set(mtime);
             self.ctime.set(at);
@@ -654,13 +654,13 @@ impl Inode for RamFile {
     /// file, wherever it is mounted.
     fn touch_atime(&self, now: u64) -> VfsResult<()> {
         if self.flags.get() & crate::vfs::FS_NOATIME_FL == 0 {
-            critical_section::with(|_cs| self.atime.set(now));
+            crate::sync::irq::with(|_cs| self.atime.set(now));
         }
         Ok(())
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let data = self.data.borrow(cs).borrow();
             // An offset at or past the end reads nothing, which is how EOF
             // looks; the chunk walk clamps the same way by refusing to start.
@@ -677,7 +677,7 @@ impl Inode for RamFile {
         if grows_to > current && !self.fs.charge((grows_to - current) as u64) {
             return Err(VfsError::NoSpace);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             // The chunks cover the hole a write past the end leaves, zero-
             // filled as they are made - POSIX's "offset past end of file" read.
             self.data
@@ -705,7 +705,7 @@ impl Inode for RamFile {
             core::cmp::Ordering::Less => self.fs.release((current - len) as u64),
             core::cmp::Ordering::Equal => {}
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.data.borrow(cs).borrow_mut().set_len(len);
             self.mtime.set(at);
             self.ctime.set(at);
@@ -758,11 +758,11 @@ impl Inode for RamSymlink {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
+        crate::sync::irq::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.mode.set(Some(mode & MODE_BITS));
         });
     }
@@ -771,7 +771,7 @@ impl Inode for RamSymlink {
     /// states, and the reason `chmod 000` on a link stays distinguishable
     /// from "a node born before this field had an answer".
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|_cs| self.mode.get()).is_some()
+        crate::sync::irq::with(|_cs| self.mode.get()).is_some()
     }
 
     /// The creator's pair, which `stat` used to read as root's because no
@@ -779,15 +779,15 @@ impl Inode for RamSymlink {
     /// `lchown` on one is the call that would change it, and it now has a
     /// place to land (`Inode::set_owner`'s default still keeps nothing).
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|_cs| self.owner.get())
+        crate::sync::irq::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|_cs| self.owner.set((uid, gid)));
+        crate::sync::irq::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`, on the shape Linux keeps: a symlink's and a socket's
@@ -795,7 +795,7 @@ impl Inode for RamSymlink {
     /// is accepted and dropped here for the same reason a file's is - one
     /// clock stands for all three in this filesystem.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|_cs| self.mtime.set(mtime));
+        crate::sync::irq::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
@@ -876,25 +876,25 @@ impl Inode for RamDev {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
+        crate::sync::irq::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|_cs| self.mode.get()).is_some()
+        crate::sync::irq::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|_cs| self.owner.get())
+        crate::sync::irq::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|_cs| self.owner.set((uid, gid)));
+        crate::sync::irq::with(|_cs| self.owner.set((uid, gid)));
     }
 
     /// None of the file doors reach a node no driver answers for, and `open(2)`
@@ -914,14 +914,14 @@ impl Inode for RamDev {
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`: kept rather than refused, which is what Linux's `mknod`ed
     /// device nodes do (measured on a host, `docs/notes/probes/utimensat_host.c`) -
     /// and folded into one clock, the shape every node here has.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|_cs| self.mtime.set(mtime));
+        crate::sync::irq::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
@@ -983,7 +983,7 @@ impl Inode for RamSocket {
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`, on the shape Linux keeps: a symlink's and a socket's
@@ -991,30 +991,30 @@ impl Inode for RamSocket {
     /// is accepted and dropped here for the same reason a file's is - one
     /// clock stands for all three in this filesystem.
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|_cs| self.mtime.set(mtime));
+        crate::sync::irq::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
+        crate::sync::irq::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|_cs| self.mode.get()).is_some()
+        crate::sync::irq::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|_cs| self.owner.get())
+        crate::sync::irq::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|_cs| self.owner.set((uid, gid)));
+        crate::sync::irq::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> VfsResult<usize> {
@@ -1088,34 +1088,34 @@ impl Inode for RamFifo {
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|_cs| self.mtime.set(mtime));
+        crate::sync::irq::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
+        crate::sync::irq::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.mode.set(Some(mode & MODE_BITS));
         });
     }
 
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|_cs| self.mode.get()).is_some()
+        crate::sync::irq::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|_cs| self.owner.get())
+        crate::sync::irq::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|_cs| self.owner.set((uid, gid)));
+        crate::sync::irq::with(|_cs| self.owner.set((uid, gid)));
     }
 
     /// Opening a FIFO's name is opening one end of its channel, and the open's
@@ -1232,11 +1232,11 @@ impl Inode for RamDir {
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
+        crate::sync::irq::with(|_cs| self.mode.get()).unwrap_or(0) & MODE_BITS
     }
 
     fn set_mode(&self, mode: u32) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.mode.set(Some(mode & MODE_BITS));
         });
     }
@@ -1244,28 +1244,28 @@ impl Inode for RamDir {
     /// A directory is in the same position as a file: the bits are kept once
     /// somebody sets them, and the initramfs unpacker is what sets them.
     fn keeps_modes(&self) -> bool {
-        critical_section::with(|_cs| self.mode.get()).is_some()
+        crate::sync::irq::with(|_cs| self.mode.get()).is_some()
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|_cs| self.owner.get())
+        crate::sync::irq::with(|_cs| self.owner.get())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|_cs| self.owner.set((uid, gid)));
+        crate::sync::irq::with(|_cs| self.owner.set((uid, gid)));
     }
 
     fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     fn set_times(&self, _atime: u64, mtime: u64) -> VfsResult<()> {
-        critical_section::with(|_cs| self.mtime.set(mtime));
+        crate::sync::irq::with(|_cs| self.mtime.set(mtime));
         Ok(())
     }
 
     fn lookup(&self, name: &str) -> VfsResult<Arc<dyn Inode>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.entries
                 .borrow(cs)
                 .borrow()
@@ -1387,7 +1387,7 @@ impl Inode for RamDir {
             return Err(VfsError::NoSpace);
         }
 
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             if entries.contains_key(name) {
                 // The ledger was charged for a node no name will reach; the
@@ -1427,7 +1427,7 @@ impl Inode for RamDir {
         if !self.fs.charge_name(kept) {
             return Err(VfsError::NoSpace);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             if entries.contains_key(name) {
                 self.fs.release_name(kept);
@@ -1453,7 +1453,7 @@ impl Inode for RamDir {
             return Err(VfsError::IsDir);
         }
         let at = now();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             entries.remove(name).map(|_| ()).ok_or(VfsError::NoEntry)?;
             self.fs.release_name(name.len());
@@ -1481,7 +1481,7 @@ impl Inode for RamDir {
         if !self.fs.charge_name(name.len()) {
             return Err(VfsError::NoSpace);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             if entries.contains_key(name) {
                 self.fs.release_name(name.len());
@@ -1512,7 +1512,7 @@ impl Inode for RamDir {
     /// destination gained a name and the source lost one.
     fn exchange_children(&self, a: &str, b: &str) -> VfsResult<()> {
         let at = now();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             let first = entries.get(a).cloned().ok_or(VfsError::NoEntry)?;
             let second = entries.get(b).cloned().ok_or(VfsError::NoEntry)?;
@@ -1534,7 +1534,7 @@ impl Inode for RamDir {
     fn whiteout_rename(&self, a: &str, b: &str) -> VfsResult<()> {
         let at = now();
         // Take the node out under the old name; it goes back under the new one.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             let node = entries.remove(a).ok_or(VfsError::NoEntry)?;
             // A plain rename replaces a taken target - measured: `WHITEOUT
@@ -1551,7 +1551,7 @@ impl Inode for RamDir {
                 // `mknod`'s own mode for a whiteout: `0000`, measured on Linux
                 // (`wout2.c` read back `mode=00`).
                 node.set_mode(0);
-                critical_section::with(|_cs| self.mtime.set(at));
+                crate::sync::irq::with(|_cs| self.mtime.set(at));
                 Ok(())
             }
             // The move stands and the name is empty, which is a rename without
@@ -1571,7 +1571,7 @@ impl Inode for RamDir {
         let Some(dst) = other.as_any().downcast_ref::<RamDir>() else {
             return Err(VfsError::Unsupported);
         };
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mine = self
                 .entries
                 .borrow(cs)
@@ -1628,7 +1628,7 @@ impl Inode for RamDir {
     ) -> VfsResult<()> {
         let at = now();
         let moved =
-            critical_section::with(|cs| self.entries.borrow(cs).borrow().get(name).cloned());
+            crate::sync::irq::with(|cs| self.entries.borrow(cs).borrow().get(name).cloned());
         let Some(moved) = moved else {
             return Err(VfsError::NoEntry);
         };
@@ -1639,10 +1639,10 @@ impl Inode for RamDir {
         if !self.fs.charge_name(to_name.len()) {
             return Err(VfsError::NoSpace);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.entries.borrow(cs).borrow_mut().remove(name);
         });
-        critical_section::with(|cs| match to.as_any().downcast_ref::<RamDir>() {
+        crate::sync::irq::with(|cs| match to.as_any().downcast_ref::<RamDir>() {
             Some(dst) => {
                 let mut entries = dst.entries.borrow(cs).borrow_mut();
                 entries.remove(to_name);
@@ -1681,7 +1681,7 @@ impl Inode for RamDir {
     fn rename_dir_into(&self, name: &str, to: &Arc<dyn Inode>, to_name: &str) -> VfsResult<()> {
         let at = now();
         let moved =
-            critical_section::with(|cs| self.entries.borrow(cs).borrow().get(name).cloned());
+            crate::sync::irq::with(|cs| self.entries.borrow(cs).borrow().get(name).cloned());
         let Some(moved) = moved else {
             return Err(VfsError::NoEntry);
         };
@@ -1698,10 +1698,10 @@ impl Inode for RamDir {
         if !self.fs.charge_name(to_name.len()) {
             return Err(VfsError::NoSpace);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.entries.borrow(cs).borrow_mut().remove(name);
         });
-        let placed = critical_section::with(|cs| {
+        let placed = crate::sync::irq::with(|cs| {
             match to.as_any().downcast_ref::<RamDir>() {
                 Some(dst) => {
                     let mut entries = dst.entries.borrow(cs).borrow_mut();
@@ -1726,7 +1726,7 @@ impl Inode for RamDir {
             return placed;
         }
         self.fs.release_name(name.len());
-        critical_section::with(|_cs| self.mtime.set(at));
+        crate::sync::irq::with(|_cs| self.mtime.set(at));
         Ok(())
     }
 
@@ -1745,7 +1745,7 @@ impl Inode for RamDir {
             return Err(VfsError::NotEmpty);
         }
         let at = now();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             entries.remove(name).map(|_| ()).ok_or(VfsError::NoEntry)?;
             self.fs.release_name(name.len());
@@ -1755,7 +1755,7 @@ impl Inode for RamDir {
     }
 
     fn read_dir(&self) -> VfsResult<Vec<(String, NodeKind)>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let entries = self.entries.borrow(cs).borrow();
             // The map's order is sorted, which is as good an order as any.
             Ok(entries
@@ -1777,7 +1777,7 @@ impl Inode for RamDir {
     /// (the trait's note, and the measured `rm -rf` defect in `docs/notes/`
     /// §3.36).
     fn read_dir_positioned(&self) -> VfsResult<Vec<(u64, String, NodeKind)>> {
-        let mut listed: Vec<(u64, String, NodeKind)> = critical_section::with(|cs| {
+        let mut listed: Vec<(u64, String, NodeKind)> = crate::sync::irq::with(|cs| {
             let entries = self.entries.borrow(cs).borrow();
             entries
                 .iter()

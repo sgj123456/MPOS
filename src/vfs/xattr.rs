@@ -227,7 +227,7 @@ impl Vault {
     /// touch anything; `Some` is a fill, and too short is `ERANGE` rather than
     /// a partial copy.
     pub fn get(&self, name: &str, buf: Option<&mut [u8]>) -> Result<usize, Error> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let entries = self.entries.borrow(cs).borrow();
             let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
                 return Err(Error::NoData);
@@ -253,7 +253,7 @@ impl Vault {
             return Err(Error::TooBig);
         }
         check_flags(flags)?;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             match entries.iter_mut().find(|entry| entry.name == name) {
                 Some(entry) => {
@@ -291,7 +291,7 @@ impl Vault {
 
     /// Drop one attribute.
     pub fn remove(&self, name: &str) -> Result<(), Error> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             match entries.iter().position(|entry| entry.name == name) {
                 Some(at) => {
@@ -311,7 +311,7 @@ impl Vault {
     /// unspecified, and no caller may depend on it, so insertion order is as
     /// good as any and costs nothing to keep.
     pub fn list(&self, buf: Option<&mut [u8]>) -> Result<usize, Error> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let entries = self.entries.borrow(cs).borrow();
             let want: usize = entries.iter().map(|entry| entry.name.len() + 1).sum();
             match buf {
@@ -337,7 +337,7 @@ impl Drop for Vault {
     /// inode's store drops with its last name, so a mount that has been filled
     /// by attributes is empty again once the files are gone.
     fn drop(&mut self) {
-        let total = critical_section::with(|cs| {
+        let total = crate::sync::irq::with(|cs| {
             self.entries
                 .borrow(cs)
                 .borrow()

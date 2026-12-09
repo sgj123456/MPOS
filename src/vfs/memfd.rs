@@ -97,7 +97,7 @@ impl Memfd {
     pub fn set_len(&self, len: usize) -> VfsResult<()> {
         self.size.store(len, Ordering::Relaxed);
         let keep = len.div_ceil(PAGE_SIZE).min(MAX_PAGES);
-        let freed: Vec<usize> = critical_section::with(|cs| {
+        let freed: Vec<usize> = crate::sync::irq::with(|cs| {
             let mut f = self.frames.borrow(cs).borrow_mut();
             if f.len() > keep {
                 f.drain(keep..).collect()
@@ -114,13 +114,13 @@ impl Memfd {
     }
 
     fn frames_len(&self) -> usize {
-        critical_section::with(|cs| self.frames.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.frames.borrow(cs).borrow().len())
     }
 
     /// The frame of page `idx`, or 0 when the page is not allocated yet (a
     /// read of such a page sees zeros). Never grows the buffer.
     fn page(&self, idx: usize) -> usize {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.frames
                 .borrow(cs)
                 .borrow()
@@ -150,7 +150,7 @@ impl Memfd {
             unsafe {
                 core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE);
             }
-            critical_section::with(|cs| self.frames.borrow(cs).borrow_mut().push(frame));
+            crate::sync::irq::with(|cs| self.frames.borrow(cs).borrow_mut().push(frame));
         }
     }
 
@@ -278,7 +278,7 @@ impl Drop for Memfd {
         // A buffer still mapped by someone is still alive here, so this only
         // runs when the memfd truly has no owners left.
         let frames: Vec<usize> =
-            critical_section::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()));
+            crate::sync::irq::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()));
         for p in frames {
             if p != 0 {
                 free_frames(p, 0);

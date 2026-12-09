@@ -1,0 +1,12 @@
+# The kernel's interrupt mask, as a value: the replacement for the
+# `critical-section` crate's `with`/token dance (`docs/notes/17-smp-deferral.md`).
+#
+# A leaf with no dependencies, because both the machine layer and the pure
+# crates name it and neither may depend on the other (`ARCHITECTURE.md` §3).
+[package]
+name = "mpos-irq"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true

@@ -113,11 +113,11 @@ impl Inherited {
     }
 
     fn get(&self) -> (u32, u32) {
-        critical_section::with(|cs| *self.owner.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.owner.borrow(cs).borrow())
     }
 
     fn set(&self, owner: (u32, u32)) {
-        critical_section::with(|cs| *self.owner.borrow(cs).borrow_mut() = owner);
+        crate::sync::irq::with(|cs| *self.owner.borrow(cs).borrow_mut() = owner);
     }
 }
 
@@ -189,7 +189,7 @@ impl Inode for ProcFile {
             return Ok(());
         };
         let bytes = capture()?;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             *self.rendered.borrow(cs).borrow_mut() = Some(bytes);
         });
         Ok(())
@@ -277,7 +277,7 @@ impl Inode for ProcFile {
         let mut content = if offset == 0 && self.capture.is_none() {
             None
         } else {
-            critical_section::with(|cs| self.rendered.borrow(cs).borrow().clone())
+            crate::sync::irq::with(|cs| self.rendered.borrow(cs).borrow().clone())
         };
         let content = match content.take() {
             Some(text) => text,
@@ -287,7 +287,7 @@ impl Inode for ProcFile {
                     None => (self.generate)().ok_or(VfsError::NoEntry)?,
                 };
                 let fresh: Arc<alloc::vec::Vec<u8>> = Arc::new(body);
-                critical_section::with(|cs| {
+                crate::sync::irq::with(|cs| {
                     *self.rendered.borrow(cs).borrow_mut() = Some(Arc::clone(&fresh));
                 });
                 fresh
@@ -1244,7 +1244,7 @@ impl ProcDir {
     }
 
     fn add(&self, name: &str, kind: NodeKind, node: Arc<dyn Inode>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.entries
                 .borrow(cs)
                 .borrow_mut()
@@ -1277,7 +1277,7 @@ impl Inode for ProcDir {
             crate::cred::task_dump_owner(ids, dumpable)
         };
         self.owner.set(owner);
-        critical_section::with(|cs| *self.process.borrow(cs).borrow_mut() = Some((ids, dumpable)));
+        crate::sync::irq::with(|cs| *self.process.borrow(cs).borrow_mut() = Some((ids, dumpable)));
     }
 
     /// A pid directory mirrors a process, and Linux's has no `setattr`:
@@ -1362,7 +1362,7 @@ impl Inode for ProcDir {
     }
 
     fn lookup(&self, name: &str) -> VfsResult<Arc<dyn Inode>> {
-        let fixed = critical_section::with(|cs| {
+        let fixed = crate::sync::irq::with(|cs| {
             self.entries
                 .borrow(cs)
                 .borrow()
@@ -1380,7 +1380,7 @@ impl Inode for ProcDir {
         // makes the walk find them owned even though they were built after the
         // process directory was.
         if let Some((ids, dumpable)) =
-            critical_section::with(|cs| *self.process.borrow(cs).borrow())
+            crate::sync::irq::with(|cs| *self.process.borrow(cs).borrow())
         {
             child.adopt_process(ids, dumpable);
         }
@@ -1388,7 +1388,7 @@ impl Inode for ProcDir {
     }
 
     fn read_dir(&self) -> VfsResult<Vec<(String, NodeKind)>> {
-        let mut listed: Vec<(String, NodeKind)> = critical_section::with(|cs| {
+        let mut listed: Vec<(String, NodeKind)> = crate::sync::irq::with(|cs| {
             self.entries
                 .borrow(cs)
                 .borrow()
@@ -1400,7 +1400,7 @@ impl Inode for ProcDir {
             for (name, kind) in live.names() {
                 // A live name that is also a fixed one - `self` beside the
                 // pid directories - is listed once, by whoever holds it.
-                let already = critical_section::with(|cs| {
+                let already = crate::sync::irq::with(|cs| {
                     self.entries.borrow(cs).borrow().contains_key(&name)
                 });
                 if !already {
@@ -7187,7 +7187,7 @@ fn random_dir() -> Arc<ProcDir> {
 /// disagree would be worse than a fixed string. Version-4 layout, random
 /// body from the kernel's own stream.
 fn boot_id() -> String {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = BOOT_ID.borrow(cs).borrow_mut();
         if slot.is_none() {
             let mut b = [0u8; 16];

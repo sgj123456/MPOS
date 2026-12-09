@@ -161,7 +161,7 @@ pub struct Set {
 
 impl Set {
     pub fn perm(&self) -> Perm {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().perm)
+        crate::sync::irq::with(|cs| self.inner.borrow(cs).borrow().perm)
     }
 
     pub fn id(&self) -> u64 {
@@ -171,7 +171,7 @@ impl Set {
     /// The handle waiters and undo records are keyed by: unique across every
     /// namespace, where [`Self::id`] is only unique inside one.
     pub fn handle(&self) -> u64 {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().handle)
+        crate::sync::irq::with(|cs| self.inner.borrow(cs).borrow().handle)
     }
 
     pub fn nsems(&self) -> usize {
@@ -184,7 +184,7 @@ impl Set {
 
     /// `sem_otime` and `sem_ctime`, for `IPC_STAT`.
     pub fn times(&self) -> (i64, i64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let inner = self.inner.borrow(cs).borrow();
             (inner.otime, inner.ctime)
         })
@@ -192,12 +192,12 @@ impl Set {
 
     /// The task that last operated on the set.
     pub fn lpid(&self) -> u32 {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().lpid)
+        crate::sync::irq::with(|cs| self.inner.borrow(cs).borrow().lpid)
     }
 
     /// One counter, or `None` past the set's end.
     pub fn value(&self, sem: usize) -> Option<i32> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let inner = self.inner.borrow(cs).borrow();
             inner.values.get(sem).copied()
         })
@@ -206,7 +206,7 @@ impl Set {
     /// Every counter, for `GETALL`. Bounded by `SEMMSL`, so the copy is bounded
     /// too.
     pub fn values(&self) -> Vec<i32> {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().values.clone())
+        crate::sync::irq::with(|cs| self.inner.borrow(cs).borrow().values.clone())
     }
 
     /// `SETVAL`: one counter, which may not leave `0..=SEMVMX`.
@@ -214,7 +214,7 @@ impl Set {
         if !(0..=SEMVMX).contains(&value) {
             return Err(SemError::Range);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inner = self.inner.borrow(cs).borrow_mut();
             let Some(slot) = inner.values.get_mut(sem) else {
                 return Err(SemError::BadSem);
@@ -231,7 +231,7 @@ impl Set {
         if values.iter().any(|v| !(0..=SEMVMX).contains(v)) {
             return Err(SemError::Range);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inner = self.inner.borrow(cs).borrow_mut();
             if values.len() != inner.values.len() {
                 return Err(SemError::BadSem);
@@ -245,7 +245,7 @@ impl Set {
     /// Rewrite the owner, group and triads: `IPC_SET`'s half, which leaves the
     /// creator and every bit above the triads alone.
     pub fn set_perm(&self, uid: u32, gid: u32, mode: u32, now: i64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inner = self.inner.borrow(cs).borrow_mut();
             inner.perm.uid = uid;
             inner.perm.gid = gid;
@@ -258,7 +258,7 @@ impl Set {
     /// many are waiting for it to read zero: `GETNCNT` and `GETZCNT`.
     pub fn waiting(&self, sem: usize) -> (usize, usize) {
         let handle = self.handle();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let waiters = WAITERS.borrow(cs).borrow();
             let mut negative = 0;
             let mut zero = 0;
@@ -363,7 +363,7 @@ static TABLE: RefLock<Table> = RefLock::new(Table::empty());
 /// generation.
 pub fn lookup(ns: Option<u64>, id: i64) -> Option<Arc<Set>> {
     let (slot, seq) = ipc_id::decode(id)?;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = TABLE.borrow(cs).borrow();
         let space = table.space(ns)?;
         if space.seqs.get(slot as usize).copied()? != seq {
@@ -375,13 +375,13 @@ pub fn lookup(ns: Option<u64>, id: i64) -> Option<Arc<Set>> {
 
 /// The set in namespace `ns`'s table slot `index`, for `SEM_STAT`/`SEM_STAT_ANY`.
 pub fn by_slot(ns: Option<u64>, index: u64) -> Option<Arc<Set>> {
-    critical_section::with(|cs| TABLE.borrow(cs).borrow().space(ns)?.slot(index).cloned())
+    crate::sync::irq::with(|cs| TABLE.borrow(cs).borrow().space(ns)?.slot(index).cloned())
 }
 
 /// Every live set of namespace `ns`, in slot order: what `/proc/sysvipc/sem`
 /// walks.
 pub fn all(ns: Option<u64>) -> Vec<Arc<Set>> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         TABLE
             .borrow(cs)
             .borrow()
@@ -394,7 +394,7 @@ pub fn all(ns: Option<u64>) -> Vec<Arc<Set>> {
 /// The highest slot a live set of `ns` occupies - the `IPC_INFO`/`SEM_INFO`
 /// return value `ipcs` walks.
 pub fn highest_slot(ns: Option<u64>) -> u64 {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = TABLE.borrow(cs).borrow();
         match table
             .space(ns)
@@ -409,7 +409,7 @@ pub fn highest_slot(ns: Option<u64>) -> u64 {
 /// How many sets are live in `ns` and how many semaphores they hold, for
 /// `SEM_INFO`.
 pub fn totals(ns: Option<u64>) -> (usize, usize) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = TABLE.borrow(cs).borrow();
         let Some(space) = table.space(ns) else {
             return (0, 0);
@@ -442,7 +442,7 @@ pub fn get_or_create(
     exclusive: bool,
 ) -> Result<(Arc<Set>, bool), SemError> {
     if new.key != IPC_PRIVATE {
-        let existing = critical_section::with(|cs| {
+        let existing = crate::sync::irq::with(|cs| {
             TABLE
                 .borrow(cs)
                 .borrow()
@@ -469,7 +469,7 @@ fn create_set(ns: Option<u64>, new: New) -> Result<Arc<Set>, SemError> {
     if new.nsems == 0 || new.nsems > SEMMSL {
         return Err(SemError::BadCount);
     }
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = TABLE.borrow(cs).borrow_mut();
         let space = table.space_mut(ns);
         if space.sems + new.nsems > SEMMNS {
@@ -512,7 +512,7 @@ fn create_set(ns: Option<u64>, new: New) -> Result<Arc<Set>, SemError> {
 /// `EINVAL`. A waiter already asleep is the one case that still needs the
 /// object, and it holds the `Arc` to read [`Set::removed`].
 pub fn remove(ns: Option<u64>, id: i64, wake: impl FnMut(TaskId)) -> Option<Arc<Set>> {
-    let set = critical_section::with(|cs| {
+    let set = crate::sync::irq::with(|cs| {
         let mut table = TABLE.borrow(cs).borrow_mut();
         let (slot, seq) = ipc_id::decode(id)?;
         let space = table.space_mut(ns);
@@ -538,7 +538,7 @@ pub fn remove(ns: Option<u64>, id: i64, wake: impl FnMut(TaskId)) -> Option<Arc<
 /// and it is marked removed first so the dying task's exit pass skips it instead
 /// of adding to a value nobody can read any more.
 pub fn forget(ns: Option<u64>) {
-    let gone = critical_section::with(|cs| {
+    let gone = crate::sync::irq::with(|cs| {
         let mut table = TABLE.borrow(cs).borrow_mut();
         let at = table.spaces.iter().position(|space| space.ns == ns)?;
         Some(table.spaces.remove(at))
@@ -582,7 +582,7 @@ static WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 /// re-checked: the other order has a window in which a raise goes to nobody and
 /// the sleeper never hears it.
 fn register(set: u64, sem: usize, kind: WaitKind, task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut waiters = WAITERS.borrow(cs).borrow_mut();
         // One place per task: a retry replaces the entry rather than piling up.
         waiters.retain(|waiter| waiter.task != task);
@@ -597,7 +597,7 @@ fn register(set: u64, sem: usize, kind: WaitKind, task: TaskId) {
 }
 
 fn unregister(task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -606,7 +606,7 @@ fn unregister(task: TaskId) {
 }
 
 fn is_woken(task: TaskId) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow()
@@ -622,7 +622,7 @@ fn is_woken(task: TaskId) -> bool {
 /// the exit path, which already holds it mutably and must hand its own wake
 /// through (`exit_group` does the same).
 pub fn wake_waiters(set: u64, mut wake: impl FnMut(TaskId)) {
-    let woken: Vec<TaskId> = critical_section::with(|cs| {
+    let woken: Vec<TaskId> = crate::sync::irq::with(|cs| {
         let mut waiters = WAITERS.borrow(cs).borrow_mut();
         let mut woken = Vec::new();
         for waiter in waiters.iter_mut() {
@@ -689,7 +689,7 @@ pub fn semop_attempt(
     // inside and the machine panicked with "already mutably borrowed" on the
     // first operation that had to block.
     let handle = set.handle();
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut inner = set.inner.borrow(cs).borrow_mut();
         let mut changes: Vec<(usize, i32)> = Vec::with_capacity(ops.len());
         let mut adjust: Vec<(usize, i32)> = Vec::new();
@@ -829,7 +829,7 @@ impl UndoList {
     /// is already there: Linux's `sem_undo` keeps one `semadj` per set and slot,
     /// which is also what makes a `+1` then a `-1` cancel out to nothing.
     fn record(&self, set: &Arc<Set>, sem: usize, delta: i32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut records = self.records.borrow(cs).borrow_mut();
             if let Some(record) = records
                 .iter_mut()
@@ -852,7 +852,7 @@ impl UndoList {
     /// How many records it holds, for the kernel's own tests and the exit pass's
     /// "nothing to do" case.
     pub fn len(&self) -> usize {
-        critical_section::with(|cs| self.records.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.records.borrow(cs).borrow().len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -862,7 +862,7 @@ impl UndoList {
     /// Take every record out, leaving the list empty: the caller is applying
     /// them and must not do it twice.
     fn take(&self) -> Vec<Undo> {
-        critical_section::with(|cs| core::mem::take(&mut *self.records.borrow(cs).borrow_mut()))
+        crate::sync::irq::with(|cs| core::mem::take(&mut *self.records.borrow(cs).borrow_mut()))
     }
 }
 
@@ -883,7 +883,7 @@ pub fn apply_undo(list: &UndoList, mut wake: impl FnMut(TaskId)) {
             continue;
         }
         let set = &record.set;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inner = set.inner.borrow(cs).borrow_mut();
             let Some(value) = inner.values.get_mut(record.sem) else {
                 return;

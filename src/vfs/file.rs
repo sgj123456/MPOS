@@ -348,12 +348,12 @@ impl File {
 
     /// Record the path this description was opened by.
     pub fn set_label(&self, path: alloc::string::String) {
-        critical_section::with(|cs| *self.label.borrow(cs).borrow_mut() = Some(path));
+        crate::sync::irq::with(|cs| *self.label.borrow(cs).borrow_mut() = Some(path));
     }
 
     /// The path this description was opened by, if it was ever told.
     pub fn label(&self) -> Option<alloc::string::String> {
-        critical_section::with(|cs| self.label.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| self.label.borrow(cs).borrow().clone())
     }
 
     /// The name `/proc/<pid>/fd` reports this descriptor by, which is also
@@ -999,7 +999,7 @@ impl FdTable {
     /// whoever was blocked on it, and the caller may be holding locks that wake
     /// would need; the returned vector is dropped by whoever is safe to do it.
     pub fn take_all(&self) -> FileBatch {
-        critical_section::with(|cs| self.slots.borrow(cs).borrow_mut().take_all())
+        crate::sync::irq::with(|cs| self.slots.borrow(cs).borrow_mut().take_all())
     }
 
     /// Every open descriptor with its number, in number order: what
@@ -1011,7 +1011,7 @@ impl FdTable {
     /// the number it actually occupies, so the numbers stay the process's own
     /// whether or not anything below has been closed.
     pub fn open_files(&self) -> alloc::vec::Vec<(RawFd, Arc<File>)> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.slots
                 .borrow(cs)
                 .borrow()
@@ -1047,7 +1047,7 @@ impl FdTable {
     /// out from under it.
     pub fn duplicate(&self) -> FdTable {
         let copy = FdTable::new();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let slots = self.slots.borrow(cs).borrow();
             let nofile = *self.nofile.borrow(cs).borrow();
             let mut fresh = Slots::new();
@@ -1064,18 +1064,18 @@ impl FdTable {
     /// does to the process's table. A value past `usize`'s range (an
     /// `RLIM_INFINITY` of `u64::MAX`) is taken as "no practical cap".
     pub fn set_nofile(&self, n: u64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             *self.nofile.borrow(cs).borrow_mut() = n as usize;
         });
     }
 
     /// The current ceiling, for tests and `/proc`.
     pub fn nofile(&self) -> usize {
-        critical_section::with(|cs| *self.nofile.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.nofile.borrow(cs).borrow())
     }
 
     pub fn install(&self, file: Arc<File>) -> VfsResult<RawFd> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let cap = *self.nofile.borrow(cs).borrow();
             let slot = slots.first_free_from(0);
@@ -1101,7 +1101,7 @@ impl FdTable {
     /// promises. A free slot below the floor is left alone - the caller asked
     /// for a number it can keep out of the way of something else.
     pub fn install_at_least(&self, file: Arc<File>, at: RawFd) -> VfsResult<RawFd> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let cap = *self.nofile.borrow(cs).borrow();
             let at = (at.max(0)) as usize;
@@ -1123,7 +1123,7 @@ impl FdTable {
     /// The description `fd` names. Cloned out rather than borrowed: a read can
     /// block for a line, and no lock may be held while it does.
     fn get(&self, fd: RawFd) -> VfsResult<Arc<File>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let slots = self.slots.borrow(cs).borrow();
             slots
                 .slot(usize::try_from(fd).unwrap_or(usize::MAX))
@@ -1135,7 +1135,7 @@ impl FdTable {
 
     /// Release an fd. The description dies when the last fd naming it does.
     pub fn close(&self, fd: RawFd) -> VfsResult<()> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let slot = usize::try_from(fd).map_err(|_| VfsError::BadFd)?;
             slots
@@ -1164,7 +1164,7 @@ impl FdTable {
     /// starting it.
     pub fn install_at(&self, file: Arc<File>, new: RawFd) -> VfsResult<()> {
         let slot = usize::try_from(new).map_err(|_| VfsError::BadFd)?;
-        critical_section::with(|cs| -> VfsResult<()> {
+        crate::sync::irq::with(|cs| -> VfsResult<()> {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             slots.describe_up_to(slot)?;
             if let Some(entry) = slots.slot_mut(slot) {
@@ -1185,7 +1185,7 @@ impl FdTable {
     /// walking the range without this bound is four billion critical sections
     /// for a machine that has twenty descriptors open.
     pub fn slot_count(&self) -> usize {
-        critical_section::with(|cs| self.slots.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.slots.borrow(cs).borrow().len())
     }
 
     /// The descriptor numbers this table can name, as `select(2)` counts them.
@@ -1222,7 +1222,7 @@ impl FdTable {
     /// table"); the span is clamped to what the table actually holds, because
     /// the slots past the highest open number are not part of it.
     pub fn close_span(&self, first: usize, last: usize) -> alloc::vec::Vec<Arc<File>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let end = last.min(slots.len().saturating_sub(1));
             if first > end {
@@ -1249,7 +1249,7 @@ impl FdTable {
     /// up. Setting the flag on a free slot is not an error and creates no
     /// descriptor, which is why this does not go through `fd_flags_set`.
     pub fn cloexec_span(&self, first: usize, last: usize, flags_word: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slots = self.slots.borrow(cs).borrow_mut();
             let end = last.min(slots.len().saturating_sub(1));
             if first > end {
@@ -1272,7 +1272,7 @@ impl FdTable {
     /// The flag word `fd` carries - what `fcntl(F_GETFD)` reads back.
     pub fn fd_flags_get(&self, fd: RawFd) -> VfsResult<u32> {
         self.get(fd)?;
-        Ok(critical_section::with(|cs| {
+        Ok(crate::sync::irq::with(|cs| {
             self.slots
                 .borrow(cs)
                 .borrow()
@@ -1284,7 +1284,7 @@ impl FdTable {
     /// Store `fd`'s flag word - what `fcntl(F_SETFD)` writes.
     pub fn fd_flags_set(&self, fd: RawFd, flags: u32) -> VfsResult<()> {
         self.get(fd)?;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let slot = usize::try_from(fd).map_err(|_| VfsError::BadFd)?;
             let mut slots = self.slots.borrow(cs).borrow_mut();
             slots.describe_up_to(slot)?;
@@ -1308,7 +1308,7 @@ impl Default for FdTable {
 static KERNEL_FDS: RefLock<Option<Arc<FdTable>>> = RefLock::new(None);
 
 pub fn kernel_fds() -> Arc<FdTable> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         KERNEL_FDS
             .borrow(cs)
             .borrow_mut()

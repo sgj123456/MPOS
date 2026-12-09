@@ -153,7 +153,7 @@ pub struct Queue {
 
 impl Queue {
     pub fn perm(&self) -> Perm {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().perm)
+        crate::sync::irq::with(|cs| self.inner.borrow(cs).borrow().perm)
     }
 
     pub fn id(&self) -> u64 {
@@ -163,7 +163,7 @@ impl Queue {
     /// The handle waiters are keyed by: unique across every namespace, where
     /// [`Self::id`] is only unique inside one.
     pub fn handle(&self) -> u64 {
-        critical_section::with(|cs| self.inner.borrow(cs).borrow().handle)
+        crate::sync::irq::with(|cs| self.inner.borrow(cs).borrow().handle)
     }
 
     pub fn removed(&self) -> bool {
@@ -173,7 +173,7 @@ impl Queue {
     /// The counters `IPC_STAT` and `/proc/sysvipc/msg` report: bytes queued,
     /// messages queued, the budget, the two pids and the three clocks.
     pub fn stats(&self) -> (usize, usize, usize, u32, u32, i64, i64, i64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let inner = self.inner.borrow(cs).borrow();
             (
                 inner.cbytes,
@@ -191,7 +191,7 @@ impl Queue {
     /// Rewrite the owner, group and triads: `IPC_SET`'s half, which leaves the
     /// creator and every bit above the triads alone.
     pub fn set_perm(&self, uid: u32, gid: u32, mode: u32, now: i64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inner = self.inner.borrow(cs).borrow_mut();
             inner.perm.uid = uid;
             inner.perm.gid = gid;
@@ -205,7 +205,7 @@ impl Queue {
     /// queued is stored as asked (measured: accepted, and the queue stays over
     /// budget until it drains).
     pub fn set_qbytes(&self, qbytes: usize, now: i64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inner = self.inner.borrow(cs).borrow_mut();
             inner.qbytes = qbytes;
             inner.ctime = now;
@@ -300,7 +300,7 @@ static TABLE: RefLock<Table> = RefLock::new(Table::empty());
 /// generation.
 pub fn lookup(ns: Option<u64>, id: i64) -> Option<Arc<Queue>> {
     let (slot, seq) = ipc_id::decode(id)?;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = TABLE.borrow(cs).borrow();
         let space = table.space(ns)?;
         if space.seqs.get(slot as usize).copied()? != seq {
@@ -312,13 +312,13 @@ pub fn lookup(ns: Option<u64>, id: i64) -> Option<Arc<Queue>> {
 
 /// The queue in namespace `ns`'s table slot `index`, for `MSG_STAT`/`MSG_STAT_ANY`.
 pub fn by_slot(ns: Option<u64>, index: u64) -> Option<Arc<Queue>> {
-    critical_section::with(|cs| TABLE.borrow(cs).borrow().space(ns)?.slot(index).cloned())
+    crate::sync::irq::with(|cs| TABLE.borrow(cs).borrow().space(ns)?.slot(index).cloned())
 }
 
 /// Every live queue of namespace `ns`, in slot order: what `/proc/sysvipc/msg`
 /// walks.
 pub fn all(ns: Option<u64>) -> Vec<Arc<Queue>> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         TABLE
             .borrow(cs)
             .borrow()
@@ -331,7 +331,7 @@ pub fn all(ns: Option<u64>) -> Vec<Arc<Queue>> {
 /// The highest slot a live queue of `ns` occupies - the `IPC_INFO`/`MSG_INFO`
 /// return value `ipcs` walks.
 pub fn highest_slot(ns: Option<u64>) -> u64 {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = TABLE.borrow(cs).borrow();
         match table
             .space(ns)
@@ -351,7 +351,7 @@ pub fn highest_slot(ns: Option<u64>) -> u64 {
 /// hold, and a namespace that could count another's queues would report a limit
 /// it is not being held to.
 pub fn totals(ns: Option<u64>) -> (usize, usize) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = TABLE.borrow(cs).borrow();
         let Some(space) = table.space(ns) else {
             return (0, 0);
@@ -386,7 +386,7 @@ pub fn get_or_create(
     exclusive: bool,
 ) -> Result<(Arc<Queue>, bool), MsgError> {
     if new.key != IPC_PRIVATE {
-        let existing = critical_section::with(|cs| {
+        let existing = crate::sync::irq::with(|cs| {
             TABLE
                 .borrow(cs)
                 .borrow()
@@ -407,7 +407,7 @@ pub fn get_or_create(
 }
 
 fn create_queue(ns: Option<u64>, new: New) -> Result<Arc<Queue>, MsgError> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = TABLE.borrow(cs).borrow_mut();
         let space = table.space_mut(ns);
         let slot = space.free_slot().ok_or(MsgError::Full)?;
@@ -451,7 +451,7 @@ fn create_queue(ns: Option<u64>, new: New) -> Result<Arc<Queue>, MsgError> {
 /// sender or receiver - answers `EIDRM` (measured both halves). The wakers
 /// hold the `Arc` to read [`Queue::removed`].
 pub fn remove(ns: Option<u64>, id: i64, wake: impl FnMut(TaskId)) -> Option<Arc<Queue>> {
-    let queue = critical_section::with(|cs| {
+    let queue = crate::sync::irq::with(|cs| {
         let mut table = TABLE.borrow(cs).borrow_mut();
         let (slot, seq) = ipc_id::decode(id)?;
         let space = table.space_mut(ns);
@@ -478,7 +478,7 @@ pub fn remove(ns: Option<u64>, id: i64, wake: impl FnMut(TaskId)) -> Option<Arc<
 /// that queue's namespace and holds the namespace, which is the same rule that
 /// makes the `Arc` count a correct liveness test.
 pub fn forget(ns: Option<u64>) {
-    let gone = critical_section::with(|cs| {
+    let gone = crate::sync::irq::with(|cs| {
         let mut table = TABLE.borrow(cs).borrow_mut();
         let at = table.spaces.iter().position(|space| space.ns == ns)?;
         Some(table.spaces.remove(at))
@@ -511,7 +511,7 @@ static WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 /// order has a window in which the opposite number goes through and the
 /// sleeper never hears it.
 fn register(queue: u64, task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut waiters = WAITERS.borrow(cs).borrow_mut();
         // One place per task: a retry replaces the entry rather than piling up.
         waiters.retain(|waiter| waiter.task != task);
@@ -524,7 +524,7 @@ fn register(queue: u64, task: TaskId) {
 }
 
 fn unregister(task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -533,7 +533,7 @@ fn unregister(task: TaskId) {
 }
 
 fn is_woken(task: TaskId) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow()
@@ -548,7 +548,7 @@ fn is_woken(task: TaskId) -> bool {
 /// The wake callback rather than `crate::sched::wake` for the same reason the
 /// semaphore family needs one: the caller may already hold the task table.
 pub fn wake_waiters(queue: u64, mut wake: impl FnMut(TaskId)) {
-    let woken: Vec<TaskId> = critical_section::with(|cs| {
+    let woken: Vec<TaskId> = crate::sync::irq::with(|cs| {
         let mut waiters = WAITERS.borrow(cs).borrow_mut();
         let mut woken = Vec::new();
         for waiter in waiters.iter_mut() {
@@ -600,7 +600,7 @@ pub fn send_attempt(
     // Read out before the borrow below: `Queue::handle` goes through the same
     // `RefCell` this closure holds.
     let handle = queue.handle();
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut inner = queue.inner.borrow(cs).borrow_mut();
         if inner.cbytes + data.len() > inner.qbytes {
             if park.is_none() {
@@ -680,7 +680,7 @@ pub fn recv_attempt(
     let noerror = flags & MSG_NOERROR != 0;
     let except = flags & MSG_EXCEPT != 0;
     let copy = flags & MSG_COPY != 0;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut inner = queue.inner.borrow(cs).borrow_mut();
         if copy {
             // Copy mode answers by queue index and never takes, and it is the

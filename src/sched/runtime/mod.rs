@@ -184,8 +184,7 @@ pub(crate) static PERMANENT_EXTRA: AtomicUsize = AtomicUsize::new(0);
 /// which is what lets every milestone before this one keep working unchanged.
 pub(crate) static STARTED: AtomicBool = AtomicBool::new(false);
 
-static TABLE: critical_section::Mutex<Shared> =
-    critical_section::Mutex::new(Shared::new(Table::new()));
+static TABLE: mpos_irq::Masked<Shared> = mpos_irq::Masked::new(Shared::new(Table::new()));
 
 /// Run `f` on the machine's one task table, inside the caller's interrupt mask.
 ///
@@ -197,10 +196,7 @@ static TABLE: critical_section::Mutex<Shared> =
 /// The caller still takes and releases `TABLE_OWNER` itself: `scheduler_loop`
 /// must let the lock go **before** `switch_context`, and a door that took it
 /// here would hold it across the switch.
-pub(crate) fn table_mut<'cs, R>(
-    cs: critical_section::CriticalSection<'cs>,
-    f: impl FnOnce(&'cs mut Table) -> R,
-) -> R {
+pub(crate) fn table_mut<'cs, R>(cs: mpos_irq::Cs<'cs>, f: impl FnOnce(&'cs mut Table) -> R) -> R {
     // SAFETY: the caller holds the machine-wide table lock (`table_lock_take`),
     // and the `&mut` cannot outlive this closure, hence cannot outlive a switch.
     f(unsafe { &mut *TABLE.borrow(cs).get() })

@@ -87,7 +87,7 @@ impl SysDir {
     }
 
     fn add(&self, name: &str, node: Arc<dyn Inode>) -> Arc<dyn Inode> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.entries.borrow(cs).borrow_mut();
             // A name is taken or it is free. Inserting over one would drop
             // whatever was there - silently, and only for the reader who went
@@ -162,7 +162,7 @@ impl Inode for SysDir {
     }
 
     fn lookup(&self, name: &str) -> VfsResult<Arc<dyn Inode>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.entries
                 .borrow(cs)
                 .borrow()
@@ -173,7 +173,7 @@ impl Inode for SysDir {
     }
 
     fn read_dir(&self) -> VfsResult<Vec<(String, NodeKind)>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let entries = self.entries.borrow(cs).borrow();
             Ok(entries
                 .iter()

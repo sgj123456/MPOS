@@ -177,7 +177,7 @@ pub fn holder_slot() -> usize {
 /// look at [`completed`]: the lost-wakeup rule's own order, and the reason a
 /// completion that lands between claim and park still answers.
 pub fn begin_request(me: TaskId) -> bool {
-    critical_section::with(|_| {
+    crate::sync::irq::with(|_| {
         if BUSY.load(Ordering::Acquire) && holder_exited() {
             BUSY.store(false, Ordering::Release);
             WAITER.store(usize::MAX, Ordering::Release);
@@ -211,7 +211,7 @@ pub fn begin_request(me: TaskId) -> bool {
 /// `false` answers "already free — take it": the caller re-runs its claim
 /// instead of waiting for a wake that would never come.
 pub fn wait_for_device(me: TaskId) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         if !BUSY.load(Ordering::Acquire) {
             return false;
         }
@@ -223,7 +223,7 @@ pub fn wait_for_device(me: TaskId) -> bool {
 /// The retirer's half: the request is retired, the device is free. Wakes the
 /// queued tasks outside the critical section, the way every wake is handed.
 pub fn finish_request() {
-    let queued = critical_section::with(|cs| {
+    let queued = crate::sync::irq::with(|cs| {
         BUSY.store(false, Ordering::Release);
         crate::sched::note_blk_mailbox(false, None);
         WAITER.store(usize::MAX, Ordering::Release);

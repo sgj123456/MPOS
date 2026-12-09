@@ -170,7 +170,7 @@ const DMESG_CAP: usize = 16 * 1024;
 
 /// File bytes into the kernel log ring, oldest entries dropped first.
 pub fn log_bytes(bytes: &[u8]) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut log = DMESG.borrow(cs).borrow_mut();
         for &b in bytes {
             if log.len() == DMESG_CAP {
@@ -183,7 +183,7 @@ pub fn log_bytes(bytes: &[u8]) {
 
 /// Snapshot the kernel log ring, as a `dmesg` reader would see it.
 pub fn dmesg_snapshot() -> alloc::vec::Vec<u8> {
-    critical_section::with(|cs| DMESG.borrow(cs).borrow().iter().copied().collect())
+    crate::sync::irq::with(|cs| DMESG.borrow(cs).borrow().iter().copied().collect())
 }
 
 /// Take up to `len` bytes off the front of the kernel log ring - the
@@ -191,7 +191,7 @@ pub fn dmesg_snapshot() -> alloc::vec::Vec<u8> {
 /// a `klogd` parks in. What is taken is gone: reading the log is news, and
 /// news is news once.
 pub fn dmesg_take(len: usize) -> alloc::vec::Vec<u8> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut log = DMESG.borrow(cs).borrow_mut();
         let n = log.len().min(len);
         (0..n)
@@ -204,7 +204,7 @@ pub fn dmesg_take(len: usize) -> alloc::vec::Vec<u8> {
 /// tail of its read-and-clear. The bytes are dropped rather than archived:
 /// a `dmesg` after a clear answers as nothing having been said.
 pub fn dmesg_clear() {
-    critical_section::with(|cs| DMESG.borrow(cs).borrow_mut().clear());
+    crate::sync::irq::with(|cs| DMESG.borrow(cs).borrow_mut().clear());
 }
 
 /// How many bytes the kernel log ring holds - `syslog(2)`'s
@@ -401,7 +401,7 @@ static LOG: RefLock<alloc::collections::VecDeque<u8>> =
 
 /// File a byte-run into the replay ring, oldest bytes dropped first.
 fn record(bytes: &[u8]) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut log = LOG.borrow(cs).borrow_mut();
         for &b in bytes {
             if log.len() == LOG_CAP {
@@ -421,7 +421,7 @@ fn record(bytes: &[u8]) {
 /// framebuffer has taken over, so a host terminal that cannot keep up drops
 /// bytes instead of stalling the framebuffer and the console mux behind it.
 pub fn takeover() {
-    let snapshot: Vec<u8> = critical_section::with(|cs| {
+    let snapshot: Vec<u8> = crate::sync::irq::with(|cs| {
         let mut out = Vec::with_capacity(LOG.borrow(cs).borrow().len());
         out.extend(LOG.borrow(cs).borrow().iter().copied());
         out
@@ -518,7 +518,7 @@ fn serial_bytes(bytes: &[u8]) {
     if !crate::hal::console_interrupt_driven() || !may_park() {
         const CHUNK: usize = 64;
         for piece in bytes.chunks(CHUNK) {
-            critical_section::with(|_| crate::hal::console_write_bytes(piece));
+            crate::sync::irq::with(|_| crate::hal::console_write_bytes(piece));
         }
         return;
     }
@@ -596,7 +596,7 @@ pub fn print_args(args: fmt::Arguments<'_>) {
     // `exit_qemu` never reached. Streaming allocates nothing, so the panic path
     // still speaks.
     if PANICKING.load(Ordering::Relaxed) || !crate::hal::console_interrupt_driven() {
-        critical_section::with(|_| {
+        crate::sync::irq::with(|_| {
             let _ = Console.write_fmt(args);
         });
         return;

@@ -183,7 +183,7 @@ static RECORD_LEN: AtomicUsize = AtomicUsize::new(0);
 /// within a case's five or ten slices - and a machine that overran it is one whose
 /// scheduler ran a task a hundred times more often than it was asked to.
 fn record(who: u8) {
-    critical_section::with(|_| {
+    crate::sync::irq::with(|_| {
         let index = RECORD_LEN.fetch_add(1, Ordering::Relaxed);
         assert!(index < RECORD.len(), "the run record is full");
         RECORD[index].store(who, Ordering::Relaxed);
@@ -258,7 +258,7 @@ fn discard_codes() {
 /// Two tasks at the same priority take turns.
 fn alternating(_info: &crate::boot::BootInfo) -> Result<(), String> {
     reset_record();
-    critical_section::with(|_| {
+    crate::sync::irq::with(|_| {
         // Skin in the game: the property is this core's rotation among equal
         // priorities. Pin both tasks to the boot core, or a mask that lets any
         // core run anything turns the check into a measurement of where the

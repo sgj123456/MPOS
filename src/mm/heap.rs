@@ -21,7 +21,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
 
-use critical_section::Mutex;
+use mpos_irq::Masked;
 
 use super::pframe::{MAX_ORDER, PAGE_SHIFT, PAGE_SIZE, align_up};
 use super::{alloc_pages, free_pages};
@@ -322,21 +322,21 @@ fn set_next(slot: usize, next: usize) {
     unsafe { (slot as *mut usize).write(next) };
 }
 
-// The `SpinLock` is the cross-core exclusion; the inner `critical_section::Mutex<RefCell<Slab>>` only
+// The `SpinLock` is the cross-core exclusion; the inner `mpos_irq::Masked<RefCell<Slab>>` only
 // catches a same-core re-entry (allocation inside allocation), which is a mask's job, not a lock's
 // (`docs/notes/17-smp-deferral.md`'s Rule 1 shape).
-pub struct KernelHeap(Mutex<RefCell<Slab>>, crate::sync::spin::SpinLock<()>);
+pub struct KernelHeap(Masked<RefCell<Slab>>, crate::sync::spin::SpinLock<()>);
 
 impl KernelHeap {
     pub const fn empty() -> Self {
         Self(
-            Mutex::new(RefCell::new(Slab::empty())),
+            Masked::new(RefCell::new(Slab::empty())),
             crate::sync::spin::SpinLock::new(()),
         )
     }
 
     pub fn stats(&self) -> HeapStats {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let _cross = self.1.lock();
             self.0.borrow(cs).borrow().stats()
         })
@@ -415,7 +415,7 @@ fn say_refused(reason: Refusal) {
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut refused = None;
-        let ptr = critical_section::with(|cs| {
+        let ptr = crate::sync::irq::with(|cs| {
             let _cross = self.1.lock();
             self.0.borrow(cs).borrow_mut().alloc(layout, &mut refused)
         });
@@ -437,7 +437,7 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let _cross = self.1.lock();
             self.0.borrow(cs).borrow_mut().dealloc(ptr as usize, layout)
         })

@@ -116,7 +116,7 @@ static PRINTED: AtomicUsize = AtomicUsize::new(0);
 /// observes. The caller (`dispatch`'s tail) passes the slot id it already has,
 /// which is why this takes a tid rather than asking the scheduler itself.
 pub fn trail_record(tid: usize, nr: u64, ret: isize) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let ring = TRAIL_RING.borrow(cs);
         let mut ring = ring.borrow_mut();
         let (entries, next) = &mut *ring;
@@ -154,7 +154,7 @@ pub fn trail_print() {
     // also exceeds what a stack on the death path should copy, so only the
     // folded groups leave the critical section.
     const GROUPS: usize = 64;
-    let (groups, group_count, total, folded) = critical_section::with(|cs| {
+    let (groups, group_count, total, folded) = crate::sync::irq::with(|cs| {
         let ring = TRAIL_RING.borrow(cs);
         let ring = ring.borrow();
         let (entries, next) = &*ring;

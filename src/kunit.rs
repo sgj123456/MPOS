@@ -108,7 +108,7 @@ static VERDICTS: crate::sync::spin::RefLock<[Option<Result<(), String>>; VERDICT
 /// instead of naming what broke. Storing the verdict is how a task's claim
 /// becomes part of its case's answer.
 pub fn record_verdict(slot: usize, what: Result<(), String>) {
-    critical_section::with(|cs| VERDICTS.borrow(cs).borrow_mut()[slot] = Some(what));
+    crate::sync::irq::with(|cs| VERDICTS.borrow(cs).borrow_mut()[slot] = Some(what));
 }
 
 /// Take the verdict the task in `slot` stored, or fail because it never stored
@@ -118,7 +118,7 @@ pub fn record_verdict(slot: usize, what: Result<(), String>) {
 /// means the task left without reaching its verdict, so the half of the case it
 /// owned was never checked at all.
 pub fn take_verdict(slot: usize, who: &str) -> Result<(), String> {
-    let answer = critical_section::with(|cs| VERDICTS.borrow(cs).borrow_mut()[slot].take());
+    let answer = crate::sync::irq::with(|cs| VERDICTS.borrow(cs).borrow_mut()[slot].take());
     answer.unwrap_or_else(|| {
         Err(alloc::format!(
             "{who} was reaped without reaching a verdict, so its half was never checked"

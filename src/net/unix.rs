@@ -1130,7 +1130,7 @@ pub(crate) fn pair(typ: u16) -> (Arc<UnixSock>, Arc<UnixSock>) {
 /// The outcome `bind` answers: the errno an already-taken name gets, the
 /// table key a successful one records.
 pub(crate) fn bind(sock: &Arc<UnixSock>, _node: Arc<dyn Inode>, path: String, key: (u64, u64)) {
-    critical_section::with(|_cs| {
+    crate::sync::irq::with(|_cs| {
         UNIX.with_mut(|reg| {
             if let Some(Some(slot)) = reg.slots.get_mut(sock.id - 1) {
                 slot.key = Some(key);
@@ -1166,7 +1166,7 @@ pub(crate) fn bind_name(sock: &UnixSock, name: Vec<u8>) -> isize {
     if sock.is_bound() {
         return err::EINVAL;
     }
-    critical_section::with(|_cs| {
+    crate::sync::irq::with(|_cs| {
         UNIX.with_mut(|reg| {
             let key = (sock.net_ns, name.clone(), sock.typ);
             if reg.by_name.contains_key(&key) {
@@ -1290,7 +1290,7 @@ pub(crate) fn unbind_node(node: &Arc<dyn Inode>) {
 /// while something names it.
 impl Drop for UnixSock {
     fn drop(&mut self) {
-        let (pending, waiters, peer_waiters) = critical_section::with(|_cs| {
+        let (pending, waiters, peer_waiters) = crate::sync::irq::with(|_cs| {
             UNIX.with_mut(|reg| {
                 let (node_key, name_key) = match reg.slots.get_mut(self.id - 1) {
                     Some(Some(slot)) => (slot.key.take(), slot.name.take()),

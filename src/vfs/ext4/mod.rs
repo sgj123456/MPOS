@@ -494,7 +494,7 @@ impl Core {
     /// cache and the generation table are the mount's, and a handle that
     /// outlived them would be asking a table that no longer exists.
     fn handle(self: &Arc<Self>, ino: u32) -> Arc<dyn Inode> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let generation = self.generation_of_locked(cs, ino);
             let mut inodes = self.inodes.borrow(cs).borrow_mut();
             if let Some(cached) = inodes.get(&(ino, generation)) {
@@ -558,10 +558,10 @@ impl Core {
     /// The generation `ino` is at now, for a handle asking whether it is still
     /// the current incarnation of its number.
     fn generation_of(&self, ino: u32) -> u32 {
-        critical_section::with(|cs| self.generation_of_locked(cs, ino))
+        crate::sync::irq::with(|cs| self.generation_of_locked(cs, ino))
     }
 
-    fn generation_of_locked(&self, cs: critical_section::CriticalSection, ino: u32) -> u32 {
+    fn generation_of_locked(&self, cs: mpos_irq::Cs<'_>, ino: u32) -> u32 {
         let mut gens = self.generations.borrow(cs).borrow_mut();
         *gens.entry(ino).or_insert(0)
     }
@@ -573,19 +573,19 @@ impl Core {
     /// about any one read.
     #[cfg(test)]
     fn cached_handles(&self) -> usize {
-        critical_section::with(|cs| self.inodes.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.inodes.borrow(cs).borrow().len())
     }
 
     /// How many inode numbers the mount is remembering the incarnation of.
     #[cfg(test)]
     fn generation_entries(&self) -> usize {
-        critical_section::with(|cs| self.generations.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.generations.borrow(cs).borrow().len())
     }
 
     /// One more mapping of `ino` is alive; from now on `unlink` may not free
     /// the number.
     fn pin_number(&self, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut pinned = self.pinned.borrow(cs).borrow_mut();
             *pinned.entry(ino).or_insert(0) += 1;
         });
@@ -597,7 +597,7 @@ impl Core {
     ///
     /// Memory only, for the reason [`crate::vfs::Inode::release_number`] gives.
     fn unpin_number(&self, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let last = {
                 let mut pinned = self.pinned.borrow(cs).borrow_mut();
                 match pinned.get_mut(&ino) {
@@ -637,7 +637,7 @@ impl Core {
     /// a caller that is about to allocate has no use for the list, and one
     /// that is not will simply try again next time.
     pub(crate) fn drain_ready(&self) {
-        let pending: Vec<u32> = critical_section::with(|cs| {
+        let pending: Vec<u32> = crate::sync::irq::with(|cs| {
             let mut ready = self.ready.borrow(cs).borrow_mut();
             if ready.is_empty() {
                 return Vec::new();
@@ -652,13 +652,13 @@ impl Core {
     /// Whether a mapping of `ino` still exists, which `unlink` asks before it
     /// frees.
     fn is_pinned(&self, ino: u32) -> bool {
-        critical_section::with(|cs| self.pinned.borrow(cs).borrow().contains_key(&ino))
+        crate::sync::irq::with(|cs| self.pinned.borrow(cs).borrow().contains_key(&ino))
     }
 
     /// Note that `ino` has lost its last name while it is still held, so the
     /// free waits for the last holder.
     fn mark_orphaned(&self, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.orphaned.borrow(cs).borrow_mut().insert(ino);
         });
     }
@@ -672,7 +672,7 @@ impl Core {
     /// once its last holder goes, and a number freed here while its entry still
     /// stands is an inode whose blocks are handed out under a live name.
     fn unnote_orphaned(&self, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.orphaned.borrow(cs).borrow_mut().remove(&ino);
         });
     }
@@ -681,7 +681,7 @@ impl Core {
     /// handed back to the allocator, so every handle made before this call is
     /// refused from now on.
     fn bump_generation(&self, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut gens = self.generations.borrow(cs).borrow_mut();
             let entry = gens.entry(ino).or_insert(0);
             // Wrapping at `u32::MAX` is not a practical hazard (it would take
@@ -817,7 +817,7 @@ impl Core {
                     && data.flags & INODE_EXTENTS_FL != 0
                     && let Some(first) = core.extent_lookup(&data, 0)
                 {
-                    critical_section::with(|cs| {
+                    crate::sync::irq::with(|cs| {
                         *core.journal_meta.borrow(cs).borrow_mut() = Some((data, first));
                     });
                 }
@@ -1229,7 +1229,7 @@ impl Core {
     /// block is where the ensure left it.
     fn cached_block<R>(&self, block: u64, f: impl FnOnce(&[u8]) -> R) -> R {
         self.ensure_block(block);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
             let at = cache
                 .ready(block)
@@ -1265,7 +1265,7 @@ impl Core {
         }
         loop {
             let mut released = Vec::new();
-            let step = critical_section::with(|cs| {
+            let step = crate::sync::irq::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
                 if cache.forget_abandoned() {
                     // The heartbeat's mirror is written from the cache after a
@@ -1336,7 +1336,7 @@ impl Core {
                     set_in_transfer(me, true);
                     self.dev.read_at(claim.offset(), claim.scratch_mut());
                     set_in_transfer(me, false);
-                    let woken = critical_section::with(|cs| {
+                    let woken = crate::sync::irq::with(|cs| {
                         let mut cache = self.cache.borrow(cs).borrow_mut();
                         cache.end_fill(claim)
                     });
@@ -1380,7 +1380,7 @@ impl Core {
         }
         loop {
             let mut released = Vec::new();
-            let step = critical_section::with(|cs| {
+            let step = crate::sync::irq::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
                 if cache.forget_abandoned() {
                     mirror_from(&cache);
@@ -1445,7 +1445,7 @@ impl Core {
                     note_run_owner(Some(me.0));
                     mirror_scratch(false, true);
                     self.dev.read_at(claim.offset(), claim.scratch_mut());
-                    let woken = critical_section::with(|cs| {
+                    let woken = crate::sync::irq::with(|cs| {
                         let mut cache = self.cache.borrow(cs).borrow_mut();
                         cache.end_run(claim)
                     });
@@ -1462,11 +1462,11 @@ impl Core {
 
     /// The cache, for a read-only question asked outside the claim loops.
     fn with_cache<R>(&self, f: impl FnOnce(&cache::Cache) -> R) -> R {
-        critical_section::with(|cs| f(&self.cache.borrow(cs).borrow()))
+        crate::sync::irq::with(|cs| f(&self.cache.borrow(cs).borrow()))
     }
 
     fn with_cache_mut<R>(&self, f: impl FnOnce(&mut cache::Cache) -> R) -> R {
-        critical_section::with(|cs| f(&mut self.cache.borrow(cs).borrow_mut()))
+        crate::sync::irq::with(|cs| f(&mut self.cache.borrow(cs).borrow_mut()))
     }
 
     fn read_bytes(&self, block: u64, off: usize, dst: &mut [u8]) {
@@ -1561,7 +1561,7 @@ impl Core {
     /// [`crate::blk::BlockDev::max_transfer`] clamped by the cache's scratch.
     fn run_width(&self) -> usize {
         let block_size = self.block_size();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.cache
                 .borrow(cs)
                 .borrow()
@@ -1572,7 +1572,7 @@ impl Core {
     /// Note that `block` was edited while an operation is open. Cheap and a
     /// no-op for every ordinary write (the option is `None`).
     fn note_edit(&self, block: u64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut edits = self.edits.borrow(cs).borrow_mut();
             if let Some(blocks) = &mut *edits {
                 blocks.push(block);
@@ -1582,7 +1582,7 @@ impl Core {
 
     /// Whether a syscall operation is holding its edits back.
     fn operation_open(&self) -> bool {
-        critical_section::with(|cs| self.edits.borrow(cs).borrow().is_some())
+        crate::sync::irq::with(|cs| self.edits.borrow(cs).borrow().is_some())
     }
 
     /// Open an operation: from here until `end_operation`, blocks edited by
@@ -1597,7 +1597,7 @@ impl Core {
         if !self.sb.has_journal || self.journaling.load(core::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             *self.edits.borrow(cs).borrow_mut() = Some(Vec::new());
         });
     }
@@ -1610,7 +1610,7 @@ impl Core {
     /// cases the edits are made durable the ordinary way (`barrier`) rather
     /// than a subset being promised atomicity it does not have.
     pub(crate) fn end_operation(self: &Arc<Self>) -> bool {
-        let edits = critical_section::with(|cs| self.edits.borrow(cs).borrow_mut().take());
+        let edits = crate::sync::irq::with(|cs| self.edits.borrow(cs).borrow_mut().take());
         let Some(edits) = edits else {
             return false;
         };
@@ -1623,14 +1623,14 @@ impl Core {
         if blocks.is_empty() {
             return true;
         }
-        let claims = critical_section::with(|cs| {
+        let claims = crate::sync::irq::with(|cs| {
             self.cache
                 .borrow(cs)
                 .borrow_mut()
                 .claim_dirty_blocks(&blocks, claim_park::owner())
         });
         let give_back = |claims: &[(usize, u64, alloc::vec::Vec<u8>)]| {
-            let woken = critical_section::with(|cs| {
+            let woken = crate::sync::irq::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
                 let mut woken = Vec::new();
                 for (at, _, _) in claims {
@@ -1710,7 +1710,7 @@ impl Core {
             // sync.
             self.ensure_block(block);
             let mut released = Vec::new();
-            let step = critical_section::with(|cs| {
+            let step = crate::sync::irq::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
                 if cache.forget_abandoned() {
                     mirror_from(&cache);
@@ -1784,7 +1784,7 @@ impl Core {
     /// The journal inode's shape and its superblock, served by the cache.
     fn journal_shape(&self) -> Result<(InodeData, mpos_ext4::journal::Super), &'static str> {
         const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
-        let cached = critical_section::with(|cs| *self.journal_meta.borrow(cs).borrow());
+        let cached = crate::sync::irq::with(|cs| *self.journal_meta.borrow(cs).borrow());
         let (data, physical) = match cached {
             Some(shape) => shape,
             None => return Err("this mount did not read the journal's shape"),
@@ -2000,7 +2000,7 @@ impl Core {
             self.dev.write_at(block * block_size as u64, bytes);
             places.push(*at);
         }
-        let woken = critical_section::with(|cs| {
+        let woken = crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
             let mut woken = Vec::new();
             for at in places {
@@ -2014,7 +2014,7 @@ impl Core {
 
     fn flush_dirty(&self, limit: usize) -> usize {
         let mut released = Vec::new();
-        let claims = critical_section::with(|cs| {
+        let claims = crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
             if cache.forget_abandoned() {
                 mirror_from(&cache);
@@ -2040,7 +2040,7 @@ impl Core {
     /// claim: the caller parks on that claim instead of flushing around it.
     fn flush_blocking(&self, first: u64, width: usize) -> usize {
         let mut released = Vec::new();
-        let claims = critical_section::with(|cs| {
+        let claims = crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
             if cache.forget_abandoned() {
                 mirror_from(&cache);
@@ -2353,7 +2353,7 @@ impl Core {
     /// lives - Linux's `s_ea_inode_cache` is the same shape. The list is
     /// bounded because a caller chooses how many values exist (`§3.75`).
     fn cache_ea_inode(&self, hash: u32, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut cached = self.ea_inodes.borrow(cs).borrow_mut();
             if cached.len() < MAX_CACHED_EA_INODES || cached.contains_key(&hash) {
                 cached.insert(hash, ino);
@@ -2362,11 +2362,11 @@ impl Core {
     }
 
     fn cached_ea_inode(&self, hash: u32) -> Option<u32> {
-        critical_section::with(|cs| self.ea_inodes.borrow(cs).borrow().get(&hash).copied())
+        crate::sync::irq::with(|cs| self.ea_inodes.borrow(cs).borrow().get(&hash).copied())
     }
 
     fn uncache_ea_inode(&self, hash: u32, ino: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut cached = self.ea_inodes.borrow(cs).borrow_mut();
             if cached.get(&hash) == Some(&ino) {
                 cached.remove(&hash);
@@ -5069,11 +5069,11 @@ mod tests {
 
     impl BlockDev for MemDev {
         fn capacity_sectors(&self) -> u64 {
-            critical_section::with(|cs| self.bytes.borrow(cs).borrow().len() as u64 / 512)
+            crate::sync::irq::with(|cs| self.bytes.borrow(cs).borrow().len() as u64 / 512)
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let bytes = self.bytes.borrow(cs).borrow();
                 let at = offset as usize;
                 buf.copy_from_slice(&bytes[at..at + buf.len()]);
@@ -5081,7 +5081,7 @@ mod tests {
         }
 
         fn write_at(&self, offset: u64, buf: &[u8]) {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut bytes = self.bytes.borrow(cs).borrow_mut();
                 let at = offset as usize;
                 bytes[at..at + buf.len()].copy_from_slice(buf);
@@ -5115,7 +5115,7 @@ mod tests {
         let root_dir_block = 5 + inode_blocks;
         let used_blocks = root_dir_block; // blocks 1..=root_dir_block
         let dev = MemDev::new(total_blocks);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *disk;
             let sb = 1024;
@@ -5184,7 +5184,7 @@ mod tests {
 
     /// The raw word at `offset` in the on-disk inode `ino`.
     fn inode_word(dev: &MemDev, ino: u32, offset: usize) -> u32 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             le32(&disk, TABLE + (ino as usize - 1) * 128 + offset)
         })
@@ -5195,7 +5195,7 @@ mod tests {
     /// becomes the index root and a fresh leaf - allocated by the caller at
     /// `leaf_block` - takes the (here: no) entries.
     fn make_indexed(dev: &MemDev, dir_ino: u32, leaf_block: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *disk;
             let at = TABLE + (dir_ino as usize - 1) * 128;
@@ -5248,7 +5248,7 @@ mod tests {
     /// directory entry carved out of the last entry's slack. Bypasses the
     /// filesystem entirely - the point is to read back host-written bytes.
     fn seed_file(dev: &MemDev, ino: u32, name: &str, data_block: u32, data: &[u8]) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *disk;
 
@@ -5359,7 +5359,7 @@ mod tests {
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) {
             self.inner.read_at(offset, buf);
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let pending = self.pending.borrow(cs).borrow();
                 let start = offset as usize;
                 for (at, bytes) in pending.iter() {
@@ -5375,7 +5375,7 @@ mod tests {
         }
 
         fn write_at(&self, offset: u64, buf: &[u8]) {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 self.pending
                     .borrow(cs)
                     .borrow_mut()
@@ -5384,7 +5384,7 @@ mod tests {
         }
 
         fn flush(&self) -> bool {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut pending = self.pending.borrow(cs).borrow_mut();
                 for (at, bytes) in pending.drain(..) {
                     self.inner.write_at(at, &bytes);
@@ -5961,7 +5961,7 @@ mod tests {
             (84, 0u32, "a volume that reserves no inodes at all"),
         ] {
             let dev = format();
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut disk = dev.bytes.borrow(cs).borrow_mut();
                 put32(&mut disk, 1024 + at, value);
             });
@@ -5983,7 +5983,7 @@ mod tests {
         // The fixture's device is 128 blocks of 1024 bytes; claim a thousand
         // times that, which is the shape of a number a broken or invented
         // superblock carries.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put32(&mut disk, 1024 + 4, 128 * 1000);
         });
@@ -6001,7 +6001,7 @@ mod tests {
     fn a_block_count_that_overflows_its_own_byte_count_is_refused() {
         let dev = format();
         ext4_feature(&dev, 1024 + 96, INCOMPAT_64BIT);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put32(&mut disk, 1024 + 4, u32::MAX);
             put32(&mut disk, 1024 + 336, u32::MAX); // the high half of the count
@@ -6068,7 +6068,7 @@ mod tests {
             b"hello from the host-written image\n",
         );
         // A sparse second file: first block unmapped, data in the second.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *disk;
             let at = TABLE + 11 * 128; // inode 12
@@ -7268,7 +7268,7 @@ mod tests {
     /// fixtures are one group with the descriptor at block 2, so the bitmap is
     /// its first word and the bit counts from the first data block.
     fn block_used(dev: &MemDev, block: u64) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             let bs = 1024usize;
             let bitmap = le32(&disk, bs * 2) as usize;
@@ -7280,7 +7280,7 @@ mod tests {
 
     /// The image's own free counts, as the superblock reports them.
     fn free_counts(dev: &MemDev) -> (u32, u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             (le32(&disk, 1024 + 12), le32(&disk, 1024 + 16))
         })
@@ -7582,7 +7582,7 @@ mod tests {
         fs.flush_all();
         let root_block = inode_word(&dev, ino, 40);
         let leaf = inode_word(&dev, ino, 44) as usize * 1024;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             assert_eq!(
                 dir_find(&disk[leaf..leaf + 1024], "libllhttp.so.9.4").is_some(),
@@ -7678,7 +7678,7 @@ mod tests {
         }
         fs.flush_all();
         let root_block = inode_word(&dev, ino, 40);
-        let count_before = critical_section::with(|cs| {
+        let count_before = crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             le16(&disk, root_block as usize * 1024 + 34) as usize
         });
@@ -7689,7 +7689,7 @@ mod tests {
         for name in names.iter().take(20) {
             dir.unlink(name).expect("unlink");
         }
-        let count_after = critical_section::with(|cs| {
+        let count_after = crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             le16(&disk, root_block as usize * 1024 + 34) as usize
         });
@@ -7707,7 +7707,7 @@ mod tests {
         let (dev, _fs, _dir, ino, _leaf) = indexed_dir(128);
         // Scramble the index: a hash version nothing implements.
         let root_block = inode_word(&dev, ino, 40) as usize * 1024;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             disk[root_block + 28] = 9;
         });
@@ -7739,7 +7739,7 @@ mod tests {
         let (node_block, leaf_block) = (dir_block + 2, dir_block + 3);
         put32_wrapper(&dev, ino, 44, node_block as u32); // block[1] = node
         put32_wrapper(&dev, ino, 48, leaf_block as u32); // block[2] = leaf
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let base = dir_block * 1024;
             // Inode: two more blocks.
@@ -7800,7 +7800,7 @@ mod tests {
         fs.flush_all();
         let data = core.read_inode(ino);
         let base = data.block[0] as usize * 1024;
-        let (root_count, node_count) = critical_section::with(|cs| {
+        let (root_count, node_count) = crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             (
                 le16(&disk, base + 34),
@@ -7833,7 +7833,7 @@ mod tests {
 
     /// The test fixture's disk writes: one raw word into inode `ino`.
     fn put32_wrapper(dev: &MemDev, ino: u32, offset: usize, value: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put32(&mut disk, TABLE + (ino as usize - 1) * 128 + offset, value);
         });
@@ -7890,7 +7890,7 @@ mod tests {
     fn an_inline_file_and_directory_read_their_record_bodies() {
         let dev = Arc::new(format_ext4());
         ext4_feature(&dev, 1024 + 96, mpos_ext4::superblock::INCOMPAT_INLINE_DATA);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut guard = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *guard;
             // Inode 11: the measured three-byte inline file (data in i_block).
@@ -7970,7 +7970,7 @@ mod tests {
 
     /// The journal superblock's `(s_sequence, s_start)`, off the medium.
     fn journal_super(dev: &MemDev) -> (u32, u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let bytes = dev.bytes.borrow(cs).borrow();
             let at = 100 * 1024;
             let be = |o: usize| {
@@ -9035,7 +9035,7 @@ mod tests {
             put32(&mut page, at + 12, b0);
             fs.core.stamp_dx_tail(&mut page, at, 12, dir.generation);
             let bs = fs.core.block_size();
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut disk = mem.bytes.borrow(cs).borrow_mut();
                 let off = root_disk as usize * bs;
                 disk[off..off + bs].copy_from_slice(&page);
@@ -10017,7 +10017,7 @@ mod tests {
 
     /// The inode bitmap's bit for `ino`, straight off the fixture's disk.
     fn inode_bit(dev: &MemDev, ino: u32) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let guard = dev.bytes.borrow(cs).borrow();
             let disk = &*guard;
             let byte = u32::from_le_bytes([
@@ -10159,7 +10159,7 @@ mod tests {
     #[test]
     fn a_depth_two_extent_tree_is_read_through_its_index() {
         let dev = Arc::new(format_ext4());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut guard = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *guard;
             // Inode 11's root, now depth 2, one index naming block 60.
@@ -10215,7 +10215,7 @@ mod tests {
     fn a_full_root_splits_and_the_tree_grows_to_depth_two() {
         let dev = Arc::new(format_ext4());
         const LEAF_ENTRIES: u32 = 84;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut guard = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *guard;
             // Inode 13: a file whose root is a full index over four leaves.
@@ -10291,7 +10291,7 @@ mod tests {
     fn format_ext4() -> MemDev {
         let total_blocks = 128usize;
         let dev = MemDev::new(total_blocks);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut guard = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *guard;
             let sb = 1024;
@@ -10401,7 +10401,7 @@ mod tests {
     /// own checksum recomputed, because a mount now verifies it - a fixture
     /// that flipped the bit silently is a fixture that mounts read-only.
     fn ext4_feature(dev: &MemDev, at: usize, bits: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let was = le32(&disk, at);
             put32(&mut disk, at, was | bits);
@@ -10419,7 +10419,7 @@ mod tests {
     /// is the assertion `a_checksummed_volume_writes_and_leaves_its_checksums_true`
     /// relies on.
     fn stamp_inode_checksums(dev: &MemDev) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let mut uuid = [0u8; 16];
             uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
@@ -10479,7 +10479,7 @@ mod tests {
         // back blank that way, which is what "Exec format error" from a
         // `dlopen` of it looks like from userland.
         let dev = format_ext4();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             ext4_put_header(&mut disk, 11, 1, 0);
             ext4_put_extent(
@@ -10502,7 +10502,7 @@ mod tests {
         // 32769 blocks - it is an *unwritten* run of one, and its block reads
         // as zeros however much data the disk behind it happens to hold.
         let dev = format_ext4();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             ext4_put_header(&mut disk, 11, 1, 0);
             ext4_put_extent(
@@ -10529,7 +10529,7 @@ mod tests {
         // remaining seven blocks publish whatever 0xa5 had been left on the
         // disk.
         let dev = Arc::new(format_ext4());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut guard = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *guard;
             let f = ext4_inode_at(11);
@@ -10607,7 +10607,7 @@ mod tests {
         // file would then read whatever the block's last owner left on the
         // disk.
         let dev = format_ext4();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             ext4_put_header(&mut disk, 11, 1, 0);
             // Two blocks, unwritten: `ee_len` is the length plus 32768.
@@ -10660,7 +10660,7 @@ mod tests {
         let dev = format_ext4();
         // Put the inode table past the 4 GiB mark, which only the
         // descriptor's high half can say.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put32(&mut disk, 2 * 1024 + 40, 1);
         });
@@ -10676,7 +10676,7 @@ mod tests {
         // And a directory's word at 108 is not the top of a size: it is
         // i_dir_acl, and handing it back as one would make every directory
         // exabytes long.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put32(&mut disk, ext4_inode_at(2) + INODE_SIZE_HIGH, 7);
         });
@@ -10884,7 +10884,7 @@ mod tests {
         // One bit of the root leaf's stored trailer checksum: the entries
         // still parse, so only the checksum door can tell this page apart from
         // a sound one.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let at = EXT4_ROOT_BLOCK as usize * 1024 + 1024 - 4;
             let was = le32(&disk, at);
@@ -10946,7 +10946,7 @@ mod tests {
     fn extent_tree_volume(corrupt: bool) -> Arc<MemDev> {
         let dev = Arc::new(format_ext4());
         ext4_feature(&dev, 1024 + 100, ROCOMPAT_METADATA_CSUM);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut guard = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *guard;
             let mut uuid = [0u8; 16];
@@ -11053,7 +11053,7 @@ mod tests {
         // only the bitmap half is what this mount can refuse.
         let bad = format_ext4();
         ext4_feature(&bad, 1024 + 100, ROCOMPAT_METADATA_CSUM);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = bad.bytes.borrow(cs).borrow_mut();
             put16(&mut disk, 2048 + 26, 1);
         });
@@ -11109,7 +11109,7 @@ mod tests {
         let bad_ino = format_ext4();
         ext4_feature(&bad_ino, 1024 + 100, ROCOMPAT_METADATA_CSUM);
         stamp_bitmap_sums(&bad_ino);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = bad_ino.bytes.borrow(cs).borrow_mut();
             put16(&mut disk, 2048 + 14, 21);
         });
@@ -11126,7 +11126,7 @@ mod tests {
         let bad_blk = format_ext4();
         ext4_feature(&bad_blk, 1024 + 100, ROCOMPAT_METADATA_CSUM);
         stamp_bitmap_sums(&bad_blk);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = bad_blk.bytes.borrow(cs).borrow_mut();
             put16(&mut disk, 2048 + 12, 111);
         });
@@ -11189,7 +11189,7 @@ mod tests {
         let dev = Arc::new(format_ext4());
         // Inode 10 is the orphan: a file whose last name went while it was
         // still open, so it is allocated with a zero link count.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let at = ext4_inode_at(10);
             disk[at..at + EXT4_INODE_SIZE].fill(0);
@@ -11214,7 +11214,7 @@ mod tests {
         assert_eq!(freed.blocks, 0);
         assert_ne!(freed.dtime, 0, "free_inode stamps the deletion time");
 
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             assert_eq!(le32(&disk, 100 * 1024), 0, "the entry is cleared");
             assert_eq!(le32(&disk, 100 * 1024 + 1016), 0x0b10_ca04);
@@ -11242,7 +11242,7 @@ mod tests {
     #[test]
     fn a_classic_orphan_list_is_released_at_mount() {
         let dev = Arc::new(format_ext4());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             for (ino, next) in [(9u32, 10u32), (10, 0)] {
                 let at = ext4_inode_at(ino);
@@ -11258,7 +11258,7 @@ mod tests {
             fs.core.writable().is_ok(),
             "a released orphan list keeps the volume writable"
         );
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             assert_eq!(le32(&disk, 1024 + 232), 0, "s_last_orphan is cleared");
             for ino in [9u32, 10] {
@@ -11378,7 +11378,7 @@ mod tests {
 
         // A volume whose superblock totals are one too high still mounts.
         let bad = Arc::new(format_ext4());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = bad.bytes.borrow(cs).borrow_mut();
             put32(&mut disk, 1024 + 12, sb_blocks + 1);
             put32(&mut disk, 1024 + 16, sb_inodes + 1);
@@ -11447,7 +11447,7 @@ mod tests {
     /// its free-count cross-check both have a promise to read (§3.68). The
     /// descriptor's own checksum stays zero ("not filled in" - exempt).
     fn stamp_bitmap_sums(dev: &MemDev) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let mut uuid = [0u8; 16];
             uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
@@ -11479,7 +11479,7 @@ mod tests {
     /// on a 64-byte descriptor - its tail from byte 32 (§3.79 measured both,
     /// and that the field itself is skipped rather than folded as zeros).
     fn stamp_gdt_csums(dev: &MemDev) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let mut uuid = [0u8; 16];
             uuid.copy_from_slice(&disk[1024 + 104..1024 + 120]);
@@ -11504,7 +11504,7 @@ mod tests {
     /// One group descriptor's `bg_itable_unused`, a u16 at offset 28 of the
     /// fixture's first descriptor block.
     fn gd_itable_unused(dev: &MemDev) -> u16 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             u16::from(disk[2 * 1024 + 28]) | (u16::from(disk[2 * 1024 + 29]) << 8)
         })
@@ -11520,7 +11520,7 @@ mod tests {
         let dev = Arc::new(format_ext4());
         ext4_feature(&dev, 1024 + 100, mpos_ext4::superblock::ROCOMPAT_GDT_CSUM);
         // The fixture's group 0 holds 32 inodes and 1..=12 are taken.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put16(&mut disk, 2 * 1024 + 28, 20);
         });
@@ -11615,7 +11615,7 @@ mod tests {
         let dev = Arc::new(format_ext4());
         ext4_feature(&dev, 1024 + 100, mpos_ext4::superblock::ROCOMPAT_GDT_CSUM);
         stamp_gdt_csums(&dev);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             put16(&mut disk, 2 * 1024 + 30, 0x1234);
         });
@@ -11634,7 +11634,7 @@ mod tests {
     fn bigalloc_volume() -> Arc<MemDev> {
         let dev = Arc::new(format_ext4());
         ext4_feature(&dev, 1024 + 100, mpos_ext4::superblock::ROCOMPAT_BIGALLOC);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             disk[1024 + 28] = 1; // cluster size = 1024 << 1 = two blocks
             put32(&mut disk, 1024 + 32, 16384); // eight thousand clusters/group
@@ -12103,7 +12103,7 @@ mod tests {
         mpos_ext4::extent::ext_write_leaf(&mut root, 0, 0, 1, first);
         mpos_ext4::extent::ext_set_entries(&mut root, 1);
         mpos_ext4::extent::ext_put_root(&mut data, &root);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let at = ext4_inode_at(9);
             disk[at..at + EXT4_INODE_SIZE].fill(0);
@@ -12146,7 +12146,7 @@ mod tests {
         mpos_ext4::extent::ext_set_entries(&mut root, 1);
         mpos_ext4::extent::ext_put_root(&mut data, &root);
         let mut uuid = [0u8; 16];
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let at = ext4_inode_at(8);
             disk[at..at + EXT4_INODE_SIZE].fill(0);
@@ -12209,7 +12209,7 @@ mod tests {
         log[2][..12].copy_from_slice(b"replayed!!!\n");
         log[3] = journal_header(mpos_ext4::journal::COMMIT, 1);
         let uuid = install_journal(&dev, &log);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let descriptor = 101 * 1024 + 20;
             disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
@@ -12231,7 +12231,7 @@ mod tests {
             u32::from_be_bytes([journal[28], journal[29], journal[30], journal[31]]),
             0
         );
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let disk = dev.bytes.borrow(cs).borrow();
             assert_eq!(
                 le32(&disk, 1024 + 96) & INCOMPAT_RECOVER,
@@ -12263,7 +12263,7 @@ mod tests {
         log[1][..12].copy_from_slice(b"wrapped-log\n");
         log[2] = journal_header(mpos_ext4::journal::COMMIT, 1);
         let uuid = install_journal(&dev, &log);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let descriptor = 103 * 1024 + 20;
             disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
@@ -12310,7 +12310,7 @@ mod tests {
         log[2][..12].copy_from_slice(b"wide-tags!!\n");
         log[3] = journal_header(mpos_ext4::journal::COMMIT, 1);
         let uuid = install_journal(&dev, &log);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let descriptor = 101 * 1024 + 24;
             disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
@@ -12329,13 +12329,13 @@ mod tests {
     fn a_volume_never_marked_cleanly_unmounted_mounts_read_only() {
         let dev = Arc::new(format_ext4());
         // Clear EXT2_VALID_FS from s_state: the marker a crash leaves behind.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             disk[1024 + 58] = 0;
         });
         let fs = mounted(dev.clone());
         assert!(fs.read_only(), "mid-repair is not a state to write through");
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             disk[1024 + 58] = STATE_VALID_FS as u8;
         });
@@ -14086,7 +14086,7 @@ mod tests {
         // invented is the pointer the read will follow.
         seed_file(&dev, 11, "beyond", 14, b"data");
         const INODE12: usize = TABLE + 10 * 128; // inode 11
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut disk = dev.bytes.borrow(cs).borrow_mut();
             let disk = &mut *disk;
             put32(disk, INODE12 + 40, 0); // no direct block at all

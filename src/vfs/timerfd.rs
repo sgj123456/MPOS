@@ -206,7 +206,7 @@ impl TimerFd {
     /// call from a readiness look: the count is a fact about the clock,
     /// and computing it twice counts it once.
     pub fn advance(&self, now: u64) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             expire_up_to(&mut self.state.borrow(cs).borrow_mut(), now);
         });
     }
@@ -232,7 +232,7 @@ impl TimerFd {
         cancel_on_set: bool,
         settime_flags: usize,
     ) -> Option<(u64, u64)> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             // The old setting is reported as `timerfd_gettime` would have
             // answered at the same instant, fired deadlines included.
@@ -258,7 +258,7 @@ impl TimerFd {
     /// not disarmed: its remaining time is zero, which is what the caller
     /// is asking about.
     pub fn snapshot(&self, now: u64) -> Option<(u64, u64)> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             expire_up_to(&mut state, now);
             match state.deadline {
@@ -274,7 +274,7 @@ impl TimerFd {
     /// `CANCEL_ON_SET` timer reports the cancellation *every* read until
     /// it is armed again, which is the state the man page describes.
     pub fn take_expirations(&self, now: u64) -> Result<u64, VfsError> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             if state.canceled {
                 return Err(VfsError::Canceled);
@@ -295,7 +295,7 @@ impl TimerFd {
     /// due expirations into a scratch copy of the state rather than calling
     /// [`Self::take_expirations`], which would eat the very number it reported.
     fn expiration_count(&self, now: u64) -> u64 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = *self.state.borrow(cs).borrow();
             expire_up_to(&mut state, now);
             state.expirations
@@ -305,7 +305,7 @@ impl TimerFd {
     /// Whether a read would answer something right now - `poll`'s
     /// question, and a cancellation counts as an answer.
     pub fn pending(&self, now: u64) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
             expire_up_to(&mut state, now);
             state.expirations > 0 || state.canceled
@@ -350,7 +350,7 @@ fn expire_up_to(state: &mut TimerState, now: u64) {
 static TIMERS: RefLock<Vec<Weak<TimerFd>>> = RefLock::new(Vec::new());
 
 fn register(timer: Arc<TimerFd>) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut timers = TIMERS.borrow(cs).borrow_mut();
         if timers.len() >= 1024 {
             // A bound, not a policy: pruning the dead first keeps a
@@ -370,7 +370,7 @@ fn register(timer: Arc<TimerFd>) {
 /// Monotonic and boottime timers are untouched, which is the point of
 /// their names: setting the wall clock is not an event on their clocks.
 pub fn cancel_on_clock_set() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut timers = TIMERS.borrow(cs).borrow_mut();
         // The dead go first: a timer nobody holds a descriptor to cannot
         // be told anything, and its tombstone is only in the way.
@@ -467,7 +467,7 @@ impl Inode for TimerFd {
         let (remaining, interval) = self.snapshot(now).unwrap_or((0, 0));
         let (rsec, rnsec) = timespec_of_ticks(remaining, hz);
         let (isec, insec) = timespec_of_ticks(interval, hz);
-        let flags = critical_section::with(|cs| self.state.borrow(cs).borrow().settime_flags);
+        let flags = crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().settime_flags);
         Some(alloc::format!(
             "clockid: {}\nticks: {}\nsettime flags: {:02x}\nit_value: ({}, {})\nit_interval: ({}, {})\n",
             self.clockid,

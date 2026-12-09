@@ -86,7 +86,7 @@ impl DmaBuf {
     /// that builds a GEM handle out of this descriptor. The references are
     /// the importer's own: its `GEM_CLOSE`/`DESTROY_DUMB` drops them.
     pub fn clone_frames(&self) -> Vec<usize> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let frames = self.frames.borrow(cs).borrow().clone();
             for &frame in &frames {
                 if frame != 0 {
@@ -124,7 +124,7 @@ impl Inode for DmaBuf {
     /// scanout alias the same pixels. The mapping takes its own reference,
     /// per the module's discipline.
     fn mmap_frame(&self, index: u64) -> Option<usize> {
-        let frame = critical_section::with(|cs| {
+        let frame = crate::sync::irq::with(|cs| {
             self.frames.borrow(cs).borrow().get(index as usize).copied()
         });
         match frame {
@@ -154,7 +154,7 @@ impl Drop for DmaBuf {
         // exporting handle, outlive this drop - each of those holders has a
         // count of its own.
         let frames: Vec<usize> =
-            critical_section::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()));
+            crate::sync::irq::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()));
         for frame in frames {
             if frame != 0 {
                 free_frames(frame, 0);

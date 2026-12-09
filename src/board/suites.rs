@@ -405,7 +405,7 @@ pub(crate) fn check_arch_pages(info: &BootInfo) -> Result<(), String> {
         // it, and the kernel's own tables come back on every path: a case that
         // left CR3 on a process's space would take the rest of the boot down with
         // it, which is the mistake §13.14/§13.15 are the record of.
-        let in_user_space = critical_section::with(|_| -> Result<(), String> {
+        let in_user_space = mpos::sync::irq::with(|_| -> Result<(), String> {
             space.switch();
             case_check!(
                 hal::active_root() == space.root(),

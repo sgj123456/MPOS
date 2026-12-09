@@ -124,7 +124,7 @@ pub fn power_off() -> bool {
     let Some(plan) = plan else {
         return false;
     };
-    critical_section::with(|_| {
+    mpos_irq::with(|_| {
         if let Some(control) = &plan.control {
             let value = ((plan.slp_typ_a as u32 & 0x7) << PM1_SLP_TYP_SHIFT) | PM1_SLP_EN;
             write_register(control, value);

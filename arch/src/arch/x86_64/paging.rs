@@ -109,7 +109,7 @@ pub unsafe fn install(info: &BootInfo, sections: &vm::KernelSections) -> usize {
 
     // Interrupts off for the whole build: a clock interrupt halfway through would
     // run our handlers on tables that describe only part of memory.
-    critical_section::with(|_| {
+    mpos_irq::with(|_| {
         let root =
             crate::hal::kernel::alloc_frames(0).expect("out of frames for the root page table");
         // The mapper zeroes every table it links in itself, but not the root,

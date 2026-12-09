@@ -406,7 +406,7 @@ pub unsafe fn install(info: &BootInfo, sections: &KernelSections) -> usize {
     // would run a handler on tables that describe only part of memory. The
     // loader left `DAIF.I` set and the caller has not opened it yet, so this is
     // a statement of the contract rather than a change of state.
-    critical_section::with(|_| {
+    mpos_irq::with(|_| {
         let mut tables = Tables::new();
         for mapping in vm::kernel_mappings(info, sections) {
             tables.map(&mapping);

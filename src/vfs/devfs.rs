@@ -148,27 +148,27 @@ impl NodePerms {
     }
 
     pub fn mode(&self) -> u32 {
-        critical_section::with(|cs| *self.mode.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.mode.borrow(cs).borrow())
     }
 
     pub fn set_mode(&self, mode: u32) {
-        critical_section::with(|cs| *self.mode.borrow(cs).borrow_mut() = mode & 0o7777);
+        crate::sync::irq::with(|cs| *self.mode.borrow(cs).borrow_mut() = mode & 0o7777);
     }
 
     pub fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| *self.owner.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.owner.borrow(cs).borrow())
     }
 
     pub fn set_owner(&self, uid: u32, gid: u32) {
-        critical_section::with(|cs| *self.owner.borrow(cs).borrow_mut() = (uid, gid));
+        crate::sync::irq::with(|cs| *self.owner.borrow(cs).borrow_mut() = (uid, gid));
     }
 
     pub fn atime(&self) -> u64 {
-        critical_section::with(|_cs| self.atime.get())
+        crate::sync::irq::with(|_cs| self.atime.get())
     }
 
     pub fn mtime(&self) -> u64 {
-        critical_section::with(|_cs| self.mtime.get())
+        crate::sync::irq::with(|_cs| self.mtime.get())
     }
 
     /// `utimensat`: keep both clocks the caller gave.
@@ -181,7 +181,7 @@ impl NodePerms {
     /// device node's `ctime` is not a number any caller here reads, and inventing
     /// one would be the approximation this file's rules refuse.
     pub fn set_times(&self, atime: u64, mtime: u64) {
-        critical_section::with(|_cs| {
+        crate::sync::irq::with(|_cs| {
             self.atime.set(atime);
             self.mtime.set(mtime);
         });
@@ -533,7 +533,7 @@ impl Inode for DevRoot {
     }
 
     fn lookup(&self, name: &str) -> VfsResult<Arc<dyn Inode>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.inodes
                 .borrow(cs)
                 .borrow()
@@ -544,7 +544,7 @@ impl Inode for DevRoot {
     }
 
     fn read_dir(&self) -> VfsResult<Vec<(String, NodeKind)>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let inodes = self.inodes.borrow(cs).borrow();
             // The kind each name actually carries: a listing that calls the
             // directories char devices is how `ls /dev` lies.
@@ -581,7 +581,7 @@ impl Inode for DevRoot {
             NodeKind::Dir | NodeKind::Socket => {}
             _ => return Err(VfsError::Unsupported),
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inodes = self.inodes.borrow(cs).borrow_mut();
             if inodes.contains_key(name) {
                 return Err(VfsError::Exists);
@@ -609,7 +609,7 @@ impl Inode for DevRoot {
     /// links every hotplugged disk into `/dev/block` and `/dev/disk` - without
     /// this the whole pass died on the first `ln -sf`.
     fn symlink(&self, name: &str, target: &str) -> VfsResult<Arc<dyn Inode>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inodes = self.inodes.borrow(cs).borrow_mut();
             if inodes.contains_key(name) {
                 return Err(VfsError::Exists);
@@ -637,7 +637,7 @@ impl Inode for DevRoot {
     /// file or a symlink is served, and `unlink` of a directory - a mount point
     /// among them - answers `EISDIR` (21).
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut inodes = self.inodes.borrow(cs).borrow_mut();
             match inodes.get(name).map(|node| node.metadata().kind) {
                 None => Err(VfsError::NoEntry),
@@ -666,7 +666,7 @@ impl Inode for DevRoot {
     /// goes, so a refused `rmdir` leaves the directory where it was.
     fn rmdir(&self, name: &str) -> VfsResult<()> {
         check_empty_dir(&self.lookup(name)?)?;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.inodes
                 .borrow(cs)
                 .borrow_mut()
@@ -771,7 +771,7 @@ impl DevDirNode {
     /// own read/ioctl face - gets them into `/dev/input/` rather than the
     /// `/dev` root, which is the path udev and `libinput` look in.
     pub(crate) fn insert(&self, name: &str, inode: Arc<dyn Inode>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.children
                 .borrow(cs)
                 .borrow_mut()
@@ -787,7 +787,7 @@ impl DevDirNode {
     /// device of that kind can never be given, since names here are not reused
     /// by accident.
     pub(crate) fn remove(&self, name: &str) -> bool {
-        critical_section::with(|cs| self.children.borrow(cs).borrow_mut().remove(name).is_some())
+        crate::sync::irq::with(|cs| self.children.borrow(cs).borrow_mut().remove(name).is_some())
     }
 }
 
@@ -817,7 +817,7 @@ impl Inode for DevDirNode {
     }
 
     fn lookup(&self, name: &str) -> VfsResult<Arc<dyn Inode>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.children
                 .borrow(cs)
                 .borrow()
@@ -828,7 +828,7 @@ impl Inode for DevDirNode {
     }
 
     fn read_dir(&self) -> VfsResult<Vec<(String, NodeKind)>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let children = self.children.borrow(cs).borrow();
             Ok(children
                 .iter()
@@ -852,7 +852,7 @@ impl Inode for DevDirNode {
             NodeKind::Dir | NodeKind::Socket => {}
             _ => return Err(VfsError::Unsupported),
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut children = self.children.borrow(cs).borrow_mut();
             if children.contains_key(name) {
                 return Err(VfsError::Exists);
@@ -877,7 +877,7 @@ impl Inode for DevDirNode {
     }
 
     fn symlink(&self, name: &str, target: &str) -> VfsResult<Arc<dyn Inode>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut children = self.children.borrow(cs).borrow_mut();
             if children.contains_key(name) {
                 return Err(VfsError::Exists);
@@ -899,7 +899,7 @@ impl Inode for DevDirNode {
     /// else (`docs/uapi/` §5.2; `docs/notes/probes/probe_devfs_doors.c` measured the
     /// word on a host).
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut children = self.children.borrow(cs).borrow_mut();
             match children.get(name).map(|node| node.metadata().kind) {
                 None => Err(VfsError::NoEntry),
@@ -918,7 +918,7 @@ impl Inode for DevDirNode {
     /// asked of the root's own children, are on `DevRoot`'s `rmdir` above.
     fn rmdir(&self, name: &str) -> VfsResult<()> {
         check_empty_dir(&self.lookup(name)?)?;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.children
                 .borrow(cs)
                 .borrow_mut()
@@ -967,7 +967,7 @@ impl DevFs {
             dev_id: (major, minor),
             perms: NodePerms::new(birth_mode(name), 0, 0),
         });
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let prev = self
                 .root
                 .inodes
@@ -991,7 +991,7 @@ impl DevFs {
             children: RefLock::new(BTreeMap::new()),
             next_ino: self.root.next_ino.clone(),
         });
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let prev = self
                 .root
                 .inodes
@@ -1013,7 +1013,7 @@ impl DevFs {
     /// answer to the same name.
     pub fn register_symlink(&self, name: &str, target: &str) {
         let ino = self.root.next_ino.fetch_add(1, Ordering::Relaxed);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let prev = self.root.inodes.borrow(cs).borrow_mut().insert(
                 String::from(name),
                 Arc::new(DevSymlinkNode {
@@ -1040,7 +1040,7 @@ impl DevFs {
     /// only guess at the names a driver registers dynamically (`event0`,
     /// `tty3`).
     pub fn register_node(&self, name: &str, inode: Arc<dyn Inode>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let prev = self
                 .root
                 .inodes
@@ -1074,7 +1074,7 @@ impl DevFs {
             dev_id,
             perms: NodePerms::new(BIRTH_RESTRICTED, 0, 0),
         });
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let prev = self
                 .root
                 .inodes
@@ -1190,7 +1190,7 @@ mod tests {
         }
 
         fn write(&self, buf: &[u8]) -> usize {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 self.got.borrow(cs).borrow_mut().extend_from_slice(buf);
             });
             buf.len()
@@ -1273,7 +1273,7 @@ mod tests {
         let file = File::new(fs.root().lookup("sink").unwrap());
         assert_eq!(file.write(b"hi").unwrap(), 2);
         assert_eq!(file.write(b" there").unwrap(), 6);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             assert_eq!(&*dev.got.borrow(cs).borrow(), b"hi there");
         });
     }

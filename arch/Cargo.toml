@@ -43,20 +43,18 @@ mpos-spin = { path = "../crates/spin" }
 mpos-vm = { path = "../crates/vm" }
 mpos-bootinfo = { path = "../crates/bootinfo" }
 
-# The interrupt-masking critical section: `hal::tx_ring` locks with it and each
-# port implements it (`arch/<arch>/critical.rs`). `restore-state-bool` is the
-# shape both ports use - "were interrupts on when this section began" - and it
-# is named here rather than inherited from the kernel's own block because a
-# crate declares its own features; the two unify to one answer.
+# The interrupt mask: `hal::tx_ring` locks with it and each port supplies the
+# two symbols behind it (`arch/<arch>/irq.rs`). It is a crate of this tree's own
+# (`crates/irq`), because the mask is a value the caller holds rather than a
+# closure into a foreign crate's global implementation hook.
 #
 # Gated to the kernel's targets rather than unconditional, because the only user
 # is `hal::tx_ring` and `hal` is not built for the loader. Cargo says so itself
 # - an ungated entry reports `unused dependency` for `x86_64-unknown-uefi`, and
 # an unused dependency is a dependency that will be wrong without anyone
 # noticing.
-[target.'cfg(target_os = "none")'.dependencies.critical-section]
-version = "1.2"
-features = ["restore-state-bool"]
+[target.'cfg(target_os = "none")'.dependencies]
+mpos-irq = { path = "../crates/irq" }
 
 # x86_64's own machine: the interrupt-descriptor and selector-table crates, the
 # 16550 crate's register definitions, `spin::Once` for the two tables that are

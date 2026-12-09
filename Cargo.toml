@@ -200,12 +200,12 @@ tracing = { version = "0.1", default-features = false }
 [dev-dependencies]
 mpos-pci = { path = "crates/pci", features = ["test-helpers"] }
 
-# Both bare-metal machines: the interrupt-masking critical section every layer
-# below the scheduler locks with. Each `arch/<arch>/critical.rs` supplies the
-# implementation - `cli`/`sti` on x86_64, the `DAIF` mask on aarch64 - so the
-# dependency itself is shared even though the machine body is not.
+# Both bare-metal machines: the interrupt mask every layer below the scheduler
+# takes. Each `arch/<arch>/irq.rs` supplies the two symbols behind it - `cli`/
+# `sti` on x86_64, the `DAIF` mask on aarch64 - so the crate is shared even
+# though the machine body is not.
 [target.'cfg(target_os = "none")'.dependencies]
-critical-section = { version = "1.2", features = ["restore-state-bool"] }
+mpos-irq = { path = "crates/irq" }
 
 # The machine layer, as a crate of its own: the HAL (`mpos_arch::hal`) and the
 # two ports (`mpos_arch::arch::{x86_64,aarch64}`). `src/lib.rs` re-exports both
@@ -217,10 +217,10 @@ critical-section = { version = "1.2", features = ["restore-state-bool"] }
 # said.
 mpos-arch = { path = "arch" }
 
-# The host test build compiles the VFS too, which locks; `std` picks the stock
-# critical section for hosted targets.
+# The host test build compiles the VFS too, which masks; the same crate answers
+# a process-wide mutex on hosted targets.
 [target.'cfg(not(target_os = "none"))'.dependencies]
-critical-section = { version = "1.2", features = ["std"] }
+mpos-irq = { path = "crates/irq" }
 
 # x86_64-only: mpos-boot is the x86_64 UEFI loader, the 16550 driver talks to
 # port I/O, and the IDT's one-time init is the only spin::Once user. The network

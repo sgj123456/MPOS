@@ -176,7 +176,7 @@ impl MmioBlk {
         // device, so a parked reader holding neither is what lets the handler
         // run at all. The claim is also what lets the drain below run: it
         // proves any completed entry already in the ring has no living owner.
-        let token = critical_section::with(|cs| {
+        let token = crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             super::drain_abandoned(&mut device);
             // SAFETY: the buffers are borrowed by the device from here until
@@ -226,7 +226,7 @@ impl MmioBlk {
             if self.mailbox.completed.load(Ordering::Acquire) {
                 break;
             }
-            let done = critical_section::with(|cs| {
+            let done = crate::sync::irq::with(|cs| {
                 let mut device = self.device.borrow(cs).borrow_mut();
                 if device.peek_used() == Some(token) {
                     // The wire lost the wake but the work is done: mark the
@@ -254,7 +254,7 @@ impl MmioBlk {
         // never lands is a named panic rather than a frozen wire.
         let mut looks = 0u32;
         loop {
-            let present = critical_section::with(|cs| {
+            let present = crate::sync::irq::with(|cs| {
                 self.device.borrow(cs).borrow_mut().peek_used() == Some(token)
             });
             if present {
@@ -267,7 +267,7 @@ impl MmioBlk {
             );
             core::hint::spin_loop();
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             // SAFETY: as at submit - this task parked inside the call, and the
             // token is this request's own.
@@ -301,7 +301,7 @@ impl MmioBlk {
     /// caller's claim any head it finds is abandoned by the same proof the
     /// drain carries, so the drain runs first.
     fn transfer_sync(&self, block: usize, xfer: Xfer<'_>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             super::drain_abandoned(&mut device);
             let result = match xfer {
@@ -368,7 +368,7 @@ impl BlockDev for MmioBlk {
     }
 
     fn flush(&self) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             device.flush().is_ok()
         })
@@ -448,7 +448,7 @@ impl Mailbox {
     /// whole claim is one critical section, so a release interleaved between
     /// the swap and the waiter store cannot admit a second submitter.
     fn begin_request(&self, me: crate::sched::TaskId) -> bool {
-        critical_section::with(|_| {
+        crate::sync::irq::with(|_| {
             // Taken means taken **by a living tenant**. A holder whose slot
             // now names a different generation (or nobody) died without
             // retiring; its transfer cannot come back, so the claim is the
@@ -501,7 +501,7 @@ impl Mailbox {
     /// task table's own - one entry per waiting task, however often it is
     /// armed.
     fn register(&self, me: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut queue = self.queue.borrow(cs).borrow_mut();
             if !queue.contains(&me.0) {
                 queue.push(me.0);
@@ -514,7 +514,7 @@ impl Mailbox {
     /// wake is handed.
     fn finish_request(&self, me: crate::sched::TaskId) {
         let _ = me;
-        let queued = critical_section::with(|cs| {
+        let queued = crate::sync::irq::with(|cs| {
             self.busy.store(false, Ordering::Release);
             self.waiter.store(usize::MAX, Ordering::Release);
             self.holder_slot.store(usize::MAX, Ordering::Release);
@@ -545,7 +545,7 @@ static ARMED: crate::sync::spin::RefLock<alloc::vec::Vec<(u32, SharedBlk, Arc<Ma
 /// which is free at interrupt time because a transfer parks holding neither.
 #[allow(dead_code)]
 fn ack(device: &SharedBlk) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let _ = device.borrow(cs).borrow_mut().ack_interrupt();
     });
 }
@@ -559,7 +559,7 @@ fn ack(device: &SharedBlk) {
 /// A line that matches no entry - a driver that armed and went away - is
 /// acknowledged here too, by the entry it left behind, or it would storm.
 pub fn complete_irq() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let armed = ARMED.borrow(cs).borrow();
         for (line, device, mailbox) in armed.iter() {
             // Ack every registered device whose line is up: reading the
@@ -599,7 +599,7 @@ pub fn blockdev(virt: usize, size: usize, line: u32) -> Option<Arc<dyn BlockDev>
         // unmask. A window whose node names no line keeps the synchronous
         // transfer: the machine's answer for a device that cannot interrupt
         // is the shape this kernel shipped with, not a park that never ends.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             ARMED
                 .borrow(cs)
                 .borrow_mut()
@@ -651,7 +651,7 @@ impl super::SelftestBlk for MmioBlk {
         }
         let mut req = BlkReq::default();
         let mut resp = BlkResp::default();
-        let token = critical_section::with(|cs| {
+        let token = crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             super::drain_abandoned(&mut device);
             // SAFETY: the buffers are lent to the device for the transfer, and
@@ -667,7 +667,7 @@ impl super::SelftestBlk for MmioBlk {
         // from the entry. Two seconds is an order past any real latency.
         let deadline = crate::hal::since_boot_nanos() + 2_000_000_000;
         while crate::hal::since_boot_nanos() < deadline {
-            let done = critical_section::with(|cs| {
+            let done = crate::sync::irq::with(|cs| {
                 let mut device = self.device.borrow(cs).borrow_mut();
                 device.peek_used() == Some(token)
             });
@@ -748,7 +748,7 @@ impl NetDevice for MmioNet {
     /// buffer the device cannot fill, and the queue would shrink by one every time
     /// a frame arrived.
     fn poll(&self) -> Option<Vec<u8>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             if !device.can_recv() {
                 return None;
@@ -775,7 +775,7 @@ impl NetDevice for MmioNet {
     /// refusal - a full or absent queue, so the frame is gone as it would be on the
     /// wire.
     fn transmit(&self, frame: &[u8]) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut device = self.device.borrow(cs).borrow_mut();
             if !device.can_send() {
                 return false;
@@ -795,7 +795,7 @@ impl NetDevice for MmioNet {
     /// here rather than absent because `net` calls it on the seam, and a machine
     /// whose device is polled only answers it honestly.
     fn ack_interrupt(&self) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let _ = self.device.borrow(cs).borrow_mut().ack_interrupt();
         });
     }
@@ -1220,13 +1220,13 @@ pub mod kunit {
         let me = crate::sched::current();
         mailbox.register(me);
         mailbox.register(me);
-        let queued = critical_section::with(|cs| mailbox.queue.borrow(cs).borrow().clone());
+        let queued = crate::sync::irq::with(|cs| mailbox.queue.borrow(cs).borrow().clone());
         crate::case_check!(
             queued == alloc::vec![me.0],
             "two arms queued the waiter {queued:?} times instead of once"
         );
         mailbox.finish_request(me);
-        let after = critical_section::with(|cs| mailbox.queue.borrow(cs).borrow().clone());
+        let after = crate::sync::irq::with(|cs| mailbox.queue.borrow(cs).borrow().clone());
         crate::case_check!(
             after.is_empty(),
             "a retire left {after:?} on the claim queue"

@@ -767,6 +767,7 @@ const LEAF_CRATES: &[&str] = &[
     "mpos-sdhci",
     "mpos-usb",
     "mpos-gpu",
+    "mpos-irq",
     "mpos-evdev",
     "mpos-uinput",
     "mpos-fdt",

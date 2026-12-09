@@ -263,7 +263,7 @@ pub fn query(
     lo: i64,
     hi: i64,
 ) -> Option<Lock> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         prune_dead(&mut table);
         find_conflict(&table, dev, ino, owner, class, kind, lo, hi).map(|i| table[i])
@@ -285,7 +285,7 @@ pub fn set(
     hi: i64,
     ofd: bool,
 ) -> Result<(), u32> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         prune_dead(&mut table);
         if let Some(k) = kind
@@ -338,7 +338,7 @@ pub fn drop_with_description(locks: &mut Vec<Lock>, dev: u64, ino: u64, ofd: u64
 /// frees.
 #[cfg(target_os = "none")]
 pub fn release_on_close(dev: u64, ino: u64, pid: u32) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         let before = table.len();
         drop_on_close(&mut table, dev, ino, pid);
@@ -352,7 +352,7 @@ pub fn release_on_close(dev: u64, ino: u64, pid: u32) {
 /// half of the same close.
 #[cfg(target_os = "none")]
 pub fn release_description(dev: u64, ino: u64, ofd: u64) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         let before = table.len();
         drop_with_description(&mut table, dev, ino, ofd);
@@ -415,7 +415,7 @@ fn take_owned(locks: &mut Vec<Lock>, owner: u32) -> Vec<(u64, u64)> {
 /// the owner is the whole of the question (`NOTES.md` §11.1.3).
 #[cfg(target_os = "none")]
 pub fn release_on_process_exit(_files: &[alloc::sync::Arc<crate::vfs::file::File>], owner: u32) {
-    let freed = critical_section::with(|cs| {
+    let freed = crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         take_owned(&mut table, owner)
     });
@@ -449,7 +449,7 @@ pub fn is_free(
     lo: i64,
     hi: i64,
 ) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = FILE_LOCKS.borrow(cs).borrow();
         match kind {
             None => true,
@@ -476,7 +476,7 @@ pub fn set_or_arm(
     hi: i64,
     ofd: bool,
 ) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         prune_dead(&mut table);
         if let Some(k) = kind
@@ -502,7 +502,7 @@ pub fn set_or_arm(
 /// Stop waiting for a file (a blocked task that abandoned on a signal).
 #[cfg(target_os = "none")]
 pub fn disarm(tid: usize) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         LOCK_WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -515,7 +515,7 @@ pub fn disarm(tid: usize) {
 /// `FILE_LOCKS`, so the two never invert.
 #[cfg(target_os = "none")]
 fn wake_waiters(dev: u64, ino: u64) {
-    let tids: Vec<usize> = critical_section::with(|cs| {
+    let tids: Vec<usize> = crate::sync::irq::with(|cs| {
         let mut waiters = LOCK_WAITERS.borrow(cs).borrow_mut();
         let hit: Vec<usize> = waiters
             .iter()

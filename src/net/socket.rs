@@ -216,7 +216,7 @@ fn echo_park(handle: usize, id: crate::sched::policy::TaskId, register: bool) {
 /// Measured on the shape that caught it - QEMU's BOOTP reply is a 576-byte IP
 /// packet, and a 512-byte slot dropped every one of them whole.
 fn push_into(queue: &EchoQueue, packet: &[u8]) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut q = queue.borrow(cs).borrow_mut();
         q.push_back(packet.to_vec());
         while q.len() > RAW_ECHO_FRAMES {
@@ -4475,7 +4475,7 @@ fn raw_wildcard_recv(
         // a copy and a pop from two separate critical sections would let a
         // second reader on the same descriptor pop the packet this one copied.
         #[allow(clippy::question_mark)]
-        let answer = critical_section::with(|cs| {
+        let answer = crate::sync::irq::with(|cs| {
             let mut q = queue.borrow(cs).borrow_mut();
             let Some(slot) = q.front() else {
                 return None;
@@ -4525,7 +4525,7 @@ fn raw_wildcard_recv(
         let me = crate::sched::current();
         echo_park(handle, me, true);
         let end = crate::sched::block_until_interruptible(|| {
-            critical_section::with(|cs| !queue.borrow(cs).borrow().is_empty())
+            crate::sync::irq::with(|cs| !queue.borrow(cs).borrow().is_empty())
         });
         echo_park(handle, me, false);
         match end {

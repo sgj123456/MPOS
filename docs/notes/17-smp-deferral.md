@@ -146,3 +146,44 @@ core owns, `table_mut` its only door). A new naming outside them fails the sweep
 The checker's own test builds a three-file tree - one allowlisted, one allowlisted-but-comment-only, one
 bare - and requires exactly the bare one to be reported, so a checker that stopped telling a comment from
 a use fails on its own pin rather than reporting a clean tree.
+
+## The mask is a value of this tree's own (2026-12-09)
+
+`critical-section` 1.2 is gone from the tree. What replaced it is `crates/irq`, a
+leaf with no dependencies, and the shape it changes is the one that made the
+four-core work hard to reason about: a mask was a *closure* (`with(|cs| …)`), so
+a piece of code could not name it, hold it across a call, or say "this mask is
+still mine while `switch_context` runs". The scheduler's swap is exactly that
+case — it happens inside the masked region and the mask must survive the return
+of the call that will release it.
+
+The new shape is two pieces:
+
+* `irq::mask()` returns an `IrqGuard` (a `bool` on bare metal, a process-wide
+  `std::sync::Mutex` + thread-local depth on the host). Its `Drop` restores what
+  the core had on entry, so nesting is correct and `!Send` is structural
+  (`PhantomData<*const ()>`): a mask is a fact about *this* core.
+* `irq::with(|cs| …)` keeps the old call shape, and `cs` is `irq::Cs<'a>` — a
+  zero-sized token whose lifetime is the guard's borrow. That is what keeps the
+  one property worth keeping from `critical_section`: `RefLock::borrow(cs)` ties
+  its borrow to the token, so a borrow still cannot outlive the mask. (`Cs` is
+  `Copy`, because a body borrows several cells with the same token.)
+
+`irq::Masked<T>` is the old `critical_section::Mutex<T>` container, kept for the
+two sites that genuinely want it (the heap's same-core re-entry catch, the
+single-owner task table) and re-documented as a *mask, not a lock*. The
+allowlist gate now looks for `mpos_irq::Masked` instead of the old name.
+
+The machine body is two symbols per port — `mpos_irq_mask()` / `mpos_irq_unmask()`
+in `arch/<arch>/irq.rs`, declared `extern "Rust"` by the leaf — so the machine
+that forgets one fails to link rather than running unmasked, and the two
+`set_impl!` blocks (and the whole of `critical.rs`) are deleted. The host body is
+the contract host tests were already written against.
+
+**Measured.** Migration was mechanical: 802 `critical_section::with` sites in
+`src`, 8 in `arch`, 3 in the leaf crates (`term`, `blk`, `gpu`), plus the two
+`Masked` containers. `cargo build -p mpos` is clean for
+`x86_64-unknown-none`, `aarch64-unknown-none --release` and the host `--lib`;
+`cargo test -p mpos --lib` = 953 passed, 0 failed; `cargo fmt --check` (both
+workspaces), `cargo xtask clippy` and `cargo xtask depgraph` are within their
+ratchets.

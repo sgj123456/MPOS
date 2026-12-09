@@ -2800,7 +2800,7 @@ pub(crate) fn socket_ready(handle: usize) -> crate::vfs::Ready {
                 // only one that ever fills (the seam copies a delivered packet
                 // in), and its readiness is what ends a blocking `recvfrom`.
                 let echoed_ready =
-                    critical_section::with(|cs| !echoed.borrow(cs).borrow().is_empty());
+                    crate::sync::irq::with(|cs| !echoed.borrow(cs).borrow().is_empty());
                 crate::vfs::Ready {
                     read: sock.can_recv() || echoed_ready,
                     write: sock.can_send(),

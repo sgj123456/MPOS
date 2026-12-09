@@ -267,7 +267,7 @@ impl Epoll {
         // first, so every question below - EEXIST, ENOENT, EPERM - is asked
         // about a list that holds only what the caller still has open,
         // which is the list Linux keeps.
-        let answer = critical_section::with(|cs| {
+        let answer = crate::sync::irq::with(|cs| {
             let mut entries = self.state.borrow(cs).borrow_mut();
             entries.retain(|entry| alive(caller, entry));
 
@@ -459,7 +459,7 @@ impl Epoll {
     /// after the entry exists, so a `poll_ready_client` here sees the new
     /// descriptor through the same door a scan does.
     fn join_parked_waiters(&self, caller: &FdTable, fd: i32) {
-        let waiters = critical_section::with(|cs| self.waiters.borrow(cs).borrow().clone());
+        let waiters = crate::sync::irq::with(|cs| self.waiters.borrow(cs).borrow().clone());
         let Ok(file) = caller.clone_at(fd) else {
             return;
         };
@@ -496,7 +496,7 @@ impl Epoll {
     /// Linux drops them at close.
     pub fn collect(&self, caller: &FdTable, out: &mut Vec<Reported>) {
         out.clear();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut entries = self.state.borrow(cs).borrow_mut();
             entries.retain(|entry| alive(caller, entry));
             let capacity = out.capacity();
@@ -541,7 +541,7 @@ impl Epoll {
     /// one node is watched twice: a plain `poll_unsubscribe` would take the
     /// task off a node another entry still wants it on.
     fn reconcile_parked_waiters(&self, departed: &Arc<dyn Inode>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let waiters = self.waiters.borrow(cs).borrow().clone();
             let entries = self.state.borrow(cs).borrow();
             for id in waiters {
@@ -566,7 +566,7 @@ impl Epoll {
     /// call, not the next clock tick. The counterpart takes every
     /// registration back when the wait is over, whatever it answered.
     pub fn subscribe_waits(&self, id: crate::sched::policy::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             {
                 let mut waiters = self.waiters.borrow(cs).borrow_mut();
                 if !waiters.contains(&id) {
@@ -586,7 +586,7 @@ impl Epoll {
     /// in events, in a timeout, in an interruption - no longer wants to
     /// hear from the nodes it was watching.
     pub fn unsubscribe_waits(&self, id: crate::sched::policy::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|w| *w != id);
             for entry in self.state.borrow(cs).borrow().iter() {
                 entry.file.inode().poll_unsubscribe(id);
@@ -598,7 +598,7 @@ impl Epoll {
     /// it, so a park on this instance must re-ask once a tick - the floor
     /// `poll(2)` keeps under every timeout (see `Inode::ready_without_waker`).
     pub fn needs_tick(&self) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -618,7 +618,7 @@ impl Epoll {
     /// spuriously true, and a spurious wakeup is the one lie `poll(2)`
     /// permits itself.
     pub fn any_ready(&self) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state.borrow(cs).borrow().iter().any(|entry| {
                 if entry.dead {
                     return false;
@@ -827,7 +827,7 @@ fn nesting_check(this: &Epoll, target: &Epoll) -> Result<(), isize> {
         if depth == 0 {
             return Err(crate::err::ELOOP);
         }
-        let nested = critical_section::with(|cs| {
+        let nested = crate::sync::irq::with(|cs| {
             ep.state
                 .borrow(cs)
                 .borrow()
@@ -935,7 +935,7 @@ impl Inode for Epoll {
     /// epoll watching nothing.
     fn fdinfo_lines(&self) -> Option<alloc::string::String> {
         let mut text = alloc::string::String::new();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for entry in self.state.borrow(cs).borrow().iter() {
                 let inode = entry.file.inode();
                 let dev = match entry.file.dev() {

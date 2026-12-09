@@ -50,7 +50,7 @@ static ROOT: RefLock<Option<Arc<PidNs>>> = RefLock::new(None);
 
 /// The init namespace, created on first use.
 pub fn root_ns() -> Arc<PidNs> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         ROOT.borrow(cs)
             .borrow_mut()
             .get_or_insert_with(|| PidNs::root(crate::vfs::ns::mint()))

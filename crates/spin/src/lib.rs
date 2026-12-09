@@ -177,7 +177,7 @@ impl<T> Locked<T> {
     /// caller can hold the value unprotected. The closure is the only path to
     /// the value, and its return type cannot borrow from it.
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        critical_section::with(|_cs| {
+        mpos_irq::with(|_cs| {
             let _guard = self.lock.lock();
             f(&self.cell.borrow())
         })
@@ -185,7 +185,7 @@ impl<T> Locked<T> {
 
     /// [`Locked::with`] with exclusive access.
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        critical_section::with(|_cs| {
+        mpos_irq::with(|_cs| {
             let _guard = self.lock.lock();
             f(&mut self.cell.borrow_mut())
         })
@@ -493,9 +493,9 @@ impl<T> RefLock<T> {
     ///
     /// `_cs` is accepted and dropped for source compatibility with the
     /// `critical_section::Mutex<RefCell<T>>` it replaces: the caller is still
-    /// inside `critical_section::with`, which is what keeps a same-core task
+    /// inside `mpos_irq::with`, which is what keeps a same-core task
     /// from being preempted while it holds the lock.
-    pub fn borrow<'a>(&'a self, _cs: critical_section::CriticalSection<'a>) -> RefBorrow<'a, T> {
+    pub fn borrow<'a>(&'a self, _cs: mpos_irq::Cs<'a>) -> RefBorrow<'a, T> {
         RefBorrow {
             guard: self.lock.lock(),
             cell: &self.cell,

@@ -41,10 +41,10 @@
 
 pub(crate) mod checks;
 pub(crate) mod context;
-pub(crate) mod critical;
 pub(crate) mod discovery;
 pub(crate) mod gic;
 pub(crate) mod gicv3;
+pub(crate) mod irq;
 /// Where a BAR the firmware handed out is mapped - the aarch64 half of
 /// `hal::map_mmio_window`. It has a window to allocate from because PCIe is
 /// here now (`NOTES.md` §9.1's gap): the ECAM walk and the AHCI driver both ask

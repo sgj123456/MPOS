@@ -281,13 +281,13 @@ impl MountTable {
     /// this namespace's root" and a caller left holding the old one would be
     /// jailed in a tree the namespace it just joined does not have.
     pub fn ns_root(&self) -> Option<Arc<dyn super::Inode>> {
-        critical_section::with(|cs| self.root.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())
     }
 
     /// The number this namespace is known by, minted on first ask and stable
     /// from then on (`/proc/<pid>/ns/mnt` reads `mnt:[<this>]`).
     pub fn ns_id(&self) -> u64 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slot = self.ns_id.borrow(cs).borrow_mut();
             if *slot == 0 {
                 *slot = crate::vfs::ns::mint();
@@ -325,7 +325,7 @@ impl MountTable {
     /// namespace.
     pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Arc<MountTable> {
         let fresh = Arc::new(MountTable::new());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             // Minted now, and *owned* now, for the reason above.
             *fresh.ns_id.borrow(cs).borrow_mut() = crate::vfs::ns::mint_owned(owner);
             *fresh.root.borrow(cs).borrow_mut() = self.root.borrow(cs).borrow().clone();
@@ -411,7 +411,7 @@ impl MountTable {
         // inside it.
         let dev = self.next_anon_dev();
         let mount_id = self.next_mount_id();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut root = self.root.borrow(cs).borrow_mut();
             assert!(root.is_none(), "the root filesystem is already mounted");
             *root = Some(fs.root());
@@ -429,7 +429,7 @@ impl MountTable {
     /// The root inode, for the one caller that needs to start a walk from
     /// "the beginning" without a path: a task whose cwd was never set.
     pub fn root_inode(&self) -> Arc<dyn Inode> {
-        critical_section::with(|cs| self.root.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())
             .expect("no root filesystem is mounted")
     }
 
@@ -448,7 +448,7 @@ impl MountTable {
     /// not a block driver's, and virtio's disks are numbered under 254 and SATA's
     /// under 8.
     fn next_anon_dev(&self) -> u64 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let seq = self.anon_seq.borrow(cs);
             let mut seq = seq.borrow_mut();
             let minor = *seq;
@@ -463,7 +463,7 @@ impl MountTable {
     /// borrows the instance's `id` and `dev` - it is a second mount, and
     /// mountinfo is a list of mounts.
     fn next_mount_id(&self) -> u64 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let seq = self.mount_seq.borrow(cs);
             let mut seq = seq.borrow_mut();
             let id = *seq;
@@ -483,7 +483,7 @@ impl MountTable {
     /// not lose it, and a caller's borrowed `&dyn FileSystem` has no answer to
     /// the questions above at all.
     pub(crate) fn mount(&self, path: &str, fs: Arc<dyn FileSystem>) -> VfsResult<()> {
-        if critical_section::with(|cs| self.root.borrow(cs).borrow().is_none()) {
+        if crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().is_none()) {
             return Err(VfsError::NoRoot);
         }
         let trimmed = path.trim_end_matches('/');
@@ -503,7 +503,7 @@ impl MountTable {
         if at.metadata().kind != NodeKind::Dir {
             return Err(VfsError::NotDir);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, &at)) {
                 return Err(VfsError::Busy);
@@ -531,7 +531,7 @@ impl MountTable {
 
     /// The next filesystem instance id. Ids start at 1: 0 is the root's.
     fn next_fs_id(&self) -> u64 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let seq = self.fs_seq.borrow(cs);
             let mut seq = seq.borrow_mut();
             let id = *seq;
@@ -547,7 +547,7 @@ impl MountTable {
     fn refresh_mount_points(&self) {
         // The table is copied out first: naming each mount point walks the
         // tree with `path_of`, and that walk takes the same lock.
-        let (root_fstype, root_dev, entries) = critical_section::with(|cs| {
+        let (root_fstype, root_dev, entries) = crate::sync::irq::with(|cs| {
             let fstype = self.root_fstype.borrow(cs).borrow().clone();
             let dev = *self.root_dev.borrow(cs).borrow();
             let entries: Vec<(Arc<dyn Inode>, u64, u64, alloc::string::String)> = self
@@ -578,7 +578,7 @@ impl MountTable {
                 });
             }
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             *self.mount_points.borrow(cs).borrow_mut() = points;
         });
     }
@@ -588,7 +588,7 @@ impl MountTable {
     /// makes one function the whole of "what serves this path".
     fn serving_point(&self, path: &str) -> MountPoint {
         let trimmed = super::path::normalize(path);
-        let points = critical_section::with(|cs| self.mount_points.borrow(cs).borrow().clone());
+        let points = crate::sync::irq::with(|cs| self.mount_points.borrow(cs).borrow().clone());
         let mut best: Option<MountPoint> = None;
         for point in points.iter() {
             let mp = point.path.as_str();
@@ -608,7 +608,7 @@ impl MountTable {
         best.unwrap_or_else(|| MountPoint {
             path: alloc::string::String::from("/"),
             id: 0,
-            dev: critical_section::with(|cs| *self.root_dev.borrow(cs).borrow()),
+            dev: crate::sync::irq::with(|cs| *self.root_dev.borrow(cs).borrow()),
             fstype: alloc::string::String::from("unknown"),
         })
     }
@@ -659,7 +659,7 @@ impl MountTable {
     /// walk makes; a number no record claims answers the root slot, the
     /// fallback every other door here takes.
     fn point_of_dev(&self, dev: u64) -> MountPoint {
-        let points = critical_section::with(|cs| self.mount_points.borrow(cs).borrow().clone());
+        let points = crate::sync::irq::with(|cs| self.mount_points.borrow(cs).borrow().clone());
         let mut best: Option<MountPoint> = None;
         for point in points.iter() {
             if point.dev != dev {
@@ -700,11 +700,11 @@ impl MountTable {
         let point = self.point_of_dev(dev);
         if point.id == 0 {
             return (
-                critical_section::with(|cs| self.root_fs.borrow(cs).borrow().clone()),
+                crate::sync::irq::with(|cs| self.root_fs.borrow(cs).borrow().clone()),
                 point.fstype,
             );
         }
-        let fs = critical_section::with(|cs| {
+        let fs = crate::sync::irq::with(|cs| {
             self.mounts
                 .borrow(cs)
                 .borrow()
@@ -719,7 +719,7 @@ impl MountTable {
     /// path to look the answer up by: a mount's own root names that mount;
     /// anything else is served by the root filesystem.
     pub fn dev_of_inode(&self, inode: &Arc<dyn Inode>) -> u64 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.mounts
                 .borrow(cs)
                 .borrow()
@@ -736,7 +736,7 @@ impl MountTable {
     /// `root_fs`; a table entry serves from its own `fs`.
     pub fn fs_serving_path(&self, path: &str) -> Option<alloc::sync::Arc<dyn super::FileSystem>> {
         let (id, _) = self.fs_of_path(path);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             if id == 0 {
                 self.root_fs.borrow(cs).borrow().clone()
             } else {
@@ -757,7 +757,7 @@ impl MountTable {
         &self,
         inode: &alloc::sync::Arc<dyn super::Inode>,
     ) -> Option<alloc::sync::Arc<dyn super::FileSystem>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.mounts
                 .borrow(cs)
                 .borrow()
@@ -775,7 +775,7 @@ impl MountTable {
     /// separately; a bind mount borrows its target's instance and is asked
     /// twice, which costs a hash-less walk of the dirty list and nothing else.
     pub fn sync_all(&self) {
-        let (root, mounts) = critical_section::with(|cs| {
+        let (root, mounts) = crate::sync::irq::with(|cs| {
             (
                 self.root_fs.borrow(cs).borrow().clone(),
                 self.mounts
@@ -817,7 +817,7 @@ impl MountTable {
         // and judged afterwards.
         let promoted = self.path_of(at);
         let named: alloc::vec::Vec<(Arc<dyn Inode>, Option<alloc::string::String>)> =
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 self.mounts
                     .borrow(cs)
                     .borrow()
@@ -833,7 +833,7 @@ impl MountTable {
             // a node with no name - stays behind with the old tree.
             _ => false,
         };
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             let pos = mounts
                 .iter()
@@ -883,7 +883,7 @@ impl MountTable {
         if at.metadata().kind != NodeKind::Dir {
             return Err(VfsError::NotDir);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, at)) {
                 return Err(VfsError::Busy);
@@ -934,7 +934,7 @@ impl MountTable {
         if read_only && !fs.read_only() {
             return Err(VfsError::Unsupported);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, &at)) {
                 return Err(VfsError::Busy);
@@ -1005,7 +1005,7 @@ impl MountTable {
         // filesystem behind it has nothing to alias. That is only reachable
         // before `mount_root`, which is not a state this table serves.
         let fs = self.fs_serving_path(source_path).ok_or(VfsError::NoRoot)?;
-        let serving_read_only = critical_section::with(|cs| {
+        let serving_read_only = crate::sync::irq::with(|cs| {
             if id == 0 {
                 *self.root_read_only.borrow(cs).borrow()
             } else {
@@ -1018,7 +1018,7 @@ impl MountTable {
                     .is_some_and(|m| m.read_only)
             }
         });
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, &at)) {
                 return Err(VfsError::Busy);
@@ -1052,7 +1052,7 @@ impl MountTable {
     /// has only an inode in hand and must carry this into the descriptor, so
     /// attaching a copy of a read-only mount does not widen it.
     pub(crate) fn read_only_of(&self, inode: &Arc<dyn Inode>) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             if self
                 .root
                 .borrow(cs)
@@ -1107,7 +1107,7 @@ impl MountTable {
         // The root slot first. The filesystem that *is* `/` never entered the
         // mount table - it is reached directly - and `mount -o remount,rw /`
         // is exactly how an init's `root` service asks to have it writable.
-        let is_root = critical_section::with(|cs| {
+        let is_root = crate::sync::irq::with(|cs| {
             self.root
                 .borrow(cs)
                 .borrow()
@@ -1115,19 +1115,19 @@ impl MountTable {
                 .is_some_and(|root| Arc::ptr_eq(root, at))
         });
         if is_root {
-            let fs = critical_section::with(|cs| self.root_fs.borrow(cs).borrow().clone());
+            let fs = crate::sync::irq::with(|cs| self.root_fs.borrow(cs).borrow().clone());
             if let Some(fs) = fs {
                 fs.set_read_only(read_only);
                 if read_only && !fs.read_only() {
                     return Err(VfsError::Unsupported);
                 }
             }
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 *self.root_read_only.borrow(cs).borrow_mut() = read_only;
             });
             return Ok(());
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             let entry = mounts
                 .iter_mut()
@@ -1187,7 +1187,7 @@ impl MountTable {
     /// inode - the shape `umount2(2)` arrives in, having resolved the path
     /// against its caller's cwd.
     pub fn unmount_resolved(&self, target: &Arc<dyn Inode>) -> VfsResult<()> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             // The *last* record wins, the way a stack of mounts on one
             // directory peels from the top: a bind shares its source's tree -
@@ -1213,7 +1213,7 @@ impl MountTable {
     /// accesses to files under `path` will see the underlying directory in the
     /// parent filesystem instead.
     pub(crate) fn unmount(&self, path: &str) -> VfsResult<()> {
-        if critical_section::with(|cs| self.root.borrow(cs).borrow().is_none()) {
+        if crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().is_none()) {
             return Err(VfsError::NoRoot);
         }
         let trimmed = path.trim_end_matches('/');
@@ -1225,7 +1225,7 @@ impl MountTable {
         // the mount entry that corresponds to this path.
         let target = self.resolve(trimmed)?;
 
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if let Some(pos) = mounts.iter().position(|m| Arc::ptr_eq(&m.root, &target)) {
                 mounts.remove(pos);
@@ -1251,7 +1251,7 @@ impl MountTable {
     /// pointed into it, with no name left to reach it by - a leak with no
     /// handle. Detaching it is the caller's next step, and a deliberate one.
     pub(crate) fn pivot_root(&self, new_root: &str, put_old: &str) -> VfsResult<()> {
-        let old_root = critical_section::with(|cs| self.root.borrow(cs).borrow().clone())
+        let old_root = crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())
             .ok_or(VfsError::NoRoot)?;
         // Resolved against the *caller*, as `mount(2)` resolves its target: an
         // initramfs's pid 1 runs this with absolute paths from its own cwd, and
@@ -1289,10 +1289,10 @@ impl MountTable {
         // exactly that tree, so it carries this instance. `mount_root` is what
         // puts one there, and a pivot with no root filesystem is a pivot with
         // nothing to park.
-        let demoted_fs = critical_section::with(|cs| self.root_fs.borrow(cs).borrow().clone())
+        let demoted_fs = crate::sync::irq::with(|cs| self.root_fs.borrow(cs).borrow().clone())
             .ok_or(VfsError::NoRoot)?;
 
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             // The root's own identity comes from the mount that made
             // `new_root` reachable: after the pivot that mount is gone, but
@@ -1359,7 +1359,7 @@ impl MountTable {
     /// the graceful form every walk wants, where [`Self::root_inode`] panics for
     /// the one caller that cannot run without a root.
     fn root_opt(&self) -> Option<Arc<dyn Inode>> {
-        critical_section::with(|cs| self.root.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())
     }
 
     /// The root this **caller** is jailed to: its own `chroot` root when it has
@@ -1613,7 +1613,7 @@ impl MountTable {
                             // lookup found is the answer as it stands.
                             child
                         } else {
-                            critical_section::with(|cs| {
+                            crate::sync::irq::with(|cs| {
                                 let mounts = table.mounts.borrow(cs).borrow();
                                 // The newest mount on the point wins, the
                                 // way a stack of mounts peels from the top.
@@ -1768,7 +1768,7 @@ impl MountTable {
     pub fn path_of(&self, target: &Arc<dyn Inode>) -> Option<alloc::string::String> {
         const VISITS_MAX: usize = 512;
 
-        let root = critical_section::with(|cs| self.root.borrow(cs).borrow().clone())?;
+        let root = crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())?;
         if Arc::ptr_eq(&root, target) {
             return Some(alloc::string::String::from("/"));
         }
@@ -1790,7 +1790,7 @@ impl MountTable {
                 let Ok(child) = dir.lookup(&name) else {
                     continue;
                 };
-                let reached = critical_section::with(|cs| {
+                let reached = crate::sync::irq::with(|cs| {
                     let mounts = self.mounts.borrow(cs).borrow();
                     mounts
                         .iter()
@@ -1826,7 +1826,7 @@ impl MountTable {
         // tree, and that walk takes the same lock. Nested takes of the one
         // critical section are not something to lean on.
         let (root_fstype, root_source, root_read_only, root_dev, root_mount_id, entries) =
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let entries: Vec<MountEntry> = self
                     .mounts
                     .borrow(cs)
@@ -1964,7 +1964,7 @@ impl MountTable {
         // is a worse trade than a `..` that does not move.
         const VISITS_MAX: usize = 512;
 
-        let root = critical_section::with(|cs| self.root.borrow(cs).borrow().clone())?;
+        let root = crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())?;
         let mut queue: VecDeque<Arc<dyn Inode>> = VecDeque::from([root]);
         let mut visits = 0usize;
         while let Some(dir) = queue.pop_front() {
@@ -1984,7 +1984,7 @@ impl MountTable {
                 };
                 // What resolving `name` here would actually give: the mount's
                 // root when the name is a mount point, the child otherwise.
-                let reached = critical_section::with(|cs| {
+                let reached = crate::sync::irq::with(|cs| {
                     let mounts = self.mounts.borrow(cs).borrow();
                     mounts
                         .iter()
@@ -2141,7 +2141,7 @@ impl MountTable {
     /// the mounted root where the path form arrives as the mountpoint. The two
     /// are the same mount, and every mount-API question asks this one.
     pub fn holds_mount(&self, inode: &Arc<dyn Inode>) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.mounts
                 .borrow(cs)
                 .borrow()
@@ -2151,7 +2151,7 @@ impl MountTable {
     }
 
     pub fn is_mount_point(&self, inode: &Arc<dyn Inode>) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.mounts
                 .borrow(cs)
                 .borrow()
@@ -2189,7 +2189,7 @@ impl Default for MountTable {
 /// which is exactly what fork inheritance means.
 ///
 /// One critical section for the whole slot because the lock discipline this
-/// module keeps everywhere else is `critical_section::with` — a mutex on both
+/// module keeps everywhere else is `crate::sync::irq::with` — a mutex on both
 /// targets, reentrant-kind on the host — and a second kind of lock here would be
 /// a second thing to reason about for a value that is written exactly once.
 static STATIC: RefLock<Option<Arc<MountTable>>> = RefLock::new(None);
@@ -2204,7 +2204,7 @@ static STATIC: RefLock<Option<Arc<MountTable>>> = RefLock::new(None);
 /// cheap half; cloning the table would be the bug — two handles to one set of
 /// mounts is a shared namespace, which is what fork inheritance means.
 pub fn machine_table() -> Arc<MountTable> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = STATIC.borrow(cs).borrow_mut();
         if slot.is_none() {
             *slot = Some(Arc::new(MountTable::new()));
@@ -2392,7 +2392,7 @@ pub fn fstype_of_inode(inode: &Arc<dyn Inode>) -> alloc::string::String {
     // fact about the mounts that name it, and two tables can name one inode
     // differently (a mount in one namespace, plain directory in another).
     let table = process_fs_context().0.unwrap_or_else(machine_table);
-    let (root_fstype, hits) = critical_section::with(|cs| {
+    let (root_fstype, hits) = crate::sync::irq::with(|cs| {
         let fstype = table
             .root_fstype
             .borrow(cs)
@@ -2422,7 +2422,7 @@ pub fn fstype_of_inode(inode: &Arc<dyn Inode>) -> alloc::string::String {
 /// device behind it.
 pub fn fs_id_of_inode(inode: &Arc<dyn Inode>) -> u64 {
     let table = process_fs_context().0.unwrap_or_else(machine_table);
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         table
             .mounts
             .borrow(cs)

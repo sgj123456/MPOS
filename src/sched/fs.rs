@@ -78,7 +78,7 @@ impl FsStruct {
     /// `unshare(CLONE_FS)` does - the caller keeps what it had and stops sharing
     /// it, which is why an empty copy would be a way to lose the machine.
     pub fn copy(&self) -> Arc<FsStruct> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let state = self.state.borrow(cs).borrow();
             Arc::new(FsStruct {
                 state: RefLock::new(FsState {
@@ -93,30 +93,30 @@ impl FsStruct {
 
     /// The directory relative paths name things from, `None` for the root.
     pub fn cwd(&self) -> Option<Arc<dyn crate::vfs::Inode>> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().cwd.clone())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().cwd.clone())
     }
 
     /// Move this context's cwd. Checked to be a directory by the caller; this
     /// only remembers - and, because the context is shared, moves every task
     /// holding it.
     pub fn set_cwd(&self, dir: Arc<dyn crate::vfs::Inode>) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().cwd = Some(dir));
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow_mut().cwd = Some(dir));
     }
 
     /// The path cwd was reached by, `None` when it has never moved.
     pub fn cwd_path(&self) -> Option<String> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().cwd_path.clone())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().cwd_path.clone())
     }
 
     /// Remember the path cwd was reached by. The caller normalizes it; this only
     /// stores.
     pub fn set_cwd_path(&self, path: String) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().cwd_path = Some(path));
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow_mut().cwd_path = Some(path));
     }
 
     /// The root absolute paths begin at, `None` for the machine's own.
     pub fn root(&self) -> Option<Arc<dyn crate::vfs::Inode>> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().root.clone())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().root.clone())
     }
 
     /// Re-home the tasks holding this context: make `dir` the root their
@@ -124,18 +124,18 @@ impl FsStruct {
     /// only remembers. The machine's own root is left standing - this is a
     /// per-context view, not a namespace.
     pub fn set_root(&self, dir: Arc<dyn crate::vfs::Inode>) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().root = Some(dir));
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow_mut().root = Some(dir));
     }
 
     /// The file-creation mask - what `umask(2)` reports.
     pub fn umask(&self) -> u32 {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().umask)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().umask)
     }
 
     /// Set the file-creation mask - what `umask(2)` does. Shared like the rest,
     /// so a thread's `umask` is its process's.
     pub fn set_umask(&self, mask: u32) {
-        critical_section::with(|cs| self.state.borrow(cs).borrow_mut().umask = mask);
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow_mut().umask = mask);
     }
 }
 

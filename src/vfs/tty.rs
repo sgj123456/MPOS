@@ -1605,7 +1605,7 @@ impl Tty {
         {
             return (rows as u16, cols as u16);
         }
-        critical_section::with(|cs| *self.winsize.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.winsize.borrow(cs).borrow())
     }
 
     /// Record a window size - `TIOCSWINSZ` - and report whether it *changed*,
@@ -1617,7 +1617,7 @@ impl Tty {
     /// a number that disagrees with what is being painted. On a terminal where
     /// nothing else knows the size, this is the size.
     pub fn set_window_size(&self, rows: u16, cols: u16) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut size = self.winsize.borrow(cs).borrow_mut();
             let changed = *size != (rows, cols);
             *size = (rows, cols);
@@ -1665,7 +1665,7 @@ impl Tty {
     /// `Discard` answers `true` on being asked nothing else: a terminal with no
     /// wire behind it has no other responder, and silence there is a hang.
     fn kernel_draws(&self) -> bool {
-        let output = critical_section::with(|cs| *self.output.borrow(cs).borrow());
+        let output = crate::sync::irq::with(|cs| *self.output.borrow(cs).borrow());
         match output {
             TtyOutput::Discard => true,
             // The kernel console's own voice: `console::write_bytes` paints the
@@ -1743,8 +1743,8 @@ impl Tty {
         }
         let input = bytes;
         let input_len = input.len();
-        let output = critical_section::with(|cs| *self.output.borrow(cs).borrow());
-        let oflag = critical_section::with(|cs| self.ld.borrow(cs).borrow().termios().oflag);
+        let output = crate::sync::irq::with(|cs| *self.output.borrow(cs).borrow());
+        let oflag = crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().termios().oflag);
         // The rest of the output flags - `OCRNL`, `ONOCR`, `ONLRET`, `OLCUC`,
         // tab expansion - are off in every default and in what a shell sets,
         // and each is a rule about a printer or a different line discipline.
@@ -1810,7 +1810,7 @@ impl Tty {
     /// length of the edit, which is nothing next to the byte's arrival rate.
     pub fn receive_byte(&self, byte: u8) {
         let attached = self.attached();
-        let (echo, action, waiters, foreground) = critical_section::with(|cs| {
+        let (echo, action, waiters, foreground) = crate::sync::irq::with(|cs| {
             let mut ld = self.ld.borrow(cs).borrow_mut();
             let action = ld.receive(byte);
             // Stamp the arrival before deciding who to wake: a `VMIN > 0` read
@@ -1912,7 +1912,7 @@ impl Tty {
         {
             crate::vfs::vcmux::mark_allocated(vc);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             *self.foreground.borrow(cs).borrow_mut() = pgid;
         });
     }
@@ -2352,29 +2352,29 @@ impl Tty {
 
     /// The process group an interrupt would reach, if any.
     pub fn foreground(&self) -> Option<TaskId> {
-        critical_section::with(|cs| *self.foreground.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.foreground.borrow(cs).borrow())
     }
 
     /// What the terminal is set to. `TCGETS` reads this.
     pub fn termios(&self) -> Termios {
-        critical_section::with(|cs| self.ld.borrow(cs).borrow().termios())
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().termios())
     }
 
     /// Set what the terminal is. `TCSETS` and its two flushing cousins write
     /// this; there is no output queue to drain, so all three do the same.
     pub fn set_termios(&self, tio: Termios) {
-        critical_section::with(|cs| self.ld.borrow(cs).borrow_mut().set_termios(tio));
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow_mut().set_termios(tio));
     }
 
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     pub(crate) fn has_ready(&self) -> bool {
-        critical_section::with(|cs| self.ld.borrow(cs).borrow().has_ready())
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().has_ready())
     }
 
     /// The bytes `FIONREAD` reports for this terminal - see
     /// [`LineDiscipline::readable_bytes`] for the measured shape.
     pub(crate) fn readable_bytes(&self) -> usize {
-        critical_section::with(|cs| self.ld.borrow(cs).borrow().readable_bytes())
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().readable_bytes())
     }
 
     /// Whether an input byte has landed since `base` was read. The wake predicate
@@ -2382,7 +2382,7 @@ impl Tty {
     /// re-anchors its `VTIME` clock ends the park instead of being swallowed.
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     fn input_moved(&self, base: u64) -> bool {
-        critical_section::with(|cs| self.ld.borrow(cs).borrow().input_count() != base)
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().input_count() != base)
     }
 
     /// Blocking read: in canonical mode at most one line, in raw mode as much
@@ -2415,7 +2415,7 @@ impl Tty {
         // interrupt, quit and suspend paths below read `foreground` for what
         // the session said, never for who happens to be blocked in here.
         let got = self.read_blocking(buf);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
         });
         got
@@ -2439,7 +2439,7 @@ impl Tty {
     /// apart on the one question this read answers.
     #[cfg(any(test, target_os = "none"))]
     pub(crate) fn take_now(&self, buf: &mut [u8]) -> Option<usize> {
-        let n = critical_section::with(|cs| {
+        let n = crate::sync::irq::with(|cs| {
             let mut ld = self.ld.borrow(cs).borrow_mut();
             let bytes = ld.take(buf.len())?;
             let n = bytes.len().min(buf.len());
@@ -2474,7 +2474,7 @@ impl Tty {
             // again without re-registering, the next line would not name it and
             // it would hang. pipe and eventfd re-arm across their own retries
             // for the same reason; the `retain` keeps the list to one entry.
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut w = self.waiters.borrow(cs).borrow_mut();
                 w.retain(|&x| x != id);
                 w.push(id);
@@ -2482,7 +2482,7 @@ impl Tty {
             // The wait is re-decided on every pass, because every pass may have
             // changed the two things it depends on: the settings (a program
             // switches to raw mode between reads) and the bytes that arrived.
-            let (wait, clock_base) = critical_section::with(|cs| {
+            let (wait, clock_base) = crate::sync::irq::with(|cs| {
                 let ld = self.ld.borrow(cs).borrow();
                 // A clock-restarting non-canonical read parks until a byte
                 // changes this count, not only until a read completes. One
@@ -2635,7 +2635,7 @@ impl Default for Tty {
 /// own line discipline and its own wire - by the time an `inittab` respawns a
 /// getty on one.
 pub fn init() -> Arc<Tty> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut ttys = TTYS.borrow(cs).borrow_mut();
         if ttys.is_empty() {
             ttys.push(Arc::new(Tty::new(
@@ -2647,13 +2647,13 @@ pub fn init() -> Arc<Tty> {
         ttys[0].clone()
     });
     super::pty::init();
-    critical_section::with(|cs| TTYS.borrow(cs).borrow()[0].clone())
+    crate::sync::irq::with(|cs| TTYS.borrow(cs).borrow()[0].clone())
 }
 
 /// The console tty, for whoever feeds it input: the kernel log's own wire, and
 /// the terminal the COM1 receiver feeds before the console multiplexer exists.
 pub fn global() -> Arc<Tty> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         TTYS.borrow(cs)
             .borrow()
             .first()
@@ -2956,7 +2956,7 @@ impl Inode for Tty {
     /// the first was being handled.
     fn poll_arrivals(&self) -> Option<Arrivals> {
         Some(Arrivals {
-            read: critical_section::with(|cs| self.ld.borrow(cs).borrow().arrivals_read()),
+            read: crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().arrivals_read()),
             write: self.shared.from_slave.load(Ordering::Relaxed),
         })
     }
@@ -2965,7 +2965,7 @@ impl Inode for Tty {
     /// `poll` on the console would sleep through the very keystrokes it is
     /// waiting for - the wake goes to this list, not to the sleep queue.
     fn poll_subscribe(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut waiters = self.waiters.borrow(cs).borrow_mut();
             if !waiters.contains(&id) {
                 waiters.push(id);
@@ -2974,7 +2974,7 @@ impl Inode for Tty {
     }
 
     fn poll_unsubscribe(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
         });
     }
@@ -2989,7 +2989,7 @@ impl Inode for Tty {
         // woken exactly as if the bytes had been typed - but only where this
         // kernel is the terminal the question was asked of.
         let attached = self.attached();
-        let (forwarded, waiters) = critical_section::with(|cs| {
+        let (forwarded, waiters) = crate::sync::irq::with(|cs| {
             let mut ld = self.ld.borrow(cs).borrow_mut();
             let forwarded = ld.note_output(buf, &attached);
             let waiters = if ld.has_ready() {

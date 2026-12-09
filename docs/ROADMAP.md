@@ -107,6 +107,14 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       dispositions, `kunit`'s verdict slots and the fault-repeat counter, and the last 28
       `Mutex<Cell<..>>` inode fields in `ramfs`/`devfs`/`keys`
       ([§17](notes/17-smp-deferral.md))
+
+- [x] The `critical-section` crate itself is replaced by `crates/irq`: the mask is an
+      `IrqGuard` value (`mask()`), the closure keeps a `Cs<'a>` token so a `RefLock` borrow
+      still cannot outlive it, and the machine body is two `extern "Rust"` symbols per port
+      (`arch/<arch>/irq.rs`) rather than a global `set_impl!` hook. 802 `with` sites in
+      `src`, 8 in `arch` and 3 in the leaf crates moved; the last `critical_section::Mutex`
+      container is `mpos_irq::Masked`, with the sweep's allowlist narrowed to its two sites
+      ([§17](notes/17-smp-deferral.md))
 **Core (Phases 1–3)**
 
 - [x] P1 Syscall completion — epoll · timerfd · 67/68 other calls (§1)

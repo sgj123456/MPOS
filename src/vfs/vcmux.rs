@@ -260,7 +260,7 @@ fn vt_with<T: Copy>(f: impl FnOnce(&mut vtmode::Table) -> T) -> Option<T> {
     // window where the cell is `None` is inside the same critical section, so no
     // other core can observe it. A `None` seen from outside still answers "no
     // console mux yet".
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut cell = VT.borrow(cs).borrow_mut();
         let mut table = cell.take()?;
         let out = f(&mut table);
@@ -400,7 +400,7 @@ static ACTIVE_WAITERS: crate::sync::spin::RefLock<Vec<(u32, TaskId)>> =
     crate::sync::spin::RefLock::new(Vec::new());
 
 fn add_active_waiter(want: u32, id: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut v = ACTIVE_WAITERS.borrow(cs).borrow_mut();
         if !v.iter().any(|&(n, w)| n == want && w == id) {
             v.push((want, id));
@@ -409,7 +409,7 @@ fn add_active_waiter(want: u32, id: TaskId) {
 }
 
 fn remove_active_waiter(id: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         ACTIVE_WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -423,7 +423,7 @@ fn remove_active_waiter(id: TaskId) {
 /// parks again on the same entry, which is what keeps a wake from having to
 /// race the re-registration.
 fn wake_waiters() {
-    let active: Vec<TaskId> = critical_section::with(|cs| {
+    let active: Vec<TaskId> = crate::sync::irq::with(|cs| {
         ACTIVE_WAITERS
             .borrow(cs)
             .borrow()
@@ -763,7 +763,7 @@ pub fn init() {
     // The handover table exists from here on: a `VT_SETMODE` before this point
     // would have no console to write it to, because there is no console mux, no
     // pty pairs and nothing to signal.
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         *VT.borrow(cs).borrow_mut() = Some(vtmode::Table::new(VC_COUNT));
     });
     let id = crate::sched::spawn_permanent(mux_task, crate::sched::Priority::NORMAL);

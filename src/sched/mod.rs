@@ -539,18 +539,18 @@ static HOST_SECCOMP_FILTERS: crate::sync::spin::RefLock<alloc::vec::Vec<crate::s
 
 #[cfg(not(target_os = "none"))]
 pub fn has_seccomp_filter() -> bool {
-    critical_section::with(|cs| !HOST_SECCOMP_FILTERS.borrow(cs).borrow().is_empty())
+    crate::sync::irq::with(|cs| !HOST_SECCOMP_FILTERS.borrow(cs).borrow().is_empty())
 }
 
 #[cfg(not(target_os = "none"))]
 pub fn set_seccomp_filter(program: crate::seccomp::Program) {
     crate::seccomp::arm();
-    critical_section::with(|cs| HOST_SECCOMP_FILTERS.borrow(cs).borrow_mut().push(program));
+    crate::sync::irq::with(|cs| HOST_SECCOMP_FILTERS.borrow(cs).borrow_mut().push(program));
 }
 
 #[cfg(not(target_os = "none"))]
 pub fn run_seccomp_filters(data: &[u8; crate::seccomp::DATA_BYTES]) -> Option<u32> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let filters = HOST_SECCOMP_FILTERS.borrow(cs).borrow();
         if filters.is_empty() {
             return None;
@@ -841,7 +841,7 @@ pub fn current_fs_context() -> (
 /// a module with two bodies has both move).
 #[cfg(not(target_os = "none"))]
 pub fn unshare_mnt() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = HOST_MNT.borrow(cs).borrow_mut();
         let owner = current_user_ns();
         let copied = match &*slot {
@@ -867,7 +867,7 @@ static HOST_UTS: crate::sync::spin::RefLock<Option<alloc::sync::Arc<crate::uts::
 /// build reads the running task's in `runtime`.
 #[cfg(not(target_os = "none"))]
 pub fn current_uts() -> alloc::sync::Arc<crate::uts::Uts> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         HOST_UTS
             .borrow(cs)
             .borrow_mut()
@@ -897,7 +897,7 @@ pub fn arm_diskstat_boot_namespace() {}
 /// because the slot must not be read and written across a gap.
 #[cfg(not(target_os = "none"))]
 pub fn unshare_uts() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = HOST_UTS.borrow(cs).borrow_mut();
         let fresh = slot
             .get_or_insert_with(|| crate::uts::init(crate::vfs::ns::mint()))

@@ -6,13 +6,13 @@
 //!
 //! * **Per-core atomicity** - "no interrupt on *this* core runs the middle of
 //!   this sequence". A flag, a context swap, a park, an IPI send. The answer is
-//!   `critical_section::with` and nothing else: it masks this core and needs no
+//!   `crate::sync::irq::with` and nothing else: it masks this core and needs no
 //!   cross-core word, because no other core is looking.
 //! * **Cross-core exclusion** - "no *other* core is inside this record". The
 //!   answer is a lock with an owner, and its release is tied to the running
 //!   context, so it may not outlive a switch.
 //!
-//! Using the first for the second is what the four-core lane found: a
+//! Using the first for the second is what the four-core lane found: the old
 //! `critical_section::Mutex<RefCell<T>>` hands a second core the same `RefMut`
 //! (the symptom is `RefCell already borrowed` on a core that never took the
 //! borrow), because `critical_section` only ever bound the *compiler* to mask,
@@ -23,7 +23,7 @@
 //!
 //! | shape | buys | may cross a park? | where |
 //! |---|---|---|---|
-//! | `critical_section::with` | this core's mask only | yes (it *is* the park/swap idiom) | swap, `park`, `idle`, IPI send |
+//! | `crate::sync::irq::with` | this core's mask only | yes (it *is* the park/swap idiom) | swap, `park`, `idle`, IPI send |
 //! | [`spin::Locked`] | mask + per-object cross-core lock, closure-scoped | no | a record a user task can reach |
 //! | [`spin::RefLock`] | the same, in the `borrow(cs)` shape a field wants | no | field-level (`Arc<RefLock<T>>` inside a struct) |
 //! | [`spin::SpinLock`] | cross-core exclusion, long hold, **no** mask | no, and no blocking at all | state no preempted task on this core can hold |
@@ -71,3 +71,8 @@
 //! counts.
 
 pub mod spin;
+
+/// The interrupt mask, as a value: [`irq::with`] replaces `critical_section::with`
+/// and [`irq::mask`] gives the guard a caller can hold across a call (a context
+/// switch is the case that made the closure shape wrong).
+pub use mpos_irq as irq;

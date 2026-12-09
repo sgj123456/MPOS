@@ -331,22 +331,22 @@ impl SignalHand {
 
     /// What would happen if `sig` arrived now.
     pub fn get(&self, sig: u8) -> Action {
-        critical_section::with(|cs| self.actions.borrow(cs).borrow().get(sig))
+        crate::sync::irq::with(|cs| self.actions.borrow(cs).borrow().get(sig))
     }
 
     /// Record a disposition. Shared: every task holding this handle sees it.
     pub fn set(&self, sig: u8, action: Action) {
-        critical_section::with(|cs| self.actions.borrow(cs).borrow_mut().set(sig, action));
+        crate::sync::irq::with(|cs| self.actions.borrow(cs).borrow_mut().set(sig, action));
     }
 
     /// `exec`'s rule, applied to the shared table the caller is leaving.
     pub fn reset_caught(&self) {
-        critical_section::with(|cs| self.actions.borrow(cs).borrow_mut().reset_caught());
+        crate::sync::irq::with(|cs| self.actions.borrow(cs).borrow_mut().reset_caught());
     }
 
     /// The table's contents, for a copy that must be one snapshot.
     pub fn snapshot(&self) -> Actions {
-        critical_section::with(|cs| *self.actions.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.actions.borrow(cs).borrow())
     }
 }
 

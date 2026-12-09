@@ -890,7 +890,7 @@ static SCREENS: RefLock<Vec<Option<Grid>>> = RefLock::new(Vec::new());
 /// Prepare the screen at `index`, replacing any screen there. The renderer
 /// calls this for the kernel console; the mux will for each virtual console.
 pub fn make_screen(index: usize, rows: usize, cols: usize) {
-    critical_section::with(|cs| {
+    mpos_irq::with(|cs| {
         let mut screens = SCREENS.borrow(cs).borrow_mut();
         while screens.len() <= index {
             screens.push(None);
@@ -901,7 +901,7 @@ pub fn make_screen(index: usize, rows: usize, cols: usize) {
 
 /// Whether a screen exists at `index` - a caller checking before it feeds.
 pub fn has_screen(index: usize) -> bool {
-    critical_section::with(|cs| {
+    mpos_irq::with(|cs| {
         SCREENS
             .borrow(cs)
             .borrow()
@@ -914,7 +914,7 @@ pub fn has_screen(index: usize) -> bool {
 /// the byte-feed and the render both take, so neither can double-borrow it.
 /// `f` must not allocate on the hot path; it does not, for any caller here.
 pub fn with_screen<R>(index: usize, f: impl FnOnce(&mut Grid) -> R) -> Option<R> {
-    critical_section::with(|cs| {
+    mpos_irq::with(|cs| {
         let mut screens = SCREENS.borrow(cs).borrow_mut();
         screens.get_mut(index).and_then(|slot| slot.as_mut()).map(f)
     })

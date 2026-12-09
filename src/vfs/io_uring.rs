@@ -209,9 +209,9 @@ impl IoUring {
     /// with nothing submitted and nothing pending blocks until somebody posts.
     pub fn wait_for_completion(&self) -> bool {
         let task = crate::sched::current();
-        critical_section::with(|cs| self.waiters.borrow(cs).borrow_mut().push(task));
+        crate::sync::irq::with(|cs| self.waiters.borrow(cs).borrow_mut().push(task));
         let end = crate::sched::block_until_interruptible(|| self.cq_pending() > 0);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut waiters = self.waiters.borrow(cs).borrow_mut();
             waiters.retain(|t| *t != task);
         });
@@ -220,7 +220,7 @@ impl IoUring {
 
     fn wake_waiters(&self) {
         let waiting: Vec<crate::sched::TaskId> =
-            critical_section::with(|cs| self.waiters.borrow(cs).borrow().clone());
+            crate::sync::irq::with(|cs| self.waiters.borrow(cs).borrow().clone());
         for task in waiting {
             crate::sched::wake(task);
         }

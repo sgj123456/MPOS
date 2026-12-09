@@ -383,7 +383,7 @@ mod device {
                 open: RefLock::new(None),
                 size: RefLock::new(0),
             });
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 *fs.root.borrow(cs).borrow_mut() = Some(root);
             });
             Ok(fs)
@@ -391,7 +391,7 @@ mod device {
 
         /// The message size in force, for callers chunking by it.
         fn msize(&self) -> u32 {
-            critical_section::with(|cs| *self.msize.borrow(cs).borrow())
+            crate::sync::irq::with(|cs| *self.msize.borrow(cs).borrow())
         }
 
         /// One round trip: build the message around `body`, send it, and hand
@@ -419,7 +419,7 @@ mod device {
             // checked against it, because a reply carrying another tag is
             // not this conversation's reply, and honouring it would be
             // trusting the server to interleave for us.
-            let tag = critical_section::with(|cs| {
+            let tag = crate::sync::irq::with(|cs| {
                 let mut next = self.next_tag.borrow(cs).borrow_mut();
                 let tag = *next;
                 *next = next.wrapping_add(1).max(1);
@@ -477,7 +477,7 @@ mod device {
         /// it is; the bytes are never cleaned, because the caller reads only
         /// the `size` the new answer's header names.
         fn claim_reply(&self, len: usize) -> Vec<u8> {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut slot = self.reply.borrow(cs).borrow_mut();
                 match slot.take() {
                     Some(mut buffer) => {
@@ -494,7 +494,7 @@ mod device {
         /// Park the answer buffer back in its slot, or drop it if another
         /// claimant has already put one there.
         fn return_reply(&self, buffer: Vec<u8>) {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut slot = self.reply.borrow(cs).borrow_mut();
                 if slot.is_none() {
                     *slot = Some(buffer);
@@ -522,7 +522,7 @@ mod device {
                     // protocol this client did not ask for and does not parse.
                     return Err(VfsError::Unsupported);
                 }
-                critical_section::with(|cs| {
+                crate::sync::irq::with(|cs| {
                     *self.msize.borrow(cs).borrow_mut() = msize;
                 });
                 Ok(())
@@ -553,7 +553,7 @@ mod device {
         /// spent on a failed walk harmless - the number is never anyone
         /// else's, so there is nothing to hand back.
         fn alloc_fid(&self) -> VfsResult<u32> {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut next = self.next_fid.borrow(cs).borrow_mut();
                 let fid = *next;
                 if fid == 0 {
@@ -841,12 +841,12 @@ mod device {
 
         /// The fid this node holds, spent if it has been clunked.
         fn fid(&self) -> VfsResult<u32> {
-            critical_section::with(|cs| self.fid.borrow(cs).borrow().ok_or(VfsError::BadFd))
+            crate::sync::irq::with(|cs| self.fid.borrow(cs).borrow().ok_or(VfsError::BadFd))
         }
 
         /// Open the fid if it is not open, in the mode the caller needs.
         fn ensure_open(&self, fs: &P9fs, for_write: bool) -> VfsResult<u32> {
-            let state = critical_section::with(|cs| *self.open.borrow(cs).borrow());
+            let state = crate::sync::irq::with(|cs| *self.open.borrow(cs).borrow());
             if let Some((mode, iounit)) = state {
                 if for_write && mode == O_READ {
                     return Err(VfsError::ReadOnly);
@@ -855,7 +855,7 @@ mod device {
             }
             let mode = if for_write { O_RDWR } else { O_READ };
             let iounit = fs.open(self.fid()?, mode)?;
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 *self.open.borrow(cs).borrow_mut() = Some((mode, iounit));
             });
             Ok(iounit)
@@ -871,13 +871,13 @@ mod device {
             let stat = fid.and_then(|fid| fs.stat(fid).ok());
             match stat {
                 Some(stat) => {
-                    critical_section::with(|cs| {
+                    crate::sync::irq::with(|cs| {
                         *self.size.borrow(cs).borrow_mut() = stat.size;
                     });
                     stat
                 }
                 None => {
-                    let size = critical_section::with(|cs| *self.size.borrow(cs).borrow());
+                    let size = crate::sync::irq::with(|cs| *self.size.borrow(cs).borrow());
                     Stat {
                         kind: self.kind,
                         path: 0,
@@ -900,7 +900,7 @@ mod device {
             // every fid the moment the guest resets. Retiring it here would
             // tear the root out from under the mount table, which holds
             // this very node.
-            let fid = critical_section::with(|cs| self.fid.borrow(cs).borrow_mut().take());
+            let fid = crate::sync::irq::with(|cs| self.fid.borrow(cs).borrow_mut().take());
             if let Some(fid) = fid
                 && fid != 0
                 && let Some(fs) = self.fs.upgrade()
@@ -920,7 +920,7 @@ mod device {
 
         fn metadata(&self) -> Metadata {
             let Ok(fs) = self.up() else {
-                let size = critical_section::with(|cs| *self.size.borrow(cs).borrow());
+                let size = crate::sync::irq::with(|cs| *self.size.borrow(cs).borrow());
                 return Metadata {
                     ino: 0,
                     kind: self.kind,
@@ -981,7 +981,7 @@ mod device {
             // The size the next `stat` reports should include what this
             // write just put on the far end - a writer that appends and
             // stats should not see the size from before its write.
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut size = self.size.borrow(cs).borrow_mut();
                 *size = (*size).max(offset + written as u64);
             });
@@ -1028,7 +1028,7 @@ mod device {
                         NodeKind::File
                     };
                     let node = P9Inode::new(self.fs.clone(), dir_clone, kind);
-                    critical_section::with(|cs| {
+                    crate::sync::irq::with(|cs| {
                         *node.open.borrow(cs).borrow_mut() = Some((mode, iounit));
                     });
                     Ok(node)
@@ -1113,7 +1113,7 @@ mod device {
 
     impl FileSystem for P9fs {
         fn root(&self) -> Arc<dyn Inode> {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let root = self.root.borrow(cs).borrow();
                 root.clone().expect("the root exists from mount on")
             })

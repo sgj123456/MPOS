@@ -100,7 +100,7 @@ impl EventFd {
     }
 
     fn value(&self) -> u64 {
-        critical_section::with(|cs| *self.counter.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.counter.borrow(cs).borrow())
     }
 }
 
@@ -179,7 +179,7 @@ impl Inode for EventFd {
             return Err(VfsError::Invalid);
         }
         loop {
-            let taken = critical_section::with(|cs| {
+            let taken = crate::sync::irq::with(|cs| {
                 let mut counter = self.counter.borrow(cs).borrow_mut();
                 if *counter == 0 {
                     None
@@ -223,7 +223,7 @@ impl Inode for EventFd {
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(&buf[..8]);
         let value = u64::from_ne_bytes(bytes);
-        let refused = critical_section::with(|cs| {
+        let refused = crate::sync::irq::with(|cs| {
             let mut counter = self.counter.borrow(cs).borrow_mut();
             // `EVENTFD_MAX` is `0xfffffffffffffffe`, the largest count a plain
             // eventfd holds. Two shapes answer an overflow differently, and
@@ -263,7 +263,7 @@ impl Inode for EventFd {
         // the loop is not there at all.
         #[cfg(target_os = "none")]
         {
-            let waiters = critical_section::with(|cs| self.waiters.borrow(cs).borrow().clone());
+            let waiters = crate::sync::irq::with(|cs| self.waiters.borrow(cs).borrow().clone());
             for id in waiters {
                 crate::sched::wake(id);
             }
@@ -297,7 +297,7 @@ impl Inode for EventFd {
     /// every cross-thread wake, and a compositor whose event loop is parked on
     /// one looks frozen until a signal happens to interrupt the wait.
     fn poll_subscribe(&self, id: crate::sched::policy::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut waiters = self.waiters.borrow(cs).borrow_mut();
             if !waiters.contains(&id) {
                 waiters.push(id);
@@ -306,7 +306,7 @@ impl Inode for EventFd {
     }
 
     fn poll_unsubscribe(&self, id: crate::sched::policy::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
         });
     }
@@ -320,7 +320,7 @@ impl EventFd {
     /// about *this* number, and a claim read off the epoll instance's own list
     /// would pass without the fix.
     pub(crate) fn waiter_count(&self) -> usize {
-        critical_section::with(|cs| self.waiters.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.waiters.borrow(cs).borrow().len())
     }
 }
 
@@ -335,14 +335,14 @@ impl EventFd {
     #[cfg(target_os = "none")]
     fn wait_nonzero(&self) -> VfsResult<()> {
         let me = crate::sched::current();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut waiters = self.waiters.borrow(cs).borrow_mut();
             if !waiters.contains(&me) {
                 waiters.push(me);
             }
         });
         let end = crate::sched::block_until_interruptible(|| self.value() != 0);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.waiters.borrow(cs).borrow_mut().retain(|&id| id != me);
         });
         match end {

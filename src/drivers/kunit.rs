@@ -2,7 +2,7 @@
 //! machine, in the machine's own units.
 //!
 //! §10.5's last row is "interrupt-driven completions": while a device works, the
-//! driver holds its port inside `critical_section::with` and the crate spins on
+//! driver holds its port inside `crate::sync::irq::with` and the crate spins on
 //! the used ring, so **nothing else on the machine runs and no timer fires while
 //! it does**. §7.3 records that as the reason an AHCI wait had to be a *count* of
 //! register reads rather than a tick deadline, and §10.6 measured the same shape

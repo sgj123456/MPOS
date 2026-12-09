@@ -1041,7 +1041,7 @@ pub fn seal_user_range(virt: usize, len: usize) -> Result<(), isize> {
     if !mm.vma_gaps(virt, end).is_empty() {
         return Err(crate::err::ENOMEM);
     }
-    critical_section::with(|cs| mm.vmas.borrow(cs).borrow_mut().seal_present(virt, end));
+    crate::sync::irq::with(|cs| mm.vmas.borrow(cs).borrow_mut().seal_present(virt, end));
     mm.seal_ranges(virt, end);
     Ok(())
 }
@@ -1090,7 +1090,7 @@ pub fn name_user_range(
     {
         return Err(crate::err::EBADF);
     }
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         current_mm()
             .vmas
             .borrow(cs)
@@ -2486,31 +2486,31 @@ impl Mm {
     /// the rest of it, so a child's report is its parent's down to these ten
     /// addresses (the inherit2.c probe).
     pub(crate) fn set_image_bounds(&self, bounds: ImageBounds) {
-        critical_section::with(|cs| *self.image.borrow(cs).borrow_mut() = bounds);
+        crate::sync::irq::with(|cs| *self.image.borrow(cs).borrow_mut() = bounds);
     }
 
     /// This address space's image bounds, for a child about to inherit them and
     /// for the ten `stat` fields that report them.
     pub(crate) fn image_bounds(&self) -> ImageBounds {
-        critical_section::with(|cs| *self.image.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.image.borrow(cs).borrow())
     }
 
     /// Put the image's auxiliary vector in place: what `exec` does with the
     /// bytes the loader just wrote onto the new stack.
     pub(crate) fn set_saved_auxv(&self, bytes: alloc::vec::Vec<u8>) {
-        critical_section::with(|cs| *self.saved_auxv.borrow(cs).borrow_mut() = bytes);
+        crate::sync::irq::with(|cs| *self.saved_auxv.borrow(cs).borrow_mut() = bytes);
     }
 
     /// The auxiliary vector this group was handed, for `/proc/<pid>/auxv` and
     /// for a `fork` child about to inherit its parent's copy.
     pub(crate) fn saved_auxv(&self) -> alloc::vec::Vec<u8> {
-        critical_section::with(|cs| self.saved_auxv.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| self.saved_auxv.borrow(cs).borrow().clone())
     }
 
     /// Put a whole VMA table in place: what `fork` hands its child, whose
     /// memory is its parent's - address space included.
     pub(crate) fn set_vmas(&self, vmas: VmaTable) {
-        critical_section::with(|cs| *self.vmas.borrow(cs).borrow_mut() = vmas);
+        crate::sync::irq::with(|cs| *self.vmas.borrow(cs).borrow_mut() = vmas);
         // A child inherits the parent's address space, so its `VmPeak` starts at
         // what the parent has mapped now - not at the loader's eager ranges the
         // constructor saw. Linux's `copy_mm` takes the peak with the table.
@@ -2519,7 +2519,7 @@ impl Mm {
 
     /// A copy of the table, for a child about to be given its own.
     pub(crate) fn vma_snapshot(&self) -> VmaTable {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow().clone())
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().clone())
     }
 
     /// A copy of the table's *descriptions*, taken under the lock and answered
@@ -2539,7 +2539,7 @@ impl Mm {
     /// (`docs/notes/` §8.0.6). The `Vec` here is the reader's own record set,
     /// which its caller reserves fallibly first.
     pub(crate) fn vma_copy(&self) -> Vec<VmaCopy> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let table = self.vmas.borrow(cs).borrow();
             let mut copied = Vec::with_capacity(table.len());
             for vma in table.iter() {
@@ -2571,7 +2571,7 @@ impl Mm {
     /// because a mapping can be recorded in pieces (a segment list, a page loop)
     /// and only the reader cares that they are one line.
     pub(crate) fn eager_ranges(&self) -> Vec<MappedRange> {
-        merge_ranges(critical_section::with(|cs| {
+        merge_ranges(crate::sync::irq::with(|cs| {
             self.eager.borrow(cs).borrow().clone()
         }))
     }
@@ -2580,7 +2580,7 @@ impl Mm {
     /// the loader and by a private file `mmap`; see [`MappedRange`] for why
     /// neither put a VMA in the table instead.
     pub(crate) fn record_range(&self, range: MappedRange) {
-        critical_section::with(|cs| self.eager.borrow(cs).borrow_mut().push(range));
+        crate::sync::irq::with(|cs| self.eager.borrow(cs).borrow_mut().push(range));
         self.record_peak();
     }
 
@@ -2595,7 +2595,7 @@ impl Mm {
         if start >= end {
             return;
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut ranges = self.eager.borrow(cs).borrow_mut();
             let mut kept: Vec<MappedRange> = Vec::with_capacity(ranges.len() + 1);
             for range in ranges.drain(..) {
@@ -2640,7 +2640,7 @@ impl Mm {
         if start >= end {
             return;
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut ranges = self.eager.borrow(cs).borrow_mut();
             let mut rebuilt: Vec<MappedRange> = Vec::with_capacity(ranges.len() + 2);
             for range in ranges.drain(..) {
@@ -2706,7 +2706,7 @@ impl Mm {
         if self.eager_sealed_within(start, end) {
             return true;
         }
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow().sealed_within(start, end))
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().sealed_within(start, end))
     }
 
     /// Give the eagerly-mapped ranges inside `start..end` these permissions.
@@ -2721,7 +2721,7 @@ impl Mm {
         if start >= end {
             return;
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for range in self.eager.borrow(cs).borrow_mut().iter_mut() {
                 if range.end > start && range.start < end {
                     range.prot = prot;
@@ -2739,7 +2739,7 @@ impl Mm {
         if start >= end {
             return;
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for range in self.eager.borrow(cs).borrow_mut().iter_mut() {
                 if range.start >= start && range.end <= end {
                     // A moved `[stack]` is the one description whose start is
@@ -2770,7 +2770,7 @@ impl Mm {
     /// otherwise a program reading its own maps from deep in a call sees a
     /// stack that stopped 64 KiB above where it is standing.
     pub(crate) fn grow_stack_range(&self, page: usize) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for range in self.eager.borrow(cs).borrow_mut().iter_mut() {
                 // The loader adds exactly one range with this name, and nothing
                 // else in this list carries a bracketed one.
@@ -2803,7 +2803,7 @@ impl Mm {
             return 0;
         }
         let before = self.locked_pages();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.vmas
                 .borrow(cs)
                 .borrow_mut()
@@ -2862,7 +2862,7 @@ impl Mm {
         if start >= end {
             return 0;
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let vma_pages = self
                 .vmas
                 .borrow(cs)
@@ -2888,7 +2888,7 @@ impl Mm {
 
     /// `mlockall(MCL_CURRENT)`: pin every mapping that exists now.
     pub(crate) fn lock_everything(&self) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.vmas.borrow(cs).borrow_mut().lock_all();
             for range in self.eager.borrow(cs).borrow_mut().iter_mut() {
                 range.locked = true;
@@ -2909,7 +2909,7 @@ impl Mm {
     /// (the futfork.c probe): the child's own `mmap` is not pinned.
     pub(crate) fn clear_locks(&self) {
         self.lock_future.store(false, Ordering::Relaxed);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.vmas.borrow(cs).borrow_mut().clear_locks();
             for range in self.eager.borrow(cs).borrow_mut().iter_mut() {
                 range.locked = false;
@@ -2920,7 +2920,7 @@ impl Mm {
     /// `munlockall`: unpin everything, and stop locking whatever is mapped next.
     pub(crate) fn unlock_everything(&self) {
         self.set_lock_future(false);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.vmas
                 .borrow(cs)
                 .borrow_mut()
@@ -2934,7 +2934,7 @@ impl Mm {
     /// How many pages this address space has pinned - Linux's `mm->locked_vm`,
     /// the number `RLIMIT_MEMLOCK` bounds and `VmLck` prints.
     pub(crate) fn locked_pages(&self) -> usize {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let vma_pages = self.vmas.borrow(cs).borrow().locked_pages();
             let eager_pages: usize = self
                 .eager
@@ -2960,7 +2960,7 @@ impl Mm {
     }
 
     pub(crate) fn stack_floor(&self) -> Option<usize> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.eager
                 .borrow(cs)
                 .borrow()
@@ -2972,55 +2972,55 @@ impl Mm {
 
     /// The VMA covering `virt`, if the group has one.
     pub(crate) fn vma_at(&self, virt: usize) -> Option<Vma> {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow().lookup(virt).cloned())
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().lookup(virt).cloned())
     }
 
     /// Whether a VMA covers `virt`.
     pub(crate) fn vma_covers(&self, virt: usize) -> bool {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow().covers(virt))
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().covers(virt))
     }
 
     /// How many descriptions this process holds - what
     /// [`crate::mm::vma::max_map_count`] bounds.
     pub(crate) fn vma_count(&self) -> usize {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().len())
     }
 
     pub(crate) fn vma_insert(&self, vma: Vma) {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().insert(vma));
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().insert(vma));
         self.record_peak();
     }
 
     /// Claim a run whose pages the caller has just placed, beside descriptions
     /// it must not rewrite. See [`VmaTable::insert_present`].
     pub(crate) fn vma_insert_present(&self, vma: Vma) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.vmas.borrow(cs).borrow_mut().insert_present(vma);
         });
         self.record_peak();
     }
 
     pub(crate) fn vma_remove_range(&self, start: usize, end: usize) {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().remove_range(start, end));
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().remove_range(start, end));
     }
 
     #[allow(dead_code)]
     fn vma_take_range(&self, start: usize, end: usize) -> Vec<Vma> {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().take_range(start, end))
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().take_range(start, end))
     }
 
     /// Lift the descriptions out without touching their pages. See
     /// [`VmaTable::lift_range`].
     pub(crate) fn vma_lift_range(&self, start: usize, end: usize) -> Vec<Vma> {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().lift_range(start, end))
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().lift_range(start, end))
     }
 
     pub(crate) fn vma_set_prot(&self, start: usize, end: usize, prot: MapFlags) {
-        critical_section::with(|cs| self.vmas.borrow(cs).borrow_mut().set_prot(start, end, prot));
+        crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().set_prot(start, end, prot));
     }
 
     pub(crate) fn vma_gaps(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
-        let mut gaps = critical_section::with(|cs| self.vmas.borrow(cs).borrow().gaps(start, end));
+        let mut gaps = crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().gaps(start, end));
         if gaps.is_empty() {
             return gaps;
         }
@@ -3131,13 +3131,13 @@ impl Mm {
 
     /// The group's credentials, as a snapshot the caller can hold.
     pub(crate) fn credentials(&self) -> crate::cred::Credentials {
-        critical_section::with(|cs| *self.credentials.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.credentials.borrow(cs).borrow())
     }
 
     /// Replace the group's credential state. `capget`/`capset`, the `prctl`
     /// options and the identity rule all funnel through here.
     pub(crate) fn set_credentials(&self, creds: crate::cred::Credentials) {
-        critical_section::with(|cs| *self.credentials.borrow(cs).borrow_mut() = creds);
+        crate::sync::irq::with(|cs| *self.credentials.borrow(cs).borrow_mut() = creds);
     }
 
     /// Change one field of the group's credentials in place, so a caller that
@@ -3146,7 +3146,7 @@ impl Mm {
         &self,
         f: impl FnOnce(&mut crate::cred::Credentials) -> R,
     ) -> R {
-        critical_section::with(|cs| f(&mut self.credentials.borrow(cs).borrow_mut()))
+        crate::sync::irq::with(|cs| f(&mut self.credentials.borrow(cs).borrow_mut()))
     }
 
     /// Add one clock tick of CPU time to the group, split by the ring the tick
@@ -3190,7 +3190,7 @@ impl Mm {
         // One critical section for both tables: an interrupt between them must
         // not be able to see half a sum, and neither table's borrow is held
         // across the walk's arithmetic (there is none but additions).
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for vma in self.vmas.borrow(cs).borrow().iter() {
                 pages += round(vma.end.saturating_sub(vma.start));
             }
@@ -3223,7 +3223,7 @@ impl Mm {
         let page = pframe::PAGE_SIZE;
         let round = |len: usize| -> usize { len.div_ceil(page) };
         let mut books = (0, 0, 0);
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for vma in self.vmas.borrow(cs).borrow().iter() {
                 let shared = matches!(vma.kind, VmaKind::Frames { shared: true, .. });
                 let book = crate::mm::vma::vm_book(vma.prot, shared, vma.name.as_deref());
@@ -3270,7 +3270,7 @@ impl Mm {
     /// the list, and a reader that only wants the count must not do that.
     #[cfg(feature = "selftest")]
     pub(crate) fn held_frames(&self) -> usize {
-        critical_section::with(|cs| self.frames.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.frames.borrow(cs).borrow().len())
     }
 
     /// This group's own resident-set high water in KB - `ru_maxrss`'s own
@@ -3532,7 +3532,7 @@ impl Mm {
     /// Swap one frame for another, in place: the copy-on-write path replaces
     /// the page it copied and keeps the group's books straight.
     pub(crate) fn replace(&self, old: usize, new: usize) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut frames = self.frames.borrow(cs).borrow_mut();
             match frames.iter_mut().find(|held| **held == old) {
                 Some(slot) => {
@@ -3556,7 +3556,7 @@ impl Mm {
     pub(crate) fn own(&self, frame: usize) {
         #[cfg(target_os = "none")]
         crate::mm::note_own(frame, core::panic::Location::caller());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut frames = self.frames.borrow(cs).borrow_mut();
             frames.push(frame);
             self.hwm_frames
@@ -3582,7 +3582,7 @@ impl Mm {
     /// frame whose list entry was gone before the second release arrived
     /// (measured on a 4-core mask-only sweep, 2026-12-07).
     pub(crate) fn disown(&self, frame: usize) -> bool {
-        let removed = critical_section::with(|cs| {
+        let removed = crate::sync::irq::with(|cs| {
             let mut frames = self.frames.borrow(cs).borrow_mut();
             // **One** entry, not every entry naming this frame. A frame the
             // group owns twice is ordinary: the same object page mapped at two
@@ -3612,7 +3612,7 @@ impl Mm {
 
     /// Take every frame out, for the last thread's exit to release.
     pub(crate) fn take_frames(&self) -> Vec<usize> {
-        critical_section::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()))
+        crate::sync::irq::with(|cs| core::mem::take(&mut *self.frames.borrow(cs).borrow_mut()))
     }
 
     /// A thread joins the group: one more alive, and it will free nothing.

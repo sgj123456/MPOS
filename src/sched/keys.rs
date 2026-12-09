@@ -254,39 +254,39 @@ impl Key {
     }
 
     fn owner(&self) -> (u32, u32) {
-        critical_section::with(|cs| *self.owner.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.owner.borrow(cs).borrow())
     }
 
     fn state(&self) -> State {
-        critical_section::with(|_cs| self.state.get())
+        crate::sync::irq::with(|_cs| self.state.get())
     }
 
     fn mode(&self) -> u32 {
-        critical_section::with(|cs| *self.perm.borrow(cs).borrow())
+        crate::sync::irq::with(|cs| *self.perm.borrow(cs).borrow())
     }
 
     fn bytes(&self) -> Vec<u8> {
-        critical_section::with(|cs| match &*self.payload.borrow(cs).borrow() {
+        crate::sync::irq::with(|cs| match &*self.payload.borrow(cs).borrow() {
             Payload::Bytes(bytes) => bytes.clone(),
             Payload::Links(_) => Vec::new(),
         })
     }
 
     fn links(&self) -> Vec<Serial> {
-        critical_section::with(|cs| match &*self.payload.borrow(cs).borrow() {
+        crate::sync::irq::with(|cs| match &*self.payload.borrow(cs).borrow() {
             Payload::Links(links) => links.clone(),
             Payload::Bytes(_) => Vec::new(),
         })
     }
 
     fn set_bytes(&self, bytes: Vec<u8>) {
-        critical_section::with(|cs| *self.payload.borrow(cs).borrow_mut() = Payload::Bytes(bytes));
+        crate::sync::irq::with(|cs| *self.payload.borrow(cs).borrow_mut() = Payload::Bytes(bytes));
     }
 
     /// Link a key into this ring. Linking a key already linked is a no-op that
     /// succeeds (Linux's own `key_link` treats a duplicate as "already there").
     fn link(&self, serial: Serial) -> Result<(), isize> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut payload = self.payload.borrow(cs).borrow_mut();
             match &mut *payload {
                 Payload::Links(links) => {
@@ -305,7 +305,7 @@ impl Key {
     }
 
     fn unlink(&self, serial: Serial) -> Result<(), isize> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut payload = self.payload.borrow(cs).borrow_mut();
             match &mut *payload {
                 Payload::Links(links) => match links.iter().position(|link| *link == serial) {
@@ -321,7 +321,7 @@ impl Key {
     }
 
     fn clear(&self) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             if let Payload::Links(links) = &mut *self.payload.borrow(cs).borrow_mut() {
                 links.clear();
             }
@@ -375,11 +375,11 @@ fn next_serial() -> Serial {
 }
 
 fn get(serial: Serial) -> Option<Arc<Key>> {
-    critical_section::with(|cs| KEYS.borrow(cs).borrow().get(&serial).cloned())
+    crate::sync::irq::with(|cs| KEYS.borrow(cs).borrow().get(&serial).cloned())
 }
 
 fn install(key: Arc<Key>) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         KEYS.borrow(cs).borrow_mut().insert(key.serial, key);
     });
 }
@@ -398,7 +398,7 @@ fn lookup(serial: Serial) -> Result<Arc<Key>, isize> {
 }
 
 fn charge(uid: u32, keys: i64, bytes: i64) -> Result<(), isize> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut usage = USAGE.borrow(cs).borrow_mut();
         let entry = usage.entry(uid).or_default();
         let (max_keys, max_bytes) = limits(uid);
@@ -418,7 +418,7 @@ fn charge(uid: u32, keys: i64, bytes: i64) -> Result<(), isize> {
 /// possession walks what exists.
 fn direct_rings(caller: &Caller) -> Vec<Serial> {
     let mut rings = Vec::new();
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         if let Some(serial) = THREAD_RINGS.borrow(cs).borrow().get(&caller.tid.0) {
             rings.push(*serial);
         }
@@ -530,7 +530,7 @@ fn resolve_keyring(serial: Serial, caller: &Caller, need: u32) -> Result<Arc<Key
 }
 
 fn install_thread_ring(caller: &Caller, serial: Serial) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         THREAD_RINGS
             .borrow(cs)
             .borrow_mut()
@@ -539,7 +539,7 @@ fn install_thread_ring(caller: &Caller, serial: Serial) {
 }
 
 fn install_group_ring(caller: &Caller, serial: Serial, session: bool) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut groups = GROUP_RINGS.borrow(cs).borrow_mut();
         let group = groups.entry(caller.tgid.0).or_default();
         if session {
@@ -551,7 +551,7 @@ fn install_group_ring(caller: &Caller, serial: Serial, session: bool) {
 }
 
 fn install_user_ring(uid: u32, serial: Serial, session: bool) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut users = USER_RINGS.borrow(cs).borrow_mut();
         let rings = users.entry(uid).or_default();
         if session {
@@ -566,7 +566,7 @@ fn install_user_ring(uid: u32, serial: Serial, session: bool) {
 /// `"==thread=="`, `"==process=="`, `"==session=="`, `"==user=="` and
 /// `"==user-session=="` descriptions (the strings its own `/proc/keys` shows).
 fn default_ring(caller: &Caller, spec: i32, create: bool) -> Result<Serial, isize> {
-    let existing = critical_section::with(|cs| match spec {
+    let existing = crate::sync::irq::with(|cs| match spec {
         KEY_SPEC_THREAD_KEYRING => THREAD_RINGS.borrow(cs).borrow().get(&caller.tid.0).copied(),
         KEY_SPEC_PROCESS_KEYRING => GROUP_RINGS
             .borrow(cs)
@@ -755,7 +755,7 @@ pub fn keyctl_revoke(caller: &Caller, serial: Serial) -> Result<(), isize> {
     if !may(&key, caller, PERM_WRITE, possessed(serial, caller)) {
         return Err(EACCES);
     }
-    critical_section::with(|_cs| key.state.set(State::Revoked));
+    crate::sync::irq::with(|_cs| key.state.set(State::Revoked));
     Ok(())
 }
 
@@ -768,11 +768,11 @@ pub fn keyctl_invalidate(caller: &Caller, serial: Serial) -> Result<(), isize> {
     if !may(&key, caller, PERM_WRITE, possessed(serial, caller)) {
         return Err(EACCES);
     }
-    critical_section::with(|_cs| key.state.set(State::Invalidated));
+    crate::sync::irq::with(|_cs| key.state.set(State::Invalidated));
     key.set_bytes(Vec::new());
     // Unlink it from every keyring that holds it: a dead key should not appear
     // in a listing, and Linux's invalidate does the same.
-    let ring_serials: Vec<Serial> = critical_section::with(|cs| {
+    let ring_serials: Vec<Serial> = crate::sync::irq::with(|cs| {
         KEYS.borrow(cs)
             .borrow()
             .values()
@@ -803,7 +803,7 @@ pub fn keyctl_setperm(caller: &Caller, serial: Serial, perm: u32) -> Result<(), 
     if !privileged(caller) {
         return Err(EACCES);
     }
-    critical_section::with(|cs| *key.perm.borrow(cs).borrow_mut() = perm);
+    crate::sync::irq::with(|cs| *key.perm.borrow(cs).borrow_mut() = perm);
     Ok(())
 }
 
@@ -818,7 +818,7 @@ pub fn keyctl_chown(caller: &Caller, serial: Serial, uid: u32, gid: u32) -> Resu
     if (uid, gid) != key.owner() && !privileged(caller) {
         return Err(EACCES);
     }
-    critical_section::with(|cs| *key.owner.borrow(cs).borrow_mut() = (uid, gid));
+    crate::sync::irq::with(|cs| *key.owner.borrow(cs).borrow_mut() = (uid, gid));
     Ok(())
 }
 
@@ -1031,7 +1031,7 @@ pub fn join_session_keyring(caller: &Caller, name: Option<&str>) -> Result<Seria
         // a session ring this call made is not linked anywhere else, so a
         // possession walk cannot rediscover it. Reach it the way Linux does.
         let mut existing: Option<Serial> = None;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             for key in KEYS.borrow(cs).borrow().values() {
                 if key.ty() == KeyType::Keyring && key.desc == name {
                     existing = Some(key.serial);
@@ -1061,7 +1061,7 @@ pub fn join_session_keyring(caller: &Caller, name: Option<&str>) -> Result<Seria
 /// themselves stay in the table (the named divergence) and their quota stays
 /// charged until they are invalidated.
 pub fn exit_cleanup(task: TaskId, tgid: TaskId, group_dead: bool) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         THREAD_RINGS.borrow(cs).borrow_mut().remove(&task.0);
         if group_dead {
             GROUP_RINGS.borrow(cs).borrow_mut().remove(&tgid.0);
@@ -1079,7 +1079,7 @@ pub fn clone_cleanup(
     child_tid: TaskId,
     shares_group: bool,
 ) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         if shares_group {
             THREAD_RINGS.borrow(cs).borrow_mut().remove(&child_tid.0);
             return;

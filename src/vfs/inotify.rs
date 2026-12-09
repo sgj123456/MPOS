@@ -325,7 +325,7 @@ impl InotifyInstance {
     /// The live watch count of this instance - the input to the
     /// per-instance half of the caps.
     pub fn watch_count(&self) -> usize {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().watches.len())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().watches.len())
     }
 
     /// Append one record to the queue, minding the cap. Returns the tasks
@@ -333,7 +333,7 @@ impl InotifyInstance {
     /// a drop for a full queue raises the sticky overflow flag and, once,
     /// the `IN_Q_OVERFLOW` record in its place.
     fn push(&self, ev: InotifyEvent) -> Vec<crate::sched::TaskId> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.queue.len() >= max_queued_events() {
                 st.dropped = true;
@@ -365,7 +365,7 @@ impl InotifyInstance {
     /// not fit stays queued for the next read - a partially delivered
     /// record is undeliverable to a caller's parser.
     fn drain_records(&self, buf: &mut [u8]) -> usize {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             let mut written = 0;
             while let Some(front) = st.queue.first() {
@@ -383,13 +383,13 @@ impl InotifyInstance {
 
     /// Whether a read would answer something right now.
     fn pending(&self) -> bool {
-        critical_section::with(|cs| !self.state.borrow(cs).borrow().queue.is_empty())
+        crate::sync::irq::with(|cs| !self.state.borrow(cs).borrow().queue.is_empty())
     }
 
     /// `inotify_add_watch`'s per-instance bookkeeping: the wd to return
     /// for a key this instance already watches, if any.
     pub fn existing_wd(&self, key: (u64, u64)) -> Option<i32> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -402,7 +402,7 @@ impl InotifyInstance {
 
     /// Record a new watch's wd for this instance.
     pub fn record_wd(&self, wd: i32, key: (u64, u64)) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -414,7 +414,7 @@ impl InotifyInstance {
     /// Forget a watch by wd, answering its key. Used by `inotify_rm_watch`
     /// and by the registry's death sweep.
     pub fn forget_wd(&self, wd: i32) -> Option<(u64, u64)> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             let at = st.watches.iter().position(|(w, _, _)| *w == wd)?;
             let (_, dev, ino) = st.watches.remove(at);
@@ -592,7 +592,7 @@ impl Inode for InotifyInstance {
     }
 
     fn poll_subscribe(&self, id: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.waiters.contains(&id) {
                 st.waiters.push(id);
@@ -601,7 +601,7 @@ impl Inode for InotifyInstance {
     }
 
     fn poll_unsubscribe(&self, id: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -772,7 +772,7 @@ pub fn add_watch(
     let mask = stored_mask(in_mask);
     let wants_create = in_mask & IN_MASK_CREATE != 0;
     let wants_merge = in_mask & IN_MASK_ADD != 0;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut reg = REGISTRY.borrow(cs).borrow_mut();
         if let Some(existing) = reg
             .watches
@@ -817,7 +817,7 @@ pub fn remove_watch(instance: &InotifyInstance, owner: Ino, wd: i32) -> bool {
     let Some(key) = instance.forget_wd(wd) else {
         return false;
     };
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut reg = REGISTRY.borrow(cs).borrow_mut();
         reg.watches
             .retain(|w| !(w.key == key && w.owner == owner && w.wd == wd));
@@ -833,7 +833,7 @@ pub fn remove_watch(instance: &InotifyInstance, owner: Ino, wd: i32) -> bool {
 fn emit_rec(key: (u64, u64), mask: u32, name: &str, cookie: u32, is_dir: Option<bool>) {
     let mut wake: Vec<crate::sched::TaskId> = Vec::new();
     let mut spent: Vec<(Arc<dyn Inode>, i32)> = Vec::new();
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut reg = REGISTRY.borrow(cs).borrow_mut();
         // Spent oneshots are named by (owner, wd) - the identity the
         // retain below can test without holding a second borrow of the
@@ -968,7 +968,7 @@ pub fn emit_move(
     moved: &Arc<dyn Inode>,
 ) {
     let is_dir = moved.metadata().kind == NodeKind::Dir;
-    let cookie = critical_section::with(|cs| {
+    let cookie = crate::sync::irq::with(|cs| {
         let mut reg = REGISTRY.borrow(cs).borrow_mut();
         reg.cookie = reg.cookie.wrapping_add(1).max(1);
         reg.cookie
@@ -991,7 +991,7 @@ pub fn emit_move(
 pub fn notify_deleted(child: &Arc<dyn Inode>) {
     let key = key_of(child);
     emit_rec(key, IN_DELETE_SELF, "", 0, None);
-    let victims: Vec<(Arc<dyn Inode>, i32)> = critical_section::with(|cs| {
+    let victims: Vec<(Arc<dyn Inode>, i32)> = crate::sync::irq::with(|cs| {
         let mut reg = REGISTRY.borrow(cs).borrow_mut();
         let found = reg
             .watches
@@ -1064,7 +1064,7 @@ pub fn close_at_exit(files: &[Arc<crate::vfs::file::File>], _owner: u32) {
 /// refusal and nowhere else - a closed descriptor's tombstones cost memory
 /// alone until the next watch is wanted.
 pub fn sweep_dead() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         REGISTRY.borrow(cs).borrow_mut().watches.retain(|w| {
             // A dead instance cannot upgrade; its tombstone goes.
             w.instance.upgrade().is_some()
@@ -1301,12 +1301,12 @@ mod tests {
             fd.push(self_event(i as i32, IN_MODIFY));
         }
         assert_eq!(
-            critical_section::with(|cs| fd.state.borrow(cs).borrow().queue.len()),
+            crate::sync::irq::with(|cs| fd.state.borrow(cs).borrow().queue.len()),
             max_queued_events()
         );
         fd.push(self_event(1, IN_MODIFY));
         fd.push(self_event(1, IN_MODIFY));
-        let q = critical_section::with(|cs| fd.state.borrow(cs).borrow().queue.clone());
+        let q = crate::sync::irq::with(|cs| fd.state.borrow(cs).borrow().queue.clone());
         assert_eq!(q.len(), max_queued_events(), "dropped, never grown");
         assert_eq!(
             q.iter().filter(|e| e.mask == IN_Q_OVERFLOW).count(),
@@ -1431,7 +1431,7 @@ mod tests {
         // And the stored mask after the merge carries both bits the first
         // two adds asked for, and not the replaced-only one: replace means
         // "IN_DELETE alone", merge added CREATE back.
-        let seen = critical_section::with(|cs| {
+        let seen = crate::sync::irq::with(|cs| {
             REGISTRY
                 .borrow(cs)
                 .borrow()
@@ -1583,7 +1583,7 @@ mod tests {
             IN_IGNORED
         );
         assert!(
-            !critical_section::with(|cs| REGISTRY
+            !crate::sync::irq::with(|cs| REGISTRY
                 .borrow(cs)
                 .borrow()
                 .watches
@@ -1618,7 +1618,7 @@ mod tests {
             "IGNORED at the second record's mask offset"
         );
         assert_eq!(instance.watch_count(), 0);
-        assert!(!critical_section::with(|cs| REGISTRY
+        assert!(!crate::sync::irq::with(|cs| REGISTRY
             .borrow(cs)
             .borrow()
             .watches
@@ -1644,7 +1644,7 @@ mod tests {
             u32::from_ne_bytes(buf[4..8].try_into().unwrap()),
             IN_IGNORED
         );
-        assert!(!critical_section::with(|cs| REGISTRY
+        assert!(!crate::sync::irq::with(|cs| REGISTRY
             .borrow(cs)
             .borrow()
             .watches
@@ -1664,7 +1664,7 @@ mod tests {
         drop(instance);
         drop(node);
         sweep_dead();
-        assert!(!critical_section::with(|cs| REGISTRY
+        assert!(!crate::sync::irq::with(|cs| REGISTRY
             .borrow(cs)
             .borrow()
             .watches

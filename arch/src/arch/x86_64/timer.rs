@@ -101,7 +101,7 @@ pub fn since_boot_nanos() -> u64 {
         return ns;
     }
     let tick_ns = 1_000_000_000 / TICK_HZ as u64;
-    let (ticks, last, cpt, now) = critical_section::with(|_| {
+    let (ticks, last, cpt, now) = mpos_irq::with(|_| {
         (
             TICKS.load(Ordering::Relaxed),
             LAST_TICK_TSC.load(Ordering::Relaxed),

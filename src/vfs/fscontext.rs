@@ -99,7 +99,7 @@ impl FsContext {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        critical_section::with(|cs| f(&mut self.state.borrow(cs).borrow_mut()))
+        crate::sync::irq::with(|cs| f(&mut self.state.borrow(cs).borrow_mut()))
     }
 
     /// Speak one string option. `source` is the one key every type shares: it

@@ -585,7 +585,6 @@ name = "mpos"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
- "critical-section",
  "elf",
  "mpos-abi",
  "mpos-acpi",
@@ -602,6 +601,7 @@ dependencies = [
  "mpos-ext4",
  "mpos-fdt",
  "mpos-gpu",
+ "mpos-irq",
  "mpos-link",
  "mpos-nvme",
  "mpos-pci",
@@ -645,12 +645,12 @@ version = "0.1.0"
 name = "mpos-arch"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "mpos-acpi",
  "mpos-bootinfo",
  "mpos-date",
  "mpos-err",
  "mpos-fdt",
+ "mpos-irq",
  "mpos-spin",
  "mpos-vm",
  "spin",
@@ -666,7 +666,7 @@ version = "0.1.0"
 name = "mpos-blk"
 version = "0.1.0"
 dependencies = [
- "critical-section",
+ "mpos-irq",
  "mpos-spin",
 ]
 
@@ -733,11 +733,15 @@ name = "mpos-gpu"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
- "critical-section",
  "mpos-err",
+ "mpos-irq",
  "mpos-spin",
  "virtio-drivers",
 ]
+
+[[package]]
+name = "mpos-irq"
+version = "0.1.0"
 
 [[package]]
 name = "mpos-link"
@@ -751,7 +755,6 @@ version = "0.1.0"
 name = "mpos-pci"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "mpos-spin",
 ]
 
@@ -759,7 +762,6 @@ dependencies = [
 name = "mpos-pidns"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "mpos-spin",
 ]
 
@@ -775,14 +777,14 @@ version = "0.1.0"
 name = "mpos-spin"
 version = "0.1.0"
 dependencies = [
- "critical-section",
+ "mpos-irq",
 ]
 
 [[package]]
 name = "mpos-term"
 version = "0.1.0"
 dependencies = [
- "critical-section",
+ "mpos-irq",
  "mpos-spin",
 ]
 
@@ -790,7 +792,6 @@ dependencies = [
 name = "mpos-timens"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "mpos-err",
  "mpos-spin",
 ]
@@ -825,7 +826,6 @@ dependencies = [
 name = "mpos-userns"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "mpos-cred",
  "mpos-err",
  "mpos-spin",
@@ -835,7 +835,6 @@ dependencies = [
 name = "mpos-uts"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "mpos-spin",
 ]
 

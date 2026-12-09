@@ -143,7 +143,7 @@ const _: () = assert!(BOUNCE_PAGES <= crate::ahci::prdt_capacity(PAGE_SIZE, CMD_
 ///
 /// A count rather than a clock, and not for the reason a first reading guesses:
 /// the same wait runs while a mounted filesystem is reading through
-/// [`BlockDev`], which holds the port inside `critical_section::with`, and an
+/// [`BlockDev`], which holds the port inside `crate::sync::irq::with`, and an
 /// MMIO read inside a critical section happens with interrupts masked - so the
 /// 250 Hz tick counter does not advance, and a deadline in ticks would never
 /// expire. Reads advance whatever else does.

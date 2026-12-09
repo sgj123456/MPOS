@@ -409,7 +409,7 @@ static NEXT_ID: RefLock<usize> = RefLock::new(NETLINK_ID_BASE);
 /// keeps, which is this table's id. Nothing here needs the network stack: a
 /// machine with no network card still has devices to announce.
 pub fn open() -> usize {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut seq = NEXT_ID.borrow(cs).borrow_mut();
         let id = *seq;
         *seq += 1;
@@ -435,7 +435,7 @@ pub fn open() -> usize {
 
 /// Forget a socket. Events already queued go with it.
 pub fn close(id: usize) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         SUBSCRIBERS.borrow(cs).borrow_mut().retain(|s| s.id != id);
     });
 }
@@ -454,7 +454,7 @@ pub fn close(id: usize) {
 /// explicit port id another socket holds is `EADDRINUSE`, and a socket this
 /// module does not own is `EBADF`.
 pub fn bind(id: usize, pid: u32, groups: u32, prefer: u32) -> Result<(), isize> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut subs = SUBSCRIBERS.borrow(cs).borrow_mut();
         if !subs.iter().any(|s| s.id == id) {
             return Err(err::EBADF);
@@ -483,7 +483,7 @@ pub fn bind(id: usize, pid: u32, groups: u32, prefer: u32) -> Result<(), isize> 
 /// group mask, or `None` for a socket that never bound - which Linux reports as
 /// the all-zero address rather than as an error.
 pub fn port_of(id: usize) -> Option<(u32, u32)> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         SUBSCRIBERS
             .borrow(cs)
             .borrow()
@@ -497,7 +497,7 @@ pub fn port_of(id: usize) -> Option<(u32, u32)> {
 /// `setsockopt(SO_PASSCRED)`. See [`Subscriber::passcred`] for what it does and
 /// does not change.
 pub fn set_passcred(id: usize, on: bool) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         if let Some(sub) = SUBSCRIBERS
             .borrow(cs)
             .borrow_mut()
@@ -514,7 +514,7 @@ pub fn set_passcred(id: usize, on: bool) {
 /// here: nothing - every message is stamped - so the two agree with what the
 /// caller asked for.
 pub fn passcred(id: usize) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         SUBSCRIBERS
             .borrow(cs)
             .borrow()
@@ -708,7 +708,7 @@ pub fn normalise_timeval(secs: i64, usecs: i64) -> Result<(i32, i32), isize> {
 /// timeout changed between two receives applies to the second.
 #[cfg(target_os = "none")]
 pub fn receive_deadline(id: usize) -> Option<u64> {
-    let (secs, usecs) = critical_section::with(|cs| {
+    let (secs, usecs) = crate::sync::irq::with(|cs| {
         SUBSCRIBERS
             .borrow(cs)
             .borrow()
@@ -735,7 +735,7 @@ pub fn receive_deadline(_id: usize) -> Option<u64> {
 }
 
 pub fn option_get(id: usize, opt: Opt) -> Option<i32> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let subs = SUBSCRIBERS.borrow(cs).borrow();
         let o = &subs.iter().find(|s| s.id == id)?.opts;
         Some(match opt {
@@ -768,7 +768,7 @@ pub fn option_get(id: usize, opt: Opt) -> Option<i32> {
 /// [`option_named`] refuses and has converted a buffer size through Linux's
 /// doubling rule, so this only records.
 pub fn option_set(id: usize, opt: Opt, value: i32) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         if let Some(sub) = SUBSCRIBERS
             .borrow(cs)
             .borrow_mut()
@@ -836,7 +836,7 @@ pub fn send(id: usize, dest: Option<(u32, u32)>, data: &[u8], cred: Cred) -> isi
     // holds only list surgery. One allocation, shared by every recipient.
     let encoded = Arc::new(data.to_vec());
     let mut queued = false;
-    let answer = critical_section::with(|cs| {
+    let answer = crate::sync::irq::with(|cs| {
         let mut subs = SUBSCRIBERS.borrow(cs).borrow_mut();
         let Some(index) = subs.iter().position(|s| s.id == id) else {
             return err::EBADF;
@@ -944,7 +944,7 @@ pub fn send(id: usize, dest: Option<(u32, u32)>, data: &[u8], cred: Cred) -> isi
 
 /// The next event waiting for this socket, or `None` when there is none.
 pub fn recv(id: usize) -> Option<Message> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         SUBSCRIBERS
             .borrow(cs)
             .borrow_mut()
@@ -959,7 +959,7 @@ pub fn recv(id: usize) -> Option<Message> {
 /// The block's bytes are an `Arc` the send shared, so the clone is the same
 /// bytes the receive would hand over, and the queue keeps its slot.
 pub fn peek(id: usize) -> Option<Message> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let subs = SUBSCRIBERS.borrow(cs).borrow();
         let front = subs.iter().find(|s| s.id == id)?.queue.front()?;
         Some(Message {
@@ -974,7 +974,7 @@ pub fn peek(id: usize) -> Option<Message> {
 
 /// Whether this socket has an event waiting - what `poll(2)` reports.
 pub fn ready(id: usize) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         SUBSCRIBERS
             .borrow(cs)
             .borrow()
@@ -987,7 +987,7 @@ pub fn ready(id: usize) -> bool {
 
 /// Whether `id` names a netlink socket this module owns.
 pub fn exists(id: usize) -> bool {
-    critical_section::with(|cs| SUBSCRIBERS.borrow(cs).borrow().iter().any(|s| s.id == id))
+    crate::sync::irq::with(|cs| SUBSCRIBERS.borrow(cs).borrow().iter().any(|s| s.id == id))
 }
 
 /// Publish an event to every socket that asked for device events.
@@ -1011,7 +1011,7 @@ pub fn publish(event: &Event) {
     let (bytes, seq) = event.encode_seq();
     let encoded = Arc::new(bytes);
     let mut queued = false;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         for sub in SUBSCRIBERS.borrow(cs).borrow_mut().iter_mut() {
             if sub.bound && sub.groups & GROUP_KERNEL != 0 {
                 // Bounded: a listener that stops reading must not grow the

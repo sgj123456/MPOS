@@ -1492,28 +1492,22 @@ pub struct MaskedMutex {
     pub text: String,
 }
 
-/// The files that may name `critical_section::Mutex`, each for its own reason.
+/// The files that may name `mpos_irq::Masked`, each for its own reason.
 ///
-/// A critical section is a *mask* - `Impl::acquire` is `pushfq; cli` - and a
-/// mask excludes nothing but this core's own interrupt handlers. Reaching a
-/// datum two cores can touch through one is the `RefCell` alias the four-core
-/// port measured; [`crate::gates::masked_mutex_uses`] keeps the shape from
-/// coming back. The three entries are the shapes where a mask *is* the whole
-/// answer, or where the whole answer is documented beside the use:
+/// A mask is not a lock: it excludes nothing but this core's own interrupt
+/// handlers. Reaching a datum two cores can touch through one is the `RefCell`
+/// alias the four-core port measured; [`crate::gates::masked_mutex_uses`] keeps
+/// the shape from coming back. The two entries are the shapes where the mask is
+/// answered for, or where the whole answer is documented beside the use:
 ///
-/// - `crates/spin` builds the lock shapes and takes the mask directly;
 /// - `src/mm/heap.rs` keeps `SpinLock` as the cross-core half and the mask only
 ///   to turn a same-core re-entrant allocation into a panic instead of a second
 ///   `&mut`;
 /// - `src/sched/runtime/mod.rs` keeps the scheduler's task table, which one
 ///   core owns by construction (`table_mut` is its only door).
-pub const MASKED_MUTEX_ALLOWED: &[&str] = &[
-    "crates/spin/src/lib.rs",
-    "src/mm/heap.rs",
-    "src/sched/runtime/mod.rs",
-];
+pub const MASKED_MUTEX_ALLOWED: &[&str] = &["src/mm/heap.rs", "src/sched/runtime/mod.rs"];
 
-/// Every use of `critical_section::Mutex` outside [`MASKED_MUTEX_ALLOWED`].
+/// Every use of `mpos_irq::Masked` outside [`MASKED_MUTEX_ALLOWED`].
 ///
 /// Textual on purpose: it runs on every sweep, and the thing it is preventing is
 /// a *shape* a type system cannot see through (the container is a legitimate
@@ -1558,7 +1552,7 @@ fn walk_masked_mutex(dir: &Path, root: &Path, out: &mut Vec<MaskedMutex>) -> Res
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            if !line.contains("critical_section::Mutex") {
+            if !line.contains("mpos_irq::Masked") {
                 continue;
             }
             out.push(MaskedMutex {
@@ -1580,20 +1574,14 @@ mod masked_mutex_tests {
         let dir = std::env::temp_dir().join(format!("mpos-xtask-masked-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/mm")).unwrap();
-        fs::create_dir_all(dir.join("crates/spin/src")).unwrap();
-        fs::write(
-            dir.join("crates/spin/src/lib.rs"),
-            "static A: critical_section::Mutex<u8> = critical_section::Mutex::new(0);\n",
-        )
-        .unwrap();
         fs::write(
             dir.join("src/mm/heap.rs"),
-            "// critical_section::Mutex only in a comment\nstatic B: critical_section::Mutex<u8> = critical_section::Mutex::new(0);\n",
+            "// mpos_irq::Masked only in a comment\nstatic B: mpos_irq::Masked<u8> = mpos_irq::Masked::new(0);\n",
         )
         .unwrap();
         fs::write(
             dir.join("src/bad.rs"),
-            "static C: critical_section::Mutex<u8> = critical_section::Mutex::new(0);\n",
+            "static C: mpos_irq::Masked<u8> = mpos_irq::Masked::new(0);\n",
         )
         .unwrap();
         let found = masked_mutex_uses(&dir).unwrap();

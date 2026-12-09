@@ -86,7 +86,7 @@ impl UserfaultObject {
     /// [`MAX_DESCRIPTORS`] already.
     pub fn create(nonblocking: bool) -> Option<Arc<UserfaultObject>> {
         let mut made = None;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut live = LIVE.borrow(cs).borrow_mut();
             if live.len() >= MAX_DESCRIPTORS {
                 return;
@@ -120,7 +120,7 @@ impl UserfaultObject {
     /// Record the handshake, answering `false` for a second one - the `EINVAL`
     /// the caller answers. The shape checks themselves live in the ABI half.
     pub fn mark_api_done(&self) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.api_done {
                 return false;
@@ -131,13 +131,13 @@ impl UserfaultObject {
     }
 
     pub fn api_done(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().api_done)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().api_done)
     }
 
     /// Add a registered span. A repeat of the same span is a no-op (measured:
     /// registering the same range twice answers 0).
     pub fn add_range(&self, start: usize, end: usize) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.ranges.iter().any(|r| r.start == start && r.end == end) {
                 return true;
@@ -153,7 +153,7 @@ impl UserfaultObject {
     /// Drop a registered span. Linux answers 0 even for a span it does not know
     /// (measured).
     pub fn remove_range(&self, start: usize, end: usize) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -166,7 +166,7 @@ impl UserfaultObject {
     /// and `UFFDIO_ZEROPAGE` check before touching a page (`ENOENT` otherwise,
     /// measured).
     pub fn covers_span(&self, start: usize, end: usize) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -178,7 +178,7 @@ impl UserfaultObject {
 
     /// Whether a pagefault on `page` is this descriptor's to deliver.
     pub fn covers_page(&self, page: usize) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             st.api_done && st.ranges.iter().any(|r| r.covers(page))
         })
@@ -186,18 +186,18 @@ impl UserfaultObject {
 
     /// Whether a record is waiting to be read.
     pub fn has_pending(&self) -> bool {
-        critical_section::with(|cs| !self.state.borrow(cs).borrow().pending.is_empty())
+        crate::sync::irq::with(|cs| !self.state.borrow(cs).borrow().pending.is_empty())
     }
 
     /// The pagefaults outstanding, oldest first.
     pub fn pending(&self) -> Vec<Pending> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().pending.clone())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().pending.clone())
     }
 
     /// Take the oldest record's `(page, write)`, clearing its place in the
     /// queue. `None` when the queue is empty.
     pub fn take_pending(&self) -> Option<Pending> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.pending.is_empty() {
                 return None;
@@ -213,7 +213,7 @@ impl UserfaultObject {
     /// The caller must not hold the task table - [`deliver`] is the shape that
     /// does this from the fault path.
     fn queue(&self, page: usize, write: bool, task: TaskId) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.api_done || !st.ranges.iter().any(|r| r.covers(page)) {
                 return false;
@@ -236,7 +236,7 @@ impl UserfaultObject {
     /// Record that `task` is waiting for `page`'s answer. Kept apart from the
     /// readable queue on purpose (see `State::parked`).
     pub fn park(&self, page: usize, task: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.parked.iter().any(|p| p.page == page && p.task == task) {
                 st.parked.push(Pending {
@@ -250,7 +250,7 @@ impl UserfaultObject {
 
     /// Forget a waiting task - it woke up, or its wait was interrupted.
     pub fn unpark(&self, task: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -261,7 +261,7 @@ impl UserfaultObject {
 
     /// The tasks waiting on `page`'s answer.
     pub fn waiting_on(&self, page: usize) -> Vec<TaskId> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -275,11 +275,11 @@ impl UserfaultObject {
 
     /// The tasks parked in `read(2)`.
     pub fn readers(&self) -> Vec<TaskId> {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().readers.clone())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().readers.clone())
     }
 
     pub fn subscribe_reader(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.readers.contains(&id) {
                 st.readers.push(id);
@@ -288,7 +288,7 @@ impl UserfaultObject {
     }
 
     pub fn unsubscribe_reader(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -300,7 +300,7 @@ impl UserfaultObject {
     /// Wake the tasks parked on the pages in this span - `UFFDIO_WAKE`. A span
     /// with nothing parked on it is 0, as measured.
     pub fn wake_span(&self, start: usize, end: usize) {
-        let tasks = critical_section::with(|cs| {
+        let tasks = crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             st.parked
                 .iter()
@@ -316,7 +316,7 @@ impl UserfaultObject {
 
 impl Drop for UserfaultObject {
     fn drop(&mut self) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             LIVE.borrow(cs).borrow_mut().retain(|o| o.id != self.id);
         });
     }
@@ -325,7 +325,7 @@ impl Drop for UserfaultObject {
 /// Whether any live descriptor has `page` registered - asked by the fault path
 /// before it allocates.
 pub fn registered_page(page: usize) -> bool {
-    critical_section::with(|cs| LIVE.borrow(cs).borrow().iter().any(|o| o.covers_page(page)))
+    crate::sync::irq::with(|cs| LIVE.borrow(cs).borrow().iter().any(|o| o.covers_page(page)))
 }
 
 /// Deliver a pagefault on `page` to whichever descriptor registered it, and park
@@ -343,7 +343,7 @@ pub fn deliver(page: usize, write: bool) -> bool {
     let me = super::current();
     // Which descriptor, if any, owns this page. Cloned out of the registry so
     // the borrow is not held across the park.
-    let owner = critical_section::with(|cs| {
+    let owner = crate::sync::irq::with(|cs| {
         LIVE.borrow(cs)
             .borrow()
             .iter()
@@ -454,7 +454,7 @@ pub fn fill_zero_page(dst: usize, len: usize) -> Result<(), isize> {
 
 /// Wake every task parked on `page` - the answer arriving is what they wait for.
 pub fn wake_page(page: usize) {
-    let tasks = critical_section::with(|cs| {
+    let tasks = crate::sync::irq::with(|cs| {
         LIVE.borrow(cs)
             .borrow()
             .iter()

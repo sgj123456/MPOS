@@ -82,12 +82,12 @@ pub struct AioContext {
 impl AioContext {
     /// How much room is left before [`MAX_EVENTS`].
     pub fn has_room(&self) -> bool {
-        critical_section::with(|cs| self.events.borrow(cs).borrow().len() < MAX_EVENTS)
+        crate::sync::irq::with(|cs| self.events.borrow(cs).borrow().len() < MAX_EVENTS)
     }
 
     /// Post one completion.
     pub fn push(&self, event: Event) -> Result<(), VfsError> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut q = self.events.borrow(cs).borrow_mut();
             if q.len() >= MAX_EVENTS {
                 return Err(VfsError::Again);
@@ -105,7 +105,7 @@ impl AioContext {
     /// A caller asking for more than is there gets what is there, which is what
     /// Linux's own zero-timeout `io_getevents` does.
     pub fn drain(&self, want: usize, out: &mut Vec<Event>) -> usize {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut q = self.events.borrow(cs).borrow_mut();
             let n = want.min(q.len());
             out.extend(q.drain(..n));
@@ -138,7 +138,7 @@ pub fn setup(nr_events: usize) -> Result<u64, VfsError> {
     if nr_events == 0 {
         return Err(VfsError::Invalid);
     }
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = CONTEXTS.borrow(cs).borrow_mut();
         if table.len() >= MAX_CONTEXTS {
             return Err(VfsError::Again);
@@ -156,7 +156,7 @@ pub fn setup(nr_events: usize) -> Result<u64, VfsError> {
 
 /// Look a context up by handle.
 pub fn context(id: u64) -> Option<Arc<AioContext>> {
-    critical_section::with(|cs| CONTEXTS.borrow(cs).borrow().get(&id).cloned())
+    crate::sync::irq::with(|cs| CONTEXTS.borrow(cs).borrow().get(&id).cloned())
 }
 
 /// Destroy a context, answering `false` when the handle names none.
@@ -164,7 +164,7 @@ pub fn context(id: u64) -> Option<Arc<AioContext>> {
 /// The queue goes with it, which is Linux's contract: an `io_destroy` discards
 /// uncollected completions.
 pub fn destroy(id: u64) -> bool {
-    critical_section::with(|cs| CONTEXTS.borrow(cs).borrow_mut().remove(&id).is_some())
+    crate::sync::irq::with(|cs| CONTEXTS.borrow(cs).borrow_mut().remove(&id).is_some())
 }
 
 /// The cap one `io_submit`'s `nr` is held to.
@@ -174,7 +174,7 @@ pub const fn max_submit() -> usize {
 
 /// How many contexts are live - the boot suite's window into the table.
 pub fn live_contexts() -> usize {
-    critical_section::with(|cs| CONTEXTS.borrow(cs).borrow().len())
+    crate::sync::irq::with(|cs| CONTEXTS.borrow(cs).borrow().len())
 }
 
 /// One `iocb` as this door reads it: the six fields the served opcodes use.

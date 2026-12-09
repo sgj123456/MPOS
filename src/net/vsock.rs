@@ -390,7 +390,7 @@ pub fn alloc(typ: u16) -> Option<Arc<VsockSock>> {
 /// the guest's own is the only one the device answers to - and a port of
 /// zero asks for an ephemeral one, as on Linux.
 pub fn bind(sock: &VsockSock, port: u32) -> isize {
-    critical_section::with(|_cs| {
+    crate::sync::irq::with(|_cs| {
         STACK.with_mut(|stack| {
             let Some(stack) = stack.as_mut() else {
                 return err::EBADF;
@@ -478,7 +478,7 @@ pub fn connect(sock: &VsockSock, cid: u32, port: u32, nonblock: bool) -> isize {
     // where the ephemeral allocation lives - and the one pass that sets
     // them is also the one that rules out the states a connect cannot
     // start from.
-    let local_port = critical_section::with(|_cs| {
+    let local_port = crate::sync::irq::with(|_cs| {
         STACK.with_mut(|stack| {
             let Some(stack) = stack.as_mut() else {
                 return Err(err::EBADF);
@@ -738,7 +738,7 @@ pub fn shutdown(sock: &VsockSock, how: usize) -> isize {
 /// connection - if one was ever made - is reset rather than shut, because
 /// nobody is left to read the peer's farewell.
 pub fn release(id: usize) {
-    critical_section::with(|_cs| {
+    crate::sync::irq::with(|_cs| {
         STACK.with_mut(|stack| {
             let Some(stack) = stack.as_mut() else { return };
             let Some(sock) = stack.sockets.get(id.wrapping_sub(1)).cloned().flatten() else {

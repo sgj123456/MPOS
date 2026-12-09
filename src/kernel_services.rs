@@ -73,7 +73,7 @@ impl Kernel for Services {
             crate::sync::spin::RefLock::new(crate::sched::signal::FaultRepeats::new());
         let (comm, tid) = fault_identity();
         let repeat =
-            critical_section::with(|cs| REPEATS.borrow(cs).borrow_mut().note(tid as usize, ip));
+            crate::sync::irq::with(|cs| REPEATS.borrow(cs).borrow_mut().note(tid as usize, ip));
         match repeat {
             crate::sched::signal::Repeat::Report => {}
             crate::sched::signal::Repeat::Suppress => return,

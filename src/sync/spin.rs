@@ -68,7 +68,7 @@ mod tests {
     fn a_cross_core_cell_reads_and_writes_inside_a_critical_section() {
         // The `std` critical-section implementation runs the body at once, so
         // this pins the shape the kernel calls: `borrow(cs)` then a value.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let cell = Arc::new(RefLock::new(1u32));
             let read = cell.borrow(cs).borrow();
             assert_eq!(*read, 1);

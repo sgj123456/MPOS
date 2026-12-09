@@ -167,7 +167,7 @@ static REGISTRATIONS: RefLock<State> = RefLock::new(State {
 });
 
 fn with<R>(f: impl FnOnce(&mut BTreeMap<usize, Registration>) -> R) -> R {
-    critical_section::with(|cs| f(&mut REGISTRATIONS.borrow(cs).borrow_mut().by_task))
+    crate::sync::irq::with(|cs| f(&mut REGISTRATIONS.borrow(cs).borrow_mut().by_task))
 }
 
 fn registration(task: TaskId) -> Option<Registration> {

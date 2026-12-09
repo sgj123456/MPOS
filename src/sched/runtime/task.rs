@@ -910,12 +910,12 @@ static RETIRED: RefLock<Vec<Retired>> = RefLock::new(Vec::new());
 /// The vector is private and this is the only door to it: the closure cannot
 /// return a borrow, so no caller can carry a record past the call.
 pub(crate) fn with_retired<R>(f: impl FnOnce(&mut Vec<Retired>) -> R) -> R {
-    critical_section::with(|cs| f(&mut RETIRED.borrow(cs).borrow_mut()))
+    crate::sync::irq::with(|cs| f(&mut RETIRED.borrow(cs).borrow_mut()))
 }
 
 /// Look at the uncollected deaths without the right to change them.
 pub(crate) fn read_retired<R>(f: impl FnOnce(&Vec<Retired>) -> R) -> R {
-    critical_section::with(|cs| f(&RETIRED.borrow(cs).borrow()))
+    crate::sync::irq::with(|cs| f(&RETIRED.borrow(cs).borrow()))
 }
 pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 
@@ -944,7 +944,7 @@ static RELEASE_CROSS: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
 /// parking it costs a pointer per block and nothing that grows with how many
 /// descriptors the process had open (`docs/notes/` §8.0.6).
 fn queue_release(files: crate::vfs::file::FileBatch) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let _cross = RELEASE_CROSS.lock();
         RELEASE.borrow(cs).borrow_mut().push(files);
     });
@@ -954,7 +954,7 @@ fn queue_release(files: crate::vfs::file::FileBatch) {
 /// outside its borrow of the task table.
 pub(crate) fn drain_release() {
     loop {
-        let next = critical_section::with(|cs| {
+        let next = crate::sync::irq::with(|cs| {
             let _cross = RELEASE_CROSS.lock();
             RELEASE.borrow(cs).borrow_mut().pop()
         });
@@ -5532,7 +5532,7 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
     // anything held a cross-core lock across the switch this records a non-zero
     // figure, and `no_lock_is_held_across_a_switch` in the self-test reads it.
     let _ = mpos_spin::note_switch_held();
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         // The machine-wide lock is held for the table work and released before
         // the switch, so another core can take the table the moment this one
         // yields. The switch itself stays inside the critical section: the two
@@ -5681,7 +5681,7 @@ pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 /// per-core `critical_section` alone allowed.
 #[track_caller]
 fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let outer = table_lock_take();
         let out = table_mut(cs, f);
         // Waking is the **outermost** borrow's business: a nested one belongs
@@ -5991,7 +5991,7 @@ fn heartbeat() {
                     .map(|t| t.fds.open_files().len())
                     .unwrap_or(0)
             });
-            let retired = critical_section::with(|cs| {
+            let retired = crate::sync::irq::with(|cs| {
                 RETIRED
                     .borrow(cs)
                     .borrow()
@@ -6119,7 +6119,7 @@ pub(crate) fn scheduler_loop() {
         // As in `schedule`: the machine-wide lock covers the table work and is
         // released before the stacks change, and the switch stays inside the
         // critical section so no interrupt runs mid-swap.
-        let switched = critical_section::with(|cs| {
+        let switched = crate::sync::irq::with(|cs| {
             let outer = table_lock_take();
             // Reaching this loop means the switch that brought this core here
             // has finished: any task it was abandoning has its registers saved.

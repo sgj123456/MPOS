@@ -46,7 +46,7 @@ static WAITERS: RefLock<Vec<Waiter>> = RefLock::new(Vec::new());
 
 /// Take a place in the queue for `address`, before the value is re-checked.
 fn register(address: usize, task: TaskId, bitset: u32) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS.borrow(cs).borrow_mut().push(Waiter {
             address,
             asked: address,
@@ -61,7 +61,7 @@ fn register(address: usize, task: TaskId, bitset: u32) {
 /// places with `unregister_task`, because a requeue may have moved them.
 #[cfg(test)]
 fn unregister(address: usize, task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -73,7 +73,7 @@ fn unregister(address: usize, task: TaskId) {
 /// a wait polls [`is_woken_for`], because a requeue can move its place.
 #[cfg(test)]
 fn is_woken(address: usize, task: TaskId) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow()
@@ -91,7 +91,7 @@ fn is_woken(address: usize, task: TaskId) -> bool {
 /// to the task, not to one address, which is also the rule `FUTEX_WAITV`
 /// needs for a word that was requeued out from under it.
 fn is_woken_for(task: TaskId) -> bool {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow()
@@ -102,7 +102,7 @@ fn is_woken_for(task: TaskId) -> bool {
 
 /// Give back every place this task holds, whatever addresses they now sit on.
 fn unregister_task(task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -131,7 +131,7 @@ fn mark_woken(address: usize, count: usize) -> usize {
 /// the waker's are marked, which is `FUTEX_WAKE_BITSET`'s whole contract.
 fn mark_woken_bitset(address: usize, count: usize, bitset: u32) -> usize {
     let mut woken = 0;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         for waiter in WAITERS.borrow(cs).borrow_mut().iter_mut() {
             if waiter.address == address
                 && !waiter.woken
@@ -148,7 +148,7 @@ fn mark_woken_bitset(address: usize, count: usize, bitset: u32) -> usize {
 
 /// The tasks waiting on an address, for a wake to find them.
 fn waiters_on(address: usize) -> Vec<TaskId> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         WAITERS
             .borrow(cs)
             .borrow()
@@ -265,7 +265,7 @@ fn requeue_places(
 ) -> (alloc::vec::Vec<TaskId>, usize) {
     let mut woken = alloc::vec::Vec::new();
     let mut moved = 0usize;
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = WAITERS.borrow(cs).borrow_mut();
         for waiter in table.iter_mut() {
             if waiter.address != source || waiter.woken {
@@ -383,7 +383,7 @@ fn unregister_all(_waits: &[Wait], task: TaskId) {
 /// first. `FUTEX_WAITV` answers with an index into the caller's array, so the
 /// order the caller wrote is the order the answer is spelled in.
 fn first_woken(waits: &[Wait], task: TaskId) -> Option<usize> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let table = WAITERS.borrow(cs).borrow();
         waits.iter().position(|wait| {
             table
@@ -513,7 +513,7 @@ static PI_HELD: RefLock<Vec<(usize, TaskId)>> = RefLock::new(Vec::new());
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 /// Remember that `task` holds the word at `address`.
 fn pi_held(address: usize, task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut held = PI_HELD.borrow(cs).borrow_mut();
         if !held.iter().any(|(a, t)| *a == address && *t == task) {
             held.push((address, task));
@@ -524,7 +524,7 @@ fn pi_held(address: usize, task: TaskId) {
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 /// The word is no longer `task`'s.
 fn pi_released(address: usize, task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         PI_HELD
             .borrow(cs)
             .borrow_mut()
@@ -579,7 +579,7 @@ fn pi_tid_of(owner: TaskId) -> u32 {
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 /// Queue `task` for `address`, once.
 fn pi_register(address: usize, task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = PI_WAITERS.borrow(cs).borrow_mut();
         if table
             .iter()
@@ -600,7 +600,7 @@ fn pi_register(address: usize, task: TaskId) {
 /// Take `task` out of every PI queue - a timed-out or interrupted wait leaves
 /// no place behind.
 fn pi_unregister(task: TaskId) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         PI_WAITERS
             .borrow(cs)
             .borrow_mut()
@@ -613,7 +613,7 @@ fn pi_unregister(task: TaskId) {
 /// inherits a dead owner's state. Returns the granted task and whether there
 /// are more waiters behind it.
 fn pi_grant_next(address: usize, died: bool) -> Option<(TaskId, bool)> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = PI_WAITERS.borrow(cs).borrow_mut();
         let index = table
             .iter()
@@ -631,7 +631,7 @@ fn pi_grant_next(address: usize, died: bool) -> Option<(TaskId, bool)> {
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 /// What a granted waiter was told, cleared as it is read.
 fn pi_take_grant(task: TaskId) -> Option<bool> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut table = PI_WAITERS.borrow(cs).borrow_mut();
         let index = table
             .iter()
@@ -683,7 +683,7 @@ pub fn lock_pi(address: usize, deadline: Option<u64>) -> isize {
             // takers that each read "free" and then wrote would both believe
             // they own it. The claim runs with the futex table's own lock
             // held and re-reads the word inside it.
-            let claimed = critical_section::with(|_| {
+            let claimed = crate::sync::irq::with(|_| {
                 if pi_owner(word_at(address)) != 0 {
                     return false;
                 }
@@ -795,7 +795,7 @@ pub fn release_pi(
     // The registry is this kernel's own bookkeeping - the word in the dying
     // task's memory is a copy of it, and reading that copy would need the
     // task's address space, which the caller is about to take down.
-    let held: alloc::vec::Vec<usize> = critical_section::with(|cs| {
+    let held: alloc::vec::Vec<usize> = crate::sync::irq::with(|cs| {
         PI_HELD
             .borrow(cs)
             .borrow()
@@ -820,7 +820,7 @@ pub fn release_pi(
 /// side effects, so the flag is read here and taken once the wait has ended.
 #[cfg(target_os = "none")]
 fn pi_peek_grant(task: TaskId) -> Option<bool> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         PI_WAITERS
             .borrow(cs)
             .borrow()

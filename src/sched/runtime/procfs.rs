@@ -824,7 +824,7 @@ pub(crate) fn lines_of(task: &Task) -> alloc::vec::Vec<crate::abi::TimerLine> {
 /// The facts about `task`, in the shape `/proc` reports them.
 pub(crate) fn snapshot_of(t: &Table, id: TaskId, task: &Task) -> TaskSnapshot {
     let state = state_of(t, id, task);
-    let rss_pages = critical_section::with(|cs| task.mm.frames.borrow(cs).borrow().len());
+    let rss_pages = crate::sync::irq::with(|cs| task.mm.frames.borrow(cs).borrow().len());
     let peak_pages = task.mm.peak_pages();
     let hwm_frames = task.mm.hwm_frames();
     let virtual_pages = task.mm.mapped_pages();

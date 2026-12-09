@@ -162,7 +162,7 @@ impl Queue {
     }
 
     pub fn queued(&self) -> usize {
-        critical_section::with(|cs| self.messages.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| self.messages.borrow(cs).borrow().len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -191,7 +191,7 @@ impl Queue {
         if data.len() > self.msgsize {
             return Err(MqError::MessageTooBig);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut messages = self.messages.borrow(cs).borrow_mut();
             if messages.len() >= self.maxmsg {
                 return Err(MqError::WouldBlock);
@@ -211,7 +211,7 @@ impl Queue {
         if user_len < self.msgsize {
             return Err(MqError::BufferTooSmall);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut messages = self.messages.borrow(cs).borrow_mut();
             match messages.pop_front() {
                 Some(m) => Ok((m.data, m.priority)),
@@ -227,7 +227,7 @@ impl Queue {
     /// parent's registration then succeeds). Checking liveness here rather than
     /// hooking the exit path keeps that fact in one place.
     pub fn register(&self, registration: Registration) -> Result<(), MqError> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut slot = self.registration.borrow(cs).borrow_mut();
             if let Some(current) = *slot
                 && owner_alive(current.owner)
@@ -244,17 +244,17 @@ impl Queue {
     /// Called by a send that found the queue empty - the only event Linux
     /// notifies on - so the caller can raise the signal outside this lock.
     pub fn take_registration(&self) -> Option<Registration> {
-        critical_section::with(|cs| self.registration.borrow(cs).borrow_mut().take())
+        crate::sync::irq::with(|cs| self.registration.borrow(cs).borrow_mut().take())
     }
 
     /// Whether a live registration occupies the slot.
     pub fn registered(&self) -> bool {
-        critical_section::with(|cs| self.registration.borrow(cs).borrow().is_some())
+        crate::sync::irq::with(|cs| self.registration.borrow(cs).borrow().is_some())
     }
 
     /// Add a task to this queue's waiters, without duplicates.
     pub fn add_waiter(&self, id: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut waiters = self.waiters.borrow(cs).borrow_mut();
             if !waiters.contains(&id) {
                 waiters.push(id);
@@ -263,7 +263,7 @@ impl Queue {
     }
 
     pub fn remove_waiter(&self, id: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut waiters = self.waiters.borrow(cs).borrow_mut();
             if let Some(at) = waiters.iter().position(|w| *w == id) {
                 waiters.remove(at);
@@ -274,7 +274,7 @@ impl Queue {
     /// Wake everyone parked on this queue: the state each of them tests changed.
     #[cfg(target_os = "none")]
     pub fn wake_waiters(&self) {
-        let waiters = critical_section::with(|cs| self.waiters.borrow(cs).borrow().clone());
+        let waiters = crate::sync::irq::with(|cs| self.waiters.borrow(cs).borrow().clone());
         for id in waiters {
             crate::sched::wake(id);
         }
@@ -325,7 +325,7 @@ static USAGE: RefLock<Vec<(u32, u64)>> = RefLock::new(Vec::new());
 
 impl Queue {
     fn release_budget(&self) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut usage = USAGE.borrow(cs).borrow_mut();
             if let Some(row) = usage.iter_mut().find(|(uid, _)| *uid == self.uid) {
                 row.1 = row.1.saturating_sub(self.charge);
@@ -336,7 +336,7 @@ impl Queue {
 
 /// The queue named `name` in namespace `ns`, if one exists.
 pub fn lookup(ns: Option<u64>, name: &str) -> Option<Arc<Queue>> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         REGISTRY
             .borrow(cs)
             .borrow()
@@ -355,7 +355,7 @@ pub fn lookup(ns: Option<u64>, name: &str) -> Option<Arc<Queue>> {
 /// `RLIMIT_MSGQUEUE` charge is *released* here, because that budget is the
 /// user's and a dead namespace must not keep charging it.
 pub fn forget(ns: Option<u64>) {
-    let gone: alloc::vec::Vec<Arc<Queue>> = critical_section::with(|cs| {
+    let gone: alloc::vec::Vec<Arc<Queue>> = crate::sync::irq::with(|cs| {
         let mut registry = REGISTRY.borrow(cs).borrow_mut();
         let mut gone = alloc::vec::Vec::new();
         let mut index = 0;
@@ -375,7 +375,7 @@ pub fn forget(ns: Option<u64>) {
 
 /// Every queue of `ns`, for the `/dev/mqueue` listing.
 pub fn all(ns: Option<u64>) -> Vec<Arc<Queue>> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         REGISTRY
             .borrow(cs)
             .borrow()
@@ -388,7 +388,7 @@ pub fn all(ns: Option<u64>) -> Vec<Arc<Queue>> {
 
 /// How many bytes `uid` already has in queues.
 pub fn usage(uid: u32) -> u64 {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         USAGE
             .borrow(cs)
             .borrow()
@@ -412,7 +412,7 @@ pub fn create(
     uid: u32,
     limit: u64,
 ) -> Result<Arc<Queue>, MqError> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         {
             let registry = REGISTRY.borrow(cs).borrow();
             if registry
@@ -443,7 +443,7 @@ pub fn create(
 /// Retire `name` of namespace `ns`, keeping the object alive through its open
 /// descriptors.
 pub fn unlink(ns: Option<u64>, name: &str) -> Result<(), MqError> {
-    let found = critical_section::with(|cs| {
+    let found = crate::sync::irq::with(|cs| {
         let mut registry = REGISTRY.borrow(cs).borrow_mut();
         let at = registry
             .iter()

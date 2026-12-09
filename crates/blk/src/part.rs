@@ -318,7 +318,7 @@ mod tests {
         }
 
         fn put(&self, at: u64, bytes: &[u8]) {
-            critical_section::with(|cs| {
+            mpos_irq::with(|cs| {
                 let mut disk = self.bytes.borrow(cs).borrow_mut();
                 let at = at as usize;
                 disk[at..at + bytes.len()].copy_from_slice(bytes);
@@ -338,14 +338,14 @@ mod tests {
             self.sectors
         }
         fn read_at(&self, offset: u64, buf: &mut [u8]) {
-            critical_section::with(|cs| {
+            mpos_irq::with(|cs| {
                 let disk = self.bytes.borrow(cs).borrow();
                 let at = offset as usize;
                 buf.copy_from_slice(&disk[at..at + buf.len()]);
             });
         }
         fn write_at(&self, offset: u64, buf: &[u8]) {
-            critical_section::with(|cs| {
+            mpos_irq::with(|cs| {
                 let mut disk = self.bytes.borrow(cs).borrow_mut();
                 let at = offset as usize;
                 disk[at..at + buf.len()].copy_from_slice(buf);

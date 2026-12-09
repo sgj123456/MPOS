@@ -419,7 +419,7 @@ impl Channel {
         // Take the count(s) first: a parked reader has to count as a reader for
         // the peer that arrives to see it, which is Linux's rule and the reason
         // the two sides do not deadlock.
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if role.reads() {
                 st.readers += 1;
@@ -443,7 +443,7 @@ impl Channel {
                 // own wait is chosen for: it runs for a *fatal* signal too, so
                 // this line is reached before the task dies rather than skipped
                 // by a death inside the park (`Channel::rendezvous`).
-                critical_section::with(|cs| {
+                crate::sync::irq::with(|cs| {
                     let mut st = self.state.borrow(cs).borrow_mut();
                     if role.reads() {
                         st.readers -= 1;
@@ -500,7 +500,7 @@ impl Channel {
         // A reader needs a writer; a writer needs a reader; `Both` is its own
         // peer, so it needs nothing.
         let ready = || {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let st = self.state.borrow(cs).borrow();
                 (!role.reads() || st.writers > 0) && (!role.writes() || st.readers > 0)
             })
@@ -520,14 +520,14 @@ impl Channel {
         #[cfg(target_os = "none")]
         {
             let id = crate::sched::current();
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut st = self.state.borrow(cs).borrow_mut();
                 if !st.waiting_open.contains(&id) {
                     st.waiting_open.push(id);
                 }
             });
             let end = crate::sched::block_until_interruptible_rolling_back(ready);
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 self.state
                     .borrow(cs)
                     .borrow_mut()
@@ -551,7 +551,7 @@ impl Channel {
         #[cfg(target_os = "none")]
         {
             let ids =
-                critical_section::with(|cs| self.state.borrow(cs).borrow().waiting_open.clone());
+                crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().waiting_open.clone());
             for id in ids {
                 crate::sched::wake(id);
             }
@@ -573,13 +573,13 @@ enum Rendezvous {
 impl PipeEnd {
     /// Bytes waiting to be read.
     pub fn buffered(&self) -> usize {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().data.len())
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().data.len())
     }
 
     /// Queue one SCM_RIGHTS handover beside the bytes just written. Any end of
     /// the shared buffer can push; the peer's read half is the one that pops.
     pub fn push_scm(&self, fds: Vec<Arc<super::File>>) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             let end = st.written;
             st.scm.push_back(Scm { end, files: fds });
@@ -590,7 +590,7 @@ impl PipeEnd {
     /// has one but is not yet due returns `None` rather than the next one down,
     /// which is what keeps the order honest.
     pub fn take_scm(&self) -> Option<Vec<Arc<super::File>>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.scm.front().is_some_and(|s| st.consumed >= s.end) {
                 return st.scm.pop_front().map(|s| s.files);
@@ -609,7 +609,7 @@ impl PipeEnd {
     /// makes the peek's copies share the queued files' descriptions, which is
     /// Linux's own `get_file` shape rather than a fresh open.
     pub fn peek_scm(&self) -> Option<Vec<Arc<super::File>>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -631,7 +631,7 @@ impl PipeEnd {
     ///
     /// [`take_scm`]: PipeEnd::take_scm
     pub fn scm_due(&self) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             st.scm.front().is_some_and(|s| st.consumed >= s.end)
         })
@@ -646,7 +646,7 @@ impl PipeEnd {
     /// One non-blocking read. `Some(n)` with `n > 0` is data, `Some(0)` is
     /// end-of-stream, `None` is "nothing to read yet".
     pub fn read_once(&self, buf: &mut [u8]) -> VfsResult<Option<usize>> {
-        Ok(critical_section::with(|cs| {
+        Ok(crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.data.is_empty() {
                 if st.writers == 0 { Some(0) } else { None }
@@ -703,7 +703,7 @@ impl PipeEnd {
     ///
     /// [`read_once`]: PipeEnd::read_once
     pub fn peek_once(&self, buf: &mut [u8]) -> VfsResult<Option<usize>> {
-        Ok(critical_section::with(|cs| {
+        Ok(crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             if st.data.is_empty() {
                 if st.writers == 0 { Some(0) } else { None }
@@ -717,7 +717,7 @@ impl PipeEnd {
     /// is "no room yet". A write of at most [`PIPE_BUF`] bytes is all-or-
     /// nothing: it waits rather than landing in pieces. `Err` is `EPIPE`.
     pub fn write_once(&self, buf: &[u8]) -> VfsResult<Option<usize>> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.readers == 0 {
                 return Err(VfsError::BrokenPipe);
@@ -767,14 +767,14 @@ impl PipeEnd {
     #[cfg(target_os = "none")]
     fn wait_readable(&self) -> VfsResult<()> {
         let id = crate::sched::current();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.waiting_readers.contains(&id) {
                 st.waiting_readers.push(id);
             }
         });
         let end = crate::sched::block_until_interruptible(|| self.readable_or_ended());
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -790,14 +790,14 @@ impl PipeEnd {
     #[cfg(target_os = "none")]
     fn wait_writable(&self, need: usize) -> VfsResult<()> {
         let id = crate::sched::current();
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.waiting_writers.contains(&id) {
                 st.waiting_writers.push(id);
             }
         });
         let end = crate::sched::block_until_interruptible(|| self.writable_or_broken(need));
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()
@@ -822,7 +822,7 @@ impl PipeEnd {
 
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     fn readable_or_ended(&self) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             !st.data.is_empty() || st.writers == 0
         })
@@ -833,7 +833,7 @@ impl PipeEnd {
     /// This pipe's buffer ceiling in bytes - `F_GETPIPE_SZ`'s answer, read off
     /// the state both ends share.
     pub fn capacity(&self) -> usize {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().capacity)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().capacity)
     }
 
     /// Set this pipe's buffer ceiling and answer what it landed at, or `None`
@@ -861,7 +861,7 @@ impl PipeEnd {
         if rounded > MAX_PIPE_CAPACITY {
             return Err(VfsError::NotPermitted);
         }
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if rounded < st.data.len() {
                 return Err(VfsError::Busy);
@@ -878,7 +878,7 @@ impl PipeEnd {
     /// write still refused, and spin instead of sleeping.
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     fn writable_or_broken(&self, need: usize) -> bool {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             st.readers == 0 || st.capacity - st.data.len() >= need
         })
@@ -893,7 +893,7 @@ impl PipeEnd {
     /// must not drop it again.
     pub fn shut_write(&self) {
         if self.role.writes() && !self.closed_write.swap(true, Ordering::Relaxed) {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut st = self.state.borrow(cs).borrow_mut();
                 st.writers -= 1;
                 if st.readers == 0 && st.writers == 0 {
@@ -908,7 +908,7 @@ impl PipeEnd {
     /// and the peer's writes fail the way a write to a closed pipe does.
     pub fn shut_read(&self) {
         if self.role.reads() && !self.closed_read.swap(true, Ordering::Relaxed) {
-            critical_section::with(|cs| {
+            crate::sync::irq::with(|cs| {
                 let mut st = self.state.borrow(cs).borrow_mut();
                 st.readers -= 1;
                 if st.readers == 0 && st.writers == 0 {
@@ -925,7 +925,7 @@ impl PipeEnd {
     fn wake_waiters(&self, reading: bool) {
         #[cfg(target_os = "none")]
         {
-            let ids = critical_section::with(|cs| {
+            let ids = crate::sync::irq::with(|cs| {
                 let st = self.state.borrow(cs).borrow();
                 if reading {
                     st.waiting_writers.clone()
@@ -949,7 +949,7 @@ impl PipeEnd {
         #[cfg(target_os = "none")]
         {
             let ids =
-                critical_section::with(|cs| self.state.borrow(cs).borrow().waiting_open.clone());
+                crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().waiting_open.clone());
             for id in ids {
                 crate::sched::wake(id);
             }
@@ -960,7 +960,7 @@ impl PipeEnd {
 impl Drop for PipeEnd {
     fn drop(&mut self) {
         let mut changed = false;
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if self.role.reads() && !self.closed_read.swap(true, Ordering::Relaxed) {
                 st.readers -= 1;
@@ -1021,7 +1021,7 @@ impl Inode for PipeEnd {
     /// an end-of-stream reported as `EPOLLIN` alone leaves it reading 0 in a
     /// loop until its event timeout expires.
     fn poll_ready(&self) -> Ready {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             Ready {
                 read: !st.data.is_empty(),
@@ -1036,18 +1036,18 @@ impl Inode for PipeEnd {
     /// is buffered and then answers 0. Read off the same counter
     /// [`Self::poll_ready`] reads, so the two answers cannot disagree.
     fn poll_hup(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().writers == 0)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().writers == 0)
     }
 
     /// The stream's reading side is gone: a write answers `EPIPE`. That is
     /// `EPOLLERR` on a pipe, and the pair with [`Self::poll_hup`] completes
     /// `pipe_poll`'s two conditions.
     fn poll_err(&self) -> bool {
-        critical_section::with(|cs| self.state.borrow(cs).borrow().readers == 0)
+        crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().readers == 0)
     }
 
     fn poll_arrivals(&self) -> Option<Arrivals> {
-        Some(critical_section::with(|cs| {
+        Some(crate::sync::irq::with(|cs| {
             let st = self.state.borrow(cs).borrow();
             Arrivals {
                 read: st.arrivals_read,
@@ -1057,7 +1057,7 @@ impl Inode for PipeEnd {
     }
 
     fn poll_subscribe(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if self.role.writes() && !st.waiting_writers.contains(&id) {
                 st.waiting_writers.push(id);
@@ -1069,7 +1069,7 @@ impl Inode for PipeEnd {
     }
 
     fn poll_unsubscribe(&self, id: TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             st.waiting_writers.retain(|&w| w != id);
             st.waiting_readers.retain(|&w| w != id);

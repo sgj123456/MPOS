@@ -232,12 +232,12 @@ impl FanotifyGroup {
     }
 
     fn pending(&self) -> bool {
-        critical_section::with(|cs| !self.state.borrow(cs).borrow().queue.is_empty())
+        crate::sync::irq::with(|cs| !self.state.borrow(cs).borrow().queue.is_empty())
     }
 
     /// The mask this group wants for one object, if any mark names it.
     fn wanted(&self, key: (u64, u64)) -> u32 {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -251,7 +251,7 @@ impl FanotifyGroup {
 
     /// Append one record, minding the cap. Returns the tasks to wake.
     fn push(&self, event: QueuedEvent) -> Vec<crate::sched::TaskId> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.queue.len() >= MAX_QUEUED_EVENTS {
                 if !st.dropped {
@@ -279,7 +279,7 @@ impl FanotifyGroup {
     /// Take the marks for one object: returns the group's mask for it, or
     /// `None`. Used by the mark syscall.
     fn mark_of(&self, key: (u64, u64)) -> Option<u32> {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow()
@@ -291,7 +291,7 @@ impl FanotifyGroup {
     }
 
     fn set_mask(&self, key: (u64, u64), mask: u32) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             match st.marks.iter_mut().find(|m| m.key == key) {
                 Some(mark) => {
@@ -314,7 +314,7 @@ impl FanotifyGroup {
     /// `read_at`, this is its single-record half. Returns the bytes written
     /// (always one record here) or `None` when the queue is empty.
     fn pop_record(&self, buf: &mut [u8]) -> VfsResult<Option<usize>> {
-        let event = critical_section::with(|cs| {
+        let event = crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.queue.is_empty() {
                 None
@@ -342,7 +342,7 @@ impl FanotifyGroup {
                 Err(e) => {
                     // The event survives a refused descriptor: the caller
                     // can drain it once it has room again.
-                    critical_section::with(|cs| {
+                    crate::sync::irq::with(|cs| {
                         self.state.borrow(cs).borrow_mut().queue.insert(0, event);
                     });
                     return Err(e);
@@ -492,7 +492,7 @@ pub fn group_new(nonblock: bool, event_cloexec: bool) -> Option<Arc<FanotifyGrou
         return None;
     }
     let group = FanotifyGroup::new(nonblock, event_cloexec);
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut groups = GROUPS.borrow(cs).borrow_mut();
         groups.retain(|g| g.strong_count() > 0);
         groups.push(Arc::downgrade(&group));
@@ -511,7 +511,7 @@ pub fn mark_add(group: &FanotifyGroup, key: (u64, u64), mask: u32) -> VfsResult<
             Ok(())
         }
         None => {
-            let count = critical_section::with(|cs| group.state.borrow(cs).borrow().marks.len());
+            let count = crate::sync::irq::with(|cs| group.state.borrow(cs).borrow().marks.len());
             if count >= MAX_MARKS {
                 return Err(VfsError::NoSpace);
             }
@@ -535,7 +535,7 @@ pub fn mark_remove(group: &FanotifyGroup, key: (u64, u64), mask: u32) -> Option<
 
 /// Drop every mark in the group; `FAN_MARK_FLUSH`'s answer.
 pub fn mark_flush(group: &FanotifyGroup) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         group.state.borrow(cs).borrow_mut().marks.clear();
     });
 }
@@ -569,7 +569,7 @@ fn emitting_pid() -> i32 {
 fn notice(inode: &Arc<dyn Inode>, mask: u32) {
     let key = crate::vfs::inotify::key_of(inode);
     let pid = emitting_pid();
-    let groups: Vec<Arc<FanotifyGroup>> = critical_section::with(|cs| {
+    let groups: Vec<Arc<FanotifyGroup>> = crate::sync::irq::with(|cs| {
         let mut list = GROUPS.borrow(cs).borrow_mut();
         list.retain(|g| g.strong_count() > 0);
         list.iter().filter_map(Weak::upgrade).collect()
@@ -712,7 +712,7 @@ impl Inode for FanotifyGroup {
     }
 
     fn poll_subscribe(&self, id: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if !st.waiters.contains(&id) {
                 st.waiters.push(id);
@@ -721,7 +721,7 @@ impl Inode for FanotifyGroup {
     }
 
     fn poll_unsubscribe(&self, id: crate::sched::TaskId) {
-        critical_section::with(|cs| {
+        crate::sync::irq::with(|cs| {
             self.state
                 .borrow(cs)
                 .borrow_mut()

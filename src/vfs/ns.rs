@@ -555,7 +555,7 @@ static OWNERS: OwnerTable = crate::sync::spin::RefLock::new(alloc::vec::Vec::new
 /// Mint a number for a namespace made by a caller standing in `owner`.
 pub fn mint_owned(owner: Arc<crate::userns::UserNs>) -> u64 {
     let id = mint();
-    critical_section::with(|cs| OWNERS.borrow(cs).borrow_mut().push((id, owner)));
+    crate::sync::irq::with(|cs| OWNERS.borrow(cs).borrow_mut().push((id, owner)));
     id
 }
 
@@ -565,7 +565,7 @@ pub fn mint_owned(owner: Arc<crate::userns::UserNs>) -> u64 {
 /// namespace that exists before the first `unshare`: those are the machine's
 /// tables, and the machine's user namespace is the only owner they can have.
 pub fn owner_of(id: u64) -> Arc<crate::userns::UserNs> {
-    let found = critical_section::with(|cs| {
+    let found = crate::sync::irq::with(|cs| {
         OWNERS
             .borrow(cs)
             .borrow()
@@ -615,7 +615,7 @@ static CGROUP_NS_IDS: RefLock<alloc::collections::BTreeMap<alloc::sync::Arc<str>
     RefLock::new(alloc::collections::BTreeMap::new());
 
 fn cgroup_ns_id(root: &alloc::sync::Arc<str>) -> u64 {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut ids = CGROUP_NS_IDS.borrow(cs).borrow_mut();
         if let Some(id) = ids.get(root) {
             return *id;
@@ -705,7 +705,7 @@ static MACHINE_TIME: crate::sync::spin::RefLock<Option<Arc<crate::timens::TimeNs
     crate::sync::spin::RefLock::new(None);
 
 pub fn machine_time_ns() -> Arc<crate::timens::TimeNs> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = MACHINE_TIME.borrow(cs).borrow_mut();
         slot.get_or_insert_with(|| crate::timens::TimeNs::machine(mint()))
             .clone()
@@ -727,7 +727,7 @@ static MACHINE_USER: crate::sync::spin::RefLock<Option<Arc<crate::userns::UserNs
     crate::sync::spin::RefLock::new(None);
 
 pub fn machine_user_ns() -> Arc<crate::userns::UserNs> {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = MACHINE_USER.borrow(cs).borrow_mut();
         slot.get_or_insert_with(|| crate::userns::UserNs::machine(mint()))
             .clone()

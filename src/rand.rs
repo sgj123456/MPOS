@@ -68,7 +68,7 @@ static RNG: RefLock<Option<Generator>> = RefLock::new(None);
 /// Seed the generator. Idempotent, so a caller may ask at any point in the
 /// boot without having to know whether it is the first to arrive.
 pub fn init() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = RNG.borrow(cs).borrow_mut();
         if slot.is_none() {
             *slot = Some(Generator::from_seed(seed()));
@@ -94,7 +94,7 @@ static DEVICE_SOURCE: RefLock<Option<DeviceEntropy>> = RefLock::new(None);
 /// Register the machine's rng device. Called once, from `main/<arch>.rs`,
 /// before anything can draw from this generator.
 pub fn set_device_entropy(source: DeviceEntropy) {
-    critical_section::with(|cs| *DEVICE_SOURCE.borrow(cs).borrow_mut() = Some(source));
+    crate::sync::irq::with(|cs| *DEVICE_SOURCE.borrow(cs).borrow_mut() = Some(source));
 }
 
 /// Fill `out` with random bytes.
@@ -102,7 +102,7 @@ pub fn set_device_entropy(source: DeviceEntropy) {
 /// Seeds on first use if [`init`] was never called: a syscall or a device read
 /// should not have to know the boot order to get entropy.
 pub fn fill(out: &mut [u8]) {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = RNG.borrow(cs).borrow_mut();
         let rng = slot.get_or_insert_with(|| Generator::from_seed(seed()));
         rng.fill(out);
@@ -127,7 +127,7 @@ pub fn fill(out: &mut [u8]) {
 /// such conclusion - only that the state after the call is one no earlier
 /// output determines.
 pub fn reseed() {
-    critical_section::with(|cs| {
+    crate::sync::irq::with(|cs| {
         let mut slot = RNG.borrow(cs).borrow_mut();
         // `None` (never seeded) contributes nothing and the fresh seed stands
         // alone, which is the same state `init` would have made.
@@ -171,7 +171,7 @@ fn seed() -> [u8; 32] {
     // (`NOTES.md` §14.3). Taken out of the lock before it is called: reading the
     // device is not this module's business and must not happen inside a
     // critical section it holds.
-    let source = critical_section::with(|cs| *DEVICE_SOURCE.borrow(cs).borrow());
+    let source = crate::sync::irq::with(|cs| *DEVICE_SOURCE.borrow(cs).borrow());
     if let Some(source) = source
         && let Some(device) = source()
     {

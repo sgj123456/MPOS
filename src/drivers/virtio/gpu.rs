@@ -156,7 +156,7 @@ impl VirtioGpuDev {
         } = self.scanout();
         let at = (offset as usize).min(fb_len);
         let len = buf.len().min(fb_len - at);
-        critical_section::with(|_| unsafe {
+        crate::sync::irq::with(|_| unsafe {
             core::ptr::copy_nonoverlapping(
                 buf.as_ptr(),
                 (mm::phys_to_virt(fb_phys) + at) as *mut u8,
