@@ -191,6 +191,13 @@ extern "C" fn ap_landing(cpu: u64) -> ! {
             job();
             continue;
         }
+        // A shootdown is not a posted job (a busy core never reaches this
+        // loop), so a core that *is* parked serves it here.
+        #[cfg(target_os = "none")]
+        {
+            crate::hal::enable_interrupts();
+            service_pending_flush();
+        }
         // Straight into `idle`: its own `sti; hlt` pair must stay adjacent, or a
         // post arriving between the two is taken as an interrupt and the `hlt`
         // then sleeps on a core with nothing pending.
@@ -278,11 +285,47 @@ pub fn request_shootdown(mask: u64) {
     for (core, requested) in REQUESTED.iter().enumerate() {
         if mask & (1u64 << core) != 0 && (core as u32) != crate::hal::processor_id() {
             requested.fetch_add(1, Ordering::AcqRel);
-            post_job(core as u32, tlb_shootdown_job);
+            FLUSH_PENDING[core].store(true, Ordering::Release);
             crate::hal::wake_core(core as u32);
         }
     }
 }
+
+/// "This core owes a flush." A flag rather than a posted job, because the job
+/// table is only read by a core that has gone idle - and the whole point of a
+/// shootdown is the core that is *busy*: a task spinning in ring 3 with an IPI
+/// arriving would sit on the request until it blocked, which is exactly the
+/// stale translation the shootdown exists to remove.
+#[cfg(target_os = "none")]
+static FLUSH_PENDING: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+/// Serve this core's own pending flush, if it has one.
+///
+/// Called from the two places a core is known to be in task context with
+/// interrupts enabled: the scheduler's turn (`schedule`, which every
+/// preemption, park and block passes through) and the tail of a system call.
+/// A core that is instead parked reads it in the idle loop. One flush answers
+/// every request outstanding at that moment, so the served counter is set to
+/// what was asked rather than incremented by one.
+#[cfg(target_os = "none")]
+pub fn service_pending_flush() {
+    let me = (crate::hal::processor_id() & 0xff) as usize;
+    if !FLUSH_PENDING[me].load(Ordering::Acquire) {
+        return;
+    }
+    let want = REQUESTED[me].load(Ordering::Acquire);
+    if want <= FLUSHED[me].load(Ordering::Acquire) {
+        FLUSH_PENDING[me].store(false, Ordering::Release);
+        return;
+    }
+    crate::hal::flush_local_tlb();
+    FLUSHED[me].store(want, Ordering::Release);
+    FLUSH_PENDING[me].store(false, Ordering::Release);
+}
+
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code, reason = "the host has no cores to shoot down")]
+pub fn service_pending_flush() {}
 
 /// Have all the cores in `mask` served the shootdowns asked of them?
 #[cfg(target_os = "none")]

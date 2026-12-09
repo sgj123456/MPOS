@@ -115,6 +115,12 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       `smp.no_two_cores_write_the_wire_at_once`, which drives two APs and requires every maximal run in
       the recorded wire to be one writer's line ([§17](notes/17-smp-deferral.md))
 
+- [x] A TLB shootdown reaches a **busy** core: the request is a per-core flag served at the scheduler's
+      turn and the system call's tail (a posted job was only read by an idle core, so a spinning task's
+      IPI was noted and the flush waited until it blocked - the one case the shootdown exists for). The
+      deferred mask from a page-table edit is drained at those same two points, so an edit outside the
+      task table no longer waits for a `table_hold` that never comes ([§17](notes/17-smp-deferral.md))
+
 - [x] A wake names the idle cores that may run the task, not just its home core and the waker - the
       half of load balancing that was missing while the ready queue is one global queue: a task whose
       home core was busy sat queued while an idle processor slept. `sched::policy::wake_mask` takes the

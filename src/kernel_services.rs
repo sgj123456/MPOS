@@ -67,6 +67,13 @@ impl Kernel for Services {
         let _ = crate::sched::block_until_nanos(|| crate::smp::shootdowns_settled(mask), deadline);
     }
 
+    fn service_pending_flush(&self) {
+        // A flush this core owes; the flag is per core and the work is one
+        // machine instruction, so this is called from the scheduler's turn and
+        // the system call's tail rather than from an interrupt handler.
+        crate::smp::service_pending_flush();
+    }
+
     fn settle_deferred_tlb_shootdowns(&self) {
         let mask = crate::smp::take_deferred_shootdown();
         if mask == 0 {

@@ -5559,6 +5559,19 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
     // anything held a cross-core lock across the switch this records a non-zero
     // figure, and `no_lock_is_held_across_a_switch` in the self-test reads it.
     let _ = mpos_spin::note_switch_held();
+    // A shootdown deferred where waiting was not allowed is settled here, at the
+    // machine's most regular safe point: no table lock is held, and nothing has
+    // been switched yet. A mask still owed an ack is drained before the next
+    // task runs, so it cannot outlive the point it was recorded at.
+    #[cfg(target_os = "none")]
+    {
+        // And the other direction: a core that was asked to drop a translation
+        // serves that request here, because this is where it is *known* to be
+        // in task context with interrupts on. The idle loop serves it too, for
+        // a core that is parked rather than switching.
+        crate::hal::kernel::service_pending_flush();
+        crate::hal::kernel::settle_deferred_tlb_shootdowns();
+    }
     crate::sync::irq::with(|cs| {
         // The machine-wide lock is held for the table work and released before
         // the switch, so another core can take the table the moment this one

@@ -289,6 +289,17 @@ pub unsafe fn linux_dispatch(
     // signal delivery below, because a handler runs in ring 3 - if the delivery
     // rewrites the frame and jumps in, the task is no longer inside a call.
     crate::sched::leave_syscall();
+    // The other half of the rule: a page-table edit inside this call that could
+    // not wait for its acks left the mask deferred, and the call's exit is where
+    // the wait is safe again - nothing is in flight, no table lock is held, and
+    // the edit's own interrupt mask was restored by its guard's `Drop` on the
+    // way out. Without this the mask would wait for a `table_hold` that a
+    // flush outside the task table never takes.
+    #[cfg(target_os = "none")]
+    {
+        crate::hal::kernel::service_pending_flush();
+        crate::hal::kernel::settle_deferred_tlb_shootdowns();
+    }
     let ret = linux::proc::syscall_exit_stop(regs_ptr, nr, args, ret);
     // The call's result goes into the frame *now*, before the signal delivery
     // below, and that order is the whole reason this is not the gate's own

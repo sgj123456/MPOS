@@ -367,3 +367,34 @@ race is one missed hint, not a missed task.
 Host-pinned (`an_idle_core_that_may_run_the_task_is_woken`): an unexpressed task
 at home 0 with core 2 idle wakes 0 and 2; with nothing idle falls back to the
 preferred pair; an expressed mask is not widened by idleness.
+
+## The shootdown request has to reach a busy core (2026-12-09)
+
+`request_shootdown` posted the flush as a *job*, and the job table is read in
+exactly one place: the idle loop an application processor parks in. So the
+request was served by a core that was idle, and by a core that was busy
+**never** - a task spinning in ring 3 took the IPI, the handler noted it and
+returned, and the entry sat in the table until that task blocked. Which is the
+one case a shootdown exists for: `t-tlb-shared`'s reader spins on purpose, so
+the core holding the stale translation never gives the CPU back.
+
+Two halves now:
+
+* the request sets a per-core `FLUSH_PENDING` flag (not a job - a flag is what
+  the busy path can also read) and wakes the core;
+* the core serves it at the two places it is *known* to be in task context with
+  interrupts enabled: `schedule`'s turn (every preemption, park and block goes
+  through it) and the tail of a system call. A core that is parked instead
+  serves it in the idle loop, where it already looked for jobs. One flush
+  answers every request outstanding at that moment, so the served counter is set
+  to what was asked rather than incremented by one - otherwise a coalesced pair
+  would wait out the 10 ms bound for an ack that had already happened.
+
+And the same rule in the other direction: the deferred mask a page-table edit
+left behind is drained at those same two points, not only at the outermost
+table release. An edit outside the task table (a COW break in the fault path, a
+`MAP_FIXED` replace) never takes that release, and its mask used to wait for a
+`table_hold` that would not happen. Both drains are `#[cfg(target_os = "none")]`
+and both go through a `hal::kernel` row, so `sched` keeps its edge to `hal` and
+never names `smp` (the module graph's ratchet caught the first draft of this,
+which called `crate::smp` from `schedule`).

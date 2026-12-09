@@ -94,6 +94,14 @@ pub trait Kernel: Sync {
     /// edit asked for while it held a lock that the answering cores may need.
     fn settle_deferred_tlb_shootdowns(&self);
 
+    /// Serve this core's own pending TLB flush, if a shootdown asked for one.
+    ///
+    /// The kernel names the cores that hold a translation; the machine is the
+    /// only side that may drop this core's entries, and the scheduler reaches
+    /// it through this row rather than naming `crate::smp` itself (the module
+    /// graph keeps `sched -> hal` and never `sched -> smp`).
+    fn service_pending_flush(&self);
+
     /// The task running on this CPU, as its pid. Zero-ish before the scheduler
     /// starts; carried as a plain integer because `TaskId` is the kernel's type
     /// and this boundary is the reason a machine never sees it.
@@ -639,6 +647,11 @@ pub fn tlb_shootdown(mask: u64) {
 /// Wait for the shootdowns a page-table edit deferred; see the trait row.
 pub fn settle_deferred_tlb_shootdowns() {
     registered().settle_deferred_tlb_shootdowns()
+}
+
+/// Serve this core's own pending TLB flush, if a shootdown asked for one.
+pub fn service_pending_flush() {
+    registered().service_pending_flush()
 }
 
 pub fn started() -> bool {
