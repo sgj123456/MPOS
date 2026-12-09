@@ -339,6 +339,55 @@ the per-core user entry path (the frame at `rip 0x1b` says the exit path, not
 the queue, is where it breaks), and the online-set default goes back in only
 once a four-core disk boot is measured green with it.
 
+## What the four-core hang looks like from inside (2026-12-09)
+
+Three measurements, taken on the installed image with `-accel kvm -smp 4`, make
+the open default-affinity defect a names-not-a-guess question.
+
+**Who is stuck.** A temporary watchdog (ten rounds of `sleep_ticks(250)` then
+`runtime_machine_state()`, deleted again) printed:
+
+```
+core 0 (id 0): current slot 0*  dispatched=2817  ->  4133
+core 1 (id 1): current slot 1   dispatched=752   ->   752   (never moves)
+core 2 (id 2): current slot 253 dispatched=1574  ->  2254
+core 3 (id 3): current slot 252 dispatched=1130  ->  1486
+19 task slot(s) in use
+```
+
+Three cores keep dispatching; core 1 sits on **slot 1, which is pid 1**, and its
+dispatch count is frozen. So the machine is not deadlocked and the ready queue
+is not empty - one task, `/init`, is inside the kernel on an application
+processor and never comes back. (`/init` is the only thing alive at that point
+that matters: the boot thread has parked, and the six console shells are at
+their prompts.)
+
+**Pinning just pid 1 is enough.** With the online-set default left in place for
+every other task and `affinity = 1` set on init at its spawn
+(`try_spawn_init`), the same boot prints `mpos login:` - the first time that
+prompt has been seen on four cores since `59703e07`. So the hang is not "user
+tasks on APs" in general (the four-core sweep runs 369 of them); it is the
+`switch_root` -> `exec /sbin/init` path of pid 1 specifically.
+
+**And then it faults at a null vtable.** Immediately after the prompt, that
+same boot dies with
+
+```
+KERNEL PANIC: #PF at 0x8 (PageFaultErrorCode(INSTRUCTION_FETCH)) rip 0x8 cs 0x8
+```
+
+`0x8` is a vtable slot reached through a **null trait-object pointer**
+(`call *0x8(%rax)` with `rax = 0`) - the same family as the earlier `rip 0x18`
+and `rip 0x1b` dumps, and the reason the earlier note's "null data word" reading
+was right about the shape and wrong about the cause being the `Kernel` table
+(that table's dump is well-formed in every one of these).
+
+So the next question is precise and cheap to answer: **which trait object is
+null in the `login` path, on a task that came up on an application processor?**
+Build the kernel with `strip = false` (release strips by default) and the panic
+is reproducible from a pinned-init boot; the return addresses on the faulting
+stack then name the caller.
+
 ## Per-core CPU accounting (2026-12-09)
 
 `/proc/stat` printed `cpuN` lines with zeros and said why: `sched::cpustat`
