@@ -1736,6 +1736,41 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
     id
 }
 
+/// Start `body` with `mask` **already expressed**: the task is queued under the
+/// mask, so no picker ever sees it without one.
+///
+/// `spawn` followed by `set_affinity` has a window in which a tick runs the task
+/// on the core it was born on, and the selftest's placement case then measures
+/// when the syscall arrived rather than where the task is allowed to run. This
+/// door is the same shape `spawn_on_core` uses for a single core.
+#[cfg(feature = "selftest")]
+pub(crate) fn spawn_masked(body: impl FnOnce() + 'static, priority: Priority, mask: u64) -> TaskId {
+    assert!(
+        STARTED.load(Ordering::Relaxed),
+        "spawn_masked() was called before sched::init()"
+    );
+    let mask = if mask == 0 {
+        super::online_mask()
+    } else {
+        mask
+    };
+    let id = with_table(|t| {
+        let id = t.create(body, priority, true);
+        t.task_mut(id).affinity = mask;
+        t.sched.push_ready(id, priority);
+        id
+    });
+    // A parked core is not looking at the queue; the mask naming it is a wake.
+    #[cfg(target_os = "none")]
+    for core in 0..crate::percpu::MAX_CPUS {
+        if mask & (1u64 << core) != 0 && core != super::my_core() as usize % crate::percpu::MAX_CPUS
+        {
+            let _ = crate::hal::wake_core(core as u32);
+        }
+    }
+    id
+}
+
 pub fn spawn(body: impl FnOnce() + 'static, priority: Priority) -> TaskId {
     assert!(
         STARTED.load(Ordering::Relaxed),

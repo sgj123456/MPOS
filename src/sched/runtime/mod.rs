@@ -48,6 +48,8 @@ pub use child_exit::{
 };
 pub use child_mm::*;
 pub use child_signal::*;
+#[cfg(feature = "selftest")]
+pub(crate) use load::spawn_masked;
 pub(crate) use load::spawn_on_core;
 pub use load::{init, resolve_script, spawn, spawn_init, spawn_user, try_spawn_user};
 pub(crate) use load::{init_core_scheduler, run_scheduler_here, spawn_ap_runnable};

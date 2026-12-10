@@ -59,6 +59,9 @@ pub(crate) use runtime::{
     init_core_scheduler, run_scheduler_here, spawn_ap_runnable, spawn_on_core,
 };
 
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::spawn_masked;
+
 #[cfg(target_os = "none")]
 pub(crate) use runtime::machine_state;
 

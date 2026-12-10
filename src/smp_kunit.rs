@@ -913,16 +913,20 @@ fn a_mask_naming_two_cores_is_honoured_by_the_one_with_room(
 
     // No core may run it yet: the mask names only the busy core and the one with
     // room, so the boot core (which is running this case) is out.
-    let id = crate::sched::spawn(
+    let named = (1u64 << (busy_core as usize % crate::percpu::MAX_CPUS))
+        | (1u64 << (taker as usize % crate::percpu::MAX_CPUS));
+    let id = crate::sched::spawn_masked(
         || {
             STEAL_SEEN.store(crate::hal::processor_id() as usize, Ordering::Release);
             STEAL_DONE.store(true, Ordering::Release);
         },
         crate::sched::Priority::NORMAL,
+        named,
     );
-    let named = (1u64 << (busy_core as usize % crate::percpu::MAX_CPUS))
-        | (1u64 << (taker as usize % crate::percpu::MAX_CPUS));
-    crate::sched::set_affinity(id, named);
+    case_check!(
+        crate::sched::affinity_of(id) == named,
+        "the task's mask is the one it was born with"
+    );
     let _ = crate::hal::wake_core(taker);
 
     let start = crate::hal::since_boot_nanos();

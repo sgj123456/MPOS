@@ -1039,3 +1039,19 @@ four-core gate that stalls one run in two is not yet a gate. Next: instrument
 the placement case to print the mask it read back *in the failing run* (the
 `case_check!` is there, the failure was not caught with it), and capture the
 stalled lane's per-core state before the quiet limit fires.
+
+**A birth-mask door makes the placement case deterministic.** `spawn_masked`
+(`src/sched/runtime/load.rs`) sets `affinity` before `push_ready`, the same
+shape `spawn_on_core` already used for one core, and the case now spawns
+through it and asserts the mask it reads back. Measured: aarch64, four cores on
+every lane, the case prints OK in **6 of 6** lanes in one run (before, it was
+red in one lane in one run, another core each time). x86_64 with the same door
+is PASS 369 / kunit 69:0.
+
+The same aarch64 run then stopped a lane on a bogus allocation - `allocation
+asked for 38280888892654863 bytes, frames free 501097`, right after
+`vfs.mounted_tree_multi_task`/`vfs.inode_flags_are_policed` - so the machine
+died of a corrupted size rather than of the case. That is the next thing to
+read: the size is `0x8802_…`-shaped, i.e. looks like a length that was never
+written or a pointer read as a length, and it lands in the kernel's kunit phase
+with four cores up.
