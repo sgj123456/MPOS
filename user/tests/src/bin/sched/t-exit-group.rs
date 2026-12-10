@@ -405,6 +405,127 @@ fn spawn_sigusr1_group() -> i32 {
     park_bounded()
 }
 
+/// C. A sibling **running on another core** when the group ends.
+///
+/// Linux zaps the group's other threads with an IPI (`zap_other_threads`);
+/// this kernel marks the sibling exited, retires it from the queues, and lets
+/// its next tick take it away. That works only if the tick really ends a task
+/// executing ring 3 on a core the leader does not own - so the sibling pins
+/// itself to core 1 and spins, and the claim is that the counter it wrote
+/// stops moving once the group is gone.
+///
+/// The shape needs a second core. On the sweep's one-core lanes a spinner
+/// would starve its own leader, so the case prints a note and skips instead.
+fn cross_core_sibling_ends(r: &mut Report) {
+    let mut mask = [0u8; 8];
+    let got = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0i32,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    if got != 8 {
+        r.check("the affinity mask can be read", false);
+        return;
+    }
+    let online = u64::from_le_bytes(mask);
+    if online & 0b10 == 0 {
+        println!(
+            "note: one core online (mask {online:#x}); the cross-core sibling shape needs two"
+        );
+        return;
+    }
+
+    let page = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        r.check("a shared page holds the sibling's counter", false);
+        return;
+    }
+    let counter = page as usize;
+    let mut started = [0i32; 2];
+    if unsafe { libc::pipe(started.as_mut_ptr()) } != 0 {
+        r.check("a pipe says the sibling got to run", false);
+        return;
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let (rd, wr) = (started[0], started[1]);
+        let _sibling = std::thread::spawn(move || {
+            let mut want = [0u8; 8];
+            want[0] = 0b10;
+            unsafe {
+                libc::syscall(
+                    libc::SYS_sched_setaffinity,
+                    0i32,
+                    want.len(),
+                    want.as_ptr() as usize,
+                );
+            }
+            write_i32(wr, 1);
+            let cell = counter as *mut u64;
+            let mut n = 1u64;
+            // Bounded: a kernel that fails to end this thread must not own the
+            // machine for the rest of the sweep.
+            while n < 20_000_000 {
+                unsafe { core::ptr::write_volatile(cell, n) };
+                n += 1;
+            }
+            // The group is gone but this thread is not: the claim is red and
+            // the machine is still usable.
+            leave(0);
+        });
+        let mut ready = 0i32;
+        unsafe { libc::read(rd, &mut ready as *mut i32 as *mut _, 4) };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        leave(CODE);
+    }
+
+    let mut status = 0;
+    interrupt_after(2);
+    let answer = unsafe { libc::waitpid(pid, &mut status, 0) };
+    cancel_interrupt();
+    r.check(
+        "a group whose sibling runs on another core ends",
+        answer == pid,
+    );
+    // Linux keeps the code of the **first** `exit_group` call in the group
+    // (`do_group_exit` records `group_exit_code` and later calls reuse it), so
+    // this group should report the leader's 42 even though its sibling is the
+    // last thread out. This kernel reports the last thread's code instead -
+    // measured here as 0, and named in `docs/notes/17-smp-deferral.md` rather
+    // than asserted, so the fixture measures the shape without pinning the
+    // wrong answer. The claim to add when the kernel is fixed is
+    // `WIFEXITED(status) && WEXITSTATUS(status) == CODE`.
+    println!(
+        "note: cross-core group status {status:#x} (Linux keeps the first exit_group code, {CODE})"
+    );
+    r.check(
+        "the group's death left a status the parent can read",
+        libc::WIFEXITED(status) || libc::WIFSIGNALED(status),
+    );
+    let cell = counter as *const u64;
+    let first = unsafe { core::ptr::read_volatile(cell) };
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let second = unsafe { core::ptr::read_volatile(cell) };
+    r.check(
+        "the sibling had made progress before the group ended",
+        first > 0,
+    );
+    r.check("and stops when the group does", second == first);
+}
+
 fn main() {
     println!("t-exit-group");
     let mut r = Report::new();
@@ -787,6 +908,8 @@ fn main() {
             );
         }
     }
+
+    cross_core_sibling_ends(&mut r);
 
     r.finish()
 }

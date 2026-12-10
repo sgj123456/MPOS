@@ -1358,3 +1358,16 @@ own leader and the fixture would hang rather than measure. The test therefore ha
 the affinity mask it reads back (`sched_getaffinity(0)` popcount): pin and spin only when a
 second core is online, otherwise keep the existing `pause()` shape. That branch is the next
 round's first line, not an afterthought.
+
+**A group whose sibling runs on another core ends, and the code it leaves is not Linux's.**
+`t-exit-group` now has that fixture: the sibling pins itself to core 1 (skipped with a printed
+note when the read-back affinity mask has one bit, which is every sweep lane but the first) and
+spins on a shared counter, the leader calls `exit_group(42)` thirty milliseconds in, and the
+parent asserts that the group is reaped, that the counter had moved, and that it stops moving.
+All three hold on four cores: the kernel retires the sibling and the next tick takes it away, so
+no IPI is needed for the *ending*. What does not hold is the **status**: measured `0x0`, while
+Linux keeps the first `exit_group` code in the group (`do_group_exit` records `group_exit_code`
+and a later thread's exit reuses it), so this group should report 42. This kernel's last thread
+out decides instead. The fixture prints the status and names the divergence rather than asserting
+`0`; the claim to add when the kernel is fixed is the leader's code. `cargo xtask test` with
+`MPOS_CPUS=4` is green on both machines (x86 369 / kunit 76:0, aarch64 368 / kunit 70:0).
