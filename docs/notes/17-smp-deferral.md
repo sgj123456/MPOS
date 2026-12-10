@@ -1147,3 +1147,23 @@ none needed a change to the kernel, which is the useful half of the reading: the
 behaviour those cases check was already there, it had just never been asked on
 this port. The two machines now differ by seven cases - the first machine's own
 port suite - and by nothing else.
+
+**A mask flip is three pins and a CPU-accounting question, not a hang hunt.** The
+online-set answer cannot even be *scored* through the gate as things stand: three
+host cases pin the stopgap (`unexpressed_affinity_runs_only_where_the_task_was_born`,
+`an_unexpressed_wake_does_not_wander_to_an_idle_core`, and the first half of
+`an_idle_core_that_may_run_the_task_is_woken`), so `cargo xtask test` stops at the
+host stage before a boot. With those three temporarily rewritten to the online
+answer, the host suite is green (960/0) and a five-program lane on four cores
+fails **two runs in three**:
+
+- `t-times`: `FAIL: and its cutime is the waited child's CPU (0 us against 4000 us)`
+- `t-procstat`: a per-core counter claim
+
+Both are CPU accounting, not placement: a child that ran one tick on another core
+was never folded into the parent's `cutime`, and the per-core totals disagree with
+the process's. The earlier "lane stops after the first stop" reading was a
+different run shape (a 62-program lane); the small loaded lane shows the same
+class of symptom without a stop - so the flip's blocker is cross-core CPU
+attribution first, the hang second. The three pins stand; nothing was landed from
+this experiment.
