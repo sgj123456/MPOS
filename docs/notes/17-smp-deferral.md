@@ -1401,3 +1401,21 @@ group ended, and the code narrows it to two checks:
 Neither is changed here: the first needs a reading and the second needs to know which half is
 true before a guard is added (`requeue_current` cannot skip `exited` blindly - a kernel task that
 returns sets the same flag and is reaped through the switch that follows).
+
+**The aarch64 half is the timer, not the picker.** `crate::hal::bring_up_interrupts_here()` is what
+a started core runs, and on aarch64 it prepares only its own redistributor and vector table:
+
+```rust
+// arch/src/arch/mod.rs:226
+aarch64::gic::init_core();
+aarch64::vectors::init();
+```
+
+`timer::init()` - which reads `CNTFRQ_EL0`, latches `CNTPCT_EL0` and arms `CNTV_CTL_EL0` - is
+called only from the boot processor's `init_interrupts()` (`arch/src/arch/aarch64/mod.rs:439`). The
+virtual timer is **per core**, so an aarch64 AP that never runs `timer::init` never takes a tick:
+a ring-3 task placed on it runs unprompted, and every reading that looked like "a retired sibling
+keeps running" (this file's last entry) is that, not `requeue_current`. The x86 arm programs its
+per-core timer on the same door, which is why the same fixture is green there. The fix is to arm
+the timer in the AP's bring-up (and its PPI in `gic::init_core`), then re-run the fixture on both
+machines; the picker/`requeue_current` reading is closed until that is measured.
