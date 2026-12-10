@@ -866,3 +866,27 @@ own page answered `0x00`, which is what a read through the wrong root (an absent
 page zero-filled) looks like.
 
 **The next named stall is `t-sched-getaffinity`.**
+**Placement as a probe: every failure is a fork.**  With online-set placement
+(and nothing else changed) five six-lane gate runs reddened a total of six
+programs, and every one of them forks: `t-lazy-buffer` ("the parent's page
+changed under it: 0x00"), `t-clone` ("the write stayed in the child's copy of
+memory"), `t-signalfd`, `t-prime`, `t-times`, `t-memfd-shm`.  The rest of the
+sweep - 363 programs - stayed green in each run.  That is not the signature of
+a broken scheduler table; it is the copy-on-write path.
+
+Two things it is *not*:
+
+* a `pagemap` probe in `t-lazy-buffer` (the parent's entry before and after
+  the fork: present, same masked entry, the byte still `0xA1`) printed a
+  healthy parent in the runs whose *other* programs failed, so the earlier
+  `0x00` reading is one instance of a wider class, not the class itself;
+* a lane-count effect: three-lane and one-lane sweeps redden 124 and 352
+  programs with no kernel cause - the harness needs its discovered lane count
+  (six here), and only that shape is a reading.
+
+The next instrument has to be a counter, not a print: an assertion inside the
+fork/split path fires in the middle of a lock or a fault, which is what made
+the last instrumented run stop the boot.  A per-core counter of splits whose
+child frame was already the parent's, of `clone_frame_ref` calls answered zero,
+and of splits that found the parent's PTE already read-only *and* pointing at
+the child's frame would name the failing half without touching timing.
