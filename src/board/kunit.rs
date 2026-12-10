@@ -103,10 +103,16 @@ pub(crate) const SUITES: &[Suite] = &[
     Suite {
         name: "arch",
         phase: Phase::ConsoleTx,
-        cases: &[Case {
-            name: "console_transmit",
-            run: super::suites::check_serial_tx,
-        }],
+        cases: &[
+            Case {
+                name: "console_transmit",
+                run: super::suites::check_serial_tx,
+            },
+            Case {
+                name: "console_stall_is_bounded",
+                run: super::suites::check_console_stall_is_bounded,
+            },
+        ],
     },
     // The boot's device step, read back: what the probe registered, on either
     // machine (`src/board/suites.rs`).

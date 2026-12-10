@@ -176,14 +176,65 @@ pub fn init() {
 
 /// Write one byte, waiting for room.
 ///
-/// The wait is a poll of `TXFF` rather than an interrupt because there is no
-/// interrupt controller yet; it is bounded by the FIFO's depth and the wire
-/// speed, and every caller so far is a boot-time line.
+/// The wait is a poll of `TXFF` rather than an interrupt because an early boot
+/// line, a panic and an interrupt context all have to reach the wire without a
+/// ring, a task or a vector table to help them. It is *bounded*: a wire that
+/// stops draining - a host serial backend that is not reading, a chardev stuck
+/// behind a full pipe - would otherwise hold this core for ever, and the polled
+/// path runs with interrupts off, so the machine's clock stops with it. A byte
+/// that cannot make room in [`TX_STALL_POLLS`] is dropped; the console loses
+/// that byte and the machine keeps running.
 pub fn write_byte(byte: u8) {
-    while read(FR) & FR_TXFF != 0 {
+    let mut polls = 0u32;
+    while tx_stalled() {
+        polls += 1;
+        if polls >= TX_STALL_POLLS {
+            #[cfg(feature = "selftest")]
+            TX_DROPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         core::hint::spin_loop();
     }
     write(DR, byte as u32);
+}
+
+/// How many `TXFF` polls one byte may spend before the wire is called stalled.
+///
+/// The FIFO holds 32 bytes and the wire runs at 115200, so one byte's room
+/// appears in roughly 87 us; at a few cycles per poll this is well over that,
+/// and a wire that misses it is not slow - it has stopped.
+const TX_STALL_POLLS: u32 = 500_000;
+
+/// Whether the transmit FIFO has room right now. The test build can force the
+/// stalled answer, so the bound is a case a boot can run rather than a promise
+/// only a real hardware stall could exercise.
+fn tx_stalled() -> bool {
+    let full = read(FR) & FR_TXFF != 0;
+    #[cfg(feature = "selftest")]
+    {
+        full || TX_STALLED.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "selftest"))]
+    {
+        full
+    }
+}
+
+#[cfg(feature = "selftest")]
+static TX_STALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+static TX_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Force [`tx_stalled`]'s answer for a boot case. Test builds only.
+#[cfg(feature = "selftest")]
+pub fn test_stall(on: bool) {
+    TX_STALLED.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many bytes the bound has dropped since boot. Test builds only.
+#[cfg(feature = "selftest")]
+pub fn dropped_bytes() -> u64 {
+    TX_DROPPED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Write a string, turning each newline into a carriage return and a newline.

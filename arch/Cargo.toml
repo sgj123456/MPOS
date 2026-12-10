@@ -18,6 +18,12 @@ name = "mpos-arch"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# The kernel's test build enables this on its machine dependency, so a
+# machine-only test hook (the stalled-wire probe below) exists in the test
+# kernel and not in the shipped one.
+selftest = []
+
 [lib]
 # The kernel re-exports `mpos_arch::{arch, hal}`, so the module paths inside
 # here are the same ones the kernel has always spelled (`crate::hal::…`,

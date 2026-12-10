@@ -314,6 +314,24 @@ pub fn start_periodic_timer(period_ms: u32) {
     }
 }
 
+/// The first machine has no PL011 to stall; the probe is the second machine's.
+#[cfg(all(target_arch = "aarch64", feature = "selftest"))]
+pub fn console_test_stall(on: bool) {
+    aarch64::pl011::test_stall(on);
+}
+
+/// Bytes the PL011's polled write has dropped at the stalled-wire bound.
+#[cfg(all(target_arch = "aarch64", feature = "selftest"))]
+pub fn console_dropped_bytes() -> u64 {
+    aarch64::pl011::dropped_bytes()
+}
+
+/// One byte through the polled PL011 write, for the stalled-wire probe.
+#[cfg(all(target_arch = "aarch64", feature = "selftest"))]
+pub fn console_probe_byte(byte: u8) {
+    aarch64::pl011::write_byte(byte);
+}
+
 /// Measure this machine's local-APIC timer rate, once, on the boot core.
 ///
 /// A machine-wide measurement: every core's LAPIC counts at the same rate, and

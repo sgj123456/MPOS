@@ -1513,3 +1513,29 @@ read the failing source refused when the parse fails; with it, **5000 back-to-ba
 boot** were green, so the failure is not a simple reuse of the synthetic buffer. Re-adding that
 print is the next failing run's instrument: its output names the corrupted field and whether the
 header/table read or the segment read was refused.
+
+**The polled console write is bounded now, and the stall's last reading was the blocked print
+(2026-12-10).** The gate lane above stopped with the mailbox `OK` line on the wire. A later run
+with a raw-UART step mark emitted from `check_itimer` - not from the console, and not from a task
+the scheduler has to pick - printed `~B` (the case whose `BEGIN` line was out, before its `OK`
+print returned) and then **nothing**: no `~O` after the OK line, no marks at all for the 90 s
+silence. So the boot was in an interrupts-off path, not a parked task, and it was between the
+line's bytes and the tally. The only code there is the print's return: `console::print_args` takes
+`irq::with`, and the machine's polled `pl011::write_byte` waited on `TXFF` **without a bound**. A
+wire that stops draining - the host serial backend not reading, a chardev stuck behind a full
+pipe - holds that core with interrupts off, and the machine's clock stops with it; a lane under it
+reads exactly as silent. `write_byte` now drops the byte after `TX_STALL_POLLS` (500000 polls,
+well past one byte's 87 us at 115200) instead of spinning for ever.
+
+The pin is a new aarch64 case, `arch.console_stall_is_bounded`. A test-build hook makes `TXFF`
+answer full for ever, the polled path writes one byte, and the drop counter must move; the
+counterfactual is the unbounded loop, which never returns and takes the machine's timer with it.
+Measured: `console stall: a byte that could not make room was dropped at the bound (0 -> 1)`,
+kunit `71/0`. The hook exists in the test kernel only: the kernel's `selftest` feature enables
+`mpos-arch/selftest`, and the shipped kernel carries the bound alone.
+
+What this does not yet show is that the gate stall itself recovers: the bound lets the boot keep
+running when the wire stops accepting, but a wire that stays stopped still leaves a lane with no
+serial output to read. The mark's own `B` and the absent `~O` are the reading that put the path
+here; the next stall should be sampled with the QEMU process's CPU state beside it, which the
+monitor run prepared but no stall reached.

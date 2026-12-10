@@ -565,6 +565,34 @@ pub(crate) fn check_serial_tx(_info: &BootInfo) -> Result<(), String> {
     Ok(())
 }
 
+/// A wire that stops draining drops the byte instead of holding the machine.
+///
+/// This is the polled PL011 write's bound as a case: the test hook makes
+/// `TXFF` answer "full" for ever, and the write must return (with the byte
+/// counted as dropped) rather than spin. Without the bound this call never
+/// returns - the machine's own timer stops with it, because the polled path
+/// runs with interrupts off - which is the stall a full aarch64 gate lane
+/// showed after the `mmio-mailbox` case (`docs/notes/` §17, the 2026-12-10
+/// entry). The hook is reset before anything is printed.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn check_console_stall_is_bounded(_info: &BootInfo) -> Result<(), String> {
+    mpos::arch::console_test_stall(true);
+    let before = mpos::arch::console_dropped_bytes();
+    mpos::arch::console_probe_byte(b'x');
+    let after = mpos::arch::console_dropped_bytes();
+    mpos::arch::console_test_stall(false);
+    if after == before {
+        return Err(alloc::format!(
+            "a stalled wire was not dropped: dropped bytes stayed {before}"
+        ));
+    }
+    mpos::println!(
+        "console stall: a byte that could not make room was dropped at the bound \
+         ({before} -> {after})"
+    );
+    Ok(())
+}
+
 /// Stage 7b's evidence: the polled console input reaches a reader through the
 /// `hal::ConsoleInput` capability, not just the raw UART.
 ///

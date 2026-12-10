@@ -59,7 +59,7 @@ edition = "2024"
 # one that works, and it is also the shape of the thing it imitates
 # (`CONFIG_KUNIT=y`). `docs/notes/` §15.19.
 [features]
-selftest = []
+selftest = ["mpos-arch/selftest"]
 heartbeat = []
 
 # Machine-dependent crates are gated behind `target_os = "none"`. That keeps the
