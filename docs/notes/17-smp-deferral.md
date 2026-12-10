@@ -1182,11 +1182,12 @@ the reap's first question answered
 MPOSDIAG-FOLD slot 2 parent None pending true currents false abandoned false
 ```
 
-for the exiting children of a self-test boot. The fold guarded by `task.parent` therefore never
-runs for them, which is the shape of the missing `cutime`. What is not yet known: whether the
-`t-times` child is one of these slots (the run was killed at the sweep's outer bound before the
-claim could be read), and who clears `parent` - the reparent-to-init walk is the only writer
-that sets it to another value, so a `None` needs a second writer.
+for the exiting children of a self-test boot. **That lead is retracted**: the `parent: None`
+slots are the *kernel tasks* of `spawn_on_core`, whose constructor sets `parent: None` on
+purpose ("nothing waits for a kernel task", `Task::empty`), so the fold correctly skips them
+and nothing about `cutime` follows from that line. The run also hit the sweep's outer bound
+before its claim printed, so what the fold reads for the `t-times` child is still unmeasured.
+What the round did establish is the harness behaviour below.
 
 The harness lesson, worth its own line: a failed test-kernel build does **not** stop the
 sweep from booting the last image; three "silent" diagnostics were really compiles that never
