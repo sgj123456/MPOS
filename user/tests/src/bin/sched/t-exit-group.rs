@@ -414,6 +414,15 @@ fn spawn_sigusr1_group() -> i32 {
 /// itself to core 1 and spins, and the claim is that the counter it wrote
 /// stops moving once the group is gone.
 ///
+/// **The spinner ends on the parent's word, not on a count.** An iteration
+/// budget would be a second way for the counter to stop: a kernel that never
+/// takes the sibling off the core would pass "and stops when the group does"
+/// by letting the loop run out. The loop therefore spins until the parent
+/// writes the stop flag, after it has watched the counter for the stop - so a
+/// stationary counter can only be the kernel switching the task away. The
+/// count is only the last-resort bound for a parent that never reaches its own
+/// write.
+///
 /// The shape needs a second core. On the sweep's one-core lanes a spinner
 /// would starve its own leader, so the case prints a note and skips instead.
 fn cross_core_sibling_ends(r: &mut Report) {
@@ -453,6 +462,10 @@ fn cross_core_sibling_ends(r: &mut Report) {
         return;
     }
     let counter = page as usize;
+    // The second word of the page is the parent's stop flag; the sibling reads
+    // it every turn. See the test's header: a counter that stops because the
+    // loop ended is not a task the kernel switched away.
+    let stop_flag = page.wrapping_add(8) as usize;
     let mut started = [0i32; 2];
     if unsafe { libc::pipe(started.as_mut_ptr()) } != 0 {
         r.check("a pipe says the sibling got to run", false);
@@ -475,10 +488,16 @@ fn cross_core_sibling_ends(r: &mut Report) {
             }
             write_i32(wr, 1);
             let cell = counter as *mut u64;
+            let stop = stop_flag as *const u64;
             let mut n = 1u64;
-            // Bounded: a kernel that fails to end this thread must not own the
-            // machine for the rest of the sweep.
-            while n < 20_000_000 {
+            // The parent sets the flag after it watches the counter for the
+            // stop. Until then the loop cannot end on its own, so a counter
+            // that stays put while this is still spinning is the kernel's
+            // doing. The large cap is the bound for a broken fixture that
+            // never sets it: a broken kernel must not own the machine for the
+            // rest of the sweep, and the sweep's own budget kills the program
+            // if even this runs on.
+            while n < 2_000_000_000 && unsafe { core::ptr::read_volatile(stop) } == 0 {
                 unsafe { core::ptr::write_volatile(cell, n) };
                 n += 1;
             }
@@ -502,28 +521,45 @@ fn cross_core_sibling_ends(r: &mut Report) {
     );
     // Linux keeps the code of the **first** `exit_group` call in the group
     // (`do_group_exit` records `group_exit_code` and later calls reuse it), so
-    // this group should report the leader's 42 even though its sibling is the
-    // last thread out. This kernel reports the last thread's code instead -
-    // measured here as 0, and named in `docs/notes/17-smp-deferral.md` rather
-    // than asserted, so the fixture measures the shape without pinning the
-    // wrong answer. The claim to add when the kernel is fixed is
-    // `WIFEXITED(status) && WEXITSTATUS(status) == CODE`.
-    println!(
-        "note: cross-core group status {status:#x} (Linux keeps the first exit_group code, {CODE})"
-    );
+    // this group reports the leader's 42 even though its sibling is the last
+    // thread out. That is the state this fixture found wrong (`docs/notes/`
+    // §17): the kernel used to let the last thread's death decide.
     r.check(
-        "the group's death left a status the parent can read",
-        libc::WIFEXITED(status) || libc::WIFSIGNALED(status),
+        "the group's status is the leader's exit_group code, not the last thread's",
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == CODE,
     );
     let cell = counter as *const u64;
-    let first = unsafe { core::ptr::read_volatile(cell) };
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    let second = unsafe { core::ptr::read_volatile(cell) };
+    // The event is the counter stopping, so wait for the event rather than
+    // reading twice a fixed time apart: the first reading can land in the few
+    // milliseconds between the leader's death and the sibling's next tick, and
+    // then a sibling the kernel is about to park would be read as still
+    // moving. Two equal readings two milliseconds apart cannot be a task
+    // executing ring 3 - it stores on every turn - and the stop flag below is
+    // written only after this loop, so the only thing that can stop the
+    // counter inside the window is the kernel taking the sibling away.
+    let mut last = unsafe { core::ptr::read_volatile(cell) };
+    let mut peak = last;
+    let mut stopped = false;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(1000) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let now = unsafe { core::ptr::read_volatile(cell) };
+        peak = peak.max(now);
+        if now == last && now > 0 {
+            stopped = true;
+            break;
+        }
+        last = now;
+    }
+    // Only now may the spinner leave, whether the claim above found it stopped
+    // or not.
+    unsafe { core::ptr::write_volatile(stop_flag as *mut u64, 1) };
+    println!("     cross-core sibling: counter peaked at {peak}, last {last} (status {status:#x})");
     r.check(
         "the sibling had made progress before the group ended",
-        first > 0,
+        peak > 0,
     );
-    r.check("and stops when the group does", second == first);
+    r.check("and stops when the group does", stopped);
 }
 
 fn main() {

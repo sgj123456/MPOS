@@ -1419,3 +1419,31 @@ keeps running" (this file's last entry) is that, not `requeue_current`. The x86 
 per-core timer on the same door, which is why the same fixture is green there. The fix is to arm
 the timer in the AP's bring-up (and its PPI in `gic::init_core`), then re-run the fixture on both
 machines; the picker/`requeue_current` reading is closed until that is measured.
+
+**Correction, measured 2026-12-10: the AP does arm its own timer, and the boot probe says so.**
+The entry above reasoned from `bring_up_interrupts_here` alone and missed the scheduler's own
+door. On a four-core aarch64 boot (HEAD, `MPOS_CPUS=4`) the wire prints:
+
+```
+smp: 4 of 4 core(s) entered their own scheduler loop
+smp: core 1 preempted a spinning task so a second one ran (spun 143311 turns first)
+mpos-kunit: smp.portable.a_core_preempted_a_spinning_task OK
+```
+
+- that is an application processor taking its own timer interrupt and switching a ring-3 task
+away. The per-core arm is `arm_ap_timer_once` (`src/sched/runtime/task.rs:6155`), which calls
+`hal::start_periodic_timer(4)` on a core's first dispatch and on its idle turn; on aarch64 that is
+`timer::arm_periodic_here()`, which writes this core's `CNTP_CVAL_EL0`/`CNTP_CTL_EL0` and leaves
+`NEXT`, `TICKS` and `BOOT_COUNT` to the boot processor. `timer::init()` is deliberately the boot's
+half: it latches the machine's one time origin (re-running it on an AP would move
+`since_boot_nanos` backwards) and disarms the boot core's virtual timer. So the missing call is not
+missing, and adding `timer::init()` to AP bring-up would be the regression.
+
+`t-exit-group`'s cross-core case is green on the same four-core aarch64 machine, and the sibling's
+counter stops **while the loop is still running** (peaked `3357462` of a `2_000_000_000` bound), so
+the tick - not a loop that ran out - is what ended it. The same claim on x86_64 four cores peaked
+at `61294510` before it stopped, with status `0x2a00` on both machines. The remaining picker
+question is closed for this reading: the sibling is switched away by its own tick. The fixture is
+pinned now - its spinner ends on a stop flag the parent writes only after watching the counter for
+the stop, so loop completion cannot pass the claim, and the group's status is asserted to be the
+leader's `42` (`0x2a00`), not the last thread's code.
