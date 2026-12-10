@@ -1490,3 +1490,26 @@ in `arch/src/arch/aarch64/gic.rs` now, with a `dsb sy` before the device write s
 announces is visible before the interrupt. The filter value is the measured trap to carry: the
 `0b01` broadcast (every interface but the requesting one) is how the delivery half was separated
 from the targeting half - it woke all three APs while `0b10` woke only the boot.
+
+**A gate lane stopped after the last `Phase::Scheduler` case, and the instruments did not repeat it
+(2026-12-10).** A full aarch64 gate's lane 3 (one core, 79 programs) printed
+`mpos-kunit: mmio-mailbox.the_claim_wait_registers_once_however_often_it_is_armed OK` and then
+nothing for 90 s; the harness stopped it, and the other five lanes were green. That is the same
+last line the first four-core `t-exit-group` boot of the day produced, and it is *after* the
+suite's last case and before `initramfs: ... members unpacked`. Three instruments were tried and
+none repeated it: the task-table heartbeat armed before the suite (one gate green), armed after
+the suite (one gate green), and transition prints `DIAG: mount_ramfs_root`/`mount done`/`unpack
+start` on a plain build (four gates green). The early heartbeat's own tables also kept the
+harness's quiet detector from firing, so a stalled lane under it would only have ended at the
+sweep's budget. The transition prints are the next reading: a repeat that stops after `unpack
+start` points at the tar/ramfs path, one that stops before `mount_ramfs_root` points at the kunit
+return or the console. Neither instrument is shipped: both were diagnostic edits, reverted before
+the commit.
+
+**`refused_load_returns_frames`'s parse failure was not reproduced by reuse (2026-12-10).** The
+case has reddened on one-core and four-core aarch64 boots with "the synthetic image did not
+parse" and passed on rerun. A diagnostic prints the synthetic header, both phdrs and the last
+read the failing source refused when the parse fails; with it, **5000 back-to-back calls in one
+boot** were green, so the failure is not a simple reuse of the synthetic buffer. Re-adding that
+print is the next failing run's instrument: its output names the corrupted field and whether the
+header/table read or the segment read was refused.
