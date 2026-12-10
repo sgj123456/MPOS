@@ -1256,3 +1256,10 @@ parent's `Mm`), which leaves one shape to check next: the child's exit path may 
 clear something when the parent is not on the exiting core, so `reap` folds into a task the
 parent no longer is - or the reap that frees the child runs before the exit code is collected
 and is never repeated.
+
+**The skip path is not what loses the books.** A record written at the `exit_code_pending`
+guard (the one place a collected-but-not-yet-folded child can be skipped) stayed empty for the
+whole online-set run: the child never sat in that state with a parent. So the loss is downstream
+of the guard - the next probe has to record the fold *push* and the `absorb_child` application
+(both under the borrow, ring only) in the same run; that pair says which of the two never
+happens.
