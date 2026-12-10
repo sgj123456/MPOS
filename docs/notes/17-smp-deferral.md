@@ -1247,3 +1247,12 @@ the borrow to `self.tasks[parent.0]`, and if the parent's slot was being switche
 core the fold still lands on the same `Mm` - so the next question is whether the reap runs at
 all for that child (it may be collected by the parent's `wait` on a core where `reap` is not
 called before the claim reads the books).
+
+**Not a lag: the test already retries.** The claim's retry re-reads `RUSAGE_CHILDREN` up to
+sixty times, burning a chunk of CPU between passes (each pass yields, so a scheduler round
+happens), and it still never sees the child's CPU under the online set. So the fold is *lost*,
+not delayed. Every structure the fold touches is machine-global (`self.tasks[parent.0]`, the
+parent's `Mm`), which leaves one shape to check next: the child's exit path may reparent or
+clear something when the parent is not on the exiting core, so `reap` folds into a task the
+parent no longer is - or the reap that frees the child runs before the exit code is collected
+and is never repeated.
