@@ -899,6 +899,39 @@ its lane - the checkout of a machine that reset itself, not 29 bugs.  The panic
 never fired, so the corruption is not two cores running one task; it has to be
 a translation or a frame the two cores disagree about.
 
+**The flush already names the other cores; the wait is the window.**
+`AddressSpace::flush_if_active` consults `cores_loaded_with(root)` and posts a
+shootdown to every core still translating that root (`hal::kernel::tlb_shootdown`
+-> `smp::request_shootdown`), so the ledger is used and the earlier draft of this
+paragraph - "the flush never consults it" - was wrong.  What was still open is
+*when* the far side serves it: `service_pending_flush` ran at the scheduler's
+turn and the syscall tail only, so a thread spinning in ring 3 kept the stale
+translation for up to a tick (the window `t-tlb-shared` exists to see).  The x86
+IPI handler now serves the flush itself (`arch/src/arch/x86_64/idt.rs`,
+`ipi_work`): one CR3 write, safe there because the kernel half is in every root
+and the interrupted code re-walks the same tables.
+
+Shipped-policy gate after the change: **PASS 369 / kunit 69:0**.  Under
+online-set placement three gates then read **PASS, PASS, and one lane-level
+failure**: ~50 programs reported "no verdict printed for it" because their lane
+died before reaching them - a runner-level stop, not 50 bugs, and the next
+thing to chase.
+
+The next instrument has to be a counter, not a print: an assertion inside the
+fork/split path fires in the middle of a lock or a fault, which is what made
+the last instrumented run stop the boot.  A per-core counter of splits whose
+child frame was already the parent's, of `clone_frame_ref` calls answered zero,
+and of splits that found the parent's PTE already read-only *and* pointing at
+the child's frame would name the failing half without touching timing.
+
+**No task is ever on two cores.**  A selftest-only check at `enter` reads every
+other attached core's `percpu` task and panics if the incoming id is still that
+core's current task.  Three online-set gates: one green, one green, and one
+chaotic run whose 29 failures name a reboot program and every later program of
+its lane - the checkout of a machine that reset itself, not 29 bugs.  The panic
+never fired, so the corruption is not two cores running one task; it has to be
+a translation or a frame the two cores disagree about.
+
 **The flush that ignores the other cores.**  `AddressSpace::flush_if_active`
 (`arch/src/arch/x86_64/paging.rs`, and its aarch64 twin) drops the translations
 of the core that made the edit and nothing else.  x86 has no broadcast, and the

@@ -218,6 +218,13 @@ pub fn load_here() {
 /// The wake-up a started core answers: one turn of kernel code, then the EOI.
 extern "x86-interrupt" fn ipi_work(_frame: InterruptStackFrame) {
     super::smp::note_interrupt();
+    // A shootdown asks this core to drop a translation another core has just
+    // replaced. Serving it at the next scheduler turn leaves a window as wide
+    // as the tick for a task that never leaves ring 3 - which is exactly the
+    // thread `t-tlb-shared` puts in a spin loop. The flush is one CR3 write and
+    // is safe here: the kernel half is in every root, so the interrupted code
+    // re-walks the same tables when it resumes.
+    crate::hal::kernel::service_pending_flush();
     super::lapic::eoi();
 }
 
