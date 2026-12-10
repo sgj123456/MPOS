@@ -256,8 +256,27 @@ fn discard_codes() {
 }
 
 /// Two tasks at the same priority take turns.
+///
+/// The record is this case's own, and it is proved complete before it is read:
+/// a shared `RECORD`/`drain()` pair once showed `[0, 1, 1, 0, …]` while the
+/// same run's per-slice printout alternated perfectly - the rotation had taken
+/// turns and the scaffold's array still had a writer (`docs/notes/`
+/// §17-smp-deferral's "the printout alternates").
+static ALT_RECORD: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+static ALT_LEN: AtomicUsize = AtomicUsize::new(0);
+static ALT_DONE: AtomicUsize = AtomicUsize::new(0);
+
+fn alternating_record(who: u8) {
+    crate::sync::irq::with(|_| {
+        let index = ALT_LEN.fetch_add(1, Ordering::Relaxed);
+        assert!(index < ALT_RECORD.len(), "the alternating record is full");
+        ALT_RECORD[index].store(who, Ordering::Relaxed);
+    });
+}
+
 fn alternating(_info: &crate::boot::BootInfo) -> Result<(), String> {
-    reset_record();
+    ALT_LEN.store(0, Ordering::Relaxed);
+    ALT_DONE.store(0, Ordering::Relaxed);
     crate::sync::irq::with(|_| {
         // Skin in the game: the property is this core's rotation among equal
         // priorities. Pin both tasks to the boot core, or a mask that lets any
@@ -266,22 +285,36 @@ fn alternating(_info: &crate::boot::BootInfo) -> Result<(), String> {
         for who in [0u8, 1] {
             spawn_on_core(0, move || {
                 for slice in 0..5 {
-                    record(who);
+                    alternating_record(who);
                     println!(
                         "task {who} runs slice {slice} on core {}",
                         crate::hal::core_index()
                     );
                     yield_now();
                 }
+                ALT_DONE.fetch_add(1, Ordering::Release);
             });
         }
     });
     drain();
-
-    let got = recorded();
+    // The two tasks have to be *gone* before the array is read: their last
+    // write is the done counter, and a slice recorded after the read is
+    // exactly the duplicate this case used to report.
+    let start = crate::hal::since_boot_nanos();
+    while ALT_DONE.load(Ordering::Acquire) < 2 {
+        if crate::hal::since_boot_nanos() - start > 3_000_000_000 {
+            return Err(String::from("the two alternating tasks did not finish"));
+        }
+        yield_now();
+    }
+    let got: Vec<u8> = ALT_RECORD
+        .iter()
+        .take(ALT_LEN.load(Ordering::Relaxed))
+        .map(|entry| entry.load(Ordering::Relaxed))
+        .collect();
     let repeats = got.windows(2).filter(|pair| pair[0] == pair[1]).count();
     case_check!(
-        repeats <= 2,
+        got.len() == 10 && repeats <= 2,
         "two tasks at the same priority did not take turns: {got:?}"
     );
     // The switch published this core's new task where a reader without the
