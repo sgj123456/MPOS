@@ -802,3 +802,15 @@ and where the machine stops depends on timing.**  A lost or undelivered wakeup
 on the placement path is still the leading candidate; the next experiment must
 count wakeups (posted vs. taken) for the first user task rather than sample
 registries.
+
+**The stop is in user space, waiting.**  A dump of pid 1's task slot from the
+boot flow's own `/init is up` loop printed nothing across three stopped boots -
+the boot thread is not in that loop - while the serial tail just before the stop
+shows a *user* address in the timer door (`mpos: timer door
+rip=0x7d555ebcc864`) and a `wait4` (nr 61) interrupted by `SIGCHLD` with its
+result.  So under the online-set rule the machine is alive in ring 3 and the
+init script is parked in a wait that never completes - which is the shape of a
+lost wakeup on the *signal* path for a task parked on a core that is not its
+home core, not a kernel lock deadlock.  The next experiment counts that pair:
+one counter for `send_signal_info`'s `t.sched.wake(id)` on a task whose
+`last_core` is not this core, one for the target core taking it off the queue.
