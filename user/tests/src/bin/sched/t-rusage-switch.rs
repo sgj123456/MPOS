@@ -62,8 +62,13 @@ fn switches(who: i32) -> Option<Switches> {
     })
 }
 
-fn sleep_a_millisecond() {
-    std::thread::sleep(Duration::from_millis(1));
+/// Five milliseconds, not one: a wait whose deadline has already passed when
+/// the task reaches the scheduler returns without parking, so a 1 ms sleep on a
+/// loaded four-core guest can be a *successful* `nanosleep` that never switched
+/// (measured: 50 sleeps folded 49 switches under `MPOS_CPUS=4`). Five is above
+/// this machine's 4 ms tick, so every one of the fifty is a real park.
+fn sleep_a_while() {
+    std::thread::sleep(Duration::from_millis(5));
 }
 
 fn main() {
@@ -83,7 +88,7 @@ fn main() {
     // to run something else because it cannot use the CPU for a millisecond.
     // Linux answers one switch per sleep, so fifty sleeps are fifty.
     for _ in 0..50 {
-        sleep_a_millisecond();
+        sleep_a_while();
     }
     let after_sleeps = switches(0).unwrap_or(before);
     r.check(
@@ -143,7 +148,7 @@ fn main() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         for _ in 0..50 {
-            sleep_a_millisecond();
+            sleep_a_while();
         }
         let own = switches(1).map(|s| s.voluntary);
         let _ = sender.send(own);
@@ -173,7 +178,7 @@ fn main() {
     let child = unsafe { libc::fork() };
     if child == 0 {
         for _ in 0..50 {
-            sleep_a_millisecond();
+            sleep_a_while();
         }
         unsafe { libc::_exit(0) };
     }

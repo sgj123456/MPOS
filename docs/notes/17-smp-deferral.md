@@ -1071,3 +1071,12 @@ totals (0 -> 49)`, and the second run had a second red it named nowhere. It is
 green in the default shape. The fold is `cpustat`-based, which is the per-core
 accounting added this session, so the next step is the same program with the
 child pinned first to the parent's core and then to another.
+
+**Resolved, and it was the claim, not the accounting.** `t-rusage-switch`'s
+child slept fifty times for 1 ms and expected fifty voluntary switches; under
+four cores it folded 49, twice. A 1 ms wait whose deadline has already passed
+when the task reaches the scheduler is a *successful* `nanosleep` that never
+parked, so 49 was a legal answer - and the kernel's fold was right (the parent's
+own fifty-sleep claim beside it could miss the same way). The sleeps are 5 ms
+now, above the 4 ms tick, so each one is a real park: two four-core sweeps give
+`0 -> 50` and PASS 369 / kunit 69:0.
