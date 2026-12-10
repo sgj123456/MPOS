@@ -2460,9 +2460,13 @@ impl Table {
     /// May `task` run on a core whose per-core slot is `slot`?
     ///
     /// Which core may run this task: the mask it expressed, or - when it never
-    /// expressed one - any core the machine brought up. That is Linux's answer
-    /// for a task that has not called `sched_setaffinity`, and it is this line
-    /// again now that the three doors that stood in its way are shut:
+    /// expressed one - the core it was born on. Linux's answer for a task that
+    /// has not called `sched_setaffinity` is the **online set**, and this
+    /// kernel does not ship that: the rule below is `home_core`, because the
+    /// measured counterexample still stands (`83e4da47` boots to a login,
+    /// `59703e07` stops after `MPOS_SWITCH_ROOT_OK` and at four cores can fault
+    /// at `rip 0x1b`). Three doors that stood in the online rule's way are
+    /// shut, and the stop is still there:
     ///
     /// * a page-table edit reaches the other cores that hold the space (a
     ///   `LOADED_ROOT` ledger plus a shootdown with an ack wait, `paging.rs`);

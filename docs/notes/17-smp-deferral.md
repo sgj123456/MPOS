@@ -1308,3 +1308,11 @@ and the kernel does not have one yet, so the claim asserted a design that is not
 asks the contract that ships - the task runs on *a* core the mask names - and keeps the busy-core
 half as the interesting case rather than an assertion. Both arms green at four cores
 (aarch64 368 / kunit 69:0, x86 369 / kunit 76:0).
+
+**A comment claimed the rule the code does not run.** `may_run_on`'s docstring said "when it
+never expressed one - any core the machine brought up", with the three doors shut, while the
+predicate right below still answered `home_core` and its parameter was `_online`. That is the
+same drift this file has recorded twice: a paragraph written when a rule landed, kept after the
+rule was reverted. It now says the online set is Linux's answer and **this kernel does not ship
+it**, quoting the counterexample (`83e4da47` login, `59703e07` stops after `MPOS_SWITCH_ROOT_OK`,
+`rip 0x1b` at four cores).
