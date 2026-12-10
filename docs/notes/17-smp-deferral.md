@@ -890,3 +890,23 @@ the last instrumented run stop the boot.  A per-core counter of splits whose
 child frame was already the parent's, of `clone_frame_ref` calls answered zero,
 and of splits that found the parent's PTE already read-only *and* pointing at
 the child's frame would name the failing half without touching timing.
+
+**No task is ever on two cores.**  A selftest-only check at `enter` reads every
+other attached core's `percpu` task and panics if the incoming id is still that
+core's current task.  Three online-set gates: one green, one green, and one
+chaotic run whose 29 failures name a reboot program and every later program of
+its lane - the checkout of a machine that reset itself, not 29 bugs.  The panic
+never fired, so the corruption is not two cores running one task; it has to be
+a translation or a frame the two cores disagree about.
+
+**The flush that ignores the other cores.**  `AddressSpace::flush_if_active`
+(`arch/src/arch/x86_64/paging.rs`, and its aarch64 twin) drops the translations
+of the core that made the edit and nothing else.  x86 has no broadcast, and the
+arch module already tracks who is translating a root (`LOADED_ROOT`,
+`cores_loaded_with`) - the ledger exists, the flush does not consult it.  On a
+multithreaded process a `fork`'s COW hardening on one thread therefore leaves
+another thread's writable translation live; that is the hole `t-tlb-shared`
+exists to see.  Aaarch64 is already safe (`vmalle1is`), so the fix is x86-only:
+route the mask through the kernel's deferred shootdown (`smp::defer_shootdown`,
+settled at the table release or the syscall tail) rather than a synchronous
+wait, because the flush runs inside the table lock.
