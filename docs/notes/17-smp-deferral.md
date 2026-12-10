@@ -1089,3 +1089,18 @@ explains the online-set hang. What is left is *concurrency*: in that run a lane
 had 61 other programs' tasks sharing the four cores, while these experiments run
 the walk alone. The next shape is the walk with a busy program on each remaining
 core.
+
+**Narrowing a running task's mask does not move it (measured).** In
+`t-single-step`'s walk, the tracer at step 64 calls `sched_setaffinity` with
+`{3}` while it is running on core 1, then blocks in the next `ptrace`. The call
+is accepted (`Some(true)`), and the tracer still reads core 1 from `getcpu(2)`
+on the step after the block: `FAIL: sched_setaffinity took while running is
+accepted and the tracer runs on the core it names (saw Some(1))`. Linux's
+`set_cpus_allowed_ptr` migrates a task that is running on a CPU the new mask
+excludes, and `select_task_rq` re-evaluates the mask on every wake; here the
+wake path re-dispatches the task on the core that woke it, without asking
+`may_run_on`. That is the same "the queue is global but placement is not
+re-asked at wake" shape the online-set hang sits behind, and fixing it is the
+per-CPU-queue wake-time placement (`select_task_rq`) rather than another local
+guard. The check was tried in the walk and is not committed: it fails, and a
+failing claim does not belong in the gate until the kernel honours it.
