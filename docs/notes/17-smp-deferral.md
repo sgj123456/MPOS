@@ -1263,3 +1263,12 @@ whole online-set run: the child never sat in that state with a parent. So the lo
 of the guard - the next probe has to record the fold *push* and the `absorb_child` application
 (both under the borrow, ring only) in the same run; that pair says which of the two never
 happens.
+
+**Under online-set the fold branch never runs at all.** With a record at both the push and the
+`absorb_child` application, the online-set run printed neither, while the child was still freed
+and the program continued. So the child leaves the reap through one of the **earlier** guards -
+`named[slot] > 1` ("a thread of this task's group still runs on the space") or the
+leader/`group_runs` test - and never reaches the fold. That guard is a **reference count on the
+address space**, and under online-set the parent and child can be switched on different cores;
+the count is exactly the number online-set work has to keep straight, so the next probe records
+`named[slot]`, `sharing[slot]` and `group_runs[slot]` for the child at the top of the loop.
