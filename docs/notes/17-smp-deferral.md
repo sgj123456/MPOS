@@ -1201,3 +1201,18 @@ deadlock with it - the diagnostic must not do I/O while the table is borrowed. T
 a lock-free ring of `(slot, parent, cpu)` written into a static and printed from the idle path;
 until that exists, what the fold reads for a cross-core child stays unmeasured, and the
 observation above stays an observation.
+
+**The fold runs and reads nonzero CPU; the field still says 0.** With the lock-free ring
+(written in `reap`, drained from the idle loop) the reading is
+
+```
+MPOSDIAG3 slot 9 parent 8 cu 7 su 0      (child 9, parent 8, 7 ticks)
+```
+
+so `reap` does fold the cross-core child, with the child's own ticks in its `mm`. The same
+boot's `t-times` claim still reads `/proc/self/stat`'s cutime as **0** (`0 us against 4000 us`).
+The offset is therefore on the **read** side: `cpu_fields` formats fields 15/16 from
+`task.cpu.2/3`, and `src/sched/runtime/procfs.rs:907` fills that from `task.mm.cpu_all()` -
+so the question is now whether the snapshot reads a different `mm` than the one the fold
+wrote, or a stale one. That is the next measurement; the observation is no longer "the fold
+is skipped".
