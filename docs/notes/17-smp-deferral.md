@@ -996,3 +996,17 @@ continues), which points at the signal/stop path across cores rather than at the
 address-space restore the old note blamed.  That is the next thing to measure:
 the same program with the tracee pinned to one core and the tracer to another,
 then with both on the same core, to see whether the stop is lost in delivery.
+
+**Cross-core single-stepping is fine on its own.** Pinning the tracee in
+`t-single-step` to core 1 (the tracer stays unpinned) and gating with
+`MPOS_CPUS=4` is green: PASS 369 / kunit 69:0, and the program prints its walk
+claims. So the online-set hang is not "the tracee ran on another core" - that
+placement alone is served. What remains is the tracer's side: it is the task
+that has to be woken with the stop, and in the hanging run *it* was free to move
+between cores. The next shape to measure is a tracer pinned to a second core and
+a tracee on a third, or a tracer that migrates mid-walk.
+
+The previous entry's "the x86 arm stays a note" is true of the code only after
+`733a7a42`'s assertion was reverted; the revert had restored the committed
+assertion instead of the note (a no-op), which is why a later sweep still
+reddened on the claim. The note is back now.

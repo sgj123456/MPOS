@@ -48,6 +48,22 @@ const MAX_STEPS: usize = 200_000;
 /// produce clearly more stops than this for the crossing claim to mean anything.
 const CHILD_ITERATIONS: usize = 24;
 
+/// Pin this task to one core. The tracer and the tracee then sit on different
+/// cores, which is the placement the scheduler may hand out when the mask is
+/// not expressed - the shape the online-set experiment stopped in.
+fn pin_to(core: u32) -> bool {
+    let mask = 1u64 << core;
+    let bytes = mask.to_le_bytes();
+    unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            bytes.len(),
+            bytes.as_ptr() as usize,
+        ) == 0
+    }
+}
+
 fn main() {
     let mut report = Report::new();
 
@@ -56,6 +72,9 @@ fn main() {
     // the child never returns through the parent's stack (it `_exit`s).
     let pid = unsafe { libc::fork() };
     if pid == 0 {
+        // The tracee runs on a second core; the failure this pins is the stop
+        // path across cores, and a single-core machine keeps both on one.
+        let _ = pin_to(1);
         // The tracee: ask for the link, stop so the tracer can collect the first
         // record, then make real syscalls the tracer has to walk through.
         unsafe {
