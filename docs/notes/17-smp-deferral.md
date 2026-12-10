@@ -1192,3 +1192,12 @@ What the round did establish is the harness behaviour below.
 The harness lesson, worth its own line: a failed test-kernel build does **not** stop the
 sweep from booting the last image; three "silent" diagnostics were really compiles that never
 happened.
+
+**A print inside the reap holds the table lock and hangs the sweep.** The controlled instrumented
+run (`crate::println!` for every exited task with a parent, inside `reap`'s loop) was cut at the
+sweep's 900 s bound twice, while the same single program runs in about a minute without it. The
+console path needs the table (the lease/owner bookkeeping), so a print under `with_table` can
+deadlock with it - the diagnostic must not do I/O while the table is borrowed. The next shape is
+a lock-free ring of `(slot, parent, cpu)` written into a static and printed from the idle path;
+until that exists, what the fold reads for a cross-core child stays unmeasured, and the
+observation above stays an observation.
