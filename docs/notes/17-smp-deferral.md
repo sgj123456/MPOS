@@ -1316,3 +1316,12 @@ same drift this file has recorded twice: a paragraph written when a rule landed,
 rule was reverted. It now says the online set is Linux's answer and **this kernel does not ship
 it**, quoting the counterexample (`83e4da47` login, `59703e07` stops after `MPOS_SWITCH_ROOT_OK`,
 `rip 0x1b` at four cores).
+
+**The alternating case's duplicate slice is not a queue-ordering bug.** `sched.alternating` went
+red once in three four-core sweeps with `[0, 1, 1, 0, 1, 0, 1, 1, 0, 0]` - three repeats where the
+claim allows two. The queue itself cannot produce that: `push_ready_deferred`
+(`src/sched/policy.rs:402`) is `push_back` and the picker pops the front, so a task that yields
+stands behind its equal-priority peer, and `spawn_on_core(0, …)` confines both to the boot core.
+So the repeat is a *reading* to chase - a yield that returned without switching, or a slice that
+recorded twice - not the rotation inserting the yielder at the head. Recorded here so the next
+attempt starts from the queue's own ordering instead of re-reading it.
