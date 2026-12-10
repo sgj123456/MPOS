@@ -1021,3 +1021,21 @@ walk**: the tracer was free to move between cores mid-walk, and the shipped
 predicate keeps it on its home core. So the next experiment is a tracer that
 migrates: a third task that keeps a second core busy, and the tracer re-pinned
 from one core to the other between stops.
+
+**Two measurements that are not yet a diagnosis.** (1) The placement kunit case
+(`a_mask_naming_two_cores_is_honoured_by_the_one_with_room`) is *flaky*: the
+same kernel, a task whose mask is `{1,2}`, and the case reports it ran on core
+0 in one lane and core 3 in another, while sibling lanes print OK. Its body
+spawns the task and then calls `set_affinity`, so a tick between the two lets it
+run where it was created and the mask arrives after the fact; a door that sets
+the mask before the task is queued (`spawn_masked`, tried and reverted) did not
+make it deterministic in one run, and the failing instance was not captured
+with the mask read back, so the picker is not yet excluded. (2) A four-core
+sweep can stall: one run lost `t-thread-join` to its 120 s budget with the
+watchdog printing `alive, quiet for 513ms, 0 turn(s)`, and the next run's lane 1
+went silent for 90 s. Both runs were after a kernel change that the third run
+(with it reverted) passed without, so neither is pinned to the change - but a
+four-core gate that stalls one run in two is not yet a gate. Next: instrument
+the placement case to print the mask it read back *in the failing run* (the
+`case_check!` is there, the failure was not caught with it), and capture the
+stalled lane's per-core state before the quiet limit fires.
