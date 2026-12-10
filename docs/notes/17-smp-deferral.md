@@ -978,3 +978,21 @@ So the x86 arm stays a note. The property needs an ack the test can observe
 poll window; that is the shape to build when the next rung touches this path.
 `MPOS_CPUS=4` remains the shape a cross-core change is gated with - it is how
 this was measured, and the default sweep's lane 0-only multi-core hides it.
+
+**The online-set placement hazard has a named reproducer now.** With four
+cores on *every* lane (`MPOS_CPUS=4`, the shape the previous entry says to gate
+cross-core changes with) and `may_run_within` answering the online set for an
+unexpressed task instead of its home core, a sweep does not merely redden
+programs - it **stops a lane**: lane 2 said nothing for 90 s inside
+`t-single-step`, after `ok: the tracee's first stop arrives (95 = 95,
+stopped=true)`. The host unit test that pins the shipped predicate also fails,
+which is the expected half of the same change.
+
+Two readings follow.  First, the earlier "a few fork-shaped programs fail" was
+a *lane-0-only* sampling artifact: with every lane multi-core the failure is a
+hang, not a scattering of reds.  Second, the hang is in the tracer/tracee
+handshake (`t-single-step`'s first stop arrives and the program never
+continues), which points at the signal/stop path across cores rather than at the
+address-space restore the old note blamed.  That is the next thing to measure:
+the same program with the tracee pinned to one core and the tracer to another,
+then with both on the same core, to see whether the stop is lost in delivery.
