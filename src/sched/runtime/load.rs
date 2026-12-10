@@ -1861,7 +1861,7 @@ pub fn refused_load_returns_frames() -> Result<(), String> {
     bytes[4] = 2; // ELFCLASS64
     bytes[5] = 1; // ELFDATA2LSB
     bytes[6] = 1; // EV_CURRENT
-    bytes[16..18].copy_from_slice(&(ET_EXEC as u16).to_le_bytes());
+    bytes[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
     let machine = if cfg!(target_arch = "x86_64") {
         EM_X86_64
     } else {
@@ -1963,7 +1963,7 @@ pub fn lazy_layout_rules() -> Result<(), String> {
         bytes[4] = 2;
         bytes[5] = 1;
         bytes[6] = 1;
-        bytes[16..18].copy_from_slice(&(ET_EXEC as u16).to_le_bytes());
+        bytes[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         let machine = if cfg!(target_arch = "x86_64") {
             EM_X86_64
         } else {

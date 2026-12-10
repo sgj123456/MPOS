@@ -75,6 +75,10 @@ pub fn parks() -> bool {
 /// against the clock the park answers (§6.24's rule), the same figure and
 /// reason the MMIO driver's wait carries.
 const WAIT_NS: u64 = 4_000_000;
+/// How long the completion may take to reach the used ring after the mailbox
+/// said it did. One second is generous for a device that has already started
+/// the transfer; past that the wire is not slow, it is broken.
+const LOST_NS: u64 = 1_000_000_000;
 
 pub struct VirtioBlk {
     /// The device, behind a lock: a request needs the crate's `&mut`, and
@@ -265,10 +269,32 @@ impl VirtioBlk {
             deadline = crate::hal::since_boot_nanos() + WAIT_NS;
         }
 
-        self.device.with_mut(|device| {
-            while device.peek_used() != Some(token) {
-                core::hint::spin_loop();
+        // The flag said the request completed; the used ring has to say so too.
+        // That is the same fact read through the same door, but the flag is a
+        // mailbox a previous transfer's interrupt can leave behind, so a
+        // completion that never reached the ring would otherwise spin here
+        // with interrupts on and nothing to wake it - a core that looks alive
+        // and is not (2026-12-10, `core 3 irq 3 stuck`, `docs/notes/`
+        // §7.24). Waiting on the ring itself, bounded, turns that into a
+        // diagnosis instead of a hang.
+        let lost = crate::hal::since_boot_nanos() + LOST_NS;
+        loop {
+            let land = self
+                .device
+                .with_mut(|device| device.peek_used() == Some(token));
+            if land {
+                break;
             }
+            if crate::hal::since_boot_nanos() > lost {
+                crate::hal::kernel::print_line(format_args!(
+                    "mpos: blk completion never reached the ring: me={} token={token}\n",
+                    me.0
+                ));
+                panic!("virtio-blk completion lost between the flag and the ring");
+            }
+            crate::sched::yield_now();
+        }
+        self.device.with_mut(|device| {
             // SAFETY: the buffers were borrowed by the device at submit and
             // have not been touched since - this task parked inside the call -
             // and the token is this request's own.

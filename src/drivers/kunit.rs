@@ -106,7 +106,6 @@ fn a_transfer_is_counted_when_it_is_submitted_and_when_it_is_retired(
             "no virtio-blk instance was recorded for the suite",
         ));
     };
-    use crate::blk::BlockDev as _;
     let (submits, retires) = super::virtio::blk_counts();
     let mut buf = vec![0u8; 512];
     dev.read_at(512, &mut buf);
@@ -151,7 +150,6 @@ fn a_ring_entry_nobody_retires_is_drained_by_the_next_reader(
             "no virtio-blk instance was recorded for the suite",
         ));
     };
-    use crate::blk::BlockDev as _;
     // The control: the ordinary door answers block 1, and a second asking of
     // the same block answers the same bytes. This is the answer the wedge
     // must not change. (`read_at` is the trait's byte-offset door; block 1 is

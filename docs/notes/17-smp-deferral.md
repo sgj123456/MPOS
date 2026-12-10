@@ -1284,3 +1284,18 @@ both of which a later pass is supposed to see again. `named > 1` never appeared,
 space's reference count is not what hides the fold. The next probe therefore has to record the
 *reap calls themselves* (core id + slot) and show whether the later pass ever comes; if it does
 not, the slot is freed by another path and that path is the leak.
+
+**A completion that the mailbox said was done but the ring never showed.** After the wait loop
+ends on `blk_irq::completed()`, the driver re-read the same fact through the used ring with
+
+```rust
+while device.peek_used() != Some(token) { core::hint::spin_loop(); }
+```
+
+- an unbounded spin with interrupts on and no park in it. The flag is a mailbox a previous
+transfer's interrupt can leave behind, so a completion that never reached the ring would spin
+there for ever: a core that still takes ticks (and preempts tasks) but makes no progress, which
+is the shape the 2026-12-10 four-core deaths printed as `core 3 irq 3 stuck (claimed 1 counted 1)`.
+The ring is now waited on in the same 4 ms polls as the mailbox, bounded at one second, and the
+bound reports `blk completion never reached the ring: me=… token=…` and panics with that
+sentence instead of hanging. A gate at four cores is green (369 programs, kunit 76/0).
