@@ -716,3 +716,22 @@ half need to wait at all - a core that flushes its own deferred mask has nothing
 to wait *for*, only the initiator of a shootdown does - and does the park's
 prepare closure need to run under the table while the deadline has already
 expired?
+
+**The stop is the placement, not the settle.**  With the online-set rule
+(`may_run_within`'s `u64::MAX` arm answering the online mask), the disk-root boot
+stopped in `schedule`'s pre-switch region six times of six; with the shipped
+`home_core` stopgap it reached `mpos login:` twice of two on the same four-core
+command (`smp: 4 of 4 core(s) flushed their TLB on request`), and the deferred
+mask the settle reads was **zero** on both boots - `mpos-t1` never printed.  So
+the earlier stop inside `settle_deferred_tlb_shootdowns` was a consequence of the
+migrated task, not its cause: a task placed on a core that never restored its
+address space wedges the switch, and whichever step of the pre-switch region it
+reaches first is where the log ends.
+
+That makes the next rung a layer-C question, not a scheduler-lock question: what
+must be true on a core before a user task born elsewhere may run there - the
+per-core kernel mapping the task's root needs, the address space switch, and the
+SIMD save state - and only then may `u64::MAX` answer the online set.  The code's
+own comment already carries the counterfactual (`83e4da47` boots, `59703e07`
+stops; four cores can fault at `rip 0x1b`, a ring-3 code selector where an
+instruction pointer belongs).
