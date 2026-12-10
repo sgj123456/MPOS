@@ -753,3 +753,24 @@ a slot the picker accepts (`a_wake_names_only_cores_the_picker_accepts`).  Host
 960/0, x86_64 gate 369 / kunit 69:0, aarch64 368 / 69:0, clippy and depgraph
 within the ratchet.  This is the first rung of the C-layer work: it makes the
 wake path obey the placement rule instead of a second opinion about it.
+
+**The machine is not in ring 3 when it stops.**  A QMP `info registers` read at
+the stop (`build/regs.txt`) shows all four vCPUs in CPL 0: cores 0 and 2 sit in
+the kernel with `IF=0` (`RFL 0x0046`) at two different addresses, and cores 1 and
+3 are `HLT` with `IF=1`.  So the failure under the online-set rule is **not** a
+user task faulting or spinning in ring 3 - a wrong root would fault *the task*,
+on one core, at a user address - and **not** a missing per-core address space:
+it is a kernel-side spin with interrupts masked, on more than one core, reached
+after `MPOS_SWITCH_ROOT_OK` (the last line) and after pid 1 was entered on a core
+that is not its home core (`mpos-p`/`mpos-e` markers, `mpos-sys` never prints
+from that core again).
+
+That reopens the one park that lives in the scheduler's own switch path:
+`settle_deferred_tlb_shootdowns` calls `block_until_nanos` - a `schedule`
+re-entered from inside `schedule`, before the table lock is taken.  A core that
+parks there hands the CPU to another task while its outer `schedule` frame is
+still live, and the switch bookkeeping (`switching_from`, `on_scheduler`) is
+written by the inner call.  The next rung is to make that settle **not wait** in
+`schedule` - flush and acknowledge this core's half, keep the remainder deferred
+for a point that may legally park (the syscall tail), and let the shootdown's
+initiator be the only one that parks - then re-run the online-set experiment.
