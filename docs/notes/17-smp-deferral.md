@@ -1328,3 +1328,13 @@ attempt starts from the queue's own ordering instead of re-reading it.
 Frequency, so the next attempt knows what it is chasing: five four-core x86 sweeps on
 2026-12-10 produced one red (the run that was also re-gating a duplicate-case edit), the other
 four green - rare, not systematic.
+
+**The failing run's own printout alternates.** In the red sweep the two tasks printed
+`task 0 slice 0, task 1 slice 0, task 0 slice 1, task 1 slice 1, …` in perfect order, while the
+recorded array read `[0, 1, 1, 0, 1, 0, 1, 1, 0, 0]`. The print happens *after* the record in the
+same loop body, so the rotation did take turns and the **record** disagrees with it. `record`
+uses `RECORD_LEN.fetch_add` (`src/sched/kunit.rs:187`), so the index cannot be lost that way;
+the remaining suspect is the shared array being read while a *later* case's tasks (or the same
+case's, after `drain()` returned) are still writing it - a scaffold race, not the scheduler. The
+next step is to give `alternating` its own record and have `drain()` prove the two tasks are
+gone before reading, rather than widening the slack.
