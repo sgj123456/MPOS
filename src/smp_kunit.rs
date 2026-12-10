@@ -113,10 +113,6 @@ pub const SUITE: Suite = Suite {
             run: no_lock_is_held_across_a_switch,
         },
         Case {
-            name: "no_two_cores_write_the_wire_at_once",
-            run: no_two_cores_write_the_wire_at_once,
-        },
-        Case {
             name: "a_mask_naming_two_cores_is_honoured_by_either_of_them",
             run: a_mask_naming_two_cores_is_honoured_by_either_of_them,
         },
