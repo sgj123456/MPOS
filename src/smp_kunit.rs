@@ -77,6 +77,33 @@ pub const SUITE: Suite = Suite {
             name: "a_task_queued_for_a_core_runs_quickly",
             run: a_task_queued_for_a_core_runs_quickly,
         },
+        // The portable suite's remaining cross-core cases, which the first
+        // machine's own suite did not carry: the second machine answered them
+        // alone for as long as that suite existed.
+        Case {
+            name: "reap_waits_for_the_switch_that_abandons_a_task",
+            run: reap_waits_for_the_switch_that_abandons_a_task,
+        },
+        Case {
+            name: "every_started_core_answered_the_wake_up",
+            run: every_started_core_answered_the_wake_up,
+        },
+        Case {
+            name: "ordinary_work_reached_an_application_processor",
+            run: ordinary_work_reached_an_application_processor,
+        },
+        Case {
+            name: "every_started_core_ran_the_work_it_owned",
+            run: every_started_core_ran_the_work_it_owned,
+        },
+        Case {
+            name: "every_core_the_boot_drove_is_still_running",
+            run: every_core_the_boot_drove_is_still_running,
+        },
+        Case {
+            name: "no_two_cores_write_the_wire_at_once",
+            run: no_two_cores_write_the_wire_at_once,
+        },
         Case {
             name: "frame_stats_race_no_already_borrowed",
             run: frame_stats_race_no_already_borrowed,

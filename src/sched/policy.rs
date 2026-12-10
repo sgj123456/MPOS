@@ -189,7 +189,9 @@ pub struct Scheduler {
 /// every online core that is **idle** and may run it. A spurious wake costs a
 /// look at an empty queue; a missed one costs a core.
 ///
-/// `affinity == u64::MAX` is "never expressed", i.e. every online core.
+/// `affinity == u64::MAX` is "never expressed": the set this door may name
+/// is whatever `may_run_within` accepts (today `home_core`), never the raw
+/// online set.
 #[cfg_attr(
     not(target_os = "none"),
     allow(

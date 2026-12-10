@@ -1137,3 +1137,13 @@ seam: `sched_getaffinity` answers every online core, the picker honours
 `home_core`, so a user reads a wider mask than the scheduler allows. That is the
 stopgap the model decision has to lift; until then the doc says so instead of
 claiming Linux's answer.
+
+**The rest of the portable suite on the first machine.** Six more cases that
+only aarch64 ran are now in the first machine's suite - the tear-down switch, the
+wake-up accounting, ordinary work reaching an AP, each core running the work it
+owned, every driven core still running, and two cores not writing the wire at
+once. All green on four cores (`kunit 76/0`, against the second machine's 69);
+none needed a change to the kernel, which is the useful half of the reading: the
+behaviour those cases check was already there, it had just never been asked on
+this port. The two machines now differ by seven cases - the first machine's own
+port suite - and by nothing else.
