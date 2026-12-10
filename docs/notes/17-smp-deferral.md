@@ -1338,3 +1338,12 @@ the remaining suspect is the shared array being read while a *later* case's task
 case's, after `drain()` returned) are still writing it - a scaffold race, not the scheduler. The
 next step is to give `alternating` its own record and have `drain()` prove the two tasks are
 gone before reading, rather than widening the slack.
+
+**One aarch64 kunit red in an otherwise green pair of runs, of a case this work never touched.**
+`sched.refused_load_returns_frames` failed with "the synthetic image did not parse" on one
+four-core aarch64 sweep and passed on the next with no change in between. The case builds a
+synthetic ELF header in memory and asks the loader to refuse it; the editor of this round had
+touched that very function's two `ET_EXEC as u16` casts, but `ET_EXEC` is already `u16`, the diff
+is byte-identical (`git show db4dd434 -- src/sched/runtime/load.rs`), and the rerun is green - so
+it is either a rare pre-existing race in the fixture or another load-shaped reading. Recorded
+rather than dismissed; it is the third aarch64 kunit red this session that a rerun cleared.
