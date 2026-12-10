@@ -1590,3 +1590,90 @@ mod masked_mutex_tests {
         assert_eq!(found[0].line, 1);
     }
 }
+
+/// One aarch64 fault entry and the report claims it takes.
+#[derive(Debug)]
+pub struct FaultClaim {
+    /// The entry's function name: `synchronous` or `unexpected`.
+    pub entry: String,
+    /// How many `claim_the_dump()` calls the entry makes before it records.
+    pub calls: usize,
+    /// 1-based line of the `extern "C" fn` line.
+    pub line: usize,
+}
+
+/// Every aarch64 fault entry takes the dump claim exactly once.
+///
+/// The fault report's design is "mask interrupts and let only one core print",
+/// and `claim_the_dump` halts the core that loses the claim. Two commits each
+/// added the call to the same two entries (`b471c051` and `d76478e5`), so the
+/// second call always lost its own claim and halted the faulting core before it
+/// read `ESR_EL1` - the report and the test build's record after it were
+/// unreachable. What that produced was a gate lane silent for 90 s with a core
+/// halted in the claim's `wfi` loop and no exception on the wire at all
+/// (`docs/notes/17-smp-deferral.md`). Nothing in the compiler can see the
+/// property, so it is counted here, beside the other structural checks.
+pub fn fault_claims(root: &Path) -> Result<Vec<FaultClaim>> {
+    let file = root.join("arch/src/arch/aarch64/vectors.rs");
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(_) => return Ok(Vec::new()), // a tree that does not carry the port
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let name = ["synchronous", "unexpected"]
+            .into_iter()
+            .find(|name| trimmed.starts_with(&format!("extern \"C\" fn {name}(")));
+        let Some(name) = name else {
+            continue;
+        };
+        let mut calls = 0;
+        for line in &lines[index + 1..] {
+            let trimmed = line.trim();
+            if trimmed == "claim_the_dump();" {
+                calls += 1;
+            }
+            // Both entries read `ESR_EL1` as their first act after the claim;
+            // anything before that is the claim itself.
+            if trimmed.starts_with("let esr") || trimmed.starts_with("extern \"C\" fn ") {
+                break;
+            }
+        }
+        out.push(FaultClaim {
+            entry: name.to_string(),
+            calls,
+            line: index + 1,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod fault_claim_tests {
+    use super::*;
+
+    fn tree(body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mpos-xtask-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("arch/src/arch/aarch64")).unwrap();
+        fs::write(dir.join("arch/src/arch/aarch64/vectors.rs"), body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn one_claim_is_clean_and_two_are_named() {
+        let dir = tree(
+            "extern \"C\" fn synchronous() -> ! {\n    claim_the_dump();\n    let esr = 1;\n}\n\
+             extern \"C\" fn unexpected() -> ! {\n    claim_the_dump();\n    claim_the_dump();\n    let esr = 1;\n}\n",
+        );
+        let found = fault_claims(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].calls, 1);
+        assert_eq!(found[0].entry, "synchronous");
+        assert_eq!(found[1].calls, 2, "{found:?}");
+        assert_eq!(found[1].entry, "unexpected");
+    }
+}

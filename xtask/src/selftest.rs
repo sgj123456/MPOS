@@ -241,6 +241,7 @@ pub fn run(
     check_target_gates()?;
     check_boot_openings()?;
     check_masked_mutex()?;
+    check_fault_claim()?;
     check_syscall_inventory()?;
     check_citations()?;
     check_doc_budget()?;
@@ -557,6 +558,36 @@ fn check_masked_mutex() -> Result<()> {
          `Locked`/`RefLock`/`SpinLock` (docs/notes/17-smp-deferral.md)",
         found.len()
     );
+}
+
+/// The fault entries' structural check: each takes the dump claim exactly once.
+/// `b471c051` and `d76478e5` each added the call to the same two entries, so the
+/// second call lost its own claim and halted the faulting core before it read
+/// `ESR_EL1`: the report and the test build's record were unreachable, and a
+/// stalled gate lane showed a core in the claim's `wfi` loop with nothing on the
+/// wire (`docs/notes/17-smp-deferral.md`).
+fn check_fault_claim() -> Result<()> {
+    println!("Target gates: an aarch64 fault entry claims its report once");
+    let claims = crate::gates::fault_claims(&utils::project_root()?)?;
+    let mut wrong = 0;
+    for claim in &claims {
+        if claim.calls != 1 {
+            eprintln!(
+                "  arch/src/arch/aarch64/vectors.rs:{} {} takes {} claim(s)",
+                claim.line, claim.entry, claim.calls
+            );
+            wrong += 1;
+        }
+    }
+    if wrong > 0 {
+        bail!(
+            "{} fault entry(ies) do not take exactly one dump claim; the second \
+             call loses its own claim and halts before the report \
+             (docs/notes/17-smp-deferral.md)",
+            wrong
+        );
+    }
+    Ok(())
 }
 
 /// The other structural check, and the same kind of blindness: a test opening in

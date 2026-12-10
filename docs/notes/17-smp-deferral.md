@@ -1539,3 +1539,52 @@ running when the wire stops accepting, but a wire that stays stopped still leave
 serial output to read. The mark's own `B` and the absent `~O` are the reading that put the path
 here; the next stall should be sampled with the QEMU process's CPU state beside it, which the
 monitor run prepared but no stall reached.
+
+**The stall was an exception, and the handler could not say so (2026-12-10/11).** The bounded
+polled write did not end the stall: a clean aarch64 gate loop hit it again at gate 5 (lane 0,
+silent after `mmio-mailbox...OK`), and the QEMU process sat at 96.6-97.6 % of a core with
+`PC=0xffffffff80350b08` constant across five samples. That PC is not in a print path - it is
+the second instruction of a `wfi; b` loop in the kernel's own fault handler, reached by a core
+that had **lost** `claim_the_dump` and halted there. The record the handler writes to was read
+at the symbol build's address and came back zero; the reason was the layout, not the fault: the
+running test kernel is stripped, and `strip = true` shifts LLD's `.text` layout (the symbol build
+and the stripped artifact differ across the whole section), so the record lives at a different
+link offset in each. Re-derived from the running artifact's own `adrp`/`add` pair, the record
+read zero while the PC sat in the halt loop - and the disassembly of that build showed why:
+**both fault entries call `claim_the_dump()` twice.** The first call wins and sets the flag; the
+second swap reads the flag it just set, halts, and the `ESR_EL1`/report/record after it is dead
+code. `git blame` names the two commits that each added one call: `b471c051` (a fault report is
+one report) and `d76478e5` (the fault report takes its claim, as intended) - the second commit
+did not see the first's call, and its message says the opposite ("nothing called it").
+
+Removing the duplicate made the next stall readable on the first attempt: gate 3 lane 4's record
+`[ESR, ELR, FAR, SPSR, core]` = `0x96000021, 0xffffffff801dc378, 0xff, 0x20000005, 0`.
+`ESR` is a **data abort at EL1** (EC `0x25`), read (`WnR` clear), `DFSC 0x21` - an alignment
+fault; `SPSR` is `EL1h`; `ELR` maps to `MountTable::resolve_walk`, the instruction an `Arc`'s
+refcount is incremented by, and `FAR` is `0xff`: the walk loaded an Arc whose data pointer is
+`0xff` (vtable `0`) from a `Vec<Arc<dyn Inode>>` and dereferenced it. The stall is therefore a
+**corrupted heap object reached at the mount transition**, not a FIQ/SError - the earlier
+"unexpected" reading was the silent handler's shadow.
+
+The same `0xff`/`0` pair is the corruption's signature, caught twice elsewhere. (1) The
+`refused_load_returns_frames` synthetic image: a build-time check sees the two phdr1 fields
+(`p_filesz` at +152, `p_memsz` at +160) correct, and the **first** `read_at` already sees
+`w152=0xff, w160=0`, so the write lands in the handful of instructions before `elf::parse`
+reads - not in the parse. (2) The huge allocation at `syscall.gate`: `Vec::with_capacity` in
+`newline_expanded` inside `Tty::write_out` asks for `38280888892654863` bytes (`0x008800440022050f`
+- the same value on two independent hits), which exhausts the heap and ends the machine.
+Instrumentation ruled out the simple owners: the virtio HAL logs 41 DMA allocations and **zero**
+deallocations at boot (all one page), the NVMe admin/IO pages are never freed, the heap records
+every slab run and live large block and reported no overlap before the huge ask, and a per-frame
+occupancy bitmap at the buddy allocator (any two owners of a frame, any subsystem) reported none
+before the mount fault. EL1 hardware watchpoints could not be used to name the writer either: a
+deliberate store to the watched word ran un-trapped after `MDSCR_EL1.MDE` and clearing
+`PSTATE.D`, so this platform does not deliver EL1 watchpoint exceptions to the kernel (the EL0
+direction `t-hwbreakpoint` pins works). The corruption is open; what the round closed is the
+reason its victim could not speak.
+
+The pin is structural and new: `cargo xtask test`'s gate list gains "an aarch64 fault entry
+claims its report once", counting `claim_the_dump();` calls between each entry and its first
+`let esr` (`xtask/src/gates.rs::fault_claims`). Two claims fail the gate; the unit test builds
+one clean and one duplicated entry. Measured: `cargo xtask clippy` unchanged, xtask `178 passed`,
+and the handler fix is two deleted lines.

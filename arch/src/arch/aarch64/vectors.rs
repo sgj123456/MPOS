@@ -1095,7 +1095,6 @@ extern "C" fn bad_user_frame(frame: *const UserFrame, spsr: u64, elr: u64) {
 
 extern "C" fn synchronous() -> ! {
     claim_the_dump();
-    claim_the_dump();
     let esr = system_register("esr");
     let elr = system_register("elr");
     let far = system_register("far");
@@ -1214,7 +1213,6 @@ fn walked_stack(out: &mut pl011::Writer) {
 /// FIQ or SError. Neither is enabled on this machine, so either one means an
 /// interrupt was raised that nothing here asked for.
 extern "C" fn unexpected() -> ! {
-    claim_the_dump();
     claim_the_dump();
     let esr = system_register("esr");
     let elr = system_register("elr");
