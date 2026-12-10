@@ -827,3 +827,21 @@ have VMAs (`sched::runtime::task::WAKE_CALLS` at `0x6542b0`), but `xp` answers
 "Cannot access memory" for `0xffffffff80000000 + vma` while the CPU is in a user
 task's address space, so a counter read needs a cpu in kernel context (or the
 direct map).
+
+**A deterministic reproduction exists, and it is a named program.**  With the
+online set as the unexpressed answer, the x86 gate (369 programs, 6 lanes)
+finishes in **73 s** and fails exactly one program:
+
+```
+=== RUN t-lazy-buffer
+ok:   a fork child read into a shared page and split it
+FAIL: the parent's page changed under it: 0x00
+=== FAIL t-lazy-buffer exit=1
+```
+
+The same gate is green with the stopgap, so the placement is the trigger and
+the failure is a copy-on-write split that does not stay private to the child.
+That is the class the disk-root stall belongs to as well (a child that runs on
+an application processor and does not behave), and unlike the boot it names its
+own claim.  Next work starts here: `t-lazy-buffer`'s split, with the child
+placed on a core other than its parent's.
