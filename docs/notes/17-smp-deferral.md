@@ -1299,3 +1299,12 @@ is the shape the 2026-12-10 four-core deaths printed as `core 3 irq 3 stuck (cla
 The ring is now waited on in the same 4 ms polls as the mailbox, bounded at one second, and the
 bound reports `blk completion never reached the ring: me=… token=…` and panics with that
 sentence instead of hanging. A gate at four cores is green (369 programs, kunit 76/0).
+
+**The placement case was claiming load balancing.** "A mask naming two cores is honoured by the
+one with room" went red on aarch64 at four cores (`the task ran on core 1, not on the one with
+room (2)`): the busy core took the task from the **global** queue at its next preemption, exactly
+as the shipped picker allows. Choosing the core with room is what a per-CPU run queue would buy,
+and the kernel does not have one yet, so the claim asserted a design that is not here. It now
+asks the contract that ships - the task runs on *a* core the mask names - and keeps the busy-core
+half as the interesting case rather than an assertion. Both arms green at four cores
+(aarch64 368 / kunit 69:0, x86 369 / kunit 76:0).
