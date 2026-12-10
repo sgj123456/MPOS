@@ -1466,9 +1466,27 @@ wrote frame 0 for `WAKER`/`CTLR`: the wait for `ChildrenAsleep` passed because i
 QEMU's PSCI that state is already awake, which is why the four-core sweep stayed green; on a board
 whose firmware leaves redistributors asleep this is the difference between a core that takes its
 PPI and one whose lines are configured but never delivered. The GICv2 arm answers the same
-question in the banked distributor: `gic::init_core` now groups, prioritises and enables INTID 30
-and 27 in this core's bank, where the boot's `init` had programmed only core 0's. **That half is
-not measured** - the gate boots `gic-version=3` and no GICv2 machine with started cores has run
-since the change - so it is named as a gap, not claimed as working. What is measured is the same
-four-core aarch64 `t-exit-group` reading after the change (`core 1 preempted a spinning task`,
-status `0x2a00`, counter stopped at `2691366`).
+question in the banked distributor, and it is **measured now**: `gic::init_core` groups,
+prioritises and enables INTID 30, 27 and the posted-work SGI (0) in this core's bank, and
+`gic::send_sgi` writes `GICD_SGIR` with filter `0b00` (the CPUTargetList) instead of returning
+false. A four-core GICv2 boot (`MPOS_GIC_VERSION=2 MPOS_CPUS=4`) prints
+`smp: 3 of 3 ready core(s) answered the wake-up (3 posted)`, `smp: 3 of 3 core(s) ran a job posted
+from the boot processor`, `smp: 4 of 4 core(s) entered their own scheduler loop`, and
+`smp: core 2 preempted a spinning task so a second one ran`; `t-exit-group`'s cross-core case is
+green (counter stopped at `3358871`, status `0x2a00`). The door is `MPOS_GIC_VERSION` on the boot
+path; the gate machine stays `gic-version=3`.
+
+**The GICv2 wake was three defects, and the last one was an encoding trap.** Before the run the
+four-core GICv2 wire reads `smp: 0 of 3 ready core(s) answered the wake-up (0 posted)` and
+`smp: 1 of 4 core(s) entered their own scheduler loop`: the APs landed and parked, and nothing
+could wake them. (1) `gic::send_sgi` returned `false` on GICv2 - the port had only ever sent SGIs
+through GICv3's `ICC_SGI1R_EL1`. (2) With a write added, `0 of 3` still answered with `3 posted`:
+the filter was `0b10`, which `GICD_SGIR` defines as **only the requesting CPU interface**; the
+list form is `0b00` in bits [25:24] with the CPU-interface bits in [23:16]. The value that looks
+like "target the list" wakes the sender, and that is what the boot saw - its own SGI, no AP. (3)
+The SGI line itself was never enabled per core: `init_core` programmed the timer's PPIs but not
+INTID 0, so even a correctly targeted SGI would have been held in the distributor. All three are
+in `arch/src/arch/aarch64/gic.rs` now, with a `dsb sy` before the device write so the job the SGI
+announces is visible before the interrupt. The filter value is the measured trap to carry: the
+`0b01` broadcast (every interface but the requesting one) is how the delivery half was separated
+from the targeting half - it woke all three APs while `0b10` woke only the boot.

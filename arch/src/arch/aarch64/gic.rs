@@ -59,6 +59,13 @@ const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
 /// Priority: one byte per INTID. Lower is more urgent.
 const GICD_IPRIORITYR: usize = 0x400;
+/// Software-generated interrupt: the GICv2 way a core wakes another. Bits [3:0]
+/// are the SGI number, [23:16] the target-list bits, and [25:24] the filter:
+/// `0b00` uses the list, `0b01` is every interface but the requesting one,
+/// `0b10` is only the requesting interface. This machine uses `0b00` for a
+/// named wake; `0b10` is the trap that looks like "target the list" and wakes
+/// the sender.
+const GICD_SGIR: usize = 0xf00;
 
 /// CPU interface control: bit 0 enables group 0, bit 1 group 1, and bit 2 is
 /// `AckCtl` - see [`GICC_CTLR_ACK_GRP1`].
@@ -248,6 +255,13 @@ pub fn init_core() {
     set_bit(dist(), GICD_IGROUPR, VTIMER_INTID);
     set_priority(VTIMER_INTID, 0x80);
     enable(VTIMER_INTID);
+    // The wake a posted job rides: an SGI, INTID 0. It is the same per-core
+    // bank as the timer's PPIs, and a core that leaves it disabled can be
+    // started but never woken (measured: a four-core GICv2 boot printed
+    // `0 of 3 ready core(s) answered the wake-up`).
+    set_bit(dist(), GICD_IGROUPR, IPI_INTID);
+    set_priority(IPI_INTID, 0x80);
+    enable(IPI_INTID);
 }
 
 /// Send `intid` to the core whose id is `id`; `false` where the machine's
@@ -256,7 +270,30 @@ pub fn send_sgi(id: u32, intid: u32) -> bool {
     if v3() {
         return super::gicv3::send_sgi(id, intid);
     }
-    false
+    if id >= 8 || intid >= 16 {
+        return false;
+    }
+    send_sgi_targets(1u8 << id, intid)
+}
+
+/// The GICv2 target-list spelling: one write to [`GICD_SGIR`] naming a set of
+/// CPU interfaces. The filter bits stay zero, which is the encoding Linux's
+/// own GICv2 driver writes - `0b00` means "the interfaces in the list", while
+/// `0b10` is only the requesting interface, the value that looks like a target
+/// list and wakes the sender.
+fn send_sgi_targets(bits: u8, intid: u32) -> bool {
+    if v3() || intid >= 16 {
+        return false;
+    }
+    // The job a wake announces was published with release ordering; the
+    // device write that raises the interrupt must not overtake it, or the
+    // target can take the SGI and read a table that has not seen the job yet.
+    unsafe {
+        core::arch::asm!("dsb sy", options(nomem, nostack));
+    }
+    let value = (intid & 0xf) | ((bits as u32) << 16);
+    write(dist(), GICD_SGIR, value);
+    true
 }
 
 pub fn init() {

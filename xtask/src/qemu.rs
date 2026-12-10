@@ -1183,21 +1183,37 @@ pub fn boot_args(
             console,
             share,
         )),
-        Arch::Aarch64 => Ok(virt_machine_args(
-            config,
-            firmware,
-            vars,
-            image,
-            images_dir,
-            // The raw pattern the block check reads by content. It lives in the
-            // caller's images directory and is the same fixture for every boot
-            // of this machine (`disk::blk_image`), so a sweep's lanes each get
-            // their own and a session uses `build/`'s.
-            &crate::disk::blk_image(images_dir, arch),
-            console,
-            share,
-            test_machine,
-        )),
+        Arch::Aarch64 => {
+            let mut args = virt_machine_args(
+                config,
+                firmware,
+                vars,
+                image,
+                images_dir,
+                // The raw pattern the block check reads by content. It lives in the
+                // caller's images directory and is the same fixture for every boot
+                // of this machine (`disk::blk_image`), so a sweep's lanes each get
+                // their own and a session uses `build/`'s.
+                &crate::disk::blk_image(images_dir, arch),
+                console,
+                share,
+                test_machine,
+            );
+            // `MPOS_GIC_VERSION=2` boots the second machine on the older
+            // controller - the only way to measure `gic::init_core`'s GICv2 arm
+            // with more than one core. Applied on the **boot** path only, so
+            // `virt_machine_args`' own test keeps asserting the gate machine.
+            if let Some(version) = std::env::var_os("MPOS_GIC_VERSION") {
+                let version = version.to_string_lossy();
+                if let Some(arg) = args
+                    .iter_mut()
+                    .find(|arg| arg.starts_with("virt,gic-version="))
+                {
+                    *arg = format!("virt,gic-version={version},acpi=off,virtualization=on");
+                }
+            }
+            Ok(args)
+        }
     }
 }
 
