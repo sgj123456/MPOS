@@ -1426,6 +1426,10 @@ pub(crate) struct Task {
     /// Set when the body has returned. The task is not freed here: it is running
     /// on the stack that needs freeing, so the scheduler reaps it later.
     pub(crate) exited: bool,
+    /// Linux's `group_exit_code`: the code the group's **first** `exit_group`
+    /// left (or the fatal signal that ended it), reused by every later thread's
+    /// death so a parent's status is that code and not the last thread's own.
+    pub(crate) group_exit: Option<isize>,
     /// Whether this task may be dispatched to a core other than the boot
     /// processor.
     ///
@@ -2190,6 +2194,7 @@ impl Task {
             priority: Priority::NORMAL,
             stack: None,
             exited: false,
+            group_exit: None,
             ap_runnable: false,
             home_core: my_core(),
             last_core: u32::MAX,
@@ -3589,6 +3594,7 @@ impl Table {
             priority,
             stack: Some(stack),
             exited: false,
+            group_exit: None,
             ap_runnable: false,
             home_core: my_core(),
             last_core: u32::MAX,

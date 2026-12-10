@@ -313,6 +313,14 @@ pub fn exit(code: isize) -> ! {
             .iter()
             .flatten()
             .any(|other| other.tgid == tgid && !other.exited);
+        // The status the parent reads is the group's first code when one was
+        // recorded (`exit_group` or a fatal signal); only a group that never
+        // went through either door is described by its last thread's own code.
+        let code = if group_dead {
+            t.task(tgid).group_exit.unwrap_or(code)
+        } else {
+            code
+        };
         // The task's keyrings go with it, and the thread group's with its last
         // thread: `sched::keys` is process state, so its teardown sits here
         // with the other scheduler tables rather than behind an exit hook.
@@ -1430,6 +1438,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             priority: parent_priority,
             stack: Some(stack),
             exited: false,
+            group_exit: None,
             ap_runnable: false,
             home_core: super::my_core(),
             last_core: u32::MAX,
@@ -2247,6 +2256,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             priority,
             stack: Some(stack),
             exited: false,
+            group_exit: None,
             ap_runnable: false,
             home_core: super::my_core(),
             last_core: u32::MAX,
@@ -2439,6 +2449,14 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
 pub fn exit_group(code: isize) -> ! {
     let me = current();
     let tgid = current_tgid();
+    // Linux's `do_group_exit`: the group's status is the **first** code, kept
+    // in `signal->group_exit_code`, and a later thread's death reuses it rather
+    // than replacing it. Without this the last thread's own code wins
+    // (`t-exit-group`'s cross-core fixture measured 0 where Linux answers 42).
+    let code = with_table(|t| {
+        let group = t.task_mut(tgid);
+        *group.group_exit.get_or_insert(code)
+    });
     with_table(|t| end_group_siblings(t, me, tgid));
     exit(code)
 }
@@ -2470,6 +2488,10 @@ pub fn exit_group(code: isize) -> ! {
 pub fn die_of_fatal_signal(sig: u8) -> ! {
     let me = current();
     let tgid = current_tgid();
+    // A fatal signal ends the whole group, and Linux overwrites
+    // `group_exit_code` with it (`complete_signal`), so a death reported now
+    // must be the signal even if an earlier `exit_group` had set a code.
+    with_table(|t| t.task_mut(tgid).group_exit = Some(-(sig as isize)));
     // Name the death before ending it. A page fault and a trap both report at
     // their own door; a **queued** fatal signal has no door, so without this line
     // the only trace of the death is the shell's `Segmentation fault (core

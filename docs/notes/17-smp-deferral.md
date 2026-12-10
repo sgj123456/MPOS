@@ -1371,3 +1371,14 @@ and a later thread's exit reuses it), so this group should report 42. This kerne
 out decides instead. The fixture prints the status and names the divergence rather than asserting
 `0`; the claim to add when the kernel is fixed is the leader's code. `cargo xtask test` with
 `MPOS_CPUS=4` is green on both machines (x86 369 / kunit 76:0, aarch64 368 / kunit 70:0).
+
+**The group's status is its first `exit_group` code, not its last thread's.** Fixed: the group
+records that code the way Linux keeps `signal->group_exit_code` (the first `exit_group` sets it,
+a fatal signal overwrites it, and a later thread's death reuses it), so `t-exit-group`'s
+cross-core fixture now reports the leader's 42 while its sibling is the last thread out. Measured
+on x86 four-core with the fixture in place: group reaped, counter moved, counter stopped, status
+42 - all four green. On **aarch64 the same fixture reddens the last claim**: the retired sibling
+keeps running on core 1 (the counter never stops), i.e. the "retire and let the tick take it"
+mechanism that works on x86 does not end a running sibling there. The fixture is therefore not
+committed yet; the aarch64 half is the next round's subject (a running task marked `exited` must
+be switched away by its own tick on both machines), and the pin lands with it.
