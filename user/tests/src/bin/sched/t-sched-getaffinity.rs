@@ -178,11 +178,124 @@ fn a_mask_places_a_user_task_on_the_core_it_names(r: &mut Report) {
     }
 }
 
+/// A task that is **queued**, not running, is told about a mask that narrows
+/// to a parked core.
+///
+/// The child spins on the boot core writing its core number into a shared
+/// page; the parent, on the same core, narrows the child to core 2, and the
+/// page must say 2 afterwards. Measured 2026-12-10: this passes with and
+/// without an extra wake from `set_affinity` - an idle core picks a ready task
+/// on its own next pass - so the claim pins the *movement*, not a wake.
+fn a_queued_task_is_told_about_its_new_mask(r: &mut Report) {
+    if mpos_user_tests::host_run() {
+        return;
+    }
+    let online = online_cores();
+    if online & 0b100 == 0 {
+        r.check("a machine with a third core can be asked", true);
+        return;
+    }
+    let page = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        r.check("share a page with the child", false);
+        return;
+    }
+    let slot = page as *mut i32;
+    let quit = unsafe { slot.offset(1) };
+    unsafe {
+        *slot = -1;
+        *quit = 0;
+    }
+    // Both tasks on the boot core, so the child is really *queued* here.
+    let mut boot = [0u8; 8];
+    boot[0] = 1;
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            boot.len(),
+            boot.as_ptr() as usize,
+        )
+    };
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_sched_setaffinity,
+                0i32,
+                boot.len(),
+                boot.as_ptr() as usize,
+            )
+        };
+        loop {
+            unsafe { *slot = libc::sched_getcpu() };
+            if unsafe { *quit } == 99 {
+                unsafe { libc::_exit(0) }
+            }
+        }
+    }
+    let mut seen = -1i32;
+    for _ in 0..3000 {
+        seen = unsafe { *slot };
+        if seen == 0 {
+            break;
+        }
+        unsafe { libc::usleep(1000) };
+    }
+    let mut two = [0u8; 8];
+    two[0] = 0b100; // core 2
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            pid,
+            two.len(),
+            two.as_ptr() as usize,
+        )
+    };
+    let mut moved = -1i32;
+    for _ in 0..3000 {
+        moved = unsafe { *slot };
+        if moved == 2 {
+            break;
+        }
+        unsafe { libc::usleep(1000) };
+    }
+    unsafe { *quit = 99 };
+    let mut status = 0;
+    let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+    unsafe { libc::munmap(page, 4096) };
+    r.check(
+        &format!(
+            "a queued task is moved to the core a narrowed mask names (set {set}, was {seen}, now {moved})"
+        ),
+        set == 0 && seen == 0 && moved == 2,
+    );
+    let bytes = online.to_le_bytes();
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            bytes.len(),
+            bytes.as_ptr() as usize,
+        )
+    };
+}
+
 fn main() {
     println!("t-sched-getaffinity");
     let mut r = Report::new();
     a_mask_this_process_sets_is_the_mask_it_reads_back(&mut r);
     a_mask_places_a_user_task_on_the_core_it_names(&mut r);
+    a_queued_task_is_told_about_its_new_mask(&mut r);
 
     // What every successful call answers: the words Linux copied in, which
     // is how many bytes - not how many CPUs - the mask carries.

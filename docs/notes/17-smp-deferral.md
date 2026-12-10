@@ -1105,17 +1105,13 @@ per-CPU-queue wake-time placement (`select_task_rq`) rather than another local
 guard. The check was tried in the walk and is not committed: it fails, and a
 failing claim does not belong in the gate until the kernel honours it.
 
-**A queued task was never told about its new mask.** `set_affinity` woke only
-the core a *running* task had to leave (`displaced_by`). A task that was merely
-queued was woken, when it became ready, for the cores the mask allowed *then*;
-narrowing the mask afterwards left it sitting in the global queue while the one
-core that could take it slept. Linux's `__set_cpus_allowed_ptr` handles the
-queued case too. `Table::set_affinity` now also reports whether the task is on
-the ready queue, and `sched::set_affinity` wakes the first core the new mask
-names (not every named core - that was the interrupt-storm shape, and the queue
-is global anyway, so one is enough).
-
-The pin is still owed: a task that is queued, not running, while its mask
-narrows to a parked core. The user-space fixture needs a spinning child sharing
-a page with its parent, so the parent can watch the child's core change; the
-two-core placement claims in `t-sched-getaffinity` pin the running half only.
+**A narrowed mask moves a queued task, and the wake is the queue's own.** The
+earlier reading - "set_affinity wakes only the core a *running* task leaves" -
+suggested a queued task could be stranded when its mask narrowed to a parked
+core. Measured with a parent and a spinning child on one core, the child moved
+to core 2 with the extra wake *and* without it: `Scheduler::wake` and the
+picker's `push_ready` drain answer the mask at the moment they run, and an idle
+core's own loop takes a ready task on its next pass, so no wake from
+`set_affinity` is needed. The wake was reverted; `t-sched-getaffinity` pins the
+movement itself (`a queued task is moved to the core a narrowed mask names`,
+`set 0, was 0, now 2`).
