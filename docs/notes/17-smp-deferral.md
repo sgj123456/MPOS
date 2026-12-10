@@ -774,3 +774,31 @@ written by the inner call.  The next rung is to make that settle **not wait** in
 `schedule` - flush and acknowledge this core's half, keep the remainder deferred
 for a point that may legally park (the syscall tail), and let the shootdown's
 initiator be the only one that parks - then re-run the online-set experiment.
+
+**The placement rule is intermittent, and a boot measurement must name the kernel
+the loader carried.**  Re-testing the online-set arm with the release kernel the
+loader actually embeds - the boot log's `entry` address is the loader's own
+read of it, and a marker string in the release binary is the cheap proof -
+changes the reading twice over.
+
+First, `cargo xtask run` builds the **release** kernel (`target/<arch>-unknown-
+none/release/mpos`) and the loader embeds *that* file; building only the debug
+kernel leaves the boot measuring the previous release.  An experiment that
+patches a source file, builds `--target x86_64-unknown-none` (debug) and boots
+has measured nothing - the same trap this file already records for hand-run
+boots, now confirmed for `xtask run` itself.
+
+Second, with the payload verified, the online-set arm is **not deterministic**:
+two runs of the same binary reached `mpos login:` and several stopped after
+`MPOS_SWITCH_ROOT_OK`.  At one stop all three worker cores were `HLT` in the
+idle loop and the boot core alone sat in the kernel with `IF=0` at a time
+computation (a 64-bit read split into two 32-bit loads, a multiply by a 1e9-ish
+reciprocal - the shape of `since_boot_nanos`), not in a lock spin; an earlier
+stop, with the settle still in `schedule`, showed three cores spinning with
+`IF=0` at different addresses.  So the earlier "kernel spin, not a ring-3
+fault" reading was one sample of a racy failure, and the honest statement is:
+**pid 1 placed on a core that is not its home core sometimes never runs again,
+and where the machine stops depends on timing.**  A lost or undelivered wakeup
+on the placement path is still the leading candidate; the next experiment must
+count wakeups (posted vs. taken) for the first user task rather than sample
+registries.
