@@ -1229,3 +1229,21 @@ The offset is therefore on the **read** side: `cpu_fields` formats fields 15/16 
 so the question is now whether the snapshot reads a different `mm` than the one the fold
 wrote, or a stale one. That is the next measurement; the observation is no longer "the fold
 is skipped".
+
+**Online-set, measured on a fresh build (2026-12-10): the child's books are lost, and not by procfs.**
+With the policy patched to answer the online set and the CPU-burning child pinned to core 1:
+
+```
+FAIL: a waited child's CPU folds into getrusage(RUSAGE_CHILDREN)
+FAIL: and into times() tms_cutime
+FAIL: and its cutime is the waited child's CPU (0 us against 4000 us)
+```
+
+All three doors agree, so the parent's `mm` really never received the fold - this is not the
+procfs field. The same program on the shipped policy, same pin, is green. The difference is the
+**parent's** placement (the child's mask is expressed, so both policies place it the same way),
+which points at the reap happening under a parent that has migrated: the fold is applied inside
+the borrow to `self.tasks[parent.0]`, and if the parent's slot was being switched on another
+core the fold still lands on the same `Mm` - so the next question is whether the reap runs at
+all for that child (it may be collected by the parent's `wait` on a core where `reap` is not
+called before the claim reads the books).
