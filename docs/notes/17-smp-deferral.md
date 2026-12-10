@@ -1325,3 +1325,6 @@ stands behind its equal-priority peer, and `spawn_on_core(0, …)` confines both
 So the repeat is a *reading* to chase - a yield that returned without switching, or a slice that
 recorded twice - not the rotation inserting the yielder at the head. Recorded here so the next
 attempt starts from the queue's own ordering instead of re-reading it.
+Frequency, so the next attempt knows what it is chasing: five four-core x86 sweeps on
+2026-12-10 produced one red (the run that was also re-gating a duplicate-case edit), the other
+four green - rare, not systematic.
