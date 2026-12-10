@@ -846,15 +846,23 @@ an application processor and does not behave), and unlike the boot it names its
 own claim.  Next work starts here: `t-lazy-buffer`'s split, with the child
 placed on a core other than its parent's.
 
-**The next named stall is `t-sched-getaffinity`.**  Instrumenting the split
-(`mpos-cow`) and the anonymous fill (`mpos-anon`) showed the splits of the
-programs before it and then the lane stopped dead: last line `=== RUN
-t-sched-getaffinity`, and the boot core's own heartbeat went to `0 turn(s)` for
-minutes - the machine was idle, not slow.  That program narrows its own mask to
-core 0 (`sched_setaffinity(0, {1})`) and then reads it back; if the task happens
-to be running on an application processor, narrowing the mask takes away the
-only core it may run on, and if the scheduler does not migrate it the task is
-stranded and every core idles.  Printing inside the fault path is not a usable
-technique (it perturbs the timing and the run had to be killed), but the stop
-itself is a second reproduction of the same class and points at
-`sched_setaffinity`'s migration path rather than at copy-on-write.
+**Retraction, and a sharper repro.**  The `t-sched-getaffinity` stop recorded
+below was caused by the instrumentation itself: the clean online-set gate (no
+prints) runs that program green, and printing inside the fault path also
+perturbed the timing of every later program.  What the two controlled runs did
+establish is narrower and more useful:
+
+* forcing the *child* onto core 1 under the shipped (home-core) rule leaves the
+  whole gate **green** (369 programs, kunit 69/0) - a cross-core copy-on-write
+  split by itself is not the trigger;
+* with online-set placement but the *parent* pinned to core 0, the same gate is
+  also **green** (369 programs, kunit 69/0) - so the trigger is the process that
+  called `fork` (and `wait4`) running on an application processor, i.e. the
+  address-space restore on a cross-core wake or migration, not the split.
+
+Next target: `switch_to_root` / the root a task is entered with on a core other
+than the one it forked on.  A user task that migrates after `fork` and reads its
+own page answered `0x00`, which is what a read through the wrong root (an absent
+page zero-filled) looks like.
+
+**The next named stall is `t-sched-getaffinity`.**
