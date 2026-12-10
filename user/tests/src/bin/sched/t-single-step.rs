@@ -143,6 +143,13 @@ fn main() {
             break;
         }
         steps += 1;
+        // Move the tracer to another core mid-walk and back. The stop the next
+        // step produces has to reach a tracer that has just migrated - the
+        // online-set hang's last unexplained shape.
+        if steps % 64 == 0 {
+            let _ = pin_to(3);
+            let _ = pin_to(1);
+        }
         if libc::WIFEXITED(status) {
             exited = true;
             report.check(

@@ -1080,3 +1080,12 @@ parked, so 49 was a legal answer - and the kernel's fold was right (the parent's
 own fifty-sleep claim beside it could miss the same way). The sleeps are 5 ms
 now, above the 4 ms tick, so each one is a real park: two four-core sweeps give
 `0 -> 50` and PASS 369 / kunit 69:0.
+
+**A tracer that migrates mid-walk is fine too.** Re-pinning the tracer between
+cores 1 and 3 every 64 steps (the walk is 919 stops on x86_64) completes under
+the shipped predicate: PASS 369 / kunit 69:0 with four cores on every lane. So
+neither stop delivery across cores nor the tracer's migration during a walk
+explains the online-set hang. What is left is *concurrency*: in that run a lane
+had 61 other programs' tasks sharing the four cores, while these experiments run
+the walk alone. The next shape is the walk with a busy program on each remaining
+core.
