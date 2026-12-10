@@ -1010,3 +1010,14 @@ The previous entry's "the x86 arm stays a note" is true of the code only after
 `733a7a42`'s assertion was reverted; the revert had restored the committed
 assertion instead of the note (a no-op), which is why a later sweep still
 reddened on the claim. The note is back now.
+
+**Stop delivery across cores is not the hang either.** `t-single-step` now pins
+the tracer to core 1 and the tracee to core 2, so every stop in the walk has to
+cross: with `MPOS_CPUS=4` the sweep is green (PASS 369 / kunit 69:0, 919 stops).
+That removes the last *placement* explanation for the online-set hang - the
+tracer and the tracee were already on different cores and the walk worked. What
+the online-set run allowed and this one does not is **migration during the
+walk**: the tracer was free to move between cores mid-walk, and the shipped
+predicate keeps it on its home core. So the next experiment is a tracer that
+migrates: a third task that keeps a second core busy, and the tracer re-pinned
+from one core to the other between stops.

@@ -71,10 +71,14 @@ fn main() {
     // plain single-threaded copy; every allocation the child makes is fine, and
     // the child never returns through the parent's stack (it `_exit`s).
     let pid = unsafe { libc::fork() };
+    if pid != 0 {
+        // The tracer on a core of its own, so the stop has to cross.
+        let _ = pin_to(1);
+    }
     if pid == 0 {
         // The tracee runs on a second core; the failure this pins is the stop
         // path across cores, and a single-core machine keeps both on one.
-        let _ = pin_to(1);
+        let _ = pin_to(2);
         // The tracee: ask for the link, stop so the tracer can collect the first
         // record, then make real syscalls the tracer has to walk through.
         unsafe {
