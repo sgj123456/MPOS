@@ -1382,3 +1382,22 @@ keeps running on core 1 (the counter never stops), i.e. the "retire and let the 
 mechanism that works on x86 does not end a running sibling there. The fixture is therefore not
 committed yet; the aarch64 half is the next round's subject (a running task marked `exited` must
 be switched away by its own tick on both machines), and the pin lands with it.
+
+**Where to look for the aarch64 half.** Two mechanisms can leave a sibling running after the
+group ended, and the code narrows it to two checks:
+
+1. **the tick never reaches that core** - a spinning ring-3 task is only preempted by its own
+   timer, and the x86 arm is green on the same fixture, so the first reading to take is whether
+   core 1's tick counter moves while the sibling spins (a print from the sibling's own loop of
+   `since_boot_nanos`/a tick-count door; if it is frozen, the AP's timer is the subject);
+2. **the tick reaches it and the task is put back** - `Table::requeue_current`
+   (`src/sched/runtime/task.rs:2913`) calls `push_ready_deferred` **unconditionally**: there is no
+   `exited` test, so a task marked exited by another core's `end_group_siblings` is requeued by
+   its own next tick. The picker may then skip it (the x86 result says something does), or it may
+   run it again (the aarch64 result says something does). The deciding experiment is the same on
+   both machines: mark the sibling exited from another core and print whether the picker hands it
+   back - `pick`'s predicate is the one file to read next.
+
+Neither is changed here: the first needs a reading and the second needs to know which half is
+true before a guard is added (`requeue_current` cannot skip `exited` blindly - a kernel task that
+returns sets the same flag and is reaped through the switch that follows).
