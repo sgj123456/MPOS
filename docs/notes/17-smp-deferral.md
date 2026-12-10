@@ -845,3 +845,16 @@ That is the class the disk-root stall belongs to as well (a child that runs on
 an application processor and does not behave), and unlike the boot it names its
 own claim.  Next work starts here: `t-lazy-buffer`'s split, with the child
 placed on a core other than its parent's.
+
+**The next named stall is `t-sched-getaffinity`.**  Instrumenting the split
+(`mpos-cow`) and the anonymous fill (`mpos-anon`) showed the splits of the
+programs before it and then the lane stopped dead: last line `=== RUN
+t-sched-getaffinity`, and the boot core's own heartbeat went to `0 turn(s)` for
+minutes - the machine was idle, not slow.  That program narrows its own mask to
+core 0 (`sched_setaffinity(0, {1})`) and then reads it back; if the task happens
+to be running on an application processor, narrowing the mask takes away the
+only core it may run on, and if the scheduler does not migrate it the task is
+stranded and every core idles.  Printing inside the fault path is not a usable
+technique (it perturbs the timing and the run had to be killed), but the stop
+itself is a second reproduction of the same class and points at
+`sched_setaffinity`'s migration path rather than at copy-on-write.
