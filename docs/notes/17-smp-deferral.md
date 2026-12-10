@@ -1347,3 +1347,14 @@ touched that very function's two `ET_EXEC as u16` casts, but `ET_EXEC` is alread
 is byte-identical (`git show db4dd434 -- src/sched/runtime/load.rs`), and the rerun is green - so
 it is either a rare pre-existing race in the fixture or another load-shaped reading. Recorded
 rather than dismissed; it is the third aarch64 kunit red this session that a rerun cleared.
+
+**Cross-core group exit: the fixture has a one-core constraint to respect.** `end_group_siblings`
+marks a sibling `exited` and retires it from every queue; a sibling *running* on another core is
+stopped only when its next tick switches it away (there is no `zap_other_threads` IPI), and the
+reap pass already skips a slot some core still records as current. So the interesting fixture is
+a sibling pinned to a second core and **spinning** while the leader calls `exit_group` - but the
+sweep's lanes 1+ boot one core (`lane_cpus`), where a spinning sibling would simply starve its
+own leader and the fixture would hang rather than measure. The test therefore has to branch on
+the affinity mask it reads back (`sched_getaffinity(0)` popcount): pin and spin only when a
+second core is online, otherwise keep the existing `pause()` shape. That branch is the next
+round's first line, not an afterthought.
