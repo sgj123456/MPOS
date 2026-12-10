@@ -69,6 +69,14 @@ pub const SUITE: Suite = Suite {
             name: "a_scheduler_task_keeps_its_trampoline_clear",
             run: a_scheduler_task_keeps_its_trampoline_clear,
         },
+        // The same case the second machine runs: a task queued for another
+        // core must be picked up there inside 100 ms. It is portable by
+        // construction and was only ever registered on aarch64, so the first
+        // machine never asked it - which is why `QUEUED_RAN` read as dead.
+        Case {
+            name: "a_task_queued_for_a_core_runs_quickly",
+            run: a_task_queued_for_a_core_runs_quickly,
+        },
         Case {
             name: "frame_stats_race_no_already_borrowed",
             run: frame_stats_race_no_already_borrowed,

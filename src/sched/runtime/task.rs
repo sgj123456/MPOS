@@ -3421,8 +3421,10 @@ impl Table {
                 // be picked where it stands. A **user** task is picked here too
                 // because this core restores its address space in `prepare`
                 // (`switch_to_root` is this core's, `docs/notes/` §13.16), and
-                // the mask is the only question - a task that never expressed
-                // one may run wherever there is room, as on Linux.
+                // the mask is the only question - and a task that never
+                // expressed one answers with `home_core` (the stopgap
+                // `policy::may_run_within` documents), not "wherever there is
+                // room".
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         if task.exited || id == running || currents.contains(&id) {
@@ -4994,9 +4996,12 @@ pub fn pause() -> ! {
 /// makes it eligible is a wake as much as a placement rule; measured: without
 /// the wake the task stayed queued for 200 ms, with it a mask sent a task to
 /// core 1 and core 1 ran it.
-/// The mask a task runs under: what it expressed, or every core the machine has
-/// when it expressed none. One reader for the two doors (`set`/`get`), so a
-/// caller cannot write one mask and read another.
+/// The mask a task runs under: what it expressed, or every core the machine
+/// has when it expressed none. That second answer is the **reported** mask,
+/// not the placement: `may_run_within` still picks `home_core` for an
+/// unexpressed task (the stopgap documented there), so `sched_getaffinity`
+/// describes a wider set than the picker honours. One reader for the two
+/// doors (`set`/`get`), so a caller cannot write one mask and read another.
 #[cfg(target_os = "none")]
 pub(crate) fn affinity_of(id: TaskId) -> u64 {
     with_table(|table| {

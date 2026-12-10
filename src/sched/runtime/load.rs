@@ -1700,8 +1700,8 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
     let id = with_table(|t| {
         let id = t.create(body, Priority::NORMAL, true);
         // The mask is expressed here, not just `home_core`: a task born with
-        // `u64::MAX` is one that "never expressed a mask", which every core may
-        // run wherever it finds room (`Table::may_run_on`), and this door's
+        // `u64::MAX` is one that "never expressed a mask", which the picker
+        // answers with `home_core` (`policy::may_run_within`), and this door's
         // promise is the opposite - "no other core's picker will take it". A
         // core this machine does not have cannot be named by the membership
         // bit, so then the task belongs to every core it has: the caller's

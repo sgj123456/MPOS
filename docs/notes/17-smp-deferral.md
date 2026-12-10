@@ -1115,3 +1115,25 @@ core's own loop takes a ready task on its next pass, so no wake from
 `set_affinity` is needed. The wake was reverted; `t-sched-getaffinity` pins the
 movement itself (`a queued task is moved to the core a narrowed mask names`,
 `set 0, was 0, now 2`).
+
+**The first machine never asked the portable question.** `smp_kunit` carries two
+suites: the first machine's own (`SUITE`) and `PORTABLE_SUITE`, the part both
+machines can answer - and only aarch64 registered the portable one, so
+`a_task_queued_for_a_core_runs_quickly` (which is portable by construction) read
+as dead code on x86 and had never run there. Registering it on the first machine
+is green: `smp: a task queued for core 1 ran within 100 ms`, kunit 70/0 (the
+first machine now has one more case than the second, on purpose - the second
+already had it).
+
+Its counterfactual is a weak one: with `spawn_on_core`'s wake disabled the case
+still passes, because an idle core finds the queue on its own next pass. Keep it
+anyway - it pins the *promise* (queued for core N runs inside 100 ms), not the
+wake that happens to deliver it.
+
+Three comments claimed the online-set rule this kernel does not run ("every core
+may run wherever there is room, as on Linux"): `load.rs`'s `spawn_on_core`,
+`task.rs`'s picker and `task.rs`'s `affinity_of`. The last one is the visible
+seam: `sched_getaffinity` answers every online core, the picker honours
+`home_core`, so a user reads a wider mask than the scheduler allows. That is the
+stopgap the model decision has to lift; until then the doc says so instead of
+claiming Linux's answer.
