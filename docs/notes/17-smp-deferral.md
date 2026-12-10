@@ -1167,3 +1167,7 @@ different run shape (a 62-program lane); the small loaded lane shows the same
 class of symptom without a stop - so the flip's blocker is cross-core CPU
 attribution first, the hang second. The three pins stand; nothing was landed from
 this experiment.
+
+**A pinned child's CPU does not reach the parent's `cutime` - reading, not yet a mechanism (2026-12-10).** With the shipped policy, `t-times`' CPU-burning child pinned to core 1 (`sched_setaffinity(0, cpu1)`) reports its own `tms_utime` growing (`8000 us`) while the parent's `tms_cutime` stays **0**, and the claim `and its cutime is the waited child's CPU` reddens. The same program, unpinned, passes. So the fold `reap` applies to a collected child (`task.mm.cpu_all()` into the parent's `absorb_child`) either does not run or reads a zeroed space **when the child ran on another core** - which would also explain the online-set experiment's `cutime` red at §"Online-set".
+
+What is missing is the mechanism: two instrumentation attempts printed nothing, and the second was **void** - `build/x86_64-test-kernel/mpos` was still the 16:55 artifact while the source was edited at 17:02, so the sweep measured a kernel that did not carry the prints. The next attempt has to prove freshness first: `touch` the source, rebuild, and grep the copied test kernel for the marker before believing a silent run (the same trap AGENTS.md records for the loader's embedded payload). Until then the reading stays an observation; the `t-times` pin is reverted so the gate keeps its baseline.
