@@ -814,3 +814,16 @@ lost wakeup on the *signal* path for a task parked on a core that is not its
 home core, not a kernel lock deadlock.  The next experiment counts that pair:
 one counter for `send_signal_info`'s `t.sched.wake(id)` on a task whose
 `last_core` is not this core, one for the target core taking it off the queue.
+
+**The init script is not stuck in one wait - it is reaping, and the next child
+never exits.**  A stopped boot's tail carries three successive `interrupted
+sig=17 nr=61 ret=7` / `ret=8` / `ret=9` lines: the init script's `wait4` returns
+the pid of a reaped child, the script waits again, and each return is a child
+that did finish.  So the failure is one child of the script that never exits -
+the same placement bug seen from the parent's side, not a wait that lost its one
+wakeup.  Reading the wake counters over QMP was the next probe and it failed for
+a mechanical reason worth recording: with `--release` unstripped the counters
+have VMAs (`sched::runtime::task::WAKE_CALLS` at `0x6542b0`), but `xp` answers
+"Cannot access memory" for `0xffffffff80000000 + vma` while the CPU is in a user
+task's address space, so a counter read needs a cpu in kernel context (or the
+direct map).
