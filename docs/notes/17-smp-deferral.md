@@ -1272,3 +1272,15 @@ leader/`group_runs` test - and never reaches the fold. That guard is a **referen
 address space**, and under online-set the parent and child can be switched on different cores;
 the count is exactly the number online-set work has to keep straight, so the next probe records
 `named[slot]`, `sharing[slot]` and `group_runs[slot]` for the child at the top of the loop.
+
+**The skipping guard is an instantaneous one.** At the top of the reap loop, recording
+`named[slot]`, `abandoned`, `group_runs[slot]` and `leader` for every exited task with a parent
+printed, among the readable rows (four cores interleave their console writes, so only the rows
+that happened to start on a line boundary can be trusted):
+`slot 8 parent 17825793 named 1 cur 0 aban 0 gr 1`, `slot 9 … named 1 cur 0 aban 1 gr 0`. So the
+slot is skipped while a core still records it as *the task it is switching away from*
+(`abandoned`) or while its group still has a running member (`group_runs`) - both by design,
+both of which a later pass is supposed to see again. `named > 1` never appeared, so the address
+space's reference count is not what hides the fold. The next probe therefore has to record the
+*reap calls themselves* (core id + slot) and show whether the later pass ever comes; if it does
+not, the slot is freed by another path and that path is the leak.
