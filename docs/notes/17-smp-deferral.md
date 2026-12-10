@@ -1055,3 +1055,19 @@ died of a corrupted size rather than of the case. That is the next thing to
 read: the size is `0x8802_…`-shaped, i.e. looks like a length that was never
 written or a pointer read as a length, and it lands in the kernel's kunit phase
 with four cores up.
+
+**A crash with no name, and one that does not reproduce.** One four-core
+aarch64 boot stopped in the kunit phase right after `vfs.mounted_tree_multi_task`
+and `vfs.inode_flags_are_policed` with
+`allocation asked for 38280888892654863 bytes, frames free 501097` - a size no
+caller writes, arriving after the tests and before any verdict. It did not come
+back in six further four-core aarch64 boots, so the next occurrence had to name
+its predecessor: the runner prints `mpos-kunit: <suite>.<case> BEGIN` before each
+case now, and the serial log's last BEGIN is the case the machine died in.
+
+**`t-rusage-switch` is red under four cores.** Measured twice today (14:47 and
+15:51, both with `MPOS_CPUS=4`): `the waited child's switches fold into the child
+totals (0 -> 49)`, and the second run had a second red it named nowhere. It is
+green in the default shape. The fold is `cpustat`-based, which is the per-core
+accounting added this session, so the next step is the same program with the
+child pinned first to the parent's core and then to another.

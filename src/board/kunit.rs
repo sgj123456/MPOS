@@ -125,6 +125,10 @@ pub(crate) fn reached(phase: Phase, info: &BootInfo) {
     for suite in SUITES.iter().filter(|suite| suite.phase == phase) {
         for case in suite.cases {
             let name = alloc::format!("{}.{}", suite.name, case.name);
+            // The last case named is the one the machine stopped inside: a
+            // kunit case that corrupts state and dies before its verdict leaves
+            // no other trace in the serial log.
+            println!("mpos-kunit: {name} BEGIN");
             match (case.run)(info) {
                 Ok(()) => {
                     println!("mpos-kunit: {name} OK");
