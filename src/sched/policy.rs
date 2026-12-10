@@ -204,14 +204,25 @@ pub(crate) fn wake_mask(
     online: u64,
     idle: u64,
 ) -> u64 {
-    let may = if affinity == u64::MAX {
-        online
-    } else {
+    if affinity != u64::MAX {
         // An expressed mask is honoured exactly, and every core it names is
         // woken: the caller asked for that set, so a busy member is the
         // caller's choice rather than this door's second-guessing.
         return affinity & online;
-    };
+    }
+    // Never expressed: the mask this door may name is the *same* set the
+    // picker will accept, asked through the one predicate that decides
+    // placement (`may_run_within`) - not the raw online set.  The two answers
+    // disagreed while the `home_core` stopgap stood: the wake went to an idle
+    // core that then refused the task, while the core that would have taken it
+    // was never told.  Deriving both from one door keeps a wake from naming a
+    // core that re-parks on arrival.
+    let mut may = 0u64;
+    for slot in 0..64 {
+        if may_run_within(affinity, home_core, slot, online) {
+            may |= 1u64 << slot;
+        }
+    }
     let home = (home_core as usize) % 64;
     let preferred = (1u64 << this_slot) | (1u64 << home);
     let mask = may & (idle | preferred);
@@ -657,6 +668,40 @@ mod tests {
     }
 
     #[test]
+
+    /// A wake may only name a core the picker will accept, for both arms.
+    ///
+    /// Measured as the shape that strands a task: with the `home_core` stopgap
+    /// an unexpressed task's wake used the online set, so an idle core that
+    /// `may_run_within` refuses was woken while the home core - the only one
+    /// that would take it - was not.  The two doors now answer from one
+    /// predicate.
+    #[test]
+    fn a_wake_names_only_cores_the_picker_accepts() {
+        let online = 0b1111u64;
+        let idle = 0b1110u64; // every core but this one is parked
+        for (affinity, home) in [(u64::MAX, 2u32), (0b0011u64, 2u32)] {
+            let mask = wake_mask(affinity, home, 0, online, idle);
+            assert_ne!(mask, 0, "a ready task must name some core");
+            for slot in 0..64 {
+                if mask & (1u64 << slot) != 0 {
+                    assert!(
+                        may_run_within(affinity, home, slot, online),
+                        "woke slot {slot}, which the picker refuses (affinity {affinity:#x})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Unexpressed affinity while the stopgap stands: the home core, whatever
+    /// else is idle.
+    #[test]
+    fn an_unexpressed_wake_does_not_wander_to_an_idle_core() {
+        let mask = wake_mask(u64::MAX, 2, 0, 0b1111, 0b1110);
+        assert_eq!(mask, 0b0100, "only the home core may be woken");
+    }
+
     fn wake_order_follows_deadlines() {
         let (early, middle, late) = (task(0), task(1), task(2));
         let mut sched = Scheduler::new();
@@ -833,13 +878,15 @@ mod placement_tests {
     #[test]
     fn an_idle_core_that_may_run_the_task_is_woken() {
         let online = 0b1111;
-        // Never expressed: may run anywhere. Home is 0, this is 0, and core 2
-        // is idle - so the mask must name 2 as well as the preferred cores.
-        let mask = wake_mask(u64::MAX, 0, 0, online, 1 << 2);
-        assert_eq!(mask, 0b0101, "preferred 0 and idle 2");
-        // Nothing idle: fall back to the preferred pair rather than no wake.
-        assert_eq!(wake_mask(u64::MAX, 0, 1, online, 0), 0b0011);
-        // An expressed mask is not widened by idleness, as Linux does not.
+        // Never expressed: only the home core may run it, so idle cores it
+        // would be refused by are not woken - the previous version of this
+        // test asserted the opposite, which is the disagreement that could
+        // strand a task on a busy home core.
+        assert_eq!(wake_mask(u64::MAX, 0, 0, online, 1 << 2), 0b0001);
+        assert_eq!(wake_mask(u64::MAX, 0, 1, online, 0), 0b0001);
+        // An expressed mask names every permitted core, idle or not, and
+        // idleness does not widen it beyond the mask.
+        assert_eq!(wake_mask(0b0110, 0, 1, online, 1 << 2), 0b0110);
         assert_eq!(wake_mask(0b0100, 0, 1, online, 1 << 3), 0b0100);
     }
 

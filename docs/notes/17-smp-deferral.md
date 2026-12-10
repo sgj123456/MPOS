@@ -735,3 +735,21 @@ SIMD save state - and only then may `u64::MAX` answer the online set.  The code'
 own comment already carries the counterfactual (`83e4da47` boots, `59703e07`
 stops; four cores can fault at `rip 0x1b`, a ring-3 code selector where an
 instruction pointer belongs).
+
+**Two doors answered "may this core run it?" differently.**  `policy::wake_mask`
+used the **online set** for an unexpressed affinity while `may_run_within` - the
+one predicate the picker asks - answered `home_core` (the stopgap).  So a ready
+task woke an idle core that then refused it and re-parked, while the only core
+that would have taken it was never told; the comment in `Table::ready_wake_mask`
+("the same question the picker asks, so a wake can never name a core that would
+then refuse the task") is the tell: it was true of `wake_mask`'s *intent* and
+false of its code.  The old host test even encoded the wrong answer - "preferred
+0 and idle 2" named slot 2, which `may_run_on` refuses under the stopgap.
+
+The wake mask is derived from `may_run_within` now, so both doors answer from one
+predicate: the unexpressed arm names the home core alone, an expressed mask is
+unchanged (every permitted core, idle or not), and every bit the mask carries is
+a slot the picker accepts (`a_wake_names_only_cores_the_picker_accepts`).  Host
+960/0, x86_64 gate 369 / kunit 69:0, aarch64 368 / 69:0, clippy and depgraph
+within the ratchet.  This is the first rung of the C-layer work: it makes the
+wake path obey the placement rule instead of a second opinion about it.
