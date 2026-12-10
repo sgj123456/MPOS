@@ -1171,3 +1171,23 @@ this experiment.
 **A pinned child's CPU does not reach the parent's `cutime` - reading, not yet a mechanism (2026-12-10).** With the shipped policy, `t-times`' CPU-burning child pinned to core 1 (`sched_setaffinity(0, cpu1)`) reports its own `tms_utime` growing (`8000 us`) while the parent's `tms_cutime` stays **0**, and the claim `and its cutime is the waited child's CPU` reddens. The same program, unpinned, passes. So the fold `reap` applies to a collected child (`task.mm.cpu_all()` into the parent's `absorb_child`) either does not run or reads a zeroed space **when the child ran on another core** - which would also explain the online-set experiment's `cutime` red at §"Online-set".
 
 What is missing is the mechanism: two instrumentation attempts printed nothing, and the second was **void** - `build/x86_64-test-kernel/mpos` was still the 16:55 artifact while the source was edited at 17:02, so the sweep measured a kernel that did not carry the prints. The next attempt has to prove freshness first: `touch` the source, rebuild, and grep the copied test kernel for the marker before believing a silent run (the same trap AGENTS.md records for the loader's embedded payload). Until then the reading stays an observation; the `t-times` pin is reverted so the gate keeps its baseline.
+
+**The reap sees the exiting child with `parent: None`.** With the diagnostic compiled
+for real (`crate::println!` - a bare `println!` does not resolve in `src/sched/runtime/task.rs`,
+and that compile error is why three runs printed nothing: the gate bailed on the test-kernel
+build and the sweep still booted the previous image, whose red was read as a kernel reading),
+the reap's first question answered
+
+```
+MPOSDIAG-FOLD slot 2 parent None pending true currents false abandoned false
+```
+
+for the exiting children of a self-test boot. The fold guarded by `task.parent` therefore never
+runs for them, which is the shape of the missing `cutime`. What is not yet known: whether the
+`t-times` child is one of these slots (the run was killed at the sweep's outer bound before the
+claim could be read), and who clears `parent` - the reparent-to-init walk is the only writer
+that sets it to another value, so a `None` needs a second writer.
+
+The harness lesson, worth its own line: a failed test-kernel build does **not** stop the
+sweep from booting the last image; three "silent" diagnostics were really compiles that never
+happened.
