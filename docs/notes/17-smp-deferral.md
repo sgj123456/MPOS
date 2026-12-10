@@ -1202,6 +1202,19 @@ a lock-free ring of `(slot, parent, cpu)` written into a static and printed from
 until that exists, what the fold reads for a cross-core child stays unmeasured, and the
 observation above stays an observation.
 
+**Retraction (2026-12-10, same day): the "cross-core cutime" observation was a stale-image artifact.**
+The kernel those runs booted (`build/x86_64-test-kernel/mpos`, 16:55) was built with the
+*online-set policy patch* still in the tree, so every reading attributed to "a child pinned to
+core 1" was really the online-set red - the one the note records separately. With the shipped
+policy and the same pin the claim is green (`10000 us against 12000 us`, and
+`RUSAGE_CHILDREN`/`times()` beside it), and the fold's own diagnostic showed it writing the
+child's 7 ticks. Nothing is missing from `cutime` on the shipped kernel.
+
+What is real is the harness failure mode: a **failed** test-kernel build (here a `println!` that
+does not resolve) leaves the previous image in place, the sweep boots it, and the reading that
+comes back is about a kernel nobody is editing. The `MPOSBUILD`/`MPOSDIAG` marker check is now
+the first step of any kernel-side measurement.
+
 **The fold runs and reads nonzero CPU; the field still says 0.** With the lock-free ring
 (written in `reap`, drained from the idle loop) the reading is
 
