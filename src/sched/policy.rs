@@ -382,6 +382,15 @@ impl Scheduler {
             .any(|band| self.ready[band].iter().any(|&id| allowed(id)))
     }
 
+    /// Is `id` waiting on the ready queue (not running, not asleep)?
+    ///
+    /// A mask change has to tell a core about such a task: the queue is global,
+    /// but it was woken for the cores the mask allowed *then*, and the one it
+    /// allows now may be parked.
+    pub fn ready_holds(&self, id: TaskId) -> bool {
+        self.ready.iter().any(|band| band.contains(&id))
+    }
+
     /// Put a task at the back of its band's queue, and record that some core
     /// has to be told about it.
     pub fn push_ready(&mut self, id: TaskId, priority: Priority) {

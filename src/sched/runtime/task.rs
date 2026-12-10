@@ -2440,7 +2440,7 @@ impl Table {
 
     /// Express `mask` as a task's affinity. One door for the syscall and for a
     /// boot case, so the two cannot drift.
-    pub(crate) fn set_affinity(&mut self, id: TaskId, mask: u64) -> Option<usize> {
+    pub(crate) fn set_affinity(&mut self, id: TaskId, mask: u64) -> (Option<usize>, bool) {
         if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
             task.affinity = mask;
         }
@@ -2454,7 +2454,9 @@ impl Table {
             .get(id.0)
             .and_then(Option::as_ref)
             .map_or(0, |task| task.home_core);
-        crate::sched::policy::displaced_by(mask, home_core, runner, super::online_mask())
+        let displaced =
+            crate::sched::policy::displaced_by(mask, home_core, runner, super::online_mask());
+        (displaced, self.sched.ready_holds(id))
     }
 
     /// May `task` run on a core whose per-core slot is `slot`?
@@ -5016,7 +5018,7 @@ pub(crate) fn affinity_of(id: TaskId) -> u64 {
 
 #[cfg(target_os = "none")]
 pub(crate) fn set_affinity(id: TaskId, mask: u64) {
-    let displaced = with_table(|table| table.set_affinity(id, mask));
+    let (displaced, queued) = with_table(|table| table.set_affinity(id, mask));
     // Only the core a running task is displaced from is poked, which is what
     // Linux's `set_cpus_allowed_ptr` does: a task that is no longer allowed
     // where it stands is migrated, and a task that is only queued needs no
@@ -5025,6 +5027,19 @@ pub(crate) fn set_affinity(id: TaskId, mask: u64) {
     // was an interrupt storm for a mask change.
     if let Some(slot) = displaced {
         let _ = crate::hal::kernel::wake_core_slot(slot);
+    }
+    // A task that is *queued* was woken for the cores the mask allowed when it
+    // became ready; the core the narrowed mask names now may be parked and was
+    // never told, so it would sit in the global queue for ever. One core is
+    // enough - the first the mask names that is not this one - and it is not
+    // the interrupt storm the old "wake every named core" was.
+    if queued {
+        let here = (crate::hal::core_index() as usize) % crate::percpu::MAX_CPUS;
+        let wake = mask & super::online_mask() & !(1u64 << here);
+        if wake != 0 {
+            let target = wake.trailing_zeros() as usize;
+            let _ = crate::hal::kernel::wake_core_slot(target);
+        }
     }
 }
 

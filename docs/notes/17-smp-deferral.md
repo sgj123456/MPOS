@@ -1104,3 +1104,18 @@ re-asked at wake" shape the online-set hang sits behind, and fixing it is the
 per-CPU-queue wake-time placement (`select_task_rq`) rather than another local
 guard. The check was tried in the walk and is not committed: it fails, and a
 failing claim does not belong in the gate until the kernel honours it.
+
+**A queued task was never told about its new mask.** `set_affinity` woke only
+the core a *running* task had to leave (`displaced_by`). A task that was merely
+queued was woken, when it became ready, for the cores the mask allowed *then*;
+narrowing the mask afterwards left it sitting in the global queue while the one
+core that could take it slept. Linux's `__set_cpus_allowed_ptr` handles the
+queued case too. `Table::set_affinity` now also reports whether the task is on
+the ready queue, and `sched::set_affinity` wakes the first core the new mask
+names (not every named core - that was the interrupt-storm shape, and the queue
+is global anyway, so one is enough).
+
+The pin is still owed: a task that is queued, not running, while its mask
+narrows to a parked core. The user-space fixture needs a spinning child sharing
+a page with its parent, so the parent can watch the child's core change; the
+two-core placement claims in `t-sched-getaffinity` pin the running half only.
