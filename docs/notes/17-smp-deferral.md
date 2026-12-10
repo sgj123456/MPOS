@@ -960,3 +960,21 @@ cores for lane 0 and one for every other lane**, so a sweep without
 two-core program can pass by *skipping* ("a machine with a second core ...")
 in five runs out of six.  A change to a cross-core path should be gated with
 `MPOS_CPUS=4`; the default shape is still the one a release is checked with.
+
+**The x86 claim is not assertable at the user level under TCG (measured).** The
+previous entry said the claim could be turned on once the IPI handler flushed.
+With `MPOS_CPUS=4` (four cores on every lane) it reddens in about half the
+sweeps, and the failure is a genuine stale read: the reader's 200 000-read
+window found `0x83` and `0x18` - bytes of a frame the mapping no longer names -
+while the fixed kernel passes when the window happens to catch the IPI. The
+window is the problem, not the flush: on a host running six four-core TCG
+guests, an IPI can be delivered milliseconds after it is posted, and a read
+loop that ends in under a millisecond loses that race. A *time*-bounded wait
+cannot discriminate either - a tick preempts the reader and `load_root0`
+re-flushes the low half on the way back in, which rescues a broken kernel.
+
+So the x86 arm stays a note. The property needs an ack the test can observe
+(a kernel counter that the handler has served the request for this root), not a
+poll window; that is the shape to build when the next rung touches this path.
+`MPOS_CPUS=4` remains the shape a cross-core change is gated with - it is how
+this was measured, and the default sweep's lane 0-only multi-core hides it.
