@@ -943,3 +943,20 @@ exists to see.  Aaarch64 is already safe (`vmalle1is`), so the fix is x86-only:
 route the mask through the kernel's deferred shootdown (`smp::defer_shootdown`,
 settled at the table release or the syscall tail) rather than a synchronous
 wait, because the flush runs inside the table lock.
+
+**The x86 claim is pinned, and it needed the whole sweep to be a reading.**
+`t-tlb-shared` used to print a note on x86 instead of checking.  With the
+handler-side flush in place the same claim passes - measured on a sweep where
+every lane boots four cores (`MPOS_CPUS=4 cargo xtask test --arch x86_64`:
+PASS 369 / kunit 69:0, `ok: a core sharing the space sees the replaced mapping
+(the new page)`).  Removing only the handler's `service_pending_flush` and
+re-running the same sweep reddens exactly that one program and nothing else
+(`FAIL: ... (neither the new page nor the old bytes)`, 1 failed), which is the
+pin's counterfactual.
+
+That measurement also exposed a shape worth naming: `lane_cpus` boots **four
+cores for lane 0 and one for every other lane**, so a sweep without
+`MPOS_CPUS=4` exercises the multi-core paths in one lane of six - which is why a
+two-core program can pass by *skipping* ("a machine with a second core ...")
+in five runs out of six.  A change to a cross-core path should be gated with
+`MPOS_CPUS=4`; the default shape is still the one a release is checked with.
