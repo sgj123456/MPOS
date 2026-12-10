@@ -219,7 +219,9 @@ pub(crate) fn report_failure(message: &str) {
 pub const IPI_INTID: u32 = 0;
 
 /// The half of the controller that belongs to this core, for a processor the
-/// kernel starts: the boot's `init` has already programmed the distributor.
+/// kernel starts: the boot's `init` programmed the distributor's shared half,
+/// and everything banked per core - the PPI group, priority and enable bits
+/// included - is this function's.
 pub fn init_core() {
     if v3() {
         super::gicv3::init_core();
@@ -234,6 +236,18 @@ pub fn init_core() {
         GICC_CTLR,
         GICC_CTLR_ENABLE_GRP0 | GICC_CTLR_ENABLE_GRP1 | GICC_CTLR_ACK_GRP1,
     );
+    // The timer's two lines are PPIs, and their group, priority and enable
+    // bits are **banked per core** in the distributor. The boot's `init`
+    // programmed core 0's bank; this is a different bank, and a started core
+    // that leaves it alone takes no tick while its CPU interface is open -
+    // a ring-3 task on it runs unprompted. The GICv3 file configures the same
+    // pair in this core's redistributor for the same reason.
+    set_bit(dist(), GICD_IGROUPR, TIMER_INTID);
+    set_priority(TIMER_INTID, 0x80);
+    enable(TIMER_INTID);
+    set_bit(dist(), GICD_IGROUPR, VTIMER_INTID);
+    set_priority(VTIMER_INTID, 0x80);
+    enable(VTIMER_INTID);
 }
 
 /// Send `intid` to the core whose id is `id`; `false` where the machine's

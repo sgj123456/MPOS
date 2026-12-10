@@ -1447,3 +1447,28 @@ question is closed for this reading: the sibling is switched away by its own tic
 pinned now - its spinner ends on a stop flag the parent writes only after watching the counter for
 the stop, so loop completion cannot pass the claim, and the group's status is asserted to be the
 leader's `42` (`0x2a00`), not the last thread's code.
+
+The test carries the claim; the correction above is why no timer change accompanies it. Two real
+per-core GIC questions sit beside it: `gicv3::init_core` woke the redistributor at `rd()` (the
+region's first frame) rather than `own_rd()` (this core's), and `gic::init_core` on GICv2 never
+enables the timer's banked PPI bits for a started core. Neither was visible on the gate machine -
+the APs preempted before the change too - and neither is what made this fixture red, so they are a
+separate item rather than folded into this pin.
+
+**A started core wakes its own redistributor, and its PPIs are its own bank.** Fixed 2026-12-10.
+The GICv3 arm now takes this core's frame from `GICR_TYPER` for `GICR_WAKER`/`GICR_CTLR`, the same
+frame `own_sgi()` already uses for this core's SGIs. The affinity scan itself is measured: every
+started core answers a posted job, which is an SGI delivered through `own_rd() + SGI_OFFSET`
+(`3 of 3 core(s) ran a job posted from the boot processor`, and the four-core boot prints
+`smp: core 1 preempted a spinning task so a second one ran`). Before the change every AP read and
+wrote frame 0 for `WAKER`/`CTLR`: the wait for `ChildrenAsleep` passed because it was asking the
+*boot* core's redistributor, and the AP's own frame kept whatever awake state firmware left it. On
+QEMU's PSCI that state is already awake, which is why the four-core sweep stayed green; on a board
+whose firmware leaves redistributors asleep this is the difference between a core that takes its
+PPI and one whose lines are configured but never delivered. The GICv2 arm answers the same
+question in the banked distributor: `gic::init_core` now groups, prioritises and enables INTID 30
+and 27 in this core's bank, where the boot's `init` had programmed only core 0's. **That half is
+not measured** - the gate boots `gic-version=3` and no GICv2 machine with started cores has run
+since the change - so it is named as a gap, not claimed as working. What is measured is the same
+four-core aarch64 `t-exit-group` reading after the change (`core 1 preempted a spinning task`,
+status `0x2a00`, counter stopped at `2691366`).

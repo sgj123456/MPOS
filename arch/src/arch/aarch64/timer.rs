@@ -91,7 +91,16 @@ pub fn period() -> u64 {
     PERIOD.load(Ordering::Relaxed)
 }
 
-/// Start the clock: read the rate, arm the first period, unmask the interrupt.
+/// Start the machine's clock on the boot processor: read the rate, latch the
+/// time origin, arm this core's first period and unmask its interrupt.
+///
+/// **Only the boot processor calls this.** The rate, `BOOT_COUNT` and `VBOOT`
+/// are the machine's one clock base (`since_boot_nanos` measures every core
+/// against them), so re-running this on a started core would move the origin
+/// backwards. A started core's own half is [`arm_periodic_here`], called by the
+/// scheduler's `arm_ap_timer_once` when that core first dispatches or idles:
+/// it moves only this core's comparator and leaves `NEXT`/`TICKS`/`BOOT_COUNT`
+/// to the boot processor.
 pub fn init() {
     let freq = read_cntfrq();
     assert!(freq > 0, "CNTFRQ_EL0 is zero: there is no timer to read");

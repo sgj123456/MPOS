@@ -84,12 +84,6 @@ fn redist_phys() -> usize {
     discovery::gic_redist().unwrap_or(REDIST_PHYS)
 }
 
-/// This core's redistributor RD frame. Uniprocessor: core 0 is the first stride,
-/// and there is no affinity to match because there is one core to be.
-fn rd() -> usize {
-    redist_phys()
-}
-
 /// One core's stride through the redistributor region: its 64 KiB RD frame and
 /// the 64 KiB SGI frame after it.
 const REDIST_STRIDE: usize = 0x0002_0000;
@@ -238,10 +232,17 @@ pub fn init_core() {
 
     // (3) This core's redistributor awake. `ProcessorSleep` clear is the
     // request; `ChildrenAsleep` clear is the hardware saying it has happened.
-    let waker = read(rd(), GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP;
-    write(rd(), GICR_WAKER, waker);
+    // `own_rd()`, not the region's first frame: the boot processor's `init`
+    // calls this function too, but a started core reaches it on its own
+    // affinity, and waking core 0's frame from core 1 leaves core 1's asleep -
+    // a redistributor that accepts configuration and delivers nothing. This is
+    // the same frame `own_sgi()` already uses for this core's SGIs, so the
+    // affinity scan itself is measured by every posted job an AP answers.
+    let rd = own_rd();
+    let waker = read(rd, GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP;
+    write(rd, GICR_WAKER, waker);
     let mut spins = 0u32;
-    while read(rd(), GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
+    while read(rd, GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
         spin_loop();
         spins += 1;
         if spins == 1_000_000 {
@@ -252,7 +253,7 @@ pub fn init_core() {
     }
     // Its control frame is not used (no LPIs), but a zeroed CTLR is the awake
     // state on this model rather than whatever a loader left.
-    write(rd(), GICR_CTLR, 0);
+    write(rd, GICR_CTLR, 0);
 
     // (4) The private lines: all of INTID 0..32 are Group 1, and the two this
     // kernel drives are configured now and enabled where the driver wants them
