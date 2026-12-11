@@ -1671,3 +1671,60 @@ this is a reading under load, not a failure-boot reading: a device DMA into the 
 **not** excluded for a corrupting boot, and the next attempt needs a lower-overhead way to arm the
 trace only around the sched suite (or an SMMU with the device programmed through it), not a trace
 of the whole boot.
+
+**The refused-load writer was the interrupted kernel's own SIMD register file (2026-12-11).**
+The earlier note left the writer as "a second user of the boot task's stack region (or a DMA)".
+It was neither: the compiler's `q0` was the second user. `refused_load_returns_frames` builds the
+synthetic ELF with the 16-byte header pair `[0x400000, 0x40]`; the stripped kernel's constructor
+loads that pair from `.rodata` into `q0` (`ldr q0, [x9, #0xdd0]` at the current build's
+`0x321734`), stores it to stack scratch (`str q0, [sp, #0x80]` at `0x321760`) and then byte-stores
+`e_entry`/`e_phoff` from the register. A timer tick landing between those instructions clobbers
+`q0`; the store writes `[0xff, 0]` into the stack scratch and then into the heap image, and
+`elf::parse` answers "the synthetic image did not parse". The stack dump that showed
+`sp+0x80 = {0xff, 0}` beside a clean lane's `{0x400000, 0x40}` was reading the clobbered
+register's copy, not another stack user; the heap watch's "only the test's own stores" is exactly
+what this mechanism predicts - the store is the test's, only its source is no longer the constant.
+A scan of the `.rodata` range for the pair found it intact in every lane, before and after the
+construction (`found=1 at 0xffffffff8038bd90` in the no-fix lane that failed the pin below), so
+the constant itself was never the target.
+
+The hole was the EL1 trap entry. Both EL0 stubs had saved the 528-byte floating-point half since
+the signal-frame work, because a program is interrupted without agreeing to a call; the kernel
+stub's own comment argued the call rule was "the truth for the vector registers" - but an
+exception is not a call either. The interrupted kernel has live `q0..q31` (this kernel is built
+for `aarch64-unknown-none`, whose baseline includes NEON, and `core`'s formatting and `memcpy`
+use them), and `irq`/`sync` call Rust. Both EL1 stubs (`__vec_sync`, `__vec_irq`) now save and
+restore `q0..q31`, `FPCR` and `FPSR` in their own frame: 528 bytes at
+`TRAP_EL1_FPU_OFFSET` (192), a sync frame of 688 bytes and an IRQ frame of 720, pinned by static
+assertions in `vectors.rs`. The EL1 sync stub needed it for the same reason as the IRQ one: a
+user-copy fault resolves through Rust while the interrupted kernel can hold a vector constant.
+The same 16-byte signature is a candidate for the other corruptions this hunt saw (the
+`Vec<Arc<dyn Inode>>` element is a 16-byte `{ptr, vtable}` pair and was read as `{0xff, 0}`); that
+class is not re-measured under this fix yet.
+
+The behavioural pin is `sched.el1_irq_keeps_the_simd_registers`. It sets the low half of all
+thirty-two `q` registers to one pattern in one asm block, waits `CNTFRQ_EL0 / 16` (about 16 ms,
+at least two 250 Hz ticks) with no call in between, reads all thirty-two back, and asserts the
+tick counter moved (so a quiet window is a failure, not a pass). Measured on the reproduction
+layout (the 128 KiB BSS pad): **without the stub save all six lanes fail** the case
+("an EL1 timer tick did not give the interrupted kernel its SIMD registers back") and the gate
+reports `mpos-kunit 426 passed, 6 failed` (`build/gate-nofix-pin1.log`, preserved lane
+`build/nofix-simd-pin-lane0.log`); **with the save all six pass** and the arm is
+`PASS 369 programs, 6 lanes, kunit 432/0` (lane tally `72 passed, 0 failed`,
+`build/gate-fpu-pin1.log`). The clean full gate is `cargo xtask test`'s both-arm run:
+host `1704 passed, 0 failed`, x86_64 `pass=370 fail=0 (kunit 450/0)`, aarch64
+`pass=369 fail=0 (kunit 432/0)`.
+
+Cost and refused alternatives. Every EL1 trap now moves 528 bytes. The clean aarch64-only arm
+read 65 s with the fix and pin (the both-arm run's 153 s was host load; the pad and no-fix
+counterfactual gates read 69 s and 90 s with the pin and the reproduction layout in place), so
+the wall clock does not separate the copy from the six-lane TCG noise; the frame cost is the
+528-byte copy, and a correctness fix is not traded for it. Building the kernel crate with
+`-C target-feature=-neon` was refused because the
+precompiled `core` and `compiler_builtins` still use NEON - the EL0 stub's comment already said
+that - and a whole `-Z build-std` rebuild is a build-system change, not this fix. Saving only the
+ABI-volatile `q0..q7`/`q16..q31` was refused: the upper halves of `q8..q15` are not preserved by
+a call either, and an exception is not a call. The DMA trace was not the wrong instrument because
+device writes are absent; the writer was not a store to the stack or the heap at all - it was the
+interrupted code's own store of a clobbered register, which is why a stores-only watch and a
+rodata scan both read clean.

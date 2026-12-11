@@ -96,6 +96,11 @@ pub const SUITE: Suite = Suite {
             name: "the_span_record_reads_as_percentiles",
             run: the_span_record_reads_as_percentiles,
         },
+        #[cfg(target_arch = "aarch64")]
+        Case {
+            name: "el1_irq_keeps_the_simd_registers",
+            run: el1_irq_keeps_the_simd_registers,
+        },
     ],
 };
 
@@ -774,6 +779,226 @@ fn the_span_record_reads_as_percentiles(_info: &crate::boot::BootInfo) -> Result
         got.samples
     );
     Ok(())
+}
+
+/// The EL1 trap entry must hand the interrupted kernel back its SIMD registers.
+///
+/// The compiler keeps live constants in `q0..q31`, and an exception is not a
+/// call: the handler's own Rust - `core`'s formatting and `memcpy` included -
+/// uses the same registers. This sets all thirty-two low halves to one pattern,
+/// waits two timer ticks with no call in between, and reads them back. The
+/// counterfactual is the EL1 stub without its 528-byte save, which hands the
+/// handler's scratch back instead - measured as the synthetic ELF's header pair
+/// arriving at `refused_load_returns_frames`'s store as `[0xff, 0]`.
+#[cfg(target_arch = "aarch64")]
+fn el1_irq_keeps_the_simd_registers(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let pattern = 0x0123_4567_89ab_cdefu64;
+    let before = hal::ticks();
+    let bad: u64;
+    // SAFETY: the block touches no memory and reads no device; it sets and
+    // reads the floating-point registers and polls the counter. Every vector
+    // register is declared clobbered, so nothing the compiler held there is
+    // expected back.
+    unsafe {
+        core::arch::asm!(
+            "fmov d0, {p}",
+            "fmov d1, {p}",
+            "fmov d2, {p}",
+            "fmov d3, {p}",
+            "fmov d4, {p}",
+            "fmov d5, {p}",
+            "fmov d6, {p}",
+            "fmov d7, {p}",
+            "fmov d8, {p}",
+            "fmov d9, {p}",
+            "fmov d10, {p}",
+            "fmov d11, {p}",
+            "fmov d12, {p}",
+            "fmov d13, {p}",
+            "fmov d14, {p}",
+            "fmov d15, {p}",
+            "fmov d16, {p}",
+            "fmov d17, {p}",
+            "fmov d18, {p}",
+            "fmov d19, {p}",
+            "fmov d20, {p}",
+            "fmov d21, {p}",
+            "fmov d22, {p}",
+            "fmov d23, {p}",
+            "fmov d24, {p}",
+            "fmov d25, {p}",
+            "fmov d26, {p}",
+            "fmov d27, {p}",
+            "fmov d28, {p}",
+            "fmov d29, {p}",
+            "fmov d30, {p}",
+            "fmov d31, {p}",
+            // One tick period is four milliseconds; a sixteenth of a second
+            // holds at least two, with no call that would let the compiler
+            // move the pattern out of the registers.
+            "mrs {freq}, cntfrq_el0",
+            "lsr {freq}, {freq}, #4",
+            "mrs {t}, cntvct_el0",
+            "add {deadline}, {t}, {freq}",
+            "2:",
+            "mrs {t}, cntvct_el0",
+            "cmp {t}, {deadline}",
+            "b.lo 2b",
+            "fmov {v}, d0",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d1",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d2",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d3",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d4",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d5",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d6",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d7",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d8",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d9",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d10",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d11",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d12",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d13",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d14",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d15",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d16",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d17",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d18",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d19",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d20",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d21",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d22",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d23",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d24",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d25",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d26",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d27",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d28",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d29",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d30",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "fmov {v}, d31",
+            "cmp {v}, {p}",
+            "b.ne 9f",
+            "mov {bad}, #0",
+            "b 8f",
+            "9:",
+            "mov {bad}, #1",
+            "8:",
+            p = in(reg) pattern,
+            freq = out(reg) _,
+            t = out(reg) _,
+            deadline = out(reg) _,
+            v = out(reg) _,
+            bad = out(reg) bad,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
+            options(nomem, nostack),
+        );
+    }
+    let after = hal::ticks();
+    case_check!(
+        after > before,
+        "no timer tick landed while the SIMD registers were held"
+    );
+    if bad == 0 {
+        Ok(())
+    } else {
+        Err(String::from(
+            "an EL1 timer tick did not give the interrupted kernel its SIMD \
+             registers back",
+        ))
+    }
 }
 
 /// Slot, `user`, `ap_runnable`, `affinity` per occupied slot - a stranded

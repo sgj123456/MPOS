@@ -19,6 +19,8 @@
 //! those preserves the interrupted kernel code's architecturally-visible state.
 //! `x19..x28` are callee-saved and `irq` restores them itself, because the
 //! interrupted code here is the kernel's own and a Rust callee does keep them.
+//! It saves the 528-byte floating-point half too, for the reason the EL0 stubs
+//! give below: an exception is not a call.
 //!
 //! The *EL0* IRQ stub instead saves the whole `UserFrame` - all thirty-one
 //! integer registers, `SP_EL0`, `ELR_EL1`, `SPSR_EL1`, the original `x0`, and
@@ -63,11 +65,16 @@
 //! state was therefore destroyed by its own `svc`, and by every timer tick that
 //! landed on it. Both EL0 stubs now carry the 528 bytes (`q0..q31`, `FPCR`,
 //! `FPSR` - the same shape `mpos_context_switch` moves) in their own frame.
-//! The kernel's entries do not pay for *that*: for EL1 the call rule is the
-//! truth for the vector registers, because `irq` preserves `x19..x28` itself and
-//! its caller-saved registers are dead by definition. They do pay two words for
-//! the resume state, which is a different thing and is argued where it is saved
-//! (`TRAP_EL1_IRQ_STATUS_OFFSET`).
+//! The kernel's entries pay for it too, and the sentence that said they need
+//! not was wrong: an exception is **not** a call, so the interrupted kernel
+//! code's `q0..q31` are live across it, and the handler's own Rust - `core`'s
+//! formatting and `memcpy` included - uses them. Measured 2026-12-11: the
+//! synthetic ELF's `[0x400000, 0x40]` header pair was loaded into `q0`, the
+//! next timer tick clobbered it, and the test stored `[0xff, 0]` into its
+//! image - `sched.refused_load_returns_frames` answered "the synthetic image
+//! did not parse" until the EL1 stubs saved the half as well. They still pay
+//! two words for the resume state, which is a different thing and is argued
+//! where it is saved (`TRAP_EL1_IRQ_STATUS_OFFSET`).
 //!
 //! Saving it on the trap's own stack, rather than in the task's record, is what
 //! makes it survive a blocking call: a task parked in `read` is switched out and
@@ -250,9 +257,19 @@ pub const TRAP_FRAME_BYTES: usize = TRAP_ORIG_X0_OFFSET + 16;
 /// only storage whose lifetime is tied to it is its own stack.
 pub const TRAP_EL1_IRQ_STATUS_OFFSET: usize = 176;
 
-/// The kernel's interrupt frame: the 176 bytes of saved registers plus the two
-/// resume-state words, rounded to the 16-byte alignment `SP` must keep.
-pub const TRAP_EL1_IRQ_FRAME_BYTES: usize = TRAP_EL1_IRQ_STATUS_OFFSET + 16;
+/// Where the kernel's own trap frame keeps the floating-point half. The integer
+/// half ends at 176 and the resume-state pair at 192; the 528 bytes after that
+/// are `q0..q31`, `FPCR` and `FPSR`, in the same order the EL0 stubs use.
+pub const TRAP_EL1_FPU_OFFSET: usize = 192;
+
+/// The kernel's interrupt frame: the 176 bytes of saved registers, the two
+/// resume-state words, and the 528-byte floating-point half.
+pub const TRAP_EL1_IRQ_FRAME_BYTES: usize = TRAP_EL1_FPU_OFFSET + TRAP_FPU_BYTES;
+
+/// The kernel's synchronous-trap frame: the 160 bytes of the call's save plus
+/// the same 528-byte floating-point half. The sync stub has no resume state of
+/// its own (nothing on that path switches tasks).
+pub const TRAP_EL1_SYNC_FRAME_BYTES: usize = 160 + TRAP_FPU_BYTES;
 
 const _: () = {
     assert!(
@@ -276,8 +293,16 @@ const _: () = {
         "the EL1 IRQ stub's resume-state offset moved"
     );
     assert!(
-        TRAP_EL1_IRQ_FRAME_BYTES == 192 && TRAP_EL1_IRQ_FRAME_BYTES % 16 == 0,
+        TRAP_EL1_FPU_OFFSET == 192,
+        "the EL1 IRQ stub's floating-point offset moved"
+    );
+    assert!(
+        TRAP_EL1_IRQ_FRAME_BYTES == 720 && TRAP_EL1_IRQ_FRAME_BYTES % 16 == 0,
         "the EL1 IRQ stub's frame size moved"
+    );
+    assert!(
+        TRAP_EL1_SYNC_FRAME_BYTES == 688 && TRAP_EL1_SYNC_FRAME_BYTES % 16 == 0,
+        "the EL1 sync stub's frame size moved"
     );
 };
 
@@ -337,7 +362,12 @@ __vec_sync:
        x30, and the instruction being retried belongs to a function that may be
        holding its return address in x30 with live values either side. The
        condition flags need no saving - `eret` reloads PSTATE from `SPSR_EL1`,
-       which nothing here writes. 160 bytes keeps SP 16-byte aligned.
+       which nothing here writes. 688 bytes keeps SP 16-byte aligned.
+
+       The 528 bytes after the call's save are the floating-point half, and the
+       reason is the same one the EL0 stubs give: `sync` calls Rust, and an
+       exception is not a call, so the interrupted kernel code's `q0..q31` are
+       live across it and `core`'s formatting and `memcpy` use them.
 
        `ELR_EL1`/`SPSR_EL1` are deliberately *not* part of it, and the reason is
        the one difference between this stub and its IRQ sibling below: nothing on
@@ -346,7 +376,7 @@ __vec_sync:
        `preempt` and is preempted by construction. A resolver taught to block -
        or a gate put behind this entry - would need the pair saved the same way,
        and the measurement that says so is on `TRAP_EL1_IRQ_STATUS_OFFSET`. */
-    sub sp, sp, #160
+    sub sp, sp, #688
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -358,7 +388,50 @@ __vec_sync:
     stp x16, x17, [sp, #128]
     str x18, [sp, #144]
     str x30, [sp, #152]
+    /* The floating-point half. An exception does not happen at a call
+       boundary, so the interrupted kernel's `q0..q31` are live, and `sync`'s
+       Rust - `core`'s formatting and `memcpy` included - uses them. */
+    stp q0,  q1,  [sp, #160]
+    stp q2,  q3,  [sp, #192]
+    stp q4,  q5,  [sp, #224]
+    stp q6,  q7,  [sp, #256]
+    stp q8,  q9,  [sp, #288]
+    stp q10, q11, [sp, #320]
+    stp q12, q13, [sp, #352]
+    stp q14, q15, [sp, #384]
+    stp q16, q17, [sp, #416]
+    stp q18, q19, [sp, #448]
+    stp q20, q21, [sp, #480]
+    stp q22, q23, [sp, #512]
+    stp q24, q25, [sp, #544]
+    stp q26, q27, [sp, #576]
+    stp q28, q29, [sp, #608]
+    stp q30, q31, [sp, #640]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    str x9, [sp, #672]
+    str x10, [sp, #680]
     bl {sync}
+    ldr x9, [sp, #672]
+    ldr x10, [sp, #680]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp q0,  q1,  [sp, #160]
+    ldp q2,  q3,  [sp, #192]
+    ldp q4,  q5,  [sp, #224]
+    ldp q6,  q7,  [sp, #256]
+    ldp q8,  q9,  [sp, #288]
+    ldp q10, q11, [sp, #320]
+    ldp q12, q13, [sp, #352]
+    ldp q14, q15, [sp, #384]
+    ldp q16, q17, [sp, #416]
+    ldp q18, q19, [sp, #448]
+    ldp q20, q21, [sp, #480]
+    ldp q22, q23, [sp, #512]
+    ldp q24, q25, [sp, #544]
+    ldp q26, q27, [sp, #576]
+    ldp q28, q29, [sp, #608]
+    ldp q30, q31, [sp, #640]
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -370,7 +443,7 @@ __vec_sync:
     ldp x16, x17, [sp, #128]
     ldr x18, [sp, #144]
     ldr x30, [sp, #152]
-    add sp, sp, #160
+    add sp, sp, #688
     eret
 __vec_unexpected:
     b {unexpected}
@@ -381,9 +454,12 @@ __vec_unexpected:
        comment describes from the other side. Two words here, three there, and
        the reason the counts differ is `SP_EL0`: a trap from EL0 leaves the
        program's stack pointer in it, while a trap from EL1 is already using
-       `SP_EL1`, which the frame below is simply built on. */
+       `SP_EL1`, which the frame below is simply built on. The frame carries
+       the floating-point half as well, at `TRAP_EL1_FPU_OFFSET`: the EL0
+       stub's comment says why a trap needs it, and the kernel's own code is
+       interrupted without a call just the same. */
 __vec_irq:
-    sub sp, sp, #192
+    sub sp, sp, #720
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -404,6 +480,30 @@ __vec_irq:
     mrs x9, elr_el1
     mrs x10, spsr_el1
     stp x9, x10, [sp, #176]
+    /* The floating-point half, at `TRAP_EL1_FPU_OFFSET`. Saving it here is
+       what keeps the interrupted kernel's `q0..q31` from being handed back as
+       `irq`'s own scratch; measured as the synthetic ELF's `[0x400000, 0x40]`
+       header pair arriving at the store as `[0xff, 0]`. */
+    stp q0,  q1,  [sp, #192]
+    stp q2,  q3,  [sp, #224]
+    stp q4,  q5,  [sp, #256]
+    stp q6,  q7,  [sp, #288]
+    stp q8,  q9,  [sp, #320]
+    stp q10, q11, [sp, #352]
+    stp q12, q13, [sp, #384]
+    stp q14, q15, [sp, #416]
+    stp q16, q17, [sp, #448]
+    stp q18, q19, [sp, #480]
+    stp q20, q21, [sp, #512]
+    stp q22, q23, [sp, #544]
+    stp q24, q25, [sp, #576]
+    stp q26, q27, [sp, #608]
+    stp q28, q29, [sp, #640]
+    stp q30, q31, [sp, #672]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    str x9, [sp, #704]
+    str x10, [sp, #712]
     /* A null frame, and it means something rather than being a placeholder: this
        entry interrupted the *kernel*, so the registers in the frame above are
        the kernel's own and there is no program context to build a handler's
@@ -419,6 +519,28 @@ __vec_irq:
     ldp x9, x10, [sp, #176]
     msr elr_el1, x9
     msr spsr_el1, x10
+    /* The floating-point half comes back before the integer restore, whose
+       `x9`/`x10` slots are the interrupted context's own. */
+    ldr x9, [sp, #704]
+    ldr x10, [sp, #712]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp q0,  q1,  [sp, #192]
+    ldp q2,  q3,  [sp, #224]
+    ldp q4,  q5,  [sp, #256]
+    ldp q6,  q7,  [sp, #288]
+    ldp q8,  q9,  [sp, #320]
+    ldp q10, q11, [sp, #352]
+    ldp q12, q13, [sp, #384]
+    ldp q14, q15, [sp, #416]
+    ldp q16, q17, [sp, #448]
+    ldp q18, q19, [sp, #480]
+    ldp q20, q21, [sp, #512]
+    ldp q22, q23, [sp, #544]
+    ldp q24, q25, [sp, #576]
+    ldp q26, q27, [sp, #608]
+    ldp q28, q29, [sp, #640]
+    ldp q30, q31, [sp, #672]
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -430,7 +552,7 @@ __vec_irq:
     ldp x16, x17, [sp, #128]
     ldr x18, [sp, #144]
     ldp x29, x30, [sp, #152]
-    add sp, sp, #192
+    add sp, sp, #720
     eret
 
     /* An interrupt that lands on a *program*. The frame it builds is
@@ -440,11 +562,12 @@ __vec_irq:
        machinery, and that machinery reads a `UserFrame` and nothing else.
 
        That is the whole difference from the kernel's own IRQ stub above, and
-       the reason this one is four times its size. An interrupt on the kernel
-       has no registers worth keeping: a call may destroy the caller-saved set,
-       and the callee-saved set is `irq`'s to preserve across its own call. An
+       the reason this one is four times its size: this entry must hand the
+       signal machinery a complete `UserFrame` - every integer register and the
+       floating-point half - while the kernel stub keeps what its own Rust may
+       clobber (`x0..x18`, `x29`, `x30`) and the same FP half. An
        interrupt on a *program* interrupts code that knows nothing of calls, so
-       every register is the program's. The old shape here saved x0..x18, x29
+       every integer register is the program's. The old shape here saved x0..x18, x29
        and x30 and left x19..x28 to `irq` - which does preserve them, across
        its own call, so what the restore handed back was what the *handler*
        left rather than what the program had. That was sound while an
