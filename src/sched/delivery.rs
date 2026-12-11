@@ -20,57 +20,79 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::percpu::MAX_CPUS;
+
+/// One slot per core: the machine's tick stub compares the frame it found on
+/// **this** core, and a delivery on another core must not rewrite the answer it
+/// compares against. The global this replaces could hide a real frame change
+/// (the planted words happened to match) or report a foreign one on a loaded
+/// multi-core machine - both readings are the x86_64 `t-ptrace-attach` shape
+/// `docs/notes/08-security-hardening.md` §8.0.20 records.
+fn core_slot() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        (crate::hal::core_index() as usize) % MAX_CPUS
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
 /// Where the last delivery's register array began, in words.
-static START: AtomicUsize = AtomicUsize::new(0);
+static START: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 /// How many words it held (`ABI_REG_COUNT` when a delivery was recorded).
-static WORDS: AtomicUsize = AtomicUsize::new(0);
+static WORDS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 /// The interrupted program's stack pointer, which is what the handler's frame
 /// was built on.
-static SP: AtomicUsize = AtomicUsize::new(0);
+static SP: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 /// The instruction pointer a delivery *planted* into the trap frame, and the
 /// stack pointer it moved to. The machine's tick stub compares the frame it
 /// found with the frame it left and reports a change as corruption; a delivery
 /// changes both on purpose, so the stub asks this record first and stays quiet
 /// when the change is exactly the one the signal made (`docs/notes/` §8.0.20).
-static PLANTED_IP: AtomicUsize = AtomicUsize::new(0);
-static PLANTED_SP: AtomicUsize = AtomicUsize::new(0);
+static PLANTED_IP: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+static PLANTED_SP: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
 /// Record the buffer a trap delivery just captured, and the stack pointer it
 /// used. Called from the delivery door on every ring-3 tick.
 pub(crate) fn note(start: usize, words: usize, interrupted_sp: usize) {
-    START.store(start, Ordering::Relaxed);
-    WORDS.store(words, Ordering::Relaxed);
-    SP.store(interrupted_sp, Ordering::Relaxed);
+    let slot = core_slot();
+    START[slot].store(start, Ordering::Relaxed);
+    WORDS[slot].store(words, Ordering::Relaxed);
+    SP[slot].store(interrupted_sp, Ordering::Relaxed);
 }
 
 /// Record the frame a delivery just planted: the handler's entry point and the
 /// stack it was built on.
 pub(crate) fn note_planted(ip: usize, sp: usize) {
-    PLANTED_IP.store(ip, Ordering::Relaxed);
-    PLANTED_SP.store(sp, Ordering::Relaxed);
+    let slot = core_slot();
+    PLANTED_IP[slot].store(ip, Ordering::Relaxed);
+    PLANTED_SP[slot].store(sp, Ordering::Relaxed);
 }
 
-/// The planted instruction pointer, or 0 before the first delivery.
+/// The planted instruction pointer for this core, or 0 before its first delivery.
 pub(crate) fn planted_ip() -> usize {
-    PLANTED_IP.load(Ordering::Relaxed)
+    PLANTED_IP[core_slot()].load(Ordering::Relaxed)
 }
 
-/// The planted stack pointer, or 0 before the first delivery.
+/// The planted stack pointer for this core, or 0 before its first delivery.
 pub(crate) fn planted_sp() -> usize {
-    PLANTED_SP.load(Ordering::Relaxed)
+    PLANTED_SP[core_slot()].load(Ordering::Relaxed)
 }
 
-/// The last recorded delivery as `(start, words, interrupted_sp)`, or `None`
-/// before the first one.
+/// The last recorded delivery on this core as `(start, words, interrupted_sp)`,
+/// or `None` before its first one.
 pub(crate) fn last() -> Option<(usize, usize, usize)> {
-    let words = WORDS.load(Ordering::Relaxed);
+    let slot = core_slot();
+    let words = WORDS[slot].load(Ordering::Relaxed);
     if words == 0 {
         return None;
     }
     Some((
-        START.load(Ordering::Relaxed),
+        START[slot].load(Ordering::Relaxed),
         words,
-        SP.load(Ordering::Relaxed),
+        SP[slot].load(Ordering::Relaxed),
     ))
 }
 
@@ -103,5 +125,29 @@ mod tests {
         note_planted(0x4001_9999, 0x7ffd_0f00);
         assert_eq!(planted_ip(), 0x4001_9999);
         assert_eq!(planted_sp(), 0x7ffd_0f00);
+    }
+
+    /// The record is per core: a delivery on another processor must not rewrite
+    /// the words this core's tick stub compares against.
+    #[test]
+    fn a_delivery_record_is_per_core() {
+        let other = (core_slot() + 1) % MAX_CPUS;
+        START[other].store(0xabc, Ordering::Relaxed);
+        WORDS[other].store(27, Ordering::Relaxed);
+        SP[other].store(0xdef, Ordering::Relaxed);
+        PLANTED_IP[other].store(0x1234, Ordering::Relaxed);
+        PLANTED_SP[other].store(0x5678, Ordering::Relaxed);
+
+        note(0x1000, 27, 0x2000);
+        note_planted(0x4001_2345, 0x7ffd_0000);
+
+        assert_eq!(last(), Some((0x1000, 27, 0x2000)));
+        assert_eq!(planted_ip(), 0x4001_2345);
+        assert_eq!(planted_sp(), 0x7ffd_0000);
+        assert_eq!(START[other].load(Ordering::Relaxed), 0xabc);
+        assert_eq!(WORDS[other].load(Ordering::Relaxed), 27);
+        assert_eq!(SP[other].load(Ordering::Relaxed), 0xdef);
+        assert_eq!(PLANTED_IP[other].load(Ordering::Relaxed), 0x1234);
+        assert_eq!(PLANTED_SP[other].load(Ordering::Relaxed), 0x5678);
     }
 }

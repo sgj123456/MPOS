@@ -219,3 +219,9 @@ _Anchors:_
 - **Cost and the gap that remains.** One atomic compare per return to user mode
 - (the same cache §8.0.18 uses); the slot writes happen only when the owning task
 
+
+### 8.0.24 The delivery-frame record is per core (2026-12-11)
+
+§8.0.20's timer stub compares the trap frame it found against the words a signal delivery planted, and the record behind that comparison (`sched::delivery`'s `START`/`WORDS`/`SP`/`PLANTED_IP`/`PLANTED_SP`) was one global. Every core runs `deliver_at_trap` on its own ring-3 ticks, so on a multi-core machine a delivery on another processor could rewrite the words this core's stub was about to compare against - either hiding a real frame change (the foreign planted pair happened to match) or reporting one that was not this core's. The x86_64 `t-ptrace-attach` 100-cycle SIGSTOP/SIGCONT fixture exercises exactly that shape, and the diagnostic is the only reader of these fields.
+
+The five records are now `[AtomicUsize; MAX_CPUS]`, indexed by `core_index() % MAX_CPUS`; `planted_ip`/`planted_sp`/`last` read this core's slot, and the unit test writes a foreign slot and proves a local note leaves it untouched. The change does not fix the frame corruption the diagnostic reports - that remains open - but it makes the report a statement about the core whose stub printed it.
