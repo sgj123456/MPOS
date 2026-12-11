@@ -285,39 +285,54 @@ pub struct Verdict<'a> {
     pub kunit: Option<Kunit>,
 }
 
-/// What the test kernel's suites found, as `mpos-kunit: N passed, M failed`.
+/// The kernel suites' totals across **every lane's** boot of the test kernel.
 ///
-/// A separate verdict from the sweep's, because it is a separate half of the
-/// gate: the harness prints one line, the payload prints `=== ` lines, and the
-/// two say different things. It is also what makes "the suites ran" a claim
-/// rather than a hope - a suite that silently never ran leaves its cases out of
-/// the count, and the count is asserted below rather than trusted (`src/board/
-/// kunit.rs`).
+/// Each lane boots the same test kernel and runs the suites before its share of
+/// the user programs, so the combined wire carries one `mpos-kunit: N passed,
+/// M failed` line per lane. Reading only the last one let a suite failure in
+/// lanes 0..N-2 disappear: measured 2026-12-11, a pad-instrumented aarch64
+/// build reproduced `sched.refused_load_returns_frames`'s parse failure in
+/// lane 2 while the gate printed `kunit 71/0` from lane 5 and passed. The
+/// verdict is the sum, and every line has to parse for the answer to exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kunit {
     pub passed: usize,
     pub failed: usize,
 }
 
-/// The harness's line, if the boot printed one.
+/// The harness's lines, summed across every lane.
 ///
 /// Absent is a *failure* everywhere it is used, not a neutral answer: a test
 /// kernel that does not report its suites has not told us they ran, and this
 /// repository's rule for a gate is that it must not be able to pass quietly
-/// with less than it claims.
+/// with less than it claims. A malformed line is treated as absent for the
+/// same reason.
 pub fn kunit(log: &str) -> Option<Kunit> {
-    log.lines()
-        .rev()
-        .find_map(|line| line.trim_end().strip_prefix("mpos-kunit: "))
-        .and_then(|rest| {
-            let mut words = rest.split_whitespace();
-            let passed = words.next()?.parse().ok()?;
-            // "passed," / "failed" - the middle word is the comma.
-            words.next()?;
-            let failed = words.next()?.parse().ok()?;
-            words.next()?;
-            Some(Kunit { passed, failed })
-        })
+    let mut total: Option<Kunit> = None;
+    for line in log.lines() {
+        let Some(rest) = line.trim_end().strip_prefix("mpos-kunit: ") else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        let Some(passed): Option<usize> = words.next().and_then(|word| word.parse().ok()) else {
+            // A case line (`mpos-kunit: sched.alternating BEGIN`) is not the
+            // harness tally; skip it rather than losing every lane's answer.
+            continue;
+        };
+        // "passed," / "failed" - the middle word is the comma.
+        let Some(_) = words.next() else { continue };
+        let Some(failed): Option<usize> = words.next().and_then(|word| word.parse().ok()) else {
+            continue;
+        };
+        let Some(_) = words.next() else { continue };
+        let total = total.get_or_insert(Kunit {
+            passed: 0,
+            failed: 0,
+        });
+        total.passed += passed;
+        total.failed += failed;
+    }
+    total
 }
 
 pub fn verdict(log: &str) -> Verdict<'_> {
@@ -916,6 +931,30 @@ NETSTAT tx=512 datagrams_per_sec=9000 pool=41:3
         assert_eq!(readings.len(), 1);
         assert_eq!(readings[0], (512, 9000, 41, 3));
         assert!(netstat_readings("no instrument here").is_empty());
+    }
+
+    /// The kernel suites run once per lane boot, and the verdict must count
+    /// every one of them. The regression this pins: a combined wire whose lane
+    /// 0 failed its suites and whose last lane passed read as a clean `71/0`
+    /// when only the last line was taken.
+    #[test]
+    fn kunit_counts_every_lane_not_only_the_last() {
+        let log = "\
+--- lane 0: 60 programs ---
+mpos-kunit: 70 passed, 1 failed
+=== SUMMARY pass=60 fail=0
+--- lane 1: 61 programs ---
+mpos-kunit: 71 passed, 0 failed
+=== SUMMARY pass=61 fail=0
+";
+        assert_eq!(
+            kunit(log),
+            Some(Kunit {
+                passed: 141,
+                failed: 1
+            })
+        );
+        assert_eq!(kunit("no kernel line"), None);
     }
 
     /// The arming question is `tests.toml`'s, not the machine's: a name in no

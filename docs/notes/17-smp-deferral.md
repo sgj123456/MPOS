@@ -1588,3 +1588,24 @@ claims its report once", counting `claim_the_dump();` calls between each entry a
 `let esr` (`xtask/src/gates.rs::fault_claims`). Two claims fail the gate; the unit test builds
 one clean and one duplicated entry. Measured: `cargo xtask clippy` unchanged, xtask `178 passed`,
 and the handler fix is two deleted lines.
+
+**The gate read only the last lane's kernel tally (2026-12-11).** `cargo xtask test` boots the
+test kernel once per lane and every boot runs the suites, so the combined wire carries one
+`mpos-kunit: N passed, M failed` line per lane. `sweep::kunit` looked for the **last** such line
+and called that the kernel's verdict. A failure in any earlier lane therefore left no trace in
+the gate: a pad-instrumented aarch64 build reproduced
+`sched.refused_load_returns_frames`'s "the synthetic image did not parse" in **lane 2** while the
+gate printed `kunit 71/0` (lane 5's line) and passed. This is the same class as the other
+"flakes" this file records: the reading was of one lane and the claim was about six.
+
+`sweep::kunit` now sums every harness tally line in the combined wire; a case line
+(`mpos-kunit: sched.alternating BEGIN`) is skipped rather than failing the parse, and a missing
+answer is still a failure. The pin builds a two-lane wire whose first lane has one failure and
+whose last lane is clean and requires `141 passed, 1 failed`; the regression read `71/0`. Measured
+on the first green aarch64 gate after the fix: `kunit 426/0` (six lanes × 71 cases) where the old
+reader printed `71/0`. The corruption itself is still open: the pad build above put the
+`refused_load` buffer at physical `0x42081000`, and its window read
+`w120=0x500000001 w128=0x1000 w136=0x401000 w144=0 w152=0xff w160=0`, so exactly the last two
+constructor words were overwritten by a 16-byte `{0xff, 0}` store after the constructor writes
+and before the parse. A live-task-stack scan and a freed-stack detector were both silent at that
+instant; the write remains to be attributed.
