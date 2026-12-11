@@ -6861,13 +6861,14 @@ impl ProcFs {
         // The shape below is Linux's, measured on the host (the s.c probe, `§6.100`): ten `cpu` columns, one `cpuN` line per CPU, `ctxt`,
         // `btime`, `processes`, `procs_running`, `procs_blocked`.
         //
-        // Three of those ten columns are what this kernel actually counts
-        // (user, system, idle - `sched::cpustat`); the rest are printed as zero
-        // because the dimensions themselves are not accounted here, which the
-        // module header states and `docs/ROADMAP.md` names as a gap. The `intr`
-        // line is **absent** rather than zero: this kernel does not keep a
-        // per-vector interrupt count, and a zero there would claim no interrupt
-        // had ever been taken - the one kind of lie `AGENTS.md` §3 forbids.
+        // Four of those ten columns are what this kernel actually counts
+        // (user, nice, system, idle - `sched::cpustat`); the rest are printed as
+        // zero because the dimensions themselves are not accounted here, which
+        // the module header states and `docs/ROADMAP.md` names as a gap. The
+        // `intr` line is **absent** rather than zero: this kernel does not keep
+        // a per-vector interrupt count, and a zero there would claim no
+        // interrupt had ever been taken - the one kind of lie `AGENTS.md` §3
+        // forbids.
         // `cpuN` lines: one per core the machine brought up, which is what
         // `nproc --all` and `os.cpu_count()` count. Their fields are the core's
         // own ticks (`sched::cpustat` charges the core that took the tick), and
@@ -6879,17 +6880,20 @@ impl ProcFs {
             file(|| {
                 let counters = crate::sched::cpustat::counters();
                 let cpu = alloc::format!(
-                    "{} 0 {} {} 0 0 0 0 0 0",
-                    counters.user, counters.system, counters.idle
+                    "{} {} {} {} 0 0 0 0 0 0",
+                    counters.user, counters.nice, counters.system, counters.idle
                 );
                 let mut per_core = alloc::string::String::new();
                 let mut cores = [0u32; crate::percpu::MAX_CPUS];
                 let n = crate::smp::ids(&mut cores);
                 for &core in &cores[..n] {
-                    let (user, system, idle) = crate::sched::cpustat::core_ticks(core as usize);
+                    let (user, nice, system, idle) =
+                        crate::sched::cpustat::core_ticks(core as usize);
                     let _ = core::fmt::Write::write_fmt(
                         &mut per_core,
-                        format_args!("cpu{core} {user} 0 {system} {idle} 0 0 0 0 0 0\n"),
+                        format_args!(
+                            "cpu{core} {user} {nice} {system} {idle} 0 0 0 0 0 0\n"
+                        ),
                     );
                 }
                 alloc::format!(

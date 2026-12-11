@@ -26,21 +26,24 @@
 //!
 //! # What this kernel does not count
 //!
-//! The `cpu` line has ten fields and this machine keeps three of them: user,
-//! system and idle. The other seven - nice, iowait, irq, softirq, steal, guest,
-//! guest_nice - are printed as zero because **this kernel has no separate
-//! accounting for them**, not because they are empty: interrupt time is charged
-//! to whatever the interrupt interrupted, exactly as the tick's own mode says,
-//! and a uniprocessor with no steal or guest notion has nothing to report in the
-//! others. Linux's own `irq`/`softirq` columns are time taken *out* of system
-//! and charged on their own; adding that split would mean timing every handler,
-//! which is still a measurement this kernel does not make, and printing a
-//! plausible zero there would be the "shape that looks finished while doing
-//! less" that `AGENTS.md` §3 refuses. The gap is named in `docs/ROADMAP.md`
-//! with its measurement. What *is* timed now is the other masked stretch - the
-//! syscall gate's own span, which `sched::latency` records at the gate itself;
-//! a handler's stretch needs no instrument, being architecturally bounded by
-//! its own body's length.
+//! The `cpu` line has ten fields and this machine keeps four of them: user,
+//! nice, system and idle. `nice` is split the way Linux splits it
+//! (`account_user_time`): a user-mode tick of a task whose nice is above zero
+//! belongs to `nice`, everything else to `user` - a task's nice is already the
+//! scheduler's own field, so the split is one comparison the tick was not
+//! making. The other six - iowait, irq, softirq, steal, guest, guest_nice - are
+//! printed as zero because **this kernel has no separate accounting for them**,
+//! not because they are empty: interrupt time is charged to whatever the
+//! interrupt interrupted, exactly as the tick's own mode says, and a uniprocessor
+//! with no steal or guest notion has nothing to report in the others. Linux's own
+//! `irq`/`softirq` columns are time taken *out* of system and charged on their
+//! own; adding that split would mean timing every handler, which is still a
+//! measurement this kernel does not make, and printing a plausible zero there
+//! would be the "shape that looks finished while doing less" that `AGENTS.md`
+//! §3 refuses. The gap is named in `docs/ROADMAP.md` with its measurement. What
+//! *is* timed now is the other masked stretch - the syscall gate's own span,
+//! which `sched::latency` records at the gate itself; a handler's stretch needs
+//! no instrument, being architecturally bounded by its own body's length.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,6 +59,9 @@ const CORES_MAX: usize = 16;
 /// gap, but it is not Linux's answer, and `nproc`-driven pacing in a userspace
 /// scheduler needs the real split.
 static USER_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
+/// Ticks a task with a nice above zero spent in user mode - Linux's `nice`
+/// column, split out of `USER_TICKS` by the running task's own nice.
+static NICE_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
 /// Ticks charged in kernel mode, the machine's own work included.
 static SYSTEM_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
 /// Ticks where no task was running: the idle loop's own time.
@@ -66,11 +72,12 @@ static TASKS_MADE: AtomicU64 = AtomicU64::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// One tick, charged to `in_user` if a task was running and to idle if not.
+/// A user-mode tick of a task with a positive nice is `nice`, not `user`.
 ///
 /// Called from the tick interrupt, so: no allocation, no walking, three adds at
 /// most - the discipline `sched::loadavg`'s sampling already keeps.
-pub fn charge(in_user: bool, running: bool) {
-    charge_on(this_core(), in_user, running);
+pub fn charge(in_user: bool, running: bool, niced: bool) {
+    charge_on(this_core(), in_user, running, niced);
 }
 
 /// Which column a tick belongs to, on the core that took the tick.
@@ -87,12 +94,12 @@ fn this_core() -> usize {
 
 /// Charge one tick to `core`'s column. Split out so a host test can state the
 /// per-core rule on the one core the host has.
-fn charge_on(core: usize, in_user: bool, running: bool) {
+fn charge_on(core: usize, in_user: bool, running: bool, niced: bool) {
     let slot = core % CORES_MAX;
     let column = if !running {
         &IDLE_TICKS
     } else if in_user {
-        &USER_TICKS
+        if niced { &NICE_TICKS } else { &USER_TICKS }
     } else {
         &SYSTEM_TICKS
     };
@@ -114,8 +121,10 @@ pub fn count_switch() {
 /// them from one moment rather than from four separate loads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Counters {
-    /// Ticks charged in user mode.
+    /// Ticks charged in user mode by a task with nice 0 or below.
     pub user: u64,
+    /// Ticks charged in user mode by a task with a nice above zero.
+    pub nice: u64,
     /// Ticks charged in kernel mode.
     pub system: u64,
     /// Ticks where nothing was running.
@@ -130,6 +139,7 @@ pub struct Counters {
 pub fn counters() -> Counters {
     let mut total = Counters {
         user: 0,
+        nice: 0,
         system: 0,
         idle: 0,
         tasks: TASKS_MADE.load(Ordering::Relaxed),
@@ -137,17 +147,19 @@ pub fn counters() -> Counters {
     };
     for slot in 0..CORES_MAX {
         total.user += USER_TICKS[slot].load(Ordering::Relaxed);
+        total.nice += NICE_TICKS[slot].load(Ordering::Relaxed);
         total.system += SYSTEM_TICKS[slot].load(Ordering::Relaxed);
         total.idle += IDLE_TICKS[slot].load(Ordering::Relaxed);
     }
     total
 }
 
-/// One core's three columns, for `/proc/stat`'s `cpuN` line.
-pub fn core_ticks(core: usize) -> (u64, u64, u64) {
+/// One core's four columns, for `/proc/stat`'s `cpuN` line.
+pub fn core_ticks(core: usize) -> (u64, u64, u64, u64) {
     let slot = core % CORES_MAX;
     (
         USER_TICKS[slot].load(Ordering::Relaxed),
+        NICE_TICKS[slot].load(Ordering::Relaxed),
         SYSTEM_TICKS[slot].load(Ordering::Relaxed),
         IDLE_TICKS[slot].load(Ordering::Relaxed),
     )
@@ -157,6 +169,7 @@ pub fn core_ticks(core: usize) -> (u64, u64, u64) {
 pub(crate) fn reset_for_test() {
     for slot in 0..CORES_MAX {
         USER_TICKS[slot].store(0, Ordering::Relaxed);
+        NICE_TICKS[slot].store(0, Ordering::Relaxed);
         SYSTEM_TICKS[slot].store(0, Ordering::Relaxed);
         IDLE_TICKS[slot].store(0, Ordering::Relaxed);
     }
@@ -169,7 +182,7 @@ mod tests {
     use super::*;
 
     /// The one property the file depends on: a tick lands in exactly one of the
-    /// three CPU columns, so the sum of the columns is the ticks the machine has
+    /// four CPU columns, so the sum of the columns is the ticks the machine has
     /// had, and a tick with no task running is idle rather than charged to
     /// whoever happened to hold the CPU last.
     /// The split is per core, and the aggregate is the sum - a core's ticks are
@@ -178,11 +191,11 @@ mod tests {
     fn a_tick_is_charged_to_the_core_that_took_it_and_the_total_is_the_sum() {
         let _lock = crate::sched::test_lock::take();
         reset_for_test();
-        charge_on(3, false, true);
-        charge_on(3, true, true);
-        charge_on(1, false, false);
-        assert_eq!(core_ticks(3), (1, 1, 0));
-        assert_eq!(core_ticks(1), (0, 0, 1));
+        charge_on(3, false, true, false);
+        charge_on(3, true, true, false);
+        charge_on(1, false, false, false);
+        assert_eq!(core_ticks(3), (1, 0, 1, 0));
+        assert_eq!(core_ticks(1), (0, 0, 0, 1));
         assert_eq!(counters().user, 1);
         assert_eq!(counters().system, 1);
         assert_eq!(counters().idle, 1);
@@ -192,12 +205,27 @@ mod tests {
     fn a_tick_lands_in_one_mode_and_idle_means_nobody_was_running() {
         let _lock = crate::sched::test_lock::take();
         reset_for_test();
-        charge(false, true); // system, a task running in kernel mode
-        charge(true, true); // user
-        charge(true, false); // idle: the user flag cannot make nobody a caller
+        charge(false, true, false); // system, a task running in kernel mode
+        charge(true, true, false); // user
+        charge(true, false, false); // idle: the user flag cannot make nobody a caller
         let got = counters();
         assert_eq!((got.user, got.system, got.idle), (1, 1, 1));
-        assert_eq!(got.user + got.system + got.idle, 3);
+        assert_eq!(got.user + got.nice + got.system + got.idle, 3);
+    }
+
+    /// Linux's `nice` column is user time of tasks whose nice is above zero
+    /// (`account_user_time`), split from `user` by one field the scheduler
+    /// already keeps - not a second clock.
+    #[test]
+    fn a_niced_task_is_charged_to_nice_not_user() {
+        let _lock = crate::sched::test_lock::take();
+        reset_for_test();
+        charge(true, true, true); // a niced task in user mode
+        charge(true, true, false); // a plain user tick
+        let got = counters();
+        assert_eq!((got.user, got.nice), (1, 1));
+        assert_eq!(core_ticks(0), (1, 1, 0, 0));
+        assert_eq!(got.user + got.nice + got.system + got.idle, 2);
     }
 
     /// Creation and switching are counted where they happen, and nothing else
@@ -211,6 +239,6 @@ mod tests {
         count_switch();
         let got = counters();
         assert_eq!((got.tasks, got.switches), (2, 1));
-        assert_eq!(got.user + got.system + got.idle, 0);
+        assert_eq!(got.user + got.nice + got.system + got.idle, 0);
     }
 }

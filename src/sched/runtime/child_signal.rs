@@ -1434,8 +1434,11 @@ pub fn charge_cpu(in_user: bool) {
             };
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        // The machine's own counters: one tick in exactly one of the three CPU
-        // columns (`sched::cpustat`, `/proc/stat`'s `cpu` line).
+        // The machine's own counters: one tick in exactly one of the four CPU
+        // columns (`sched::cpustat`, `/proc/stat`'s `cpu` line). A user-mode
+        // tick of a task whose nice is above zero is the `nice` column, not
+        // `user` - Linux's `account_user_time` split, from the nice this
+        // scheduler already holds.
         //
         // "Nobody was running" is `current == SCHED_ID`, not "no current task":
         // the scheduler's own loop *is* the current task whenever it has nothing
@@ -1444,7 +1447,8 @@ pub fn charge_cpu(in_user: bool) {
         // scheduler and `/proc/stat`'s idle column would stay zero on a sleeping
         // machine - which is the reading the pin caught on its first boot.
         let running = !super::is_scheduler(t.cur());
-        crate::sched::cpustat::charge(in_user, running);
+        let niced = in_user && current.is_some_and(|task| task.nice > 0);
+        crate::sched::cpustat::charge(in_user, running, niced);
         // The load average's sample, on Linux's own schedule: one tick in every
         // five seconds, not every tick. `active` is Linux's `nr_running +
         // nr_uninterruptible`: the ready queues, the one task that is running

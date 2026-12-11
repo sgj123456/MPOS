@@ -707,6 +707,8 @@ _Anchors:_
 - had never taken an interrupt - the one kind of lie `AGENTS.md` §3 forbids. Both are recorded in
 - the scheduler places a task by its `home_core`, so pinning is a named gap
 
+**The `nice` column, served (2026-12-12).** §6.100 left the `cpu` line's unaccounted columns as zeros, and `src/sched/cpustat.rs`'s header explains why each was honest. One of them was not missing a dimension: `nice` is Linux's **user** time of the tasks whose nice is above zero (`account_user_time` splits a user tick on `task_nice(tsk) > 0`), and this kernel already stores every task's nice. `cpustat::charge` now takes the running task's nice from the tick's own table borrow and charges a user-mode tick to `NICE_TICKS` when it is positive; the aggregate `Counters`, `core_ticks` and `/proc/stat`'s field 2 of both `cpu` and `cpuN` carry it. The `t-procstat` pin forks a nice-10 child that burns 400 ms in user mode and waits for it: both machines move the new column and not `user` - x86_64 `(nice 98, user 6)`, aarch64 `(nice 100, user 2)` - while the nice-0 burn still moves `user` in the case above. The other six columns (iowait/irq/softirq/steal/guest/guest_nice) stay named, for the reasons the module header gives.
+
 ## §6.101 `/proc/<pid>/stat`'s nice pair were two literals (LANDED 2026-11-07)
 
 `/proc/<pid>/stat` fields 18 and 19 — `priority` and `nice` — were the string literals `"20"` and `"0"`, so a process that had called `setpriority` was still described by a `ps` as nice 0 at priority 20. It is one number reported twice …

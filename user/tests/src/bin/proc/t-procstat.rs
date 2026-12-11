@@ -25,9 +25,12 @@
 //!
 //! What this kernel does *not* keep is a per-vector interrupt count and a
 //! separate irq/softirq time split, so the `intr` line is **absent** rather than
-//! zero (a zero there would claim no interrupt was ever taken) and the seven
-//! columns this kernel has no dimension for print zero - both stated in
-//! `src/sched/cpustat.rs`'s header and named as gaps in `docs/ROADMAP.md`.
+//! zero (a zero there would claim no interrupt was ever taken) and the six
+//! columns this kernel has no dimension for (iowait, irq, softirq, steal, guest,
+//! guest_nice) print zero - both stated in `src/sched/cpustat.rs`'s header and
+//! named as gaps in `docs/ROADMAP.md`. `nice` is served: a user-mode tick of a
+//! task whose nice is above zero lands there, not in `user` - Linux's
+//! `account_user_time` split from the nice the scheduler already holds.
 
 use mpos_user_tests::{Report, host_run};
 use std::time::{Duration, Instant};
@@ -191,6 +194,46 @@ fn the_columns_are_the_time_the_machine_spent(r: &mut Report) {
             idle_before, slept.cpu.idle
         ),
         slept.cpu.idle > idle_before,
+    );
+}
+
+/// Linux's `nice` column is the user time of tasks whose nice is above zero
+/// (`account_user_time`), split from `user` by the scheduler's own nice. A
+/// niced child that burns user mode must move `nice`, not `user`; the parent
+/// keeps nice 0 and only waits, so its own ticks are far below the child's.
+fn the_nice_column_is_a_niced_tasks_user_time(r: &mut Report) {
+    let Some(before) = read_stat() else {
+        r.check("the machine has a /proc/stat", false);
+        return;
+    };
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: this process is the child; nobody else is changed.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        burn(400_000);
+        unsafe { libc::_exit(0) };
+    }
+    if child < 0 {
+        r.check("a niced child could be forked", false);
+        return;
+    }
+    let mut status = 0;
+    unsafe { libc::waitpid(child, &mut status, 0) };
+    let Some(after) = read_stat() else {
+        r.check("the machine still has a /proc/stat", false);
+        return;
+    };
+    let nice_delta = after.cpu.nice.saturating_sub(before.cpu.nice);
+    let user_delta = after.cpu.user.saturating_sub(before.cpu.user);
+    r.check(
+        &format!("a niced spinner moves the nice column ({nice_delta} ticks)"),
+        nice_delta > 0,
+    );
+    r.check(
+        &format!(
+            "and its ticks are not counted as user time (nice {nice_delta}, user {user_delta})"
+        ),
+        user_delta < nice_delta,
     );
 }
 
@@ -424,6 +467,7 @@ fn main() {
     let mut r = Report::new();
     the_cpu_line_is_ten_columns_of_counters(&mut r);
     the_columns_are_the_time_the_machine_spent(&mut r);
+    the_nice_column_is_a_niced_tasks_user_time(&mut r);
     the_second_line_of_the_file_is_the_boot_instant(&mut r);
     the_task_and_switch_counters_count(&mut r);
     the_runnable_and_blocked_counts_read(&mut r);
