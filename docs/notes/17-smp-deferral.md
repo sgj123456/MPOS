@@ -1635,3 +1635,27 @@ hooks now share one `wait_tx_room` helper that waits under `TX_STALL_POLLS` and 
 directly; `loopback_echoes` answers false on a wire that never drains rather than reporting a dead
 receiver. Full `cargo xtask test` after the change: green both arms, x86_64 369 programs
 `kunit 450/0`, aarch64 368 programs `kunit 426/0`.
+
+**The refused-load corruption lands on the constructor's stack constants, not the heap
+destinations (2026-12-11).** A clean HEAD (no BSS pad, no in-guest diagnostic) reproduced
+`sched.refused_load_returns_frames` in a plain gate's lane 1; the serial is
+`build/cleanhit-lane1-serial.log`. A QEMU gdb watchpoint on the heap destination (`buffer + 0x98`,
+buffer at `0xffff800042a11000` in every lane) logged only the constructor's own byte stores and the
+`vec![0u8; 8192]` memset, with no foreign store, yet that lane failed. Dumping the kernel stack at
+the `bl elf::parse` site explains it: in the failing lane the constructor's constant slot at
+`sp + 0x80` reads `0x00000000000000ff 0x0000000000000000`, while a clean lane's same slot reads
+`0x0000000000400000 0x0000000000000040` (`image_base` and `e_phoff`). The compiler materialises
+those header/phdr words in stack scratch and byte-stores them into the heap image; corrupt the
+scratch and the heap image is built wrong - `w152=0xff, w160=0` is the phdr fields' copy, not the
+writer's target. So the open writer is a **second user of the boot task's stack region** (or a DMA
+into it), not a heap allocator owner.
+
+The gdb instrumentation that made this readable: hardware breakpoints survive the kernel's page
+table switch where the software ones do (`hbreak *0xffffffff802f43d4` is the constructor's
+`mov x20, x0`, `hbreak *0xffffffff802f4728` its `bl elf::parse`; a byte-pattern scan of the
+unstripped twin avoids the other 8 KiB constructor at `0xffffffff802f3dac`, which is
+`table_borrow_is_enforced` and was the first, wrong match). The watchpoint on `sp + 0x80` built at
+the constructor could not be armed from inside a gdb stop callback on this QEMU; a statically armed
+watch on a candidate stack address works but is occupied by boot frames on most lanes. The next
+measurement is to name the second stack user: which task's stack range contains the boot stack
+address at the corrupting instant, or which device programs a DMA there.
