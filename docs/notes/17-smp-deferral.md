@@ -1627,3 +1627,11 @@ loaded lane. Measured after the fix: full `cargo xtask test` green both arms - x
 `kunit 450/0`, aarch64 368 programs `kunit 426/0` - with `arch.console_receive` OK in every lane
 boot. The separate x86_64 `timer frame rip changed ... now 0` GPF this round (a known open
 interrupt-frame reading, `docs/notes/08-security-hardening.md` §8.0.20) is unrelated and still open.
+
+**The loopback echo took the same drop path (2026-12-11, follow-up).** `pl011::loopback_echoes` -
+the receiver check that runs at boot, before the tty probe - also wrote its probe through
+`write_byte`, so it inherited the same silent drop when the transmit FIFO was full. Both loopback
+hooks now share one `wait_tx_room` helper that waits under `TX_STALL_POLLS` and then writes `DR`
+directly; `loopback_echoes` answers false on a wire that never drains rather than reporting a dead
+receiver. Full `cargo xtask test` after the change: green both arms, x86_64 369 programs
+`kunit 450/0`, aarch64 368 programs `kunit 426/0`.

@@ -276,14 +276,21 @@ pub fn read_byte() -> Option<u8> {
 /// silently - the boot cannot type into a headless run, but it can prove the read
 /// half of the console actually reads. Returns whether the probe byte echoed back.
 pub fn loopback_echoes(probe: u8) -> bool {
-    let cr = read(CR);
     // The transmit interrupt must not write a console byte through `DR` while
     // `LBE` is on: that byte would land in the receive FIFO and be read as the
     // "echo". Mask it across the whole window (see `inject_via_loopback`).
     let tx_on = read(IMSC) & IMSC_TXIM != 0;
     imsc_set(IMSC_TXIM, false);
+    // The same room wait the injected probe uses: `write_byte` drops a byte it
+    // cannot make room for, and a dropped probe would make this check report a
+    // dead receiver.
+    if !wait_tx_room() {
+        imsc_set(IMSC_TXIM, tx_on);
+        return false;
+    }
+    let cr = read(CR);
     write(CR, cr | CR_LBE);
-    write_byte(probe);
+    write(DR, probe as u32);
     // A bounded poll: in loopback the echo is internal and immediate, so an empty
     // FIFO here means the RX path is genuinely broken, not merely slow.
     let mut echoed = None;
@@ -297,6 +304,23 @@ pub fn loopback_echoes(probe: u8) -> bool {
     write(CR, cr & !CR_LBE);
     imsc_set(IMSC_TXIM, tx_on);
     echoed == Some(probe)
+}
+
+/// Wait until the transmit FIFO can take one byte, under the polled writer's own
+/// [`TX_STALL_POLLS`] bound. A caller that writes `DR` directly - the loopback
+/// probes - has no drop path of its own, so it must not inherit `write_byte`'s:
+/// a probe that vanished would be reported as a broken receiver or a missing
+/// injection.
+fn wait_tx_room() -> bool {
+    let mut polls = 0u32;
+    while read(FR) & FR_TXFF != 0 {
+        polls += 1;
+        if polls >= TX_STALL_POLLS {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
 }
 
 /// Put `byte` into the receive FIFO using the UART's own loopback, without a
@@ -328,14 +352,9 @@ pub fn inject_via_loopback(byte: u8) -> bool {
     // Make room *before* turning loopback on: the FIFO may already hold the
     // console's own bytes, and `write_byte` would drop ours at its stall bound
     // rather than wait. `TXIM` is masked, so no new byte joins this queue.
-    let mut polls = 0u32;
-    while read(FR) & FR_TXFF != 0 {
-        polls += 1;
-        if polls >= TX_STALL_POLLS {
-            imsc_set(IMSC_TXIM, tx_on);
-            return false;
-        }
-        core::hint::spin_loop();
+    if !wait_tx_room() {
+        imsc_set(IMSC_TXIM, tx_on);
+        return false;
     }
     let cr = read(CR);
     write(CR, cr | CR_LBE);
