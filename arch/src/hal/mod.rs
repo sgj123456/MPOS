@@ -1822,6 +1822,15 @@ pub fn map_mmio_window(phys: usize, len: usize) -> Option<usize> {
     <Current as Paging>::map_mmio_window(phys, len)
 }
 
+/// The kernel's own text range, from the linker's section boundaries.
+///
+/// A reader that has to tell a return address from a stack word asks this; the
+/// range is exact because it is the linker's, not a guessed image span.
+#[inline]
+pub fn kernel_text_range() -> core::ops::Range<usize> {
+    crate::arch::kernel_sections().text
+}
+
 /// Translate a kernel-visible address in the active address space.
 #[inline]
 pub fn translate(virt: usize) -> Option<(usize, MapFlags)> {

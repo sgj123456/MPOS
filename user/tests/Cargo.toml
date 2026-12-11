@@ -985,6 +985,10 @@ name = "t-proc-timers"
 path = "src/bin/proc/t-proc-timers.rs"
 
 [[bin]]
+name = "t-proc-stack"
+path = "src/bin/proc/t-proc-stack.rs"
+
+[[bin]]
 name = "t-proc-words"
 path = "src/bin/proc/t-proc-words.rs"
 

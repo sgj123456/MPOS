@@ -4439,11 +4439,14 @@ the probe now reads the 1.7 MB `maps` body eight times, holds 60 000 descriptors
 60 000 pipes, exits, and the machine is alive with no `allocation failed` line - the
 end of the §8.0.6 thread that began at `allocation failed: 1245184`.
 
-- [~] **`/proc/<pid>/stack`** — absent, and `ENOENT` is Linux's own answer for a kernel without
-  `CONFIG_STACKTRACE`. A debugger's next-best readers are served and were what identified the wait
-  in a guest report: `wchan` (the park site) and `/proc/<pid>/syscall` (the parked call and its
-  arguments). The backtrace itself is a named gap: it needs a frame-pointer walk this kernel does
-  not keep (`docs/notes/` appendix-status-board, R.Remaining).
+- [x] **`/proc/<pid>/stack`** — served at both `/proc/<pid>/stack` and
+  `/proc/<pid>/task/<tid>/stack`, `0400` and behind the `ptrace_may_access` rule, as `[<0>]`
+  lines carrying the kernel-stack words that fall inside the linker's text range (raw addresses:
+  the image has no kallsyms table to name them, and a data word that points into code can print
+  as a frame - the same trade the aarch64 fault report makes). A zombie's stack is `ENOENT`, like
+  `try_get_task_stack` failing. Pinned by `t-proc-stack` (4 claims) and measured on both arms:
+  x86_64 370 programs `kunit 450/0`, aarch64 369 programs `kunit 426/0` (`docs/notes/`
+  §6.214).
 
 - [x] **the VMA table's ceiling is survivable, measured** — 65 000 kept-apart mappings on a 1 GiB
   guest (`bbox`: `maps made: 65000`, machine alive, no allocation-failed line). `map_frames` and

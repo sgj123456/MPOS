@@ -2757,3 +2757,34 @@ Item 450 fixed one door into the four-core placement rule. Running the whole sui
 
 10 of 12 four-core boots hung, one died `#PF rbp-0x48` in `sleep_until`, every lane was one core; [archive](archive/landed-records.md), reason `may_run_on`'s comment.
 
+
+## §6.214 `/proc/<pid>/stack` is served (2026-12-11)
+
+### What was missing
+
+The file had no node at all: `/proc/<pid>/stack` and `/proc/<pid>/task/<tid>/stack` both returned
+`ENOENT` because this kernel keeps no frame-pointer chain on aarch64 and had no reader for the one
+the x86_64 build does keep. The ROADMAP named it a gap rather than a promise; `t-proc-stack`
+exists now and makes it a promise.
+
+### What it serves
+
+`/proc/<pid>/stack` and `/proc/<pid>/task/<tid>/stack` are generated files, `0400`, behind the same
+`ptrace_may_access` rule `maps`/`smaps` use (`crate::sched::may_inspect`). The body is the words in
+the task's own kernel-stack range that fall inside `kernel_sections().text` - the same reading the
+aarch64 fault report's `walked_stack` uses - printed one per line as `[<0>] 0x...`. There are no
+symbols in the image to name, so a raw address is the honest frame; a data word that happens to
+point into the text range can appear as one frame, which the fault report accepts for the same
+reason. A zombie's and a reaped task's stack is absent, so the read is `ENOENT`, like
+`try_get_task_stack` failing on Linux.
+
+The table lock is held across the stack scan so a concurrent reap cannot return the range to the
+frame allocator under the reader; up to 64 candidate addresses are collected under the lock and
+formatted after it.
+
+### Measured
+
+`t-proc-stack`: `/proc/self/stack` reads 64 `[<0>]` lines on aarch64 (the syscall path's return
+addresses), is mode `0400`, a parent reads a blocked child's stack through the ptrace rule (21
+frames), and an unreaped zombie's read is `ENOENT`. Full `cargo xtask test` green both arms:
+x86_64 370 programs `kunit 450/0`, aarch64 369 programs `kunit 426/0`.

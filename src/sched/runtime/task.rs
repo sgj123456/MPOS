@@ -4307,6 +4307,52 @@ pub fn current_stack_range() -> Option<(usize, usize)> {
     })
 }
 
+/// The kernel-stack frames of `id` that look like return addresses, one
+/// `[<0>] 0x...` line each - the body of `/proc/<pid>/stack`.
+///
+/// There is no frame-pointer chain to walk on both machines (only the x86_64
+/// half is built with frame pointers), so this uses the same reading the
+/// aarch64 fault report does: every word in the task's own kernel-stack range
+/// that falls inside the kernel's text range can only be a return address (a
+/// data word that happens to point into code prints as one frame, which is the
+/// fault report's accepted trade). The table lock is held for the scan so a
+/// concurrent reap cannot return the range to the allocator under the reader;
+/// up to `max` addresses are collected under the lock and formatted after it.
+///
+/// `None` when the task is gone, has no stack of ours (the boot task), or has
+/// exited - the same absence Linux's `try_get_task_stack` has.
+pub fn stack_trace_text(id: TaskId, max: usize) -> Option<alloc::string::String> {
+    let mut words = [0usize; 64];
+    let want = max.min(words.len());
+    let count = with_table(|t| {
+        let task = t.tasks.get(id.0)?.as_ref()?;
+        if task.exited {
+            return None;
+        }
+        let stack = task.stack.as_ref()?;
+        let text = crate::hal::kernel_text_range();
+        let mut found = 0usize;
+        let mut at = stack.top();
+        while at > stack.base && found < want {
+            at -= core::mem::size_of::<usize>();
+            // SAFETY: the task is live, so its own stack range is mapped; the
+            // word may change under a running task, which is a torn reading and
+            // not a memory-safety question.
+            let word = unsafe { core::ptr::read_volatile(at as *const usize) };
+            if text.contains(&word) {
+                words[found] = word;
+                found += 1;
+            }
+        }
+        Some(found)
+    })?;
+    let mut out = alloc::string::String::new();
+    for word in &words[..count] {
+        out.push_str(&alloc::format!("[<0>] {word:#x}\n"));
+    }
+    Some(out)
+}
+
 /// The descriptor table of the running task: what its fd numbers index.
 ///
 /// Before [`init`] there is no running task to ask - the boot code is not one

@@ -2592,6 +2592,32 @@ fn wchan_text(tid: usize) -> Option<String> {
     }
 }
 
+/// `/proc/<pid>/stack`: the kernel stack's return-address candidates, or
+/// `ENOENT` when the task is gone, a zombie, or not ours to inspect.
+///
+/// The authority is the same `ptrace_may_access` question `maps`/`smaps` ask
+/// (`crate::sched::may_inspect`), because a kernel stack is memory the process
+/// did not choose to publish. The frames are the machine's text-range words in
+/// the task's own kernel stack ([`crate::sched::stack_trace_text`], whose note
+/// says why a scan rather than a frame-pointer walk); Linux prints `[<0>]`
+/// before each frame and a kernel without kallsyms prints the raw address after
+/// it, which is the honest shape this machine can produce - there are no
+/// symbols in a stripped image to name.
+fn stack_text(slot: usize) -> Option<String> {
+    #[cfg(target_os = "none")]
+    {
+        if crate::sched::may_inspect(crate::sched::TaskId(slot)) != Some(true) {
+            return None;
+        }
+        crate::sched::stack_trace_text(crate::sched::TaskId(slot), 64)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = slot;
+        None
+    }
+}
+
 /// `/proc/<pid>/io`'s seven lines, rendered from the counters.
 ///
 /// A pure function so the shape is pinned by a host test - the numbers come from
@@ -4899,6 +4925,9 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
     // `/proc/<pid>/task/<leader>/wchan` both read `0` while
     // `/proc/<pid>/task/<worker>/wchan` reads `anon_pipe_read`.
     node.add("wchan", NodeKind::File, maybe_file(move || wchan_text(tid)));
+    // The kernel stack's frames, at the thread's name too: Linux binds
+    // `/proc/<pid>/task/<tid>/stack`, and it is the thread's own stack.
+    node.add("stack", NodeKind::File, owner_file(move || stack_text(tid)));
     // The bytes and calls *this thread* moved - the per-thread spelling, where
     // `/proc/<pid>/io` is the group's. Measured (the shape.c probe,
     // Linux 7.2.14): a process whose worker had read 352402 bytes read
@@ -5563,6 +5592,13 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
         "wchan",
         NodeKind::File,
         maybe_file(move || wchan_text(slot)),
+    );
+    // The kernel stack's return-address candidates, `0400` and behind the
+    // ptrace rule - a kernel stack is not a file the process published.
+    node.add(
+        "stack",
+        NodeKind::File,
+        owner_file(move || stack_text(slot)),
     );
     // What the program was handed when it was executed, in the bytes its
     // initial stack carries - the same copy a `fork` child inherits and an
