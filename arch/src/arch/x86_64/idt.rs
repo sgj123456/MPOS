@@ -38,6 +38,29 @@ use super::pic;
 
 static IDT: Once<InterruptDescriptorTable> = Once::new();
 
+/// Interrupts this machine has taken since boot - the total `/proc/stat`'s
+/// `intr` line prints.
+///
+/// Counted once from each hardware **IRQ** entry below (the PIT tick, the
+/// local-APIC timer, the posted-work IPI, the serial line, the virtio block and
+/// net messages, the PS/2 pair). CPU exceptions are not interrupts and are not
+/// counted - Linux's `intr` total is the sum of its per-IRQ counters - and a
+/// spurious delivery is not serviced at all. The per-source list behind the
+/// total is a named gap (`docs/ROADMAP.md`, item 213): this port keeps one
+/// total, not a vector table.
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// One hardware interrupt was taken at the entry named by the caller.
+#[inline]
+fn note_interrupt() {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The total [`note_interrupt`] has counted. See [`crate::hal::Cpu::interrupts_taken`].
+pub(crate) fn interrupts_taken() -> u64 {
+    INTERRUPTS.load(Ordering::Relaxed)
+}
+
 /// The vector the virtio-net adapter's MSI-X entry points at: clear of the
 /// PIC's 32..47 and of every architecturally reserved slot. The driver arms
 /// the device to raise it when a frame lands; until it does, the handler
@@ -217,6 +240,7 @@ pub fn load_here() {
 
 /// The wake-up a started core answers: one turn of kernel code, then the EOI.
 extern "x86-interrupt" fn ipi_work(_frame: InterruptStackFrame) {
+    note_interrupt();
     super::smp::note_interrupt();
     // A shootdown asks this core to drop a translation another core has just
     // replaced. Serving it at the next scheduler turn leaves a window as wide
@@ -285,6 +309,7 @@ pub(super) struct TrapRegs {
 /// delivery point and the only one a program that never calls can reach
 /// (`deliver_at_trap`, `docs/notes/` §2.13).
 extern "C" fn rust_timer(frame: *mut TrapRegs, in_user: bool) {
+    note_interrupt();
     super::timer::tick();
     // Charge the tick to the process that was running before the interrupt,
     // attributed user or system by the ring the core was left in: a code
@@ -540,6 +565,7 @@ extern "C" fn frame_rsp_changed(was: usize, now: usize, phase: u32) {
 extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {}
 
 extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
+    note_interrupt();
     // The APIC, not the PIC, raised this one: the 8259's EOI port knows nothing
     // about it, and a vector left in service would block this one and every
     // lower-priority delivery. EOI before preempting for the same reason the PIT
@@ -563,6 +589,7 @@ extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
 /// the task it wakes runs when this handler returns and the scheduler next gets
 /// a turn - not here, on the interrupt's own stack.
 extern "x86-interrupt" fn serial(_frame: InterruptStackFrame) {
+    note_interrupt();
     crate::arch::x86_64::serial::drain_into_tty();
     // After the drain, so what the echoed input queued is carried by this same
     // visit rather than waiting for the next one.
@@ -590,11 +617,13 @@ extern "x86-interrupt" fn serial(_frame: InterruptStackFrame) {
 /// request. A preempt here would switch another task in mid-operation —
 /// exactly the re-entrancy the unmasked poll exists to avoid.
 extern "x86-interrupt" fn virtio_blk(_frame: InterruptStackFrame) {
+    note_interrupt();
     crate::hal::kernel::service_blk();
     super::lapic::eoi();
 }
 
 extern "x86-interrupt" fn virtio_net(_frame: InterruptStackFrame) {
+    note_interrupt();
     crate::hal::kernel::service_network();
     // End the delivery before anything that might switch away, exactly as
     // the clock handler does with the PIC: a switch from here does not
@@ -617,6 +646,7 @@ extern "x86-interrupt" fn virtio_net(_frame: InterruptStackFrame) {
 /// Nothing here switches tasks: the node wakes its readers, and they run on
 /// the scheduler's next turn.
 extern "x86-interrupt" fn ps2(_frame: InterruptStackFrame) {
+    note_interrupt();
     crate::hal::kernel::service_ps2();
     if super::ioapic::keyboard_routed() {
         super::lapic::eoi();
@@ -632,6 +662,7 @@ extern "x86-interrupt" fn ps2(_frame: InterruptStackFrame) {
 /// named no controller delivers IRQ1 here, and the PIC's port is the only
 /// EOI that means anything to it.
 extern "x86-interrupt" fn ps2_pic(_frame: InterruptStackFrame) {
+    note_interrupt();
     crate::hal::kernel::service_ps2();
     super::pic::end_of_interrupt(1);
 }

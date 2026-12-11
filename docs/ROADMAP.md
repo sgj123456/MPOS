@@ -412,9 +412,11 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
   `current != SCHED_ID` - which also stopped the load average flooring an idle machine at about 0.9 and
   `procs_running` at one. **Named gaps:** the irq/softirq/steal/guest/guest_nice columns print zero
   because this kernel keeps no such dimension (interrupt time is charged to what it interrupted; Linux
-  times handlers out of system separately, which needs per-handler timing), and the `intr` line is
-  absent rather than zero because there is no per-vector count - a zero would claim the machine never
-  took an interrupt. Pin `t-procstat` (§6.100, item 213)
+  times handlers out of system separately, which needs per-handler timing), and the `intr` line's
+  **per-source tail** is absent rather than a row of zeros because this kernel keeps one total
+  (`hal::interrupts_taken`, counted at each hardware-IRQ entry on both machines; pinned by
+  `t-procstat`'s `intr` growth) and not a vector table - a zero row would claim the machine never took
+  an interrupt. Pin `t-procstat` (§6.100, item 213)
 - [x] `/proc/<pid>/stat`'s nice pair are the stored nice, not two literals - fields 18/19 read
       `20 + nice` and `nice` where they used to be the constants `20`/`0`, so a `ps` on a reniced
       process no longer prints nice 0 (measured: nice 19 reads `39`/`19` on a current host; the

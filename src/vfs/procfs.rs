@@ -6865,9 +6865,11 @@ impl ProcFs {
         // (user, nice, system, idle, iowait - `sched::cpustat`); the rest are
         // printed as zero because the dimensions themselves are not accounted
         // here, which the module header states and `docs/ROADMAP.md` names as a
-        // gap. The `intr` line is **absent** rather than zero: this kernel does
-        // not keep a per-vector interrupt count, and a zero there would claim
-        // no interrupt had ever been taken - the one kind of lie `AGENTS.md` §3
+        // gap. The `intr` line carries the machine's **total**, counted at each
+        // hardware-IRQ entry (`hal::interrupts_taken`); its per-source tail is
+        // absent rather than a list of zeros, because this kernel counts a
+        // total and not a vector table - and a zero list there would claim no
+        // interrupt had ever been taken, the one kind of lie `AGENTS.md` §3
         // forbids.
         // `cpuN` lines: one per core the machine brought up, which is what
         // `nproc --all` and `os.cpu_count()` count. Their fields are the core's
@@ -6900,8 +6902,16 @@ impl ProcFs {
                         ),
                     );
                 }
+                #[cfg(target_os = "none")]
+                let interrupts = crate::hal::interrupts_taken();
+                // The host has no kernel interrupts to count: the file is
+                // rendered for its unit tests, and there is no machine under
+                // them. Zero is what "none taken" honestly is there.
+                #[cfg(not(target_os = "none"))]
+                let interrupts = 0u64;
                 alloc::format!(
-                    "cpu  {cpu}\n{per_core}ctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\n",
+                    "cpu  {cpu}\n{per_core}intr {}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\n",
+                    interrupts,
                     counters.switches,
                     boot_seconds(),
                     counters.tasks,

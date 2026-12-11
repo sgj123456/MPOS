@@ -476,6 +476,11 @@ impl crate::hal::Cpu for crate::hal::Current {
     }
 
     #[inline]
+    fn interrupts_taken() -> u64 {
+        idt::interrupts_taken()
+    }
+
+    #[inline]
     fn set_thread_pointer(base: usize) {
         // `IA32_FS_BASE` (0xC000_0100): the base `%fs`-relative accesses resolve
         // against. The two halves go in separately because `wrmsr` reads them from

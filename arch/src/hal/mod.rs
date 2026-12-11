@@ -188,6 +188,17 @@ pub trait Cpu {
     /// Bring up interrupts: descriptors, the interrupt controller, the clock.
     fn init_interrupts();
 
+    /// Interrupts this machine has taken since boot - the total `/proc/stat`'s
+    /// `intr` line prints.
+    ///
+    /// Counted once at each hardware interrupt's own entry, and **not** for
+    /// exceptions: Linux's `intr` total is the sum of its per-IRQ counters,
+    /// and a fault is not an IRQ. The per-source list behind the total is
+    /// still a named gap - this machine keeps one total, not a vector table -
+    /// so the line stops at the number rather than printing a set of zeros
+    /// that would claim no interrupt was ever taken.
+    fn interrupts_taken() -> u64;
+
     /// Point this core's thread pointer at `base`. The register a `TPIDR_EL0` /
     /// `%fs`-relative access resolves against, so it is one per core and every
     /// task that owns thread-local storage must have the scheduler reinstall it
@@ -1710,6 +1721,12 @@ pub fn enable_user_simd() {
 #[inline]
 pub fn init_interrupts() {
     <Current as Cpu>::init_interrupts()
+}
+
+/// Interrupts this machine has taken since boot. See [`Cpu::interrupts_taken`].
+#[inline]
+pub fn interrupts_taken() -> u64 {
+    <Current as Cpu>::interrupts_taken()
 }
 
 /// Point this core's thread pointer at `base` (see [`Cpu::set_thread_pointer`]).

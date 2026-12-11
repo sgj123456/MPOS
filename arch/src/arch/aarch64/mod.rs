@@ -779,6 +779,11 @@ impl crate::hal::Cpu for crate::hal::Current {
     }
 
     #[inline]
+    fn interrupts_taken() -> u64 {
+        vectors::interrupts_taken()
+    }
+
+    #[inline]
     fn set_thread_pointer(base: usize) {
         vectors::set_thread_pointer(base)
     }

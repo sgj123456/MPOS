@@ -82,12 +82,28 @@
 //! registers (the kernel's scratch) into the record as it goes past.
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use core::fmt::Write;
 
 use super::context::{self, UserFrame};
 use super::{gic, halt, pl011, timer};
+
+/// Interrupts this machine has taken since boot - the total `/proc/stat`'s
+/// `intr` line prints.
+///
+/// One increment per taken IRQ at [`irq`]'s entry, the one door every GIC
+/// INTID passes through on this machine (timer, virtual timer, block window,
+/// console, SGIs). Exceptions are not interrupts and are not counted - Linux's
+/// `intr` total is the sum of its per-IRQ counters. The per-source list behind
+/// the total is a named gap (`docs/ROADMAP.md`, item 213): this port keeps one
+/// total, not an INTID table.
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// The total [`irq`] has counted. See [`crate::hal::Cpu::interrupts_taken`].
+pub(crate) fn interrupts_taken() -> u64 {
+    INTERRUPTS.load(Ordering::Relaxed)
+}
 
 /// The `ESR_EL1` exception class for a `svc` taken from AArch64.
 ///
@@ -978,6 +994,7 @@ pub fn table() -> u64 {
 /// means the kernel was running on its behalf. The same attribution x86_64 gets
 /// from the interrupted frame's code segment.
 extern "C" fn irq(frame: *mut ()) {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
     let intid = gic::acknowledge();
     let mut ticked = false;
     // The interrupted state is in `SPSR_EL1` and the interrupted address in
