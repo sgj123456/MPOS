@@ -263,10 +263,14 @@ fn discard_codes() {
 /// Two tasks at the same priority take turns.
 ///
 /// The record is this case's own, and it is proved complete before it is read:
-/// a shared `RECORD`/`drain()` pair once showed `[0, 1, 1, 0, …]` while the
-/// same run's per-slice printout alternated perfectly - the rotation had taken
-/// turns and the scaffold's array still had a writer (`docs/notes/`
-/// §17-smp-deferral's "the printout alternates").
+/// the two tasks are gone (their last write is `ALT_DONE`) before the array is
+/// walked, so a slice recorded after the read cannot be reported as a duplicate.
+/// The loop carries **no console write**: `claim_wire` parks a task while
+/// another core holds the wire, so a printing task is legitimately not
+/// runnable and its peer recording twice is not a rotation failure. Measured
+/// 2026-12-12, the per-slice printout was this case's own duplicate source; the
+/// other was a second ready entry from a wake over a task left ready beside its
+/// sleep entry, fixed in `push_ready_deferred` (`docs/notes/` §17-smp-deferral).
 static ALT_RECORD: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
 static ALT_LEN: AtomicUsize = AtomicUsize::new(0);
 static ALT_DONE: AtomicUsize = AtomicUsize::new(0);
@@ -289,12 +293,8 @@ fn alternating(_info: &crate::boot::BootInfo) -> Result<(), String> {
         // machine happened to place them.
         for who in [0u8, 1] {
             spawn_on_core(0, move || {
-                for slice in 0..5 {
+                for _ in 0..5 {
                     alternating_record(who);
-                    println!(
-                        "task {who} runs slice {slice} on core {}",
-                        crate::hal::core_index()
-                    );
                     yield_now();
                 }
                 ALT_DONE.fetch_add(1, Ordering::Release);

@@ -1339,6 +1339,37 @@ case's, after `drain()` returned) are still writing it - a scaffold race, not th
 next step is to give `alternating` its own record and have `drain()` prove the two tasks are
 gone before reading, rather than widening the slack.
 
+**The duplicate slice was a second ready entry - and the case's print was the other door (measured
+2026-12-12).** With the case's own record and the `ALT_DONE` proof in place, six-lane x86_64 sweeps
+still reddened three times in a row with `[0, 0, 1, 1, …]` pairs (one, one and two lanes), and the
+per-slice printout now agreed with the record: the tasks really ran twice. A diagnostic at each
+repeat found the peer **queued and eligible** at that instant (`peer queued=true`, `affinity=1`,
+`home_core=0`), so the picker had not skipped it. A self-test assert in `push_ready_deferred` then
+caught the state on a later sweep:
+
+```
+task TaskId(2) was pushed into band 1 while already queued there (sleeping=false, caller=src/sched/policy.rs:561:22)
+```
+
+The caller is `Scheduler::wake`, and the task was ready and sleeping at once - the stop-park state
+`leave_ready` documents. The wake popped the sleep entry and pushed a second ready entry; the
+picker then gave that task two turns per rotation. The queues are **sets** now:
+`push_ready_deferred` refuses an id already in its band, and `push_sleeper` rebuilds away an older
+entry for the same id; host pins `a_task_is_queued_once`, `a_task_sleeps_once` and
+`a_wake_of_a_ready_sleeper_keeps_one_turn`.
+
+The other source was the case's per-slice `println!`. `console::claim_wire` parks a task while
+another core holds the wire, so a printing task is legitimately not runnable and its peer then
+records twice; the diagnostic's "peer queued at the record" is that waiter woken by the wire's
+release. The loop no longer writes - the record and `ALT_DONE` are the evidence - and the claim
+keeps its tolerance of two repeats for a timer tick that lands between a pick and the task's first
+record.
+
+After both: three six-lane x86_64 sweeps `PASS 370 programs, 6 lanes, kunit 450/0`, with 2, 1 and 0
+repeat lines (those are the timer boundary above, inside the claim's slack); the three red gates
+before the fix are the counterfactual. Full gate `GATE_EXIT=0` at six lanes: host 1708/0, x86_64
+370 programs (kunit 450/0), aarch64 369 programs (kunit 432/0).
+
 **One aarch64 kunit red in an otherwise green pair of runs, of a case this work never touched.**
 `sched.refused_load_returns_frames` failed with "the synthetic image did not parse" on one
 four-core aarch64 sweep and passed on the next with no change in between. The case builds a

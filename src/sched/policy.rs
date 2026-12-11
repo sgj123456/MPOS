@@ -400,6 +400,18 @@ impl Scheduler {
     /// handed over instead as the `MIGRATE` hint the scheduler loop drains once
     /// the switch has completed (`Table::requeue_current`).
     pub fn push_ready_deferred(&mut self, id: TaskId, priority: Priority) {
+        // A task is runnable **once**. The ready queue is a set of tasks that
+        // may run, not a multiset of reasons they may: two entries run the task
+        // twice per rotation with no other turn in between, which is the
+        // alternating case's `[0, 0, 1, 1, …]` pair pattern. The stop-park path
+        // can leave a ready entry beside a sleep entry on purpose (`leave_ready`
+        // documents that state), so a wake of such a task must not add a
+        // second: measured 2026-12-12, a user task was pushed by
+        // `Scheduler::wake` while already queued, and the duplicate ran it
+        // again (`docs/notes/` §17-smp-deferral).
+        if self.ready[priority.band()].contains(&id) {
+            return;
+        }
         self.ready[priority.band()].push_back(id);
     }
 
@@ -456,6 +468,19 @@ impl Scheduler {
     }
 
     fn push_sleeper(&mut self, id: TaskId, priority: Priority, nanos: u64, uninterruptible: bool) {
+        // One sleep entry per task, the same invariant the ready queue keeps:
+        // `advance` and `wake` pop one entry and push the task ready, so a
+        // second entry makes one wake fire twice - and, with the ready queue's
+        // own set rule, an entry that waits for a wake that already happened.
+        if self.sleeping.iter().any(|sleeper| sleeper.0.id == id) {
+            let mut kept = BinaryHeap::new();
+            while let Some(Reverse(sleeper)) = self.sleeping.pop() {
+                if sleeper.id != id {
+                    kept.push(Reverse(sleeper));
+                }
+            }
+            self.sleeping = kept;
+        }
         self.sleeping.push(Reverse(Sleeper {
             // Saturating so u64::MAX is "until someone wakes me": a plain add
             // would wrap the deadline into the past.
@@ -635,6 +660,54 @@ mod tests {
         assert_eq!(s.pick(), Some(task(1)));
         assert_eq!(s.pick(), Some(task(2)));
         assert_eq!(s.pick(), None);
+    }
+
+    /// A task is runnable **once**. Two entries run it twice per rotation with
+    /// no other turn in between - measured on a six-lane x86_64 sweep as
+    /// `[0, 0, 1, 1, …]`, and as a user task the wake door pushed while it was
+    /// already queued (`docs/notes/` §17-smp-deferral).
+    #[test]
+    fn a_task_is_queued_once() {
+        let (a, b) = (task(0), task(1));
+        let mut sched = Scheduler::new();
+        sched.push_ready(a, Priority::NORMAL);
+        // The second push is the shape a wake over an already-ready task makes.
+        sched.push_ready(a, Priority::NORMAL);
+        sched.push_ready(b, Priority::NORMAL);
+        assert_eq!(sched.pick(), Some(a));
+        assert_eq!(sched.pick(), Some(b));
+        assert_eq!(sched.pick(), None, "a second turn for {a:?} was queued");
+    }
+
+    /// A task sleeps **once**. `advance` and `wake` pop one entry and push the
+    /// task ready, so a second entry for one task is a second wake - and, with
+    /// the ready queue's set rule, an entry nobody can consume.
+    #[test]
+    fn a_task_sleeps_once() {
+        let id = task(3);
+        let mut sched = Scheduler::new();
+        sched.sleep(id, Priority::NORMAL, 10);
+        sched.sleep(id, Priority::NORMAL, 10);
+        assert_eq!(sched.advance(10), 1, "one task, one wake");
+        assert_eq!(sched.pick(), Some(id));
+        assert_eq!(sched.pick(), None, "a second wake entry was queued");
+        assert_eq!(sched.sleeping_count(), 0);
+    }
+
+    /// The stop-park path leaves a ready entry beside a sleep entry on purpose;
+    /// a wake of that task pulls it out of sleep and must not add a second turn.
+    #[test]
+    fn a_wake_of_a_ready_sleeper_keeps_one_turn() {
+        let id = task(4);
+        let mut sched = Scheduler::new();
+        sched.push_ready(id, Priority::NORMAL);
+        sched.sleep(id, Priority::NORMAL, 100);
+        assert!(sched.wake(id), "the sleep entry was there to wake");
+        let mut seen = Vec::new();
+        while let Some(picked) = sched.pick() {
+            seen.push(picked);
+        }
+        assert_eq!(seen, vec![id], "a woken-but-ready task ran twice");
     }
 
     #[test]
