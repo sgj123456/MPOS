@@ -122,6 +122,15 @@ fn find_device() -> Option<(rustix::fd::OwnedFd, String)> {
     None
 }
 
+/// One column of `/proc/stat`'s aggregate `cpu` line, by zero-based field with
+/// the `cpu` name counted: 4 idle, 5 iowait. `iowait` is the column Linux
+/// charges an idle core that owns an uninterruptible I/O waiter.
+fn cpu_column(field: usize) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().find(|line| line.starts_with("cpu "))?;
+    line.split_whitespace().nth(field)?.parse().ok()
+}
+
 fn main() {
     let mut r = Report::new();
     let Some((fd, name)) = find_device() else {
@@ -211,6 +220,67 @@ fn main() {
                 _ => false,
             };
             r.check(&format!("the sibling left cleanly ({collected:?})"), ok);
+
+            // With no runnable sibling left, a long device wait leaves this
+            // core idle. Linux charges that idle time to `iowait`
+            // (`account_idle_time` while `nr_iowait` is set); this kernel
+            // splits it from `idle` by the waiter's home core, and before that
+            // split the column was a literal zero. The transfer's park is
+            // uninterruptible (`virtio-blk`'s own wait), so the ticks that land
+            // inside it are the reading.
+            let size = fstat(&fd)
+                .map(|stat| stat.st_size.max(0) as u64)
+                .unwrap_or(0);
+            let want = (16u64 << 20).min(size) as usize;
+            if want >= 4 << 20 {
+                let (before, before_idle) = (cpu_column(5), cpu_column(4));
+                let started = std::time::Instant::now();
+                let mut big = vec![0u8; want];
+                let mut got_total = 0usize;
+                // One `pread` answers at most the block layer's transfer cap
+                // (measured: 1 MiB per call), so walk the span until the whole
+                // buffer is filled; every call parks its task on the device.
+                // Two passes, because one pass's park ticks are only a few on
+                // the slower machine and the claim reads a movement.
+                for _pass in 0..2 {
+                    let mut got = 0usize;
+                    while got < want {
+                        let n =
+                            pread(&fd, &mut big[got..], got as u64).expect("the long read answers");
+                        if n == 0 {
+                            break;
+                        }
+                        got += n;
+                    }
+                    if got < want {
+                        break;
+                    }
+                    got_total += got;
+                }
+                let elapsed = started.elapsed();
+                let (after, after_idle) = (cpu_column(5), cpu_column(4));
+                r.check(
+                    &format!(
+                        "the device answered a {want}-byte read twice ({got_total} bytes over \
+                         {elapsed:?}, iowait {before:?} -> {after:?}, idle {before_idle:?} \
+                         -> {after_idle:?})"
+                    ),
+                    got_total == 2 * want,
+                );
+                match (before, after) {
+                    (Some(before), Some(after)) => r.check(
+                        &format!(
+                            "an idle core waiting on the device moves iowait \
+                             ({before} -> {after} ticks)"
+                        ),
+                        after > before,
+                    ),
+                    _ => r.check("the machine's stat has an iowait column", false),
+                }
+            } else {
+                println!("BLKSLEEP iowait not measured: device {size} bytes, under 4 MiB");
+            }
+
             unsafe { munmap(page.cast(), page_len) };
             r.finish();
         }

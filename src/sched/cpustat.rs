@@ -26,16 +26,19 @@
 //!
 //! # What this kernel does not count
 //!
-//! The `cpu` line has ten fields and this machine keeps four of them: user,
-//! nice, system and idle. `nice` is split the way Linux splits it
+//! The `cpu` line has ten fields and this machine keeps five of them: user,
+//! nice, system, idle and iowait. `nice` is split the way Linux splits it
 //! (`account_user_time`): a user-mode tick of a task whose nice is above zero
 //! belongs to `nice`, everything else to `user` - a task's nice is already the
 //! scheduler's own field, so the split is one comparison the tick was not
-//! making. The other six - iowait, irq, softirq, steal, guest, guest_nice - are
-//! printed as zero because **this kernel has no separate accounting for them**,
-//! not because they are empty: interrupt time is charged to whatever the
-//! interrupt interrupted, exactly as the tick's own mode says, and a uniprocessor
-//! with no steal or guest notion has nothing to report in the others. Linux's own
+//! making. `iowait` is Linux's `account_idle_time` rule: an idle tick on a core
+//! that owns an **uninterruptible** waiter (a block transfer's park) is iowait
+//! time, not idle time - the waiter's `home_core` is the core the tick asks
+//! about. The other five - irq, softirq, steal, guest, guest_nice - are printed
+//! as zero because **this kernel has no separate accounting for them**, not
+//! because they are empty: interrupt time is charged to whatever the interrupt
+//! interrupted, exactly as the tick's own mode says, and a uniprocessor with no
+//! steal or guest notion has nothing to report in the others. Linux's own
 //! `irq`/`softirq` columns are time taken *out* of system and charged on their
 //! own; adding that split would mean timing every handler, which is still a
 //! measurement this kernel does not make, and printing a plausible zero there
@@ -66,18 +69,22 @@ static NICE_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_
 static SYSTEM_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
 /// Ticks where no task was running: the idle loop's own time.
 static IDLE_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
+/// Idle ticks on a core that owned an uninterruptible waiter - Linux's
+/// `iowait`, split out of `IDLE_TICKS` by the waiter's `home_core`.
+static IOWAIT_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
 /// Tasks created since boot - Linux's `processes`, which counts threads too.
 static TASKS_MADE: AtomicU64 = AtomicU64::new(0);
 /// Context switches since boot.
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// One tick, charged to `in_user` if a task was running and to idle if not.
-/// A user-mode tick of a task with a positive nice is `nice`, not `user`.
+/// A user-mode tick of a task with a positive nice is `nice`, not `user`; an
+/// idle tick on a core that owns an uninterruptible waiter is `iowait`.
 ///
 /// Called from the tick interrupt, so: no allocation, no walking, three adds at
 /// most - the discipline `sched::loadavg`'s sampling already keeps.
-pub fn charge(in_user: bool, running: bool, niced: bool) {
-    charge_on(this_core(), in_user, running, niced);
+pub fn charge(in_user: bool, running: bool, niced: bool, iowait: bool) {
+    charge_on(this_core(), in_user, running, niced, iowait);
 }
 
 /// Which column a tick belongs to, on the core that took the tick.
@@ -94,10 +101,10 @@ fn this_core() -> usize {
 
 /// Charge one tick to `core`'s column. Split out so a host test can state the
 /// per-core rule on the one core the host has.
-fn charge_on(core: usize, in_user: bool, running: bool, niced: bool) {
+fn charge_on(core: usize, in_user: bool, running: bool, niced: bool, iowait: bool) {
     let slot = core % CORES_MAX;
     let column = if !running {
-        &IDLE_TICKS
+        if iowait { &IOWAIT_TICKS } else { &IDLE_TICKS }
     } else if in_user {
         if niced { &NICE_TICKS } else { &USER_TICKS }
     } else {
@@ -129,6 +136,8 @@ pub struct Counters {
     pub system: u64,
     /// Ticks where nothing was running.
     pub idle: u64,
+    /// Idle ticks on a core that owned an uninterruptible waiter.
+    pub iowait: u64,
     /// Tasks created since boot.
     pub tasks: u64,
     /// Context switches since boot.
@@ -142,6 +151,7 @@ pub fn counters() -> Counters {
         nice: 0,
         system: 0,
         idle: 0,
+        iowait: 0,
         tasks: TASKS_MADE.load(Ordering::Relaxed),
         switches: SWITCHES.load(Ordering::Relaxed),
     };
@@ -150,18 +160,21 @@ pub fn counters() -> Counters {
         total.nice += NICE_TICKS[slot].load(Ordering::Relaxed);
         total.system += SYSTEM_TICKS[slot].load(Ordering::Relaxed);
         total.idle += IDLE_TICKS[slot].load(Ordering::Relaxed);
+        total.iowait += IOWAIT_TICKS[slot].load(Ordering::Relaxed);
     }
     total
 }
 
-/// One core's four columns, for `/proc/stat`'s `cpuN` line.
-pub fn core_ticks(core: usize) -> (u64, u64, u64, u64) {
+/// One core's five columns, in `/proc/stat`'s order: user, nice, system, idle,
+/// iowait.
+pub fn core_ticks(core: usize) -> (u64, u64, u64, u64, u64) {
     let slot = core % CORES_MAX;
     (
         USER_TICKS[slot].load(Ordering::Relaxed),
         NICE_TICKS[slot].load(Ordering::Relaxed),
         SYSTEM_TICKS[slot].load(Ordering::Relaxed),
         IDLE_TICKS[slot].load(Ordering::Relaxed),
+        IOWAIT_TICKS[slot].load(Ordering::Relaxed),
     )
 }
 
@@ -172,6 +185,7 @@ pub(crate) fn reset_for_test() {
         NICE_TICKS[slot].store(0, Ordering::Relaxed);
         SYSTEM_TICKS[slot].store(0, Ordering::Relaxed);
         IDLE_TICKS[slot].store(0, Ordering::Relaxed);
+        IOWAIT_TICKS[slot].store(0, Ordering::Relaxed);
     }
     TASKS_MADE.store(0, Ordering::Relaxed);
     SWITCHES.store(0, Ordering::Relaxed);
@@ -182,7 +196,7 @@ mod tests {
     use super::*;
 
     /// The one property the file depends on: a tick lands in exactly one of the
-    /// four CPU columns, so the sum of the columns is the ticks the machine has
+    /// five CPU columns, so the sum of the columns is the ticks the machine has
     /// had, and a tick with no task running is idle rather than charged to
     /// whoever happened to hold the CPU last.
     /// The split is per core, and the aggregate is the sum - a core's ticks are
@@ -191,11 +205,11 @@ mod tests {
     fn a_tick_is_charged_to_the_core_that_took_it_and_the_total_is_the_sum() {
         let _lock = crate::sched::test_lock::take();
         reset_for_test();
-        charge_on(3, false, true, false);
-        charge_on(3, true, true, false);
-        charge_on(1, false, false, false);
-        assert_eq!(core_ticks(3), (1, 0, 1, 0));
-        assert_eq!(core_ticks(1), (0, 0, 0, 1));
+        charge_on(3, false, true, false, false);
+        charge_on(3, true, true, false, false);
+        charge_on(1, false, false, false, false);
+        assert_eq!(core_ticks(3), (1, 0, 1, 0, 0));
+        assert_eq!(core_ticks(1), (0, 0, 0, 1, 0));
         assert_eq!(counters().user, 1);
         assert_eq!(counters().system, 1);
         assert_eq!(counters().idle, 1);
@@ -205,12 +219,12 @@ mod tests {
     fn a_tick_lands_in_one_mode_and_idle_means_nobody_was_running() {
         let _lock = crate::sched::test_lock::take();
         reset_for_test();
-        charge(false, true, false); // system, a task running in kernel mode
-        charge(true, true, false); // user
-        charge(true, false, false); // idle: the user flag cannot make nobody a caller
+        charge(false, true, false, false); // system, a task running in kernel mode
+        charge(true, true, false, false); // user
+        charge(true, false, false, false); // idle: the user flag cannot make nobody a caller
         let got = counters();
         assert_eq!((got.user, got.system, got.idle), (1, 1, 1));
-        assert_eq!(got.user + got.nice + got.system + got.idle, 3);
+        assert_eq!(got.user + got.nice + got.system + got.idle + got.iowait, 3);
     }
 
     /// Linux's `nice` column is user time of tasks whose nice is above zero
@@ -220,12 +234,27 @@ mod tests {
     fn a_niced_task_is_charged_to_nice_not_user() {
         let _lock = crate::sched::test_lock::take();
         reset_for_test();
-        charge(true, true, true); // a niced task in user mode
-        charge(true, true, false); // a plain user tick
+        charge(true, true, true, false); // a niced task in user mode
+        charge(true, true, false, false); // a plain user tick
         let got = counters();
         assert_eq!((got.user, got.nice), (1, 1));
-        assert_eq!(core_ticks(0), (1, 1, 0, 0));
-        assert_eq!(got.user + got.nice + got.system + got.idle, 2);
+        assert_eq!(core_ticks(0), (1, 1, 0, 0, 0));
+        assert_eq!(got.user + got.nice + got.system + got.idle + got.iowait, 2);
+    }
+
+    /// Linux's `iowait` is an idle tick whose core owns an uninterruptible
+    /// waiter (`account_idle_time` with `nr_iowait` set); the runtime answers
+    /// the ownership question, the column is the same one idle uses otherwise.
+    #[test]
+    fn an_idle_tick_with_an_owned_io_wait_is_iowait_not_idle() {
+        let _lock = crate::sched::test_lock::take();
+        reset_for_test();
+        charge_on(2, true, false, false, true); // idle + this core owns a waiter
+        charge_on(2, true, false, false, false); // plain idle
+        charge_on(2, true, true, false, true); // a running task is never iowait
+        assert_eq!(core_ticks(2), (1, 0, 0, 1, 1));
+        assert_eq!(counters().idle, 1);
+        assert_eq!(counters().iowait, 1);
     }
 
     /// Creation and switching are counted where they happen, and nothing else
@@ -239,6 +268,6 @@ mod tests {
         count_switch();
         let got = counters();
         assert_eq!((got.tasks, got.switches), (2, 1));
-        assert_eq!(got.user + got.nice + got.system + got.idle, 0);
+        assert_eq!(got.user + got.nice + got.system + got.idle + got.iowait, 0);
     }
 }

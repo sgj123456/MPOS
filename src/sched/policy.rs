@@ -504,6 +504,20 @@ impl Scheduler {
             .count()
     }
 
+    /// How many uninterruptible sleepers the predicate accepts.
+    ///
+    /// The runtime asks "does this core own one?" from the task table (a
+    /// waiter's `home_core` is the core whose idle time Linux charges to
+    /// `iowait`); the policy stays free of task fields, so the predicate is the
+    /// seam. Called once per tick from the tick handler, so it walks the sleep
+    /// heap and nothing else.
+    pub fn uninterruptible_matching(&self, mut f: impl FnMut(TaskId) -> bool) -> usize {
+        self.sleeping
+            .iter()
+            .filter(|sleeper| sleeper.0.uninterruptible && f(sleeper.0.id))
+            .count()
+    }
+
     /// Take a task out of the ready queues without touching its sleep entry.
     ///
     /// A park is the one place a task blocks on a *record* rather than a

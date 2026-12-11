@@ -25,12 +25,15 @@
 //!
 //! What this kernel does *not* keep is a per-vector interrupt count and a
 //! separate irq/softirq time split, so the `intr` line is **absent** rather than
-//! zero (a zero there would claim no interrupt was ever taken) and the six
-//! columns this kernel has no dimension for (iowait, irq, softirq, steal, guest,
+//! zero (a zero there would claim no interrupt was ever taken) and the five
+//! columns this kernel has no dimension for (irq, softirq, steal, guest,
 //! guest_nice) print zero - both stated in `src/sched/cpustat.rs`'s header and
 //! named as gaps in `docs/ROADMAP.md`. `nice` is served: a user-mode tick of a
 //! task whose nice is above zero lands there, not in `user` - Linux's
-//! `account_user_time` split from the nice the scheduler already holds.
+//! `account_user_time` split from the nice the scheduler already holds. `iowait`
+//! is served from the idle tick on a core that owns an uninterruptible waiter
+//! (Linux's `account_idle_time` rule), pinned by `t-blk-sleep`'s long-read
+//! claim because that is where the park lives.
 
 use mpos_user_tests::{Report, host_run};
 use std::time::{Duration, Instant};

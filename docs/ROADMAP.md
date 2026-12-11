@@ -404,16 +404,17 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
   readings of exactly those fields. `src/sched/cpustat.rs` now keeps what the kernel can honestly count
   - user/nice/system/idle ticks from the tick, tasks made in `alloc_slot`, switches in `schedule` - and
   `nice` is Linux's split of user time by the running task's own nice (a user-mode tick of a task with
-  nice > 0), pinned by `t-procstat`'s niced-child claim. The file prints them in Linux's ten-column
-  shape with `cpu0`, `ctxt`, `btime`, `processes`, `procs_running` and `procs_blocked`. The question
-  the pin settled on its first boot was what "idle" *is*: the scheduler's own loop is the current task
-  whenever nothing runs, so every reader now asks `current != SCHED_ID` - which also stopped the load
-  average flooring an idle machine at about 0.9 and `procs_running` at one. **Named gaps:** the
-  iowait/irq/softirq/steal/guest/guest_nice columns print zero because this kernel keeps no such
-  dimension (interrupt time is charged to what it interrupted; Linux times handlers out of system
-  separately, which needs per-handler timing), and the `intr` line is absent rather than zero because
-  there is no per-vector count - a zero would claim the machine never took an interrupt. Pin
-  `t-procstat` (§6.100, item 213)
+  nice > 0), pinned by `t-procstat`'s niced-child claim, and `iowait` is the idle tick on a core that
+  owns an uninterruptible waiter (Linux's `account_idle_time` rule), pinned by `t-blk-sleep`'s long-read
+  claim. The file prints them in Linux's ten-column shape with `cpu0`, `ctxt`, `btime`, `processes`,
+  `procs_running` and `procs_blocked`. The question the pin settled on its first boot was what "idle"
+  *is*: the scheduler's own loop is the current task whenever nothing runs, so every reader now asks
+  `current != SCHED_ID` - which also stopped the load average flooring an idle machine at about 0.9 and
+  `procs_running` at one. **Named gaps:** the irq/softirq/steal/guest/guest_nice columns print zero
+  because this kernel keeps no such dimension (interrupt time is charged to what it interrupted; Linux
+  times handlers out of system separately, which needs per-handler timing), and the `intr` line is
+  absent rather than zero because there is no per-vector count - a zero would claim the machine never
+  took an interrupt. Pin `t-procstat` (§6.100, item 213)
 - [x] `/proc/<pid>/stat`'s nice pair are the stored nice, not two literals - fields 18/19 read
       `20 + nice` and `nice` where they used to be the constants `20`/`0`, so a `ps` on a reniced
       process no longer prints nice 0 (measured: nice 19 reads `39`/`19` on a current host; the

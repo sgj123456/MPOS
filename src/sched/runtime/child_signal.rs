@@ -1448,7 +1448,23 @@ pub fn charge_cpu(in_user: bool) {
         // machine - which is the reading the pin caught on its first boot.
         let running = !super::is_scheduler(t.cur());
         let niced = in_user && current.is_some_and(|task| task.nice > 0);
-        crate::sched::cpustat::charge(in_user, running, niced);
+        // An idle tick on a core that owns an **uninterruptible** waiter is
+        // Linux's `iowait`: the block drivers park there, and the waiter's
+        // `home_core` is the core whose idle time that park is charged to. The
+        // predicate reads the task table (which the tick already holds) rather
+        // than teaching the policy about task fields.
+        let iowait = !running && {
+            let sched = &t.sched;
+            let tasks = &t.tasks;
+            let core = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
+            sched.uninterruptible_matching(|id| {
+                tasks
+                    .get(id.0)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|task| task.home_core as usize % crate::percpu::MAX_CPUS == core)
+            }) > 0
+        };
+        crate::sched::cpustat::charge(in_user, running, niced, iowait);
         // The load average's sample, on Linux's own schedule: one tick in every
         // five seconds, not every tick. `active` is Linux's `nr_running +
         // nr_uninterruptible`: the ready queues, the one task that is running
