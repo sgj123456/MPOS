@@ -428,9 +428,12 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       current host: `statm` total `63 -> 1087` pages with `resident` fixed at `24`; the machine's
       own probe moved `total` only when the pages became present). `Mm::mapped_pages` sums the VMA
       table and the eager ranges now, and `statm`'s second field stays the resident count it was.
-      **Named gap:** `statm`'s `shared`/`text`/`library`/`data`/`dirty` print zero because this
-      kernel keeps no accounting for them (a plausible number is worse than an honest zero, and
-      `data` used to print the resident count) - `§6.103`, item 216, pin `t-statm`.
+      **Named gap, closed:** `shared`, `text` and `data` are served now (the resident split, the
+      unclamped image span, and `data_vm + stack_vm`); `library` and `dirty` are the printer's own
+      literal zeros on Linux - measured with `probe_statm_zeros.c`, fields 5 and 7 stay `0` while
+      1-4 and 6 move through 16 MiB + 64 MiB of touched anonymous memory, file text faults and a
+      written shared mapping - so printing zero there is the file's answer, not a missing book
+      (`§6.118`, items 216/232/264, pin `t-statm`).
 - [x] `starttime` is the moment the task was made — field 22 was the literal `0`, so `ps` computed
   every process's age as the machine's (`btime` is served now, and the subtraction is what `ps`
   does). The field is a record: `Task::start_nanos`, written where a task is constructed, rendered

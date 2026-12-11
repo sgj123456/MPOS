@@ -1,9 +1,9 @@
 //! `/proc/<pid>/statm`'s seven fields - the same memory books `status` prints,
 //! through a reader that does **not** agree with it in one place.
 //!
-//! Linux fills four of the seven from `task_statm` and prints the other three,
-//! `lib` and the last, as literal zeros; the four are measured separately
-//! below because `status`'s nearest lines are not them:
+//! Linux fills five of the seven from `task_statm` and prints two, `lib` and
+//! `dt`, as literal zeros; the five are measured separately below because
+//! `status`'s nearest lines are not them:
 //!
 //! * field 1 `size` is `total_vm`, field 2 `resident` and field 3 `shared` are
 //!   the resident set split into its file/shmem half and the rest - measured
@@ -24,8 +24,11 @@
 //!   through an `mm` and a zombie has none
 //!   (the z.c probe: `zombie statm: 0 0 0 0 0 0 0`).
 //!
-//! The clock ticks `dt` at the end are Linux's to print and are zero here for
-//! the same reason `status`'s are: this kernel counts no page-table accounting.
+//! `lib` and `dt` are literal zeros in Linux's own printer, not books this
+//! kernel failed to keep: measured with `docs/notes/probes/probe_statm_zeros.c`
+//! (Linux 7.2.14), fields 5 and 7 stay `0` through 16 MiB of touched
+//! anonymous memory, a faulted file mapping, a written shared mapping and a
+//! touched 64 MiB mapping, while fields 1-4 and 6 move.
 
 use mpos_user_tests::Report;
 
@@ -70,11 +73,12 @@ fn main() {
         statm_of(me).is_some(),
     );
 
-    // The three literal zeros Linux prints: `lib`, and the two it has no
-    // book for. Asserting them keeps a reader from filling a field in that
-    // the file's own shape says is not this kernel's to answer.
+    // The two literal zeros Linux's own printer emits: `lib` and `dt`.
+    // Asserting them keeps a reader from filling a field in that the file's
+    // own shape says is not this kernel's to answer (probe_statm_zeros.c moves
+    // fields 1-4 and 6 while these two stay 0).
     report.check(
-        "lib and the page-table tick are Linux's own zeros",
+        "lib and the dirty-page slot are Linux's own zeros",
         base[4] == 0 && base[6] == 0,
     );
 

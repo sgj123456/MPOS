@@ -9695,7 +9695,7 @@ moved `resident` to `1048` with `total` unchanged.
 | after mapping 4 MiB, untouched | `4452352` / `1087`, resident `24` | unchanged - `151552` / `37` | `4714496` / `1151`, resident `123` |
 | after touching it | `4452352` / `1087`, resident `1048` | `4345856` / `1061`, resident `1061` | resident `+1024`, total unchanged |
 | `vsize - total * 4096` | `0` | `0` (both were the resident count) | `0` |
-| `statm` shared/text/library/data/dirty | the file's real counts | `0 ... rss_pages ... 0` | `shared`/`text`/`data` served by items 232 + 264; `library`/`dirty` a named gap |
+| `statm` shared/text/library/data/dirty | the file's real counts | `0 ... rss_pages ... 0` | `shared`/`text`/`data` served by items 232 + 264; `library`/`dirty` are the printer's literal zeros (`probe_statm_zeros.c`: fields 5 and 7 stay `0` while the others move) |
 
 **Landed.** `Mm::mapped_pages` (`src/sched/runtime/child_mm.rs`) sums the VMA table and the
 eagerly-filled ranges in one critical section; `TaskSnapshot::virtual_pages` carries it beside
@@ -9703,12 +9703,15 @@ eagerly-filled ranges in one critical section; `TaskSnapshot::virtual_pages` car
 (`src/vfs/procfs.rs`). Owner: `src/sched/runtime/child_mm.rs`, `src/sched/runtime/procfs.rs`,
 `src/vfs/procfs.rs`.
 
-**Named gap, since narrowed.** `statm`'s five non-residency fields were all `0` here because this
+**Named gap, closed.** `statm`'s five non-residency fields were all `0` here because this
 kernel kept no accounting for them. Item 232 later served `text` and `data` from the image bounds
 and the three mapping books, and **Item 264** served `shared` from the resident-set split - the
-same `RssFile + RssShmem` pages `status` prints. `library`, `data`'s finer parts and `dirty` stay a
-named gap: an honest zero is stated here and in `docs/ROADMAP.md` rather than formatted from the
-nearest number. `data` once printed the resident count, which is a different question.
+same `RssFile + RssShmem` pages `status` prints. `library` and `dirty` were never books to keep:
+Linux's `proc_pid_statm` prints both slots as literal zeros, measured on 7.2.14 with
+`docs/notes/probes/probe_statm_zeros.c` (fields 5 and 7 stayed `0` through a touched 64 MiB
+mapping, a faulted file mapping and a written shared mapping while fields 1-4 and 6 moved), so
+the honest zero is the file's answer here too. `data` once printed the resident count, which is a
+different question.
 
 Pin: `user/tests/src/bin/proc/t-statm.rs` (eleven claims; the two files are read as a bracket because
 they are two reads of a moving address space), plus the host unit test
