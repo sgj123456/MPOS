@@ -1659,3 +1659,15 @@ the constructor could not be armed from inside a gdb stop callback on this QEMU;
 watch on a candidate stack address works but is occupied by boot frames on most lanes. The next
 measurement is to name the second stack user: which task's stack range contains the boot stack
 address at the corrupting instant, or which device programs a DMA there.
+
+**The DMA trace has no boot-stack writes, but tracing suppresses the failure (2026-12-11, same
+round).** QEMU's `memory_region_ops_write` was enabled per lane (`-trace file=…,enable=…`, via a
+temporary xtask hook) and 17 traced aarch64 gates ran: every one passed, and in every trace no
+device write landed in the boot stack's physical range (`0x45000000..0x46000000`; the range is
+larger than the 0x451eb000..0x460c0000 `BootloaderReclaimable` region so the grep cannot miss the
+edge). The trace itself is the confound: it logs every device/MMIO write (the PL011 output alone
+dominates 15 MB per lane boot), and once it is on, the refused-load failure does not reproduce. So
+this is a reading under load, not a failure-boot reading: a device DMA into the boot stack is
+**not** excluded for a corrupting boot, and the next attempt needs a lower-overhead way to arm the
+trace only around the sched suite (or an SMMU with the device programmed through it), not a trace
+of the whole boot.
