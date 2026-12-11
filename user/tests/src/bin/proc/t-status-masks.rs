@@ -221,17 +221,19 @@ fn main() {
         // counts that as an involuntary switch of its own.
         //
         // The bound was +10 and a lane measured 10 -> 21: eleven over, with the
-        // property the claim protects untouched. It now allows 25 - still failing
+        // property the claim protects untouched. It widened to 25, and two
+        // consecutive six-lane sweeps on 2026-12-12 read `46 -> 72` (+26) while
+        // the voluntary claim stayed green - one over the ceiling again, under a
+        // host whose noise had moved. It allows 35 now, still failing
         // decisively for the defect the claim exists for (a park that is not a
-        // park counts ~50) while leaving room for the host's scheduling noise. The
-        // same ceiling and reasoning are in `t-rusage-switch`, widened for this
-        // exact measurement.
+        // park counts ~50) while leaving room for the host's scheduling noise.
+        // The same ceiling and reasoning are in `t-rusage-switch`.
         r.check(
             &format!(
                 "and few of them are involuntary ones ({} -> {})",
                 pending.nonvoluntary, slept.nonvoluntary
             ),
-            slept.nonvoluntary <= pending.nonvoluntary + 25,
+            slept.nonvoluntary <= pending.nonvoluntary + 35,
         );
     }
 

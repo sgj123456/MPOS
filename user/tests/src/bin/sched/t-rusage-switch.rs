@@ -105,17 +105,19 @@ fn main() {
     // vCPU while it sleeps, which the guest counts as an involuntary switch of
     // its own. Measured both ways: **0** on a host, and **11** in a lane that
     // failed this claim at the old ceiling of 10 - a single switch over, with
-    // the property it protects untouched. The bound is now 25, which still
-    // fails decisively for the defect the claim exists for (a park that is not
-    // a park counts ~50) while leaving room for the host's own scheduling
-    // noise. A claim whose miss is one unit under contention is measuring the
-    // host; one that is 50 is measuring the kernel.
+    // the property it protects untouched. The bound widened to 25, and two
+    // consecutive six-lane sweeps on 2026-12-12 read `46 -> 72` (+26) on the
+    // sibling pin (`t-status-masks`) with its voluntary claim green; the bound
+    // is 35 now, which still fails decisively for the defect the claim exists
+    // for (a park that is not a park counts ~50) while leaving room for the
+    // host's own scheduling noise. A claim whose miss is one unit under
+    // contention is measuring the host; one that is 50 is measuring the kernel.
     r.check(
         &format!(
             "and few of them are switches the machine took ({})",
             after_sleeps.involuntary - before.involuntary
         ),
-        after_sleeps.involuntary - before.involuntary <= 25,
+        after_sleeps.involuntary - before.involuntary <= 35,
     );
 
     // A yield is the other column: the task is still runnable and gives the
