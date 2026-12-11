@@ -1001,6 +1001,15 @@ pub(crate) struct Stack {
 impl Stack {
     pub(crate) fn new() -> Stack {
         let base = mm::alloc_pages(STACK_ORDER).expect("out of memory for a task stack");
+        // A stack's block is its own: a base that is not a multiple of the block
+        // size means the top the stack installs is not the top of a physical
+        // block. The x86_64 `t-ptrace-attach` timer frame that was zeroed under
+        // the tracer sat on such a stack (`docs/notes/` §8.0.25).
+        assert!(
+            base.is_multiple_of(PAGE_SIZE << STACK_ORDER),
+            "a task stack at {base:#x} is not aligned to its own {:#x} block",
+            PAGE_SIZE << STACK_ORDER
+        );
         unsafe { (base as *mut u64).write_volatile(STACK_CANARY) };
         Stack {
             base,

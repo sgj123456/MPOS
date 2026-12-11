@@ -140,7 +140,18 @@ pub fn virt_to_phys(virt: usize) -> usize {
 /// recorded by the zone that handed it out.
 #[cfg(target_os = "none")]
 pub fn alloc_frames(order: usize) -> Option<usize> {
-    with_pmm(|pmm| pmm.alloc(order))
+    with_pmm(|pmm| pmm.alloc(order)).inspect(|&phys| {
+        // An order-N block begins on a multiple of its own size in physical
+        // memory; an answer that does not is the allocator breaking the one
+        // thing its callers size their ranges by. Measured on x86_64 while
+        // chasing `t-ptrace-attach`: `alloc_frames(1) answered 0x83000`, and
+        // the stack under the zeroed timer frame began 0x2000 into its own
+        // 32 KiB block (`docs/notes/` §8.0.25).
+        assert!(
+            order == 0 || phys.is_multiple_of(PAGE_SIZE << order),
+            "alloc_frames({order}) answered {phys:#x}, not an order block's base"
+        );
+    })
 }
 
 /// Allocate the single frame a process's demand paging needs, or say the machine
@@ -337,6 +348,14 @@ pub fn free_frames(phys: usize, order: usize) {
     // *not* happen, and recording it would erase the history of the one that
     // did.
     let site = core::panic::Location::caller();
+    // The same invariant from the other side: a release names the block's own
+    // base. An interior frame handed to the allocator poisons the free list,
+    // and the next order-N allocation returns a block whose "top" is another
+    // owner's memory (`docs/notes/` §8.0.25).
+    assert!(
+        order == 0 || phys.is_multiple_of(PAGE_SIZE << order),
+        "free_frames({phys:#x}, {order}) is not the order block's base"
+    );
     // A pinned range is never handed back, whatever path asks. The pages in
     // one belong to a device the kernel cannot reclaim: the GPU's
     // framebuffer, whose DMA pages userland maps directly, so that a
@@ -446,6 +465,7 @@ pub fn alloc_pages(order: usize) -> Option<usize> {
 
 /// Return a block allocated by [`alloc_pages`].
 #[cfg(target_os = "none")]
+#[track_caller]
 pub fn free_pages(virt: usize, order: usize) {
     free_frames(virt_to_phys(virt), order)
 }

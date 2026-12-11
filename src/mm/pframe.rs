@@ -95,7 +95,7 @@ pub const fn metadata_bytes(frames: usize) -> usize {
 /// memory manager in a single `static`.
 #[derive(Clone, Copy)]
 pub struct Buddy {
-    /// Physical address of frame 0.
+    /// Physical address of the zone's first frame (page-aligned).
     pbase: usize,
     /// Added to a physical address to reach it from the kernel.
     hhdm: usize,
@@ -117,7 +117,7 @@ impl Buddy {
     }
 
     /// Initialise a zone, seeding its free lists with the canonical power-of-two
-    /// decomposition of `[0, frames)`.
+    /// decomposition of the zone's frames.
     ///
     /// # Safety
     ///
@@ -146,12 +146,21 @@ impl Buddy {
             )
         };
 
+        // The decomposition is judged in **absolute** frame numbers: a block of
+        // order N then always begins on a physical multiple of its own size,
+        // which is what a caller's block means. The zone's own offset is not
+        // thrown away to get there - aligning the base instead would lose up
+        // to the largest block's worth of the front, which on this machine cost
+        // the boot its only page below 1 MiB (`docs/notes/` §8.0.25).
+        let first = pbase >> PAGE_SHIFT;
         let mut frame = 0;
         while frame < frames {
-            // Largest order that is both aligned here and still inside the zone.
+            let absolute = first + frame;
+            // Largest order that is both aligned in physical memory and still
+            // inside the zone.
             let mut order = 0;
             while order < MAX_ORDER
-                && frame % (1 << (order + 1)) == 0
+                && absolute.is_multiple_of(1 << (order + 1))
                 && frame + (1 << (order + 1)) <= frames
             {
                 order += 1;
@@ -251,17 +260,25 @@ impl Buddy {
             self.set_refcount(phys, 0);
         }
 
+        let first = self.pbase >> PAGE_SHIFT;
         let mut order = order;
         while order < MAX_ORDER {
-            let buddy = frame ^ (1 << order);
-            if buddy >= self.frames || self.state(buddy) as usize != order + 1 {
+            // The buddy relation is in absolute frames: `frame` is stored
+            // relative to the zone, so convert before taking the XOR.
+            let absolute = first + frame;
+            let buddy_absolute = absolute ^ (1 << order);
+            if buddy_absolute < first || buddy_absolute >= first + self.frames {
+                break;
+            }
+            let buddy = buddy_absolute - first;
+            if self.state(buddy) as usize != order + 1 {
                 break;
             }
             // The buddy is a genuine free block of this order, so take it off
             // the list before the pair becomes one block of the next.
             self.unlink(buddy, order);
             self.free_frames -= 1 << order;
-            frame &= !(1 << order);
+            frame = (absolute & !(1 << order)) - first;
             order += 1;
         }
 
@@ -507,8 +524,20 @@ impl Pmm {
         }
 
         let meta = start + hhdm;
-        let pbase = start + (meta_frames << PAGE_SHIFT);
-        Some(unsafe { Buddy::init(meta, pbase, hhdm, max_frames - meta_frames) })
+        let after_meta = start + (meta_frames << PAGE_SHIFT);
+        if after_meta >= end {
+            return None;
+        }
+        // Any page-aligned base works: the buddy's decomposition runs over
+        // absolute frame numbers, so an order-N block is physically aligned
+        // whatever offset the region starts at (`Buddy::init`). Keeping the
+        // base at the first frame after the metadata also keeps every frame of
+        // a small region - the x86_64 boot's first usable region is 540 KiB
+        // below 1 MiB and holds the only pages a startup trampoline may live
+        // on (`docs/notes/` §8.0.25).
+        let pbase = after_meta;
+        let frames = (end - pbase) >> PAGE_SHIFT;
+        Some(unsafe { Buddy::init(meta, pbase, hhdm, frames) })
     }
 
     pub fn alloc(&mut self, order: usize) -> Option<usize> {
@@ -595,17 +624,28 @@ mod tests {
 
     impl Zone {
         fn new(frames: usize) -> Zone {
+            Self::with_offset(frames, 0)
+        }
+
+        /// A zone whose first frame begins `offset_pages` after a buffer aligned
+        /// to the zone's own size. The offset makes the zone's base a
+        /// non-boundary for every power-of-two block above one page - the shape
+        /// the first machine's low region had, where the zone-relative
+        /// decomposition served blocks at `0x?1000` offsets (`docs/notes/`
+        /// §8.0.25).
+        fn with_offset(frames: usize, offset_pages: usize) -> Zone {
             let mut meta = vec![0usize; words(metadata_bytes(frames))];
-            let mut mem = vec![0usize; words(frames << PAGE_SHIFT)];
+            // A test that asks for a zone's largest block must give it a base
+            // aligned to that block; align to the zone's own size (capped at
+            // the order the allocator can serve), then step in by the offset.
+            let align_pages = 1usize << frames.ilog2().min(MAX_ORDER as u32) as usize;
+            let align = align_pages << PAGE_SHIFT;
+            let pages = frames + offset_pages;
+            let mut mem =
+                vec![0usize; words(pages << PAGE_SHIFT) + align.div_ceil(size_of::<usize>())];
+            let base = align_up(mem.as_mut_ptr() as usize, align) + offset_pages * PAGE_SIZE;
             // Moving the Vecs does not move their buffers, so these stay valid.
-            let buddy = unsafe {
-                Buddy::init(
-                    meta.as_mut_ptr() as usize,
-                    mem.as_mut_ptr() as usize,
-                    0,
-                    frames,
-                )
-            };
+            let buddy = unsafe { Buddy::init(meta.as_mut_ptr() as usize, base, 0, frames) };
             Zone {
                 buddy,
                 _meta: meta,
@@ -627,7 +667,10 @@ mod tests {
 
     #[test]
     fn allocations_are_disjoint() {
-        let mut zone = Zone::new(64);
+        // One page of offset on purpose: the old decomposition was relative to
+        // the zone, so this zone's order-1 block answered `0x?1000` - an 8 KiB
+        // "pair" one page into a physical one (`docs/notes/` §8.0.25).
+        let mut zone = Zone::with_offset(64, 1);
         let mut seen: Vec<(usize, usize)> = Vec::new();
         for order in [0, 0, 1, 2, 0, 3] {
             let phys = zone.buddy.alloc(order).expect("zone is not exhausted");
@@ -638,15 +681,40 @@ mod tests {
                     "{phys:#x}+{size:#x} overlaps {other:#?}"
                 );
             }
-            // A block must be aligned to its own size, relative to the zone base.
-            assert_eq!(
-                (phys - zone.buddy.pbase) % size,
-                0,
-                "misaligned order {order}"
-            );
+            // A block must be aligned to its own size **in physical memory**,
+            // which is the contract the zone's absolute-frame decomposition
+            // gives its callers.
+            assert!(phys.is_multiple_of(size), "misaligned order {order}");
             seen.push((phys, size));
         }
         assert_eq!(zone.buddy.free_frames(), 64 - (1 + 1 + 2 + 4 + 1 + 8));
+    }
+
+    /// Four frames starting one page off a four-page boundary hold exactly one
+    /// physical order-1 pair. The relative merge used to pair the odd frame with
+    /// its even successor (which are **not** buddies in physical memory) and hand
+    /// back a second "order-1 block" at an unaligned base; the absolute-frame
+    /// merge pairs only the aligned two and leaves the singletons alone.
+    #[test]
+    fn a_zone_that_starts_off_a_block_boundary_does_not_merge_frames_that_are_not_buddies() {
+        let mut zone = Zone::with_offset(4, 1);
+        let frames: Vec<usize> = (0..4).map(|_| zone.buddy.alloc(0).unwrap()).collect();
+        for phys in frames {
+            zone.buddy.free(phys, 0);
+        }
+        assert_eq!(zone.buddy.free_frames(), 4);
+        let only = zone
+            .buddy
+            .alloc(1)
+            .expect("the zone's one physical order-1 pair");
+        assert!(
+            only.is_multiple_of(2 * PAGE_SIZE),
+            "an order-1 block at {only:#x} is not a physical pair"
+        );
+        assert!(
+            zone.buddy.alloc(1).is_none(),
+            "a second order-1 block was invented from two frames that are not buddies"
+        );
     }
 
     #[test]
