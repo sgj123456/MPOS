@@ -3522,10 +3522,11 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   `O_NOFOLLOW` combinations with their two neighbours. Counterfactual reddens **three**
   claims, each a distinct defect — the most informative red in this series. Two stale
   comments corrected with it: `xattr_inode_of_fd`'s "this kernel has no `O_PATH`" is now
-  false, so the `EBADF` those three `f*` doors owe is a **named gap** rather than a
-  vacuous one. Named: `O_NOCTTY` unswept (its effect is on the session), `O_PATH` as a
-  **dirfd** not exercised (the flag's largest remaining use), `O_PATH`'s `EBADF` on the
-  other fd-taking calls unpinned, and `O_SYNC` unobservable without a power cycle.
+  false, and the `EBADF` those `f*xattr` doors owe was **item 299** — the shared helper
+  took the check, and the pin drives the four doors raw (`fremovexattr` joined it
+  2026-12-12). Named after item 299: `O_NOCTTY` unswept (its effect is on the session),
+  `O_PATH` as a **dirfd** not exercised (the flag's largest remaining use), and `O_SYNC`
+  unobservable without a power cycle.
   Gate `build/gate-item297.log` `GATE_EXIT=0`, both arms in one run: stage 1 1340,
   x86_64 `pass=324`, aarch64 `pass=320` (each one more than 323/319 — the new pin is
   in both sweeps), kunit 41/0 per arm, clippy ratchet unchanged. (§6.177, item 297)

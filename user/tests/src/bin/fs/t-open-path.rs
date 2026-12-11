@@ -322,7 +322,7 @@ fn main() {
         };
         // SAFETY: `raw` is a live descriptor this test owns; every argument is a
         // buffer or a number this test made.
-        let refused: [(&str, i64); 7] = unsafe {
+        let refused: [(&str, i64); 8] = unsafe {
             [
                 ("fchown", libc::syscall(libc::SYS_fchown, raw, 0, 0)),
                 (
@@ -349,6 +349,10 @@ fn main() {
                         1,
                         0,
                     ),
+                ),
+                (
+                    "fremovexattr",
+                    libc::syscall(libc::SYS_fremovexattr, raw, c"user.k".as_ptr()),
                 ),
                 (
                     "fadvise64",

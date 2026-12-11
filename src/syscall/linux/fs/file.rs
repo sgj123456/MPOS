@@ -1323,9 +1323,12 @@ pub fn faccessat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
 /// `O_RDONLY` descriptor is as good as a writable one (measured: the fd forms
 /// answer on both, because the call names the file rather than its contents).
 ///
-/// Linux answers `EBADF` for these three calls over an `O_PATH` descriptor, and
+/// Linux answers `EBADF` for these calls over an `O_PATH` descriptor, and
 /// since item 297 this kernel makes one - so the rule is owed rather than
-/// vacuously satisfied. Named gap: see the note below.
+/// vacuously satisfied. The check below is the one line all four `f*xattr`
+/// doors share; `t-open-path` drives each of them raw (`fgetxattr`,
+/// `flistxattr`, `fsetxattr`, `fremovexattr`), because a helper's check is a
+/// promise about every caller of it, not a claim about one door.
 fn xattr_inode_of_fd(fd: i32) -> Result<Arc<dyn Inode>, isize> {
     let file = crate::sched::current_fds().clone_at(fd).map_err(err_of)?;
     // One refusal here covers all four `f*` xattr doors, because they all reach
