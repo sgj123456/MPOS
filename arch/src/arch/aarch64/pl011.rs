@@ -307,8 +307,14 @@ pub fn loopback_echoes(probe: u8) -> bool {
 /// how the tty receive path is pinned at boot: the console has no keyboard or
 /// wire byte to hand it in a headless run, but loopback can hand it one it will
 /// then read back through the real RX registers.
-pub fn inject_via_loopback(byte: u8) {
-    let cr = read(CR);
+///
+/// Answers false when the transmit FIFO would not make room before the same
+/// [`TX_STALL_POLLS`] bound the polled writer uses. That answer matters: with
+/// `LBE` set the byte goes through the transmit FIFO, and the polled writer's
+/// bound *drops* a byte it cannot make room for - so a busy console could lose
+/// the probe and leave `console_receive` reading the console's own traffic
+/// instead (`docs/notes/17-smp-deferral.md`, the 2026-12-11 lane reading).
+pub fn inject_via_loopback(byte: u8) -> bool {
     // Mask the transmit interrupt for the window `LBE` is on. The ring's pump
     // writes the next console byte to `DR` from that interrupt, and with `LBE`
     // set that byte lands in the **receive** FIFO - ahead of the one being
@@ -319,10 +325,24 @@ pub fn inject_via_loopback(byte: u8) {
     // afterwards.
     let tx_on = read(IMSC) & IMSC_TXIM != 0;
     imsc_set(IMSC_TXIM, false);
+    // Make room *before* turning loopback on: the FIFO may already hold the
+    // console's own bytes, and `write_byte` would drop ours at its stall bound
+    // rather than wait. `TXIM` is masked, so no new byte joins this queue.
+    let mut polls = 0u32;
+    while read(FR) & FR_TXFF != 0 {
+        polls += 1;
+        if polls >= TX_STALL_POLLS {
+            imsc_set(IMSC_TXIM, tx_on);
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    let cr = read(CR);
     write(CR, cr | CR_LBE);
-    write_byte(byte);
+    write(DR, byte as u32);
     write(CR, cr & !CR_LBE);
     imsc_set(IMSC_TXIM, tx_on);
+    true
 }
 
 /// The PL011 as [`crate::hal::tx_ring`]'s transmitter.

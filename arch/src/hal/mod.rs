@@ -913,8 +913,10 @@ pub trait ConsoleInput {
     /// Put one byte into the receiver through the machine's own loopback, with no
     /// terminal, so the read path can be exercised at bring-up. A *self-test hook*
     /// only - nothing at runtime calls it - which is why it lives on the input
-    /// capability rather than being invented above the machine layer.
-    fn inject_input(byte: u8);
+    /// capability rather than being invented above the machine layer. Answers
+    /// false when the machine could not make room for it, so the caller can say
+    /// "the wire would not take the probe" instead of "the probe never arrived".
+    fn inject_input(byte: u8) -> bool;
 }
 
 /// The machine's own entropy sources: a CPU instruction (`RDRAND`), a device,
@@ -2350,10 +2352,10 @@ pub fn console_poll_input() -> Option<u8> {
 }
 
 /// Put one byte into the receiver through the UART's loopback, for the bring-up
-/// read-path self-test only.
+/// read-path self-test only. Answers false when the wire could not make room.
 #[cfg(mpos_console_input)]
 #[inline]
-pub fn console_inject_input(byte: u8) {
+pub fn console_inject_input(byte: u8) -> bool {
     <Current as ConsoleInput>::inject_input(byte)
 }
 

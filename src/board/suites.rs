@@ -629,29 +629,35 @@ pub(crate) fn check_console_rx(_info: &BootInfo) -> Result<(), String> {
     // traffic has no bound, and the property under test is only that the
     // injected byte arrives through the real receive path at all. Foreign
     // bytes are dropped (not handed to the tty, whose line the read at the end
-    // compares exactly) and a bounded spin decides "never arrived".
-    const POLL_MAX: usize = 100_000;
+    // compares exactly) and a bounded wait decides "never arrived". The wait is
+    // a deadline, not a spin count: a count is a statement about the host's
+    // speed, and the 100000-spin version failed under a loaded lane with 75
+    // foreign bytes of the console's own output still in flight (2026-12-11).
+    const WAIT_NS: u64 = 1_000_000_000;
     while hal::console_poll_input().is_some() {}
     for &byte in &typed {
-        hal::console_inject_input(byte);
+        if !hal::console_inject_input(byte) {
+            return Err(alloc::format!(
+                "the transmit FIFO would not make room for the injected byte {byte:#04x}"
+            ));
+        }
         let mut foreign = 0usize;
-        let mut spins = 0usize;
+        let start = hal::since_boot_nanos();
         loop {
+            if hal::since_boot_nanos().saturating_sub(start) >= WAIT_NS {
+                return Err(alloc::format!(
+                    "the poll after injecting {byte:#04x} never found it in {} ms, through \
+                     {foreign} foreign byte(s)",
+                    WAIT_NS / 1_000_000
+                ));
+            }
             match hal::console_poll_input() {
                 Some(got) if got == byte => {
                     tty.receive_byte(got);
                     break;
                 }
                 Some(_) => foreign += 1,
-                None if spins < POLL_MAX => {
-                    spins += 1;
-                    core::hint::spin_loop();
-                }
-                None => {
-                    return Err(alloc::format!(
-                        "the poll after injecting {byte:#04x} never found it, through {foreign} foreign byte(s)"
-                    ));
-                }
+                None => core::hint::spin_loop(),
             }
         }
     }

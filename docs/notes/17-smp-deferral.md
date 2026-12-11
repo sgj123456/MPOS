@@ -1609,3 +1609,21 @@ reader printed `71/0`. The corruption itself is still open: the pad build above 
 constructor words were overwritten by a 16-byte `{0xff, 0}` store after the constructor writes
 and before the parse. A live-task-stack scan and a freed-stack detector were both silent at that
 instant; the write remains to be attributed.
+
+**The loopback probe could drop its own byte (2026-12-11).** The polled PL011 writer gained
+`TX_STALL_POLLS` on 2026-12-10 (`f6b09d0b`) so a stalled wire cannot hold the machine: a byte
+that cannot make room is dropped. `inject_via_loopback` - the self-test hook `arch.console_receive`
+uses to put a byte into the receive FIFO through `LBE` - still called `write_byte`, so under a
+console flood it could take the drop path and leave its probe unqueued. The case then polled the
+console's own traffic and failed with `the poll after injecting 0x5a never found it, through 75
+foreign byte(s)`; the failure was invisible whenever it happened outside the last lane, until
+`sweep::kunit` began summing every lane's tally (`f61722ce`).
+
+The hook now masks `TXIM`, waits for `TXFF` to clear under the same bound, and writes `DR` itself;
+it answers false when the FIFO never drains, and the case reports `the transmit FIFO would not make
+room for the injected byte` rather than blaming the receive path. The case's own wait is now a
+1-second deadline against `since_boot_nanos`, not the 100000-iteration spin that expired under a
+loaded lane. Measured after the fix: full `cargo xtask test` green both arms - x86_64 369 programs
+`kunit 450/0`, aarch64 368 programs `kunit 426/0` - with `arch.console_receive` OK in every lane
+boot. The separate x86_64 `timer frame rip changed ... now 0` GPF this round (a known open
+interrupt-frame reading, `docs/notes/08-security-hardening.md` §8.0.20) is unrelated and still open.

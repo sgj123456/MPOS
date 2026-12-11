@@ -1082,7 +1082,7 @@ impl crate::hal::ConsoleInput for crate::hal::Current {
     }
 
     #[inline]
-    fn inject_input(byte: u8) {
+    fn inject_input(byte: u8) -> bool {
         pl011::inject_via_loopback(byte)
     }
 }
