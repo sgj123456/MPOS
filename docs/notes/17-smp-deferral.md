@@ -1094,9 +1094,12 @@ waiting for the sweep's `=== END`. So this silence was neither a scheduler stall
 counter: the test init's own shell took SIGCHLD at the trap door, and the next libc instruction
 read through `r11 = 0x10246` (`mov rcx, [r11+0x10]` at the printed bytes), a pointer no mapping
 covers. The x86 arm re-ran green alone (`PASS 370 programs, kunit 450/0`), so it is an
-intermittent signal/frame question, not a scheduler one. Next: reproduce with the trap door's
-**register block** recorded - the door already prints `rip`/`sp`, and a corrupted callee-saved
-register on the way into or back out of a handler is the shape this log shows.
+intermittent signal/frame question, not a scheduler one. The `#PF` report now prints the fault's
+own fifteen general registers (`PFDIAG regs rax=... r11=...`, under the same four-a-boot budget,
+copied out before the delivery tail can rewrite the trap block), so the next capture says whether
+`r11 = 0x10246` was already the bad value at the fault or was computed by the handler. A
+corrupted callee-saved register on the way into or back out of a handler is the shape this log
+shows, and the register block is the reading that separates it from the shell's own bug.
 
 **A birth-mask door makes the placement case deterministic.** `spawn_masked`
 (`src/sched/runtime/load.rs`) sets `affinity` before `push_ready`, the same

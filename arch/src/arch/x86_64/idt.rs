@@ -1057,7 +1057,33 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         // about to be handed the signal that says so, and the table dump would
         // be noise about a page nobody expected to be there.
         if !object_end {
-            pf_diag(addr, rip, rsp);
+            // The general registers, copied out before the delivery tail can
+            // rewrite the block. The crash this report was last read for
+            // faulted inside ld-musl on `mov rcx,[r11+0x10]` with `r11 =
+            // 0x10246`; whether that value came in through the signal frame or
+            // was computed by the handler is the question the registers
+            // answer. A shared borrow held across `deliver_at_trap`'s write
+            // would alias it, so the copy is a value.
+            let regs = unsafe {
+                [
+                    (*frame).rax,
+                    (*frame).rbx,
+                    (*frame).rcx,
+                    (*frame).rdx,
+                    (*frame).rsi,
+                    (*frame).rdi,
+                    (*frame).rbp,
+                    (*frame).r8,
+                    (*frame).r9,
+                    (*frame).r10,
+                    (*frame).r11,
+                    (*frame).r12,
+                    (*frame).r13,
+                    (*frame).r14,
+                    (*frame).r15,
+                ]
+            };
+            pf_diag(addr, rip, rsp, &regs);
         }
         // A push past the mapped end is still an ordinary stack growth, moved
         // here so its answer prints with the rest of what the tables say.
@@ -1691,7 +1717,7 @@ fn code_at(rip: usize) -> ([u8; 16], usize) {
     }
 }
 
-fn pf_diag(addr: usize, rip: usize, rsp: usize) {
+fn pf_diag(addr: usize, rip: usize, rsp: usize, regs: &[usize; 15]) {
     use core::sync::atomic::AtomicUsize;
 
     // A handful per boot: a task that faults in a loop would otherwise bury
@@ -1701,6 +1727,31 @@ fn pf_diag(addr: usize, rip: usize, rsp: usize) {
     if SEEN.fetch_add(1, Ordering::Relaxed) >= 4 {
         return;
     }
+
+    // The fault's own general registers, in the order the stub saved them. The
+    // bytes above name the instruction; the registers name the operand, and a
+    // register that is a small number where a pointer belongs is what a capture
+    // of a wild pointer needs first. Printed under the same four-a-boot budget.
+    crate::hal::kernel::kprintln!(
+        "PFDIAG regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} \
+         rbp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} \
+         r14={:#x} r15={:#x}",
+        regs[0],
+        regs[1],
+        regs[2],
+        regs[3],
+        regs[4],
+        regs[5],
+        regs[6],
+        regs[7],
+        regs[8],
+        regs[9],
+        regs[10],
+        regs[11],
+        regs[12],
+        regs[13],
+        regs[14]
+    );
 
     let page_size = mpos_vm::PAGE_SIZE;
     let page = addr & !(page_size - 1);
