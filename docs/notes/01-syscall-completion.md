@@ -16,7 +16,7 @@ _Anchors:_
 
 ### 1.2 timerfd (High) — implemented in `src/vfs/timerfd.rs`
 
-Beyond the plan: an O(1) interval expiry (division, not a loop), a saturating expiration counter, and the `TFD_TIMER_CANCEL_ON_SET` registry the `clock_settime` handler walks — the read answers `ECANCELED` until re-arm.
+Beyond the plan: an O(1) interval expiry (division, not a loop), a saturating expiration counter, and the `TFD_TIMER_CANCEL_ON_SET` registry the `clock_settime` handler walks — the first read after a set answers `ECANCELED` and consumes the cancellation (measured on the host, `probe_timerfd_clock_was_set.c`; the second read is `EAGAIN`), and a wall-absolute arm's deadline is re-derived under the new anchor (2026-12-12, `§6.97`).
 
 ### 1.3 Other Missing Syscalls — done, 67 of 68
 

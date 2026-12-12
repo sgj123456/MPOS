@@ -8073,6 +8073,12 @@ pub fn handle_timerfd_settime(args: [usize; ARG_COUNT], from_user: bool) -> isiz
         Err(e) => return e,
     };
     let now = crate::hal::ticks();
+    // The anchor an **absolute wall** arm's deadline is a reading under: the
+    // clock-set walk re-derives the deadline from it (`vfs::timerfd::clock_was_set`),
+    // so a backward set pushes the timer out and a forward one past it
+    // coalesces the expirations. A relative arm and a monotonic absolute one
+    // carry no anchor and are untouched by a set.
+    let mut wall_anchor = None;
     let deadline = if initial.0 == 0 && initial.1 == 0 {
         // The man page's disarm: a zero `it_value` is the whole spelling.
         None
@@ -8094,15 +8100,29 @@ pub fn handle_timerfd_settime(args: [usize; ARG_COUNT], from_user: bool) -> isiz
             // around it no longer share this base (`vfs::now_seconds` rides
             // the free-running counter, §13.16), so a tick the counter
             // missed can only make such a deadline *late*, never a reading
-            // disagree with another.
-            Some(at.saturating_sub(crate::hal::boot_epoch().saturating_mul(hz)))
+            // disagree with another. The anchor rides with the deadline so
+            // a later set can move it (`§6.97`).
+            let anchor = crate::hal::boot_epoch();
+            wall_anchor = Some(anchor);
+            let instant_ns = initial
+                .0
+                .saturating_mul(1_000_000_000)
+                .saturating_add(initial.1);
+            Some(mpos_abi::wall_instant_ticks(instant_ns, anchor, hz))
         } else {
             // The monotonic clock *is* the tick count: an absolute point
             // on it is already the number this state machine keeps.
             Some(at)
         }
     };
-    let old = timer.set(now, deadline, interval_ticks, cancel_on_set, flags);
+    let old = timer.set(
+        now,
+        deadline,
+        wall_anchor,
+        interval_ticks,
+        cancel_on_set,
+        flags,
+    );
     if old_value != 0 {
         write_itimerspec(old_value, old, from_user);
     }

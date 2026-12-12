@@ -7,7 +7,11 @@
 //! disarmed timer gettimes as zeros, an arm is visible in the remaining
 //! time, a one-shot's read hands back exactly one expiration, an interval
 //! timer's read hands back the pile that built up, and the disarm a zero
-//! `it_value` spells is real.
+//! `it_value` spells is real. A settled wall clock moves a **wall-clock
+//! absolute** arm's deadline - a backward set pushes it out, a forward one
+//! past it coalesces the expirations - and a `TFD_TIMER_CANCEL_ON_SET` arm
+//! answers `ECANCELED` on the first read after the set and `EAGAIN` on the
+//! next (measured on the host with `probe_timerfd_clock_was_set.c`).
 //!
 //! rustix binds the whole family (`timerfd_create`/`timerfd_settime`/
 //! `timerfd_gettime`, `ClockId`-typed) except the two out-of-vocabulary
@@ -55,6 +59,53 @@ fn sleep_ms(ms: i64) {
         tv_nsec: (ms % 1000) * 1_000_000,
     };
     let _ = rustix::thread::nanosleep(&req);
+}
+
+/// `clock_gettime(CLOCK_REALTIME)` as the wire record: the instant an
+/// absolute wall arm names.
+fn wall_now() -> libc::timespec {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    ts
+}
+
+/// `clock_settime(CLOCK_REALTIME, at)`: 0 or `-1`/errno. The sweep's programs
+/// are root, which is the capability the call wants; a host run as an
+/// ordinary user is refused, which is why the clock-moving section is the
+/// guest's.
+fn set_wall_clock(at: &libc::timespec) -> isize {
+    unsafe {
+        libc::syscall(
+            libc::SYS_clock_settime,
+            libc::CLOCK_REALTIME as usize,
+            at as *const libc::timespec as usize,
+        ) as isize
+    }
+}
+
+/// `ts` moved by `millis`, normalized into the two-field shape.
+fn shift_ms(ts: &mut libc::timespec, millis: i64) {
+    let total = ts.tv_nsec + millis * 1_000_000;
+    ts.tv_sec += total.div_euclid(1_000_000_000);
+    ts.tv_nsec = total.rem_euclid(1_000_000_000);
+}
+
+/// The wire record as the rustix wrapper takes it.
+fn wire(at: &libc::timespec) -> Timespec {
+    Timespec {
+        tv_sec: at.tv_sec,
+        tv_nsec: at.tv_nsec,
+    }
+}
+
+/// The eight-byte count a read hands over.
+fn take_count(fd: &impl std::os::fd::AsFd) -> Result<u64, Errno> {
+    let mut buf = [0u8; 8];
+    read(fd, &mut buf)?;
+    Ok(u64::from_ne_bytes(buf))
 }
 
 fn main() {
@@ -387,6 +438,196 @@ fn main() {
                     libc::close(ep);
                 }
             }
+        }
+    }
+
+    // === a settled clock moves a wall-clock absolute arm =====================
+    // Measured on the host with `probe_timerfd_clock_was_set.c`: a +1 h jump
+    // makes a five-second one-shot read **one** expiration, a +3 s jump makes
+    // a one-second periodic arm read **three** coalesced ones, a -2 s set
+    // pushes an absolute arm's remaining time out by two seconds, a
+    // CANCEL_ON_SET arm's first read after the jump answers ECANCELED and the
+    // second EAGAIN, and a relative arm does not move at all. The moves are
+    // the guest's: a host run as an ordinary user is refused the clock.
+    if !mpos_user_tests::host_run() {
+        let wall = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::NONBLOCK);
+        r.check(
+            &format!("a realtime timerfd is created for the clock-set claims ({wall:?})"),
+            wall.is_ok(),
+        );
+        if let Ok(wall) = wall {
+            let none = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let final_base = wall_now();
+
+            // 1. One-shot five seconds out; the clock jumps an hour ahead and
+            // passes it. The jump coalesced nothing - a one-shot owes one.
+            let restore = wall_now();
+            let mut at = wall_now();
+            shift_ms(&mut at, 5_000);
+            let armed = timerfd_settime(
+                &wall,
+                TimerfdTimerFlags::ABSTIME,
+                &Itimerspec {
+                    it_interval: none,
+                    it_value: wire(&at),
+                },
+            );
+            let mut ahead = restore;
+            shift_ms(&mut ahead, 3_600_000);
+            let jumped = set_wall_clock(&ahead);
+            let count = take_count(&wall);
+            r.check(
+                &format!(
+                    "a +1h set makes a five-second one-shot read once \
+                     (armed {armed:?}, set {jumped}, count {count:?})"
+                ),
+                armed.is_ok() && jumped == 0 && count == Ok(1),
+            );
+            let _ = set_wall_clock(&restore);
+
+            // 2. Backward: four seconds out, the clock two seconds back, so
+            // the remaining time is six - a wall instant does not move with
+            // an uptime.
+            let restore = wall_now();
+            let mut at = wall_now();
+            shift_ms(&mut at, 4_000);
+            let armed = timerfd_settime(
+                &wall,
+                TimerfdTimerFlags::ABSTIME,
+                &Itimerspec {
+                    it_interval: none,
+                    it_value: wire(&at),
+                },
+            );
+            let mut back = restore;
+            shift_ms(&mut back, -2_000);
+            let jumped = set_wall_clock(&back);
+            let left_ms = timerfd_gettime(&wall)
+                .ok()
+                .map(|cur| cur.it_value.tv_sec * 1000 + cur.it_value.tv_nsec / 1_000_000);
+            r.check(
+                &format!(
+                    "a -2s set pushes a four-second absolute arm out to six \
+                     (armed {armed:?}, set {jumped}, left {left_ms:?} ms)"
+                ),
+                armed.is_ok()
+                    && jumped == 0
+                    && left_ms.is_some_and(|ms| (5_500..=6_100).contains(&ms)),
+            );
+            let _ = set_wall_clock(&restore);
+
+            // 3. A periodic one-second arm across +3 s: the three expirations
+            // the jump coalesced, and the next one on the grid inside a second.
+            let restore = wall_now();
+            let mut at = wall_now();
+            shift_ms(&mut at, 1_000);
+            let armed = timerfd_settime(
+                &wall,
+                TimerfdTimerFlags::ABSTIME,
+                &Itimerspec {
+                    it_interval: Timespec {
+                        tv_sec: 1,
+                        tv_nsec: 0,
+                    },
+                    it_value: wire(&at),
+                },
+            );
+            let mut small = restore;
+            shift_ms(&mut small, 3_000);
+            let jumped = set_wall_clock(&small);
+            // The state machine's deadline is tick-rounded up, so the grid
+            // instant the jump coalesced can be one tick in the future until
+            // the tick counter reaches it; a few ticks make the count stable
+            // (and Linux's ns grid gave the same three immediately).
+            sleep_ms(20);
+            let count = take_count(&wall);
+            let next_ms = timerfd_gettime(&wall)
+                .ok()
+                .map(|cur| cur.it_value.tv_sec * 1000 + cur.it_value.tv_nsec / 1_000_000);
+            r.check(
+                &format!(
+                    "a +3s set coalesces a one-second periodic arm's three expirations \
+                     (armed {armed:?}, set {jumped}, count {count:?}, next {next_ms:?} ms)"
+                ),
+                armed.is_ok()
+                    && jumped == 0
+                    && count == Ok(3)
+                    && next_ms.is_some_and(|ms| (900..=1_100).contains(&ms)),
+            );
+            let _ = set_wall_clock(&restore);
+
+            // 4. CANCEL_ON_SET: the first read after the jump is ECANCELED,
+            // the second EAGAIN - the cancellation is one read's.
+            let restore = wall_now();
+            let mut at = wall_now();
+            shift_ms(&mut at, 5_000);
+            let armed = timerfd_settime(
+                &wall,
+                TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET,
+                &Itimerspec {
+                    it_interval: none,
+                    it_value: wire(&at),
+                },
+            );
+            let mut ahead = restore;
+            shift_ms(&mut ahead, 3_600_000);
+            let jumped = set_wall_clock(&ahead);
+            let first = take_count(&wall);
+            let second = take_count(&wall);
+            r.check(
+                &format!(
+                    "a CANCEL_ON_SET arm answers ECANCELED once after a set \
+                     (armed {armed:?}, set {jumped}, first {first:?}, second {second:?})"
+                ),
+                armed.is_ok()
+                    && jumped == 0
+                    && first == Err(Errno::CANCELED)
+                    && second == Err(Errno::AGAIN),
+            );
+            let _ = set_wall_clock(&restore);
+
+            // 5. A relative arm on the same clock does not move: it runs on
+            // the monotonic clock whatever clock the descriptor names.
+            let restore = wall_now();
+            let armed = timerfd_settime(
+                &wall,
+                TimerfdTimerFlags::empty(),
+                &Itimerspec {
+                    it_interval: none,
+                    it_value: Timespec {
+                        tv_sec: 2,
+                        tv_nsec: 0,
+                    },
+                },
+            );
+            let mut ahead = restore;
+            shift_ms(&mut ahead, 3_600_000);
+            let jumped = set_wall_clock(&ahead);
+            let left_ms = timerfd_gettime(&wall)
+                .ok()
+                .map(|cur| cur.it_value.tv_sec * 1000 + cur.it_value.tv_nsec / 1_000_000);
+            r.check(
+                &format!(
+                    "a relative arm is untouched by a +1h set \
+                     (armed {armed:?}, set {jumped}, left {left_ms:?} ms)"
+                ),
+                armed.is_ok()
+                    && jumped == 0
+                    && left_ms.is_some_and(|ms| (1_800..=2_100).contains(&ms)),
+            );
+            let restored = set_wall_clock(&final_base);
+            let after = wall_now();
+            let drift = (after.tv_sec - final_base.tv_sec).abs();
+            r.check(
+                &format!(
+                    "the clock is left where the claims found it (set {restored}, \
+                     drift {drift}s)"
+                ),
+                restored == 0 && drift <= 1,
+            );
         }
     }
 

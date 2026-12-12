@@ -1694,12 +1694,13 @@ fn set_wall_clock(epoch: u64) {
     let anchor = epoch.saturating_sub(crate::hal::since_boot_nanos() / 1_000_000_000);
     crate::hal::set_boot_epoch(anchor);
     // A settled clock moves the wall-absolute POSIX timers with it (Linux's
-    // `clock_was_set`), and the timerfds that asked to hear about the set are
-    // told. The timerfd's own wall-absolute timers without `CANCEL_ON_SET` keep
-    // the tick deadline they converted at arm time - that half stays a named
-    // gap (`§6.97`).
+    // `clock_was_set`), and the timerfds follow the same rule: their
+    // wall-absolute deadlines are re-derived from the anchors they were
+    // converted under, and the ones that asked to hear about the set are
+    // told. A relative arm, wall clocks included, is untouched - it runs on
+    // the monotonic clock on both kernels (`§6.97`).
     crate::sched::retime_wall_timers();
-    crate::vfs::timerfd::cancel_on_clock_set();
+    crate::vfs::timerfd::clock_was_set();
 }
 
 /// `settimeofday(tv, tz)` — set the wall clock. The validation is the man

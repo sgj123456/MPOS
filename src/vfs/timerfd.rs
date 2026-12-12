@@ -20,7 +20,18 @@
 //! that somebody set the clock underneath it. Timer instances register
 //! themselves here in a weak list, and the `clock_settime` handler walks
 //! it; a timer nobody holds a descriptor to drops out of the list on the
-//! next walk without anybody's help.
+//! next walk without anybody's help. The cancellation is **one read's**:
+//! measured on the host (the `probe_timerfd_clock_was_set.c` probe), the
+//! first read after a set answers `ECANCELED` and the next one `EAGAIN`.
+//!
+//! A wall-clock **absolute** arm is re-derived when the clock is set, which
+//! is the other half of the same walk: the state keeps the boot anchor the
+//! deadline was converted against (`wall_anchor`), so the tick it holds maps
+//! to one wall instant under that anchor, and the walk re-derives it under
+//! the new one - a backward set pushes the deadline out, a forward one past
+//! it coalesces the expirations the state machine counts. A **relative**
+//! arm keeps no anchor and is untouched, which is Linux's rule: it runs on
+//! the monotonic clock whatever clock was named at creation.
 //!
 //! Blocking reads park the way every other wait in this kernel parks: one
 //! tick of sleep between looks, the same loop `poll` runs. The timer is
@@ -144,11 +155,19 @@ struct TimerState {
     /// Expirations since the last arm or the last read, saturating as
     /// Linux's counter does.
     expirations: u64,
-    /// A `TFD_TIMER_CANCEL_ON_SET` arm was cleared by a clock set: reads
-    /// report `ECANCELED` until the next arm.
+    /// A `TFD_TIMER_CANCEL_ON_SET` arm was cleared by a clock set: the next read
+    /// reports `ECANCELED`, and that read consumes the cancellation.
     canceled: bool,
     /// The last arm asked to be told about clock sets.
     cancel_on_set: bool,
+    /// The boot-epoch second `deadline` was converted against, when the arm
+    /// was **absolute on a wall clock**; `None` for a relative arm, a
+    /// monotonic clock, or a disarm. The tick deadline is a reading under
+    /// this anchor, so a settled clock re-derives it from the same instant
+    /// (`clock_was_set`) - and because periodic expirations advance the tick
+    /// by whole intervals, the anchor mapping survives them without
+    /// per-expiry bookkeeping.
+    wall_anchor: Option<u64>,
     /// The *word* the last arm was asked with - `TFD_TIMER_ABSTIME` and
     /// `TFD_TIMER_CANCEL_ON_SET` as the caller spelled them, which is what
     /// `/proc/<pid>/fdinfo`'s `settime flags:` line reports. Kept as the word
@@ -186,6 +205,7 @@ impl TimerFd {
                 expirations: 0,
                 canceled: false,
                 cancel_on_set: false,
+                wall_anchor: None,
                 settime_flags: 0,
             }),
         });
@@ -229,6 +249,7 @@ impl TimerFd {
         &self,
         now: u64,
         deadline: Option<u64>,
+        wall_anchor: Option<u64>,
         interval: u64,
         cancel_on_set: bool,
         settime_flags: usize,
@@ -244,6 +265,10 @@ impl TimerFd {
                 None => None,
             };
             state.deadline = deadline;
+            // Only an armed **absolute wall** arm carries the anchor its
+            // deadline is a reading under; a disarm clears it, so the
+            // clock-set walk has nothing to re-derive.
+            state.wall_anchor = deadline.and(wall_anchor);
             state.interval = interval;
             state.expirations = 0;
             state.canceled = false;
@@ -272,12 +297,15 @@ impl TimerFd {
 
     /// The read: the expirations since the last one, taken away with the
     /// taking. `Err(VfsError::Again)` is "none yet"; a canceled
-    /// `CANCEL_ON_SET` timer reports the cancellation *every* read until
-    /// it is armed again, which is the state the man page describes.
+    /// `CANCEL_ON_SET` timer reports the cancellation **once** - measured on
+    /// the host (the `probe_timerfd_clock_was_set.c` probe): the first read
+    /// answers `ECANCELED`, the second `EAGAIN`, because the cancellation
+    /// read leaves the timer disarmed and `timerfd_canceled` consumes the
+    /// flag.
     pub fn take_expirations(&self, now: u64) -> Result<u64, VfsError> {
         crate::sync::irq::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
-            if state.canceled {
+            if core::mem::take(&mut state.canceled) {
                 return Err(VfsError::Canceled);
             }
             expire_up_to(&mut state, now);
@@ -363,14 +391,50 @@ fn register(timer: Arc<TimerFd>) {
     });
 }
 
+/// The boot-epoch second a wall reading is measured against - the anchor an
+/// absolute wall arm converted its deadline under.
+#[cfg(target_os = "none")]
+fn wall_anchor() -> u64 {
+    crate::hal::boot_epoch()
+}
+
+/// The host has no boot epoch: a host test that moves this clock would name
+/// both anchors itself, and zero is the same stand-in [`now_ticks`] uses.
+#[cfg(not(target_os = "none"))]
+fn wall_anchor() -> u64 {
+    0
+}
+
 /// The `clock_settime` hook: a discontinuous change to the real-time clock
-/// cancels every realtime absolute timer that asked to be told - its
-/// expirations go unread, its deadline is dropped, and its next read
-/// answers `ECANCELED` until it is armed again.
+/// moves every **absolute wall-clock** timer's deadline to the instant it
+/// named under the new anchor, and cancels every realtime absolute timer
+/// that asked to be told.
 ///
-/// Monotonic and boottime timers are untouched, which is the point of
-/// their names: setting the wall clock is not an event on their clocks.
-pub fn cancel_on_clock_set() {
+/// The first half is Linux's realtime hrtimer base, measured on the host
+/// (the `probe_timerfd_clock_was_set.c` probe): a 10 s absolute arm read
+/// ~15 s after a -5 s set, a 1 s periodic arm read 3 coalesced expirations
+/// after a +3 s set, and a one-shot read 1 after a +1 h set. The walk
+/// re-derives from the **anchor the deadline was converted against**
+/// (`wall_anchor`), not from a stored instant, so a period the state
+/// machine advanced keeps its grid position across a later set. Relative
+/// arms carry no anchor and are untouched (they run on the monotonic clock),
+/// and the monotonic and boottime clocks are untouched outright, which is
+/// the point of their names.
+///
+/// The cancellation is the second half and the same walk: a realtime
+/// absolute timer holding `TFD_TIMER_CANCEL_ON_SET` drops its deadline and
+/// the count, and its **next** read answers `ECANCELED` (measured: the
+/// read after that is `EAGAIN`).
+pub fn clock_was_set() {
+    clock_was_set_to(wall_anchor());
+}
+
+/// The walk above with the **new anchor named by the caller**: the machine
+/// passes the anchor `hal::boot_epoch()` now reads, and a host test passes
+/// the two anchors directly (the host has no boot epoch to read).
+fn clock_was_set_to(anchor: u64) {
+    let hz = tick_hz();
+    let nanos_per_tick = 1_000_000_000 / hz.max(1);
     crate::sync::irq::with(|cs| {
         let mut timers = TIMERS.borrow(cs).borrow_mut();
         // The dead go first: a timer nobody holds a descriptor to cannot
@@ -384,8 +448,20 @@ pub fn cancel_on_clock_set() {
             let mut state = timer.state.borrow(cs).borrow_mut();
             if is_realtime && state.cancel_on_set && state.deadline.is_some() {
                 state.deadline = None;
+                state.wall_anchor = None;
                 state.expirations = 0;
                 state.canceled = true;
+                continue;
+            }
+            if let (Some(deadline), Some(old_anchor)) = (state.deadline, state.wall_anchor) {
+                // The wall instant the tick names under the anchor it was
+                // armed against, then the tick under the new anchor: the
+                // deadline stays the same reading of a moved clock.
+                let instant_ns = old_anchor
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(deadline.saturating_mul(nanos_per_tick));
+                state.deadline = Some(mpos_abi::wall_instant_ticks(instant_ns, anchor, hz));
+                state.wall_anchor = Some(anchor);
             }
         }
     });
@@ -555,7 +631,7 @@ mod tests {
     use super::{
         CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME,
         CLOCK_REALTIME_ALARM, ITIMERSPEC_SIZE, ITIMERSPEC_VALUE, TFD_CLOEXEC, TFD_NONBLOCK,
-        TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET, TimerFd, cancel_on_clock_set, clock_ok,
+        TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET, TimerFd, clock_ok, clock_was_set_to,
         ticks_of_timespec, timespec_of_ticks,
     };
     use crate::err;
@@ -641,7 +717,7 @@ mod tests {
 
         // 100 s and a 5.5 s interval at the harness's 100 Hz.
         let armed = TimerFd::new(2, CLOCK_MONOTONIC, false);
-        armed.set(0, Some(100 * 100), 550, false, 0);
+        armed.set(0, Some(100 * 100), None, 550, false, 0);
         assert_eq!(
             armed.fdinfo_lines().unwrap(),
             "clockid: 1\nticks: 0\nsettime flags: 00\nit_value: (100, 0)\nit_interval: (5, 500000000)\n"
@@ -650,7 +726,7 @@ mod tests {
         // An ABSTIME arm reports the word it was asked with: the field is the
         // caller's flags, not a boolean this renderer reassembles.
         let absolute = TimerFd::new(3, CLOCK_MONOTONIC, false);
-        absolute.set(0, Some(50 * 100), 0, false, TFD_TIMER_ABSTIME);
+        absolute.set(0, Some(50 * 100), None, 0, false, TFD_TIMER_ABSTIME);
         assert!(
             absolute
                 .fdinfo_lines()
@@ -665,7 +741,7 @@ mod tests {
     #[test]
     fn a_one_shot_counts_once_and_the_read_takes_it() {
         let fd = TimerFd::new(1, CLOCK_MONOTONIC, false);
-        fd.set(0, Some(10), 0, false, 0);
+        fd.set(0, Some(10), None, 0, false, 0);
 
         assert_eq!(fd.take_expirations(9), Err(VfsError::Again));
         assert!(!fd.pending(9));
@@ -690,7 +766,7 @@ mod tests {
     #[test]
     fn an_interval_timer_counts_while_nobody_reads() {
         let fd = TimerFd::new(2, CLOCK_MONOTONIC, false);
-        fd.set(0, Some(10), 5, false, 0);
+        fd.set(0, Some(10), None, 5, false, 0);
 
         assert_eq!(fd.take_expirations(10), Ok(1));
         // Asleep for a while: 10, 15, 20 and 25 have all passed by 27.
@@ -706,7 +782,7 @@ mod tests {
     #[test]
     fn an_expiry_count_saturates_rather_than_wrapping() {
         let fd = TimerFd::new(3, CLOCK_MONOTONIC, false);
-        fd.set(0, Some(0), 1, false, 0);
+        fd.set(0, Some(0), None, 1, false, 0);
         fd.advance(u64::MAX);
         assert_eq!(fd.take_expirations(u64::MAX), Ok(u64::MAX));
     }
@@ -717,17 +793,17 @@ mod tests {
     #[test]
     fn a_zero_value_disarms_and_reports_the_old_setting() {
         let fd = TimerFd::new(4, CLOCK_MONOTONIC, false);
-        fd.set(0, Some(100), 10, false, 0);
-        assert_eq!(fd.set(50, None, 0, false, 0), Some((50, 10)));
+        fd.set(0, Some(100), None, 10, false, 0);
+        assert_eq!(fd.set(50, None, None, 0, false, 0), Some((50, 10)));
         assert_eq!(fd.snapshot(50), None, "disarmed is nothing left");
         assert_eq!(fd.take_expirations(1000), Err(VfsError::Again));
 
         // Disarming also clears what had expired unread, matching the
         // "since the settings were last modified" wording; the old
         // setting reports the fired one-shot as spent - zero left.
-        fd.set(0, Some(10), 0, false, 0);
+        fd.set(0, Some(10), None, 0, false, 0);
         fd.advance(20);
-        let old = fd.set(20, None, 0, false, 0);
+        let old = fd.set(20, None, None, 0, false, 0);
         assert_eq!(old, Some((0, 0)));
         assert_eq!(fd.take_expirations(20), Err(VfsError::Again));
     }
@@ -738,36 +814,103 @@ mod tests {
     /// without the flag has nothing to be told.
     #[test]
     fn a_clock_set_cancels_only_the_timers_that_asked() {
+        // The registry this walks is the machine's one list, so a test that
+        // moves the clock takes the scheduler's test lock: a second test's
+        // walk must not see this one's timers mid-expectation.
+        let _held = crate::sched::test_lock::take();
         let canceled = TimerFd::new(5, CLOCK_REALTIME, false);
-        canceled.set(0, Some(100), 0, true, 0);
+        canceled.set(0, Some(100), None, 0, true, 0);
 
         let uncanceled = TimerFd::new(6, CLOCK_REALTIME, false);
-        uncanceled.set(0, Some(100), 0, false, 0);
+        uncanceled.set(0, Some(100), None, 0, false, 0);
 
         let monotonic = TimerFd::new(7, CLOCK_MONOTONIC, false);
-        monotonic.set(0, Some(100), 0, true, 0);
+        monotonic.set(0, Some(100), None, 0, true, 0);
 
         // And a CANCEL_ON_SET timer that already fired: its expirations
         // are waiting to be read, and a clock set does not reach in and
         // erase news that has already happened.
         let fired = TimerFd::new(8, CLOCK_REALTIME, false);
-        fired.set(0, Some(10), 0, true, 0);
+        fired.set(0, Some(10), None, 0, true, 0);
         fired.advance(20);
         assert_eq!(fired.take_expirations(20), Ok(1));
 
-        cancel_on_clock_set();
+        clock_was_set_to(0);
 
-        // The canceled one answers ECANCELED - and keeps answering it,
-        // because the cancellation is a state, not an event.
-        assert_eq!(canceled.take_expirations(100), Err(VfsError::Canceled));
-        assert_eq!(canceled.take_expirations(100), Err(VfsError::Canceled));
+        // The canceled one answers ECANCELED **once** - measured on the host
+        // (the `probe_timerfd_clock_was_set.c` probe: the second read is
+        // EAGAIN), because the cancellation read consumes the flag and
+        // leaves the timer disarmed. Readable until that read, not after.
         assert!(canceled.pending(100), "a cancellation is an answer");
+        assert_eq!(canceled.take_expirations(100), Err(VfsError::Canceled));
+        assert_eq!(
+            canceled.take_expirations(100),
+            Err(VfsError::Again),
+            "the cancellation is one read's"
+        );
+        assert!(!canceled.pending(100));
         // The others carry on as though nothing happened.
         assert_eq!(uncanceled.take_expirations(100), Ok(1));
         assert_eq!(monotonic.take_expirations(100), Ok(1));
         // And re-arming clears the cancellation.
-        canceled.set(100, Some(200), 0, false, 0);
+        canceled.set(100, Some(200), None, 0, false, 0);
         assert_eq!(canceled.take_expirations(200), Ok(1));
+    }
+
+    /// A settled clock moves a wall-clock **absolute** deadline: the state
+    /// keeps the anchor its tick was converted against, so the tick maps to
+    /// the same wall instant under the new anchor - a backward set pushes it
+    /// out, a forward one past it leaves it due and the state machine
+    /// coalesces what it skipped. Relative arms and monotonic clocks carry
+    /// no anchor and do not move.
+    #[test]
+    fn a_clock_set_moves_a_wall_absolute_deadline_and_nothing_else() {
+        let _held = crate::sched::test_lock::take();
+        // The harness's 100 Hz: one tick is 10 ms. `A` is the wall second
+        // the arm was converted against and uptime 1000 ticks is 10 s, so
+        // the wall reading there is `A + 10 s`.
+        const A: u64 = 1_000_000;
+        let fd = TimerFd::new(11, CLOCK_REALTIME, false);
+        // Armed at uptime 10 s for wall 10 s later: the instant is A + 20 s,
+        // so the deadline is 20 s / 10 ms = 2000 ticks.
+        fd.set(1_000, Some(2_000), Some(A), 0, false, TFD_TIMER_ABSTIME);
+        assert_eq!(fd.snapshot(1_000), Some((1_000, 0)), "ten seconds out");
+        // The clock steps five seconds back: the same instant is fifteen out.
+        clock_was_set_to(A - 5);
+        assert_eq!(fd.snapshot(1_000), Some((1_500, 0)));
+        // A forward set past the instant leaves it due; a one-shot counts once.
+        clock_was_set_to(A + 20);
+        assert_eq!(fd.snapshot(1_000), Some((0, 0)));
+        assert_eq!(fd.take_expirations(1_000), Ok(1));
+        assert_eq!(fd.take_expirations(1_000), Err(VfsError::Again));
+
+        // A periodic timer's advanced deadline keeps its grid: after one
+        // period has fired and been consumed, a -5 s set moves the **next**
+        // instant out by five seconds, not the arm's original one.
+        let grid = TimerFd::new(12, CLOCK_REALTIME, false);
+        grid.set(1_000, Some(2_000), Some(A), 100, false, TFD_TIMER_ABSTIME);
+        assert_eq!(
+            grid.take_expirations(2_100),
+            Ok(2),
+            "the 2000 and 2100 ticks"
+        );
+        assert_eq!(grid.snapshot(2_100), Some((100, 100)));
+        clock_was_set_to(A - 5);
+        assert_eq!(
+            grid.snapshot(2_100),
+            Some((600, 100)),
+            "the grid instant (A + 22 s) is now 27 s past the anchor"
+        );
+
+        // A relative arm and a monotonic absolute arm carry no anchor: a set
+        // is not an event on the clock they run on.
+        let relative = TimerFd::new(13, CLOCK_REALTIME, false);
+        relative.set(1_000, Some(1_100), None, 0, false, 0);
+        let monotonic = TimerFd::new(14, CLOCK_MONOTONIC, false);
+        monotonic.set(1_000, Some(2_000), None, 0, false, TFD_TIMER_ABSTIME);
+        clock_was_set_to(A - 50);
+        assert_eq!(relative.snapshot(1_000), Some((100, 0)));
+        assert_eq!(monotonic.snapshot(1_000), Some((1_000, 0)));
     }
 
     /// The descriptor's contract: reads shorter than eight bytes are
@@ -784,7 +927,7 @@ mod tests {
         );
 
         assert_eq!(fd.read_at(0, &mut [0u8; 8]).err(), Some(VfsError::Again));
-        fd.set(0, Some(10), 2, false, 0);
+        fd.set(0, Some(10), None, 2, false, 0);
         fd.advance(35);
         let mut buf = [0u8; 8];
         assert_eq!(fd.read_at(0, &mut buf), Ok(8));
@@ -804,7 +947,7 @@ mod tests {
         let fd = TimerFd::new(10, CLOCK_MONOTONIC, false);
         assert!(!fd.poll_ready().read);
         assert!(!fd.poll_ready().write);
-        fd.set(0, Some(10), 0, false, 0);
+        fd.set(0, Some(10), None, 0, false, 0);
         fd.advance(10);
         assert!(fd.poll_ready().read);
         assert!(!fd.poll_ready().write);
