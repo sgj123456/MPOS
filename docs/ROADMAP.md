@@ -65,7 +65,7 @@ One-glance status of the whole roadmap.
       aarch64 keeps virtio-net, §15.47)
 - [x] SDHCI/eMMC (the gate's x86 image is an eMMC on a QEMU SDHCI controller,
       `/dev/mmcblk0` (major 179), §15.48)
-- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and **every core answers it** (§15.52 - the read was one of three until the per-core INIT was replaced by one broadcast INIT, its deassert and a SIPI to each; the heartbeat probe that named it is there). **Per-processor blocks** are the next rung: `src/percpu.rs`'s `Cpu` table (`task`/`irq_depth`/`need_resched`), attached by the boot and every AP, indexed by the machine's own id, proven distinct (`3 distinct of 3`, §15.52's tail); the register base is deferred because `swapgs` already owns GS in ring 0, and each core serves jobs posted from the boot (`3 of 3` ran one); a cross-core TLB shootdown rides the same post-and-wake (`4 of 4` flushed, §15.52's tail). The scheduler's table is one lock now: `with_table` takes a per-core token (`CPUIndex`: `CPUID.01H:EBX[31:24]` / What remains is the design under it: **The online-set placement rule shipped 2026-12-12** (a task that never expressed a mask may be picked by any online core; the blocker was the fork/COW class, whose last piece was the x86 AP trampoline's missing `CR0.WP`, §17), so the next rung is per-core run queues with an idle core taking a task another queue holds - a user task can be picked anywhere its address space can be restored, which `prepare` already does per core. **Measured on the way (2026-12-05):** deleting `home_core` cannot be done by making the visible mask "born narrow" - the mask is what `sched_getaffinity` answers and what `nproc` counts, so a task born with one bit turned a four-core guest back into one (`t-procstat`, `t-sched-getaffinity`) and took the second machine down before its self-test printed; the two questions are placement (which core may pick it) and the mask (what userspace is told), and only Linux's answer - any core picks, the mask starts whole and narrows on request - closes the gap.
+- [~] SMP tier 1: `SpinLock`, per-CPU registry, boot id, x86_64 APs into long mode that run one turn of kernel code, turn their own interrupt delivery on and park; the wake-up IPI is posted to each and **every core answers it** (§15.52 - the read was one of three until the per-core INIT was replaced by one broadcast INIT, its deassert and a SIPI to each; the heartbeat probe that named it is there). **Per-processor blocks** are the next rung: `src/percpu.rs`'s `Cpu` table (`task`/`irq_depth`/`need_resched`), attached by the boot and every AP, indexed by the machine's own id, proven distinct (`3 distinct of 3`, §15.52's tail); the register base is deferred because `swapgs` already owns GS in ring 0, and each core serves jobs posted from the boot (`3 of 3` ran one); a cross-core TLB shootdown rides the same post-and-wake (`4 of 4` flushed, §15.52's tail). The scheduler's table is one lock now: `with_table` takes a per-core token (`CPUIndex`: `CPUID.01H:EBX[31:24]` / What remains is the design under it: **The online-set placement rule shipped 2026-12-12** (a task that never expressed a mask may be picked by any online core; the blocker was the fork/COW class, whose last piece was the x86 AP trampoline's missing `CR0.WP`, §17), and **the per-core run queue with a balancer landed 2026-12-12**: `Scheduler.ready` is one band set per core, `queued` keeps a task runnable once, a core picks its own queue and an idle core steals the highest-band task another queue holds; a task's queue follows where it last ran and `set_affinity` moves a queued task to a core the new mask names. Seven host tests state the partition, and `smp.an_idle_core_steals_from_another_cores_queue` measured `an idle core stole a task from the boot core's queue and ran it on core 1`; `reap` now runs on every core's turn, because a parent can wake from `wait` on an AP. Full gate `build/gate-queues3.log` exit 0: host `1724/0`, x86_64 `pass=370` kunit `474/0`, aarch64 `pass=369` kunit `456/0` (§17) **Measured on the way (2026-12-05):** deleting `home_core` cannot be done by making the visible mask "born narrow" - the mask is what `sched_getaffinity` answers and what `nproc` counts, so a task born with one bit turned a four-core guest back into one (`t-procstat`, `t-sched-getaffinity`) and took the second machine down before its self-test printed; the two questions are placement (which core may pick it) and the mask (what userspace is told), and only Linux's answer - any core picks, the mask starts whole and narrows on request - closes the gap.
 **Measured 2026-12-08:** mask-only hung 10 of 12 four-core `run` boots (pid 1 in `mount(2)`); one
 died `#PF rbp-0x48` in `sleep_until`. Both half-rules are green, so it needs a kernel task *and* a
 user task roaming; `lane_cpus` boots lane 0 at four now (§6.213). Placement was `home_core` then; the online rule landed 2026-12-12 (§17).
@@ -128,7 +128,8 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       task table no longer waits for a `table_hold` that never comes ([§17](notes/17-smp-deferral.md))
 
 - [x] A wake names the idle cores that may run the task, not just its home core and the waker - the
-      half of load balancing that was missing while the ready queue is one global queue: a task whose
+      half of load balancing that was missing while the ready queue was one global queue (it is per core
+      now, with an idle core stealing, §17): a task whose
       home core was busy sat queued while an idle processor slept. `sched::policy::wake_mask` takes the
       idle mask and the online set, so the rule is stated in one place and host-tested; a spurious wake
       costs a look at an empty queue, a missed one costs a core ([§17](notes/17-smp-deferral.md))
@@ -215,7 +216,7 @@ exit 0: host `1717/0`, x86_64 `pass=370` kunit `468/0`, aarch64 `pass=369` kunit
   (`policy::displaced_by` over `may_run_within` and `currents`), and the door
   pokes only that core — what Linux's `set_cpus_allowed_ptr` migrates. Waking
   every core the mask named, which stood here, was an interrupt storm for a
-  change the global queue already honours. Pinned on four cores by
+  change the per-core queue now honours (and a queued task moves with its mask, §17). Pinned on four cores by
   `smp.a_narrowed_mask_moves_the_task_that_was_running_off_its_old_core`.
 - [x] The `critical-section` crate itself is replaced by `crates/irq`: the mask is an
       `IrqGuard` value (`mask()`), the closure keeps a `Cs<'a>` token so a `RefLock` borrow
@@ -1291,8 +1292,13 @@ answers which cores may run it with the picker's own predicate, and the IPI goes
 lock is released (§6.210). A task whose mask names several cores now reaches all of them: the core
 with room takes it and the busy one does not, pinned on four cores by
 `a_mask_naming_two_cores_is_honoured_by_the_one_with_room` (2026-12-09). What is left is the
-**partition** - one global queue with every core scanning it - rather than the placement decision:
-a per-core run queue and a balancer over them.
+**partition** - one global queue with every core scanning it - rather than the placement decision.
+**Landed 2026-12-12:** one band set per core, a global `queued` set so a task is runnable once, a
+core picking its own queue, and an idle core stealing the highest-band task another queue holds;
+`reap` moved to every core's turn for the waiters that now wake on an AP. Seven host tests in
+`policy::per_core_queue_tests`, the runtime pin `smp.an_idle_core_steals_from_another_cores_queue`
+(`an idle core stole a task from the boot core's queue and ran it on core 1`), and both arms green
+in `build/gate-queues3.log`.
 
 1. **namespaces** (§6.3) — **complete** (2026-10-25): all eight kinds of `namespaces(7)` are served, each with its pin, CGROUP last with the tree it views (§6.25). What remains in the family is parity work, not kinds — the mount's re-rooting inside a cgroup namespace, controllers behind the tree if a caller ever needs one. The original text follows for the record of how each rung landed: UTS, MNT, PID, NET and TIME are landed, and the ladder's remaining work  
    is named per rung: a **wire that can move** into a namespace has landed (2026-10-16) -  

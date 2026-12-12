@@ -15,6 +15,14 @@ use alloc::collections::{BinaryHeap, VecDeque};
 use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
 
+use crate::percpu::MAX_CPUS;
+
+/// The task slots this policy tracks a preferred core for. It is the kernel's
+/// `MAX_TASKS` (256); the host tests do not compile the runtime module that
+/// owns that name, so the number is here with an assertion at the one call
+/// site that knows (`Table::alloc_slot`).
+pub(crate) const TRACKED_TASKS: usize = 256;
+
 /// How many priority bands exist. A `Priority` is an index into them, so this
 /// number is the whole of the policy's tunable surface.
 pub const BANDS: usize = 4;
@@ -156,7 +164,18 @@ impl PartialOrd for Sleeper {
 /// Ready queues and a sleep queue. Holds no task state, so the runtime can ask
 /// it for a decision while the task table is borrowed elsewhere.
 pub struct Scheduler {
-    ready: [VecDeque<TaskId>; BANDS],
+    /// One band per priority, **per core**: the partition the picker uses.
+    /// A task sits in exactly one core's queue; an idle core may steal from
+    /// another core's queue rather than scanning every task on the machine.
+    ready: [VecDeque<TaskId>; BANDS * MAX_CPUS],
+    /// The core whose queue each task belongs to - where it last ran, or the
+    /// core its creator named. A wake or an expiring sleep puts the task back
+    /// there; a steal changes it when the task next runs.
+    preferred: [u8; TRACKED_TASKS],
+    /// A task is runnable **once**, across every core's queue. The per-core
+    /// partition must not turn one task into two entries when a wake races a
+    /// queue push on another core.
+    queued: [bool; TRACKED_TASKS],
     sleeping: BinaryHeap<Reverse<Sleeper>>,
     /// The ids this scheduler put on a ready queue since the last
     /// [`drain_recently_ready`](Self::drain_recently_ready).
@@ -178,8 +197,9 @@ pub struct Scheduler {
 
 /// Which cores to wake for a task that has just been made ready.
 ///
-/// Not "every core it may run on": one global run queue is visible to all of
-/// them, and four cores waking for one task would have three scan and re-park.
+/// Not "every core it may run on": the task has one queue, on the core it
+/// prefers, and four cores waking for it would have three scan another core's
+/// queue (or re-park) for nothing.
 /// And not "its home core alone", which is what this was before per-core
 /// accounting landed: a task whose home core is busy and whose mask allows
 /// another core would sit in the queue while an idle core slept - the imbalance
@@ -267,9 +287,9 @@ pub(crate) fn may_run_within(affinity: u64, _home_core: u32, slot: usize, online
 /// Linux's `set_cpus_allowed_ptr` migrates a task that is no longer allowed
 /// where it stands; it does not kick every CPU the new mask names. Making the
 /// same distinction here is what keeps a mask change from being an interrupt
-/// storm, and it is the only case in which a core has to be poked at all: the
-/// ready queue is global, so any core the mask permits already takes the task
-/// at its next pick.
+/// storm, and it is the only case in which a core has to be poked at all: a
+/// queued task is moved to the queue of a core the new mask names when the mask
+/// changes, and any permitted core can take it from there.
 #[cfg_attr(
     not(target_os = "none"),
     allow(
@@ -296,7 +316,9 @@ impl Scheduler {
     /// until it is used.
     pub const fn new() -> Scheduler {
         Scheduler {
-            ready: [const { VecDeque::new() }; BANDS],
+            ready: [const { VecDeque::new() }; BANDS * MAX_CPUS],
+            preferred: [0; TRACKED_TASKS],
+            queued: [false; TRACKED_TASKS],
             sleeping: BinaryHeap::new(),
             recently_ready: Vec::new(),
             now: 0,
@@ -309,6 +331,15 @@ impl Scheduler {
 
     pub fn ready_count(&self) -> usize {
         self.ready.iter().map(VecDeque::len).sum()
+    }
+
+    /// How many ready tasks sit in `core`'s queue.
+    pub fn ready_on(&self, core: usize) -> usize {
+        let start = (core % MAX_CPUS) * BANDS;
+        self.ready[start..start + BANDS]
+            .iter()
+            .map(VecDeque::len)
+            .sum()
     }
 
     pub fn sleeping_count(&self) -> usize {
@@ -345,9 +376,7 @@ impl Scheduler {
     /// asleep, for the stall's task-table dump. A task in neither queue is the
     /// one a core is running, which a reader finds from `currents` instead.
     pub fn is_ready(&self, id: TaskId) -> bool {
-        self.ready
-            .iter()
-            .any(|band| band.iter().any(|queued| *queued == id))
+        id.0 < TRACKED_TASKS && self.queued[id.0]
     }
 
     /// The deadline of `id`'s sleep entry, if it has one: what separates
@@ -362,30 +391,109 @@ impl Scheduler {
             .map(|Reverse(sleeper)| sleeper.deadline)
     }
 
-    /// The task to run next, removed from its queue.
+    /// The task to run next, removed from **any** core's queue.
     ///
+    /// The aggregate door: tests and readers that ask "what would run" use it,
+    /// and it keeps the band-major order of the old single queue. A core asks
+    /// [`pick_on`](Self::pick_on), then [`steal_matching`](Self::steal_matching).
     /// Popping from the front and [`push_ready`](Self::push_ready) appending to
     /// the back is all the round-robin there is: a task that yields goes to the
     /// end of its own band and does not run again until everything ahead of it
     /// has had a turn.
     pub fn pick(&mut self) -> Option<TaskId> {
-        (0..BANDS)
-            .rev()
-            .find_map(|band| self.ready[band].pop_front())
+        for band in (0..BANDS).rev() {
+            for core in 0..MAX_CPUS {
+                if let Some(id) = self.ready[core * BANDS + band].pop_front() {
+                    self.clear_queued(id);
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// The next task in `core`'s own queue, highest band first.
+    pub fn pick_on(&mut self, core: usize) -> Option<TaskId> {
+        let core = core % MAX_CPUS;
+        for band in (0..BANDS).rev() {
+            if let Some(id) = self.ready[core * BANDS + band].pop_front() {
+                self.clear_queued(id);
+                return Some(id);
+            }
+        }
+        None
     }
 
     /// Pick the highest-band ready task `allowed` accepts, leaving every
     /// entry it rejects where it is.
     ///
     /// A core that may run only part of the machine's work asks this instead
-    /// of [`pick`](Self::pick): `pick` pops the front of the highest
-    /// non-empty band, which for such a core can be a task it must not take -
-    /// and taking it would make the boot processor lose a task it was going to
-    /// run. The bands are searched in the same order `pick` uses.
+    /// of [`pick`](Self::pick): the aggregate pops the front of the highest
+    /// non-empty band on any core, which for such a core can be a task it must
+    /// not take. The bands are searched in the same order `pick` uses.
     pub fn pick_matching(&mut self, mut allowed: impl FnMut(TaskId) -> bool) -> Option<TaskId> {
         for band in (0..BANDS).rev() {
-            if let Some(at) = self.ready[band].iter().position(|&id| allowed(id)) {
-                return self.ready[band].remove(at);
+            for core in 0..MAX_CPUS {
+                if let Some(at) = self.ready[core * BANDS + band]
+                    .iter()
+                    .position(|&id| allowed(id))
+                {
+                    let id = self.ready[core * BANDS + band]
+                        .remove(at)
+                        .expect("positioned");
+                    self.clear_queued(id);
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// [`pick_matching`](Self::pick_matching) limited to `core`'s own queue.
+    pub fn pick_matching_on(
+        &mut self,
+        core: usize,
+        mut allowed: impl FnMut(TaskId) -> bool,
+    ) -> Option<TaskId> {
+        let core = core % MAX_CPUS;
+        for band in (0..BANDS).rev() {
+            if let Some(at) = self.ready[core * BANDS + band]
+                .iter()
+                .position(|&id| allowed(id))
+            {
+                let id = self.ready[core * BANDS + band]
+                    .remove(at)
+                    .expect("positioned");
+                self.clear_queued(id);
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Take a task from another core's queue - the balancer's half.
+    ///
+    /// Only the highest band across every donor, and only what `allowed`
+    /// accepts: the caller is an idle core, so it takes work it may run and
+    /// leaves each donor's queue in order for the rest.
+    pub fn steal_matching(
+        &mut self,
+        core: usize,
+        mut allowed: impl FnMut(TaskId) -> bool,
+    ) -> Option<TaskId> {
+        for band in (0..BANDS).rev() {
+            for offset in 1..MAX_CPUS {
+                let donor = (core + offset) % MAX_CPUS;
+                if let Some(at) = self.ready[donor * BANDS + band]
+                    .iter()
+                    .position(|&id| allowed(id))
+                {
+                    let id = self.ready[donor * BANDS + band]
+                        .remove(at)
+                        .expect("positioned");
+                    self.clear_queued(id);
+                    return Some(id);
+                }
             }
         }
         None
@@ -395,20 +503,63 @@ impl Scheduler {
     /// taking it?
     ///
     /// A core that finds nothing of its own asks this before it goes looking in
-    /// another core's share: the question is what makes "steal" a second pass
-    /// rather than a second predicate, so a core never takes work it could have
-    /// left for the core that owns it.
+    /// another core's queue: the question is what makes "steal" a second pass
+    /// rather than a second predicate, so a core never takes work unless it has
+    /// nothing of its own to run first.
     pub fn has_matching(&self, mut allowed: impl FnMut(TaskId) -> bool) -> bool {
-        (0..BANDS)
-            .rev()
-            .any(|band| self.ready[band].iter().any(|&id| allowed(id)))
+        (0..BANDS).rev().any(|band| {
+            (0..MAX_CPUS).any(|core| {
+                self.ready[core * BANDS + band]
+                    .iter()
+                    .any(|&id| allowed(id))
+            })
+        })
     }
 
-    /// Put a task at the back of its band's queue, and record that some core
-    /// has to be told about it.
+    /// Would [`pick_matching_on`](Self::pick_matching_on) find anything in
+    /// `core`'s queue, without taking it?
+    pub fn has_matching_on(&self, core: usize, mut allowed: impl FnMut(TaskId) -> bool) -> bool {
+        let core = core % MAX_CPUS;
+        (0..BANDS).rev().any(|band| {
+            self.ready[core * BANDS + band]
+                .iter()
+                .any(|&id| allowed(id))
+        })
+    }
+
+    /// Put a task at the back of its band on the core it prefers, and record
+    /// that some core has to be told about it.
     pub fn push_ready(&mut self, id: TaskId, priority: Priority) {
-        self.push_ready_deferred(id, priority);
+        self.push_ready_on(self.preferred_of(id), id, priority);
+    }
+
+    /// [`push_ready`](Self::push_ready) into a named core's queue - the door a
+    /// creator uses for a task it just decided the home of.
+    pub fn push_ready_on(&mut self, core: usize, id: TaskId, priority: Priority) {
+        self.push_ready_deferred_on(core, id, priority);
         self.recently_ready.push(id);
+    }
+
+    /// Record where `id` last ran (or where its creator placed it), which is
+    /// the queue a later wake or expiring sleep returns it to.
+    pub fn note_core(&mut self, id: TaskId, core: usize) {
+        if id.0 < TRACKED_TASKS {
+            self.preferred[id.0] = (core % MAX_CPUS) as u8;
+        }
+    }
+
+    fn preferred_of(&self, id: TaskId) -> usize {
+        if id.0 < TRACKED_TASKS {
+            usize::from(self.preferred[id.0]) % MAX_CPUS
+        } else {
+            0
+        }
+    }
+
+    fn clear_queued(&mut self, id: TaskId) {
+        if id.0 < TRACKED_TASKS {
+            self.queued[id.0] = false;
+        }
     }
 
     /// [`push_ready`](Self::push_ready) with no wake-up recorded.
@@ -420,19 +571,31 @@ impl Scheduler {
     /// handed over instead as the `MIGRATE` hint the scheduler loop drains once
     /// the switch has completed (`Table::requeue_current`).
     pub fn push_ready_deferred(&mut self, id: TaskId, priority: Priority) {
-        // A task is runnable **once**. The ready queue is a set of tasks that
-        // may run, not a multiset of reasons they may: two entries run the task
-        // twice per rotation with no other turn in between, which is the
-        // alternating case's `[0, 0, 1, 1, …]` pair pattern. The stop-park path
-        // can leave a ready entry beside a sleep entry on purpose (`leave_ready`
-        // documents that state), so a wake of such a task must not add a
-        // second: measured 2026-12-12, a user task was pushed by
-        // `Scheduler::wake` while already queued, and the duplicate ran it
-        // again (`docs/notes/` §17-smp-deferral).
-        if self.ready[priority.band()].contains(&id) {
+        self.push_ready_deferred_on(self.preferred_of(id), id, priority);
+    }
+
+    /// [`push_ready_deferred`](Self::push_ready_deferred) into a named core's
+    /// queue.
+    pub fn push_ready_deferred_on(&mut self, core: usize, id: TaskId, priority: Priority) {
+        // A task is runnable **once**, across every core's queue. The partition
+        // must not turn one task into two entries when a wake races a push on
+        // another core: two entries run the task twice per rotation with no
+        // other turn in between, which is the alternating case's `[0, 0, 1, 1,
+        // …]` pair pattern. The stop-park path can leave a ready entry beside a
+        // sleep entry on purpose (`leave_ready` documents that state), so a
+        // wake of such a task must not add a second: measured 2026-12-12, a
+        // user task was pushed by `Scheduler::wake` while already queued, and
+        // the duplicate ran it again (`docs/notes/` §17-smp-deferral).
+        if id.0 < TRACKED_TASKS {
+            if self.queued[id.0] {
+                return;
+            }
+            self.queued[id.0] = true;
+        } else if (0..MAX_CPUS).any(|core| self.ready[core * BANDS + priority.band()].contains(&id))
+        {
             return;
         }
-        self.ready[priority.band()].push_back(id);
+        self.ready[(core % MAX_CPUS) * BANDS + priority.band()].push_back(id);
     }
 
     /// Hand every id made ready since the last call to `f`, and forget them.
@@ -455,6 +618,7 @@ impl Scheduler {
         for band in self.ready.iter_mut() {
             band.retain(|queued| *queued != id);
         }
+        self.clear_queued(id);
         let mut rebuilt = BinaryHeap::new();
         while let Some(Reverse(sleeper)) = self.sleeping.pop() {
             if sleeper.id != id {
@@ -556,6 +720,7 @@ impl Scheduler {
         for band in self.ready.iter_mut() {
             band.retain(|queued| *queued != id);
         }
+        self.clear_queued(id);
     }
 
     /// The earliest deadline in the sleep queue, in the clock's own unit.
@@ -598,7 +763,8 @@ impl Scheduler {
         }
     }
 
-    /// Move the clock to `now` and re-queue everything whose deadline has passed.
+    /// Move the clock to `now` and re-queue everything whose deadline has passed,
+    /// each on the preferred core recorded for it.
     /// Returns how many tasks woke, so the runtime can tell whether the tick
     /// changed the set of runnable tasks at all. `now` is in the same unit as a
     /// sleeper's deadline - nanoseconds since boot.
@@ -1056,5 +1222,107 @@ mod placement_tests {
         assert_eq!(super::displaced_by(0b0010, 0, None, online), None);
         // Running on a core the machine does not have is not a mask question.
         assert_eq!(super::displaced_by(0b0010, 0, Some(5), online), Some(5));
+    }
+}
+
+#[cfg(test)]
+mod per_core_queue_tests {
+    use super::{Priority, Scheduler, TaskId};
+
+    fn task(n: usize) -> TaskId {
+        TaskId(n)
+    }
+
+    /// A push names a core and lands there; only that core's picker sees it.
+    #[test]
+    fn a_push_lands_in_the_named_cores_queue() {
+        let mut sched = Scheduler::new();
+        sched.push_ready_on(1, task(1), Priority::NORMAL);
+        assert_eq!(sched.ready_on(0), 0);
+        assert_eq!(sched.ready_on(1), 1);
+        assert!(sched.is_ready(task(1)));
+        assert_eq!(sched.pick_on(0), None);
+        assert_eq!(sched.pick_on(1), Some(task(1)));
+        assert!(!sched.is_ready(task(1)));
+    }
+
+    /// A core with an empty queue takes the front of another core's queue - the
+    /// balancer's own question - and the donor keeps the rest in order.
+    #[test]
+    fn an_idle_core_steals_from_another_cores_queue() {
+        let (a, b) = (task(1), task(2));
+        let mut sched = Scheduler::new();
+        sched.push_ready_on(0, a, Priority::NORMAL);
+        sched.push_ready_on(0, b, Priority::NORMAL);
+
+        assert_eq!(sched.steal_matching(1, |_| true), Some(a));
+        assert_eq!(sched.ready_on(0), 1);
+        assert_eq!(sched.ready_on(1), 0);
+        assert_eq!(sched.pick_on(0), Some(b), "the donor keeps its order");
+    }
+
+    /// A steal is still bound by the caller's predicate: a task this core may
+    /// not run is left for the core that owns it.
+    #[test]
+    fn a_steal_respects_the_predicate() {
+        let (a, b) = (task(1), task(2));
+        let mut sched = Scheduler::new();
+        sched.push_ready_on(0, a, Priority::NORMAL);
+        sched.push_ready_on(0, b, Priority::NORMAL);
+
+        assert_eq!(sched.steal_matching(1, |id| id == b), Some(b));
+        assert!(sched.is_ready(a), "the rejected task stayed queued");
+        assert_eq!(sched.pick_on(0), Some(a));
+    }
+
+    /// The highest band wins across queues, not the first donor visited.
+    #[test]
+    fn a_steal_takes_the_highest_band_on_the_machine() {
+        let (low, critical) = (task(1), task(2));
+        let mut sched = Scheduler::new();
+        sched.push_ready_on(2, low, Priority::LOW);
+        sched.push_ready_on(3, critical, Priority::CRITICAL);
+        assert_eq!(sched.steal_matching(0, |_| true), Some(critical));
+        assert_eq!(sched.pick_on(2), Some(low));
+    }
+
+    /// A wake and an expiring sleep put a task back in the queue of the core
+    /// it last ran on.
+    #[test]
+    fn a_woken_task_returns_to_the_core_it_last_ran_on() {
+        let a = task(1);
+        let mut sched = Scheduler::new();
+        sched.note_core(a, 2);
+        sched.sleep(a, Priority::NORMAL, u64::MAX);
+        assert!(sched.wake(a));
+        assert_eq!(sched.ready_on(2), 1);
+        assert_eq!(sched.pick_on(2), Some(a));
+    }
+
+    /// One task is runnable once however many cores it may run on: a second
+    /// push does not duplicate it into another queue.
+    #[test]
+    fn a_task_is_queued_once_across_cores() {
+        let a = task(1);
+        let mut sched = Scheduler::new();
+        sched.push_ready_on(0, a, Priority::NORMAL);
+        sched.push_ready_on(1, a, Priority::NORMAL);
+        assert_eq!(sched.ready_count(), 1);
+        assert_eq!(sched.ready_on(0), 1);
+        assert_eq!(sched.ready_on(1), 0);
+    }
+
+    /// A stop-park's `leave_ready` removes the task from every core's queue,
+    /// not only the one it happened to be in.
+    #[test]
+    fn leave_ready_removes_the_task_from_every_queue() {
+        let (a, b) = (task(1), task(2));
+        let mut sched = Scheduler::new();
+        sched.push_ready_on(0, a, Priority::NORMAL);
+        sched.push_ready_on(1, b, Priority::NORMAL);
+        sched.leave_ready(a);
+        assert!(!sched.is_ready(a));
+        assert_eq!(sched.ready_on(0), 0);
+        assert_eq!(sched.pick_on(1), Some(b));
     }
 }

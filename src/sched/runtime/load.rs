@@ -1375,7 +1375,7 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
             trace: Tracing::default(),
         });
         t.publish_tenant(slot);
-        t.sched.push_ready(INIT_PID, Priority::NORMAL);
+        t.queue_ready(INIT_PID, Priority::NORMAL);
         Ok(INIT_PID)
     })
 }
@@ -1610,7 +1610,7 @@ pub fn try_spawn_user(
         });
         t.publish_tenant(slot);
         let id = TaskId(slot);
-        t.sched.push_ready(id, priority);
+        t.queue_ready(id, priority);
         // A parent waiting for a child wakes here, in the same critical
         // section that made the condition true.
         if t.tasks.get(parent.0).and_then(Option::as_ref).is_some() {
@@ -1690,7 +1690,7 @@ pub fn spawn_ap_runnable(body: impl FnOnce() + 'static) -> TaskId {
         let id = t.create(body, Priority::NORMAL, true);
         t.task_mut(id).ap_runnable = true;
         t.task_mut(id).home_core = u32::MAX;
-        t.sched.push_ready(id, Priority::NORMAL);
+        t.queue_ready(id, Priority::NORMAL);
         id
     })
 }
@@ -1724,7 +1724,7 @@ pub(crate) fn spawn_on_core(core: u32, body: impl FnOnce() + 'static) -> TaskId 
         } else {
             named
         };
-        t.sched.push_ready(id, Priority::NORMAL);
+        t.queue_ready(id, Priority::NORMAL);
         id
     });
     // The queue is not a door into a parked core: it is asleep in `idle_once`,
@@ -1763,7 +1763,7 @@ pub(crate) fn spawn_masked(body: impl FnOnce() + 'static, priority: Priority, ma
     let id = with_table(|t| {
         let id = t.create(body, priority, true);
         t.task_mut(id).affinity = mask;
-        t.sched.push_ready(id, priority);
+        t.queue_ready(id, priority);
         id
     });
     // A parked core is not looking at the queue; the mask naming it is a wake.
@@ -1784,7 +1784,7 @@ pub fn spawn(body: impl FnOnce() + 'static, priority: Priority) -> TaskId {
     );
     with_table(|t| {
         let id = t.create(body, priority, true);
-        t.sched.push_ready(id, priority);
+        t.queue_ready(id, priority);
         id
     })
 }

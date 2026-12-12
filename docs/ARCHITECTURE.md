@@ -722,26 +722,33 @@ What is **not** per core is the task table. There is one `TABLE`, and its cross-
 cores. `schedule()` asserts it was not called inside a `with_table` closure, because a switch inside
 a borrow would hand another core a half-written `&mut Table`.
 
-### B. The placement layer — partly landed, one named stopgap
+### B. The placement layer — landed
 
 A task carries `affinity: u64`, where `u64::MAX` means "never expressed one". `may_run_on` is the
-only placement predicate. An expressed mask is the whole answer. An unexpressed one answers
-`home_core`, **not** Linux's online set — that is the stopgap, and it is also written by the picker
-when a core steals a task, so the field carries two meanings (born-here, last-ran-here). Deleting it
-for a per-core run queue is the next rung; until then a task that never called
-`sched_setaffinity` does *not* float, whatever `sched_getaffinity` reports.
+only placement predicate. An expressed mask is the whole answer; an unexpressed one answers the
+**online set**, which is Linux's rule and what this kernel ships since 2026-12-12, when the
+fork/COW class behind the four-core disk boot's stop was closed (`docs/notes/` §17). `home_core`
+is a **preference**, never a placement rule: where `fork` queued the task and where it last ran,
+updated when a core picks it and when a mask change moves it.
 
-There is one global run queue, not one per core: `pick_matching`/`has_matching` scan it with a
-predicate rather than a core reading its own queue.
+The ready queues are **per core**, not one global queue: `Scheduler.ready` is one band set per
+core, `queued` keeps a task runnable once across them, a core's turn picks from its own queue
+(`pick_on`) and, when that is empty, steals the highest-band task another core's queue holds that
+its predicate accepts (`steal_matching`). A created task is queued on the core its home or mask
+names; a wake or an expiring sleep returns it to the queue of the core it last ran on; and
+`set_affinity` moves a queued task to a core the new mask names rather than leaving it where the
+old mask put it.
 
-### C. The userspace layer — the gap
+### C. The userspace layer — landed
 
-`sched_getaffinity` answers the online mask and `sched_setaffinity` narrows a mask, but a **user**
-task is still only placed on a core the machine has restored an address space on. Opening the
-predicate to "any online core" was measured and refused: `virtio-mmio`'s interrupt path met a
-`RefCell` borrow held on another core (357 of 366 programs red), and with that driver converted the
-lane hung under an exception storm before its first `=== RUN`. The blocker is the per-core kernel
-mapping and SIMD save state a stolen task needs (`docs/notes/` §13.16), not the lock type.
+`sched_getaffinity` answers the online mask and `sched_setaffinity` narrows a mask; a **user** task
+that never expressed one may be picked by any online core, because `prepare` restores its address
+space on the picking core (`switch_to_root` is that core's) and the per-core kernel mapping and
+SIMD save state are each core's own. The earlier refusal was measured: `virtio-mmio`'s interrupt
+path met a `RefCell` borrow held on another core (357 of 366 programs red), and with that driver
+converted the lane hung. The blocker turned out to be the fork/COW class, whose last piece was the
+x86_64 AP trampoline leaving `CR0.WP` clear; with it set every core write-protects its own ring 0
+and the online rule passes both the sweep and the four-core disk boot (`docs/notes/` §17).
 
 ### The rules
 
@@ -750,8 +757,9 @@ mapping and SIMD save state a stolen task needs (`docs/notes/` §13.16), not the
 | **R1** State two cores may touch is `sync::spin::CsMutex<T>`, never `critical_section::Mutex<RefCell<T>>` | The critical section masks one core. A re-entrant spin lock alone does not stop two cores holding the *same* `RefMut`, so `CsMutex::borrow` keeps the `critical_section` call shape and holds its `Reentrant` guard until the borrow ends |
 | **R2** A wake that could land on a parked core must call `hal::wake_core`; `push_ready` is not a door | A core asleep in `idle`/`wfi` is not looking at the queue, and on this machine an AP has no periodic tick unless the boot asked for one, so nothing else will bring it back |
 | **R3** A door that takes an id **resolves** it — `core_slot()` is `core_index() % MAX_CPUS`, and a pid goes through `resolve_pid` | `core_index()` is the machine's id and `core_slot()` is an index into per-core arrays; mixing them indexes another core's state. The pid rule is §6.91's, the same mistake one layer down |
-| **R4** `home_core` carries no affinity semantics; it is a stopgap | It is a placement rule and a mutable last-ran record at once, so a predicate written against it cannot become "any online core" without deleting the field |
+| **R4** `home_core` is a preference, never a placement rule | It says where `fork` queued the task and where it last ran; `may_run_on` is the only placement predicate, and a wake/queue target follows the mask, not the field |
 | **R5** `SpinLock` is never held across a preemption point; it replaces no `critical_section` site | A spin lock held across a preemption on its own core deadlocks exactly as `spin::Mutex` would — that conversion is tier 2 |
+| **R6** A task is runnable **once** across the per-core queues; `Scheduler.queued` is the set | The partition must not turn one task into two entries when a wake races a push on another core; two entries run the task twice per rotation, the alternating case's `[0, 0, 1, 1, …]` shape |
 | Interrupts off **is** mutual exclusion **on one core** | Which is why the universal lock is still `critical_section::Mutex<RefCell<T>>` for state only one core can reach |
 | `spin::Mutex` is never used | Busy-waiting on a lock held by a task this same core just preempted would deadlock |
 | `spin::Once` only for one-time hardware init (`gdt`, `idt`, `board::x86_64::DATA_DEV`) | The places where "exactly once" must survive |

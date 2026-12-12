@@ -69,6 +69,8 @@ use super::child_signal::{queue_signal, table_has_deliverable, take_fatal_signal
 /// statics. Linux's limit is its memory; a machine whose limit is its table
 /// should at least be bigger than a normal runner's playground.
 pub const MAX_TASKS: usize = 256;
+// The policy tracks a preferred core per slot; the two tables must not drift.
+const _: () = assert!(crate::sched::policy::TRACKED_TASKS == MAX_TASKS);
 
 /// Where each task last went to sleep, for `/proc/<pid>/stat`'s `wchan` word.
 ///
@@ -2505,11 +2507,27 @@ impl Table {
             .iter()
             .take(crate::percpu::MAX_CPUS)
             .position(|current| *current == id);
-        let home_core = self
+        // A wake puts the task in the queue of its preferred core; the mask
+        // decides which core that may be, so both the hint and the recorded
+        // home follow the mask.
+        let placement = self
             .tasks
             .get(id.0)
             .and_then(Option::as_ref)
-            .map_or(0, |task| task.home_core);
+            .map_or(0, Self::placement_core);
+        if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
+            task.home_core = placement as u32;
+        }
+        self.sched.note_core(id, placement);
+        // A task that is already queued stays where the old mask put it unless
+        // it is moved: a queue is a physical place now, and a core the mask
+        // left may never pick it again. Move it to the core the new mask names.
+        if self.sched.is_ready(id) {
+            let priority = self.task(id).priority;
+            self.sched.leave_ready(id);
+            self.queue_ready(id, priority);
+        }
+        let home_core = placement as u32;
         crate::sched::policy::displaced_by(mask, home_core, runner, super::online_mask())
     }
 
@@ -2591,13 +2609,12 @@ impl Table {
                 return;
             }
             // Waking every core a task *may* run on would be an interrupt
-            // storm on this machine: one global run queue means the task is
-            // visible to all of them, and four cores waking for one task would
-            // each scan and three would re-park. The wake is a hint, so it
-            // names where the task prefers to run - where it last ran - and
-            // this core, which is awake by definition. Placement is still
-            // `may_run_on`, so a core that takes the queue entry it was not
-            // woken for serves it correctly.
+            // storm: the task has one queue, and the other cores would come to
+            // steal it while their own queues hold work. The wake is a hint, so
+            // it names where the task prefers to run - where it last ran - and
+            // this core, which is awake by definition. An idle core that was
+            // not woken can still steal the entry; a woken core that finds
+            // nothing of its own steals from another queue.
             mask |= crate::sched::policy::wake_mask(
                 task.affinity,
                 task.home_core,
@@ -2615,7 +2632,7 @@ impl Table {
     /// Read under the table lock, and only used as a wake *hint*: a core that is
     /// between "decided to park" and "executed `wfi`" may read as busy here, and
     /// the cost of that race is one missed hint, not a missed task - the entry
-    /// is on the global queue either way and every picker sees it.
+    /// sits in a queue another idle core can steal.
     fn idle_mask(&self) -> u64 {
         let mut mask = 0u64;
         for (slot, current) in self
@@ -2705,6 +2722,9 @@ impl Table {
         #[cfg(mpos_fpu_trap)]
         self.hand_over_fpu(from, id);
         self.set_cur(id);
+        // The queue a later wake returns this task to is the core it last ran
+        // on; the per-core partition reads this hint.
+        self.sched.note_core(id, Self::core_slot());
         // The core a task last entered on is a field a monitor reads back
         // (`/proc/<pid>/stat`'s 39), so it is recorded where the entry is.
         if let Some(task) = self.tasks.get_mut(id.0).and_then(Option::as_mut) {
@@ -2953,15 +2973,48 @@ impl Table {
         })
     }
 
+    /// The core a task's queue entry belongs on: where it last ran if that core
+    /// may still run it, else the lowest online core its mask names.
+    fn placement_core(task: &Task) -> usize {
+        let online = super::online_mask();
+        let may = if task.affinity == u64::MAX {
+            online
+        } else {
+            task.affinity & online
+        };
+        let home = (task.home_core as usize) % crate::percpu::MAX_CPUS;
+        if may & (1u64 << home) != 0 {
+            return home;
+        }
+        if may != 0 {
+            return may.trailing_zeros() as usize;
+        }
+        home
+    }
+
+    /// Make a newly created task ready in the queue of the core it belongs to,
+    /// and record that core as the one a later wake returns it to.
+    pub(crate) fn queue_ready(&mut self, id: TaskId, priority: Priority) {
+        let core = self
+            .tasks
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .map_or(0, Self::placement_core);
+        self.sched.note_core(id, core);
+        self.sched.push_ready_on(core, id, priority);
+    }
+
     /// Put the running task at the back of its own band. This is a yield, and it
     /// is also what the clock does to a task that has used up its slice.
     pub(crate) fn requeue_current(&mut self) {
         let id = self.cur();
         let priority = self.task(id).priority;
+        let core = Self::placement_core(self.task(id));
         // Deferred, not `push_ready`: this task's registers are still in the
         // live frame until the switch away from it has run, so the wake-up is
         // handed over as the `MIGRATE` hint below rather than sent from here.
-        self.sched.push_ready_deferred(id, priority);
+        self.sched.note_core(id, core);
+        self.sched.push_ready_deferred_on(core, id, priority);
         // A task an affinity mask confines to other cores cannot be picked
         // here. The core that *can* run it is parked in `idle` and sleeps until
         // an IPI, so wake it - but only once this core has finished switching
@@ -3435,11 +3488,17 @@ impl Table {
         // earliest deadline - cancelling the boot processor's arm - and would
         // advance waits its timer never fires; so a core that is not the boot
         // processor only picks, and only from what it may run.
+        // Collecting a death is not a clock job: with user tasks waking on
+        // application processors, a parent's `waitpid` can return there while
+        // the boot core is parked, and a slot left unreaped until the boot's
+        // next turn is a pid a `pidfd_open` still finds (`t-process-madvise`'s
+        // reaped-child claim, `docs/notes/` §17). Every core's turn reaps; the
+        // clock work below stays on the one core that owns the tick.
+        self.reap();
         if Self::core_slot() == 0 {
             self.check_itimers();
             self.check_posix_timers();
             self.check_cpu_sleeps();
-            self.reap();
             // The clock's finest reading, because a deadline is now a nanosecond
             // one (§10.7). A tick-only reading would make every sub-tick wait wake
             // at the tick above its deadline and waste the one-shot that fired here.
@@ -3498,26 +3557,14 @@ impl Table {
                 // another core's share. Until that pass exists the answer only
                 // says whether `pick_matching` would find anything, so the
                 // choice is the one this arm made before.
-                if sched.has_matching(&mut own) {
-                    sched.pick_matching(&mut own)
+                if sched.has_matching_on(0, &mut own) {
+                    sched.pick_matching_on(0, &mut own)
                 } else {
-                    // Nothing of this core's own: take a task another core was
-                    // handed, and let the core that runs it own it. Only kernel
-                    // work moves this way - a user task still needs a core this
-                    // machine has restored an address space on, which is the
-                    // next rung.
-                    sched.pick_matching(|id| {
-                        tasks[id.0].as_ref().is_some_and(|task| {
-                            !task.exited
-                                && id != running
-                                && !currents.contains(&id)
-                                && !switching_from.contains(&id)
-                                && !task.user
-                                && !task.ap_runnable
-                                && task.affinity == u64::MAX
-                                && !Self::may_run_on(task, slot)
-                        })
-                    })
+                    // Nothing of this core's own: steal the highest-band task
+                    // another core's queue holds and this core may run. The
+                    // predicate is the same one - an idle core does not take
+                    // work it would have to refuse on arrival.
+                    sched.steal_matching(0, &mut own)
                 }
             } else {
                 // Any task whose mask names this core: the run queue is one
@@ -3547,10 +3594,12 @@ impl Table {
                         Self::may_run_on(task, slot)
                     })
                 };
-                if sched.has_matching(&mut own) {
-                    sched.pick_matching(&mut own)
+                if sched.has_matching_on(slot, &mut own) {
+                    sched.pick_matching_on(slot, &mut own)
                 } else {
-                    None
+                    // An idle core with nothing of its own takes from another
+                    // core's queue - the balancer's second pass.
+                    sched.steal_matching(slot, &mut own)
                 }
             }
         };

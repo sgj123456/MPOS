@@ -1751,7 +1751,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         if traced_child {
             t.sched.sleep(child_id, parent_priority, u64::MAX);
         } else {
-            t.sched.push_ready(child_id, parent_priority);
+            t.queue_ready(child_id, parent_priority);
         }
         t.sched.wake(parent_id);
         Some(child_id)
@@ -2428,7 +2428,7 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
         if traced_child {
             t.sched.sleep(child_id, priority, u64::MAX);
         } else {
-            t.sched.push_ready(child_id, priority);
+            t.queue_ready(child_id, priority);
         }
         Some(child_id)
     });

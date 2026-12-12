@@ -2070,3 +2070,23 @@ local-APIC timer only preempted (`apic_timer`), so a task that never left ring 3
 accrued no CPU time at all. The AP handler now charges the interrupted task before its EOI and
 preempt, `in_user` taken from the frame's code segment, and a four-core `t-times` run is green
 (`SELF grew 28000 us`).
+
+**The ready queue is a partition now, not one global queue (2026-12-12).** `Scheduler.ready` is
+one band set per core, with `queued` a global set so a task is runnable **once** across the
+partition and `preferred` recording the queue a task returns to - where it last ran, or where its
+creator placed it. A core's turn picks its own queue (`pick_on`/`pick_matching_on`) and, when
+that finds nothing, steals the highest-band task another core's queue holds that its predicate
+accepts (`steal_matching`). `queue_ready` places a created task on the core its home or mask
+names, `requeue_current` uses `placement_core`, a wake and an expiring sleep return to
+`preferred`, and `set_affinity` moves a queued task to a core the new mask names rather than
+leaving it in a queue the old mask chose. `reap` runs on every core's turn now: a parent can wake
+from `wait` on an application processor, and a slot left for the boot core's next turn is a pid a
+`pidfd_open` still finds (`t-process-madvise`'s reaped-child claim). Measurements: seven host
+tests in `policy::per_core_queue_tests` (a push lands on the named core; an idle core steals; a
+steal respects the predicate and takes the highest band; a wake returns to the last core; one
+task is queued once across cores; `leave_ready` clears every queue); the runtime pin
+`smp.an_idle_core_steals_from_another_cores_queue` printed `an idle core stole a task from the
+boot core's queue and ran it on core 1`; and full gate `build/gate-queues3.log` exit 0: host
+`1724/0`, x86_64 `pass=370` kunit `474/0`, aarch64 `pass=369` kunit `456/0`. One earlier run of
+the tree reddened `t-process-madvise`'s reaped-pidfd claim on lane 0; it did not reproduce (4/4
+targeted), and the per-core `reap` closes the window that mechanism named.

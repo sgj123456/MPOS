@@ -81,6 +81,10 @@ pub const SUITE: Suite = Suite {
             name: "every_core_write_protects_read_only_pages",
             run: every_core_write_protects_read_only_pages,
         },
+        Case {
+            name: "an_idle_core_steals_from_another_cores_queue",
+            run: an_idle_core_steals_from_another_cores_queue,
+        },
         // The portable suite's remaining cross-core cases, which the first
         // machine's own suite did not carry: the second machine answered them
         // alone for as long as that suite existed.
@@ -548,6 +552,57 @@ fn a_task_queued_for_a_core_runs_quickly(_info: &crate::boot::BootInfo) -> Resul
     Ok(())
 }
 
+static STEAL_SPIN: AtomicBool = AtomicBool::new(false);
+static STEAL_RAN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// An idle application processor takes work the boot core's queue holds.
+///
+/// The per-core partition's balancer: a task created on the boot core's queue
+/// stays there while the boot core's current task spins, and an idle core with
+/// an empty queue of its own steals it. A machine with no second core cannot
+/// measure this and says so.
+fn an_idle_core_steals_from_another_cores_queue(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    if crate::smp::ready_count() == 0 {
+        println!("smp: one core, so a steal from another queue is not measured");
+        return Ok(());
+    }
+    STEAL_SPIN.store(true, Ordering::Release);
+    STEAL_RAN.store(u32::MAX, Ordering::Release);
+    // The boot core is kept busy by a task that never yields; the target is
+    // queued behind it on the boot core's queue. Only a steal can run it.
+    let _ = crate::sched::spawn_on_core(0, || {
+        while STEAL_SPIN.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    });
+    let start = crate::hal::since_boot_nanos();
+    let _ = crate::sched::spawn(
+        || {
+            STEAL_RAN.store(crate::hal::core_index(), Ordering::Release);
+        },
+        crate::sched::policy::Priority::NORMAL,
+    );
+    let deadline = start + 1_000_000_000;
+    while STEAL_RAN.load(Ordering::Acquire) == u32::MAX && crate::hal::since_boot_nanos() < deadline
+    {
+        crate::sched::sleep_ticks(1);
+    }
+    STEAL_SPIN.store(false, Ordering::Release);
+    let ran = STEAL_RAN.load(Ordering::Acquire);
+    case_check!(
+        ran != u32::MAX,
+        "a task left on a busy core's queue was never stolen by an idle core"
+    );
+    case_check!(
+        ran != 0,
+        "the task ran on the boot core, which owned the queue - nothing was stolen"
+    );
+    println!("smp: an idle core stole a task from the boot core's queue and ran it on core {ran}");
+    Ok(())
+}
+
 static WRITE_PROTECTED_CORES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Every core write-protects read-only pages against its own ring 0.
@@ -703,6 +758,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "every_core_write_protects_read_only_pages",
             run: every_core_write_protects_read_only_pages,
+        },
+        Case {
+            name: "an_idle_core_steals_from_another_cores_queue",
+            run: an_idle_core_steals_from_another_cores_queue,
         },
         Case {
             name: "a_task_queued_for_a_core_the_machine_lacks_runs",
