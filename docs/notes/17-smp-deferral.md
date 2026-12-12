@@ -2090,3 +2090,24 @@ boot core's queue and ran it on core 1`; and full gate `build/gate-queues3.log` 
 `1724/0`, x86_64 `pass=370` kunit `474/0`, aarch64 `pass=369` kunit `456/0`. One earlier run of
 the tree reddened `t-process-madvise`'s reaped-pidfd claim on lane 0; it did not reproduce (4/4
 targeted), and the per-core `reap` closes the window that mechanism named.
+
+**The last SMP tier-1 rung: a user task on one core reaches a task on another (2026-12-12).**
+The tier-1 line's remaining sentence named three user-visible paths - cross-core futex, signal and
+exit - that the scheduler's own queue tests do not speak. `t-cross-core` pins them as one program
+per machine, with each half moved by `sched_setaffinity` and checked by `getcpu`, so a run that
+quietly kept both halves on one core cannot pass. Five claims: the main thread is pinned to core
+0; a `FUTEX_WAKE` issued on core 0 releases a waiter parked on core 1 (the wake count is part of
+the claim - a wake that found nobody proves only that the word changed, so the fixture gives the
+waiter 150 ms and retries the handshake up to three times); a `SIGUSR1` sent from core 0 runs its
+handler on the target thread's core, recorded by the handler itself; the same signal interrupts a
+remote `FUTEX_WAIT` with `EINTR`; and a child that reaches core 1, reports that through a pipe and
+exits 42 is collected by its parent parked on core 0. Measured on the first machine with
+`TMPDIR=$PWD/build/tmp MPOS_TEST_LANES=1 cargo xtask test --arch x86_64 t-cross-core`:
+`PASS 1 programs, 1 lanes, kunit 79/0`, all five claims `ok` in
+`build/test-lane-x86_64-0/serial.log`. On the second machine the sweep's lanes are one core by
+default, so the four-core measurement is named: `MPOS_CPUS=4 MPOS_TEST_LANES=1 cargo xtask test
+--arch aarch64 t-cross-core` answered `PASS 1 programs, 1 lanes, kunit 76/0` with the same five
+claims `ok`; the same program on a one-core lane prints `note: one core online (mask 0x1); the
+cross-core claims need two` and passes only its skip claim, which is the honest answer there.
+Full gate `build/gate-smp-cross.log` exit 0: host `1725 passed, 0 failed`, x86_64 `pass=371
+kunit=474/0`, aarch64 `pass=370 kunit=456/0`.

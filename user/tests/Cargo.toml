@@ -242,6 +242,10 @@ name = "t-cpu-view"
 path = "src/bin/proc/t-cpu-view.rs"
 
 [[bin]]
+name = "t-cross-core"
+path = "src/bin/sched/t-cross-core.rs"
+
+[[bin]]
 name = "t-dev-birth"
 path = "src/bin/drm/t-dev-birth.rs"
 
