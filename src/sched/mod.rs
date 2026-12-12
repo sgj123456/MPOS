@@ -72,6 +72,14 @@ pub fn runtime_machine_state() -> alloc::string::String {
     runtime::machine_state()
 }
 
+/// [`runtime::task_states`], for the selftest progress heartbeat's full beats:
+/// the parked tasks beside the running ones, so a capture can say which slot
+/// waits on a deadline, which on a wake, and which stands in no queue at all.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub fn runtime_task_states() -> alloc::string::String {
+    runtime::task_states()
+}
+
 /// Start `body` as an ordinary-priority kernel task that lives for the whole
 /// boot.
 ///

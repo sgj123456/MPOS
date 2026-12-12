@@ -313,6 +313,7 @@ pub fn arm_progress_heartbeat() {
                      ticks {ticks}, wall {wall}ms, intr {intr}"
                 );
                 mpos::println!("{}", mpos::sched::runtime_machine_state());
+                mpos::println!("mpos:   {}", mpos::sched::runtime_task_states());
                 for id in 0..mpos::percpu::MAX_CPUS as u32 {
                     let cpu = mpos::percpu::of(id);
                     let named = cpu.id.load(core::sync::atomic::Ordering::Acquire);

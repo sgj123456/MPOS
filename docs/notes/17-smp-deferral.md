@@ -1050,6 +1050,26 @@ wake leaves all three advancing with `0 scheduler turn(s)`; a dead clock leaves 
 stall reproduced in four six-lane x86_64 sweeps after the instrument (`PASS 370 programs, kunit
 450/0` each), so what it reads on the next one is still the open question.
 
+**The next stall was captured, and it is the lost-wake shape (2026-12-12).** The first full gate
+after the instrument reddened one program: `t-thread-join` on lane 4 - a **one-CPU** lane
+(`lane_cpus` boots four only on lane 0) - timed out at its 120 s budget
+(`build/test-lane-x86_64-4/serial.log`). The program printed its first claim (`the calling thread
+reads back the address it named`), then the heartbeat's `quiet` grew 0 -> 673 ms while `ticks`
+advanced at 250/s, `wall` and `intr` in step (no tick storm, no dead clock: the two alternatives
+the three readings separate), `0 scheduler turn(s)` throughout, and `core 0 ... current slot 4
+dispatched` rose ~760/s against a healthy sibling lane's ~1100/s - so the scheduler kept cycling
+while every program task stayed out of the syscall gates. The `last gate per core` line was one
+slot's entry 500 ms old and the watchdog killed the program at the end. That is the **lost wake**
+the instrument was armed for: a spin would keep the gate age near zero, and a dead clock would
+stop the readings. The capture still cannot say *which task* waited *where*, so the progress
+heartbeat now prints a per-slot state line on its full beats (`tasks: ready N sleeping M;`, then
+`slot/pid:C|R|S|X|?`; a sleeper carries its deadline as `-age/+left`, with `-0ms/+max` meaning
+"until woken", plus its park site and last syscall). A deadline already past while the slot still
+sits in the sleep queue is a tick that missed it; a slot in neither queue that no core names is a
+task the scheduler lost. The arm run alone re-ran green (`PASS 370 programs, kunit 450/0`), so the
+red was this flake, not the change the gate carried. Next: reproduce with the state line (six
+one-program lanes of `t-thread-join` are the cheapest loop), then fix what it names.
+
 **A birth-mask door makes the placement case deterministic.** `spawn_masked`
 (`src/sched/runtime/load.rs`) sets `affinity` before `push_ready`, the same
 shape `spawn_on_core` already used for one core, and the case now spawns

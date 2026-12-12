@@ -342,6 +342,27 @@ impl Scheduler {
             .any(|Reverse(sleeper)| sleeper.id == id)
     }
 
+    /// Whether `id` sits in a ready band - the third state beside running and
+    /// asleep, for the stall's task-table dump. A task in neither queue is the
+    /// one a core is running, which a reader finds from `currents` instead.
+    pub fn is_ready(&self, id: TaskId) -> bool {
+        self.ready
+            .iter()
+            .any(|band| band.iter().any(|queued| *queued == id))
+    }
+
+    /// The deadline of `id`'s sleep entry, if it has one: what separates
+    /// "asleep until an instant the clock will serve" from "asleep until
+    /// somebody wakes me" (`u64::MAX`). A deadline already past while the task
+    /// is still queued is a wake the tick has not served - the reading a stall's
+    /// dump needs.
+    pub fn sleeping_deadline(&self, id: TaskId) -> Option<u64> {
+        self.sleeping
+            .iter()
+            .find(|Reverse(sleeper)| sleeper.id == id)
+            .map(|Reverse(sleeper)| sleeper.deadline)
+    }
+
     /// The task to run next, removed from its queue.
     ///
     /// Popping from the front and [`push_ready`](Self::push_ready) appending to
@@ -642,6 +663,31 @@ mod tests {
         sched.advance(100);
         assert_eq!(sched.sleeping_count(), 0);
         assert_eq!(sched.uninterruptible_count(), 0);
+    }
+
+    /// The three states a stall's dump asks about - ready, asleep (with the
+    /// deadline), and the one a core is running - are answered from the queue
+    /// itself, not from a copy that could disagree with it.
+    #[test]
+    fn the_state_readers_find_what_the_queues_hold() {
+        let mut sched = Scheduler::new();
+        let (ready, asleep, waking) = (task(1), task(2), task(3));
+        sched.push_ready(ready, Priority::NORMAL);
+        sched.sleep(asleep, Priority::NORMAL, 100);
+        sched.sleep(waking, Priority::NORMAL, 200);
+
+        assert!(sched.is_ready(ready));
+        assert!(!sched.is_ready(asleep));
+        assert!(sched.is_sleeping(asleep));
+        assert_eq!(sched.sleeping_deadline(asleep), Some(100));
+        assert_eq!(sched.sleeping_deadline(ready), None);
+        // A deadline that has come and gone is still readable while the entry
+        // is queued: a reader must be able to see the tick missed it.
+        sched.advance(150);
+        assert!(!sched.is_sleeping(asleep));
+        assert!(sched.is_ready(asleep));
+        assert_eq!(sched.sleeping_deadline(asleep), None);
+        assert_eq!(sched.sleeping_deadline(waking), Some(200));
     }
 
     #[test]

@@ -315,6 +315,90 @@ pub fn machine_state() -> alloc::string::String {
     line
 }
 
+/// One line per live task slot for the selftest progress heartbeat: whether the
+/// task is current on a core, ready, or asleep, with the deadline it chose and
+/// the park site it last named.
+///
+/// [`machine_state`] says what each core is running *now*; the heartbeat that
+/// prints it is that task by construction, so the parked ones are invisible in
+/// it. This is the complement, and it exists for the one question the stall
+/// instrument still could not answer: at the captured `t-thread-join` stop every
+/// program task was silent while the machine kept dispatching, and the line
+/// could not say which slots were asleep until an instant, which until somebody
+/// waked them, or which stood in no queue at all. The deadline's two numbers are
+/// the reading: `-0ms/+max` is "until woken", a positive `-Nms` with the entry
+/// still queued is a deadline the tick has not served, and a slot in neither
+/// queue that no core names is a task the scheduler has lost.
+///
+/// Selftest only: the line is long, and the mode that prints it is already the
+/// instrument.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub fn task_states() -> alloc::string::String {
+    let now = crate::hal::since_boot_nanos();
+    let mut line = alloc::string::String::new();
+    with_table(|t| {
+        line.push_str(&alloc::format!(
+            "tasks: ready {} sleeping {}; wake {}/{}/{};",
+            t.sched.ready_count(),
+            t.sched.sleeping_count(),
+            WAKE_CALLS.load(core::sync::atomic::Ordering::Relaxed),
+            WAKE_HITS.load(core::sync::atomic::Ordering::Relaxed),
+            WAKE_MISSES.load(core::sync::atomic::Ordering::Relaxed),
+        ));
+        for (slot, task) in t.tasks.iter().enumerate() {
+            let Some(task) = task.as_ref() else { continue };
+            let id = TaskId(slot);
+            let pid = pid_number_of(id).unwrap_or(0);
+            let comm = task.mm.comm_name_bytes();
+            let exe = task.exe.as_bytes();
+            let mut tail = [0u8; 32];
+            let n = exe.len().min(tail.len());
+            tail[..n].copy_from_slice(&exe[exe.len() - n..]);
+            let comm_end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+            let name = if comm_end > 0 {
+                core::str::from_utf8(&comm[..comm_end]).unwrap_or("?")
+            } else {
+                core::str::from_utf8(&tail[..n]).unwrap_or("?")
+            };
+            if is_scheduler(id) {
+                // A scheduler slot is current on the core whose number its
+                // slot encodes; asking `currents` would match an offline
+                // core's starting value first.
+                line.push_str(&alloc::format!(" {slot}/{pid}:K ({name});"));
+            } else if let Some(core) = t.currents.iter().position(|&cur| cur == id) {
+                line.push_str(&alloc::format!(" {slot}/{pid}:C{core} ({name});"));
+            } else if let Some(deadline) = t.sched.sleeping_deadline(id) {
+                // "Until woken" sleeps name `u64::MAX`, and the two clock
+                // reads inside `block_until_nanos` leave a deadline a few
+                // nanoseconds under it - both read as forever here, not as
+                // 585-million-year figures.
+                let left = deadline.saturating_sub(now);
+                let timing = if left > u64::MAX / 2 {
+                    alloc::string::String::from("-0ms/+max")
+                } else {
+                    alloc::format!(
+                        "-{}ms/+{}ms",
+                        now.saturating_sub(deadline) / 1_000_000,
+                        left / 1_000_000
+                    )
+                };
+                line.push_str(&alloc::format!(
+                    " {slot}/{pid}:S park {} sys {} dl {timing} ({name});",
+                    park_site(slot),
+                    last_syscall(slot),
+                ));
+            } else if t.sched.is_ready(id) {
+                line.push_str(&alloc::format!(" {slot}/{pid}:R ({name});"));
+            } else if task.exited {
+                line.push_str(&alloc::format!(" {slot}/{pid}:X ({name});"));
+            } else {
+                line.push_str(&alloc::format!(" {slot}/{pid}:? ({name});"));
+            }
+        }
+    });
+    line
+}
+
 /// Publish the mask `smp::install` measured.
 #[cfg(target_os = "none")]
 pub(crate) fn set_online_mask(mask: u64) {
