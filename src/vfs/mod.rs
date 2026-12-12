@@ -37,7 +37,7 @@
 /// answered two different clocks. Linux keeps one base for both; so does this.
 #[cfg(target_os = "none")]
 pub fn now_seconds() -> u64 {
-    crate::hal::boot_epoch() + crate::hal::since_boot_nanos() / 1_000_000_000
+    (crate::hal::boot_epoch_nanos() + crate::hal::since_boot_nanos()) / 1_000_000_000
 }
 
 #[cfg(not(target_os = "none"))]

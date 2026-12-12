@@ -8102,7 +8102,7 @@ pub fn handle_timerfd_settime(args: [usize; ARG_COUNT], from_user: bool) -> isiz
             // missed can only make such a deadline *late*, never a reading
             // disagree with another. The anchor rides with the deadline so
             // a later set can move it (`§6.97`).
-            let anchor = crate::hal::boot_epoch();
+            let anchor = crate::hal::boot_epoch_nanos();
             wall_anchor = Some(anchor);
             let instant_ns = initial
                 .0

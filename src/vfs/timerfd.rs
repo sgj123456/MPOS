@@ -160,8 +160,8 @@ struct TimerState {
     canceled: bool,
     /// The last arm asked to be told about clock sets.
     cancel_on_set: bool,
-    /// The boot-epoch second `deadline` was converted against, when the arm
-    /// was **absolute on a wall clock**; `None` for a relative arm, a
+    /// The boot epoch in **nanoseconds** `deadline` was converted against, when
+    /// the arm was **absolute on a wall clock**; `None` for a relative arm, a
     /// monotonic clock, or a disarm. The tick deadline is a reading under
     /// this anchor, so a settled clock re-derives it from the same instant
     /// (`clock_was_set`) - and because periodic expirations advance the tick
@@ -391,11 +391,11 @@ fn register(timer: Arc<TimerFd>) {
     });
 }
 
-/// The boot-epoch second a wall reading is measured against - the anchor an
-/// absolute wall arm converted its deadline under.
+/// The boot epoch in **nanoseconds** a wall reading is measured against - the
+/// anchor an absolute wall arm converted its deadline under.
 #[cfg(target_os = "none")]
 fn wall_anchor() -> u64 {
-    crate::hal::boot_epoch()
+    crate::hal::boot_epoch_nanos()
 }
 
 /// The host has no boot epoch: a host test that moves this clock would name
@@ -430,8 +430,9 @@ pub fn clock_was_set() {
 }
 
 /// The walk above with the **new anchor named by the caller**: the machine
-/// passes the anchor `hal::boot_epoch()` now reads, and a host test passes
-/// the two anchors directly (the host has no boot epoch to read).
+/// passes the nanosecond anchor `hal::boot_epoch_nanos()` now reads, and a
+/// host test passes the two anchors directly (the host has no boot epoch to
+/// read).
 fn clock_was_set_to(anchor: u64) {
     let hz = tick_hz();
     let nanos_per_tick = 1_000_000_000 / hz.max(1);
@@ -453,13 +454,12 @@ fn clock_was_set_to(anchor: u64) {
                 state.canceled = true;
                 continue;
             }
-            if let (Some(deadline), Some(old_anchor)) = (state.deadline, state.wall_anchor) {
+            if let (Some(deadline), Some(old_anchor_ns)) = (state.deadline, state.wall_anchor) {
                 // The wall instant the tick names under the anchor it was
                 // armed against, then the tick under the new anchor: the
                 // deadline stays the same reading of a moved clock.
-                let instant_ns = old_anchor
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(deadline.saturating_mul(nanos_per_tick));
+                let instant_ns =
+                    old_anchor_ns.saturating_add(deadline.saturating_mul(nanos_per_tick));
                 state.deadline = Some(mpos_abi::wall_instant_ticks(instant_ns, anchor, hz));
                 state.wall_anchor = Some(anchor);
             }
@@ -869,17 +869,20 @@ mod tests {
         // The harness's 100 Hz: one tick is 10 ms. `A` is the wall second
         // the arm was converted against and uptime 1000 ticks is 10 s, so
         // the wall reading there is `A + 10 s`.
-        const A: u64 = 1_000_000;
+        // The harness's 100 Hz: one tick is 10 ms. `A` is the boot epoch in
+        // nanoseconds the arm was converted against, and uptime 1000 ticks is
+        // 10 s, so the wall reading there is `A + 10 s`.
+        const A: u64 = 1_000_000 * 1_000_000_000;
         let fd = TimerFd::new(11, CLOCK_REALTIME, false);
         // Armed at uptime 10 s for wall 10 s later: the instant is A + 20 s,
         // so the deadline is 20 s / 10 ms = 2000 ticks.
         fd.set(1_000, Some(2_000), Some(A), 0, false, TFD_TIMER_ABSTIME);
         assert_eq!(fd.snapshot(1_000), Some((1_000, 0)), "ten seconds out");
         // The clock steps five seconds back: the same instant is fifteen out.
-        clock_was_set_to(A - 5);
+        clock_was_set_to(A - 5_000_000_000);
         assert_eq!(fd.snapshot(1_000), Some((1_500, 0)));
         // A forward set past the instant leaves it due; a one-shot counts once.
-        clock_was_set_to(A + 20);
+        clock_was_set_to(A + 20_000_000_000);
         assert_eq!(fd.snapshot(1_000), Some((0, 0)));
         assert_eq!(fd.take_expirations(1_000), Ok(1));
         assert_eq!(fd.take_expirations(1_000), Err(VfsError::Again));
@@ -895,7 +898,7 @@ mod tests {
             "the 2000 and 2100 ticks"
         );
         assert_eq!(grid.snapshot(2_100), Some((100, 100)));
-        clock_was_set_to(A - 5);
+        clock_was_set_to(A - 5_000_000_000);
         assert_eq!(
             grid.snapshot(2_100),
             Some((600, 100)),
@@ -908,7 +911,7 @@ mod tests {
         relative.set(1_000, Some(1_100), None, 0, false, 0);
         let monotonic = TimerFd::new(14, CLOCK_MONOTONIC, false);
         monotonic.set(1_000, Some(2_000), None, 0, false, TFD_TIMER_ABSTIME);
-        clock_was_set_to(A - 50);
+        clock_was_set_to(A - 50_000_000_000);
         assert_eq!(relative.snapshot(1_000), Some((100, 0)));
         assert_eq!(monotonic.snapshot(1_000), Some((1_000, 0)));
     }

@@ -717,8 +717,9 @@ impl EvdevNode {
     /// caller's to declare.
     pub fn inject(&self, event_type: u16, code: u16, value: i32) {
         let since_boot = crate::hal::since_boot_nanos();
-        let secs = crate::hal::boot_epoch() + since_boot / 1_000_000_000;
-        let usecs = (since_boot % 1_000_000_000) / 1_000;
+        let total = crate::hal::boot_epoch_nanos() + since_boot;
+        let secs = total / 1_000_000_000;
+        let usecs = (total % 1_000_000_000) / 1_000;
 
         let mut record = [0u8; RECORD];
         record[0..8].copy_from_slice(&(secs as i64).to_le_bytes());

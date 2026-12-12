@@ -1682,17 +1682,20 @@ pub fn handle_getcpu(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if failed { err::EFAULT } else { 0 }
 }
 
-/// Move the wall clock's anchor so it reads `epoch` now: the free-running
+/// Move the wall clock's anchor so it reads `epoch_ns` now: the free-running
 /// counter keeps running, the epoch it is measured from moves, and the
 /// timers that asked to hear about a set are told.
 ///
-/// The subtraction is the *same* base every reader adds ([`crate::vfs::now_seconds`]):
-/// anchoring against the tick counter instead left a `settimeofday` off by every
-/// tick the machine had missed - the divergence `/proc/stat`'s `btime` and
-/// `t-procstat` were red on, in a second place.
-fn set_wall_clock(epoch: u64) {
-    let anchor = epoch.saturating_sub(crate::hal::since_boot_nanos() / 1_000_000_000);
-    crate::hal::set_boot_epoch(anchor);
+/// The subtraction is the *same* base every reader adds
+/// ([`crate::vfs::now_seconds`]): anchoring against the tick counter instead
+/// left a `settimeofday` off by every tick the machine had missed - the
+/// divergence `/proc/stat`'s `btime` and `t-procstat` were red on, in a
+/// second place. The anchor is kept in **nanoseconds**, so a
+/// `settimeofday`'s microseconds and a `clock_settime`'s nanoseconds land
+/// exactly rather than being dropped to the second.
+fn set_wall_clock(epoch_ns: u64) {
+    let anchor_ns = epoch_ns.saturating_sub(crate::hal::since_boot_nanos());
+    crate::hal::set_boot_epoch_nanos(anchor_ns);
     // A settled clock moves the wall-absolute POSIX timers with it (Linux's
     // `clock_was_set`), and the timerfds follow the same rule: their
     // wall-absolute deadlines are re-derived from the anchors they were
@@ -1725,7 +1728,11 @@ pub fn handle_settimeofday(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if sec < 0 || !(0..1_000_000).contains(&usec) {
         return err::EINVAL;
     }
-    set_wall_clock(sec as u64);
+    set_wall_clock(
+        (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add((usec as u64).saturating_mul(1_000)),
+    );
     0
 }
 
@@ -1752,7 +1759,11 @@ pub fn handle_clock_settime(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return err::EINVAL;
     }
-    set_wall_clock(sec as u64);
+    set_wall_clock(
+        (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64),
+    );
     0
 }
 

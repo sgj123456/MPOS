@@ -1138,14 +1138,15 @@ pub struct PosixTimer {
     /// have to be guessed from `TimerClock`, which holds only "wall or CPU"
     /// and cannot tell `CLOCK_REALTIME` from `CLOCK_TAI`.
     clock_id: i32,
-    /// The boot-epoch second the timer's tick `deadline` is a **wall reading**
-    /// under, for an absolute wall arm: the deadline maps to the instant
-    /// `anchor·10^9 + deadline·tick_ns`, so a settled clock re-derives it under
-    /// the new anchor (Linux's `clock_was_set`). The anchor rather than the
-    /// instant is what survives a periodic timer's own advances: the deadline
-    /// walks in whole intervals, so it stays on the same wall grid under the
-    /// anchor it was armed with. `None` for a relative arm, a monotonic absolute
-    /// arm (whose tick deadline is already the instant), or a disarm.
+    /// The boot epoch in **nanoseconds** the timer's tick `deadline` is a
+    /// **wall reading** under, for an absolute wall arm: the deadline maps to
+    /// the instant `anchor_ns + deadline·tick_ns`, so a settled clock
+    /// re-derives it under the new anchor (Linux's `clock_was_set`). The
+    /// anchor rather than the instant is what survives a periodic timer's own
+    /// advances: the deadline walks in whole intervals, so it stays on the
+    /// same wall grid under the anchor it was armed with. `None` for a
+    /// relative arm, a monotonic absolute arm (whose tick deadline is already
+    /// the instant), or a disarm.
     wall_anchor: Option<u64>,
     /// The number `timer_create` answered with - the caller's handle. Linux
     /// hands these out from a per-process counter that only ever moves
@@ -4961,7 +4962,7 @@ pub fn sleep_until_process_cpu(target: u64) -> WaitEnd {
 /// sleep and an absolute timer cannot come to different deadlines for the
 /// same instant (`§6.97`).
 fn wall_instant_mono(instant: u64) -> u64 {
-    instant.saturating_sub(hal::boot_epoch().saturating_mul(1_000_000_000))
+    instant.saturating_sub(hal::boot_epoch_nanos())
 }
 
 /// Wake every task parked on a **wall-clock absolute** instant, after the
@@ -5581,7 +5582,7 @@ pub fn timer_arm(
                 match wall {
                     Some(instant) => mpos_abi::wall_instant_ticks(
                         instant,
-                        hal::boot_epoch(),
+                        hal::boot_epoch_nanos(),
                         hal::TICK_HZ as u64,
                     ),
                     None => value_ticks,
@@ -5596,7 +5597,7 @@ pub fn timer_arm(
         timer.wall_anchor = (value_ticks != 0)
             .then_some(wall)
             .flatten()
-            .map(|_instant| hal::boot_epoch());
+            .map(|_instant| hal::boot_epoch_nanos());
         // Arming is what resets `it_overrun_last`, and a disarm resets it too:
         // measured on 7.3.4, a timer read once with 2 overruns answered 0 as
         // soon as it was disarmed, and re-arming answered 0 as well
@@ -5618,7 +5619,7 @@ pub fn timer_arm(
 /// reader uses afterwards (`timer_gettime` included).
 pub fn retime_wall_timers() {
     let hz = hal::TICK_HZ as u64;
-    let anchor = hal::boot_epoch();
+    let anchor = hal::boot_epoch_nanos();
     let nanos_per_tick = (1_000_000_000 / hz.max(1)).max(1);
     with_table(|t| {
         for task in t.tasks.iter_mut().flatten() {
@@ -5627,15 +5628,15 @@ pub fn retime_wall_timers() {
                 // no deadline, and re-deriving would resurrect it on the next
                 // clock set.
                 if matches!(timer.clock, TimerClock::Wall)
-                    && let (Some(deadline), Some(old_anchor)) = (timer.deadline, timer.wall_anchor)
+                    && let (Some(deadline), Some(old_anchor_ns)) =
+                        (timer.deadline, timer.wall_anchor)
                 {
                     // The wall instant the **current** tick names under the
                     // anchor it was converted against, then its tick under the
                     // new anchor - the deadline stays the same wall reading,
                     // and a periodic timer's advanced tick keeps the grid.
-                    let instant_ns = old_anchor
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(deadline.saturating_mul(nanos_per_tick));
+                    let instant_ns =
+                        old_anchor_ns.saturating_add(deadline.saturating_mul(nanos_per_tick));
                     timer.deadline = Some(mpos_abi::wall_instant_ticks(instant_ns, anchor, hz));
                     timer.wall_anchor = Some(anchor);
                 }

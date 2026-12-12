@@ -6121,10 +6121,10 @@ pub(super) fn handle_clock_gettime(args: [usize; ARG_COUNT]) -> isize {
             | CLOCK_BOOTTIME
             | CLOCK_BOOTTIME_ALARM
     );
-    let wall = if monotonic {
+    let wall_ns = if monotonic {
         0
     } else {
-        crate::hal::boot_epoch()
+        crate::hal::boot_epoch_nanos()
     };
     // The caller's time namespace moves some of these clocks and none of the
     // others, which is the whole point of the kind and is measured rather than
@@ -6146,7 +6146,7 @@ pub(super) fn handle_clock_gettime(args: [usize; ARG_COUNT]) -> isize {
         CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => boottime_offset,
         _ => 0,
     };
-    let total = (wall as i64) * 1_000_000_000 + elapsed as i64 + offset;
+    let total = wall_ns as i64 + elapsed as i64 + offset;
     let secs = total.div_euclid(1_000_000_000);
     let nsecs = total.rem_euclid(1_000_000_000);
     unsafe {
@@ -6175,8 +6175,9 @@ pub(super) fn handle_gettimeofday(args: [usize; ARG_COUNT]) -> isize {
     // clock, so the RTC anchor rides along here unconditionally. The TSC-
     // interpolated elapsed time gives a microsecond the 4 ms tick never could.
     let elapsed = crate::hal::since_boot_nanos();
-    let secs = crate::hal::boot_epoch() + elapsed / 1_000_000_000;
-    let usecs = (elapsed % 1_000_000_000) / 1000;
+    let total = crate::hal::boot_epoch_nanos() + elapsed;
+    let secs = total / 1_000_000_000;
+    let usecs = (total % 1_000_000_000) / 1000;
     unsafe {
         (tv as *mut i64).write_unaligned(secs as i64);
         ((tv + 8) as *mut i64).write_unaligned(usecs as i64);
@@ -6922,7 +6923,7 @@ fn futex_deadline(ts: usize, relative: bool, realtime: bool) -> Result<Option<u6
         // The wall clock is the boot epoch plus the monotonic clock, which is
         // exactly what clock_gettime(CLOCK_REALTIME) reports; the caller's
         // wall-clock point comes back as the monotonic instant it names.
-        let epoch_ns = crate::hal::boot_epoch() as u128 * 1_000_000_000;
+        let epoch_ns = crate::hal::boot_epoch_nanos() as u128;
         target_ns.saturating_sub(epoch_ns)
     } else {
         // The monotonic clock *is* `since_boot_nanos`.

@@ -163,10 +163,11 @@ fn to_epoch(f: RtcFields, status_b: u8) -> u64 {
 }
 
 /// Snapshot the clock into `BOOT_EPOCH`. Called once during arch init, before
-/// interrupts are enabled - no driver can move the time under us.
+/// interrupts are enabled - no driver can move the time under us. The CMOS
+/// carries whole seconds, so the initial anchor's nanosecond field is zero.
 pub fn init() {
     let epoch = read_epoch();
-    BOOT_EPOCH.store(epoch, Ordering::Relaxed);
+    BOOT_EPOCH.store(epoch.saturating_mul(1_000_000_000), Ordering::Relaxed);
 }
 
 /// Unix seconds at boot, or 0 if the RTC has not been read. The 0 case is
@@ -174,6 +175,13 @@ pub fn init() {
 /// tick count, and a missing anchor degrades to the old uptime-as-epoch
 /// behaviour rather than to a negative time.
 pub fn boot_epoch() -> u64 {
+    boot_epoch_nanos() / 1_000_000_000
+}
+
+/// The same anchor in **nanoseconds**, which is what the storage holds: a
+/// `settimeofday`/`clock_settime` may name a sub-second instant, and a wall
+/// reading that dropped it would be up to a second off.
+pub fn boot_epoch_nanos() -> u64 {
     BOOT_EPOCH.load(Ordering::Relaxed)
 }
 
@@ -182,9 +190,14 @@ pub fn boot_epoch() -> u64 {
 /// measured from moves underneath it. The one discontinuity this makes is
 /// exactly the one those calls promise - the wall clock jumps - and the
 /// timers that asked to hear about it are told, by the caller that reaches
-/// for the anchor.
+/// for the anchor. The whole-second spelling keeps a sub-second field of zero.
 pub fn set_boot_epoch(epoch: u64) {
-    BOOT_EPOCH.store(epoch, Ordering::Relaxed);
+    BOOT_EPOCH.store(epoch.saturating_mul(1_000_000_000), Ordering::Relaxed);
+}
+
+/// Re-anchor with the nanosecond precision a `clock_settime` names.
+pub fn set_boot_epoch_nanos(ns: u64) {
+    BOOT_EPOCH.store(ns, Ordering::Relaxed);
 }
 
 fn cmos_write(index: u8, value: u8) {

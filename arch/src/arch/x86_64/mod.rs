@@ -434,6 +434,16 @@ impl crate::hal::WallClock for crate::hal::Current {
     }
 
     #[inline]
+    fn boot_epoch_nanos() -> u64 {
+        rtc::boot_epoch_nanos()
+    }
+
+    #[inline]
+    fn set_boot_epoch_nanos(ns: u64) {
+        rtc::set_boot_epoch_nanos(ns)
+    }
+
+    #[inline]
     fn write_epoch(epoch: u64) -> bool {
         rtc::write_epoch(epoch)
     }

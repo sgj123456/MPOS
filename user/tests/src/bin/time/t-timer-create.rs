@@ -935,9 +935,8 @@ fn main() {
         );
 
         // The clock-moving claims are the guest's: the guest's init is root,
-        // where a host run as an ordinary user would be refused the clock. (A
-        // sub-second part of the set is dropped by this kernel's whole-second
-        // anchor, so a restore is judged to the second it named.)
+        // where a host run as an ordinary user would be refused the clock. The
+        // anchor is nanoseconds now, so a restore reads back within a tick.
         if !host_run() {
             // Forward: five seconds out, then an hour ahead - due at once, not
             // an hour away.
@@ -979,11 +978,11 @@ fn main() {
                 let after = wall_now();
                 check_with(
                     &mut r,
-                    "and reads the second it was restored to (the sub-second part is whole seconds here)",
+                    "and reads where it was restored, within the anchor's tick",
                     after.is_ok_and(|read| {
                         let delta = (read.tv_sec - before.tv_sec) * 1000
                             + (read.tv_nsec - before.tv_nsec) / 1_000_000;
-                        (-1_500..=1_500).contains(&delta)
+                        (0..=500).contains(&delta)
                     }),
                     after.map(|read| read.tv_sec),
                 );

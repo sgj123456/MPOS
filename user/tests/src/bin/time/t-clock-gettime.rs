@@ -53,6 +53,40 @@ fn refused(ret: isize, want: i32) -> bool {
     ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(want)
 }
 
+/// The wall clock as the kernel's wire record, for the sub-second set claims.
+fn wall_now() -> libc::timespec {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    ts
+}
+
+/// `settimeofday(tv, NULL)`: the door carries microseconds.
+fn settimeofday_raw(sec: i64, usec: i64) -> isize {
+    let tv = libc::timeval {
+        tv_sec: sec as libc::c_long,
+        tv_usec: usec as libc::c_long,
+    };
+    unsafe { libc::syscall(libc::SYS_settimeofday, &tv as *const _ as usize, 0) as isize }
+}
+
+/// `clock_settime(CLOCK_REALTIME, tp)`: the door carries nanoseconds.
+fn clock_settime_raw(sec: i64, nsec: i64) -> isize {
+    let ts = libc::timespec {
+        tv_sec: sec as libc::c_long,
+        tv_nsec: nsec as libc::c_long,
+    };
+    unsafe {
+        libc::syscall(
+            libc::SYS_clock_settime,
+            libc::CLOCK_REALTIME as usize,
+            &ts as *const _ as usize,
+        ) as isize
+    }
+}
+
 fn main() {
     println!("t-clock-gettime");
     let mut r = Report::new();
@@ -213,6 +247,47 @@ fn main() {
         "clock_nanosleep(CLOCK_MONOTONIC) answers 0",
         matches!(slept, NanosleepRelativeResult::Ok),
     );
+
+    // === a sub-second set lands in the anchor ==============================
+    // `settimeofday`'s microseconds and `clock_settime`'s nanoseconds are the
+    // anchor's, not dropped to the second: the set names an instant ten
+    // seconds ahead with a half/quarter second on it, and the next read must
+    // carry that fraction. A whole-second anchor would read ~500 ms (or
+    // ~250 ms) low. The guest's init is root; a host run as an ordinary user
+    // cannot set the clock.
+    if !mpos_user_tests::host_run() {
+        {
+            let base = wall_now();
+            let target_sec = base.tv_sec + 10;
+            let set = settimeofday_raw(target_sec, 500_000);
+            let after = wall_now();
+            let diff_ms =
+                (after.tv_sec - target_sec) * 1000 + (after.tv_nsec - 500_000_000) / 1_000_000;
+            r.check(
+                &format!(
+                    "settimeofday's half second lands in the anchor (set {set}, reads {diff_ms} ms past it)"
+                ),
+                set == 0 && (0..=900).contains(&diff_ms),
+            );
+            let restored = settimeofday_raw(base.tv_sec, base.tv_nsec / 1000);
+            r.check("and the clock is put back by settimeofday", restored == 0);
+
+            let base = wall_now();
+            let target_sec = base.tv_sec + 20;
+            let set = clock_settime_raw(target_sec, 250_000_000);
+            let after = wall_now();
+            let diff_ms =
+                (after.tv_sec - target_sec) * 1000 + (after.tv_nsec - 250_000_000) / 1_000_000;
+            r.check(
+                &format!(
+                    "and clock_settime's quarter second does too (set {set}, reads {diff_ms} ms past it)"
+                ),
+                set == 0 && (0..=900).contains(&diff_ms),
+            );
+            let restored = clock_settime_raw(base.tv_sec, base.tv_nsec);
+            r.check("and the clock is put back by clock_settime", restored == 0);
+        }
+    }
 
     r.finish()
 }

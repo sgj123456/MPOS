@@ -1689,20 +1689,25 @@ fn check_wallclock() {
 
     // The in-memory anchor still moves, the way `settimeofday` does on both
     // machines, and that is what `boot_epoch` answers from. It is moved to a
-    // value that is *not* a plausible epoch (`1 << 40` seconds into it, a year
-    // past thirty-one thousand) so that "the setter moved it" cannot be
+    // value that is *not* a plausible epoch (`1 << 33` seconds into it, a year
+    // past two thousand two hundred) so that "the setter moved it" cannot be
     // satisfied by the value that was already there - and then it is put
     // **back**, because this check runs on every aarch64 boot, in front of
     // whatever the machine is about to run: the test sweep, or a distribution's
-    // own `init`. A check that leaves the clock anchored at `1 << 40` breaks the
+    // own `init`. A check that leaves the clock anchored there breaks the
     // thing it is proving works.
+    //
+    // The anchor is kept in nanoseconds now, so the value has to stay inside a
+    // `u64`'s nanoseconds (the last representable second is 2554): `1 << 40`
+    // seconds, the value this check used while the anchor was whole seconds,
+    // saturated. `1 << 33` is still a year no live RTC reads.
     //
     // Measured, and how this was found: the Alpine boot's `syslogd` died at EL0
     // in musl's `asctime_r` - the branch musl implements as `a_crash()` -
     // because the timestamp it formatted was `36812-02-20`, and that year is
     // exactly this constant read back as seconds since the epoch. `t-localtime`
     // reads the same value on both boot shapes.
-    let anchor: u64 = 0x0000_0100_0000_0000;
+    let anchor: u64 = 0x0000_0002_0000_0000;
     pl031::set_boot_epoch(anchor);
     if pl031::boot_epoch() != anchor {
         fail!(

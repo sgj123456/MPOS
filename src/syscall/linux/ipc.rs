@@ -129,7 +129,7 @@ fn realtime_deadline(ptr: usize, from_user: bool) -> Result<Option<u64>, isize> 
         return Err(err::EINVAL);
     }
     let realtime = (sec as u64).saturating_mul(1_000_000_000) + nsec as u64;
-    let boot = crate::hal::boot_epoch().saturating_mul(1_000_000_000);
+    let boot = crate::hal::boot_epoch_nanos();
     Ok(Some(realtime.saturating_sub(boot)))
 }
 

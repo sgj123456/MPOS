@@ -79,9 +79,11 @@ fn write(offset: usize, value: u32) {
     unsafe { core::ptr::write_volatile((base() + offset) as *mut u32, value) }
 }
 
-/// The wall epoch this boot anchored wall time at, in seconds. `boot_epoch`'s answer
-/// and `set_boot_epoch`'s target, exactly as the x86 CMOS module keeps the same
-/// anchor: `wall time = BOOT_EPOCH + uptime`. Seeded from the counter at `init`.
+/// The wall epoch this boot anchored wall time at, in **nanoseconds**.
+/// `boot_epoch_nanos`'s answer and `set_boot_epoch_nanos`'s target, exactly
+/// as the x86 CMOS module keeps the same anchor:
+/// `wall time = BOOT_EPOCH_ns + uptime`. Seeded from the counter at `init`
+/// (whole seconds, so its nanosecond field starts at zero).
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The counter's current value, as the seconds it names.
@@ -92,20 +94,36 @@ pub fn read_epoch() -> u64 {
 /// Snapshot the clock into `BOOT_EPOCH`. Called once during arch init, before
 /// anything else can race it - the same one-read-at-boot the x86 module does.
 pub fn init() {
-    BOOT_EPOCH.store(read_epoch(), Ordering::Relaxed);
+    BOOT_EPOCH.store(
+        read_epoch().saturating_mul(1_000_000_000),
+        Ordering::Relaxed,
+    );
 }
 
-/// The Unix epoch this boot anchored wall time at. Read from the PL031 at `init`;
-/// on this machine that is the host's real UTC time, so there is no "epoch zero"
-/// fallback to degrade to unless the counter is read before `init`.
+/// The Unix epoch this boot anchored wall time at, in seconds. Read from the
+/// PL031 at `init`; on this machine that is the host's real UTC time, so there
+/// is no "epoch zero" fallback to degrade to unless the counter is read before
+/// `init`.
 pub fn boot_epoch() -> u64 {
+    boot_epoch_nanos() / 1_000_000_000
+}
+
+/// The same anchor in **nanoseconds**: the reading a wall instant is measured
+/// against, so a sub-second `settimeofday`/`clock_settime` lands exactly.
+pub fn boot_epoch_nanos() -> u64 {
     BOOT_EPOCH.load(Ordering::Relaxed)
 }
 
 /// Move the boot anchor, the way `settimeofday` and `clock_settime` do: the tick
 /// counter keeps running and the epoch it is measured from moves underneath it.
+/// The whole-second spelling keeps a zero nanosecond field.
 pub fn set_boot_epoch(epoch: u64) {
-    BOOT_EPOCH.store(epoch, Ordering::Relaxed);
+    BOOT_EPOCH.store(epoch.saturating_mul(1_000_000_000), Ordering::Relaxed);
+}
+
+/// Re-anchor with the nanosecond precision a `clock_settime` names.
+pub fn set_boot_epoch_nanos(ns: u64) {
+    BOOT_EPOCH.store(ns, Ordering::Relaxed);
 }
 
 /// Load `epoch` into the counter, the way `hwclock -w` and `RTC_SET_TIME` do.

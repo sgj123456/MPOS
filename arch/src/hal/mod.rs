@@ -145,10 +145,30 @@ pub trait Clock {
 /// and a machine may have a monotonic source and no battery.
 pub trait WallClock {
     /// The Unix epoch, in seconds, the boot anchored wall time at.
+    ///
+    /// The second-granularity reading; a caller forming a wall **instant**
+    /// uses [`Self::boot_epoch_nanos`], because a `settimeofday` carries
+    /// microseconds and a `clock_settime` nanoseconds and the anchor keeps
+    /// them.
     fn boot_epoch() -> u64;
 
-    /// Anchor (or re-anchor) the boot epoch, as `settimeofday` does.
+    /// Anchor (or re-anchor) the boot epoch, as `settimeofday` does, in whole
+    /// seconds.
     fn set_boot_epoch(epoch: u64);
+
+    /// The Unix epoch in **nanoseconds**: the anchor a wall instant is
+    /// measured against, so a sub-second `settimeofday` lands exactly.
+    ///
+    /// The default is the whole-second reading scaled, which is what a
+    /// machine that stores only seconds can honestly answer.
+    fn boot_epoch_nanos() -> u64 {
+        Self::boot_epoch().saturating_mul(1_000_000_000)
+    }
+
+    /// Re-anchor the boot epoch in nanoseconds, as `clock_settime` does.
+    fn set_boot_epoch_nanos(ns: u64) {
+        Self::set_boot_epoch(ns / 1_000_000_000)
+    }
 
     /// Write `epoch` straight to the hardware clock, if the machine has one.
     /// `false` means there is no persistent clock to write.
@@ -1569,10 +1589,22 @@ pub fn boot_epoch() -> u64 {
     <Current as WallClock>::boot_epoch()
 }
 
+/// The same anchor in nanoseconds: what a wall instant is measured against.
+#[inline]
+pub fn boot_epoch_nanos() -> u64 {
+    <Current as WallClock>::boot_epoch_nanos()
+}
+
 /// Anchor the boot epoch, as `settimeofday` does.
 #[inline]
 pub fn set_boot_epoch(epoch: u64) {
     <Current as WallClock>::set_boot_epoch(epoch)
+}
+
+/// Anchor the boot epoch in nanoseconds, as `clock_settime` does.
+#[inline]
+pub fn set_boot_epoch_nanos(ns: u64) {
+    <Current as WallClock>::set_boot_epoch_nanos(ns)
 }
 
 /// Write `epoch` to the persistent clock; `false` if there is none.
