@@ -1056,19 +1056,47 @@ after the instrument reddened one program: `t-thread-join` on lane 4 - a **one-C
 (`build/test-lane-x86_64-4/serial.log`). The program printed its first claim (`the calling thread
 reads back the address it named`), then the heartbeat's `quiet` grew 0 -> 673 ms while `ticks`
 advanced at 250/s, `wall` and `intr` in step (no tick storm, no dead clock: the two alternatives
-the three readings separate), `0 scheduler turn(s)` throughout, and `core 0 ... current slot 4
-dispatched` rose ~760/s against a healthy sibling lane's ~1100/s - so the scheduler kept cycling
-while every program task stayed out of the syscall gates. The `last gate per core` line was one
-slot's entry 500 ms old and the watchdog killed the program at the end. That is the **lost wake**
-the instrument was armed for: a spin would keep the gate age near zero, and a dead clock would
-stop the readings. The capture still cannot say *which task* waited *where*, so the progress
-heartbeat now prints a per-slot state line on its full beats (`tasks: ready N sleeping M;`, then
-`slot/pid:C|R|S|X|?`; a sleeper carries its deadline as `-age/+left`, with `-0ms/+max` meaning
-"until woken", plus its park site and last syscall). A deadline already past while the slot still
-sits in the sleep queue is a tick that missed it; a slot in neither queue that no core names is a
-task the scheduler lost. The arm run alone re-ran green (`PASS 370 programs, kunit 450/0`), so the
-red was this flake, not the change the gate carried. Next: reproduce with the state line (six
-one-program lanes of `t-thread-join` are the cheapest loop), then fix what it names.
+the three readings separate), and `core 0 ... current slot 4 dispatched` rose ~760/s against a
+healthy sibling lane's ~1100/s - so the scheduler kept cycling while every program task stayed
+out of the syscall gates. The `last gate per core` line was one slot's entry 500 ms old and the
+watchdog killed the program at the end. The two machine readings that could classify it were
+alive and steady - a spin would keep the gate age near zero, and a dead clock would stop the
+readings - so the stop is a **wait the kernel never ended**, not a spin and not a stopped clock.
+
+**The `0 scheduler turn(s)` that paragraph first trusted was a dead counter (2026-12-12).**
+`latency::note_scheduler_turn` was written for this instrument and **had no caller anywhere**:
+every capture printed `0 turn(s)` because nothing counted, not because the scheduler never
+turned. The turn is now noted on the first line of `Table::next_turn`, so a pass of a core's
+scheduler loop is one turn, and the next capture can tell a livelock (turns racing the tick)
+from a quiet machine (about one turn per wake) - a reading this one did not have, because
+`dispatched` counts task entries and a scheduler idling has none.
+
+The capture still cannot say *which task* waited *where*, so the progress heartbeat prints a
+per-slot state line on its full beats (`tasks: ready N sleeping M; wake calls/hits/misses;`, then
+`slot/pid:C|R|S|X|?`; a sleeper carries its deadline as `-age/+left`, with `+max` meaning "until
+woken", plus its park site and last syscall). A deadline already past while the slot still sits
+in the sleep queue is a tick that missed it; a slot in neither queue that no core names is a task
+the scheduler lost; a sleeper on `+max` is a wake that never came, and `wake`'s miss count says
+whether the wake was attempted at all. The arm run alone re-ran green (`PASS 370 programs, kunit
+450/0`), so the red was this flake, not the change the gate carried. The next four whole x86_64
+arms with the state line were all green, so the race is rarer than one in four (or the added
+heartbeat line changes its timing); the next occurrence is the one to read.
+
+**A silent lane is a machine with no init, not a stopped scheduler (2026-12-12).** The gate that
+carried the turn-counter fix failed a different way: x86_64 lane 2 printed nothing for the
+harness's 90 s quiet limit and was stopped. Its log is short - the kunit phase finished (75/0),
+`/init` came up, the boot's network setup ran - and then the shell died of `sh[1]: segfault at
+10256 ip 00007e7a04cbe3e4 sp 000000003fc7c720 error 4 in /lib/ld-musl-x86_64.so.1` immediately
+after `mpos: trap sig=17 task=1 handler=true sp=0x3fc7c720`; `PFDIAG` printed `page=0x10000 NOT
+MAPPED` and `vma=none`. No `=== RUN` ever appeared, the kernel reported `INIT_EXITED: the system
+has no init left`, and the machine halted by design - which reads as a silent lane to a harness
+waiting for the sweep's `=== END`. So this silence was neither a scheduler stall nor the turn
+counter: the test init's own shell took SIGCHLD at the trap door, and the next libc instruction
+read through `r11 = 0x10246` (`mov rcx, [r11+0x10]` at the printed bytes), a pointer no mapping
+covers. The x86 arm re-ran green alone (`PASS 370 programs, kunit 450/0`), so it is an
+intermittent signal/frame question, not a scheduler one. Next: reproduce with the trap door's
+**register block** recorded - the door already prints `rip`/`sp`, and a corrupted callee-saved
+register on the way into or back out of a handler is the shape this log shows.
 
 **A birth-mask door makes the placement case deterministic.** `spawn_masked`
 (`src/sched/runtime/load.rs`) sets `affinity` before `push_ready`, the same

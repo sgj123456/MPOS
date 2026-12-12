@@ -3420,6 +3420,12 @@ impl Table {
     /// clock on, choose. `None` means there is nothing to run and the caller
     /// should idle.
     pub(crate) fn next_turn(&mut self) -> Option<(*mut Context, *const Context)> {
+        // One core asking "what runs next?" is one scheduler turn. The counter
+        // was written for the stall instrument and had no caller until
+        // 2026-12-12, so every `0 scheduler turn(s)` a capture printed was a
+        // dead reading rather than "the machine is not livelocked"
+        // (`docs/notes/` §17).
+        crate::sched::latency::note_scheduler_turn();
         // The clock work below belongs to the core that owns the tick. An AP
         // that ran it would arm the machine's one-shot with its own idea of the
         // earliest deadline - cancelling the boot processor's arm - and would

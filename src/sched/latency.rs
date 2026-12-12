@@ -350,7 +350,14 @@ mod tests {
 static SCHED_TURNS: AtomicU64 = AtomicU64::new(0);
 static LAST_TURN_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Note one scheduler turn on this core.
+/// Note one scheduler turn on this core: called from the first line of the
+/// scheduler's own `next_turn`, so every pass of a core's scheduler loop -
+/// whether it picks a task or idles - is one turn. Until 2026-12-12 this
+/// function had **no caller**, and the `0 scheduler turn(s)` a progress
+/// heartbeat printed meant only that the counter was dead: the stall note it
+/// was written for treated that zero as a reading, so a capture now
+/// distinguishes a livelock (turns racing the tick) from a quiet machine (one
+/// turn per wake) only because the caller below exists.
 pub fn note_scheduler_turn() {
     SCHED_TURNS.fetch_add(1, Ordering::Relaxed);
     LAST_TURN_NS.store(now_nanos(), Ordering::Relaxed);
