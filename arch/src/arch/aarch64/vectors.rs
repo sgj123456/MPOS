@@ -282,10 +282,15 @@ pub const TRAP_EL1_FPU_OFFSET: usize = 192;
 /// resume-state words, and the 528-byte floating-point half.
 pub const TRAP_EL1_IRQ_FRAME_BYTES: usize = TRAP_EL1_FPU_OFFSET + TRAP_FPU_BYTES;
 
-/// The kernel's synchronous-trap frame: the 160 bytes of the call's save plus
-/// the same 528-byte floating-point half. The sync stub has no resume state of
-/// its own (nothing on that path switches tasks).
-pub const TRAP_EL1_SYNC_FRAME_BYTES: usize = 160 + TRAP_FPU_BYTES;
+/// Where the sync stub keeps the interrupted `x19..x28`: after the call's save
+/// (x0..x18 and x30, 160 bytes) and before the floating-point half.
+pub const TRAP_EL1_SYNC_CALLEE_SAVED_OFFSET: usize = 160;
+
+/// The kernel's synchronous-trap frame: the 160 bytes of the call's save, the
+/// 80 bytes of `x19..x28` the fault report needs for the first fault's own
+/// register set, and the same 528-byte floating-point half. The sync stub has
+/// no resume state of its own (nothing on that path switches tasks).
+pub const TRAP_EL1_SYNC_FRAME_BYTES: usize = 240 + TRAP_FPU_BYTES;
 
 const _: () = {
     assert!(
@@ -317,7 +322,11 @@ const _: () = {
         "the EL1 IRQ stub's frame size moved"
     );
     assert!(
-        TRAP_EL1_SYNC_FRAME_BYTES == 688 && TRAP_EL1_SYNC_FRAME_BYTES % 16 == 0,
+        TRAP_EL1_SYNC_CALLEE_SAVED_OFFSET == 160,
+        "the EL1 sync stub's callee-saved offset moved"
+    );
+    assert!(
+        TRAP_EL1_SYNC_FRAME_BYTES == 768 && TRAP_EL1_SYNC_FRAME_BYTES % 16 == 0,
         "the EL1 sync stub's frame size moved"
     );
 };
@@ -378,7 +387,7 @@ __vec_sync:
        x30, and the instruction being retried belongs to a function that may be
        holding its return address in x30 with live values either side. The
        condition flags need no saving - `eret` reloads PSTATE from `SPSR_EL1`,
-       which nothing here writes. 688 bytes keeps SP 16-byte aligned.
+       which nothing here writes. 768 bytes keeps SP 16-byte aligned.
 
        The 528 bytes after the call's save are the floating-point half, and the
        reason is the same one the EL0 stubs give: `sync` calls Rust, and an
@@ -392,7 +401,7 @@ __vec_sync:
        `preempt` and is preempted by construction. A resolver taught to block -
        or a gate put behind this entry - would need the pair saved the same way,
        and the measurement that says so is on `TRAP_EL1_IRQ_STATUS_OFFSET`. */
-    sub sp, sp, #688
+    sub sp, sp, #768
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -404,50 +413,67 @@ __vec_sync:
     stp x16, x17, [sp, #128]
     str x18, [sp, #144]
     str x30, [sp, #152]
+    /* The callee-saved half beside the call's save. Rust's prologues keep
+       these across a call, but every frame in the handler chain uses them for
+       its own values, so the fault report's live `x19..x28` are the handler's,
+       not the interrupted kernel's. Keeping them here is what lets
+       `synchronous` print the first fault's own register set; the frame's
+       address is passed to `sync` in `x0`. */
+    stp x19, x20, [sp, #160]
+    stp x21, x22, [sp, #176]
+    stp x23, x24, [sp, #192]
+    stp x25, x26, [sp, #208]
+    stp x27, x28, [sp, #224]
     /* The floating-point half. An exception does not happen at a call
        boundary, so the interrupted kernel's `q0..q31` are live, and `sync`'s
        Rust - `core`'s formatting and `memcpy` included - uses them. */
-    stp q0,  q1,  [sp, #160]
-    stp q2,  q3,  [sp, #192]
-    stp q4,  q5,  [sp, #224]
-    stp q6,  q7,  [sp, #256]
-    stp q8,  q9,  [sp, #288]
-    stp q10, q11, [sp, #320]
-    stp q12, q13, [sp, #352]
-    stp q14, q15, [sp, #384]
-    stp q16, q17, [sp, #416]
-    stp q18, q19, [sp, #448]
-    stp q20, q21, [sp, #480]
-    stp q22, q23, [sp, #512]
-    stp q24, q25, [sp, #544]
-    stp q26, q27, [sp, #576]
-    stp q28, q29, [sp, #608]
-    stp q30, q31, [sp, #640]
+    stp q0,  q1,  [sp, #240]
+    stp q2,  q3,  [sp, #272]
+    stp q4,  q5,  [sp, #304]
+    stp q6,  q7,  [sp, #336]
+    stp q8,  q9,  [sp, #368]
+    stp q10, q11, [sp, #400]
+    stp q12, q13, [sp, #432]
+    stp q14, q15, [sp, #464]
+    stp q16, q17, [sp, #496]
+    stp q18, q19, [sp, #528]
+    stp q20, q21, [sp, #560]
+    stp q22, q23, [sp, #592]
+    stp q24, q25, [sp, #624]
+    stp q26, q27, [sp, #656]
+    stp q28, q29, [sp, #688]
+    stp q30, q31, [sp, #720]
     mrs x9, fpcr
     mrs x10, fpsr
-    str x9, [sp, #672]
-    str x10, [sp, #680]
+    str x9, [sp, #752]
+    str x10, [sp, #760]
+    mov x0, sp
     bl {sync}
-    ldr x9, [sp, #672]
-    ldr x10, [sp, #680]
+    ldr x9, [sp, #752]
+    ldr x10, [sp, #760]
     msr fpcr, x9
     msr fpsr, x10
-    ldp q0,  q1,  [sp, #160]
-    ldp q2,  q3,  [sp, #192]
-    ldp q4,  q5,  [sp, #224]
-    ldp q6,  q7,  [sp, #256]
-    ldp q8,  q9,  [sp, #288]
-    ldp q10, q11, [sp, #320]
-    ldp q12, q13, [sp, #352]
-    ldp q14, q15, [sp, #384]
-    ldp q16, q17, [sp, #416]
-    ldp q18, q19, [sp, #448]
-    ldp q20, q21, [sp, #480]
-    ldp q22, q23, [sp, #512]
-    ldp q24, q25, [sp, #544]
-    ldp q26, q27, [sp, #576]
-    ldp q28, q29, [sp, #608]
-    ldp q30, q31, [sp, #640]
+    ldp q0,  q1,  [sp, #240]
+    ldp q2,  q3,  [sp, #272]
+    ldp q4,  q5,  [sp, #304]
+    ldp q6,  q7,  [sp, #336]
+    ldp q8,  q9,  [sp, #368]
+    ldp q10, q11, [sp, #400]
+    ldp q12, q13, [sp, #432]
+    ldp q14, q15, [sp, #464]
+    ldp q16, q17, [sp, #496]
+    ldp q18, q19, [sp, #528]
+    ldp q20, q21, [sp, #560]
+    ldp q22, q23, [sp, #592]
+    ldp q24, q25, [sp, #624]
+    ldp q26, q27, [sp, #656]
+    ldp q28, q29, [sp, #688]
+    ldp q30, q31, [sp, #720]
+    ldp x19, x20, [sp, #160]
+    ldp x21, x22, [sp, #176]
+    ldp x23, x24, [sp, #192]
+    ldp x25, x26, [sp, #208]
+    ldp x27, x28, [sp, #224]
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -459,7 +485,7 @@ __vec_sync:
     ldp x16, x17, [sp, #128]
     ldr x18, [sp, #144]
     ldr x30, [sp, #152]
-    add sp, sp, #688
+    add sp, sp, #768
     eret
 __vec_unexpected:
     b {unexpected}
@@ -1134,7 +1160,7 @@ fn system_register(name: &str) -> u64 {
 /// `ELR_EL1`/`SPSR_EL1` - the live pair is measured to be a stale mix exactly so.
 /// Re-writing both before the stub's `eret` is what makes the resume this
 /// fault's own; the stub's frame is untouched, so no layout consumer moves.
-extern "C" fn sync() {
+extern "C" fn sync(frame: *const u64) {
     let spsr: u64;
     let elr: u64;
     // SAFETY: reading and writing the two status registers has no side effect
@@ -1143,14 +1169,14 @@ extern "C" fn sync() {
         core::arch::asm!("mrs {}, spsr_el1", out(reg) spsr);
         core::arch::asm!("mrs {}, elr_el1", out(reg) elr);
     }
-    sync_impl();
+    sync_impl(frame);
     unsafe {
         core::arch::asm!("msr spsr_el1, {}", in(reg) spsr);
         core::arch::asm!("msr elr_el1, {}", in(reg) elr);
     }
 }
 
-extern "C" fn sync_impl() {
+extern "C" fn sync_impl(frame: *const u64) {
     let esr = system_register("esr");
     if esr >> 26 == EC_DATA_ABORT_EL1 {
         let addr = system_register("far") as usize;
@@ -1189,7 +1215,7 @@ extern "C" fn sync_impl() {
             }
         }
     }
-    synchronous()
+    synchronous(frame)
 }
 
 /// A synchronous exception this kernel does not handle or could not resolve.
@@ -1233,7 +1259,7 @@ extern "C" fn bad_user_frame(frame: *const UserFrame, spsr: u64, elr: u64) {
     );
 }
 
-extern "C" fn synchronous() -> ! {
+extern "C" fn synchronous(frame: *const u64) -> ! {
     claim_the_dump();
     let esr = system_register("esr");
     let elr = system_register("elr");
@@ -1250,9 +1276,46 @@ extern "C" fn synchronous() -> ! {
     // user task), and the boot core from an application processor.
     let _ = writeln!(out, "  SPSR_EL1 {:#018x}", system_register("spsr"));
     let _ = writeln!(out, "  core     {}", super::core_index());
+    saved_registers(&mut out, frame);
+    // The handler's own registers, distinct from the first fault's above: a
+    // chain of Rust frames preserves these by the ABI but uses them for its
+    // own values, so reading them live names the reporter, not the fault.
+    let _ = writeln!(out, "  handler state:");
     live_registers(&mut out);
     walked_stack(&mut out);
     halt()
+}
+
+/// The first fault's own register set, from the sync stub's saved frame.
+///
+/// [`live_registers`] below reads the *handler's* `x19..x30`, and the earlier
+/// reading of the wild `0xff00000000` call took those for the fault's. The
+/// stub's frame is the interrupted kernel's own: `x0..x18` and `x30` from the
+/// call save, `x19..x28` from the callee-saved save beside it. Printing the
+/// pair tells a caller that branched through a bad pointer (`x30`/`x0..x18`
+/// name the site) from a context switch that resumed a bad record (`x19..x28`
+/// are the restored values).
+fn saved_registers(out: &mut pl011::Writer, frame: *const u64) {
+    if frame.is_null() {
+        let _ = writeln!(out, "  first fault: no frame");
+        return;
+    }
+    // SAFETY: the stub passes its own live frame, thirty words long, and the
+    // handler never returns to free it.
+    let word = |i: usize| unsafe { *frame.add(i) };
+    let _ = writeln!(out, "  first fault:");
+    for i in 0..=18 {
+        let _ = writeln!(out, "  x{:<2}     {:#018x}", i, word(i));
+    }
+    for i in 0..=9 {
+        let _ = writeln!(
+            out,
+            "  x{:<2}     {:#018x}",
+            19 + i,
+            word(TRAP_EL1_SYNC_CALLEE_SAVED_OFFSET / 8 + i)
+        );
+    }
+    let _ = writeln!(out, "  x30      {:#018x}", word(19));
 }
 
 /// One core prints a fault report; a storm's other cores stop where they are.
