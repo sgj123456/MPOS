@@ -401,21 +401,75 @@ impl Pty {
     /// slave's own line discipline - the shell sees edited lines, echo and
     /// interrupts exactly as it would on a serial terminal, because that is
     /// the code path they run through.
-    fn write_slave(&self, bytes: &[u8]) {
+    #[cfg_attr(
+        target_os = "none",
+        allow(
+            dead_code,
+            reason = "the host pair tests drive it; the machine path is write_slave_backpressure"
+        )
+    )]
+    fn write_slave(&self, bytes: &[u8]) -> usize {
         // The master's own write is its write side's arrival, whether or not it
         // was already writable - measured, `master write 'a' -> mOUT=1` on a
         // queue that had room all along (the y.c probe), where the
-        // same shape on a pipe answers `n=0` (`p.c`). Bumped before the bytes
-        // are fed, so the count and the arrival are one event.
-        if !bytes.is_empty() {
+        // same shape on a pipe answers `n=0` (`p.c`). Bumped once the bytes
+        // have landed: a write refused by a full queue did not arrive.
+        let n = self.slave.write_input(bytes);
+        if n > 0 {
             self.slave
                 .arrivals()
                 .from_master
                 .fetch_add(1, Ordering::Relaxed);
         }
-        for &byte in bytes {
-            self.slave.receive_byte(byte);
+        n
+    }
+
+    /// Push a master's write into the slave's input, parking the writer when the
+    /// terminal's input queue is full until a read takes enough for the rest.
+    ///
+    /// The task-context path, and the one that holds the input to
+    /// [`INPUT_MAX`](crate::vfs::tty::INPUT_MAX): it is the bound that keeps a
+    /// program from growing the kernel heap through a pty it never reads. The
+    /// answer is the write's own in three shapes - everything accepted; a
+    /// partial count when the wait ended early (`O_NONBLOCK`, or a signal with
+    /// bytes already in); or the error that ended a wait that accepted nothing
+    /// (`Again` for a full buffer under `O_NONBLOCK`, `Interrupted` for a
+    /// signal).
+    #[cfg(target_os = "none")]
+    fn write_slave_backpressure(&self, bytes: &[u8], nonblocking: bool) -> VfsResult<usize> {
+        let id = crate::sched::current();
+        self.slave.subscribe_input_writer(id);
+        let mut at = 0;
+        while at < bytes.len() {
+            at += self.slave.write_input(&bytes[at..]);
+            if at == bytes.len() {
+                break;
+            }
+            let ended = if nonblocking {
+                None
+            } else {
+                match crate::sched::block_until_interruptible(|| self.slave.input_room()) {
+                    crate::sched::WaitEnd::Interrupted => Some(VfsError::Interrupted),
+                    crate::sched::WaitEnd::Condition | crate::sched::WaitEnd::Deadline => None,
+                }
+            };
+            if let Some(error) = ended {
+                self.slave.unsubscribe_input_writer(id);
+                return if at > 0 { Ok(at) } else { Err(error) };
+            }
+            if nonblocking {
+                self.slave.unsubscribe_input_writer(id);
+                return if at > 0 { Ok(at) } else { Err(VfsError::Again) };
+            }
         }
+        self.slave.unsubscribe_input_writer(id);
+        if at > 0 {
+            self.slave
+                .arrivals()
+                .from_master
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(at)
     }
 
     /// The master's blocking read. The console multiplexer is the reader in
@@ -790,7 +844,7 @@ impl Inode for PtyMaster {
     fn poll_ready(&self) -> Ready {
         Ready {
             read: self.pty.master_ready(),
-            write: true,
+            write: self.pty.slave().input_room(),
         }
     }
 
@@ -842,8 +896,12 @@ impl Inode for PtyMaster {
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> VfsResult<usize> {
-        self.pty.write_slave(buf);
-        Ok(buf.len())
+        #[cfg(target_os = "none")]
+        return self
+            .pty
+            .write_slave_backpressure(buf, self.pty.master_nonblocking());
+        #[cfg(not(target_os = "none"))]
+        return Ok(self.pty.write_slave(buf));
     }
 }
 

@@ -242,3 +242,40 @@ Measured, x86_64, 4 cores: `smp: trampoline page 0x1d000`; `smp: bootstrap stack
 
 - **Cost.** One add and one subtract per seed and per free merge step; the free lists, the state array and the metadata size are unchanged.
 - **Refused.** Store absolute frames in the links: host addresses make frame numbers wider than `u32`, so the link word would have to grow and every free block's first 16 bytes would become allocator-owned. Align the zone base: measured above, it parks the machine's application processors. Leave the merge relative: the crash above.
+
+### 8.0.26 A pty's input queue grew without a bound — **FIXED for the terminal** (2026-12-12)
+
+The named remainder of §8.0 was "every other user-steerable collection"; this is the first one
+since the mapping files, and it was found by reading the door rather than by a crash:
+`PtyMaster::write_at` fed the slave's line discipline one byte at a time through
+`Tty::receive_byte`, which appended to `LineDiscipline.out` (raw) or `pending` (canonical) with
+**no bound**. A program that opened `/dev/ptmx` and wrote to the master it never read could
+therefore grow the kernel heap until `KernelHeap` returned null and
+`allocation_failed` stopped the machine - the original §8.0 shape, one door over.
+
+Measured on Linux first (`docs/notes/probes/probe_pty_input.c`, a current host, 2026-12-12):
+with the slave in raw mode and the master non-blocking, one-byte writes stop at **20480** with
+`EAGAIN` (11); the slave then drains exactly 20480, and the next write is accepted. A
+**canonical** line is not capped there: a line with no newline accepted more than 16 MiB without
+a stop, so Linux's canonical buffer grows under memory pressure instead. This kernel cannot
+copy that - its allocator answers pressure by ending the machine - so it holds the raw ceiling
+exactly and caps canonical at 64 KiB, a **named divergence** for a canonical line larger than
+64 KiB (`docs/uapi/05b`).
+
+The fix: `LineDiscipline::input_len` counts the answer, the completed lines and the line being
+edited; `input_room` compares it with the mode's ceiling; `Tty::receive_byte` drops a byte when
+full (the console UART and a virtual console's keyboard are interrupt contexts that cannot
+wait). A pty master write goes through `Pty::write_slave_backpressure`: it fills what fits,
+parks interruptibly on `Tty::input_room` (a read that takes bytes wakes the writers), answers
+`EAGAIN` for a non-blocking description with nothing accepted and a partial count when some
+bytes landed - Linux's three shapes. `PtyMaster::poll_ready().write` is the room question, so
+`POLLOUT` is clear on a full queue.
+
+Pins: host `vfs::tty::tests::a_full_input_queue_stops_the_writer_at_the_linux_ceiling` (raw
+stops at 20 480, a read makes room, canonical stops at 64 KiB);
+`t-pty`'s "a non-blocking pty write stops at the input ceiling (wrote 20480, errno 11)" followed
+by "a full pty's slave still reads its bounded buffer" and "the drained pty master is writable
+again", green on the sweep. Full gate `build/gate-8input2.log` exit 0: host `1725/0`, x86_64
+`pass=370` kunit `474/0`, aarch64 `pass=369` kunit `456/0`. What stays of §8.0:
+the other user-steerable collections, and the allocator's own failure path still halting the
+machine for a growth no caller can bound.

@@ -1492,6 +1492,43 @@ fn main() {
         }
         None => r.check("a fresh pty pair is minted for the master case", false),
     }
+    // A full input queue stops the writer; it does not grow the kernel heap.
+    // Linux's raw-mode pty stops a non-blocking master at 20480 bytes with
+    // EAGAIN (probe_pty_input.c), and this kernel holds the same ceiling.
+    match fresh_pair() {
+        Some((m, s)) => {
+            set_canon(s.as_fd(), false);
+            let flags = unsafe { libc::fcntl(m.as_raw_fd(), libc::F_GETFL) };
+            unsafe { libc::fcntl(m.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            let chunk = [b'x'; 1024];
+            let mut wrote = 0usize;
+            let mut last = 0i32;
+            loop {
+                let n = unsafe { libc::write(m.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+                if n > 0 {
+                    wrote += n as usize;
+                    if wrote > (1 << 20) {
+                        break;
+                    }
+                } else {
+                    last = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    break;
+                }
+            }
+            r.check(
+                &format!(
+                    "a non-blocking pty write stops at the input ceiling (wrote {wrote}, errno {last})"
+                ),
+                last == libc::EAGAIN && wrote <= 64 * 1024,
+            );
+            let mut buf = [0u8; 4096];
+            let got = unsafe { libc::read(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            r.check("a full pty's slave still reads its bounded buffer", got > 0);
+            let again = unsafe { libc::write(m.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            r.check("the drained pty master is writable again", again > 0);
+        }
+        None => r.check("a fresh pty pair is minted for the input-bound case", false),
+    }
 
     drop(slave);
     drop(master);

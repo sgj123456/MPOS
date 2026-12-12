@@ -235,6 +235,25 @@ pub enum ReadWait {
 
 /// The editing state machine: input bytes in through [`receive`](Self::receive),
 /// completed lines and console echo out.
+/// The most input bytes a terminal holds before the writer is told to wait.
+///
+/// Linux's raw-mode pty ceiling, measured on a current host with a
+/// non-blocking master (`probe_pty_input.c`: one-byte writes stop at
+/// **20480** with `EAGAIN`, and a full drain admits the next byte). The line
+/// discipline held this input in a `Vec<u8>`/`VecDeque<u8>` with no bound, so a
+/// program that wrote to a pty master it never read could grow the kernel heap
+/// until the global allocator stopped the machine (`docs/notes/` §8.0).
+pub const INPUT_MAX: usize = 20_480;
+
+/// The same ceiling for a **canonical** line being edited.
+///
+/// Linux's canonical line is not visibly capped by the raw pty bound (the
+/// probe writes more than 16 MiB into a line that never gets its newline) -
+/// its buffer grows until memory pressure, which this kernel answers with a
+/// panic. 64 KiB keeps a line no editor or shell input produces and still
+/// leaves the heap bounded; the divergence is named in `docs/notes/` §8.0.
+pub const CANONICAL_INPUT_MAX: usize = 64 * 1024;
+
 pub struct LineDiscipline {
     /// Bytes waiting for a reader. Canonical mode only ever queues whole
     /// lines; a reader is free to take less than one.
@@ -1185,6 +1204,28 @@ impl LineDiscipline {
         self.answer.len() + self.out.len()
     }
 
+    /// Every input byte this discipline holds: the queued answer, the completed
+    /// lines, and the line still being edited. The bound is over all three - a
+    /// canonical line grows the heap just as a raw queue does.
+    pub fn input_len(&self) -> usize {
+        self.answer.len() + self.out.len() + self.pending.len()
+    }
+
+    /// The ceiling this mode holds: the measured raw pty bound, or the larger
+    /// canonical one.
+    fn input_limit(&self) -> usize {
+        if self.tio.lflag & ICANON != 0 {
+            CANONICAL_INPUT_MAX
+        } else {
+            INPUT_MAX
+        }
+    }
+
+    /// Whether one more input byte fits under this mode's ceiling.
+    pub fn input_room(&self) -> bool {
+        self.input_len() < self.input_limit()
+    }
+
     /// Whether the queue holds the bytes a read considers ready.
     ///
     /// An answer and an end of input come first: a shell that asked where the
@@ -1479,6 +1520,16 @@ pub struct Tty {
     /// Tasks blocked in [`Tty::read`]. A producer cannot name them, but the
     /// tty can: a completed line is worthless if the only reader stays asleep.
     waiters: RefLock<Vec<TaskId>>,
+    /// Tasks parked in a pty master's write because this terminal's input
+    /// queue is full; a read that takes bytes is what wakes them.
+    #[cfg_attr(
+        not(target_os = "none"),
+        allow(
+            dead_code,
+            reason = "the host has no scheduler, so no pty writer ever parks"
+        )
+    )]
+    input_waiters: RefLock<Vec<TaskId>>,
     /// Who an interrupt belongs to: the last task to have asked this tty for
     /// input, standing in for the foreground process group. There is no
     /// process group yet, and a keyboard cannot say whose job a Ctrl-C is
@@ -1535,6 +1586,7 @@ impl Tty {
         Tty {
             ld: RefLock::new(LineDiscipline::new()),
             waiters: RefLock::new(Vec::new()),
+            input_waiters: RefLock::new(Vec::new()),
             foreground: RefLock::new(None),
             output: RefLock::new(output),
             dev_id,
@@ -1808,11 +1860,20 @@ impl Tty {
     /// byte asked for: a completed line wakes the readers, and an interrupt
     /// is delivered to whoever is reading. Runs with interrupts off for the
     /// length of the edit, which is nothing next to the byte's arrival rate.
-    pub fn receive_byte(&self, byte: u8) {
+    pub fn receive_byte(&self, byte: u8) -> bool {
         let attached = self.attached();
-        let (echo, action, waiters, foreground) = crate::sync::irq::with(|cs| {
+        let (echo, action, waiters, foreground, accepted) = crate::sync::irq::with(|cs| {
             let mut ld = self.ld.borrow(cs).borrow_mut();
-            let action = ld.receive(byte);
+            // A full input queue drops the byte. The caller here is an
+            // interrupt (the console UART, a virtual console's keyboard) where
+            // waiting is not an option; growing the heap until the allocator
+            // stops the machine is the 8.0 failure (`docs/notes/` §8.0).
+            let accepted = ld.input_room();
+            let action = if accepted {
+                ld.receive(byte)
+            } else {
+                Action::None
+            };
             // Stamp the arrival before deciding who to wake: a `VMIN > 0` read
             // with a `VTIME` set has its clock anchored here, and only the
             // reader itself can re-read it - so a byte that does not complete a
@@ -1820,7 +1881,7 @@ impl Tty {
             // [`LineDiscipline::byte_restarts_clock`].
             #[cfg(target_os = "none")]
             ld.note_input_at(crate::hal::since_boot_nanos());
-            let echo = ld.take_echo();
+            let echo = if accepted { ld.take_echo() } else { Vec::new() };
             // Echo is output like any other: the cursor moves for the characters
             // the console shows, so the model of the screen has to follow it. A
             // discipline that only counted what a program wrote would report a
@@ -1848,7 +1909,7 @@ impl Tty {
                 Vec::new()
             };
             let foreground = *self.foreground.borrow(cs).borrow();
-            (echo, action, waiters, foreground)
+            (echo, action, waiters, foreground, accepted)
         });
         // The echo is the discipline's own output, and it runs here - in the
         // byte's own context, often an interrupt - so there is no wait in it to
@@ -1890,6 +1951,7 @@ impl Tty {
         }
         #[cfg(not(target_os = "none"))]
         drop((action, waiters, foreground));
+        accepted
     }
 
     /// Remember which process group an interrupt belongs to.
@@ -2377,6 +2439,59 @@ impl Tty {
         crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().readable_bytes())
     }
 
+    /// Whether one more input byte fits under [`INPUT_MAX`].
+    pub fn input_room(&self) -> bool {
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().input_room())
+    }
+
+    /// Every input byte this terminal holds (see [`LineDiscipline::input_len`]).
+    #[cfg(test)]
+    pub fn input_len(&self) -> usize {
+        crate::sync::irq::with(|cs| self.ld.borrow(cs).borrow().input_len())
+    }
+
+    /// Feed bytes from a pty master's write, answering how many fitted. The
+    /// caller offers the rest again after a reader takes some; the bound keeps
+    /// the terminal's input from growing the kernel heap without limit.
+    pub fn write_input(&self, bytes: &[u8]) -> usize {
+        let mut at = 0;
+        while at < bytes.len() && self.receive_byte(bytes[at]) {
+            at += 1;
+        }
+        at
+    }
+
+    /// Join the list a reader's take wakes when input room appears.
+    #[cfg(target_os = "none")]
+    pub fn subscribe_input_writer(&self, id: TaskId) {
+        crate::sync::irq::with(|cs| {
+            let mut w = self.input_waiters.borrow(cs).borrow_mut();
+            if !w.contains(&id) {
+                w.push(id);
+            }
+        });
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn unsubscribe_input_writer(&self, id: TaskId) {
+        crate::sync::irq::with(|cs| {
+            self.input_waiters
+                .borrow(cs)
+                .borrow_mut()
+                .retain(|&w| w != id);
+        });
+    }
+
+    #[cfg(target_os = "none")]
+    fn wake_input_writers(&self) {
+        let waiters = crate::sync::irq::with(|cs| {
+            core::mem::take(&mut *self.input_waiters.borrow(cs).borrow_mut())
+        });
+        for id in waiters {
+            crate::sched::wake(id);
+        }
+    }
+
     /// Whether an input byte has landed since `base` was read. The wake predicate
     /// a clock-restarting non-canonical read parks on, so a partial byte that
     /// re-anchors its `VTIME` clock ends the park instead of being swallowed.
@@ -2453,6 +2568,8 @@ impl Tty {
         // end of input being reported once, not room appearing.
         if n > 0 {
             self.shared.from_master.fetch_add(1, Ordering::Relaxed);
+            #[cfg(target_os = "none")]
+            self.wake_input_writers();
         }
         Some(n)
     }
@@ -3029,7 +3146,9 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{Action, Attached, CR, LineDiscipline, ReadWait, Tty, TtyOutput, input_prefix};
+    use super::{
+        Action, Attached, CR, INPUT_MAX, LineDiscipline, ReadWait, Tty, TtyOutput, input_prefix,
+    };
     use crate::vfs::termios::{ECHO, ECHOCTL, ICANON, ICRNL, ISIG, VEOF, VERASE, VMIN, VTIME};
 
     /// The kernel is the terminal, at the size it reports: what every
@@ -4067,5 +4186,35 @@ mod tests {
         // would be the same lie the corner-drawing bug came from.
         assert!(console.set_window_size(30, 100));
         assert_eq!(console.window_size(), (50, 160));
+    }
+
+    /// A terminal's input is bounded: a master that writes and never reads
+    /// stops at Linux's raw-pty ceiling instead of growing the kernel heap
+    /// until the global allocator stops the machine (`docs/notes/` §8.0).
+    #[test]
+    fn a_full_input_queue_stops_the_writer_at_the_linux_ceiling() {
+        let tty = Tty::new((4, 42), TtyOutput::Discard, 0o600);
+        let mut tio = tty.termios();
+        tio.lflag &= !ICANON;
+        tty.set_termios(tio);
+        let chunk = vec![b'x'; INPUT_MAX + 4096];
+        assert_eq!(tty.write_input(&chunk), INPUT_MAX, "wrote past the bound");
+        assert_eq!(tty.input_len(), INPUT_MAX);
+        assert!(!tty.input_room());
+        let mut buf = [0u8; 4096];
+        assert_eq!(tty.take_now(&mut buf), Some(4096));
+        assert!(tty.input_room(), "a read makes room");
+        assert_eq!(tty.write_input(b"y"), 1);
+        assert_eq!(tty.input_len(), INPUT_MAX - 4096 + 1);
+
+        // A canonical line is bounded too, at its own larger ceiling: the
+        // pending line is heap as surely as a raw queue.
+        let canon = Tty::new((4, 43), TtyOutput::Discard, 0o600);
+        let mut tio = canon.termios();
+        tio.lflag |= ICANON;
+        canon.set_termios(tio);
+        let big = vec![b'z'; super::CANONICAL_INPUT_MAX + 4096];
+        assert_eq!(canon.write_input(&big), super::CANONICAL_INPUT_MAX);
+        assert_eq!(canon.input_len(), super::CANONICAL_INPUT_MAX);
     }
 }

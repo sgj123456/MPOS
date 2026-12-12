@@ -1017,6 +1017,17 @@ Section numbers are unchanged from the original `UAPI.md`.
   `docs/notes/` §15.75 and §15.76 carry the gates, the counterfactuals and the fixture
   lessons.
 
+- **A terminal's input is bounded, and a full pty master stops its writer.** Measured on Linux
+  first (`docs/notes/probes/probe_pty_input.c`, 2026-12-12): raw one-byte non-blocking writes to a
+  pty master stop at **20480** with `EAGAIN`, the slave drains all 20480, and the next write is
+  accepted; a canonical line grows past 16 MiB without a stop. This kernel holds the raw ceiling
+  (`vfs::tty::INPUT_MAX = 20_480`) and caps canonical input at 64 KiB (`CANONICAL_INPUT_MAX`) - a
+  named divergence for canonical lines, because its allocator answers pressure by stopping the
+  machine. A full queue parks a blocking master write (interruptible), answers `EAGAIN` under
+  `O_NONBLOCK`, and `poll(POLLOUT)` is clear; console/keyboard input that cannot wait drops the
+  byte. Pins: `t-pty` (`wrote 20480, errno 11`) and host
+  `a_full_input_queue_stops_the_writer_at_the_linux_ceiling` (`docs/notes/` §8.0.26).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule
