@@ -1900,3 +1900,27 @@ marker at column zero, so a real pass was lost; both now find the marker anywher
 slot's last park, syscall, home core and `switching_from` membership so the next lost task names
 its own mechanism. The rule still ships `home_core`: the guard closed the context corruption, but
 the lost-task and user-`SIGSEGV` shapes are not yet understood.
+
+**The console's "one writer" rule does not cover a multi-piece kernel print (2026-12-12).** The
+third guarded online run (`build/exp-losttask2-4c.log`) ended with four failures - `t-devpts`,
+`t-exit-files` (timeout), `t-prime` (a claim), `t-sa-restart` (timeout) - and the first was not a
+program failure at all. Lane 2's log shows `=== mpos:   core PASS t1 task=1-devpts` with
+` dispatched=3065` on the next line (`build/exp-losttask2-lane2-merged.log`, line 600): the
+shell's `=== PASS t-devpts` and the heartbeat's `mpos:   core 1 task=1 dispatched=3065` were
+merged **inside both lines**, at the kernel format's piece boundaries. The two writers ran on
+different cores, and the console's claim (`WIRE_BUSY`/`WIRE_OWNER`) is taken per
+`console::write_bytes` call while the kernel's streaming print path (`Console::write_str`, used
+before the ring is armed or on the panic path) sends each `write_str` piece straight to
+`hal::console_write_bytes` with no claim, and the tx-ring's polled fallback chunks a line into
+64-byte writes under per-core critical sections only. The machine-wide rule the `smp` pin checks
+("every maximal run in the recorded wire is one writer's line") therefore holds for two
+single-piece writes and not for a formatted print delivered as several pieces - and that is why
+the harness reported "no verdict printed" for a program that had passed: the marker itself was
+split by the other writer's bytes. The readers now find a marker anywhere in a line, but no
+reader can recover a marker split *across* two writers. Next: a four-core pin that drives a
+multi-argument kernel print on one core beside a full-line user write on another and asserts the
+wire runs are one writer's line; then hold the console's claim across a whole `write_fmt` (and
+give the streaming path the claim outside its critical section, the panic path exempt), which is
+the fix that should turn the pin green. The two timeouts and `t-prime`'s claim are separate
+placement leads: each run under the unexpressed rule fails a different handful of
+concurrency/timing programs, none with an exception since the picker guard.

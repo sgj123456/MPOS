@@ -155,7 +155,12 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       Two further guarded runs lost no core either: one left a user `SIGSEGV` (`t-futex2 exit=139`)
       and one exposed a harness bug - `t-sockmsg` passed but its `=== PASS` was glued to a heartbeat's
       last field and the column-anchored reader lost it; both readers now find the marker anywhere.
-      The rule still ships as `home_core` until the lost-task and user-`SIGSEGV` shapes are
+      A third guarded run showed the deeper shape: a shell's `=== PASS` and a multi-argument kernel
+      print on different cores merged at the print's format-piece boundaries (the console's claim is
+      per `write_bytes`, while the streaming print path sends each `write_str` piece without it), so
+      no reader could recover that verdict. The fix to make is a claim across a whole `write_fmt`,
+      pinned by a four-core multi-piece print beside a full-line write. The rule still ships as
+      `home_core` until the console line-integrity, lost-task and user-`SIGSEGV` shapes are
       understood (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
