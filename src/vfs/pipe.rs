@@ -742,6 +742,54 @@ impl PipeEnd {
         })
     }
 
+    /// [`write_once`](Self::write_once) that can also queue the `SCM_RIGHTS`
+    /// handover of the `sendmsg` this write belongs to, in the **same** state
+    /// update.
+    ///
+    /// The two must be one update: a reader on another core can take the byte
+    /// the moment the bytes are queued, and an `send_scm` call after
+    /// `write_once` returned was a window in which the reader saw the data and
+    /// no descriptors - `t-prime`'s child then imported whatever fd 0 happened
+    /// to be and answered `EINVAL` (`docs/notes/` §17). `fds` are attached when
+    /// this write completes the caller's buffer, which is where Linux attaches
+    /// them; a non-blocking caller that lands only a prefix is told so by
+    /// `nonblock` and attaches them there, because that prefix is the whole
+    /// message it is sending.
+    pub fn write_once_scm(
+        &self,
+        buf: &[u8],
+        fds: &mut Option<alloc::vec::Vec<Arc<super::File>>>,
+        nonblock: bool,
+    ) -> VfsResult<Option<usize>> {
+        crate::sync::irq::with(|cs| {
+            let mut st = self.state.borrow(cs).borrow_mut();
+            if st.readers == 0 {
+                return Err(VfsError::BrokenPipe);
+            }
+            let free = st.capacity - st.data.len();
+            let go = if buf.len() <= PIPE_BUF {
+                free >= buf.len()
+            } else {
+                free > 0
+            };
+            if !go {
+                return Ok(None);
+            }
+            let n = buf.len().min(free);
+            let capacity = st.capacity;
+            st.data.put(buf, n, capacity);
+            st.written += n as u64;
+            st.arrivals_read += 1;
+            if (n == buf.len() || (nonblock && n > 0))
+                && let Some(f) = fds.take()
+            {
+                let end = st.written;
+                st.scm.push_back(Scm { end, files: f });
+            }
+            Ok(Some(n))
+        })
+    }
+
     /// A partial write whose reader's close cut it short still raises
     /// `SIGPIPE` on a pipe, though the call answers the bytes that landed.
     /// The flag says whether this end is one - [`pair_ends`] has the
@@ -1309,6 +1357,73 @@ impl DuplexEnd {
         self.write.push_scm(fds);
     }
 
+    /// Write bytes and queue their `SCM_RIGHTS` descriptors **together**, so a
+    /// reader on another core cannot take the bytes before the handover lands
+    /// (see [`PipeEnd::write_once_scm`]).
+    ///
+    /// A blocking call loops over the room the writer has, stopping at the
+    /// chunk that carries the descriptors; a non-blocking one answers what it
+    /// landed with `EAGAIN` when nothing fitted, which is Linux's partial-send
+    /// shape. `fds` is consumed only if a chunk was written; an error leaves
+    /// them to the caller's cleanup, which closes them as an unsent handover.
+    pub fn write_with_scm(
+        &self,
+        buf: &[u8],
+        fds: alloc::vec::Vec<Arc<super::File>>,
+        nonblock: bool,
+    ) -> VfsResult<usize> {
+        let mut done = 0usize;
+        let mut fds = Some(fds);
+        if buf.is_empty() {
+            if let Some(f) = fds.take() {
+                self.write.push_scm(f);
+            }
+            return Ok(0);
+        }
+        while done < buf.len() {
+            let step = self
+                .write
+                .write_once_scm(&buf[done..], &mut fds, nonblock)?;
+            match step {
+                Some(n) => {
+                    done += n;
+                    // Data arrived for a blocked reader - the wake `write_at`
+                    // sends after every successful step, and the half without
+                    // which the reader parked in `recvmsg` slept through the
+                    // whole handover.
+                    self.write.wake_waiters(false);
+                    // A non-blocking send answers the prefix it landed; the
+                    // descriptors were attached to that prefix's last byte.
+                    if nonblock && done < buf.len() {
+                        break;
+                    }
+                }
+                None => {
+                    if nonblock {
+                        if done == 0 {
+                            return Err(VfsError::Again);
+                        }
+                        break;
+                    }
+                    if let Err(e) = self.write.wait_writable(1) {
+                        // A partial send is a legal answer, and the
+                        // descriptors belong to the bytes that did land: a
+                        // caller that retries what it thinks failed would
+                        // otherwise queue the handover twice.
+                        if done > 0 {
+                            if let Some(f) = fds.take() {
+                                self.write.push_scm(f);
+                            }
+                            return Ok(done);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(done)
+    }
+
     /// Take the handover the peer queued for this end, if any.
     pub fn take_scm(&self) -> Option<Vec<Arc<super::File>>> {
         self.read.take_scm()
@@ -1541,6 +1656,27 @@ mod tests {
         assert_eq!(b.peek(&mut buf).unwrap(), None);
         drop(a);
         assert_eq!(b.peek(&mut buf).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn bytes_and_their_handover_are_queued_by_one_call() {
+        let (a, b) = DuplexEnd::pair(UCred::default());
+        let f = Arc::new(File::new(DuplexEnd::pair(UCred::default()).0));
+        let want = Arc::as_ptr(&f);
+
+        // One call carries the bytes and the descriptors; a caller that has to
+        // pair `write` with `send_scm` leaves a window a reader on another core
+        // can take the byte in (`docs/notes/` §17, `t-prime`).
+        assert_eq!(a.write_with_scm(b"xy", vec![f], false).unwrap(), 2);
+        assert!(
+            b.peek_scm().is_some(),
+            "the handover is queued with the bytes, before the read"
+        );
+        let mut buf = [0u8; 2];
+        assert_eq!(b.read_at(0, &mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"xy");
+        let taken = b.take_scm().expect("the handover is due with its bytes");
+        assert_eq!(Arc::as_ptr(&taken[0]), want, "the same file");
     }
 
     #[test]

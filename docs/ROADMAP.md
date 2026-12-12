@@ -180,8 +180,20 @@ Both early returns (stop cleared, `SIGKILL`) now `requeue_current()`, pinned det
 `sched.a_cleared_stop_does_not_lose_the_task` (a second core opens the window; counterfactual: `a
 stop cleared between the check and the sleep left the task in no queue`) in full gate
 `build/gate-park2.log` exit 0: host `1716/0`, x86_64 `pass=370` kunit `462/0`, aarch64
-`pass=369` kunit `444/0`. The rule still ships as `home_core` until the remaining
-user-`SIGSEGV` and timeout shapes are understood (§17)
+`pass=369` kunit `444/0`. **The online-set trial now boots the real disk root, and three of its
+blockers are fixed (2026-12-12):** `MountTable::move_root` named every mount point while holding
+the mount-table borrow, and `path_of`'s tree walk parked on a block read with the lock owned by
+a core that went idle - every other core spun for ever; the walk now runs after the borrow is
+released. A stream `sendmsg` wrote its bytes and queued the `SCM_RIGHTS` record after the write
+returned, and a reader on another core can take the byte between the two and import `fd 0`;
+`PipeEnd::write_once_scm` puts both in one queue update. An application processor's local-APIC
+timer preempted but did not charge the interrupted task, so a user spin on an AP accrued no CPU
+time; `apic_timer` now charges like the PIT. With those in, the four-core disk boot reaches
+`mpos login:`, `nproc` reads `4`, and eighty `cat` processes spread over cores 0-3. **The rule
+is still not shipped:** the same trial reddens the fork/COW class - `t-clone`'s
+`CLONE_CHILD_SETTID` claim (the parent's copy taking the child's write) failed 3 of 4 four-core
+runs, with a debug print in the child's first write hiding it. §17's per-core fork/COW counters
+are the next instrument. `home_core` remains (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)

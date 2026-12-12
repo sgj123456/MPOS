@@ -571,12 +571,20 @@ extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
 extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
     let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
+    // Charge the tick to the task this core interrupted, exactly as the PIT
+    // handler does on the boot core. Without it a user task that never leaves
+    // ring 3 on an application processor accrues no `utime` - the online
+    // placement rule put spinners there and `t-times` read `tms_utime` and
+    // `RUSAGE_SELF` frozen (`docs/notes/` §17). Charged before the EOI and the
+    // preempt, so the tick lands on the task that actually held the core.
+    let in_user = frame.code_segment == super::gdt::user_selectors().0;
+    crate::hal::kernel::charge_cpu(in_user);
     // The APIC, not the PIC, raised this one: the 8259's EOI port knows nothing
     // about it, and a vector left in service would block this one and every
     // lower-priority delivery. EOI before preempting for the same reason the PIT
     // handler does it - a preempted handler does not return until it is resumed.
     super::lapic::eoi();
-    if frame.code_segment == super::gdt::user_selectors().0 {
+    if in_user {
         crate::hal::kernel::preempt_at(frame.instruction_pointer.as_u64() as usize);
     } else {
         crate::hal::kernel::preempt();

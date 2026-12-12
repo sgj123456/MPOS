@@ -2396,28 +2396,41 @@ pub(crate) fn handle_sendmsg(args: [usize; 6], from_user: bool) -> isize {
         if let Err(e) = gather_iovecs(iov, iovlen, from_user, &mut data) {
             return e;
         }
-        if dontwait(fd, args[2]) && !file.inode().poll_ready().write {
+        let nonblock = dontwait(fd, args[2]);
+        if nonblock && !file.inode().poll_ready().write {
             return err::EAGAIN;
         }
         // An error arm never landed the bytes, so dropping `fds` there closes
         // the descriptors it named, as if the send had not carried them.
-        let written = match file.write(&data) {
+        if fds.is_empty() {
+            return match file.write(&data) {
+                Ok(n) => n as isize,
+                Err(crate::vfs::VfsError::BrokenPipe) => {
+                    // A stream's break is `EPIPE` with the `SIGPIPE` Unix raises
+                    // inside the send; `MSG_NOSIGNAL` is the caller's suppression.
+                    raise_send_sigpipe(args[2]);
+                    err::EPIPE
+                }
+                Err(e) => return crate::uaccess::err_of(e),
+            };
+        }
+        // Bytes and their descriptors are **one** queue update: a reader on
+        // another core could otherwise take the byte before `send_scm` queued
+        // the handover and import an unrelated descriptor (`t-prime`'s child
+        // answered `EINVAL`, `docs/notes/` §17). No namespace check on the way
+        // out: a descriptor handed to a task in another network namespace keeps
+        // working there, against the stack it was made in (`net`'s `HOMES`) -
+        // which is what Linux's `sk_net` buys.
+        let written = on_channel(&file, |c| c.write_with_scm(&data, fds, nonblock))
+            .expect("channel_of_fd answered a channel");
+        return match written {
             Ok(n) => n as isize,
             Err(crate::vfs::VfsError::BrokenPipe) => {
-                // A stream's break is `EPIPE` with the `SIGPIPE` Unix raises
-                // inside the send; `MSG_NOSIGNAL` is the caller's suppression.
                 raise_send_sigpipe(args[2]);
                 err::EPIPE
             }
-            Err(e) => return crate::uaccess::err_of(e),
+            Err(e) => crate::uaccess::err_of(e),
         };
-        if !fds.is_empty() {
-            // No namespace check on the way out: a descriptor handed to a task in
-            // another network namespace keeps working there, against the stack it
-            // was made in (`net`'s `HOMES`) - which is what Linux's `sk_net` buys.
-            on_channel(&file, |c| c.send_scm(fds));
-        }
-        return written;
     }
     // The vsock form of the same: gathered bytes into the connected
     // stream, no name to name on a connected socket.

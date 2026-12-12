@@ -816,15 +816,25 @@ impl MountTable {
         // the same lock this edit needs, so every mount point is named first
         // and judged afterwards.
         let promoted = self.path_of(at);
-        let named: alloc::vec::Vec<(Arc<dyn Inode>, Option<alloc::string::String>)> =
-            crate::sync::irq::with(|cs| {
-                self.mounts
-                    .borrow(cs)
-                    .borrow()
-                    .iter()
-                    .map(|m| (m.at.clone(), self.path_of(&m.at)))
-                    .collect()
-            });
+        let points: alloc::vec::Vec<Arc<dyn Inode>> = crate::sync::irq::with(|cs| {
+            self.mounts
+                .borrow(cs)
+                .borrow()
+                .iter()
+                .map(|m| m.at.clone())
+                .collect()
+        });
+        // `path_of` may read a directory from the device and park; a borrow of
+        // the mount table held across that park left the lock owned by a core
+        // that had gone idle, and the next core to take it spun for ever (the
+        // four-core online-rule disk boot, `docs/notes/` §17).
+        let named: alloc::vec::Vec<(Arc<dyn Inode>, Option<alloc::string::String>)> = points
+            .into_iter()
+            .map(|point| {
+                let path = self.path_of(&point);
+                (point, path)
+            })
+            .collect();
         let follows = |path: &Option<alloc::string::String>| match (&promoted, path) {
             (Some(base), Some(p)) => {
                 p == base.as_str() || p.starts_with(&alloc::format!("{base}/"))

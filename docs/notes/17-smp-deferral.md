@@ -1997,3 +1997,53 @@ back and finish. Counterfactual (both `requeue_current()` calls removed):
 `sched.a_cleared_stop_does_not_lose_the_task FAILED: a stop cleared between the check and the
 sleep left the task in no queue`. Full gate `build/gate-park2.log` exit 0: host `1716/0`, x86_64
 `pass=370` kunit `462/0`, aarch64 `pass=369` kunit `444/0`.
+
+**The disk boot's blocker was a lock, not placement (2026-12-12).** With the park fix in, the
+six-lane four-core arm was already fully
+green (`369/369`, no `?` slot, `build/exp-online4-6x4.log`), but the real four-core disk boot
+still stopped after `MPOS_SWITCH_ROOT_OK` exactly as the 2026-12-09 attempt had. The stall was
+not silent: QMP's `info registers -a` showed one core spinning in `Reentrant::lock` while the
+boot core sat in its `wfi` idle loop, and the lock's owner word named that idle core - a
+cross-core lock taken by a task that then parked. A temporary `core::panic::Location` tag
+stored by `Reentrant::lock`/`RefLock::borrow` named the borrow site: `src/vfs/mount.rs:822`,
+`MountTable::move_root`'s `self.mounts.borrow(cs).borrow().iter().map(|m| (m.at.clone(),
+self.path_of(&m.at)))`. `path_of` walks the filesystem tree, an ext4 directory read parks on a
+block transfer, and the mount-table borrow stayed owned by a core that had switched away: the
+next core to take that lock spun for ever. The fix clones the mount-point `Arc`s under the
+borrow, releases it, and only then names each path - the order the function's own comment
+already claimed.
+
+With that closed, the trial rule (`policy::may_run_within` answering `online & (1 << slot)` for
+an unexpressed mask) booted the real four-core disk root: `build/run-online5b-a64.log` reaches
+`mpos login:`, `nproc` reads `4`, and eighty `/proc/self/stat` field-39 readings of
+short-lived `cat` processes spread `15/23/16/26` across cores 0-3 before `poweroff -f` ends
+QEMU with 0. **The rule is still not shipped:** the same trial reddens the fork/COW class this
+file already names - `t-clone`'s `CLONE_CHILD_SETTID` claim (the parent's copy taking the
+child's write) failed 3 of 4 four-core runs, and a debug print in the child's first write made
+all three runs pass, which is the file's own warning that the next instrument has to be a
+counter, not a print. `home_core` remains until those counters close it.
+
+**The online rule's second blocker was an `SCM_RIGHTS` handover in two queue updates (2026-12-12).**
+With the mount walk fixed the four-core disk boot reached a login, but lane 0's `t-prime` still
+reddened intermittently: the child's `PRIME_FD_TO_HANDLE` answered `EINVAL`, and the staged exit
+code added to the test pinned it to the import (code 122 = `100 + EINVAL`; it had been a bare
+`1`). The cause is a two-step publish: `sendmsg` on a stream wrote the bytes with
+`File::write`, and only then queued the descriptors with `send_scm`. A reader on another core can
+consume the byte in that window, get no `SCM_RIGHTS` record, read the zeroed control buffer as
+`fd 0`, and import the console descriptor - `EINVAL`, exactly what the child reported. The fix
+is one queue update: `PipeEnd::write_once_scm` puts the bytes and the handover under the same
+`state` borrow, attaching the descriptors to the chunk that completes the message (or to the
+prefix a non-blocking send lands), and `DuplexEnd::write_with_scm` is the loop that waits for
+room and wakes the reader once. Six `t-prime` runs on a four-core lane with the fix: the child's
+import was green in all six; five runs were fully green and the sixth was a no-verdict boot
+with no failure claim (the x86 lane flake, not this path). Full gate
+`build/gate-fixes.log` exit 0: host `1717/0`, x86_64 `pass=370` kunit `462/0`, aarch64
+`pass=369` kunit `444/0`.
+
+**The online rule exposed an AP accounting hole too (2026-12-12).** Lane 0's `t-times` read
+`tms_utime` and `RUSAGE_SELF` frozen while a user task spun: the boot core's PIT tick charges
+the interrupted task (`rust_timer`'s `charge_cpu(in_user)`), but an application processor's
+local-APIC timer only preempted (`apic_timer`), so a task that never left ring 3 on an AP
+accrued no CPU time at all. The AP handler now charges the interrupted task before its EOI and
+preempt, `in_user` taken from the frame's code segment, and a four-core `t-times` run is green
+(`SELF grew 28000 us`).

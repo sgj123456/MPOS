@@ -607,54 +607,72 @@ fn child(sock: i32, card: i32) -> ! {
         msg.msg_control = ctrl.ptr().cast::<libc::c_void>();
         msg.msg_controllen = cmsg_space(4) as _;
         let got = libc::recvmsg(sock, &mut msg, 0);
-        let mut ok = got == 1;
+        // The exit code names the stage that failed: a bare 1 over a four-core
+        // lane cannot say whether the descriptor, the import, the map or the
+        // marker was the one that did not arrive.
+        let mut code = if got == 1 { 0 } else { 10 };
         let mfd = ctrl.first_int();
-        ok = ok && mfd >= 0;
+        if code == 0 && mfd < 0 {
+            code = 11;
+        }
 
-        if ok {
+        if code == 0 {
             // Import the descriptor as a handle on the same card.
             let mut imp = PrimeHandle {
                 fd: mfd,
                 ..PrimeHandle::default()
             };
-            ok = libc::syscall(
+            if libc::syscall(
                 libc::SYS_ioctl,
                 card as libc::c_long,
                 ioc_d(NR_PRIME_FD_TO_HANDLE, 12),
                 &raw mut imp,
-            ) == 0;
-            ok = ok && imp.handle >= 1;
-
-            if ok {
+            ) != 0
+            {
+                // The errno, so the failure says EBADF/EINVAL rather than only
+                // that the import did not happen.
+                code = 100 + *libc::__errno_location();
+            } else if imp.handle < 1 {
+                code = 13;
+            } else {
                 let mut m2 = MapDumb {
                     handle: imp.handle,
                     ..MapDumb::default()
                 };
-                let _ = libc::syscall(
+                let mapped = libc::syscall(
                     libc::SYS_ioctl,
                     card as libc::c_long,
                     ioc_d(NR_MAP_DUMB, 16),
                     &raw mut m2,
                 );
-                let addr = libc::mmap(
-                    core::ptr::null_mut(),
-                    SIZE,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    card,
-                    m2.offset as libc::off_t,
-                );
-                ok = addr != libc::MAP_FAILED;
-                if ok {
-                    let base = addr.cast::<u8>();
-                    ok = reads(base, 200, b"SEND-MARKER");
-                    if ok {
-                        stamp(base, 300, b"CHILD-WROTE");
+                if mapped != 0 {
+                    code = 14;
+                } else {
+                    let addr = libc::mmap(
+                        core::ptr::null_mut(),
+                        SIZE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        card,
+                        m2.offset as libc::off_t,
+                    );
+                    if addr == libc::MAP_FAILED {
+                        code = 15;
+                    } else {
+                        let base = addr.cast::<u8>();
+                        if reads(base, 200, b"SEND-MARKER") {
+                            stamp(base, 300, b"CHILD-WROTE");
+                        } else {
+                            // What the child's own mapping holds there, so the
+                            // failure says zeros-vs-other rather than only "not
+                            // the marker".
+                            code = 16 + i32::from(base.add(200).read() != 0);
+                        }
                     }
                 }
             }
         }
-        if ok { 0 } else { 1 }
+        code
     };
     unsafe {
         libc::syscall(libc::SYS_exit_group, code as libc::c_long);
