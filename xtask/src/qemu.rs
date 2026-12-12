@@ -1163,6 +1163,24 @@ pub fn virt_machine_args(
 /// machine's arm passes it through to the device list (`virt_machine_args`),
 /// and the first machine's arm answers the same question from `Boot` at its
 /// own call site, where the ESP names that boot.
+/// Replace the second machine's `-cpu` model on the argument line, keeping the
+/// flag/value pair in place.
+///
+/// `MPOS_AARCH64_CPU` is the door: the gate boots `cortex-a57` because that is
+/// the machine every sweep measures, and a core feature the gate's part does
+/// not carry needs one named boot on a model that has it - today FEAT_RNG's
+/// `RNDRRS`, measured on QEMU's `neoverse-n2` and `max` models. Applied on the
+/// boot path only, like `MPOS_GIC_VERSION`, so the builder's own test keeps
+/// asserting the gate machine.
+fn override_cpu(args: &mut [String], cpu: Option<&str>) {
+    if let Some(cpu) = cpu
+        && let Some(index) = args.iter().position(|arg| arg == "-cpu")
+        && let Some(value) = args.get_mut(index + 1)
+    {
+        *value = cpu.to_string();
+    }
+}
+
 pub fn boot_args(
     arch: Arch,
     config: &QemuConfig,
@@ -1212,6 +1230,11 @@ pub fn boot_args(
                     *arg = format!("virt,gic-version={version},acpi=off,virtualization=on");
                 }
             }
+            // `MPOS_AARCH64_CPU=neoverse-n2` boots the second machine on a core
+            // that carries a feature the gate's `cortex-a57` does not - the only
+            // way to run FEAT_RNG's `RNDRRS` present path (`checks::check_cpu`
+            // asserts the draws differ when the ID field advertises them).
+            override_cpu(&mut args, std::env::var("MPOS_AARCH64_CPU").ok().as_deref());
             Ok(args)
         }
     }
@@ -1911,6 +1934,36 @@ mod tests {
             args.iter().any(|a| a == "virtio-mmio.force-legacy=false"),
             "without this the transports answer the legacy layout the crate cannot read: {args:?}"
         );
+    }
+
+    /// A named CPU is one replacement of the gate's model, not a second `-cpu`
+    /// flag and not a change to anything else on the line: a QEMU machine given
+    /// two `-cpu` flags is a machine whose meaning depends on which one QEMU
+    /// reads last, and the named model exists to run **one** present path, not
+    /// to change the clock or the controller beside it.
+    #[test]
+    fn a_named_cpu_model_replaces_the_gate_cores_model() {
+        let mut config = config("256", 1, &[]);
+        config.display = Some("none".to_string());
+        let mut args = aarch64_args(&config);
+        override_cpu(&mut args, Some("neoverse-n2"));
+        assert_eq!(after(&args, "-cpu").as_deref(), Some("neoverse-n2"));
+        assert_eq!(
+            args.iter().filter(|arg| arg.as_str() == "-cpu").count(),
+            1,
+            "one model, one flag: {args:?}"
+        );
+        assert_eq!(
+            after(&args, "-machine").as_deref(),
+            Some("virt,gic-version=3,acpi=off,virtualization=on"),
+            "the CPU model is the one thing the door changes"
+        );
+        assert_eq!(after(&args, "-accel").as_deref(), Some("tcg"));
+
+        // No override is the gate's own machine, not an empty `-cpu` value.
+        let mut args = aarch64_args(&config);
+        override_cpu(&mut args, None);
+        assert_eq!(after(&args, "-cpu").as_deref(), Some("cortex-a57"));
     }
 
     /// Every *virtio* device the second machine drives arrives on the **MMIO**

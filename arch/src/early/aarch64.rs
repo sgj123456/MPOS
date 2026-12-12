@@ -413,6 +413,10 @@ fn put(byte: u8) {
 ///   wrote are visible to the walker before anything points at them.
 /// * **`MAIR`, `TCR`, then both `TTBR`s**, because a translation can only happen
 ///   once all four agree.
+/// * **`CPACR_EL1.FPEN` before the `eret`**, because the kernel's own compiled
+///   copy may use `ldr q0` before its first call to `enable_user_simd`, and the
+///   firmware's promise about the FPU is not one this loader can inherit on a
+///   VHE core (see the E2H note above the first block).
 /// * **`tlbi vmalle1` and another `dsb ish`**, because the walker may have cached
 ///   the *failed* lookups it made while the firmware's tables were in use - the
 ///   higher half was not mapped a moment ago, so those entries exist and are
@@ -451,6 +455,37 @@ pub unsafe fn enter(record: *const u8, entry: u64, stack_top: u64, root: u64) ->
     unsafe {
         core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack));
     }
+    if (el >> 2) == 2 {
+        // A VHE core can arrive with `HCR_EL2.E2H` already set: the firmware
+        // that ran at EL2 before this loader leaves it set on a core that has
+        // VHE (AAVMF does), and while it is set every write the block below
+        // makes to `MAIR_EL1`/`TCR_EL1`/`TTBR*_EL1`/`SCTLR_EL1` lands in the
+        // EL2 *shadow* instead. The demotion then cleared E2H and handed EL1
+        // the reset registers - MMU off, `TCR_EL1` zero - so the kernel's
+        // first fetch at its virtual entry took an address-size abort and the
+        // core looped at the unset vector base. Measured on QEMU 11.1.4
+        // `-cpu neoverse-n2` with the gdbstub stopped at the loop: `TCR_EL1`
+        // 0, `TTBR0_EL1`/`TTBR1_EL1` 0, `SCTLR_EL1.M` 0, while `TCR_EL2` held
+        // **this file's `TCR` constant** and `TTBR0_EL2`/`TTBR1_EL2` the root
+        // frame; `cortex-a57` has no VHE and booted the same loader, which is
+        // why the gate never saw this. Clearing E2H *before* the writes is what
+        // makes them land where EL1 will read them; `RW` (bit 31) says the
+        // lower EL is AArch64, the same value the demotion wrote later. The
+        // `isb` is the architecture's: the new E2H interpretation applies only
+        // after a context synchronization event.
+        unsafe {
+            core::arch::asm!(
+                // Masked before the write: while E2H is still the firmware's
+                // value, an interrupt arriving between the two would be taken
+                // on the firmware's EL2 routing.
+                "msr daifset, #0xf",
+                "msr hcr_el2, {hcr}",
+                "isb",
+                hcr = in(reg) 1u64 << 31,
+                options(nomem, nostack),
+            );
+        }
+    }
     unsafe {
         core::arch::asm!(
             "msr daifset, #0xf",
@@ -466,24 +501,42 @@ pub unsafe fn enter(record: *const u8, entry: u64, stack_top: u64, root: u64) ->
             "mrs {sctlr}, sctlr_el1",
             "orr {sctlr}, {sctlr}, {bits}",
             "msr sctlr_el1, {sctlr}",
+            // `CPACR_EL1.FPEN` = 0b11: EL1 may use the FP/SIMD registers,
+            // and EL0 may too. This has to be the loader's promise rather
+            // than the firmware's: on a core without VHE the firmware's own
+            // `msr cpacr_el1` (if it makes one) lands in the real register,
+            // but a VHE firmware's lands in the EL2 shadow - and after the
+            // E2H clear above, the register the kernel inherits is the reset
+            // one, FPEN=0. The kernel's first compiled copy uses `ldr q0`
+            // before its own `enable_user_simd` runs, so the trap is an
+            // undefined instruction at an address the kernel cannot report
+            // yet (measured on `neoverse-n2`: `ELR 0xffffffff801c9a44`,
+            // `ldr q0, [sp, #0x30]`, with `VBAR_EL1` still 0). Read-modify-
+            // write rather than assign so `ZEN` and the rest keep whatever
+            // the machine has.
+            "mrs {cpacr}, cpacr_el1",
+            "orr {cpacr}, {cpacr}, {fpen}",
+            "msr cpacr_el1, {cpacr}",
             "isb",
             mair = in(reg) MAIR,
             tcr = in(reg) TCR,
             root = in(reg) root,
             bits = in(reg) SCTLR_ENABLE,
+            fpen = in(reg) 3u64 << 20,
             sctlr = lateout(reg) _,
+            cpacr = lateout(reg) _,
         );
         if (el >> 2) == 2 {
             // Return to EL1 on this same stack and carry on in Rust: the shape the
             // kernel's own `drop_to_el1` uses, and the only one that works here,
             // because a branch to the kernel's virtual entry has to run at EL1 with
             // `SCTLR_EL1.M` live (see the note above the first block). Writes go
-            // through `x9` alone, so no live value is disturbed.
+            // through `x9` alone, so no live value is disturbed. `HCR_EL2` is not
+            // written here: the block above already wrote it (RW=1, E2H=0) before
+            // the EL1 state, which is the order a VHE core requires.
             core::arch::asm!(
                 "mov x9, sp",
                 "msr sp_el1, x9",
-                "mov x9, #(1 << 31)", // HCR_EL2.RW: the EL1 we drop to is AArch64
-                "msr hcr_el2, x9",
                 "mov x9, #3", // CNTHCTL_EL2: EL1PCTEN | EL1PCEN
                 "msr cnthctl_el2, x9",
                 "msr cntvoff_el2, xzr",

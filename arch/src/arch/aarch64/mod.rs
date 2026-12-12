@@ -1102,12 +1102,18 @@ impl crate::hal::ConsoleInput for crate::hal::Current {
     }
 }
 
-/// Whether the core implements FEAT_RNDR: `ID_AA64ISAR0_EL1.RNDR` (bits 63:60)
-/// is nonzero exactly when `RNDR`/`RNDRRS` exist.
+/// Whether the core implements FEAT_RNG: `ID_AA64ISAR0_EL1.RNDR` (bits [63:60])
+/// reads 0b0001 exactly when `RNDR`/`RNDRRS` exist. The field is named after
+/// the instruction; Arm's feature name is FEAT_RNG, which this kernel's boot
+/// line and older notes spell FEAT_RNDR.
 ///
 /// Read rather than assumed - the register is implemented on every AArch64
 /// core, and a field of zero is the architectural spelling of "this core has no
-/// random instruction".
+/// random instruction". Measured on QEMU 11.1.4 before the check that uses it
+/// was trusted: `cortex-a57`/`a53`/`a55`/`a72`/`a76`/`a710`/`neoverse-n1` read
+/// the field 0, `neoverse-n2`/`neoverse-v1`/`max` read 1 and `RNDRRS` returned
+/// a fresh value on the first try every time
+/// (`docs/notes/probes/probe_aarch64_rndr.c`).
 pub fn rndr_present() -> bool {
     let id: u64;
     // SAFETY: a read-only identification register, readable at EL1 and above.
@@ -1117,7 +1123,7 @@ pub fn rndr_present() -> bool {
     (id >> 60) & 0xf != 0
 }
 
-/// This machine's own entropy: `RNDRRS`, when the core has FEAT_RNDR.
+/// This machine's own entropy: `RNDRRS`, when the core has FEAT_RNG.
 ///
 /// A core without it (a Cortex-A57, RPis before the 5, most older server parts)
 /// contributes nothing here rather than inventing bytes; the machine is still

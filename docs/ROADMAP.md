@@ -51,8 +51,14 @@ One-glance status of the whole roadmap.
       demotes to EL1 on its own stack before the jump - measured booting to
       `mpos login:` with `Synchronous Exception at 0xFFFFFFFF8028835C` as the
       counterfactual, §15.53)
-- [~] aarch64 `FEAT_RNDR` entropy (`RNDRRS` wired; absence measured,
-      present path unverified, §15.43)
+- [x] aarch64 `FEAT_RNDR` (Arm's FEAT_RNG) entropy — `RNDRRS` wired; the gate's
+      `cortex-a57` reads the ID field 0 and states `absent` every boot, while
+      the present path is measured on QEMU's `neoverse-n2` (and `neoverse-v1`/
+      `max`): the boot's own `check_cpu` requires two `RNDRRS` mixes to differ
+      under `MPOS_AARCH64_CPU` and the named run passed `t-getpid`, kunit 72/0.
+      That override also found and closed the VHE loader trap (§13.35) - the
+      RNG-carrying cores are exactly the VHE cores, which the gate's part is
+      not (§15.43)
 - [x] USB xHCI + HID (QEMU's `qemu-xhci` + `usb-kbd` on the x86 gate; a boot
       keyboard is served as `/dev/input/eventN`, §15.51)
 - [x] e1000/e1000e (Intel 8254x as `eth0`; the x86 gate now runs on this part,

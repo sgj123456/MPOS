@@ -1874,6 +1874,43 @@ fn check_cpu() {
          {both} park(s) where a pending tick was served at the wake too)",
         timer::ticks()
     );
+
+    // FEAT_RNG, the random-number extension: a core that advertises `RNDR`
+    // must actually draw with `RNDRRS`. The field is `ID_AA64ISAR0_EL1.RNDR`
+    // (bits [63:60]), 0b0001 = present; `mix_into` is the seam that asks the
+    // instruction, and two mixes that differ are the proof the path is live.
+    // A core that advertises but leaves both mixes equal has a conditioner
+    // the bounded retry cannot use - the failure is silent otherwise, a seed
+    // of zeroes at pid 1 - so it halts here instead. The gate's `cortex-a57`
+    // has the field clear and contributes nothing: stated, not failed,
+    // because that is the machine the gate was chosen to be. The present
+    // path runs on a named model (`MPOS_AARCH64_CPU=neoverse-n2`, measured in
+    // §15.43), which is what makes the branch a measurement rather than an
+    // untested arm.
+    let mut drawn = [0u8; 32];
+    let mut again = [0u8; 32];
+    crate::hal::mix_entropy(&mut drawn);
+    crate::hal::mix_entropy(&mut again);
+    if super::rndr_present() {
+        if drawn == again {
+            fail!(
+                "FEAT_RNDR is advertised but two RNDRRS mixes agree (first eight \
+                 bytes {:02x?})",
+                &drawn[..8]
+            );
+        }
+        let _ = writeln!(
+            out,
+            "cpu: FEAT_RNDR present; two RNDRRS mixes drew 32 bytes each and \
+             differ, so the entropy seam is live on this core"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "cpu: FEAT_RNDR absent; the entropy seam contributes nothing on this \
+             core"
+        );
+    }
 }
 
 /// Stage 7's first evidence: the console's *receive* half actually reads.
