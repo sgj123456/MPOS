@@ -2783,8 +2783,8 @@ pub(super) fn handle_nanosleep(args: [usize; ARG_COUNT], from_user: bool) -> isi
 /// timeline is this kernel's counter - the caller names an instant on the clock
 /// the wait is measured against, and a deadline already past returns at once.
 /// `CLOCK_REALTIME`/`CLOCK_TAI` keep the `EINVAL`: their deadline is wall time,
-/// which `settimeofday` may move, and a timer that follows the adjustment is
-/// the named gap.
+/// which `settimeofday` may move, and a sleep that follows the adjustment is
+/// still the named gap (a POSIX wall timer follows it since `§6.97`).
 ///
 /// The **raw** door follows Linux's negative errno convention (`-EINVAL`,
 /// `-EINTR`). The positive error `clock_nanosleep(3)` documents belongs to the
@@ -5677,12 +5677,13 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
 ///
 /// The `flags` word is Linux's 32-bit `unsigned int`: every bit past
 /// `TIMER_ABSTIME` is **ignored**, not refused, and bit 0 is read as
-/// `abi::timer_settime_absolute`. An absolute arm is served on the clocks whose
-/// reading is the tick counter - `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME` - where the
-/// named instant *is* the deadline; the wall clock's absolute form
-/// (`CLOCK_REALTIME`/`TAI`) would have to follow `settimeofday` and the CPU
-/// clocks' instant is on their own counters, so those answer `EINVAL` from the
-/// arm door - the named gaps, refused before the timer is mutated (`§6.97`).
+/// `abi::timer_settime_absolute`. An absolute arm is served on both clock
+/// families the timer can name: `CLOCK_MONOTONIC`/`BOOTTIME`'s instant is the
+/// tick counter itself, and `CLOCK_REALTIME`/`TAI`'s wall instant is converted
+/// through the boot epoch and stored, so a `settimeofday` re-derives it
+/// (`clock_was_set`). Only the CPU clocks refuse (`EINVAL` from the arm door,
+/// before the timer is mutated) - their instant is on their own counter, which
+/// stays the named gap (`§6.97`).
 ///
 /// The judgement order is the host's, not a convenient one
 /// (the final.c/oldarm.c probes, 7.2.14): the new-value
@@ -5723,6 +5724,15 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
         Ok(t) => t,
         Err(e) => return e,
     };
+    // A wall absolute arm names a **wall** instant: the scheduler converts it
+    // through the boot epoch and keeps it, so a settled clock can re-derive the
+    // deadline (`clock_was_set`). A monotonic absolute arm's `value_ticks`
+    // already is the instant; the CPU clocks refuse an absolute arm below.
+    let wall_deadline = absolute.then(|| {
+        (vsec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(vnsec as u64)
+    });
     // The value, not a deadline: the deadline is against the **timer's own
     // clock**, which the scheduler holds and this layer does not (`§6.123`).
     // A CPU-time timer armed against `hal::ticks()` would count machine uptime
@@ -5739,7 +5749,7 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
     // reading left to arm a deadline against, which is exactly Linux's word for
     // it (the disarm.c probe, `§6.168`).
     let (old_interval, old_remaining) =
-        match crate::sched::timer_arm(id, interval_ticks, value_ticks, absolute) {
+        match crate::sched::timer_arm(id, interval_ticks, value_ticks, absolute, wall_deadline) {
             crate::sched::TimerArm::Armed(interval, remaining) => (interval, remaining),
             crate::sched::TimerArm::NoSuchTimer => return err::EINVAL,
             crate::sched::TimerArm::ClockGone => return err::ESRCH,

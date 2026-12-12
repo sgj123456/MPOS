@@ -10537,9 +10537,13 @@ disarms the timer, so `timer_settime` after that thread dies is `ESRCH` as on
 Linux (`docs/notes/` §6.168). `timer_settime`'s `TIMER_ABSTIME` was refused
 here for every clock (one clock, no absolute domain); the monotonic pair is
 served since 2026-12-12 (the instant is a point on the tick counter the deadline
-keeps) and the realtime/TAI absolute form is the gap that remains - the
-`clock_nanosleep` door's monotonic/boottime absolute form has been served since
-`6dbb1243` (`§6.97`). The alarm clocks answered
+keeps), and the realtime/TAI absolute form since the same day's last step - the
+timer keeps its wall instant and `settimeofday`/`clock_settime` re-derive the
+deadline through `retime_wall_timers` (Linux's `clock_was_set`), while a
+relative realtime arm stays monotonic on both kernels. Only the CPU clocks'
+absolute arms remain refused, because their instants are on their own counters.
+The `clock_nanosleep` door's monotonic/boottime absolute form has been served
+since `6dbb1243` (`§6.97`). The alarm clocks answered
 `EOPNOTSUPP` where Linux answers `EPERM`; `d06f3d97` closed that with the
 `CAP_WAKE_ALARM` guard - `EPERM` without the capability, served as the base clock
 with it, on the initial credentials (`§6.97`).
@@ -10559,7 +10563,7 @@ detail (`§6.124`).
 | `timer_create(good clock, broken sigevent, bad timer_t*)` | `EINVAL(22)` | `EFAULT(14)` (`out` checked before content) | `EINVAL(22)` |
 | `timer_create(good, NULL, bad timer_t*)` | `EFAULT(14)` | `EFAULT(14)` | `EFAULT(14)` |
 | `timer_settime(flags = 2 / 0x7ffffffe / 2^32\|2)` | `0`, timer armed | `EINVAL(22)` (every unknown bit refused) | `0`, timer armed |
-| `timer_settime(flags = TIMER_ABSTIME)` | arms an absolute timer | `EINVAL(22)` | served on MONOTONIC/BOOTTIME (2026-12-12, `§6.97`); `EINVAL(22)` on REALTIME/TAI — named gap: no timer that follows `settimeofday` |
+| `timer_settime(flags = TIMER_ABSTIME)` | arms an absolute timer | `EINVAL(22)` | served on MONOTONIC/BOOTTIME/REALTIME/TAI (2026-12-12, `§6.97`): the wall clock keeps the instant it named and `settimeofday`/`clock_settime` re-derives the deadline; `EINVAL(22)` on the CPU-time clocks, whose instants are on their own counters |
 | `timer_settime(bad id, new ok, bad old_value)` | `EINVAL(22)` | `EFAULT(14)` (`old` checked first) | `EINVAL(22)` |
 | `timer_settime(good, bad nsec, bad old_value)` | `EINVAL(22)` | `EFAULT(14)` | `EINVAL(22)` |
 | `timer_settime(good, new ok, bad old_value)` | `EFAULT(14)` **and the timer is armed** | `EFAULT(14)`, timer **not** armed | `EFAULT(14)` and the timer is armed |
@@ -10589,12 +10593,14 @@ arm, then `timespec_ticks` -> `timer_arm` -> old pointer -> `write_itimerspec`;
 `user/tests/src/bin/time/t-timer-order.rs` (23 claims, host 23/23 and machine 23/23,
 counterfactually 11 red on `build/boot-timerorder-cf1.log`).
 
-**Named gaps this does not close.** `TIMER_ABSTIME` on the **realtime** clock
-stays `EINVAL` (one monotonic clock, no `settimeofday`-following timer; the
-monotonic pair is served since 2026-12-12, `§6.97`); signal numbers still stop
-at `SIGRTMIN`, alarm clocks answer `EPERM` without `CAP_WAKE_ALARM` (served with
-it since `d06f3d97`), and the timer table is still eight fixed slots with reused
-ids. None is a refusal *order*.
+**Named gaps this does not close.** `TIMER_ABSTIME` on a **CPU-time** clock
+stays `EINVAL` (its instant is on the clock's own counter, not the one the
+deadline is measured in; Linux blocks on it instead); the monotonic pair is
+served since 2026-12-12, and the wall clock since the same day's last form -
+the timer keeps its wall instant and a settled clock re-derives it (`§6.97`).
+Signal numbers still stop at `SIGRTMIN`, alarm clocks answer `EPERM` without
+`CAP_WAKE_ALARM` (served with it since `d06f3d97`), and the timer table is still
+eight fixed slots with reused ids. None is a refusal *order*.
 
 ### Item 239 — `setitimer`/`getitimer`: `which` is a 32-bit `int`, the refusal order, and the arm-before-`EFAULT` side effect
 

@@ -29,10 +29,10 @@
 //! * `timer_settime` flags: the word is a 32-bit `unsigned int` whose only
 //!   meaningful bit is `TIMER_ABSTIME` (bit 0). Every other bit is ignored and
 //!   the timer is armed: `flags = 2, 4, 6, 8, 0x7ffffffe, -2, 2^32|2` all
-//!   answer 0 with a live `remaining`. `ABSTIME` itself Linux *arms*; this
-//!   kernel keeps one monotonic clock with no `CLOCK_REALTIME` epoch to name an
-//!   absolute deadline against, so that bit stays the honest named gap of
-//!   §6.124 (`EINVAL`, already pinned in `t-timer-create`).
+//!   answer 0 with a live `remaining`. `ABSTIME` itself Linux *arms*, and so
+//!   does this kernel on both the monotonic pair and the wall clock since
+//!   §6.97's last form: a past realtime instant is due at once (the claim
+//!   below), and a settled clock re-derives an armed one (`t-timer-create`).
 //! * `timer_settime` order: new-value pointer -> flags -> id and both
 //!   `timespec`s -> arm -> `old_value`. A bad id with a bad `old_value` is 22,
 //!   a malformed `tv_nsec` with a bad `old_value` is 22, and a good arm with a
@@ -56,7 +56,7 @@
 //! per-machine table and the offsets from the uapi. Each record's size is
 //! asserted at compile time.
 
-use mpos_user_tests::{Report, host_run};
+use mpos_user_tests::Report;
 
 /// A pointer no process mapped. The host answers `EFAULT` for it, and this
 /// machine's `user_accessible` walks the caller's own tables and does the
@@ -216,11 +216,11 @@ fn want(r: &mut Report, label: &str, got: Result<isize, i32>, expect: i32) {
 }
 
 /// A no-op `SIGALRM` handler. `timer_create(..., event=0)` defaults its
-/// notification to `SIGALRM`, and on the *host* the `TIMER_ABSTIME` call below
-/// arms an already-expired absolute timer: the signal fires at once. Without a
-/// handler its default disposition would kill the probe mid-run. This kernel
-/// refuses `TIMER_ABSTIME`, so only the host ever needs this; a no-op handler
-/// changes no claim, which are all about errnos and the timer's armed state.
+/// notification to `SIGALRM`, and the `TIMER_ABSTIME` call below arms an
+/// already-expired absolute timer: the signal fires at once, on both machines
+/// now that this kernel serves that arm too. Without a handler its default
+/// disposition would kill the probe mid-run. A no-op handler changes no claim,
+/// which are all about errnos and the timer's armed state.
 extern "C" fn ignore_alarm(_: libc::c_int) {}
 
 fn install_alarm_handler() {
@@ -322,16 +322,22 @@ fn main() {
         );
     }
 
-    // `TIMER_ABSTIME` stays the honest named gap: EINVAL here, armed on the
-    // host. Both arms accept their own answer, as `t-timer-create` does.
+    // `TIMER_ABSTIME` on this REALTIME timer: the instant is wall time, so a
+    // deadline already past (1 ms after the epoch) is due at once - on both
+    // machines. A settled clock moves an armed one, and the monotonic form, are
+    // `t-timer-create`'s half.
     let one_ms = Itimerspec::one_shot(1);
     let abstime = timer_settime(good, 1, &raw const one_ms as *const Itimerspec as usize, 0);
-    let held = match abstime {
-        Err(e) if e == EINVAL => true,
-        Ok(0) if host_run() => true,
-        _ => false,
-    };
-    r.check("TIMER_ABSTIME is still refused here, the named gap", held);
+    let mut abstime_cur = Itimerspec::one_shot(0);
+    let read_after = timer_gettime(good, &raw mut abstime_cur as usize);
+    r.check(
+        &format!(
+            "TIMER_ABSTIME arms a realtime timer at a past instant and it is due \
+             (set {abstime:?}, left {} ms)",
+            abstime_cur.remaining_ms()
+        ),
+        abstime == Ok(0) && read_after.is_ok() && abstime_cur.remaining_ms() == 0,
+    );
 
     // === timer_settime: the new pointer, the id, the timespec, then old =====
     want(

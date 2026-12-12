@@ -1693,6 +1693,12 @@ pub fn handle_getcpu(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 fn set_wall_clock(epoch: u64) {
     let anchor = epoch.saturating_sub(crate::hal::since_boot_nanos() / 1_000_000_000);
     crate::hal::set_boot_epoch(anchor);
+    // A settled clock moves the wall-absolute POSIX timers with it (Linux's
+    // `clock_was_set`), and the timerfds that asked to hear about the set are
+    // told. The timerfd's own wall-absolute timers without `CANCEL_ON_SET` keep
+    // the tick deadline they converted at arm time - that half stays a named
+    // gap (`§6.97`).
+    crate::sched::retime_wall_timers();
     crate::vfs::timerfd::cancel_on_clock_set();
 }
 

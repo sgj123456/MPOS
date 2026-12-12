@@ -126,9 +126,30 @@ fn find_device() -> Option<(rustix::fd::OwnedFd, String)> {
 /// the `cpu` name counted: 4 idle, 5 iowait. `iowait` is the column Linux
 /// charges an idle core that owns an uninterruptible I/O waiter.
 fn cpu_column(field: usize) -> Option<u64> {
+    cpu_line_column(|line| line.starts_with("cpu "), field)
+}
+
+/// The same column of one core's own `cpu<N>` line - the promise is per core,
+/// so the reading has to be too (a lane's other cores charge their own idle).
+fn core_column(core: usize, field: usize) -> Option<u64> {
+    let name = format!("cpu{core} ");
+    cpu_line_column(|line| line.starts_with(&name), field)
+}
+
+fn cpu_line_column(line_matches: impl Fn(&str) -> bool, field: usize) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
-    let line = text.lines().find(|line| line.starts_with("cpu "))?;
+    let line = text.lines().find(|line| line_matches(line))?;
     line.split_whitespace().nth(field)?.parse().ok()
+}
+
+/// The processor `/proc/self/stat`'s field 39 reports: the core this task last
+/// ran on. `comm` may contain spaces and parentheses, so the fields begin after
+/// the **last** `)`; the next word is state (field 3), which puts processor
+/// (field 39) at index 36.
+fn current_cpu() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rest = &text[text.rfind(')')? + 1..];
+    rest.split_whitespace().nth(36)?.parse().ok()
 }
 
 fn main() {
@@ -233,7 +254,15 @@ fn main() {
                 .unwrap_or(0);
             let want = (16u64 << 20).min(size) as usize;
             if want >= 4 << 20 {
+                // The promise is this core's: a lane's other cores take their
+                // own ticks and charge their own idle, so an aggregate movement
+                // says nothing about the core that owns the waiter.
+                let core = current_cpu();
                 let (before, before_idle) = (cpu_column(5), cpu_column(4));
+                let (before_core_idle, before_core_iowait) = (
+                    core.and_then(|core| core_column(core, 4)),
+                    core.and_then(|core| core_column(core, 5)),
+                );
                 let started = std::time::Instant::now();
                 let mut big = vec![0u8; want];
                 let mut got_total = 0usize;
@@ -259,6 +288,10 @@ fn main() {
                 }
                 let elapsed = started.elapsed();
                 let (after, after_idle) = (cpu_column(5), cpu_column(4));
+                let (after_core_idle, after_core_iowait) = (
+                    core.and_then(|core| core_column(core, 4)),
+                    core.and_then(|core| core_column(core, 5)),
+                );
                 r.check(
                     &format!(
                         "the device answered a {want}-byte read twice ({got_total} bytes over \
@@ -267,15 +300,51 @@ fn main() {
                     ),
                     got_total == 2 * want,
                 );
-                match (before, after) {
-                    (Some(before), Some(after)) => r.check(
+                // A tick that lands inside the park is what the column is
+                // about, and the two columns' movement is the proof one did:
+                // the task is parked and the runner shell waits, so that core
+                // has nothing to run but the scheduler's idle loop, and every
+                // tick it takes in the window is charged to `idle` or to
+                // `iowait` - never to user. When a loaded host leaves the
+                // lane's vCPU unscheduled for the whole transfer, no such tick
+                // is delivered - the guest wall clock still moves, the tick
+                // counter does not - and the reading is void rather than zero
+                // (observed once in a six-lane aarch64 sweep: 649 ms of
+                // transfer, aggregate idle +125, this core's park untouched).
+                let parked_ticks = match (
+                    before_core_idle,
+                    after_core_idle,
+                    before_core_iowait,
+                    after_core_iowait,
+                ) {
+                    (Some(bi), Some(ai), Some(bw), Some(aw)) => {
+                        ai.saturating_sub(bi) + aw.saturating_sub(bw)
+                    }
+                    _ => 0,
+                };
+                match (core, before_core_iowait, after_core_iowait) {
+                    (Some(core), Some(before), Some(after)) if parked_ticks > 0 => r.check(
                         &format!(
                             "an idle core waiting on the device moves iowait \
-                             ({before} -> {after} ticks)"
+                             (cpu{core}: {before} -> {after} ticks over {parked_ticks} idle \
+                             tick(s) that landed in the park)"
                         ),
                         after > before,
                     ),
-                    _ => r.check("the machine's stat has an iowait column", false),
+                    (Some(_), Some(_), Some(_)) => println!(
+                        "BLKSLEEP iowait not measured: no tick landed in the park on the \
+                         waiter's core ({core:?}, idle {before_core_idle:?} -> \
+                         {after_core_idle:?}, iowait {before_core_iowait:?} -> \
+                         {after_core_iowait:?})"
+                    ),
+                    _ => r.check(
+                        &format!(
+                            "the machine's stat has the waiter's core line \
+                             (core {core:?}, idle {before_core_idle:?}, iowait \
+                              {before_core_iowait:?})"
+                        ),
+                        false,
+                    ),
                 }
             } else {
                 println!("BLKSLEEP iowait not measured: device {size} bytes, under 4 MiB");

@@ -961,6 +961,41 @@ pub fn clock_ticks_to_user_hz(ticks: u64, tick_hz: u64) -> u64 {
     (ticks as u128 * USER_HZ as u128 / tick_hz as u128) as u64
 }
 
+/// The tick deadline a **wall-clock instant** names, after the boot epoch was
+/// anchored at `anchor_s` seconds: the millisecond-and-nanosecond instant a
+/// `CLOCK_REALTIME` POSIX timer asked for, measured against the tick counter
+/// every deadline is kept in.
+///
+/// Rounded **up**, because a timer never fires before the instant it named,
+/// and an instant at or before the anchor (a clock set backward past it)
+/// saturates to zero - due at once, which is Linux's answer for a past
+/// absolute deadline. This is the conversion `timer_settime`'s wall-clock
+/// `TIMER_ABSTIME` form and `settimeofday`'s re-derivation share, so the two
+/// doors cannot disagree about what an instant means (`§6.97`).
+///
+/// ```
+/// use mpos_abi::wall_instant_ticks;
+///
+/// // 250 Hz: one tick is 4 ms, and the anchor is the wall second of boot.
+/// const ANCHOR: u64 = 1_700_000_000;
+/// let anchor_ns = ANCHOR * 1_000_000_000;
+/// // The anchor itself is tick zero, and 1 ns past it is already the next
+/// // tick because the deadline rounds up.
+/// assert_eq!(wall_instant_ticks(anchor_ns, ANCHOR, 250), 0);
+/// assert_eq!(wall_instant_ticks(anchor_ns + 1, ANCHOR, 250), 1);
+/// // A tick boundary maps to itself; 30 ms is 7.5 ticks, so it rounds to 8.
+/// assert_eq!(wall_instant_ticks(anchor_ns + 4_000_000, ANCHOR, 250), 1);
+/// assert_eq!(wall_instant_ticks(anchor_ns + 30_000_000, ANCHOR, 250), 8);
+/// // Before the anchor is a deadline the clock has already passed.
+/// assert_eq!(wall_instant_ticks(anchor_ns - 1, ANCHOR, 250), 0);
+/// ```
+pub fn wall_instant_ticks(wall_ns: u64, anchor_s: u64, tick_hz: u64) -> u64 {
+    let anchor_ns = anchor_s.saturating_mul(1_000_000_000);
+    let mono_ns = wall_ns.saturating_sub(anchor_ns);
+    let nanos_per_tick = (1_000_000_000 / tick_hz.max(1)).max(1);
+    mono_ns.div_ceil(nanos_per_tick)
+}
+
 /// The signal numbers [`signal_dumps_core`] names, taken from the Linux
 /// `signal.h` table. Named here rather than in the predicate so a reader can
 /// see the set and a test can hold it to that set.

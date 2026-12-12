@@ -1136,6 +1136,13 @@ pub struct PosixTimer {
     /// have to be guessed from `TimerClock`, which holds only "wall or CPU"
     /// and cannot tell `CLOCK_REALTIME` from `CLOCK_TAI`.
     clock_id: i32,
+    /// The wall-clock instant an **absolute wall arm** named, in nanoseconds
+    /// since the epoch. The tick `deadline` is derived from it, and a settled
+    /// clock re-derives it from this stored instant - so the timer's expiry
+    /// moves with `settimeofday`, which is Linux's `clock_was_set` rule. `None`
+    /// for a relative arm, a monotonic absolute arm (whose tick deadline is
+    /// already the instant), or a disarm.
+    wall_deadline: Option<u64>,
     /// The number `timer_create` answered with - the caller's handle. Linux
     /// hands these out from a per-process counter that only ever moves
     /// forward, so a deleted timer's number is never given to the next one
@@ -1207,7 +1214,10 @@ pub enum TimerClock {
     Monotonic,
     /// The wall clock: an epoch over the same counter (`CLOCK_REALTIME`,
     /// `CLOCK_TAI`). A relative arm sleeps the same span; an absolute one
-    /// would have to follow `settimeofday`, which is the named gap.
+    /// carries the wall instant it named and is re-derived from it when
+    /// `settimeofday`/`clock_settime` moves the epoch (Linux's
+    /// `clock_was_set`), so a forward set can make it due at once and a
+    /// backward one pushes it out.
     Wall,
     /// The owning thread group's own CPU time, in ticks, for
     /// `CLOCK_PROCESS_CPUTIME_ID`.
@@ -5226,6 +5236,7 @@ pub fn timer_alloc(
             last_overrun: 0,
             clock,
             clock_id,
+            wall_deadline: None,
             id,
         });
         Ok(id)
@@ -5295,10 +5306,12 @@ pub enum TimerArm {
     /// `timer_settime` answers `ESRCH` (3). The clock has no reading left to
     /// arm a deadline against, and `ESRCH` is Linux's word for exactly that.
     ClockGone,
-    /// The timer's clock cannot name an **absolute** deadline exactly: the
-    /// wall clock would have to follow `settimeofday`, and a CPU clock's
-    /// instant is on its own counter - answered `EINVAL` (Linux serves both;
-    /// the wall half is the named gap).
+    /// The timer's clock cannot name an **absolute** deadline exactly: a CPU
+    /// clock's instant is on its own counter, not the tick counter the wait is
+    /// measured against - answered `EINVAL` (Linux serves such an arm on that
+    /// counter; the refusal is this family's named gap). The wall clock's
+    /// absolute form is served: its instant converts through the boot epoch and
+    /// is re-derived when the clock is set.
     ClockNotAbsolute,
 }
 
@@ -5313,13 +5326,22 @@ pub enum TimerArm {
 /// value would arm a CPU-time timer against machine uptime, which is the defect
 /// this signature exists to make unspellable (`§6.123`).
 ///
-/// `absolute` says `value_ticks` **is** the deadline (a `TIMER_ABSTIME` arm)
-/// rather than a span from now. Only the monotonic clock can name it exactly -
-/// its reading is the very tick counter the deadline arithmetic keeps; the wall
-/// clock's instant would have to follow `settimeofday` and a CPU clock's is on
-/// its own counter, so those answer [`TimerArm::ClockNotAbsolute`] rather than
-/// arm against the wrong base (`§6.97`).
-pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64, absolute: bool) -> TimerArm {
+/// `absolute` says the arm names a deadline rather than a span: on the
+/// monotonic pair `value_ticks` **is** that deadline (its reading is the tick
+/// counter itself); on the wall clock `wall_deadline` carries the instant in
+/// nanoseconds since the epoch, converted here through the boot anchor
+/// ([`mpos_abi::wall_instant_ticks`], rounded up with a past instant zero, so
+/// its host tests pin this arithmetic) and stored so a settled clock can
+/// re-derive it. A CPU clock's absolute instant
+/// is on its own counter, so it answers [`TimerArm::ClockNotAbsolute`] rather
+/// than arm against the wrong base (`§6.97`).
+pub fn timer_arm(
+    id: usize,
+    interval_ticks: u64,
+    value_ticks: u64,
+    absolute: bool,
+    wall_deadline: Option<u64>,
+) -> TimerArm {
     if value_ticks != 0 {
         POSIX_TIMERS_ARMED.store(true, Ordering::Relaxed);
     }
@@ -5335,11 +5357,15 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64, absolute: boo
             Some(timer) => timer.clock,
             None => return TimerArm::NoSuchTimer,
         };
-        // An absolute arm names the deadline itself, which only the monotonic
-        // clock's reading can be: refused before anything is mutated, so the
-        // caller's timer keeps the state it had (`timer_settime` reports it
-        // back only on success anyway).
-        if absolute && !matches!(clock, TimerClock::Monotonic) {
+        // An absolute arm names a deadline the timer's clock has to be able to
+        // express. The CPU clocks cannot (their instants are on their own
+        // counters), and a wall absolute needs the instant the handler read.
+        // Refused before anything is mutated, so the caller's timer keeps the
+        // state it had (`timer_settime` reports it back only on success).
+        if absolute && matches!(clock, TimerClock::Process | TimerClock::Thread { .. }) {
+            return TimerArm::ClockNotAbsolute;
+        }
+        if absolute && matches!(clock, TimerClock::Wall) && wall_deadline.is_none() {
             return TimerArm::ClockNotAbsolute;
         }
         let thread_now = match clock.thread() {
@@ -5365,13 +5391,24 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64, absolute: boo
             timer.deadline.map_or(0, |d| d.saturating_sub(now)),
         );
         timer.interval_ticks = interval_ticks;
+        let wall = (absolute && matches!(clock, TimerClock::Wall))
+            .then_some(wall_deadline)
+            .flatten();
         timer.deadline = (value_ticks != 0).then(|| {
             if absolute {
-                value_ticks
+                match wall {
+                    Some(instant) => mpos_abi::wall_instant_ticks(
+                        instant,
+                        hal::boot_epoch(),
+                        hal::TICK_HZ as u64,
+                    ),
+                    None => value_ticks,
+                }
             } else {
                 now + value_ticks
             }
         });
+        timer.wall_deadline = (value_ticks != 0).then_some(wall).flatten();
         // Arming is what resets `it_overrun_last`, and a disarm resets it too:
         // measured on 7.3.4, a timer read once with 2 overruns answered 0 as
         // soon as it was disarmed, and re-arming answered 0 as well
@@ -5381,6 +5418,33 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64, absolute: boo
         timer.last_overrun = 0;
         TimerArm::Armed(old.0, old.1)
     })
+}
+
+/// Re-derive every armed **wall-clock absolute** timer's tick deadline from the
+/// wall instant it stored, after the boot epoch moved (`settimeofday` or
+/// `clock_settime`). Linux's `clock_was_set` re-bases the realtime timers the
+/// same way: a forward set can make a timer due at once, a backward one pushes
+/// it out. The ordinary expiry scan fires it, because the tick deadline is what
+/// every reader uses afterwards (`timer_gettime` included).
+pub fn retime_wall_timers() {
+    let hz = hal::TICK_HZ as u64;
+    let anchor = hal::boot_epoch();
+    with_table(|t| {
+        for task in t.tasks.iter_mut().flatten() {
+            for timer in task.timers.iter_mut().flatten() {
+                // `deadline` is the armed flag: a one-shot that has fired keeps
+                // the `wall_deadline` its arm named and has no deadline, so
+                // re-deriving from that stale instant would resurrect it on
+                // the next clock set.
+                if matches!(timer.clock, TimerClock::Wall)
+                    && timer.deadline.is_some()
+                    && let Some(instant) = timer.wall_deadline
+                {
+                    timer.deadline = Some(mpos_abi::wall_instant_ticks(instant, anchor, hz));
+                }
+            }
+        }
+    });
 }
 
 /// Latch every timer whose `CLOCK_THREAD_CPUTIME_ID` clock counts `id`, so a

@@ -1130,10 +1130,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
   the timer unarmed; `timer_gettime` judges the id (`EINVAL`) before its output
   buffer (`EFAULT`). The flags word now lives in one host-testable pure read
   (`abi::timer_settime_absolute`), the four check orders are the handler's
-  statement sequence, and `TIMER_ABSTIME` is served on the monotonic pair since
-  2026-12-12 (the instant is a point on the tick counter the deadline keeps) -
-  the `CLOCK_REALTIME`/`TAI` absolute form stays the honest `EINVAL` named gap
-  because a `settimeofday` must move it (`§6.97`, `§6.124`). Pinned by
+  statement sequence, and `TIMER_ABSTIME` is served on the monotonic pair (the
+  instant is a point on the tick counter the deadline keeps) and on the wall
+  clock since 2026-12-12: the timer keeps the wall instant it named and
+  `settimeofday`/`clock_settime` re-derive its tick deadline (Linux's
+  `clock_was_set`), so a forward set makes it due and a backward one pushes it
+  out, while a relative realtime arm is the monotonic clock on both kernels.
+  A CPU clock's absolute arm stays the honest `EINVAL` (`§6.97`, `§6.124`). Pinned by
   `t-timer-order` (23 claims, counterfactually
   11 red, including the arm-with-`EFAULT` side effect that a right errno alone
   would miss) (§6.124, item 238)

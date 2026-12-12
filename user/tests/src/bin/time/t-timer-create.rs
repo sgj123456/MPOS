@@ -54,11 +54,17 @@
 //! two claims below that name the numbers (`SIGEV_NONE (1)` is accepted, and a
 //! `SIGEV_NONE` expiry queues nothing) are what found it.
 //!
-//! The `TIMER_ABSTIME` divergence narrowed: an absolute arm is served on the
-//! monotonic pair, whose reading is the very tick counter the deadline keeps -
-//! a future instant is armed, a past one due at once. The **realtime** absolute
-//! arm stays refused (its epoch moves under `settimeofday`), where Linux arms
-//! it; that claim accepts the host's own answer under `MPOS_ON_HOST=1`.
+//! The `TIMER_ABSTIME` divergence narrowed again: an absolute arm is served on
+//! both the monotonic pair and the wall clock. The monotonic pair's reading is
+//! the very tick counter the deadline keeps - a future instant is armed, a past
+//! one due at once. The **realtime** absolute arm names a wall instant, which
+//! the timer keeps and the kernel re-derives when `settimeofday`/`clock_settime`
+//! moves the clock (Linux's `clock_was_set`), so a forward set makes a timer due
+//! and a backward one pushes it out; those clock-moving claims are the guest's,
+//! because a host run without `CAP_SYS_TIME` cannot set the clock. Only the
+//! **CPU** clocks still refuse an absolute arm (`EINVAL`): their instants are on
+//! their own counters, the one named gap this family keeps against Linux's
+//! serve-on-that-counter.
 //!
 //! `CLOCK_PROCESS_CPUTIME_ID` **used to be** the second divergence - the claim
 //! below read "a clock with no accounting behind it is EOPNOTSUPP" - and
@@ -73,6 +79,7 @@ use mpos_user_tests::{Report, host_run};
 use rustix::io::Errno;
 use rustix::time::Timespec as RustixTimespec;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// What the waiting thread saw: an `si_code` (0 means "nothing yet"), and the
 /// `sigval` word the timer carried.
@@ -279,6 +286,40 @@ fn timer_getoverrun(id: i32) -> Result<isize, Errno> {
 
 fn timer_delete(id: i32) -> Result<isize, Errno> {
     raw(libc::SYS_timer_delete, id as usize, 0, 0, 0)
+}
+
+/// `clock_gettime(CLOCK_REALTIME)` as the wire record: the instant an absolute
+/// wall arm names, read the way a caller would read it.
+fn wall_now() -> Result<TimeSpec, Errno> {
+    let mut ts = TimeSpec::zero();
+    raw(
+        libc::SYS_clock_gettime,
+        libc::CLOCK_REALTIME as usize,
+        &raw mut ts as usize,
+        0,
+        0,
+    )?;
+    Ok(ts)
+}
+
+/// `clock_settime(clk_id, tp)`: move the wall clock. Served here as root (the
+/// guest's init is pid 1); a host run without `CAP_SYS_TIME` answers `EPERM`, so
+/// the claims that set the clock are gated to the guest.
+fn clock_settime(clockid: i32, at: &TimeSpec) -> Result<isize, Errno> {
+    raw(
+        libc::SYS_clock_settime,
+        clockid as usize,
+        at as *const TimeSpec as usize,
+        0,
+        0,
+    )
+}
+
+/// `ts` moved by `millis`, normalized into the two-field `timespec` shape.
+fn shift_ms(ts: &mut TimeSpec, millis: i64) {
+    let total = ts.tv_nsec + millis * 1_000_000;
+    ts.tv_sec += total.div_euclid(1_000_000_000);
+    ts.tv_nsec = total.rem_euclid(1_000_000_000);
 }
 
 /// `rt_sigprocmask(how, set, old, sigsetsize)`: the mask is one `u64` on the
@@ -757,9 +798,7 @@ fn main() {
     // === TIMER_ABSTIME: an instant on the monotonic counter =================
     // The timer's clock is `CLOCK_MONOTONIC`, whose reading is the tick counter
     // the deadline arithmetic keeps, so an absolute arm names the deadline
-    // exactly: a future instant is armed, a past one is due at once. The
-    // realtime absolute form stays the named gap - a `settimeofday` would have
-    // to move it, and Linux arms it.
+    // exactly: a future instant is armed, a past one is due at once.
     let mut abs_id: i32 = -1;
     ok_is(
         &mut r,
@@ -829,35 +868,165 @@ fn main() {
     );
     let _ = timer_delete(abs_id);
 
-    // The realtime absolute form is this kernel's named gap: `EINVAL` here
-    // (one clock, and its epoch moves under `settimeofday`); the host arms it,
-    // so under a hosted run its answer stands.
+    // === TIMER_ABSTIME on the wall clock: an instant the clock can move =====
+    // `CLOCK_REALTIME`'s absolute arm names a point on the wall clock, which
+    // `clock_settime`/`settimeofday` can move. The timer keeps the wall instant
+    // and the kernel re-derives its tick deadline when the clock is set
+    // (Linux's `clock_was_set`), so a forward set makes an arm due at once and a
+    // backward one pushes it out. A **relative** arm is the other clock on
+    // Linux - "Relative CLOCK_REALTIME timers are not affected by clock
+    // modifications" (`kernel/time/posix-timers.c`'s `common_hrtimer_arm`) -
+    // and this kernel's tick deadline already behaves that way.
     let mut rt_id: i32 = -1;
     ok_is(
         &mut r,
-        "a realtime timer for the abstime gap is made",
+        "a realtime timer for the abstime check is made",
         timer_create(libc::CLOCK_REALTIME, &silent, &mut rt_id),
         0,
     );
-    let realtime_abs = timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &past_spec);
-    match realtime_abs {
-        Err(e) if e == Errno::INVAL => r.check(
-            "a realtime absolute arm is refused here (the named gap)",
-            true,
-        ),
-        Ok(0) if host_run() => {
-            println!(
-                "note: this host's kernel arms a realtime absolute timer, where mpos has no timer that follows settimeofday"
-            );
-            r.check(
-                "a realtime absolute arm is refused here (the named gap)",
-                true,
-            );
+    let rt_base = wall_now();
+    check_with(
+        &mut r,
+        "the wall clock reads for the abstime check",
+        rt_base.is_ok(),
+        rt_base.as_ref().err(),
+    );
+    if let Ok(base) = rt_base {
+        let mut future = base;
+        shift_ms(&mut future, 30);
+        let future_spec = Itimerspec {
+            interval: TimeSpec::zero(),
+            value: future,
+        };
+        ok_is(
+            &mut r,
+            "an absolute arm on the wall clock is served",
+            timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &future_spec),
+            0,
+        );
+        let mut cur = Itimerspec {
+            interval: TimeSpec::zero(),
+            value: TimeSpec::zero(),
+        };
+        let read_back = timer_gettime(rt_id, &mut cur);
+        check_with(
+            &mut r,
+            "and its remaining time is the span to that instant, within a tick",
+            read_back == Ok(0) && (0..=40).contains(&cur.remaining_ms()),
+            cur.remaining_ms(),
+        );
+        // A past instant is due at once, the same as on the monotonic clock.
+        ok_is(
+            &mut r,
+            "a past absolute deadline on the wall clock is armed and due",
+            timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &past_spec),
+            0,
+        );
+        let mut past_cur = Itimerspec {
+            interval: TimeSpec::zero(),
+            value: TimeSpec::zero(),
+        };
+        let read_past = timer_gettime(rt_id, &mut past_cur);
+        check_with(
+            &mut r,
+            "and it reads zero remaining",
+            read_past == Ok(0) && past_cur.remaining_ms() == 0,
+            past_cur.remaining_ms(),
+        );
+
+        // The clock-moving claims are the guest's: the guest's init is root,
+        // where a host run as an ordinary user would be refused the clock. (A
+        // sub-second part of the set is dropped by this kernel's whole-second
+        // anchor, so a restore is judged to the second it named.)
+        if !host_run() {
+            // Forward: five seconds out, then an hour ahead - due at once, not
+            // an hour away.
+            if let Ok(before) = wall_now() {
+                let mut five = before;
+                shift_ms(&mut five, 5_000);
+                let arm_five = Itimerspec {
+                    interval: TimeSpec::zero(),
+                    value: five,
+                };
+                ok_is(
+                    &mut r,
+                    "an absolute wall arm five seconds out is served",
+                    timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &arm_five),
+                    0,
+                );
+                let mut ahead = before;
+                shift_ms(&mut ahead, 3_600_000);
+                let jumped = clock_settime(libc::CLOCK_REALTIME, &ahead);
+                ok_is(&mut r, "the wall clock jumps an hour forward", jumped, 0);
+                // The expiry scan runs from the tick; a few ticks let it see
+                // the deadline the jump put in the past.
+                std::thread::sleep(Duration::from_millis(20));
+                let mut cur = Itimerspec {
+                    interval: TimeSpec::zero(),
+                    value: TimeSpec::zero(),
+                };
+                let read = timer_gettime(rt_id, &mut cur);
+                check_with(
+                    &mut r,
+                    "and the arm five seconds out is due after the jump",
+                    read == Ok(0) && cur.remaining_ms() == 0,
+                    cur.remaining_ms(),
+                );
+                // Put the clock back whether or not the claim above held: the
+                // lane's next program shares this machine's clock.
+                let restored = clock_settime(libc::CLOCK_REALTIME, &before);
+                ok_is(&mut r, "the wall clock is set back", restored, 0);
+                let after = wall_now();
+                check_with(
+                    &mut r,
+                    "and reads the second it was restored to (the sub-second part is whole seconds here)",
+                    after.is_ok_and(|read| {
+                        let delta = (read.tv_sec - before.tv_sec) * 1000
+                            + (read.tv_nsec - before.tv_nsec) / 1_000_000;
+                        (-1_500..=1_500).contains(&delta)
+                    }),
+                    after.map(|read| read.tv_sec),
+                );
+            }
+
+            // Backward: ten seconds out, then five seconds back - the same arm
+            // now reads fifteen.
+            if let Ok(base) = wall_now() {
+                let mut ten = base;
+                shift_ms(&mut ten, 10_000);
+                let arm_ten = Itimerspec {
+                    interval: TimeSpec::zero(),
+                    value: ten,
+                };
+                ok_is(
+                    &mut r,
+                    "an absolute wall arm ten seconds out is served",
+                    timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &arm_ten),
+                    0,
+                );
+                let mut behind = base;
+                shift_ms(&mut behind, -5_000);
+                let jumped = clock_settime(libc::CLOCK_REALTIME, &behind);
+                ok_is(&mut r, "the wall clock steps five seconds back", jumped, 0);
+                let mut cur = Itimerspec {
+                    interval: TimeSpec::zero(),
+                    value: TimeSpec::zero(),
+                };
+                let read = timer_gettime(rt_id, &mut cur);
+                check_with(
+                    &mut r,
+                    "and the arm ten seconds out now reads fifteen",
+                    read == Ok(0) && (14_000..=16_500).contains(&cur.remaining_ms()),
+                    cur.remaining_ms(),
+                );
+                let restored = clock_settime(libc::CLOCK_REALTIME, &base);
+                ok_is(&mut r, "the wall clock is set forward again", restored, 0);
+            }
+            // Disarm before the delete, so nothing is left armed on a clock
+            // another program in this lane shares.
+            let off = Itimerspec::one_shot(0);
+            let _ = timer_settime(rt_id, 0, &off);
         }
-        other => r.check(
-            &format!("a realtime absolute arm is refused here (the named gap) (got {other:?})"),
-            false,
-        ),
     }
     let _ = timer_delete(rt_id);
 

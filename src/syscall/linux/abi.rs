@@ -4406,10 +4406,13 @@ pub(crate) fn priority_bound_verdict(policy: usize, max: bool) -> isize {
 ///
 /// The answer is whether bit 0 was asked for. That bit used to be refused
 /// (`EINVAL`, a named gap: one monotonic clock and no absolute domain); it is
-/// served now on the clocks whose reading is the tick counter - the monotonic
-/// pair - and the **wall** clock's absolute form stays the gap, refused by the
-/// timer's own arm door rather than by a flags verdict that could not see the
-/// clock it was arming against (`§6.97`, `§6.124`).
+/// served now on both clock families a timer can name - the monotonic pair's
+/// instant is the tick counter itself, and the wall clock's instant converts
+/// through the boot epoch and is re-derived when the clock is set, which is
+/// Linux's `clock_was_set`. Only the CPU clocks' absolute arms are refused
+/// (their instants are on their own counters), by the timer's own arm door
+/// rather than by a flags verdict that could not see the clock (`§6.97`,
+/// `§6.124`).
 pub(crate) fn timer_settime_absolute(word: usize) -> bool {
     (word as u32) & 1 != 0
 }
