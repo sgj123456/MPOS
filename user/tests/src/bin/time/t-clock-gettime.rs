@@ -156,18 +156,19 @@ fn main() {
         "clock_nanosleep(999) on a nonexistent clock is EINVAL",
         refused(r999, libc::EINVAL),
     );
-    // The class table, measured on the host (the cns-probe): the raw and coarse
-    // clocks cannot sleep (`EOPNOTSUPP`), the alarm pair answers `EPERM` for
-    // want of `CAP_WAKE_ALARM` - both are Linux's own refusals and this
-    // kernel's. The CPU-time clocks block on Linux until their CPU time
-    // accrues; this kernel refuses them as the named gap, which the notes
-    // record rather than a claim here.
+    // The class table, measured on the host (the cns-probe and
+    // probe_cpu_nanosleep.c): the raw and coarse clocks cannot sleep
+    // (`EOPNOTSUPP`), and the **thread** CPU clock answers `EINVAL` for every
+    // form - Linux's own refusal, not the older "blocks" this comment claimed.
+    // The process CPU clock is served (`t-nanosleep` pins the span), and the
+    // alarm pair is CAP_WAKE_ALARM's since 2026-12-12: `EPERM` for an
+    // unprivileged caller (pinned in `t-nanosleep`'s child and skipped here,
+    // where the sweep runs as root) and served by the base clock for root.
     for (id, want, what) in [
+        (3, libc::EINVAL, "CLOCK_THREAD_CPUTIME_ID"),
         (4, libc::EOPNOTSUPP, "CLOCK_MONOTONIC_RAW"),
         (5, libc::EOPNOTSUPP, "CLOCK_REALTIME_COARSE"),
         (6, libc::EOPNOTSUPP, "CLOCK_MONOTONIC_COARSE"),
-        (8, libc::EPERM, "CLOCK_REALTIME_ALARM"),
-        (9, libc::EPERM, "CLOCK_BOOTTIME_ALARM"),
     ] {
         let rc = unsafe {
             libc::syscall(
@@ -182,6 +183,23 @@ fn main() {
             &format!("clock_nanosleep({id} / {what}) is the class's refusal"),
             refused(rc, want),
         );
+    }
+    if !mpos_user_tests::host_run() {
+        for (id, what) in [(8, "CLOCK_REALTIME_ALARM"), (9, "CLOCK_BOOTTIME_ALARM")] {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_clock_nanosleep,
+                    id as libc::clockid_t,
+                    0u64,
+                    &one_ns as *const _ as usize,
+                    &mut rem as *mut _ as usize,
+                ) as isize
+            };
+            r.check(
+                &format!("clock_nanosleep({id} / {what}) is served for root"),
+                rc == 0,
+            );
+        }
     }
     // A real clock still sleeps (relative, flags 0).
     let slept = clock_nanosleep_relative(

@@ -2803,20 +2803,26 @@ pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) 
     // default and answered `0` - a success for a clock never named. (Unrecognised
     // *flag* bits past `TIMER_ABSTIME` are ignored here and by Linux alike, per
     // the same measurement, so they need no gate.)
-    // The class table, measured on the host (the cns-probe, 7.3.x): the
-    // REALTIME/MONOTONIC/BOOTTIME/TAI group sleeps; the raw and coarse clocks
-    // (4..=6) answer `EOPNOTSUPP` ("this clock exists, and it cannot sleep");
-    // the alarm pair (8, 9) answers `EPERM` for want of `CAP_WAKE_ALARM`, a
-    // capability this kernel does not model - so the refusal is unconditional,
-    // the same line `timer_create` beside it takes; and the CPU-time clocks
-    // (2, 3) block on Linux until their own CPU time accrues, a wake this
-    // kernel does not have: refused as `EOPNOTSUPP` rather than wall-slept,
-    // the named gap.
+    // The class table, measured on the host (the cns-probe,
+    // probe_cpu_nanosleep.c and probe_alarm_nanosleep.c, 7.3.x): the
+    // REALTIME/MONOTONIC/BOOTTIME/TAI group sleeps; the process CPU clock
+    // (`2`) sleeps the group's own CPU time, and its absolute form is served
+    // too (a past instant returns at once); the **thread** CPU clock (`3`)
+    // answers `EINVAL` for every form - measured, not "blocks for ever": even
+    // a zero request and a clock named through `pthread_getcpuclockid` are
+    // refused; the raw and coarse clocks (4..=6) answer `EOPNOTSUPP` ("this
+    // clock exists, and it cannot sleep"); and the alarm pair (8, 9) is
+    // `CAP_WAKE_ALARM`'s - served as its base clock with the bit, `EPERM`
+    // without it. The refusal order is the host's: the thread clock's
+    // `EINVAL` and a bogus id's `EINVAL` come before the request pointer
+    // (`NULL` with either is still `EINVAL`), while the process clock's
+    // `EFAULT` comes after the class is found served; and the alarm gate sits
+    // **after** the request too (measured as uid 1000: a null pointer is
+    // `EFAULT` and a malformed `tv_nsec` `EINVAL`, both before `EPERM`).
     match clk_id {
-        0 | 1 | 7 | 11 => {}
+        0 | 1 | 2 | 7 | 8 | 9 | 11 => {}
+        3 => return err::EINVAL,
         4..=6 => return err::EOPNOTSUPP,
-        8..=9 => return err::EPERM,
-        2..=3 => return err::EOPNOTSUPP,
         _ => return err::EINVAL,
     }
     // The pointer is read before the absolute form is judged, which is Linux's
@@ -2825,8 +2831,28 @@ pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) 
     if req == 0 {
         return err::EFAULT;
     }
+    if clk_id == 2 {
+        // `CLOCK_PROCESS_CPUTIME_ID`'s span is **CPU time**, so the wait is
+        // run down by the group's own ticks rather than by the wall clock -
+        // a different kind of deadline, and the reason this arm comes before
+        // the flags judgement below.
+        return sleep_for_cpu_timespec(req, flags & TIMER_ABSTIME != 0, args[3], from_user);
+    }
+    // The alarm pair is `CAP_WAKE_ALARM`'s, and the check sits where Linux's
+    // does: after the request, before the clock's absolute form. With the
+    // capability the timer sleeps on its base clock - `8` is wall time, `9`
+    // boottime - which for the **relative** form is the same span every
+    // relative sleep above takes; `9`'s absolute form is on the monotonic
+    // counter this kernel keeps, while `8`'s stays the same wall-clock
+    // `EINVAL` the plain realtime clock gets (a sleep that follows
+    // `settimeofday` is the named gap).
+    if matches!(clk_id, 8 | 9)
+        && !crate::sched::current_credentials().capable(crate::cred::CAP_WAKE_ALARM)
+    {
+        return alarm_nanosleep_gate(req, from_user);
+    }
     if flags & TIMER_ABSTIME != 0 {
-        if !matches!(clk_id, 1 | 7) {
+        if !matches!(clk_id, 1 | 7 | 9) {
             return err::EINVAL;
         }
         return sleep_until_timespec(req, from_user);
@@ -2836,8 +2862,33 @@ pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) 
     sleep_for_timespec(req, args[3], from_user)
 }
 
+/// The alarm pair's capability gate on `clock_nanosleep`, judged where Linux
+/// judges it: **after** the request (measured as uid 1000 on the host, the
+/// `probe_alarm_nanosleep.c` probe: `NULL` is `EFAULT` and a malformed
+/// `tv_nsec` is `EINVAL`, both before `EPERM`), and before the clock's own
+/// absolute form. The valid request answers `EPERM`; the caller that holds
+/// `CAP_WAKE_ALARM` never reaches this door and is served by the base clock.
+fn alarm_nanosleep_gate(req: usize, from_user: bool) -> isize {
+    if !buffer_ok(req, 16, false, from_user) {
+        return err::EFAULT;
+    }
+    let (tv_sec, tv_nsec) = unsafe {
+        (
+            (req as *const i64).read_unaligned(),
+            ((req + 8) as *const i64).read_unaligned(),
+        )
+    };
+    // The same validator the relative sleep uses: a negative second or a
+    // `tv_nsec` outside `[0, 1e9)` is `EINVAL`.
+    if let Err(e) = abi::nanosleep_ms(tv_sec, tv_nsec) {
+        return e;
+    }
+    err::EPERM
+}
+
 /// `clock_nanosleep`'s absolute form on the clocks whose timeline is this
-/// kernel's counter: `tv_sec`/`tv_nsec` name the instant, not a span, and a
+/// kernel's counter - `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`, and the boottime
+/// alarm clock's base: `tv_sec`/`tv_nsec` name the instant, not a span, and a
 /// deadline already past returns at once (measured on the host: a past
 /// absolute deadline answers 0). `rem` is **unused** under `TIMER_ABSTIME` -
 /// Linux's contract - so an interrupted wait writes nothing back.
@@ -2864,6 +2915,72 @@ fn sleep_until_timespec(req: usize, from_user: bool) -> isize {
     }
     match crate::sched::block_until_nanos(|| false, deadline) {
         crate::sched::WaitEnd::Interrupted => err::EINTR,
+        _ => 0,
+    }
+}
+
+/// `clock_nanosleep` on `CLOCK_PROCESS_CPUTIME_ID`: the span is **CPU time**,
+/// so it is run down by the group's own `utime + stime` rather than by the
+/// wall clock.
+///
+/// Measured on the host (the `probe_cpu_nanosleep.c` probe, 7.3.x): a 20 ms
+/// relative request returns 0 after the group (a burning sibling thread)
+/// spent that much CPU; an absolute instant already past returns 0 at once; a
+/// future one waits for the CPU to reach it; and a signal ends the wait with
+/// `EINTR`, `rem` carrying the CPU time still owed for a **relative** request
+/// (measured `4.0068 s` of a 5 s request a second in) but left untouched for
+/// an absolute one (measured: a 7.777777777 s sentinel came back unchanged).
+/// The thread clock is refused `EINVAL` by [`handle_clock_nanosleep`]'s class
+/// table before this function can be reached.
+///
+/// The conversion to the kernel's tick is `abi::timespec_ticks` - valid, and
+/// rounded **up** - because the CPU clock's own readings are whole ticks:
+/// there is no sub-tick CPU time to name, and rounding down would sleep short
+/// of what the caller asked for.
+fn sleep_for_cpu_timespec(req: usize, absolute: bool, rem: usize, from_user: bool) -> isize {
+    if !buffer_ok(req, 16, false, from_user) {
+        return err::EFAULT;
+    }
+    let (tv_sec, tv_nsec) = unsafe {
+        (
+            (req as *const i64).read_unaligned(),
+            ((req + 8) as *const i64).read_unaligned(),
+        )
+    };
+    let value_ticks = match abi::timespec_ticks(tv_sec, tv_nsec, crate::hal::TICK_HZ as u64) {
+        Ok(ticks) => ticks,
+        Err(e) => return e,
+    };
+    let now = || {
+        let (utime, stime, _, _) = crate::sched::current_cpu_ticks();
+        utime.saturating_add(stime)
+    };
+    let current = now();
+    let target = if absolute {
+        value_ticks
+    } else {
+        current.saturating_add(value_ticks)
+    };
+    // A past absolute instant and a zero span are both "already there".
+    if target <= current {
+        return 0;
+    }
+    match crate::sched::sleep_until_process_cpu(target) {
+        crate::sched::WaitEnd::Interrupted => {
+            if !absolute && rem != 0 {
+                if !buffer_ok(rem, 16, true, from_user) {
+                    return err::EFAULT;
+                }
+                let left = target.saturating_sub(now());
+                let left_ns = left.saturating_mul(crate::hal::ns_per_tick());
+                let (sec, nsec) = (left_ns / 1_000_000_000, left_ns % 1_000_000_000);
+                unsafe {
+                    (rem as *mut i64).write_unaligned(sec as i64);
+                    ((rem + 8) as *mut i64).write_unaligned(nsec as i64);
+                }
+            }
+            err::EINTR
+        }
         _ => 0,
     }
 }

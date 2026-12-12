@@ -1,6 +1,7 @@
 use super::super::SyscallFrame;
 use super::ASLR_REGION_PAGES;
 use super::ASLR_STACK_PAGES;
+use super::CPU_SLEEPERS;
 use super::FIRST_ALLOC_SLOT;
 use super::ITIMER_ARMED;
 use super::POSIX_TIMERS_ARMED;
@@ -1356,6 +1357,13 @@ pub(crate) struct Task {
     /// in the timer interrupt, which may not allocate.
     pub(crate) cpu_user: core::sync::atomic::AtomicU64,
     pub(crate) cpu_system: core::sync::atomic::AtomicU64,
+    /// The group-CPU tick at which the task's
+    /// `clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID)` ends, measured in the
+    /// group's own `utime + stime` (`Mm::cpu_all`). The wait names a **CPU**
+    /// instant, so it carries no wall deadline: a tick charged to the group
+    /// crosses this number, and [`Table::check_cpu_sleeps`] wakes the task.
+    /// `None` whenever the task is not parked on that clock.
+    pub(crate) cpu_sleep_target: Option<u64>,
     /// The context switches **this thread** has taken, split the way
     /// `getrusage` splits them: `(voluntary, involuntary)`.
     ///
@@ -2208,6 +2216,7 @@ impl Task {
             context: Context::empty(),
             cpu_user: core::sync::atomic::AtomicU64::new(0),
             cpu_system: core::sync::atomic::AtomicU64::new(0),
+            cpu_sleep_target: None,
             rchar: core::sync::atomic::AtomicU64::new(0),
             wchar: core::sync::atomic::AtomicU64::new(0),
             syscr: core::sync::atomic::AtomicU64::new(0),
@@ -3361,6 +3370,39 @@ impl Table {
         POSIX_TIMERS_ARMED.store(any_armed, Ordering::Relaxed);
     }
 
+    /// Wake every task whose `clock_nanosleep` on `CLOCK_PROCESS_CPUTIME_ID`
+    /// has had its CPU time run down.
+    ///
+    /// The wait names a **CPU** instant, not a point on the wall clock, so it
+    /// carries no deadline in the sleep queue: the honouring tick is the one
+    /// `charge_cpu` adds to the group's `utime + stime`, and the crossing is
+    /// noticed here - beside [`Self::check_posix_timers`] - because the
+    /// scheduler already looks at the clock each turn and this walk may
+    /// allocate the ready queue's growth, which the tick handler may not. A
+    /// group's CPU can be spent by any of its threads (and on any core), so
+    /// the reading is the sleeper's own `Mm::cpu_all`, the same one
+    /// `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` answers with.
+    ///
+    /// The scan is gated on [`CPU_SLEEPERS`]: an empty machine pays one atomic
+    /// load per turn instead of a walk of every slot.
+    pub(crate) fn check_cpu_sleeps(&mut self) {
+        if CPU_SLEEPERS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        for (slot, entry) in self.tasks.iter().enumerate() {
+            let Some(task) = entry.as_ref() else {
+                continue;
+            };
+            let Some(target) = task.cpu_sleep_target else {
+                continue;
+            };
+            let (utime, stime, _, _) = task.mm.cpu_all();
+            if utime.saturating_add(stime) >= target {
+                self.sched.wake(TaskId(slot));
+            }
+        }
+    }
+
     /// The scheduler's whole turn: fire timers, bury the dead, move the
     /// clock on, choose. `None` means there is nothing to run and the caller
     /// should idle.
@@ -3373,6 +3415,7 @@ impl Table {
         if Self::core_slot() == 0 {
             self.check_itimers();
             self.check_posix_timers();
+            self.check_cpu_sleeps();
             self.reap();
             // The clock's finest reading, because a deadline is now a nanosecond
             // one (§10.7). A tick-only reading would make every sub-tick wait wake
@@ -3606,6 +3649,7 @@ impl Table {
             context,
             cpu_user: core::sync::atomic::AtomicU64::new(0),
             cpu_system: core::sync::atomic::AtomicU64::new(0),
+            cpu_sleep_target: None,
             rchar: core::sync::atomic::AtomicU64::new(0),
             wchar: core::sync::atomic::AtomicU64::new(0),
             syscr: core::sync::atomic::AtomicU64::new(0),
@@ -4174,6 +4218,13 @@ impl Table {
                 STACK_SIZE / 1024
             );
             mm::free_pages(stack.base, stack.order);
+            // A task a fatal signal ended inside a CPU-clock sleep never
+            // reached the wait's own clear, so the scan's gate has to be
+            // lowered here too - otherwise one death leaves every scheduler
+            // turn walking the table for a target nobody is waiting on.
+            if task.cpu_sleep_target.is_some() {
+                CPU_SLEEPERS.fetch_sub(1, Ordering::Relaxed);
+            }
             // Its numbers are forgotten where they were handed out, at every
             // level of its namespace chain: a number that outlived its task
             // would name whatever task next took the slot.
@@ -4854,6 +4905,38 @@ pub fn block_until_nanos(cond: impl Fn() -> bool, deadline: u64) -> WaitEnd {
 /// only place a handler's frame can be built.
 pub fn block_until_interruptible(cond: impl Fn() -> bool) -> WaitEnd {
     block_until_nanos(cond, u64::MAX)
+}
+
+/// Park until the running task's **process** CPU time reaches `target` ticks.
+///
+/// The clock is `CLOCK_PROCESS_CPUTIME_ID`: the group's own `utime + stime`,
+/// the pair `clock_gettime` answers from and any thread of the group may
+/// spend. There is no wall deadline to keep - the group could go quiet for as
+/// long as it likes - so the task is queued with no clock, and
+/// [`Table::check_cpu_sleeps`] wakes it once a tick charged to the group
+/// crosses the target. A catchable signal ends the wait as
+/// [`WaitEnd::Interrupted`], exactly as it does on the wall clocks; a fatal
+/// one ends the task inside the park (the ordinary contract of the
+/// interruption-aware waits), and `Table::reap` lowers [`CPU_SLEEPERS`] for
+/// the slot it frees.
+///
+/// The condition is handed the table ([`block_until_on_interruptible`])
+/// because the re-check inside `schedule` runs while that borrow is held; a
+/// `with_table` of its own there would nest two critical sections.
+pub fn sleep_until_process_cpu(target: u64) -> WaitEnd {
+    with_table(|t| {
+        t.task_mut(t.cur()).cpu_sleep_target = Some(target);
+    });
+    CPU_SLEEPERS.fetch_add(1, Ordering::Relaxed);
+    let end = block_until_on_interruptible(|t| {
+        let (utime, stime, _, _) = t.task(t.cur()).mm.cpu_all();
+        utime.saturating_add(stime) >= target
+    });
+    let cleared = with_table(|t| t.task_mut(t.cur()).cpu_sleep_target.take().is_some());
+    if cleared {
+        CPU_SLEEPERS.fetch_sub(1, Ordering::Relaxed);
+    }
+    end
 }
 
 /// [`block_until_interruptible`] for a caller that has something to give back

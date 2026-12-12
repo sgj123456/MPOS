@@ -129,6 +129,15 @@ pub(crate) static ITIMER_ARMED: core::sync::atomic::AtomicBool =
 pub(crate) static POSIX_TIMERS_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// How many tasks are parked on `CLOCK_PROCESS_CPUTIME_ID`: exactly those with
+/// a `Task::cpu_sleep_target`. The crossing is looked for once per scheduler
+/// turn ([`Table::check_cpu_sleeps`]); an empty machine should not pay that
+/// walk, so the scan is gated on this counter. Raised when a target is set,
+/// lowered when it is cleared - by the wait returning, or by `Table::reap`
+/// when a fatal signal ended the wait and the slot is being freed.
+pub(crate) static CPU_SLEEPERS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Slot 0 belongs to whatever was running when [`init`] was called. It adopts
 /// that stack instead of getting one, so there is nothing of ours to free.
 pub(crate) const BOOT_SLOT: usize = 0;
