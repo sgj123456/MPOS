@@ -159,11 +159,17 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       different cores merged byte by byte, because a user's `write(2)` runs in a syscall with
       interrupts masked, so when the kernel print holds the console wire `claim_wire` answers `None`
       and the user's bytes take the polled fallback straight to the PL011 while the owner's line
-      still drains from the transmit ring. The machine-wide one-writer rule therefore holds only for
-      writers that may park. The fix to make is an ordered non-parking path (queue into the ring,
-      drain a burst, no park; panic exempt), pinned by a four-core user write beside a kernel print.
-      The rule still ships as `home_core` until the console line-integrity, lost-task and
-      user-`SIGSEGV` shapes are understood (§17)
+      still drains from the transmit ring. The machine-wide one-writer rule therefore held only for
+      writers that may park. **An ordered non-parking path was built, pinned and withdrawn 2026-12-12:**
+every wire byte through the ring, a writer that cannot park retrying the claim while pumping the
+queue's front (`SerialRing::tx_pump`) and dropping past one second; the pin
+`smp.a_writer_that_cannot_park_queues_behind_the_owner` was green (and its counterfactual split
+the owner's line at 8 KiB), but the full gate lost three x86 lanes to silence and an aarch64
+verdict, because the mask bit is not "cannot park": on a single CPU the spinning syscall writer
+itself keeps the parked owner from running. The next design is the interrupt-context flag the
+`percpu` block reserves (`irq_depth`), wired at every trap entry, so a masked syscall writer parks
+and only a real trap retries/drops. The rule still ships as `home_core` until the lost-task and
+user-`SIGSEGV` shapes are understood (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)

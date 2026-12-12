@@ -1928,3 +1928,27 @@ drives a user write in a syscall beside a kernel print and requires every maxima
 recorded wire to be one line. The two timeouts and `t-prime`'s claim are separate
 placement leads: each run under the unexpressed rule fails a different handful of
 concurrency/timing programs, none with an exception since the picker guard.
+
+**The console's ordered non-parking writer: built, pinned, and withdrawn (2026-12-12).** The
+first implementation made a ring machine route **every** wire byte through the transmit queue and
+had a context that cannot park retry the wire claim while moving the queue's front itself
+(`SerialRing::tx_pump`, the drain interrupt's own function), dropping the line past a one-second
+bound; only a machine with no ring and the panic path still wrote the UART directly. Its pin,
+`smp.a_writer_that_cannot_park_queues_behind_the_owner`, was green on four cores (`kunit 76/0`,
+`211 ms` for the masked write beside `393 ms` for the owner's 17408-byte line) and its
+counterfactual reddened exactly as designed - the old polled fallback left "the owner's line
+reached the wire in an 8192-byte run, not 17408: the masked writer's bytes were spliced into it".
+**The full gate then failed it.** Three x86_64 lanes went silent for the harness's 90 s (0, 3 and
+4) and the aarch64 arm staged 369 programs but read 368 verdicts (`t-fd-name` had none). The
+mechanism is the premise the fix inherited from `may_park`: the mask bit is **not** "cannot park".
+A syscall runs masked and *can* park - the scheduler switches it out and the owner runs - but the
+fix sent it down the non-parking retry, which spins with interrupts masked. On a **single-CPU**
+lane the claim's owner can be a task parked mid-line on the **same core**: the spinner then keeps
+that owner from running, the claim cannot free, and after the one-second bound the writer drops
+its line - a dropped runner `echo` is a lost verdict (`t-fd-name`), and a program that writes
+repeatedly can keep the console almost silent (the three lanes). The code was withdrawn rather
+than shipped. **The next design holds:** `may_park` has to mean "not in a trap", not "IF set" - a
+per-context interrupt flag wired at every trap entry on both machines (the `percpu` block already
+reserves `irq_depth`), so a masked syscall writer **parks** on the claim (ordered, no spin, the
+owner runs) and only a true interrupt handler takes the bounded retry/drop. The pin and its
+counterfactual are kept in this record for that design to re-use.
