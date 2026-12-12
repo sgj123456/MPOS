@@ -139,7 +139,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       `mpos login:`, bisected to that commit, with one run faulting at `rip 0x1b` - the ring-3 code selector
       in a return frame read off a stack that never held it. The born-core answer is back in
       `sched::policy::may_run_within`, and the default returns only when a four-core disk boot is green with
-      it ([§17](notes/17-smp-deferral.md))
+      it ([§17](notes/17-smp-deferral.md)). **Re-measured 2026-12-12 with the C-layer prerequisites in
+      place** (`MPOS_CPUS=4` on the aarch64 arm): the four cores boot and an unexpressed-mask user task is
+      observed running on an AP (`/bin/t-iret` C0 -> C1, `/bin/t-nanosleep` on C2), but the full arm then
+      faults at `0xff00000000` through a formatting function pointer inside `vectors::synchronous` and
+      halts that core; the same four-core arm under the shipped `home_core` rule is green (369 programs,
+      kunit 432/0), so the rule stays `home_core` until the writer is found - the failure is
+      placement-specific and the next reading is the first fault's saved frame (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)

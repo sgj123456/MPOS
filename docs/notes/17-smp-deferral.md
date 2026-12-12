@@ -1101,6 +1101,39 @@ copied out before the delivery tail can rewrite the trap block), so the next cap
 corrupted callee-saved register on the way into or back out of a handler is the shape this log
 shows, and the register block is the reading that separates it from the shell's own bug.
 
+**The C-layer question, measured against the current tree (2026-12-12).** The online-set rule
+(`may_run_within`'s `u64::MAX` arm answering the online set) was re-tried with the three
+prerequisites read in code first. They are in place: every AP installs the boot processor's
+`TTBR1_EL1`/`TCR`/`MAIR`/`SCTLR`/`VBAR` at bring-up (`smp::start`'s handoff), so a user task's
+kernel-side mappings exist on any core; `Table::prepare` calls `hal::switch_to_root` on every
+dispatch, so its `TTBR0` root is loaded where it runs; aarch64's `Context::resume` reaches EL0
+through `enter_frame` on every resume, re-arming the per-core `ON_EXIT`/`KERNEL_SP` pair; and both
+EL1 trap stubs preserve `q0..q31`/`FPCR`/`FPSR` (2026-12-11). **Measured.** One CPU per lane (the
+sweep's default) is green under the rule (`PASS 369 programs, kunit 432/0`), which says nothing
+about placement - a one-core online set is the home core. The decisive shape is `MPOS_CPUS=4`
+(every lane four cores): the machines boot (`smp: 4 processor(s)`, `4 of 4 core(s) entered their
+own scheduler loop`, kunit 72/0), the disk root comes up, and user tasks do migrate - the per-slot
+state line read `/bin/t-iret` moving C0 -> C1 and `/bin/t-nanosleep` current on C2. Then
+t-nanosleep's first seconds on core 2 ended the core: `EXCEPTION: synchronous`, `ESR_EL1
+0x86000004` (EC 0x21, EL1h), `ELR_EL1 = FAR_EL1 = 0xff00000000`, core 2, and that core halted
+while the program was left pinned on it. Symbolized against an unstripped build
+(`CARGO_PROFILE_RELEASE_STRIP=none`, runtime address minus `0xffffffff80000000`): the fault is in
+`vectors::synchronous`'s own printing, `x30 = 0x3501ac` is the return after
+`bl core::fmt::write`, and the kernel branched to `0xff00000000` through a formatting function
+pointer. **What it answers.** The named prerequisites are not sufficient: an unexpressed-mask
+task still breaks the kernel when it migrates at four cores, and the visible failure is a
+corrupted function pointer in a path `home_core` never ran. The value's shape (a 64-bit pointer
+with `0xff` in byte four) is the `{ptr, vtable}` corruption class the 2026-12-11 SIMD fix hunted -
+that note already said the class was not re-measured under the fix, and this run is that
+re-measurement. The `home_core` rule stays until the writer is found. **The control is green:** the same
+`MPOS_CPUS=4` full arm under the shipped `home_core` rule is `PASS 369 programs, 6 lanes, kunit
+432/0` with no exception (`build/ctrl-home-4c-a64.log`), so the fault is placement-specific - the
+unexpressed-mask migration runs kernel code `home_core` never does - and not the host's load.
+Next: capture the *first* fault's caller (the dump's register block is its own, not the fault's -
+the EL1 sync stub's saved frame holds the interrupted `x0..x30`) and identify the store that wrote
+byte four of the pointer; the class's reading is the 16-byte `{ptr, vtable}` pair, and an
+`Arc<dyn Inode>` dispatch is the shape a user task's write exercises.
+
 **A birth-mask door makes the placement case deterministic.** `spawn_masked`
 (`src/sched/runtime/load.rs`) sets `affinity` before `push_ready`, the same
 shape `spawn_on_core` already used for one core, and the case now spawns
