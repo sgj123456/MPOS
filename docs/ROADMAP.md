@@ -144,8 +144,16 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       observed running on an AP (`/bin/t-iret` C0 -> C1, `/bin/t-nanosleep` on C2), but the full arm then
       faults at `0xff00000000` through a formatting function pointer inside `vectors::synchronous` and
       halts that core; the same four-core arm under the shipped `home_core` rule is green (369 programs,
-      kunit 432/0), so the rule stays `home_core` until the writer is found - the failure is
-      placement-specific and the next reading is the first fault's saved frame (§17)
+      kunit 432/0). **The first-fault frame named the real hole (2026-12-12):** a second four-core run
+      faulted at `0` switching into slot 6, and the interrupted registers name the scheduler/slot-6
+      `Context`s. `hand_over` recorded `switching_from` only for dying tasks, the table lock is released
+      before `switch_context` saves the outgoing registers, and the picker refused `currents` but not
+      `switching_from` - so another core could pick a yielded/preempted task and restore the stack the
+      old core was still writing. Every leaving task is now recorded and all three pick predicates
+      refuse it; the guarded four-core online arm has **no exception** (one failure left: `t-wait4`
+      parked while its child sits in no queue - a separate lost-task signature the state line named).
+      The rule still ships as `home_core` until that second signature and the two placement-assumption
+      pins are settled (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)

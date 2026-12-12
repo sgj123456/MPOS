@@ -2998,13 +2998,20 @@ impl Table {
         // `enter`, which clears the slot for the switch that already
         // completed.
         let leaving = self.cur();
-        let dying = self
-            .tasks
-            .get(leaving.0)
-            .and_then(|slot| slot.as_ref())
-            .is_some_and(|task| task.exited);
+        // Record the task this core is abandoning for **every** switch, not
+        // only a dying one: the table lock is released before the registers
+        // are saved, so `currents` stops naming the outgoing task a few
+        // instructions before its context is complete. Another core that picks
+        // a requeued (yielded or preempted) task in that window restores a
+        // stack this core is still writing - two cores on one context. The
+        // unexpressed-affinity rule measured it as a switch into slot 6 whose
+        // saved resume address was 0: `mpos_context_switch` -> `ret` ->
+        // instruction abort at 0, with this core's `x0`/`x1` the scheduler and
+        // slot-6 contexts (first-fault frame, 2026-12-12). The record is
+        // cleared at the scheduler loop's top, after the switch has finished
+        // writing.
         let pair = self.enter(self.sched_id());
-        if dying {
+        if !super::is_scheduler(leaving) {
             self.switching_from[Self::core_slot()] = leaving;
         }
         pair
@@ -3467,6 +3474,7 @@ impl Table {
                 sched,
                 tasks,
                 currents,
+                switching_from,
                 ..
             } = self;
             if slot == 0 {
@@ -3483,6 +3491,7 @@ impl Table {
                         !task.exited
                             && id != running
                             && !currents.contains(&id)
+                            && !switching_from.contains(&id)
                             && !task.ap_runnable
                             && Self::may_run_on(task, 0)
                     })
@@ -3505,6 +3514,7 @@ impl Table {
                             !task.exited
                                 && id != running
                                 && !currents.contains(&id)
+                                && !switching_from.contains(&id)
                                 && !task.user
                                 && !task.ap_runnable
                                 && task.affinity == u64::MAX
@@ -3524,7 +3534,11 @@ impl Table {
                 // room".
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
-                        if task.exited || id == running || currents.contains(&id) {
+                        if task.exited
+                            || id == running
+                            || currents.contains(&id)
+                            || switching_from.contains(&id)
+                        {
                             return false;
                         }
                         if task.ap_runnable {

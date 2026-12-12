@@ -1853,3 +1853,33 @@ a call either, and an exception is not a call. The DMA trace was not the wrong i
 device writes are absent; the writer was not a store to the stack or the heap at all - it was the
 interrupted code's own store of a clobbered register, which is why a stores-only watch and a
 rodata scan both read clean.
+
+**The mask-only ladder's context corruption: the picker never consulted `switching_from`
+(2026-12-12).** The first-fault frame (the EL1 sync stub now saves `x19..x28` beside the call save
+and `synchronous` prints the interrupted `x0..x30`) turned the wild-call captures into a
+diagnosis. The framed capture is `EXCEPTION: synchronous`, `ESR_EL1 0x86000005` (EC 0x21, EL1h),
+`ELR_EL1 = FAR_EL1 = 0` on core 2; its `first fault:` block reads `x0 = TABLE+0x241700` (a
+scheduler slot's `Context`), `x1 = TABLE+0xDF80` (slot 6's `Context`), `x11 =
+mpos_spin::MAX_HELD_AT_SWITCH`, `x30 = 0` - the switch into slot 6 restored a context whose
+resume address was 0, and the handler-state block beside it is the reporter's, which is why the
+earlier reading of the same dump mistook it for the fault's. **The hole.** `hand_over` recorded
+`switching_from[core]` only for a *dying* task (reap's guard); the table lock is released before
+`switch_context` saves the outgoing registers, and `Table::enter(next)` has already stopped
+naming the outgoing task in `currents`. A task that yields or is preempted is requeued ready in
+that same window, and the picker's three predicates refused `currents` but never
+`switching_from` - so another core, under the unexpressed rule, could pick it and restore the
+stack this core was still writing: two cores on one context, the resume address read from a
+half-saved frame. `home_core` cannot see it: the only core that may pick a home task is the one
+completing its switch. **The fix.** `hand_over` records every non-scheduler leaving task in
+`switching_from`, and all three pick predicates (the boot's own, its steal arm, the AP's own)
+refuse any task the array names; the record is cleared at the scheduler loop's top, after the
+switch has finished writing. **Measured.** The guarded four-core online arm (`MPOS_CPUS=4`,
+`build/exp-switchguard-4c.log`) has **no exception in any lane** - the previous two runs each
+lost a core - and one failure: `t-wait4 timeout=120s` on lane 3. Its state line at the hang is
+the next signature: the parent `7/161` parked at `block_until_uninterruptible` (`park 4`, syscall
+260 `wait4`) and the child `8/180:?` in **no queue at all** - not current, not ready, not asleep,
+not exited. That is a task the scheduler lost, not the context race this fix closes, and the
+state line named it without a second reproduction. The previous run's two placement-assumption
+failures (`t-blk-sleep`'s per-core iowait, `t-udpblock`'s block bound) did not recur. Next: the
+`?` slot's own record (its `switching_from` membership, last syscall and park) in the state
+line, then the path that dropped it.
