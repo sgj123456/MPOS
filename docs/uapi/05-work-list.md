@@ -10534,9 +10534,12 @@ divergence claim became an agreement on both arms.
 refused here; **item 288** closed it - the `Thread` clock carries the creating
 thread's slot **and its generation** and `exit` latches the final reading and
 disarms the timer, so `timer_settime` after that thread dies is `ESRCH` as on
-Linux (`docs/notes/` §6.168). `TIMER_ABSTIME` stays `EINVAL` on `timer_settime`
-(one clock, no absolute domain) - the `clock_nanosleep` door's monotonic/boottime
-absolute form is served since `6dbb1243` (`§6.97`). The alarm clocks answered
+Linux (`docs/notes/` §6.168). `timer_settime`'s `TIMER_ABSTIME` was refused
+here for every clock (one clock, no absolute domain); the monotonic pair is
+served since 2026-12-12 (the instant is a point on the tick counter the deadline
+keeps) and the realtime/TAI absolute form is the gap that remains - the
+`clock_nanosleep` door's monotonic/boottime absolute form has been served since
+`6dbb1243` (`§6.97`). The alarm clocks answered
 `EOPNOTSUPP` where Linux answers `EPERM`; `d06f3d97` closed that with the
 `CAP_WAKE_ALARM` guard - `EPERM` without the capability, served as the base clock
 with it, on the initial credentials (`§6.97`).
@@ -10556,7 +10559,7 @@ detail (`§6.124`).
 | `timer_create(good clock, broken sigevent, bad timer_t*)` | `EINVAL(22)` | `EFAULT(14)` (`out` checked before content) | `EINVAL(22)` |
 | `timer_create(good, NULL, bad timer_t*)` | `EFAULT(14)` | `EFAULT(14)` | `EFAULT(14)` |
 | `timer_settime(flags = 2 / 0x7ffffffe / 2^32\|2)` | `0`, timer armed | `EINVAL(22)` (every unknown bit refused) | `0`, timer armed |
-| `timer_settime(flags = TIMER_ABSTIME)` | arms an absolute timer | `EINVAL(22)` | `EINVAL(22)` — named gap: no `CLOCK_REALTIME` epoch |
+| `timer_settime(flags = TIMER_ABSTIME)` | arms an absolute timer | `EINVAL(22)` | served on MONOTONIC/BOOTTIME (2026-12-12, `§6.97`); `EINVAL(22)` on REALTIME/TAI — named gap: no timer that follows `settimeofday` |
 | `timer_settime(bad id, new ok, bad old_value)` | `EINVAL(22)` | `EFAULT(14)` (`old` checked first) | `EINVAL(22)` |
 | `timer_settime(good, bad nsec, bad old_value)` | `EINVAL(22)` | `EFAULT(14)` | `EINVAL(22)` |
 | `timer_settime(good, new ok, bad old_value)` | `EFAULT(14)` **and the timer is armed** | `EFAULT(14)`, timer **not** armed | `EFAULT(14)` and the timer is armed |
@@ -10586,10 +10589,12 @@ arm, then `timespec_ticks` -> `timer_arm` -> old pointer -> `write_itimerspec`;
 `user/tests/src/bin/time/t-timer-order.rs` (23 claims, host 23/23 and machine 23/23,
 counterfactually 11 red on `build/boot-timerorder-cf1.log`).
 
-**Named gaps this does not close.** `TIMER_ABSTIME` stays `EINVAL` (one
-monotonic clock, no absolute domain); signal numbers still stop at `SIGRTMIN`,
-alarm clocks still answer `EOPNOTSUPP` for Linux's `EPERM`, and the timer table
-is still eight fixed slots with reused ids. None is a refusal *order*.
+**Named gaps this does not close.** `TIMER_ABSTIME` on the **realtime** clock
+stays `EINVAL` (one monotonic clock, no `settimeofday`-following timer; the
+monotonic pair is served since 2026-12-12, `§6.97`); signal numbers still stop
+at `SIGRTMIN`, alarm clocks answer `EPERM` without `CAP_WAKE_ALARM` (served with
+it since `d06f3d97`), and the timer table is still eight fixed slots with reused
+ids. None is a refusal *order*.
 
 ### Item 239 — `setitimer`/`getitimer`: `which` is a 32-bit `int`, the refusal order, and the arm-before-`EFAULT` side effect
 
@@ -10625,7 +10630,8 @@ counterfactually 8 red on `build/boot-itimer-cf1.log`, restored green on `build/
 
 **Named gaps this does not close.** `ITIMER_VIRTUAL`/`ITIMER_PROF` are installed and read back but
 never expire (the expiry scan covers REAL only; closing it also needs §2.13's delivery path).
-`TIMER_ABSTIME` for `timer_*` stays `EINVAL` (§6.124). None is a refusal order or a word width.
+`TIMER_ABSTIME` on `timer_*` is served on the monotonic pair since 2026-12-12 and refused on
+realtime/TAI (the named wall-clock gap, `§6.97`, `§6.124`). None is a refusal order or a word width.
 
 ### Item 240 — `/proc/uptime`: two zero-padded columns, and the idle column is a counter
 

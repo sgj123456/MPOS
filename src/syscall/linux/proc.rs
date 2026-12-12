@@ -5576,7 +5576,8 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
     // timer - Linux's own answer, measured: `timer_settime` after the thread
     // dies is `ESRCH`, not `EINVAL`.
     let clock = match clockid {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => TimerClock::Wall,
+        CLOCK_REALTIME | CLOCK_TAI => TimerClock::Wall,
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME => TimerClock::Monotonic,
         CLOCK_PROCESS_CPUTIME_ID => TimerClock::Process,
         // `CLOCK_THREAD_CPUTIME_ID` counts the **creating thread's** CPU and
         // stops when that thread exits - measured on Linux 7.3.4, so the clock
@@ -5675,19 +5676,13 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
 /// `timer_settime(timerid, flags, new_value, old_value)`.
 ///
 /// The `flags` word is Linux's 32-bit `unsigned int`: every bit past
-/// `TIMER_ABSTIME` is **ignored**, not refused, and the verdict lives in
-/// `abi::timer_settime_flags_verdict` where the host tests can reach it.
-/// `TIMER_ABSTIME` itself stays `EINVAL` — this kernel keeps one monotonic
-/// clock and has no `CLOCK_REALTIME` epoch to name an absolute deadline
-/// against, so the honest refusal is a named gap (`§6.124`), not a relative arm
-/// dressed up as an absolute one. Linux *does* arm an absolute timer; that
-/// half is the gap. The refusal is checked after the new-value pointer (a
-/// broken pointer still answers `EFAULT`) but before any arm, so an `EINVAL`
-/// never leaves a relative timer running behind it. A bad id or malformed
-/// `timespec` answers `EINVAL` on both machines, so the flag's placement is
-/// invisible there; the one corner the gap cannot share is `ABSTIME` with a
-/// broken `old_value`, where this kernel's honest `EINVAL` stands in for a
-/// call the host would have armed.
+/// `TIMER_ABSTIME` is **ignored**, not refused, and bit 0 is read as
+/// `abi::timer_settime_absolute`. An absolute arm is served on the clocks whose
+/// reading is the tick counter - `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME` - where the
+/// named instant *is* the deadline; the wall clock's absolute form
+/// (`CLOCK_REALTIME`/`TAI`) would have to follow `settimeofday` and the CPU
+/// clocks' instant is on their own counters, so those answer `EINVAL` from the
+/// arm door - the named gaps, refused before the timer is mutated (`§6.97`).
 ///
 /// The judgement order is the host's, not a convenient one
 /// (the final.c/oldarm.c probes, 7.2.14): the new-value
@@ -5708,14 +5703,12 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
     if new_ptr == 0 || !buffer_ok(new_ptr, ITIMERSPEC_SIZE, false, from_user) {
         return err::EFAULT;
     }
-    // `flags` is judged after the new pointer (Linux's `settime(good, ABSTIME,
-    // new=1)` is `EFAULT`, not an errno about the flag) but before any arm: a
-    // refused `TIMER_ABSTIME` must not leave a relative timer running behind
-    // its `EINVAL`. The only bit refused here is bit 0 — every other bit is
-    // ignored (`abi::timer_settime_flags_verdict`, `§6.124`).
-    if let Err(e) = abi::timer_settime_flags_verdict(flags) {
-        return e;
-    }
+    // `flags` is read after the new pointer (Linux's `settime(good, ABSTIME,
+    // new=1)` is `EFAULT`, not a judgement about the flag). Bit 0 asks for an
+    // absolute deadline; every other bit is ignored (`§6.124`). Whether that
+    // absolute arm can be exact is the timer's own clock's question, answered
+    // by the arm door below before anything is mutated.
+    let absolute = abi::timer_settime_absolute(flags);
     let (isec, insec, vsec, vnsec) = unsafe {
         let word = |n: usize| (new_ptr as *const i64).add(n).read_unaligned();
         (word(0), word(1), word(2), word(3))
@@ -5746,10 +5739,11 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
     // reading left to arm a deadline against, which is exactly Linux's word for
     // it (the disarm.c probe, `§6.168`).
     let (old_interval, old_remaining) =
-        match crate::sched::timer_arm(id, interval_ticks, value_ticks) {
+        match crate::sched::timer_arm(id, interval_ticks, value_ticks, absolute) {
             crate::sched::TimerArm::Armed(interval, remaining) => (interval, remaining),
             crate::sched::TimerArm::NoSuchTimer => return err::EINVAL,
             crate::sched::TimerArm::ClockGone => return err::ESRCH,
+            crate::sched::TimerArm::ClockNotAbsolute => return err::EINVAL,
         };
     if old_ptr != 0 {
         if !buffer_ok(old_ptr, ITIMERSPEC_SIZE, true, from_user) {

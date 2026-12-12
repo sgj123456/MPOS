@@ -1200,7 +1200,14 @@ pub enum TimerNotify {
 /// timer's clock disagree with the clock it named (`§6.123`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TimerClock {
-    /// The machine's tick counter: what `CLOCK_REALTIME`/`MONOTONIC` read.
+    /// The monotonic clock: the machine's tick counter, and the one clock an
+    /// **absolute** arm can name exactly - the instant is a point on the same
+    /// counter the deadline arithmetic keeps (`CLOCK_MONOTONIC`, and
+    /// `CLOCK_BOOTTIME` where this machine has no suspend to tell them apart).
+    Monotonic,
+    /// The wall clock: an epoch over the same counter (`CLOCK_REALTIME`,
+    /// `CLOCK_TAI`). A relative arm sleeps the same span; an absolute one
+    /// would have to follow `settimeofday`, which is the named gap.
     Wall,
     /// The owning thread group's own CPU time, in ticks, for
     /// `CLOCK_PROCESS_CPUTIME_ID`.
@@ -1241,7 +1248,7 @@ impl TimerClock {
     /// needs no conversion.
     fn now(self, wall: u64, group_cpu: u64, thread_cpu: Option<u64>) -> u64 {
         match self {
-            TimerClock::Wall => wall,
+            TimerClock::Monotonic | TimerClock::Wall => wall,
             TimerClock::Process => group_cpu,
             // The rule is the `abi` leaf's (`thread_clock_reading`), so the host
             // test that pins it pins the arithmetic this line uses. `None` -
@@ -5288,6 +5295,11 @@ pub enum TimerArm {
     /// `timer_settime` answers `ESRCH` (3). The clock has no reading left to
     /// arm a deadline against, and `ESRCH` is Linux's word for exactly that.
     ClockGone,
+    /// The timer's clock cannot name an **absolute** deadline exactly: the
+    /// wall clock would have to follow `settimeofday`, and a CPU clock's
+    /// instant is on its own counter - answered `EINVAL` (Linux serves both;
+    /// the wall half is the named gap).
+    ClockNotAbsolute,
 }
 
 /// Arm or disarm the running task's timer `slot`, reporting the state it
@@ -5300,7 +5312,14 @@ pub enum TimerArm {
 /// reading are in hand - a caller converting a timespec into a tick-counter
 /// value would arm a CPU-time timer against machine uptime, which is the defect
 /// this signature exists to make unspellable (`§6.123`).
-pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
+///
+/// `absolute` says `value_ticks` **is** the deadline (a `TIMER_ABSTIME` arm)
+/// rather than a span from now. Only the monotonic clock can name it exactly -
+/// its reading is the very tick counter the deadline arithmetic keeps; the wall
+/// clock's instant would have to follow `settimeofday` and a CPU clock's is on
+/// its own counter, so those answer [`TimerArm::ClockNotAbsolute`] rather than
+/// arm against the wrong base (`§6.97`).
+pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64, absolute: bool) -> TimerArm {
     if value_ticks != 0 {
         POSIX_TIMERS_ARMED.store(true, Ordering::Relaxed);
     }
@@ -5316,6 +5335,13 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
             Some(timer) => timer.clock,
             None => return TimerArm::NoSuchTimer,
         };
+        // An absolute arm names the deadline itself, which only the monotonic
+        // clock's reading can be: refused before anything is mutated, so the
+        // caller's timer keeps the state it had (`timer_settime` reports it
+        // back only on success anyway).
+        if absolute && !matches!(clock, TimerClock::Monotonic) {
+            return TimerArm::ClockNotAbsolute;
+        }
         let thread_now = match clock.thread() {
             Some((thread, generation)) => self_task_cpu(t, thread, generation),
             None => None,
@@ -5339,7 +5365,13 @@ pub fn timer_arm(id: usize, interval_ticks: u64, value_ticks: u64) -> TimerArm {
             timer.deadline.map_or(0, |d| d.saturating_sub(now)),
         );
         timer.interval_ticks = interval_ticks;
-        timer.deadline = (value_ticks != 0).then(|| now + value_ticks);
+        timer.deadline = (value_ticks != 0).then(|| {
+            if absolute {
+                value_ticks
+            } else {
+                now + value_ticks
+            }
+        });
         // Arming is what resets `it_overrun_last`, and a disarm resets it too:
         // measured on 7.3.4, a timer read once with 2 overruns answered 0 as
         // soon as it was disarmed, and re-arming answered 0 as well

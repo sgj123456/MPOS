@@ -1128,10 +1128,13 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
   `old_value` answers `EFAULT` **after** the timer is already armed (the host
   reads `remaining=3599.999944756` right after such a call) rather than leaving
   the timer unarmed; `timer_gettime` judges the id (`EINVAL`) before its output
-  buffer (`EFAULT`). The flags word now lives in one host-testable pure
-  verdict, the four check orders are the handler's statement sequence, and
-  `TIMER_ABSTIME` stays an honest `EINVAL` named gap (one monotonic clock, no
-  `CLOCK_REALTIME` epoch). Pinned by `t-timer-order` (23 claims, counterfactually
+  buffer (`EFAULT`). The flags word now lives in one host-testable pure read
+  (`abi::timer_settime_absolute`), the four check orders are the handler's
+  statement sequence, and `TIMER_ABSTIME` is served on the monotonic pair since
+  2026-12-12 (the instant is a point on the tick counter the deadline keeps) -
+  the `CLOCK_REALTIME`/`TAI` absolute form stays the honest `EINVAL` named gap
+  because a `settimeofday` must move it (`§6.97`, `§6.124`). Pinned by
+  `t-timer-order` (23 claims, counterfactually
   11 red, including the arm-with-`EFAULT` side effect that a right errno alone
   would miss) (§6.124, item 238)
 - [x] `setitimer`/`getitimer` judge in Linux's order, and `which` is an `int` —

@@ -54,11 +54,11 @@
 //! two claims below that name the numbers (`SIGEV_NONE (1)` is accepted, and a
 //! `SIGEV_NONE` expiry queues nothing) are what found it.
 //!
-//! One of the no-std claims is a *divergence* rather than a translation:
-//! `TIMER_ABSTIME` is refused because this kernel keeps one clock and has no
-//! absolute domain to measure a deadline against, where Linux arms the timer.
-//! It accepts the host's own answer under `MPOS_ON_HOST=1`, printing what it
-//! was.
+//! The `TIMER_ABSTIME` divergence narrowed: an absolute arm is served on the
+//! monotonic pair, whose reading is the very tick counter the deadline keeps -
+//! a future instant is armed, a past one due at once. The **realtime** absolute
+//! arm stays refused (its epoch moves under `settimeofday`), where Linux arms
+//! it; that claim accepts the host's own answer under `MPOS_ON_HOST=1`.
 //!
 //! `CLOCK_PROCESS_CPUTIME_ID` **used to be** the second divergence - the claim
 //! below read "a clock with no accounting behind it is EOPNOTSUPP" - and
@@ -754,7 +754,12 @@ fn main() {
         Errno::INVAL,
     );
 
-    // === TIMER_ABSTIME: the honest refusal, measured against a host =========
+    // === TIMER_ABSTIME: an instant on the monotonic counter =================
+    // The timer's clock is `CLOCK_MONOTONIC`, whose reading is the tick counter
+    // the deadline arithmetic keeps, so an absolute arm names the deadline
+    // exactly: a future instant is armed, a past one is due at once. The
+    // realtime absolute form stays the named gap - a `settimeofday` would have
+    // to move it, and Linux arms it.
     let mut abs_id: i32 = -1;
     ok_is(
         &mut r,
@@ -762,27 +767,99 @@ fn main() {
         timer_create(libc::CLOCK_MONOTONIC, &silent, &mut abs_id),
         0,
     );
-    let abstime = timer_settime(abs_id, 1 /* TIMER_ABSTIME */, &Itimerspec::one_shot(1));
-    match abstime {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let read_now = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    check_with(
+        &mut r,
+        "the monotonic clock reads for the abstime check",
+        read_now == 0,
+        read_now,
+    );
+    let mut future = TimeSpec {
+        tv_sec: now.tv_sec as libc::c_long,
+        tv_nsec: now.tv_nsec as libc::c_long,
+    };
+    future.tv_nsec += 30_000_000;
+    if future.tv_nsec >= 1_000_000_000 {
+        future.tv_nsec -= 1_000_000_000;
+        future.tv_sec += 1;
+    }
+    let future_spec = Itimerspec {
+        interval: TimeSpec::zero(),
+        value: future,
+    };
+    ok_is(
+        &mut r,
+        "an absolute arm on the monotonic clock is served",
+        timer_settime(abs_id, 1 /* TIMER_ABSTIME */, &future_spec),
+        0,
+    );
+    let mut cur = Itimerspec {
+        interval: TimeSpec::zero(),
+        value: TimeSpec::zero(),
+    };
+    let read_back = timer_gettime(abs_id, &mut cur);
+    check_with(
+        &mut r,
+        "and its remaining time is the span to that instant, within a tick",
+        read_back == Ok(0) && (0..=40).contains(&cur.remaining_ms()),
+        cur.remaining_ms(),
+    );
+    // A deadline already past is due at once: the value reads zero.
+    let past_spec = Itimerspec::one_shot(1);
+    ok_is(
+        &mut r,
+        "a past absolute deadline is armed and due",
+        timer_settime(abs_id, 1 /* TIMER_ABSTIME */, &past_spec),
+        0,
+    );
+    let mut past_cur = Itimerspec {
+        interval: TimeSpec::zero(),
+        value: TimeSpec::zero(),
+    };
+    let read_past = timer_gettime(abs_id, &mut past_cur);
+    check_with(
+        &mut r,
+        "and a past absolute deadline reads zero remaining",
+        read_past == Ok(0) && past_cur.remaining_ms() == 0,
+        past_cur.remaining_ms(),
+    );
+    let _ = timer_delete(abs_id);
+
+    // The realtime absolute form is this kernel's named gap: `EINVAL` here
+    // (one clock, and its epoch moves under `settimeofday`); the host arms it,
+    // so under a hosted run its answer stands.
+    let mut rt_id: i32 = -1;
+    ok_is(
+        &mut r,
+        "a realtime timer for the abstime gap is made",
+        timer_create(libc::CLOCK_REALTIME, &silent, &mut rt_id),
+        0,
+    );
+    let realtime_abs = timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &past_spec);
+    match realtime_abs {
         Err(e) if e == Errno::INVAL => r.check(
-            "TIMER_ABSTIME is EINVAL (one clock, no absolute domain)",
+            "a realtime absolute arm is refused here (the named gap)",
             true,
         ),
         Ok(0) if host_run() => {
             println!(
-                "note: this host's kernel arms an absolute timer, where mpos has one clock and no absolute domain"
+                "note: this host's kernel arms a realtime absolute timer, where mpos has no timer that follows settimeofday"
             );
             r.check(
-                "TIMER_ABSTIME is EINVAL (one clock, no absolute domain)",
+                "a realtime absolute arm is refused here (the named gap)",
                 true,
             );
         }
         other => r.check(
-            &format!("TIMER_ABSTIME is EINVAL (one clock, no absolute domain) (got {other:?})"),
+            &format!("a realtime absolute arm is refused here (the named gap) (got {other:?})"),
             false,
         ),
     }
-    let _ = timer_delete(abs_id);
+    let _ = timer_delete(rt_id);
 
     // === the musl shape: a thread, SIGRTMIN, SIGEV_THREAD_ID ================
     //
