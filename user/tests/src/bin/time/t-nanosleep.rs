@@ -121,10 +121,13 @@ fn main() {
     // The monotonic absolute form is the one this kernel serves: the counter
     // the wait is measured against is the timeline CLOCK_MONOTONIC names. A
     // deadline already past returns at once (measured on the host: 0), and a
-    // future one sleeps at least its span.
-    let now = clock_gettime(ClockId::Monotonic);
+    // future one sleeps at least its span. The `Instant` starts **before** the
+    // clock read that builds the deadline: a preemption between the two is
+    // invisible to a window that starts later, and it can leave the "future"
+    // deadline already past by the time the call enters - the shape that read
+    // 9.4 ms of a 20 ms span on a loaded aarch64 lane.
     let past = Timespec {
-        tv_sec: now.tv_sec.saturating_sub(1),
+        tv_sec: clock_gettime(ClockId::Monotonic).tv_sec.saturating_sub(1),
         tv_nsec: 0,
     };
     let begun = Instant::now();
@@ -136,13 +139,14 @@ fn main() {
         ),
         matches!(past_answer, Ok(())) && past_elapsed < Duration::from_millis(100),
     );
+    let begun = Instant::now();
+    let now = clock_gettime(ClockId::Monotonic);
     let mut future = now;
     future.tv_nsec += 20_000_000;
     if future.tv_nsec >= 1_000_000_000 {
         future.tv_nsec -= 1_000_000_000;
         future.tv_sec += 1;
     }
-    let begun = Instant::now();
     let future_answer = clock_nanosleep_absolute(ClockId::Monotonic, &future);
     let future_elapsed = begun.elapsed();
     r.check(
@@ -150,7 +154,7 @@ fn main() {
             "a future absolute MONOTONIC deadline sleeps to it ({future_answer:?}, {future_elapsed:?})"
         ),
         matches!(future_answer, Ok(()))
-            && future_elapsed >= Duration::from_millis(10)
+            && future_elapsed >= Duration::from_millis(15)
             && future_elapsed < Duration::from_secs(5),
     );
 
