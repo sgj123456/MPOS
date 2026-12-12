@@ -2778,9 +2778,13 @@ pub(super) fn handle_nanosleep(args: [usize; ARG_COUNT], from_user: bool) -> isi
 /// `clock_nanosleep(clk_id, flags, req, rem)`.
 ///
 /// The relative form (flags = 0) sleeps exactly as `nanosleep` does, whatever
-/// clock it names: mpos keeps one clock. `TIMER_ABSTIME` has no absolute time
-/// to be measured against and answers `EINVAL` rather than sleeping the wrong
-/// duration.
+/// clock it names: mpos keeps one clock. The **absolute** form
+/// (`TIMER_ABSTIME`) is served on `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, whose
+/// timeline is this kernel's counter - the caller names an instant on the clock
+/// the wait is measured against, and a deadline already past returns at once.
+/// `CLOCK_REALTIME`/`CLOCK_TAI` keep the `EINVAL`: their deadline is wall time,
+/// which `settimeofday` may move, and a timer that follows the adjustment is
+/// the named gap.
 ///
 /// The **raw** door follows Linux's negative errno convention (`-EINVAL`,
 /// `-EINTR`). The positive error `clock_nanosleep(3)` documents belongs to the
@@ -2815,15 +2819,53 @@ pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) 
         2..=3 => return err::EOPNOTSUPP,
         _ => return err::EINVAL,
     }
-    if flags & TIMER_ABSTIME != 0 {
-        return err::EINVAL;
-    }
+    // The pointer is read before the absolute form is judged, which is Linux's
+    // order: `clock_nanosleep(0, TIMER_ABSTIME, NULL, ...)` is `EFAULT`, not a
+    // refusal for the clock.
     if req == 0 {
         return err::EFAULT;
+    }
+    if flags & TIMER_ABSTIME != 0 {
+        if !matches!(clk_id, 1 | 7) {
+            return err::EINVAL;
+        }
+        return sleep_until_timespec(req, from_user);
     }
     // `clock_nanosleep(clk_id, flags, req, rem)` - the remainder rides in the
     // fourth argument, one along from `nanosleep`'s.
     sleep_for_timespec(req, args[3], from_user)
+}
+
+/// `clock_nanosleep`'s absolute form on the clocks whose timeline is this
+/// kernel's counter: `tv_sec`/`tv_nsec` name the instant, not a span, and a
+/// deadline already past returns at once (measured on the host: a past
+/// absolute deadline answers 0). `rem` is **unused** under `TIMER_ABSTIME` -
+/// Linux's contract - so an interrupted wait writes nothing back.
+fn sleep_until_timespec(req: usize, from_user: bool) -> isize {
+    if !buffer_ok(req, 16, false, from_user) {
+        return err::EFAULT;
+    }
+    let (tv_sec, tv_nsec) = unsafe {
+        (
+            (req as *const i64).read_unaligned(),
+            ((req + 8) as *const i64).read_unaligned(),
+        )
+    };
+    // Linux's `timespec64_valid`: a negative second or a nanosecond outside
+    // `[0, 1e9)` is `EINVAL` before the deadline is compared.
+    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+        return err::EINVAL;
+    }
+    let deadline = (tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(tv_nsec as u64);
+    if deadline <= crate::hal::since_boot_nanos() {
+        return 0;
+    }
+    match crate::sched::block_until_nanos(|| false, deadline) {
+        crate::sched::WaitEnd::Interrupted => err::EINTR,
+        _ => 0,
+    }
 }
 
 /// Sleep out the `struct timespec` at `req`, with Linux's validation: the

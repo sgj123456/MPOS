@@ -8,15 +8,20 @@
 //! request answers 0 and really takes somewhere between 40 ms and 5 s (the
 //! tick is coarse below; a stuck sleep is a bug above), a zero request
 //! answers 0 immediately, and tv_nsec of exactly 1e9 is EINVAL.
-//! clock_nanosleep sleeps relatively whatever clock it names, and refuses
-//! TIMER_ABSTIME with EINVAL - mpos keeps no absolute time to be measured
-//! against, a documented refusal rather than a wrong duration.
+//! clock_nanosleep sleeps relatively whatever clock it names; its
+//! TIMER_ABSTIME form is served on `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME` - an
+//! absolute instant on the counter the kernel waits against, with a past
+//! deadline returning at once. The **realtime** absolute form is the documented
+//! refusal: a `settimeofday` would have to move its deadline, which needs a
+//! timer this kernel does not have.
 //!
 //! `rustix::thread::nanosleep` binds the two-word call and returns the
-//! three-way `NanosleepRelativeResult` the claims read, so four of the six
-//! are pure rustix. The clock_nanosleep pair rides the same module's
-//! relative/absolute doors - which is what lets the TIMER_ABSTIME refusal
-//! be pinned through the *same* wrapper shape a caller uses.
+//! three-way `NanosleepRelativeResult` the claims read, so most of them are
+//! pure rustix. The clock_nanosleep claims ride the same module's
+//! relative/absolute doors - which is what pins the refusal and the served
+//! absolute form through the *same* wrapper shape a caller uses.
+
+use std::time::{Duration, Instant};
 
 use mpos_user_tests::Report;
 use rustix::io::Errno;
@@ -111,6 +116,42 @@ fn main() {
     r.check(
         "TIMER_ABSTIME is refused with EINVAL",
         abstime_refused || mpos_user_tests::host_run(),
+    );
+
+    // The monotonic absolute form is the one this kernel serves: the counter
+    // the wait is measured against is the timeline CLOCK_MONOTONIC names. A
+    // deadline already past returns at once (measured on the host: 0), and a
+    // future one sleeps at least its span.
+    let now = clock_gettime(ClockId::Monotonic);
+    let past = Timespec {
+        tv_sec: now.tv_sec.saturating_sub(1),
+        tv_nsec: 0,
+    };
+    let begun = Instant::now();
+    let past_answer = clock_nanosleep_absolute(ClockId::Monotonic, &past);
+    let past_elapsed = begun.elapsed();
+    r.check(
+        &format!(
+            "a past absolute MONOTONIC deadline returns at once ({past_answer:?}, {past_elapsed:?})"
+        ),
+        matches!(past_answer, Ok(())) && past_elapsed < Duration::from_millis(100),
+    );
+    let mut future = now;
+    future.tv_nsec += 20_000_000;
+    if future.tv_nsec >= 1_000_000_000 {
+        future.tv_nsec -= 1_000_000_000;
+        future.tv_sec += 1;
+    }
+    let begun = Instant::now();
+    let future_answer = clock_nanosleep_absolute(ClockId::Monotonic, &future);
+    let future_elapsed = begun.elapsed();
+    r.check(
+        &format!(
+            "a future absolute MONOTONIC deadline sleeps to it ({future_answer:?}, {future_elapsed:?})"
+        ),
+        matches!(future_answer, Ok(()))
+            && future_elapsed >= Duration::from_millis(10)
+            && future_elapsed < Duration::from_secs(5),
     );
 
     r.finish()
