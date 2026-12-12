@@ -2781,6 +2781,14 @@ pub(super) fn handle_nanosleep(args: [usize; ARG_COUNT], from_user: bool) -> isi
 /// clock it names: mpos keeps one clock. `TIMER_ABSTIME` has no absolute time
 /// to be measured against and answers `EINVAL` rather than sleeping the wrong
 /// duration.
+///
+/// The **raw** door follows Linux's negative errno convention (`-EINVAL`,
+/// `-EINTR`). The positive error `clock_nanosleep(3)` documents belongs to the
+/// C API, where the libc negates the kernel's value: measured raw on the host
+/// (the cns-probe), `syscall(SYS_clock_nanosleep, 999, …)` answers -1 with
+/// errno 22, while the libc function answers 22. Returning the positive form
+/// from the kernel double-negates it - std's `thread::sleep` asserted
+/// `left: -4, right: 4` on an interrupted sleep.
 pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     const TIMER_ABSTIME: usize = 0x1;
     let (clk_id, flags, req) = (args[0], args[1], args[2]);

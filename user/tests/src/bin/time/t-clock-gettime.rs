@@ -130,7 +130,11 @@ fn main() {
     // clock_nanosleep shares the gate: a nonexistent clock is EINVAL before
     // it sleeps, rather than sleeping on the default and answering 0. The
     // raw four-word call again, because rustix's relative/absolute pair
-    // cannot name clock 999 either.
+    // cannot name clock 999 either. The **raw** door follows Linux's negative
+    // errno convention, so `libc::syscall` reports it as -1/errno; the
+    // positive `22` the C API returns is the libc's negation of that value
+    // (measured raw on the host, the cns-probe: the syscall itself answers
+    // -1/errno 22). That is why this claim keeps the `refused` shape.
     let one_ns = libc::timespec {
         tv_sec: 0,
         tv_nsec: 1,
