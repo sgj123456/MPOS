@@ -10,6 +10,7 @@ use super::STACK_ORDER;
 use super::STACK_SIZE;
 use super::STARTED;
 use super::USER_STACK_TOP;
+use super::WALL_SLEEPERS;
 use super::table_mut;
 /// The interrupt stack `id` will run on, for a pin that compares it with the
 /// top of `id`'s stack. See [`Table::irq_stack_top_for`].
@@ -1364,6 +1365,14 @@ pub(crate) struct Task {
     /// crosses this number, and [`Table::check_cpu_sleeps`] wakes the task.
     /// `None` whenever the task is not parked on that clock.
     pub(crate) cpu_sleep_target: Option<u64>,
+    /// The **wall-clock instant** at which the task's
+    /// `clock_nanosleep(CLOCK_REALTIME/TAI, TIMER_ABSTIME)` ends, in
+    /// nanoseconds since the epoch. The wait names a wall instant, so a
+    /// settled clock re-derives its deadline rather than keeping the span it
+    /// converted at entry: [`crate::sched::wake_wall_sleepers`] wakes it, and
+    /// the loop in [`sleep_until_wall`] recomputes after the anchor moved.
+    /// `None` whenever the task is not parked on a wall absolute sleep.
+    pub(crate) wall_sleep: Option<u64>,
     /// The context switches **this thread** has taken, split the way
     /// `getrusage` splits them: `(voluntary, involuntary)`.
     ///
@@ -2217,6 +2226,7 @@ impl Task {
             cpu_user: core::sync::atomic::AtomicU64::new(0),
             cpu_system: core::sync::atomic::AtomicU64::new(0),
             cpu_sleep_target: None,
+            wall_sleep: None,
             rchar: core::sync::atomic::AtomicU64::new(0),
             wchar: core::sync::atomic::AtomicU64::new(0),
             syscr: core::sync::atomic::AtomicU64::new(0),
@@ -3650,6 +3660,7 @@ impl Table {
             cpu_user: core::sync::atomic::AtomicU64::new(0),
             cpu_system: core::sync::atomic::AtomicU64::new(0),
             cpu_sleep_target: None,
+            wall_sleep: None,
             rchar: core::sync::atomic::AtomicU64::new(0),
             wchar: core::sync::atomic::AtomicU64::new(0),
             syscr: core::sync::atomic::AtomicU64::new(0),
@@ -4224,6 +4235,10 @@ impl Table {
             // turn walking the table for a target nobody is waiting on.
             if task.cpu_sleep_target.is_some() {
                 CPU_SLEEPERS.fetch_sub(1, Ordering::Relaxed);
+            }
+            // The same lower for a wall absolute sleep a fatal signal ended.
+            if task.wall_sleep.is_some() {
+                WALL_SLEEPERS.fetch_sub(1, Ordering::Relaxed);
             }
             // Its numbers are forgotten where they were handed out, at every
             // level of its namespace chain: a number that outlived its task
@@ -4935,6 +4950,86 @@ pub fn sleep_until_process_cpu(target: u64) -> WaitEnd {
     let cleared = with_table(|t| t.task_mut(t.cur()).cpu_sleep_target.take().is_some());
     if cleared {
         CPU_SLEEPERS.fetch_sub(1, Ordering::Relaxed);
+    }
+    end
+}
+
+/// The monotonic nanosecond a **wall instant** names under the current boot
+/// anchor: the one conversion the wall-clock waits share, so an absolute
+/// sleep and an absolute timer cannot come to different deadlines for the
+/// same instant (`§6.97`).
+fn wall_instant_mono(instant: u64) -> u64 {
+    instant.saturating_sub(hal::boot_epoch().saturating_mul(1_000_000_000))
+}
+
+/// Wake every task parked on a **wall-clock absolute** instant, after the
+/// boot epoch moved (`settimeofday`/`clock_settime`, Linux's
+/// `clock_was_set`).
+///
+/// The sleeper's deadline is a reading of the anchor, so the wake only makes
+/// it recompute: [`sleep_until_wall`]'s loop re-reads `hal::boot_epoch` and
+/// parks again with what is left under the new clock. A missed wake is safe
+/// for the same reason a missed scheduler wake is: the park's own closure
+/// re-checks the recomputed deadline under the table lock, and the anchor was
+/// written before this walk ran.
+pub fn wake_wall_sleepers() {
+    if WALL_SLEEPERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    with_table(|t| {
+        for (slot, entry) in t.tasks.iter().enumerate() {
+            if entry.as_ref().is_some_and(|task| task.wall_sleep.is_some()) {
+                t.sched.wake(TaskId(slot));
+            }
+        }
+    });
+}
+
+/// Park until the **wall-clock instant** `instant` (nanoseconds since the
+/// epoch), recomputing the deadline whenever a clock set wakes the task.
+///
+/// This is `clock_nanosleep(CLOCK_REALTIME/TAI, TIMER_ABSTIME)`, so the wait
+/// names a point on the wall clock rather than a span: a forward set past
+/// the instant ends it at once (Linux returns 0), and a backward one pushes
+/// it out by the span the clock took away. The deadline cannot be handed to
+/// [`block_until_nanos`] because that door keeps one fixed number; the loop
+/// here is its shape with the conversion redone each pass, and
+/// [`wake_wall_sleepers`] is the door that makes a pass happen after a set.
+/// A catchable signal ends the wait as [`WaitEnd::Interrupted`] (Linux's
+/// `EINTR`); a fatal one ends the task inside the park, and `Table::reap`
+/// lowers [`WALL_SLEEPERS`] for the slot it frees.
+pub fn sleep_until_wall(instant: u64) -> WaitEnd {
+    with_table(|t| {
+        t.task_mut(t.cur()).wall_sleep = Some(instant);
+    });
+    WALL_SLEEPERS.fetch_add(1, Ordering::Relaxed);
+    let end = loop {
+        if let Some(sig) = take_fatal_signal() {
+            die_of_fatal_signal(sig);
+        }
+        if with_table(|t| table_has_deliverable(t)) {
+            break WaitEnd::Interrupted;
+        }
+        if hal::since_boot_nanos() >= wall_instant_mono(instant) {
+            break WaitEnd::Condition;
+        }
+        schedule(|t| {
+            let now = hal::since_boot_nanos();
+            let deadline = wall_instant_mono(instant);
+            if table_has_deliverable(t) || now >= deadline {
+                t.requeue_current();
+            } else {
+                let id = t.cur();
+                let priority = t.task(id).priority;
+                t.sched.advance(now);
+                t.sched
+                    .sleep(id, priority, deadline.saturating_sub(now).max(1));
+            }
+        });
+    };
+    let cleared = with_table(|t| t.task_mut(t.cur()).wall_sleep.take().is_some());
+    if cleared {
+        WALL_SLEEPERS.fetch_sub(1, Ordering::Relaxed);
     }
     end
 }

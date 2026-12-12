@@ -10544,10 +10544,11 @@ relative realtime arm stays monotonic on both kernels. Only the CPU clocks'
 absolute arms remain refused, because their instants are on their own counters.
 The `clock_nanosleep` door's monotonic/boottime absolute form has been served
 since `6dbb1243`; its process-CPU-clock form (a span of the group's own
-`utime + stime`, absolute or relative, woken on CPU accounting) and its alarm
-pair (`CAP_WAKE_ALARM`'s, judged after the request, with the realtime id's
-absolute form keeping the wall-clock `EINVAL`) since 2026-12-12, while the
-thread CPU clock is `EINVAL` there as on Linux (`§6.97`). The alarm clocks answered
+`utime + stime`, absolute or relative, woken on CPU accounting), its
+**wall-clock** absolute form (the wait keeps the instant and a settled clock
+moves it), and its alarm pair (`CAP_WAKE_ALARM`'s, judged after the request,
+both clocks' absolute forms served) since 2026-12-12, while the thread CPU
+clock is `EINVAL` there as on Linux (`§6.97`). The alarm clocks answered
 `EOPNOTSUPP` where Linux answers `EPERM`; `d06f3d97` closed that with the
 `CAP_WAKE_ALARM` guard - `EPERM` without the capability, served as the base clock
 with it, on the initial credentials (`§6.97`).

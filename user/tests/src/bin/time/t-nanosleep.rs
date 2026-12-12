@@ -11,9 +11,11 @@
 //! clock_nanosleep sleeps relatively whatever clock it names; its
 //! TIMER_ABSTIME form is served on `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME` - an
 //! absolute instant on the counter the kernel waits against, with a past
-//! deadline returning at once. The **realtime** absolute form is the documented
-//! refusal: a `settimeofday` would have to move its deadline, which needs a
-//! timer this kernel does not have.
+//! deadline returning at once - and on the **wall** clocks since 2026-12-12:
+//! the wait keeps the wall instant it named, so a `settimeofday` that jumps
+//! past it ends the sleep at once and a backward one pushes it out by the
+//! span the clock took away (the two clock-moving claims are the guest's,
+//! because a host run as an ordinary user cannot set the clock).
 //!
 //! The **CPU-time** clocks are a different kind of span, measured on the host
 //! (the `probe_cpu_nanosleep.c` probe, 7.3.x): `CLOCK_PROCESS_CPUTIME_ID`
@@ -30,8 +32,8 @@
 //! `CAP_WAKE_ALARM`'s on this door, measured the same way: as uid 1000 both
 //! ids answer `EPERM` for every form, but a null request is `EFAULT` and a
 //! malformed `tv_nsec` is `EINVAL` first; as root they are served by their
-//! base clock, and only the realtime id's absolute form keeps this kernel's
-//! wall-clock `EINVAL` (Linux would serve that one too).
+//! base clock, relative and absolute alike (the realtime id's absolute form
+//! rides the wall-clock sleep above).
 //!
 //! `rustix::thread::nanosleep` binds the two-word call and returns the
 //! three-way `NanosleepRelativeResult` the claims read, so most of them are
@@ -102,6 +104,35 @@ fn arm_alarm(micros: i64) {
 /// while it is set.
 static BURN: AtomicBool = AtomicBool::new(true);
 
+/// `clock_gettime(CLOCK_REALTIME)` as the wire record: the instant a wall
+/// absolute sleep names.
+fn wall_now() -> libc::timespec {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    ts
+}
+
+/// `clock_settime(CLOCK_REALTIME, at)`: 0 or `-1`/errno.
+fn set_wall_clock(at: &libc::timespec) -> isize {
+    unsafe {
+        libc::syscall(
+            libc::SYS_clock_settime,
+            libc::CLOCK_REALTIME as usize,
+            at as *const libc::timespec as usize,
+        ) as isize
+    }
+}
+
+/// `ts` moved by `millis`, normalized into the two-field shape.
+fn shift_ms(ts: &mut libc::timespec, millis: i64) {
+    let total = ts.tv_nsec + millis * 1_000_000;
+    ts.tv_sec += total.div_euclid(1_000_000_000);
+    ts.tv_nsec = total.rem_euclid(1_000_000_000);
+}
+
 fn main() {
     println!("t-nanosleep");
     let mut r = Report::new();
@@ -163,34 +194,109 @@ fn main() {
         ),
     );
 
-    // TIMER_ABSTIME needs an absolute time to be measured against, and mpos
-    // keeps none: the refusal is EINVAL, by design, rather than a sleep of
-    // the wrong duration. On real Linux the same call would *sleep* until
-    // the deadline (a past deadline answers EINTR/EAGAIN with the remainder
-    // written back), so this claim pins mpos's documented refusal; the
-    // module comment says which. Both doors read it: rustix's wrapper
-    // surfaces the refusal as Err(Errno::INVAL), the raw four-word call
-    // leaves it in errno (batch 12's shape).
-    // On real Linux the same call would *sleep* to the deadline (measured
-    // here: it returns 0 for a past one); mpos refuses it with EINVAL by
-    // design, which the module comment names. The wrapper is the door the
-    // claim is stated at; the payload sweep pins the refusal.
-    // The claim is mpos's documented refusal, and it holds on both machines
-    // of the sweep. On real Linux the same call *sleeps* to the deadline
-    // instead (measured here: a past deadline answers 0), so under a hosted
-    // run this line records Linux's answer rather than this kernel's, and
-    // says so; the payload sweep pins the refusal.
-    let abstime_refused = matches!(
-        clock_nanosleep_absolute(ClockId::Realtime, &ms1),
-        Err(Errno::INVAL)
-    );
-    if !abstime_refused {
-        println!("note: TIMER_ABSTIME slept to its deadline - Linux's answer, not mpos's refusal");
-    }
+    // A **past** wall-clock absolute instant is due at once, on both machines:
+    // the sleep follows the wall clock now, so the one-time refusal has become
+    // Linux's own answer.
+    let begun = Instant::now();
+    let realtime_past = clock_nanosleep_absolute(ClockId::Realtime, &ms1);
+    let realtime_past_elapsed = begun.elapsed();
     r.check(
-        "TIMER_ABSTIME is refused with EINVAL",
-        abstime_refused || mpos_user_tests::host_run(),
+        &format!(
+            "a past absolute REALTIME deadline returns at once \
+             ({realtime_past:?}, {realtime_past_elapsed:?})"
+        ),
+        matches!(realtime_past, Ok(())) && realtime_past_elapsed < Duration::from_millis(100),
     );
+
+    // A **future** one sleeps to its instant, the same shape as the monotonic
+    // pair above - the `Instant` starts before the clock read for the reason
+    // that claim records.
+    let begun = Instant::now();
+    let mut realtime_future = clock_gettime(ClockId::Realtime);
+    realtime_future.tv_nsec += 20_000_000;
+    if realtime_future.tv_nsec >= 1_000_000_000 {
+        realtime_future.tv_nsec -= 1_000_000_000;
+        realtime_future.tv_sec += 1;
+    }
+    let realtime_future_answer = clock_nanosleep_absolute(ClockId::Realtime, &realtime_future);
+    let realtime_future_elapsed = begun.elapsed();
+    r.check(
+        &format!(
+            "a future absolute REALTIME deadline sleeps to it \
+             ({realtime_future_answer:?}, {realtime_future_elapsed:?})"
+        ),
+        matches!(realtime_future_answer, Ok(()))
+            && realtime_future_elapsed >= Duration::from_millis(15)
+            && realtime_future_elapsed < Duration::from_secs(5),
+    );
+
+    // And a settled clock moves it: the wait keeps the wall instant, so a
+    // forward set past it ends the sleep at once and a backward one pushes it
+    // out by the span the clock took away. The clock moves from a helper
+    // thread while this one sleeps; a host run as an ordinary user cannot set
+    // the clock, so those claims are the guest's.
+    if !mpos_user_tests::host_run() {
+        let restore = wall_now();
+        let mut at = wall_now();
+        shift_ms(&mut at, 5_000);
+        let mut ahead = restore;
+        shift_ms(&mut ahead, 3_600_000);
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            set_wall_clock(&ahead)
+        });
+        let begun = Instant::now();
+        let forward_answer = clock_nanosleep_absolute(
+            ClockId::Realtime,
+            &Timespec {
+                tv_sec: at.tv_sec,
+                tv_nsec: at.tv_nsec,
+            },
+        );
+        let forward_elapsed = begun.elapsed();
+        let moved = mover.join().expect("the clock-moving thread joins");
+        r.check(
+            &format!(
+                "a +1h set makes a five-second absolute REALTIME sleep end at once \
+                 ({forward_answer:?}, set {moved}, {forward_elapsed:?})"
+            ),
+            matches!(forward_answer, Ok(()))
+                && moved == 0
+                && forward_elapsed < Duration::from_secs(1),
+        );
+        let _ = set_wall_clock(&restore);
+
+        let restore = wall_now();
+        let mut at = wall_now();
+        shift_ms(&mut at, 1_000);
+        let mut back = restore;
+        shift_ms(&mut back, -1_000);
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            set_wall_clock(&back)
+        });
+        let begun = Instant::now();
+        let backward_answer = clock_nanosleep_absolute(
+            ClockId::Realtime,
+            &Timespec {
+                tv_sec: at.tv_sec,
+                tv_nsec: at.tv_nsec,
+            },
+        );
+        let backward_elapsed = begun.elapsed();
+        let moved = mover.join().expect("the clock-moving thread joins");
+        r.check(
+            &format!(
+                "a -1s set pushes a one-second absolute REALTIME sleep out to two \
+                 ({backward_answer:?}, set {moved}, {backward_elapsed:?})"
+            ),
+            matches!(backward_answer, Ok(()))
+                && moved == 0
+                && backward_elapsed >= Duration::from_millis(1_700)
+                && backward_elapsed < Duration::from_secs(5),
+        );
+        let _ = set_wall_clock(&restore);
+    }
 
     // The monotonic absolute form is the one this kernel serves: the counter
     // the wait is measured against is the timeline CLOCK_MONOTONIC names. A
@@ -435,11 +541,11 @@ fn main() {
     // Measured on the host (`probe_alarm_nanosleep.c`): as uid 1000 both ids
     // are EPERM for every form, but a null pointer is EFAULT and a malformed
     // tv_nsec is EINVAL *before* the capability is asked; as root the relative
-    // spans are served by the base clock and so is the boottime id's absolute
-    // form, while the realtime id's absolute form is the wall-clock sleep this
-    // kernel still refuses (Linux serves it). The guest's init is root, so the
-    // served half is the guest's; the refusal half is a child's, which drops
-    // to nobody as `t-timer-create`'s alarm claim does.
+    // spans are served by the base clock, the boottime id's absolute form on
+    // the monotonic counter and the realtime id's on the wall-clock sleep
+    // (both measured: the absolute past instants answer 0). The guest's init
+    // is root, so the served half is the guest's; the refusal half is a
+    // child's, which drops to nobody as `t-timer-create`'s alarm claim does.
     let zero_ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -476,8 +582,8 @@ fn main() {
             &mut scratch,
         );
         r.check(
-            "while CLOCK_REALTIME_ALARM's absolute form keeps the wall clock's named gap",
-            refused(realtime_alarm_absolute, libc::EINVAL),
+            "and CLOCK_REALTIME_ALARM's absolute form is the wall clock's, served too",
+            realtime_alarm_absolute == 0,
         );
     }
     let unprivileged_alarms = unsafe { libc::fork() };

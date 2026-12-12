@@ -12,11 +12,12 @@
  *   1. A one-shot whose instant a forward set jumped past fires **once** -
  *      the clock jumped over it; it did not tick once per second of the jump.
  *   2. A periodic timer whose instant the same jump passed reports the
- *      expirations the jump **coalesced**: 3599 for a +1 h jump with a 1 s
- *      interval, 3 for a +3 s jump, and the read after it finds the next one
- *      on the same grid. (The first run of this probe measured the +1 h case
- *      as 0 because the previous case left the clock an hour ahead; the
- *      restore before each jump is why the final number is 3599.)
+ *      expirations the jump **coalesced**: about 3600 for a +1 h jump with a
+ *      1 s interval (3599 or 3600 depending on the sub-second phase), 3 for a
+ *      +3 s jump, and the read after it finds the next one on the same grid.
+ *      (The first run of this probe measured the +1 h case as 0 because the
+ *      previous case left the clock an hour ahead; the restore before each
+ *      jump is why the final number is the coalesced count.)
  *   3. A `TFD_TIMER_CANCEL_ON_SET` timer's first read after the set answers
  *      ECANCELED and the read after that is EAGAIN: the cancellation is one
  *      read's, consumed by it (`timerfd_canceled` restores `moffs`).

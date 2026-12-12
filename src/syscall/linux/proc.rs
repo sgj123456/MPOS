@@ -2779,12 +2779,11 @@ pub(super) fn handle_nanosleep(args: [usize; ARG_COUNT], from_user: bool) -> isi
 ///
 /// The relative form (flags = 0) sleeps exactly as `nanosleep` does, whatever
 /// clock it names: mpos keeps one clock. The **absolute** form
-/// (`TIMER_ABSTIME`) is served on `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, whose
-/// timeline is this kernel's counter - the caller names an instant on the clock
-/// the wait is measured against, and a deadline already past returns at once.
-/// `CLOCK_REALTIME`/`CLOCK_TAI` keep the `EINVAL`: their deadline is wall time,
-/// which `settimeofday` may move, and a sleep that follows the adjustment is
-/// still the named gap (a POSIX wall timer follows it since `§6.97`).
+/// (`TIMER_ABSTIME`) is served on the wall clocks (`CLOCK_REALTIME`,
+/// `CLOCK_TAI`, the realtime alarm clock) through the loop that follows a
+/// settled clock, and on the clocks whose timeline is this kernel's counter
+/// (`CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`, the boottime alarm clock) as a fixed
+/// deadline - a deadline already past returns at once on either kind.
 ///
 /// The **raw** door follows Linux's negative errno convention (`-EINVAL`,
 /// `-EINTR`). The positive error `clock_nanosleep(3)` documents belongs to the
@@ -2842,16 +2841,23 @@ pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) 
     // does: after the request, before the clock's absolute form. With the
     // capability the timer sleeps on its base clock - `8` is wall time, `9`
     // boottime - which for the **relative** form is the same span every
-    // relative sleep above takes; `9`'s absolute form is on the monotonic
-    // counter this kernel keeps, while `8`'s stays the same wall-clock
-    // `EINVAL` the plain realtime clock gets (a sleep that follows
-    // `settimeofday` is the named gap).
+    // relative sleep above takes, and for the absolute form is that clock's
+    // own instant: `9` on the monotonic counter this kernel keeps, `8` on the
+    // wall clock the loop below follows.
     if matches!(clk_id, 8 | 9)
         && !crate::sched::current_credentials().capable(crate::cred::CAP_WAKE_ALARM)
     {
         return alarm_nanosleep_gate(req, from_user);
     }
     if flags & TIMER_ABSTIME != 0 {
+        // The wall clocks' absolute form names a wall instant, and this
+        // kernel keeps a sleep that follows a settled clock now
+        // ([`sleep_until_wall_timespec`], Linux's `clock_nanosleep` on a
+        // realtime hrtimer). The monotonic pair and the boottime alarm clock
+        // name instants on the counter the wait is measured against.
+        if matches!(clk_id, 0 | 8 | 11) {
+            return sleep_until_wall_timespec(req, from_user);
+        }
         if !matches!(clk_id, 1 | 7 | 9) {
             return err::EINVAL;
         }
@@ -2914,6 +2920,36 @@ fn sleep_until_timespec(req: usize, from_user: bool) -> isize {
         return 0;
     }
     match crate::sched::block_until_nanos(|| false, deadline) {
+        crate::sched::WaitEnd::Interrupted => err::EINTR,
+        _ => 0,
+    }
+}
+
+/// `clock_nanosleep`'s absolute form on the **wall** clocks
+/// (`CLOCK_REALTIME`, `CLOCK_TAI`, and the realtime alarm clock's base): the
+/// caller names an instant on a clock `settimeofday` can move, so the wait
+/// keeps the instant and recomputes its deadline when the clock is set
+/// (Linux's realtime hrtimer). A forward set past the instant ends the sleep
+/// at once; a backward one pushes it out by the span the clock took away.
+/// `rem` is unused under `TIMER_ABSTIME`, the same contract the monotonic
+/// absolute form has.
+fn sleep_until_wall_timespec(req: usize, from_user: bool) -> isize {
+    if !buffer_ok(req, 16, false, from_user) {
+        return err::EFAULT;
+    }
+    let (tv_sec, tv_nsec) = unsafe {
+        (
+            (req as *const i64).read_unaligned(),
+            ((req + 8) as *const i64).read_unaligned(),
+        )
+    };
+    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+        return err::EINVAL;
+    }
+    let instant = (tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(tv_nsec as u64);
+    match crate::sched::sleep_until_wall(instant) {
         crate::sched::WaitEnd::Interrupted => err::EINTR,
         _ => 0,
     }

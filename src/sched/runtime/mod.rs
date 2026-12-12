@@ -138,6 +138,16 @@ pub(crate) static POSIX_TIMERS_ARMED: core::sync::atomic::AtomicBool =
 pub(crate) static CPU_SLEEPERS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+/// How many tasks are parked on a **wall-clock absolute** sleep
+/// (`clock_nanosleep(CLOCK_REALTIME/TAI, TIMER_ABSTIME)`): exactly those with
+/// a `Task::wall_sleep`. A clock set walks them to recompute their deadlines
+/// ([`wake_wall_sleepers`]), and the walk is gated on this counter so an
+/// ordinary set does not scan the table. Raised at arm, lowered when the
+/// wait returns or when `Table::reap` frees a task a fatal signal ended
+/// inside the wait.
+pub(crate) static WALL_SLEEPERS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Slot 0 belongs to whatever was running when [`init`] was called. It adopts
 /// that stack instead of getting one, so there is nothing of ours to free.
 pub(crate) const BOOT_SLOT: usize = 0;

@@ -1699,6 +1699,7 @@ fn set_wall_clock(epoch: u64) {
     // converted under, and the ones that asked to hear about the set are
     // told. A relative arm, wall clocks included, is untouched - it runs on
     // the monotonic clock on both kernels (`§6.97`).
+    crate::sched::wake_wall_sleepers();
     crate::sched::retime_wall_timers();
     crate::vfs::timerfd::clock_was_set();
 }
