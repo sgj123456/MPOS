@@ -1040,6 +1040,16 @@ the placement case to print the mask it read back *in the failing run* (the
 `case_check!` is there, the failure was not caught with it), and capture the
 stalled lane's per-core state before the quiet limit fires.
 
+**The stall's instrument now names the machine's readings (2026-12-12).** `arm_progress_heartbeat`
+prints `ticks`, `wall` and `intr` beside the scheduler's `quiet`/`turns`, and dumps the per-core
+task/dispatched state every fourth beat even when the quiet limit is not reached: `quiet_ms` is the
+**minimum** syscall age over cores, so one program still entering syscalls hides a lane whose other
+cores are stopped - which is how an eight-second limit can stay silent through a two-minute timeout.
+The three readings separate the shapes: a tick storm makes `ticks` race `wall` and `intr`; a lost
+wake leaves all three advancing with `0 scheduler turn(s)`; a dead clock leaves them all still. No
+stall reproduced in four six-lane x86_64 sweeps after the instrument (`PASS 370 programs, kunit
+450/0` each), so what it reads on the next one is still the open question.
+
 **A birth-mask door makes the placement case deterministic.** `spawn_masked`
 (`src/sched/runtime/load.rs`) sets `affinity` before `push_ready`, the same
 shape `spawn_on_core` already used for one core, and the case now spawns

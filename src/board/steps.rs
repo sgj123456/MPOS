@@ -289,14 +289,28 @@ pub fn smp_work_probe() {
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub fn arm_progress_heartbeat() {
     const QUIET_LIMIT: u64 = 8_000;
+    // Every fourth beat prints the fuller state even when a live core keeps
+    // `quiet_ms` small: that metric is the **minimum** syscall age over cores,
+    // so one program still issuing calls can hide a lane whose other cores are
+    // stopped - the ambiguity the four-core `t-thread-join` stalls were read
+    // with.
+    static BEATS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     mpos::sched::runtime_spawn_report(|| {
         loop {
             mpos::sched::sleep_ticks(250);
             let quiet = mpos::sched::latency::quiet_ms();
             let (turns, since_turn) = mpos::sched::latency::turn_record();
-            if quiet > QUIET_LIMIT {
+            // The machine's own readings beside the scheduler's: a stalled lane
+            // whose tick counter races the wall clock (a storm) reads here, and
+            // so does one where neither moves.
+            let ticks = mpos::hal::ticks();
+            let wall = mpos::hal::since_boot_nanos() / 1_000_000;
+            let intr = mpos::hal::interrupts_taken();
+            let beat = BEATS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if quiet > QUIET_LIMIT || beat % 4 == 3 {
                 mpos::println!(
-                    "mpos: quiet for {quiet}ms, {turns} scheduler turn(s), last {since_turn}ms ago"
+                    "mpos: quiet for {quiet}ms, {turns} scheduler turn(s), last {since_turn}ms ago, \
+                     ticks {ticks}, wall {wall}ms, intr {intr}"
                 );
                 mpos::println!("{}", mpos::sched::runtime_machine_state());
                 for id in 0..mpos::percpu::MAX_CPUS as u32 {
@@ -312,7 +326,8 @@ pub fn arm_progress_heartbeat() {
                 }
             } else {
                 mpos::println!(
-                    "mpos: alive, quiet for {quiet}ms, {turns} turn(s), last {since_turn}ms ago"
+                    "mpos: alive, quiet for {quiet}ms, {turns} turn(s), last {since_turn}ms ago, \
+                     ticks {ticks}, wall {wall}ms, intr {intr}"
                 );
             }
         }
