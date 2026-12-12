@@ -1979,3 +1979,21 @@ of the masked line, not 1 (the masked write took 1046 ms, the owner's 1374 ms)` 
 writer spun out the one-second claim bound while the owner stayed parked on the same core, then
 its line was dropped. Full gate `build/gate-irqctx2.log` exit 0: stage 1 `1716 passed, 0 failed`,
 x86_64 `pass=370`, aarch64 `pass=369`, kunit `456/0` and `438/0`.
+
+**The lost child was a stop cleared inside the park (2026-12-12).** The `?` slot the four-core
+online-rule runs printed - a parent in `block_until_uninterruptible` for `wait4` beside a child in
+no queue - had one reachable mechanism in the park loop. `park` checks `trace.stop` once outside
+the table lock, then its `schedule` prepare closure checks it again under the lock and sleeps. A
+`SIGCONT` that lands between the two checks clears the stop and wakes - and the wake finds no
+sleeper, because the task is in neither queue yet. The closure's `if stop.is_none() { return; }`
+then switched the task away without putting it anywhere: not current, not ready, not sleeping,
+not exited. The `SIGKILL` early return inside the lock had the same shape. Both now
+`requeue_current()` before returning, so the next pass of the park loop sees the cleared stop (or
+the fatal signal) and leaves. The pin is deterministic rather than a race:
+`sched.a_cleared_stop_does_not_lose_the_task` spawns a kernel task on a second core that parks on
+a group stop, wakes it without clearing the stop, waits for the selftest gate the park loop opens
+between its check and its sleep, then clears the stop and releases the gate; the task must come
+back and finish. Counterfactual (both `requeue_current()` calls removed):
+`sched.a_cleared_stop_does_not_lose_the_task FAILED: a stop cleared between the check and the
+sleep left the task in no queue`. Full gate `build/gate-park2.log` exit 0: host `1716/0`, x86_64
+`pass=370` kunit `462/0`, aarch64 `pass=369` kunit `444/0`.

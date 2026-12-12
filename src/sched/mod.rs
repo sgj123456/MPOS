@@ -102,6 +102,9 @@ pub fn runtime_task_states() -> alloc::string::String {
 pub fn runtime_spawn_report(body: impl FnOnce() + Send + 'static) -> TaskId {
     runtime::spawn_permanent(body, policy::Priority::LOW)
 }
+/// The selftest door the `sched` suite's park pin asks.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::pin_park_requeues_when_stop_cleared;
 /// The selftest doors the boot's `smp` suite asks.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;

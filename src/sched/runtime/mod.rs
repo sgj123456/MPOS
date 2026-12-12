@@ -64,6 +64,8 @@ pub(crate) use task::{affinity_of, set_affinity};
 /// pin compares to prove a scheduler task keeps its trampoline clear.
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use task::{irq_top_for, stack_top_of};
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use trace::pin_park_requeues_when_stop_cleared;
 pub use trace::*;
 pub use trail::*;
 

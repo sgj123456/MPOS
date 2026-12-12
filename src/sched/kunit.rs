@@ -101,6 +101,10 @@ pub const SUITE: Suite = Suite {
             name: "el1_irq_keeps_the_simd_registers",
             run: el1_irq_keeps_the_simd_registers,
         },
+        Case {
+            name: "a_cleared_stop_does_not_lose_the_task",
+            run: a_cleared_stop_does_not_lose_the_task,
+        },
     ],
 };
 
@@ -1013,4 +1017,14 @@ fn slot_details() -> alloc::vec::Vec<(usize, bool, bool, u64)> {
             })
             .collect()
     })
+}
+
+/// A stop cleared between `park`'s check and its sleep must not lose the task.
+///
+/// The cross-core window and its `?`-slot counterfactual are
+/// [`crate::sched::pin_park_requeues_when_stop_cleared`]'s; this is the suite
+/// entry that runs it. A one-core boot has nothing to interleave with, and the
+/// door says so.
+fn a_cleared_stop_does_not_lose_the_task(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    crate::sched::pin_park_requeues_when_stop_cleared()
 }

@@ -673,15 +673,35 @@ pub(crate) fn park(regs: &mut AbiRegs, stop: Stop) {
         if with_table(|t| t.task(id).trace.stop.is_none()) {
             break;
         }
+        #[cfg(all(target_os = "none", feature = "selftest"))]
+        if PARK_PIN_GATE.load(core::sync::atomic::Ordering::Acquire) == 1 {
+            // The pin below opens the exact window: this task has checked its
+            // stop record and has not yet taken the table for the sleep.
+            PARK_PIN_GATE.store(2, core::sync::atomic::Ordering::Release);
+            let deadline = crate::hal::since_boot_nanos() + 2_000_000_000;
+            while PARK_PIN_GATE.load(core::sync::atomic::Ordering::Acquire) == 2
+                && crate::hal::since_boot_nanos() < deadline
+            {
+                core::hint::spin_loop();
+            }
+        }
         schedule(|t| {
             if t.task(id).trace.stop.is_none() {
+                // A `SIGCONT` landed between the check above and this lock: it
+                // cleared the stop and its wake found no sleeper, so returning
+                // here would leave the task in no queue at all - the `?` slot
+                // `docs/notes/` §17 records. Put it back on the ready queue; the
+                // loop's next pass sees the cleared stop and leaves.
+                t.requeue_current();
                 return;
             }
             // The same question inside the lock, so a `SIGKILL` that lands
             // between the check above and the sleep below cannot be lost to
             // it: the loop answers it on the next pass instead of sleeping
-            // through it.
+            // through it. That next pass only exists because the task is
+            // requeued here.
             if t.task(id).signals & signal::bit(signal::SIGKILL) != 0 {
+                t.requeue_current();
                 return;
             }
             let priority = t.task(id).priority;
@@ -696,6 +716,97 @@ pub(crate) fn park(regs: &mut AbiRegs, stop: Stop) {
         });
     }
     *regs = with_table(|t| t.task(id).trace.regs).unwrap_or(snapshot);
+}
+
+/// The selftest gate [`pin_park_requeues_when_stop_cleared`] opens in [`park`]:
+/// 0 idle, 1 armed, 2 the task stands between its stop check and its sleep.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+static PARK_PIN_GATE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(all(target_os = "none", feature = "selftest"))]
+static PARK_PIN_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A stop cleared between `park`'s check and its sleep must not lose the task.
+///
+/// This is the `?` slot `docs/notes/` §17 records: `SIGCONT` clears
+/// `trace.stop` and wakes under the table lock, while the stopping task has
+/// already checked its stop record and has not yet taken the lock for the
+/// sleep. The wake finds no sleeper; a `park` that returned there left the task
+/// in no queue at all, so its parent's `wait4` never heard of it.
+///
+/// The pin makes the window deterministic instead of racing it. A kernel task
+/// is spawned on the second core and calls [`park`] with a group stop; the
+/// case wakes it (the "spurious wake" a signal makes) and waits for the gate
+/// the park loop opens after its stop check. It then clears the stop - the
+/// `SIGCONT` half - and releases the gate. The task must come back, see the
+/// stop gone and finish; a `park` that returned from the prepare closure
+/// without requeueing leaves `PARK_PIN_DONE` false.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn pin_park_requeues_when_stop_cleared() -> Result<(), alloc::string::String> {
+    use core::sync::atomic::Ordering;
+
+    if crate::percpu::attached() < 2 {
+        // One core cannot interleave the clear with the check; the shape this
+        // pins is cross-core by construction.
+        return Ok(());
+    }
+    PARK_PIN_GATE.store(1, Ordering::Release);
+    PARK_PIN_DONE.store(false, Ordering::Release);
+    let id = crate::sched::spawn_on_core(1, || {
+        let mut regs: AbiRegs = [0u64; ABI_REG_COUNT];
+        park(
+            &mut regs,
+            Stop {
+                signal: signal::SIGSTOP,
+                event: PTRACE_EVENT_NONE,
+                traced: false,
+                reported: false,
+                message: 0,
+                delivering: None,
+                syscall: None,
+                group: true,
+                listening: false,
+            },
+        );
+        PARK_PIN_DONE.store(true, Ordering::Release);
+    });
+
+    // Wait for the task to record its stop and sleep in the first park turn.
+    let deadline = hal::since_boot_nanos() + 2_000_000_000;
+    while !with_table(|t| t.task(id).trace.stop.is_some()) && hal::since_boot_nanos() < deadline {
+        crate::sched::sleep_ticks(1);
+    }
+    if !with_table(|t| t.task(id).trace.stop.is_some()) {
+        PARK_PIN_GATE.store(0, Ordering::Release);
+        return Err("the parking task never recorded its stop".into());
+    }
+    // Wake it without clearing the stop: the loop checks the record and opens
+    // the gate. The real `SIGCONT` clears the record in the same lock as the
+    // wake; clearing after the check is the window.
+    let _ = with_table(|t| t.sched.wake(id));
+    let deadline = hal::since_boot_nanos() + 2_000_000_000;
+    while PARK_PIN_GATE.load(Ordering::Acquire) != 2 && hal::since_boot_nanos() < deadline {
+        crate::sched::sleep_ticks(1);
+    }
+    if PARK_PIN_GATE.load(Ordering::Acquire) != 2 {
+        PARK_PIN_GATE.store(0, Ordering::Release);
+        return Err("the parking task never reached the check before its sleep".into());
+    }
+    with_table(|t| {
+        if let Some(task) = t.tasks.get_mut(id.0).and_then(Option::as_mut) {
+            task.trace.stop = None;
+        }
+    });
+    PARK_PIN_GATE.store(0, Ordering::Release);
+    let deadline = hal::since_boot_nanos() + 2_000_000_000;
+    while !PARK_PIN_DONE.load(Ordering::Acquire) && hal::since_boot_nanos() < deadline {
+        crate::sched::sleep_ticks(1);
+    }
+    if !PARK_PIN_DONE.load(Ordering::Acquire) {
+        return Err(
+            "a stop cleared between the check and the sleep left the task in no queue".into(),
+        );
+    }
+    Ok(())
 }
 
 /// The stop a successful `execve` leaves a traced task in.

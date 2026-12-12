@@ -173,8 +173,15 @@ owner line parks mid-line and a 96-byte masked write arrives whole, `123-133 ms`
 `247-262 ms` on x86_64 and `12-26 ms` behind `32-49 ms` on aarch64 - is green in full gate
 `build/gate-irqctx2.log` exit 0: host `1716/0`, x86_64 `pass=370` kunit `456/0`, aarch64
 `pass=369` kunit `438/0`; the mask-bit counterfactual drops the masked line at the one-second
-bound (`0 intact runs`, 1046 ms). The rule still ships as `home_core` until the lost-task and
-user-`SIGSEGV` shapes are understood (§17)
+bound (`0 intact runs`, 1046 ms). **One lost-task shape is closed (2026-12-12):** the `?` child
+was a `SIGCONT` that cleared a group stop between `park`'s stop check and the table lock its sleep
+takes; the wake found no sleeper and the prepare closure's early return left the task in no queue.
+Both early returns (stop cleared, `SIGKILL`) now `requeue_current()`, pinned deterministically by
+`sched.a_cleared_stop_does_not_lose_the_task` (a second core opens the window; counterfactual: `a
+stop cleared between the check and the sleep left the task in no queue`) in full gate
+`build/gate-park2.log` exit 0: host `1716/0`, x86_64 `pass=370` kunit `462/0`, aarch64
+`pass=369` kunit `444/0`. The rule still ships as `home_core` until the remaining
+user-`SIGSEGV` and timeout shapes are understood (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)
