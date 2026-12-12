@@ -5569,13 +5569,12 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
     // host, a 30 ms CPU-time timer fired zero times across 200 ms of `usleep`
     // and once after a CPU burn (`§6.123`).
     //
-    // `CLOCK_THREAD_CPUTIME_ID` stays refused, and the reason moved rather than
-    // went away: the clock belongs to the thread that called `timer_create`,
-    // while the timer hangs off the group and outlives that thread. Linux
-    // freezes the clock when the thread dies; this table cannot express a
-    // frozen reading without walking every timer at a thread's exit, so the
-    // half it cannot do honestly stays a named gap instead of a deadline that
-    // quietly starts counting someone else's CPU (`§6.123`).
+    // `CLOCK_THREAD_CPUTIME_ID` is served by the `Thread` clock since §6.168:
+    // the clock belongs to the thread that called `timer_create`, so the arm
+    // carries that slot **and its generation** (a recycled slot must not read a
+    // stranger's CPU), and `exit` latches the final reading and disarms the
+    // timer - Linux's own answer, measured: `timer_settime` after the thread
+    // dies is `ESRCH`, not `EINVAL`.
     let clock = match clockid {
         CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => TimerClock::Wall,
         CLOCK_PROCESS_CPUTIME_ID => TimerClock::Process,

@@ -10530,12 +10530,16 @@ handing the value over. Pin `user/tests/src/bin/time/t-timer-cpuclock.rs` (16 cl
 host 16/16, machine 16/16, counterfactually 7 red); `t-timer-create`'s old
 divergence claim became an agreement on both arms.
 
-**Named gaps this does not close.** `CLOCK_THREAD_CPUTIME_ID` stays refused: the
-clock belongs to the creating thread and the timer to the group, and a frozen
-reading for a dead thread has nowhere to live in this table. `TIMER_ABSTIME`
-stays `EINVAL` (one clock, no absolute domain). The alarm clocks answer
-`EOPNOTSUPP` where Linux answers `EPERM`, because there is no wake-from-suspend
-and no capability to gate it.
+**Named gaps this left, and where they closed.** `CLOCK_THREAD_CPUTIME_ID` stayed
+refused here; **item 288** closed it - the `Thread` clock carries the creating
+thread's slot **and its generation** and `exit` latches the final reading and
+disarms the timer, so `timer_settime` after that thread dies is `ESRCH` as on
+Linux (`docs/notes/` §6.168). `TIMER_ABSTIME` stays `EINVAL` on `timer_settime`
+(one clock, no absolute domain) - the `clock_nanosleep` door's monotonic/boottime
+absolute form is served since `6dbb1243` (`§6.97`). The alarm clocks answered
+`EOPNOTSUPP` where Linux answers `EPERM`; `d06f3d97` closed that with the
+`CAP_WAKE_ALARM` guard - `EPERM` without the capability, served as the base clock
+with it, on the initial credentials (`§6.97`).
 
 ### Item 238 — the `timer_*` doors judge in Linux's order, and flags carry one bit
 

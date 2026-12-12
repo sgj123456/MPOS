@@ -1111,9 +1111,9 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
   reading is the group's own `utime + stime` — the same pair
   `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` answers from — and `timer_arm` takes
   a value rather than a deadline, so the arm's arithmetic happens where both the
-  timer and the reading are in hand. `CLOCK_THREAD_CPUTIME_ID` stays
-  `EOPNOTSUPP`: its clock dies with the creating thread while the timer lives on
-  the group, and a frozen reading has nowhere to live in this table. Pinned by
+  timer and the reading are in hand. `CLOCK_THREAD_CPUTIME_ID` stayed
+  `EOPNOTSUPP` here (closed by item 288, `§6.168`: the `Thread` clock carries the
+  creating thread's slot and generation and latches its final reading). Pinned by
   `t-timer-cpuclock` (16 claims, counterfactually 7 red); `t-timer-create`'s old
   divergence claim became an agreement on both arms (§6.123, item 237)
 - [x] the `timer_*` doors judge in Linux's order, and `timer_settime`'s flags
@@ -3215,7 +3215,9 @@ departures stay `IN_UNMOUNT`, a watched directory's `IN_MOVE_SELF`, and - struct
   unchanged; the aarch64 arm ran separately because this sandbox's `/var/tmp`
   turned read-only and QEMU hardcodes it as the snapshot overlay's directory. Named: a deleted timer's
   queued record is still kept (a pre-existing, separately pinned divergence),
-  `CLOCK_THREAD_CPUTIME_ID` timers stay `EOPNOTSUPP`, and the counters are reported
+  `CLOCK_THREAD_CPUTIME_ID` timers stay `EOPNOTSUPP` here (closed the next item,
+  288: the `Thread` clock carries the slot and generation and latches the final
+  reading, `§6.168`), and the counters are reported
   nowhere else. (§6.166, item 286)
 
 - **Item 287 — a deleted timer's record is freed, and the pending bit is left standing**:
