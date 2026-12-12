@@ -77,6 +77,10 @@ pub const SUITE: Suite = Suite {
             name: "a_task_queued_for_a_core_runs_quickly",
             run: a_task_queued_for_a_core_runs_quickly,
         },
+        Case {
+            name: "every_core_write_protects_read_only_pages",
+            run: every_core_write_protects_read_only_pages,
+        },
         // The portable suite's remaining cross-core cases, which the first
         // machine's own suite did not carry: the second machine answered them
         // alone for as long as that suite existed.
@@ -544,6 +548,53 @@ fn a_task_queued_for_a_core_runs_quickly(_info: &crate::boot::BootInfo) -> Resul
     Ok(())
 }
 
+static WRITE_PROTECTED_CORES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Every core write-protects read-only pages against its own ring 0.
+///
+/// x86_64's ring 0 honours a read-only PTE only when `CR0.WP` is set, and the
+/// AP trampoline left it clear: a kernel write to a child's copy-on-write page
+/// on an application processor landed in the frame the parent still maps, which
+/// is `t-clone`'s `CLONE_CHILD_SETTID` leak (`docs/notes/` §17). aarch64's AP
+/// bits make the answer true by construction, so this case is the same question
+/// on both machines.
+fn every_core_write_protects_read_only_pages(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    let boot = crate::smp::boot_id();
+    let mut all = [0u32; 8];
+    let listed = crate::smp::ids(&mut all);
+    if !crate::hal::write_protected() {
+        return Err("the boot core does not write-protect read-only pages".into());
+    }
+    WRITE_PROTECTED_CORES.store(0, Ordering::Release);
+    let mut want = 0u32;
+    for &id in all[..listed].iter() {
+        if id == boot {
+            continue;
+        }
+        want += 1;
+        let _ = crate::sched::spawn_on_core(id, || {
+            if crate::hal::write_protected() {
+                WRITE_PROTECTED_CORES.fetch_add(1, Ordering::Release);
+            }
+        });
+    }
+    let deadline = crate::hal::since_boot_nanos() + 1_000_000_000;
+    let _ = crate::sched::block_until_nanos(
+        || WRITE_PROTECTED_CORES.load(Ordering::Acquire) == want,
+        deadline,
+    );
+    let got = WRITE_PROTECTED_CORES.load(Ordering::Acquire);
+    case_check!(
+        got == want,
+        "a started core does not write-protect read-only pages ({got} of {want} did)"
+    );
+    println!(
+        "smp: {got} application processor(s) write-protect their own read-only pages, plus \
+         the boot core"
+    );
+    Ok(())
+}
+
 /// The cases both machines can answer.
 ///
 /// Registered on the second machine, where the first machine's own suite
@@ -648,6 +699,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
         Case {
             name: "a_task_queued_for_a_core_runs_quickly",
             run: a_task_queued_for_a_core_runs_quickly,
+        },
+        Case {
+            name: "every_core_write_protects_read_only_pages",
+            run: every_core_write_protects_read_only_pages,
         },
         Case {
             name: "a_task_queued_for_a_core_the_machine_lacks_runs",

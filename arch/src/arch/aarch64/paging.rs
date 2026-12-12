@@ -523,6 +523,19 @@ pub fn phys_for_virt_of(root: usize, virt: usize) -> Option<usize> {
     walk_from(root, virt).map(|(phys, _, _)| phys)
 }
 
+/// The frame and COW marker of the leaf mapping at `virt` in `root`, without
+/// changing any permission (`docs/notes/` §17's fork counters).
+pub fn cow_state_of(root: usize, virt: usize) -> Option<(usize, bool, bool)> {
+    let virt = virt & !(PAGE_SIZE - 1);
+    leaf_of(root, virt).map(|(_, _, entry)| {
+        (
+            (entry & ADDR_PAGE) as usize,
+            entry & COW_BIT != 0,
+            entry & AP_READ_ONLY == 0,
+        )
+    })
+}
+
 /// [`phys_for_virt_of`], but only for a page the user may touch - the walk
 /// requires the `USER` bit, which is what makes `PAGE_MAP` in `/proc` refuse to
 /// leak a kernel mapping a caller named by address.
@@ -1655,15 +1668,18 @@ impl UserSpace {
     /// read-only, so nothing may run on this space in between. That is true for
     /// `fork`, which is inside a syscall and marks the space of the task making
     /// it.
-    pub fn set_cow_bit_quietly(&self, virt: usize) {
+    pub fn set_cow_bit_quietly(&self, virt: usize) -> bool {
         let virt = virt & !(PAGE_SIZE - 1);
         if let Some((table, index, entry)) = leaf_of(self.root, virt) {
             // Both bits: the marker the kernel reads back, and the read-only bit
             // the CPU enforces. A page marked copy-on-write but left writable
             // would never fault, so the copy would never happen and the two
             // spaces would share one frame after all.
+            let was_writable = entry & AP_READ_ONLY == 0;
             write_entry(table, index, entry | COW_BIT | AP_READ_ONLY);
+            return was_writable;
         }
+        false
     }
 
     /// Drop this space's translations if it is the one any core is using.
@@ -1828,7 +1844,7 @@ impl crate::hal::AddressSpaceOps for UserSpace {
         self.set_cow_bit(virt)
     }
 
-    fn set_cow_bit_quietly(&self, virt: usize) {
+    fn set_cow_bit_quietly(&self, virt: usize) -> bool {
         self.set_cow_bit_quietly(virt)
     }
 

@@ -1487,16 +1487,19 @@ pub(crate) struct Task {
     /// own scheduler is shown picking from the ready queue without the rest of
     /// the machine moving onto that core.
     pub(crate) ap_runnable: bool,
-    /// The core this task belongs to: the picker on any other core leaves it
-    /// alone. `u32::MAX` means "no core in particular" (a probe the boot queued
-    /// for whichever application processor comes first).
+    /// Where `fork` queued this task and where it last ran - a **preference
+    /// for waking**, not a placement restriction since 2026-12-12: a task that
+    /// never expressed a mask may run on every online core
+    /// (`policy::may_run_within`). `u32::MAX` means "no core in particular"
+    /// (a probe the boot queued for whichever application processor comes
+    /// first).
     pub(crate) home_core: u32,
     /// The core this task last entered on, or `u32::MAX` before its first
     /// run - `/proc/<pid>/stat`'s field 39.
     pub(crate) last_core: u32,
     /// The cores this task may run on, as a mask of per-core slots; `u64::MAX`
-    /// means "no restriction expressed yet", which keeps the older `home_core`
-    /// rule in charge. `sched_setaffinity` writes it.
+    /// means "no restriction expressed yet", and placement then accepts every
+    /// online core. `sched_setaffinity` writes it.
     pub(crate) affinity: u64,
     pub(crate) body: Option<Box<dyn FnOnce()>>,
     /// The ring-3 address space; `None` for tasks that only run kernel code.
@@ -2513,30 +2516,24 @@ impl Table {
     /// May `task` run on a core whose per-core slot is `slot`?
     ///
     /// Which core may run this task: the mask it expressed, or - when it never
-    /// expressed one - the core it was born on. Linux's answer for a task that
-    /// has not called `sched_setaffinity` is the **online set**, and this
-    /// kernel does not ship that: the rule below is `home_core`, because the
-    /// measured counterexample still stands (`83e4da47` boots to a login,
-    /// `59703e07` stops after `MPOS_SWITCH_ROOT_OK` and at four cores can fault
-    /// at `rip 0x1b`). Three doors that stood in the online rule's way are
-    /// shut, and the stop is still there:
+    /// expressed one - every online core, which is Linux's answer and the rule
+    /// this kernel ships since 2026-12-12. The line was held back by a
+    /// four-core disk boot that stopped after `MPOS_SWITCH_ROOT_OK`; the stop
+    /// was the fork/COW class, and its last piece was the x86 AP trampoline
+    /// leaving `CR0.WP` clear - a ring-0 write to a copy-on-write leaf on an
+    /// application processor landed in the frame the parent still maps
+    /// (`t-clone`'s `CLONE_CHILD_SETTID`, `docs/notes/` §17). With WP set on
+    /// every core the boot reaches `mpos login:`, `nproc` reads 4, and the
+    /// fork-class programs (`t-clone`, `t-prime`, `t-times`, `t-memfd-shm`,
+    /// `t-lazy-buffer`, `t-signalfd`) pass on a four-core lane.
     ///
-    /// * a page-table edit reaches the other cores that hold the space (a
-    ///   `LOADED_ROOT` ledger plus a shootdown with an ack wait, `paging.rs`);
-    /// * the console write path holds one writer at a time (`console.rs`);
-    /// * and the per-core kernel mapping and the per-core SIMD state were
-    ///   already there, which is what makes a user task safe to place on an
-    ///   application processor at all (`switch_to_root` is the picking core's).
+    /// The doors that had to be shut first remain shut: a page-table edit
+    /// reaches the other cores that hold the space (a `LOADED_ROOT` ledger plus
+    /// a shootdown with an ack wait, `paging.rs`), the console write path holds
+    /// one writer at a time (`console.rs`), and the per-core kernel mapping and
+    /// SIMD state are each core's own (`switch_to_root` is the picking core's).
     ///
-    /// The one measurement that used to refuse this line is still open on
-    /// paper: the four-core `cargo xtask run` boot that stranded a task on the
-    /// virtio-blk completion mailbox (`docs/notes/` §6.213). It cannot be
-    /// re-measured in this sandbox - the disk image needs `cargo xtask all`,
-    /// which mounts it, and `sudo` is refused here - so this rule is landed on
-    /// the strength of the sweep (which does boot four cores, through its own
-    /// initramfs) and the door list, and the wedge is watched for separately.
-    ///
-    /// `home_core` is now what it sounds like: where `fork` queued the task and
+    /// `home_core` is what it sounds like: where `fork` queued the task and
     /// where it last ran. It is a **preference for waking**, not a restriction
     /// on placement; a door that must place work on one processor says so in
     /// the mask (`spawn_on_core`).
@@ -3528,10 +3525,8 @@ impl Table {
                 // be picked where it stands. A **user** task is picked here too
                 // because this core restores its address space in `prepare`
                 // (`switch_to_root` is this core's, `docs/notes/` §13.16), and
-                // the mask is the only question - and a task that never
-                // expressed one answers with `home_core` (the stopgap
-                // `policy::may_run_within` documents), not "wherever there is
-                // room".
+                // the mask is the only question - a task that never expressed
+                // one answers online, which is "wherever there is room".
                 let mut own = |id: TaskId| {
                     tasks[id.0].as_ref().is_some_and(|task| {
                         if task.exited
@@ -5284,11 +5279,11 @@ pub fn pause() -> ! {
 /// the wake the task stayed queued for 200 ms, with it a mask sent a task to
 /// core 1 and core 1 ran it.
 /// The mask a task runs under: what it expressed, or every core the machine
-/// has when it expressed none. That second answer is the **reported** mask,
-/// not the placement: `may_run_within` still picks `home_core` for an
-/// unexpressed task (the stopgap documented there), so `sched_getaffinity`
-/// describes a wider set than the picker honours. One reader for the two
-/// doors (`set`/`get`), so a caller cannot write one mask and read another.
+/// has when it expressed none. That second answer is the reported mask *and*
+/// the placement since 2026-12-12 (`may_run_within` answers every online core
+/// for an unexpressed task), so `sched_getaffinity` describes exactly the set
+/// the picker honours. One reader for the two doors (`set`/`get`), so a caller
+/// cannot write one mask and read another.
 #[cfg(target_os = "none")]
 pub(crate) fn affinity_of(id: TaskId) -> u64 {
     with_table(|table| {

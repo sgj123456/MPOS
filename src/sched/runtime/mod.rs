@@ -26,6 +26,9 @@
 mod child_exit;
 mod child_mm;
 mod child_signal;
+/// The fork/COW counters the selftest heartbeat prints (`docs/notes/` §17).
+#[cfg(feature = "selftest")]
+mod cowstat;
 mod load;
 mod pid;
 mod procfs;
@@ -314,6 +317,8 @@ pub fn machine_state() -> alloc::string::String {
         gates.push_str(&alloc::format!(" {core}: slot {task}/nr {nr}/{age}ms;"));
     }
     line.push_str(&alloc::format!("\n  last gate per core:{gates}"));
+    #[cfg(feature = "selftest")]
+    line.push_str(&alloc::format!("\n  {}", cowstat::line()));
     line
 }
 

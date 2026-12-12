@@ -699,6 +699,14 @@ impl crate::hal::Paging for crate::hal::Current {
     }
 
     #[inline]
+    fn write_protected() -> bool {
+        paging::write_protected()
+    }
+
+    fn cow_state_of(root: usize, virt: usize) -> Option<(usize, bool, bool)> {
+        paging::cow_state_of(root, virt)
+    }
+
     fn phys_for_virt_of(root: usize, virt: usize) -> Option<usize> {
         paging::phys_for_virt_of(root, virt)
     }

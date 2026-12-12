@@ -1361,7 +1361,11 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         for &(virt, phys, flags) in &parent_pages {
             // Two address spaces now own this frame; the count keeps it alive
             // until the last of them lets go.
-            crate::mm::clone_frame_ref(phys);
+            let before = crate::mm::clone_frame_ref(phys);
+            #[cfg(feature = "selftest")]
+            super::cowstat::note_clone_ref(before);
+            #[cfg(not(feature = "selftest"))]
+            let _ = before;
             child_frames.push(phys);
             // A page of a shared object is mapped as itself, at the permissions
             // it already has. A page that is *already* copy-on-write is an
@@ -1413,7 +1417,11 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
                 // write: hardening it to `READ | USER` would silently take away
                 // execute on a page that is both, and a COW copy made from it
                 // later would stay non-executable forever.
-                parent_space.set_cow_bit_quietly(virt);
+                let was_writable = parent_space.set_cow_bit_quietly(virt);
+                #[cfg(feature = "selftest")]
+                super::cowstat::note_harden(was_writable);
+                #[cfg(not(feature = "selftest"))]
+                let _ = was_writable;
             }
             parent_space.flush_if_active();
         }
@@ -2685,7 +2693,13 @@ pub fn current_tgid() -> TaskId {
 /// run, the register file it should resume, or the user image it should enter is
 /// still in the table.
 pub(crate) extern "C" fn task_entry(slot: usize) -> ! {
-    let (body, user, resume, child_tid) = with_table(|t| {
+    let (body, user, resume, child_tid, space_root, parent_root) = with_table(|t| {
+        let parent_root = t
+            .task(TaskId(slot))
+            .parent
+            .and_then(|parent| t.tasks.get(parent.0).and_then(|slot| slot.as_ref()))
+            .and_then(|parent| parent.space.as_ref().map(|space| space.root()))
+            .unwrap_or(0);
         let task = t.task_mut(TaskId(slot));
         // The resume state is *borrowed*, not taken: `resume_user` never
         // returns, and the task's slot - and so the state inside it - stays put
@@ -2700,6 +2714,8 @@ pub(crate) extern "C" fn task_entry(slot: usize) -> ! {
             task.user_entry.take(),
             resume,
             task.child_tid,
+            task.space.as_ref().map_or(0, |space| space.root()),
+            parent_root,
         )
     });
     if let Some(body) = body {
@@ -2735,7 +2751,29 @@ pub(crate) extern "C" fn task_entry(slot: usize) -> ! {
         // Linux 7.2.11: word `1`, parent's word and wait `8`).
         if child_tid != 0 {
             let mine = crate::sched::own_pid_number(TaskId(slot));
-            unsafe { (child_tid as *mut i32).write_volatile(mine as i32) };
+            #[cfg(feature = "selftest")]
+            {
+                let state = crate::hal::cow_state_of(space_root, child_tid);
+                let before = state.map(|(frame, _, _)| frame);
+                super::cowstat::note_settid(
+                    state.is_some_and(|(_, cow, _)| cow),
+                    state.is_some_and(|(_, _, writable)| writable),
+                    crate::hal::active_root() == space_root,
+                );
+                unsafe { (child_tid as *mut i32).write_volatile(mine as i32) };
+                let after = crate::hal::phys_for_virt_of(space_root, child_tid);
+                let parent_after = if parent_root != 0 {
+                    crate::hal::phys_for_virt_of(parent_root, child_tid)
+                } else {
+                    None
+                };
+                super::cowstat::note_settid_frames(before, after, parent_after);
+            }
+            #[cfg(not(feature = "selftest"))]
+            {
+                let _ = (space_root, parent_root);
+                unsafe { (child_tid as *mut i32).write_volatile(mine as i32) };
+            }
         }
         // A forked child: come back from the `fork` call its parent made, with
         // `rax` zero. One way door, exactly as below.

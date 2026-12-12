@@ -1923,6 +1923,15 @@ pub fn resolve_cow_fault(virt: usize) -> bool {
         // write to the group's memory, so this is the difference between a
         // thread that runs and one that dies on its first instruction.
         let owner = t.space_owner(id);
+        // The other side of the fork, for the split counters: the child's
+        // parent group's root, if it still has a space (`docs/notes/` §17).
+        #[cfg(feature = "selftest")]
+        let parent_root = t.tasks[owner.0]
+            .as_ref()
+            .and_then(|task| task.parent)
+            .and_then(|parent| t.tasks.get(parent.0).and_then(|slot| slot.as_ref()))
+            .and_then(|parent| parent.space.as_ref().map(|space| space.root()))
+            .unwrap_or(0);
         let Some(task) = t.tasks[owner.0].as_mut() else {
             return false;
         };
@@ -1930,12 +1939,31 @@ pub fn resolve_cow_fault(virt: usize) -> bool {
         let Some(space) = task.space.as_mut() else {
             return false;
         };
+        #[cfg(feature = "selftest")]
+        let before = space.phys_for_virt(virt);
         let split = split_cow(space, &mm, virt);
+        #[cfg(feature = "selftest")]
+        let (after, parent) = if split {
+            (
+                space.phys_for_virt(virt),
+                if parent_root != 0 {
+                    crate::hal::cow_state_of(parent_root, virt)
+                } else {
+                    None
+                },
+            )
+        } else {
+            (None, None)
+        };
         // End the `t.tasks[owner]` borrow before `charge_thread_minor_fault`
         // takes the table again under this `with_table`; the borrow spans the
         // whole task slot, not just `space`.
         #[allow(dropping_references)]
         drop(space);
+        #[cfg(feature = "selftest")]
+        if split {
+            super::cowstat::note_split(before, after, parent);
+        }
         if split {
             charge_thread_minor_fault(t, t.cur());
         }

@@ -89,6 +89,11 @@ mpos_ap_stub_pm32:
     wrmsr
     mov eax, cr0
     bts eax, 31
+    // Write protection, as the boot core's `Paging::install` sets it: without
+    // it a ring-0 write ignores a read-only leaf, and the kernel's own writes
+    // to a copy-on-write page (CLONE_CHILD_SETTID, a signal frame) land in the
+    // frame the other process still maps (`docs/notes/` §17, `t-clone`).
+    bts eax, 16
     mov cr0, eax
     .byte 0xEA
 mpos_ap_stub_lm64_off:

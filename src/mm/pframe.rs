@@ -383,13 +383,20 @@ impl Buddy {
 
     /// Record that one more owner now holds `phys` - what a fork does with every
     /// page it shares with its child.
-    pub fn share(&mut self, phys: usize) {
+    /// Add one owner and answer the count **before** the increment.
+    ///
+    /// A zero answer is the anomaly the fork/COW counters watch for: a frame
+    /// tracked but owned by nobody was already free, and sharing it would hand
+    /// two address spaces a page the allocator could give away again
+    /// (`docs/notes/` §17). A frame outside every zone answers `u32::MAX`.
+    pub fn share(&mut self, phys: usize) -> u32 {
         if !self.contains(phys) {
-            return;
+            return u32::MAX;
         }
         let at = unsafe { self.rc_ptr().add(self.frame_of(phys)) };
         let count = unsafe { at.read() };
         unsafe { at.write(count.saturating_add(1)) };
+        u32::from(count)
     }
 
     /// Drop one owner. Answers `true` when the last one is gone and the frame
@@ -467,9 +474,10 @@ impl Pmm {
 
     /// Increment the reference count of a single page. Called when fork shares
     /// a frame with the child. The page must have been previously allocated.
-    pub fn clone_frame_ref(&mut self, phys: usize) {
-        if let Some(index) = self.zone_index(phys) {
-            self.zones[index].share(phys);
+    pub fn clone_frame_ref(&mut self, phys: usize) -> u32 {
+        match self.zone_index(phys) {
+            Some(index) => self.zones[index].share(phys),
+            None => u32::MAX,
         }
     }
 

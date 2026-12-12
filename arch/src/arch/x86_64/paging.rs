@@ -734,7 +734,7 @@ impl AddressSpace {
     /// one making the call.
     ///
     /// [`flush_if_active`]: AddressSpace::flush_if_active
-    pub fn set_cow_bit_quietly(&self, virt: usize) {
+    pub fn set_cow_bit_quietly(&self, virt: usize) -> bool {
         let aligned_virt = mpos_vm::align_down(virt, mpos_vm::PAGE_SIZE);
         let mut table = self.root;
         for level in (0..4).rev() {
@@ -742,16 +742,18 @@ impl AddressSpace {
             let entry_ptr = crate::hal::phys_to_virt(table) + offset * 8;
             let entry = unsafe { (entry_ptr as *mut u64).read_volatile() };
             if entry & PRESENT == 0 {
-                return;
+                return false;
             }
             if level == 0 || entry & HUGE != 0 {
                 // Set the COW bit and clear WRITE.
+                let was_writable = entry & WRITABLE != 0;
                 let new = (entry | COW_BIT) & !WRITABLE;
                 unsafe { (entry_ptr as *mut u64).write_volatile(new) };
-                return;
+                return was_writable;
             }
             table = (entry & ADDR_MASK) as usize;
         }
+        false
     }
 
     /// Drop the whole TLB if this is the address space the CPU is translating
@@ -849,6 +851,34 @@ pub fn phys_for_virt_of(root: usize, virt: usize) -> Option<usize> {
         let span = 1 << (12 + level * 9);
         if level == 0 || entry & HUGE != 0 {
             return Some(((entry & ADDR_MASK) | (virt & (span - 1)) as u64) as usize);
+        }
+        table = (entry & ADDR_MASK) as usize;
+    }
+    None
+}
+
+/// Whether this core's CR0 has write protection on.
+pub fn write_protected() -> bool {
+    Cr0::read().contains(Cr0Flags::WRITE_PROTECT)
+}
+
+/// The frame and COW marker of the leaf mapping at `virt` in `root`, without
+/// changing any permission.
+///
+/// The fork counters ask this of the **parent's** tables while a child splits
+/// its own: a parent left pointing at the child's private copy is the shape a
+/// lost COW split takes (`docs/notes/` §17).
+pub fn cow_state_of(root: usize, virt: usize) -> Option<(usize, bool, bool)> {
+    let mut table = root;
+    for level in (0..4).rev() {
+        let entry = table_entry(table, virt, level);
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        let span = 1 << (12 + level * 9);
+        if level == 0 || entry & HUGE != 0 {
+            let phys = ((entry & ADDR_MASK) | (virt & (span - 1)) as u64) as usize;
+            return Some((phys, entry & COW_BIT != 0, entry & WRITABLE != 0));
         }
         table = (entry & ADDR_MASK) as usize;
     }
@@ -1371,7 +1401,7 @@ impl crate::hal::AddressSpaceOps for AddressSpace {
     }
 
     #[inline]
-    fn set_cow_bit_quietly(&self, virt: usize) {
+    fn set_cow_bit_quietly(&self, virt: usize) -> bool {
         AddressSpace::set_cow_bit_quietly(self, virt)
     }
 

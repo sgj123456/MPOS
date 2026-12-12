@@ -190,8 +190,8 @@ pub struct Scheduler {
 /// look at an empty queue; a missed one costs a core.
 ///
 /// `affinity == u64::MAX` is "never expressed": the set this door may name
-/// is whatever `may_run_within` accepts (today `home_core`), never the raw
-/// online set.
+/// is whatever `may_run_within` accepts - every online core - narrowed to the
+/// idle ones plus the two it would rather use.
 #[cfg_attr(
     not(target_os = "none"),
     allow(
@@ -240,9 +240,9 @@ pub(crate) fn wake_mask(
 ///
 /// The affinity rule on its own, with the machine's online set passed in, so a
 /// host test can state it over four cores the host does not have. `u64::MAX`
-/// means "never expressed", and that answer is the core the task was born on
-/// (`home_core`) again - the placement stopgap, restored 2026-12-09 because
-/// the online-set default hung the disk-root boot (see the note below).
+/// means "never expressed", and that answer is every online core - Linux's
+/// default, landed 2026-12-12 when the fork/COW class behind the disk-root
+/// boot's stop was closed (`docs/notes/` §17).
 #[cfg_attr(
     not(target_os = "none"),
     allow(
@@ -250,17 +250,16 @@ pub(crate) fn wake_mask(
         reason = "the bare-metal picker is its only caller; the host reads it through its tests"
     )
 )]
-pub(crate) fn may_run_within(affinity: u64, home_core: u32, slot: usize, _online: u64) -> bool {
+pub(crate) fn may_run_within(affinity: u64, _home_core: u32, slot: usize, online: u64) -> bool {
     if affinity != u64::MAX {
         return affinity & (1u64 << slot) != 0;
     }
-    // Never expressed: the core it was born on, and nothing else. The
-    // online-set answer is Linux's and is what this returns once a user task
-    // survives being placed on an application processor - measured 2026-12-09
-    // as: `83e4da47` boots to `mpos login:`, `59703e07` (this rule) stops after
-    // `MPOS_SWITCH_ROOT_OK`, and at four cores it can fault at `rip 0x1b`,
-    // which is the ring-3 code selector where an instruction pointer belongs.
-    (home_core as usize) % 64 == slot
+    // Never expressed: every core the machine brought up, which is Linux's
+    // answer. The rule landed 2026-12-12 once the fork/COW class it was waiting
+    // on was closed: the x86 AP trampoline left CR0.WP clear, so a ring-0 write
+    // to a copy-on-write leaf on an application processor landed in the frame
+    // the parent still maps (`t-clone`'s CLONE_CHILD_SETTID; `docs/notes/` §17).
+    online & (1u64 << slot) != 0
 }
 
 /// Which core has to give a task up when its mask stops naming that core?
@@ -829,12 +828,12 @@ mod tests {
         }
     }
 
-    /// Unexpressed affinity while the stopgap stands: the home core, whatever
-    /// else is idle.
+    /// Unexpressed affinity: every online core is a placement, so every idle
+    /// one is named beside this core and the task's home.
     #[test]
-    fn an_unexpressed_wake_does_not_wander_to_an_idle_core() {
+    fn an_unexpressed_wake_names_every_idle_core() {
         let mask = wake_mask(u64::MAX, 2, 0, 0b1111, 0b1110);
-        assert_eq!(mask, 0b0100, "only the home core may be woken");
+        assert_eq!(mask, 0b1111, "every idle core may run it");
     }
 
     fn wake_order_follows_deadlines() {
@@ -1013,36 +1012,27 @@ mod placement_tests {
     #[test]
     fn an_idle_core_that_may_run_the_task_is_woken() {
         let online = 0b1111;
-        // Never expressed: only the home core may run it, so idle cores it
-        // would be refused by are not woken - the previous version of this
-        // test asserted the opposite, which is the disagreement that could
-        // strand a task on a busy home core.
-        assert_eq!(wake_mask(u64::MAX, 0, 0, online, 1 << 2), 0b0001);
-        assert_eq!(wake_mask(u64::MAX, 0, 1, online, 0), 0b0001);
+        // Never expressed: every online core may run it, so an idle core is
+        // named beside the waker and the home core instead of being refused.
+        assert_eq!(wake_mask(u64::MAX, 0, 0, online, 1 << 2), 0b0101);
+        assert_eq!(wake_mask(u64::MAX, 0, 1, online, 0), 0b0011);
         // An expressed mask names every permitted core, idle or not, and
         // idleness does not widen it beyond the mask.
         assert_eq!(wake_mask(0b0110, 0, 1, online, 1 << 2), 0b0110);
         assert_eq!(wake_mask(0b0100, 0, 1, online, 1 << 3), 0b0100);
     }
 
-    /// A task that never called `sched_setaffinity` runs on the core it was
-    /// born on and nowhere else.
-    ///
-    /// This is the placement stopgap, and it is measured rather than assumed:
-    /// with the online set as the default (`59703e07`) the disk-root boot
-    /// reached `MPOS_SWITCH_ROOT_OK` and then stopped, on a machine whose
-    /// one-core boot reaches `mpos login:`. The parent commit (`83e4da47`)
-    /// reaches login. So absence means `home_core` until a user task is safe on
-    /// an application processor.
+    /// A task that never called `sched_setaffinity` runs on every online core.
     #[test]
-    fn unexpressed_affinity_runs_only_where_the_task_was_born() {
-        assert!(may_run_within(u64::MAX, 2, 2, 0b1111));
-        for slot in [0usize, 1, 3] {
-            assert!(!may_run_within(u64::MAX, 2, slot, 0b1111), "slot {slot}");
+    fn unexpressed_affinity_runs_on_every_online_core() {
+        for slot in [0usize, 1, 2, 3] {
+            assert!(may_run_within(u64::MAX, 2, slot, 0b1111), "slot {slot}");
         }
-        // Born on core 1, offline: the answer is still core 1, because a mask
-        // is not the offline set (Linux keeps the bit for the core coming up).
-        assert!(may_run_within(u64::MAX, 1, 1, 0b1101));
+        // A core that is not online is not a placement: the answer follows the
+        // machine's online set, not the born core.
+        assert!(!may_run_within(u64::MAX, 1, 4, 0b1111));
+        assert!(!may_run_within(u64::MAX, 1, 1, 0b1101));
+        assert!(may_run_within(u64::MAX, 1, 2, 0b1101));
     }
 
     /// An expressed mask stays the only answer: not widened by the online set,

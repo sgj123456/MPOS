@@ -446,7 +446,7 @@ pub fn frame_refcount(phys: usize) -> u32 {
 
 /// Increment the reference count of a single page (fork shares a frame).
 #[cfg(target_os = "none")]
-pub fn clone_frame_ref(phys: usize) {
+pub fn clone_frame_ref(phys: usize) -> u32 {
     with_pmm(|pmm| pmm.clone_frame_ref(phys))
 }
 

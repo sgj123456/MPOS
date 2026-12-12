@@ -500,7 +500,10 @@ fn main() {
             "the child saw its own tid in the slot it named",
             status.and_then(WaitStatus::exit_status) == Some(0),
         );
-        r.check("the write stayed in the child's copy of memory", slot == 0);
+        r.check(
+            &format!("the write stayed in the child's copy of memory (slot {slot})"),
+            slot == 0,
+        );
     }
 
     // The spawn shape - `CLONE_VM|CLONE_VFORK|SIGCHLD` with no `CLONE_THREAD`,

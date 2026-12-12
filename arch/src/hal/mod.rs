@@ -356,7 +356,10 @@ pub trait AddressSpaceOps {
 
     /// [`set_cow_bit`](Self::set_cow_bit) for a page that is already
     /// copy-on-write, where a re-mark is a no-op rather than an assertion.
-    fn set_cow_bit_quietly(&self, virt: usize);
+    /// Answer whether the leaf was writable and is now COW; `false` for a page
+    /// that was already read-only (the fork counters read this,
+    /// `docs/notes/` §17).
+    fn set_cow_bit_quietly(&self, virt: usize) -> bool;
 
     /// Invalidate this space's TLB entries if it is the active one.
     fn flush_if_active(&self);
@@ -428,6 +431,17 @@ pub trait Paging {
 
     /// The frame backing `virt` in the space with root `root`, if any.
     fn phys_for_virt_of(root: usize, virt: usize) -> Option<usize>;
+
+    /// Whether this core's own control registers write-protect read-only pages
+    /// against ring 0. Every core must: a core that does not lets the kernel's
+    /// writes to a copy-on-write leaf land in the shared frame
+    /// (`docs/notes/` §17).
+    fn write_protected() -> bool;
+
+    /// The frame, COW marker and write bit of the leaf at `virt` in `root`:
+    /// the parent's side of a fork's copy-on-write question, asked without
+    /// changing it.
+    fn cow_state_of(root: usize, virt: usize) -> Option<(usize, bool, bool)>;
 
     /// Like [`phys_for_virt_of`](Self::phys_for_virt_of), but only for a page
     /// the user may touch (the walk asks for `USER`).
@@ -1950,6 +1964,14 @@ pub fn phys_for_virt_of(root: usize, virt: usize) -> Option<usize> {
 
 /// The frame backing `virt` in `root`, only if the user may touch it.
 #[inline]
+pub fn write_protected() -> bool {
+    <Current as Paging>::write_protected()
+}
+
+pub fn cow_state_of(root: usize, virt: usize) -> Option<(usize, bool, bool)> {
+    <Current as Paging>::cow_state_of(root, virt)
+}
+
 pub fn user_phys_for_virt_of(root: usize, virt: usize) -> Option<usize> {
     <Current as Paging>::user_phys_for_virt_of(root, virt)
 }

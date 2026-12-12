@@ -2017,11 +2017,34 @@ With that closed, the trial rule (`policy::may_run_within` answering `online & (
 an unexpressed mask) booted the real four-core disk root: `build/run-online5b-a64.log` reaches
 `mpos login:`, `nproc` reads `4`, and eighty `/proc/self/stat` field-39 readings of
 short-lived `cat` processes spread `15/23/16/26` across cores 0-3 before `poweroff -f` ends
-QEMU with 0. **The rule is still not shipped:** the same trial reddens the fork/COW class this
-file already names - `t-clone`'s `CLONE_CHILD_SETTID` claim (the parent's copy taking the
-child's write) failed 3 of 4 four-core runs, and a debug print in the child's first write made
-all three runs pass, which is the file's own warning that the next instrument has to be a
-counter, not a print. `home_core` remains until those counters close it.
+QEMU with 0.
+
+**The counters named the last piece: an AP was not write-protecting its own ring 0
+(2026-12-12).** The class this file already names - five gate runs whose only failures all
+forked - was still there under the trial: `t-clone`'s `CLONE_CHILD_SETTID` failed 3 of 4
+four-core runs with the parent's copy reading the child's tid (23), and a debug print in the
+child's first write made every run pass. The counters built from the plan above - per-core
+splits whose child frame equals the parent's old frame, whose new frame the parent also maps,
+`clone_frame_ref` answering zero, and parent-hardening pages already read-only - printed in the
+heartbeat's machine state and read clean in both passing and failing runs (`new 0`, `newcow 0`,
+`refzero 0`, `harden .../0`). The direct check of the SETTID word was the tell: `cow 1`,
+`writable 0`, `pte-writable 0`, yet `settid-frames split 0 unsp 1 parentcopy 1` - a
+**read-only, COW-marked leaf accepted a ring-0 write**. The x86_64 AP trampoline enabled PE/PG
+and `EFER.NXE` but not `CR0.WP`; the boot core had WP from `Paging::install`, and every
+one-core lane passed because the child ran there. `bts eax, 16` in the trampoline makes every
+core write-protect, the counters then read `split 1 unsp 0 parentcopy 0`, `t-clone` is 4/4, and
+the six fork-class programs (`t-clone`, `t-prime`, `t-times`, `t-memfd-shm`, `t-lazy-buffer`,
+`t-signalfd`) pass on a four-core lane. `smp.every_core_write_protects_read_only_pages` pins
+the register on every AP.
+
+**The online-set placement rule ships (2026-12-12).** `policy::may_run_within` answers
+`online & (1 << slot)` for an unexpressed mask on every machine; the host placement tests and
+`wake_mask` state the same answer. The four-core disk boot (`build/run-online5b-a64.log`)
+reaches `mpos login:`, `nproc` reads 4, and eighty `cat` samples spread over cores 0-3. Full
+gate `build/gate-online-final2.log` exit 0: host `1717/0`, x86_64 `pass=370` kunit `468/0`,
+aarch64 `pass=369` kunit `450/0`. (One earlier run of the same tree had a single x86 lane go
+silent for 90 s - the lane-flake shape this repository has seen before, not reproduced in the
+green run.)
 
 **The online rule's second blocker was an `SCM_RIGHTS` handover in two queue updates (2026-12-12).**
 With the mount walk fixed the four-core disk boot reached a login, but lane 0's `t-prime` still

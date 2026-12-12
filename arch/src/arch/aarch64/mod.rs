@@ -935,6 +935,16 @@ impl crate::hal::Paging for crate::hal::Current {
     }
 
     #[inline]
+    fn write_protected() -> bool {
+        // AArch64 has no CR0.WP: the AP bits make a read-only leaf read-only for
+        // EL1 too, so there is nothing per-core to get wrong.
+        true
+    }
+
+    fn cow_state_of(root: usize, virt: usize) -> Option<(usize, bool, bool)> {
+        paging::cow_state_of(root, virt)
+    }
+
     fn phys_for_virt_of(root: usize, virt: usize) -> Option<usize> {
         paging::phys_for_virt_of(root, virt)
     }
