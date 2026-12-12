@@ -578,7 +578,16 @@ extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
     // `RUSAGE_SELF` frozen (`docs/notes/` §17). Charged before the EOI and the
     // preempt, so the tick lands on the task that actually held the core.
     let in_user = frame.code_segment == super::gdt::user_selectors().0;
-    crate::hal::kernel::charge_cpu(in_user);
+    // On the PIT's own core this vector is the sub-tick one-shot, not the
+    // periodic clock: `lapic::arm_one_shot` programs it to wake a sleeper
+    // between two PIT ticks. Charging a whole tick for that wake billed the
+    // interrupted task twice for one period - the PIT is the timekeeper here -
+    // and `t-nanosleep` measured the group's CPU clock advancing 24 ms across
+    // an 8.7 ms wall on a one-CPU lane. An application processor has no PIT,
+    // so its local-APIC periodic timer is the only clock and does charge.
+    if super::core_index() != super::timer::pit_core() {
+        crate::hal::kernel::charge_cpu(in_user);
+    }
     // The APIC, not the PIC, raised this one: the 8259's EOI port knows nothing
     // about it, and a vector left in service would block this one and every
     // lower-priority delivery. EOI before preempting for the same reason the PIT

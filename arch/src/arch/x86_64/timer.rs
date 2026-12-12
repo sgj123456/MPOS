@@ -1,6 +1,6 @@
 //! 8253/8254 PIT channel 0 as the scheduler clock.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use x86_64::instructions::port::Port;
 
@@ -21,6 +21,14 @@ const CMD_CHANNEL0_MODE2: u8 = 0x34;
 pub const TICK_HZ: u32 = 250;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// The core whose cycle this PIT is: written once by [`init`], which only the
+/// boot processor runs. The local-APIC timer is a *second* interrupt source on
+/// this core - the sub-tick one-shot `lapic::arm_one_shot` programs to wake a
+/// sleeper between two PIT ticks - and `apic_timer` must not charge CPU time
+/// for it here, because the PIT already bills every periodic tick on this core.
+/// On an application processor the APIC timer is the only clock, and it does.
+static PIT_CORE: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The time-stamp counter as of the most recent tick, and the counter delta
 /// that one tick took. Reading `rdtsc` here is what lets `clock_gettime` report
@@ -52,6 +60,7 @@ pub fn rdtsc() -> u64 {
 }
 
 pub fn init() {
+    PIT_CORE.store(super::core_index(), Ordering::Relaxed);
     let divisor = (PIT_BASE_HZ / TICK_HZ) as u16;
     unsafe {
         let mut cmd: Port<u8> = Port::new(PIT_CMD);
@@ -75,6 +84,11 @@ pub fn tick() {
 
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
+}
+
+/// The core the PIT reaches. `u32::MAX` before [`init`].
+pub fn pit_core() -> u32 {
+    PIT_CORE.load(Ordering::Relaxed)
 }
 
 /// Nanoseconds since boot, to the resolution the TSC gives - well under the

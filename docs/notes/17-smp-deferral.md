@@ -2111,3 +2111,20 @@ claims `ok`; the same program on a one-core lane prints `note: one core online (
 cross-core claims need two` and passes only its skip claim, which is the honest answer there.
 Full gate `build/gate-smp-cross.log` exit 0: host `1725 passed, 0 failed`, x86_64 `pass=371
 kunit=474/0`, aarch64 `pass=370 kunit=456/0`.
+
+**The AP's timer charge was also charging the PIT core's one-shot (2026-12-13).** The paragraph
+above added `charge_cpu` to the x86_64 local-APIC timer so a task on an application processor
+accrues CPU time, and an AP has no other clock. The boot core has one: its **PIT** bills every
+periodic tick, while its local-APIC timer is the *sub-tick* one-shot `lapic::arm_one_shot`
+programs to wake a sleeper between two PIT ticks. The new charge did not ask which core it was
+on, so every such wake billed the interrupted task a whole extra 4 ms tick - `t-nanosleep`'s
+20 ms process-CPU sleep read **24-32 ms of CPU across an 8.7-14 ms wall** on a one-CPU lane, and
+the test's "blocks at least 10 ms" claim failed intermittently while its CPU floor kept passing.
+`timer::init` now records the PIT's own APIC id in `PIT_CORE`, and `apic_timer` charges only on a
+core that is not it; an AP still charges, because its local-APIC periodic timer is its only
+clock. The pin is `t-nanosleep`'s "a one-core process-CPU sleep is not billed more CPU than wall"
+(with the online-core count from `/proc/stat`, so a genuinely multi-core lane skips it); the
+counterfactual restoring the unconditional charge reddens exactly that claim - `32 ms CPU
+against 14 ms wall` - while the original claim stays green
+(`build/t-nanosleep-counter-lane.log`). A guest `t-nanosleep` on one core is green at
+`19.27 ms wall / 20 ms CPU`.

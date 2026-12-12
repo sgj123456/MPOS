@@ -133,6 +133,22 @@ fn shift_ms(ts: &mut libc::timespec, millis: i64) {
     ts.tv_nsec = total.rem_euclid(1_000_000_000);
 }
 
+/// The cores `/proc/stat` names - the one question the CPU-billing claim
+/// below has to ask, because a group spread over several cores really can
+/// accrue more CPU than the wall time it took.
+fn online_cores() -> usize {
+    std::fs::read_to_string("/proc/stat")
+        .map(|text| {
+            text.lines()
+                .filter(|line| {
+                    line.strip_prefix("cpu")
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 fn main() {
     println!("t-nanosleep");
     let mut r = Report::new();
@@ -374,6 +390,24 @@ fn main() {
             && relative_elapsed < Duration::from_secs(5)
             && cpu_delta_ms >= 15,
     );
+    // On one core the group's CPU cannot exceed the wall time it took, and a
+    // sleep billed twice for one period is exactly that: the x86 APIC one-shot
+    // that wakes a sub-tick sleeper used to charge a whole extra timer tick on
+    // the PIT's own core, so 8.7 ms of wall read 24 ms of CPU
+    // (`docs/notes/` §17). The slack is two ticks for reading granularity.
+    let cores = online_cores();
+    if cores == 1 {
+        let wall_ms = relative_elapsed.as_millis() as i64;
+        r.check(
+            &format!(
+                "a one-core process-CPU sleep is not billed more CPU than wall \
+                 ({cpu_delta_ms} ms CPU against {wall_ms} ms wall)"
+            ),
+            matches!(relative_cpu, NanosleepRelativeResult::Ok) && cpu_delta_ms <= wall_ms + 8,
+        );
+    } else {
+        println!("note: {cores} cores online; the one-core CPU-billing claim is skipped");
+    }
 
     // An absolute instant already past is due at once - the CPU clock's
     // version of the monotonic past-deadline claim above.
