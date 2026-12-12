@@ -1054,6 +1054,15 @@ Section numbers are unchanged from the original `UAPI.md`.
   `t-file-max`'s twelve claims on both machines; counterfactuals redden exactly the affected
   claims (`docs/notes/` §8.0.29).
 
+- **Epoll interest lists are charged against a machine-wide ceiling.**
+  `/proc/sys/fs/epoll/max_user_watches` reads and writes it (default **65 536** live
+  entries), each instance keeps Linux's per-list 1024, and an `EPOLL_CTL_ADD` past the
+  machine ceiling answers **`ENOSPC`** - Linux's answer at this knob. A `DEL`, a dead
+  descriptor's reap, and the instance's own drop all release their entries. Pins: host
+  `vfs::epoll::tests::a_watch_budget_refuses_at_its_ceiling_and_forgives_a_release` and
+  `t-epoll-max`'s eight claims on both machines; the counterfactual reddens the `ENOSPC`
+  and release claims (`docs/notes/` §8.0.30).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule

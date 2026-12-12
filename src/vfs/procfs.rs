@@ -7081,6 +7081,22 @@ impl ProcFs {
                 )
             }),
         );
+        // `/proc/sys/fs/epoll/max_user_watches`: the machine-wide interest-list
+        // ceiling. Linux derives its default from memory; this kernel's is a
+        // fixed 65 536 entries, because each one is a kernel-heap `Arc` plus
+        // scalars and the heap answers pressure by stopping.
+        fs_knobs.add("epoll", NodeKind::Dir, {
+            let epoll = sys_dir();
+            epoll.add(
+                "max_user_watches",
+                NodeKind::File,
+                ctl(
+                    || alloc::format!("{}\n", crate::vfs::epoll::max_user_watches()),
+                    |text: &str| sysctl_count(text).map(crate::vfs::epoll::set_max_user_watches),
+                ),
+            );
+            epoll
+        });
         // `/proc/sys/fs/inotify`: the three ceilings the `inotify` code
         // itself enforces, unlike the stubs above - the queue's cap, the
         // instance cap and the watch cap all read these numbers, so a write

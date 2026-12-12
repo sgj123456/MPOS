@@ -334,6 +334,10 @@ name = "t-epoll"
 path = "src/bin/ipc/t-epoll.rs"
 
 [[bin]]
+name = "t-epoll-max"
+path = "src/bin/ipc/t-epoll-max.rs"
+
+[[bin]]
 name = "t-epoll-socket"
 path = "src/bin/ipc/t-epoll-socket.rs"
 

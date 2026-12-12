@@ -365,3 +365,34 @@ Counterfactuals: removing the budget check from `install` reddens exactly the th
 the two hard-limit claims (`build/t-file-max-rlimit-counter-lane.log`). Full gate
 `build/gate-filemax2.log` exit 0: host `1727/0`, x86_64 `pass=373` kunit `474/0`, aarch64
 `pass=372` kunit `456/0`.
+
+### 8.0.30 The epoll interest lists had a per-list ceiling but no machine-wide one — **FIXED** (2026-12-12)
+
+Each `Epoll` already refused its 1025th entry (`MAX_WATCHES = 1024`), and the comment beside it
+named Linux's `/proc/sys/fs/epoll/max_user_watches`. The gap was the multiplication: one process
+can create many epoll instances and register the same thousand descriptors in each, and every
+entry is a kernel-heap `Entry` holding an `Arc<File>` plus scalars. The new `fs.file-max` bounds
+the fd *descriptions* (65 536), but E epoll fds and N target fds with E+N at that ceiling still
+allow E×N interest entries - tens of millions of heap objects - and the `Vec` push had no ceiling
+of its own.
+
+A `WatchBudget` now counts entries across every live instance: `ADD` acquires, `DEL` releases,
+the dead-entry `retain` in `ctl`/`collect` releases what it drops, and `Drop for Epoll` releases
+the rest, so the count is live entries and not a latch. The ceiling is
+`DEFAULT_MAX_USER_WATCHES = 65 536`, Linux's knob under its own name and path
+(`/proc/sys/fs/epoll/max_user_watches`, writable by the same `/proc/sys` rules), and an `ADD`
+past it answers **`ENOSPC`** - Linux's answer at that knob, distinct from the per-list
+`MAX_WATCHES` answer. The list also asks for its next slot with `try_reserve`, so a heap that
+cannot grow the `Vec` answers `ENOMEM` instead of reaching `allocation_failed`.
+
+Pins: host `vfs::epoll::tests::a_watch_budget_refuses_at_its_ceiling_and_forgives_a_release`;
+`t-epoll-max` on both machines - it lowers the ceiling to three, registers three eventfds,
+requires the fourth `ADD` to be `ENOSPC`, then `DEL`s one entry and requires the fourth to be
+accepted, and restores the number. The counterfactual that removes the `watch_acquire` check
+reddens exactly the `ENOSPC` claim and the `DEL`-releases-a-place claim
+(`build/t-epoll-max-counter-lane.log`); the value read-back stays green. Gate: both arms
+separately on the same tree with `MPOS_TEST_LANES=2` - host `1728/0`, x86_64 `pass=374`
+kunit `158/0` (`build/gate-epollmax-x86-2lane.log`), aarch64 `pass=373` kunit `152/0`
+(`build/gate-epollmax-a64-2lane.log`). A single both-arm invocation at two lanes hit the
+repository's known multi-arm TCG timing flake (`t-iret`'s CPU-time-signal claim twice, and
+once the aarch64 silent-lane stall); `t-epoll-max` was green in every run.

@@ -35,6 +35,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::spin::RefLock;
 
@@ -148,6 +149,92 @@ pub fn collect_capacity(maxevents: i64) -> Result<usize, isize> {
 /// a size that outstrips the descriptor limit itself.
 pub const MAX_WATCHES: usize = 1024;
 
+/// The machine-wide watch ceiling - Linux's `fs.epoll.max_user_watches`,
+/// whose default is derived from memory. Each interest list has its own
+/// [`MAX_WATCHES`] entries, but many lists can watch the same descriptors; a
+/// loop that creates epoll instances and registers a thousand descriptors in
+/// each is what the machine-wide number bounds. One `Entry` holds an `Arc` and
+/// six scalars, so 65 536 of them are a few megabytes - and a list past it is
+/// refused `ENOSPC`, Linux's own answer at this knob.
+pub const DEFAULT_MAX_USER_WATCHES: usize = 65_536;
+
+/// The live count and its ceiling. A value rather than two loose statics so a
+/// host test can drive a budget it owns beside the machine's one.
+struct WatchBudget {
+    active: AtomicUsize,
+    max: AtomicUsize,
+}
+
+impl WatchBudget {
+    const fn new(max: usize) -> WatchBudget {
+        WatchBudget {
+            active: AtomicUsize::new(0),
+            max: AtomicUsize::new(max),
+        }
+    }
+
+    fn try_acquire(&self) -> bool {
+        let mut current = self.active.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max() {
+                return false;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    fn release(&self, count: usize) {
+        if count != 0 {
+            self.active.fetch_sub(count, Ordering::Relaxed);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    fn set_max(&self, count: usize) {
+        self.max.store(count, Ordering::Relaxed);
+    }
+}
+
+static USER_WATCH_BUDGET: WatchBudget = WatchBudget::new(DEFAULT_MAX_USER_WATCHES);
+
+/// The live watch count and its ceiling, for `/proc/sys/fs/epoll/max_user_watches`.
+pub fn watch_count() -> usize {
+    USER_WATCH_BUDGET.count()
+}
+
+pub fn max_user_watches() -> usize {
+    USER_WATCH_BUDGET.max()
+}
+
+pub fn set_max_user_watches(count: usize) {
+    USER_WATCH_BUDGET.set_max(count);
+}
+
+/// One new interest-list entry, or the refusal at the machine ceiling. The
+/// count includes every instance's list because that is what the heap holds.
+fn watch_acquire() -> bool {
+    USER_WATCH_BUDGET.try_acquire()
+}
+
+fn watch_release(count: usize) {
+    USER_WATCH_BUDGET.release(count);
+}
+
 /// How deeply epoll instances may nest - one instance watching another -
 /// before `epoll_ctl` answers ELOOP. The man page's number.
 const MAX_NESTING: usize = 5;
@@ -218,6 +305,17 @@ pub struct Epoll {
     waiters: RefLock<Vec<crate::sched::policy::TaskId>>,
 }
 
+impl Drop for Epoll {
+    /// The interest list dies with its last description, and its entries stop
+    /// counting against `max_user_watches` there. An entry a `DEL` or a dead
+    /// descriptor already removed is not in the list any more, so this counts
+    /// exactly the live ones.
+    fn drop(&mut self) {
+        let entries = crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().len());
+        watch_release(entries);
+    }
+}
+
 impl Epoll {
     /// A fresh instance with an empty interest list.
     pub fn new(ino: Ino) -> Arc<Epoll> {
@@ -269,7 +367,9 @@ impl Epoll {
         // which is the list Linux keeps.
         let answer = crate::sync::irq::with(|cs| {
             let mut entries = self.state.borrow(cs).borrow_mut();
+            let before = entries.len();
             entries.retain(|entry| alive(caller, entry));
+            watch_release(before - entries.len());
 
             match op {
                 EPOLL_CTL_ADD => {
@@ -358,6 +458,10 @@ impl Epoll {
                     if let Some(target) = file.inode().as_epoll() {
                         nesting_check(self, target)?;
                     }
+                    entries.try_reserve(1).map_err(|_| err::ENOMEM)?;
+                    if !watch_acquire() {
+                        return Err(err::ENOSPC);
+                    }
                     entries.push(Entry {
                         fd,
                         file,
@@ -405,6 +509,7 @@ impl Epoll {
                     // released - the node is gone from `entries` by then and
                     // there is no other way to name it.
                     let gone = entries.remove(position);
+                    watch_release(1);
                     departed = Some(gone.file.inode());
                     Ok(())
                 }
@@ -498,7 +603,9 @@ impl Epoll {
         out.clear();
         crate::sync::irq::with(|cs| {
             let mut entries = self.state.borrow(cs).borrow_mut();
+            let before = entries.len();
             entries.retain(|entry| alive(caller, entry));
+            watch_release(before - entries.len());
             let capacity = out.capacity();
             for entry in entries.iter_mut() {
                 // As the description that registered the interest, not as
@@ -991,7 +1098,7 @@ mod tests {
         EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLL_EVENT_DATA, EPOLL_EVENT_SIZE, EPOLLERR,
         EPOLLET, EPOLLEXCLUSIVE, EPOLLHUP, EPOLLIN, EPOLLMSG, EPOLLONESHOT, EPOLLOUT, EPOLLPRI,
         EPOLLRDBAND, EPOLLRDHUP, EPOLLRDNORM, EPOLLWAKEUP, EPOLLWRBAND, EPOLLWRNORM, Epoll,
-        MAX_EVENTS, MAX_WATCHES, collect_capacity, tfd_line,
+        MAX_EVENTS, MAX_WATCHES, WatchBudget, collect_capacity, tfd_line,
     };
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -1001,6 +1108,25 @@ mod tests {
     use crate::vfs::pipe::{self, DuplexEnd};
     use crate::vfs::ramfs::RamFs;
     use crate::vfs::{FileSystem, Ino, Inode, Metadata, NodeKind};
+
+    #[test]
+    fn a_watch_budget_refuses_at_its_ceiling_and_forgives_a_release() {
+        let budget = WatchBudget::new(2);
+        assert!(budget.try_acquire());
+        assert!(budget.try_acquire());
+        assert_eq!(budget.count(), 2);
+        assert!(
+            !budget.try_acquire(),
+            "the third entry is past a ceiling of two"
+        );
+        budget.release(1);
+        assert!(
+            budget.try_acquire(),
+            "a release makes room for the next ADD"
+        );
+        budget.set_max(0);
+        assert!(!budget.try_acquire(), "the sysctl can lower the ceiling");
+    }
 
     /// A table with a fresh epoll instance installed, handing back the
     /// table, the instance and its descriptor number.
