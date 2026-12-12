@@ -73,6 +73,13 @@ const NR_GETPROPERTY: u32 = 0xaa;
 const NR_GETPROPBLOB: u32 = 0xac;
 const NR_CREATE_BLOB: u32 = 0xbd;
 const NR_DESTROY_BLOB: u32 = 0xbe;
+/// The card's blob store: one request may be at most `MAX_BLOB` bytes, and the
+/// live store at most `MAX_BLOBS` entries / `MAX_BLOB_BYTES` bytes total. The
+/// first is Linux's `drm_mode_create_blob` shape; the latter two are this
+/// kernel's ceiling because its heap answers pressure with a panic.
+const MAX_BLOB_REQUEST: usize = 1 << 20;
+const MAX_CLIENT_BLOBS: usize = 64;
+const MAX_CLIENT_BLOB_BYTES: usize = 16 << 20;
 const NR_GETPLANE: u32 = 0xb6;
 const NR_MODE_CURSOR2: u32 = 0xbb;
 const NR_ADDFB2: u32 = 0xb8;
@@ -416,6 +423,18 @@ unsafe fn ioctl(fd: i32, request: u64, arg: *mut c_void) -> isize {
         -(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as isize)
     } else {
         rc as isize
+    }
+}
+
+/// `DESTROY_BLOB` by id; the caller reads the door's own answer.
+fn destroy_blob(fd: i32, id: u32) -> isize {
+    let mut arg = DestroyBlob { blob_id: id };
+    unsafe {
+        ioctl(
+            fd,
+            ioc_d(NR_DESTROY_BLOB, size_of::<DestroyBlob>() as u32),
+            (&raw mut arg) as *mut c_void,
+        )
     }
 }
 
@@ -774,6 +793,92 @@ fn get64(buf: &[u8], off: usize) -> u64 {
         buf[off + 6],
         buf[off + 7],
     ])
+}
+
+/// The blob store's two aggregate ceilings, in the order a caller reaches them.
+///
+/// `MAX_BLOB` bounds one request; a loop of requests was bounded by nothing,
+/// and every blob is a kernel-heap `Vec` held until `DESTROY_BLOB` or the last
+/// opener - the §8.0 shape where a user-steered store grows until the
+/// allocator's failure handler stops the machine. The count loop stops one
+/// byte short of the store's fill, and the byte loop asks for `MAX_BLOB` at a
+/// time, so the two refusals name different ceilings: with 64 entries and 16
+/// MiB, a 16-entry loop never reaches the count ceiling.
+///
+/// The loops are bounded one refusal past each ceiling (`+ 32` / `+ 8`), which
+/// is what lets an old kernel fail the claim instead of owning the lane: it
+/// runs the whole loop, sees no refusal, and reports `false`.
+fn blob_store_ceilings(fd: i32, r: &mut Report, mode_blob: u32) {
+    check_is(
+        r,
+        "the mode blob is released before the ceiling measurements",
+        destroy_blob(fd, mode_blob),
+        0,
+    );
+
+    let tiny = [0u8; 1];
+    let mut ids = Vec::new();
+    let mut refusal = 0isize;
+    for _ in 0..MAX_CLIENT_BLOBS + 32 {
+        let mut arg = CreateBlob {
+            data: tiny.as_ptr() as u64,
+            length: 1,
+            blob_id: 0,
+        };
+        let rc = unsafe {
+            ioctl(
+                fd,
+                ioc_d(NR_CREATE_BLOB, size_of::<CreateBlob>() as u32),
+                (&raw mut arg) as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            refusal = rc;
+            break;
+        }
+        ids.push(arg.blob_id);
+    }
+    check_true(
+        r,
+        "a client that keeps its blobs is refused once the store is full",
+        refusal == refused(Errno::NOMEM) && !ids.is_empty() && ids.len() <= MAX_CLIENT_BLOBS,
+    );
+    for id in ids.drain(..) {
+        let _ = destroy_blob(fd, id);
+    }
+
+    let big = vec![0u8; MAX_BLOB_REQUEST];
+    let mut ids = Vec::new();
+    let mut refusal = 0isize;
+    for _ in 0..(MAX_CLIENT_BLOB_BYTES / MAX_BLOB_REQUEST) + 8 {
+        let mut arg = CreateBlob {
+            data: big.as_ptr() as u64,
+            length: MAX_BLOB_REQUEST as u32,
+            blob_id: 0,
+        };
+        let rc = unsafe {
+            ioctl(
+                fd,
+                ioc_d(NR_CREATE_BLOB, size_of::<CreateBlob>() as u32),
+                (&raw mut arg) as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            refusal = rc;
+            break;
+        }
+        ids.push(arg.blob_id);
+    }
+    check_true(
+        r,
+        "a client that keeps megabytes of blobs is refused at the byte ceiling",
+        refusal == refused(Errno::NOMEM)
+            && !ids.is_empty()
+            && ids.len() <= MAX_CLIENT_BLOB_BYTES / MAX_BLOB_REQUEST,
+    );
+    for id in ids.drain(..) {
+        let _ = destroy_blob(fd, id);
+    }
 }
 
 fn main() {
@@ -2067,6 +2172,8 @@ fn main() {
         ),
         refused(Errno::INVAL),
     );
+
+    blob_store_ceilings(fd, &mut r, mode_blob);
 
     r.finish();
 }

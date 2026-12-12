@@ -279,3 +279,27 @@ again", green on the sweep. Full gate `build/gate-8input2.log` exit 0: host `172
 `pass=370` kunit `474/0`, aarch64 `pass=369` kunit `456/0`. What stays of §8.0:
 the other user-steerable collections, and the allocator's own failure path still halting the
 machine for a growth no caller can bound.
+
+### 8.0.27 The DRM blob store was bounded per request, not in aggregate — **FIXED** (2026-12-12)
+
+`MAX_BLOB` (1 MiB) already stopped one `drm_mode_create_blob` from filling the kernel heap, and its
+comment said so. The *store* was the hole: `DrmState.blobs` is a `Vec<Option<Vec<u8>>>` that keeps
+one entry per live client blob, and nothing counted the entries or their bytes. A program could call
+`CREATE_BLOB` in a loop - each request legal, each copy at most 1 MiB - until the global allocator's
+failure handler printed its line and stopped the machine: the §8.0 shape one door over from the
+pty's queue. Linux has no aggregate ceiling because `drm_property_create_blob`'s failed `kvzalloc`
+reaches the OOM killer, which reclaims; this kernel's heap cannot.
+
+The door now answers Linux's `ENOMEM` at two aggregate ceilings: `MAX_BLOBS = 64` live client blobs
+(the same width as the card's other handle tables) and `MAX_BLOB_BYTES = 16 MiB` total. A freed slot
+is reused before the count is consulted, so a compositor that destroys its damage blobs never sees
+either. Both checks happen under the one state borrow that inserts the blob, so two cores cannot
+race past them.
+
+Pins: `t-drm-props`' "a client that keeps its blobs is refused once the store is full" and "a client
+that keeps megabytes of blobs is refused at the byte ceiling", green on both machines (each loops
+one refusal past the ceiling, so a kernel without it fails both instead of exhausting memory). The
+counterfactual that sets both constants to `usize::MAX` reddens exactly those two claims and nothing
+else: `=== FAIL t-drm-props exit=1`, both `FAIL:` lines in
+`build/t-drm-blob-counter2-lane.log`. Full gate `build/gate-drmblob.log` exit 0: host `1725/0`,
+x86_64 `pass=371` kunit `474/0`, aarch64 `pass=370` kunit `456/0`.

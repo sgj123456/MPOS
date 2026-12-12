@@ -578,9 +578,10 @@ pub(crate) const ATOMIC_NONBLOCK: u32 = 0x0200;
 /// `DRM_MODE_PAGE_FLIP_EVENT`: the commit's completion arrives as an event on
 /// the card fd, which is how a compositor paces its frames.
 pub(crate) const PAGE_FLIP_EVENT: u32 = 0x1;
-/// The largest blob this card will store - a mode is 68 bytes and a damage
-/// rectangle list a few hundred; a megabyte is a ceiling no caller reaches
-/// and no attacker can use to fill the kernel's heap through one ioctl.
+/// The largest single blob this card will store - a mode is 68 bytes and a
+/// damage rectangle list a few hundred; a megabyte is a ceiling no caller
+/// reaches. The *store* is bounded by [`MAX_BLOBS`]/[`MAX_BLOB_BYTES`] too:
+/// one request cannot fill the heap, but a loop of requests would without them.
 pub(crate) const MAX_BLOB: usize = 1 << 20;
 
 /// The 32-bit fourccs `ADDFB2` accepts: the two spellings whose *bytes* are in
@@ -624,3 +625,13 @@ pub(crate) const FB_MODIFIERS: u32 = 1 << 1;
 pub(crate) const PAGES_PER_BUFFER: usize = 1 << 16;
 /// Cap on buffers and framebuffers the card will track.
 pub(crate) const MAX_HANDLES: usize = 64;
+/// The most client property blobs the card keeps at once, and the bytes all of
+/// them may hold. [`MAX_BLOB`] bounds one request; these bound the store, which
+/// is a kernel-heap `Vec` that lives until `DESTROY_BLOB` or the last opener.
+/// The bounds exist because this kernel's answer to heap pressure is a panic,
+/// not Linux's OOM killer: a caller that reaches them is refused `ENOMEM` at
+/// the door, like `drm_property_create_blob`'s failed `kvzalloc` (§8.0).
+pub(crate) const MAX_BLOBS: usize = MAX_HANDLES;
+/// Sixteen one-megabyte blobs: far above a compositor's live set (a mode and
+/// a frame's damage rectangles) and small beside a machine's memory.
+pub(crate) const MAX_BLOB_BYTES: usize = 16 << 20;

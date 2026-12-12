@@ -1028,6 +1028,14 @@ Section numbers are unchanged from the original `UAPI.md`.
   byte. Pins: `t-pty` (`wrote 20480, errno 11`) and host
   `a_full_input_queue_stops_the_writer_at_the_linux_ceiling` (`docs/notes/` §8.0.26).
 
+- **The DRM property-blob store is bounded in aggregate.** `MAX_BLOB` (1 MiB) bounds one
+  `drm_mode_create_blob`; the store itself is capped at **64 live client blobs** and **16 MiB
+  total** (`MAX_BLOBS`, `MAX_BLOB_BYTES`), and a request past either answers `ENOMEM` - Linux's
+  answer when `drm_property_create_blob`'s `kvzalloc` fails, which this kernel's heap would turn
+  into a machine stop. Pins: `t-drm-props`' "a client that keeps its blobs is refused once the
+  store is full" and "a client that keeps megabytes of blobs is refused at the byte ceiling",
+  both red on the counterfactual that removes the ceilings (`docs/notes/` §8.0.27).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule

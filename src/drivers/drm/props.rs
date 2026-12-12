@@ -302,13 +302,14 @@ use super::abi::{
     CLIENT_CAP_UNIVERSAL_PLANES, CLIENT_CAP_WRITEBACK_CONNECTORS, CONNECTED, CONNECTOR_ID,
     CONNECTOR_PROPS, CONNECTOR_TYPE, CRTC_ID, CURSOR_FORMATS, CURSOR_PLANE_ID, CURSOR_SIZE,
     DPMS_MODES, DRM_FORMAT_ARGB8888, DRM_MAJOR, ENCODER_ID, ENCODER_TYPE, HOTSPOT_PROPS, MAX_BLOB,
-    OBJECT_CONNECTOR, OBJECT_CRTC, OBJECT_ENCODER, OBJECT_FB, OBJECT_PLANE, PAGE_FLIP_EVENT,
-    PLANE_FORMATS, PLANE_ID, PLANE_TYPE_CURSOR, PLANE_TYPE_PRIMARY, PRIME_CAPS, PROP_ACTIVE,
-    PROP_ATOMIC, PROP_BLEND, PROP_BLOB, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W, PROP_CRTC_X,
-    PROP_CRTC_Y, PROP_DPMS, PROP_EDID, PROP_ENUM, PROP_HOTSPOT_X, PROP_HOTSPOT_Y, PROP_IMMUTABLE,
-    PROP_IN_FENCE_FD, PROP_IN_FORMATS, PROP_MAX_BPC, PROP_MODE_ID, PROP_NON_DESKTOP, PROP_OBJECT,
-    PROP_OUT_FENCE_PTR, PROP_PLANE_CRTC_ID, PROP_PLANE_FB_ID, PROP_RANGE, PROP_SIGNED_RANGE,
-    PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y, PROP_TYPE, PROP_VRR_CAPABLE,
+    MAX_BLOB_BYTES, MAX_BLOBS, OBJECT_CONNECTOR, OBJECT_CRTC, OBJECT_ENCODER, OBJECT_FB,
+    OBJECT_PLANE, PAGE_FLIP_EVENT, PLANE_FORMATS, PLANE_ID, PLANE_TYPE_CURSOR, PLANE_TYPE_PRIMARY,
+    PRIME_CAPS, PROP_ACTIVE, PROP_ATOMIC, PROP_BLEND, PROP_BLOB, PROP_CRTC_H, PROP_CRTC_ID,
+    PROP_CRTC_W, PROP_CRTC_X, PROP_CRTC_Y, PROP_DPMS, PROP_EDID, PROP_ENUM, PROP_HOTSPOT_X,
+    PROP_HOTSPOT_Y, PROP_IMMUTABLE, PROP_IN_FENCE_FD, PROP_IN_FORMATS, PROP_MAX_BPC, PROP_MODE_ID,
+    PROP_NON_DESKTOP, PROP_OBJECT, PROP_OUT_FENCE_PTR, PROP_PLANE_CRTC_ID, PROP_PLANE_FB_ID,
+    PROP_RANGE, PROP_SIGNED_RANGE, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y, PROP_TYPE,
+    PROP_VRR_CAPABLE,
 };
 use super::flip::show_cursor;
 use super::ioctl::{libc_einval, user_array};
@@ -2039,20 +2040,38 @@ pub(crate) fn create_blob(arg: usize) -> isize {
         return -14; // EFAULT
     }
     let bytes = unsafe { core::slice::from_raw_parts(data, length) }.to_vec();
+    // A freed slot is reused before the table grows, the same lowest-first rule
+    // every id space here follows - so the count ceiling is checked only when
+    // the table has to grow, and a caller that destroys what it made never
+    // reaches it. The byte ceiling is the store's total, not one request's:
+    // `MAX_BLOB` alone let a loop of one-megabyte requests grow the kernel heap
+    // until the allocator's failure handler stopped the machine (§8.0).
     let id = with_state(|st| {
-        // A freed slot is reused before the table grows, the same
-        // lowest-first rule every id space here follows.
-        match st.blobs.iter().position(|b| b.is_none()) {
+        let free = st.blobs.iter().position(Option::is_none);
+        if free.is_none() && st.blobs.len() >= MAX_BLOBS {
+            return None;
+        }
+        let held: usize = st.blobs.iter().flatten().map(Vec::len).sum();
+        if held.saturating_add(length) > MAX_BLOB_BYTES {
+            return None;
+        }
+        match free {
             Some(slot) => {
                 st.blobs[slot] = Some(bytes);
-                slot + 1
+                Some(slot + 1)
             }
             None => {
                 st.blobs.push(Some(bytes));
-                st.blobs.len()
+                Some(st.blobs.len())
             }
         }
     });
+    let Some(id) = id else {
+        // Linux's answer when `drm_property_create_blob`'s allocation fails;
+        // here it is a ceiling the caller has reached, and the request leaves
+        // the store exactly as it found it.
+        return -12;
+    };
     unsafe { ((arg + 12) as *mut u32).write_unaligned(id as u32) };
     0
 }
