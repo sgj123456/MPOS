@@ -7045,6 +7045,18 @@ impl ProcFs {
         let fs_knobs = sys_dir();
         fs_knobs.add("protected_hardlinks", NodeKind::File, stub("1"));
         fs_knobs.add("protected_symlinks", NodeKind::File, stub("1"));
+        // `/proc/sys/fs/mount-max`: the per-namespace mount ceiling the table
+        // enforces, Linux's own name and default (100 000). A write below what
+        // is already mounted keeps those mounts and refuses the next with
+        // `ENOSPC`, which is the answer Linux's bug reports name.
+        fs_knobs.add(
+            "mount-max",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::mount::mount_max()),
+                |text: &str| sysctl_count(text).map(crate::vfs::mount::set_mount_max),
+            ),
+        );
         // `/proc/sys/fs/inotify`: the three ceilings the `inotify` code
         // itself enforces, unlike the stubs above - the queue's cap, the
         // instance cap and the watch cap all read these numbers, so a write

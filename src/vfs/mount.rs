@@ -26,6 +26,14 @@ use super::{FileSystem, Inode, NodeKind, VfsError, VfsResult, resolve_opt};
 /// Linux's own limit is 40.
 const SYMLINK_HOPS: usize = 40;
 
+/// The default ceiling on mounts in one namespace - Linux's `fs.mount-max`,
+/// whose own default is 100 000. It exists for the reason Linux 4.9 added it:
+/// a local user could otherwise create bind mounts in a loop until the kernel
+/// ran out of memory (and, here, until the allocator's failure handler stopped
+/// the machine). A write to `/proc/sys/fs/mount-max` changes this table's copy,
+/// exactly as Linux's is a per-namespace value.
+pub const DEFAULT_MOUNT_MAX: usize = 100_000;
+
 /// Whether a walk *follows* a symbolic link that turns out to be the **last**
 /// name - Linux's `LOOKUP_FOLLOW` against `LOOKUP_NOFOLLOW` on the trailing
 /// component, which is the flag `lstat`, `readlink` and `open(..., O_NOFOLLOW)`
@@ -194,6 +202,10 @@ struct Mount {
 pub struct MountTable {
     root: RefLock<Option<Arc<dyn Inode>>>,
     mounts: RefLock<Vec<Mount>>,
+    /// The most mounts this namespace may hold - Linux's `fs.mount-max`, kept
+    /// on the table rather than in a global because the sysctl is
+    /// per-namespace there. A copy starts with the value its parent had.
+    max_mounts: RefLock<usize>,
     /// What `/` is, for /proc/mounts. The root is not in the mount table - it
     /// is reached directly - so its own record lives here, filled in by
     /// `pivot_root` from the mount that carried the new root in.
@@ -258,6 +270,7 @@ impl MountTable {
         MountTable {
             root: RefLock::new(None),
             mounts: RefLock::new(Vec::new()),
+            max_mounts: RefLock::new(DEFAULT_MOUNT_MAX),
             root_fstype: RefLock::new(None),
             root_source: RefLock::new(None),
             root_fs: RefLock::new(None),
@@ -282,6 +295,18 @@ impl MountTable {
     /// jailed in a tree the namespace it just joined does not have.
     pub fn ns_root(&self) -> Option<Arc<dyn super::Inode>> {
         crate::sync::irq::with(|cs| self.root.borrow(cs).borrow().clone())
+    }
+
+    /// The ceiling this namespace's next mount is judged against.
+    pub fn mount_max(&self) -> usize {
+        crate::sync::irq::with(|cs| *self.max_mounts.borrow(cs).borrow())
+    }
+
+    /// Set the ceiling - `/proc/sys/fs/mount-max`'s write. The count is the
+    /// namespace's whole table, so a value below what is already mounted keeps
+    /// those mounts alive and refuses the next one (Linux's behaviour).
+    pub fn set_mount_max(&self, count: usize) {
+        crate::sync::irq::with(|cs| *self.max_mounts.borrow(cs).borrow_mut() = count);
     }
 
     /// The number this namespace is known by, minted on first ask and stable
@@ -329,6 +354,7 @@ impl MountTable {
             // Minted now, and *owned* now, for the reason above.
             *fresh.ns_id.borrow(cs).borrow_mut() = crate::vfs::ns::mint_owned(owner);
             *fresh.root.borrow(cs).borrow_mut() = self.root.borrow(cs).borrow().clone();
+            *fresh.max_mounts.borrow(cs).borrow_mut() = *self.max_mounts.borrow(cs).borrow();
             *fresh.mounts.borrow(cs).borrow_mut() = self
                 .mounts
                 .borrow(cs)
@@ -507,6 +533,12 @@ impl MountTable {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, &at)) {
                 return Err(VfsError::Busy);
+            }
+            if mounts.len() >= *self.max_mounts.borrow(cs).borrow() {
+                // Linux's `fs.mount-max` refusal: the same `ENOSPC` a full
+                // disk answers, which is the number the sysctl's own
+                // documentation and bug reports name.
+                return Err(VfsError::NoSpace);
             }
             let id = self.next_fs_id();
             let dev = self.next_anon_dev();
@@ -949,6 +981,12 @@ impl MountTable {
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, &at)) {
                 return Err(VfsError::Busy);
             }
+            if mounts.len() >= *self.max_mounts.borrow(cs).borrow() {
+                // Linux's `fs.mount-max` refusal: the same `ENOSPC` a full
+                // disk answers, which is the number the sysctl's own
+                // documentation and bug reports name.
+                return Err(VfsError::NoSpace);
+            }
             let id = self.next_fs_id();
             let dev = match dev {
                 Some(dev) => dev,
@@ -1032,6 +1070,12 @@ impl MountTable {
             let mut mounts = self.mounts.borrow(cs).borrow_mut();
             if mounts.iter().any(|m| Arc::ptr_eq(&m.at, &at)) {
                 return Err(VfsError::Busy);
+            }
+            if mounts.len() >= *self.max_mounts.borrow(cs).borrow() {
+                // Linux's `fs.mount-max` refusal: the same `ENOSPC` a full
+                // disk answers, which is the number the sysctl's own
+                // documentation and bug reports name.
+                return Err(VfsError::NoSpace);
             }
             let mount_id = self.next_mount_id();
             mounts.push(Mount {
@@ -2598,6 +2642,16 @@ pub(crate) fn caller_table() -> Arc<MountTable> {
     process_fs_context().0.unwrap_or_else(machine_table)
 }
 
+/// The calling namespace's `fs.mount-max` answer.
+pub fn mount_max() -> usize {
+    caller_table().mount_max()
+}
+
+/// Set the calling namespace's `fs.mount-max`.
+pub fn set_mount_max(count: usize) {
+    caller_table().set_mount_max(count);
+}
+
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use alloc::sync::Arc;
@@ -2610,6 +2664,32 @@ mod tests {
         let vfs = Arc::new(MountTable::new());
         vfs.mount_root(RamFs::new());
         vfs
+    }
+
+    #[test]
+    fn a_namespace_refuses_more_mounts_than_its_ceiling() {
+        let vfs = tree_with_root();
+        vfs.set_mount_max(3);
+        for name in ["m0", "m1", "m2", "m3"] {
+            vfs.resolve("/")
+                .unwrap()
+                .create(name, NodeKind::Dir, None)
+                .expect("the mountpoint directory");
+        }
+        for path in ["/m0", "/m1", "/m2"] {
+            vfs.mount(path, RamFs::new())
+                .expect("a mount below the ceiling");
+        }
+        assert_eq!(
+            vfs.mount("/m3", RamFs::new()).err(),
+            Some(VfsError::NoSpace),
+            "the fourth mount is past a ceiling of three"
+        );
+        // A ceiling is not a latch: releasing one mount makes room for the next,
+        // which is what a caller that unmounts and remounts expects.
+        vfs.unmount("/m0").unwrap();
+        vfs.mount("/m3", RamFs::new())
+            .expect("a mount after one was released");
     }
 
     #[test]

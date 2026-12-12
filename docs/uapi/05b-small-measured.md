@@ -1036,6 +1036,14 @@ Section numbers are unchanged from the original `UAPI.md`.
   store is full" and "a client that keeps megabytes of blobs is refused at the byte ceiling",
   both red on the counterfactual that removes the ceilings (`docs/notes/` §8.0.27).
 
+- **The mount table has Linux's `fs.mount-max` ceiling.** `/proc/sys/fs/mount-max` reads and
+  writes the calling namespace's ceiling (default **100 000**, Linux's own), each namespace's
+  copy inherits its parent's value, and the next `mount(2)`/bind past it answers **`ENOSPC`** -
+  the number Linux's own reports name for this case. Pins: host
+  `vfs::mount::tests::a_namespace_refuses_more_mounts_than_its_ceiling` and `t-mount-max`'s
+  eight claims on both machines, whose counterfactual reddens exactly the `ENOSPC` claim
+  (`docs/notes/` §8.0.28).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule

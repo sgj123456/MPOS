@@ -303,3 +303,30 @@ counterfactual that sets both constants to `usize::MAX` reddens exactly those tw
 else: `=== FAIL t-drm-props exit=1`, both `FAIL:` lines in
 `build/t-drm-blob-counter2-lane.log`. Full gate `build/gate-drmblob.log` exit 0: host `1725/0`,
 x86_64 `pass=371` kunit `474/0`, aarch64 `pass=370` kunit `456/0`.
+
+### 8.0.28 The mount table had no ceiling — **FIXED** (2026-12-12)
+
+Linux 4.9 added `fs.mount-max` for exactly this shape: a local user could create bind
+mounts in a loop until the kernel ran out of memory (the advisory behind the change names
+`MS_BIND`), and the ceiling is a per-mount-namespace number with a default of 100 000. The
+answer on reaching it is `ENOSPC`, a number that has confused enough callers to have its own
+kernel-bugzilla entry.
+
+`MountTable.mounts` here was a `Vec` with no ceiling at all. A loop of bind mounts (or
+`mount_at`s) added one `Mount` per call, each holding path/source strings and an inode and
+filesystem reference, and every addition rebuilds the mount-point table by walking the whole
+tree - so the growth was both memory and an O(n^2) refresh, with the allocator's failure
+handler as the only stop. The table now carries `max_mounts`, copied into a namespace's copy,
+and `mount`, `mount_at` and `bind_mount` refuse the push at it with `VfsError::NoSpace`
+(`ENOSPC`). `/proc/sys/fs/mount-max` is the door: it reads the calling namespace's ceiling
+and writes it with the same `sysctl_count` rules every other count in `/proc/sys` uses.
+
+Pins: host `vfs::mount::tests::a_namespace_refuses_more_mounts_than_its_ceiling` (three
+mounts below a ceiling of three, the fourth `NoSpace`, a released slot serves the next); and
+`t-mount-max` - eight claims on both machines, which reads `/proc/self/mounts`, lowers the
+ceiling to two above the namespace's current count, watches two bind mounts succeed and the
+third answer `ENOSPC`, then restores the original value and unmounts its targets. The
+counterfactual that removes the three enforcement checks reddens exactly one claim:
+`FAIL: the next mount is refused with ENOSPC` (`build/t-mount-max-counter-lane.log`), while
+the value read-back and every other claim stay green. Full gate `build/gate-mountmax6.log`
+exit 0: host `1726/0`, x86_64 `pass=372` kunit `474/0`, aarch64 `pass=371` kunit `456/0`.

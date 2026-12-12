@@ -726,6 +726,10 @@ name = "t-mount-api"
 path = "src/bin/fs/t-mount-api.rs"
 
 [[bin]]
+name = "t-mount-max"
+path = "src/bin/fs/t-mount-max.rs"
+
+[[bin]]
 name = "t-mountinfo"
 path = "src/bin/fs/t-mountinfo.rs"
 
