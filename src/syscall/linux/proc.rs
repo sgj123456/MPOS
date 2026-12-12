@@ -2799,8 +2799,21 @@ pub(super) fn handle_clock_nanosleep(args: [usize; ARG_COUNT], from_user: bool) 
     // default and answered `0` - a success for a clock never named. (Unrecognised
     // *flag* bits past `TIMER_ABSTIME` are ignored here and by Linux alike, per
     // the same measurement, so they need no gate.)
-    if !matches!(clk_id, 0..=9 | 11) {
-        return err::EINVAL;
+    // The class table, measured on the host (the cns-probe, 7.3.x): the
+    // REALTIME/MONOTONIC/BOOTTIME/TAI group sleeps; the raw and coarse clocks
+    // (4..=6) answer `EOPNOTSUPP` ("this clock exists, and it cannot sleep");
+    // the alarm pair (8, 9) answers `EPERM` for want of `CAP_WAKE_ALARM`, a
+    // capability this kernel does not model - so the refusal is unconditional,
+    // the same line `timer_create` beside it takes; and the CPU-time clocks
+    // (2, 3) block on Linux until their own CPU time accrues, a wake this
+    // kernel does not have: refused as `EOPNOTSUPP` rather than wall-slept,
+    // the named gap.
+    match clk_id {
+        0 | 1 | 7 | 11 => {}
+        4..=6 => return err::EOPNOTSUPP,
+        8..=9 => return err::EPERM,
+        2..=3 => return err::EOPNOTSUPP,
+        _ => return err::EINVAL,
     }
     if flags & TIMER_ABSTIME != 0 {
         return err::EINVAL;
