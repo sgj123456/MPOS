@@ -2820,8 +2820,9 @@ carries the per-phase history.*
   mechanism), `ClockID` the caller's own id for a wall clock and `-6` for the process CPU clock, no
   per-thread spelling, and a zombie keeps the file **empty** until the reap. Pin `t-proc-timers`
   (18 claims) is `PASS` on both arms and **15 of 18 red** counterfactually. Named gaps: the
-  eight-slot table answers `EAGAIN` where Linux is bounded by `RLIMIT_SIGPENDING`, and `TIMER_ABSTIME`
-  is still refused. (§6.137, item 251)
+  eight-slot table answers `EAGAIN` where Linux is bounded by `RLIMIT_SIGPENDING` (the
+  `TIMER_ABSTIME` refusal this line once named is gone: the arm is served on the monotonic pair
+  and the wall clock, `§6.97`). (§6.137, item 251)
 - `readahead` and `sync_file_range` were answered by their subject rather than their range: the first
   returned 0 for every descriptor that existed, so a write-only descriptor, a directory, a pipe and a
   character device all got the answer Linux reserves for a file it will really read; the second had no

@@ -1138,13 +1138,15 @@ pub struct PosixTimer {
     /// have to be guessed from `TimerClock`, which holds only "wall or CPU"
     /// and cannot tell `CLOCK_REALTIME` from `CLOCK_TAI`.
     clock_id: i32,
-    /// The wall-clock instant an **absolute wall arm** named, in nanoseconds
-    /// since the epoch. The tick `deadline` is derived from it, and a settled
-    /// clock re-derives it from this stored instant - so the timer's expiry
-    /// moves with `settimeofday`, which is Linux's `clock_was_set` rule. `None`
-    /// for a relative arm, a monotonic absolute arm (whose tick deadline is
-    /// already the instant), or a disarm.
-    wall_deadline: Option<u64>,
+    /// The boot-epoch second the timer's tick `deadline` is a **wall reading**
+    /// under, for an absolute wall arm: the deadline maps to the instant
+    /// `anchor·10^9 + deadline·tick_ns`, so a settled clock re-derives it under
+    /// the new anchor (Linux's `clock_was_set`). The anchor rather than the
+    /// instant is what survives a periodic timer's own advances: the deadline
+    /// walks in whole intervals, so it stays on the same wall grid under the
+    /// anchor it was armed with. `None` for a relative arm, a monotonic absolute
+    /// arm (whose tick deadline is already the instant), or a disarm.
+    wall_anchor: Option<u64>,
     /// The number `timer_create` answered with - the caller's handle. Linux
     /// hands these out from a per-process counter that only ever moves
     /// forward, so a deleted timer's number is never given to the next one
@@ -5414,7 +5416,7 @@ pub fn timer_alloc(
             last_overrun: 0,
             clock,
             clock_id,
-            wall_deadline: None,
+            wall_anchor: None,
             id,
         });
         Ok(id)
@@ -5506,11 +5508,13 @@ pub enum TimerArm {
 ///
 /// `absolute` says the arm names a deadline rather than a span: on the
 /// monotonic pair `value_ticks` **is** that deadline (its reading is the tick
-/// counter itself); on the wall clock `wall_deadline` carries the instant in
+/// counter itself); on the wall clock `wall_instant` carries the instant in
 /// nanoseconds since the epoch, converted here through the boot anchor
 /// ([`mpos_abi::wall_instant_ticks`], rounded up with a past instant zero, so
-/// its host tests pin this arithmetic) and stored so a settled clock can
-/// re-derive it. A CPU clock's absolute instant
+/// its host tests pin this arithmetic). The arm stores the **anchor** it
+/// converted under rather than the instant, so a settled clock re-derives the
+/// deadline from the current tick - which is what keeps a periodic timer's
+/// grid across a set. A CPU clock's absolute instant
 /// is on its own counter, so it answers [`TimerArm::ClockNotAbsolute`] rather
 /// than arm against the wrong base (`§6.97`).
 pub fn timer_arm(
@@ -5518,7 +5522,7 @@ pub fn timer_arm(
     interval_ticks: u64,
     value_ticks: u64,
     absolute: bool,
-    wall_deadline: Option<u64>,
+    wall_instant: Option<u64>,
 ) -> TimerArm {
     if value_ticks != 0 {
         POSIX_TIMERS_ARMED.store(true, Ordering::Relaxed);
@@ -5543,7 +5547,7 @@ pub fn timer_arm(
         if absolute && matches!(clock, TimerClock::Process | TimerClock::Thread { .. }) {
             return TimerArm::ClockNotAbsolute;
         }
-        if absolute && matches!(clock, TimerClock::Wall) && wall_deadline.is_none() {
+        if absolute && matches!(clock, TimerClock::Wall) && wall_instant.is_none() {
             return TimerArm::ClockNotAbsolute;
         }
         let thread_now = match clock.thread() {
@@ -5570,7 +5574,7 @@ pub fn timer_arm(
         );
         timer.interval_ticks = interval_ticks;
         let wall = (absolute && matches!(clock, TimerClock::Wall))
-            .then_some(wall_deadline)
+            .then_some(wall_instant)
             .flatten();
         timer.deadline = (value_ticks != 0).then(|| {
             if absolute {
@@ -5586,7 +5590,13 @@ pub fn timer_arm(
                 now + value_ticks
             }
         });
-        timer.wall_deadline = (value_ticks != 0).then_some(wall).flatten();
+        // An armed absolute wall arm's tick is a reading under the anchor in force
+        // at this instant; storing that anchor is what lets a settled clock
+        // re-derive the same wall point (`retime_wall_timers`), grid included.
+        timer.wall_anchor = (value_ticks != 0)
+            .then_some(wall)
+            .flatten()
+            .map(|_instant| hal::boot_epoch());
         // Arming is what resets `it_overrun_last`, and a disarm resets it too:
         // measured on 7.3.4, a timer read once with 2 overruns answered 0 as
         // soon as it was disarmed, and re-arming answered 0 as well
@@ -5599,26 +5609,35 @@ pub fn timer_arm(
 }
 
 /// Re-derive every armed **wall-clock absolute** timer's tick deadline from the
-/// wall instant it stored, after the boot epoch moved (`settimeofday` or
-/// `clock_settime`). Linux's `clock_was_set` re-bases the realtime timers the
-/// same way: a forward set can make a timer due at once, a backward one pushes
-/// it out. The ordinary expiry scan fires it, because the tick deadline is what
-/// every reader uses afterwards (`timer_gettime` included).
+/// anchor its current tick is a reading under, after the boot epoch moved
+/// (`settimeofday` or `clock_settime`). Linux's `clock_was_set` re-bases the
+/// realtime timers the same way, and it keeps a periodic timer on its wall
+/// grid: a forward set can make a timer due at once, a backward one pushes it
+/// out, and the grid the deadline walks is the one it was armed on. The
+/// ordinal expiry scan fires it, because the tick deadline is what every
+/// reader uses afterwards (`timer_gettime` included).
 pub fn retime_wall_timers() {
     let hz = hal::TICK_HZ as u64;
     let anchor = hal::boot_epoch();
+    let nanos_per_tick = (1_000_000_000 / hz.max(1)).max(1);
     with_table(|t| {
         for task in t.tasks.iter_mut().flatten() {
             for timer in task.timers.iter_mut().flatten() {
-                // `deadline` is the armed flag: a one-shot that has fired keeps
-                // the `wall_deadline` its arm named and has no deadline, so
-                // re-deriving from that stale instant would resurrect it on
-                // the next clock set.
+                // `deadline` is the armed flag: a one-shot that has fired has
+                // no deadline, and re-deriving would resurrect it on the next
+                // clock set.
                 if matches!(timer.clock, TimerClock::Wall)
-                    && timer.deadline.is_some()
-                    && let Some(instant) = timer.wall_deadline
+                    && let (Some(deadline), Some(old_anchor)) = (timer.deadline, timer.wall_anchor)
                 {
-                    timer.deadline = Some(mpos_abi::wall_instant_ticks(instant, anchor, hz));
+                    // The wall instant the **current** tick names under the
+                    // anchor it was converted against, then its tick under the
+                    // new anchor - the deadline stays the same wall reading,
+                    // and a periodic timer's advanced tick keeps the grid.
+                    let instant_ns = old_anchor
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(deadline.saturating_mul(nanos_per_tick));
+                    timer.deadline = Some(mpos_abi::wall_instant_ticks(instant_ns, anchor, hz));
+                    timer.wall_anchor = Some(anchor);
                 }
             }
         }

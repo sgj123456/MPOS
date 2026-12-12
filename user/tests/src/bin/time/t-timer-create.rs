@@ -1022,6 +1022,69 @@ fn main() {
                 let restored = clock_settime(libc::CLOCK_REALTIME, &base);
                 ok_is(&mut r, "the wall clock is set forward again", restored, 0);
             }
+
+            // A **periodic** absolute arm keeps its grid across a set: one
+            // period fires (the scan reloads the deadline to the next whole
+            // second), then the clock steps back a second and the next expiry
+            // must move out by that second - ~800 ms before, ~1800 ms after.
+            // Re-deriving from the arm's *first* instant instead of the current
+            // deadline would read ~800 ms again; measured on the host with
+            // `probe_posix_periodic_clock_set.c`: Linux keeps the grid.
+            if let Ok(mut first) = wall_now() {
+                shift_ms(&mut first, 1_000);
+                let periodic = Itimerspec {
+                    interval: TimeSpec {
+                        tv_sec: 1,
+                        tv_nsec: 0,
+                    },
+                    value: first,
+                };
+                ok_is(
+                    &mut r,
+                    "a periodic absolute wall arm is served",
+                    timer_settime(rt_id, 1 /* TIMER_ABSTIME */, &periodic),
+                    0,
+                );
+                std::thread::sleep(Duration::from_millis(1_200));
+                let mut cur = Itimerspec {
+                    interval: TimeSpec::zero(),
+                    value: TimeSpec::zero(),
+                };
+                let read = timer_gettime(rt_id, &mut cur);
+                let before = cur.remaining_ms();
+                // The step is measured from the clock as it reads **now**,
+                // after the sleep: using the pre-sleep reading would move the
+                // clock by the sleep too, and the claim would read the wrong
+                // grid.
+                let set_base = wall_now().unwrap_or(TimeSpec::zero());
+                let mut behind = set_base;
+                shift_ms(&mut behind, -1_000);
+                let jumped = clock_settime(libc::CLOCK_REALTIME, &behind);
+                let mut after_cur = Itimerspec {
+                    interval: TimeSpec::zero(),
+                    value: TimeSpec::zero(),
+                };
+                let read_after = timer_gettime(rt_id, &mut after_cur);
+                let after = after_cur.remaining_ms();
+                r.check(
+                    &format!(
+                        "and the step moves the next period out, not the arm's first \
+                         instant (set {jumped:?}, {before} ms -> {after} ms)"
+                    ),
+                    read == Ok(0)
+                        && jumped == Ok(0)
+                        && read_after == Ok(0)
+                        && (600..=950).contains(&before)
+                        && (1_600..=2_000).contains(&after),
+                );
+                let restored = clock_settime(libc::CLOCK_REALTIME, &set_base);
+                ok_is(
+                    &mut r,
+                    "the clock is restored after the periodic step",
+                    restored,
+                    0,
+                );
+            }
             // Disarm before the delete, so nothing is left armed on a clock
             // another program in this lane shares.
             let off = Itimerspec::one_shot(0);

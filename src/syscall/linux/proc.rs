@@ -5878,10 +5878,11 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
         Err(e) => return e,
     };
     // A wall absolute arm names a **wall** instant: the scheduler converts it
-    // through the boot epoch and keeps it, so a settled clock can re-derive the
-    // deadline (`clock_was_set`). A monotonic absolute arm's `value_ticks`
+    // through the boot epoch and keeps the anchor it converted under, so a
+    // settled clock can re-derive the deadline - the current tick, grid
+    // included (`clock_was_set`). A monotonic absolute arm's `value_ticks`
     // already is the instant; the CPU clocks refuse an absolute arm below.
-    let wall_deadline = absolute.then(|| {
+    let wall_instant = absolute.then(|| {
         (vsec as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(vnsec as u64)
@@ -5902,7 +5903,7 @@ pub(super) fn handle_timer_settime(args: [usize; ARG_COUNT], from_user: bool) ->
     // reading left to arm a deadline against, which is exactly Linux's word for
     // it (the disarm.c probe, `§6.168`).
     let (old_interval, old_remaining) =
-        match crate::sched::timer_arm(id, interval_ticks, value_ticks, absolute, wall_deadline) {
+        match crate::sched::timer_arm(id, interval_ticks, value_ticks, absolute, wall_instant) {
             crate::sched::TimerArm::Armed(interval, remaining) => (interval, remaining),
             crate::sched::TimerArm::NoSuchTimer => return err::EINVAL,
             crate::sched::TimerArm::ClockGone => return err::ESRCH,
