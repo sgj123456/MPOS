@@ -423,6 +423,42 @@ fn main() {
         Errno::INVAL,
     );
 
+    // The alarm clocks are `CAP_WAKE_ALARM`'s: the guest's root credentials hold
+    // the bit and build the timer as its base clock's (there is no suspend for
+    // an alarm to reach through); a child that drops to nobody is refused both
+    // ids with EPERM - measured on the host as an unprivileged caller.
+    if !host_run() {
+        let alarm = timer_create(8 /* CLOCK_REALTIME_ALARM */, &silent, &mut id);
+        if alarm == Ok(0) {
+            let _ = timer_delete(id);
+            r.check("a root caller may build a timer on an alarm clock", true);
+        } else {
+            r.check(
+                &format!("a root caller may build a timer on an alarm clock (got {alarm:?})"),
+                false,
+            );
+        }
+    }
+    let unprivileged = unsafe { libc::fork() };
+    if unprivileged == 0 {
+        unsafe {
+            libc::setgid(65534);
+            libc::setuid(65534);
+            let one = timer_create(8 /* CLOCK_REALTIME_ALARM */, &silent, &mut id);
+            let two = timer_create(9 /* CLOCK_BOOTTIME_ALARM */, &silent, &mut id);
+            let ok = matches!(one, Err(Errno::PERM)) && matches!(two, Err(Errno::PERM));
+            libc::_exit(if ok { 0 } else { 1 });
+        }
+    }
+    if unprivileged > 0 {
+        let mut status = 0;
+        unsafe { libc::waitpid(unprivileged, &mut status, 0) };
+        r.check(
+            "an unprivileged caller is refused the alarm clocks with EPERM",
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        );
+    }
+
     // `SIGEV_THREAD` is a libc value the kernel never sees: musl builds a helper
     // thread and a `SIGEV_THREAD_ID` timer underneath it. Measured raw: EINVAL.
     let mut thread_event = SigEvent::none();

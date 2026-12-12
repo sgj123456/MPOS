@@ -147,6 +147,13 @@ pub const CAP_MKNOD: u32 = 27;
 /// checks *before* the type, so even an unknown type answers `EPERM` from a
 /// caller without it.
 pub const CAP_SYSLOG: u32 = 34;
+/// `CAP_WAKE_ALARM`, which the two alarm clocks require - `timer_create` and
+/// `timerfd_create` on `CLOCK_REALTIME_ALARM`/`CLOCK_BOOTTIME_ALARM`. Measured
+/// on the host as an unprivileged caller (the cns-probe's `tfd.c`): both answer
+/// `EPERM`, while a bad flags word answers `EINVAL` before the capability is
+/// asked. The initial credentials hold this bit like every other, so a root
+/// caller is served, as on Linux.
+pub const CAP_WAKE_ALARM: u32 = 35;
 /// `CAP_NET_RAW`, which every raw socket requires - `AF_PACKET` and `AF_INET`'s
 /// `SOCK_RAW` alike, whatever protocol the caller names. Linux asks for it
 /// *before* it looks at the protocol: measured on the host

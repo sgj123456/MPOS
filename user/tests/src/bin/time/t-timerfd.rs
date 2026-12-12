@@ -80,6 +80,51 @@ fn main() {
         "unknown create flags answer EINVAL",
         refused(bad_flags, libc::EINVAL),
     );
+    // The alarm clocks are `CAP_WAKE_ALARM`'s. A root caller holds the bit and
+    // is served (the host run's unprivileged user is not, so that half is the
+    // guest's); a child that drops to nobody is refused both ids with EPERM -
+    // measured on the host as an unprivileged caller (the cns-probe's tfd.c:
+    // both ids EPERM, a bad flags word EINVAL first, which the order above
+    // already pins).
+    if !mpos_user_tests::host_run() {
+        let alarm = unsafe {
+            libc::syscall(
+                libc::SYS_timerfd_create,
+                8u64, /* REALTIME_ALARM */
+                0u64,
+            ) as isize
+        };
+        r.check(
+            &format!("a root caller may create an alarm timerfd (fd={alarm})"),
+            alarm >= 0,
+        );
+        if alarm >= 0 {
+            unsafe { libc::close(alarm as i32) };
+        }
+    }
+    let unprivileged = unsafe { libc::fork() };
+    if unprivileged == 0 {
+        unsafe {
+            libc::setgid(65534);
+            libc::setuid(65534);
+            let mut ok = true;
+            for id in [8u64 /* REALTIME_ALARM */, 9 /* BOOTTIME_ALARM */] {
+                let fd = libc::syscall(libc::SYS_timerfd_create, id, 0u64) as isize;
+                if fd != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    ok = false;
+                }
+            }
+            libc::_exit(if ok { 0 } else { 1 });
+        }
+    }
+    if unprivileged > 0 {
+        let mut status = 0;
+        unsafe { libc::waitpid(unprivileged, &mut status, 0) };
+        r.check(
+            "an unprivileged caller is refused the alarm clocks with EPERM",
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        );
+    }
     let fd = match timerfd_create(TimerfdClockId::Monotonic, TimerfdFlags::empty()) {
         Ok(fd) => {
             r.check("create hands back a descriptor", true);

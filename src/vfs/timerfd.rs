@@ -61,9 +61,10 @@ pub const ITIMERSPEC_SIZE: usize = 32;
 pub const ITIMERSPEC_VALUE: usize = 16;
 
 /// The clockids `timerfd_create` accepts, in Linux's numbering. The ALARM
-/// pair want `CAP_WAKE_ALARM` on Linux; this kernel's one user is root,
-/// and the alarm clocks behave as their base clocks do - there is no
-/// suspend for an alarm to reach through.
+/// pair want `CAP_WAKE_ALARM` on Linux; the create handler takes that guard
+/// now (an unprivileged caller is `EPERM`, measured on the host), and the
+/// alarm clocks behave as their base clocks do - there is no suspend for an
+/// alarm to reach through.
 pub const CLOCK_REALTIME: usize = 0;
 pub const CLOCK_MONOTONIC: usize = 1;
 pub const CLOCK_BOOTTIME: usize = 7;

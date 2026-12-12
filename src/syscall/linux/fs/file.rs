@@ -7692,6 +7692,19 @@ pub fn handle_timerfd_create(args: [usize; ARG_COUNT]) -> isize {
     if flags & !(crate::vfs::timerfd::TFD_CLOEXEC | crate::vfs::timerfd::TFD_NONBLOCK) != 0 {
         return err::EINVAL;
     }
+    // The alarm pair is `CAP_WAKE_ALARM`'s. Measured on the host as an
+    // unprivileged caller (the cns-probe's `tfd.c`): `timerfd_create(8)` and
+    // `(9)` answer `EPERM`, and a bad flags word answers `EINVAL` first - the
+    // order above. The initial credentials hold the bit, so a root caller is
+    // served, as on Linux; the timer itself behaves as its base clock (there is
+    // no suspend for an alarm to reach through).
+    let alarm = matches!(
+        clockid,
+        crate::vfs::timerfd::CLOCK_REALTIME_ALARM | crate::vfs::timerfd::CLOCK_BOOTTIME_ALARM
+    );
+    if alarm && !crate::sched::current_credentials().capable(crate::cred::CAP_WAKE_ALARM) {
+        return err::EPERM;
+    }
     let fd = match crate::vfs::open_inode(crate::vfs::timerfd::TimerFd::new(
         next_anon_ino(),
         clockid,

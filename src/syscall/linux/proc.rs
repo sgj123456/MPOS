@@ -5556,9 +5556,10 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
     // host rather than read off a man page (the t.c probe,
     // 7.2.14): the raw/coarse pair (4, 5, 6) answers `EOPNOTSUPP` there - "this
     // clock exists, and this timer cannot be built on it" - each of the two
-    // alarm clocks (8, 9) answers `EPERM` because they need `CAP_WAKE_ALARM`, a
-    // capability this kernel does not model, and a number no clock has is
-    // `EINVAL`, which is Linux's answer too.
+    // alarm clocks (8, 9) answers `EPERM` without `CAP_WAKE_ALARM`, a
+    // capability this kernel's initial credentials hold (so a root caller is
+    // served as its base clock), and a number no clock has is `EINVAL`, which
+    // is Linux's answer too.
     //
     // `CLOCK_PROCESS_CPUTIME_ID` is **accepted**: the clock the timer counts
     // down is the owning thread group's own CPU time, which this kernel charges
@@ -5590,11 +5591,20 @@ pub(super) fn handle_timer_create(args: [usize; ARG_COUNT], from_user: bool) -> 
             },
             frozen: None,
         },
-        CLOCK_MONOTONIC_RAW
-        | CLOCK_REALTIME_COARSE
-        | CLOCK_MONOTONIC_COARSE
-        | 8 /* CLOCK_REALTIME_ALARM */
-        | 9 /* CLOCK_BOOTTIME_ALARM */ => return err::EOPNOTSUPP,
+        CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
+            return err::EOPNOTSUPP;
+        }
+        // The two alarm clocks are `CAP_WAKE_ALARM`'s: measured on the host as
+        // an unprivileged caller, both answer `EPERM`, and the initial
+        // credentials hold the bit, so a root timer is served as its base clock
+        // - there is no suspend for an alarm to reach through (`timerfd_create`
+        // beside it takes the same guard).
+        8 | 9 /* CLOCK_REALTIME_ALARM / CLOCK_BOOTTIME_ALARM */ => {
+            if !crate::sched::current_credentials().capable(crate::cred::CAP_WAKE_ALARM) {
+                return err::EPERM;
+            }
+            TimerClock::Wall
+        }
         _ => return err::EINVAL,
     };
 
