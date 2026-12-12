@@ -1393,6 +1393,23 @@ fn quiet_limit_for(_log: &Path) -> Duration {
 /// 3.2 s and prints as it goes), so a lane this quiet has stopped.
 pub const DEFAULT_QUIET_SECS: u64 = 90;
 
+/// Where a protocol marker begins inside a serial line, if any.
+///
+/// The wire is shared with the kernel's own diagnostics, and a diagnostic that
+/// ends without a newline glues the runner's marker to the field before it: a
+/// four-core gate printed `... 2: slot 7/nr 215/1ms;=== PASS t-sockmsg`, and a
+/// reader anchored at column zero lost a program that had said "all passed"
+/// (`build/exp-losttask-4c.log`, 2026-12-12). The marker is distinctive enough
+/// to find anywhere; the line is recorded from the marker so every later
+/// reader can still `strip_prefix` it.
+fn after_progress_mark<'a>(line: &'a str, marks: &[&str]) -> Option<&'a str> {
+    marks
+        .iter()
+        .filter_map(|mark| line.find(mark))
+        .min()
+        .map(|at| &line[at..])
+}
+
 pub fn capture_many(
     jobs: Vec<(Command, PathBuf)>,
     terminators: &[&str],
@@ -1452,8 +1469,8 @@ pub fn capture_many(
         while let Some(index) = lane.partial.find('\n') {
             let line: String = lane.partial.drain(..=index).collect();
             let line = line.trim_end();
-            if marks.iter().any(|mark| line.starts_with(mark)) {
-                lane.progress.push((elapsed_ms, line.to_string()));
+            if let Some(marked) = after_progress_mark(line, marks) {
+                lane.progress.push((elapsed_ms, marked.to_string()));
             }
         }
     }
@@ -1687,6 +1704,24 @@ mod tests {
             gpu: "virtio-gpu-pci".to_string(),
             mode_text: None,
         }
+    }
+
+    /// A program's marker can be glued to a kernel diagnostic's last field: the
+    /// wire is shared, and a print that ends without its newline puts the marker
+    /// mid-line. The reader finds it anywhere and records the line from the
+    /// marker, so the cost window and the verdict still parse.
+    #[test]
+    fn a_marker_glued_to_a_diagnostic_is_found() {
+        let marks = ["=== "];
+        assert_eq!(
+            after_progress_mark("=== RUN t-a", &marks),
+            Some("=== RUN t-a")
+        );
+        assert_eq!(
+            after_progress_mark("mpos:   2: slot 7/nr 215/1ms;=== PASS t-sockmsg", &marks),
+            Some("=== PASS t-sockmsg")
+        );
+        assert_eq!(after_progress_mark("ok: a claim", &marks), None);
     }
 
     /// A lane that writes nothing is stopped, not waited out.

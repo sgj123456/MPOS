@@ -152,8 +152,11 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       old core was still writing. Every leaving task is now recorded and all three pick predicates
       refuse it; the guarded four-core online arm has **no exception** (one failure left: `t-wait4`
       parked while its child sits in no queue - a separate lost-task signature the state line named).
-      The rule still ships as `home_core` until that second signature and the two placement-assumption
-      pins are settled (§17)
+      Two further guarded runs lost no core either: one left a user `SIGSEGV` (`t-futex2 exit=139`)
+      and one exposed a harness bug - `t-sockmsg` passed but its `=== PASS` was glued to a heartbeat's
+      last field and the column-anchored reader lost it; both readers now find the marker anywhere.
+      The rule still ships as `home_core` until the lost-task and user-`SIGSEGV` shapes are
+      understood (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)

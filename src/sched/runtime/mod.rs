@@ -392,7 +392,24 @@ pub fn task_states() -> alloc::string::String {
             } else if task.exited {
                 line.push_str(&alloc::format!(" {slot}/{pid}:X ({name});"));
             } else {
-                line.push_str(&alloc::format!(" {slot}/{pid}:? ({name});"));
+                // A slot in none of the queues is the reading a lost task leaves:
+                // name its own record so the next capture says which core may
+                // still be switching away from it (`switching_from`), where it
+                // last parked, and what it last called.
+                let switching = t
+                    .switching_from
+                    .iter()
+                    .position(|&abandoned| abandoned == id);
+                line.push_str(&alloc::format!(
+                    " {slot}/{pid}:? park {} sys {} home {}{} ({name});",
+                    park_site(slot),
+                    last_syscall(slot),
+                    task.home_core,
+                    switching.map_or_else(
+                        || alloc::string::String::new(),
+                        |core| alloc::format!(" switch-from {core}")
+                    ),
+                ));
             }
         }
     });

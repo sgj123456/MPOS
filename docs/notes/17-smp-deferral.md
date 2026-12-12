@@ -1883,3 +1883,20 @@ state line named it without a second reproduction. The previous run's two placem
 failures (`t-blk-sleep`'s per-core iowait, `t-udpblock`'s block bound) did not recur. Next: the
 `?` slot's own record (its `switching_from` membership, last syscall and park) in the state
 line, then the path that dropped it.
+
+**The guard's next two four-core runs (2026-12-12).** With the picker guard in place, the
+unexpressed rule no longer loses a core in either run; what remains is a different failure in
+each, and both are named by the instruments rather than inferred. The first guarded run
+(`build/exp-switchguard-4c.log`) failed `t-wait4 timeout=120s`; its state line at the halt is the
+lost-task signature - `7/161:S park 4 sys 260 dl -0ms/+max (/bin/t-wait4)` (the parent in
+`block_until_uninterruptible` for `wait4`) beside `8/180:?`, a child in **no queue at all**: not
+current, not ready, not asleep, not exited. The next run (`build/exp-losttask-4c.log`) failed
+differently: `t-futex2 exit=139` (a user `SIGSEGV` mid-claim, the trail active on tid 8) and
+`t-sockmsg` "no verdict printed" - which the log shows had actually passed (`t-sockmsg: all
+passed`, `=== PASS t-sockmsg`), but the marker was glued to a heartbeat's last field
+(`... 2: slot 7/nr 215/1ms;=== PASS t-sockmsg`). The verdict and progress readers anchored the
+marker at column zero, so a real pass was lost; both now find the marker anywhere in the line
+(`qemu::after_progress_mark`, `sweep::after_marker`, with tests), and the state line prints a `?`
+slot's last park, syscall, home core and `switching_from` membership so the next lost task names
+its own mechanism. The rule still ships `home_core`: the guard closed the context corruption, but
+the lost-task and user-`SIGSEGV` shapes are not yet understood.

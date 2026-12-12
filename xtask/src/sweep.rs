@@ -335,17 +335,29 @@ pub fn kunit(log: &str) -> Option<Kunit> {
     total
 }
 
+/// The text after `marker` wherever it sits in the line.
+///
+/// The serial wire is shared with the kernel's own diagnostics: a print that
+/// ends without its newline glues the runner's marker to the field before it
+/// (`... 2: slot 7/nr 215/1ms;=== PASS t-sockmsg`), and a reader anchored at
+/// column zero loses a real verdict - a four-core gate reported "no verdict
+/// printed" for a program that had said "all passed" (`build/exp-losttask-4c.log`).
+/// The marker is distinctive enough to find anywhere.
+fn after_marker<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    line.find(marker).map(|at| &line[at + marker.len()..])
+}
+
 pub fn verdict(log: &str) -> Verdict<'_> {
     let mut passed: Vec<&str> = Vec::new();
     let mut failed: Vec<&str> = Vec::new();
     let mut setup_failed: Option<&str> = None;
     for line in log.lines() {
         let line = line.trim_end();
-        if let Some(name) = line.strip_prefix("=== PASS ") {
+        if let Some(name) = after_marker(line, "=== PASS ") {
             passed.push(name.trim());
-        } else if let Some(rest) = line.strip_prefix("=== FAIL ") {
+        } else if let Some(rest) = after_marker(line, "=== FAIL ") {
             failed.push(rest.split_whitespace().next().unwrap_or(""));
-        } else if setup_failed.is_none() && line.starts_with("=== SETUP_FAIL") {
+        } else if setup_failed.is_none() && after_marker(line, "=== SETUP_FAIL").is_some() {
             setup_failed = Some(line);
         }
     }
@@ -353,7 +365,7 @@ pub fn verdict(log: &str) -> Verdict<'_> {
     let summary = log
         .lines()
         .rev()
-        .find(|line| line.starts_with(SUMMARY_MARKER));
+        .find(|line| after_marker(line, SUMMARY_MARKER).is_some());
 
     Verdict {
         passed,
@@ -848,6 +860,30 @@ gaps = ["t-drm"]
         let verdict = verdict("=== RUN t-a\n=== PASS t-a\n");
         assert_eq!(verdict.passed, vec!["t-a"]);
         assert!(verdict.summary.is_none());
+    }
+
+    /// A marker glued to the kernel's diagnostic is still a verdict: the wire
+    /// is shared and a print without its newline puts `=== PASS` mid-line. The
+    /// four-core online-placement run printed exactly this and the old reader
+    /// reported the program as having no verdict.
+    #[test]
+    fn a_verdict_glued_to_a_diagnostic_is_still_read() {
+        let glued = verdict(
+            "=== RUN t-sockmsg\n\
+             mpos:   2: slot 7/nr 215/1ms;=== PASS t-sockmsg\n\
+             mpos:   3: slot 4/nr 129/2ms;=== SUMMARY pass=1 fail=0\n\
+             === END",
+        );
+        assert_eq!(glued.passed, vec!["t-sockmsg"]);
+        assert_eq!(
+            glued.summary,
+            Some("mpos:   3: slot 4/nr 129/2ms;=== SUMMARY pass=1 fail=0")
+        );
+        let failed = verdict(
+            "=== RUN t-b\n\
+             mpos: x;=== FAIL t-b exit=139\n",
+        );
+        assert_eq!(failed.failed, vec!["t-b"]);
     }
 
     /// §10.5's reader: the instrument's line parses out of a log that carries
