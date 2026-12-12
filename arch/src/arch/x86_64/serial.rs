@@ -337,8 +337,8 @@ pub fn tx_submit(bytes: &[u8]) -> usize {
 /// Called from the serial handler alongside [`drain_into_tty`], because a 16550
 /// at IRQ4 has one line for both directions: the visit that took a keystroke is
 /// also the visit that must move the queue.
-pub fn pump_tx() {
-    tx_ring::pump::<Uart>();
+pub fn pump_tx() -> usize {
+    tx_ring::pump::<Uart>()
 }
 
 /// Add the running task to the ring's wait list, before it parks on room.

@@ -68,6 +68,10 @@ use mpos_vm::{KernelSections, MapFlags, Mapping};
 /// rest of this module (`NOTES.md` §14.2).
 pub mod kernel;
 
+/// The guard a machine's trap entries hold so the console can tell a parkable
+/// context from a trap.
+pub mod irqctx;
+
 /// The console's transmit queue: the implementation behind [`SerialRing`].
 ///
 /// It is here - and not inside either machine's UART - because it is *machine
@@ -927,6 +931,16 @@ pub trait SerialRing {
 
     /// Take this task off the ring's wait list.
     fn tx_stop_waiting();
+
+    /// Move one bounded burst from the ring to the transmitter, in order, and
+    /// answer how many bytes it moved.
+    ///
+    /// The same function the transmitter's own interrupt runs. A writer that
+    /// may not park uses it to make room without waiting: the queue's front is
+    /// the only thing it moves, so bytes such a writer submits afterwards
+    /// cannot jump ahead of bytes already accepted, and the wire keeps whole
+    /// lines.
+    fn tx_pump() -> usize;
 }
 
 /// A machine's polled console *input* - the typed-byte source the tty reads
@@ -2383,6 +2397,13 @@ pub fn serial_tx_space() -> usize {
 #[inline]
 pub fn serial_tx_submit(bytes: &[u8]) -> usize {
     <Current as SerialRing>::tx_submit(bytes)
+}
+
+/// Move one bounded burst from the ring to the transmitter, in order.
+#[cfg(mpos_serial_ring)]
+#[inline]
+pub fn serial_tx_pump() -> usize {
+    <Current as SerialRing>::tx_pump()
 }
 
 /// Join this task to the ring's wait list before parking on it.

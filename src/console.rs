@@ -243,13 +243,20 @@ pub fn write_bytes(bytes: &[u8]) {
     // console's shared state - the recorded ring, the grids a second core may be
     // painting, and the transmit ring itself - so the claim is taken once, for
     // the whole call, rather than around each byte.
-    let _wire = claim_wire();
+    let wire = claim_wire();
     // Keep a copy of what the console has said, so the framebuffer can be
     // brought up to a screen that already shows the boot log rather than born
     // mid-story. Fixed-size, never allocates, safe from the interrupt path.
     record(bytes);
     paint_grids_if_live(bytes);
-    wire_bytes(bytes);
+    // A running machine answering `None` means the bounded claim gave up with
+    // another writer's line on the wire: writing through would splice this line
+    // into that one. The line is recorded and painted; it is dropped from the
+    // wire instead. Before the scheduler there is no other writer, so the
+    // boot's own first lines still go out.
+    if wire.is_some() || !crate::sched::started() {
+        wire_bytes(bytes);
+    }
 }
 
 /// The task that owns the wire right now, so two cores' lines cannot interleave.
@@ -263,6 +270,19 @@ pub fn write_bytes(bytes: &[u8]) {
 /// this file follows: the owner keeps the wire across its parks, and a context
 /// that cannot park writes anyway rather than waiting.
 static WIRE_OWNER: Locked<Option<crate::sched::TaskId>> = Locked::new(None);
+
+/// How long a context that cannot park (a trap, the panic path) waits on a
+/// wire another writer holds before it drops its line.
+///
+/// Such a context cannot sleep on the wire, but writing through is what
+/// spliced two writers' bytes into each other on four cores. It instead makes
+/// the owner's line progress by moving the owner's already-accepted bytes (the
+/// drain interrupt's own pump) and retries the claim. The bound covers an owner
+/// line larger than the transmit ring, whose submission is paced by the UART's
+/// drain; past it the line is dropped, which is Linux's `console_trylock`
+/// answer, rather than a corrupted wire.
+#[cfg(mpos_serial_ring)]
+const NON_PARK_CLAIM_NANOS: u64 = 1_000_000_000;
 /// Whether the wire is taken, as one word a waiter may read *without* a lock.
 ///
 /// The wait below runs its condition under the scheduler's table lock, so a
@@ -323,13 +343,14 @@ impl Drop for WireOwner {
 /// Claim the wire, parking while a task on another core holds it.
 ///
 /// `None` when there is no scheduler yet (the boot's own first lines) or when
-/// this context may not park (an interrupt handler, the panic path): those
-/// write straight through, as they must.
+/// a trap could not take the wire within [`NON_PARK_CLAIM_NANOS`]; on a running
+/// machine the caller drops the line rather than splicing it into the owner's.
 fn claim_wire() -> Option<WireOwner> {
     if !crate::sched::started() {
         return None;
     }
     let me = crate::sched::current();
+    let mut non_park_deadline: Option<u64> = None;
     loop {
         if WIRE_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -351,7 +372,24 @@ fn claim_wire() -> Option<WireOwner> {
             });
         }
         if !may_park() {
-            return None;
+            // No park to give (a trap or the panic path): make the owner's line
+            // progress by moving the bytes the owner already accepted - the
+            // drain interrupt's own pump - and retry the claim. The owner's
+            // line reaches the wire first whatever happens; this writer's
+            // bytes can only be submitted after the owner releases, so no byte
+            // can be spliced into the middle of that line.
+            let deadline = *non_park_deadline.get_or_insert_with(|| {
+                crate::hal::since_boot_nanos().saturating_add(NON_PARK_CLAIM_NANOS)
+            });
+            if crate::hal::since_boot_nanos() >= deadline {
+                return None;
+            }
+            #[cfg(mpos_serial_ring)]
+            {
+                let _ = crate::hal::serial_tx_pump();
+            }
+            core::hint::spin_loop();
+            continue;
         }
         // On the list *before* the check that parks, so a release that lands
         // between the two sees us and wakes us.
@@ -397,6 +435,13 @@ pub fn test_wire_snapshot() -> Vec<u8> {
     TEST_WIRE.with(|ring| ring.clone())
 }
 
+/// How many bytes the wire record holds, without copying it - the start gate a
+/// case uses to know another context has begun submitting.
+#[cfg(feature = "selftest")]
+pub fn test_wire_len() -> usize {
+    TEST_WIRE.with(|ring| ring.len())
+}
+
 /// Paint the kernel console's bytes onto the foreground virtual console and tell
 /// the render task to redraw - x86_64's framebuffer path. On a machine with no
 /// framebuffer this compiles to nothing, and [`grids_live`] is never true on it
@@ -427,13 +472,20 @@ fn paint_grids_if_live(_bytes: &[u8]) {}
 /// window as well. On a boot whose only console is the wire, the wire is the
 /// only sink.
 pub fn vc_output(vc: u32, bytes: &[u8]) {
-    let _wire = claim_wire();
+    let wire = claim_wire();
+    // The same rule as `write_bytes`: a running machine's `None` drops the wire
+    // copy rather than splicing it into the owner's line.
+    let wired = wire.is_some() || !crate::sched::started();
     if !grids_live() {
-        wire_bytes(bytes);
+        if wired {
+            wire_bytes(bytes);
+        }
         return;
     }
     paint_vc_if_live(vc, bytes);
-    wire_bytes(bytes);
+    if wired {
+        wire_bytes(bytes);
+    }
 }
 
 /// Paint one virtual console's own bytes onto its grid and redraw - x86_64's
@@ -661,12 +713,15 @@ fn mirror_into_ring(_bytes: &[u8]) -> bool {
 /// took was a `bat` over a minified stylesheet, whose colour sequences reach
 /// the console in tens of thousands of writes.
 ///
-/// The polled form is still what a caller that cannot park gets: an interrupt
-/// handler, or the panic path on the way out. It is bounded by the chunk, not
-/// by the wait, so a host that stops draining still costs only one line's
-/// worth of masked interrupts rather than the machine.
+/// With the ring armed, **every** byte goes through the queue, including one
+/// from a context that may not park: such a context submits in order and, when
+/// the queue is full, moves its front to the transmitter itself
+/// ([`submit_without_parking`], the drain interrupt's own pump) for a bounded
+/// time before dropping the remainder. Writing straight to the transmitter is
+/// only for a machine with no ring at all (the boot's first lines and the panic
+/// path), where there is no queue to order against.
 fn serial_bytes(bytes: &[u8]) {
-    if !crate::hal::console_interrupt_driven() || !may_park() {
+    if !crate::hal::console_interrupt_driven() {
         const CHUNK: usize = 64;
         for piece in bytes.chunks(CHUNK) {
             crate::sync::irq::with(|_| crate::hal::console_write_bytes(piece));
@@ -675,7 +730,54 @@ fn serial_bytes(bytes: &[u8]) {
         }
         return;
     }
-    submit_and_park(bytes);
+    if may_park() {
+        submit_and_park(bytes);
+    } else {
+        submit_without_parking(bytes);
+    }
+}
+
+/// How long a writer that may not park waits for room in the transmit queue,
+/// making the queue's front move itself, before it drops the rest of its line.
+const NON_PARK_SUBMIT_NANOS: u64 = 20_000_000;
+
+/// Queue a line in order from a context that may not park.
+///
+/// The queue is the only path to the wire on a ring machine: its front is the
+/// bytes already accepted, so moving them with the transmitter's own pump and
+/// then submitting appends this line **after** them - it cannot land inside the
+/// line being accepted. A queue that stays full for the whole bound (a host
+/// that stopped draining, or an owner parked on this very core) ends the submit
+/// and the remainder is dropped.
+#[cfg(mpos_serial_ring)]
+fn submit_without_parking(bytes: &[u8]) {
+    let start = crate::hal::since_boot_nanos();
+    let mut at = 0;
+    while at < bytes.len() {
+        let taken = crate::hal::serial_tx_submit(&bytes[at..]);
+        #[cfg(feature = "selftest")]
+        note_wire_bytes(&bytes[at..at + taken]);
+        at += taken;
+        if at == bytes.len() {
+            break;
+        }
+        let _ = crate::hal::serial_tx_pump();
+        if crate::hal::since_boot_nanos() >= start.saturating_add(NON_PARK_SUBMIT_NANOS) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(not(mpos_serial_ring))]
+fn submit_without_parking(bytes: &[u8]) {
+    // Unreachable: a machine with no ring answers `interrupt_driven()` false and
+    // `serial_bytes` takes the polled path above. Kept so the call site compiles
+    // on every capability shape.
+    const CHUNK: usize = 64;
+    for piece in bytes.chunks(CHUNK) {
+        crate::sync::irq::with(|_| crate::hal::console_write_bytes(piece));
+    }
 }
 
 /// The queue-and-park path through the x86_64 transmit ring, moved verbatim so
@@ -713,14 +815,21 @@ fn submit_and_park(bytes: &[u8]) {
 #[cfg(not(mpos_serial_ring))]
 fn submit_and_park(_bytes: &[u8]) {}
 
-/// Whether this context may sleep: the scheduler is running, and interrupts
-/// are enabled to let the wake through. An interrupt handler fails the second
-/// test, and the boot code before `sched::init` fails the first. On a machine
-/// with no scheduler and no ring to park on, the answer is `false` - there is
-/// nothing to park on, so the console writes polled and never blocks.
+/// Whether this context may sleep on the wire: the scheduler is running, and
+/// the context is not a trap.
+///
+/// The interrupt mask is deliberately **not** asked. Every syscall runs masked
+/// and can still park - the scheduler switches it out and the wire's owner
+/// runs - while a trap runs on the interrupted task's stack, and parking there
+/// waits on the very task this core interrupted. `sched::irqctx` keeps the trap
+/// depth per task slot for exactly this question: a preempting handler that
+/// switches to another task must not lend it the trap's answer
+/// (`docs/notes/` §17, 2026-12-12). The panic path never parks.
 #[cfg(mpos_serial_ring)]
 fn may_park() -> bool {
-    crate::sched::started() && crate::hal::interrupts_enabled()
+    crate::sched::started()
+        && !crate::sched::irqctx::in_interrupt()
+        && !PANICKING.load(Ordering::Relaxed)
 }
 
 #[cfg(not(mpos_serial_ring))]

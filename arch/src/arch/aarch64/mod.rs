@@ -1088,6 +1088,11 @@ impl crate::hal::SerialRing for crate::hal::Current {
     fn tx_stop_waiting() {
         crate::hal::tx_ring::stop_waiting();
     }
+
+    #[inline]
+    fn tx_pump() -> usize {
+        crate::hal::tx_ring::pump::<pl011::Pl011>()
+    }
 }
 
 impl crate::hal::ConsoleInput for crate::hal::Current {

@@ -367,6 +367,14 @@ impl Kernel for Services {
         sched::charge_cpu(in_user)
     }
 
+    fn note_irq_enter(&self) {
+        crate::sched::irqctx::enter()
+    }
+
+    fn note_irq_exit(&self) {
+        crate::sched::irqctx::leave()
+    }
+
     fn note_syscall_enter(&self) {
         sched::latency::note_syscall_enter();
         // Beside the span, not inside it: the span is a pair of clock readings

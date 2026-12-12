@@ -47,6 +47,11 @@ pub(crate) mod delivery;
 #[cfg(target_os = "none")]
 mod runtime;
 
+/// The per-slot trap depth the console's park rule asks (and trap entries
+/// maintain): "is this context a trap", not "is the interrupt mask set".
+#[cfg(target_os = "none")]
+pub(crate) mod irqctx;
+
 /// The per-core scheduler slots: which task a core hands over to, and the
 /// predicate "this id is a core's scheduler, not a task that runs".
 #[cfg(all(target_os = "none", feature = "selftest"))]

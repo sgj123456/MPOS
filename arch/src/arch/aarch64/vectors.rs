@@ -1020,6 +1020,9 @@ pub fn table() -> u64 {
 /// means the kernel was running on its behalf. The same attribution x86_64 gets
 /// from the interrupted frame's code segment.
 extern "C" fn irq(frame: *mut ()) {
+    // A trap on the interrupted context: the console's park rule must not park
+    // on this stack (`hal::irqctx`).
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     INTERRUPTS.fetch_add(1, Ordering::Relaxed);
     let intid = gic::acknowledge();
     let mut ticked = false;
@@ -1161,6 +1164,8 @@ fn system_register(name: &str) -> u64 {
 /// Re-writing both before the stub's `eret` is what makes the resume this
 /// fault's own; the stub's frame is untouched, so no layout consumer moves.
 extern "C" fn sync(frame: *const u64) {
+    // A kernel fault is a trap; a syscall is not (it does not enter here).
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     let spsr: u64;
     let elr: u64;
     // SAFETY: reading and writing the two status registers has no side effect
@@ -1755,6 +1760,10 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
     // (the bring-up EL0 probe) there is no task or VMA to resolve against, so those
     // traps stay fatal.
     if class != EC_SVC_FROM_AARCH64 {
+        // Not a system call: a fault or an instruction trap on the task's own
+        // stack. The guard scopes the trap rule to this block, so the `svc`
+        // arm below - which may block - is not marked.
+        let _irq = crate::hal::irqctx::IrqContext::enter();
         // A software step is a stop for the tracer, not a fault for the program.
         // The debug unit raises it *after* the stepped instruction, with `ELR_EL1`
         // holding the next one to execute - which is the same "the tracee is about

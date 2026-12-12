@@ -160,15 +160,20 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       interrupts masked, so when the kernel print holds the console wire `claim_wire` answers `None`
       and the user's bytes take the polled fallback straight to the PL011 while the owner's line
       still drains from the transmit ring. The machine-wide one-writer rule therefore held only for
-      writers that may park. **An ordered non-parking path was built, pinned and withdrawn 2026-12-12:**
-every wire byte through the ring, a writer that cannot park retrying the claim while pumping the
-queue's front (`SerialRing::tx_pump`) and dropping past one second; the pin
-`smp.a_writer_that_cannot_park_queues_behind_the_owner` was green (and its counterfactual split
-the owner's line at 8 KiB), but the full gate lost three x86 lanes to silence and an aarch64
-verdict, because the mask bit is not "cannot park": on a single CPU the spinning syscall writer
-itself keeps the parked owner from running. The next design is the interrupt-context flag the
-`percpu` block reserves (`irq_depth`), wired at every trap entry, so a masked syscall writer parks
-and only a real trap retries/drops. The rule still ships as `home_core` until the lost-task and
+      writers that may park. **The ordered non-parking path was built, failed its first full gate and
+re-landed on a real interrupt-context flag (2026-12-12):** the first version treated the interrupt
+mask as "cannot park", so on a single CPU a spinning syscall writer kept the wire's parked owner
+from running - three x86 lanes went silent and an aarch64 verdict was lost. The flag now lives in
+`sched::irqctx`: a trap depth kept per task slot (per core would lend it to the task a preempting
+handler switched to), entered at every trap entry on both machines, left on the guard's drop, and
+reset when a slot is reused because a trap that kills its task never drops it. `may_park` asks
+that flag, so a masked syscall writer parks and only a real trap pumps-and-retries the claim or
+drops past the bound. Pin `smp.a_masked_writer_parks_instead_of_splicing_the_line` - a 17 KiB
+owner line parks mid-line and a 96-byte masked write arrives whole, `123-133 ms` behind
+`247-262 ms` on x86_64 and `12-26 ms` behind `32-49 ms` on aarch64 - is green in full gate
+`build/gate-irqctx2.log` exit 0: host `1716/0`, x86_64 `pass=370` kunit `456/0`, aarch64
+`pass=369` kunit `438/0`; the mask-bit counterfactual drops the masked line at the one-second
+bound (`0 intact runs`, 1046 ms). The rule still ships as `home_core` until the lost-task and
 user-`SIGSEGV` shapes are understood (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds

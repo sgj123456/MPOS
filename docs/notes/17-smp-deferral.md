@@ -1952,3 +1952,30 @@ per-context interrupt flag wired at every trap entry on both machines (the `perc
 reserves `irq_depth`), so a masked syscall writer **parks** on the claim (ordered, no spin, the
 owner runs) and only a true interrupt handler takes the bounded retry/drop. The pin and its
 counterfactual are kept in this record for that design to re-use.
+
+**The interrupt-context flag closes the console race (2026-12-12).** The withdrawn design asked
+the right question and answered it one level too coarse. `may_park` now asks
+`sched::irqctx::in_interrupt()`, a trap depth kept **per task slot** (`static DEPTH: [AtomicU32;
+MAX_TASKS]`, `src/sched/irqctx.rs`), not the interrupt mask. It is entered at every trap entry -
+aarch64's `irq`, EL1 `sync` and the non-`svc` arm of `el0_sync`; every x86_64 IDT handler and the
+raw timer/trap/breakpoint/page-fault entries - and left on the guard's drop; the syscall doors
+stay out on both machines, because a syscall runs masked and may block. Two details make it a
+real question. The depth is keyed by the slot `percpu::here().task` publishes, **not** by
+`percpu::Cpu::irq_depth`: a preempting handler that switches to another task would otherwise lend
+that task the trap's answer. And a trap that ends its task (`die_of_fatal_signal` from a fault)
+never runs the guard's `Drop`, so `alloc_slot` resets a reused slot's depth rather than let the
+next tenant inherit a permanent "in trap" answer. The console keeps the ordered non-parking path
+for true traps only: `claim_wire` retries while pumping the ring's front (`SerialRing::tx_pump`),
+`serial_bytes` submits through the ring in order and pumps at most 20 ms before dropping, and no
+ring machine writes the UART directly from a trap. The pin
+`smp.a_masked_writer_parks_instead_of_splicing_the_line` runs on every lane, the one-core lanes
+included: a kernel task writes a 17 KiB line (larger than the 16 KiB ring, so it parks mid-line
+holding the wire), then the case writes a 96-byte line inside `sync::irq::with` - the masked shape
+a syscall has. Measured, every lane carrying both lines as exactly one intact run with one writer
+at a time: x86_64's masked write `123-133 ms` behind the owner's `247-262 ms`, aarch64 `12-26 ms`
+behind `32-49 ms` (kunit 456/0 and 438/0 across the two arms' six boots). The counterfactual that
+restores the mask-bit `may_park` reddens the new claim exactly: `the wire carried 0 intact runs
+of the masked line, not 1 (the masked write took 1046 ms, the owner's 1374 ms)` - the masked
+writer spun out the one-second claim bound while the owner stayed parked on the same core, then
+its line was dropped. Full gate `build/gate-irqctx2.log` exit 0: stage 1 `1716 passed, 0 failed`,
+x86_64 `pass=370`, aarch64 `pass=369`, kunit `456/0` and `438/0`.

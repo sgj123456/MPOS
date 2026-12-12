@@ -3628,6 +3628,10 @@ impl Table {
         // own to hand over to.
         let slot = (FIRST_ALLOC_SLOT..MAX_TASKS - crate::percpu::MAX_CPUS)
             .find(|&slot| self.tasks[slot].is_none())?;
+        // The previous tenant may have died inside a trap, where the guard's
+        // `Drop` never ran; the new tenant must not inherit that depth (it
+        // would refuse to park on the console for ever, `sched::irqctx`).
+        crate::sched::irqctx::reset(slot);
         // The new tenant's identity. Bumping here rather than on release means
         // a freed slot keeps the dead tenant's number until somebody takes it,
         // so a pidfd that outlives the task reads "gone" either way - the slot

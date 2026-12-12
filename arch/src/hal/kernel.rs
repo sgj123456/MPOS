@@ -377,6 +377,18 @@ pub trait Kernel: Sync {
     /// fold the span into the maximum, the slow count and the histogram.
     fn note_syscall_exit(&self);
 
+    /// Record that the running context has entered a trap, for the console's
+    /// park rule (`sched::irqctx`): a wait that may park must not park on an
+    /// interrupted task's stack.
+    ///
+    /// Every trap entry calls this and [`Kernel::note_irq_exit`] is its
+    /// matching leave - a syscall is **not** a trap: it runs masked and can
+    /// still block.
+    fn note_irq_enter(&self);
+
+    /// Leave the trap the matching [`Kernel::note_irq_enter`] recorded.
+    fn note_irq_exit(&self);
+
     /// Hand a signal to the task this interrupt interrupted, if one is waiting
     /// for it and can be delivered **here**.
     ///
@@ -808,6 +820,18 @@ pub fn note_syscall_enter() {
 #[inline]
 pub fn note_syscall_exit() {
     registered().note_syscall_exit()
+}
+
+/// Record a trap entry. See [`Kernel::note_irq_enter`].
+#[inline]
+pub fn note_irq_enter() {
+    registered().note_irq_enter()
+}
+
+/// Leave the trap the matching entry recorded. See [`Kernel::note_irq_exit`].
+#[inline]
+pub fn note_irq_exit() {
+    registered().note_irq_exit()
 }
 
 /// A single-step trap for the running task. See [`Kernel::step_trap`].

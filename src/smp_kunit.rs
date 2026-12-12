@@ -105,6 +105,10 @@ pub const SUITE: Suite = Suite {
             run: no_two_cores_write_the_wire_at_once,
         },
         Case {
+            name: "a_masked_writer_parks_instead_of_splicing_the_line",
+            run: a_masked_writer_parks_instead_of_splicing_the_line,
+        },
+        Case {
             name: "frame_stats_race_no_already_borrowed",
             run: frame_stats_race_no_already_borrowed,
         },
@@ -662,6 +666,10 @@ pub const PORTABLE_SUITE: Suite = Suite {
             run: no_two_cores_write_the_wire_at_once,
         },
         Case {
+            name: "a_masked_writer_parks_instead_of_splicing_the_line",
+            run: a_masked_writer_parks_instead_of_splicing_the_line,
+        },
+        Case {
             name: "no_lock_is_held_across_a_switch",
             run: no_lock_is_held_across_a_switch,
         },
@@ -884,6 +892,142 @@ fn no_two_cores_write_the_wire_at_once(_info: &crate::boot::BootInfo) -> Result<
         "the wire carried {runs_a} intact A-line(s) and {runs_b} B-line(s), not {LINES} of each"
     );
     println!("smp: two cores wrote {LINES} lines each and every line reached the wire whole");
+    Ok(())
+}
+
+/// The owner's line in the masked-writer case: larger than the transmit ring's
+/// 16 KiB, so its writer submits what fits, parks on room, and holds the wire
+/// across that park. Control bytes no console text carries, so another
+/// diagnostic's letter cannot read as a short run of either line.
+static MASKED_OWNER_LINE: [u8; 17 * 1024] = [0x01; 17 * 1024];
+static MASKED_GUEST_LINE: [u8; 96] = [0x02; 96];
+static WIRE_OWNER_DONE: AtomicBool = AtomicBool::new(false);
+static WIRE_MASKED_DONE: AtomicBool = AtomicBool::new(false);
+/// How long each side's write took, for a failure message: a dropped masked
+/// line shows as the whole claim bound, and the owner's own line is the drain's
+/// pace.
+static WIRE_MASKED_NANOS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WIRE_OWNER_NANOS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A task that writes console output with interrupts masked still **parks** on
+/// the wire, and its line queues behind the owner's whole line.
+///
+/// The measured corruption (`docs/notes/` §17, 2026-12-12): a user `write(2)`
+/// runs in a syscall with interrupts masked and wrote straight to the UART when
+/// a kernel print held the console wire, splicing `=== mpos:   core PASS t1
+/// task=1-devpts`. The first fix treated a masked context as one that cannot
+/// park; on a single CPU the spinning writer then kept the parked owner of the
+/// wire from running, and the line was dropped - three lanes went silent and an
+/// aarch64 verdict was lost in the full gate. This case pins the corrected rule
+/// on one CPU: a task writes a line larger than the transmit ring (it parks
+/// mid-line holding the wire), and the case itself then writes one whole line
+/// from inside `sync::irq::with` - the masked shape a syscall has. The masked
+/// writer must park (the trap depth says it may), the owner must run and
+/// release, and both lines must reach the recorded wire whole.
+fn a_masked_writer_parks_instead_of_splicing_the_line(
+    _info: &crate::boot::BootInfo,
+) -> Result<(), String> {
+    WIRE_OWNER_DONE.store(false, Ordering::Release);
+    WIRE_MASKED_DONE.store(false, Ordering::Release);
+    crate::console::test_wire_reset();
+    crate::console::reset_max_concurrent_writers();
+    let start = crate::hal::since_boot_nanos();
+    let _ = crate::sched::spawn(
+        || {
+            let began = crate::hal::since_boot_nanos();
+            crate::console::write_bytes(&MASKED_OWNER_LINE);
+            WIRE_OWNER_NANOS.store(
+                crate::hal::since_boot_nanos().saturating_sub(began),
+                Ordering::Release,
+            );
+            WIRE_OWNER_DONE.store(true, Ordering::Release);
+        },
+        crate::sched::policy::Priority::NORMAL,
+    );
+    // Let the owner reach its first submission (and its park) before the masked
+    // write: that is the window in which the wire is held and undrained. The
+    // poll re-checks every tick and sleeps between looks, so it runs while the
+    // owner is parked rather than after it has finished - a single long park
+    // here would be woken only by its own deadline and the masked write would
+    // measure the empty wire.
+    let deadline = start + 3_000_000_000;
+    while crate::console::test_wire_len() < 8 * 1024 && crate::hal::since_boot_nanos() < deadline {
+        crate::sched::sleep_ticks(1);
+    }
+    let began = crate::hal::since_boot_nanos();
+    crate::sync::irq::with(|_| crate::console::write_bytes(&MASKED_GUEST_LINE));
+    WIRE_MASKED_NANOS.store(
+        crate::hal::since_boot_nanos().saturating_sub(began),
+        Ordering::Release,
+    );
+    WIRE_MASKED_DONE.store(true, Ordering::Release);
+    let done =
+        || WIRE_OWNER_DONE.load(Ordering::Acquire) && WIRE_MASKED_DONE.load(Ordering::Acquire);
+    let _ = crate::sched::block_until_nanos(done, start + 5_000_000_000);
+    let (owner_done, masked_done) = (
+        WIRE_OWNER_DONE.load(Ordering::Acquire),
+        WIRE_MASKED_DONE.load(Ordering::Acquire),
+    );
+    case_check!(
+        owner_done && masked_done,
+        "the two writers did not both finish (owner {owner_done}, masked {masked_done})"
+    );
+    let live = crate::console::max_concurrent_writers();
+    case_check!(
+        live == 1,
+        "{live} writers held the console wire at once: two writers' lines can interleave"
+    );
+    let wire = crate::console::test_wire_snapshot();
+    let (mut owner_runs, mut masked_runs) = (0usize, 0usize);
+    let mut at = 0usize;
+    while at < wire.len() {
+        let byte = wire[at];
+        let mut end = at;
+        while end < wire.len() && wire[end] == byte {
+            end += 1;
+        }
+        let len = end - at;
+        match byte {
+            0x01 => {
+                case_check!(
+                    len == MASKED_OWNER_LINE.len(),
+                    "the owner's line reached the wire in a {len}-byte run, not {}: the masked \
+                     writer's bytes were spliced into it",
+                    MASKED_OWNER_LINE.len()
+                );
+                owner_runs += 1;
+            }
+            0x02 => {
+                case_check!(
+                    len == MASKED_GUEST_LINE.len(),
+                    "the masked line reached the wire in a {len}-byte run, not {}",
+                    MASKED_GUEST_LINE.len()
+                );
+                masked_runs += 1;
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    let took_ms = WIRE_MASKED_NANOS.load(Ordering::Acquire) / 1_000_000;
+    let owner_ms = WIRE_OWNER_NANOS.load(Ordering::Acquire) / 1_000_000;
+    case_check!(
+        owner_runs == 1,
+        "the wire carried {owner_runs} intact runs of the owner's line, not 1 \
+         (the masked write took {took_ms} ms, the owner's {owner_ms} ms)"
+    );
+    case_check!(
+        masked_runs == 1,
+        "the wire carried {masked_runs} intact runs of the masked line, not 1 \
+         (the masked write took {took_ms} ms, the owner's {owner_ms} ms)"
+    );
+    println!(
+        "smp: a masked task parked and queued its line whole behind a {}-byte owner line \
+         ({} ms for the masked write, {} ms for the owner's)",
+        MASKED_OWNER_LINE.len(),
+        took_ms,
+        owner_ms
+    );
     Ok(())
 }
 

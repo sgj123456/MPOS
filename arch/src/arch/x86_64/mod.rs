@@ -837,6 +837,11 @@ impl crate::hal::SerialRing for crate::hal::Current {
     fn tx_stop_waiting() {
         crate::arch::x86_64::serial::tx_stop_waiting()
     }
+
+    #[inline]
+    fn tx_pump() -> usize {
+        crate::arch::x86_64::serial::pump_tx()
+    }
 }
 
 /// The machine's entropy source: `RDRAND`, when the CPU answers it.

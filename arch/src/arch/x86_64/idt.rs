@@ -240,6 +240,7 @@ pub fn load_here() {
 
 /// The wake-up a started core answers: one turn of kernel code, then the EOI.
 extern "x86-interrupt" fn ipi_work(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     super::smp::note_interrupt();
     // A shootdown asks this core to drop a translation another core has just
@@ -309,6 +310,7 @@ pub(super) struct TrapRegs {
 /// delivery point and the only one a program that never calls can reach
 /// (`deliver_at_trap`, `docs/notes/` §2.13).
 extern "C" fn rust_timer(frame: *mut TrapRegs, in_user: bool) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     super::timer::tick();
     // Charge the tick to the process that was running before the interrupt,
@@ -562,9 +564,12 @@ extern "C" fn frame_rsp_changed(was: usize, now: usize, phase: u32) {
 /// A spurious vector: an interrupt the local APIC withdrew before it was
 /// delivered. Acknowledging is all there is to do - the vector was never really
 /// in service, and the LAPIC wants no EOI for it.
-extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {}
+extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
+}
 
 extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     // The APIC, not the PIC, raised this one: the 8259's EOI port knows nothing
     // about it, and a vector left in service would block this one and every
@@ -589,11 +594,12 @@ extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
 /// the task it wakes runs when this handler returns and the scheduler next gets
 /// a turn - not here, on the interrupt's own stack.
 extern "x86-interrupt" fn serial(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     crate::arch::x86_64::serial::drain_into_tty();
     // After the drain, so what the echoed input queued is carried by this same
     // visit rather than waiting for the next one.
-    crate::arch::x86_64::serial::pump_tx();
+    let _ = crate::arch::x86_64::serial::pump_tx();
     // After the FIFO is empty, so a byte arriving during the drain is not
     // lost behind an EOI that already went out.
     pic::end_of_interrupt(4);
@@ -617,12 +623,14 @@ extern "x86-interrupt" fn serial(_frame: InterruptStackFrame) {
 /// request. A preempt here would switch another task in mid-operation —
 /// exactly the re-entrancy the unmasked poll exists to avoid.
 extern "x86-interrupt" fn virtio_blk(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     crate::hal::kernel::service_blk();
     super::lapic::eoi();
 }
 
 extern "x86-interrupt" fn virtio_net(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     crate::hal::kernel::service_network();
     // End the delivery before anything that might switch away, exactly as
@@ -646,6 +654,7 @@ extern "x86-interrupt" fn virtio_net(_frame: InterruptStackFrame) {
 /// Nothing here switches tasks: the node wakes its readers, and they run on
 /// the scheduler's next turn.
 extern "x86-interrupt" fn ps2(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     crate::hal::kernel::service_ps2();
     if super::ioapic::keyboard_routed() {
@@ -662,6 +671,7 @@ extern "x86-interrupt" fn ps2(_frame: InterruptStackFrame) {
 /// named no controller delivers IRQ1 here, and the PIC's port is the only
 /// EOI that means anything to it.
 extern "x86-interrupt" fn ps2_pic(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
     crate::hal::kernel::service_ps2();
     super::pic::end_of_interrupt(1);
@@ -719,6 +729,7 @@ extern "C" fn rust_enter_user() {
 }
 
 extern "C" fn rust_trap(frame: *mut TrapRegs, vector: u64, code: u64) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     if frame.is_null() {
         return;
     }
@@ -901,6 +912,7 @@ extern "C" fn rust_trap_kernel(
     rflags: u64,
     base: usize,
 ) -> ! {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     let vector = vector as u8;
     crate::hal::kernel::force_serial();
     crate::hal::kernel::kprintln!(
@@ -941,6 +953,7 @@ extern "C" fn rust_trap_kernel(
 /// pushed the address *after* the instruction, so the stub's epilogue resumes
 /// there with no adjustment - which is also why nothing here can fail.
 extern "C" fn rust_breakpoint_kernel(rip: u64) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     BREAKPOINTS_CAUGHT.fetch_add(1, Ordering::Relaxed);
     crate::hal::kernel::kprintln!("caught #BP at rip {:#x}", rip);
 }
@@ -959,10 +972,12 @@ extern "C" fn rust_breakpoint_kernel(rip: u64) {
 /// either way, and it is written to be, because the alternative is a dead
 /// machine rather than a diagnostic.
 extern "x86-interrupt" fn device_not_available(_frame: InterruptStackFrame) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     crate::hal::kernel::device_not_available();
 }
 
 extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) -> ! {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     fatal("#DF double fault", &frame, code)
 }
 
@@ -985,6 +1000,7 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) ->
 /// frame shifted down over the error code (which `iretq` does not pop and the
 /// handler consumes). `code` is the raw error-code word passed separately.
 extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
+    let _irq = crate::hal::irqctx::IrqContext::enter();
     let code = PageFaultErrorCode::from_bits_truncate(code);
     // Copy the facts out before any delivery rewrites the block: holding a
     // `&TrapRegs` across `deliver_at_trap` (which writes through a raw pointer)

@@ -169,7 +169,8 @@ pub fn submit<T: Transmitter>(bytes: &[u8]) -> usize {
 /// interrupt, which is what stops an idle line interrupting for ever - and stops
 /// it here rather than in each gate's return path, so a machine whose
 /// transmitter shares a line with its receiver cannot be left asserting one.
-pub fn pump<T: Transmitter>() {
+pub fn pump<T: Transmitter>() -> usize {
+    let mut drawn = 0usize;
     let waiters = RING.with_mut(|ring| {
         let mut moved = 0usize;
         while moved < BURST && T::tx_ready() {
@@ -179,6 +180,7 @@ pub fn pump<T: Transmitter>() {
             T::tx_put(byte);
             moved += 1;
         }
+        drawn = moved;
         if ring.bytes.is_empty() {
             // Nothing left to send: ask no more.
             T::tx_interrupt(false);
@@ -197,6 +199,7 @@ pub fn pump<T: Transmitter>() {
             crate::hal::kernel::wake(id);
         }
     }
+    drawn
 }
 
 /// Put the running task on the room-in-the-queue wait list, before it parks.
