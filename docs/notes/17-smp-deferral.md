@@ -1907,20 +1907,24 @@ third guarded online run (`build/exp-losttask2-4c.log`) ended with four failures
 program failure at all. Lane 2's log shows `=== mpos:   core PASS t1 task=1-devpts` with
 ` dispatched=3065` on the next line (`build/exp-losttask2-lane2-merged.log`, line 600): the
 shell's `=== PASS t-devpts` and the heartbeat's `mpos:   core 1 task=1 dispatched=3065` were
-merged **inside both lines**, at the kernel format's piece boundaries. The two writers ran on
-different cores, and the console's claim (`WIRE_BUSY`/`WIRE_OWNER`) is taken per
-`console::write_bytes` call while the kernel's streaming print path (`Console::write_str`, used
-before the ring is armed or on the panic path) sends each `write_str` piece straight to
-`hal::console_write_bytes` with no claim, and the tx-ring's polled fallback chunks a line into
-64-byte writes under per-core critical sections only. The machine-wide rule the `smp` pin checks
-("every maximal run in the recorded wire is one writer's line") therefore holds for two
-single-piece writes and not for a formatted print delivered as several pieces - and that is why
-the harness reported "no verdict printed" for a program that had passed: the marker itself was
-split by the other writer's bytes. The readers now find a marker anywhere in a line, but no
-reader can recover a marker split *across* two writers. Next: a four-core pin that drives a
-multi-argument kernel print on one core beside a full-line user write on another and asserts the
-wire runs are one writer's line; then hold the console's claim across a whole `write_fmt` (and
-give the streaming path the claim outside its critical section, the panic path exempt), which is
-the fix that should turn the pin green. The two timeouts and `t-prime`'s claim are separate
+merged **inside both lines**. The two writers ran on different cores. `console::write_bytes`
+takes the machine-wide claim, but `claim_wire` answers `None` to a context that may not park when
+the wire is already held - and a syscall runs with interrupts masked, so a user's `write(2)` to
+the console is exactly such a context. Its bytes then go down `serial_bytes`'s polled fallback
+straight to the PL011 while the owner's line is still draining out of the transmit ring: the
+ring's `pump` moves the kernel's bytes one at a time and the polled write puts the user's bytes
+between them. The fallback was written for an interrupt handler or the panic path, where waiting
+could deadlock; on this kernel **every syscall** is a non-parking context, so every user console
+write can race a kernel line. (The tx ring was armed - the `console_transmit` kunit passes and
+prints through it - so the kernel print took the gathered path, not the streaming one.) The
+machine-wide rule the `smp` pin checks ("every maximal run in the recorded wire is one writer's
+line") therefore holds only for a writer that may park; and that is why the harness reported "no
+verdict printed" for a program that had passed: the marker itself was split by the owner's drain
+and the user's polled bytes interleaving. The readers now find a marker anywhere in a line, but no
+reader can recover a marker split *across* two writers. Next: make the non-parking path ordered
+instead of direct - queue into the ring what fits, drain a burst in order without parking (the
+panic path exempt), or bound-spin until the wire is free - and pin it with a four-core case that
+drives a user write in a syscall beside a kernel print and requires every maximal run in the
+recorded wire to be one line. The two timeouts and `t-prime`'s claim are separate
 placement leads: each run under the unexpressed rule fails a different handful of
 concurrency/timing programs, none with an exception since the picker guard.

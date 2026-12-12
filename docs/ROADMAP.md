@@ -155,13 +155,15 @@ per-processor block (`alternating` asserts the two agree). **A scheduler slot pe
       Two further guarded runs lost no core either: one left a user `SIGSEGV` (`t-futex2 exit=139`)
       and one exposed a harness bug - `t-sockmsg` passed but its `=== PASS` was glued to a heartbeat's
       last field and the column-anchored reader lost it; both readers now find the marker anywhere.
-      A third guarded run showed the deeper shape: a shell's `=== PASS` and a multi-argument kernel
-      print on different cores merged at the print's format-piece boundaries (the console's claim is
-      per `write_bytes`, while the streaming print path sends each `write_str` piece without it), so
-      no reader could recover that verdict. The fix to make is a claim across a whole `write_fmt`,
-      pinned by a four-core multi-piece print beside a full-line write. The rule still ships as
-      `home_core` until the console line-integrity, lost-task and user-`SIGSEGV` shapes are
-      understood (§17)
+      A third guarded run showed the deeper shape: a shell's `=== PASS` and a kernel print on
+      different cores merged byte by byte, because a user's `write(2)` runs in a syscall with
+      interrupts masked, so when the kernel print holds the console wire `claim_wire` answers `None`
+      and the user's bytes take the polled fallback straight to the PL011 while the owner's line
+      still drains from the transmit ring. The machine-wide one-writer rule therefore holds only for
+      writers that may park. The fix to make is an ordered non-parking path (queue into the ring,
+      drain a burst, no park; panic exempt), pinned by a four-core user write beside a kernel print.
+      The rule still ships as `home_core` until the console line-integrity, lost-task and
+      user-`SIGSEGV` shapes are understood (§17)
 
 - [x] A page-table edit on one core now names the others: `flush_if_active` keeps its own flush and adds
       a `LOADED_ROOT` ledger (root frame → core, filled where a core changes what it translates through)
