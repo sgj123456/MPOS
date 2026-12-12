@@ -248,6 +248,14 @@ pub mod unwatched_events {
 /// `getrlimit(RLIMIT_NOFILE)` with the process-count budget and `RLIMIT_RSS`
 /// with the descriptor one.
 pub const RLIM_NLIMITS: usize = 16;
+/// The largest hard `RLIMIT_NOFILE` a process may hold - Linux's `fs.nr_open`,
+/// lowered from Linux's 1,048,576 because this kernel's descriptor table is a
+/// per-process store whose high-water mark a user can steer with one `dup2`.
+/// 262,144 slots are 3 MiB of table blocks for a process that reaches them,
+/// and the machine-wide `fs.file-max` (65,536 live descriptions) is the bound
+/// that matters for open files; this is the per-process shape of the same
+/// answer. A `setrlimit` that would lift the hard row past this is `EPERM`.
+pub const MAX_NOFILE: u64 = 262_144;
 /// `RLIMIT_SIGPENDING` (11 in `asm-generic/resource.h`): how many queued
 /// real-time signal records one **user** may hold. It is the row the two
 /// `sigqueue` doors are held to — `sigqueue`/`rt_sigqueueinfo` answer `EAGAIN`
@@ -300,7 +308,7 @@ pub struct Rlimit {
 /// // reads the descriptor ceiling.
 /// assert_eq!((t[3].cur, t[3].max), (8 * 1024 * 1024, 8 * 1024 * 1024));
 /// assert_eq!((t[6].cur, t[6].max), (4096, 4096));
-/// assert_eq!((t[7].cur, t[7].max), (1024, 1_048_576));
+/// assert_eq!((t[7].cur, t[7].max), (1024, 262_144));
 /// assert_eq!((t[11].cur, t[11].max), (16, 16));
 /// // And the row the descriptor ceiling used to sit on (RLIMIT_RSS, 5)
 /// // reads infinity - the two must never swap back.
@@ -330,7 +338,7 @@ pub fn default_rlimits() -> [Rlimit; RLIM_NLIMITS] {
     }; // RLIMIT_NPROC
     t[7] = Rlimit {
         cur: 1024,
-        max: 1_048_576,
+        max: MAX_NOFILE,
     }; // RLIMIT_NOFILE
     // RLIMIT_MSGQUEUE (12): the bytes one user's POSIX message queues may
     // reserve. Linux's own default is 819200, and it is *not* left at infinity
@@ -1268,7 +1276,7 @@ mod tests {
             t[7],
             Rlimit {
                 cur: 1024,
-                max: 1_048_576
+                max: MAX_NOFILE
             }
         );
         // `RLIMIT_SIGPENDING` (11) is finite on purpose: it is where the queued

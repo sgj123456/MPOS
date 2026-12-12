@@ -185,8 +185,8 @@ fn main() {
         );
         drop(room);
         // And at the *hard* limit, which is where the size check actually
-        // bites: this machine's hard `RLIMIT_NOFILE` is 1048576, an array of
-        // 8 MiB - past the one-mebibyte window a single kernel copy is allowed
+        // bites: this machine's hard `RLIMIT_NOFILE` is 262144, an array of
+        // 2 MiB - past the one-mebibyte window a single kernel copy is allowed
         // (`MAX_IO`), and still a wait Linux serves for a caller allowed to
         // hold that many descriptors. Pre-fix this was `EFAULT` for the size
         // alone, which is the whole defect.

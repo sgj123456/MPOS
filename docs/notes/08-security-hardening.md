@@ -330,3 +330,38 @@ counterfactual that removes the three enforcement checks reddens exactly one cla
 `FAIL: the next mount is refused with ENOSPC` (`build/t-mount-max-counter-lane.log`), while
 the value read-back and every other claim stay green. Full gate `build/gate-mountmax6.log`
 exit 0: host `1726/0`, x86_64 `pass=372` kunit `474/0`, aarch64 `pass=371` kunit `456/0`.
+
+### 8.0.29 Open file descriptions had no machine-wide ceiling — **FIXED** (2026-12-12)
+
+An `open` builds a `File` - the open file description, holding the inode reference, the cursor,
+the flags and the f_owner - and puts an `Arc` of it in the caller's descriptor table. The table's
+own growth was already fallible and `RLIMIT_NOFILE` bounded its slots, but nothing bounded the
+*descriptions*: a loop of `open`s made one heap allocation each, straight through
+`Arc::new(File::new(..))`, until `allocation_failed` stopped the machine. That is Linux's
+`fs.file-max` question, and this kernel's answer is the door Linux names.
+
+A `FileBudget` now counts every live description (`File::new` acquires, `File::drop`
+releases), with `DEFAULT_FILE_MAX = 65_536`. `FdTable::install`/`install_at_least`, and
+`install_at` for an empty slot, refuse past it with the new `VfsError::FileTableFull` ->
+**`ENFILE`** - Linux's "open file table full", distinct from the per-process `EMFILE`.
+`/proc/sys/fs/file-max` writes the ceiling, `/proc/sys/fs/file-nr` reads `live 0 max`.
+The standard three of a new process go through a private unchecked install: a process must be
+born with the descriptors POSIX promises even while a user has filled `file-max`, and their
+descriptions are still counted.
+
+The per-process half is `MAX_NOFILE = 262_144`: `RLIMIT_NOFILE`'s hard default, and the most a
+`setrlimit` may set the hard row to, answering **`EPERM`** past it even for root (`do_prlimit`'s
+rule against `fs.nr_open`). Linux's 1,048,576 is 12 MiB of table blocks for a process that
+reaches it through a single `dup2`; the machine-wide description ceiling is what bounds the heap.
+
+Pins: host `vfs::file::tests::a_file_budget_refuses_at_its_ceiling_and_forgives_a_release`; and
+`t-file-max` - twelve claims on both machines. It reads `file-nr`, lowers `file-max` to two above
+the live count, requires each open to add exactly one description, the third open to answer
+`ENFILE`, a refused open to leave the count where it was, then restores the ceiling; it also
+reads the hard rlimit as 262,144, requires `1,048,576` to be `EPERM`, and restores the pair.
+Counterfactuals: removing the budget check from `install` reddens exactly the third-open
+`ENFILE` claim and "a refused open leaves the live count where it was"
+(`build/t-file-max-counter-lane.log`); putting `MAX_NOFILE` back to 1,048,576 reddens exactly
+the two hard-limit claims (`build/t-file-max-rlimit-counter-lane.log`). Full gate
+`build/gate-filemax2.log` exit 0: host `1727/0`, x86_64 `pass=373` kunit `474/0`, aarch64
+`pass=372` kunit `456/0`.

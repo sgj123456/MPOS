@@ -450,6 +450,10 @@ name = "t-fifo"
 path = "src/bin/fs/t-fifo.rs"
 
 [[bin]]
+name = "t-file-max"
+path = "src/bin/fs/t-file-max.rs"
+
+[[bin]]
 name = "t-filelock"
 path = "src/bin/fs/t-filelock.rs"
 

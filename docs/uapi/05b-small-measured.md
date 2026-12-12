@@ -1044,6 +1044,16 @@ Section numbers are unchanged from the original `UAPI.md`.
   eight claims on both machines, whose counterfactual reddens exactly the `ENOSPC` claim
   (`docs/notes/` §8.0.28).
 
+- **Open file descriptions have a machine-wide ceiling, and the hard
+  `RLIMIT_NOFILE` is capped.** `/proc/sys/fs/file-max` reads and writes the live-description
+  budget (default **65 536**); `/proc/sys/fs/file-nr` reports `live 0 max`; an `open` past it
+  answers **`ENFILE`** rather than the per-process **`EMFILE`**. `RLIMIT_NOFILE`'s hard row
+  defaults to **262 144** and a `setrlimit` that would lift it past that is **`EPERM`** (Linux's
+  `fs.nr_open` rule), even for root. Pins: host
+  `vfs::file::tests::a_file_budget_refuses_at_its_ceiling_and_forgives_a_release` and
+  `t-file-max`'s twelve claims on both machines; counterfactuals redden exactly the affected
+  claims (`docs/notes/` §8.0.29).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule

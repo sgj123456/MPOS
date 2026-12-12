@@ -466,6 +466,10 @@ pub enum VfsError {
     /// EMFILE: allocating a new descriptor would put it at or above the
     /// process's `RLIMIT_NOFILE` soft ceiling - it has used its allowance.
     TooManyDescriptors,
+    /// ENFILE: the machine-wide open-file budget is full - Linux's
+    /// `fs.file-max`, which this kernel enforces because its allocator stops
+    /// the machine on pressure instead of the OOM killer reclaiming.
+    FileTableFull,
     /// ECANCELED: an operation undone by something outside it - a timer
     /// whose clock was set underneath it, the `TFD_TIMER_CANCEL_ON_SET`
     /// case of timerfd_create(2), where the read that would have counted

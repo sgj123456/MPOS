@@ -76,6 +76,9 @@ pub const EFBIG: isize = -27;
 /// land at or above the soft limit, and what `open`/`dup`/`pipe` answer once
 /// a program has used up its file descriptors.
 pub const EMFILE: isize = -24;
+/// ENFILE: the **machine's** open-file table is full - Linux's `fs.file-max`,
+/// as distinct from the per-process `RLIMIT_NOFILE` that `EMFILE` names.
+pub const ENFILE: isize = -23;
 pub const ENOSPC: isize = -28;
 /// ENOBUFS: a kernel buffer with a fixed bound is full. rtnetlink's
 /// answer for an address or route table that cannot take another entry -

@@ -12,7 +12,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::spin::RefLock;
 
@@ -181,6 +181,76 @@ pub const ACC_RDONLY: u32 = 0;
 pub const ACC_WRONLY: u32 = 1;
 pub const ACC_RDWR: u32 = 2;
 
+/// The machine-wide ceiling on live open file descriptions - Linux's
+/// `fs.file-max`, whose own default is no ceiling here where the allocator
+/// stops rather than reclaims. 65 536 is the number a machine with this heap
+/// can hold several times over, and it is what bounds *all* descriptor tables
+/// together: a process cannot open its way past it, and the standard three of
+/// a new process are charged against it too.
+pub const DEFAULT_FILE_MAX: usize = 65_536;
+
+/// The live count and its ceiling. A value rather than two loose statics so
+/// the host suite can exercise the count of a budget it owns, beside the
+/// machine's one.
+struct FileBudget {
+    active: AtomicUsize,
+    max: AtomicUsize,
+}
+
+impl FileBudget {
+    const fn new(max: usize) -> FileBudget {
+        FileBudget {
+            active: AtomicUsize::new(0),
+            max: AtomicUsize::new(max),
+        }
+    }
+
+    /// One more description exists. Always counted, even past the ceiling:
+    /// the refusal is the *install*'s (a description not in a table is a
+    /// kernel-internal one, and the standard three of a new process must not
+    /// fail because a user filled the budget), and a refused install drops the
+    /// description through `File::drop`.
+    fn acquire(&self) {
+        self.active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn release(&self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
+
+    fn over(&self) -> bool {
+        self.active() > self.max()
+    }
+}
+
+static FILE_BUDGET: FileBudget = FileBudget::new(DEFAULT_FILE_MAX);
+
+/// The machine's live open file descriptions and their ceiling.
+pub fn open_file_count() -> usize {
+    FILE_BUDGET.active()
+}
+
+pub fn file_max() -> usize {
+    FILE_BUDGET.max()
+}
+
+/// Set the machine's `fs.file-max`; the next install is judged against it.
+pub fn set_file_max(max: usize) {
+    FILE_BUDGET.set_max(max);
+}
+
 /// An open file description: an inode plus where the next read/write lands.
 pub struct File {
     inode: Arc<dyn Inode>,
@@ -285,6 +355,7 @@ impl Drop for File {
     /// touch memory only and the block I/O waits for the next task-context
     /// allocator call - see [`crate::vfs::Inode::release_number`].
     fn drop(&mut self) {
+        FILE_BUDGET.release();
         self.inode.release_number();
     }
 }
@@ -292,6 +363,7 @@ impl Drop for File {
 impl File {
     /// A fresh description positioned at the start.
     pub fn new(inode: Arc<dyn Inode>) -> File {
+        FILE_BUDGET.acquire();
         // Linux's orphan list, seen from the descriptor's side: while any
         // description of this inode is open, `unlink` may take the name but
         // not the number, so a caller that keeps writing through a descriptor
@@ -1026,9 +1098,11 @@ impl FdTable {
     /// would be handed fd 0.
     fn push_standard(&self, tty: Arc<dyn Inode>) {
         for _ in 0..3 {
-            // The three standard descriptors are far below the ceiling the
-            // table starts with, so allocating one cannot fail; say so.
-            self.install(Arc::new(File::new(tty.clone())))
+            // The three standard descriptors are below `RLIMIT_NOFILE`'s soft
+            // default, and they bypass the machine-wide file budget: a process
+            // must be born with the descriptors POSIX promises even while a
+            // user has filled `fs.file-max`.
+            self.install_unchecked(Arc::new(File::new(tty.clone())))
                 .expect("standard descriptors fit under the default ceiling");
         }
     }
@@ -1082,6 +1156,33 @@ impl FdTable {
             // A new descriptor at or past the ceiling is EMFILE, not growth -
             // this is the line `RLIMIT_NOFILE` draws, and the reason the table
             // no longer grows without bound.
+            if slot >= cap {
+                return Err(VfsError::TooManyDescriptors);
+            }
+            slots.describe_up_to(slot)?;
+            if FILE_BUDGET.over() {
+                return Err(VfsError::FileTableFull);
+            }
+            if let Some(entry) = slots.slot_mut(slot) {
+                *entry = Some(file);
+            }
+            if let Some(word) = slots.flag_mut(slot) {
+                *word = 0;
+            }
+            Ok(slot as RawFd)
+        })
+    }
+
+    /// [`install`](Self::install) with no global file budget - only the
+    /// standard three of a new process, which must not fail because a user has
+    /// filled the machine's `fs.file-max`. The description itself is still
+    /// charged to [`FILE_BUDGET`] by `File::new`; this skips only the check, so
+    /// a process is born with the descriptors POSIX promises.
+    fn install_unchecked(&self, file: Arc<File>) -> VfsResult<RawFd> {
+        crate::sync::irq::with(|cs| {
+            let mut slots = self.slots.borrow(cs).borrow_mut();
+            let cap = *self.nofile.borrow(cs).borrow();
+            let slot = slots.first_free_from(0);
             if slot >= cap {
                 return Err(VfsError::TooManyDescriptors);
             }
@@ -1504,9 +1605,25 @@ pub fn dup2(old: RawFd, new: RawFd) -> VfsResult<RawFd> {
 mod tests {
     use alloc::sync::Arc;
 
-    use super::{FdTable, File, Inode, close, open, read, write};
+    use super::{FdTable, File, FileBudget, Inode, close, open, read, write};
     use crate::vfs::ramfs::RamFs;
     use crate::vfs::{FileSystem, NodeKind, VfsError};
+
+    #[test]
+    fn a_file_budget_refuses_at_its_ceiling_and_forgives_a_release() {
+        let budget = FileBudget::new(2);
+        assert!(!budget.over());
+        budget.acquire();
+        budget.acquire();
+        assert_eq!(budget.active(), 2);
+        assert!(!budget.over(), "at the ceiling is not past it");
+        budget.acquire();
+        assert!(budget.over(), "one more description is past it");
+        budget.release();
+        assert!(!budget.over(), "a release makes room for the next open");
+        budget.set_max(0);
+        assert!(budget.over(), "the ceiling is a value the sysctl can lower");
+    }
 
     /// A name is what `/proc/<pid>/fd/<n>` prints, and a descriptor that outlives
     /// it says so the way Linux does: ` (deleted)` after the path, once every

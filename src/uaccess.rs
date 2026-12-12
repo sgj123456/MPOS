@@ -73,6 +73,8 @@ pub(crate) fn err_of(e: crate::vfs::VfsError) -> isize {
         VfsError::Again => err::EWOULDBLOCK,
         // EMFILE: the descriptor allowance is spent.
         VfsError::TooManyDescriptors => err::EMFILE,
+        // ENFILE: the machine-wide open-file budget is spent.
+        VfsError::FileTableFull => err::ENFILE,
         // ECANCELED: a timerfd whose CANCEL_ON_SET clock was set - the
         // read that would have counted its expirations reports the undoing
         // instead, which is timerfd_create(2)'s wording of the case.

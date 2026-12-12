@@ -7057,6 +7057,30 @@ impl ProcFs {
                 |text: &str| sysctl_count(text).map(crate::vfs::mount::set_mount_max),
             ),
         );
+        // `/proc/sys/fs/file-max`: the machine-wide live-description ceiling,
+        // Linux's own knob. `file-nr` is its read-only companion: Linux's
+        // three fields are allocated, the number of unused-but-allocated
+        // handles (zero here, because a description is built only when an
+        // open takes one), and the ceiling.
+        fs_knobs.add(
+            "file-max",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::file::file_max()),
+                |text: &str| sysctl_count(text).map(crate::vfs::file::set_file_max),
+            ),
+        );
+        fs_knobs.add(
+            "file-nr",
+            NodeKind::File,
+            file(|| {
+                alloc::format!(
+                    "{} 0 {}\n",
+                    crate::vfs::file::open_file_count(),
+                    crate::vfs::file::file_max()
+                )
+            }),
+        );
         // `/proc/sys/fs/inotify`: the three ceilings the `inotify` code
         // itself enforces, unlike the stubs above - the queue's cap, the
         // instance cap and the watch cap all read these numbers, so a write

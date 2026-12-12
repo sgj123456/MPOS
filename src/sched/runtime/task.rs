@@ -452,7 +452,7 @@ pub fn note_claim_wake_result(hit: bool) {
     }
 }
 
-use crate::abi::{RLIM_NLIMITS, Rlimit, default_rlimits, rlimit_admit};
+use crate::abi::{MAX_NOFILE, RLIM_NLIMITS, Rlimit, default_rlimits, rlimit_admit};
 use crate::hal;
 use crate::hal::{AbiRegs, AddressSpace, Context, ContextOps, UserFrame};
 use crate::mm::elf::Image;
@@ -614,6 +614,15 @@ pub fn set_current_rlimit(resource: usize, new: Rlimit, is_root: bool) -> Result
         let old = t.task(cur).rlimits[resource];
         match rlimit_admit(old, new, is_root) {
             Ok(v) => {
+                // Linux's `do_prlimit` refuses a hard `RLIMIT_NOFILE` past
+                // `fs.nr_open` with `EPERM`, before the row is written. Here
+                // `MAX_NOFILE` is that door: the descriptor table is a
+                // per-process store whose high-water mark one `dup2` can
+                // steer, so the hard row is not allowed past its ceiling even
+                // for root.
+                if resource == 7 && v.max > MAX_NOFILE {
+                    return Err(crate::err::EPERM);
+                }
                 t.task_mut(cur).rlimits[resource] = v;
                 // RLIMIT_NOFILE (7 in `asm-generic/resource.h`, which is the
                 // numbering a caller's `setrlimit` speaks) also caps the
