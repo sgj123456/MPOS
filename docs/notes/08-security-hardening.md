@@ -715,3 +715,40 @@ Gate: the combined run `build/gate-userns-iowake.log` was green on aarch64 (`pas
 `152/0`) and lost only x86_64's `t-nanosleep` one-core CPU<=wall claim (`32 ms CPU against 18 ms
 wall`), the documented TCG double-billing flake (§17); the x86_64 arm alone on the same tree is
 green (`pass=380` kunit `158/0`, `build/gate-userns-iowake-x86-rerun.log`), host `1743/0` in both.
+
+### 8.0.40 The file-lock table had no ceiling, and pruned live holders — **FIXED** (2026-12-13)
+
+`vfs::locks::FILE_LOCKS` is one global `Vec<Lock>`, and every `fcntl(F_SETLK)` on a
+non-overlapping range appends a row: a record lock belongs to the thread group, so one task can
+walk one-byte ranges for as long as it likes. The exit path frees a dead group's rows
+(`take_owned`), but a **live** task has no such bound, and the global allocator's panic is the
+machine's death (§8.0). Linux's documented interface is `RLIMIT_LOCKS`, but measured on a current
+host (7.3) it is not enforced: `setrlimit(RLIMIT_LOCKS, {1, 1})` followed by three `F_SETLK`s on
+one file answered `0, 0, 0` (`build/locksprobe2/p.c`), so there is no Linux ceiling to copy. This
+kernel's cap is therefore a machine-wide named divergence: `MAX_LOCKS = 4096` (about 200 KiB of
+rows), and the refusal is Linux's own **`ENOLCK`** (37). An unlock never adds a row and is always
+served, so a caller at the ceiling can free one and retry; a blocking `F_SETLKW` at the ceiling
+answers `ENOLCK` rather than parking on a lock that no release can make room for
+(`ArmOutcome::NoSpace`).
+
+The audit found a second, older fault in the same table. `prune_dead` ran once per held lock on
+every request and asked `crate::sched::snapshot(l.pid as usize)` whether the holder was alive -
+but `Lock::pid` is the owner's **task id** (a slot), not a pid number; `holder_pid_in` is the one
+place that translates it for `F_GETLK`. On a fresh boot a slot number is usually not a live pid,
+so the prune deleted nearly every row on every request: the table could not grow to its new
+ceiling (the first ceiling run made 8 192 locks and never refused), and a conflict with a live
+holder could be missed whenever its slot number was not also somebody's pid. `prune_dead` now
+asks `task_alive(TaskId(l.pid as usize))`, the same slot question the owner is stored as, and it
+is cheap - the old `snapshot` built a whole `/proc` record per held lock, which made filling the
+table quadratic in the expensive way and kept a 4 096-lock fill past the lane's 90 s quiet bound.
+The same prune now leaves a `flock` and an `F_OFD_*` row alone: those belong to the **open file
+description**, not the process, and `drop_with_description` is what retires them - a task's death
+must not take a lock another process still holds through a `dup`.
+
+Pins: host `vfs::locks::tests::a_full_table_refuses_a_lock_but_never_an_unlock` (the pure
+`room_for` rule); `t-lock-max` on both machines fills one-byte ranges until refused and requires
+`ENOLCK` with 4 096 rows made, then unlocks one and requires the next lock to be accepted
+(`got 37, made 4096`, `freed true, again 0`). The counterfactual with both `room_for` checks
+removed runs to the test's 8 192-attempt bound and reads `got 0, made 8192`
+(`build/t-lock-max-counter.log`). Full gate `build/gate-lock2.log` exit 0: host `1744/0`,
+x86_64 `pass=381` kunit `158/0`, aarch64 `pass=380` kunit `152/0`.

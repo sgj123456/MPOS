@@ -4492,14 +4492,27 @@ fn lock_take(
     if !block {
         return match locks::set(dev, ino, owner, pid, class, kind, lo, hi, ofd) {
             Ok(()) => 0,
-            Err(_holder) => err::EAGAIN,
+            // A conflicting holder is "try again later"; a full machine table
+            // is Linux's own `ENOLCK`, and it is not a condition a blocking
+            // caller could wait out, so the two are separate answers.
+            Err(locks::SetError::Conflict(_)) => err::EAGAIN,
+            Err(locks::SetError::NoSpace) => err::ENOLCK,
         };
     }
     let me = crate::sched::current().0;
     loop {
-        if locks::set_or_arm(dev, ino, owner, pid, class, me, kind, lo, hi, ofd) {
-            locks::disarm(me);
-            return 0;
+        match locks::set_or_arm(dev, ino, owner, pid, class, me, kind, lo, hi, ofd) {
+            locks::ArmOutcome::Acquired => {
+                locks::disarm(me);
+                return 0;
+            }
+            // The table is full: no lock will appear to wake this caller, so
+            // parking would be a sleep nothing ends.
+            locks::ArmOutcome::NoSpace => {
+                locks::disarm(me);
+                return err::ENOLCK;
+            }
+            locks::ArmOutcome::Blocked => {}
         }
         match crate::sched::block_until_nanos(
             || locks::is_free(dev, ino, owner, class, kind, lo, hi),

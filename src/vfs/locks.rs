@@ -90,6 +90,48 @@ pub struct Lock {
 /// arithmetic with `INF` as an end just works.
 pub const INF: i64 = i64::MAX;
 
+/// How many held locks the machine's one table may carry.
+///
+/// Every `fcntl(F_SETLK)` on a range nobody holds adds a [`Lock`] - a record
+/// lock belongs to the thread group, so a program can walk non-overlapping
+/// one-byte ranges and grow this `Vec` without bound, and the global allocator
+/// panics when the heap runs out (§8.0). Linux's interface here is
+/// `RLIMIT_LOCKS`, but measured on a current host (7.3) even
+/// `RLIMIT_LOCKS = {1, 1}` served three locks (`build/locksprobe2/p.c`): the
+/// limit is documented and not enforced, so there is no Linux ceiling to copy.
+/// This machine-wide cap is therefore a named divergence, and its refusal is
+/// Linux's own `ENOLCK` - "no locks available" - rather than a plausible zero.
+/// 4 096 rows are about 200 KiB, and the table's linear conflict scan makes a
+/// much larger one slow before it is dangerous; a caller at the ceiling can
+/// still unlock (which frees rows) and retry.
+pub const MAX_LOCKS: usize = 4_096;
+
+/// Whether a request that may add a row fits: an unlock never adds one, and a
+/// lock request needs a place.
+pub fn room_for(len: usize, kind: Option<LockKind>) -> bool {
+    kind.is_none() || len < MAX_LOCKS
+}
+
+/// Why a non-blocking lock request did not take the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetError {
+    /// Another owner holds a conflicting range; the number is its pid.
+    Conflict(u32),
+    /// The machine's lock table is at [`MAX_LOCKS`].
+    NoSpace,
+}
+
+/// What a blocking lock request did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmOutcome {
+    /// The caller now holds the lock.
+    Acquired,
+    /// Another owner holds it; the caller is registered as a waiter.
+    Blocked,
+    /// The machine's lock table is at [`MAX_LOCKS`].
+    NoSpace,
+}
+
 /// Resolve a caller's `(whence, start, len)` against a file of `size` bytes and
 /// its current position `cur` into a half-open `[lo, hi)` range.
 ///
@@ -249,7 +291,22 @@ static FILE_LOCKS: RefLock<Vec<Lock>> = RefLock::new(Vec::new());
 /// Drop every lock whose `owner` no longer names a live task.
 #[cfg(target_os = "none")]
 fn prune_dead(locks: &mut Vec<Lock>) {
-    locks.retain(|l| crate::sched::snapshot(l.pid as usize).is_some());
+    // `Lock::pid` is the owner's **task id** (a slot), which is also what
+    // `holder_pid_in` translates for `F_GETLK`; it is not a pid number, so
+    // liveness is a slot question. The earlier `snapshot(l.pid as usize)`
+    // treated the slot as a pid and pruned every row whose slot number was not
+    // also a live pid - on a fresh boot that was nearly all of them, so the
+    // table never grew and its ceiling could not be reached.
+    //
+    // Only a POSIX record lock belongs to the process. A `flock` and an
+    // `F_OFD_*` lock belong to the **open file description**, which outlives
+    // the process that made it when another holds a `dup` - their lifetime is
+    // `drop_with_description`'s, and a task's death must not take them.
+    locks.retain(|l| {
+        l.class == LockClass::Whole
+            || l.ofd
+            || crate::sched::task_alive(crate::sched::TaskId(l.pid as usize))
+    });
 }
 
 /// `F_GETLK`: the first conflicting lock in the class, or `None`.
@@ -284,14 +341,17 @@ pub fn set(
     lo: i64,
     hi: i64,
     ofd: bool,
-) -> Result<(), u32> {
+) -> Result<(), SetError> {
     crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         prune_dead(&mut table);
+        if !room_for(table.len(), kind) {
+            return Err(SetError::NoSpace);
+        }
         if let Some(k) = kind
             && let Some(i) = find_conflict(&table, dev, ino, owner, class, k, lo, hi)
         {
-            return Err(table[i].pid);
+            return Err(SetError::Conflict(table[i].pid));
         }
         apply_set(&mut table, dev, ino, owner, pid, class, kind, lo, hi, ofd);
         if kind.is_none() {
@@ -475,10 +535,13 @@ pub fn set_or_arm(
     lo: i64,
     hi: i64,
     ofd: bool,
-) -> bool {
+) -> ArmOutcome {
     crate::sync::irq::with(|cs| {
         let mut table = FILE_LOCKS.borrow(cs).borrow_mut();
         prune_dead(&mut table);
+        if !room_for(table.len(), kind) {
+            return ArmOutcome::NoSpace;
+        }
         if let Some(k) = kind
             && find_conflict(&table, dev, ino, owner, class, k, lo, hi).is_some()
         {
@@ -489,13 +552,13 @@ pub fn set_or_arm(
             {
                 waiters.push(Waiter { tid, dev, ino });
             }
-            return false;
+            return ArmOutcome::Blocked;
         }
         apply_set(&mut table, dev, ino, owner, pid, class, kind, lo, hi, ofd);
         if kind.is_none() {
             wake_waiters(dev, ino);
         }
-        true
+        ArmOutcome::Acquired
     })
 }
 
@@ -930,5 +993,14 @@ mod tests {
         assert_eq!(t[0].pid, 8);
         assert_eq!(take_owned(&mut t, 8), vec![(1, 5)], "and then its own");
         assert!(t.is_empty());
+    }
+    /// The ceiling admits a new lock only below `MAX_LOCKS`, and an unlock is
+    /// never refused: a caller at the ceiling can always free a row.
+    #[test]
+    fn a_full_table_refuses_a_lock_but_never_an_unlock() {
+        assert!(room_for(MAX_LOCKS - 1, Some(LockKind::Read)));
+        assert!(!room_for(MAX_LOCKS, Some(LockKind::Read)));
+        assert!(!room_for(MAX_LOCKS, Some(LockKind::Write)));
+        assert!(room_for(MAX_LOCKS, None));
     }
 }

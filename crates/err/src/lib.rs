@@ -80,6 +80,11 @@ pub const EMFILE: isize = -24;
 /// as distinct from the per-process `RLIMIT_NOFILE` that `EMFILE` names.
 pub const ENFILE: isize = -23;
 pub const ENOSPC: isize = -28;
+/// ENOLCK: the machine's file-lock table is full. Linux's answer for a lock
+/// table that cannot take another entry (`ENOLCK` from an NFS server's lock
+/// manager, and the documented `RLIMIT_LOCKS` refusal); this kernel uses it
+/// for the machine-wide lock ceiling `vfs::locks::MAX_LOCKS`.
+pub const ENOLCK: isize = -37;
 /// ENOBUFS: a kernel buffer with a fixed bound is full. rtnetlink's
 /// answer for an address or route table that cannot take another entry -
 /// the table sizes are compile-time bounds, not tunables.

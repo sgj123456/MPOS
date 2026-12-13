@@ -646,6 +646,10 @@ name = "t-localtime"
 path = "src/bin/time/t-localtime.rs"
 
 [[bin]]
+name = "t-lock-max"
+path = "src/bin/fs/t-lock-max.rs"
+
+[[bin]]
 name = "t-lseek"
 path = "src/bin/fs/t-lseek.rs"
 

@@ -1909,3 +1909,12 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `Namespace::owner` answers for the `User` arm, so an owner-table row would never be read while
   its strong `Arc` outlived every namespace a chain replaced. Pins: two host `vfs::ns` tests and
   `t-userns-max`'s seven claims on both machines (`docs/notes/` §8.0.39).
+
+- **A file-lock table at its ceiling answers `ENOLCK`, and an unlock always fits.** The one global
+  lock table is bounded at 4 096 rows (`vfs::locks::MAX_LOCKS`); Linux's `RLIMIT_LOCKS` is
+  documented but not enforced on a current host (measured: `{1, 1}` still served three
+  `F_SETLK`s), so the machine-wide cap is a named divergence. A non-blocking request past it is
+  **`ENOLCK`**, a blocking one is refused rather than parked on a release that cannot happen, and
+  an unlock never adds a row, so a caller at the ceiling can free one and retry. Pins: host
+  `a_full_table_refuses_a_lock_but_never_an_unlock`, plus `t-lock-max`'s `got 37, made 4096` /
+  `freed true, again 0` on both machines (`docs/notes/` §8.0.40).
