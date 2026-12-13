@@ -44,6 +44,7 @@ use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat, unlinkat};
 use rustix::io::{Errno, read, write};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 use rustix::pipe::pipe;
+use rustix::process::chroot;
 
 /// Linux's `CLONE_NEWNS`, the whole word the syscall takes.
 const CLONE_NEWNS: usize = 0x0002_0000;
@@ -52,6 +53,18 @@ const MNT: &str = "/tmp/t-ns-mnt";
 /// A name only a tmpfs holds — the marker file proves which tree a read
 /// landed in, where an empty directory could also be the jail's own.
 const MARKER: &str = "/tmp/t-ns-mnt/inside-only";
+
+/// The root the zombie section's child chroots to after mounting
+/// [`TARGET_MNT`]: a target's `/proc/<pid>/mounts` is spelled from **its**
+/// root, and the mounts outside it are hidden.
+const TARGET_ROOT: &str = "/tmp";
+/// A tmpfs only the zombie section's child namespace holds. The parent reads
+/// `/proc/<child>/mounts` to prove the file describes the target's namespace,
+/// not the reader's.
+const TARGET_MNT: &str = "/tmp/t-ns-mnt-target";
+/// The same mount point through the target's root (`/tmp`), which is the
+/// spelling Linux prints after the chroot.
+const TARGET_MNT_SHORT: &str = "/t-ns-mnt-target";
 
 fn raw_exit(code: i32) -> ! {
     unsafe {
@@ -88,7 +101,13 @@ fn unshare_newns() -> Result<(), Errno> {
     }
 }
 
-/// Whether `/proc/mounts` carries a line naming `path` as its mountpoint.
+/// Whether a rendered mount table names `path` as a mount point (column 2).
+fn names_mount(body: &str, path: &str) -> bool {
+    body.lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(path))
+}
+
+/// Whether the **reader's** `/proc/mounts` carries `path` as a mount point.
 /// Reading the file rather than probing behaviour is the point: the record is
 /// what userland (`findmnt`, OpenRC's scan) actually compares namespaces by.
 fn mounts_name(path: &str) -> bool {
@@ -101,9 +120,27 @@ fn mounts_name(path: &str) -> bool {
         Ok(n) => n,
         Err(_) => return false,
     };
-    String::from_utf8_lossy(&buf[..n])
-        .lines()
-        .any(|line| line.split_whitespace().nth(1) == Some(path))
+    names_mount(&String::from_utf8_lossy(&buf[..n]), path)
+}
+
+/// The body of `/proc/<pid>/<name>`, or the **open's** errno. The door is
+/// `openat` because Linux's refusal for a zombie is the open's:
+/// `mounts_open_common` asks `task_nsproxy`, which `exit_task_namespaces`
+/// cleared at the end of `do_exit` (measured, `probe_target_mounts.c`).
+fn proc_body(pid: i32, name: &str) -> Result<String, Errno> {
+    let path = format!("/proc/{pid}/{name}");
+    let fd = openat(CWD, path.as_str(), OFlags::RDONLY, Mode::empty())?;
+    let mut buf = [0u8; 8192];
+    let mut out = String::new();
+    loop {
+        match read(&fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
 }
 
 /// Read the pipe to EOF.
@@ -573,9 +610,20 @@ fn main() {
     // store for as long as nobody waited. The child here unshares MNT and IPC,
     // signals that it has, then waits for the parent to let it exit; the parent
     // reads the machine's own live count and store before and after.
+    //
+    // The same child pins the two **mount files** as the target's. Linux's
+    // `mounts_open_common` pins the target's `mnt_ns` and `fs->root` at open,
+    // so `/proc/<child>/mounts` is the child's namespace while the reader's is
+    // not; after the child chroots to `/tmp`, its mount points are spelled
+    // relative to that root and the mounts outside it are hidden; a zombie's
+    // open is `EINVAL` (`task_nsproxy` NULL) and a reaped number `ENOENT`
+    // (measured, `docs/notes/probes/probe_target_mounts.c`).
     if !mpos_user_tests::host_run() {
         let live_baseline = read_number("/proc/sys/user/nr_mnt_namespaces");
         let store_baseline = read_number("/proc/sys/fs/mount-bytes");
+        // The directory lives in the machine's tree; the mount only in the
+        // child's namespace, and it dies with that namespace.
+        let _ = mkdirat(CWD, TARGET_MNT, Mode::from_raw_mode(0o755));
         if let (Ok((ready_ro, ready_wo)), Ok((hold_ro, hold_wo))) = (pipe(), pipe()) {
             let child = unsafe { libc::fork() };
             if child == 0 {
@@ -585,8 +633,19 @@ fn main() {
                 if unsafe { libc::syscall(libc::SYS_unshare, word) } != 0 {
                     raw_exit(1);
                 }
-                let _ = write(&ready_wo, b"r");
+                // A name only this namespace holds, for the target-file claims.
+                if mount("tmpfs", TARGET_MNT, "tmpfs", MountFlags::empty(), None).is_err() {
+                    raw_exit(1);
+                }
+                let _ = write(&ready_wo, b"a");
                 let mut byte = [0u8; 1];
+                if read(&hold_ro, &mut byte).ok() != Some(1) || byte[0] != b'c' {
+                    raw_exit(1);
+                }
+                if chroot(TARGET_ROOT).is_err() {
+                    raw_exit(1);
+                }
+                let _ = write(&ready_wo, b"b");
                 let _ = read(&hold_ro, &mut byte);
                 raw_exit(0);
             }
@@ -601,6 +660,23 @@ fn main() {
                 "the child's two namespaces count while it is alive",
                 live_alive == live_baseline.map(|base| base + 1)
                     && matches!((store_alive, store_baseline), (Some(after), Some(before)) if after > before),
+            );
+            // The target's own file names its mount; the reader's does not.
+            let live = proc_body(child, "mounts");
+            r.check(
+                "a live target's mounts file is the target's namespace",
+                matches!(live.as_deref(), Ok(body) if names_mount(body, TARGET_MNT))
+                    && !mounts_name(TARGET_MNT),
+            );
+            // The target's root moves to /tmp; the file follows it.
+            let _ = write(&hold_wo, b"c");
+            let rooted_ready = read(&ready_ro, &mut byte).ok() == Some(1) && byte[0] == b'b';
+            r.check("the target chrooted after mounting", rooted_ready);
+            let rooted = proc_body(child, "mounts");
+            r.check(
+                "and its mount points are spelled from its root, under it only",
+                matches!(&rooted, Ok(body)
+                    if names_mount(body, TARGET_MNT_SHORT) && !names_mount(body, TARGET_MNT)),
             );
             let _ = write(&hold_wo, b"x");
             // Wait for the kernel to report it as a zombie; the release ran at
@@ -626,6 +702,11 @@ fn main() {
                 "and its mount table's store is returned",
                 read_number("/proc/sys/fs/mount-bytes") == store_baseline,
             );
+            r.check(
+                "a zombie's mounts and mountinfo answer EINVAL at open",
+                proc_body(child, "mounts") == Err(Errno::INVAL)
+                    && proc_body(child, "mountinfo") == Err(Errno::INVAL),
+            );
             let mnt_link = std::fs::read_link(format!("/proc/{child}/ns/mnt"));
             let ipc_link = std::fs::read_link(format!("/proc/{child}/ns/ipc"));
             let children_link = std::fs::read_link(format!("/proc/{child}/ns/pid_for_children"));
@@ -648,7 +729,12 @@ fn main() {
                 "and the reap changes nothing",
                 read_number("/proc/sys/user/nr_mnt_namespaces") == live_baseline,
             );
+            r.check(
+                "a reaped pid's mounts is ENOENT",
+                proc_body(child, "mounts") == Err(Errno::NOENT),
+            );
         }
+        let _ = unlinkat(CWD, TARGET_MNT, rustix::fs::AtFlags::REMOVEDIR);
     }
 
     r.finish()

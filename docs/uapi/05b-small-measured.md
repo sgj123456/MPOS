@@ -2041,9 +2041,8 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   live-ceiling place and its mount store at exit instead of at the reap. Pins: `t-ns-mnt`'s
   zombie section (live count back, store back exactly, the three ENOENT links, the two that
   resolve, the reap changing nothing); the counterfactuals redden exactly the two machine-visible
-  claims and the ENOENT claim (`docs/notes/` §8.0.49). A named follow-up: `/proc/<pid>/mounts`
-  and `mountinfo` still render the reader's table for a target, where Linux answers the target's
-  (and `EINVAL` for a zombie).
+  claims and the ENOENT claim (`docs/notes/` §8.0.49). The follow-up that entry named - the two
+  mount files describing the reader rather than the target - is closed by §8.0.51.
 
 - **One pty write is one arrival.** `Tty::write_input` used to call `receive_byte` per byte, and
   each call woke the readers - so a reader on another core could wake between two bytes of one
@@ -2056,3 +2055,22 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   the interrupt-driven single-byte path. Pins: `t-tty-vtime`'s 20 000-write writer-thread/reader
   stress (`20000 reads, 0 short`); the counterfactual byte-at-a-time loop reads `25309 reads,
   14795 short` (`docs/notes/` §8.0.50).
+
+- **`/proc/<pid>/mounts` and `mountinfo` describe the target.** Both files used to render the
+  **reader's** mount table for every pid: a parent reading its child's file in another mount
+  namespace saw its own mounts, and a zombie's file opened normally. Measured on a current host
+  (`probe_target_mounts.c`, Linux 7.3.6): a child's own file names the tmpfs it mounted while the
+  reader's does not; the child's root spells the mount points (after `chroot("/tmp")` the same
+  file is 183 bytes instead of 2734, one line at `/mp_target_mounts_…`, the mounts outside the
+  root hidden, and mountinfo keeps a `parent` id the reader cannot resolve); a zombie's open
+  answers `EINVAL`; a reaped number `ENOENT`. This kernel resolves the target through
+  `sched::mount_subject` (the task's table and root inode; `EINVAL` for a zombie, `ENOENT` for an
+  empty slot), spells the mount points relative to that root, hides the mounts outside it, and
+  captures the body at **open** - where Linux's `EINVAL` lives and where a recycled slot number
+  can no longer be re-resolved. The body is rendered through the fallible `Body` and a
+  `LargeGenerator`, so a mount table a program filled answers `ENOMEM` rather than reaching the
+  allocator. Pins: two host renderer tests and `t-ns-mnt`'s target claims (live target, chrooted
+  spelling, zombie `EINVAL`, reaped `ENOENT`); the counterfactual rendering the reader's table
+  reddens exactly the three distinguishing claims. Named divergences: the body is frozen at open
+  (Linux re-renders a pinned namespace per read), and a root the tree walk cannot name falls back
+  to the namespace-absolute spelling (`docs/notes/` §8.0.51).

@@ -3426,6 +3426,15 @@ impl Body {
     }
 }
 
+/// A renderer writes its fields through `write_fmt` when the line carries
+/// numbers; every piece still goes through [`Body::push`], so the refusal is
+/// `ENOMEM` and the body never grows past what the machine can afford.
+impl core::fmt::Write for Body {
+    fn write_str(&mut self, more: &str) -> core::fmt::Result {
+        self.push(more).map_err(|_| core::fmt::Error)
+    }
+}
+
 /// The widest numeric prefix a `maps` record can carry, in bytes.
 ///
 /// Two 16-digit addresses, four permission characters, a 16-digit offset, a
@@ -4993,10 +5002,12 @@ fn thread_dir(pid: usize, tid: usize) -> Arc<dyn Inode> {
         ProcDir::own(Some(Arc::new(Namespaces { pid })), 0o511, false),
     );
 
-    // A thread sees the same mounts its process does, and asks at its own
-    // name: `/proc/thread-self/mountinfo` is where a threaded program looks.
-    node.add("mounts", NodeKind::File, file(mounts_text));
-    node.add("mountinfo", NodeKind::File, file(mountinfo_text));
+    // A thread sees the mounts of its process unless it unshared a namespace
+    // itself, and it asks at its own name (`/proc/thread-self/mountinfo` is
+    // where a threaded program looks). The subject is the **thread's** task,
+    // which is Linux's per-task `nsproxy`; `mount_body_file` renders it.
+    node.add("mounts", NodeKind::File, mount_body_file(tid, false));
+    node.add("mountinfo", NodeKind::File, mount_body_file(tid, true));
     if let Some((ids, dumpable)) = inherited_ids(tid) {
         node.adopt_process(ids, dumpable);
     }
@@ -5660,14 +5671,16 @@ fn process_dir(slot: usize) -> Option<Arc<dyn Inode>> {
     // The mount table, in both spellings, under *every* process rather than
     // once at the top of `/proc`.
     //
-    // Linux keeps these two per mount namespace, so their home is the process;
-    // this kernel has one namespace and every process gets the same answer -
-    // but the answer has to be at this name, because `/proc/self/mountinfo` is
-    // the path a program actually opens. `/proc/mounts` is what a shell reads
-    // by hand; the same two files under `/proc/self` are what `libmount`, and
+    // Linux keeps these two per mount namespace, so their home is the process,
+    // and the subject is the **target**: a parent reading `/proc/<child>/mounts`
+    // gets the child's namespace (measured, `probe_target_mounts.c`), which is
+    // what lets a tool compare two namespaces by path rather than by syscall.
+    // The answer has to be at this name because `/proc/self/mountinfo` is the
+    // path a program actually opens; `/proc/mounts` is what a shell reads by
+    // hand, and the same two files under `/proc/self` are what `libmount`, and
     // therefore `mount`, `findmnt`, `lsblk` and `df`, read.
-    node.add("mounts", NodeKind::File, file(mounts_text));
-    node.add("mountinfo", NodeKind::File, file(mountinfo_text));
+    node.add("mounts", NodeKind::File, mount_body_file(slot, false));
+    node.add("mountinfo", NodeKind::File, mount_body_file(slot, true));
     #[cfg(target_os = "none")]
     node.add(
         "limits",
@@ -6445,51 +6458,114 @@ fn diskstats() -> String {
     diskstats_text(&crate::blk::stats())
 }
 
-/// `/proc/mounts`: the mount table in `fstab`'s six columns - source, mount
-/// point, type, options, dump, pass.
+/// A mount point as the target's root spells it: `/proc/<pid>/mounts` prints
+/// mounts relative to the root Linux pinned at open, and hides the ones
+/// outside it.
+///
+/// Returned as a shape rather than a `String` because the file's body is
+/// user-steered (a namespace's table can be filled), so the renderer appends
+/// the pieces through [`Body`] and asks the machine for room.
+enum ShownPath<'a> {
+    /// The record's path verbatim: the target's root is the namespace's root.
+    Verbatim(&'a str),
+    /// The target's root is itself a mount point, which Linux prints as `/`.
+    Root,
+    /// A mount under the target's root: `/`, then the path from the root.
+    Under(&'a str),
+}
+
+/// How `path` prints when the target's absolute paths begin at `root`, or
+/// `None` when the mount is outside the root and Linux's `seq_path_root`
+/// cannot name it.
+///
+/// Measured in `docs/notes/probes/probe_target_mounts.c`: a child that mounted
+/// a tmpfs and then `chroot`ed to `/tmp` had 183 bytes of `mounts` - the one
+/// mount under its root, spelled `/mp_target_mounts_…` - where the same child
+/// before the chroot had 2734 bytes naming the full path. The parent (root
+/// `/`) gets every path verbatim, which is the ordinary case.
+fn visible_path<'a>(path: &'a str, root: &str) -> Option<ShownPath<'a>> {
+    if root == "/" {
+        return Some(ShownPath::Verbatim(path));
+    }
+    if path == root {
+        return Some(ShownPath::Root);
+    }
+    path.strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(ShownPath::Under)
+}
+
+/// Append a visible mount point to a body.
+fn push_shown(body: &mut Body, shown: ShownPath<'_>) -> VfsResult<()> {
+    match shown {
+        ShownPath::Verbatim(path) => body.push(path),
+        ShownPath::Root => body.push("/"),
+        ShownPath::Under(suffix) => {
+            body.push("/")?;
+            body.push(suffix)
+        }
+    }
+}
+
+/// `/proc/<pid>/mounts`: the **target's** mount table in `fstab`'s six columns
+/// - source, mount point, type, options, dump, pass.
 ///
 /// The fourth column is the one that matters: `ro` says a write here will be
 /// refused, and userland reads it to decide whether to remount. The last two
 /// are `dump`'s and `fsck`'s and are zero for everything here, as they are on
 /// Linux for every filesystem no dump or fsck would ever be pointed at.
 ///
-/// The table is **the caller's**, through `mount::mount_records` - the free
-/// function that routes by `process_fs_context` - and not the machine's. This
-/// is what makes a mount namespace observable at all: the file *is* the way
-/// userland compares two namespaces (`findmnt`, OpenRC's scan), so a renderer
-/// reading the machine's table would answer every task with the same list and
-/// `unshare(CLONE_NEWNS)` would be invisible where it matters. Measured by
-/// `t-ns-mnt`, whose child unshared, unmounted inside its copy, and read this
-/// file back to see whether the peel had landed.
-fn mounts_text() -> String {
-    let mut out = String::new();
-    for record in super::mount::mount_records() {
-        out.push_str(&alloc::format!(
-            "{} {} {} {} 0 0\n",
-            if record.source.is_empty() {
-                "none"
-            } else {
-                &record.source
-            },
-            record.path,
-            record.fstype,
-            record.options
-        ));
-    }
-    out
+/// The table is the target's, through `sched::mount_subject`, and the root is
+/// the target's too: this is what makes a mount namespace observable at all
+/// (`findmnt`, OpenRC's scan compare two namespaces through this file), and
+/// what makes a chrooted target's file its own view rather than the
+/// namespace's. Measured on a current host (`probe_target_mounts.c`): the
+/// reader's file does not name the child's tmpfs, the child's does, and after
+/// the child chroots the mount is spelled relative to its new root.
+fn mounts_lines(records: &[crate::vfs::mount::MountRecord], root: &str) -> VfsResult<String> {
+    mounts_lines_within(records, root, usize::MAX)
 }
 
-/// `/proc/self/mountinfo`: the mount table with its identities attached.
+/// [`mounts_lines`] with a budget a host test can exceed, the shape
+/// [`Body::within`] gives every fallible renderer here.
+fn mounts_lines_within(
+    records: &[crate::vfs::mount::MountRecord],
+    root: &str,
+    room: usize,
+) -> VfsResult<String> {
+    let mut body = Body::within(room);
+    for record in records {
+        let Some(shown) = visible_path(&record.path, root) else {
+            continue;
+        };
+        body.push(if record.source.is_empty() {
+            "none"
+        } else {
+            &record.source
+        })?;
+        body.push(" ")?;
+        push_shown(&mut body, shown)?;
+        body.push(" ")?;
+        body.push(&record.fstype)?;
+        body.push(" ")?;
+        body.push(&record.options)?;
+        body.push(" 0 0\n")?;
+    }
+    Ok(body.finish())
+}
+
+/// `/proc/<pid>/mountinfo`: the target's mount table with its identities
+/// attached.
 ///
-/// A *different file* from `/proc/mounts`, not a longer spelling of it, and the
-/// difference is what it is for. `/proc/mounts` is a list of what is mounted
-/// where; mountinfo is that plus the three numbers a caller needs to *correlate*
-/// the list with the rest of the machine - a unique id per mount, the id of the
-/// mount it hangs under, and the `maj:min` of the device it lives on. The last
-/// is the one that gets used: it is how a tool that has a block device in its
-/// hand (`/sys/class/block/vda2`, say) finds out where that device is mounted,
-/// and `lsblk`'s MOUNTPOINTS column, `findmnt`, `df` and systemd's mount units
-/// are all that correlation.
+/// A *different file* from `/proc/<pid>/mounts`, not a longer spelling of it,
+/// and the difference is what it is for. `mounts` is a list of what is mounted
+/// where; mountinfo is that plus the three numbers a caller needs to
+/// *correlate* the list with the rest of the machine - a unique id per mount,
+/// the id of the mount it hangs under, and the `maj:min` of the device it
+/// lives on. The last is the one that gets used: it is how a tool that has a
+/// block device in its hand (`/sys/class/block/vda2`, say) finds out where
+/// that device is mounted, and `lsblk`'s MOUNTPOINTS column, `findmnt`, `df`
+/// and systemd's mount units are all that correlation.
 ///
 /// The format is `proc(5)`'s, ten fields and a separator:
 ///
@@ -6503,29 +6579,42 @@ fn mounts_text() -> String {
 /// information (`shared:`, `master:`, `uid_map`), none of which this kernel
 /// has: a mount belongs to one namespace and shares with nothing, and an empty
 /// list is what Linux prints for a mount that shares with nothing either.
-fn mountinfo_text() -> String {
-    // The caller's table, for the reason [`mounts_text`] gives: the two files
-    // are two renderings of one fact, and a reader that found them disagreeing
-    // about which mounts exist would have no way to tell which was right.
-    mountinfo_lines(&super::mount::mount_records())
+///
+/// The mount point is the target's spelling ([`visible_path`]), but the
+/// `parent` field is not recomputed after a mount outside the root is hidden:
+/// Linux prints the id of a parent its reader cannot see, and the measurement
+/// above shows exactly that (`331 328`, with `328` absent from the file).
+fn mountinfo_lines(records: &[crate::vfs::mount::MountRecord], root: &str) -> VfsResult<String> {
+    mountinfo_lines_within(records, root, usize::MAX)
 }
 
-/// [`mountinfo_text`] over a mount table the caller supplies, so the rendering
-/// can be checked without a machine to have mounted anything: the kernel hands
-/// it the table it built from the mounts it really made, and a host test hands
-/// it one it wrote down.
-fn mountinfo_lines(records: &[crate::vfs::mount::MountRecord]) -> String {
-    let mut out = String::new();
+/// [`mountinfo_lines`] with a budget a host test can exceed.
+fn mountinfo_lines_within(
+    records: &[crate::vfs::mount::MountRecord],
+    root: &str,
+    room: usize,
+) -> VfsResult<String> {
+    let mut body = Body::within(room);
     for record in records {
+        let Some(shown) = visible_path(&record.path, root) else {
+            continue;
+        };
         // The device column, in the `maj:min` spelling every reader decodes -
         // the same two numbers `/sys/class/block/<name>/dev` publishes and
         // `stat`'s `st_dev` packs, which is the point: a reader that has one of
         // the three can compare it against this column directly.
-        let dev = alloc::format!(
-            "{}:{}",
-            crate::uevent::major_of(record.dev),
-            crate::uevent::minor_of(record.dev)
-        );
+        core::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "{} {} {}:{} / ",
+                record.mount_id,
+                record.parent_id,
+                crate::uevent::major_of(record.dev),
+                crate::uevent::minor_of(record.dev)
+            ),
+        )
+        .map_err(|_| VfsError::NoMemory)?;
+        push_shown(&mut body, shown)?;
         // The superblock options are the write promise, and they say the same
         // thing the per-mount column does only because a mount here has no
         // per-mount flag the filesystem does not also have.
@@ -6534,23 +6623,82 @@ fn mountinfo_lines(records: &[crate::vfs::mount::MountRecord]) -> String {
         } else {
             "rw"
         };
-        out.push_str(&alloc::format!(
-            "{} {} {} / {} {} - {} {} {}\n",
-            record.mount_id,
-            record.parent_id,
-            dev,
-            record.path,
-            record.options,
-            record.fstype,
-            if record.source.is_empty() {
-                "none"
-            } else {
-                &record.source
-            },
-            super_options
-        ));
+        core::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                " {} - {} {} {}\n",
+                record.options,
+                record.fstype,
+                if record.source.is_empty() {
+                    "none"
+                } else {
+                    &record.source
+                },
+                super_options
+            ),
+        )
+        .map_err(|_| VfsError::NoMemory)?;
     }
-    out
+    Ok(body.finish())
+}
+
+/// The body of `/proc/<pid>/mounts` or `mountinfo` for the process in `slot`.
+///
+/// The subject is resolved once, here: `NoEntry` (a reaped number) and
+/// `Invalid` (a zombie) are the open's answers, and the table's records and the
+/// target's root spelling are rendered together so the two files cannot
+/// describe different namespaces.
+fn render_mounts(slot: usize, mountinfo: bool) -> VfsResult<Vec<u8>> {
+    let subject = crate::sched::mount_subject(slot)?;
+    // A root `path_of` cannot name (a tree past its walk's bound, or a
+    // directory no longer in the table) falls back to the namespace spelling:
+    // showing every mount absolutely is what this file did before it knew the
+    // target, and it is the honest answer when the root cannot be located.
+    let root = match &subject.root {
+        Some(root) => subject
+            .table
+            .path_of(root)
+            .unwrap_or_else(|| String::from("/")),
+        None => String::from("/"),
+    };
+    let records = subject.table.mount_records();
+    let text = if mountinfo {
+        mountinfo_lines(&records, &root)?
+    } else {
+        mounts_lines(&records, &root)?
+    };
+    Ok(text.into_bytes())
+}
+
+/// `/proc/<pid>/mounts` or `mountinfo`: a body rendered from the **target's**
+/// mount namespace, captured at open.
+///
+/// The capture is the faithful half, not an optimization. Linux's
+/// `mounts_open_common` takes the target's `mnt_ns` and `fs->root` at **open**,
+/// so a zombie's open is the `EINVAL` (`task_nsproxy` is NULL after
+/// `exit_task_namespaces`) and a descriptor opened before the target died goes
+/// on describing the namespace it pinned. Rendering per read would move the
+/// `EINVAL` to the first read and would resolve the slot number again - a name
+/// that can be recycled, the §6.90 shape. The body is also a
+/// [`LargeGenerator`], so a render the machine cannot afford is `ENOMEM`
+/// instead of the allocator ending the machine: the list is one line per
+/// mount, and a program can fill its namespace's table ([`crate::vfs::mount`]'s
+/// machine budget).
+fn mount_body_file(slot: usize, mountinfo: bool) -> Arc<dyn Inode> {
+    let render = Arc::new(move || render_mounts(slot, mountinfo));
+    let at_open = Arc::clone(&render);
+    let on_read = Arc::clone(&render);
+    Arc::new(ProcFile {
+        ino: next_ino(),
+        owner: Inherited::new(),
+        generate: Box::new(|| None),
+        large: Some(Box::new(move || on_read())),
+        capture: Some(Box::new(move || at_open().map(Arc::new))),
+        mode: 0,
+        size: 0,
+        describes: None,
+        rendered: RefLock::new(None),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -9051,7 +9199,7 @@ mod tests {
                 options: String::from("ro,bind"),
             },
         ];
-        let rendered = mountinfo_lines(&records);
+        let rendered = mountinfo_lines(&records, "/").expect("a machine can afford three lines");
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines.len(), 3, "one line per mount");
 
@@ -9078,6 +9226,108 @@ mod tests {
         // mount is a bind, so the per-mount options carry both facts.
         assert_eq!(lines[2].split(' ').nth(5), Some("ro,bind"));
         assert_eq!(lines[2].split(' ').last(), Some("ro"));
+    }
+
+    /// The target's root is the spelling both mount files use: Linux prints a
+    /// chrooted target's mount points relative to it and hides the mounts
+    /// outside it. Measured in `docs/notes/probes/probe_target_mounts.c`:
+    /// the same child's `mounts` was 2734 bytes before `chroot("/tmp")` and
+    /// 183 after, one line naming `/mp_target_mounts_…` instead of the
+    /// namespace's full path and every other mount gone.
+    ///
+    /// The parent ids are *not* recomputed after the hiding: Linux prints an
+    /// id its reader cannot resolve (the measurement's `331 328`, with `328`
+    /// absent from the file), so the second line below still names mount `2`,
+    /// which is hidden. Recomputing parentage would be a different file.
+    #[test]
+    fn a_mount_table_is_spelled_from_the_targets_root() {
+        let record = |mount_id: u64, parent_id: u64, source: &str, path: &str, fstype: &str| {
+            crate::vfs::mount::MountRecord {
+                mount_id,
+                parent_id,
+                dev: crate::uevent::makedev(0, mount_id as u32),
+                source: String::from(source),
+                path: String::from(path),
+                fstype: String::from(fstype),
+                options: String::from("rw"),
+            }
+        };
+        let records = [
+            record(1, 1, "rootfs", "/", "ramfs"),
+            record(2, 1, "tmpfs", "/tmp", "tmpfs"),
+            record(3, 2, "tmpfs", "/tmp/mnt", "tmpfs"),
+            record(4, 1, "proc", "/proc", "proc"),
+        ];
+        assert_eq!(
+            mounts_lines(&records, "/tmp").expect("four records fit a machine"),
+            "tmpfs / tmpfs rw 0 0\ntmpfs /mnt tmpfs rw 0 0\n",
+            "the root's own mount prints /, a mount under it prints the suffix, \
+             and the two outside it are hidden"
+        );
+
+        let info = mountinfo_lines(&records, "/tmp").expect("four records fit a machine");
+        let lines: Vec<&str> = info.lines().collect();
+        assert_eq!(lines.len(), 2, "the same two mounts, hidden the same way");
+        assert_eq!(
+            lines[0].split(' ').nth(4),
+            Some("/"),
+            "the root mount's point"
+        );
+        assert_eq!(
+            lines[1].split(' ').nth(1),
+            Some("2"),
+            "a hidden parent's id"
+        );
+        assert_eq!(
+            lines[1].split(' ').nth(4),
+            Some("/mnt"),
+            "the suffix spelling"
+        );
+
+        // And root `/` is the verbatim spelling ordinary processes get.
+        assert_eq!(
+            mounts_lines(&records, "/").expect("four records fit a machine"),
+            "rootfs / ramfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n\
+             tmpfs /tmp/mnt tmpfs rw 0 0\nproc /proc proc rw 0 0\n",
+        );
+    }
+
+    /// A mount file's body is one line per mount, and a program can fill its
+    /// namespace's table; the renderers ask the machine for room before every
+    /// append, so a body the machine cannot afford is `ENOMEM` rather than an
+    /// allocator failure that ends the machine (`maps`' rule, §8.0.5).
+    #[test]
+    fn a_mount_body_the_machine_cannot_afford_is_refused_not_truncated() {
+        let records = [crate::vfs::mount::MountRecord {
+            mount_id: 1,
+            parent_id: 1,
+            dev: crate::uevent::makedev(0, 1),
+            source: String::from("rootfs"),
+            path: String::from("/"),
+            fstype: String::from("ramfs"),
+            options: String::from("rw"),
+        }];
+        let exact = mounts_lines(&records, "/").expect("one record fits a machine");
+        assert_eq!(
+            mounts_lines_within(&records, "/", exact.len()),
+            Ok(exact.clone())
+        );
+        assert_eq!(
+            mounts_lines_within(&records, "/", exact.len() - 1),
+            Err(VfsError::NoMemory),
+            "a body one byte short of its room is ENOMEM, not a shorter file"
+        );
+
+        let exact = mountinfo_lines(&records, "/").expect("one record fits a machine");
+        assert_eq!(
+            mountinfo_lines_within(&records, "/", exact.len()),
+            Ok(exact.clone())
+        );
+        assert_eq!(
+            mountinfo_lines_within(&records, "/", exact.len() - 1),
+            Err(VfsError::NoMemory),
+            "and the other spelling refuses at the same bound"
+        );
     }
 
     #[test]

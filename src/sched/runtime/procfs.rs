@@ -155,6 +155,38 @@ pub fn current_mount_table() -> Option<Arc<crate::vfs::mount::MountTable>> {
     with_table(|t| t.task(t.cur()).fs_ns.clone())
 }
 
+/// The mount namespace and root `/proc/<pid>/mounts` and `mountinfo` describe
+/// **for `slot`** - the target's, not the reader's.
+///
+/// `NoEntry` for a slot nothing holds (a reaped number) and `Invalid` for a
+/// zombie, which is Linux's answer from `mounts_open_common`: it asks
+/// `task_nsproxy`, whose `NULL` after `exit_task_namespaces` becomes `EINVAL`.
+/// Measured in `docs/notes/probes/probe_target_mounts.c`: a live child in a
+/// namespace it unshared is described by *that* namespace (the reader's file
+/// does not name its mount), the zombie's two files answer `EINVAL` at open,
+/// and the reaped number `ENOENT`. The root comes back with the table because
+/// Linux prints a chrooted target's mount points relative to its root and
+/// hides the mounts outside it.
+pub fn mount_subject(slot: usize) -> crate::vfs::VfsResult<crate::sched::MountSubject> {
+    with_table(|t| {
+        let task = t
+            .tasks
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .ok_or(crate::vfs::VfsError::NoEntry)?;
+        if task.exited {
+            return Err(crate::vfs::VfsError::Invalid);
+        }
+        Ok(crate::sched::MountSubject {
+            table: task
+                .fs_ns
+                .clone()
+                .unwrap_or_else(crate::vfs::mount::machine_table),
+            root: task.fs.root(),
+        })
+    })
+}
+
 /// Install a table [`crate::vfs::mount::MountTable::copy_unowned`] made, giving
 /// it the running task's user namespace as owner.
 ///

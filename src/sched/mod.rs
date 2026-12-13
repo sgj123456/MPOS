@@ -139,6 +139,20 @@ pub mod kunit;
 
 pub use fs::FsStruct;
 pub use policy::{ARGS_BYTES_MAX, ARGV_MAX, Priority, TaskId, TaskMemory};
+
+/// A process's mount namespace and root, as `/proc/<pid>/mounts` and
+/// `mountinfo` describe it: the table its paths resolve through, and the
+/// directory its absolute paths begin at (`None` for the machine's root).
+///
+/// One answer because the two files need both halves: the *table* says which
+/// mounts exist, and the *root* says how Linux spells their mount points
+/// (relative to the target's root) and which ones it hides (those outside it).
+/// Read by [`crate::vfs::procfs`]'s renderer through
+/// [`mount_subject`]; the runtime's is in `sched::runtime::procfs`.
+pub struct MountSubject {
+    pub table: alloc::sync::Arc<crate::vfs::mount::MountTable>,
+    pub root: Option<alloc::sync::Arc<dyn crate::vfs::Inode>>,
+}
 /// How many tasks are alive forever, which is what [`kunit`]'s wait-for-the-other
 /// tasks helper compares against.
 ///
@@ -199,22 +213,22 @@ pub use runtime::{
     locked_advice_refused, locked_pages, locked_within, madvise_dontneed, map_anon, map_anon_named,
     map_facts, map_facts_meta, map_frames, mapped_pages, mapping_name_at, mapping_span_at,
     maxrss_of, may_inspect, may_mint_pid_ns, may_signal, membarrier_registrations, minflt_of,
-    move_eager_ranges, move_user_page, munmap_user, name_user_range, named_process, named_thread,
-    nice_of, note_blk_counts, note_blk_mailbox, note_blk_wait, note_claim_registration,
-    note_claim_wake, note_claim_wake_result, note_ext4_scratch, note_fill_begin, note_fill_end,
-    note_fill_owner, note_run_begin, note_run_end, note_run_owner, note_syscall, ns_of,
-    oom_score_adj_of, out_of_memory, own_pid_number, page_present, page_present_in,
-    parent_group_of, parent_of, park_site, parks_of, pause, pending_record_of, personality_of,
-    pgid_of, pid_chain_of, pid_number_of, pid_numbers_of, pidfd_fd_table, pidfd_generation,
-    pidfd_group_alive, pidfd_identity, pidfd_live_member, pidfd_still_names, pidfd_task_alive,
-    poll_any_child_event, poll_child_event, populate_forced_page_at, populate_user_page_at,
-    preempt, preempt_at, prev_syscall, process_members, protect_user, protect_user_range,
-    raise_sigpipe, range_is_mapped, read_user, read_user_forced_of, read_user_of,
-    record_eager_range, register_membarrier, release_controlling_tty, release_user_frames,
-    reset_disposition, resident_pages, resolve_anon_fault, resolve_cow_fault, resolve_pid,
-    resolve_script, resolve_stack_growth, resume_traced, resume_traced_with, retime_wall_timers,
-    retired_status, rlimits_of, robust_head, root_ns, run_owner, run_seccomp_filters,
-    runnable_count, running_fd, saved_auxv_of, seal_user_range, send_signal,
+    mount_subject, move_eager_ranges, move_user_page, munmap_user, name_user_range, named_process,
+    named_thread, nice_of, note_blk_counts, note_blk_mailbox, note_blk_wait,
+    note_claim_registration, note_claim_wake, note_claim_wake_result, note_ext4_scratch,
+    note_fill_begin, note_fill_end, note_fill_owner, note_run_begin, note_run_end, note_run_owner,
+    note_syscall, ns_of, oom_score_adj_of, out_of_memory, own_pid_number, page_present,
+    page_present_in, parent_group_of, parent_of, park_site, parks_of, pause, pending_record_of,
+    personality_of, pgid_of, pid_chain_of, pid_number_of, pid_numbers_of, pidfd_fd_table,
+    pidfd_generation, pidfd_group_alive, pidfd_identity, pidfd_live_member, pidfd_still_names,
+    pidfd_task_alive, poll_any_child_event, poll_child_event, populate_forced_page_at,
+    populate_user_page_at, preempt, preempt_at, prev_syscall, process_members, protect_user,
+    protect_user_range, raise_sigpipe, range_is_mapped, read_user, read_user_forced_of,
+    read_user_of, record_eager_range, register_membarrier, release_controlling_tty,
+    release_user_frames, reset_disposition, resident_pages, resolve_anon_fault, resolve_cow_fault,
+    resolve_pid, resolve_script, resolve_stack_growth, resume_traced, resume_traced_with,
+    retime_wall_timers, retired_status, rlimits_of, robust_head, root_ns, run_owner,
+    run_seccomp_filters, runnable_count, running_fd, saved_auxv_of, seal_user_range, send_signal,
     send_signal_every_process, send_signal_group, send_signal_group_checked,
     send_signal_group_info, send_signal_info, send_signal_process, send_signal_process_info,
     send_signal_tkill, session_of, session_of_tty, set_brk_base, set_child_subreaper,
@@ -903,6 +917,15 @@ pub fn set_mnt_table(table: alloc::sync::Arc<crate::vfs::mount::MountTable>) {
     let owner = current_user_ns();
     crate::vfs::mount::adopt(&table, owner);
     crate::sync::irq::with(|cs| *HOST_MNT.borrow(cs).borrow_mut() = Some(table));
+}
+
+/// The host build has no task table, so no slot names a process whose mounts
+/// could be described: `process_dir` answers `None` on the host and this door
+/// is never reached. `NoEntry` is the same answer the target gives for a slot
+/// nothing holds, which is what "no such process here" means on both.
+#[cfg(not(target_os = "none"))]
+pub fn mount_subject(_slot: usize) -> crate::vfs::VfsResult<MountSubject> {
+    Err(crate::vfs::VfsError::NoEntry)
 }
 
 /// The host build's one process, so one slot stands for "the running task's

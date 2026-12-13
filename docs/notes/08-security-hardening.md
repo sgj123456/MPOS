@@ -1385,3 +1385,75 @@ kunit 486/0` (`build/gate-pty-atomic-x86.log`), aarch64 `PASS 381 programs, 6 la
 20 000-write claim; the race this round fixes is the one an earlier full x86 run reddened it
 with (recorded next door in §8.0.49's Gate paragraph), and no new red appeared in either of
 these runs.
+
+### 8.0.51 `/proc/<pid>/mounts` and `mountinfo` described the reader, not the target — **FIXED** (2026-12-13)
+
+Both files were built by `mounts_text`/`mountinfo_text`, plain generators over
+`mount::mount_records()` - the free function that routes by `process_fs_context`, which is the
+**caller's** table. There was no target parameter at all: a parent reading
+`/proc/<child>/mounts` in another mount namespace was handed its own mounts, a zombie's file
+opened and rendered normally, and a program that filled its namespace's mount table and read the
+file asked the allocator for a body proportional to the store (the §8.0.5 shape one door over -
+`mount_records` was infallible too).
+
+Measured first. `docs/notes/probes/probe_target_mounts.c` on Linux 7.3.6: a child unshares a user
+and a mount namespace, mounts a tmpfs, then is asked to `chroot("/tmp")`:
+
+```
+self/mounts: needle=no
+child/mounts (live): needle=yes line="tmpfs /tmp/mp_target_mounts_… tmpfs rw,relatime,…"
+child/mountinfo (live): needle=yes line="331 328 0:62 / /tmp/mp_target_mounts_… rw,relatime - tmpfs tmpfs …"
+child/mounts (chrooted): bytes=183 needle=yes line="tmpfs /mp_target_mounts_… …"
+child/mountinfo (chrooted): bytes=226 needle=yes line="331 328 0:62 / /mp_target_mounts_… …"
+child/mounts (zombie): open errno=22
+child/mountinfo (zombie): open errno=22
+child/mounts (reaped): open errno=2
+child/mountinfo (reaped): open errno=2
+```
+
+Four facts, and the fix follows each. The *target's* namespace is the subject; its *root* is the
+spelling - the same child's file fell from 2734 bytes to 183 once its root was `/tmp`, one line
+with the short path, the namespace's mounts outside the root hidden, and the mountinfo `parent`
+id (`328`) naming a mount the reader cannot see; a zombie's **open** is `EINVAL`
+(`mounts_open_common` asks `task_nsproxy`, NULL after `exit_task_namespaces`); a reaped number is
+`ENOENT`.
+
+[`crate::sched::MountSubject`] and `sched::mount_subject(slot)` are the new door: the target's
+table (its own `fs_ns`, or the machine's when it never unshared) and its root inode, with
+`NoEntry` for an empty slot and `Invalid` for a zombie. The renderers take the table **and** the
+root: `visible_path` returns the record's path verbatim for root `/`, `/` for the root's own
+mount, and the suffix for a mount under it, hiding the rest - and a hidden mount's `parent` id is
+left as the table computed it, which is what Linux prints. The body is built through [`Body`], so
+a render the machine cannot afford is `ENOMEM` (the record snapshot `mount_records` itself is
+still infallible, but it is bounded by the 64 MiB machine mount budget of §8.0.48; the renderer's
+growth is the part that had no bound); the node is a `LargeGenerator` **and** a
+`Capture`, rendered at open. The capture is the faithful half: Linux pins the namespace and root
+at open (which is where the zombie's `EINVAL` lives), and a descriptor opened before the target
+died stops re-resolving a slot number that can be recycled (§6.90's shape). A named divergence:
+the captured body is not re-rendered per read, so a mount made after the open is not seen - Linux
+pins the namespace but walks its live list at read time; the machinery for a captured *subject*
+does not exist, and the freeze is what keeps the open-time errno honest. Root spelling falls back
+to the namespace-absolute form when `path_of` cannot name the target's root (its walk is bounded
+at 512 visits).
+
+Pins. Host `vfs::procfs::tests::a_mount_table_is_spelled_from_the_targets_root` (the chrooted
+spelling, the hidden mounts and the preserved hidden parent id) and
+`a_mount_body_the_machine_cannot_afford_is_refused_not_truncated` (both spellings refuse at
+exactly their room). Guest, `t-ns-mnt`'s zombie section: the live target's file names its tmpfs
+while the reader's `/proc/mounts` does not; after the target chroots, its mount point is
+`/t-ns-mnt-target` and the absolute spelling is gone; a zombie `open`s both files to `EINVAL`; a
+reaped number is `ENOENT`. Counterfactual, the reader's table and root `/` restored
+(`build/counter/target-mounts-counter.log`): the three distinguishing claims redden and the rest
+stay green (`FAIL: a live target's mounts file is the target's namespace`, `FAIL: and its mount
+points are spelled from its root, under it only`, `FAIL: a zombie's mounts and mountinfo answer
+EINVAL at open`); the reaped claim passes either way because `/proc/<pid>` itself is gone, which
+is the protocol's own fact rather than this fix's.
+
+Gate: both arms separately on the same tree, host `1760/0` (the two new renderer tests
+included); x86_64 `PASS 382 programs, 6 lanes, kunit 486/0`
+(`build/gate-target-mounts-x86b.log`), aarch64 `PASS 381 programs, 6 lanes, kunit 468/0`
+(`build/gate-target-mounts-a64.log`). `t-ns-mnt` passed in both arms with the target section.
+One earlier x86_64 run of the same tree reddened `t-iret`'s CPU-time-signal claim - `with a 30 ms
+CPU-time signal armed, the loop leaves at the signal: count exhaustion after 400000000 of
+400000000 iteration(s)` - which is the repository's recorded TCG timing flake (§8.0.30, §8.0.44);
+the immediate re-run was green, and this round changes no timer, signal or scheduling code.
