@@ -910,3 +910,70 @@ new user-visible limit is exposed; the loop that grew the map was never a sequen
 Gate: `build/gate-cgroup-ns.log` exit 0: host `1749/0`, x86_64 `pass=382` kunit `486/0`,
 aarch64 `pass=381` kunit `468/0` (six lanes; the kunit line sums one boot per lane).
 
+### 8.0.44 A key's quota was charged for ever: no door returned it — **FIXED** (2026-12-13)
+
+`sched::keys` charges every key to its user (`limits`: 200 keys / 20 000 bytes, or root's
+1 000 000 / 25 000 000), but nothing ever gave a charge back. `keyctl_invalidate` set the state,
+cleared the payload and left the key in `KEYS`; `exit_cleanup` removed the thread/group map
+entries and kept every ring and key they named. The module's own header promised the quoted
+reclaim ("quota the program can reclaim with `KEYCTL_INVALIDATE`") that the code never
+implemented, so a caller that filled its quota could not get it back - and a process that filled
+200 keys and exited left them charged to its uid for the rest of the boot.
+
+Measured on Linux first. `docs/notes/probes/probe_key_quota_reclaim.c`:
+- a create+unlink loop on a fresh uid makes **199** keys and stops with `EDQUOT` - unlink's
+  retirement is the asynchronous key GC, so the tight shape is not a reclaim door even there;
+- after filling the quota and invalidating all 199 keys, the next add is served on the **second**
+  10 ms retry (`attempt=2 ... after=0.020s`): invalidate does return the quota, one GC turn later.
+`docs/notes/probes/probe_key_uid_lifetime.c`, on a fresh uid: the child creates the process keyring
+and fills 199 keys, prints the `/proc/key-users` row while alive (`200 200/200`), exits, and the
+row is **gone** (`row=0`) one second later. A user keyring is different and is *not* reclaimed by
+a process exit - uid 54321's row persisted with 3 keys across runs, which is why this fix leaves
+`USER_RINGS` alone.
+
+The fix gives a key two things it needed. `Key.charge_uid` is the uid the key was charged to,
+fixed at allocation (Linux's `key->user`; a `KEYCTL_CHOWN` does not move it, and `update_bytes`
+now charges this uid - Linux's `key_payload_reserve` - not whoever happened to update). `release`
+removes a key from `KEYS` and returns its whole charge; `keyctl_invalidate` calls it after the
+unlink sweep, and `charge` deletes a `USAGE` row that reaches zero. `exit_cleanup` feeds the dying
+thread/group rings into `drop_rings`, which computes **reachability** from every surviving map
+root (`THREAD_RINGS`/`GROUP_RINGS`/`USER_RINGS`) and frees only the candidates no surviving root
+can reach - so a forked child's inherited session ring (its parent's serial in the child's group
+entry) survives the parent's death, and a session ring two groups shared goes with the last one.
+The unlink divergence is untouched: a key a program merely unlinks stays addressable by serial and
+charged until it asks for `INVALIDATE` (or the holding task dies), which is now the working door
+the header promised.
+
+Pins. Host `invalidating_a_key_returns_its_charge` (a full byte quota, `EDQUOT`, invalidate, the
+next add served; the uid's row gone with its last key), `an_exiting_group_frees_the_keys_its_rings_held`
+(process + session rings and their key, all `ENOKEY`, the row gone) and
+`a_childs_inherited_session_ring_survives_the_parents_exit` (the parent's death leaves the
+session ring and its key for the child; the child's death frees them). `t-keyctl`'s two new
+claims are the guest pin: a child of nobody fills its 200-key quota and is refused the next, then
+a second child of the same uid makes its own ring and key - green with the fix
+(`build/key-reclaim-run1.log`, `host 1752/0`, kunit `81/0`). The counterfactual that keeps the
+pre-fix lifetime (`let _ = dying` in `exit_cleanup`) reddens exactly the second claim
+(`an exiting process returns its keys' quota to its uid`, `build/key-reclaim-counter.log`) and the
+host exit test, while the fill claim stays green.
+
+What this does **not** close: `KEYCTL_JOIN_SESSION_KEYRING` with a fresh name replaces the group's
+session serial and the old ring stays addressable by serial - which is Linux's measured answer
+(`t-keyctl` asks `request_key` into it and gets `EACCES`, not `ENOKEY`), so it is kept, and its
+creator can `INVALIDATE` it by the serial it was answered. Unlinked keys are the same trade.
+
+Gate: both arms on this tree, host `1752/0`; x86_64 alone `PASS 382 programs, 6 lanes,
+kunit 486/0` (`build/x86-rr-repro2.log`), aarch64 inside the both-arm invocation `PASS 381
+programs, 6 lanes, kunit 468/0` (`build/gate-key-reclaim-rerun.log`). Neither both-arm
+invocation ended green, and neither red was this change: the first lost x86_64's `t-fifo` to
+`timeout=120s` (its log stops after "a doomed reader's open does not return (it is parked)",
+`build/gate-key-reclaim.log`), an x86-only rerun lost `t-rr-interval` to the harness's 90 s
+quiet limit on lane 5 (`said nothing at all for 90020 ms`, log tail `alive ... wall 22302ms,
+ticks 5575`, `build/gate-key-reclaim-x86-rerun.log`), and the second both-arm invocation lost
+`t-iret`'s CPU-time-signal claim - `count exhaustion after 400000000 of 400000000 iteration(s)`,
+the repository's recorded multi-arm TCG timing flake beside the aarch64 silent-lane stall
+(§8.0.30) - while `t-keyctl` and every other program passed. The two silent lanes are recorded
+as observed hangs, not diagnosed: each was a different program in a different lane, both arms
+alone were green on the same tree, and the heartbeat of the captured one was still advancing
+(`ticks` at exactly 250/s of its `wall`) when the wire went quiet.
+
+

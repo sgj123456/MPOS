@@ -221,6 +221,15 @@ struct Key {
     ty: KeyType,
     desc: String,
     owner: RefLock<(u32, u32)>,
+    /// The user whose quota this key was charged to, fixed at allocation.
+    ///
+    /// It is **not** the owner: `KEYCTL_CHOWN` moves the permission classes
+    /// without moving the charge (Linux's `key->user` is set in `key_alloc`
+    /// and does not follow a chown either), and an update is charged to this
+    /// user - Linux's `key_payload_reserve` reads `key->user`, not the
+    /// updater. A reclaim that refunded `owner` would return quota to
+    /// somebody who never spent it and leave the spender's row full for ever.
+    charge_uid: u32,
     perm: RefLock<u32>,
     state: Locked<State>,
     payload: RefLock<Payload>,
@@ -242,6 +251,7 @@ impl Key {
             serial,
             ty,
             desc,
+            charge_uid: owner.0,
             owner: RefLock::new(owner),
             perm: RefLock::new(DEFAULT_PERM),
             state: Locked::new(State::Live),
@@ -251,6 +261,19 @@ impl Key {
 
     fn ty(&self) -> KeyType {
         self.ty
+    }
+
+    fn charge_uid(&self) -> u32 {
+        self.charge_uid
+    }
+
+    /// The payload's length, without cloning it: what the quota charged for
+    /// bytes, and what a reclaim gives back.
+    fn byte_len(&self) -> usize {
+        crate::sync::irq::with(|cs| match &*self.payload.borrow(cs).borrow() {
+            Payload::Bytes(bytes) => bytes.len(),
+            Payload::Links(_) => 0,
+        })
     }
 
     fn owner(&self) -> (u32, u32) {
@@ -409,8 +432,89 @@ fn charge(uid: u32, keys: i64, bytes: i64) -> Result<(), isize> {
         }
         entry.keys = next_keys.max(0) as u32;
         entry.bytes = next_bytes.max(0) as u32;
+        // A user with nothing charged has no row: Linux frees its `key_user`
+        // when the last key goes (measured, `probe_key_uid_lifetime.c`: the
+        // `/proc/key-users` row of a uid whose only process exited is gone),
+        // and a row that stays at zero is one a caller could add per uid for
+        // the rest of the boot.
+        if entry.keys == 0 && entry.bytes == 0 {
+            usage.remove(&uid);
+        }
         Ok(())
     })
+}
+
+/// Give a key back: take it out of the table and return what it charged.
+///
+/// This is the one destructor. `KEYCTL_INVALIDATE` is the caller's door to it,
+/// and a ring's death is the kernel's; a key that was only *unlinked* stays
+/// (the module's recorded divergence, and what makes a serial a program still
+/// holds readable until it asks for the key's destruction).
+fn release(key: &Arc<Key>) {
+    let uid = key.charge_uid();
+    let bytes = key.byte_len() as i64;
+    crate::sync::irq::with(|cs| {
+        KEYS.borrow(cs).borrow_mut().remove(&key.serial);
+    });
+    // A negative charge can only refuse if the accounting is already broken;
+    // there is no caller to tell at this point, and a leaked charge is the
+    // machine's problem this whole path exists to stop.
+    let _ = charge(uid, -1, -bytes);
+}
+
+/// Every serial reachable from `seeds` through keyring links, including the
+/// seeds themselves.
+fn reachable(seeds: impl IntoIterator<Item = Serial>) -> alloc::collections::BTreeSet<Serial> {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut queue: Vec<Serial> = seeds.into_iter().collect();
+    while let Some(serial) = queue.pop() {
+        if !seen.insert(serial) {
+            continue;
+        }
+        if let Some(key) = get(serial) {
+            queue.extend(key.links());
+        }
+    }
+    seen
+}
+
+/// The serials every surviving ring can reach: the roots are the three maps'
+/// entries, and a ring's links are its children.
+fn ring_roots() -> Vec<Serial> {
+    crate::sync::irq::with(|cs| {
+        let mut roots = Vec::new();
+        roots.extend(THREAD_RINGS.borrow(cs).borrow().values().copied());
+        for group in GROUP_RINGS.borrow(cs).borrow().values() {
+            roots.extend(group.process);
+            roots.extend(group.session);
+        }
+        for user in USER_RINGS.borrow(cs).borrow().values() {
+            roots.extend(user.user);
+            roots.extend(user.session);
+        }
+        roots
+    })
+}
+
+/// Free the rings a task or group just dropped, and everything only they held.
+///
+/// A ring can be **shared**: a forked child inherits its parent's session
+/// serial, so the parent's death must not take the session ring with it. The
+/// answer is reachability: the dying roots and their subtrees are candidates,
+/// and only those no surviving root can reach are freed - Linux's refcount,
+/// computed rather than stored.
+fn drop_rings(dying: Vec<Serial>) {
+    if dying.is_empty() {
+        return;
+    }
+    let surviving = reachable(ring_roots());
+    let candidates = reachable(dying);
+    let drops: Vec<Serial> = candidates.difference(&surviving).copied().collect();
+    for serial in drops {
+        if let Some(key) = get(serial) {
+            release(&key);
+        }
+    }
 }
 
 /// The serials of every keyring the caller can reach *directly* (its thread,
@@ -685,7 +789,7 @@ pub fn add_key(
                 ) {
                     return Err(EACCES);
                 }
-                update_bytes(&candidate, caller.uid, payload)?;
+                update_bytes(&candidate, payload)?;
             }
             KeyType::Keyring => {}
         }
@@ -722,10 +826,13 @@ pub fn add_key(
     Ok(serial)
 }
 
-fn update_bytes(key: &Arc<Key>, uid: u32, payload: &[u8]) -> Result<(), isize> {
+fn update_bytes(key: &Arc<Key>, payload: &[u8]) -> Result<(), isize> {
     let old = key.bytes().len() as i64;
     let delta = payload.len() as i64 - old;
-    charge(uid, 0, delta)?;
+    // The key's alloc user pays for its bytes, as Linux's
+    // `key_payload_reserve` does - not whoever updated it. The reclaim has
+    // one uid to refund, and it is this one.
+    charge(key.charge_uid(), 0, delta)?;
     key.set_bytes(payload.to_vec());
     Ok(())
 }
@@ -743,7 +850,7 @@ pub fn keyctl_update(caller: &Caller, serial: Serial, payload: &[u8]) -> Result<
     if !may(&key, caller, PERM_WRITE, possessed(serial, caller)) {
         return Err(EACCES);
     }
-    update_bytes(&key, caller.uid, payload)?;
+    update_bytes(&key, payload)?;
     Ok(())
 }
 
@@ -760,16 +867,19 @@ pub fn keyctl_revoke(caller: &Caller, serial: Serial) -> Result<(), isize> {
 }
 
 /// `KEYCTL_INVALIDATE`: the key is gone - `ENOKEY` afterwards, as if it had
-/// never existed (measured). Linux also unlinks it from every keyring and
-/// schedules its destruction; this kernel marks it and clears its payload,
-/// which is the observable half.
+/// never existed (measured). Linux unlinks it from every keyring and schedules
+/// its destruction, which returns its quota to the key's user; this door does
+/// both now, synchronously: the key leaves the table, so its serial answers
+/// `ENOKEY`, and its charge comes back at once (Linux's own answer arrives
+/// within one GC turn - measured, `probe_key_quota_reclaim.c`: after
+/// invalidating a full 199-key quota the next add is served on the second
+/// 10 ms retry).
 pub fn keyctl_invalidate(caller: &Caller, serial: Serial) -> Result<(), isize> {
     let key = lookup(serial)?;
     if !may(&key, caller, PERM_WRITE, possessed(serial, caller)) {
         return Err(EACCES);
     }
     crate::sync::irq::with(|_cs| key.state.set(State::Invalidated));
-    key.set_bytes(Vec::new());
     // Unlink it from every keyring that holds it: a dead key should not appear
     // in a listing, and Linux's invalidate does the same.
     let ring_serials: Vec<Serial> = crate::sync::irq::with(|cs| {
@@ -785,6 +895,7 @@ pub fn keyctl_invalidate(caller: &Caller, serial: Serial) -> Result<(), isize> {
             let _ = ring.unlink(serial);
         }
     }
+    release(&key);
     Ok(())
 }
 
@@ -1025,6 +1136,12 @@ pub fn request_key(
 /// already names a keyring the caller holds joins that one; a fresh name (or
 /// none) makes a new session ring, which is what Linux does (measured: the call
 /// answers a new serial, and `GET_KEYRING_ID` then reports it).
+///
+/// The ring being replaced is **not** freed here, and that is measured too:
+/// `t-keyctl` names the old serial after a join and Linux answers `EACCES` from
+/// `request_key` (the ring exists, the caller no longer possesses it), not
+/// `ENOKEY`. Only a task's death (`exit_cleanup`) or an explicit invalidate
+/// destroys a key or ring.
 pub fn join_session_keyring(caller: &Caller, name: Option<&str>) -> Result<Serial, isize> {
     if let Some(name) = name {
         // `find_keyring_by_name`: a keyring is findable by its description, and
@@ -1057,16 +1174,28 @@ pub fn join_session_keyring(caller: &Caller, name: Option<&str>) -> Result<Seria
 
 /// A thread's keyrings go away with it, and a thread group's with its last
 /// thread. Linux's own teardown is reference-counted; this kernel's table is
-/// keyed by task, so the same two events are the same two removals. The keys
-/// themselves stay in the table (the named divergence) and their quota stays
-/// charged until they are invalidated.
+/// keyed by task, so the same two events are the same two removals. The keys a
+/// dying ring was the last holder of go with it - Linux's measured answer: a
+/// uid whose only process filled its 200-key process ring reads no
+/// `/proc/key-users` row once that process exits
+/// (`docs/notes/probes/probe_key_uid_lifetime.c`), so the next process of the
+/// uid starts with the whole quota.
+///
+/// A **shared** session ring survives: a forked child names its parent's
+/// session serial, and [`drop_rings`] frees only what no surviving root can
+/// reach.
 pub fn exit_cleanup(task: TaskId, tgid: TaskId, group_dead: bool) {
+    let mut dying: Vec<Serial> = Vec::new();
     crate::sync::irq::with(|cs| {
-        THREAD_RINGS.borrow(cs).borrow_mut().remove(&task.0);
-        if group_dead {
-            GROUP_RINGS.borrow(cs).borrow_mut().remove(&tgid.0);
+        if let Some(serial) = THREAD_RINGS.borrow(cs).borrow_mut().remove(&task.0) {
+            dying.push(serial);
+        }
+        if group_dead && let Some(group) = GROUP_RINGS.borrow(cs).borrow_mut().remove(&tgid.0) {
+            dying.extend(group.process);
+            dying.extend(group.session);
         }
     });
+    drop_rings(dying);
 }
 
 /// A forked child inherits the session keyring and nothing else (measured: the
@@ -1250,6 +1379,86 @@ mod tests {
             get_keyring_id(&child, KEY_SPEC_THREAD_KEYRING, false),
             Err(ENOKEY)
         );
+    }
+
+    /// What one user has charged, for the reclaim tests: `(keys, bytes)`, or
+    /// `None` when the uid has no row at all.
+    fn usage(uid: u32) -> Option<(u32, u32)> {
+        crate::sync::irq::with(|cs| {
+            USAGE
+                .borrow(cs)
+                .borrow()
+                .get(&uid)
+                .map(|u| (u.keys, u.bytes))
+        })
+    }
+
+    #[test]
+    fn invalidating_a_key_returns_its_charge() {
+        // A fresh uid whose whole byte quota one key spends: the reclaim is
+        // visible as the very next add being served.
+        let me = caller(92);
+        let session = get_keyring_id(&me, SESSION, true).expect("session");
+        let big = alloc::vec![b'x'; 19_990];
+        let first = add_key(&me, "user", "quota-first", &big, session as i32).expect("first");
+        let over = alloc::vec![b'y'; 20];
+        assert_eq!(
+            add_key(&me, "user", "quota-second", &over, session as i32),
+            Err(EDQUOT)
+        );
+        assert_eq!(keyctl_invalidate(&me, first), Ok(()));
+        // Linux returns the quota within one GC turn (measured, second 10 ms
+        // retry); this door does it before it answers.
+        let second = add_key(&me, "user", "quota-second", &over, session as i32)
+            .expect("the invalidated key's bytes are back");
+        assert_eq!(keyctl_read(&me, first), Err(ENOKEY));
+        // The keys go too, and with the last one the uid's row.
+        assert_eq!(keyctl_invalidate(&me, second), Ok(()));
+        assert_eq!(keyctl_invalidate(&me, session), Ok(()));
+        assert_eq!(usage(me.uid), None, "a uid with nothing charged has no row");
+    }
+
+    #[test]
+    fn an_exiting_group_frees_the_keys_its_rings_held() {
+        let me = caller(93);
+        let session = join_session_keyring(&me, None).expect("session");
+        let process = get_keyring_id(&me, PROCESS, true).expect("process");
+        let key = add_key(&me, "user", "exit-key", b"payload", PROCESS).expect("key");
+        exit_cleanup(me.tid, me.tgid, true);
+        assert_eq!(keyctl_read(&me, key), Err(ENOKEY));
+        assert_eq!(keyctl_read(&me, process), Err(ENOKEY));
+        assert_eq!(keyctl_read(&me, session), Err(ENOKEY));
+        assert_eq!(
+            usage(me.uid),
+            None,
+            "a dead process left its uid's quota charged"
+        );
+    }
+
+    #[test]
+    fn a_childs_inherited_session_ring_survives_the_parents_exit() {
+        let parent = caller(94);
+        let child_tid = TaskId(0x994);
+        let child_tgid = TaskId(0x994);
+        let session = join_session_keyring(&parent, None).expect("session");
+        let key = add_key(&parent, "user", "shared", b"x", session as i32).expect("key");
+        clone_cleanup(parent.tgid, child_tgid, child_tid, false);
+        exit_cleanup(parent.tid, parent.tgid, true);
+        let child = Caller {
+            uid: parent.uid,
+            gid: parent.gid,
+            groups: Vec::new(),
+            tid: child_tid,
+            tgid: child_tgid,
+        };
+        assert_eq!(
+            get_keyring_id(&child, SESSION, false),
+            Ok(session),
+            "the parent's death freed a session ring its child still holds"
+        );
+        assert!(keyctl_read(&child, key).is_ok());
+        exit_cleanup(child.tid, child.tgid, true);
+        assert_eq!(keyctl_read(&child, key), Err(ENOKEY));
     }
 
     #[test]

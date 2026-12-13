@@ -6261,7 +6261,11 @@ where Linux hands it the leader's status. (Item 67 below closes it.)
     `EKEYREVOKED` and `INVALIDATE` makes them `ENOKEY`; an ordinary owner is
     refused `SETPERM`/`CHOWN` with `EACCES`; a zero-length user payload is
     `EINVAL` while `"keyring"` takes exactly none; the unprivileged quota is
-    200 keys / 20 000 bytes (`EDQUOT` over); a fork inherits the session ring
+    200 keys / 20 000 bytes (`EDQUOT` over), invalidate returns it on Linux's
+    next GC turn (measured: the first add after invalidating 199 keys is served
+    on the second 10 ms retry), and a process's death frees its rings' keys
+    (measured: the uid's `/proc/key-users` row is gone afterwards), so the next
+    process of the uid starts with its whole quota; a fork inherits the session ring
     and nothing else; `request_key` misses `ENOKEY` even with callout
     information, and a destination ring the task no longer holds is `EACCES`
     (not `ENOKEY`); an unknown `keyctl` command is `EOPNOTSUPP`. The full table

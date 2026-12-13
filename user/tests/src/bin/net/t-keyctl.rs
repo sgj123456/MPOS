@@ -504,7 +504,79 @@ fn main() {
         request_key(&ty, &cstr("t-keyctl-absent"), None, session) == Err(EACCES),
     );
 
-    // --- request_key with no helper behind it ----------------------------------
+    // --- a process's keys go with it, and its uid gets the quota back --------
+    //
+    // The unprivileged quota is 200 keys / 20 000 bytes. A child of nobody
+    // fills its process ring and exits; a second child of the same uid must be
+    // able to make its own ring and key. Linux frees a process's keys at exit
+    // (measured: the uid's `/proc/key-users` row is gone afterwards,
+    // `docs/notes/probes/probe_key_uid_lifetime.c`), while a kernel that keeps
+    // them charges the second child `EDQUOT` for the rest of the boot.
+    if euid() == 0 {
+        const NOBODY: u32 = 65534;
+        const EDQUOT: i32 = -122;
+        fn run_as_spare(fill: bool) -> bool {
+            // SAFETY: two credential changes on this forked child, then only
+            // `keyctl`/`add_key` calls whose answers are checked.
+            unsafe {
+                if libc::setgid(NOBODY) != 0 || libc::setuid(NOBODY) != 0 {
+                    return false;
+                }
+            }
+            if get_ring(KEY_SPEC_PROCESS_KEYRING, true).is_err() {
+                return false;
+            }
+            if !fill {
+                return add_key(
+                    &cstr("user"),
+                    &cstr("t-keyctl-after"),
+                    Some(b"x"),
+                    KEY_SPEC_PROCESS_KEYRING,
+                )
+                .is_ok();
+            }
+            let ty = cstr("user");
+            let mut made = 0;
+            let mut refused = false;
+            for i in 0..300 {
+                let desc = cstr(&std::format!("t-keyctl-quota-{i}"));
+                match add_key(&ty, &desc, Some(b"x"), KEY_SPEC_PROCESS_KEYRING) {
+                    Ok(_) => made += 1,
+                    Err(EDQUOT) => {
+                        refused = true;
+                        break;
+                    }
+                    Err(_) => return false,
+                }
+            }
+            made >= 100 && refused
+        }
+        let first = unsafe { libc::fork() };
+        if first == 0 {
+            let ok = run_as_spare(true);
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(first, &mut status, 0) };
+        let filled = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+        r.check(
+            "a child of nobody fills its 200-key quota and is refused the next",
+            filled,
+        );
+        let second = unsafe { libc::fork() };
+        if second == 0 {
+            let ok = run_as_spare(false);
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(second, &mut status, 0) };
+        r.check(
+            "an exiting process returns its keys' quota to its uid",
+            filled && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        );
+    } else {
+        println!("note: not root; the key-quota reclaim claim needs setuid, skipped");
+    }
 
     r.finish();
 }

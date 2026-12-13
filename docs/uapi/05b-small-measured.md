@@ -1957,3 +1957,17 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   cache is deleted. Pins: host `two_cgroup_namespaces_from_one_group_are_two` and `t-ns-cgroup`'s
   "a second unshare from the same group is a second namespace" claim, the counterfactual restoring
   the path-keyed identity reddening exactly it (`docs/notes/` §8.0.43).
+
+- **A key's quota comes back when the key is destroyed.** Every key is charged to the uid that
+  allocated it (200 keys / 20 000 bytes unprivileged), and no door returned a charge: `INVALIDATE`
+  cleared the payload and left the key in the table, and a process exit kept every ring and key.
+  A key now remembers its allocation uid (a chown and an update do not move the charge - Linux's
+  `key->user`), `INVALIDATE` removes it and refunds it synchronously, and a dying task/group frees
+  the rings it held and everything only those rings could reach - a forked child's inherited
+  session ring survives the parent's death. Linux measured: after invalidating a full 199-key
+  quota the next add is served on the second 10 ms retry, and a dead process's `/proc/key-users`
+  row is gone, so the next process of the uid has its whole quota. A merely unlinked key stays
+  addressable by serial and charged until invalidated or its holder dies (the recorded
+  divergence), which is how `t-keyctl` observes it. Pins: three host reclaim tests and `t-keyctl`'s
+  "an exiting process returns its keys' quota to its uid", the counterfactual keeping the old
+  lifetime reddening exactly it (`docs/notes/` §8.0.44).
