@@ -201,13 +201,12 @@ pub fn set_user_namespace_max(max: usize) {
 /// Make a user namespace: a fresh number, the parent the caller stands in, and
 /// the uid that made it.
 ///
-/// The number comes from [`mint`], **not** [`mint_owned`], and that is a
+/// The number comes from [`mint`], **not** [`mint_pending`], and that is a
 /// lifetime rule rather than a saving. A user namespace's owner is its parent,
 /// which [`crate::userns::UserNs`] already holds; `Namespace::owner` answers the
 /// `User` arm as the object itself. An owner-table row would therefore never be
-/// read, while its strong `Arc<UserNs>` outlived every namespace the chain had
-/// replaced - a program that unshared once and exited left its whole chain in
-/// the table because each child's row held the parent alive.
+/// read, while its strong `Arc<UserNs>` kept the parent alive - a program that
+/// unshared once and exited left its whole chain to the row's references.
 pub fn fresh_user_ns(
     parent: Arc<crate::userns::UserNs>,
     owner_uid: u32,
@@ -591,9 +590,11 @@ impl Namespace {
     /// rather than on the six objects: a mount table, a pid namespace, a uts
     /// namespace, a time namespace, a stack's number and a user namespace live
     /// in five crates, and the alternative is six fields and five dependencies
-    /// for one fact that is only ever read through the number. A namespace that
-    /// is not in the table was made before anybody unshared, so its owner is the
-    /// machine's.
+    /// for one fact that is only ever read through the number. The row is
+    /// reclaimed when the object dies (the weak handle in [`OWNERS`]), so the
+    /// table is the live namespaces rather than every one ever made. A namespace
+    /// that is not in the table was made before anybody unshared, so its owner
+    /// is the machine's.
     ///
     /// The one kind that is **its own** owner is `USER`: Linux's
     /// `struct ns_common` carries `user_ns`, and a user namespace's own points
@@ -706,24 +707,81 @@ impl crate::vfs::Inode for NsFile {
     }
 }
 
-/// One entry per namespace ever minted: the number, and whose it is. Its own
-/// alias because the type is three deep and the two readers below are clearer
-/// for it.
-type OwnerTable = crate::sync::spin::RefLock<alloc::vec::Vec<(u64, Arc<crate::userns::UserNs>)>>;
+/// A handle to a namespace object that says whether it is still alive.
+///
+/// The five kinds' objects live in five places (`vfs::mount`, this module,
+/// `pidns`, `uts`, `timens`) and the two it cannot reach are leaf crates, so a
+/// `Drop` hook in each object is not available to the one table that needs to
+/// know. A type-erased `Weak` is: it names the same allocation the scheduler's
+/// `Arc` does, and its `strong_count` answers the question without the object
+/// ever naming this table.
+type ObjectWeak = alloc::sync::Weak<dyn core::any::Any + Send + Sync>;
+
+/// One row per namespace the kernel can see die: the number, whose it is, and
+/// the weak handle that says when to forget the row.
+///
+/// `None` is a row with no object to watch - the network namespace's stack is a
+/// registry row rather than an `Arc`, so it is permanent; that registry's own
+/// `NET_NAMESPACE_MAX` bounds it. Everything else is swept, which makes this
+/// table's size the number of *live* namespaces rather than every namespace
+/// since boot.
+type OwnerTable = crate::sync::spin::RefLock<
+    alloc::vec::Vec<(u64, Arc<crate::userns::UserNs>, Option<ObjectWeak>)>,
+>;
 
 /// Whose each namespace is, by the number it was given.
 ///
-/// Written once, where a namespace is *made* - [`mint_owned`] is the only
-/// writer - and read by [`Namespace::owner`]. One entry per namespace ever
-/// minted, which is the same lifetime the number has: a namespace outlives the
-/// process that made it, because a descriptor can hold it open.
+/// Read by [`Namespace::owner`] and written by the mint/own pair below. The row
+/// used to live for the rest of the boot: a task that looped
+/// `unshare(CLONE_NEWNS)` (or IPC, PID, UTS, TIME) grew this `Vec` by one row
+/// per call, and the row's strong `Arc` outlived the namespace - a heap store
+/// under a panicking allocator (§8.0), which is why the row now carries the
+/// weak handle that lets the next mint or lookup retire it.
 static OWNERS: OwnerTable = crate::sync::spin::RefLock::new(alloc::vec::Vec::new());
 
-/// Mint a number for a namespace made by a caller standing in `owner`.
-pub fn mint_owned(owner: Arc<crate::userns::UserNs>) -> u64 {
+/// Drop every row whose namespace object has died.
+fn sweep(rows: &mut alloc::vec::Vec<(u64, Arc<crate::userns::UserNs>, Option<ObjectWeak>)>) {
+    rows.retain(|(_, _, object)| object.as_ref().is_none_or(|weak| weak.strong_count() > 0));
+}
+
+/// Mint a number for a namespace made by a caller standing in `owner`, with a
+/// row [`own`] is about to give the object to.
+///
+/// The sweep happens before the push, so a create/close loop holds the live
+/// rows and not one per call. A namespace whose constructor fails between mint
+/// and own would leave a row with no object; every constructor here is
+/// infallible once its number exists, and the fresh functions below are the
+/// only callers, which is what keeps that true by shape.
+pub(crate) fn mint_pending(owner: Arc<crate::userns::UserNs>) -> u64 {
     let id = mint();
-    crate::sync::irq::with(|cs| OWNERS.borrow(cs).borrow_mut().push((id, owner)));
+    crate::sync::irq::with(|cs| {
+        let mut rows = OWNERS.borrow(cs).borrow_mut();
+        sweep(&mut rows);
+        rows.push((id, owner, None));
+    });
     id
+}
+
+/// A number whose owner row is permanent: the network namespace's stack is a
+/// registry row rather than an `Arc`, so there is no object to watch and no
+/// `own` to call. [`NET_NAMESPACE_MAX`] is what bounds those rows.
+pub fn mint_unowned(owner: Arc<crate::userns::UserNs>) -> u64 {
+    mint_pending(owner)
+}
+
+/// Attach the live object `object` to the row `id`, so the row goes when the
+/// object does.
+pub(crate) fn own<T: core::any::Any + Send + Sync>(id: u64, object: &Arc<T>) {
+    let concrete = Arc::clone(object);
+    let erased: Arc<dyn core::any::Any + Send + Sync> = concrete;
+    let weak: ObjectWeak = Arc::downgrade(&erased);
+    crate::sync::irq::with(|cs| {
+        let mut rows = OWNERS.borrow(cs).borrow_mut();
+        sweep(&mut rows);
+        if let Some(row) = rows.iter_mut().find(|(held, _, _)| *held == id) {
+            row.2 = Some(weak);
+        }
+    });
 }
 
 /// The user namespace that owns the namespace numbered `id`.
@@ -731,16 +789,63 @@ pub fn mint_owned(owner: Arc<crate::userns::UserNs>) -> u64 {
 /// The machine's own for one that was never registered, which is every
 /// namespace that exists before the first `unshare`: those are the machine's
 /// tables, and the machine's user namespace is the only owner they can have.
+/// A row whose object has died is swept first, so an id from a namespace that
+/// is gone answers the fallback rather than a stale owner.
 pub fn owner_of(id: u64) -> Arc<crate::userns::UserNs> {
     let found = crate::sync::irq::with(|cs| {
-        OWNERS
-            .borrow(cs)
-            .borrow()
-            .iter()
-            .find(|(held, _)| *held == id)
-            .map(|(_, owner)| Arc::clone(owner))
+        let mut rows = OWNERS.borrow(cs).borrow_mut();
+        sweep(&mut rows);
+        rows.iter()
+            .find(|(held, _, _)| *held == id)
+            .map(|(_, owner, _)| Arc::clone(owner))
     });
     found.unwrap_or_else(machine_user_ns)
+}
+
+/// A fresh UTS namespace owned by `owner` - the one kind whose copy is a leaf
+/// crate's, so the row is attached here rather than inside `Uts::copied`.
+pub fn fresh_uts(
+    parent: &Arc<crate::uts::Uts>,
+    owner: Arc<crate::userns::UserNs>,
+) -> Arc<crate::uts::Uts> {
+    let id = mint_pending(owner);
+    let fresh = parent.copied(id);
+    own(id, &fresh);
+    fresh
+}
+
+/// A fresh pid namespace owned by `owner`, a child of `parent` - the same
+/// registration [`fresh_uts`] performs, for the other leaf crate.
+pub fn fresh_pid(
+    parent: &Arc<crate::pidns::PidNs>,
+    owner: Arc<crate::userns::UserNs>,
+) -> Arc<crate::pidns::PidNs> {
+    let id = mint_pending(owner);
+    let fresh = crate::pidns::PidNs::child(parent, id);
+    own(id, &fresh);
+    fresh
+}
+
+/// A fresh, empty time namespace owned by `owner` - `unshare(CLONE_NEWTIME)`'s
+/// object, registered like the two above.
+pub fn fresh_time(owner: Arc<crate::userns::UserNs>) -> Arc<crate::timens::TimeNs> {
+    let id = mint_pending(owner);
+    let fresh = crate::timens::TimeNs::fresh(id);
+    own(id, &fresh);
+    fresh
+}
+
+/// The owner-row count, for the boot self-test's churn claim.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn owner_rows() -> usize {
+    crate::sync::irq::with(|cs| OWNERS.borrow(cs).borrow().len())
+}
+
+/// Sweep dead rows, for the boot self-test: a case that has just reaped the
+/// task holding the namespaces must see the table unchanged.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn sweep_now() {
+    crate::sync::irq::with(|cs| sweep(&mut OWNERS.borrow(cs).borrow_mut()));
 }
 
 /// The link's target text: `kind:[<id>]`, which is what a real kernel's
@@ -831,9 +936,10 @@ impl IpcNs {
     /// A fresh namespace, owned by `owner` - the user namespace its maker stood
     /// in, which is what a `setns` into it asks for `CAP_SYS_ADMIN`.
     pub fn fresh(owner: Arc<crate::userns::UserNs>) -> Arc<IpcNs> {
-        Arc::new(IpcNs {
-            id: mint_owned(owner),
-        })
+        let id = mint_pending(owner);
+        let ns = Arc::new(IpcNs { id });
+        own(id, &ns);
+        ns
     }
 
     pub fn id(&self) -> u64 {
@@ -981,6 +1087,57 @@ mod tests {
         drop(grandchild);
         drop(child);
         assert_eq!(rows(), before, "a user namespace took an owner-table row");
+    }
+
+    /// A namespace's owner row goes with the namespace, for all five kinds a
+    /// program can make in a loop.
+    ///
+    /// The row is what made `unshare(CLONE_NEWNS)` (or IPC, PID, UTS, TIME) in a
+    /// loop grow the kernel by one entry per call for the rest of the boot: the
+    /// row kept the owner strongly and nothing ever removed it, and the
+    /// namespace object's own `Arc` drop is invisible to a table that only
+    /// numbers ids. It now carries a type-erased `Weak` to the object, swept
+    /// before every mint and lookup - so this test creates one of each, drops
+    /// them, and requires the table's size to be what it was.
+    #[test]
+    fn a_dead_namespace_takes_its_owner_row_with_it() {
+        // The IPC test below mints rows too; the two must not interleave for
+        // this delta to mean anything (`docs/notes/` §12.4a).
+        let _lock = crate::sched::test_lock::take();
+        let rows = || crate::sync::irq::with(|cs| OWNERS.borrow(cs).borrow().len());
+        let sweep_now = || crate::sync::irq::with(|cs| sweep(&mut OWNERS.borrow(cs).borrow_mut()));
+        sweep_now();
+        let before = rows();
+        let owner = machine_user_ns();
+
+        let ipc = IpcNs::fresh(Arc::clone(&owner));
+        let uts_parent = crate::uts::init(mint());
+        let uts = fresh_uts(&uts_parent, Arc::clone(&owner));
+        let pid_parent = crate::pidns::PidNs::root(mint());
+        let pid = fresh_pid(&pid_parent, Arc::clone(&owner));
+        let time = fresh_time(Arc::clone(&owner));
+        let mount = crate::vfs::mount::machine_table().copy(Arc::clone(&owner));
+        let ids = [ipc.id(), uts.ns_id(), pid.ns_id(), time.id(), mount.ns_id()];
+        for id in ids {
+            assert!(
+                Arc::ptr_eq(&owner_of(id), &owner),
+                "a live namespace's row names its maker"
+            );
+        }
+        assert_eq!(rows(), before + ids.len(), "one row per live namespace");
+
+        drop(ipc);
+        drop(uts);
+        drop(pid);
+        drop(time);
+        drop(mount);
+        sweep_now();
+        assert_eq!(
+            rows(),
+            before,
+            "a dropped namespace left its owner row behind, which a loop of \
+             unshare(CLONE_NEW*) would grow for the rest of the boot"
+        );
     }
 
     /// The text is the format a reader parses, and it is pinned against a real

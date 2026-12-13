@@ -350,9 +350,12 @@ impl MountTable {
     /// namespace.
     pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Arc<MountTable> {
         let fresh = Arc::new(MountTable::new());
+        // Minted now, and owned now, for the reason above. The row is attached
+        // to this `Arc` after the table is built, so a loop of `unshare`s
+        // holds the live tables' rows and no others.
+        let ns_id = crate::vfs::ns::mint_pending(owner);
         crate::sync::irq::with(|cs| {
-            // Minted now, and *owned* now, for the reason above.
-            *fresh.ns_id.borrow(cs).borrow_mut() = crate::vfs::ns::mint_owned(owner);
+            *fresh.ns_id.borrow(cs).borrow_mut() = ns_id;
             *fresh.root.borrow(cs).borrow_mut() = self.root.borrow(cs).borrow().clone();
             *fresh.max_mounts.borrow(cs).borrow_mut() = *self.max_mounts.borrow(cs).borrow();
             *fresh.mounts.borrow(cs).borrow_mut() = self
@@ -416,6 +419,7 @@ impl MountTable {
             *fresh.mount_points.borrow(cs).borrow_mut() =
                 self.mount_points.borrow(cs).borrow().clone();
         });
+        crate::vfs::ns::own(ns_id, &fresh);
         fresh
     }
 

@@ -1933,3 +1933,15 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `Job::ContextDestroy`. Pins: three host `contexts` tests, the test kernel's
   `drm.a_closed_description_leaves_no_context`, and `t-drm-close`'s 96 open/create/close rounds
   on both machines - every round served, every handle `1` (`docs/notes/` §8.0.41).
+
+- **A namespace's owner row dies with the namespace.** The table behind `setns`'s capability
+  question is keyed by the namespace's number, and its owner is the user namespace its maker
+  stood in. Every mount, IPC, PID, UTS and time namespace used to leave its row - and a strong
+  `Arc` to its owner - for the rest of the boot, so a loop of `unshare(CLONE_NEWNS)` grew the
+  kernel by one entry per call. Each row now carries a type-erased `Weak` to the object and is
+  swept before every mint and lookup, so the table is the **live** namespaces; the network
+  namespace's stack has no object to watch, and its permanent row is bounded by
+  `max_net_namespaces` (64). No new ceiling is exposed, because Linux counts live namespaces and
+  a loop that replaces its old one is served there. Pins: host
+  `a_dead_namespace_takes_its_owner_row_with_it` and the test kernel's
+  `vfs.a_dropped_namespace_leaves_no_owner_row` (`docs/notes/` §8.0.42).

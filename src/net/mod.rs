@@ -3327,7 +3327,7 @@ pub fn reserve_namespace() -> bool {
 /// Make the namespace whose place [`reserve_namespace`] took. The reservation
 /// is spent here; the registry keeps the stack for the rest of the boot.
 pub fn mint_reserved_namespace(owner: Arc<crate::userns::UserNs>) -> u64 {
-    let id = crate::vfs::ns::mint_owned(owner);
+    let id = crate::vfs::ns::mint_unowned(owner);
     NAMESPACES.with_mut(|s| s.push((id, Stack::deviceless())));
     id
 }

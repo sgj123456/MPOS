@@ -232,7 +232,7 @@ pub fn unshare_pid() {
         // [`crate::vfs::ns::Namespace::owner`] gives: `setns` into it asks
         // *that* namespace, not the caller's own.
         let owner = Arc::clone(&t.task(me).user_ns);
-        t.task_mut(me).pid_ns_children = PidNs::child(&parent, crate::vfs::ns::mint_owned(owner));
+        t.task_mut(me).pid_ns_children = crate::vfs::ns::fresh_pid(&parent, owner);
     });
 }
 

@@ -1176,11 +1176,11 @@ pub fn unshare_uts() {
         // namespace the caller is standing in *now* - which is the new one when
         // this is the second half of an `unshare(CLONE_NEWUSER|CLONE_NEWUTS)`,
         // because USER is served first (Linux's own order).
-        let owner = Arc::clone(&t.task(t.cur()).user_ns);
-        let fresh = t
-            .task(t.cur())
-            .uts
-            .copied(crate::vfs::ns::mint_owned(owner));
+        let fresh = {
+            let task = t.task(t.cur());
+            let owner = Arc::clone(&task.user_ns);
+            crate::vfs::ns::fresh_uts(&task.uts, owner)
+        };
         t.task_mut(t.cur()).uts = fresh;
     });
 }
@@ -1308,7 +1308,7 @@ pub fn unshare_time() {
     with_table(|t| {
         let me = t.cur();
         let owner = Arc::clone(&t.task(me).user_ns);
-        let fresh = crate::timens::TimeNs::fresh(crate::vfs::ns::mint_owned(owner));
+        let fresh = crate::vfs::ns::fresh_time(owner);
         t.task_mut(me).time_ns_children = fresh;
     });
 }

@@ -810,3 +810,58 @@ part of this fix.
 
 Gate: `build/gate-drm-close.log` exit 0: host `1747/0`, x86_64 `pass=382` kunit `480/0`,
 aarch64 `pass=381` kunit `462/0` (six lanes; the kunit line sums one boot per lane).
+
+### 8.0.42 Five namespace kinds kept an owner row for the rest of the boot — **FIXED** (2026-12-13)
+
+`vfs::ns::OWNERS` answered one question - whose user namespace does the namespace numbered `id`
+belong to - and its row held an `Arc<UserNs>` strongly. `mint_owned` pushed a row on every mount,
+IPC, PID, UTS and time namespace creation and nothing removed one: the object's last `Arc` drop is
+invisible to a table that only numbers ids, and `unshare`/`clone` reached `mint_owned` from seven
+places. A task that loops `unshare(CLONE_NEWNS)` (or `NEWIPC`, `NEWUTS`, `NEWTIME`) therefore
+grows the table by one row per call for as long as it runs, and each row keeps its owner alive;
+`MAX_TASKS` caps tasks, not namespaces (§8.0's panicking allocator is the death). The previous
+round closed the `USER` half by not registering it at all (§8.0.39); this closes the five that
+are minted.
+
+The fix makes the row answer "is the object still alive" as well as "whose is it". The table now
+stores a type-erased `Weak<dyn Any + Send + Sync>` beside the owner, and `own(id, &Arc<T>)`
+attaches it after the object is built. A `sweep` before every mint and every lookup retires rows
+whose `strong_count` is zero, so the table's size is the **live** namespaces rather than every
+one since boot. The registration cannot be forgotten by a driver of the old shape: `fresh_uts`,
+`fresh_pid` and `fresh_time` are the only constructors the scheduler now calls (they mint, copy,
+and attach in one place), `IpcNs::fresh` attaches inside itself, and `MountTable::copy` attaches
+after building the table. The network namespace is the one kind with no object to watch - its
+stack is a registry row - so `mint_unowned` names its permanent row, which `NET_NAMESPACE_MAX`
+(64) bounds; a user namespace still takes no row. A per-kind creation ceiling was refused: Linux
+counts **live** namespaces, and a loop of `unshare(CLONE_NEWNS)` replaces the old one each time,
+so a creation cap would refuse a sequence Linux serves. The weak row is that same live rule, and
+the live objects are themselves bounded by the task table and `fs.file-max` (an `NsFile`
+descriptor pins one).
+
+Pins. Host `vfs::ns::tests::a_dead_namespace_takes_its_owner_row_with_it` makes one of each of
+the five kinds, requires `owner_of` to name the maker for each, drops them, sweeps, and requires
+the table's size back where it started. The counterfactual that skips `own` in `fresh_uts` leaves
+one row behind (`left: 1, right: 0`, `build/t-ns-owner-counter.log`); the failing host stage stops
+the gate before a boot, so the kunit half is pinned by the green run (`build/t-ns-owner-run2.log`,
+kunit `81/0`). The test kernel's `vfs.a_dropped_namespace_leaves_no_owner_row` is the wiring pin
+the host test cannot be: it spawns a task that calls the same `sched::unshare_mnt`, `unshare_ipc`,
+`unshare_uts`, `unshare_time` and `unshare_pid` the syscall arms call, reaps it, sweeps, and
+requires the owner table not to have grown. The kunit counterfactual was measured with `own`
+skipped in the **selftest** build alone, so the host stage stays green and the boot is the
+reader: it answered `mpos-kunit 80 passed, 1 failed` with `the owner table grew from 0 to 1 rows
+when a task unshared mount/ipc/uts/time/pid and exited`
+(`build/t-ns-owner-kunit-counter.log`), which is the shape a scheduler arm that went back to a
+bare `mint_pending` would leave.
+
+What this does **not** close: a `mint_pending` row whose constructor fails before `own` would be
+permanent, which is why the fresh constructors are infallible after the mint; the network rows
+are permanent by design and bounded by their own registry ceiling.
+
+Gate: `build/gate-ns-owner.log` was green on the host (`1748/0`) and on x86_64 (`pass=382`
+kunit `486/0`); its aarch64 arm lost only `t-nanosleep`'s one-core CPU<=wall claim, reading
+`36 ms CPU against 27 ms wall` - exactly the two ticks the claim's own slack allows for reading
+granularity against a 27.97 ms wall, with its `as_millis()` floor turning the bound into 35 for
+one millisecond. That is the TCG reading this claim has produced under loaded gates before
+(§17's claim note; §8.0.39's x86_64 arm lost it the same way), not a CPU-billing defect. The
+aarch64 arm alone on the same tree is green: `pass=381` kunit `468/0`,
+`build/gate-ns-owner-aarch64-rerun.log` (six lanes; the kunit line sums one boot per lane).

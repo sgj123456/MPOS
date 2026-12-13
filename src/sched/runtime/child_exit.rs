@@ -1278,10 +1278,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // Owned by the *creating* task's user namespace: the child is made
             // by its parent, and `setns` into it is asked about that one.
             let owner = Arc::clone(&t.task(parent_id).user_ns);
-            crate::pidns::PidNs::child(
-                &t.task(parent_id).pid_ns_children,
-                crate::vfs::ns::mint_owned(owner),
-            )
+            crate::vfs::ns::fresh_pid(&t.task(parent_id).pid_ns_children, owner)
         } else {
             Arc::clone(&t.task(parent_id).pid_ns_children)
         };
@@ -1621,9 +1618,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // beginning did. Pinned by `t-clone`.
             uts: if request.flags & crate::abi::CLONE_NEWUTS != 0 {
                 let owner = Arc::clone(&t.task(parent_id).user_ns);
-                t.task(parent_id)
-                    .uts
-                    .copied(crate::vfs::ns::mint_owned(owner))
+                crate::vfs::ns::fresh_uts(&t.task(parent_id).uts, owner)
             } else {
                 Arc::clone(&t.task(parent_id).uts)
             },

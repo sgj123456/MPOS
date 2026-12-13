@@ -39,6 +39,10 @@ pub const SUITE: Suite = Suite {
             name: "inode_flags_are_policed",
             run: inode_flags_are_policed,
         },
+        Case {
+            name: "a_dropped_namespace_leaves_no_owner_row",
+            run: a_dropped_namespace_leaves_no_owner_row,
+        },
     ],
 };
 
@@ -349,5 +353,48 @@ fn inode_flags_are_policed(_info: &crate::boot::BootInfo) -> Result<(), String> 
         .map_err(|e| alloc::format!("remove the link: {e:?}"))?;
     dir.unlink("kunit-flags.bin")
         .map_err(|e| alloc::format!("remove the file: {e:?}"))?;
+    Ok(())
+}
+
+/// A task that unshares the five kinds and exits leaves no owner row behind.
+///
+/// # Why this is not a `t-` program
+///
+/// The table's size is not user-visible: the leak is a `Vec` in kernel heap, and
+/// a program that loops `unshare(CLONE_NEWNS)` sees `0` in both the leaking and
+/// the fixed kernel - the machine only says so when the allocator ends it. What
+/// a boot can see is the wiring: the spawned task calls the same
+/// `sched::unshare_*` functions the syscall arms call, and the rows those create
+/// must be gone once the task is reaped, because each row now carries a weak
+/// handle to an object the task's release drops.
+fn a_dropped_namespace_leaves_no_owner_row(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    const SLOT: usize = 2;
+    super::ns::sweep_now();
+    let before = super::ns::owner_rows();
+    sched::spawn(
+        || {
+            let verdict = (|| -> Result<(), String> {
+                sched::unshare_mnt();
+                sched::unshare_ipc();
+                sched::unshare_uts();
+                sched::unshare_time();
+                sched::unshare_pid();
+                Ok(())
+            })();
+            record_verdict(SLOT, verdict);
+            sched::exit(0);
+        },
+        Priority::NORMAL,
+    );
+    drain();
+    take_verdict(SLOT, "the namespace task")?;
+    super::ns::sweep_now();
+    let after = super::ns::owner_rows();
+    case_check!(
+        after <= before,
+        "the owner table grew from {before} to {after} rows when a task unshared \
+         mount/ipc/uts/time/pid and exited, so a loop of unshare(CLONE_NEW*) grows \
+         the kernel for as long as it runs"
+    );
     Ok(())
 }
