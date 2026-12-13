@@ -1080,6 +1080,15 @@ Section numbers are unchanged from the original `UAPI.md`.
   and `t-netns-max`'s six claims on both machines; the counterfactual reddens the `ENOMEM` and
   one-namespace claims (`docs/notes/` §8.0.32).
 
+- **POSIX message queues have Linux's registry ceiling.**
+  `/proc/sys/fs/mqueue/queues_max` reads and writes it (default **256**; `msg_max`/`msgsize_max`
+  stay named constants). A **new**  name past the ceiling answers **`ENOSPC`**, while an
+  `O_CREAT` open of an existing name is still served - the byte budget alone would let a
+  one-byte-message queue cost one byte and fill the registry. Pins: host
+  `vfs::mqueue::tests::the_registry_refuses_a_new_queue_at_its_ceiling` and `t-mqueue-max`'s six
+  claims on both machines; the counterfactual reddens the `ENOSPC` and ceiling claims
+  (`docs/notes/` §8.0.33).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule

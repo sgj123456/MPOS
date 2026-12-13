@@ -459,3 +459,28 @@ Gate: both arms separately on the same tree with `MPOS_CPUS=1 MPOS_TEST_LANES=2`
 `pass=375` kunit `152/0` (`build/gate-netnsmax-a64.log`). A combined invocation lost only
 x86 `t-select`'s tv_usec-folding claim, a timing-sensitive TCG reading; both arm runs are
 green.
+
+### 8.0.33 The POSIX message-queue registry had a byte budget but no row ceiling — **FIXED** (2026-12-12)
+
+`RLIMIT_MSGQUEUE` charges a queue its maximal byte size (`mq_maxmsg * mq_msgsize`), and the
+`mqueue` registry charges that at creation. But the minimum is one message of one byte: a
+caller could open a fresh queue with `maxmsg = 1, msgsize = 1` for one byte of its budget and
+put a `RegistryRow` (a name `String`, an `Arc<Queue>` and a namespace tag) in the kernel heap,
+repeated until the 819 200-byte budget ran out - hundreds of thousands of rows. Linux names the
+row ceiling separately: `fs.mqueue.queues_max`, default 256, and `mq_open` answers `ENOSPC` at
+it.
+
+`DEFAULT_QUEUES_MAX = 256` now bounds the registry under Linux's path
+(`/proc/sys/fs/mqueue/queues_max`, writable by the same `/proc/sys` rules). The check runs
+after the name lookup, so `O_CREAT` without `O_EXCL` still opens an existing queue at the
+ceiling; only a *new* name is refused, with `MqError::NoSpace` -> `ENOSPC`. `msg_max` and
+`msgsize_max` remain the named constants the module header describes.
+
+Pins: host `vfs::mqueue::tests::the_registry_refuses_a_new_queue_at_its_ceiling` (ceiling set
+two above the live registry count, two queues made, the third `NoSpace`, unlink releases the
+rows); `t-mqueue-max` on both machines - lower the knob to 32, open one-byte queues until refused,
+require `ENOSPC` and at most 32 made, unlink everything and restore the number. The
+counterfactual that removes the registry check reddens exactly the `ENOSPC` and
+"ceiling of 32 was not passed" claims (`build/t-mqueue-max-counter-lane.log`). Full gate
+`build/gate-mqueuemax.log` exit 0: host `1731/0`, x86_64 `pass=377` kunit `158/0`, aarch64
+`pass=376` kunit `152/0`.

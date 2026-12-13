@@ -758,6 +758,10 @@ name = "t-mqueue"
 path = "src/bin/ipc/t-mqueue.rs"
 
 [[bin]]
+name = "t-mqueue-max"
+path = "src/bin/ipc/t-mqueue-max.rs"
+
+[[bin]]
 name = "t-mremap"
 path = "src/bin/mm/t-mremap.rs"
 

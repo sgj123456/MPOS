@@ -7097,6 +7097,23 @@ impl ProcFs {
             );
             epoll
         });
+        // `/proc/sys/fs/mqueue/queues_max`: Linux's ceiling on live POSIX
+        // message queues. `msg_max` and `msgsize_max` remain named constants
+        // in `mqueue` rather than files (the module header records why); this
+        // one is the store's count, so it is the knob that must move when the
+        // store is full.
+        fs_knobs.add("mqueue", NodeKind::Dir, {
+            let mqueue = sys_dir();
+            mqueue.add(
+                "queues_max",
+                NodeKind::File,
+                ctl(
+                    || alloc::format!("{}\n", crate::vfs::mqueue::queues_max()),
+                    |text: &str| sysctl_count(text).map(crate::vfs::mqueue::set_queues_max),
+                ),
+            );
+            mqueue
+        });
         // `/proc/sys/fs/inotify`: the three ceilings the `inotify` code
         // itself enforces, unlike the stubs above - the queue's cap, the
         // instance cap and the watch cap all read these numbers, so a write

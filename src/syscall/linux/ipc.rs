@@ -67,6 +67,7 @@ fn err_of_mq(e: MqError) -> isize {
         MqError::Invalid => err::EINVAL,
         MqError::Busy => err::EBUSY,
         MqError::OutOfBudget => err::EMFILE,
+        MqError::NoSpace => err::ENOSPC,
     }
 }
 

@@ -44,7 +44,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::spin::RefLock;
 
@@ -72,6 +72,13 @@ pub const MSGSIZE_MAX: u64 = 8192;
 /// `ENAMETOOLONG`, and any slash at all - leading or inner - is `EACCES`.
 pub const NAME_MAX: usize = 255;
 
+/// Linux's `fs.mqueue.queues_max`: how many queues may exist at once. The
+/// byte budget is `RLIMIT_MSGQUEUE` and is charged per queue, but a one-byte
+/// message and a one-message depth make the charge one byte - so the byte
+/// budget alone would let a caller put hundreds of thousands of registry rows
+/// in the kernel heap. 256 is Linux's default, and the refusal is `ENOSPC`.
+pub const DEFAULT_QUEUES_MAX: usize = 256;
+
 /// Why a queue refused an operation, in the queue's own vocabulary.
 ///
 /// The ABI layer maps these onto errno constants - `Full`/`Empty` are `EAGAIN`
@@ -96,6 +103,9 @@ pub enum MqError {
     Busy,
     /// `EMFILE`: the caller's `RLIMIT_MSGQUEUE` would be exceeded.
     OutOfBudget,
+    /// `ENOSPC`: the machine's `queues_max` is reached - Linux's answer from
+    /// `ipc/mqueue.c` when no queue id is free.
+    NoSpace,
 }
 
 /// One queued message: the caller's priority and its bytes.
@@ -316,6 +326,22 @@ fn owner_alive(_owner: usize) -> bool {
 /// budget.
 static REGISTRY: RefLock<Vec<RegistryRow>> = RefLock::new(Vec::new());
 
+/// The machine's queue ceiling - Linux's `fs.mqueue.queues_max`.
+static QUEUES_MAX: AtomicUsize = AtomicUsize::new(DEFAULT_QUEUES_MAX);
+
+pub fn queues_max() -> usize {
+    QUEUES_MAX.load(Ordering::Relaxed)
+}
+
+pub fn set_queues_max(max: usize) {
+    QUEUES_MAX.store(max, Ordering::Relaxed);
+}
+
+/// How many queues are registered now, for tests and diagnostics.
+pub fn queue_count() -> usize {
+    crate::sync::irq::with(|cs| REGISTRY.borrow(cs).borrow().len())
+}
+
 /// One row: the namespace the queue belongs to (`None` for the machine's own)
 /// beside the queue itself.
 type RegistryRow = (Option<u64>, Arc<Queue>);
@@ -420,6 +446,13 @@ pub fn create(
                 .any(|(held, q)| *held == ns && q.name == name)
             {
                 return Err(MqError::Exists);
+            }
+            // A name already registered is served above even at the ceiling:
+            // `O_CREAT` without `O_EXCL` opens what is there. Only a *new*
+            // queue is refused, with Linux's `ENOSPC` for a spent queue-id
+            // space.
+            if registry.len() >= queues_max() {
+                return Err(MqError::NoSpace);
             }
         }
         let charge = (maxmsg as u64).saturating_mul(msgsize as u64);
@@ -563,6 +596,27 @@ impl Inode for MqueueFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_registry_refuses_a_new_queue_at_its_ceiling() {
+        let _lock = crate::sched::test_lock::take();
+        let original = queues_max();
+        let base = queue_count();
+        set_queues_max(base + 2);
+        let make = |name: &str| create(None, String::from(name), 1, 1, 0, u64::MAX);
+        let a = make("/t-budget-a");
+        let b = make("/t-budget-b");
+        assert!(a.is_ok() && b.is_ok(), "two queues below the ceiling");
+        assert_eq!(
+            make("/t-budget-c").err(),
+            Some(MqError::NoSpace),
+            "the third new queue is past a ceiling of two"
+        );
+        unlink(None, "/t-budget-a").unwrap();
+        unlink(None, "/t-budget-b").unwrap();
+        assert_eq!(queue_count(), base, "unlink releases the registry rows");
+        set_queues_max(original);
+    }
 
     /// The insert order *is* the priority rule: highest first, arrival order
     /// within one priority.
