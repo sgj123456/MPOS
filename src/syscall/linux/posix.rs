@@ -1841,6 +1841,14 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
             {
                 return crate::err::EINVAL;
             }
+            // The network stack's registry is the one namespace whose stack is
+            // never freed, so its place is taken before any kind has moved: a
+            // refusal answers `ENOMEM` with the caller's namespaces untouched.
+            if bits & crate::syscall::linux::nr::CLONE_NEWNET != 0
+                && !crate::net::reserve_namespace()
+            {
+                return crate::err::ENOMEM;
+            }
             if bits & crate::syscall::linux::nr::CLONE_NEWUSER != 0 {
                 // **The caller moves into a fresh, empty user namespace** - the
                 // shape NET above has, and the one kind whose creation asks for no
@@ -1884,7 +1892,7 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
                 // because USER is served first (Linux's order, and the reason
                 // `AF_PACKET` is served inside such a namespace and refused in
                 // a bare one).
-                crate::sched::set_net_ns(Some(crate::net::mint_namespace(
+                crate::sched::set_net_ns(Some(crate::net::mint_reserved_namespace(
                     crate::sched::current_user_ns(),
                 )));
             }

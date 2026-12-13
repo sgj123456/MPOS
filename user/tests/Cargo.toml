@@ -806,6 +806,10 @@ name = "t-nice-authority"
 path = "src/bin/sched/t-nice-authority.rs"
 
 [[bin]]
+name = "t-netns-max"
+path = "src/bin/ns/t-netns-max.rs"
+
+[[bin]]
 name = "t-ns-cgroup"
 path = "src/bin/ns/t-ns-cgroup.rs"
 

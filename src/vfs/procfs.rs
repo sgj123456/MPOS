@@ -7139,6 +7139,22 @@ impl ProcFs {
             inotify
         });
         sys.add("fs", NodeKind::Dir, fs_knobs);
+        // `/proc/sys/user`: Linux's per-user namespace ceilings. This kernel
+        // has one user and keeps the network stacks machine-wide (their
+        // registry never frees one), so `max_net_namespaces` is the machine's
+        // ceiling here rather than a uid's - a named divergence, with Linux's
+        // path, default 64 rather than Linux's 0 ("unlimited"), because the
+        // stacks are a store this kernel must bound.
+        let user = sys_dir();
+        user.add(
+            "max_net_namespaces",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::ns::net_namespace_max()),
+                |text: &str| sysctl_count(text).map(crate::vfs::ns::set_net_namespace_max),
+            ),
+        );
+        sys.add("user", NodeKind::Dir, user);
         // `/proc/sys/vm`: the one knob in this tree whose number the kernel
         // *asks*. `max_map_count` is the ceiling the `mmap` handler reads
         // (`vma_count_reached`), so a write here changes what the next `mmap`

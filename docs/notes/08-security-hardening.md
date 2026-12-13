@@ -429,3 +429,33 @@ raises `DEFAULT_MAX_PENDING` to 1024 reddens exactly the `ENOMEM` claim and noth
 hitting the repository's known multi-core TCG flakes on this host (`t-loadavg` segfault,
 `t-futex-requeue`, `t-signal-trap-door`) and this change is not SMP; the DRM event pin is
 green on both machines in the same sweep.
+
+### 8.0.32 The network-namespace registry never freed a stack — **BOUNDED** (2026-12-12)
+
+`net`'s `NAMESPACES` is a `Vec<(u64, Stack)>` and the module already named the gap: a net
+namespace's identity is a bare number, not a refcounted object, so "nothing frees one - a
+namespace whose last task left keeps its stack until the machine stops." A caller could
+therefore loop `unshare(CLONE_NEWNET)` in one task and push a whole deviceless smoltcp stack
+into that registry per call: the collection had no ceiling and the machine had no way to
+reclaim it. (The other namespace kinds are objects with lifetimes; NET is the one that leaks by
+construction.)
+
+The registry now has a creation budget - `NET_NAMESPACE_MAX = 64`, exposed at Linux's
+`/proc/sys/user/max_net_namespaces`. It is machine-wide rather than per-uid because this kernel
+has one user, and its default is 64 rather than Linux's 0 ("unlimited") because the stacks are
+a store the heap must bound; both are named divergences. `unshare` takes the place **before any
+kind has moved** and the NET arm spends it, so a refusal answers `ENOMEM` with the caller's
+UID/UTS/mount/PID namespaces untouched; `clone`/`clone3` with `CLONE_NEWNET` map the same
+refusal to `ENOMEM` before creating a child. The budget type lives in `vfs::ns` so the host
+suite can drive a copy.
+
+Pins: host `vfs::ns::tests::a_namespace_budget_refuses_at_its_ceiling`; `t-netns-max` on both
+machines - lower the knob to one, unshare until refused, require `ENOMEM` and at most one
+namespace made, restore the number and require the next unshare to be accepted. The
+counterfactual that makes `reserve_net_namespace` answer true without counting reddens exactly
+the `ENOMEM` and "at most one namespace" claims (`build/t-netns-max-counter-lane.log`).
+Gate: both arms separately on the same tree with `MPOS_CPUS=1 MPOS_TEST_LANES=2` - host
+`1730/0`, x86_64 `pass=376` kunit `158/0` (`build/gate-netnsmax-x86.log`), aarch64
+`pass=375` kunit `152/0` (`build/gate-netnsmax-a64.log`). A combined invocation lost only
+x86 `t-select`'s tv_usec-folding claim, a timing-sensitive TCG reading; both arm runs are
+green.

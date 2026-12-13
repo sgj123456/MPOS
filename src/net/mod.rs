@@ -3301,7 +3301,24 @@ fn all_homes() -> Vec<(u64, Option<u64>, usize)> {
 /// namespace is refused a packet socket (its net namespace is still the
 /// machine's) and one that made its own is served (measured,
 /// `docs/notes/probes/probe_ns_owner.c`).
-pub fn mint_namespace(owner: Arc<crate::userns::UserNs>) -> u64 {
+pub fn mint_namespace(owner: Arc<crate::userns::UserNs>) -> Option<u64> {
+    if !reserve_namespace() {
+        return None;
+    }
+    Some(mint_reserved_namespace(owner))
+}
+
+/// Reserve a place for a namespace from `unshare`, before any other part of
+/// the word has been applied: a refused unshare must leave every kind unmoved,
+/// and the NET arm runs after USER/UTS/MOUNT/PID. The caller that reserved is
+/// the caller that mints.
+pub fn reserve_namespace() -> bool {
+    crate::vfs::ns::reserve_net_namespace()
+}
+
+/// Make the namespace whose place [`reserve_namespace`] took. The reservation
+/// is spent here; the registry keeps the stack for the rest of the boot.
+pub fn mint_reserved_namespace(owner: Arc<crate::userns::UserNs>) -> u64 {
     let id = crate::vfs::ns::mint_owned(owner);
     NAMESPACES.with_mut(|s| s.push((id, Stack::deviceless())));
     id

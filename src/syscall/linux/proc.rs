@@ -3222,7 +3222,10 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
     // namespace means naming `net` and `sched` must not (see `Task::net_ns`).
     let net_ns = if flags & crate::abi::CLONE_NEWNET != 0 {
         // Made by the calling task, so owned by the user namespace it stands in.
-        Some(crate::net::mint_namespace(crate::sched::current_user_ns()))
+        let Some(id) = crate::net::mint_namespace(crate::sched::current_user_ns()) else {
+            return crate::err::ENOMEM;
+        };
+        Some(id)
     } else {
         None
     };
@@ -3381,7 +3384,10 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
     // A fresh network namespace for the child, made here for the same reason
     // `handle_clone` makes it: naming `net` belongs to this layer, not `sched`.
     let net_ns = if plan.flags & crate::abi::CLONE_NEWNET != 0 {
-        Some(crate::net::mint_namespace(crate::sched::current_user_ns()))
+        let Some(id) = crate::net::mint_namespace(crate::sched::current_user_ns()) else {
+            return crate::err::ENOMEM;
+        };
+        Some(id)
     } else {
         None
     };

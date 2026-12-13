@@ -1071,6 +1071,15 @@ Section numbers are unchanged from the original `UAPI.md`.
   and `t-drm-events`' five claims on both machines; the counterfactual reddens exactly the
   `ENOMEM` claim (`docs/notes/` §8.0.31).
 
+- **Network namespaces have a machine-wide creation ceiling.**
+  `/proc/sys/user/max_net_namespaces` reads and writes it (default **64** here; Linux's path,
+  machine-wide rather than per-uid, because this kernel has one user, and 64 rather than
+  Linux's 0 = unlimited because a stack is a store the heap must bound). A
+  `unshare(CLONE_NEWNET)` or `clone(CLONE_NEWNET)` past it answers **`ENOMEM`** before any other
+  namespace kind moves. Pins: host `vfs::ns::tests::a_namespace_budget_refuses_at_its_ceiling`
+  and `t-netns-max`'s six claims on both machines; the counterfactual reddens the `ENOMEM` and
+  one-namespace claims (`docs/notes/` §8.0.32).
+
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this
   kernel answered `ENOTTY` for everything that is not the entropy pair; Linux's answer is one rule

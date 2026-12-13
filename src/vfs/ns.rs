@@ -46,7 +46,85 @@ use alloc::format;
 use crate::sync::spin::RefLock;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// How many network namespaces one machine may make. Their stacks live in
+/// `net`'s registry for the rest of the boot - the registry is a named gap,
+/// because a net namespace's identity is a bare number rather than a
+/// refcounted object - so this is the number that keeps `unshare(CLONE_NEWNET)`
+/// in a loop from growing it for ever. 64 deviceless stacks are a few
+/// megabytes; a container host that needs more is a shape this kernel does
+/// not serve yet, and the refusal is `ENOMEM`.
+pub const NET_NAMESPACE_MAX: usize = 64;
+
+/// A ceiling a value may only grow to, with no release: the network namespace
+/// registry never frees a stack, so this counts creations and nothing more.
+/// A value rather than two loose statics so a host test can drive a budget it
+/// owns beside the machine's one.
+pub struct NamespaceBudget {
+    created: AtomicUsize,
+    max: AtomicUsize,
+}
+
+impl NamespaceBudget {
+    pub const fn new(max: usize) -> NamespaceBudget {
+        NamespaceBudget {
+            created: AtomicUsize::new(0),
+            max: AtomicUsize::new(max),
+        }
+    }
+
+    pub fn try_create(&self) -> bool {
+        let mut current = self.created.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max.load(Ordering::Relaxed) {
+                return false;
+            }
+            match self.created.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => current = now,
+            }
+        }
+    }
+
+    pub fn created(&self) -> usize {
+        self.created.load(Ordering::Relaxed)
+    }
+
+    pub fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
+}
+
+static NET_NAMESPACES: NamespaceBudget = NamespaceBudget::new(NET_NAMESPACE_MAX);
+
+/// Take one network namespace's place, or answer the machine's refusal.
+pub fn reserve_net_namespace() -> bool {
+    NET_NAMESPACES.try_create()
+}
+
+/// The machine's net-namespace count, for a diagnostic.
+pub fn net_namespace_count() -> usize {
+    NET_NAMESPACES.created()
+}
+
+/// `/proc/sys/user/max_net_namespaces`: the ceiling this machine enforces.
+pub fn net_namespace_max() -> usize {
+    NET_NAMESPACES.max()
+}
+
+pub fn set_net_namespace_max(max: usize) {
+    NET_NAMESPACES.set_max(max);
+}
 
 /// The kinds `/proc/<pid>/ns` names here.
 ///
@@ -754,6 +832,21 @@ pub fn mint() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_namespace_budget_refuses_at_its_ceiling() {
+        let budget = NamespaceBudget::new(2);
+        assert!(budget.try_create());
+        assert!(budget.try_create());
+        assert_eq!(budget.created(), 2);
+        assert!(
+            !budget.try_create(),
+            "the third namespace is past a ceiling of two"
+        );
+        budget.set_max(3);
+        assert!(budget.try_create(), "the ceiling is a value, not a latch");
+        assert!(!budget.try_create());
+    }
 
     /// The text is the format a reader parses, and it is pinned against a real
     /// kernel's answer rather than against itself: measured on this host,
