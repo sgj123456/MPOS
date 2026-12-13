@@ -9287,7 +9287,7 @@ pub fn handle_io_setup(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if nr_events == 0 || nr_events > 0x1000 {
         return err::EINVAL;
     }
-    match crate::vfs::aio::setup(nr_events) {
+    match crate::vfs::aio::setup(nr_events, crate::sched::current_tgid().0) {
         Ok(id) => {
             unsafe { (ctx_ptr as *mut u64).write_unaligned(id) };
             0

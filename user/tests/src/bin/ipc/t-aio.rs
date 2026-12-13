@@ -15,12 +15,19 @@
 //! | `io_setup(0, …)` | `EINVAL` |
 //! | `io_setup(4, NULL)` | `EFAULT` |
 //! | `io_destroy` a live handle | `0`; a second time `EINVAL` |
+//! | a context's holder exits | freed with its `mm`: `/proc/sys/fs/aio-nr` returns to its baseline |
+//! | a context's holder `exec`s | freed too: the image after the exec reads the baseline |
 //! | `io_submit` a **PREAD** | `1`, and `io_getevents` reports the bytes read |
 //! | `io_submit` a **PWRITE** | `1` |
 //! | `FSYNC`, `FDSYNC`, `POLL`, `NOOP`, unknown opcodes | **`EINVAL`** |
 //! | a bad `aio_fildes` | `EBADF` |
 //! | a bad context on every door | `EINVAL` |
 //! | `io_getevents` with `min_nr` > what is queued | returns what **is** queued |
+//!
+//! The two lifetime rows are `docs/notes/probes/probe_aio_context_lifetime.c`,
+//! read off the machine-wide `/proc/sys/fs/aio-nr`; this kernel's eight-context
+//! table is the machine's, so a holder that leaves without its rows would spend
+//! the facility for the rest of the boot (§8.0.45).
 //!
 //! **The opcode row is the one that corrected a draft.** A kernel with a
 //! synchronous block layer can plausibly "do" `FSYNC` and `NOOP`, and the first
@@ -110,6 +117,19 @@ fn io_getevents(ctx: u64, min_nr: usize, events: &mut [IoEvent]) -> isize {
 }
 
 fn main() {
+    // The second half of the exec claim below: this image replaced one that
+    // held every context, and the machine's table must have room again. An
+    // `_exit` keeps the helper out of the claims and hands the parent a code
+    // it can read.
+    if std::env::args().nth(1).as_deref() == Some("exec-helper") {
+        let mut made = 0;
+        for _ in 0..8 {
+            if io_setup(1).0 == 0 {
+                made += 1;
+            }
+        }
+        unsafe { libc::_exit(if made == 8 { 0 } else { 1 }) };
+    }
     println!("t-aio");
     let mut r = Report::new();
 
@@ -312,6 +332,74 @@ fn main() {
     r.check(
         "io_destroy a second time is EINVAL",
         refused(io_destroy(ctx), libc::EINVAL),
+    );
+
+    // === the table does not outlive its owner =============================
+    //
+    // Linux frees the rings with the `mm`: measured by
+    // `docs/notes/probes/probe_aio_context_lifetime.c`, `/proc/sys/fs/aio-nr`
+    // moves by the context's event count while the only holder lives and
+    // returns to its baseline after that holder **exits**, and again across an
+    // **exec**. The table here is the machine's and eight wide, so a holder
+    // that leaves without its rows spends the facility for the rest of the
+    // boot.
+    let filler = unsafe { libc::fork() };
+    assert!(filler >= 0, "fork");
+    if filler == 0 {
+        let mut made = 0;
+        for _ in 0..8 {
+            if io_setup(1).0 == 0 {
+                made += 1;
+            }
+        }
+        unsafe { libc::_exit(if made == 8 { 0 } else { 1 }) };
+    }
+    let mut status = 0;
+    unsafe { libc::waitpid(filler, &mut status, 0) };
+    r.check(
+        &format!("a child fills the machine's eight contexts ({status})"),
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+    );
+    let (rc, reclaimed) = io_setup(1);
+    r.check(
+        &format!("and its exit gives the table back ({rc})"),
+        rc == 0 && reclaimed != 0,
+    );
+    if rc == 0 {
+        let _ = io_destroy(reclaimed);
+    }
+
+    // The exec half: a child fills the table and replaces its image with this
+    // same program's helper, which must be able to fill it again while the
+    // replaced image's contexts are gone.
+    let execer = unsafe { libc::fork() };
+    assert!(execer >= 0, "fork");
+    if execer == 0 {
+        let mut made = 0;
+        for _ in 0..8 {
+            if io_setup(1).0 == 0 {
+                made += 1;
+            }
+        }
+        if made != 8 {
+            unsafe { libc::_exit(3) };
+        }
+        let path = b"/proc/self/exe\0";
+        let arg0 = b"t-aio\0";
+        let helper = b"exec-helper\0";
+        let argv = [
+            arg0.as_ptr().cast::<libc::c_char>(),
+            helper.as_ptr().cast::<libc::c_char>(),
+            core::ptr::null(),
+        ];
+        unsafe { libc::execv(path.as_ptr().cast::<libc::c_char>(), argv.as_ptr()) };
+        unsafe { libc::_exit(4) };
+    }
+    let mut estate = 0;
+    unsafe { libc::waitpid(execer, &mut estate, 0) };
+    r.check(
+        &format!("and an exec frees them before the new image runs ({estate})"),
+        libc::WIFEXITED(estate) && libc::WEXITSTATUS(estate) == 0,
     );
 
     r.finish()

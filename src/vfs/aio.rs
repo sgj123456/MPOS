@@ -35,7 +35,10 @@
 //! count is capped: the number of live contexts at [`MAX_CONTEXTS`], the events
 //! a context may queue at [`MAX_EVENTS`], and the `nr` argument of one
 //! `io_submit` at [`MAX_SUBMIT`] — Linux's own `aio-max-nr` idea, sized small
-//! because nothing in the images uses this.
+//! because nothing in the images uses this. A context is *reclaimed*, not just
+//! capped: it belongs to the process that made it and dies with that process's
+//! exit or `exec`, as Linux's `exit_aio` does (measured,
+//! `docs/notes/probes/probe_aio_context_lifetime.c`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -74,12 +77,22 @@ pub struct Event {
     pub res2: i64,
 }
 
-/// One AIO context: the completion queue and the identity the caller holds.
+/// One AIO context: the completion queue, the process it belongs to, and the
+/// identity the caller holds.
 pub struct AioContext {
+    owner: usize,
     events: RefLock<Vec<Event>>,
 }
 
 impl AioContext {
+    /// The thread group (its leader's task id) whose memory this context was
+    /// made in - Linux keeps an AIO context on the `mm`, and this kernel's
+    /// `clone(CLONE_VM)` shares the group's `Mm`, so the two lifetimes are the
+    /// same one here.
+    pub fn owner(&self) -> usize {
+        self.owner
+    }
+
     /// How much room is left before [`MAX_EVENTS`].
     pub fn has_room(&self) -> bool {
         crate::sync::irq::with(|cs| self.events.borrow(cs).borrow().len() < MAX_EVENTS)
@@ -130,11 +143,17 @@ static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 
 /// Create a context and answer its handle.
 ///
+/// `owner` is the caller's thread group ([`crate::sched::current_tgid`]): the
+/// context dies with it ([`exit_cleanup`]) and with an `exec` (Linux's
+/// `exit_aio` runs from the `mm`'s teardown, measured by
+/// `docs/notes/probes/probe_aio_context_lifetime.c`: `aio-nr` returns to its
+/// baseline both when the only holder exits and when it execs).
+///
 /// # Errors
 ///
 /// `Invalid` for a zero `nr_events` (measured: `io_setup(0, &ctx)` is
 /// `EINVAL`), and `Again` at [`MAX_CONTEXTS`].
-pub fn setup(nr_events: usize) -> Result<u64, VfsError> {
+pub fn setup(nr_events: usize, owner: usize) -> Result<u64, VfsError> {
     if nr_events == 0 {
         return Err(VfsError::Invalid);
     }
@@ -147,6 +166,7 @@ pub fn setup(nr_events: usize) -> Result<u64, VfsError> {
         table.insert(
             id,
             Arc::new(AioContext {
+                owner,
                 events: RefLock::new(Vec::new()),
             }),
         );
@@ -165,6 +185,29 @@ pub fn context(id: u64) -> Option<Arc<AioContext>> {
 /// uncollected completions.
 pub fn destroy(id: u64) -> bool {
     crate::sync::irq::with(|cs| CONTEXTS.borrow(cs).borrow_mut().remove(&id).is_some())
+}
+
+/// A group's contexts go with it, on its exit and on an `exec`.
+///
+/// Linux frees the rings from `exit_aio` in `__mmput`, so a context's lifetime
+/// is the address space's, not the handle's: measured
+/// (`docs/notes/probes/probe_aio_context_lifetime.c`) `/proc/sys/fs/aio-nr`
+/// moves by the context's event count while the only holder lives and returns
+/// to its baseline after that holder **exits** and after it **execs**. Here
+/// the thread group is the address space - a `clone(CLONE_VM)` child is a
+/// thread of the same `Mm` - so both events name the group's leader.
+///
+/// Without this door the machine's eight-context table is spent for the rest of
+/// the boot by any program that sets contexts up and exits, which is the
+/// user-steerable store §8.0's allocator rule requires be bounded *and*
+/// reclaimable.
+pub fn exit_cleanup(owner: usize) {
+    crate::sync::irq::with(|cs| {
+        CONTEXTS
+            .borrow(cs)
+            .borrow_mut()
+            .retain(|_, context| context.owner() != owner);
+    })
 }
 
 /// The cap one `io_submit`'s `nr` is held to.
@@ -200,3 +243,35 @@ pub const IO_EVENT_BYTES: usize = 32;
 /// is `EINVAL` (measured: opcode 99 answers `EINVAL` at `io_submit`).
 pub const IOCB_CMD_PREAD: u16 = 0;
 pub const IOCB_CMD_PWRITE: u16 = 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One table for the whole machine: a case that fills it takes this lock.
+    const A: usize = 0x7a10;
+    const B: usize = 0x7a11;
+
+    #[test]
+    fn a_groups_contexts_go_with_the_group() {
+        let _lock = crate::sched::test_lock::take();
+        exit_cleanup(A);
+        exit_cleanup(B);
+        for _ in 0..MAX_CONTEXTS {
+            assert!(setup(1, A).is_ok());
+        }
+        // The ceiling is the machine's, so a second group is refused while the
+        // first holds every place.
+        assert!(matches!(setup(1, B), Err(VfsError::Again)));
+        // Somebody else's exit frees nothing.
+        exit_cleanup(B);
+        assert_eq!(live_contexts(), MAX_CONTEXTS);
+        exit_cleanup(A);
+        assert_eq!(live_contexts(), 0);
+        // And the places are usable again.
+        let id = setup(1, B).expect("a freed table has room");
+        assert_eq!(context(id).map(|c| c.owner()), Some(B));
+        assert!(destroy(id));
+        assert_eq!(live_contexts(), 0);
+    }
+}

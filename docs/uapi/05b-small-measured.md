@@ -1971,3 +1971,15 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   divergence), which is how `t-keyctl` observes it. Pins: three host reclaim tests and `t-keyctl`'s
   "an exiting process returns its keys' quota to its uid", the counterfactual keeping the old
   lifetime reddening exactly it (`docs/notes/` §8.0.44).
+
+- **A POSIX-AIO context dies with the process that made it.** The machine's AIO table is eight
+  contexts wide, and only `io_destroy` ever removed a row, so a process could `io_setup` eight
+  times and exit and every later `io_setup` on the machine answered `EAGAIN` for the rest of the
+  boot. Linux frees the rings from `exit_aio` in `__mmput`, measured off the machine-wide
+  `/proc/sys/fs/aio-nr` as returning to its baseline when the only holder exits *and* when it
+  execs (`docs/notes/probes/probe_aio_context_lifetime.c`). A context now names its thread group,
+  and both events - the group's last exit and `exec_replace` - drop that group's contexts. Pins:
+  host `a_groups_contexts_go_with_the_group` and `t-aio`'s two claims (a child fills the eight and
+  its exit gives the table back; a child fills them and execs this program's helper, which must
+  fill them again); the counterfactuals redden the exit claim (`-1`) and, with only the exec hook
+  removed, the exec claim alone (`256`) (`docs/notes/` §8.0.45).

@@ -326,6 +326,15 @@ pub fn exit(code: isize) -> ! {
         // with the other scheduler tables rather than behind an exit hook.
         crate::sched::keys::exit_cleanup(id, tgid, group_dead);
         crate::sched::rseq::exit_cleanup(id);
+        // An AIO context belongs to the address space, which belongs to the
+        // group: Linux frees the rings from `exit_aio` in `__mmput`, measured
+        // (`docs/notes/probes/probe_aio_context_lifetime.c`) as the machine's
+        // `aio-nr` returning to its baseline when the only holder exits. A
+        // thread that is not the last leaves the group's `Mm` alive, and its
+        // contexts with it.
+        if group_dead {
+            crate::vfs::aio::exit_cleanup(tgid.0);
+        }
 
         // The dying process's `SEM_UNDO` adjustments - Linux's `exit_sem`,
         // applied when the list's last holder leaves. Taken here rather than
@@ -1860,6 +1869,12 @@ pub fn exec_replace(
             end_group_siblings(t, id, tgid);
         }
         let task = t.task_mut(id);
+        // The image is about to be replaced, and Linux frees an AIO context
+        // with the `mm` it was made in (`exit_aio` from `__mmput`): measured
+        // across an `exec`, `/proc/sys/fs/aio-nr` returns to its baseline
+        // (`docs/notes/probes/probe_aio_context_lifetime.c`). The group's id
+        // survives the exec, so it is still the contexts' owner here.
+        crate::vfs::aio::exit_cleanup(task.tgid.0);
 
         // The group's memory is kept until its last thread is gone. A sibling
         // ended above holds the same `Mm` (`spawn_thread` shares it) and counts

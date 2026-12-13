@@ -976,4 +976,50 @@ as observed hangs, not diagnosed: each was a different program in a different la
 alone were green on the same tree, and the heartbeat of the captured one was still advancing
 (`ticks` at exactly 250/s of its `wall`) when the wire went quiet.
 
+### 8.0.45 A POSIX-AIO context outlived the process that made it — **FIXED** (2026-12-13)
+
+`vfs::aio`'s `CONTEXTS` is the machine's table, eight contexts wide (`MAX_CONTEXTS`), and a
+context carried no owner: only `io_destroy` removed a row. A process that called `io_setup`
+eight times and exited left all eight rows for the rest of the boot, so every later `io_setup`
+on the machine answered `EAGAIN` - a program could spend the facility permanently without
+holding anything.
+
+Measured on Linux first, off the machine-wide `/proc/sys/fs/aio-nr`
+(`docs/notes/probes/probe_aio_context_lifetime.c`):
+
+- a child's `io_setup(512, …)` moves it `0 -> 512`, and the child's exit returns it to `0`
+  (`reclaimed=yes`) without an `io_destroy`;
+- a context created by the image that then `exec`s is gone in the image the exec leaves behind
+  (`aio-nr=0`, `freed-by-exec=yes`).
+
+That is Linux's `exit_aio`, run from `__mmput`: a context's lifetime is the address space's,
+not the handle's.
+
+The fix puts the owner on the context - `AioContext.owner`, the group leader's task id, which
+`io_setup` passes from `current_tgid()` - and adds `aio::exit_cleanup(owner)`. It is called
+from the group's last exit (`child_exit`, beside the keyring teardown, and only when
+`group_dead`: a thread that is not last leaves the group's `Mm` alive) and from `exec_replace`,
+after every fallible step, where the old image is torn down. A `clone(CLONE_VM)` child is a
+thread of the group in this kernel, so the group and the `Mm` are one lifetime and the owner is
+the same answer for both doors.
+
+Pins. Host `vfs::aio::tests::a_groups_contexts_go_with_the_group`: one group fills eight, a
+second group is `Again`, a stranger's exit frees nothing, the owner's exit empties the table
+and the next `setup` is served. `t-aio`'s two new claims on both machines: a child fills all
+eight and its exit gives the table back; a child fills eight and `exec`s this program's helper
+through `/proc/self/exe`, and the new image must fill eight again. Counterfactuals:
+removing the exit call reddens `and its exit gives the table back (-1)` and the exec claim
+(`768`, the helper's exit 3) with every other claim green (`build/t-aio-counter-exit.log`);
+removing the exec call alone leaves the exit claim green and reddens only
+`and an exec frees them before the new image runs (256, the helper's exit 1)`
+(`build/t-aio-counter-exec.log`).
+
+Gate: both arms separately on the same tree, host `1753/0`; x86_64 `PASS 382 programs, 6
+lanes, kunit 486/0` (`build/gate-aio-x86.log`), aarch64 `PASS 381 programs, 6 lanes, kunit
+468/0` (`build/gate-aio-a64.log`). The arms were run one at a time for the reason §8.0.30
+records: the both-arm invocation is the shape the repository's multi-arm TCG timing flakes
+appear in, and this tree's two arms were green on their own. `t-aio` passed in both, with the
+two new claims.
+
+
 
