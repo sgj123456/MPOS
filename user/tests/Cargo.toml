@@ -1341,6 +1341,10 @@ name = "t-socketpair"
 path = "src/bin/net/t-socketpair.rs"
 
 [[bin]]
+name = "t-socket-buffers"
+path = "src/bin/net/t-socket-buffers.rs"
+
+[[bin]]
 name = "t-sockmsg"
 path = "src/bin/net/t-sockmsg.rs"
 

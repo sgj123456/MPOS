@@ -85,10 +85,11 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use smoltcp::iface::{Config, Interface, Route, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::AnySocket;
 use smoltcp::socket::raw as raw_sock;
 use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
@@ -235,6 +236,109 @@ pub(crate) const MAX_UDP_DGRAM: usize = 65535 - 20 - 8;
 /// only while unbound); the cost is one ring per open descriptor, bounded by the
 /// descriptor table rather than by anything a caller can steer.
 const UDP_TX_BYTES: usize = 64 * 1024;
+
+/// What one socket's record costs the machine's budget besides its ring bytes:
+/// the `SocketSet` slot, the registry's [`Channel`], and the descriptor's own
+/// bookkeeping. The rings are charged by their capacities; this is the part a
+/// count of sockets multiplies that no capacity names.
+const SOCKET_RECORD_COST: usize = 256;
+
+/// The machine-wide ceiling on every namespace's socket rings, in bytes.
+///
+/// **A named divergence, forced by §8.0's allocator rule.** This kernel builds
+/// a socket's receive and send rings **when the socket is made** (`socket()` on
+/// TCP: 64 KiB + 16 KiB; UDP: up to 64 KiB + 64 KiB), where Linux sets the
+/// buffer *limits* and charges memory as data arrives - measured, `/proc/net/
+/// sockstat`'s TCP `mem` does not move across 4 096 idle sockets
+/// (`probe_tcp_sock_mem.c`). The machine's file ceiling (65 536 descriptions)
+/// times those eager rings is ~5 GiB, so Linux's answer to the pressure - the
+/// OOM killer - is not available to an allocator that panics. 256 MiB serves
+/// ~3 300 default TCP sockets and every listener pool; a `socket()`/
+/// `listen()`/`connect()` that would add rings past it answers `ENOBUFS`,
+/// Linux's own answer from `sk_alloc` when the socket cannot be made.
+pub const MACHINE_SOCKET_BYTES: usize = 256 << 20;
+
+/// The budget's arithmetic, the value type the other machine ceilings use
+/// (`sysv_msg`'s messages, `sysv_sem`'s undo records): the same
+/// `reserve`/`release` pair drives the static and a host test's own instance.
+struct Budget {
+    ceiling: usize,
+    used: AtomicUsize,
+}
+
+impl Budget {
+    const fn new(ceiling: usize) -> Budget {
+        Budget {
+            ceiling,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Take `cost` from the budget, or answer `false` when it does not fit.
+    /// Compare-and-swap rather than `fetch_add` so a refusal never moves the
+    /// counter, and two cores cannot both take the last room.
+    fn reserve(&self, cost: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(cost) else {
+                return false;
+            };
+            if next > self.ceiling {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(seen) => used = seen,
+            }
+        }
+    }
+
+    /// Give `cost` back: a socket removed from its set, a listener's pool torn
+    /// down, a socket whose teardown finished.
+    fn release(&self, cost: usize) {
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(cost))
+            });
+    }
+}
+
+static SOCKET_RINGS: Budget = Budget::new(MACHINE_SOCKET_BYTES);
+
+/// A TCP socket's charge: the two rings a fresh socket is built with.
+fn tcp_ring_cost(rx_bytes: usize) -> usize {
+    rx_bytes + TCP_TX_BYTES + SOCKET_RECORD_COST
+}
+
+/// The same socket's charge read back from the socket itself, which is what
+/// the teardown releases: the two must agree, and a `debug_assert` in
+/// [`Stack::add_tcp_sized`] is what keeps them from drifting.
+fn tcp_socket_cost(sock: &tcp::Socket) -> usize {
+    sock.recv_capacity() + sock.send_capacity() + SOCKET_RECORD_COST
+}
+
+/// A datagram socket's charge: both payload rings and the metadata slots
+/// smoltcp allocates beside them.
+fn udp_socket_cost(sock: &udp::Socket) -> usize {
+    sock.payload_recv_capacity()
+        + sock.payload_send_capacity()
+        + (sock.packet_recv_capacity() + sock.packet_send_capacity())
+            * core::mem::size_of::<udp::PacketMetadata>()
+        + SOCKET_RECORD_COST
+}
+
+/// A raw socket's charge, on the same terms as [`udp_socket_cost`].
+fn raw_socket_cost(sock: &raw_sock::Socket) -> usize {
+    sock.payload_recv_capacity()
+        + sock.payload_send_capacity()
+        + (sock.packet_recv_capacity() + sock.packet_send_capacity())
+            * core::mem::size_of::<raw_sock::PacketMetadata>()
+        + SOCKET_RECORD_COST
+}
 
 /// How one open socket is wired into the stack: which smoltcp socket it owns,
 /// and the endpoint state the syscalls layered on top of it maintain.
@@ -865,6 +969,12 @@ pub(crate) struct Stack {
     eth_name: String,
 }
 
+impl Drop for Stack {
+    fn drop(&mut self) {
+        self.release_rings();
+    }
+}
+
 /// The MTU `ip link set` writes, clamped to the floor the interface hardware
 /// accepts. (IPv4's minimum, 68, is the floor; anything a setter says above
 /// that the frame path will happily carry, since the driver allocates
@@ -900,6 +1010,29 @@ const ETHERNET_HEADER_BYTES: usize = 14;
 const TEARDOWN_MAX: usize = 32;
 
 impl Stack {
+    /// Give every ring this stack still holds back to the machine's budget.
+    ///
+    /// A namespace's death drops the stack (and with it every socket set), and
+    /// a socket's descriptors may outlive the namespace they were made in - so
+    /// the refund cannot belong to `free_entry` alone. What is counted is what
+    /// is *in the sets*: a socket already removed had its charge returned by
+    /// the `drop_*` door that removed it.
+    fn release_rings(&self) {
+        let mut cost = 0usize;
+        for set in [&self.eth.sockets, &self.lo.sockets] {
+            for (_, socket) in set.iter() {
+                if let Some(sock) = tcp::Socket::downcast(socket) {
+                    cost += tcp_socket_cost(sock);
+                } else if let Some(sock) = udp::Socket::downcast(socket) {
+                    cost += udp_socket_cost(sock);
+                } else if let Some(sock) = raw_sock::Socket::downcast(socket) {
+                    cost += raw_socket_cost(sock);
+                }
+            }
+        }
+        SOCKET_RINGS.release(cost);
+    }
+
     /// The socket set a socket with this home lives in.
     fn sockets_mut(&mut self, home: Home) -> &mut SocketSet<'static> {
         match home {
@@ -1002,7 +1135,7 @@ impl Stack {
                 }
             }
             for h in dead {
-                self.sockets_mut(home).remove(h);
+                self.drop_tcp(home, h);
             }
 
             // 2. Refill, bounded by what the queue can still take. A full
@@ -1020,12 +1153,17 @@ impl Stack {
             let want = room.min(depth);
             let mut listening = idle;
             while listening.len() < want {
-                let h = self.add_tcp_sized(home, rx_bytes);
+                let Some(h) = self.add_tcp_sized(home, rx_bytes) else {
+                    // The machine's ring budget is full: the pool stays short.
+                    // A listener with fewer waiting sockets than its backlog
+                    // still answers, and the next poll tries again.
+                    break;
+                };
                 if self.tcp_socket(home, h).listen(local).is_err() {
                     // Only an open socket refuses, and a socket this fresh is
                     // not one; a refusal here would leave a stray, so drop it
                     // rather than grow the pool with something unlisted.
-                    self.sockets_mut(home).remove(h);
+                    self.drop_tcp(home, h);
                     break;
                 }
                 listening.push(h);
@@ -1056,11 +1194,20 @@ impl Stack {
         backlog: usize,
         first: SocketHandle,
         rx_bytes: usize,
-    ) -> usize {
+    ) -> Option<usize> {
         let depth = pool_depth(backlog);
         let mut listening: Vec<SocketHandle> = Vec::with_capacity(depth);
         while listening.len() + 1 < depth {
-            listening.push(self.add_tcp_sized(home, rx_bytes));
+            let Some(h) = self.add_tcp_sized(home, rx_bytes) else {
+                // The machine's ring budget cannot build the pool. The caller's
+                // socket stays its own (it is `first`, not pushed yet) and the
+                // `listen` syscall answers `ENOBUFS`.
+                for built in listening {
+                    self.drop_tcp(home, built);
+                }
+                return None;
+            };
+            listening.push(h);
         }
         listening.push(first);
         // A socket that refuses to listen is dropped rather than carried: the
@@ -1078,11 +1225,11 @@ impl Stack {
         match self.listeners.iter().position(|slot| slot.is_none()) {
             Some(i) => {
                 self.listeners[i] = Some(listener);
-                i
+                Some(i)
             }
             None => {
                 self.listeners.push(Some(listener));
-                self.listeners.len() - 1
+                Some(self.listeners.len() - 1)
             }
         }
     }
@@ -1107,7 +1254,7 @@ impl Stack {
         // A socket still in `Listen` has nothing outstanding and no state
         // anybody is waiting on: it is removed, not closed.
         for h in listener.listening {
-            self.sockets_mut(home).remove(h);
+            self.drop_tcp(home, h);
         }
         // `reuse` is the listener's own `SO_REUSEADDR`, which is also what an
         // accepted connection carries (Linux copies it across at accept, and
@@ -1119,7 +1266,7 @@ impl Stack {
                 && let Some((old_home, oldest, _)) = self.teardown.first().copied()
             {
                 self.teardown.remove(0);
-                self.sockets_mut(old_home).remove(oldest);
+                self.drop_tcp(old_home, oldest);
             }
             self.teardown.push((home, h, reuse));
         }
@@ -1175,7 +1322,7 @@ impl Stack {
                 keep.push(h);
                 continue;
             }
-            self.sockets_mut(home).remove(h);
+            self.drop_tcp(home, h);
         }
         // Refill at once, and no deeper than a free backlog has room for:
         // `service_listeners` owns that rule, and a full queue must keep its
@@ -1184,9 +1331,11 @@ impl Stack {
         let room = (listener.backlog + 1).saturating_sub(listener.accepted.len());
         let want = room.min(depth);
         while keep.len() < want {
-            let h = self.add_tcp_sized(home, rx_bytes);
+            let Some(h) = self.add_tcp_sized(home, rx_bytes) else {
+                break;
+            };
             if self.tcp_socket(home, h).listen(local).is_err() {
-                self.sockets_mut(home).remove(h);
+                self.drop_tcp(home, h);
                 break;
             }
             keep.push(h);
@@ -1244,7 +1393,7 @@ impl Stack {
         // Backwards, so each index still names the entry it was recorded for.
         for i in finished.into_iter().rev() {
             let (home, h, _) = self.teardown.remove(i);
-            self.sockets_mut(home).remove(h);
+            self.drop_tcp(home, h);
         }
     }
 
@@ -1370,22 +1519,41 @@ impl Stack {
     }
 
     /// Add a freshly built TCP socket to `home`'s set and hand back its handle.
-    pub(crate) fn add_tcp(&mut self, home: Home) -> SocketHandle {
+    pub(crate) fn add_tcp(&mut self, home: Home) -> Option<SocketHandle> {
         self.add_tcp_sized(home, TCP_RX_BYTES)
     }
 
     /// The same, with a receive ring of `rx_bytes` - what `SO_RCVBUF` buys a
     /// socket at birth (see [`tcp_rx_bytes`]) and what a listener's pool
     /// sockets are built with.
-    pub(crate) fn add_tcp_sized(&mut self, home: Home, rx_bytes: usize) -> SocketHandle {
+    ///
+    /// Answers `None` when the machine's [`MACHINE_SOCKET_BYTES`] budget cannot
+    /// serve the rings: the syscall doors map that to `ENOBUFS`, which is
+    /// Linux's own answer from `sk_alloc` when a socket cannot be made. The
+    /// charge is reserved **before** a byte is allocated, so a refusal leaves
+    /// nothing behind.
+    pub(crate) fn add_tcp_sized(&mut self, home: Home, rx_bytes: usize) -> Option<SocketHandle> {
+        let cost = tcp_ring_cost(rx_bytes);
+        if !SOCKET_RINGS.reserve(cost) {
+            return None;
+        }
         let rx = tcp::SocketBuffer::new(alloc::vec![0u8; rx_bytes]);
         let tx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_TX_BYTES]);
-        self.sockets_mut(home).add(tcp::Socket::new(rx, tx))
+        let h = self.sockets_mut(home).add(tcp::Socket::new(rx, tx));
+        // The charge read back from the socket has to be the one taken: a
+        // resize or a teardown releases exactly this number
+        // ([`Stack::drop_tcp`]).
+        debug_assert_eq!(
+            tcp_socket_cost(self.sockets(home).get::<tcp::Socket>(h)),
+            cost,
+            "the TCP charge and the socket's own capacities disagree"
+        );
+        Some(h)
     }
 
     /// A datagram socket with the default-sized ring.
     #[allow(dead_code)]
-    pub(crate) fn add_udp(&mut self, home: Home) -> SocketHandle {
+    pub(crate) fn add_udp(&mut self, home: Home) -> Option<SocketHandle> {
         self.add_udp_sized(home, UDP_PAYLOAD_BYTES)
     }
 
@@ -1394,12 +1562,20 @@ impl Stack {
     /// [`UDP_TX_BYTES`] for every socket: `SO_SNDBUF` gates the *queue*
     /// (`socket::udp_room_for`), while one datagram of Linux's maximum size has
     /// to fit the ring at all.
-    pub(crate) fn add_udp_sized(&mut self, home: Home, rx_bytes: usize) -> SocketHandle {
+    ///
+    /// `None` is the machine's budget refusing the rings, as in
+    /// [`Self::add_tcp_sized`].
+    pub(crate) fn add_udp_sized(&mut self, home: Home, rx_bytes: usize) -> Option<SocketHandle> {
         let rx_meta = alloc::vec![udp::PacketMetadata::EMPTY; udp_rx_slots(rx_bytes)];
         let tx_meta = alloc::vec![udp::PacketMetadata::EMPTY; UDP_PACKET_SLOTS];
         let rx = udp::PacketBuffer::new(rx_meta, alloc::vec![0u8; rx_bytes]);
         let tx = udp::PacketBuffer::new(tx_meta, alloc::vec![0u8; UDP_TX_BYTES]);
-        self.sockets_mut(home).add(udp::Socket::new(rx, tx))
+        let sock = udp::Socket::new(rx, tx);
+        let cost = udp_socket_cost(&sock);
+        if !SOCKET_RINGS.reserve(cost) {
+            return None;
+        }
+        Some(self.sockets_mut(home).add(sock))
     }
 
     /// Re-make a datagram socket with a new receive ring.
@@ -1410,9 +1586,23 @@ impl Stack {
     /// at construction, so a resize past that point is recorded as the number
     /// (as Linux's `sk_rcvbuf` would be) and named in `docs/notes/` §4.3.3
     /// rather than answered by dropping what the socket already holds.
-    pub(crate) fn resize_udp(&mut self, home: Home, h: &mut SocketHandle, rx_bytes: usize) {
-        self.sockets_mut(home).remove(*h);
-        *h = self.add_udp_sized(home, rx_bytes);
+    ///
+    /// The old ring is refunded before the new one is reserved, so a resize at
+    /// the ceiling is served; a refusal leaves the old socket in place.
+    pub(crate) fn resize_udp(
+        &mut self,
+        home: Home,
+        h: &mut SocketHandle,
+        rx_bytes: usize,
+    ) -> Option<()> {
+        self.drop_udp(home, *h);
+        match self.add_udp_sized(home, rx_bytes) {
+            Some(new) => {
+                *h = new;
+                Some(())
+            }
+            None => None,
+        }
     }
 
     /// A raw IP socket bound to the given protocol number. The buffers are
@@ -1421,7 +1611,7 @@ impl Stack {
     const RAW_RX_BYTES: usize = 4 * 1024;
     const RAW_TX_BYTES: usize = 4 * 1024;
 
-    pub(crate) fn add_raw(&mut self, home: Home, protocol: u8) -> SocketHandle {
+    pub(crate) fn add_raw(&mut self, home: Home, protocol: u8) -> Option<SocketHandle> {
         let rx = raw_sock::PacketBuffer::new(
             alloc::vec![raw_sock::PacketMetadata::EMPTY; 4],
             alloc::vec![0u8; Self::RAW_RX_BYTES],
@@ -1430,12 +1620,38 @@ impl Stack {
             alloc::vec![raw_sock::PacketMetadata::EMPTY; 4],
             alloc::vec![0u8; Self::RAW_TX_BYTES],
         );
-        self.sockets_mut(home).add(raw_sock::Socket::new(
-            None,
-            Some(ip_to_smoltcp_protocol(protocol)),
-            rx,
-            tx,
-        ))
+        let sock = raw_sock::Socket::new(None, Some(ip_to_smoltcp_protocol(protocol)), rx, tx);
+        let cost = raw_socket_cost(&sock);
+        if !SOCKET_RINGS.reserve(cost) {
+            return None;
+        }
+        Some(self.sockets_mut(home).add(sock))
+    }
+
+    /// Remove a TCP socket from its set and give its rings back.
+    ///
+    /// Every removal goes through one of these doors rather than
+    /// `sockets_mut(..).remove`: the refund is the socket's own capacities
+    /// read back, which is what makes a resize, a listener's teardown and a
+    /// finished `FIN` release exactly what construction reserved.
+    pub(crate) fn drop_tcp(&mut self, home: Home, h: SocketHandle) {
+        let cost = tcp_socket_cost(self.sockets(home).get::<tcp::Socket>(h));
+        self.sockets_mut(home).remove(h);
+        SOCKET_RINGS.release(cost);
+    }
+
+    /// Remove a datagram socket and give its rings back.
+    pub(crate) fn drop_udp(&mut self, home: Home, h: SocketHandle) {
+        let cost = udp_socket_cost(self.sockets(home).get::<udp::Socket>(h));
+        self.sockets_mut(home).remove(h);
+        SOCKET_RINGS.release(cost);
+    }
+
+    /// Remove a raw socket and give its rings back.
+    pub(crate) fn drop_raw(&mut self, home: Home, h: SocketHandle) {
+        let cost = raw_socket_cost(self.sockets(home).get::<raw_sock::Socket>(h));
+        self.sockets_mut(home).remove(h);
+        SOCKET_RINGS.release(cost);
     }
 
     /// The next anonymous local port for `stack` callers inside a `with`.
@@ -1465,20 +1681,33 @@ impl Stack {
         h: &mut SocketHandle,
         want: Home,
         rx_bytes: usize,
-    ) {
+    ) -> Option<()> {
         if *home == want {
-            return;
+            return Some(());
         }
+        let sock = self.sockets(*home).get::<tcp::Socket>(*h);
+        let old_rx = sock.recv_capacity();
         debug_assert!(
-            matches!(
-                self.sockets_mut(*home).get_mut::<tcp::Socket>(*h).state(),
-                tcp::State::Closed
-            ),
+            matches!(sock.state(), tcp::State::Closed),
             "a TCP socket that has left Closed cannot change interface"
         );
-        self.sockets_mut(*home).remove(*h);
-        *h = self.add_tcp_sized(want, rx_bytes);
-        *home = want;
+        self.drop_tcp(*home, *h);
+        match self.add_tcp_sized(want, rx_bytes) {
+            Some(new) => {
+                *h = new;
+                *home = want;
+                Some(())
+            }
+            // The old ring went back before this ask, so rebuilding it in the
+            // socket's own home always fits: the caller keeps a valid handle
+            // and its syscall answers `ENOBUFS`.
+            None => {
+                *h = self
+                    .add_tcp_sized(*home, old_rx)
+                    .expect("the ring just refunded fits again");
+                None
+            }
+        }
     }
 
     /// The same for a datagram socket. The caller's precondition is the same
@@ -1491,13 +1720,28 @@ impl Stack {
         h: &mut SocketHandle,
         want: Home,
         rx_bytes: usize,
-    ) {
+    ) -> Option<()> {
         if *home == want {
-            return;
+            return Some(());
         }
-        self.sockets_mut(*home).remove(*h);
-        *h = self.add_udp_sized(want, rx_bytes);
-        *home = want;
+        let old_rx = self
+            .sockets(*home)
+            .get::<udp::Socket>(*h)
+            .payload_recv_capacity();
+        self.drop_udp(*home, *h);
+        match self.add_udp_sized(want, rx_bytes) {
+            Some(new) => {
+                *h = new;
+                *home = want;
+                Some(())
+            }
+            None => {
+                *h = self
+                    .add_udp_sized(*home, old_rx)
+                    .expect("the ring just refunded fits again");
+                None
+            }
+        }
     }
 }
 
@@ -1804,41 +2048,54 @@ pub(crate) fn alloc_socket(family: u16, typ: u16, protocol: u32) -> Result<usize
     let ns = crate::sched::current_net_ns();
     with_namespace(ns, |stack| {
         let owned = match (family, typ) {
-            (socket::AF_INET, socket::SOCK_STREAM) => Channel::Tcp {
-                // Created on eth0 because that is what most sockets are for;
-                // the first address the socket is given moves it to the
-                // loopback if that is where it belongs. See `Home`.
-                home: Home::Eth,
-                handle: stack.add_tcp(Home::Eth),
-                local: None,
-                connected: false,
-                seen_read: core::cell::Cell::new(u64::MAX),
-                seen_write: core::cell::Cell::new(u64::MAX),
-                arrived_read: core::cell::Cell::new(0),
-                arrived_write: core::cell::Cell::new(0),
-                read_bytes: core::cell::Cell::new(0),
-            },
+            (socket::AF_INET, socket::SOCK_STREAM) => {
+                let Some(handle) = stack.add_tcp(Home::Eth) else {
+                    return Err(crate::err::ENOBUFS);
+                };
+                Channel::Tcp {
+                    // Created on eth0 because that is what most sockets are for;
+                    // the first address the socket is given moves it to the
+                    // loopback if that is where it belongs. See `Home`.
+                    home: Home::Eth,
+                    handle,
+                    local: None,
+                    connected: false,
+                    seen_read: core::cell::Cell::new(u64::MAX),
+                    seen_write: core::cell::Cell::new(u64::MAX),
+                    arrived_read: core::cell::Cell::new(0),
+                    arrived_write: core::cell::Cell::new(0),
+                    read_bytes: core::cell::Cell::new(0),
+                }
+            }
             (socket::AF_INET, socket::SOCK_DGRAM) => {
                 let rx_bytes = udp_rx_bytes(SockOpts::new(typ).rcvbuf);
+                let Some(handle) = stack.add_udp_sized(Home::Eth, rx_bytes) else {
+                    return Err(crate::err::ENOBUFS);
+                };
                 Channel::Udp {
                     home: Home::Eth,
-                    handle: stack.add_udp_sized(Home::Eth, rx_bytes),
+                    handle,
                     peer: None,
                     bound: false,
                     local: None,
                     rx_bytes,
                 }
             }
-            (socket::AF_INET, socket::SOCK_RAW) => Channel::Raw {
-                // The one channel that never moves: a raw socket's destination
-                // is per call, so it cannot be tied to one interface's set.
-                home: Home::Eth,
-                handle: stack.add_raw(Home::Eth, protocol as u8),
-                protocol: protocol as u8,
-                echoed: alloc::sync::Arc::new(crate::sync::spin::RefLock::new(
-                    alloc::collections::VecDeque::new(),
-                )),
-            },
+            (socket::AF_INET, socket::SOCK_RAW) => {
+                let Some(handle) = stack.add_raw(Home::Eth, protocol as u8) else {
+                    return Err(crate::err::ENOBUFS);
+                };
+                Channel::Raw {
+                    // The one channel that never moves: a raw socket's destination
+                    // is per call, so it cannot be tied to one interface's set.
+                    home: Home::Eth,
+                    handle,
+                    protocol: protocol as u8,
+                    echoed: alloc::sync::Arc::new(crate::sync::spin::RefLock::new(
+                        alloc::collections::VecDeque::new(),
+                    )),
+                }
+            }
             // The IPv6 stub: an entry with no smoltcp socket behind it.
             (socket::AF_INET6, _) => Channel::Inet6,
             // Two ways to ask for something that is not here, and Linux
@@ -1996,12 +2253,17 @@ pub(crate) fn tcp_listen(handle: usize, backlog: i32) -> Option<isize> {
         // `bind` and `connect`, and this is the last moment the socket can
         // move - `listen` is what gives it state.
         let want = home_of(endpoint.addr);
-        stack.settle_tcp(
-            &mut home,
-            &mut sock_handle,
-            want,
-            tcp_rx_bytes(entry.opts.rcvbuf),
-        );
+        if stack
+            .settle_tcp(
+                &mut home,
+                &mut sock_handle,
+                want,
+                tcp_rx_bytes(entry.opts.rcvbuf),
+            )
+            .is_none()
+        {
+            return crate::err::ENOBUFS;
+        }
         // smoltcp wants the wildcard as an absent address rather than as
         // `0.0.0.0`, and the two spellings have to agree with what
         // `getsockname` will report.
@@ -2015,13 +2277,15 @@ pub(crate) fn tcp_listen(handle: usize, backlog: i32) -> Option<isize> {
                 port: endpoint.port,
             },
         };
-        let id = stack.open_listener(
+        let Some(id) = stack.open_listener(
             home,
             listen_at,
             backlog,
             sock_handle,
             tcp_rx_bytes(entry.opts.rcvbuf),
-        );
+        ) else {
+            return crate::err::ENOBUFS;
+        };
         entry.channel = Channel::TcpListen {
             id,
             local: endpoint,
@@ -2114,11 +2378,15 @@ pub(crate) fn free_entry(handle: usize) {
                     && let Some((old_home, oldest, _)) = stack.teardown.first().copied()
                 {
                     stack.teardown.remove(0);
-                    stack.sockets_mut(old_home).remove(oldest);
+                    stack.drop_tcp(old_home, oldest);
                 }
                 stack.teardown.push((home, h, entry.opts.reuseaddr));
             } else {
-                stack.sockets_mut(home).remove(h);
+                match &entry.channel {
+                    Channel::Udp { .. } => stack.drop_udp(home, h),
+                    Channel::Raw { .. } => stack.drop_raw(home, h),
+                    _ => {}
+                }
             }
         }
         // The wildcard door's queue is the one piece of a raw channel that is

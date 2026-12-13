@@ -2139,3 +2139,24 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   residual: a concurrent `MAP_FIXED`/`munmap` can still land between the door's
   reservation and the VMA insert — that needs a per-mm mmap lock
   (`docs/notes/` §8.0.54).
+
+- **The socket rings are a machine-wide budget, and a full one is `ENOBUFS`.**
+  A socket's receive and send rings are built when the socket is made (TCP
+  64 KiB + 16 KiB; UDP up to 64 KiB + 64 KiB), where Linux sets the buffer
+  *limits* and charges memory as data arrives — measured on a current host,
+  4 096 idle TCP sockets leave `/proc/net/sockstat`'s `mem` unchanged
+  (`probe_tcp_sock_mem.c`). The descriptor ceiling (65 536) times those rings
+  is ~5 GiB: a `socket()` loop on the run machine's own 2 GiB stopped the
+  machine silently between 13 000 and 14 000 sockets. This kernel now charges
+  every ring against one 256 MiB `MACHINE_SOCKET_BYTES` budget (each socket's
+  own capacities plus a record cost), refunds it at every removal door
+  (`drop_tcp`/`drop_udp`/`drop_raw`) and when a namespace dies, and answers
+  `ENOBUFS` — Linux's `sk_alloc` answer — when the next ring does not fit.
+  Pins: `t-socket-buffers` (a stream loop stops at 3 266, a datagram loop at
+  2 014, both on the budget rather than the descriptor table, and closing them
+  serves a new socket); the raw loop reads `stopped at 3266 … done 3266`
+  against the saved silent stop (`build/counter/socket-growth-before.log`).
+  Named divergences: Linux has no such ceiling (the OOM killer is its answer),
+  and 256 MiB serves ~3 300 default TCP sockets against 65 536 descriptors; a
+  lazy ring would raise the count without raising the budget
+  (`docs/notes/` §8.0.55).

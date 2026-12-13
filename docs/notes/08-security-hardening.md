@@ -1675,3 +1675,56 @@ read back 44 ms, one tick past the claim's 40 ms bound on an emulated aarch64 un
 the recorded timing class (`t-sleep-subtick`, §13.27's clock flake); the immediate re-run was
 green, and this round touches no timer or clock code. The SMP reading itself is the named
 four-core measurement above, because the sweep's lanes are one core.
+
+### 8.0.55 A socket's rings are eager, and the socket count multiplied them — **FIXED** (2026-12-14)
+
+Every `socket(AF_INET, SOCK_STREAM)` builds a 64 KiB receive ring and a 16 KiB send ring at
+once (`Stack::add_tcp_sized`); a datagram socket up to 64 KiB + 64 KiB plus its metadata slots
+(`add_udp_sized`), and a listener a pool of up to `LISTEN_POOL_MAX` of them (`open_listener`).
+The **per-socket** caps already named this shape (`TCP_RX_MAX`/`UDP_RX_MAX`: "a handful of
+sockets would end the machine") - but nothing bounded the **count**, and the descriptor ceiling
+is 65 536 (`fs.file-max`, §8.0.29). 65 536 × 80 KiB is ~5 GiB, and a listener's pool or an
+`SO_RCVBUF` raise multiplies it again.
+
+Measured. Linux first (`probe_tcp_sock_mem.c`, Linux 7.3.6): default `SO_RCVBUF` stored 131 072
+and `SO_SNDBUF` stored 16 384, `somaxconn` 4096, and **4 096 idle TCP sockets moved
+`/proc/net/sockstat`'s `alloc` by 4 096 and its `mem` by 0** - Linux charges the rings as data
+arrives, not when the socket is made. This kernel's guest, on the run machine's own 2 GiB
+(`-smp 4 -m 2048`): a loop of `socket()` printed every 1 000 and **stopped between 13 000 and
+14 000** with the machine silent - no `ENOBUFS`, no panic line, the serial ending at
+`made 13000` (`build/counter/socket-growth-before.log`). That is ~1 GiB of eager rings beside the
+kernel; Linux's answer to the pressure, the OOM killer, is not available to an allocator that
+panics (§8.0).
+
+The fix: one machine-wide ring budget, `MACHINE_SOCKET_BYTES` = 256 MiB. A socket's charge is its
+**own capacities read back** - TCP `recv_capacity()+send_capacity()`, datagram/raw payload rings
+plus their metadata slots - plus a 256-byte `SOCKET_RECORD_COST`, so the refund is exact by
+construction. `add_tcp_sized`/`add_udp_sized`/`add_raw` reserve before allocating and answer
+`None`, which every socket door maps to `ENOBUFS` - Linux's own answer from `sk_alloc` when the
+socket cannot be made. Every removal goes through `Stack::drop_tcp`/`drop_udp`/`drop_raw`, which
+read the socket's capacities and refund them: the listener pool and its refills, `close_listener`,
+`reap_teardown`, both teardown evictions (`free_entry`'s and `close_listener`'s), the
+`settle_*`/`resize_*` re-makes, and `free_entry`'s own immediate removals. `Drop for Stack`
+refunds whatever a dying namespace still holds - a namespace can die around descriptors another
+task kept. `settle_tcp`/`settle_udp` rebuild the old ring when their move cannot afford the new
+one, so a refused `bind`/`connect`/`SO_RCVBUF` leaves a valid socket rather than a dangling
+handle.
+
+Measured, and pinned. `t-socket-buffers`: a stream loop stops at **3 266** with `ENOBUFS (105)` -
+the budget's number (256 MiB / 80 KiB), not the descriptor ceiling - closing them serves a new
+socket, and the datagram loop stops at **2 014** on the same budget with the same refund. The
+same loop without the budget is the saved before-reading; with it the raw probe prints
+`stopped at 3266: No buffer space available (os error 105)` then `done 3266` and the machine
+exits cleanly (`build/counter/socket-growth-after.log`). The aarch64 arm caught a **missing
+refund** the x86 arm had hidden behind tick timing: `free_entry`'s teardown eviction removed the
+oldest socket with `remove` instead of `drop_tcp`, so on the slower arm the datagram loop stopped
+at 217 instead of ~2 000. One line, and the refund is exact on both.
+
+Named divergences: Linux carries no such ceiling (its rings are charged as data arrives and the
+OOM killer backs it), and 256 MiB serves ~3 300 default TCP sockets where the file table would
+allow 65 536 - the number is the allocator's, not Linux's. A lazy ring (small at `socket()`,
+sized at `listen`/`connect`) would raise the count without raising the budget; named, not done.
+
+Gate: both arms separately on the same tree, host `1764/0`; x86_64 `PASS 384 programs, 6 lanes,
+kunit 492/0` (`build/gate-sock-x86b.log`), aarch64 `PASS 383 programs, 6 lanes, kunit 474/0`
+(`build/gate-sock-a64b.log`), `t-socket-buffers` passing in both.

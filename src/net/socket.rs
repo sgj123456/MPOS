@@ -1899,12 +1899,17 @@ fn connect_tcp(handle: usize, endpoint: IpEndpoint, nonblock: bool) -> isize {
         // `bind` applies. Free here for the same reason: nothing has used the
         // socket yet.
         let want = super::home_of(endpoint.addr);
-        stack.settle_tcp(
-            home,
-            sock_handle,
-            want,
-            super::tcp_rx_bytes(entry.opts.rcvbuf),
-        );
+        if stack
+            .settle_tcp(
+                home,
+                sock_handle,
+                want,
+                super::tcp_rx_bytes(entry.opts.rcvbuf),
+            )
+            .is_none()
+        {
+            return Err(err::ENOBUFS);
+        }
         // The source port is settled before the socket is borrowed: drawing
         // an ephemeral port needs the whole stack, and the borrow of the
         // socket would be in the way.
@@ -2800,10 +2805,17 @@ fn udp_send(handle: usize, data: &[u8], dst: Option<IpEndpoint>, nonblock: bool)
                 let want = super::home_of(target.addr);
                 let ring = super::udp_rx_bytes(entry.opts.rcvbuf);
                 if ring != *rx_bytes {
-                    stack.resize_udp(*home, sock_handle, ring);
+                    if stack.resize_udp(*home, sock_handle, ring).is_none() {
+                        return Err(err::ENOBUFS);
+                    }
                     *rx_bytes = ring;
                 }
-                stack.settle_udp(home, sock_handle, want, *rx_bytes);
+                if stack
+                    .settle_udp(home, sock_handle, want, *rx_bytes)
+                    .is_none()
+                {
+                    return Err(err::ENOBUFS);
+                }
                 let port = stack.ephemeral();
                 let sock = stack
                     .sockets_mut(*home)
@@ -4701,12 +4713,17 @@ pub(crate) fn handle_bind(args: [usize; 6], from_user: bool) -> isize {
                 // including the wildcard - eth0's. The socket has not been
                 // touched yet, so the move is free; see `Stack::settle_tcp`.
                 let want = super::home_of(endpoint.addr);
-                stack.settle_tcp(
-                    home,
-                    sock_handle,
-                    want,
-                    super::tcp_rx_bytes(entry.opts.rcvbuf),
-                );
+                if stack
+                    .settle_tcp(
+                        home,
+                        sock_handle,
+                        want,
+                        super::tcp_rx_bytes(entry.opts.rcvbuf),
+                    )
+                    .is_none()
+                {
+                    return Err(err::ENOBUFS);
+                }
                 // A port of 0 means "pick one", and it is picked here rather
                 // than at connect: `getsockname` has to be able to answer
                 // before the caller connects to anything, which is the whole
@@ -4771,10 +4788,17 @@ pub(crate) fn handle_bind(args: [usize; 6], from_user: bool) -> isize {
                 let want = super::home_of(endpoint.addr);
                 let ring = super::udp_rx_bytes(entry.opts.rcvbuf);
                 if ring != *rx_bytes {
-                    stack.resize_udp(*home, sock_handle, ring);
+                    if stack.resize_udp(*home, sock_handle, ring).is_none() {
+                        return Err(err::ENOBUFS);
+                    }
                     *rx_bytes = ring;
                 }
-                stack.settle_udp(home, sock_handle, want, *rx_bytes);
+                if stack
+                    .settle_udp(home, sock_handle, want, *rx_bytes)
+                    .is_none()
+                {
+                    return Err(err::ENOBUFS);
+                }
                 let port = if endpoint.port == 0 {
                     stack.ephemeral()
                 } else {
@@ -6120,8 +6144,21 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
                                 tcp::State::Closed
                             )
                         {
-                            stack.sockets_mut(*home).remove(*h);
-                            *h = stack.add_tcp_sized(*home, super::tcp_rx_bytes(stored));
+                            let old_rx =
+                                stack.sockets(*home).get::<tcp::Socket>(*h).recv_capacity();
+                            stack.drop_tcp(*home, *h);
+                            match stack.add_tcp_sized(*home, super::tcp_rx_bytes(stored)) {
+                                Some(new) => *h = new,
+                                None => {
+                                    // The old ring went back before the ask, so
+                                    // rebuilding it fits: the socket stays
+                                    // usable and the option answers `ENOBUFS`.
+                                    *h = stack
+                                        .add_tcp_sized(*home, old_rx)
+                                        .expect("the ring just refunded fits again");
+                                    return crate::err::ENOBUFS;
+                                }
+                            }
                         }
                     }
                     // A listener's pool is where its future connections get
@@ -6191,8 +6228,9 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
             // way a lenient kernel lets a caller set an exotic one and ignore it.
             _ => {}
         }
-    });
-    0
+        0
+    })
+    .unwrap_or(0)
 }
 
 /// Whether an unknown option name at `level` is `EOPNOTSUPP` rather than
