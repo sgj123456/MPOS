@@ -131,9 +131,123 @@ impl NamespaceBudget {
 
 static NET_NAMESPACES: NamespaceBudget = NamespaceBudget::new(NET_NAMESPACE_MAX);
 
+/// How many IPC namespaces may be **alive** at once.
+///
+/// Linux bounds the same set with the per-uid ucount ceiling
+/// `/proc/sys/user/max_ipc_namespaces`. Measured on a current host
+/// (`docs/notes/probes/probe_ipcns_limit.c`, 2026-12-13): a user namespace's
+/// task held 125 239 IPC namespaces through `/proc/self/ns/ipc` descriptors,
+/// then both `unshare(CLONE_NEWIPC)` and the raw `clone(CLONE_NEWIPC)` answered
+/// `ENOSPC`; closing one descriptor let the next unshare through, so the count
+/// is **live**, not creations.
+///
+/// This kernel's ceiling is 64 and machine-wide rather than per-uid - the same
+/// two divergences `NET_NAMESPACE_MAX` and `USER_NAMESPACE_MAX` carry. What it
+/// bounds is a store a program could otherwise pin one descriptor per
+/// namespace: each namespace brings its own `MSGMNI` queues, `SEMMNI`
+/// semaphore sets, `SHMMNI` segments and POSIX queue table, and 65 536
+/// descriptors (`fs.file-max`) times those per-namespace capacities is far past
+/// this machine's heap. A loop of `unshare` that *replaces* its namespace
+/// instead of holding it stays inside the ceiling, which is the sequence Linux
+/// serves; only a live set is counted.
+pub const IPC_NAMESPACE_MAX: usize = 64;
+
+/// A live-count ceiling: a place is taken when the object is made and comes
+/// back when its last reference drops. The network registry's budget cannot be
+/// reused for this - it counts creations, because a net stack is never freed.
+struct LiveBudget {
+    live: AtomicUsize,
+    max: AtomicUsize,
+}
+
+impl LiveBudget {
+    const fn new(max: usize) -> LiveBudget {
+        LiveBudget {
+            live: AtomicUsize::new(0),
+            max: AtomicUsize::new(max),
+        }
+    }
+
+    fn take(&self) -> bool {
+        let mut live = self.live.load(Ordering::Relaxed);
+        loop {
+            if live >= self.max.load(Ordering::Relaxed) {
+                return false;
+            }
+            match self.live.compare_exchange_weak(
+                live,
+                live + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => live = now,
+            }
+        }
+    }
+
+    fn give(&self) {
+        // Saturating, for the same reason `NamespaceBudget::release` is: a
+        // release that raced a `set_max` must not wrap.
+        let _ = self
+            .live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                Some(live.saturating_sub(1))
+            });
+    }
+
+    fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
+}
+
+static IPC_NAMESPACES: LiveBudget = LiveBudget::new(IPC_NAMESPACE_MAX);
+
+/// Take one IPC namespace's place, or answer the machine's refusal.
+///
+/// `unshare` reserves it **before any kind moves** (the rule its USER and NET
+/// reservations keep), so a refusal leaves every namespace untouched; the
+/// object is made later by [`IpcNs::fresh_reserved`], which cannot fail.
+pub fn reserve_ipc_namespace() -> bool {
+    IPC_NAMESPACES.take()
+}
+
+fn release_ipc_namespace() {
+    IPC_NAMESPACES.give();
+}
+
+/// How many IPC namespaces are alive - the pin's window and the file's value.
+pub fn ipc_namespace_count() -> usize {
+    IPC_NAMESPACES.live()
+}
+
+/// `/proc/sys/user/max_ipc_namespaces`: the ceiling this machine enforces.
+pub fn ipc_namespace_max() -> usize {
+    IPC_NAMESPACES.max()
+}
+
+pub fn set_ipc_namespace_max(max: usize) {
+    IPC_NAMESPACES.set_max(max);
+}
+
 /// Take one network namespace's place, or answer the machine's refusal.
 pub fn reserve_net_namespace() -> bool {
     NET_NAMESPACES.try_create()
+}
+
+/// Give back a NET place a **later** refusal in the same `unshare` word
+/// emptied, before this caller minted anything: the one caller is IPC's
+/// ceiling, which is asked after NET's.
+pub fn release_net_namespace() {
+    NET_NAMESPACES.release();
 }
 
 /// The machine's net-namespace count, for a diagnostic.
@@ -974,7 +1088,21 @@ pub struct IpcNs {
 impl IpcNs {
     /// A fresh namespace, owned by `owner` - the user namespace its maker stood
     /// in, which is what a `setns` into it asks for `CAP_SYS_ADMIN`.
-    pub fn fresh(owner: Arc<crate::userns::UserNs>) -> Arc<IpcNs> {
+    ///
+    /// `None` at [`IPC_NAMESPACE_MAX`]: the caller answers `ENOSPC`, Linux's
+    /// answer at its own live ceiling.
+    pub fn fresh(owner: Arc<crate::userns::UserNs>) -> Option<Arc<IpcNs>> {
+        if !reserve_ipc_namespace() {
+            return None;
+        }
+        Some(Self::fresh_reserved(owner))
+    }
+
+    /// A namespace whose place was already taken by [`reserve_ipc_namespace`].
+    ///
+    /// `unshare` takes the place before any namespace kind moves, so the object
+    /// made afterwards cannot fail; the place is released by [`Drop`].
+    pub fn fresh_reserved(owner: Arc<crate::userns::UserNs>) -> Arc<IpcNs> {
         let id = mint_pending(owner);
         let ns = Arc::new(IpcNs { id });
         own(id, &ns);
@@ -997,6 +1125,8 @@ impl Drop for IpcNs {
         crate::sched::sysv_sem::forget(Some(self.id));
         crate::mm::sysv_shm::forget(Some(self.id));
         crate::vfs::mqueue::forget(Some(self.id));
+        // And the live ceiling's place: the object is what the place was for.
+        release_ipc_namespace();
     }
 }
 
@@ -1149,7 +1279,7 @@ mod tests {
         let before = rows();
         let owner = machine_user_ns();
 
-        let ipc = IpcNs::fresh(Arc::clone(&owner));
+        let ipc = IpcNs::fresh(Arc::clone(&owner)).expect("room for an IPC namespace");
         let uts_parent = crate::uts::init(mint());
         let uts = fresh_uts(&uts_parent, Arc::clone(&owner));
         let pid_parent = crate::pidns::PidNs::root(mint());
@@ -1283,7 +1413,7 @@ mod tests {
         // and the mqueue ceiling test computes its baseline from that table's
         // count: the two must not interleave (`docs/notes/` §12.4a).
         let _lock = crate::sched::test_lock::take();
-        let ns = IpcNs::fresh(machine_user_ns());
+        let ns = IpcNs::fresh(machine_user_ns()).expect("room for an IPC namespace");
         let id = ns.id();
         let key = Some(id);
         // One object in each of the four families, each in this namespace.
@@ -1370,6 +1500,32 @@ mod tests {
         // that last reference goes (`Segment`'s `Drop`).
         assert!(segment.is_reapable());
         assert_eq!(mq.name(), name);
+    }
+
+    /// The IPC namespace ceiling is a **live** count: the place is taken when
+    /// the object is made and comes back when its last reference drops - the
+    /// shape Linux's own ucount has (measured, `probe_ipcns_limit.c`: closing
+    /// one descriptor let the next unshare through).
+    #[test]
+    fn an_ipc_namespace_place_comes_back_with_its_object() {
+        let _lock = crate::sched::test_lock::take();
+        let before = ipc_namespace_count();
+        let mut held = alloc::vec::Vec::new();
+        while let Some(ns) = IpcNs::fresh(machine_user_ns()) {
+            held.push(ns);
+        }
+        assert_eq!(held.len(), IPC_NAMESPACE_MAX - before);
+        assert_eq!(ipc_namespace_count(), IPC_NAMESPACE_MAX);
+        assert!(IpcNs::fresh(machine_user_ns()).is_none());
+        // One object drops: its place is the next creation's.
+        held.pop();
+        assert_eq!(ipc_namespace_count(), IPC_NAMESPACE_MAX - 1);
+        let again = IpcNs::fresh(machine_user_ns()).expect("the freed place is usable");
+        assert_eq!(ipc_namespace_count(), IPC_NAMESPACE_MAX);
+        // And every holder dropping returns the ceiling to where it started.
+        drop(again);
+        drop(held);
+        assert_eq!(ipc_namespace_count(), before);
     }
 
     /// The directory's names, pinned as the *complete* list against a measured

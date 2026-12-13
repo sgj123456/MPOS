@@ -7157,12 +7157,17 @@ impl ProcFs {
         });
         sys.add("fs", NodeKind::Dir, fs_knobs);
         // `/proc/sys/user`: Linux's per-user namespace ceilings. This kernel
-        // has one user, so both files are the machine's ceilings rather than a
+        // has one user, so these files are the machine's ceilings rather than a
         // uid's - a named divergence. `max_user_namespaces` counts creations
         // (the object's last drop is a leaf crate's, so a successful creation
         // is never returned) and defaults to 1024; `max_net_namespaces` is the
         // registry's own ceiling and defaults to 64 rather than Linux's 0
         // ("unlimited"), because both stores are ones this kernel must bound.
+        // `max_ipc_namespaces` is the count of **live** IPC namespace objects,
+        // defaulting to 64: Linux's own ucount is live too (measured, closing
+        // the last descriptor returns a place), but its default is
+        // memory-derived and far past what this kernel's per-namespace tables
+        // can hold.
         let user = sys_dir();
         user.add(
             "max_user_namespaces",
@@ -7178,6 +7183,14 @@ impl ProcFs {
             ctl(
                 || alloc::format!("{}\n", crate::vfs::ns::net_namespace_max()),
                 |text: &str| sysctl_count(text).map(crate::vfs::ns::set_net_namespace_max),
+            ),
+        );
+        user.add(
+            "max_ipc_namespaces",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::ns::ipc_namespace_max()),
+                |text: &str| sysctl_count(text).map(crate::vfs::ns::set_ipc_namespace_max),
             ),
         );
         sys.add("user", NodeKind::Dir, user);

@@ -606,5 +606,84 @@ fn main() {
         libc::mq_unlink(cstring("/mpos-ns-ipc").as_ptr());
     }
 
+    // --- the namespace ceiling is a live count ----------------------------
+    //
+    // Linux's `/proc/sys/user/max_ipc_namespaces` is a per-uid ucount of
+    // **live** namespaces, not creations: measured on a current host
+    // (`docs/notes/probes/probe_ipcns_limit.c`), a task held 125 239 of them
+    // through `/proc/self/ns/ipc` descriptors, then `unshare` and the raw
+    // `clone` both answered `ENOSPC`, and closing one descriptor let the next
+    // unshare through. This kernel's ceiling is 64, machine-wide rather than
+    // per-uid; it is what keeps a program from pinning one descriptor per
+    // namespace and multiplying every per-namespace table by 65 536
+    // (`docs/notes/` §8.0.47).
+    //
+    // The inner namespace's last descriptor goes first: it is a place this
+    // test holds and the count below is exact because of it.
+    drop(inner_ns);
+    let ceiling = std::fs::read_to_string("/proc/sys/user/max_ipc_namespaces")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut held: Vec<libc::c_int> = Vec::new();
+    loop {
+        if unsafe { libc::unshare(libc::CLONE_NEWIPC) } != 0 {
+            break;
+        }
+        let path = cstring("/proc/self/ns/ipc");
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+        if fd < 0 {
+            break;
+        }
+        held.push(fd);
+    }
+    // One place is the namespace this test is standing in (the outer one,
+    // which `outer_ns` also names); the rest are the descriptors just taken.
+    r.check(
+        &format!(
+            "the live ceiling stops at max_ipc_namespaces ({ceiling}, {} held, errno {})",
+            held.len(),
+            errno()
+        ),
+        ceiling == 64 && held.len() + 1 == ceiling && errno() == libc::ENOSPC,
+    );
+    let cloned = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            libc::CLONE_NEWIPC | libc::SIGCHLD,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
+    // At the ceiling the clone is refused, so this branch is dead in the
+    // fixed kernel; a regression that serves it must not let the child run
+    // the rest of this program as a second copy.
+    if cloned == 0 {
+        unsafe { libc::_exit(0) };
+    }
+    r.check(
+        &format!(
+            "and clone(CLONE_NEWIPC) is refused the same way ({cloned}, {})",
+            errno()
+        ),
+        cloned < 0 && errno() == libc::ENOSPC,
+    );
+    // A closed namespace returns its place: the count is live, not a latch.
+    // The descriptor closed must be one the task is not standing in - the
+    // current namespace is still alive through the task's own reference, so
+    // closing its descriptor frees nothing (measured: closing the last fd
+    // left the next unshare answering ENOSPC).
+    if !held.is_empty() {
+        let fd = held.remove(0);
+        unsafe { libc::close(fd) };
+    }
+    let again = unsafe { libc::unshare(libc::CLONE_NEWIPC) };
+    r.check("and closing one namespace returns its place", again == 0);
+    for fd in held {
+        unsafe { libc::close(fd) };
+    }
+
     r.finish()
 }

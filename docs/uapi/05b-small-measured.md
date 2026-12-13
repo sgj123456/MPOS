@@ -1999,3 +1999,17 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   two user-namespace-refusal, ceiling (`2032 messages, errno 12`) and receive-returns-room
   claims; the counterfactuals stop at the queue's `qbytes` (`2176 messages, errno 11`) and
   serve both user-namespace raises (`docs/notes/` §8.0.46).
+
+- **The live IPC-namespace set is capped.** An IPC namespace carries its own `MSGMNI` message
+  queues, `SEMMNI` semaphore sets, `SHMMNI` segments and POSIX queue table, and a
+  `/proc/self/ns/ipc` descriptor keeps one alive after its maker leaves it - so the number of
+  live namespaces is a store, and `fs.file-max`'s 65 536 descriptions multiplied every table.
+  `IPC_NAMESPACE_MAX` is 64 live objects now (machine-wide rather than Linux's per-uid ucount;
+  measured on a current host, 125 239 live namespaces were served and both `unshare` and
+  `clone(CLONE_NEWIPC)` then answered `ENOSPC`, with a closed descriptor returning a place), a
+  place is reserved before any namespace kind moves and returned by the object's last
+  reference, and `/proc/sys/user/max_ipc_namespaces` reads and writes the ceiling. Pins: host
+  `an_ipc_namespace_place_comes_back_with_its_object` and `t-ns-ipc`'s live-ceiling,
+  clone-refusal and close-returns-a-place claims; the counterfactuals skip the door reservation
+  (`1019 held, errno 24`) and keep the place on drop (`60 held, errno 28`) (`docs/notes/`
+  §8.0.47).

@@ -1864,6 +1864,23 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
                 }
                 return crate::err::ENOMEM;
             }
+            // The IPC namespace's ceiling is a **live** count - Linux's ucount
+            // is live, measured by `probe_ipcns_limit.c`: closing one namespace
+            // descriptor returned a place for the next unshare. Its place is
+            // taken here too, because the IPC arm runs after USER and NET and a
+            // refusal must leave every kind unmoved. It is the last reservation;
+            // if it refuses, the places USER and NET took are given back, so a
+            // refused word spends nothing.
+            let wants_ipc = bits & crate::syscall::linux::nr::CLONE_NEWIPC != 0;
+            if wants_ipc && !crate::vfs::ns::reserve_ipc_namespace() {
+                if bits & crate::syscall::linux::nr::CLONE_NEWNET != 0 {
+                    crate::net::release_namespace();
+                }
+                if wants_user {
+                    crate::vfs::ns::release_user_namespace();
+                }
+                return crate::err::ENOSPC;
+            }
             if wants_user {
                 // **The caller moves into a fresh, empty user namespace** - the
                 // shape NET above has, and the one kind whose creation asks for no
@@ -1911,14 +1928,15 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
                     crate::sched::current_user_ns(),
                 )));
             }
-            if bits & crate::syscall::linux::nr::CLONE_NEWIPC != 0 {
+            if wants_ipc {
                 // The caller **moves**, like NET above and unlike PID: the
                 // numbers it has open stop resolving (`EINVAL`, measured) and the
                 // next object it makes is the new namespace's, numbered from 0
                 // again. There is no state to carry across, which is why this is
                 // the shortest arm here - the four tables key themselves by
                 // whatever `current_ipc_ns` answers, and the answer changed.
-                crate::sched::unshare_ipc();
+                // The live ceiling's place was reserved above, before USER moved.
+                crate::sched::unshare_ipc_reserved();
             }
             if bits & crate::syscall::linux::nr::CLONE_NEWCGROUP != 0 {
                 // The caller **moves**, like IPC: the namespace's whole state is

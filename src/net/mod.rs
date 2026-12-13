@@ -3324,6 +3324,14 @@ pub fn reserve_namespace() -> bool {
     crate::vfs::ns::reserve_net_namespace()
 }
 
+/// Give back a place [`reserve_namespace`] took when a **later** part of the
+/// same `unshare` word was refused: the place was reserved and never minted, so
+/// the registry never learned of it. The one caller is IPC's ceiling, which is
+/// asked after NET's in `handle_unshare`.
+pub fn release_namespace() {
+    crate::vfs::ns::release_net_namespace();
+}
+
 /// Make the namespace whose place [`reserve_namespace`] took. The reservation
 /// is spent here; the registry keeps the stack for the rest of the boot.
 pub fn mint_reserved_namespace(owner: Arc<crate::userns::UserNs>) -> u64 {

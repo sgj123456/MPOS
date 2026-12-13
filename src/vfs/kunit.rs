@@ -375,7 +375,10 @@ fn a_dropped_namespace_leaves_no_owner_row(_info: &crate::boot::BootInfo) -> Res
         || {
             let verdict = (|| -> Result<(), String> {
                 sched::unshare_mnt();
-                sched::unshare_ipc();
+                if !super::ns::reserve_ipc_namespace() {
+                    return Err("no room for an IPC namespace".into());
+                }
+                sched::unshare_ipc_reserved();
                 sched::unshare_uts();
                 sched::unshare_time();
                 sched::unshare_pid();

@@ -232,11 +232,12 @@ pub use runtime::{
     task_state, task_wait, thread_group_has_siblings, thread_group_of, thread_snapshots,
     time_offsets, timer_alloc, timer_arm, timer_lines, timer_overrun, timer_remove, timer_state,
     tls_of, trace_options, trace_syscall, tracer_of, try_spawn_user, uid_members, unlock_all,
-    unmap_user, unshare_cgroup, unshare_files, unshare_fs, unshare_ipc, unshare_mnt, unshare_pid,
-    unshare_time, unshare_user, unshare_uts, user_frame_at, user_mapped, user_range_sealed, vfork,
-    vma_copy, vma_count_reached, vma_gaps, vma_kind_at, vma_prot_at, vma_range_free,
-    wait_any_child_event, wait_child_event, wait_for_interrupt, wake, wake_wall_sleepers,
-    with_current_credentials, write_user, write_user_forced_of, write_user_of, yield_now,
+    unmap_user, unshare_cgroup, unshare_files, unshare_fs, unshare_ipc_reserved, unshare_mnt,
+    unshare_pid, unshare_time, unshare_user, unshare_uts, user_frame_at, user_mapped,
+    user_range_sealed, vfork, vma_copy, vma_count_reached, vma_gaps, vma_kind_at, vma_prot_at,
+    vma_range_free, wait_any_child_event, wait_child_event, wait_for_interrupt, wake,
+    wake_wall_sleepers, with_current_credentials, write_user, write_user_forced_of, write_user_of,
+    yield_now,
 };
 
 /// The permissions the VMA covering a page grants - `UFFDIO_COPY` installs the
@@ -332,7 +333,7 @@ pub fn set_ipc_ns(_ns: Option<alloc::sync::Arc<crate::vfs::ns::IpcNs>>) {}
 /// The host has no namespaces to make: `unshare` is machine-compiled, and this
 /// exists only so a host build of the crate that names it still links.
 #[cfg(not(target_os = "none"))]
-pub fn unshare_ipc() {}
+pub fn unshare_ipc_reserved() {}
 
 #[cfg(target_os = "none")]
 pub use runtime::{setns_cgroup, task_cgroup_root_for};

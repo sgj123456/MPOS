@@ -3215,6 +3215,19 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
     // A thread's stack is its own, so `child_stack` picks where it starts; a
     // process ignores the argument and returns from the call on its own stack,
     // exactly as `fork` does.
+    // The child's IPC namespace, first because it is the one creation here that
+    // has a **live** ceiling and can refuse: Linux's answer at its own ceiling
+    // is `ENOSPC`, measured through both doors (`probe_ipcns_limit.c`). Making
+    // it before the net namespace means a net refusal below drops this object
+    // and returns its place, so neither door leaks a reservation.
+    let ipc_ns = if flags & crate::abi::CLONE_NEWIPC != 0 {
+        match crate::vfs::ns::IpcNs::fresh(crate::sched::current_user_ns()) {
+            Some(ns) => Some(ns),
+            None => return crate::err::ENOSPC,
+        }
+    } else {
+        None
+    };
     // A fresh network namespace for the child. Inherited descriptors are no
     // problem: a socket remembers the stack it was made in (`net`'s `HOMES`), so
     // one the child inherits goes on working against *that* stack, exactly as it
@@ -3226,13 +3239,6 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
             return crate::err::ENOMEM;
         };
         Some(id)
-    } else {
-        None
-    };
-    // The child's IPC namespace, by the same rule and in the same layer: the
-    // child moves, the parent stays (measured, `docs/notes/probes/probe_clone_ipc.c`).
-    let ipc_ns = if flags & crate::abi::CLONE_NEWIPC != 0 {
-        Some(crate::vfs::ns::IpcNs::fresh(crate::sched::current_user_ns()))
     } else {
         None
     };
@@ -3381,6 +3387,17 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
         Some(ctx) => ctx,
         None => return err::EINVAL,
     };
+    // The IPC namespace first, for the reason `handle_clone` gives: it is the
+    // creation with a live ceiling and `ENOSPC` as its refusal, and a later net
+    // refusal drops it rather than leaking the place.
+    let ipc_ns = if plan.flags & crate::abi::CLONE_NEWIPC != 0 {
+        match crate::vfs::ns::IpcNs::fresh(crate::sched::current_user_ns()) {
+            Some(ns) => Some(ns),
+            None => return crate::err::ENOSPC,
+        }
+    } else {
+        None
+    };
     // A fresh network namespace for the child, made here for the same reason
     // `handle_clone` makes it: naming `net` belongs to this layer, not `sched`.
     let net_ns = if plan.flags & crate::abi::CLONE_NEWNET != 0 {
@@ -3388,11 +3405,6 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
             return crate::err::ENOMEM;
         };
         Some(id)
-    } else {
-        None
-    };
-    let ipc_ns = if plan.flags & crate::abi::CLONE_NEWIPC != 0 {
-        Some(crate::vfs::ns::IpcNs::fresh(crate::sched::current_user_ns()))
     } else {
         None
     };

@@ -1069,3 +1069,88 @@ claims.
 
 
 
+
+### 8.0.47 The live IPC-namespace set had no ceiling — **FIXED** (2026-12-13)
+
+The IPC namespace is the one kind whose object carries four per-namespace tables of its own:
+`MSGMNI` (4096) message queues, `SEMMNI` (4096) semaphore sets, `SHMMNI` (4096) shared-memory
+segments and the POSIX queue table. A task can pin one namespace per `/proc/self/ns/ipc`
+descriptor, and `fs.file-max` allows 65 536 live descriptions - so a program could hold tens of
+thousands of live namespaces and multiply every per-namespace capacity by that, far past this
+machine's heap, where the allocator panics instead of Linux's OOM killer acting. The USER and NET
+kinds had creation ceilings (§8.0.39, §8.0.32) and the owner-row round (§8.0.42) reclaims an IPC
+namespace's rows when it dies, but nothing counted the **live** ones: the two tables an `IpcNs`
+holds are exactly what a program multiplies by holding the namespace, and the object outlives its
+task whenever a descriptor does.
+
+Measured first. `docs/notes/probes/probe_ipcns_limit.c` (2026-12-13, Linux 7.3.6) runs in a fresh
+user namespace with `RLIMIT_NOFILE` raised, pins each namespace it makes with a descriptor, and
+walks until the kernel refuses:
+
+```
+max_ipc_namespaces=2147483647
+clone(CLONE_NEWIPC) with room: rc=1660009 errno=0
+held 125239 ipc namespaces; unshare(CLONE_NEWIPC) then errno=28
+clone(CLONE_NEWIPC) at the ceiling: rc=-1 errno=28
+after closing one namespace (fd 3, rc 0): unshare rc=0 errno=0
+```
+
+Two facts in that reading beyond the refusal itself. The host's *initial* user namespace held
+`/proc/sys/user/max_ipc_namespaces` = **125239** for uid 1000 (read outside the probe), and the
+loop held exactly that many - the file read from inside the fresh user namespace said 2147483647
+because the charges land on the initial namespace's uid, so the in-namespace reading is not the
+ceiling that applies. And the count is **live**, not creations: closing one namespace's descriptor
+let the next `unshare` through. Both doors answer the same refusal (`ENOSPC`), and the probe's
+first version closed a *count* (`close(held)`) whose number happened to be one of its descriptors;
+`close(first)` makes the release deliberate.
+
+The fix is a live-count ceiling in `src/vfs/ns.rs`, the same file the USER and NET budgets live in:
+
+- `IPC_NAMESPACE_MAX` is **64**, machine-wide and counting live objects. That is two named
+  divergences - Linux's is per-uid and this host's was 125239 - and the same pair `NET_NAMESPACE_MAX`
+  and `USER_NAMESPACE_MAX` already carry.
+- `LiveBudget` is an atomic CAS (`live`/`max`; `give` saturates so a release racing `set_max`
+  cannot wrap). A place is taken by `reserve_ipc_namespace` and returned by `Drop for IpcNs`,
+  after the four `forget` calls that drop the tables' id spaces.
+- `IpcNs::fresh` returns `Option<Arc<IpcNs>>` and reserves; `fresh_reserved` spends a reservation
+  already taken and cannot fail. Both `unshare` and `clone`/`clone3` reserve **before any kind
+  moves**: in `handle_unshare` the IPC question is last, and a refusal gives back the USER and NET
+  places (`vfs::ns::release_user_namespace`, `net::release_namespace`) so a refused word spends
+  nothing; after it no step can fail. In the clone doors the object is made before the net mint
+  (which can refuse `ENOMEM`) and before a task slot exists, so every later refusal drops the
+  object and its place, and a successful clone hands the `Arc` to the child whose exit returns it.
+- `/proc/sys/user/max_ipc_namespaces` reads and writes the budget, beside the USER and NET files
+  under the same directory.
+
+A creation ceiling (NET's shape) was refused: Linux counts live namespaces, and a loop that
+*replaces* its namespace - `unshare` and drop the old one - is a sequence Linux serves without ever
+reaching 125239 live objects; a cap on creations would refuse it. Releasing the place on `unshare`
+instead of on the last reference was refused for the same reason the object is an `Arc`: a
+descriptor or a child can hold the namespace after its maker has left it.
+
+Pins. Host `vfs::ns::tests::an_ipc_namespace_place_comes_back_with_its_object`: fill to the
+ceiling, drop one, the count falls by one and the next `fresh` is served. The test kernel's
+`a_dropped_namespace_leaves_no_owner_row` calls the scheduler arm and now takes its reservation
+first, so the boot also pins that the wiring in `sched::unshare_ipc_reserved` is the reserved one.
+`t-ns-ipc`'s three new claims on both machines, sitting at the live ceiling: `the live ceiling
+stops at max_ipc_namespaces (64, 63 held, errno 28)`, `and clone(CLONE_NEWIPC) is refused the
+same way (-1, 28)`, `and closing one namespace returns its place`. The first version of the third
+claim closed the **last** descriptor - the namespace the task is standing in, whose own reference
+keeps it alive - and the fixed kernel answered `ENOSPC` for the next `unshare`; the claim removes
+`held[0]` now, and the reason is in its comment.
+
+Counterfactuals. (1) Both doors skip the reservation (`wants_ipc && !true` in `handle_unshare`,
+`fresh_reserved` in place of `fresh` in both clone doors), host tests green because they take the
+reserved path: the loop holds 1019 namespaces and stops at `EMFILE`, not the ceiling -
+`FAIL: the live ceiling stops at max_ipc_namespaces (64, 1019 held, errno 24)` - and the raw
+clone is served: `FAIL: and clone(CLONE_NEWIPC) is refused the same way (22, 24)`
+(`build/counter-ipcns-door.log`). (2) `Drop for IpcNs` does not release: the namespaces the
+earlier sections made and left are never returned, so the ceiling claim reddens before the loop
+reaches it - `FAIL: the live ceiling stops at max_ipc_namespaces (64, 60 held, errno 28)` - and
+`FAIL: and closing one namespace returns its place`; the host pin reads `left: 64, right: 63`
+(`build/counter-ipcns-norelease.log`).
+
+Gate: both arms separately on the same tree, host `1756/0`; x86_64 `PASS 382 programs, 6
+lanes, kunit 486/0` (`build/gate-ipcns-x86.log`), aarch64 `PASS 381 programs, 6 lanes, kunit
+468/0` (`build/gate-ipcns-a64.log`). `t-ns-ipc` passed in both arms, with all three new claims.
+The arms were run one at a time for the reason §8.0.30 records.

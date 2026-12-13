@@ -1071,9 +1071,14 @@ pub fn set_ipc_ns(ns: Option<alloc::sync::Arc<crate::vfs::ns::IpcNs>>) {
 /// Move the running task into a fresh IPC namespace, made on the spot: Linux's
 /// `unshare(CLONE_NEWIPC)`, measured to leave every object of the namespace it
 /// came from behind.
+///
+/// The live ceiling's place was taken by `handle_unshare` before any namespace
+/// kind moved, so this cannot refuse and the caller's word is applied whole;
+/// the place comes back with the object's last reference.
 #[cfg(target_os = "none")]
-pub fn unshare_ipc() {
-    set_ipc_ns(Some(crate::vfs::ns::IpcNs::fresh(current_user_ns())));
+pub fn unshare_ipc_reserved() {
+    let ns = crate::vfs::ns::IpcNs::fresh_reserved(current_user_ns());
+    set_ipc_ns(Some(ns));
 }
 
 /// Move the running task into a cgroup namespace: the view-root becomes the
