@@ -24,9 +24,9 @@
 //! sequence mean something rather than being four calls in a hopeful order.
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::sync::spin::RefLock;
 
@@ -515,11 +515,51 @@ impl Pty {
     }
 }
 
-/// The pair registry: every live pair, by number. The virtual consoles are
-/// minted into it at boot and never leave it; `/dev/ptmx` adds to it as long
-/// as there are numbers left.
-static PAIRS: RefLock<BTreeMap<u32, Arc<Pty>>> = RefLock::new(BTreeMap::new());
-static NEXT_NUMBER: AtomicU32 = AtomicU32::new(1);
+/// The pair registry: every live pair, by number.
+///
+/// The entry is a **weak** handle. A pair lives exactly as long as one of its
+/// own descriptors does - `posix_openpt`'s master or the `/dev/pts/N` slave -
+/// and a closed pair must leave the registry, or a program that opens and
+/// closes `/dev/ptmx` in a loop fills the machine with dead terminals (each
+/// carrying its 64 KiB output queue and the line discipline's input buffer).
+/// Linux's `/proc/sys/kernel/pty/nr` counts live pairs and falls again when the
+/// last one closes; pruning on every read makes the same true here.
+///
+/// The virtual consoles are the exception: their pairs are the machine's for
+/// its life, held in `vcs`, because a getty respawned on `/dev/ttyN` has to
+/// find the terminal it left rather than a fresh one with the default termios
+/// and an empty screen.
+struct Registry {
+    pairs: BTreeMap<u32, Weak<Pty>>,
+    vcs: Vec<Arc<Pty>>,
+}
+
+impl Registry {
+    const fn new() -> Registry {
+        Registry {
+            pairs: BTreeMap::new(),
+            vcs: Vec::new(),
+        }
+    }
+
+    /// Retire every entry whose pair has no descriptor left. Cheap because a
+    /// dead pair is one weak upgrade and the map holds only open terminals.
+    fn prune(&mut self) {
+        self.pairs.retain(|_, pty| pty.strong_count() > 0);
+    }
+
+    fn get(&mut self, number: u32) -> Option<Arc<Pty>> {
+        self.prune();
+        self.pairs.get(&number)?.upgrade()
+    }
+
+    fn all(&mut self) -> Vec<Arc<Pty>> {
+        self.prune();
+        self.pairs.values().filter_map(Weak::upgrade).collect()
+    }
+}
+
+static REGISTRY: RefLock<Registry> = RefLock::new(Registry::new());
 
 /// The numbers a devpts mount publishes for the pairs minted after it.
 ///
@@ -597,18 +637,21 @@ pub fn init() {
 /// backs - the caller names it for the same reason [`Pty::new`] takes it.
 pub(crate) fn allocate(number: u32, slave_dev_id: (u32, u32), slave_mode: u32) -> Arc<Pty> {
     crate::sync::irq::with(|cs| {
-        let mut pairs = PAIRS.borrow(cs).borrow_mut();
-        pairs
-            .entry(number)
-            .or_insert_with(|| {
-                Pty::new(
-                    number,
-                    slave_dev_id,
-                    slave_mode,
-                    NodePerms::new(slave_mode, 0, 0),
-                )
-            })
-            .clone()
+        let mut reg = REGISTRY.borrow(cs).borrow_mut();
+        if let Some(pty) = reg.get(number) {
+            return pty;
+        }
+        let pty = Pty::new(
+            number,
+            slave_dev_id,
+            slave_mode,
+            NodePerms::new(slave_mode, 0, 0),
+        );
+        if number <= VC_COUNT {
+            reg.vcs.push(pty.clone());
+        }
+        reg.pairs.insert(number, Arc::downgrade(&pty));
+        pty
     })
 }
 
@@ -627,41 +670,32 @@ pub fn allocate_dynamic() -> VfsResult<Arc<Pty>> {
     // invented (the probe3.py/probe4.py probes, Linux 7.2.11).
     let options = devpts_options();
     let uid = options.uid.unwrap_or_else(minting_uid);
-    // A plain increment, retried on collision: two opens in a row on one CPU
-    // cannot interleave inside the critical section, but a number that a
-    // boot-time mint already took is not one to hand out twice.
-    loop {
-        let number = NEXT_NUMBER.fetch_add(1, Ordering::Relaxed);
-        if number > MAX {
+    crate::sync::irq::with(|cs| {
+        let mut reg = REGISTRY.borrow(cs).borrow_mut();
+        reg.prune();
+        // The lowest free number, the way Linux's pty ida recycles one. A
+        // monotonic counter would exhaust the pool after `MAX` opens even
+        // though every pair had been closed - the pool's numbers are live
+        // names, not a sequence to spend once.
+        let Some(number) = (VC_COUNT + 1..=MAX).find(|n| !reg.pairs.contains_key(n)) else {
             return Err(VfsError::NoSpace);
-        }
-        if crate::sync::irq::with(|cs| {
-            let mut pairs = PAIRS.borrow(cs).borrow_mut();
-            if pairs.contains_key(&number) {
-                return false;
-            }
-            let perm = NodePerms::new(options.mode, uid, options.gid);
-            pairs.insert(
-                number,
-                Pty::new(number, (PTS_MAJOR, number), options.mode, perm),
-            );
-            true
-        }) {
-            let pty = crate::sync::irq::with(|cs| PAIRS.borrow(cs).borrow()[&number].clone());
-            return Ok(pty);
-        }
-    }
+        };
+        let perm = NodePerms::new(options.mode, uid, options.gid);
+        let pty = Pty::new(number, (PTS_MAJOR, number), options.mode, perm);
+        reg.pairs.insert(number, Arc::downgrade(&pty));
+        Ok(pty)
+    })
 }
 
 /// The pair by number, if it lives.
 pub fn lookup(number: u32) -> Option<Arc<Pty>> {
-    crate::sync::irq::with(|cs| PAIRS.borrow(cs).borrow().get(&number).cloned())
+    crate::sync::irq::with(|cs| REGISTRY.borrow(cs).borrow_mut().get(number))
 }
 
 /// Every live pair, in number order. The console multiplexer subscribes to
 /// each new one, and `/dev/pts` lists the dynamic ones.
 pub fn pairs() -> alloc::vec::Vec<Arc<Pty>> {
-    crate::sync::irq::with(|cs| PAIRS.borrow(cs).borrow().values().cloned().collect())
+    crate::sync::irq::with(|cs| REGISTRY.borrow(cs).borrow_mut().all())
 }
 
 /// How many pairs are open, for `/proc/sys/kernel/pty/nr`.
@@ -1007,9 +1041,10 @@ impl Inode for PtySlave {
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use super::{Ptmx, PtyMaster, PtySlave, allocate, lookup, open_count, pairs};
+    use super::{Ptmx, PtyMaster, PtySlave, allocate, lookup, pairs, vc};
     use crate::vfs::Inode;
     use crate::vfs::termios::{ONLCR, OPOST};
 
@@ -1091,12 +1126,12 @@ mod tests {
 
     #[test]
     fn opening_ptmx_mints_a_fresh_pair_each_time() {
-        // Other tests mint pairs concurrently, so the count only has to move
-        // forward by two, not land exactly there.
-        let before = open_count();
+        // Two opens held at once cannot share a pair. The *global* count is
+        // not the fixture: a reclaiming registry moves it in both directions,
+        // and these tests run beside each other, so the property is the two
+        // distinct numbers - not a delta.
         let a = Ptmx.open_replacement(0).unwrap().unwrap();
         let b = Ptmx.open_replacement(0).unwrap().unwrap();
-        assert!(open_count() >= before + 2, "each open is a new pair");
 
         let (a, b) = (a.as_pty().unwrap().number(), b.as_pty().unwrap().number());
         assert!(a != b, "two opens cannot share a pair");
@@ -1104,6 +1139,35 @@ mod tests {
         // The slaves the numbers name are findable, for `/dev/pts`.
         assert!(lookup(a).is_some() && lookup(b).is_some());
         assert!(pairs().iter().any(|p| p.number() == a));
+    }
+
+    #[test]
+    fn a_closed_pair_leaves_the_registry() {
+        let pty = allocate(905, (136, 905), 0o666);
+        assert!(lookup(905).is_some(), "a live pair is listed");
+        // The last descriptor is the pair's whole life: the registry holds
+        // only a weak handle, so this drop retires the entry. A strong map
+        // here would keep the terminal - and its 64 KiB output queue - for
+        // the rest of the boot, which is what `/proc/sys/kernel/pty/nr`
+        // would show growing on every open/close round.
+        drop(pty);
+        assert!(
+            lookup(905).is_none(),
+            "a pair whose last owner closed is not live"
+        );
+        assert!(!pairs().iter().any(|p| p.number() == 905));
+    }
+
+    #[test]
+    fn a_virtual_console_outlives_its_opener() {
+        let first = vc(1);
+        let address = Arc::as_ptr(&first);
+        drop(first);
+        let again = vc(1);
+        assert!(
+            core::ptr::eq(address, Arc::as_ptr(&again)),
+            "a virtual console's terminal is the machine's, not its opener's"
+        );
     }
 
     #[test]

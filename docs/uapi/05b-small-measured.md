@@ -1856,3 +1856,14 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   now Linux's **`EINVAL`**. Pins: host `mpos_gpu::lease::tests::a_closed_lease_leaves_the_book`
   and `t-drm-lease`'s three new claims on both machines; the counterfactual reddens the list and
   revoke claims (`docs/notes/` §8.0.34).
+
+- **A pty pair's number and memory die with its last descriptor.** The pair registry holds a
+  **weak** handle per pair and prunes it on every lookup or listing, so `/proc/sys/kernel/pty/nr`
+  falls back when the master closes (measured on Linux: `before=3 after_open=4 after_close=3`),
+  where the old strong map kept every closed pair - and its 64 KiB output queue - for the rest of
+  the boot (eight guest rounds: `before 12, after 20`). The virtual consoles are the exception,
+  held strongly for the machine's life so a getty respawn finds the terminal it left, and
+  `/dev/ptmx` reuses the lowest free number rather than spending a monotonic counter until
+  `ENOSPC`. Pins: host `vfs::pty::tests::a_closed_pair_leaves_the_registry` and
+  `a_virtual_console_outlives_its_opener`, plus `t-pty`'s `/proc/sys/kernel/pty/nr` claim on both
+  machines (`docs/notes/` §8.0.35).

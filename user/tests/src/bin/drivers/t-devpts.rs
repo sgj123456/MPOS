@@ -38,6 +38,7 @@
 //! payload always runs as root.
 
 use mpos_user_tests::{Report, host_run};
+use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, CWD, Gid, Mode, OFlags, Uid, chown, mkdirat, open, stat, unlinkat};
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
@@ -72,8 +73,10 @@ fn ioctl(fd: libc::c_int, request: libc::c_ulong, arg: usize) -> (libc::c_long, 
 }
 
 /// The master of a fresh pair, its number asked the way `ptsname`'s caller
-/// asks it (`TIOCGPTN`), and the pair unlocked.
-fn mint() -> Option<u32> {
+/// asks it (`TIOCGPTN`), and the pair unlocked. The master is returned with
+/// the number: a pair lives while one of its ends is open, so a caller that
+/// drops it has no slave left to stat.
+fn mint() -> Option<(OwnedFd, u32)> {
     let master = open(c"/dev/ptmx", OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).ok()?;
     let mut number: u32 = 0;
     let (rc, _) = ioctl(
@@ -93,7 +96,7 @@ fn mint() -> Option<u32> {
     if rc != 0 {
         return None;
     }
-    Some(number)
+    Some((master, number))
 }
 
 /// `/dev/pts/<number>`, spelled as `ptsname` does.
@@ -182,7 +185,7 @@ fn main() {
     if !mount_devpts(&mut r, "mount -t devpts with no options succeeds", A, None) {
         r.finish()
     }
-    let Some(p1) = mint() else {
+    let Some((_master1, p1)) = mint() else {
         r.check("a pair can be minted through /dev/ptmx", false);
         r.finish()
     };
@@ -208,7 +211,7 @@ fn main() {
     ) {
         r.finish()
     }
-    let Some(p2) = mint() else {
+    let Some((_master2, p2)) = mint() else {
         r.check("a second pair can be minted", false);
         r.finish()
     };
@@ -224,7 +227,7 @@ fn main() {
     ) {
         r.finish()
     }
-    let Some(p3) = mint() else {
+    let Some((_master3, p3)) = mint() else {
         r.check("a third pair can be minted", false);
         r.finish()
     };

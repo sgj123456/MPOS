@@ -176,6 +176,17 @@ fn slave_path(number: u32) -> CString {
     CString::new(format!("/dev/pts/{number}")).expect("a path with no NUL in it")
 }
 
+/// `/proc/sys/kernel/pty/nr`: the live-pair count Linux keeps, which is the
+/// one place a caller can see whether closing a pty gave the machine its
+/// terminal back.
+fn pty_nr() -> Option<usize> {
+    std::fs::read_to_string("/proc/sys/kernel/pty/nr")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Put `fd` into canonical or raw mode, the way `stty` does - the line
 /// discipline's own switch, which is what `FIONREAD`'s answer turns on.
 fn set_canon(fd: BorrowedFd<'_>, on: bool) {
@@ -1529,6 +1540,26 @@ fn main() {
         }
         None => r.check("a fresh pty pair is minted for the input-bound case", false),
     }
+
+    // A closed pair is *gone*, not merely forgotten by its opener. Linux's
+    // `/proc/sys/kernel/pty/nr` counts live pairs and falls again on the last
+    // close; a registry of strong handles would keep every terminal - and its
+    // 64 KiB output queue - for the rest of the boot, so a program could
+    // exhaust the machine's heap by opening and closing `/dev/ptmx` in a loop.
+    let before = pty_nr();
+    let mut made = 0usize;
+    for _ in 0..8 {
+        let Some((pair, _)) = mint() else { break };
+        drop(pair);
+        made += 1;
+    }
+    let after = pty_nr();
+    r.check(
+        &format!(
+            "a closed pty pair returns /proc/sys/kernel/pty/nr (before {before:?}, after {after:?}, made {made})"
+        ),
+        made == 8 && before.is_some() && after == before,
+    );
 
     drop(slave);
     drop(master);

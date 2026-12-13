@@ -508,3 +508,39 @@ last two: `a closed lease is gone from the lessee list (got 64, want 0)` and
 `revoking the id of a closed lease is EINVAL (got 0, want -22)`. Full gate
 `build/gate-drlease.log` exit 0: host `1732/0`, x86_64 `pass=377` kunit `158/0`, aarch64
 `pass=376` kunit `152/0`.
+
+### 8.0.35 A pty registry of strong handles outlives the pair it names — **FIXED** (2026-12-13)
+
+`vfs::pty`'s `PAIRS` held one `Arc<Pty>` per pair, and nothing ever removed an entry - the
+comment said the virtual consoles "never leave it", but `/dev/ptmx`'s dynamic pairs were in the
+same map. A program could open and close `/dev/ptmx` in a loop and each round left a dead
+terminal behind, together with the buffers it had grown - up to 64 KiB of output queue and the
+line discipline's input buffer (`TO_MASTER_MAX`, from §8.0.26) - so a few thousand rounds could
+hold hundreds of megabytes, and the allocator panics rather than OOM-killing. `/proc/sys/kernel/pty/nr` is the user-visible count,
+and Linux falls it back when the last end of a pair closes (measured on the host: `before=3
+after_open=4 after_close=3`). This kernel only grew it: on the guest the counterfactual run
+(gate `build/t-pty-counter.log`) measured `before Some(12), after Some(20), made 8`.
+
+The pool had a second, independent defect: `NEXT_NUMBER` was a monotonic `u32`, so even if
+entries had been reclaimed the 4096th open would answer `ENOSPC` for the rest of the boot. The
+numbers are live names, not a sequence to spend once - Linux's pty ida reuses a released one.
+
+The registry is `Registry { pairs: BTreeMap<u32, Weak<Pty>>, vcs: Vec<Arc<Pty>> }` now: an entry
+is a weak handle pruned on every lookup and listing, so the last descriptor is the pair's life;
+the six virtual consoles are held strongly in `vcs` because a respawned getty must find the
+terminal it left (its termios and screen), not a fresh one. `allocate_dynamic` scans for the
+lowest free number instead of incrementing a counter, so a closed number is reused. Host pins:
+`vfs::pty::tests::a_closed_pair_leaves_the_registry` (drop the last `Arc`, `lookup`/`pairs` no
+longer name it) and `a_virtual_console_outlives_its_opener` (the console's address survives its
+opener). The guest pin is `t-pty`'s "a closed pty pair returns `/proc/sys/kernel/pty/nr`", which
+opens and closes eight pairs and requires the count back at its baseline; it passes on both
+machines (`before Some(7), after Some(7), made 8`), and the counterfactual with the old strong
+map reddens exactly it (`before Some(12), after Some(20), made 8`). The devpts tests used to
+mint a pair with a bare `allocate(...)` whose result they dropped; that fixture now keeps the
+binding alive, which is the same lifetime the real device has. The guest `t-devpts` fixture had
+the mirror of the same mistake: its `mint()` returned only the number and dropped the master
+before the test stat'ed `/dev/pts/N`, so the weak registry reclaimed the pair and the first full
+gate after the change failed there on both machines (`stat: ENOENT`); it now returns the master
+with the number like `t-pty`'s fixture does, because a pair lives while one of its ends is open.
+Full gate `build/gate-pty.log` exit 0: host `1734/0`, x86_64 `pass=377` kunit `158/0`, aarch64
+`pass=376` kunit `152/0`.
