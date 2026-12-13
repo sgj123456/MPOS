@@ -70,6 +70,13 @@ const PERM_UID: usize = 4;
 const PERM_GID: usize = 8;
 const PERM_MODE: usize = 20;
 
+/// This kernel's machine-wide message budget (`sched::sysv_msg`'s
+/// `MACHINE_MSG_BYTES`) and the record cost every message adds to it. A named
+/// divergence from Linux's per-queue only accounting: this kernel's allocator
+/// panics where Linux's OOM killer acts, so the machine needs a ceiling (§8.0.46).
+const MACHINE_MSG_BYTES: u64 = 16 << 20;
+const MESSAGE_COST: u64 = 64;
+
 /// `msgctl`'s commands.
 const IPC_RMID: i32 = 0;
 const IPC_SET: i32 = 1;
@@ -766,6 +773,117 @@ fn main() {
         r.check("another user's IPC_RMID is EPERM", code & 16 != 0);
         r.check("another user's msgget on the key is EACCES", code & 32 != 0);
     }
+
+    // --- the capability is the initial user namespace's -------------------
+    //
+    // Linux's `IPC_SET` asks `capable(CAP_SYS_RESOURCE)`, a check against the
+    // **initial** user namespace - not the caller's own. A task that unshared
+    // a user namespace holds the full set there and is still refused; measured
+    // on a current host (`probe_sysv_msg_qbytes_userns.c`): both the initial
+    // IPC namespace and one the task made itself answer `EPERM`, readback
+    // 16384, with `CapEff 000001ffffffffff` printed in between. The queue is
+    // made here, in the initial IPC namespace, and inherited by the child.
+    let guarded = msgget(IPC_PRIVATE, 0o600 | IPC_CREAT);
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "fork");
+    if child == 0 {
+        let uid = unsafe { libc::getuid() };
+        let mut bits = 0u32;
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0 {
+            let _ = std::fs::write("/proc/self/setgroups", "deny");
+            let map = format!("0 {uid} 1\n");
+            let mapped = std::fs::write("/proc/self/uid_map", &map).is_ok()
+                && std::fs::write("/proc/self/gid_map", &map).is_ok();
+            if mapped {
+                bits |= 1;
+                let mut ds = Ds::zeroed();
+                msgctl_raw(guarded, IPC_STAT, ds.ptr());
+                ds.bytes[MSQ_QBYTES..MSQ_QBYTES + 8].copy_from_slice(&32768u64.to_ne_bytes());
+                if msgctl_raw(guarded, IPC_SET, ds.ptr()) == -1 && errno() == libc::EPERM {
+                    bits |= 2;
+                }
+                if unsafe { libc::unshare(libc::CLONE_NEWIPC) } == 0 {
+                    let own = msgget(IPC_PRIVATE, 0o600 | IPC_CREAT);
+                    let mut ds = Ds::zeroed();
+                    msgctl_raw(own, IPC_STAT, ds.ptr());
+                    ds.bytes[MSQ_QBYTES..MSQ_QBYTES + 8].copy_from_slice(&32768u64.to_ne_bytes());
+                    if msgctl_raw(own, IPC_SET, ds.ptr()) == -1 && errno() == libc::EPERM {
+                        bits |= 4;
+                    }
+                    msgctl_raw(own, IPC_RMID, 0);
+                }
+            }
+        }
+        unsafe { libc::_exit(bits as i8 as i32) };
+    }
+    unsafe { libc::waitpid(child, &mut status, 0) };
+    let bits = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status) as u32
+    } else {
+        0xffff
+    };
+    r.check(
+        "a child maps itself a user namespace of its own",
+        bits & 1 != 0,
+    );
+    r.check(
+        "and cannot raise msg_qbytes in the initial IPC namespace",
+        bits & 2 != 0,
+    );
+    r.check("nor in an IPC namespace it made itself", bits & 4 != 0);
+    msgctl_raw(guarded, IPC_RMID, 0);
+
+    // --- the machine's message store has a ceiling ------------------------
+    //
+    // `qbytes` counts payload per queue and the table is per namespace, so
+    // neither bounds what the machine holds: the namespaces a boot can pin
+    // multiply the table, and zero-byte messages spend no `qbytes` at all.
+    // Every message is charged `msgsz + MESSAGE_COST` against one machine-wide
+    // 16 MiB budget, and past it `msgsnd` answers `ENOMEM` - Linux's own
+    // answer when `load_msg` cannot allocate the message (docs/notes §8.0.46).
+    // The queues the claims above made stop holding messages first: the
+    // budget is the machine's, and these are ours.
+    for id in [a, wide, k1, s, t, other, keyed, f, e] {
+        if id >= 0 {
+            msgctl_raw(id, IPC_RMID, 0);
+        }
+    }
+    let store = msgget(IPC_PRIVATE, 0o600 | IPC_CREAT);
+    let mut store_ds = stat(store).expect("IPC_STAT on the store queue");
+    // Room past the machine's budget, so the machine's wall is what a send
+    // meets first - not the queue's own.
+    store_ds.bytes[MSQ_QBYTES..MSQ_QBYTES + 8]
+        .copy_from_slice(&(MACHINE_MSG_BYTES + (1 << 20)).to_ne_bytes());
+    let raised = msgctl_raw(store, IPC_SET, store_ds.ptr()) == 0;
+    r.check("root may raise a queue's qbytes past MSGMNB", raised);
+    if raised {
+        let big = Msg::of(1, 8192, b's');
+        let mut sent: u64 = 0;
+        while msgsnd(store, &big, 8192, IPC_NOWAIT) == 0 {
+            sent += 1;
+        }
+        r.check(
+            &format!(
+                "the machine's store stops at its ceiling, not the queue's ({sent} messages, errno {})",
+                errno()
+            ),
+            errno() == libc::ENOMEM
+                && sent * (8192 + MESSAGE_COST) <= MACHINE_MSG_BYTES
+                && (sent + 1) * (8192 + MESSAGE_COST) > MACHINE_MSG_BYTES,
+        );
+        // One receive returns exactly one message's charge, so the next send
+        // is served: the door is a budget, not a latch.
+        let mut back = Msg::of(0, 0, 0);
+        let took = msgrcv(store, &mut back, 8192, 1, IPC_NOWAIT);
+        let again = msgsnd(store, &big, 8192, IPC_NOWAIT);
+        r.check(
+            &format!("and a receive returns room the next send uses ({took}, {again})"),
+            took == 8192 && again == 0,
+        );
+    } else {
+        println!("skipped: the machine's ceiling needs a qbytes raise only root may make");
+    }
+    msgctl_raw(store, IPC_RMID, 0);
 
     // Clean up what is still ours.
     for id in [a, wide, k1, s, t, other, keyed, f, e] {

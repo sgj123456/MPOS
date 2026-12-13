@@ -1559,6 +1559,7 @@ fn err_of_msg(e: MsgError) -> isize {
         MsgError::NoMsg => err::ENOMSG,
         MsgError::TooSmall => err::E2BIG,
         MsgError::QueueFull => err::EAGAIN,
+        MsgError::OutOfMemory => err::ENOMEM,
     }
 }
 
@@ -1893,8 +1894,19 @@ pub fn handle_msgctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
                         // `IPC_SET` ask a capability gates - and the only
                         // direction it gates: lowering, even below what is
                         // queued, is every owner's to make (measured).
+                        //
+                        // Linux asks `capable(CAP_SYS_RESOURCE)`, which is a
+                        // check against the **initial** user namespace - not
+                        // the caller's own. The difference is the whole guard:
+                        // a task that has just unshared a user namespace holds
+                        // the full set there, and Linux still refuses it in the
+                        // initial IPC namespace *and* in an IPC namespace it
+                        // made itself (measured,
+                        // `docs/notes/probes/probe_sysv_msg_qbytes_userns.c`:
+                        // both raises are `EPERM`, readback 16384, with
+                        // `CapEff 000001ffffffffff` printed in between).
                         let capable = crate::sched::ns_capable_of(
-                            &crate::sched::current_user_ns(),
+                            &crate::vfs::ns::machine_user_ns(),
                             crate::cred::CAP_SYS_RESOURCE,
                         );
                         if !capable {

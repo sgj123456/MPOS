@@ -1983,3 +1983,19 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   its exit gives the table back; a child fills them and execs this program's helper, which must
   fill them again); the counterfactuals redden the exit claim (`-1`) and, with only the exec hook
   removed, the exec claim alone (`256`) (`docs/notes/` §8.0.45).
+
+- **The SysV message store has a machine ceiling.** A queue is bounded by `msg_qbytes` and a
+  namespace by `MSGMNI`, both of which multiply by the IPC namespaces a boot can pin, and
+  `qbytes` counts payload only - so a loop of zero-byte messages (each a record in the queue's
+  `Vec`) or one queue per pinned namespace could grow the kernel heap until the allocator
+  panicked, Linux's own numbers relying on its OOM killer instead. Every queued message now
+  holds `len + 64` of a machine-wide 16 MiB budget, released by a receive, an `IPC_RMID` or a
+  namespace's death; past it `msgsnd` answers `ENOMEM`, Linux's `load_msg` failure answer (a
+  named divergence, because Linux's limits are per queue and per namespace). The audit also
+  fixed `IPC_SET`'s guard: Linux's `capable(CAP_SYS_RESOURCE)` is a check against the **initial**
+  user namespace, measured with a task holding `CapEff 000001ffffffffff` in a fresh namespace -
+  refused with `EPERM` in both the initial IPC namespace and one it made itself - where this
+  kernel had asked the caller's own. Pins: two host budget tests and `t-sysv-msg`'s root-raise,
+  two user-namespace-refusal, ceiling (`2032 messages, errno 12`) and receive-returns-room
+  claims; the counterfactuals stop at the queue's `qbytes` (`2176 messages, errno 11`) and
+  serve both user-namespace raises (`docs/notes/` §8.0.46).

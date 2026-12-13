@@ -31,6 +31,11 @@
 //! * the byte budget (`msg_qbytes`, `MSGMNB` 16384 at boot) is what a full
 //!   queue is full of - two 8192-byte messages (`MSGMAX`) fill a fresh one,
 //!   and a third send is `EAGAIN` with `IPC_NOWAIT`;
+//! * that budget is **per queue**, and the table is per namespace, so the
+//!   machine's store is bounded by neither: every message is also charged
+//!   `len + MESSAGE_COST` against [`MACHINE_MSG_BYTES`], one machine-wide
+//!   ceiling. Past it `msgsnd` answers `ENOMEM`, Linux's own answer when
+//!   `load_msg` cannot allocate the message (§8.0.46);
 //! * a blocked send or receive is woken by its opposite number, and answers
 //!   `EIDRM` when the queue is removed underneath it.
 //!
@@ -66,11 +71,99 @@ pub const MODE_MASK: u32 = 0o777;
 pub const MSGMNI: usize = 4_096;
 
 /// The most bytes one message may carry (`MSGMAX`), and the byte budget a
-/// fresh queue starts with (`MSGMNB`). Together they bound what a user can
-/// make this kernel hold: at most `MSGMNB` one-byte messages per queue, and
-/// `MSGMNI` queues.
+/// fresh queue starts with (`MSGMNB`). Together they bound what one queue and
+/// one namespace may hold; what the **machine** holds is
+/// [`MACHINE_MSG_BYTES`]'s, because both of these multiply by the namespaces a
+/// boot can pin.
 pub const MSGMAX: usize = 8_192;
 pub const MSGMNB: usize = 16_384;
+
+/// What one queued message costs the machine's budget: its payload plus the
+/// record's fixed cost.
+///
+/// The fixed part is what bounds a *count*: `qbytes` counts payload, so
+/// zero-byte messages spend nothing of it and a loop of them grows the queue's
+/// `Vec` without limit. Linux charges each one a `msg_msg` header; this is the
+/// same idea, sized for the in-queue record and the allocator's own overhead.
+const MESSAGE_COST: usize = 64;
+
+/// The machine-wide ceiling on what every namespace's queues hold, in payload
+/// bytes plus [`MESSAGE_COST`] per message.
+///
+/// **A named divergence, forced by §8.0's allocator rule.** The per-namespace
+/// limits (`MSGMNI` queues of `MSGMNB` bytes) multiply by the IPC namespaces a
+/// boot can pin through descriptors, and the record cost multiplies again by a
+/// message count the byte budget does not bound - so Linux's own numbers admit
+/// a store far past this machine's heap, where Linux has the OOM killer and
+/// this kernel has a panicking allocator. 16 MiB is a ceiling a lane can always
+/// serve; `msgsnd` past it answers `ENOMEM`, which is Linux's own answer when
+/// `load_msg` cannot allocate the message. The machine keeps its own queues
+/// charged too - a namespace is not a budget.
+pub const MACHINE_MSG_BYTES: usize = 16 << 20;
+
+/// Payload plus record cost currently queued, across every namespace.
+///
+/// The machinery is a value so the arithmetic is host-testable without
+/// touching the machine's store: the same `reserve`/`release` pair drives the
+/// static and a test's own instance.
+struct Budget {
+    ceiling: usize,
+    used: core::sync::atomic::AtomicUsize,
+}
+
+impl Budget {
+    const fn new(ceiling: usize) -> Budget {
+        Budget {
+            ceiling,
+            used: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Take `cost` from the budget, or answer `false` when it does not fit.
+    /// Compare-and-swap rather than `fetch_add` so a refusal never moves the
+    /// counter, and two cores cannot both take the last room.
+    fn reserve(&self, cost: usize) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(cost) else {
+                return false;
+            };
+            if next > self.ceiling {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(seen) => used = seen,
+            }
+        }
+    }
+
+    /// Give `cost` back: a receive, an `IPC_RMID`, or a namespace's death took
+    /// the bytes out of the store.
+    fn release(&self, cost: usize) {
+        use core::sync::atomic::Ordering;
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(cost))
+            });
+    }
+
+    fn used(&self) -> usize {
+        self.used.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+static MESSAGES: Budget = Budget::new(MACHINE_MSG_BYTES);
+
+/// What the machine's message store holds right now - the host pin's window.
+pub fn queued_bytes() -> usize {
+    MESSAGES.used()
+}
 
 /// The receive flags the operations read (`linux/msg.h`).
 pub const MSG_NOERROR: u32 = 0o_10000;
@@ -100,6 +193,8 @@ pub enum MsgError {
     TooSmall,
     /// `MSG_COPY` without `IPC_NOWAIT`.
     Invalid,
+    /// The machine's message store has no room left for another message.
+    OutOfMemory,
 }
 
 /// A queue's identity and permissions: everything `IPC_STAT` reports and
@@ -121,6 +216,9 @@ pub struct Perm {
 struct Message {
     mtype: i64,
     data: Vec<u8>,
+    /// What this message holds of the machine's budget: its payload plus
+    /// [`MESSAGE_COST`], fixed at the send that accepted it.
+    charge: usize,
 }
 
 /// What a queue is beyond its permissions: the messages, the byte budget, and
@@ -140,6 +238,17 @@ struct Inner {
     ctime: i64,
     lspid: u32,
     lrpid: u32,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The messages die with the queue - an `IPC_RMID`, or the namespace
+        // whose table held it - and their share of the machine's budget comes
+        // back with them. Each receive already released its own message, so
+        // what is left here is exactly what is still queued.
+        let held: usize = self.msgs.iter().map(|message| message.charge).sum();
+        MESSAGES.release(held);
+    }
 }
 
 /// One message queue.
@@ -597,12 +706,20 @@ pub fn send_attempt(
     if data.len() > MSGMAX {
         return SendAttempt::Refused(MsgError::TooBig);
     }
+    // The machine's whole store is charged before the queue's own budget is
+    // read: Linux allocates the message first too, and answers `ENOMEM` when
+    // that fails. A refusal here leaves the message with the caller.
+    let cost = data.len() + MESSAGE_COST;
+    if !MESSAGES.reserve(cost) {
+        return SendAttempt::Refused(MsgError::OutOfMemory);
+    }
     // Read out before the borrow below: `Queue::handle` goes through the same
     // `RefCell` this closure holds.
     let handle = queue.handle();
     crate::sync::irq::with(|cs| {
         let mut inner = queue.inner.borrow(cs).borrow_mut();
         if inner.cbytes + data.len() > inner.qbytes {
+            MESSAGES.release(cost);
             if park.is_none() {
                 return SendAttempt::Refused(MsgError::QueueFull);
             }
@@ -610,7 +727,11 @@ pub fn send_attempt(
             return SendAttempt::Blocked;
         }
         inner.cbytes += data.len();
-        inner.msgs.push(Message { mtype, data });
+        inner.msgs.push(Message {
+            mtype,
+            data,
+            charge: cost,
+        });
         inner.stime = now;
         inner.lspid = pid;
         SendAttempt::Done
@@ -713,6 +834,10 @@ pub fn recv_attempt(
         }
         let mut message = inner.msgs.remove(index);
         inner.cbytes = inner.cbytes.saturating_sub(message.data.len());
+        // The bytes leave the machine's store here, before the copy into the
+        // caller's buffer can fail: a receive that loses the message (a bad
+        // destination is `EFAULT` after the take) does not leak its charge.
+        MESSAGES.release(message.charge);
         inner.rtime = now;
         inner.lrpid = pid;
         let take = if message.data.len() > msgsz {
@@ -782,6 +907,9 @@ mod tests {
     /// A send queues and the counters move; the queue is FIFO.
     #[test]
     fn a_send_queues_and_counts() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         assert!(matches!(
             send_attempt(&q, 3, b"hello".to_vec(), 2, 1, None),
@@ -807,6 +935,9 @@ mod tests {
     /// has to be the handle rather than the number.
     #[test]
     fn a_namespace_has_its_own_slot_space() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let ns = Some(0x6963_0001u64);
         let facts = || New {
             key: 0x4d53_4751,
@@ -853,6 +984,9 @@ mod tests {
     /// refuses before the queue is looked at.
     #[test]
     fn a_bad_type_or_size_is_refused() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         assert!(matches!(
             send_attempt(&q, 0, b"x".to_vec(), 1, 1, None),
@@ -869,6 +1003,9 @@ mod tests {
     /// blocking one registers as a waiter.
     #[test]
     fn the_byte_budget_bounds_the_queue() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         assert!(matches!(
             send_attempt(&q, 1, alloc::vec![0u8; MSGMAX], 1, 1, None),
@@ -904,6 +1041,9 @@ mod tests {
     /// under a bound, and `MSG_EXCEPT`.
     #[test]
     fn the_selection_rules_pick_the_measured_message() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         for mtype in [5i64, 3, 3, 4, 10, 1] {
             send_attempt(&q, mtype, alloc::vec![0u8; 1], 1, 1, None);
@@ -932,6 +1072,9 @@ mod tests {
     /// refusing.
     #[test]
     fn a_short_receive_waits_or_truncates() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         send_attempt(&q, 9, b"abcdef".to_vec(), 1, 1, None);
         assert!(matches!(
@@ -954,6 +1097,9 @@ mod tests {
     /// `MSG_COPY` answers by index without taking.
     #[test]
     fn a_copy_answer_is_by_index_and_takes_nothing() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         send_attempt(&q, 1, b"a".to_vec(), 1, 1, None);
         send_attempt(&q, 2, b"b".to_vec(), 2, 1, None);
@@ -974,6 +1120,9 @@ mod tests {
     /// index 0 whether or not there is one).
     #[test]
     fn a_receive_on_an_empty_queue_waits_or_refuses() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         assert!(matches!(
             recv_attempt(&q, 0, 8, 0, 1, 1, None),
@@ -990,10 +1139,64 @@ mod tests {
     /// the sleepers.
     #[test]
     fn a_removal_wakes_and_ages_the_number() {
+        // The budget is the machine's one counter, so every case that
+        // moves it takes the module lock.
+        let _lock = crate::sched::test_lock::take();
         let q = fresh();
         let id = q.id() as i64;
         remove(MACHINE, id, |_| {});
         assert!(q.removed());
         assert!(lookup(MACHINE, id).is_none());
+    }
+
+    /// The machine's budget arithmetic on its own: the payload and the record
+    /// cost are charged together, the ceiling is a ceiling, and a release is
+    /// exactly what the next reserve may take.
+    #[test]
+    fn the_machine_budget_charges_every_message_and_its_record() {
+        let one = 1 + MESSAGE_COST;
+        let budget = Budget::new(3 * one);
+        assert!(budget.reserve(one));
+        assert!(budget.reserve(one));
+        assert!(budget.reserve(one));
+        assert_eq!(budget.used(), 3 * one);
+        // Not even a zero-byte message fits past the ceiling: the record is
+        // what makes a count bounded at all.
+        assert!(!budget.reserve(MESSAGE_COST));
+        assert_eq!(budget.used(), 3 * one);
+        budget.release(one);
+        assert!(budget.reserve(one));
+        assert_eq!(budget.used(), 3 * one);
+    }
+
+    /// The wiring: a send spends the machine's counter by its own cost, a
+    /// receive gives that cost back, and an `IPC_RMID` gives back whatever is
+    /// still queued.
+    #[test]
+    fn a_send_and_a_receive_move_the_machines_message_store() {
+        let _lock = crate::sched::test_lock::take();
+        let q = fresh();
+        let before = queued_bytes();
+        assert!(matches!(
+            send_attempt(&q, 1, b"hello".to_vec(), 2, 1, None),
+            SendAttempt::Done
+        ));
+        assert_eq!(queued_bytes(), before + 5 + MESSAGE_COST);
+        assert!(matches!(
+            recv_attempt(&q, 0, 16, 0, 3, 1, None),
+            RecvAttempt::Got(1, ref bytes) if bytes == b"hello"
+        ));
+        assert_eq!(queued_bytes(), before);
+        // Two messages queued, then the queue removed: the table stops naming
+        // it, but the store takes the bytes back only when the last holder -
+        // this test's own `Arc` - drops them, which is when the memory is
+        // really free.
+        send_attempt(&q, 1, b"aa".to_vec(), 4, 1, None);
+        send_attempt(&q, 1, b"bb".to_vec(), 5, 1, None);
+        assert_eq!(queued_bytes(), before + 2 * (2 + MESSAGE_COST));
+        remove(MACHINE, q.id() as i64, |_| {});
+        assert_eq!(queued_bytes(), before + 2 * (2 + MESSAGE_COST));
+        drop(q);
+        assert_eq!(queued_bytes(), before);
     }
 }

@@ -1021,5 +1021,51 @@ records: the both-arm invocation is the shape the repository's multi-arm TCG tim
 appear in, and this tree's two arms were green on their own. `t-aio` passed in both, with the
 two new claims.
 
+### 8.0.46 The SysV message store was per queue and per namespace — **FIXED** (2026-12-13)
+
+`sched::sysv_msg` bounded a queue by `msg_qbytes` (16 KiB at creation, raiseable) and a
+namespace by `MSGMNI` (4096 queues), and every IPC namespace has its own table - so neither
+bound was the machine's. A task could pin one namespace per descriptor (bounded only by
+`fs.file-max`, 65 536) and multiply 4096 x 16 KiB by that, and `qbytes` counts **payload**, so
+a loop of zero-byte messages spent none of it and grew the queue's `Vec` without limit. This
+kernel's allocator panics where Linux's OOM killer acts, so a program could end the machine
+without exceeding any limit the module enforced.
+
+The same audit found the capability check on `IPC_SET` asking the **caller's own** user
+namespace. Linux asks `capable(CAP_SYS_RESOURCE)`, which is the *initial* one. Measured on a
+current host (`docs/notes/probes/probe_sysv_msg_qbytes_userns.c`): a task that unshared a user
+namespace prints `CapEff 000001ffffffffff` there and Linux still refuses its raise with `EPERM`
+in the initial IPC namespace **and** in one it made itself (readback 16384 in both). The old
+guard would have served it.
+
+The fix has two halves:
+
+- `MACHINE_MSG_BYTES` is 16 MiB, one machine-wide `Budget` (an atomic CAS, no lock), and every
+  queued message holds `len + MESSAGE_COST` (64) of it. The record cost is what bounds a
+  *count*: `qbytes` cannot see a zero-byte message. A receive, an `IPC_RMID` and a namespace's
+  death release the charge (`Drop for Inner`), and a send past the ceiling answers
+  **`ENOMEM`** - Linux's own answer when `load_msg` cannot allocate the message. This is a
+  named divergence: Linux's limits are per queue and per namespace with the OOM killer as the
+  backstop, and this kernel has no backstop.
+- `IPC_SET` asks `ns_capable_of(machine_user_ns(), CAP_SYS_RESOURCE)`, the initial user
+  namespace's set - which is the question Linux's `capable()` asks.
+
+Pins. Host `the_machine_budget_charges_every_message_and_its_record` (a local `Budget`: three
+messages fit, a zero-byte one does not, a release is exactly what the next reserve takes) and
+`a_send_and_a_receive_move_the_machines_message_store` (the send's exact charge, the receive's
+exact return, and a removed queue's charge held until its last `Arc` drops). `t-sysv-msg`'s
+five new claims on both machines: root's raise is served, the user-namespace child's raise is
+`EPERM` in the initial IPC namespace and in its own, the store stops after **2032** messages
+(16 MiB / (8192 + 64)) with `ENOMEM`, and one receive returns room the next send uses.
+Counterfactuals: with `MACHINE_MSG_BYTES = usize::MAX` the fill stops at the queue's own
+`qbytes` instead - `2176 messages, errno 11` (`build/t-sysv-msg-counter-budget.log`); with the
+guard back on `current_user_ns()` both user-namespace claims redden and the store claims stay
+green (`build/t-sysv-msg-counter-userns.log`).
+
+Gate: both arms separately on the same tree, host `1755/0`; x86_64 `PASS 382 programs, 6
+lanes, kunit 486/0` (`build/gate-sysv-msg-x86.log`), aarch64 `PASS 381 programs, 6 lanes,
+kunit 468/0` (`build/gate-sysv-msg-a64.log`). `t-sysv-msg` passed in both, with all five new
+claims.
+
 
 
