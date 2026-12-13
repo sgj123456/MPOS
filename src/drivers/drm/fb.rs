@@ -671,6 +671,42 @@ pub(crate) fn destroy_handle(handle: usize, ofd: u64) -> isize {
     0
 }
 
+/// Every handle this description still names, released the way `GEM_CLOSE`
+/// would - Linux's `drm_gem_release`, which `drm_file_free` runs for every
+/// object the closing `struct drm_file` holds.
+///
+/// Without this a description that merely closed its card left every buffer it
+/// made in the card's table for the rest of the boot. A `Dumb::resource` holds
+/// its pages, and `RESOURCE_CREATE` allocates all of them up front, so a loop
+/// of open/create/close is guest frames the machine never gets back - and once
+/// the card's 64 handle slots are full it is a card that answers `ENOSPC` to
+/// every later create, for the rest of the boot (`docs/notes/` §8.0).
+///
+/// The handles are collected under the state lock and released outside it:
+/// [`destroy_handle`] takes the same lock and sends device jobs, and a job
+/// parks. A buffer a framebuffer still holds is not freed here - the name goes
+/// and [`drop_fb_hold`] frees the object when that framebuffer goes, which is
+/// the same hand-over `GEM_CLOSE` performs.
+pub(crate) fn release_handles(ofd: u64) {
+    let handles: Vec<u32> = with_state(|st| {
+        st.dumb
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, buffer)| {
+                buffer
+                    .as_ref()
+                    .filter(|buffer| buffer.holders.contains(&ofd))
+                    .map(|_| (slot + 1) as u32)
+            })
+            .collect()
+    });
+    for handle in handles {
+        // `EINVAL` here would mean the handle left between the scan and the
+        // release; either way this description no longer holds it.
+        let _ = destroy_handle(handle as usize, ofd);
+    }
+}
+
 /// `PRIME_HANDLE_TO_FD`: export a handle as a dma-buf descriptor - the door
 /// GBM and the GL stack walk buffers through. Every page of the buffer
 /// becomes real first, so a mapping of the descriptor past what the handle

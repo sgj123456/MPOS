@@ -34,6 +34,13 @@ pub mod abi;
 /// nothing inside it can be checked off the machine, and an EDID one field out
 /// of place is a display no compositor can name.
 pub mod blob;
+/// The card's 3D contexts, one per open file description: the row itself and
+/// the two doors that add and remove it. The table is kernel state, but the
+/// rule that a description's close takes its context away is pure, and
+/// `drivers/drm/` is machine-only - so the leak a missing close hook causes (a
+/// global `Vec` grown by an open/close loop until the allocator ends the
+/// machine) is checked here with a host test instead of only by a boot.
+pub mod contexts;
 /// The DRM cursor's composition: an `ARGB8888` image blended over the `BGRA`
 /// scanout at the pointer, in the one place a host test can reach it. The
 /// driver next to it is never compiled off the machine, and this is the only

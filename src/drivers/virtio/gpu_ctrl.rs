@@ -174,6 +174,12 @@ pub trait GpuDevice: Send {
     /// Make a 3D context - the render server's per-client door.
     fn ctx_create(&mut self, id: u32, context_init: u32, name: &[u8]) -> Result<(), Error>;
 
+    /// Release the context `id` - the close path's mirror of [`Self::ctx_create`],
+    /// and Linux's `VIRTIO_GPU_CMD_CTX_DESTROY` from `virtio_gpu_driver_postclose`.
+    /// It releases what the device held for that context, not the resources the
+    /// context could name: a resource outlives the context that named it.
+    fn ctx_destroy(&mut self, id: u32) -> Result<(), Error>;
+
     /// Bind a resource to a context, so the context's commands may name it.
     fn ctx_attach_resource(&mut self, ctx: u32, resource: u32) -> Result<(), Error>;
 
@@ -1163,6 +1169,10 @@ impl<T: Transport + Send> GpuDevice for Gpu<T> {
 
     fn ctx_create(&mut self, id: u32, context_init: u32, name: &[u8]) -> Result<(), Error> {
         self.ctx_create(id, context_init, name)
+    }
+
+    fn ctx_destroy(&mut self, id: u32) -> Result<(), Error> {
+        self.ctx_destroy(id)
     }
 
     fn ctx_attach_resource(&mut self, ctx: u32, resource: u32) -> Result<(), Error> {

@@ -183,6 +183,15 @@ pub enum Job {
         context_init: u32,
         name: Vec<u8>,
     },
+    /// Release the context `id`: the close path's mirror of `ContextCreate`.
+    ///
+    /// Linux's `virtio_gpu_driver_postclose` sends `VIRTIO_GPU_CMD_CTX_DESTROY`
+    /// when the description that made a context goes, and QEMU frees the
+    /// host's vrend context with it. A context never destroyed is a host
+    /// context outliving every client that made it - and on this side a row
+    /// the table has already dropped, so the command is fire-and-forget and
+    /// its answer is not a fact anyone can act on.
+    ContextDestroy { id: u32 },
     /// Submit `stream` to context `ctx`, under the fence id `fence`.
     ///
     /// The one job whose payload is a caller's bytes rather than a shape this
@@ -384,6 +393,7 @@ fn perform(device: &mut dyn GpuDevice, kind: &Job) -> isize {
             context_init,
             name,
         } => device.ctx_create(*id, *context_init, name),
+        Job::ContextDestroy { id } => device.ctx_destroy(*id),
         Job::Submit3d {
             ctx,
             ring_idx,

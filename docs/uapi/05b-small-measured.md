@@ -1918,3 +1918,18 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   an unlock never adds a row, so a caller at the ceiling can free one and retry. Pins: host
   `a_full_table_refuses_a_lock_but_never_an_unlock`, plus `t-lock-max`'s `got 37, made 4096` /
   `freed true, again 0` on both machines (`docs/notes/` §8.0.40).
+
+- **A closed DRM description gives its GEM handles and its 3D context back.** Linux's
+  `drm_file_free` runs `drm_gem_release` for every handle the closing `struct drm_file` holds,
+  and `virtio_gpu_driver_postclose` sends `CTX_DESTROY`; this card released neither on close.
+  The handle half is the machine-killer: `RESOURCE_CREATE` allocates all of a resource's pages up
+  front, the card has 64 slots, and a closed description's slot was never reused - so an
+  open/create/close loop filled the table with guest frames and then answered **`ENOSPC`**
+  (`made 64 of 96, last -28` without the fix) for the rest of the boot. The context half leaked a
+  `CONTEXTS` row per description, and because an `ofd` is a reusable `Arc<File>` address, the next
+  file at that block inherited the old id, its `created` flag (an explicit `CONTEXT_INIT` answered
+  `EEXIST`) and its attached-resource list. `master_closed` now calls `release_handles` and
+  `context_closed` after `release_framebuffers`; a context the device made is destroyed with
+  `Job::ContextDestroy`. Pins: three host `contexts` tests, the test kernel's
+  `drm.a_closed_description_leaves_no_context`, and `t-drm-close`'s 96 open/create/close rounds
+  on both machines - every round served, every handle `1` (`docs/notes/` §8.0.41).

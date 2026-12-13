@@ -79,55 +79,23 @@ fn capset(id: u32, version: u32) -> Option<crate::gpu::virtgpu::Capset> {
     })
 }
 
-/// One open file description's 3D context.
-///
-/// Per *description* rather than per process, for the reason the master is
-/// (`MASTER_OFD`): the identity that survives a seat manager handing a card over
-/// `SCM_RIGHTS` is the description, and Linux's context hangs off
-/// `drm_file->driver_priv`, which is the same thing.
-pub(crate) struct Context {
-    /// The file description that made it - `crate::vfs::File::ofd`.
-    ofd: u64,
-    /// The id the device knows the context by. This card chooses it, from 1: 0 is
-    /// the protocol's "no context", which is what every 2D header carries.
-    pub(crate) id: u32,
-    /// Whether the *device* has been told to make it.
-    ///
-    /// Linux's `context_created`, and the whole reason `CONTEXT_INIT` can answer
-    /// `EEXIST`: the first 3D command a file makes creates the context
-    /// implicitly, so an explicit request arrives second. Only `ensure_context`
-    /// sets it.
-    created: bool,
-    /// The next fence id to hand out for this context.
-    ///
-    /// Per context because a fence id names a command within *that* context's
-    /// rings, which is why Linux allocates a `dma_fence_context` per file rather
-    /// than numbering globally. It starts at 1 so 0 keeps meaning "no fence".
-    next_fence: u64,
-    /// The device resource ids this context has been told about, in the order
-    /// they were attached.
-    ///
-    /// Kept so that a stream or a transfer names each of its resources to the
-    /// device once rather than on every request: [`attach_resources`] sends only
-    /// what is missing from here. Its lifetime is the context's, and a context's
-    /// lifetime is its file description's - so a second file that names the same
-    /// resource is told about it from scratch, which is the guarantee vrend's
-    /// per-context resource table asks for.
-    pub(crate) attached: Vec<u32>,
-}
-
 /// The contexts on the card, one per file description that needed one.
-static CONTEXTS: crate::sync::spin::Locked<Vec<Context>> =
+///
+/// The row and the two doors that add and remove it live in `mpos-gpu`'s
+/// `contexts` (a host test drives them there): this module is machine-only,
+/// and [`context_closed`] is the one thing that keeps the table from being a
+/// heap store an open/close loop grows for the rest of the boot.
+static CONTEXTS: crate::sync::spin::Locked<Vec<crate::gpu::contexts::Context>> =
     crate::sync::spin::Locked::new(Vec::new());
 
 /// Run `f` against the card's 3D contexts, exclusive across cores. The closure
 /// cannot return a borrow, so no caller can carry a context past the call.
-pub(crate) fn with_contexts<R>(f: impl FnOnce(&mut Vec<Context>) -> R) -> R {
+pub(crate) fn with_contexts<R>(f: impl FnOnce(&mut Vec<crate::gpu::contexts::Context>) -> R) -> R {
     CONTEXTS.with_mut(f)
 }
 
 /// Look at the contexts without the right to change them.
-pub(crate) fn read_contexts<R>(f: impl FnOnce(&Vec<Context>) -> R) -> R {
+pub(crate) fn read_contexts<R>(f: impl FnOnce(&Vec<crate::gpu::contexts::Context>) -> R) -> R {
     CONTEXTS.with(f)
 }
 
@@ -140,21 +108,42 @@ static NEXT_CTX_ID: AtomicU32 = AtomicU32::new(1);
 /// Allocating an id is bookkeeping and sends nothing - the command that *uses* a
 /// context is what has to be told, and it is `ensure_context` that does the
 /// telling.
-fn context_of(ofd: u64) -> (u32, bool) {
+pub(crate) fn context_of(ofd: u64) -> (u32, bool) {
     with_contexts(|contexts| {
-        if let Some(existing) = contexts.iter().find(|c| c.ofd == ofd) {
-            return (existing.id, existing.created);
-        }
-        let id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
-        contexts.push(Context {
-            ofd,
-            id,
-            created: false,
-            next_fence: 1,
-            attached: Vec::new(),
+        let context = crate::gpu::contexts::open(contexts, ofd, || {
+            NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed)
         });
-        (id, false)
+        (context.id, context.created)
     })
+}
+
+/// A file description closed: its context leaves the table with it, and the
+/// device is told to destroy it if it was ever made.
+///
+/// Linux's `virtio_gpu_driver_postclose` sends `VIRTIO_GPU_CMD_CTX_DESTROY`
+/// for `vfpriv->context_id`, and this is that hook. The row has to go whether
+/// or not the device knows the context, because an `ofd` is a *reusable
+/// address*: an `Arc<File>`'s address, so a row left behind hands the next
+/// description the same block the old id, a `created` flag that answers its
+/// explicit `CONTEXT_INIT` with `EEXIST`, and an attached-resource list naming
+/// resources it never imported. The close also makes the table's size the
+/// number of *live* descriptions rather than every card open since boot - the
+/// table is kernel heap, so an open/close loop is otherwise a machine that
+/// ends in the allocator's failure handler (`docs/notes/` §8.0).
+pub(crate) fn context_closed(ofd: u64) {
+    if ofd == 0 {
+        return;
+    }
+    let made = with_contexts(|contexts| crate::gpu::contexts::close(contexts, ofd));
+    if let Some(id) = made {
+        // Queued, not called: the device belongs to the render task, and a job
+        // is how every other close-path command reaches it. The answer is
+        // dropped because the client is gone either way; the exit path's `job`
+        // is fire-and-forget for the same reason.
+        let _ = crate::drivers::video::render::job(
+            crate::drivers::video::render::Job::ContextDestroy { id },
+        );
+    }
 }
 
 /// Make sure the device has been told to create this file's context, and answer
@@ -186,7 +175,7 @@ fn ensure_context(ofd: u64, context_init: u32, name: &[u8]) -> Result<u32, isize
         return Err(made);
     }
     with_contexts(|contexts| {
-        if let Some(context) = contexts.iter_mut().find(|c| c.ofd == ofd) {
+        if let Some(context) = crate::gpu::contexts::find_mut(contexts, ofd) {
             context.created = true;
         }
     });
@@ -200,7 +189,7 @@ fn ensure_context(ofd: u64, context_init: u32, name: &[u8]) -> Result<u32, isize
 /// so a mistake there is a missing fence rather than a wrong one.
 fn take_fence(ofd: u64) -> u64 {
     with_contexts(|contexts| {
-        let Some(context) = contexts.iter_mut().find(|c| c.ofd == ofd) else {
+        let Some(context) = crate::gpu::contexts::find_mut(contexts, ofd) else {
             return 0;
         };
         let fence = context.next_fence;

@@ -752,3 +752,61 @@ Pins: host `vfs::locks::tests::a_full_table_refuses_a_lock_but_never_an_unlock` 
 removed runs to the test's 8 192-attempt bound and reads `got 0, made 8192`
 (`build/t-lock-max-counter.log`). Full gate `build/gate-lock2.log` exit 0: host `1744/0`,
 x86_64 `pass=381` kunit `158/0`, aarch64 `pass=380` kunit `152/0`.
+
+### 8.0.41 A closed DRM description left its handles and its 3D context behind — **FIXED** (2026-12-13)
+
+Linux's `drm_file_free` runs `drm_gem_release` over the closing `struct drm_file`'s
+`object_idr`, and `virtio_gpu_driver_postclose` sends `VIRTIO_GPU_CMD_CTX_DESTROY` for the 3D
+context it made. This card's `master_closed` cleaned the master, magics, authorisations, sync
+objects, the two client-capability sets and the framebuffers - every per-description table but
+two: the GEM handles in `DrmState.dumb`, whose `holders` lists still named the closed
+description, and `virtgpu::CONTEXTS`, whose row was pushed by `context_of` and never removed.
+
+The handle half is the one that kills the machine. `RESOURCE_CREATE` allocates every page of the
+resource before it sends the create command, the card has 64 handle slots (`MAX_HANDLES`), and a
+create only reclaims a slot that is `None`; a program that opens `/dev/dri/card0`, makes a
+resource and closes the descriptor therefore leaves both the frames and the slot behind. The
+measured shape is `t-drm-close`: 96 rounds of open / `RESOURCE_CREATE` 64 KiB / close on the
+counterfactual card (both calls in `master_closed` removed) make 64 resources and the 65th
+request answers **`ENOSPC`**, `made 64 of 96, last -28`
+(`build/t-drm-close-counter-serial.log`) - and the 64 resources' 4 MiB of guest frames never come
+back. A caller can ask for up to `PAGES_PER_BUFFER` pages per resource, so the wrong end of the
+slot table is 16 GiB of frames and the machine ends under the allocator's own failure handler
+(§8.0).
+
+The context half is a heap table and a reusable address. `context_of` is reached by
+`CONTEXT_INIT` (which opens the row before it validates the parameters), by resource-create on a
+virgl card, by transfers and by `EXECBUFFER`; one row per description was a `Vec` grown by every
+open/close loop until the allocator stopped the machine. An `ofd` is the `Arc<File>`'s address,
+so a row left behind handed the next description at that block the old id, a `created` flag that
+made its explicit `CONTEXT_INIT` answer `EEXIST` for a context it never made, and an
+`attached` list naming resources it never imported.
+
+The fix is one close hook, in the order Linux releases them. `master_closed` now calls
+`fb::release_handles(ofd)` - the handles are collected under `STATE` and released outside it
+through the same `destroy_handle` `GEM_CLOSE` uses, because a device job parks and the state lock
+must not span it - then `virtgpu::context_closed(ofd)`. That removes the row through
+`mpos-gpu`'s new `contexts` book (`open`, `find_mut`, `close`, host-tested) and, when the device
+was actually told to make the context, queues `Job::ContextDestroy`, the render task's
+`GpuDevice::ctx_destroy` (the device's `ctx_destroy` already existed at the control layer but had
+no trait arm and no job). A row the device never made is dropped without a command.
+
+Pins. Host `contexts::tests::a_closed_description_takes_its_context_with_it` (the reused address
+gets a new id and `created == false`), `a_create_close_loop_keeps_no_context_rows` (10 000 rounds,
+table empty) and `find_mut_answers_only_the_row_it_names`. The test kernel's
+`drm.a_closed_description_leaves_no_context` drives the wiring no host build can see:
+`context_of` opens a row, `master_closed` - the same hook `close(2)` and the exit path call - must
+remove it, and a second open at that address must answer a different id. The counterfactual
+removing both calls in `master_closed` reddens exactly that case (`the context row outlived the
+description that made it`) and the guest (`made 64 of 96, last -28`; serial
+`build/t-drm-close-counter-serial.log`). With the fix, `t-drm-close` makes all 96 resources and
+every create answers handle `1` - the freed slot is the lowest-first one - and the kunit case is
+green (`build/t-drm-close-run2.log`).
+
+What this does **not** close: `CREATE_BLOB` still has no owner field, so a description's blobs
+survive its close until `DESTROY_BLOB` or the store's 64-row / 16 MiB ceiling (§8.0.27). That is
+bounded and cannot grow past the ceiling, so it is the next per-description table rather than a
+part of this fix.
+
+Gate: `build/gate-drm-close.log` exit 0: host `1747/0`, x86_64 `pass=382` kunit `480/0`,
+aarch64 `pass=381` kunit `462/0` (six lanes; the kunit line sums one boot per lane).

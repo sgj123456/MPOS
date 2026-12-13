@@ -8,7 +8,7 @@ use super::abi::{
     NR_MODE_CURSOR, NR_MODE_CURSOR2, NR_OBJ_SETPROPERTY, NR_PAGE_FLIP, NR_RMFB, NR_SETCRTC,
 };
 use super::card::DrmCard;
-use super::fb::{BufferGone, drop_fb_hold, hide_host_cursor, tell_buffer_gone};
+use super::fb::{BufferGone, drop_fb_hold, hide_host_cursor, release_handles, tell_buffer_gone};
 use super::ioctl::user_array;
 use super::props::copy_to_scanout;
 use super::state::{drm_event, read_state, with_state};
@@ -748,7 +748,15 @@ pub fn master_closed(ofd: u64) {
         st.atomic_ofds.retain(|&owner| owner != ofd);
         st.hotspot_ofds.retain(|&owner| owner != ofd);
     });
+    // The objects this description named, then the context it ran them in.
+    // Linux spells the first `drm_gem_release` and the second the driver's
+    // `postclose`; both are what makes the card's tables describe the clients
+    // that are *open*, rather than every client since boot - and an `ofd` is a
+    // reusable address, so a row left behind would be inherited by the next
+    // description the allocator hands that block.
     release_framebuffers(ofd);
+    release_handles(ofd);
+    super::virtgpu::context_closed(ofd);
 }
 
 /// The exit path's half of [`master_closed`].

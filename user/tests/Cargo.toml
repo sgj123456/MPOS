@@ -294,6 +294,10 @@ name = "t-drm-args"
 path = "src/bin/drm/t-drm-args.rs"
 
 [[bin]]
+name = "t-drm-close"
+path = "src/bin/drm/t-drm-close.rs"
+
+[[bin]]
 name = "t-drm-events"
 path = "src/bin/drm/t-drm-events.rs"
 

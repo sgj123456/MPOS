@@ -66,6 +66,10 @@ pub const SUITE: Suite = Suite {
             name: "the_crtc_reports_the_resource_on_the_screen",
             run: the_crtc_reports_the_resource_on_the_screen,
         },
+        Case {
+            name: "a_closed_description_leaves_no_context",
+            run: a_closed_description_leaves_no_context,
+        },
     ],
 };
 
@@ -196,6 +200,60 @@ fn the_crtc_reports_the_resource_on_the_screen(_info: &BootInfo) -> Result<(), S
         back.1,
         own.0,
         own.1
+    );
+    Ok(())
+}
+
+/// A description's close takes its 3D context out of the card's table, and the
+/// next description at the same (reusable) address starts clean.
+///
+/// # Why this cannot be a `t-` program
+///
+/// The table's size is not user-visible. A guest can prove that a closed
+/// description's *handles* come back - a create/close loop past the card's 64
+/// slots refuses `ENOSPC` if they do not - but a context row leaves no such
+/// number behind: it is a `Vec<Context>` in kernel heap, and the only symptom
+/// of a leak is a machine that eventually stops. The wiring is what this case
+/// pins: `context_of` opens the row, `master_closed` is the one hook `close(2)`
+/// and the exit path both call, and the row must be gone after it.
+///
+/// # The claim
+///
+/// A context is per *description*, and an `ofd` is the `Arc<File>`'s address -
+/// so the address is reusable. A row left behind would give the next file the
+/// old id, the `created` flag that answers its explicit `CONTEXT_INIT` with
+/// `EEXIST`, and an attached-resource list naming resources it never imported.
+/// The case therefore asserts both halves: the row is gone, and opening at the
+/// same address yields a different id and `created == false`.
+///
+/// The address is one no live file has. `context_of` is pure bookkeeping - a
+/// device command is only sent by `ensure_context` after a 3D request - so the
+/// case needs no card, and it runs on a machine with no display as an honest
+/// pass.
+fn a_closed_description_leaves_no_context(_info: &BootInfo) -> Result<(), String> {
+    const OFD: u64 = 0xdead_0000_c0de_0001;
+    let (id, created) = super::virtgpu::context_of(OFD);
+    case_check!(
+        !created,
+        "a description that has run no 3D command reports a context the device made"
+    );
+
+    // The close hook both `close(2)` and the exit path run.
+    super::master::master_closed(OFD);
+    let left = super::virtgpu::read_contexts(|contexts| contexts.iter().any(|c| c.ofd == OFD));
+    case_check!(
+        !left,
+        "the context row outlived the description that made it, so the table grows with every \
+         card open and a reused address inherits a file that is gone"
+    );
+
+    // The same address is a new description. A stale row would answer here.
+    let (next, created) = super::virtgpu::context_of(OFD);
+    super::master::master_closed(OFD);
+    case_check!(
+        !created && next != id,
+        "a reused description address answered id {next} created={created} after id {id}: it \
+         inherited a context it never made and its explicit CONTEXT_INIT would answer EEXIST"
     );
     Ok(())
 }
