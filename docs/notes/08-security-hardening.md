@@ -484,3 +484,27 @@ counterfactual that removes the registry check reddens exactly the `ENOSPC` and
 "ceiling of 32 was not passed" claims (`build/t-mqueue-max-counter-lane.log`). Full gate
 `build/gate-mqueuemax.log` exit 0: host `1731/0`, x86_64 `pass=377` kunit `158/0`, aarch64
 `pass=376` kunit `152/0`.
+
+### 8.0.34 A lessee book of strong handles outlives the leases it names — **FIXED** (2026-12-13)
+
+The DRM lease family hands a lessor an id that must keep naming the lease after its descriptor
+has gone to another process - `MODE_REVOKE_LEASE` arrives on the master carrying the id, not the
+fd - so `drivers/drm/master.rs` kept `LESSEES: Vec<(u32, Arc<LeaseSet>)>`. The strong handle was
+the leak: a lease closed **without** a revoke stayed in the table for the rest of the boot, and
+`MODE_CREATE_LEASE` needs only the master, so `CREATE_LEASE` then `close` was a user loop that
+grew a global kernel table with no ceiling. Measured on the guest: 64 create/close rounds left
+`LIST_LESSES` answering **64**, where Linux answers **0** - Linux keeps the book in the lessor's
+file and destroys a lease when its file does - and a revoke of a closed id answered **0** where
+Linux answers `EINVAL` for a lease that no longer exists.
+
+The book holds `Weak<LeaseSet>` now and prunes dead entries on every insert and read
+(`crates/gpu/src/lease.rs`, whose host test drives the book with its own `Arc`s). A live lease is
+bounded by its open file description, itself bounded by `fs.file-max` (§8.0.29), so the stored
+size is the live leases and nothing else - the create/close loop reuses the one row. Pins:
+`t-drm-lease` adds three claims - 64 leases can be created and closed without a revoke, the
+lessee list is back at its baseline, and revoking the id of a closed lease is `EINVAL`. The
+counterfactual (the old strong-`Arc` book, `build/t-drm-lease-counter.log`) reddens exactly the
+last two: `a closed lease is gone from the lessee list (got 64, want 0)` and
+`revoking the id of a closed lease is EINVAL (got 0, want -22)`. Full gate
+`build/gate-drlease.log` exit 0: host `1732/0`, x86_64 `pass=377` kunit `158/0`, aarch64
+`pass=376` kunit `152/0`.

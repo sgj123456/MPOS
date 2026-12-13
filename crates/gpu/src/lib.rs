@@ -45,6 +45,13 @@ pub mod cursor;
 /// queue itself lives in `drivers/drm/`, which only a machine compiles, but
 /// the counting is plain atomics and a host test can drive a budget it owns.
 pub mod events;
+/// The book of lessee ids a DRM master hands out: the id, and a weak handle to
+/// the lease it names. The card's registry is one global table because this
+/// kernel has one master at a time; a lease whose descriptor closes must leave
+/// the book, or a create/close loop grows it for the rest of the boot. The
+/// bookkeeping is pure so a host test can drive it; the ioctls that use it are
+/// pinned by `t-drm-lease` on the machine.
+pub mod lease;
 /// The DRM sync objects' state machine: what a `SYNCOBJ_*` request answers, in
 /// the one place a host test can reach it. The driver next to it is never
 /// compiled off the machine, and this is the family where the authorities

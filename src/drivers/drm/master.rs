@@ -372,10 +372,6 @@ pub(crate) fn leased(lease: Option<&LeaseSet>, id: u32) -> bool {
     lease.is_none_or(|l| l.holds(id))
 }
 
-// A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
-// state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
-// is the one thing a reader of a `static` must not have to go and look up.
-#[allow(clippy::type_complexity)]
 /// The lessee ids `MODE_CREATE_LEASE` has handed out, and the lease each one
 /// names.
 ///
@@ -383,12 +379,14 @@ pub(crate) fn leased(lease: Option<&LeaseSet>, id: u32) -> bool {
 /// `MODE_REVOKE_LEASE` finds it: that request arrives on the master carrying
 /// nothing but the id, because the whole point of a lease is that its
 /// descriptor has gone to another process. This kernel has no per-file lease
-/// list to hang one on, so the id resolves here instead. An entry is dropped
-/// when the lease is revoked; one whose descriptor is closed without a revoke
-/// leaves its id behind, which is the same shape as a Linux `lessee_id` whose
-/// file nobody can name any more.
-static LESSEES: crate::sync::spin::Locked<Vec<(u32, Arc<LeaseSet>)>> =
-    crate::sync::spin::Locked::new(Vec::new());
+/// list to hang one on, so the id resolves here instead - as a **weak** handle,
+/// because the book must not keep a lease alive after its descriptor closes.
+/// Linux drops a lease's entry when the lease's file does, whether it was
+/// revoked or simply closed; a book of `Arc`s would grow for the rest of the
+/// boot on a create/close loop. `LeaseBook` prunes on every insert and read,
+/// and its host test pins that a closed lease leaves it.
+static LESSEES: crate::sync::spin::Locked<crate::gpu::lease::LeaseBook<LeaseSet>> =
+    crate::sync::spin::Locked::new(crate::gpu::lease::LeaseBook::new());
 /// The next lessee id. Linux's is a per-file counter too, and nothing outside
 /// this file compares them for anything but equality.
 static NEXT_LESSEE: AtomicU32 = AtomicU32::new(1);
@@ -458,7 +456,7 @@ pub(crate) fn create_lease(card: &DrmCard, minor: u32, caller: u64, arg: usize) 
         let _ = crate::sched::current_fds().fd_flags_set(fd, crate::vfs::file::FD_CLOEXEC);
     }
     let lessee = NEXT_LESSEE.fetch_add(1, Ordering::Relaxed);
-    LESSEES.with_mut(|all| all.push((lessee, lease)));
+    LESSEES.with_mut(|book| book.insert(lessee, &lease));
     // The header's order: `lessee_id` at 16, `fd` at 20.
     unsafe { ((arg + 16) as *mut u32).write_unaligned(lessee) };
     unsafe { ((arg + 20) as *mut u32).write_unaligned(fd as u32) };
@@ -529,7 +527,7 @@ pub(crate) fn list_lessees(card: &DrmCard, arg: usize) -> isize {
         unsafe { (arg as *mut u32).write_unaligned(0) };
         return 0;
     }
-    let ids: Vec<u32> = LESSEES.with(|all| all.iter().map(|(lessee, _)| *lessee).collect());
+    let ids: Vec<u32> = LESSEES.with_mut(|book| book.ids());
     // The same shared field as `get_lease`'s, so the same order: read the room
     // the caller brought, write the total there is, copy the smaller. (This one
     // read its capacity back *after* writing the answer, which made the
@@ -566,10 +564,7 @@ pub(crate) fn revoke_lease(_card: &DrmCard, caller: u64, arg: usize) -> isize {
         return -13; // EACCES
     }
     let lessee = unsafe { (arg as *const u32).read_unaligned() };
-    let Some(lease) = LESSEES.with_mut(|all| {
-        let at = all.iter().position(|(id, _)| *id == lessee)?;
-        Some(all.remove(at).1)
-    }) else {
+    let Some(lease) = LESSEES.with_mut(|book| book.take(lessee)) else {
         return -22; // EINVAL: there is no such lessee to take back
     };
     lease.revoke();

@@ -1847,3 +1847,12 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   kernel carrying the defect** and only static glibc's hangs: a pin that depends on which libc the
   payload links is a pin of the libc. Two claims redden on the pre-fix kernel
   (`disk-prefix.img`, `FAILED exit=1`) and all four pass on the fixed one.
+
+- **A DRM lease's lessee id dies with the lease's descriptor.** `MODE_LIST_LESSES` reports only
+  live leases: the master's book holds a **weak** handle to each lease, and an entry whose
+  descriptor has closed - revocation or not - is pruned on the next insert or read. This makes a
+  `MODE_CREATE_LEASE`/`close` loop reclaim its row, where the old strong table left every closed
+  lease in `LIST_LESSES` (64 rounds answered 64, Linux answers 0), and a revoke of a closed id is
+  now Linux's **`EINVAL`**. Pins: host `mpos_gpu::lease::tests::a_closed_lease_leaves_the_book`
+  and `t-drm-lease`'s three new claims on both machines; the counterfactual reddens the list and
+  revoke claims (`docs/notes/` §8.0.34).

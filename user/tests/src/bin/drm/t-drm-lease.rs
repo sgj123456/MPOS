@@ -902,6 +902,67 @@ fn main() {
         );
     }
 
+    // --- a closed lease leaves the lessee book ---
+    //
+    // Linux keeps the book in the lessor's file: closing the lease descriptor
+    // destroys the lease, and `LIST_LESSES` stops counting it. This kernel's
+    // book is one global table, so its entries must be reclaimed by the same
+    // event - otherwise `MODE_CREATE_LEASE` + `close` is a user loop that grows
+    // the kernel's heap for the rest of the boot.
+    let before = list_after_revoke(card_fd);
+    let mut closed = Vec::new();
+    let mut made = 0usize;
+    for _ in 0..64 {
+        let mut ids = [crtc];
+        let mut lease = CreateLease {
+            object_ids: ids.as_mut_ptr() as u64,
+            object_count: 1,
+            ..CreateLease::default()
+        };
+        let got = unsafe {
+            ioctl(
+                card_fd,
+                ioc_d(NR_MODE_CREATE_LEASE, 24),
+                (&raw mut lease) as *mut c_void,
+            )
+        };
+        if got < 0 {
+            break;
+        }
+        closed.push(lease.lessee_id);
+        // The descriptor is the lease's only owner: dropping it is Linux's
+        // close, with no REVOKE in between.
+        drop(unsafe { OwnedFd::from_raw_fd(lease.fd as i32) });
+        made += 1;
+    }
+    r.check(
+        &format!("64 leases can be made and closed without a revoke (made {made})"),
+        made == 64,
+    );
+    let after = list_after_revoke(card_fd);
+    r.check(
+        &format!("a closed lease is gone from the lessee list (got {after}, want {before})"),
+        after == before,
+    );
+    // Its id names nothing to take back either - Linux's EINVAL for a lease
+    // that no longer exists.
+    let mut stale = RevokeLease {
+        lessee_id: closed.first().copied().unwrap_or(0),
+    };
+    let got = unsafe {
+        ioctl(
+            card_fd,
+            ioc_d(NR_MODE_REVOKE_LEASE, 4),
+            (&raw mut stale) as *mut c_void,
+        )
+    };
+    check_refused(
+        &mut r,
+        "revoking the id of a closed lease is EINVAL",
+        got,
+        Errno::INVAL,
+    );
+
     // Hand the console back, the way every program that borrows the screen does.
     let got = unsafe { ioctl(tty.as_raw_fd(), io_k(NR_KDSETMODE), KD_TEXT as *mut c_void) };
     check_ok(&mut r, "KDSETMODE(KD_TEXT) restores", got);
