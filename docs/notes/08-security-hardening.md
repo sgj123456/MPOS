@@ -1248,3 +1248,93 @@ Gate: both arms separately on the same tree, host `1758/0`; x86_64 `PASS 382 pro
 lanes, kunit 486/0` (`build/gate-mount-store-x86.log`), aarch64 `PASS 381 programs, 6 lanes,
 kunit 468/0` (`build/gate-mount-store-a64.log`). `t-mount-max` and `t-ns-mnt` passed in both
 arms, with all eleven new claims. The arms were run one at a time for the reason §8.0.30 records.
+
+### 8.0.49 A zombie held its namespaces, and the ceilings with them — **FIXED** (2026-12-13)
+
+`Task.fs_ns`, `Task.ipc_ns` and `Task.cgroup_ns` were released only when the slot's `Task` was
+dropped at the **reap**. Linux releases a task's `nsproxy` in `exit_task_namespaces`, at the end
+of `do_exit` - before the task is a zombie. The difference was measurable in this kernel: a
+program that forked a child which unshared a mount (or IPC) namespace and exited, with the
+parent never waiting, left a live-ceiling place taken and the child's mount table charged to the
+machine's store until something reaped it; 63 such zombies could exhaust the 64-place mount
+ceiling for the rest of the boot, and every one of them still resolved through
+`/proc/<pid>/ns/*`, which Linux does not.
+
+Measured first (`docs/notes/probes/probe_zombie_ns.c`, Linux 7.3.6). The child unshares a user
+namespace, then IPC and MNT, tells the parent through a pipe, and is let go; the parent reads
+the live control, waits for state `Z`, and reads the same doors:
+
+```
+<pid>/ipc: ipc:[4026533103]
+<pid>/mnt: mnt:[4026533046]
+state=Z
+<pid>/ipc: errno=2
+<pid>/mnt: errno=2
+<pid>/user: user:[4026532933]
+<pid>/uts: errno=2
+<pid>/pid: pid:[4026531836]
+<pid>/pid_for_children: errno=2
+<pid>/time_for_children: errno=2
+<pid>/net: errno=2
+<pid>/cgroup: errno=2
+<pid>/time: errno=2
+<pid>/mounts: errno=22
+<pid>/mountinfo: errno=22
+<pid>/cgroup: rc=80 errno=0 first=0::/user.slice/…
+<pid>/uid_map: rc=33 errno=0 first=         0       1000          1
+<pid>/timens_offsets: rc=0 errno=0 first=
+<pid>/status: rc=850 errno=0 nspid=1 first=Name:	probe_zombie_ns
+```
+
+So the split is Linux's: the nsproxy kinds (`mnt`, `ipc`, `uts`, `net`, `cgroup`, `time`) and
+the **children** slots (`pid_for_children`, `time_for_children`) answer `ENOENT` for a zombie;
+`user` resolves because the credentials hold it, and the task's **own** `pid` because the pid
+object does; `/proc/<pid>/mounts` and `mountinfo` are `EINVAL`; and `cgroup`, `uid_map`, `status`
+and `timens_offsets` still read, which this kernel's doors already did.
+
+The fix:
+
+- `Table::release_exited` - the exit-time release that already drops the address space, the
+  frames and the descriptors - takes `fs_ns`, `ipc_ns` and `cgroup_ns` off the task and parks
+  them on the deferred-release queue, now `Deferred::Files` | `Deferred::Namespaces` and drained
+  by the scheduler outside the task table's borrow. The parking is not cosmetic: a mount table's
+  drop runs `Arc<dyn Inode>`/`Arc<dyn FileSystem>` drops, which is filesystem code, and this is
+  the same rule the descriptors follow.
+- `sched::ns_of` answers `None` (`ENOENT`) for an exited task on every entry except `user` and
+  the task's own `pid`; `pid_for_children` is gated like the rest, which is the measurement
+  above and not an inference from the kind.
+- A user namespace is still held (the task's credentials) and the task's own pid namespace is
+  still held (the pid), so those two keep resolving exactly as Linux's do. An **open**
+  `/proc/<pid>/ns/*` descriptor keeps its object alive through the `NsFile`'s `Arc` (Linux's
+  `nsfs` shape), so `nr_mnt_namespaces` falls only when no descriptor holds it.
+- Still held by a zombie and named here: the UTS and time objects (their doors are gated, they
+  are not budgeted, and `MAX_TASKS` bounds the corpses). A later cleanup may take them too; the
+  observable surface already matches.
+
+Pins: `t-ns-mnt`'s guest-only zombie section - fork a child, have it unshare `CLONE_NEWNS|
+CLONE_NEWIPC` and signal, see the live count move by one and the mount store grow; let it exit
+and wait for `Z`; assert the live count is back, the store is back **exactly**, `ns/mnt`,
+`ns/ipc` and `ns/pid_for_children` are `ENOENT`, `ns/user` and `ns/pid` still resolve, and the
+reap changes nothing. Counterfactuals: (1) leaving the namespaces on the corpse reddens exactly
+the two machine-visible claims - `and a zombie holds no mount-namespace place` and `and its
+mount table's store is returned` - while the `ENOENT` claims stay green
+(`build/counter-zombie-hold.log`); (2) `ns_of` without the exited gate reddens exactly
+`a zombie's ns/mnt, ns/ipc and ns/pid_for_children are ENOENT` and leaves the live-count claims
+green (`build/counter-zombie-gate.log`).
+
+One divergence the measurement names and this round leaves alone: `/proc/<pid>/mounts` and
+`mountinfo` render the **reader's** table for every target (`mounts_text` is a plain generator),
+so a zombie does not yet answer the `EINVAL` Linux does, and a live target in another namespace
+is shown the wrong mounts. That is the next round's item - the fix needs a per-target, fallible
+file generator, which no current door has.
+
+Gate: both arms separately on the same tree, host `1758/0`; x86_64 `PASS 382 programs, 6
+lanes, kunit 486/0` (`build/gate-zombie-ns-x86c.log`), aarch64 `PASS 381 programs, 6 lanes,
+kunit 468/0` (`build/gate-zombie-ns-a64.log`). `t-ns-mnt` and `t-ns-time` passed in both arms,
+with the zombie section's eight claims. Two earlier full runs of the same tree recorded
+observations this round does not fix: one reddened `t-tty-vtime`'s three-byte claim with
+`got Ok(2) … bytes [120, 121]` - the pty's `write_input` feeds one byte at a time and wakes per
+byte, so a reader on another core can take a prefix of one write where Linux's tty lock makes it
+whole (the next round's item, named in the commit); the other was a silent lane inside `t-seat`
+after the heartbeat had been advancing (`ticks 7416, wall 29665ms`), the recorded multi-arm TCG
+class (§12.4a). Neither reproduced in the green run.

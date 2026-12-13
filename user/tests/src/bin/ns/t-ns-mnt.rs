@@ -561,5 +561,95 @@ fn main() {
         unsafe { libc::close(fd) };
     }
 
+    // ---- A zombie names no nsproxy namespace and holds no place ----
+    //
+    // Linux releases a task's `nsproxy` in `exit_task_namespaces`, at the end
+    // of `do_exit` - before the task is a zombie. Measured on a current host
+    // (`docs/notes/probes/probe_zombie_ns.c`): a zombie's `ns/mnt`, `ns/ipc`,
+    // `ns/uts`, `ns/net`, `ns/cgroup` and `ns/time` answer `ENOENT`, while
+    // `ns/user` and `ns/pid` still resolve - they live on the credentials and
+    // the pid. This kernel kept every namespace with the corpse until the reap,
+    // so an un-waited child held a live-ceiling place and its mount table's
+    // store for as long as nobody waited. The child here unshares MNT and IPC,
+    // signals that it has, then waits for the parent to let it exit; the parent
+    // reads the machine's own live count and store before and after.
+    if !mpos_user_tests::host_run() {
+        let live_baseline = read_number("/proc/sys/user/nr_mnt_namespaces");
+        let store_baseline = read_number("/proc/sys/fs/mount-bytes");
+        if let (Ok((ready_ro, ready_wo)), Ok((hold_ro, hold_wo))) = (pipe(), pipe()) {
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                drop(ready_ro);
+                drop(hold_wo);
+                let word = (CLONE_NEWNS | libc::CLONE_NEWIPC as usize) as libc::c_long;
+                if unsafe { libc::syscall(libc::SYS_unshare, word) } != 0 {
+                    raw_exit(1);
+                }
+                let _ = write(&ready_wo, b"r");
+                let mut byte = [0u8; 1];
+                let _ = read(&hold_ro, &mut byte);
+                raw_exit(0);
+            }
+            r.check("the zombie's child is forked", child > 0);
+            drop(ready_wo);
+            drop(hold_ro);
+            let mut byte = [0u8; 1];
+            let _ = read(&ready_ro, &mut byte);
+            let live_alive = read_number("/proc/sys/user/nr_mnt_namespaces");
+            let store_alive = read_number("/proc/sys/fs/mount-bytes");
+            r.check(
+                "the child's two namespaces count while it is alive",
+                live_alive == live_baseline.map(|base| base + 1)
+                    && matches!((store_alive, store_baseline), (Some(after), Some(before)) if after > before),
+            );
+            let _ = write(&hold_wo, b"x");
+            // Wait for the kernel to report it as a zombie; the release ran at
+            // exit, so the count and the store must already be back.
+            let mut zombie = false;
+            let mut live_zombie = None;
+            for _ in 0..400 {
+                let stat =
+                    std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+                if stat.contains(") Z ") {
+                    zombie = true;
+                    live_zombie = read_number("/proc/sys/user/nr_mnt_namespaces");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r.check("the child is a zombie", zombie);
+            r.check(
+                "and a zombie holds no mount-namespace place",
+                live_zombie == live_baseline,
+            );
+            r.check(
+                "and its mount table's store is returned",
+                read_number("/proc/sys/fs/mount-bytes") == store_baseline,
+            );
+            let mnt_link = std::fs::read_link(format!("/proc/{child}/ns/mnt"));
+            let ipc_link = std::fs::read_link(format!("/proc/{child}/ns/ipc"));
+            let children_link = std::fs::read_link(format!("/proc/{child}/ns/pid_for_children"));
+            let enoent = |link: &std::io::Result<std::path::PathBuf>| {
+                link.as_ref().err().and_then(|error| error.raw_os_error()) == Some(libc::ENOENT)
+            };
+            r.check(
+                "a zombie's ns/mnt, ns/ipc and ns/pid_for_children are ENOENT",
+                enoent(&mnt_link) && enoent(&ipc_link) && enoent(&children_link),
+            );
+            let user_link = std::fs::read_link(format!("/proc/{child}/ns/user"));
+            let pid_link = std::fs::read_link(format!("/proc/{child}/ns/pid"));
+            r.check(
+                "while ns/user and ns/pid still resolve",
+                user_link.is_ok() && pid_link.is_ok(),
+            );
+            let mut status = 0i32;
+            unsafe { libc::waitpid(child, &mut status, 0) };
+            r.check(
+                "and the reap changes nothing",
+                read_number("/proc/sys/user/nr_mnt_namespaces") == live_baseline,
+            );
+        }
+    }
+
     r.finish()
 }

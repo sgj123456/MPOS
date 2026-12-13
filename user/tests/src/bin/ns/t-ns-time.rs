@@ -370,9 +370,15 @@ fn main() {
     let Ok((report_r, report_w)) = report else {
         r.finish()
     };
+    let hold = pipe();
+    r.check("the child's hold pipe is made", hold.is_ok());
+    let Ok((hold_r, hold_w)) = hold else {
+        r.finish()
+    };
     let child = unsafe { libc::fork() };
     if child == 0 {
         drop(report_r);
+        drop(hold_w);
         let mine = all_clocks();
         // The eighth number is this child's own CPU by the *other* door - see
         // `rusage_self_us`. It is read after the clocks because both count the
@@ -385,11 +391,18 @@ fn main() {
         line.push_str(&format!("{cpu}"));
         let _ = write(&report_w, line.as_bytes());
         drop(report_w);
+        // Stay alive until the parent has read `/proc/<child>/ns/time`: a
+        // zombie's nsproxy kinds answer ENOENT (Linux's `exit_task_namespaces`,
+        // measured), so a child that left at once would make the link below
+        // unreadable for a reason that has nothing to do with the slots.
+        let mut byte = [0u8; 1];
+        let _ = read(&hold_r, &mut byte);
         // The child must not run the rest of this program: `Report` would be
         // printed twice and the exit status would be the child's.
         unsafe { libc::_exit(0) }
     }
     drop(report_w);
+    drop(hold_r);
     let mut text = String::new();
     {
         let mut buf = vec![0u8; 256];
@@ -413,6 +426,9 @@ fn main() {
         "...and the child is in the new namespace, its own slot",
         in_ns.is_some() && in_ns == children_after,
     );
+    // The link has been read; the child may leave now.
+    let _ = write(&hold_w, b"x");
+    drop(hold_w);
     for (slot, (id, offset, name)) in CLOCKS.iter().enumerate() {
         let got = parsed.get(slot).copied().unwrap_or(i64::MIN);
         if *id == CLOCK_PROCESS_CPUTIME_ID {

@@ -932,14 +932,45 @@ pub(crate) fn read_retired<R>(f: impl FnOnce(&Vec<Retired>) -> R) -> R {
 }
 pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 
-/// Descriptions an exited process held, waiting to be dropped.
+/// Resources an exited process held, waiting to be dropped outside the task
+/// table's borrow.
 ///
 /// [`Table::release_exited`] runs with the task table borrowed, and dropping a
 /// description can wake whoever was blocked on it - which needs the table. So
 /// the files are parked here and dropped by the scheduler, which is the one
 /// place that holds no borrow while still running often enough that a released
-/// pipe reaches its reader promptly.
-static RELEASE: RefLock<Vec<crate::vfs::file::FileBatch>> = RefLock::new(Vec::new());
+/// pipe reaches its reader promptly. The namespace objects an exiting task held
+/// ride the same queue for the same reason: a mount table owns
+/// `Arc<dyn Inode>`s and `Arc<dyn FileSystem>`s, whose drops are filesystem
+/// code and may take locks of their own.
+enum Deferred {
+    Files(crate::vfs::file::FileBatch),
+    Namespaces(NamespaceBatch),
+}
+
+/// The `nsproxy`-kind objects a task held - Linux's `exit_task_namespaces`,
+/// taken at exit and dropped outside the table's borrow.
+///
+/// Only the kinds this kernel keeps as objects it can hand over: the mount
+/// namespace (the machine's live ceiling and its mount store), the IPC
+/// namespace (the other live ceiling, with its four tables), and the cgroup
+/// namespace (a root path). A user namespace lives on the credentials and a pid
+/// namespace on the pid, which is why Linux still resolves `ns/user` and
+/// `ns/pid` for a zombie; UTS and time are small objects this kernel's doors
+/// gate on the task being exited, so they are not carried here.
+struct NamespaceBatch {
+    mount: Option<alloc::sync::Arc<crate::vfs::mount::MountTable>>,
+    ipc: Option<alloc::sync::Arc<crate::vfs::ns::IpcNs>>,
+    cgroup: Option<alloc::sync::Arc<crate::vfs::ns::CgroupNs>>,
+}
+
+impl NamespaceBatch {
+    fn is_empty(&self) -> bool {
+        self.mount.is_none() && self.ipc.is_none() && self.cgroup.is_none()
+    }
+}
+
+static RELEASE: RefLock<Vec<Deferred>> = RefLock::new(Vec::new());
 
 /// The cross-core half of `RELEASE`'s exclusion.
 ///
@@ -959,7 +990,20 @@ static RELEASE_CROSS: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
 fn queue_release(files: crate::vfs::file::FileBatch) {
     crate::sync::irq::with(|cs| {
         let _cross = RELEASE_CROSS.lock();
-        RELEASE.borrow(cs).borrow_mut().push(files);
+        RELEASE.borrow(cs).borrow_mut().push(Deferred::Files(files));
+    });
+}
+
+/// Park the namespace objects an exiting task held, for the reason
+/// [`queue_release`] gives: their drops are filesystem code and must not run
+/// under the task table's borrow.
+fn queue_namespaces(batch: NamespaceBatch) {
+    crate::sync::irq::with(|cs| {
+        let _cross = RELEASE_CROSS.lock();
+        RELEASE
+            .borrow(cs)
+            .borrow_mut()
+            .push(Deferred::Namespaces(batch));
     });
 }
 
@@ -972,7 +1016,8 @@ pub(crate) fn drain_release() {
             RELEASE.borrow(cs).borrow_mut().pop()
         });
         match next {
-            Some(files) => drop(files),
+            Some(Deferred::Files(files)) => drop(files),
+            Some(Deferred::Namespaces(namespaces)) => drop(namespaces),
             None => break,
         }
     }
@@ -3979,6 +4024,25 @@ impl Table {
                 continue;
             };
             task.released = true;
+            // Linux's `exit_task_namespaces` runs at the end of `do_exit`, so a
+            // zombie holds no `nsproxy` and its namespace pins die with the
+            // process, not with the reap. Measured on a current host
+            // (`docs/notes/probes/probe_zombie_ns.c`): a zombie's
+            // `/proc/<pid>/ns/{mnt,ipc,uts,net,cgroup,time}` answer `ENOENT`,
+            // while `ns/user` and `ns/pid` still resolve - they live on the
+            // credentials and the pid, and this kernel keeps them there too.
+            // The objects go to the deferred queue for the reason the
+            // descriptors do just below: dropping a mount table drops
+            // `Arc<dyn Inode>`s, which is filesystem code running here would
+            // take under the task table's borrow.
+            let namespaces = NamespaceBatch {
+                mount: task.fs_ns.take(),
+                ipc: task.ipc_ns.take(),
+                cgroup: task.cgroup_ns.take(),
+            };
+            if !namespaces.is_empty() {
+                queue_namespaces(namespaces);
+            }
             // A thread says where it left, and wakes whoever waits there:
             // `pthread_join` sleeps on a futex at exactly this address. The
             // word is written first and the sleepers woken after, because a

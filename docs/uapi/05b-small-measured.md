@@ -2028,3 +2028,19 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   (read-only usage). Pins: two host budget tests, `t-mount-max`'s seven store claims and
   `t-ns-mnt`'s four live-ceiling claims; the counterfactuals redden exactly the `ENOMEM` claim and
   all four ceiling claims (`docs/notes/` §8.0.48).
+
+- **A zombie's namespace files are gone, and its references with them.** Linux's
+  `exit_task_namespaces` runs at the end of `do_exit`, so a zombie's nsproxy kinds do not
+  resolve: measured on a current host (`probe_zombie_ns.c`), `/proc/<pid>/ns/{mnt,ipc,uts,net,
+  cgroup,time,pid_for_children,time_for_children}` answer `ENOENT` while `ns/user` (held by the
+  credentials) and the task's own `ns/pid` (held by the pid) still resolve; `mounts`/`mountinfo`
+  answer `EINVAL`, and `cgroup`/`uid_map`/`status`/`timens_offsets` still read. This kernel now
+  drops `fs_ns`, `ipc_ns` and `cgroup_ns` in `release_exited` (on the scheduler's deferred-drop
+  queue, because a mount table's drop is filesystem code), and `ns_of` gates every entry but
+  `user` and the own `pid` on the task being exited - so an un-waited unsharing child returns its
+  live-ceiling place and its mount store at exit instead of at the reap. Pins: `t-ns-mnt`'s
+  zombie section (live count back, store back exactly, the three ENOENT links, the two that
+  resolve, the reap changing nothing); the counterfactuals redden exactly the two machine-visible
+  claims and the ENOENT claim (`docs/notes/` §8.0.49). A named follow-up: `/proc/<pid>/mounts`
+  and `mountinfo` still render the reader's table for a target, where Linux answers the target's
+  (and `EINVAL` for a zombie).

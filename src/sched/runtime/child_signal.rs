@@ -1219,6 +1219,23 @@ pub fn ns_of(pid: usize, entry: crate::vfs::ns::Entry) -> Option<crate::vfs::ns:
     use crate::vfs::ns::Slot;
     with_table(|t| {
         let task = t.tasks.get(pid).and_then(|slot| slot.as_ref())?;
+        // Linux's `exit_task_namespaces` drops the `nsproxy` at exit, so a
+        // zombie's nsproxy kinds answer `ENOENT`; `user` and the task's **own**
+        // `pid` survive because they live on the credentials and the pid. The
+        // children slots do not: `pid_for_children` and `time_for_children` are
+        // nsproxy fields too. Measured on a current host
+        // (`docs/notes/probes/probe_zombie_ns.c`): a zombie read `user:[…]` and
+        // `pid:[…]` back through `/proc/<pid>/ns/*`, and got `errno=2` from
+        // `mnt`, `ipc`, `uts`, `net`, `cgroup`, `time`, `time_for_children` and
+        // `pid_for_children`.
+        if task.exited
+            && !matches!(
+                (entry.kind, entry.slot),
+                (crate::vfs::ns::Kind::User, _) | (crate::vfs::ns::Kind::Pid, Slot::Own)
+            )
+        {
+            return None;
+        }
         Some(match (entry.kind, entry.slot) {
             // The namespace object, `None` rendered as the machine's own. The
             // number is the object's, so two tasks that unshared separately
