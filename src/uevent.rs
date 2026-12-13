@@ -57,6 +57,82 @@ use crate::sync::spin::RefLock;
 
 use crate::err;
 
+/// A FIFO of answer buffers with a byte ceiling, charged the way a socket's
+/// receive queue is.
+///
+/// The route-netlink family lives under the machine-only `crate::net` gate, so
+/// its receive-queue policy lives here beside the device-event family, where
+/// the host suite can drive it - the same shape as `vfs::ns` owning the
+/// network namespace's creation budget. `max_bytes` is the ceiling a fresh
+/// socket's `SO_RCVBUF` starts at; `per_message` is what one queued answer
+/// costs beside its payload (its own heap allocation), the role Linux's
+/// `skb->truesize` plays when it charges `sk_rmem_alloc`.
+///
+/// A set that does not fit is refused **whole** - a dump cut in the middle is
+/// a protocol lie - and marks the queue overflowed, which the reader's next
+/// receive reports as `ENOBUFS`, the answer a Linux probe got after 250 dump
+/// requests it never read (`build/rtnlprobe/probe3.c`: the first `recv` is
+/// `ENOBUFS`, then the dump's remaining messages). The mark is one-shot, as
+/// Linux's is.
+///
+/// Only the machine build and the host test build carry it: the route family
+/// is the only caller, and a host `--lib` build has neither.
+#[cfg(any(target_os = "none", test))]
+pub(crate) struct AnswerQueue {
+    messages: VecDeque<Vec<u8>>,
+    bytes: usize,
+    max_bytes: usize,
+    per_message: usize,
+    overflowed: bool,
+}
+
+#[cfg(any(target_os = "none", test))]
+impl AnswerQueue {
+    pub(crate) const fn new(max_bytes: usize, per_message: usize) -> AnswerQueue {
+        AnswerQueue {
+            messages: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+            per_message,
+            overflowed: false,
+        }
+    }
+
+    /// Offer one request's whole answer set. `false` says the set did not fit
+    /// and nothing was queued.
+    pub(crate) fn push_set(&mut self, set: Vec<Vec<u8>>) -> bool {
+        let cost: usize = set.iter().map(|m| m.len() + self.per_message).sum();
+        if self.bytes + cost > self.max_bytes {
+            self.overflowed = true;
+            return false;
+        }
+        self.bytes += cost;
+        self.messages.extend(set);
+        true
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
+        let message = self.messages.pop_front()?;
+        self.bytes -= message.len() + self.per_message;
+        Some(message)
+    }
+
+    pub(crate) fn front(&self) -> Option<&Vec<u8>> {
+        self.messages.front()
+    }
+
+    /// Whether a receive would answer something now: a queued message, or the
+    /// one-shot overflow report.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.messages.is_empty() || self.overflowed
+    }
+
+    /// Take the overflow report, once.
+    pub(crate) fn take_overflow(&mut self) -> bool {
+        core::mem::take(&mut self.overflowed)
+    }
+}
+
 /// One device event, in the shape userland reads it.
 pub struct Event {
     /// `add`, `remove`, `change`.
@@ -1275,6 +1351,7 @@ pub(crate) mod test_bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// A virtio disk's number and tree position come from the one place that
     /// defines them, and both machines register their disk through the driver.
@@ -1753,5 +1830,49 @@ mod tests {
         assert_eq!(major_of(anon), 0);
         assert_eq!(minor_of(anon), 300);
         assert_ne!(anon, makedev(0, 44), "whose low byte it shares");
+    }
+
+    /// The queue behind a netlink socket stops at its byte ceiling, refuses a
+    /// set whole, and reports the overflow once - the three promises the route
+    /// family's guest pin reads.
+    #[test]
+    fn an_answer_queue_stops_at_its_byte_ceiling() {
+        let mut queue = AnswerQueue::new(100, 20);
+        // Two 40-byte answers cost 2*(40+20)=120 with their per-message
+        // charge: their payload alone would fit, which is why the charge is
+        // the budget's unit and not `len()`.
+        assert!(!queue.push_set(vec![vec![0; 40], vec![0; 40]]));
+        assert!(queue.take_overflow(), "the refused set is reported");
+        assert!(!queue.take_overflow(), "and only once");
+        assert!(!queue.is_ready(), "the refused set queued nothing");
+
+        // One answer fits, and the reader sees the room it frees.
+        assert!(queue.push_set(vec![vec![0; 40]]));
+        assert!(queue.is_ready());
+        assert_eq!(queue.pop().expect("queued").len(), 40);
+        assert!(!queue.is_ready());
+        assert!(!queue.take_overflow(), "no overflow was recorded by a fit");
+    }
+
+    /// A caller that sends without reading can grow the queue until the
+    /// budget is spent, and no further: the payload a reader can drain is at
+    /// most the ceiling, whatever the message count.
+    #[test]
+    fn a_flood_of_small_answers_stops_at_the_budget() {
+        let mut queue = AnswerQueue::new(1000, 4);
+        let mut accepted = 0;
+        for _ in 0..10_000 {
+            if !queue.push_set(vec![vec![0; 8]]) {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(accepted < 10_000, "the queue stopped at its budget");
+        assert!(queue.take_overflow());
+        let mut payload = 0;
+        while let Some(message) = queue.pop() {
+            payload += message.len();
+        }
+        assert!(payload <= 1000, "drained {payload} bytes of payload");
     }
 }

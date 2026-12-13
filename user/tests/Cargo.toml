@@ -1165,6 +1165,10 @@ name = "t-rtc"
 path = "src/bin/signal/t-rtc.rs"
 
 [[bin]]
+name = "t-rtnl-max"
+path = "src/bin/net/t-rtnl-max.rs"
+
+[[bin]]
 name = "t-rusage-maxrss"
 path = "src/bin/sched/t-rusage-maxrss.rs"
 

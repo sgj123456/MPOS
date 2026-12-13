@@ -1867,3 +1867,15 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `ENOSPC`. Pins: host `vfs::pty::tests::a_closed_pair_leaves_the_registry` and
   `a_virtual_console_outlives_its_opener`, plus `t-pty`'s `/proc/sys/kernel/pty/nr` claim on both
   machines (`docs/notes/` §8.0.35).
+
+- **A route-netlink session and its port id die with the socket, and its receive queue is
+  bounded.** Closing the last descriptor of a `socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)` frees
+  the session row, so the same `nl_pid` binds again - a dead row used to answer `EADDRINUSE` for
+  a socket nobody held. The session's answer queue is charged against the `SO_RCVBUF` Linux gives
+  a fresh route socket (measured `212992`), each answer costing its payload plus a per-message
+  allocation charge; a whole answer set that does not fit is dropped and the reader's next
+  `recv` answers **`ENOBUFS`** once, then the messages already queued - what 250 unread
+  `RTM_GETLINK` dumps measured on Linux (`recv[0]` `ENOBUFS`). Pins: host
+  `uevent::tests::an_answer_queue_stops_at_its_byte_ceiling` and
+  `a_flood_of_small_answers_stops_at_the_budget`, plus `t-rtnl-max`'s three claims on both
+  machines (`docs/notes/` §8.0.36).

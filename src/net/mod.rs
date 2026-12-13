@@ -2045,6 +2045,14 @@ pub(crate) fn free_entry(handle: usize) {
         crate::uevent::close(handle);
         return;
     }
+    // The route family is the other netlink table, with the same rule: its
+    // session (and the port id it holds) goes with the last descriptor. A
+    // session left behind made a later `bind` of the same port id answer
+    // `EADDRINUSE` for a socket that no longer existed.
+    if crate::net::rtnl::exists(handle) {
+        crate::net::rtnl::close(handle);
+        return;
+    }
 
     // The *socket's* namespace, not the caller's: the last `close` of a
     // descriptor may arrive from a task that changed namespace since, or never

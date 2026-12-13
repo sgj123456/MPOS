@@ -14,7 +14,7 @@
 //! errno it failed with; a request that never asked for an ACK and did not
 //! fail gets nothing back, exactly as Linux leaves an unread success.
 
-use alloc::{collections::VecDeque, format, vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Message types of the route family, as `linux/rtnetlink.h` spells them.
@@ -114,6 +114,17 @@ const ARPHRD_LOOPBACK: u16 = 772;
 
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x8000_0000);
 
+/// The receive queue's byte ceiling: the `SO_RCVBUF` Linux gave a fresh route
+/// socket, measured `212992` on a current host (`build/rtnlprobe/probe.c`).
+/// This kernel does not model `SO_RCVBUF` yet, so the default is the number a
+/// session starts at - the same role `net.core.rmem_default` plays.
+const QUEUE_BUDGET: usize = 212_992;
+
+/// What one queued answer costs beside its payload: its own heap allocation.
+/// Charging it is what makes the budget a bound on memory rather than on
+/// payload bytes, the job Linux's `skb->truesize` does for `sk_rmem_alloc`.
+const ANSWER_OVERHEAD: usize = 256;
+
 struct Session {
     /// The netlink port id this session answers under. Zero means unbound:
     /// Linux draws one when the socket `bind`s - an explicit nonzero request
@@ -123,8 +134,9 @@ struct Session {
     /// (fastfetch's default-route probe does exactly that): an answer stamped
     /// with anything else reads as somebody else's mail and is dropped.
     portid: u32,
-    /// Answers to the last dump request, one netlink message each.
-    queue: VecDeque<Vec<u8>>,
+    /// Answers to the last dump requests, one netlink message each, held to
+    /// [`QUEUE_BUDGET`] and reporting an overflow once as `ENOBUFS`.
+    queue: crate::uevent::AnswerQueue,
 }
 
 static TABLE: crate::sync::spin::Locked<Vec<(usize, Session)>> =
@@ -139,11 +151,22 @@ pub fn open() -> usize {
             handle,
             Session {
                 portid: 0,
-                queue: VecDeque::new(),
+                queue: crate::uevent::AnswerQueue::new(QUEUE_BUDGET, ANSWER_OVERHEAD),
             },
         ));
     });
     handle
+}
+
+/// Forget a session when its last descriptor closes. It was a **leak** before
+/// this door existed: `open` pushed a row on every `socket(AF_NETLINK, …)`
+/// and nothing removed one, so a program that opened and closed route sockets
+/// in a loop grew the table for the rest of the boot - and every dead row
+/// kept its port id, which made `bind` answer `EADDRINUSE` for an id whose
+/// socket had been closed (Linux frees the id with the socket; measured on a
+/// current host, the same `nl_pid` binds again at once).
+pub fn close(handle: usize) {
+    TABLE.with_mut(|table| table.retain(|(h, _)| *h != handle));
 }
 
 /// Name the session, as `bind(fd, {AF_NETLINK, nl_pid, ...})` asks. An
@@ -230,14 +253,23 @@ pub fn exists(handle: usize) -> bool {
     TABLE.with(|table| table.iter().any(|(h, _)| *h == handle))
 }
 
-/// Whether something is waiting to be read.
+/// Whether something is waiting to be read - a queued answer, or the
+/// one-shot overflow report a receive would answer with `ENOBUFS`.
 pub fn ready(handle: usize) -> bool {
-    with_session(handle, |s| !s.queue.is_empty()).unwrap_or(false)
+    with_session(handle, |s| s.queue.is_ready()).unwrap_or(false)
+}
+
+/// Take the session's one-shot `ENOBUFS` report, if a request's answers did
+/// not fit the queue. Linux gives the reader the error first and its queued
+/// messages after it (`build/rtnlprobe/probe3.c`), which is the order the
+/// caller's receive door reproduces by asking this before it pops.
+pub fn take_overflow(handle: usize) -> bool {
+    with_session(handle, |s| s.queue.take_overflow()).unwrap_or(false)
 }
 
 /// Take one queued answer, oldest first.
 pub fn recv(handle: usize) -> Option<Vec<u8>> {
-    with_session(handle, |s| s.queue.pop_front()).flatten()
+    with_session(handle, |s| s.queue.pop()).flatten()
 }
 
 /// The front answer, cloned rather than taken - the look a `MSG_PEEK` asks
@@ -343,9 +375,11 @@ pub fn send(handle: usize, msg: &[u8]) -> isize {
     };
     TABLE.with_mut(|table| {
         if let Some((_, session)) = table.iter_mut().find(|(h, _)| *h == handle) {
-            for answer in answers {
-                session.queue.push_back(answer);
-            }
+            // The whole answer set or none of it: a dump cut in the middle
+            // would leave the reader waiting for a `NLMSG_DONE` that never
+            // comes. A refusal is the queue's one-shot `ENOBUFS`, which the
+            // next receive reports before the messages already queued.
+            let _ = session.queue.push_set(answers);
         }
     });
     msg.len() as isize

@@ -808,11 +808,27 @@ fn dontwait(fd: i32, flags: usize) -> bool {
 /// netlink reader with an event loop is the ordinary caller of this family,
 /// and `ip`'s own retry loop is one.
 fn rtnl_answer(handle: usize, flags: usize, fd: i32, look: bool) -> Result<Option<Vec<u8>>, isize> {
+    // A request whose answers did not fit the session's queue leaves one
+    // `ENOBUFS` for its reader, ahead of whatever was queued before it -
+    // Linux's own answer to a caller that sent more dumps than its
+    // `SO_RCVBUF` could hold (measured: 250 unread requests, first `recv`
+    // `ENOBUFS`). Asking before the readiness check also keeps a blocking
+    // receive from parking on a report that is already there.
+    if crate::net::rtnl::take_overflow(handle) {
+        return Err(crate::err::ENOBUFS);
+    }
     let dontwait = flags & MSG_DONTWAIT != 0 || fd_status(fd) & crate::vfs::file::O_NONBLOCK != 0;
     if dontwait && !crate::net::rtnl::ready(handle) {
         return Ok(None);
     }
-    crate::net::rtnl::recv_blocking(handle, look).map_err(crate::uaccess::err_of)
+    match crate::net::rtnl::recv_blocking(handle, look).map_err(crate::uaccess::err_of)? {
+        Some(msg) => Ok(Some(msg)),
+        // The park can wake on an overflow a sender recorded between the
+        // check above and the park; the queue then holds no message for the
+        // read, but the report is still owed to this caller.
+        None if crate::net::rtnl::take_overflow(handle) => Err(crate::err::ENOBUFS),
+        None => Ok(None),
+    }
 }
 
 /// A route-netlink socket: a queue of answers to the dump requests its

@@ -544,3 +544,34 @@ gate after the change failed there on both machines (`stat: ENOENT`); it now ret
 with the number like `t-pty`'s fixture does, because a pair lives while one of its ends is open.
 Full gate `build/gate-pty.log` exit 0: host `1734/0`, x86_64 `pass=377` kunit `158/0`, aarch64
 `pass=376` kunit `152/0`.
+
+### 8.0.36 A socket registry with no close hook leaks the session and its port id — **FIXED** (2026-12-13)
+
+`net::rtnl`'s `TABLE` was a `Vec<(usize, Session)>` that `open()` pushed on every
+`socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)` and nothing removed: a program that opened and
+closed route sockets in a loop grew the table for the rest of the boot, and every dead row kept
+its `portid`, so a later bind of the same `nl_pid` answered `EADDRINUSE` where Linux frees the id
+with the socket. The same session also held `queue: VecDeque<Vec<u8>>`, filled by every dump
+request a caller sent without reading - each `RTM_GETLINK` answers with two link messages and a
+`NLMSG_DONE` - so one socket could hold unbounded heap. Linux bounds it with `sk_rcvbuf`: a fresh
+route socket's `SO_RCVBUF` measured `212992` on this host, and 250 unread `RTM_GETLINK` dumps
+later the first `recv` answered `ENOBUFS`, then the remaining dump messages
+(`build/rtnlprobe/probe2.c`, `probe3.c`).
+
+The fix is two doors: `free_entry` hands a route handle to `rtnl::close`, which removes the row
+(the hook the uevent family already had), and each session's queue is an
+`uevent::AnswerQueue` - a byte-bounded FIFO that charges each answer its payload plus a fixed
+per-message allocation cost (the role Linux's `skb->truesize` plays), refuses a whole answer set
+that would cross the budget, and leaves a one-shot overflow report that `rtnl_answer` turns into
+`ENOBUFS` before the messages already queued. `push_set` is all-or-nothing because a dump cut in
+the middle leaves a reader waiting for a `NLMSG_DONE` that never comes.
+
+Pins: host `uevent::tests::an_answer_queue_stops_at_its_byte_ceiling` and
+`a_flood_of_small_answers_stops_at_the_budget`; `t-rtnl-max`'s three claims on both machines - a
+closed socket's port id binds again, a 1500-dump flood is stopped with `ENOBUFS`, and the drained
+payload stays at or under `212_992` bytes. The counterfactual (removing the close hook and raising
+the budget) reddens the port-reuse claim (`FAIL: a closed route socket's port id binds again`) and
+the flood with its first queued answer instead of `ENOBUFS`, the drain then passing 212 992 bytes
+(`build/t-rtnl-max-counter.log`, `build/test-serial.log`).
+Full gate `build/gate-rtnl.log` exit 0: host `1736/0`, x86_64 `pass=378` kunit `158/0`, aarch64
+`pass=377` kunit `152/0`.
