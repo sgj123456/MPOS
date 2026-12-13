@@ -18,7 +18,7 @@
 //! `listen` is `ECONNREFUSED` here, where Linux would complete an implicit
 //! rendezvous - one of the recorded divergences of the milestone.
 
-use rustix::fs::{Mode, OFlags, stat, unlink};
+use rustix::fs::{Mode, OFlags, fstat, stat, unlink};
 use rustix::io::{Errno, read, write};
 use rustix::net::{
     AddressFamily, SocketAddrUnix, SocketType, accept, bind, connect, getpeername, getsockname,
@@ -228,6 +228,23 @@ fn main() {
     drop(later);
     drop(client);
     drop(accepted);
+
+    // A socket's inode number is **spent**, not recycled: Linux's
+    // `get_next_ino` advances on every socket, measured on a current host
+    // (`docs/notes/probes/probe_unix_sock_reuse.c`: three create/close rounds
+    // read 257804, 257805, 257806), so two sockets made one after the other
+    // answer with two names. The registry reuses a dead socket's *slot* - a
+    // separate, internal number - and that reuse must stay invisible here.
+    let one = unix_stream().expect("socket for the inode reading");
+    let first_ino = fstat(&one).map(|st| st.st_ino).unwrap_or(0);
+    drop(one);
+    let two = unix_stream().expect("second socket for the inode reading");
+    let second_ino = fstat(&two).map(|st| st.st_ino).unwrap_or(0);
+    drop(two);
+    r.check(
+        &format!("a new socket has a new inode number ({first_ino} then {second_ino})"),
+        first_ino != 0 && second_ino == first_ino + 1,
+    );
 
     if r.failed {
         println!("FAILED");

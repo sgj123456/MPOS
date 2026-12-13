@@ -4916,7 +4916,11 @@ fn accept_common(fd: i32, addr_ptr: usize, len_ptr: usize, flags: usize) -> isiz
     else {
         return err::EOPNOTSUPP;
     };
-    drop(listener_arc);
+    // `listener_arc` is deliberately **not** dropped before the lookup: the
+    // registry reuses a dead socket's slot, so an id only names the socket it
+    // was read from while that socket lives. Holding the file (which holds the
+    // socket) across `by_id` makes the pair a fact rather than a race with
+    // another thread closing the descriptor.
     let listener = match crate::net::unix::by_id(listener_id) {
         Some(sock) => sock,
         None => return err::EBADF,

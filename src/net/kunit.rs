@@ -53,8 +53,51 @@ pub const SUITE: Suite = Suite {
             name: "the_read_number_never_goes_backwards",
             run: never_goes_backwards,
         },
+        Case {
+            name: "a_closed_unix_socket_leaves_no_registry_row",
+            run: closed_unix_socket_leaves_no_registry_row,
+        },
     ],
 };
+
+/// A unix socket's registry row is a resource the machine counts: a
+/// `socket`/`close` loop must leave the table the size it found it.
+///
+/// The reading is the registry's own length. A user program cannot see it:
+/// the id is internal, and the **inode number** `fstat` reports is
+/// deliberately a different, monotonic number - Linux's `get_next_ino` shape,
+/// measured in `probe_unix_sock_reuse.c` (three create/close rounds read
+/// `257804, 257805, 257806`). That is why this pin is a boot suite and not a
+/// `t-*` program: the row is invisible by design, and only the test kernel can
+/// read the table (`docs/notes/` §8.0.52).
+fn closed_unix_socket_leaves_no_registry_row(_boot: &crate::boot::BootInfo) -> Result<(), String> {
+    // The next socket takes a slot no larger than the one just freed: the
+    // lowest free row, or the row the push would have made.
+    let first = crate::net::unix::alloc_for_test();
+    let first_id = first.id();
+    drop(first);
+    let second = crate::net::unix::alloc_for_test();
+    let second_id = second.id();
+    drop(second);
+    case_check!(
+        second_id <= first_id,
+        "a freed slot was not reused: the ids went {first_id} then {second_id}"
+    );
+
+    // Rounds of open/close leave the table where they found it. The
+    // counterfactual is the unfixed shape: `alloc_in` pushed a row per socket
+    // and `Drop` only set the old one to `None`, so this read `before + 64`.
+    let before = crate::net::unix::registry_len_for_test();
+    for _ in 0..64 {
+        drop(crate::net::unix::alloc_for_test());
+    }
+    let after = crate::net::unix::registry_len_for_test();
+    case_check!(
+        after == before,
+        "64 socket/close rounds grew the registry from {before} to {after} rows"
+    );
+    Ok(())
+}
 
 /// The ring the guest was running at 52-66 MB/s: `TCP_RX_BYTES`, 64 KiB.
 const RING: u64 = 64 * 1024;

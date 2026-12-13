@@ -1457,3 +1457,55 @@ One earlier x86_64 run of the same tree reddened `t-iret`'s CPU-time-signal clai
 CPU-time signal armed, the loop leaves at the signal: count exhaustion after 400000000 of
 400000000 iteration(s)` - which is the repository's recorded TCG timing flake (§8.0.30, §8.0.44);
 the immediate re-run was green, and this round changes no timer, signal or scheduling code.
+
+### 8.0.52 A unix socket's registry row outlived its socket — **FIXED** (2026-12-13)
+
+`net::unix`'s registry is the machine's table of AF_UNIX sockets: `slots: Vec<Option<Slot>>`,
+one row per socket, each row a weak handle plus the two name keys the socket holds. `alloc_in`
+numbered the next row `slots.len() + 1` and pushed; `Drop for UnixSock` set its row to `None` and
+stopped there. So a `socket(AF_UNIX, SOCK_STREAM, 0)`/`close` loop - unprivileged, and the shape
+every daemon's restart loop runs - spent one `Slot` per round for the life of the boot, and the
+allocator's `allocation_failed` is a machine stop (§8.0.0). The id was also the socket's visible
+inode number (`0x7100_0000 + id`), which is what made reuse look forbidden.
+
+Measured first. `docs/notes/probes/probe_unix_sock_reuse.c` on Linux 7.3.6:
+
+```
+inos 257804 257805 257806 reused=0
+hole 257807 257808 -> 257809 took_hole=0
+```
+
+Linux **spends** a socket inode number and never recycles it (`get_next_ino`), while the socket
+object itself is freed and its slot in the kernel's own tables goes back. The two facts are
+separate: the visible number must keep advancing, the registry row must be reused.
+
+The fix follows that split. `alloc_in` takes the lowest free row (or pushes when every row is
+live), `Drop` truncates the trailing free rows after clearing its own, and the inode number comes
+from a new monotonic `Registry.next_ino`, masked into the `0x7100_0000` band - Linux's
+fixed-width counter shape, where a repeated number can only name a socket that is long dead
+because the counter spends one number per *allocation* and at most `fs.file-max` sockets are live.
+Reuse is safe because every table that stores an id (`by_node`, `by_name`, a row's own key) is
+cleaned in `Drop` **before** the row is freed, and the one lookup that does not start from a live
+socket - `accept` resolving its listener through `by_id` - now keeps the listener's file open
+across the lookup, where it used to drop the file and re-resolve a number that could by then name
+another socket.
+
+Pins. The test kernel's `net.a_closed_unix_socket_leaves_no_registry_row`: the next socket takes a
+slot no larger than the one just freed, and 64 rounds of `alloc`/drop leave the table the size
+they found it (the registry length is not user-visible, which is why this half is a boot suite).
+`t-unix-rustix`'s new claim: a new socket has a new inode number - Linux's measured shape - which
+is the half a `t-*` program *can* read. Counterfactuals: the monotonic push with no truncation
+reddens exactly the kunit case (`a freed slot was not reused: the ids went 1 then 2`,
+`build/counter/unix-slot-serial.log`) while the inode claim stays green; tying the inode back to
+the slot reddens exactly the guest claim (`a new socket has a new inode number (1895825410 then
+1895825410)`, `build/counter/unix-ino-counter.log`) while the kunit case stays green.
+
+Named residual: the `Vec`'s **capacity** keeps the boot's high-water mark - truncation pops rows,
+it does not shrink the allocation. The rows are bounded by the live sockets, which `fs.file-max`
+bounds (§8.0.29); a burst's capacity is the same kind of high-water mark Linux's slabs keep.
+
+Gate: both arms separately on the same tree, host `1760/0`; x86_64 `PASS 382 programs, 6 lanes,
+kunit 492/0` (`build/gate-unix-slots-x86.log`), aarch64 `PASS 381 programs, 6 lanes, kunit
+474/0` (`build/gate-unix-slots-a64.log`). The new case ran in every lane boot on both arms (the
+count moved from 486/468 to 492/474 - one case times six lanes), and `t-unix-rustix`'s inode
+claim passed in both.

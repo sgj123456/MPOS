@@ -84,7 +84,7 @@ use alloc::sync::{Arc, Weak};
 
 use crate::sched::TaskId;
 use crate::vfs::pipe::DuplexEnd;
-use crate::vfs::{Ino, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
+use crate::vfs::{Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 
 /// The largest backlog Linux's `SOMAXCONN` clamps a `listen` to.
 pub const SOMAXCONN: usize = 4096;
@@ -155,7 +155,17 @@ fn unix_deadline(_tv: (i32, i32)) -> Option<u64> {
 }
 
 pub struct UnixSock {
+    /// The registry slot's index plus one. A name only while the socket
+    /// lives: every table that stores one is cleaned by [`Drop`], and the one
+    /// door that resolves an id it did not just read off a live socket
+    /// (`accept`'s listener lookup) holds the listener's file across the
+    /// lookup. The slot itself is reused once its socket dies.
     id: usize,
+    /// This socket's **inode number**, from the registry's monotonic counter.
+    /// Separate from `id` because Linux's socket inode numbers are spent, not
+    /// recycled (measured, `probe_unix_sock_reuse.c`), while the registry row
+    /// must be recycled or a `socket`/`close` loop grows it for the boot.
+    ino: u64,
     /// `SOCK_STREAM`, `SOCK_DGRAM` or `SOCK_SEQPACKET`, as `socket` was
     /// told: the streams connect through a listener's queue and carry
     /// bytes; the datagrams connect to a name and carry whole messages;
@@ -326,10 +336,22 @@ const SOCK_DGRAM: u16 = 2;
 /// connection, the shape a named listener and an accepted pair carry.
 const SOCK_SEQPACKET: u16 = 5;
 
+/// The band this family's socket inode numbers live in - the same reserved
+/// range the network sockets use (`0x7000_0000 + handle`) - and the low bits
+/// the monotonic counter spends.
+///
+/// The wrap is Linux's `get_next_ino` shape: a fixed-width counter whose
+/// numbers come round again. A repeated number can only name a socket that is
+/// long dead, because a boot can hold at most `fs.file-max` live sockets and
+/// the counter spends one number per *allocation*, not per live socket.
+const SOCK_INO_BASE: u64 = 0x7100_0000;
+const SOCK_INO_MASK: u64 = 0x0FFF_FFFF;
+
 impl UnixSock {
-    fn new(id: usize, typ: u16, owner: UCred, net_ns: Option<u64>) -> Arc<UnixSock> {
+    fn new(id: usize, ino: u64, typ: u16, owner: UCred, net_ns: Option<u64>) -> Arc<UnixSock> {
         Arc::new(UnixSock {
             id,
+            ino,
             typ,
             net_ns,
             state: crate::sync::spin::Locked::new(UnixState {
@@ -783,8 +805,9 @@ impl Inode for UnixSock {
             // sockets report `CharDev` to `stat` and a reserved number no
             // file claims - `ls -l /proc/self/fd` is where anyone ever
             // looks, and the bound *filesystem* node is the one that
-            // answers `S_IFSOCK`.
-            ino: 0x7100_0000 + self.id as Ino,
+            // answers `S_IFSOCK`. The number comes from the registry's
+            // monotonic counter, not the slot ([`SOCK_INO_BASE`]).
+            ino: SOCK_INO_BASE + (self.ino & SOCK_INO_MASK),
             kind: NodeKind::CharDev,
             size: 0,
         }
@@ -1014,6 +1037,14 @@ struct Registry {
     /// only honestly mean "the socket is not this batch's to close", and
     /// the only rule that is true for *every* holder is the count itself.
     slots: Vec<Option<Slot>>,
+    /// The next socket **inode number**, spent once per socket and never
+    /// reused - Linux's `get_next_ino` shape, measured on a current host
+    /// (`docs/notes/probes/probe_unix_sock_reuse.c`: three create/close rounds
+    /// read `257804, 257805, 257806`). Kept apart from the slot id on purpose:
+    /// the id is a registry index and is reused when its socket dies, while
+    /// the number `fstat` reports must keep advancing, or two sockets a
+    /// boot apart would answer with one name.
+    next_ino: u64,
     /// Which live socket answers each bound node. `unlink` removes the key
     /// by node identity (`unbind_node`); a connect resolves a path to a
     /// node and asks this map, which is how symlinks, `..` and mounts all
@@ -1055,6 +1086,7 @@ impl Registry {
     const fn new() -> Self {
         Registry {
             slots: Vec::new(),
+            next_ino: 0,
             by_node: BTreeMap::new(),
             by_name: BTreeMap::new(),
             autobinds: 0,
@@ -1064,9 +1096,19 @@ impl Registry {
 
 static UNIX: crate::sync::spin::Locked<Registry> = crate::sync::spin::Locked::new(Registry::new());
 
-/// A fresh socket and its registry slot. Slot numbers are never reused, so
-/// a stale id can only fail its own liveness check, never answer to a
-/// different socket.
+/// A fresh socket and its registry slot.
+///
+/// A slot whose socket has died is reused, lowest first, and the trailing
+/// free rows are dropped as sockets close: the row is a resource, and a
+/// monotonic id with a `push` per socket spent one per `socket`/`close` round
+/// for the life of the boot (the pty pair registry's lesson, §8.0.35, told
+/// about a socket). Reuse is safe because every table that stores an id
+/// (`by_node`, `by_name`, a slot's own key) is cleaned in [`Drop`] *before*
+/// the row is freed, and the one lookup that does not start from a live
+/// socket - `accept` resolving its listener - keeps the listener's file open
+/// across the resolution. The **inode number** is separate and stays
+/// monotonic: Linux's `get_next_ino` never reuses one, measured in
+/// `probe_unix_sock_reuse.c`.
 ///
 /// The socket is born in the **caller's** network namespace - `socket(2)` is a
 /// creation, and what it makes belongs to whoever asked (Linux's
@@ -1087,15 +1129,38 @@ pub(crate) fn alloc(typ: u16) -> Arc<UnixSock> {
 fn alloc_in(net_ns: Option<u64>, typ: u16) -> Arc<UnixSock> {
     let owner = self_cred();
     UNIX.with_mut(|reg| {
-        let id = reg.slots.len() + 1;
-        let sock = UnixSock::new(id, typ, owner, net_ns);
-        reg.slots.push(Some(Slot {
+        let free = reg.slots.iter().position(|slot| slot.is_none());
+        let id = free.map_or(reg.slots.len() + 1, |pos| pos + 1);
+        let ino = reg.next_ino;
+        reg.next_ino = ino.wrapping_add(1);
+        let sock = UnixSock::new(id, ino, typ, owner, net_ns);
+        let slot = Some(Slot {
             socket: Arc::downgrade(&sock),
             key: None,
             name: None,
-        }));
+        });
+        match free {
+            Some(pos) => reg.slots[pos] = slot,
+            None => reg.slots.push(slot),
+        }
         sock
     })
+}
+
+/// The registry's row count, for the test kernel's `net` suite - the machine
+/// reading behind "a closed socket leaves no row". A `t-*` program cannot see
+/// it (the id and the inode number are deliberately different numbers now),
+/// which is why this pin is a boot suite (`docs/notes/` §8.0.52).
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn registry_len_for_test() -> usize {
+    UNIX.with(|reg| reg.slots.len())
+}
+
+/// A fresh stream socket for the test kernel's `net` suite, so the case does
+/// not have to spell the family's type number.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn alloc_for_test() -> Arc<UnixSock> {
+    alloc(super::socket::SOCK_STREAM)
 }
 
 /// A pair of anonymous, connected, message-carrying sockets: `socketpair(2)`
@@ -1303,6 +1368,12 @@ impl Drop for UnixSock {
                     reg.by_name.remove(&name);
                 }
                 reg.slots[self.id - 1] = None;
+                // The rows past the last live socket are dead weight: a
+                // burst that has closed leaves the registry the size of what
+                // is live, and the next `alloc` reuses the lowest hole.
+                while reg.slots.last().is_some_and(|slot| slot.is_none()) {
+                    reg.slots.pop();
+                }
                 let (pending, waiters, peer) = self.state.with_mut(|st| {
                     let pending = core::mem::take(&mut st.pending);
                     let mut waiters = core::mem::take(&mut st.accept_waiters);

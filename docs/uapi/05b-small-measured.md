@@ -2074,3 +2074,18 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   reddens exactly the three distinguishing claims. Named divergences: the body is frozen at open
   (Linux re-renders a pinned namespace per read), and a root the tree walk cannot name falls back
   to the namespace-absolute spelling (`docs/notes/` §8.0.51).
+
+- **A unix socket's registry row is reused, and its inode number is not.** The AF_UNIX registry
+  numbered each socket `len + 1` and pushed a row; `Drop` set the row to `None` and never removed
+  it, so an unprivileged `socket`/`close` loop spent one `Slot` per round for the life of the boot
+  (the allocator's failure ends the machine), and the slot id doubled as the socket's visible
+  inode number (`0x7100_0000 + id`). Measured on a current host (`probe_unix_sock_reuse.c`, Linux
+  7.3.6): create/close rounds read inode numbers `257804, 257805, 257806`, and a hole case
+  `257807, 257808 -> 257809` - the number is spent, the socket freed. This kernel reuses the
+  lowest free row, truncates trailing rows on close, and takes the inode number from a separate
+  monotonic counter; `accept` holds the listener's file across its id lookup. Pins: the test
+  kernel's `net.a_closed_unix_socket_leaves_no_registry_row` (row reuse; 64 rounds leave the table
+  the size they found it) and `t-unix-rustix`'s `a new socket has a new inode number`; the
+  counterfactuals redden exactly each half (`ids went 1 then 2`; `1895825410 then 1895825410`).
+  Named residual: the table's capacity keeps the boot's high-water mark
+  (`docs/notes/` §8.0.52).
