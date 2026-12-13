@@ -19,8 +19,6 @@ use crate::hal::UserFrameOps;
 use crate::sched::TaskId;
 use crate::syscall::{ARG_COUNT, argv_arg, buffer_ok, cstr_arg, err, err_of};
 
-pub(super) use crate::syscall::MMAP_BASE;
-
 /// The ABI's register file, at the machine's width - the same type the
 /// scheduler carries a stopped task's registers in (`hal::AbiRegs`), so the two
 /// layers spell it from the machine's own count and not from each other.
@@ -4945,22 +4943,16 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
         // relocates one over a live mapping (re-measured on the run machine:
         // both answer a fresh page elsewhere, neither answers `EINVAL`).
         (false, Some(addr)) if !crate::sched::vma_range_free(addr, len) => {
-            match free_range(len, crate::sched::get_mmap_cursor()) {
-                Some((base, new_cursor)) => {
-                    crate::sched::set_mmap_cursor(new_cursor);
-                    base
-                }
+            match crate::sched::take_mmap_range(len) {
+                Some(base) => base,
                 None => return err::ENOMEM,
             }
         }
         // A hint with nothing in the way is taken exactly: free of
         // descriptions, and therefore free of frames too.
         (false, Some(addr)) => addr,
-        _ => match free_range(len, crate::sched::get_mmap_cursor()) {
-            Some((base, new_cursor)) => {
-                crate::sched::set_mmap_cursor(new_cursor);
-                base
-            }
+        _ => match crate::sched::take_mmap_range(len) {
+            Some(base) => base,
             None => return err::ENOMEM,
         },
     };
@@ -5392,11 +5384,8 @@ pub(super) fn handle_mremap(args: [usize; ARG_COUNT]) -> isize {
         }
         new_addr
     } else {
-        match free_range(new, crate::sched::get_mmap_cursor()) {
-            Some((dest, new_cursor)) => {
-                crate::sched::set_mmap_cursor(new_cursor);
-                dest
-            }
+        match crate::sched::take_mmap_range(new) {
+            Some(dest) => dest,
             None => return err::ENOMEM,
         }
     };
@@ -5446,44 +5435,6 @@ pub(super) fn handle_mremap(args: [usize; ARG_COUNT]) -> isize {
     crate::sched::unmap_user(old_addr, old);
 
     dest as isize
-}
-
-/// The first run of `len` bytes at or below `cursor` that no VMA describes,
-/// page-aligned, with the cursor to store back for the next placement.
-///
-/// The search runs downward and the cursor is the *bottom* of the last mapping
-/// placed: the next anonymous mapping goes just below the previous one, which
-/// is the direction Linux's mmap region grows in. `cursor` is the per-process
-/// mmap cursor; the returned value is the updated cursor to store back.
-///
-/// The question is asked of the *descriptions*, not the frames (§15.18): a
-/// lazily-mapped hole has no pages yet and is still somebody's address, and a
-/// placement into it would leave two VMAs over one range - the fault then
-/// resolves against whichever description comes first, and a `PROT_NONE` one
-/// wins an access its neighbour was granted. A frame-only walk did exactly
-/// that, and every arena test whose fixture is a lazy `PROT_NONE` mapping read
-/// the collision as a wrong address or a `SIGSEGV`.
-pub(super) fn free_range(len: usize, cursor: usize) -> Option<(usize, usize)> {
-    use crate::mm::pframe::PAGE_SIZE;
-
-    // A stale cursor from an old layout can only ever sit above the base; the
-    // clamp keeps the first placement of every process at the top.
-    let mut top = cursor.min(MMAP_BASE);
-    loop {
-        let floor = top.checked_sub(len)? & !(PAGE_SIZE - 1);
-        // One window: everything from `floor` up to the *starting* cursor.
-        // Asking only the current step's slice would clip a hole that begins
-        // inside it and runs past its bottom edge - which is exactly the
-        // shape §15.18's arena has: a lazy `PROT_NONE` span whose upper half
-        // no description covers. The walk takes the highest run that fits.
-        for (hole_start, hole_end) in crate::sched::vma_gaps(floor, cursor.saturating_sub(floor)) {
-            let start = hole_start.next_multiple_of(PAGE_SIZE);
-            if start.checked_add(len).is_some_and(|end| end <= hole_end) {
-                return Some((start, start));
-            }
-        }
-        top = floor;
-    }
 }
 
 /// `munmap(addr, length)` — drop mappings.

@@ -1635,9 +1635,10 @@ mod tests {
     /// The first placement `free_range` makes for a process whose mmap cursor
     /// still sits at the base: downward from `MMAP_BASE`, one page, taking the
     /// highest run that fits below it. This is that walk, verbatim - the loop
-    /// lives beside it in `src/syscall/linux/proc.rs::free_range`, and replaying
-    /// it here (rather than re-deriving its arithmetic) is what lets a test pin
-    /// the *answer* instead of a transcription of it (`NOTES.md` §15.18).
+    /// lives beside it in `src/sched/runtime/child_mm.rs::free_range`, and
+    /// replaying it here (rather than re-deriving its arithmetic) is what lets
+    /// a test pin the *answer* instead of a transcription of it (`NOTES.md`
+    /// §15.18).
     ///
     /// Verbatim in the two places the step is easy to get wrong, both of them
     /// the difference between this and a walk that never leaves the page under

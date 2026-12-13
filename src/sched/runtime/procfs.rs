@@ -1420,14 +1420,6 @@ pub fn set_robust_head(head: usize) {
     with_table(|t| t.task(t.cur()).mm.set_robust_head(head));
 }
 
-/// Set the mmap cursor for the current task.
-pub fn set_mmap_cursor(cursor: usize) {
-    with_table(|t| {
-        let task = t.task_mut(current());
-        task.mmap_cursor = cursor;
-    })
-}
-
 /// The base of the running task's thread-local storage - `FS.base`, which is
 /// what `arch_prctl(ARCH_GET_FS)` reports and what every `%fs:` access in ring 3
 /// goes through.

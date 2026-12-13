@@ -2116,3 +2116,26 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   machine-wide undo ceiling (the OOM killer is its answer), and `record`'s fold
   search is linear in the list, capped by the budget at 349 525 records
   (`docs/notes/` §8.0.53).
+
+- **A placement is one step, and a page another core populated is served.**
+  `mmap`'s non-fixed address was chosen by reading a **per-task** cursor,
+  walking the VMA table and writing the cursor back — three steps two cores (or
+  two threads, whose `clone`-copied cursors never sync) could interleave, and
+  the same free run was handed to two thread stacks; the second stack's TLS
+  block then sat inside the first's guard page. Separately, two cores faulting
+  one anonymous page each claimed a frame, one installed it, and the loser's
+  `try_map` answered `PageTaken` — which `populate_in` turned into `SIGSEGV`
+  although the page was present. Measured on the four-core run machine with the
+  rayon pool probe and the guest's own `rustup-init` (the reported crash before,
+  zero faults after): the placement is now `sched::take_mmap_range`, moving the
+  **group's** cursor in the borrow that reads it (a loser recomputes below the
+  winner), used by `mmap`, `shmat` and `mremap`; a taken page is a satisfied
+  fault. Pins: `t-mmap-parallel` (1024 placements from eight threads pairwise
+  disjoint and each keeps its byte; one page faulted by eight threads at a
+  barrier is served to all; a quiet placement still lands). Counterfactuals
+  redden exactly the overlap/own-byte claims
+  (`build/counter/mmap-place-counter.log`) and the two-thread `error 6` refusal
+  with the page present (`build/counter/mmap-populate-counter.log`). Named
+  residual: a concurrent `MAP_FIXED`/`munmap` can still land between the door's
+  reservation and the VMA insert — that needs a per-mm mmap lock
+  (`docs/notes/` §8.0.54).

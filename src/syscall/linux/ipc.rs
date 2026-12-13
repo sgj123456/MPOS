@@ -803,13 +803,11 @@ pub fn handle_shmat(args: [usize; ARG_COUNT], _from_user: bool) -> isize {
         // Linux grows the attachment area **down** from the mmap base, which is
         // the walk `mmap`'s own placement uses here: a page-aligned run from a
         // descending cursor. Successive `shmat(NULL)` calls then sit one length
-        // apart, each below the last - measured.
-        let cursor = crate::sched::get_mmap_cursor();
-        match super::proc::free_range(len, cursor) {
-            Some((base, next)) => {
-                crate::sched::set_mmap_cursor(next);
-                base
-            }
+        // apart, each below the last - measured. The door is the same one
+        // `mmap` uses, because the cursor is one shared fact: two placements
+        // that read it separately take the same run (§8.0.54).
+        match crate::sched::take_mmap_range(len) {
+            Some(base) => base,
             None => return err::ENOMEM,
         }
     } else {

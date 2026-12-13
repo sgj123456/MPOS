@@ -421,16 +421,21 @@ pub(crate) fn populate_in(
     }
     let mapped = mapped.is_ok();
     if !mapped {
-        // Somebody is already there, and that is now the **only** way to land
-        // here: the page tables' own frame allocation used to arrive at this
+        // Somebody is already there, and the fault is **satisfied**: another
+        // core populated this same page while this one claimed its own frame,
+        // and the page is present now. Answering the refusal here made the
+        // loser of that race read a mapped page as `SIGSEGV` - measured from a
+        // rayon worker whose two siblings faulted one malloc page at once:
+        // `rayon-repro[11]: segfault at … error 6` with `PFDIAG pte=… P=1 W=1
+        // U=1` printed a moment later (the frame must go back rather than
+        // leak). The page tables' own frame allocation used to arrive at this
         // same branch, and it answers `OutOfMemory` above instead, because a
         // machine with no frame is not a process with a bad address
-        // (`docs/notes/` §8.0.4). On one core a page cannot be installed between
-        // the claim and this line, but a `PROT_NONE` reserve that was never
-        // populated can still be met, and the frame must go back rather than
-        // leak.
+        // (`docs/notes/` §8.0.4). A `PROT_NONE` reserve that was never
+        // populated cannot reach here: its VMA refuses the access before the
+        // claim.
         crate::mm::free_frames(frame, 0);
-        return FaultAnswer::Refused;
+        return FaultAnswer::Resolved;
     }
     mm.own(frame);
     if minor {
@@ -1517,6 +1522,68 @@ pub fn vma_gaps(virt: usize, len: usize) -> Vec<(usize, usize)> {
     current_mm().vma_gaps(virt, virt.saturating_add(len))
 }
 
+/// The highest free run of at least `len` bytes below `cursor`, as its start.
+///
+/// The walk is Linux's: placements grow **down** from the mmap base, so a
+/// second plain `mmap` lands below the first even when the first is still
+/// unmapped. It searches one window at a time - everything from the step's
+/// floor up to the *starting* cursor - because asking only the current step's
+/// slice would clip a hole that begins inside it and runs past its bottom edge
+/// (`mmap`'s own placement history, §15.18's arena).
+fn free_range(len: usize, cursor: usize) -> Option<usize> {
+    // A stale cursor from an old layout can only ever sit above the base; the
+    // clamp keeps the first placement of every process at the top.
+    let mut top = cursor.min(crate::mm::elf::MMAP_BASE);
+    loop {
+        let floor = top.checked_sub(len)? & !(PAGE_SIZE - 1);
+        for (hole_start, hole_end) in vma_gaps(floor, cursor.saturating_sub(floor)) {
+            let start = hole_start.next_multiple_of(PAGE_SIZE);
+            if start.checked_add(len).is_some_and(|end| end <= hole_end) {
+                return Some(start);
+            }
+        }
+        top = floor;
+    }
+}
+
+/// Take the next free run of `len` bytes, so that no other core can take the
+/// same one: the single door `mmap`'s and `shmat`'s placement use.
+///
+/// The cursor is the **group's**, not the thread's: a thread owns no address
+/// space, and the `mmap_cursor` a `clone` copied into its own record is a
+/// snapshot of the leader's at the moment the thread was made - a second,
+/// stale cursor that would let two threads pick the same run even one after
+/// the other. And the read, the gap walk and the write are one step: two
+/// cores that read the same cursor, both find the same hole and both place
+/// before either records anything take the same address range, which is not a
+/// lost mapping but **two mappings over one range** - measured as two rayon
+/// worker stacks at one address, each reading the other's thread-local slots
+/// and dying on a stack guard page (§8.0.54). The cursor is therefore moved
+/// by the same borrow that reads it; the loser of that race recomputes from
+/// the advanced cursor and lands strictly below the winner's run (the search
+/// window ends at the cursor and the winner's base **is** the new cursor).
+pub fn take_mmap_range(len: usize) -> Option<usize> {
+    loop {
+        let (owner, cursor) = with_table(|t| {
+            let owner = t.space_owner(t.cur());
+            (owner, t.task(owner).mmap_cursor)
+        });
+        let base = free_range(len, cursor)?;
+        let taken = with_table(|t| {
+            let task = t.task_mut(owner);
+            if task.mmap_cursor == cursor {
+                task.mmap_cursor = base;
+                true
+            } else {
+                false
+            }
+        });
+        if taken {
+            return Some(base);
+        }
+    }
+}
+
 /// The System V shared-memory segment attached at `virt`, as
 /// `(start, end, shmid)`.
 ///
@@ -1781,14 +1848,6 @@ pub fn set_brk_base(base: usize) {
     with_table(|t| {
         let task = t.task_mut(current());
         task.brk_base = base;
-    })
-}
-
-/// Get the mmap cursor for the current task.
-pub fn get_mmap_cursor() -> usize {
-    with_table(|t| {
-        let task = t.task(current());
-        task.mmap_cursor
     })
 }
 

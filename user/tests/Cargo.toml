@@ -726,6 +726,10 @@ name = "t-mmap-memfd-private"
 path = "src/bin/mm/t-mmap-memfd-private.rs"
 
 [[bin]]
+name = "t-mmap-parallel"
+path = "src/bin/mm/t-mmap-parallel.rs"
+
+[[bin]]
 name = "t-mmap-refuse"
 path = "src/bin/mm/t-mmap-refuse.rs"
 

@@ -1598,3 +1598,80 @@ untrustworthy under a loaded host - and the first aarch64-only run reddened
 `sched.alternating` (`[0, 0, 1, 0, 1, 0, 0, 1, 1, 1]`), the scheduler's recorded TCG timing flake
 (§12.4a). The isolated re-runs were green; this round touches no timer, signal, scheduler or
 boot-handoff code.
+
+### 8.0.54 Two cores placed two stacks at one address, and a page faulted by two cores was refused — **FIXED** (2026-12-14)
+
+The report was the guest's `curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh`
+on the four-core run machine: a `tokio-rt-worker` of `rustup-init` died with
+`segfault at 0 ip 00007dfed7960341 … error 6` and `PFDIAG regs … rdi=0x0`. The bytes at the fault
+(`f0 48 ff 07`, `lock incq (%rdi)`) and the module offset (`0x1dd341` from the mapping start)
+named `crossbeam_epoch::collector::Collector::register`; `rdi` was the Collector's `Arc` pointer,
+read as zero from a `OnceLock` whose value cell had never been written — and the thread-local
+`HANDLE` slot that led there held a pointer into **another thread's stack guard page**. A minimal
+reproducer — `rayon::ThreadPoolBuilder::new().num_threads(8).build()` in a loop
+(`docs/notes/probes/rayon_pool.rs`, which is the shape `rustup-init`'s `install.rs` builds for
+`remove_dir_all`) — crashed the same way on four cores and passed on one. Two independent SMP
+defects sat behind it, both in the mmap doors.
+
+**1. The placement cursor was per task and read in three steps.** `mmap`'s non-fixed placement
+read `get_mmap_cursor()` (the *running task's* field), walked the VMA table (`free_range`), and
+wrote the cursor back (`set_mmap_cursor`). Two cores that read the same cursor, both found the
+same free run and both placed before either wrote anything took **the same range for two
+mappings** — two thread stacks at one address, each thread's TLS block inside the other's stack.
+The cursor was also per task, and a thread's copy is the snapshot `clone` made at creation: two
+threads placing from those copies are two cursors that never sync. Fixed by one door,
+`sched::take_mmap_range`: the **group's** cursor (`space_owner`) is moved by the same borrow that
+reads it, and a core that loses that race recomputes from the advanced cursor and lands strictly
+below the winner (the search window ends at the cursor, and the winner's base *is* the new
+cursor). `free_range` moved from `syscall/linux/proc.rs` into `sched/runtime/child_mm.rs`, and
+`mmap`, `shmat` and `mremap`'s move arm all use the one door.
+
+**2. A page populated by another core was refused to the loser.** Two cores faulting one
+anonymous page each allocate a frame and zero it; one installs the page, the other's `try_map`
+answers `PageTaken`, and `populate_in` turned that into `FaultAnswer::Refused` — a `SIGSEGV` for
+a page that is **present**. The file-backed path (`finish_adopt`) had always answered `Resolved`
+for the same race; the anonymous arm had not. Fixed: a taken page is a satisfied fault (the
+loser's frame goes back).
+
+Measured. The reproducer passed on one core before the fixes, and on four cores it died at the
+`Collector` (defect 1). With only the placement door fixed it still died — now with
+`segfault at … error 6` on a page two workers faulted at once, `PFDIAG pte=… P=1 W=1 U=1` printed
+a moment later (defect 2). With both fixed it prints `ok` on four cores. The pins make each red
+exact:
+
+```
+counterfactual A (placement three-step again)  FAIL: two threads' placements do not overlap
+                                              ((139183770112000, 139183770177536) and the same)
+                                              FAIL: thread 0 round 6: its own byte did not read back
+counterfactual B (PageTaken -> Refused)       segfault at 7ee477364000 … error 6, two threads,
+                                              PFDIAG pte=… P=1 W=1 U=1
+```
+
+(`build/counter/mmap-place-counter.log`, `build/counter/mmap-populate-counter.log`; each keeps the
+other's claim green.) The pins are the new `t-mmap-parallel` — 1024 placements from eight threads
+are pairwise disjoint and each keeps its own byte; one page faulted by eight threads at a barrier
+is served to all; a quiet placement still lands — and the probe.
+
+**Named measurement, because the test machine is not the run machine.** The sweep's lanes are
+one core, where neither race can interleave; the reading is from the machine's own four-core boot
+(`-smp 4`) with the production kernel. The real workload was the user's: the 21 753 664-byte
+musl `rustup-init` (sha256 `1552169a…`, downloaded **inside** the guest from the installer's URL
+and hashed equal to the host's copy, so the binary was not the variable). Before the fixes it died
+at the same point as the report — after `info: default host tuple is …`, when `install.rs` builds
+the rayon pool — and after them it syncs the channel and downloads components with **zero**
+`segfault` and zero `mpos: trap` lines.
+
+Named residual: `take_mmap_range`'s check-then-place is atomic against another placement, not
+against a concurrent `MAP_FIXED`/`munmap` of the range it just reserved (the VMA insert still
+happens after the door returns). That race predates this round and needs a per-mm mmap lock to
+close; the placement door removes the one a plain `mmap` can hit.
+
+Gate: both arms separately on the same tree, host `1764/0`; x86_64 `PASS 383 programs, 6 lanes,
+kunit 492/0` (`build/gate-mmap-x86.log`), aarch64 `PASS 382 programs, 6 lanes, kunit 474/0`
+(`build/gate-mmap-a64b.log`), `t-mmap-parallel` passing in both (`build/test-serial.log`,
+`build/test-lane-aarch64-4/serial.log`). The first aarch64 run reddened `t-timer-create`'s "and
+its remaining time is the span to that instant, within a tick (got 44)" - a 30 ms absolute arm
+read back 44 ms, one tick past the claim's 40 ms bound on an emulated aarch64 under lane load,
+the recorded timing class (`t-sleep-subtick`, §13.27's clock flake); the immediate re-run was
+green, and this round touches no timer or clock code. The SMP reading itself is the named
+four-core measurement above, because the sweep's lanes are one core.
