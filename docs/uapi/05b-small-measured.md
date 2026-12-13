@@ -1889,3 +1889,13 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `vfs::pipe::tests::the_handover_queue_stops_at_its_receive_budget` and
   `a_data_less_handover_spends_the_same_budget`, plus `t-scm-max`'s six claims on both
   machines (`docs/notes/` §8.0.37).
+
+- **A closed inotify instance gives its watches back to the system-wide allowance.** The global
+  `REGISTRY` keeps each watch weakly, and the add path now sweeps the rows whose descriptor has
+  closed before it reads `fs.inotify.max_user_watches`; without that sweep a program that filled
+  the allowance on live targets and closed its descriptor made every later `inotify_add_watch` in
+  the boot answer **`ENOSPC`**. Linux returns the charge in `inotify_release`: measured with the
+  ceiling at 2 under a fresh real uid, one instance's two watches are served, a third add is
+  `ENOSPC`, and after `close` a fresh instance's add is served (`watch-charge-reclaimed=true`).
+  Pins: host `vfs::inotify::tests::the_add_path_retires_a_closed_instances_watch`, plus
+  `t-inotify-limits`'s `dead 32, reclaimed true` claim on both machines (`docs/notes/` §8.0.38).

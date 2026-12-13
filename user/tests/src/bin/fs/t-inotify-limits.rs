@@ -36,6 +36,35 @@ fn write(name: &str, value: &str) -> i32 {
     }
 }
 
+/// Watch `count` subdirectories through one instance, close it, and leave the
+/// watched directories **alive** - a deleted target retires its watch through
+/// the delete path, which is a different question from what a closed
+/// descriptor leaves behind. Answers how many watches were taken and the
+/// fixture root whose removal cleans up.
+fn dead_watches(count: u64) -> (u64, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "t-inotify-limits-dead-{}-{}",
+        count,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok();
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK) };
+    let mut taken = 0u64;
+    for i in 0..count {
+        let sub = dir.join(format!("s{i}"));
+        std::fs::create_dir_all(&sub).ok();
+        let path = std::ffi::CString::new(sub.to_string_lossy().as_bytes()).unwrap();
+        let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CREATE) };
+        if wd < 0 {
+            break;
+        }
+        taken += 1;
+    }
+    unsafe { libc::close(fd) };
+    (taken, dir)
+}
+
 fn watches(low: u64) -> (u64, u64, i32) {
     // Add watches until the cap answers, counting how many were taken and
     // what the refusal was; `low` says how many the caller expects to fail
@@ -137,6 +166,44 @@ fn main() {
         "with the default back, eight watches are taken and nothing refuses",
         taken == 8 && errno == 0,
     );
+
+    // A closed instance's watches are tombstones, and the system-wide
+    // allowance must count only live ones. This is the claim the missing
+    // sweep failed: under a ceiling of one, a fresh instance could never add
+    // a watch again because a dead instance's row still occupied the slot.
+    // The fixture's directories stay alive on purpose - deleting a watched
+    // target retires the row through the delete path, not the close path.
+    let (dead, dead_dir) = dead_watches(32);
+    let lowered = write("max_user_watches", "1\n");
+    let mut reclaimed = false;
+    for _ in 0..300 {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK) };
+        if fd >= 0 {
+            let path = std::ffi::CString::new(dead_dir.to_string_lossy().as_bytes()).unwrap();
+            let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CREATE) };
+            reclaimed = wd >= 0;
+            unsafe { libc::close(fd) };
+            if reclaimed {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    report.check(
+        &format!(
+            "a closed instance's watches do not hold the watch ceiling \
+             (dead {dead}, reclaimed {reclaimed})"
+        ),
+        dead == 32 && lowered == 0 && reclaimed,
+    );
+    report.check(
+        "the watch ceiling is put back after that probe",
+        write("max_user_watches", &format!("{original}\n")) == 0
+            && read("max_user_watches") == Some(original),
+    );
+    // The fixture's removal retires any row the probe left; the closed
+    // instance's rows were already swept by the successful add.
+    let _ = std::fs::remove_dir_all(&dead_dir);
 
     let instances = read("max_user_instances").unwrap_or(0);
     let code = write("max_user_instances", "1\n");

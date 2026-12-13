@@ -671,9 +671,10 @@ pub fn ignored(wd: i32) -> InotifyEvent {
 // ---------------------------------------------------------------------------
 
 /// One live watch: the `(dev, ino)` key of the watched inode, the inotify
-/// descriptor that asked - weakly, through the inode node it is, so a
-/// closed descriptor retires its watches with it - the descriptor number
-/// to report, and the stored mask.
+/// descriptor that asked - weakly, through the inode node it is, so a closed
+/// descriptor's row can never be delivered to and is retired by the next
+/// add-path sweep (`sweep_dead`) instead of keeping a cap slot - the
+/// descriptor number to report, and the stored mask.
 ///
 /// The stored mask keeps the event bits plus the filters that mean
 /// something long-term (`IN_ISDIR`, `IN_ONESHOT`, `IN_EXCL_UNLINK`); the
@@ -769,6 +770,11 @@ pub fn add_watch(
     let Some(instance) = inode.as_inotify() else {
         return AddOutcome::NotAnInstance;
     };
+    // Retire the rows closed instances left behind *before* the cap is read.
+    // The registry is lazy by design - a dead row costs memory alone until a
+    // watch is wanted again - but the cap is a system-wide allowance, so a
+    // row that outlives its descriptor must not keep refusing other programs.
+    sweep_dead();
     let mask = stored_mask(in_mask);
     let wants_create = in_mask & IN_MASK_CREATE != 0;
     let wants_merge = in_mask & IN_MASK_ADD != 0;
@@ -1060,9 +1066,13 @@ pub fn close_at_exit(files: &[Arc<crate::vfs::file::File>], _owner: u32) {
     }
 }
 
-/// Sweep watches whose instance has died. Called from the add path's cap
-/// refusal and nowhere else - a closed descriptor's tombstones cost memory
-/// alone until the next watch is wanted.
+/// Sweep watches whose instance has died: the row a closed descriptor left
+/// behind is a tombstone, not a live watch, and it must not keep holding a
+/// slot against `fs.inotify.max_user_watches` (a system-wide allowance). The
+/// add path calls this before it reads the cap - lazily, because a tombstone
+/// costs memory alone until the next watch is wanted - and the host test
+/// `the_add_path_retires_a_closed_instances_watch` pins the row the missing
+/// call left behind.
 pub fn sweep_dead() {
     crate::sync::irq::with(|cs| {
         REGISTRY.borrow(cs).borrow_mut().watches.retain(|w| {
@@ -1340,6 +1350,69 @@ mod tests {
             InotifyInstance::try_new(6001, false).is_some(),
             "a closed slot is free again"
         );
+    }
+
+    /// The add path retires a closed instance's rows before it consults the
+    /// registry, not after somebody else has already filled it.
+    ///
+    /// The failure this pins has a visible shape: a program that adds watches
+    /// and closes its descriptor leaves `Watch` rows behind (`Weak<dyn Inode>`
+    /// keeps nothing alive), and the add path used to read
+    /// `max_user_watches` without sweeping them. One program could therefore
+    /// fill the machine's whole allowance and every later
+    /// `inotify_add_watch` in the boot answered `ENOSPC`. The key here is
+    /// unique to this test and the second add reuses it: with the sweep in
+    /// place exactly one row for it survives, without the sweep the dead row
+    /// and the new one are both there. The test holds the module's test lock
+    /// for its whole body, and `closed_instances_leave_no_tombstones_after_a_sweep`
+    /// does the same, so the one other caller of `sweep_dead` in a
+    /// counterfactual build cannot clear the row between the two adds.
+    #[test]
+    fn the_add_path_retires_a_closed_instances_watch() {
+        let _g = lock_tests();
+        let key = (0xfeed_0000_0000_0000, next_test_ino());
+
+        let first =
+            InotifyInstance::try_new(next_test_ino(), true).expect("under the instance cap");
+        let first_node: Arc<dyn Inode> = first.clone();
+        assert_eq!(
+            add_watch(&first_node, first_node.metadata().ino, key, IN_CREATE, true),
+            AddOutcome::New(1),
+        );
+        // The descriptor goes; the row it made is now a tombstone.
+        drop(first_node);
+        drop(first);
+
+        let second =
+            InotifyInstance::try_new(next_test_ino(), true).expect("under the instance cap");
+        let second_node: Arc<dyn Inode> = second.clone();
+        assert_eq!(
+            add_watch(
+                &second_node,
+                second_node.metadata().ino,
+                key,
+                IN_CREATE,
+                true
+            ),
+            AddOutcome::New(1),
+        );
+        let rows = crate::sync::irq::with(|cs| {
+            REGISTRY
+                .borrow(cs)
+                .borrow()
+                .watches
+                .iter()
+                .filter(|w| w.key == key)
+                .count()
+        });
+        assert_eq!(
+            rows, 1,
+            "the closed instance's row survived the add that read the registry"
+        );
+        // Leave the registry as this test found it.
+        assert!(remove_watch(&second, second_node.metadata().ino, 1));
+        drop(second_node);
+        drop(second);
     }
 
     static TEST_INO: AtomicU32 = AtomicU32::new(1);
@@ -1654,9 +1727,17 @@ mod tests {
 
     /// Dead instances are swept: closing every reference to a node leaves
     /// tombstones the sweep removes.
+    ///
+    /// Holds the test lock for its whole body rather than only the creation:
+    /// the row it inspects is one `the_add_path_retires_a_closed_instances_watch`
+    /// creates and drops, and that test's counterfactual needs this sweep not
+    /// to run between its two adds.
     #[test]
     fn closed_instances_leave_no_tombstones_after_a_sweep() {
-        let (node, instance) = instance_node();
+        let _g = lock_tests();
+        let instance =
+            InotifyInstance::try_new(next_test_ino(), true).expect("under the instance cap");
+        let node: Arc<dyn Inode> = instance.clone();
         let dir = watched_dir();
         let key = key_of(&dir);
         let owner = node.metadata().ino;

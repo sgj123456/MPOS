@@ -607,3 +607,46 @@ with the two host pins ignored so stage 1 reaches the guest) reddens exactly the
 claims - `accepted 1000, stopped Ok(0)` for both loops (`build/t-scm-max-counter.log`, serial in
 `build/t-scm-max-counter-serial.log`). Full gate `build/gate-scm.log` exit 0: host `1738/0`,
 x86_64 `pass=379` kunit `158/0`, aarch64 `pass=378` kunit `152/0`.
+
+### 8.0.38 The inotify watch registry never retired a closed instance's watches — **FIXED** (2026-12-13)
+
+`vfs::inotify`'s `REGISTRY` is a global list of `Watch` rows, each carrying its instance as a
+`Weak<dyn Inode>` and each counted against Linux's system-wide `fs.inotify.max_user_watches`
+(default 8192). A row whose instance has closed is a tombstone, and `sweep_dead()` existed to
+remove those rows - but its comment said it was called from "the add path's cap refusal", and no
+production caller existed: the only caller in the tree was the unit test
+`closed_instances_leave_no_tombstones_after_a_sweep`. `add_watch` instead read
+`reg.watches.len() >= max_watches()` over the whole list, tombstones included. A program could
+therefore add its share of watches on targets it keeps alive, close the descriptor, and leave
+every row holding the machine's allowance for the rest of the boot: every later
+`inotify_add_watch` answered `ENOSPC`, for every process. Linux frees a group's marks in
+`inotify_release` (`fsnotify_destroy_group`) and returns their charge with the descriptor.
+
+Measured on the host first (`docs/notes/probes/probe_inotify_watch_reclaim.c`, a current Linux,
+the probe under a fresh real uid because the count lives on the host's `struct user_struct` and
+root's own already carried its services' watches): with `max_user_watches` lowered to 2, one
+instance's first two adds take wd 1 and 2, the third answers `-ENOSPC` (28), the instance closes,
+and a fresh instance's add is served with wd 1 - `watch-charge-reclaimed=true`.
+
+The fix is one call: `sweep_dead()` at the top of `add_watch`, before the registry borrow that
+reads the cap. It stays lazy - a tombstone costs memory alone until a watch is wanted again - and
+it cannot resurrect anything: a dead instance's `Weak` cannot upgrade, and its `Drop` only
+returns its instance slot. The host pin is
+`vfs::inotify::tests::the_add_path_retires_a_closed_instances_watch`: it adds a watch under a key
+unique to the test, drops the instance, has a second instance add under the same key, and counts
+the rows that key still has. One row is the claim; without the sweep the dead row and the new one
+are both there (`left: 2, right: 1`; `build/t-inotify-host-counter.log`). The test holds the module's test lock for its whole body and
+`closed_instances_leave_no_tombstones_after_a_sweep` now does the same, so the one other caller
+of `sweep_dead` in a counterfactual build cannot clear the row between the adds.
+
+The guest pin is a new claim in `t-inotify-limits`: it adds 32 watches through one instance on
+directories it keeps **alive** (deleting a watched target retires its row through
+`notify_deleted`, which is a different path), closes the instance, lowers `max_user_watches` to
+1, and retries a fresh instance's add until one is served. With the sweep it happens on the first
+try - `ok: a closed instance's watches do not hold the watch ceiling (dead 32, reclaimed true)`.
+The counterfactual (the sweep removed, the host pin ignored so stage 1 reaches the guest) fails
+exactly that claim - `FAIL: a closed instance's watches do not hold the watch ceiling (dead 32,
+reclaimed false)` after 300 x 10 ms attempts, `=== SUMMARY pass=0 fail=1`
+(`build/t-inotify-counter.log`, serial in `build/t-inotify-counter-serial.log`). Full gate
+`build/gate-inotify.log` exit 0: host `1739/0`, x86_64 `pass=379` kunit `158/0`, aarch64
+`pass=378` kunit `152/0`.
