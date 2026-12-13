@@ -718,6 +718,10 @@ name = "t-mmap-file-lazy"
 path = "src/bin/mm/t-mmap-file-lazy.rs"
 
 [[bin]]
+name = "t-mmap-fixed-race"
+path = "src/bin/mm/t-mmap-fixed-race.rs"
+
+[[bin]]
 name = "t-mmap-hint"
 path = "src/bin/mm/t-mmap-hint.rs"
 

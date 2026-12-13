@@ -2160,3 +2160,20 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   and 256 MiB serves ~3 300 default TCP sockets against 65 536 descriptors; a
   lazy ring would raise the count without raising the budget
   (`docs/notes/` §8.0.55).
+
+- **A placement and its description are one step.** `mmap`'s address choice
+  (`take_mmap_range`) and the VMA table's description were two operations, so a
+  concurrent `MAP_FIXED` could take the reserved run in between and the plain
+  insert - which has `MAP_FIXED`'s take-the-range semantics - then overwrote
+  it: the caller answered `0` by the fixed call lost the mapping it made. A
+  per-address-space placement lock (`Mm::placement`, Linux's `mmap_lock`'s
+  write half) is held by every door that rewrites the table - `mmap` in all its
+  forms, `munmap`, `mprotect`, `mremap`, `brk`, `madvise`, `mseal` - through
+  `sched::with_placement`. Pin: the new `t-mmap-fixed-race` (a 128 MiB arena
+  released and handed out slot by slot; a forked child writes each slot the
+  plain call took, which must fault because the fixed mapping survives).
+  Counterfactual (with_placement a no-op): 192 of 447 plain-taken slots came
+  back writable (`build/counter/mmap-placement-counter.log`); with the lock, 0
+  of 53. Named residual: the exec loader's own mapping calls and `fork`'s table
+  copy do not take it yet, and the lock serializes a whole process's
+  placements where Linux also has a read mode (`docs/notes/` §8.0.56).

@@ -251,8 +251,8 @@ pub use runtime::{
     unshare_ipc_reserved, unshare_mnt, unshare_pid, unshare_time, unshare_user, unshare_uts,
     user_frame_at, user_mapped, user_range_sealed, vfork, vma_copy, vma_count_reached, vma_gaps,
     vma_kind_at, vma_prot_at, vma_range_free, wait_any_child_event, wait_child_event,
-    wait_for_interrupt, wake, wake_wall_sleepers, with_current_credentials, write_user,
-    write_user_forced_of, write_user_of, yield_now,
+    wait_for_interrupt, wake, wake_wall_sleepers, with_current_credentials, with_placement,
+    write_user, write_user_forced_of, write_user_of, yield_now,
 };
 
 /// The permissions the VMA covering a page grants - `UFFDIO_COPY` installs the

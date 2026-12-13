@@ -4633,6 +4633,13 @@ pub(super) fn handle_sendfile(args: [usize; ARG_COUNT], from_user: bool) -> isiz
 /// model for, and handing the frames back immediately would be *wrong* rather
 /// than merely different.
 pub(super) fn handle_madvise(args: [usize; ARG_COUNT]) -> isize {
+    // Every door that rewrites the VMA table takes the address space's
+    // placement lock, so none can land between another's reservation and
+    // its description.
+    crate::sched::with_placement(|| handle_madvise_locked(args))
+}
+
+fn handle_madvise_locked(args: [usize; ARG_COUNT]) -> isize {
     use crate::mm::pframe::PAGE_SIZE;
     let (addr, len, advice) = (args[0], args[1], args[2]);
     if addr & (PAGE_SIZE - 1) != 0 {
@@ -4697,6 +4704,13 @@ pub(super) fn handle_madvise(args: [usize; ARG_COUNT]) -> isize {
 /// sealed span still works (measured: a four-page mapping whose first page is
 /// sealed gives up pages 1..4 for free).
 pub(super) fn handle_mseal(args: [usize; ARG_COUNT]) -> isize {
+    // Every door that rewrites the VMA table takes the address space's
+    // placement lock, so none can land between another's reservation and
+    // its description.
+    crate::sched::with_placement(|| handle_mseal_locked(args))
+}
+
+fn handle_mseal_locked(args: [usize; ARG_COUNT]) -> isize {
     use crate::mm::pframe::PAGE_SIZE;
     let (addr, len, flags) = (args[0], args[1], args[2]);
     if flags != 0 {
@@ -4733,6 +4747,13 @@ pub(super) fn handle_mseal(args: [usize; ARG_COUNT]) -> isize {
 
 /// `brk(addr)` — change the program break (heap end).
 pub(super) fn handle_brk(args: [usize; ARG_COUNT]) -> isize {
+    // Every door that rewrites the VMA table takes the address space's
+    // placement lock, so none can land between another's reservation and
+    // its description.
+    crate::sched::with_placement(|| handle_brk_locked(args))
+}
+
+fn handle_brk_locked(args: [usize; ARG_COUNT]) -> isize {
     let addr = args[0];
     crate::sched::brk(addr)
 }
@@ -4798,7 +4819,11 @@ use crate::mm::elf::USER_LIMIT;
 /// changed - and, since the range has no pages either way, with nothing lost in
 /// between.
 pub(super) fn handle_mmap(args: [usize; ARG_COUNT]) -> isize {
-    handle_mmap_impl(args)
+    // The reservation `take_mmap_range` makes and the description that follows
+    // it are one step: a `MAP_FIXED` at the reserved address between them took
+    // the range back from under the plain call (and vice versa), and the caller
+    // that got `0` lost its mapping (§8.0.56).
+    crate::sched::with_placement(|| handle_mmap_impl(args))
 }
 
 fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
@@ -5283,6 +5308,13 @@ fn mmap_lock_admits(len: usize) -> bool {
 /// and reading `ENOMEM` as "still inside the mapping" and a failure of any
 /// other kind as "here is the edge".
 pub(super) fn handle_mremap(args: [usize; ARG_COUNT]) -> isize {
+    // Every door that rewrites the VMA table takes the address space's
+    // placement lock, so none can land between another's reservation and
+    // its description.
+    crate::sched::with_placement(|| handle_mremap_locked(args))
+}
+
+fn handle_mremap_locked(args: [usize; ARG_COUNT]) -> isize {
     use crate::mm::pframe::PAGE_SIZE;
 
     let (old_addr, old_len, new_len, flags, new_addr) =
@@ -5447,6 +5479,13 @@ pub(super) fn handle_mremap(args: [usize; ARG_COUNT]) -> isize {
 /// touched has no frame to release, and releasing the VMA is the whole of
 /// giving it back.
 pub(super) fn handle_munmap(args: [usize; ARG_COUNT]) -> isize {
+    // Every door that rewrites the VMA table takes the address space's
+    // placement lock, so none can land between another's reservation and
+    // its description.
+    crate::sched::with_placement(|| handle_munmap_locked(args))
+}
+
+fn handle_munmap_locked(args: [usize; ARG_COUNT]) -> isize {
     let (addr, length) = (args[0], args[1]);
     if !addr.is_multiple_of(crate::mm::pframe::PAGE_SIZE) || length == 0 {
         return err::EINVAL;
@@ -5459,6 +5498,13 @@ pub(super) fn handle_munmap(args: [usize; ARG_COUNT]) -> isize {
 
 /// `mprotect(addr, len, prot)` — change what a range of pages permits.
 pub(super) fn handle_mprotect(args: [usize; ARG_COUNT]) -> isize {
+    // Every door that rewrites the VMA table takes the address space's
+    // placement lock, so none can land between another's reservation and
+    // its description.
+    crate::sched::with_placement(|| handle_mprotect_locked(args))
+}
+
+fn handle_mprotect_locked(args: [usize; ARG_COUNT]) -> isize {
     use crate::mm::pframe::PAGE_SIZE;
 
     let (addr, len, prot) = (args[0], args[1], args[2]);

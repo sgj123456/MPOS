@@ -1728,3 +1728,57 @@ sized at `listen`/`connect`) would raise the count without raising the budget; n
 Gate: both arms separately on the same tree, host `1764/0`; x86_64 `PASS 384 programs, 6 lanes,
 kunit 492/0` (`build/gate-sock-x86b.log`), aarch64 `PASS 383 programs, 6 lanes, kunit 474/0`
 (`build/gate-sock-a64b.log`), `t-socket-buffers` passing in both.
+
+### 8.0.56 A placement and its description were two steps, and `MAP_FIXED` took the run between them — **FIXED** (2026-12-14)
+
+§8.0.54 gave `mmap`'s address choice one atomic door (`take_mmap_range`) and named what it left
+open: the run was **reserved** there and **described** in the VMA table later, and another door
+could land in between. The harmful order is specific: a `MAP_FIXED` at the reserved run inserts
+its mapping, then the plain call's insert uses `VmaTable::insert`'s take-the-range semantics - so
+the plain mapping **overwrites the fixed one**, and the caller that was answered `0` loses the
+mapping it made (for a populated fixed mapping its frames are left without a description too).
+The other order is legal and documented: `MAP_FIXED` replaces whatever is there, so a plain
+mapping made first may be replaced afterwards. Only "fixed first, plain insert later" is a bug.
+
+Measured. New `t-mmap-fixed-race`: a 64 MiB anonymous arena is placed and immediately released,
+which pins an address range this test owns (later plain placements descend below it, so nothing
+else uses it) and leaves every slot free. Two worker threads walk the slots in lockstep - one
+hinting a **shared** read-write `mmap` (its arm builds an unnamed `Memfd` between the address
+choice and the table insert, which is the window this test is about), one `MAP_FIXED`ing
+`PROT_NONE` at the same slot - released together at a barrier each round. The reading is a kernel
+copy out of the slot (`process_vm_readv`): it applies the mapping's permissions without faulting
+the caller, so the legitimate outcome (the fixed call came after, the slot is `PROT_NONE`) is an
+`EFAULT` and not the test's own death. A **readable** slot when the plain call returned it is the
+plain insert having overwritten the fixed one. On the kernel with the lock **removed**
+(`with_placement` a no-op): **415 of the 934 slots the plain call took came back readable**
+(`build/counter/mmap-placement-counter.log`; the first shape of this pin, a forked child writing
+a private mapping, read `192 of 447` at 2 048 slots and `61 of 107` at 512). With the lock: 0 of
+26 in the final run.
+
+The fix: `Mm::placement`, a per-address-space lock that every door rewriting the VMA table holds
+through `sched::with_placement` - `handle_mmap` (plain, hinted, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`
+alike), `munmap`, `mprotect`, `mremap`, `brk`, `madvise` and `mseal`. It is a `SpinLock`, not a
+`RefLock`: the guard has to be held across the syscall's own helpers (`take_mmap_range`,
+`map_anon`, `vma_insert`), each of which opens its own critical section, and a `RefLock::borrow`
+cannot leave the closure it was taken in. The holders are the syscall doors, which run with
+interrupts masked, so no holder can be preempted on its own core - the rule that forbids spinning
+on a lock a preempted task holds - and none of the bodies parks. This is Linux's `mmap_lock`'s
+placement half.
+
+Named residual: the exec loader's own `map_anon`/`map_frames` calls and `fork`'s VMA-table copy
+do not take the lock yet, so an `exec` beside a sibling's `mmap`/`brk` is still unordered; and
+the lock serializes a whole process's placements, where Linux also allows concurrent reads
+(`mmap_lock` read mode) - a placement is a write, so this round is the write half only.
+
+Gate: both arms separately on the same tree, host `1764/0`; x86_64 `PASS 385 programs, 6 lanes,
+kunit 492/0` (`build/gate-place-x86f.log`), aarch64 `PASS 384 programs, 6 lanes, kunit 474/0`
+(`build/gate-place-a64.log`), `t-mmap-fixed-race` passing in both (`500 slots taken by the plain
+call, 0 overwritten` on the aarch64 lane's own one core). One cross-round caveat, measured rather
+than papered over: the x86 arm's `t-rusage-switch`/`t-status-masks` involuntary-switch noise guard
+(35) reddened on four consecutive sweeps of this round (+41, +42, +56, +36) while both passed
+**alone** (`2 programs, 2 lanes`, `build/gate-switch-alone.log`) and a sweep of the **unmodified
+Round-17 tree** - this round's diff stashed - reddened the same sibling claim at `44 -> 80` (+36,
+`build/gate-stash-x86.log`): the host's noise had moved, not the accounting. The guard's decisive
+half is the voluntary one (a park that is not a park leaves it at +0), so the ceiling was widened
+to 64 with today's readings - the same widening its comment records for 10 -> 25 -> 35 - and the
+next sweeps of both arms were green.

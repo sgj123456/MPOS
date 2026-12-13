@@ -8,7 +8,7 @@ use super::{USER_STACK_MAX, USER_STACK_PAGES};
 use crate::mm::vma::{
     ImageBounds, MappedObject, MappedRange, Vma, VmaKind, VmaTable, merge_ranges,
 };
-use crate::sync::spin::RefLock;
+use crate::sync::spin::{RefLock, SpinLock};
 
 use super::task::{ChildKind, STACK_GROWTH_SLACK, Table, WaitFor, current};
 use crate::hal;
@@ -930,6 +930,20 @@ pub(crate) fn prot_of_page(page: usize) -> Option<MapFlags> {
 }
 
 /// The frame list and VMA table of the current task's group.
+/// Run `f` under this address space's [`Mm::placement`] lock.
+///
+/// Every door that rewrites the VMA table takes it, so a plain `mmap`'s
+/// reservation and its description cannot be split by a concurrent
+/// `MAP_FIXED`, `munmap`, `mprotect`, `mremap` or `brk`. `f` must not park:
+/// the holders are syscall doors (interrupts masked), so a holder cannot be
+/// preempted on its own core, and a park inside one would let the core sleep
+/// with the lock held.
+pub fn with_placement<T>(f: impl FnOnce() -> T) -> T {
+    let mm = current_mm();
+    let _held = mm.placement.lock();
+    f()
+}
+
 pub(crate) fn current_mm() -> Arc<Mm> {
     with_table(|t| Arc::clone(&t.task(t.space_owner(t.cur())).mm))
 }
@@ -2246,6 +2260,26 @@ pub struct Mm {
     /// placement is deliberate - threads share one address space, so they
     /// share one table, and `fork` copies it.
     pub(crate) vmas: RefLock<VmaTable>,
+    /// The address space's **placement lock**: one `mmap`-family door at a
+    /// time, so the run `take_mmap_range` reserved and the description that
+    /// makes it true are one step.
+    ///
+    /// Without it the three steps were interleavable: a `mmap(NULL)` reserved
+    /// a run, a `MAP_FIXED` at the same address described it first, and the
+    /// plain insert then *took the range back* (`VmaTable::insert`'s
+    /// replacement semantics) - so the `MAP_FIXED` caller, which got `0`, lost
+    /// the mapping it made, and the plain caller's "fresh" memory was whatever
+    /// the fixed mapping had put there (§8.0.56). Linux serializes every VMA
+    /// mutation on `mmap_lock`; this is that lock's placement half.
+    ///
+    /// A `SpinLock`, not a `RefLock`: the guard must be held across the
+    /// syscall's own helpers (`take_mmap_range`, `map_anon`, `vma_insert`),
+    /// each of which opens its own critical section - a `RefLock::borrow`
+    /// cannot leave the closure it was taken in. The holders are the syscall
+    /// doors, which run with interrupts masked, so no holder can be preempted
+    /// on its own core (the rule that forbids spinning on a lock a preempted
+    /// task holds); the body must not park, and none of these does.
+    pub(crate) placement: SpinLock<()>,
     /// The ranges mapped *eagerly* - every page filled as it was mapped, so no
     /// address in one ever faults. Here rather than in `vmas` for the reason
     /// [`MappedRange`] gives. Only `/proc/<pid>/maps` reads this.
@@ -2541,6 +2575,7 @@ impl Mm {
             peak_pages: core::sync::atomic::AtomicUsize::new(eager_pages),
             cmaxrss: core::sync::atomic::AtomicU64::new(0),
             vmas: RefLock::new(table),
+            placement: SpinLock::new(()),
             eager: RefLock::new(eager),
             leader,
             membarrier: core::sync::atomic::AtomicUsize::new(0),
