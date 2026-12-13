@@ -192,7 +192,16 @@ impl Inode for DrmCard {
     /// blocking read is left to the caller's poll loop (this node's readiness
     /// is polled at tick granularity like other event nodes).
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        let ev = with_state(|st| st.events.pop_front());
+        let ev = with_state(|st| {
+            let ev = st.events.pop_front();
+            // A consumed event gives its slot back: the budget counts the
+            // queue plus the commits' reservations, so the next commit may
+            // take it as soon as the reader has the event.
+            if ev.is_some() {
+                st.event_budget.release(1);
+            }
+            ev
+        });
         match ev {
             Some(ev) => {
                 let bytes: &[u8] = unsafe {

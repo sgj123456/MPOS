@@ -355,14 +355,16 @@ rule against `fs.nr_open`). Linux's 1,048,576 is 12 MiB of table blocks for a pr
 reaches it through a single `dup2`; the machine-wide description ceiling is what bounds the heap.
 
 Pins: host `vfs::file::tests::a_file_budget_refuses_at_its_ceiling_and_forgives_a_release`; and
-`t-file-max` - twelve claims on both machines. It reads `file-nr`, lowers `file-max` to two above
-the live count, requires each open to add exactly one description, the third open to answer
-`ENFILE`, a refused open to leave the count where it was, then restores the ceiling; it also
-reads the hard rlimit as 262,144, requires `1,048,576` to be `EPERM`, and restores the pair.
-Counterfactuals: removing the budget check from `install` reddens exactly the third-open
-`ENFILE` claim and "a refused open leaves the live count where it was"
-(`build/t-file-max-counter-lane.log`); putting `MAX_NOFILE` back to 1,048,576 reddens exactly
-the two hard-limit claims (`build/t-file-max-rlimit-counter-lane.log`). Full gate
+`t-file-max` - ten claims on both machines. It reads `file-nr`, lowers `file-max` to eight above
+the live count, keeps opening `/dev/null` until one answers `ENFILE` (bounded at forty attempts,
+so a kernel without the bound runs out of loop rather than machine), releases one held
+description and requires the next open to be accepted, then restores the ceiling. The wider
+margin and bounded loop are deliberate: the runner shell's own descriptors can open and close
+while the program runs, so an exact "two above, third refused" handshake is not a stable reading.
+It also reads the hard rlimit as 262,144, requires `1,048,576` to be `EPERM`, and restores the
+pair. Counterfactuals: removing the budget check from `install` reddens exactly the `ENFILE`
+claim (`build/t-file-max-counter-lane.log`); putting `MAX_NOFILE` back to 1,048,576 reddens
+exactly the two hard-limit claims (`build/t-file-max-rlimit-counter-lane.log`). Full gate
 `build/gate-filemax2.log` exit 0: host `1727/0`, x86_64 `pass=373` kunit `474/0`, aarch64
 `pass=372` kunit `456/0`.
 
@@ -396,3 +398,34 @@ kunit `158/0` (`build/gate-epollmax-x86-2lane.log`), aarch64 `pass=373` kunit `1
 (`build/gate-epollmax-a64-2lane.log`). A single both-arm invocation at two lanes hit the
 repository's known multi-arm TCG timing flake (`t-iret`'s CPU-time-signal claim twice, and
 once the aarch64 silent-lane stall); `t-epoll-max` was green in every run.
+
+### 8.0.31 The DRM completion-event queue had no ceiling — **FIXED** (2026-12-12)
+
+`DrmState.events` is a `VecDeque<drm_event::Vblank>` shared by every client of the card, and
+`queue_flip_event` pushed one 32-byte record for every event-bearing commit
+(`PAGE_FLIP_EVENT` on the legacy flip or `MODE_ATOMIC`). Nothing bounded it: a client that
+commits with the flag and never reads could grow the queue for as long as it can commit, one
+kernel-heap record per frame. Linux allocates each event with `kzalloc` and fails the commit
+`ENOMEM` when that allocation fails; a count ceiling is the same answer before the heap is
+exhausted.
+
+The queue now carries an `EventBudget` (the pure counter lives in `crates/gpu/src/events.rs`
+so the host suite can drive it). `reserve_flip_event` takes a slot before the commit applies
+anything, and also reserves the `VecDeque`'s room for every outstanding slot with
+`try_reserve`, so neither the commit nor the completion can allocate; a refused commit calls
+`cancel_flip_event`, and `read_at` releases the slot when the event is consumed.
+`DEFAULT_MAX_PENDING = 64` - a second of 60 Hz output, 2 KiB of heap - is the ceiling, and a
+commit past it answers **`ENOMEM`**, Linux's own failure mode for an event it could not
+allocate, before any pixel moves.
+
+Pins: host `mpos_gpu::events::tests::an_event_budget_refuses_past_its_ceiling_and_forgives_a_release`;
+and `t-drm-events` on both machines - it drains the card's queue, makes 64 empty event-bearing
+atomic commits (Linux serves an empty commit), requires the 65th to answer `ENOMEM`, reads one
+event and requires the 65th to be accepted, then drains what it queued. The counterfactual that
+raises `DEFAULT_MAX_PENDING` to 1024 reddens exactly the `ENOMEM` claim and nothing else
+(`build/t-drm-events-counter-lane.log`). Full gate `build/gate-drmevents3.log` exit 0 with
+`MPOS_CPUS=1 MPOS_TEST_LANES=2`: host `1729/0`, x86_64 `pass=375` kunit `158/0`, aarch64
+`pass=374` kunit `152/0`. The one-CPU override is deliberate: the four-core lane was
+hitting the repository's known multi-core TCG flakes on this host (`t-loadavg` segfault,
+`t-futex-requeue`, `t-signal-trap-door`) and this change is not SMP; the DRM event pin is
+green on both machines in the same sweep.

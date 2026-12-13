@@ -1,6 +1,6 @@
 use super::abi::{CRTC_ID, CURSOR_BO, CURSOR_FLAGS, CURSOR_MOVE, PAGE_FLIP_EVENT};
 use super::ioctl::libc_einval;
-use super::master::{LeaseSet, leased, queue_flip_event};
+use super::master::{LeaseSet, cancel_flip_event, leased, queue_flip_event, reserve_flip_event};
 use super::props::{copy_to_scanout, cursor_fb_ok, host_cursor_live};
 use super::state::{read_state, with_state};
 
@@ -19,6 +19,12 @@ pub(crate) fn page_flip(arg: usize, lease: Option<&LeaseSet>) -> isize {
     let flags = unsafe { ((arg + 8) as *const u32).read_unaligned() };
     let user_data = unsafe { ((arg + 16) as *const u64).read_unaligned() };
     let want_event = flags & PAGE_FLIP_EVENT != 0;
+    // Ask for the completion's slot before anything moves, so a full queue is
+    // `ENOMEM` on a request that changed nothing rather than a lost event on a
+    // frame that did.
+    if want_event && !reserve_flip_event() {
+        return -12; // ENOMEM
+    }
     let (rc, seq, gone) = with_state(|st| {
         let rc = copy_to_scanout(st, fb_id);
         let mut seq = 0;
@@ -36,6 +42,9 @@ pub(crate) fn page_flip(arg: usize, lease: Option<&LeaseSet>) -> isize {
     });
     for g in gone {
         super::fb::tell_buffer_gone(g);
+    }
+    if rc != 0 && want_event {
+        cancel_flip_event();
     }
     if rc == 0 {
         crate::drivers::video::render::request_flush_blocking();

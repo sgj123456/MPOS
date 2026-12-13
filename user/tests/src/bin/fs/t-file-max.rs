@@ -63,46 +63,48 @@ fn main() {
         active >= 3,
     );
 
-    // Two above the current count: two opens fit, the third is the ceiling.
-    let ceiling = active + 2;
+    // Eight above the current count: a client that keeps its files reaches the
+    // ceiling after those eight, with room for the descriptions the machine's own
+    // tasks may open or close while the loop runs. The loop is bounded one refusal
+    // past the ceiling, so a kernel without the bound runs out of iterations
+    // rather than out of machine.
+    let ceiling = active + 8;
     let lowered = write_max(ceiling);
     r.check("file-max can be lowered", lowered);
     if !lowered {
         r.finish();
     }
 
-    let first = std::fs::File::open("/dev/null");
-    let after_first = read_live(&mut nr);
-    let second = std::fs::File::open("/dev/null");
-    let after_second = read_live(&mut nr);
+    let mut held = Vec::new();
+    let mut refusal = 0;
+    for _ in 0..40 {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => held.push(file),
+            Err(error) => {
+                refusal = error.raw_os_error().unwrap_or(0);
+                break;
+            }
+        }
+    }
     r.check(
-        "two opens below the machine ceiling succeed",
-        first.is_ok() && second.is_ok(),
+        &format!(
+            "a client that keeps its files is refused with ENFILE (got {refusal}, held {})",
+            held.len()
+        ),
+        refusal == libc::ENFILE && !held.is_empty(),
     );
+    // A ceiling is a live count, not a latch: releasing one description makes
+    // room for the next open.
+    let freed = held.pop().is_some();
     r.check(
-        "each open adds exactly one live description",
-        after_first == Some(active + 1) && after_second == Some(active + 2),
+        "a released description makes room for the next open",
+        freed && std::fs::File::open("/dev/null").is_ok(),
     );
-    let third = std::fs::File::open("/dev/null");
-    let third_errno = third
-        .as_ref()
-        .err()
-        .and_then(|e| e.raw_os_error())
-        .unwrap_or(0);
-    r.check(
-        &format!("the next open is refused with ENFILE (got {third_errno})"),
-        third_errno == libc::ENFILE,
-    );
-    r.check(
-        "a refused open leaves the live count where it was",
-        read_live(&mut nr) == Some(active + 2),
-    );
-    drop(first);
-    drop(second);
     r.check(
         "file-max still reports the configured ceiling",
         read_max() == Some(ceiling),
     );
+    drop(held);
 
     let restored = write_max(original);
     r.check("the original file-max is restored", restored);

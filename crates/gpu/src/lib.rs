@@ -40,6 +40,11 @@ pub mod blob;
 /// arithmetic on the presentation path - a 64x64 blend clipped at four edges,
 /// where being wrong at one edge and right at three is the normal way it fails.
 pub mod cursor;
+/// The ceiling on a card's queued DRM completion events, and the reservations
+/// a commit holds between its request and the completion that fills them. The
+/// queue itself lives in `drivers/drm/`, which only a machine compiles, but
+/// the counting is plain atomics and a host test can drive a budget it owns.
+pub mod events;
 /// The DRM sync objects' state machine: what a `SYNCOBJ_*` request answers, in
 /// the one place a host test can reach it. The driver next to it is never
 /// compiled off the machine, and this is the family where the authorities

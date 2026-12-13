@@ -1051,7 +1051,7 @@ Section numbers are unchanged from the original `UAPI.md`.
   defaults to **262 144** and a `setrlimit` that would lift it past that is **`EPERM`** (Linux's
   `fs.nr_open` rule), even for root. Pins: host
   `vfs::file::tests::a_file_budget_refuses_at_its_ceiling_and_forgives_a_release` and
-  `t-file-max`'s twelve claims on both machines; counterfactuals redden exactly the affected
+  `t-file-max`'s ten claims on both machines; counterfactuals redden exactly the affected
   claims (`docs/notes/` §8.0.29).
 
 - **Epoll interest lists are charged against a machine-wide ceiling.**
@@ -1062,6 +1062,14 @@ Section numbers are unchanged from the original `UAPI.md`.
   `vfs::epoll::tests::a_watch_budget_refuses_at_its_ceiling_and_forgives_a_release` and
   `t-epoll-max`'s eight claims on both machines; the counterfactual reddens the `ENOSPC`
   and release claims (`docs/notes/` §8.0.30).
+
+- **The DRM completion-event queue is bounded.** A `PAGE_FLIP_EVENT` commit queues a 32-byte
+  `drm_event_vblank` until the card fd is read; the queue holds at most **64 pending slots**
+  (events queued plus the reservations a commit holds), and a commit past it answers **`ENOMEM`**
+  before moving a pixel - Linux's failure mode for an event it could not allocate. A read
+  releases its slot. Pins: host `mpos_gpu::events::tests::an_event_budget_refuses_past_its_ceiling_and_forgives_a_release`
+  and `t-drm-events`' five claims on both machines; the counterfactual reddens exactly the
+  `ENOMEM` claim (`docs/notes/` §8.0.31).
 
 - **`FIONREAD` answers Linux's per-type byte count on a regular file, a pipe, a socket and a
   terminal. Landed 2026-10-17** (`docs/uapi/` §5.1 item 30). The entry this replaces said this

@@ -281,6 +281,39 @@ pub(crate) fn master_ok(nr: u32, minor: u32, ofd: u64) -> bool {
 /// This is the closest thing the machine has to a vertical blank, and the name
 /// says so rather than claiming one: there is no display controller here to be
 /// in blank, only a frame that has gone and one that has not.
+/// Reserve one event slot for a commit that asks for `PAGE_FLIP_EVENT`, before
+/// the commit applies anything. A slot is held until the reader consumes the
+/// event (or the commit is refused before filling it), so a client that never
+/// reads cannot grow the queue past its ceiling and a refused request moves no
+/// pixel. `ENOMEM` is the answer: Linux's own failure mode for an event it
+/// could not allocate.
+pub(crate) fn reserve_flip_event() -> bool {
+    with_state(|st| {
+        if !st.event_budget.try_reserve() {
+            return false;
+        }
+        // Make the queue's room now, before any pixel moves: the number of
+        // slots the queue must eventually hold is every slot the budget names
+        // (queued events plus the reservations outstanding), and a push that
+        // had to allocate would be the one allocation on this path that could
+        // stop the machine. The capacity stays once grown.
+        let total = st.event_budget.pending();
+        if st.events.capacity() < total {
+            let extra = total - st.events.len();
+            if st.events.try_reserve(extra).is_err() {
+                st.event_budget.cancel();
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// Give back a reservation whose commit was refused before it could queue.
+pub(crate) fn cancel_flip_event() {
+    with_state(|st| st.event_budget.cancel());
+}
+
 pub(crate) fn queue_flip_event(sequence: u32, user_data: u64) {
     let now = crate::hal::since_boot_nanos();
     with_state(|st| {

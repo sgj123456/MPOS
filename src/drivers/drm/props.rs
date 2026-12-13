@@ -313,7 +313,7 @@ use super::abi::{
 };
 use super::flip::show_cursor;
 use super::ioctl::{libc_einval, user_array};
-use super::master::{LeaseSet, leased, queue_flip_event};
+use super::master::{LeaseSet, cancel_flip_event, leased, queue_flip_event, reserve_flip_event};
 use super::state::{DrmState, read_state, with_state};
 use super::sync::SyncFileFd;
 use super::virtgpu::card;
@@ -1704,6 +1704,12 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
     // though it carried no new frame: the pointer is drawn *in* that rebuild, so
     // a move that did not re-copy would leave it where it was.
     let mut cursor_touched = false;
+    // The event slot is taken before the commit applies anything: a full queue
+    // is `ENOMEM` on a request that moved no pixel, not a frame whose
+    // completion event is lost.
+    if want_event && !reserve_flip_event() {
+        return -12; // ENOMEM
+    }
     let rc = with_state(|st| {
         // The plane's buffer is the one entry that moves pixels; the rest is
         // the state a compositor reads back, recorded exactly as the
@@ -1753,6 +1759,9 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
         }
         0
     });
+    if rc != 0 && want_event {
+        cancel_flip_event();
+    }
     if rc == 0 {
         // A commit that touched the pointer has to make it visible. On a device with
         // a cursor queue that means handing the image/position to the host
@@ -1789,6 +1798,9 @@ pub(crate) fn mode_atomic(arg: usize) -> isize {
             let fence = crate::gpu::sync::Fence::armed();
             let file = Arc::new(crate::vfs::File::new(SyncFileFd::new(fence.clone())));
             let Ok(fd) = crate::sched::current_fds().install(file) else {
+                if want_event {
+                    cancel_flip_event();
+                }
                 return -24; // EMFILE
             };
             out_fence = Some((fd, fence));

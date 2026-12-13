@@ -355,6 +355,11 @@ pub(crate) struct DrmState {
     /// Queued `drmEvent` objects awaiting `read` on the card fd: (type,
     /// payload-u64-words). Only flip-completion is produced.
     pub(crate) events: VecDeque<drm_event::Vblank>,
+    /// The event queue's slots: queued events plus the reservations a commit
+    /// holds between its request and the completion that fills it. Bounded by
+    /// [`crate::gpu::events::DEFAULT_MAX_PENDING`]; a commit that would pass it
+    /// hears `ENOMEM` before any pixel moves.
+    pub(crate) event_budget: crate::gpu::events::EventBudget,
     /// The sync objects clients have made, each with the open file description
     /// that made it - which is what makes a handle mean something to exactly one
     /// client. A record dies with its descriptor (`DESTROY`, or the last
@@ -436,6 +441,7 @@ static STATE: crate::sync::spin::Locked<DrmState> = crate::sync::spin::Locked::n
     prime: Vec::new(),
     seq: 0,
     events: VecDeque::new(),
+    event_budget: crate::gpu::events::EventBudget::new(crate::gpu::events::DEFAULT_MAX_PENDING),
     syncobjs: Vec::new(),
     atomic_ofds: Vec::new(),
     hotspot_ofds: Vec::new(),
