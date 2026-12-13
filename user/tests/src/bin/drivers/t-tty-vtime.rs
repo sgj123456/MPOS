@@ -389,6 +389,77 @@ fn main() {
     );
     r.check("and it is all of it", got == Ok(5) && &buf[..5] == b"hello");
 
+    // 8. One write is **one arrival**, even to a reader on another core.
+    //
+    // Measured on a current host (`docs/notes/probes/probe_pty_write_atomic.c`):
+    // 200 000 single three-byte writes, read with `VMIN=0` from another thread,
+    // produced 0 short reads - Linux's `n_tty_receive_buf` holds the tty lock
+    // across the whole write. This kernel used to feed the discipline a byte at
+    // a time and wake per byte, so an SMP reader could take the prefix; the
+    // full gate caught exactly that once (`got Ok(2) ... bytes [120, 121]`)
+    // under six-lane load. Here the writer is a thread and every read must be
+    // the three bytes written, which is the property the whole pty write owes a
+    // `VMIN=0` reader.
+    r.check(
+        "VMIN=0/VTIME=1 is accepted for the stress",
+        set_mode(slave.as_fd(), 0, 1),
+    );
+    const WRITES: usize = 20_000;
+    let master_raw = master.as_raw_fd();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_finished = std::sync::Arc::clone(&finished);
+    let writer = std::thread::spawn(move || {
+        // SAFETY: the descriptor is the main thread's `master`, which outlives
+        // this join.
+        let master = unsafe { BorrowedFd::borrow_raw(master_raw) };
+        let mut bad = 0usize;
+        for _ in 0..WRITES {
+            if rustix::io::write(master, b"xyz") != Ok(3) {
+                bad += 1;
+                break;
+            }
+        }
+        writer_finished.store(true, std::sync::atomic::Ordering::Release);
+        bad
+    });
+    let mut reads = 0usize;
+    let mut short = 0usize;
+    let mut total = 0usize;
+    // Drain until every byte the writer put in has come out. The loop must not
+    // stop on a deadline while the writer is alive: a writer parked on a full
+    // input queue with no reader is a hang, not a reading. A `0` read after the
+    // writer has finished is the end of the stream.
+    loop {
+        if total >= WRITES * 3 {
+            break;
+        }
+        let mut buf = [0u8; 3];
+        match rustix::io::read(&slave, &mut buf) {
+            // A `VTIME` tick with nothing there: the writer is between writes.
+            Ok(0) => {
+                if finished.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            }
+            Ok(n) => {
+                reads += 1;
+                total += n;
+                if n != 3 || buf != *b"xyz" {
+                    short += 1;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let bad_writes = writer.join().unwrap_or(1);
+    r.check(
+        &format!(
+            "a write is never split for another thread's reader ({reads} reads, {short} short, {bad_writes} bad writes)"
+        ),
+        bad_writes == 0 && short == 0 && total == WRITES * 3,
+    );
+
     drop(slave);
     drop(master);
     r.finish()

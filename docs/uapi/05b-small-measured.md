@@ -2044,3 +2044,15 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   claims and the ENOENT claim (`docs/notes/` §8.0.49). A named follow-up: `/proc/<pid>/mounts`
   and `mountinfo` still render the reader's table for a target, where Linux answers the target's
   (and `EINVAL` for a zombie).
+
+- **One pty write is one arrival.** `Tty::write_input` used to call `receive_byte` per byte, and
+  each call woke the readers - so a reader on another core could wake between two bytes of one
+  write and, with `VMIN=0`, take the prefix: the x86_64 gate caught `t-tty-vtime` reading
+  `Ok(2)` of one three-byte write. Linux's `n_tty_receive_buf` holds the tty lock across a
+  write; measured on a current host (`probe_pty_write_atomic.c`), 200 000 single three-byte
+  writes read from another thread gave 0 short reads. This kernel now feeds the whole slice under
+  one discipline pass, with one echo flush and one wake decision (a clock restart still only
+  clones the waiter list, so poll/epoll subscribers stay subscribed), and `receive_byte` remains
+  the interrupt-driven single-byte path. Pins: `t-tty-vtime`'s 20 000-write writer-thread/reader
+  stress (`20000 reads, 0 short`); the counterfactual byte-at-a-time loop reads `25309 reads,
+  14795 short` (`docs/notes/` §8.0.50).

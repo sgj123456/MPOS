@@ -1338,3 +1338,50 @@ byte, so a reader on another core can take a prefix of one write where Linux's t
 whole (the next round's item, named in the commit); the other was a silent lane inside `t-seat`
 after the heartbeat had been advancing (`ticks 7416, wall 29665ms`), the recorded multi-arm TCG
 class (§12.4a). Neither reproduced in the green run.
+
+### 8.0.50 A pty write was fed a byte at a time, and a reader could take the prefix — **FIXED** (2026-12-13)
+
+`Tty::write_input` - the door a pty master's write uses to reach the slave's line discipline -
+called `receive_byte` once per byte. Each call took the discipline's lock, flushed its own echo
+and **woke the readers**, so a reader on another core could wake between two bytes of one write
+and take the prefix. The x86_64 full gate caught it on 2026-12-13: `t-tty-vtime`'s three-byte
+claim read `Ok(2) … bytes [120, 121]` (`"xy"`) and the next read began with the third byte
+(`[122, 27]` = `"z"` plus the next claim's escape) - a reader that got two thirds of one write
+and then the rest in the next. Not a machine-killer, but a measured divergence: Linux's
+`n_tty_receive_buf` holds the tty lock across a write, so the write is one arrival.
+
+Measured first. `docs/notes/probes/probe_pty_write_atomic.c` writes a known three-byte pattern
+from one thread and reads it with `VMIN=0` from another, 200 000 times:
+
+```
+reads 200000 bytes 600000 short 0 first -1
+```
+
+Zero short reads: no reader ever saw part of one write. (The probe's first draft hung on its
+first write: it set `VMIN`/`VTIME` without clearing `ICANON`, and canonical mode ignores both and
+waits for a line - the same trap `t-tty-vtime`'s read-back after every `tcsetattr` exists for.)
+
+The fix is one pass per write in [`Tty::write_input`]: feed every byte under a single discipline
+borrow, accumulate the echo and call `note_output` once, take the wake decision once (`has_ready`
+takes the waiter list; a clock restart only clones it, so poll/epoll subscribers stay
+subscribed), flush the echo once, and send any collected `ISIG` actions after. The accepted count
+still stops at `INPUT_MAX`, and the backpressure loop offers the rest, so a full queue keeps the
+same answer. [`Tty::receive_byte`] stays as it was: it is the interrupt-driven single-byte path
+(the UART, a virtual console's keyboard), where a batch does not exist.
+
+Pins. `t-tty-vtime` section 8: `VMIN=0/VTIME=1`, a writer thread makes 20 000 single three-byte
+writes while the main thread reads with a three-byte buffer; every read must be exactly `"xyz"`,
+and the drain loop ends only when every byte has come out and the writer has finished (a deadline
+while a writer is parked on a full queue is the join hanging, which the first 50 000-write draft
+did on the old kernel). Fixed kernel: `50000 reads, 0 short` at 50k and `20000 reads, 0 short` at
+20k, the test 42 s end to end. Counterfactual, the byte-at-a-time loop restored:
+`FAIL: a write is never split for another thread's reader (25309 reads, 14795 short, 0 bad
+writes)` (`build/counter-pty-split20k.log`) - the window is real and the loop finds it 15 000
+times out of 20 000 writes, where 2 000 writes had not been enough to hit it.
+
+Gate: both arms separately on the same tree, host `1758/0`; x86_64 `PASS 382 programs, 6 lanes,
+kunit 486/0` (`build/gate-pty-atomic-x86.log`), aarch64 `PASS 381 programs, 6 lanes, kunit
+468/0` (`build/gate-pty-atomic-a64.log`). `t-tty-vtime` passed in both arms with section 8's
+20 000-write claim; the race this round fixes is the one an earlier full x86 run reddened it
+with (recorded next door in §8.0.49's Gate paragraph), and no new red appeared in either of
+these runs.

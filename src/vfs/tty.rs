@@ -2453,12 +2453,84 @@ impl Tty {
     /// Feed bytes from a pty master's write, answering how many fitted. The
     /// caller offers the rest again after a reader takes some; the bound keeps
     /// the terminal's input from growing the kernel heap without limit.
+    ///
+    /// The whole slice is fed under **one** pass over the line discipline, with
+    /// one echo flush and one wake. Feeding it a byte at a time (this used to
+    /// call [`Self::receive_byte`] in a loop) let a reader on another core wake
+    /// between two bytes of one write and take the prefix: the full gate caught
+    /// `t-tty-vtime`'s three-byte claim reading `Ok(2)` and then the third byte,
+    /// where Linux's `n_tty_receive_buf` holds the tty lock across the write -
+    /// measured on a current host, `probe_pty_write_atomic.c`: 200 000
+    /// three-byte writes read with `VMIN=0` on another thread produced **0**
+    /// short reads.
     pub fn write_input(&self, bytes: &[u8]) -> usize {
-        let mut at = 0;
-        while at < bytes.len() && self.receive_byte(bytes[at]) {
-            at += 1;
+        let attached = self.attached();
+        let mut echo = Vec::new();
+        let mut actions = Vec::new();
+        #[cfg(target_os = "none")]
+        let now = crate::hal::since_boot_nanos();
+        let (taken, waiters, foreground) = crate::sync::irq::with(|cs| {
+            let mut ld = self.ld.borrow(cs).borrow_mut();
+            let mut taken = 0;
+            for &byte in bytes {
+                if !ld.input_room() {
+                    break;
+                }
+                let action = ld.receive(byte);
+                if action != Action::None {
+                    actions.push(action);
+                }
+                // One instant for the write: a `VMIN > 0` reader's clock is
+                // anchored where the input landed, and the movement counter
+                // advances once per accepted byte.
+                #[cfg(target_os = "none")]
+                ld.note_input_at(now);
+                echo.extend_from_slice(&ld.take_echo());
+                taken += 1;
+            }
+            if !echo.is_empty() {
+                let _ = ld.note_output(&echo, &attached);
+            }
+            // The wake decision is [`Self::receive_byte`]'s, asked once for the
+            // whole write: a completed read wakes every waiter and takes the
+            // list; a clock restart only tells the waiters their deadline is
+            // stale, so they stay subscribed.
+            let waiters = if ld.has_ready() {
+                core::mem::take(&mut *self.waiters.borrow(cs).borrow_mut())
+            } else if ld.byte_restarts_clock() {
+                self.waiters.borrow(cs).borrow().clone()
+            } else {
+                Vec::new()
+            };
+            let foreground = *self.foreground.borrow(cs).borrow();
+            (taken, waiters, foreground)
+        });
+        let _ = self.write_out(&echo, Wire::Interrupt);
+        #[cfg(target_os = "none")]
+        {
+            for id in waiters {
+                crate::sched::wake(id);
+            }
+            if let Some(pgid) = foreground {
+                for action in actions {
+                    match action {
+                        Action::Interrupt => {
+                            crate::sched::send_signal_group(pgid, SIGINT);
+                        }
+                        Action::Quit => {
+                            crate::sched::send_signal_group(pgid, SIGQUIT);
+                        }
+                        Action::Suspend => {
+                            crate::sched::send_signal_group(pgid, SIGTSTP);
+                        }
+                        Action::None => {}
+                    }
+                }
+            }
         }
-        at
+        #[cfg(not(target_os = "none"))]
+        drop((actions, waiters, foreground));
+        taken
     }
 
     /// Join the list a reader's take wakes when input room appears.
