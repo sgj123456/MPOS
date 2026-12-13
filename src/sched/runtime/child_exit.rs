@@ -1647,23 +1647,26 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // others (`validate_clone_flags` refuses every namespace bit, and
             // `unshare` is the door this kind is served through).
             ipc_ns: request.ipc_ns.or_else(|| t.task(parent_id).ipc_ns.clone()),
-            // The cgroup view-root: the creator's, unless this word asked
-            // for a fresh namespace - whose root is the group the creator
-            // is in *now*, served as `/` (`crate::vfs::cgroupfs` carries
-            // the tree and the render rule). Beside `CLONE_INTO_CGROUP` the
-            // root is the **target**, which is the child's own group: Linux
-            // roots a fresh cgroup namespace at the group of the task the
-            // namespace is made for, and with the flag that is not the
-            // parent's group any more (measured: `INTO|NEWCGROUP` into
-            // `/mposprobe/a` leaves the child reading `0::/`).
+            // The cgroup namespace: the creator's, unless this word asked
+            // for a fresh one - whose root is the group the creator is in
+            // *now*, served as `/` (`crate::vfs::cgroupfs` carries the tree
+            // and the render rule). Beside `CLONE_INTO_CGROUP` the root is
+            // the **target**, which is the child's own group: Linux roots a
+            // fresh cgroup namespace at the group of the task the namespace
+            // is made for, and with the flag that is not the parent's group
+            // any more (measured: `INTO|NEWCGROUP` into `/mposprobe/a`
+            // leaves the child reading `0::/`). A fresh one mints its own
+            // number, as every `unshare(CLONE_NEWCGROUP)` does.
             cgroup_ns: if request.flags & crate::abi::CLONE_NEWCGROUP != 0 {
-                Some(match &request.cgroup {
+                let root = match &request.cgroup {
                     Some(target) => alloc::sync::Arc::from(target.path().as_str()),
                     // Rooted at the group the *parent* is in now - the real
                     // one, membership and not view (the header carries the
                     // rule).
                     None => crate::vfs::cgroupfs::ns_root(parent_id.0),
-                })
+                };
+                let owner = alloc::sync::Arc::clone(&t.task(parent_id).user_ns);
+                Some(crate::vfs::ns::CgroupNs::fresh(root, owner))
             } else {
                 t.task(parent_id).cgroup_ns.clone()
             },

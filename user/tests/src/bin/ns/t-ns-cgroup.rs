@@ -122,10 +122,27 @@ fn main() {
         cgroup_of(pid).as_deref() == Some("0::/\n"),
     );
     // The view's own identity moved with it.
-    let inside_id = ns_id(pid);
+    let first_id = ns_id(pid);
     r.check(
         "/proc/self/ns/cgroup names a namespace of its own",
-        inside_id.is_some(),
+        first_id.is_some(),
+    );
+    // A second move from the same group is a second namespace. Linux mints a
+    // fresh `ns_common.inum` per `unshare` even when the view-root is the one
+    // the task came from (measured on a current host,
+    // `docs/notes/probes/probe_cgroup_ns_identity.c`: two unshares from one
+    // group read two numbers, and a fork reads the second); a kernel that
+    // cached the number by view-root answered the same number twice.
+    //
+    // SAFETY: as the move above.
+    unsafe { unshare_unsafe(UnshareFlags::NEWCGROUP) }.expect("the second move");
+    let inside_id = ns_id(pid);
+    r.check(
+        "a second unshare from the same group is a second namespace",
+        match (first_id, inside_id) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        },
     );
 
     // A group made *inside* the namespace is a real group of the machine's

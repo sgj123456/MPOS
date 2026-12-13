@@ -1945,3 +1945,15 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   a loop that replaces its old one is served there. Pins: host
   `a_dead_namespace_takes_its_owner_row_with_it` and the test kernel's
   `vfs.a_dropped_namespace_leaves_no_owner_row` (`docs/notes/` §8.0.42).
+
+- **A cgroup namespace's number is minted, not looked up by its path.** The kind used to hold
+  only its view-root, with the number cached per path in a global `BTreeMap` that nothing pruned:
+  two `unshare(CLONE_NEWCGROUP)` calls from one group read one id (Linux mints a fresh
+  `ns_common.inum` per call - measured, two unshares from one group read two numbers and a fork
+  reads the second), and a make/move/unshare/remove loop added one path row per iteration for the
+  rest of the boot. `CgroupNs { root, id }` is the object now: `fork`/`clone` share it, `unshare`
+  and `clone(CLONE_NEWCGROUP)` mint a fresh one, `setns` joins the descriptor's, the machine's own
+  is held in a static, and its owner row goes with it through the same weak handle. The path-keyed
+  cache is deleted. Pins: host `two_cgroup_namespaces_from_one_group_are_two` and `t-ns-cgroup`'s
+  "a second unshare from the same group is a second namespace" claim, the counterfactual restoring
+  the path-keyed identity reddening exactly it (`docs/notes/` §8.0.43).

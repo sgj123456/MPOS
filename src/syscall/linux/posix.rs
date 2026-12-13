@@ -2008,11 +2008,12 @@ pub fn handle_setns(args: [usize; ARG_COUNT]) -> isize {
         return err::EPERM;
     }
     match namespace {
-        // Joining a cgroup namespace sets the view-root: the caller's
-        // `/proc/<pid>/cgroup` renders from the descriptor's root from here
-        // on, and the tree it writes through is still the machine's one
-        // hierarchy - a join of a *view*, the only kind this namespace has.
-        crate::vfs::ns::Namespace::Cgroup(root) => crate::sched::setns_cgroup(root),
+        // Joining a cgroup namespace moves the caller into *that* namespace:
+        // `/proc/<pid>/cgroup` renders from its root from here on, and the
+        // number it reports is the descriptor's namespace's own - not one
+        // looked up by the root. The tree it writes through is still the
+        // machine's one hierarchy.
+        crate::vfs::ns::Namespace::Cgroup(ns) => crate::sched::setns_cgroup(ns),
         crate::vfs::ns::Namespace::Mount(table) => crate::sched::setns_mnt(table),
         // Joining a namespace: the caller moves into *that* stack, and its
         // existing sockets keep working against the ones they were made in -

@@ -1818,11 +1818,11 @@ pub(crate) struct Task {
     /// machine's path from the real root, exactly what a kernel without a
     /// cgroup namespace serves.
     ///
-    /// A cgroup namespace has no objects and no tables: its one state is
-    /// this root, so the kind is a path rather than an `Arc` - held by
-    /// reference across `fork`/`clone` and pinned at the move, the way the
-    /// user namespace is.
-    pub(crate) cgroup_ns: Option<alloc::sync::Arc<str>>,
+    /// A cgroup namespace is the number it was minted and the root it
+    /// renders from: one object, shared by reference across `fork`/`clone`
+    /// (a child that did not ask for a new one is in *this* namespace, so the
+    /// number is the same namespace's) and replaced at a move.
+    pub(crate) cgroup_ns: Option<alloc::sync::Arc<crate::vfs::ns::CgroupNs>>,
     /// The OOM-killer's score adjustment and the floor of it: the two numbers
     /// Linux keeps as `sig->oom_score_adj` and `sig->oom_score_adj_min`, and
     /// which `/proc/<pid>/oom_score_adj` reads and writes.

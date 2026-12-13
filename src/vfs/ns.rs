@@ -506,13 +506,14 @@ impl Entry {
 /// process exits.
 #[derive(Clone)]
 pub enum Namespace {
-    /// A cgroup namespace, held as the **view-root** the task's group path
-    /// renders from: the one namespace with no objects, only a place in the
-    /// machine's tree. `None` here would be the machine's own view, but the
-    /// enum's job is a namespace that *exists*, so the root is always the
-    /// path - the move happens at `unshare`/`clone`, and this arm's job in
-    /// `setns` is to name what a descriptor carries.
-    Cgroup(Arc<str>),
+    /// A cgroup namespace, held as the **object** the number is minted for and
+    /// the view-root the task's group path renders from. The root is a place
+    /// in the machine's tree rather than a namespace table, but the identity
+    /// is still the namespace's own: two `unshare(CLONE_NEWCGROUP)` calls from
+    /// the same group are two namespaces on Linux (measured,
+    /// `docs/notes/probes/probe_cgroup_ns_identity.c`), so a number derived from
+    /// the path would make them one.
+    Cgroup(Arc<CgroupNs>),
     Mount(Arc<crate::vfs::mount::MountTable>),
     /// An IPC namespace, held as the **object** the four tables hang their state
     /// off; `None` is the machine's own.
@@ -555,11 +556,9 @@ impl Namespace {
     /// The number this namespace is known by, as its own object reports it.
     pub fn id(&self) -> u64 {
         match self {
-            // A cgroup namespace's identity is its view-root: the machine's
-            // own is `/`, a moved one the path it was moved to. There is no
-            // allocated object to mint a number for, and two namespaces of
-            // this kind compare by what they show.
-            Namespace::Cgroup(root) => cgroup_ns_id(root),
+            // The namespace's own number, minted once when it was made: the
+            // view-root is what it *shows*, not what it is.
+            Namespace::Cgroup(ns) => ns.id(),
             Namespace::Mount(table) => table.ns_id(),
             Namespace::Ipc(ns) => ns.as_ref().map_or_else(machine_ipc_id, |ns| ns.id()),
             Namespace::Net(ns_id) => *ns_id,
@@ -875,29 +874,69 @@ pub fn machine_net_id() -> u64 {
     fresh
 }
 
-/// The machine's own IPC namespace, minted on first use from the same pool.
+/// One cgroup namespace: the number that is its identity, and the view-root its
+/// tasks' group paths render from.
 ///
-/// A cgroup namespace's id, minted once per distinct view-root and cached:
-/// the identity is the path (the machine's own is `/`), and a stable number
-/// is what `/proc/<pid>/ns/cgroup`'s inode and a `setns` comparison compare.
-/// The table's bound is the count of distinct roots a boot has seen - the
-/// moves a caller steered - each one small; a root whose last holder went
-/// is pruned by nothing and costs its own entry.
-static CGROUP_NS_IDS: RefLock<alloc::collections::BTreeMap<alloc::sync::Arc<str>, u64>> =
-    RefLock::new(alloc::collections::BTreeMap::new());
+/// The root alone used to be this kind's whole state, with the number cached by
+/// path in a global map. That made two namespaces rooted at the same group one
+/// namespace - Linux mints a fresh `ns_common.inum` per `unshare`, measured with
+/// `docs/notes/probes/probe_cgroup_ns_identity.c`: two unshares from one group
+/// read `4026533310` and `4026533312`, and a fork reads the second - and the map
+/// was pruned by nothing, so a program that made a group, moved in, unshared,
+/// moved back and removed the group could add one path row per iteration for the
+/// rest of the boot. The object is held by every task in the namespace and by
+/// every `/proc/<pid>/ns/cgroup` descriptor (Linux's `ns_common` refcount), and
+/// its owner row goes with it like the other five kinds' ([`sweep`]).
+pub struct CgroupNs {
+    root: Arc<str>,
+    id: u64,
+}
 
-fn cgroup_ns_id(root: &alloc::sync::Arc<str>) -> u64 {
+impl CgroupNs {
+    /// A fresh namespace viewing `root`, owned by `owner` - the user namespace
+    /// its maker stood in, which is what a `setns` into it asks for
+    /// `CAP_SYS_ADMIN`.
+    pub fn fresh(root: Arc<str>, owner: Arc<crate::userns::UserNs>) -> Arc<CgroupNs> {
+        let id = mint_pending(owner);
+        let ns = Arc::new(CgroupNs { root, id });
+        own(id, &ns);
+        ns
+    }
+
+    /// The view-root: what `/proc/<pid>/cgroup` renders the task's group path
+    /// against.
+    pub fn root(&self) -> &Arc<str> {
+        &self.root
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// The machine's own cgroup namespace: root `/`, minted once and held here, so
+/// a task that has moved nowhere and every descriptor opened for its view read
+/// one number. `None` in a task's `cgroup_ns` means this namespace, exactly as
+/// it does for the other kinds.
+static MACHINE_CGROUP: RefLock<Option<Arc<CgroupNs>>> = RefLock::new(None);
+
+pub fn machine_cgroup_ns() -> Arc<CgroupNs> {
     crate::sync::irq::with(|cs| {
-        let mut ids = CGROUP_NS_IDS.borrow(cs).borrow_mut();
-        if let Some(id) = ids.get(root) {
-            return *id;
+        let mut slot = MACHINE_CGROUP.borrow(cs).borrow_mut();
+        if let Some(ns) = slot.as_ref() {
+            return Arc::clone(ns);
         }
-        let fresh = mint();
-        ids.insert(root.clone(), fresh);
-        fresh
+        let ns = Arc::new(CgroupNs {
+            root: Arc::from("/"),
+            id: mint(),
+        });
+        *slot = Some(Arc::clone(&ns));
+        ns
     })
 }
 
+/// The machine's own IPC namespace, minted on first use from the same pool.
+///
 /// The same shape and the same reason as [`machine_net_id`]: a task that has
 /// never unshared holds no number of its own, so `/proc/<pid>/ns/ipc` and a
 /// `setns` into the machine's namespace both need one, and the four tables key
@@ -1137,6 +1176,68 @@ mod tests {
             before,
             "a dropped namespace left its owner row behind, which a loop of \
              unshare(CLONE_NEW*) would grow for the rest of the boot"
+        );
+    }
+
+    /// Two cgroup namespaces from one view-root are two namespaces, not one
+    /// number looked up by path.
+    ///
+    /// The kind used to hold only its root, with the number cached per path in
+    /// a global map: two `unshare(CLONE_NEWCGROUP)` calls from one group read
+    /// one id where Linux mints a fresh `ns_common.inum` per call (measured on
+    /// a current host, `docs/notes/probes/probe_cgroup_ns_identity.c`: two
+    /// unshares from one group read `4026533310` and `4026533312`, and a fork
+    /// reads the second). The object also means the cache - and its unbounded
+    /// row per distinct path a boot ever saw - is gone, while the row that
+    /// records its owner is reclaimed by the same weak handle as the other
+    /// five kinds'.
+    #[test]
+    fn two_cgroup_namespaces_from_one_group_are_two() {
+        let _lock = crate::sched::test_lock::take();
+        let rows = || crate::sync::irq::with(|cs| OWNERS.borrow(cs).borrow().len());
+        let sweep_now = || crate::sync::irq::with(|cs| sweep(&mut OWNERS.borrow(cs).borrow_mut()));
+        let machine = machine_cgroup_ns();
+        assert_eq!(
+            machine.id(),
+            machine_cgroup_ns().id(),
+            "the machine's own view is one namespace"
+        );
+        assert_eq!(machine.root().as_ref(), "/");
+        sweep_now();
+        let before = rows();
+        let owner = machine_user_ns();
+        let root: Arc<str> = Arc::from("/grp");
+        let first = CgroupNs::fresh(Arc::clone(&root), Arc::clone(&owner));
+        let second = CgroupNs::fresh(Arc::clone(&root), Arc::clone(&owner));
+        assert_eq!(first.root().as_ref(), "/grp");
+        assert_ne!(
+            first.id(),
+            second.id(),
+            "two unshares from one group are two namespaces on Linux"
+        );
+        assert_eq!(
+            Namespace::Cgroup(Arc::clone(&first)).id(),
+            first.id(),
+            "the descriptor's number is the object's"
+        );
+        assert!(
+            Arc::ptr_eq(&owner_of(first.id()), &owner),
+            "a live namespace's row names its maker"
+        );
+        // A fork holds the same object: a child that did not ask for a new
+        // namespace is in this one, so the number must not move.
+        let forked = Arc::clone(&first);
+        assert_eq!(forked.id(), first.id());
+        assert_eq!(rows(), before + 2, "one owner row per live namespace");
+
+        drop(forked);
+        drop(first);
+        drop(second);
+        sweep_now();
+        assert_eq!(
+            rows(),
+            before,
+            "a dropped cgroup namespace left its owner row behind"
         );
     }
 

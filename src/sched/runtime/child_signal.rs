@@ -1078,16 +1078,21 @@ pub fn unshare_ipc() {
 
 /// Move the running task into a cgroup namespace: the view-root becomes the
 /// group the caller is in, and `/proc/<pid>/cgroup` renders the path from
-/// there as `/`. Linux's `unshare(CLONE_NEWCGROUP)` — the namespace has no
-/// objects, so this root is the whole of its state.
+/// there as `/`. Linux's `unshare(CLONE_NEWCGROUP)` - a fresh namespace each
+/// call, with its own number even when the root is the one the task came from
+/// (`docs/notes/probes/probe_cgroup_ns_identity.c`).
 #[cfg(target_os = "none")]
 pub fn unshare_cgroup() {
-    let root = with_table(|t| {
+    let (root, owner) = with_table(|t| {
         let me = t.cur();
-        crate::vfs::cgroupfs::ns_root(me.0)
+        (
+            crate::vfs::cgroupfs::ns_root(me.0),
+            alloc::sync::Arc::clone(&t.task(me).user_ns),
+        )
     });
+    let fresh = crate::vfs::ns::CgroupNs::fresh(root, owner);
     with_table(|t| {
-        t.task_mut(t.cur()).cgroup_ns = Some(root);
+        t.task_mut(t.cur()).cgroup_ns = Some(fresh);
     });
 }
 
@@ -1096,17 +1101,23 @@ pub fn unshare_cgroup() {
 /// `setns` descriptor records. `None` is the machine's own view.
 #[cfg(target_os = "none")]
 pub fn current_cgroup_root() -> Option<alloc::sync::Arc<str>> {
-    with_table(|t| t.task(t.cur()).cgroup_ns.clone())
+    with_table(|t| {
+        t.task(t.cur())
+            .cgroup_ns
+            .as_ref()
+            .map(|ns| alloc::sync::Arc::clone(ns.root()))
+    })
 }
 
-/// Join a cgroup namespace a descriptor named: the caller's view-root
-/// becomes the descriptor's, and nothing else about the task changes - the
-/// tree underneath is still the machine's, and every membership write it
-/// makes reaches the real files.
+/// Join a cgroup namespace a descriptor named: the caller moves into *that*
+/// namespace - the object, so the number is the one every other task in it
+/// reads - and nothing else about the task changes. The tree underneath is
+/// still the machine's, and every membership write it makes reaches the real
+/// files.
 #[cfg(target_os = "none")]
-pub fn setns_cgroup(root: alloc::sync::Arc<str>) {
+pub fn setns_cgroup(ns: alloc::sync::Arc<crate::vfs::ns::CgroupNs>) {
     with_table(|t| {
-        t.task_mut(t.cur()).cgroup_ns = Some(root);
+        t.task_mut(t.cur()).cgroup_ns = Some(ns);
     });
 }
 
@@ -1115,7 +1126,12 @@ pub fn setns_cgroup(root: alloc::sync::Arc<str>) {
 /// answer the caller makes the machine's own).
 #[cfg(target_os = "none")]
 pub fn task_cgroup_root_for(id: TaskId) -> Option<alloc::sync::Arc<str>> {
-    with_table(|t| t.task(id).cgroup_ns.clone())
+    with_table(|t| {
+        t.task(id)
+            .cgroup_ns
+            .as_ref()
+            .map(|ns| alloc::sync::Arc::clone(ns.root()))
+    })
 }
 
 /// Move the running task into a network namespace: the `clone(CLONE_NEWNET)`
@@ -1199,13 +1215,14 @@ pub fn ns_of(pid: usize, entry: crate::vfs::ns::Entry) -> Option<crate::vfs::ns:
     with_table(|t| {
         let task = t.tasks.get(pid).and_then(|slot| slot.as_ref())?;
         Some(match (entry.kind, entry.slot) {
-            // The view-root, `None` rendered as the machine's own: `/`. The
-            // namespace has no objects, so the path is the identity and two
-            // tasks compare by it (`docs/notes/` §6.3's rung note).
+            // The namespace object, `None` rendered as the machine's own. The
+            // number is the object's, so two tasks that unshared separately
+            // compare as the two namespaces Linux made (`docs/notes/` §6.3's
+            // rung note).
             (crate::vfs::ns::Kind::Cgroup, _) => crate::vfs::ns::Namespace::Cgroup(
                 task.cgroup_ns
                     .clone()
-                    .unwrap_or_else(|| alloc::sync::Arc::from("/")),
+                    .unwrap_or_else(crate::vfs::ns::machine_cgroup_ns),
             ),
             (crate::vfs::ns::Kind::Mount, _) => crate::vfs::ns::Namespace::Mount(
                 task.fs_ns

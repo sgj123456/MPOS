@@ -865,3 +865,48 @@ one millisecond. That is the TCG reading this claim has produced under loaded ga
 (§17's claim note; §8.0.39's x86_64 arm lost it the same way), not a CPU-billing defect. The
 aarch64 arm alone on the same tree is green: `pass=381` kunit `468/0`,
 `build/gate-ns-owner-aarch64-rerun.log` (six lanes; the kunit line sums one boot per lane).
+
+### 8.0.43 A cgroup namespace's id was cached by its path, and the cache never shrank — **FIXED** (2026-12-13)
+
+`vfs::ns` gave a cgroup namespace its identity by *looking up its view-root*: `Namespace::Cgroup`
+held only an `Arc<str>` root, and `cgroup_ns_id(root)` minted a number once per distinct path into
+a global `BTreeMap<Arc<str>, u64>`. Two consequences, one of them a machine-killer:
+
+- **The number is not the namespace's.** Two `unshare(CLONE_NEWCGROUP)` calls from the same group
+  ask for the same path and got the same id, where Linux mints a fresh `ns_common.inum` per call.
+  Measured on a current host with `docs/notes/probes/probe_cgroup_ns_identity.c` (the namespaces
+  held by open descriptors so a freed number cannot be recycled): the inherited view read
+  `4026533303`, the first unshare `4026533310`, the second `4026533312`; a fork of the task in the
+  second read `4026533312`. `same-across-unshares no`, `fork-shares yes`, `all-distinct yes`.
+- **The cache never shrank.** Its bound was "the count of distinct roots a boot has seen", and a
+  root's last holder being gone pruned nothing - the file said so. A program can make a group
+  (`mkdir`), move itself in (`cgroup.procs`), `unshare(CLONE_NEWCGROUP)`, move back and remove the
+  group, and repeat with a new name: the live tree stays inside `DESCENDANTS_CEILING` (256), but
+  the map gains one `Arc<str>` path and one number row per iteration for the rest of the boot.
+  Under §8.0's panicking allocator that is the machine's death, and only root can reach it - the
+  same standing `t-ns-cgroup` runs with.
+
+The fix gives the kind the object the other seven kinds have. `CgroupNs { root, id }` is minted
+once by `fresh(root, owner)`, which registers its owner row through §8.0.42's weak-handle pair
+(so `setns`'s capability question now asks the user namespace that actually made the namespace,
+not the machine's fallback). `Task.cgroup_ns` and `Namespace::Cgroup` hold the `Arc`; `fork` and
+`clone` without `CLONE_NEWCGROUP` share it; `unshare` and `clone` with the flag mint a fresh one;
+`setns` stores the descriptor's object, so the joining task reads the descriptor's number. The
+machine's own view is a lazily built `Arc<CgroupNs>` rooted at `/`, held in a static, so every
+task that moved nowhere reads one number. `CGROUP_NS_IDS` and `cgroup_ns_id` are deleted: there is
+no global table left to grow, and the namespace dies with its last task or `/proc/<pid>/ns/cgroup`
+descriptor - Linux's `ns_common` refcount.
+
+Pins. Host `vfs::ns::tests::two_cgroup_namespaces_from_one_group_are_two` builds two namespaces
+from one root, requires distinct numbers, requires `Namespace::Cgroup` to report the object's own,
+requires the maker's owner row, requires a clone of the `Arc` to keep the number, and requires
+both rows to be gone after the drops. The guest pin is `t-ns-cgroup`'s new claim, "a second
+unshare from the same group is a second namespace", taken where the program is already in
+`/grp` and moves again; the counterfactual restoring the path-keyed identity (reuse the current
+namespace when its root equals the new one) reddens exactly that claim with everything else green
+(`build/cgroup-ns-counter.log`). Fresh numbers are retired by the object, not by a ceiling, so no
+new user-visible limit is exposed; the loop that grew the map was never a sequence Linux refuses.
+
+Gate: `build/gate-cgroup-ns.log` exit 0: host `1749/0`, x86_64 `pass=382` kunit `486/0`,
+aarch64 `pass=381` kunit `468/0` (six lanes; the kunit line sums one boot per lane).
+
