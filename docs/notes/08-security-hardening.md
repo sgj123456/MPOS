@@ -575,3 +575,35 @@ the flood with its first queued answer instead of `ENOBUFS`, the drain then pass
 (`build/t-rtnl-max-counter.log`, `build/test-serial.log`).
 Full gate `build/gate-rtnl.log` exit 0: host `1736/0`, x86_64 `pass=378` kunit `158/0`, aarch64
 `pass=377` kunit `152/0`.
+
+### 8.0.37 A socketpair's SCM_RIGHTS queue is a receive buffer with no ceiling — **FIXED** (2026-12-13)
+
+`vfs::pipe`'s `PipeState.scm` was one `VecDeque<Scm>` per direction, and every `sendmsg` that
+carried descriptors appended one entry. A *data-less* `sendmsg` spends no pipe bytes at all, so a
+loop of them grew the kernel heap with nothing to stop it; even a one-byte message was bounded
+only by the pipe's 64 KiB byte capacity, not by the receive memory Linux's `sk_rcvbuf` charges.
+Measured on the host (`build/scmprobe/probe2.c`): a fresh stream socketpair's `SO_RCVBUF` is
+`212992`, and with one descriptor per message it holds **278** one-byte messages - 278 sends
+accepted, the next `EAGAIN`, and the drain takes 278 messages with 278 descriptors. The datagram
+pair answers the same 278. A data-less *stream* send is accepted 1000 times and queues **nothing**
+on Linux; this kernel's recorded divergence is that it delivers such a handover, which is exactly
+the shape a loop can mint without spending pipe buffer, so it needs the ceiling most.
+
+The queue charges every entry `SCM_MESSAGE_COST` (768) plus `SCM_FD_COST` (8) per descriptor
+against `SCM_QUEUE_BUDGET` (212992) - the role Linux's `skb->truesize` plays - and refuses the one
+past it with `EAGAIN` (`VfsError::Again`). `PipeState.scm_bytes` holds the sum; a read that takes a
+handover returns its charge and wakes a parked writer. A blocking `sendmsg` whose descriptors are
+ready but the queue full parks in `wait_scm_room` (interruptible, so a signal is `EINTR`), while
+`O_NONBLOCK` answers `EAGAIN`; the check runs before any byte of the message lands, because a byte
+written ahead of a refused handover would be sent twice when the caller retries. `send_scm` reports
+whether the entry fit.
+
+Pins: host `vfs::pipe::tests::the_handover_queue_stops_at_its_receive_budget` and
+`a_data_less_handover_spends_the_same_budget` - both loops stop at 274 entries in the 212 992-byte
+budget, and a read makes room; `t-scm-max`'s six claims on both machines - a data-less loop stops
+at 274 with `EAGAIN` and the accepted handover arrives with its descriptor, a one-byte loop stops
+at 274 the same way, and each read returns room. The counterfactual (the budget raised to 1 TiB,
+with the two host pins ignored so stage 1 reaches the guest) reddens exactly the two budget
+claims - `accepted 1000, stopped Ok(0)` for both loops (`build/t-scm-max-counter.log`, serial in
+`build/t-scm-max-counter-serial.log`). Full gate `build/gate-scm.log` exit 0: host `1738/0`,
+x86_64 `pass=379` kunit `158/0`, aarch64 `pass=378` kunit `152/0`.

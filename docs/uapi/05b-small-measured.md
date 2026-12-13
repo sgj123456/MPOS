@@ -1879,3 +1879,13 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `uevent::tests::an_answer_queue_stops_at_its_byte_ceiling` and
   `a_flood_of_small_answers_stops_at_the_budget`, plus `t-rtnl-max`'s three claims on both
   machines (`docs/notes/` §8.0.36).
+
+- **A socketpair's SCM_RIGHTS queue is charged against the receive budget.** Each queued
+  handover costs a fixed message charge plus its descriptors against 212 992 bytes - a fresh
+  socketpair's `SO_RCVBUF` on Linux, which measured 278 one-byte messages with one descriptor
+  each before `EAGAIN`. A send past the budget answers **`EAGAIN`** (a blocking send parks until
+  a read returns room). A data-less send is this kernel's recorded divergence from Linux, which
+  accepts it and queues nothing, so it is charged the same way. Pins: host
+  `vfs::pipe::tests::the_handover_queue_stops_at_its_receive_budget` and
+  `a_data_less_handover_spends_the_same_budget`, plus `t-scm-max`'s six claims on both
+  machines (`docs/notes/` §8.0.37).

@@ -1169,6 +1169,10 @@ name = "t-rtnl-max"
 path = "src/bin/net/t-rtnl-max.rs"
 
 [[bin]]
+name = "t-scm-max"
+path = "src/bin/net/t-scm-max.rs"
+
+[[bin]]
 name = "t-rusage-maxrss"
 path = "src/bin/sched/t-rusage-maxrss.rs"
 

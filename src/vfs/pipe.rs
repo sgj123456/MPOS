@@ -53,9 +53,30 @@ const MIN_PIPE_CAPACITY: usize = PIPE_BUF;
 /// The largest this kernel will let a pipe be sized to, Linux's default
 /// `pipe-max-size`. A request above it is `EPERM` for a caller without
 /// `CAP_SYS_RESOURCE` - measured on the host, and the reason this is a
-/// constant rather than a rlimit lookup: the sysctl is a machine-wide policy
+/// constant rather than an rlimit lookup: the sysctl is a machine-wide policy
 /// this kernel keeps one value for.
 const MAX_PIPE_CAPACITY: usize = 1 << 20;
+
+/// The receive budget a socketpair's SCM_RIGHTS queue is charged against:
+/// Linux's fresh `SO_RCVBUF` on one, measured `212992` on a current host
+/// (`build/scmprobe/probe2.c`). This kernel accepts `SO_RCVBUF` on the unix
+/// family without storing it yet, so every pair starts at the default - the
+/// same number a fresh pair starts at on Linux.
+const SCM_QUEUE_BUDGET: usize = 212_992;
+
+/// What one queued handover costs before its descriptors: the receive memory
+/// Linux's `sk_rmem_alloc` charges per skb (`skb->truesize`). The measured
+/// ceiling is 278 one-byte messages with one descriptor each in the default
+/// `SO_RCVBUF`, so 212 992 / 278 is about 766; this charges 768.
+const SCM_MESSAGE_COST: usize = 768;
+
+/// What each handed-over descriptor adds to its message's charge. Linux
+/// carries the fd array inside the skb, so it is part of `truesize` too.
+const SCM_FD_COST: usize = core::mem::size_of::<usize>();
+
+fn scm_cost(files: usize) -> usize {
+    SCM_MESSAGE_COST + files * SCM_FD_COST
+}
 
 /// The bytes in flight through one pipe, as a ring over a `Vec`.
 ///
@@ -176,6 +197,11 @@ struct PipeState {
     /// Each entry is the set of open files to hand over; dropping one without a
     /// reader closes them, which is Linux's rule for a descriptor never taken.
     scm: VecDeque<Scm>,
+    /// The queue's receive-buffer charge: the sum of its entries' [`scm_cost`],
+    /// held at or under [`SCM_QUEUE_BUDGET`]. Linux bounds the same queue with
+    /// `sk_rcvbuf` charged by `skb->truesize`, and a data-less `sendmsg` spammed
+    /// in a loop is the door that made a bare `VecDeque` unbounded.
+    scm_bytes: usize,
     /// Bytes ever written into `data`, and ever taken out of it. A stream has no
     /// message boundaries of its own, so these two counters are what gives a
     /// handover its place: the number a send finished at is the offset its
@@ -229,6 +255,7 @@ impl PipeState {
     fn discard_buffer(&mut self) {
         self.data.clear();
         self.scm.clear();
+        self.scm_bytes = 0;
         self.written = 0;
         self.consumed = 0;
     }
@@ -270,6 +297,9 @@ impl Role {
 struct Scm {
     end: u64,
     files: Vec<Arc<super::File>>,
+    /// What this entry spends of [`SCM_QUEUE_BUDGET`], computed when it is
+    /// queued so a pop returns exactly what the push charged.
+    cost: usize,
 }
 
 /// One end of a pipe, as an inode. Reads and writes ignore their offset: a
@@ -336,6 +366,7 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
         data: Ring::new(),
         capacity: CAPACITY,
         scm: VecDeque::new(),
+        scm_bytes: 0,
         written: 0,
         consumed: 0,
         readers: 1,
@@ -389,6 +420,7 @@ impl Channel {
                 data: Ring::new(),
                 capacity: CAPACITY,
                 scm: VecDeque::new(),
+                scm_bytes: 0,
                 written: 0,
                 consumed: 0,
                 readers: 0,
@@ -576,27 +608,54 @@ impl PipeEnd {
         crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().data.len())
     }
 
+    /// Whether one more handover of `files` descriptors fits the queue's
+    /// receive budget.
+    fn scm_has_room(&self, files: usize) -> bool {
+        crate::sync::irq::with(|cs| {
+            let st = self.state.borrow(cs).borrow();
+            st.readers == 0 || st.scm_bytes + scm_cost(files) <= SCM_QUEUE_BUDGET
+        })
+    }
+
     /// Queue one SCM_RIGHTS handover beside the bytes just written. Any end of
     /// the shared buffer can push; the peer's read half is the one that pops.
-    pub fn push_scm(&self, fds: Vec<Arc<super::File>>) {
+    /// `false` says the queue is at its receive budget and nothing was queued.
+    pub fn push_scm(&self, fds: Vec<Arc<super::File>>) -> bool {
         crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
+            let cost = scm_cost(fds.len());
+            if st.scm_bytes + cost > SCM_QUEUE_BUDGET {
+                return false;
+            }
             let end = st.written;
-            st.scm.push_back(Scm { end, files: fds });
-        });
+            st.scm_bytes += cost;
+            st.scm.push_back(Scm {
+                end,
+                files: fds,
+                cost,
+            });
+            true
+        })
     }
 
     /// The oldest handover whose bytes this side has now consumed. A queue that
     /// has one but is not yet due returns `None` rather than the next one down,
     /// which is what keeps the order honest.
     pub fn take_scm(&self) -> Option<Vec<Arc<super::File>>> {
-        crate::sync::irq::with(|cs| {
+        let taken = crate::sync::irq::with(|cs| {
             let mut st = self.state.borrow(cs).borrow_mut();
             if st.scm.front().is_some_and(|s| st.consumed >= s.end) {
-                return st.scm.pop_front().map(|s| s.files);
+                let entry = st.scm.pop_front()?;
+                st.scm_bytes -= entry.cost;
+                return Some(entry.files);
             }
             None
-        })
+        });
+        if taken.is_some() {
+            // A sender parked on a full handover queue now has room.
+            self.wake_waiters(true);
+        }
+        taken
     }
 
     /// The oldest handover, cloned rather than taken - what a `MSG_PEEK`
@@ -776,15 +835,28 @@ impl PipeEnd {
                 return Ok(None);
             }
             let n = buf.len().min(free);
+            // The descriptors attach to the chunk that completes the message
+            // (or to a non-blocking prefix, which is the whole message it will
+            // send). Ask the receive budget *before* the bytes land: a write
+            // whose handover was refused must not leave a byte behind that the
+            // caller's retry would send twice.
+            let attach = (n == buf.len() || (nonblock && n > 0)) && fds.is_some();
+            let cost = fds.as_ref().map_or(0, |f| scm_cost(f.len()));
+            if attach && st.scm_bytes + cost > SCM_QUEUE_BUDGET {
+                return Err(VfsError::Again);
+            }
             let capacity = st.capacity;
             st.data.put(buf, n, capacity);
             st.written += n as u64;
             st.arrivals_read += 1;
-            if (n == buf.len() || (nonblock && n > 0))
-                && let Some(f) = fds.take()
-            {
+            if attach && let Some(f) = fds.take() {
                 let end = st.written;
-                st.scm.push_back(Scm { end, files: f });
+                st.scm_bytes += cost;
+                st.scm.push_back(Scm {
+                    end,
+                    files: f,
+                    cost,
+                });
             }
             Ok(Some(n))
         })
@@ -858,6 +930,33 @@ impl PipeEnd {
         }
     }
 
+    /// Park until one handover of `files` descriptors fits the receive queue -
+    /// the wait a blocking `sendmsg` makes when its descriptors are ready but
+    /// the queue is at `sk_rcvbuf`. The condition re-checks the queue and the
+    /// reader count: a reader that goes away turns the next write into `EPIPE`.
+    #[cfg(target_os = "none")]
+    fn wait_scm_room(&self, files: usize) -> VfsResult<()> {
+        let id = crate::sched::current();
+        crate::sync::irq::with(|cs| {
+            let mut st = self.state.borrow(cs).borrow_mut();
+            if !st.waiting_writers.contains(&id) {
+                st.waiting_writers.push(id);
+            }
+        });
+        let end = crate::sched::block_until_interruptible(|| self.scm_has_room(files));
+        crate::sync::irq::with(|cs| {
+            self.state
+                .borrow(cs)
+                .borrow_mut()
+                .waiting_writers
+                .retain(|&w| w != id);
+        });
+        match end {
+            crate::sched::WaitEnd::Interrupted => Err(VfsError::Interrupted),
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(not(target_os = "none"))]
     fn wait_readable(&self) -> VfsResult<()> {
         panic!("blocking pipe reads need the kernel scheduler; test read_once instead");
@@ -866,6 +965,11 @@ impl PipeEnd {
     #[cfg(not(target_os = "none"))]
     fn wait_writable(&self, _need: usize) -> VfsResult<()> {
         panic!("blocking pipe writes need the kernel scheduler; test write_once instead");
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn wait_scm_room(&self, _files: usize) -> VfsResult<()> {
+        panic!("blocking SCM handovers need the kernel scheduler; test write_with_scm instead");
     }
 
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
@@ -1353,8 +1457,9 @@ impl DuplexEnd {
 
     /// Queue an SCM_RIGHTS handover for the peer to pick up on its next read.
     /// It rides the writing direction, which is the buffer the peer reads.
-    pub fn send_scm(&self, fds: Vec<Arc<super::File>>) {
-        self.write.push_scm(fds);
+    /// `false` says the receive queue is at its budget.
+    pub fn send_scm(&self, fds: Vec<Arc<super::File>>) -> bool {
+        self.write.push_scm(fds)
     }
 
     /// Write bytes and queue their `SCM_RIGHTS` descriptors **together**, so a
@@ -1375,15 +1480,49 @@ impl DuplexEnd {
         let mut done = 0usize;
         let mut fds = Some(fds);
         if buf.is_empty() {
-            if let Some(f) = fds.take() {
-                self.write.push_scm(f);
+            let Some(f) = fds.take() else {
+                return Ok(0);
+            };
+            let count = f.len();
+            if !nonblock && !self.write.scm_has_room(count) {
+                self.write.wait_scm_room(count)?;
+            }
+            if !self.write.push_scm(f) {
+                return Err(VfsError::Again);
             }
             return Ok(0);
         }
         while done < buf.len() {
-            let step = self
-                .write
-                .write_once_scm(&buf[done..], &mut fds, nonblock)?;
+            // A message with descriptors has to fit the receive queue before
+            // any of its bytes land: a byte written ahead of a refused
+            // handover would be sent twice when the caller retries.
+            if let Some(f) = fds.as_ref()
+                && !self.write.scm_has_room(f.len())
+            {
+                if nonblock {
+                    if done == 0 {
+                        return Err(VfsError::Again);
+                    }
+                    break;
+                }
+                if let Err(e) = self.write.wait_scm_room(f.len()) {
+                    if done > 0 {
+                        if let Some(f) = fds.take() {
+                            let _ = self.write.push_scm(f);
+                        }
+                        return Ok(done);
+                    }
+                    return Err(e);
+                }
+                continue;
+            }
+            let step = match self.write.write_once_scm(&buf[done..], &mut fds, nonblock) {
+                Ok(step) => step,
+                // Another writer took the last room between the check and
+                // the write; a blocking sender waits for the reader again.
+                Err(VfsError::Again) if !nonblock => continue,
+                Err(e) => return Err(e),
+            };
             match step {
                 Some(n) => {
                     done += n;
@@ -1627,6 +1766,65 @@ mod tests {
         assert_eq!(got.len(), 2, "both descriptors ride one message");
         assert_eq!(Arc::as_ptr(&got[0]), p1, "in the order they were queued");
         assert_eq!(Arc::as_ptr(&got[1]), p2);
+    }
+
+    /// The SCM queue is charged against Linux's default socketpair
+    /// `SO_RCVBUF`: 212 992 bytes at 776 bytes per one-descriptor message is
+    /// 274 entries, which is the number the Linux probe measured (278 at its
+    /// 766-byte skb charge). A sender past it is refused `EAGAIN`, and a read
+    /// that takes one handover makes room for the next.
+    #[test]
+    fn the_handover_queue_stops_at_its_receive_budget() {
+        let (a, b) = DuplexEnd::pair(UCred::default());
+        let f = Arc::new(File::new(DuplexEnd::pair(UCred::default()).0));
+        let mut accepted = 0;
+        while a.write_with_scm(b"x", vec![Arc::clone(&f)], true).is_ok() {
+            accepted += 1;
+            assert!(accepted < 10_000, "the handover queue never refused");
+        }
+        assert!(
+            (200..=300).contains(&accepted),
+            "accepted {accepted} messages"
+        );
+        assert!(
+            matches!(
+                a.write_with_scm(b"x", vec![Arc::clone(&f)], true),
+                Err(VfsError::Again)
+            ),
+            "the refusal is EAGAIN, not a broken pipe"
+        );
+
+        let mut buf = [0u8; 1];
+        assert_eq!(b.read_at(0, &mut buf).unwrap(), 1);
+        assert!(b.take_scm().is_some(), "the first handover is delivered");
+        assert!(
+            a.write_with_scm(b"y", vec![Arc::clone(&f)], true).is_ok(),
+            "the read returned room to the queue"
+        );
+    }
+
+    /// A data-less `sendmsg` is this kernel's recorded divergence from Linux
+    /// (it delivers the handover instead of dropping it), and it is the shape a
+    /// loop can send without spending any pipe buffer - so it is charged the
+    /// same per-message cost and stopped at the same budget.
+    #[test]
+    fn a_data_less_handover_spends_the_same_budget() {
+        let (a, b) = DuplexEnd::pair(UCred::default());
+        let f = Arc::new(File::new(DuplexEnd::pair(UCred::default()).0));
+        let mut accepted = 0;
+        while a.send_scm(vec![Arc::clone(&f)]) {
+            accepted += 1;
+            assert!(accepted < 10_000, "the handover queue never refused");
+        }
+        assert!(
+            (200..=300).contains(&accepted),
+            "accepted {accepted} messages"
+        );
+        assert!(
+            b.take_scm().is_some(),
+            "a data-less handover is due at once"
+        );
+        assert!(a.send_scm(vec![Arc::clone(&f)]), "the read made room");
     }
 
     #[test]

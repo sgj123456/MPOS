@@ -886,6 +886,10 @@ mod tests {
     /// which §8.0's panicking allocator turns into a dead machine (§6.16).
     #[test]
     fn the_last_reference_frees_the_ipc_tables() {
+        // This test creates a POSIX queue in the machine-wide mqueue registry,
+        // and the mqueue ceiling test computes its baseline from that table's
+        // count: the two must not interleave (`docs/notes/` §12.4a).
+        let _lock = crate::sched::test_lock::take();
         let ns = IpcNs::fresh(machine_user_ns());
         let id = ns.id();
         let key = Some(id);
