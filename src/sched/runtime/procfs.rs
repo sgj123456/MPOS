@@ -127,19 +127,45 @@ pub fn thread_group_has_siblings() -> bool {
 /// split observable: the task's siblings and children keep pointing at the old
 /// table, and everything they resolve goes on answering the mounts the caller is
 /// about to stop seeing. Same per-task rule as `unshare_uts` beside it.
-pub fn unshare_mnt() {
-    with_table(|t| {
-        let fresh = t.task(t.cur()).fs_ns.clone();
-        // The copy belongs to the user namespace the caller stands in, which is
-        // what a `setns` into it is asked about (Linux's
-        // `ns_capable(mnt_ns->user_ns, CAP_SYS_ADMIN)`).
-        let owner = crate::sched::current_user_ns();
-        let copied = match fresh {
-            Some(table) => table.copy(owner),
-            None => crate::vfs::mount::global().copy(owner),
-        };
-        t.task_mut(t.cur()).fs_ns = Some(copied);
-    });
+pub fn unshare_mnt() -> bool {
+    let fresh = current_mount_table();
+    // The copy belongs to the user namespace the caller stands in, which is
+    // what a `setns` into it is asked about (Linux's
+    // `ns_capable(mnt_ns->user_ns, CAP_SYS_ADMIN)`).
+    let owner = crate::sched::current_user_ns();
+    let copied = match fresh {
+        Some(table) => table.copy(owner),
+        None => crate::vfs::mount::global().copy(owner),
+    };
+    match copied {
+        Ok(copied) => {
+            with_table(|t| t.task_mut(t.cur()).fs_ns = Some(copied));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The running task's own mount table, or `None` when it is in the machine's.
+///
+/// The door that preflights a copy reads this *before* any namespace kind
+/// moves; a task's `fs_ns` cannot change under it, because the running task is
+/// the only writer of its own slot.
+pub fn current_mount_table() -> Option<Arc<crate::vfs::mount::MountTable>> {
+    with_table(|t| t.task(t.cur()).fs_ns.clone())
+}
+
+/// Install a table [`crate::vfs::mount::MountTable::copy_unowned`] made, giving
+/// it the running task's user namespace as owner.
+///
+/// The two halves are separate because `unshare(CLONE_NEWUSER|CLONE_NEWNS)`
+/// takes the copy before the caller moves and adopts it after: the owner has to
+/// be the *new* user namespace, and the refusal has to come before any
+/// namespace changes.
+pub fn set_mnt_table(table: Arc<crate::vfs::mount::MountTable>) {
+    let owner = crate::sched::current_user_ns();
+    crate::vfs::mount::adopt(&table, owner);
+    with_table(|t| t.task_mut(t.cur()).fs_ns = Some(table));
 }
 
 /// The path the running task's cwd was reached by, or "/" when it has never

@@ -1065,6 +1065,16 @@ pub struct CloneRequest {
     /// parent's queue while the child finds the key absent and numbers its first
     /// queue `0` - and `clone3`'s own flag field behaves identically.
     pub ipc_ns: Option<alloc::sync::Arc<crate::vfs::ns::IpcNs>>,
+    /// The mount namespace table to give the child, or `None` to let it inherit
+    /// its creator's - `CLONE_NEWNS`'s half.
+    ///
+    /// Copied by the syscall layer **before** a task slot exists, for the same
+    /// reason [`Self::ipc_ns`] is made there: the copy can be refused (the
+    /// machine's live mount-namespace ceiling, or its mount-record store), and a
+    /// refusal must answer `ENOMEM`/`ENOSPC` with no child made. The table is
+    /// already adopted - its owner is the parent's user namespace, which is the
+    /// namespace the copy belongs to (`MountTable::copy`'s own comment).
+    pub mnt_ns: Option<alloc::sync::Arc<crate::vfs::mount::MountTable>>,
     /// The group the child is to be born in, when `clone3`'s
     /// `CLONE_INTO_CGROUP` named one - `None` for every other door, which
     /// leaves the child where its parent is grouped.
@@ -1579,29 +1589,19 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // The same mount table as its parent, by reference — see the `uts`
             // line below: a copy here would give `fork` the effect `unshare` is
             // for. A child that wants its own namespace asks for it explicitly.
-            // `clone(CLONE_NEWNS)`: the child starts in a *copy* of the
-            // parent's table (Linux's `copy_mnt_ns` on exactly this flag), so
-            // what it mounts or peels never reaches the namespace it came from
-            // — and the copy is of what the parent holds *now*, including any
-            // namespace the parent itself unshared, which is the composition
-            // Linux has. Without the flag the reference is handed on, as every
-            // fork since the beginning did. Pinned by `t-ns-mnt`. A new group
-            // needs no nsproxy for this: the child *is* a fresh group, so the
-            // fresh `Arc` at creation is the whole mechanism — which is why MNT
-            // lands here while CLONE_FS-style separation stays parked with the
-            // shared-group handle.
-            fs_ns: if request.flags & crate::abi::CLONE_NEWNS != 0 {
-                // Made by the parent, so owned by the parent's user namespace.
-                let owner = Arc::clone(&t.task(parent_id).user_ns);
-                match &t.task(parent_id).fs_ns {
-                    Some(table) => Some(table.copy(owner)),
-                    // The machine's table copied: a child of an unshared
-                    // parent gets its own private view of the same world.
-                    None => Some(crate::vfs::mount::machine_table().copy(owner)),
-                }
-            } else {
-                t.task(parent_id).fs_ns.clone()
-            },
+            // `clone(CLONE_NEWNS)`: the child starts in a *copy* the syscall
+            // layer already made (Linux's `copy_mnt_ns` on exactly this flag),
+            // so what it mounts or peels never reaches the namespace it came
+            // from - and the copy is of what the parent held when the call was
+            // made, including any namespace the parent itself unshared, which is
+            // the composition Linux has. Making it at the door is what lets a
+            // refusal (the live mount-namespace ceiling, or the machine's
+            // mount-record store) answer before a task slot exists. Without the
+            // flag the reference is handed on, as every fork since the beginning
+            // did. Pinned by `t-ns-mnt`. A new group needs no nsproxy for this:
+            // the child *is* a fresh group, so the fresh `Arc` at creation is
+            // the whole mechanism.
+            fs_ns: request.mnt_ns.or_else(|| t.task(parent_id).fs_ns.clone()),
             parent: Some(parent_id),
             // The byte the caller's flag word carried - the `clone` door's own
             // low byte, and what `wait`'s `__WCLONE`/`__WALL` read back at the

@@ -220,8 +220,56 @@ pub fn reserve_ipc_namespace() -> bool {
     IPC_NAMESPACES.take()
 }
 
-fn release_ipc_namespace() {
+/// Give back an IPC place a **later** refusal in the same `unshare` word
+/// emptied: the one extra caller is the mount budget, asked after IPC's.
+pub fn release_ipc_namespace() {
     IPC_NAMESPACES.give();
+}
+
+/// How many mount namespaces may be **alive** at once.
+///
+/// Linux bounds the same set with the per-uid ucount ceiling
+/// `/proc/sys/user/max_mnt_namespaces`. Measured on a current host
+/// (`docs/notes/probes/probe_mntns_limit.c`, 2026-12-13): a fresh user
+/// namespace pinned 125 239 mount namespaces through `/proc/self/ns/mnt`
+/// descriptors, then both `unshare(CLONE_NEWNS)` and the raw
+/// `clone(CLONE_NEWNS)` answered `ENOSPC`, and closing one descriptor let the
+/// next unshare through - the count is **live**, not creations.
+///
+/// This kernel's ceiling is 64 and machine-wide rather than per uid - the same
+/// two divergences `IPC_NAMESPACE_MAX`, `NET_NAMESPACE_MAX` and
+/// `USER_NAMESPACE_MAX` carry. The mount table is the heaviest namespace
+/// object here (a copy carries every mount and its strings), so the live set is
+/// what a descriptor per namespace could multiply; the machine-wide byte budget
+/// in `vfs::mount` is what bounds the mounts themselves.
+pub const MNT_NAMESPACE_MAX: usize = 64;
+
+static MNT_NAMESPACES: LiveBudget = LiveBudget::new(MNT_NAMESPACE_MAX);
+
+/// Take one mount namespace's place; `MountTable::copy_unowned` is the only
+/// caller, and it gives the place back if the mount budget refuses the copy.
+pub(crate) fn reserve_mnt_namespace() -> bool {
+    MNT_NAMESPACES.take()
+}
+
+/// Return a mount namespace's place: the table's last reference dropped, or a
+/// copy refused by the mount budget.
+pub(crate) fn release_mnt_namespace() {
+    MNT_NAMESPACES.give();
+}
+
+/// How many mount namespaces are alive - the pin's window and the file's value.
+pub fn mnt_namespace_count() -> usize {
+    MNT_NAMESPACES.live()
+}
+
+/// `/proc/sys/user/max_mnt_namespaces`: the ceiling this machine enforces.
+pub fn mnt_namespace_max() -> usize {
+    MNT_NAMESPACES.max()
+}
+
+pub fn set_mnt_namespace_max(max: usize) {
+    MNT_NAMESPACES.set_max(max);
 }
 
 /// How many IPC namespaces are alive - the pin's window and the file's value.
@@ -1285,7 +1333,9 @@ mod tests {
         let pid_parent = crate::pidns::PidNs::root(mint());
         let pid = fresh_pid(&pid_parent, Arc::clone(&owner));
         let time = fresh_time(Arc::clone(&owner));
-        let mount = crate::vfs::mount::machine_table().copy(Arc::clone(&owner));
+        let mount = crate::vfs::mount::machine_table()
+            .copy(Arc::clone(&owner))
+            .expect("room for a mount namespace copy");
         let ids = [ipc.id(), uts.ns_id(), pid.ns_id(), time.id(), mount.ns_id()];
         for id in ids {
             assert!(

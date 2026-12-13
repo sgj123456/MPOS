@@ -1881,6 +1881,41 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
                 }
                 return crate::err::ENOSPC;
             }
+            // The mount namespace's copy is the heaviest allocation the word can
+            // ask for - it carries every mount record the caller's table holds -
+            // and it also takes a place in the machine's live mount-namespace
+            // set. Both are asked here, **before any kind moves**, so a refusal
+            // leaves every namespace as it was. The copy is made now and given
+            // its owner after USER moves (`set_mnt_table`): the owner has to be
+            // the *new* user namespace, which is Linux's order, and that is why
+            // the copy is in two halves.
+            let mut mnt_copy = None;
+            if bits & crate::syscall::linux::nr::CLONE_NEWNS != 0 {
+                let current = crate::sched::current_mount_table();
+                let copied = match current {
+                    Some(table) => table.copy_unowned(),
+                    None => crate::vfs::mount::machine_table().copy_unowned(),
+                };
+                match copied {
+                    Ok(table) => mnt_copy = Some(table),
+                    Err(refusal) => {
+                        // Give back every place this word reserved.
+                        if wants_ipc {
+                            crate::vfs::ns::release_ipc_namespace();
+                        }
+                        if bits & crate::syscall::linux::nr::CLONE_NEWNET != 0 {
+                            crate::net::release_namespace();
+                        }
+                        if wants_user {
+                            crate::vfs::ns::release_user_namespace();
+                        }
+                        return match refusal {
+                            crate::vfs::mount::CopyRefusal::Namespaces => crate::err::ENOSPC,
+                            crate::vfs::mount::CopyRefusal::Memory => crate::err::ENOMEM,
+                        };
+                    }
+                }
+            }
             if wants_user {
                 // **The caller moves into a fresh, empty user namespace** - the
                 // shape NET above has, and the one kind whose creation asks for no
@@ -1895,14 +1930,16 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
             if bits & crate::syscall::linux::nr::CLONE_NEWUTS != 0 {
                 crate::sched::unshare_uts();
             }
-            if bits & crate::syscall::linux::nr::CLONE_NEWNS != 0 {
-                // The caller moves to a copy of the table it was resolving
-                // through (Linux's `copy_mnt_ns` → `unshare_mnt_ns`): what it
-                // mounts or unmounts from here is visible to its own future
-                // children only, never to the namespace it came from. Its
-                // siblings keep the old table — the same per-task rule as UTS
-                // above, and `t-ns-mnt` holds both halves of the divergence.
-                crate::sched::unshare_mnt();
+            if let Some(table) = mnt_copy {
+                // The caller moves to the copy reserved above (Linux's
+                // `copy_mnt_ns` → `unshare_mnt_ns`): what it mounts or unmounts
+                // from here is visible to its own future children only, never
+                // to the namespace it came from. Its siblings keep the old
+                // table — the same per-task rule as UTS above, and `t-ns-mnt`
+                // holds both halves of the divergence. Adopting here, after
+                // USER moved, is what makes the copy belong to the *new* user
+                // namespace (`setns` asks it for CAP_SYS_ADMIN).
+                crate::sched::set_mnt_table(table);
             }
             if bits & crate::syscall::linux::nr::CLONE_NEWPID != 0 {
                 // The caller's *children* move into the new namespace: the

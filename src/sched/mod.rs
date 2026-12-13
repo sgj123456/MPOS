@@ -182,46 +182,47 @@ pub use runtime::{
     current_exe, current_faults, current_fds, current_fs_context, current_fs_owner,
     current_generation, current_groups, current_identity, current_io, current_ipc_ns,
     current_is_root, current_is_seccomp_strict, current_is_session_leader, current_map_user,
-    current_maxrss, current_net_ns, current_no_new_privs, current_owner, current_pdeathsig,
-    current_pending, current_pgid, current_pid_ns_id, current_pid_number, current_real_owner,
-    current_rlimit, current_root, current_stack_range, current_switches, current_tgid,
-    current_thread_cpu_ticks, current_thread_io, current_thread_switches, current_tid_address,
-    current_tls, current_umask, current_user_ns, current_uts, deliver_pending_signal,
-    deliverable_signal, descriptor_access, descriptor_file_of, descriptor_flags_of,
-    descriptor_inode_of, descriptor_numbers, descriptors_of, destructive_advice_refused,
-    detach_traced, die_of_fatal_signal, discard_exit_code, enter_syscall, environment_of,
-    exec_replace, exit, exit_code, exit_group, fds_of, fill_owner, fork, frames_range_free,
-    get_mmap_cursor, group_identity, group_members, has_children, has_deliverable_signal,
-    has_live_child, has_matching_children, has_seccomp_filter, has_tracer, identity_of, in_task,
-    init, insert_vma, io_of, io_of_group, ioprio_of, is_child, is_exited, is_running, is_seized,
-    is_stopped, itimer_snapshot, itimer_swap, kernel_lazy_accessible, last_syscall, leave_syscall,
-    listen_traced, listening, lock_current, lock_future, locked_advice_refused, locked_pages,
-    locked_within, madvise_dontneed, map_anon, map_anon_named, map_facts, map_facts_meta,
-    map_frames, mapped_pages, mapping_name_at, mapping_span_at, maxrss_of, may_inspect,
-    may_mint_pid_ns, may_signal, membarrier_registrations, minflt_of, move_eager_ranges,
-    move_user_page, munmap_user, name_user_range, named_process, named_thread, nice_of,
-    note_blk_counts, note_blk_mailbox, note_blk_wait, note_claim_registration, note_claim_wake,
-    note_claim_wake_result, note_ext4_scratch, note_fill_begin, note_fill_end, note_fill_owner,
-    note_run_begin, note_run_end, note_run_owner, note_syscall, ns_of, oom_score_adj_of,
-    out_of_memory, own_pid_number, page_present, page_present_in, parent_group_of, parent_of,
-    park_site, parks_of, pause, pending_record_of, personality_of, pgid_of, pid_chain_of,
-    pid_number_of, pid_numbers_of, pidfd_fd_table, pidfd_generation, pidfd_group_alive,
-    pidfd_identity, pidfd_live_member, pidfd_still_names, pidfd_task_alive, poll_any_child_event,
-    poll_child_event, populate_forced_page_at, populate_user_page_at, preempt, preempt_at,
-    prev_syscall, process_members, protect_user, protect_user_range, raise_sigpipe,
-    range_is_mapped, read_user, read_user_forced_of, read_user_of, record_eager_range,
-    register_membarrier, release_controlling_tty, release_user_frames, reset_disposition,
-    resident_pages, resolve_anon_fault, resolve_cow_fault, resolve_pid, resolve_script,
-    resolve_stack_growth, resume_traced, resume_traced_with, retime_wall_timers, retired_status,
-    rlimits_of, robust_head, root_ns, run_owner, run_seccomp_filters, runnable_count, running_fd,
-    saved_auxv_of, seal_user_range, send_signal, send_signal_every_process, send_signal_group,
-    send_signal_group_checked, send_signal_group_info, send_signal_info, send_signal_process,
-    send_signal_process_info, send_signal_tkill, session_of, session_of_tty, set_brk_base,
-    set_child_subreaper, set_clear_tid, set_current_blocked, set_current_comm,
-    set_current_identity, set_current_rlimit, set_current_tls, set_current_umask, set_cwd,
-    set_cwd_path, set_ioprio, set_ipc_ns, set_lock_future, set_locked, set_mmap_cursor, set_net_ns,
-    set_nice, set_no_new_privs, set_oom_score_adj, set_pdeathsig, set_pgid, set_robust_head,
-    set_root, set_seccomp_filter, set_seccomp_strict, set_signal_action, set_signal_alt_stack,
+    current_maxrss, current_mount_table, current_net_ns, current_no_new_privs, current_owner,
+    current_pdeathsig, current_pending, current_pgid, current_pid_ns_id, current_pid_number,
+    current_real_owner, current_rlimit, current_root, current_stack_range, current_switches,
+    current_tgid, current_thread_cpu_ticks, current_thread_io, current_thread_switches,
+    current_tid_address, current_tls, current_umask, current_user_ns, current_uts,
+    deliver_pending_signal, deliverable_signal, descriptor_access, descriptor_file_of,
+    descriptor_flags_of, descriptor_inode_of, descriptor_numbers, descriptors_of,
+    destructive_advice_refused, detach_traced, die_of_fatal_signal, discard_exit_code,
+    enter_syscall, environment_of, exec_replace, exit, exit_code, exit_group, fds_of, fill_owner,
+    fork, frames_range_free, get_mmap_cursor, group_identity, group_members, has_children,
+    has_deliverable_signal, has_live_child, has_matching_children, has_seccomp_filter, has_tracer,
+    identity_of, in_task, init, insert_vma, io_of, io_of_group, ioprio_of, is_child, is_exited,
+    is_running, is_seized, is_stopped, itimer_snapshot, itimer_swap, kernel_lazy_accessible,
+    last_syscall, leave_syscall, listen_traced, listening, lock_current, lock_future,
+    locked_advice_refused, locked_pages, locked_within, madvise_dontneed, map_anon, map_anon_named,
+    map_facts, map_facts_meta, map_frames, mapped_pages, mapping_name_at, mapping_span_at,
+    maxrss_of, may_inspect, may_mint_pid_ns, may_signal, membarrier_registrations, minflt_of,
+    move_eager_ranges, move_user_page, munmap_user, name_user_range, named_process, named_thread,
+    nice_of, note_blk_counts, note_blk_mailbox, note_blk_wait, note_claim_registration,
+    note_claim_wake, note_claim_wake_result, note_ext4_scratch, note_fill_begin, note_fill_end,
+    note_fill_owner, note_run_begin, note_run_end, note_run_owner, note_syscall, ns_of,
+    oom_score_adj_of, out_of_memory, own_pid_number, page_present, page_present_in,
+    parent_group_of, parent_of, park_site, parks_of, pause, pending_record_of, personality_of,
+    pgid_of, pid_chain_of, pid_number_of, pid_numbers_of, pidfd_fd_table, pidfd_generation,
+    pidfd_group_alive, pidfd_identity, pidfd_live_member, pidfd_still_names, pidfd_task_alive,
+    poll_any_child_event, poll_child_event, populate_forced_page_at, populate_user_page_at,
+    preempt, preempt_at, prev_syscall, process_members, protect_user, protect_user_range,
+    raise_sigpipe, range_is_mapped, read_user, read_user_forced_of, read_user_of,
+    record_eager_range, register_membarrier, release_controlling_tty, release_user_frames,
+    reset_disposition, resident_pages, resolve_anon_fault, resolve_cow_fault, resolve_pid,
+    resolve_script, resolve_stack_growth, resume_traced, resume_traced_with, retime_wall_timers,
+    retired_status, rlimits_of, robust_head, root_ns, run_owner, run_seccomp_filters,
+    runnable_count, running_fd, saved_auxv_of, seal_user_range, send_signal,
+    send_signal_every_process, send_signal_group, send_signal_group_checked,
+    send_signal_group_info, send_signal_info, send_signal_process, send_signal_process_info,
+    send_signal_tkill, session_of, session_of_tty, set_brk_base, set_child_subreaper,
+    set_clear_tid, set_current_blocked, set_current_comm, set_current_identity, set_current_rlimit,
+    set_current_tls, set_current_umask, set_cwd, set_cwd_path, set_ioprio, set_ipc_ns,
+    set_lock_future, set_locked, set_mmap_cursor, set_mnt_table, set_net_ns, set_nice,
+    set_no_new_privs, set_oom_score_adj, set_pdeathsig, set_pgid, set_robust_head, set_root,
+    set_seccomp_filter, set_seccomp_strict, set_signal_action, set_signal_alt_stack,
     set_trace_options, set_tracer, setns_mnt, setns_pid, setns_time, setns_user, setns_uts,
     shm_attachment_at, shm_attachment_count, signal_action, signal_alt_stack, sleep_ns,
     sleep_ticks, sleep_until_process_cpu, sleep_until_wall, slot_tenant, snapshot, snapshots,
@@ -872,16 +873,36 @@ pub fn current_fs_context() -> (
 /// the machine body and the host body of this pair both compile (V-11's rule:
 /// a module with two bodies has both move).
 #[cfg(not(target_os = "none"))]
-pub fn unshare_mnt() {
-    crate::sync::irq::with(|cs| {
-        let mut slot = HOST_MNT.borrow(cs).borrow_mut();
-        let owner = current_user_ns();
-        let copied = match &*slot {
-            Some(table) => table.copy(owner),
-            None => crate::vfs::mount::global().copy(owner),
-        };
-        *slot = Some(copied);
-    });
+pub fn unshare_mnt() -> bool {
+    let fresh = current_mount_table();
+    let owner = current_user_ns();
+    let copied = match fresh {
+        Some(table) => table.copy(owner),
+        None => crate::vfs::mount::global().copy(owner),
+    };
+    match copied {
+        Ok(copied) => {
+            crate::sync::irq::with(|cs| *HOST_MNT.borrow(cs).borrow_mut() = Some(copied));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The host build's one task, so a slot stands for "the running task's mount
+/// table" the way `HOST_UTS` does for its names. `None` is the machine's table.
+#[cfg(not(target_os = "none"))]
+pub fn current_mount_table() -> Option<alloc::sync::Arc<crate::vfs::mount::MountTable>> {
+    crate::sync::irq::with(|cs| HOST_MNT.borrow(cs).borrow().clone())
+}
+
+/// Install a table [`crate::vfs::mount::MountTable::copy_unowned`] made,
+/// adopting it with the host's one user namespace.
+#[cfg(not(target_os = "none"))]
+pub fn set_mnt_table(table: alloc::sync::Arc<crate::vfs::mount::MountTable>) {
+    let owner = current_user_ns();
+    crate::vfs::mount::adopt(&table, owner);
+    crate::sync::irq::with(|cs| *HOST_MNT.borrow(cs).borrow_mut() = Some(table));
 }
 
 /// The host build's one process, so one slot stands for "the running task's

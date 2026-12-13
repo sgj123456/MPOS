@@ -2013,3 +2013,18 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   clone-refusal and close-returns-a-place claims; the counterfactuals skip the door reservation
   (`1019 held, errno 24`) and keep the place on drop (`60 held, errno 28`) (`docs/notes/`
   §8.0.47).
+
+- **The mount store is bounded on the machine, not per namespace.** `fs.mount-max` bounds one
+  namespace's table and a namespace copy carries every record (each with a `source` string, and a
+  `/proc/self/ns/mnt` descriptor keeps the table alive), so the per-namespace number multiplied.
+  Every record is now charged `2 * size_of::<Mount>() + fstype.len() + source.len()` against a
+  64 MiB machine budget - reserved by all four push sites and by `MountTable::copy_unowned` for
+  the whole copied table under the source lock, returned by `Drop for Mount` - answering `ENOMEM`
+  past it (Linux's `copy_mnt_ns` failure); the live mount-namespace set is 64 objects, machine-wide
+  (`ENOSPC`, Linux's ucount answer measured as 125239 live on a current host with both doors
+  refusing). The files are `/proc/sys/user/max_mnt_namespaces` (read/write),
+  `/proc/sys/user/nr_mnt_namespaces` (read-only live count), `/proc/sys/fs/mount-max-bytes`
+  (read/write, may only lower; above the built-in bound is `EINVAL`) and `/proc/sys/fs/mount-bytes`
+  (read-only usage). Pins: two host budget tests, `t-mount-max`'s seven store claims and
+  `t-ns-mnt`'s four live-ceiling claims; the counterfactuals redden exactly the `ENOMEM` claim and
+  all four ceiling claims (`docs/notes/` §8.0.48).

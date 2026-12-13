@@ -3215,6 +3215,25 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
     // A thread's stack is its own, so `child_stack` picks where it starts; a
     // process ignores the argument and returns from the call on its own stack,
     // exactly as `fork` does.
+    // The child's mount namespace first: its copy is the heaviest creation
+    // here (every mount record the parent holds, and a place in the machine's
+    // live set), and a refusal must happen before any other object or task
+    // slot exists. `MountTable::copy` adopts it in the parent's user
+    // namespace, which is the owner the copy has always had on this door.
+    let mnt_ns = if flags & crate::abi::CLONE_NEWNS != 0 {
+        let current = crate::sched::current_mount_table();
+        let copied = match current {
+            Some(table) => table.copy(crate::sched::current_user_ns()),
+            None => crate::vfs::mount::machine_table().copy(crate::sched::current_user_ns()),
+        };
+        match copied {
+            Ok(table) => Some(table),
+            Err(crate::vfs::mount::CopyRefusal::Namespaces) => return crate::err::ENOSPC,
+            Err(crate::vfs::mount::CopyRefusal::Memory) => return crate::err::ENOMEM,
+        }
+    } else {
+        None
+    };
     // The child's IPC namespace, first because it is the one creation here that
     // has a **live** ceiling and can refuse: Linux's answer at its own ceiling
     // is `ENOSPC`, measured through both doors (`probe_ipcns_limit.c`). Making
@@ -3250,6 +3269,7 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
         tls,
         net_ns,
         ipc_ns,
+        mnt_ns,
         // `clone(2)` has no cgroup descriptor argument: Linux accepts the bit
         // in the flag word and ignores it, so the child is placed where its
         // parent is grouped (`validate_clone_flags` keeps the bit known for
@@ -3387,7 +3407,24 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
         Some(ctx) => ctx,
         None => return err::EINVAL,
     };
-    // The IPC namespace first, for the reason `handle_clone` gives: it is the
+    // The mount namespace first, for the reason `handle_clone` gives: its copy
+    // is the heaviest creation and can be refused, so the refusal must come
+    // before any other object or task slot exists.
+    let mnt_ns = if plan.flags & crate::abi::CLONE_NEWNS != 0 {
+        let current = crate::sched::current_mount_table();
+        let copied = match current {
+            Some(table) => table.copy(crate::sched::current_user_ns()),
+            None => crate::vfs::mount::machine_table().copy(crate::sched::current_user_ns()),
+        };
+        match copied {
+            Ok(table) => Some(table),
+            Err(crate::vfs::mount::CopyRefusal::Namespaces) => return crate::err::ENOSPC,
+            Err(crate::vfs::mount::CopyRefusal::Memory) => return crate::err::ENOMEM,
+        }
+    } else {
+        None
+    };
+    // The IPC namespace next, for the reason `handle_clone` gives: it is the
     // creation with a live ceiling and `ENOSPC` as its refusal, and a later net
     // refusal drops it rather than leaking the place.
     let ipc_ns = if plan.flags & crate::abi::CLONE_NEWIPC != 0 {
@@ -3416,6 +3453,7 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
         tls: plan.tls,
         net_ns,
         ipc_ns,
+        mnt_ns,
         cgroup,
     };
     let child = crate::sched::clone(&ctx, request);

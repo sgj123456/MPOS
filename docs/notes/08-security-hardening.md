@@ -1154,3 +1154,97 @@ Gate: both arms separately on the same tree, host `1756/0`; x86_64 `PASS 382 pro
 lanes, kunit 486/0` (`build/gate-ipcns-x86.log`), aarch64 `PASS 381 programs, 6 lanes, kunit
 468/0` (`build/gate-ipcns-a64.log`). `t-ns-ipc` passed in both arms, with all three new claims.
 The arms were run one at a time for the reason §8.0.30 records.
+
+### 8.0.48 The mount store multiplied by every namespace copy — **FIXED** (2026-12-13)
+
+Every mount namespace has its own `Vec<Mount>`, `fs.mount-max` bounds one table at 100 000
+records, a copy carries every record the source held (each with a `source` string that can be a
+full path), and `/proc/self/ns/mnt` keeps a namespace alive after its task leaves it. So the
+per-namespace number was a multiplier, not the machine's bound: `fs.file-max` allows 65 536 live
+namespace descriptors, and a program could fill a table with long-source bind mounts and copy it
+until the allocator's failure handler stopped the machine. Even one table with 4 KiB sources held
+400 MB; copies multiplied it again. Linux has no machine-wide mount ceiling at all - its OOM
+killer is the backstop - which is why this is a named divergence rather than a number copied from
+it.
+
+Measured first. `docs/notes/probes/probe_mntns_limit.c` (2026-12-13, Linux 7.3.6) makes a private
+mount namespace, pins each namespace it makes with `/proc/self/ns/mnt`, and walks the live set:
+
+```
+max_mnt_namespaces=2147483647
+mounts: 28, detached 0, left 28
+clone(CLONE_NEWNS) with room: rc=3329 errno=0
+held 125239 mnt namespaces; unshare(CLONE_NEWNS) then errno=28
+clone(CLONE_NEWNS) at the ceiling: rc=-1 errno=28
+after closing one namespace (fd 3, rc 0): unshare rc=0 errno=0
+```
+
+The host's **initial** user namespace held `/proc/sys/user/max_mnt_namespaces` = **125239** for
+uid 1000 (read outside the probe), and the loop held exactly that many; inside a fresh user
+namespace the same file read 2147483647 while the charges still landed on uid 1000's 125239 - the
+same split `probe_ipcns_limit.c` records. Both doors answer `ENOSPC` at the live ceiling, and a
+closed descriptor returns a place. Two details the probe had to accept: an unprivileged caller
+**cannot trim the copied mounts** (they are locked to the initial user namespace; 0 of 28
+detached, and bubblewrap drops `CAP_SYS_ADMIN` even in its own), so the measurement carries the
+session's 28 mounts in every namespace - which is exactly the multiplication this round bounds.
+The first draft of the guest pin then read `live_before = 3`: two un-waited unsharing children
+were zombies, and **a zombie keeps its namespace references in this kernel** (Linux's
+`exit_task_namespaces` drops them at exit; our slot is released at reap). That is named here as
+the next round's candidate - the ceilings bound it (a boot can hold at most 64 mount namespaces,
+and a zombie's slot is recycled by the next task), so the pin reaps every child it makes.
+
+The fix has three parts, all in `vfs::mount` and `vfs::ns`:
+
+- **The machine's mount-record store.** `MACHINE_MOUNT_BYTES` is 64 MiB and `MountBudget` is an
+  atomic CAS. A record's charge is `2 * size_of::<Mount>() + fstype.len() + source.len()` - the
+  table stores records inline, so the size and the vector's doubling slack are part of what a
+  copy costs, and a 4 KiB source is visible to the ceiling. Every push site (`mount`,
+  `mount_at`, `bind_mount`, and `pivot_root`'s replacement record, which reserves before its
+  `clear`) reserves the charge, and `MountTable::copy_unowned` reserves the **whole copied
+  table** under the source table's lock - the charge and the copy read the same records, so a
+  concurrent mount cannot slip between them. `Drop for Mount` returns the charge, which is what
+  makes `umount`, `retain`, `clear` and a table's death all release without a second accounting
+  path. Past the ceiling: `ENOMEM` (Linux's `copy_mnt_ns` failure answer).
+- **The live mount-namespace set.** `MNT_NAMESPACE_MAX` is 64 live objects, machine-wide, on the
+  same `LiveBudget` shape as the IPC ceiling (§8.0.47). `copy_unowned` takes the place and
+  `Drop for MountTable` returns it; a refusal is `ENOSPC`, Linux's ucount answer measured through
+  both doors. The copy is split from its owner (`copy_unowned` + `adopt`) because
+  `unshare(CLONE_NEWUSER|CLONE_NEWNS)` must take the copy **before** the caller moves - a
+  refusal leaves every namespace as it was - while the copy's owner is the *new* user
+  namespace, installed by `set_mnt_table` after the move. The unshare door releases the USER, NET
+  and IPC places it reserved when either mount ceiling refuses. The clone doors make and adopt
+  the copy in the syscall layer, before the IPC/NET objects and the task slot, and pass it in
+  `CloneRequest.mnt_ns`; `child_exit` only installs it.
+- **Four files.** `/proc/sys/user/max_mnt_namespaces` (read/write) and the read-only
+  `/proc/sys/user/nr_mnt_namespaces` (the live count, as `file-nr` is to `file-max`; Linux's
+  `/proc/sys/user` lists only ceilings, so it is a named divergence), plus
+  `/proc/sys/fs/mount-max-bytes` (read/write, may only **lower** the ceiling - a write above the
+  built-in bound is `EINVAL`, because raising it re-opens the allocation path the bound exists to
+  close) and the read-only `/proc/sys/fs/mount-bytes` (usage).
+
+Pins. Host `vfs::mount::budget_tests::a_mount_budget_takes_and_returns_exactly` (a local budget:
+a refusal moves nothing, a release returns exactly what was taken, the ceiling may be lowered
+but not raised past the built-in bound) and `a_mount_record_is_charged_its_size_and_names`.
+`t-mount-max`'s seven new claims on both machines: the budget's default is 64 MiB; the store
+reports what the boot holds; a mount grows it; unmounting returns **exactly** what it took; a
+zeroed ceiling refuses the next mount with `ENOMEM`; restoring the ceiling serves it again; and a
+write above the built-in bound is refused and leaves the ceiling in place. `t-ns-mnt`'s four new
+claims: the live count file is readable (it read `Some(0)` on a lane that ran the program alone,
+and the claim below treats the number as a **movement**, because a lane's earlier programs can
+leave an orphan that still holds one); the live ceiling is 64 with the loop ending at `ENOSPC`
+(read from `nr_mnt_namespaces`, so the claim is a real live count and not a held-descriptor
+guess); `clone(CLONE_NEWNS)` is refused the same way; and closing one namespace returns its
+place.
+
+Counterfactuals. (1) `MountBudget::reserve` charges but never refuses: every other mount-store
+claim stays green and exactly `FAIL: a full machine store refuses the next mount with ENOMEM`
+reddens; the host budget test panics `a refusal must not fit`
+(`build/counter-mount-budget.log`). (2) `reserve_mnt_namespace` answers true: all four
+live-ceiling claims redden - the loop runs to `EMFILE` (`64, 1020 held, live None, errno 24`),
+the clone is served (`23`), and the close claim cannot read the count (`EMFILE`) - while the host
+suite stays green (`build/counter-mnt-ceiling.log`).
+
+Gate: both arms separately on the same tree, host `1758/0`; x86_64 `PASS 382 programs, 6
+lanes, kunit 486/0` (`build/gate-mount-store-x86.log`), aarch64 `PASS 381 programs, 6 lanes,
+kunit 468/0` (`build/gate-mount-store-a64.log`). `t-mount-max` and `t-ns-mnt` passed in both
+arms, with all eleven new claims. The arms were run one at a time for the reason §8.0.30 records.

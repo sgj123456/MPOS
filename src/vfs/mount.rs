@@ -34,6 +34,153 @@ const SYMLINK_HOPS: usize = 40;
 /// exactly as Linux's is a per-namespace value.
 pub const DEFAULT_MOUNT_MAX: usize = 100_000;
 
+/// The most bytes of mount records the **machine** may hold.
+///
+/// `DEFAULT_MOUNT_MAX` bounds one namespace, every namespace has its own table,
+/// and a namespace copy carries every mount record the source held - so the
+/// per-namespace number multiplies by the live namespace count (64, the ceiling
+/// `vfs::ns` enforces) and by the strings each record owns (`source` can be a
+/// full path). Linux has no machine-wide number to copy here: its OOM killer is
+/// the backstop, and this kernel's allocator panics instead. 64 MiB is large
+/// enough for one namespace's whole default table (~30 MiB) and small enough
+/// that mounts alone cannot end a 2 GiB machine.
+///
+/// `/proc/sys/fs/mount-max-bytes` reports it and may **lower** it; a write
+/// above this constant is refused, because raising the budget re-opens the path
+/// the number exists to close. The file is a named divergence: Linux's only
+/// mount ceiling is the per-namespace one.
+pub const MACHINE_MOUNT_BYTES: usize = 64 << 20;
+
+/// The machine-wide store of mount records: a record is charged when it is
+/// made and returned when it drops. The table stores records **inline** in its
+/// `Vec`, so [`mount_charge`] includes the record's size and the vector's
+/// doubling slack as well as the two names it owns.
+struct MountBudget {
+    ceiling: core::sync::atomic::AtomicUsize,
+    used: core::sync::atomic::AtomicUsize,
+}
+
+impl MountBudget {
+    const fn new(ceiling: usize) -> MountBudget {
+        MountBudget {
+            ceiling: core::sync::atomic::AtomicUsize::new(ceiling),
+            used: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Take `cost` bytes, or answer `false` when they do not fit. A CAS, for
+    /// the reason `sysv_msg`'s budget gives: a refusal never moves the counter
+    /// and two cores cannot both take the last room.
+    fn reserve(&self, cost: usize) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(cost) else {
+                return false;
+            };
+            if next > self.ceiling.load(Ordering::Relaxed) {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(seen) => used = seen,
+            }
+        }
+    }
+
+    fn release(&self, cost: usize) {
+        use core::sync::atomic::Ordering;
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(cost))
+            });
+    }
+
+    fn used(&self) -> usize {
+        self.used.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn ceiling(&self) -> usize {
+        self.ceiling.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lower (or restore) the ceiling. A value above [`MACHINE_MOUNT_BYTES`] is
+    /// refused: the constant is the machine's bound, and the file may only make
+    /// it tighter.
+    fn set_ceiling(&self, max: usize) -> bool {
+        if max > MACHINE_MOUNT_BYTES {
+            return false;
+        }
+        self.ceiling
+            .store(max, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+static MOUNTS: MountBudget = MountBudget::new(MACHINE_MOUNT_BYTES);
+
+/// What one mount record costs the machine, strings included.
+fn mount_charge(fstype: &str, source: &str) -> usize {
+    2 * core::mem::size_of::<Mount>() + fstype.len() + source.len()
+}
+
+/// The machine's mount-store ceiling, for `/proc/sys/fs/mount-max-bytes`.
+pub fn mount_budget_ceiling() -> usize {
+    MOUNTS.ceiling()
+}
+
+/// How much of the mount store is live - the pin's window.
+pub fn mount_budget_used() -> usize {
+    MOUNTS.used()
+}
+
+/// `/proc/sys/fs/mount-max-bytes`'s write: lower the ceiling, or refuse a
+/// value above the machine's own bound.
+pub fn set_mount_budget_ceiling(max: usize) -> bool {
+    MOUNTS.set_ceiling(max)
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        MOUNTS.release(self.charge);
+    }
+}
+
+impl Drop for MountTable {
+    fn drop(&mut self) {
+        // The records' own drops return their share of the mount store; this is
+        // the namespace's place in the live-set ceiling, which only a table
+        // `copy_unowned` made holds.
+        if self.live_charged {
+            crate::vfs::ns::release_mnt_namespace();
+        }
+    }
+}
+
+/// Why a mount-namespace copy was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CopyRefusal {
+    /// `vfs::ns`'s live mount-namespace ceiling: Linux answers `ENOSPC` at the
+    /// same ucount ceiling (measured through both doors).
+    Namespaces,
+    /// The machine's mount-record store had no room: Linux's `copy_mnt_ns`
+    /// failure answer is `ENOMEM` on the same kind of allocation.
+    Memory,
+}
+
+/// Give a [`MountTable::copy_unowned`] table its owner: mint its namespace
+/// number and attach the owner row to the object, so the row goes when the
+/// table's last reference does.
+pub fn adopt(table: &Arc<MountTable>, owner: Arc<crate::userns::UserNs>) {
+    let ns_id = crate::vfs::ns::mint_pending(owner);
+    crate::sync::irq::with(|cs| *table.ns_id.borrow(cs).borrow_mut() = ns_id);
+    crate::vfs::ns::own(ns_id, table);
+}
+
 /// Whether a walk *follows* a symbolic link that turns out to be the **last**
 /// name - Linux's `LOOKUP_FOLLOW` against `LOOKUP_NOFOLLOW` on the trailing
 /// component, which is the flag `lstat`, `readlink` and `open(..., O_NOFOLLOW)`
@@ -196,6 +343,10 @@ struct Mount {
     /// from that serving instance so one filesystem keeps one identity under
     /// both of its names.
     bind: bool,
+    /// What this record took from the machine's mount budget when it was made
+    /// (a mount call, or a namespace copy), returned when it drops. The number
+    /// is [`mount_charge`]'s, never zero.
+    charge: usize,
 }
 
 /// A set of mounts with a root, and the resolver over them.
@@ -252,6 +403,10 @@ pub struct MountTable {
     /// number of its own, which is what makes it a namespace rather than a
     /// name for one.
     ns_id: RefLock<u64>,
+    /// Whether this table holds a place in `vfs::ns`'s live mount-namespace
+    /// ceiling. `new()` builds the machine's own table, which holds none; every
+    /// table `copy_unowned` makes does, and its last reference returns it.
+    live_charged: bool,
 }
 
 /// One mountpoint, as the readers that answer by path need it.
@@ -282,6 +437,7 @@ impl MountTable {
             anon_seq: RefLock::new(1),
             mount_points: RefLock::new(Vec::new()),
             ns_id: RefLock::new(0),
+            live_charged: false,
         }
     }
 
@@ -348,20 +504,38 @@ impl MountTable {
     /// maker is not on the call stack any more: the table would have to guess
     /// who made it, and a `setns` into it would be asked about the wrong
     /// namespace.
-    pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Arc<MountTable> {
-        let fresh = Arc::new(MountTable::new());
-        // Minted now, and owned now, for the reason above. The row is attached
-        // to this `Arc` after the table is built, so a loop of `unshare`s
-        // holds the live tables' rows and no others.
-        let ns_id = crate::vfs::ns::mint_pending(owner);
-        crate::sync::irq::with(|cs| {
-            *fresh.ns_id.borrow(cs).borrow_mut() = ns_id;
+    pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Result<Arc<MountTable>, CopyRefusal> {
+        let fresh = self.copy_unowned()?;
+        adopt(&fresh, owner);
+        Ok(fresh)
+    }
+
+    /// A copy with no owner yet: the machine's mount-namespace ceiling and the
+    /// mount-record store are asked first, and the table is built only if both
+    /// answer yes.
+    ///
+    /// The split exists because `unshare(CLONE_NEWUSER|CLONE_NEWNS)` must take
+    /// this copy **before** the caller moves into its new user namespace (a
+    /// refusal after the move would leave half the word applied), while the
+    /// copy's owner is the *new* namespace. [`adopt`] is the second half, run
+    /// after the move.
+    pub fn copy_unowned(&self) -> Result<Arc<MountTable>, CopyRefusal> {
+        if !crate::vfs::ns::reserve_mnt_namespace() {
+            return Err(CopyRefusal::Namespaces);
+        }
+        let built = crate::sync::irq::with(|cs| {
+            let mut fresh = MountTable::new();
+            // The store is asked under the source table's lock: the charge the
+            // copy is judged by is exactly the records it is about to clone,
+            // and a concurrent `mount` cannot slip a record in between.
+            let source_mounts = self.mounts.borrow(cs).borrow();
+            let total: usize = source_mounts.iter().map(|m| m.charge).sum();
+            if !MOUNTS.reserve(total) {
+                return None;
+            }
             *fresh.root.borrow(cs).borrow_mut() = self.root.borrow(cs).borrow().clone();
             *fresh.max_mounts.borrow(cs).borrow_mut() = *self.max_mounts.borrow(cs).borrow();
-            *fresh.mounts.borrow(cs).borrow_mut() = self
-                .mounts
-                .borrow(cs)
-                .borrow()
+            *fresh.mounts.borrow(cs).borrow_mut() = source_mounts
                 .iter()
                 .map(|m| Mount {
                     at: m.at.clone(),
@@ -374,6 +548,7 @@ impl MountTable {
                     read_only: m.read_only,
                     fs: m.fs.clone(),
                     bind: m.bind,
+                    charge: m.charge,
                 })
                 .collect();
             *fresh.root_fstype.borrow(cs).borrow_mut() =
@@ -418,9 +593,16 @@ impl MountTable {
             *fresh.anon_seq.borrow(cs).borrow_mut() = max_anon + 1;
             *fresh.mount_points.borrow(cs).borrow_mut() =
                 self.mount_points.borrow(cs).borrow().clone();
+            fresh.live_charged = true;
+            Some(fresh)
         });
-        crate::vfs::ns::own(ns_id, &fresh);
-        fresh
+        match built {
+            Some(table) => Ok(Arc::new(table)),
+            None => {
+                crate::vfs::ns::release_mnt_namespace();
+                Err(CopyRefusal::Memory)
+            }
+        }
     }
 
     /// Install the root filesystem. Once, at boot: a second call is a bug.
@@ -547,6 +729,10 @@ impl MountTable {
             let id = self.next_fs_id();
             let dev = self.next_anon_dev();
             let mount_id = self.next_mount_id();
+            let charge = mount_charge(fs.name(), "none");
+            if !MOUNTS.reserve(charge) {
+                return Err(VfsError::NoMemory);
+            }
             mounts.push(Mount {
                 at,
                 root: fs.root(),
@@ -558,6 +744,7 @@ impl MountTable {
                 read_only: false,
                 fs,
                 bind: false,
+                charge,
             });
             Ok(())
         })?;
@@ -997,6 +1184,10 @@ impl MountTable {
                 None => self.next_anon_dev(),
             };
             let mount_id = self.next_mount_id();
+            let charge = mount_charge(fstype, source);
+            if !MOUNTS.reserve(charge) {
+                return Err(VfsError::NoMemory);
+            }
             mounts.push(Mount {
                 at,
                 root: fs.root(),
@@ -1008,6 +1199,7 @@ impl MountTable {
                 read_only,
                 fs,
                 bind: false,
+                charge,
             });
             Ok(())
         })?;
@@ -1082,6 +1274,10 @@ impl MountTable {
                 return Err(VfsError::NoSpace);
             }
             let mount_id = self.next_mount_id();
+            let charge = mount_charge(&fstype, source_path);
+            if !MOUNTS.reserve(charge) {
+                return Err(VfsError::NoMemory);
+            }
             mounts.push(Mount {
                 at,
                 root: source,
@@ -1098,6 +1294,7 @@ impl MountTable {
                 read_only: serving_read_only || read_only,
                 fs,
                 bind: true,
+                charge,
             });
             Ok(())
         })?;
@@ -1385,6 +1582,13 @@ impl MountTable {
             // anchored at nodes nothing resolves to, holding whole filesystems
             // alive for good. The new tree starts with the one mount below plus
             // whatever the caller attaches next.
+            //
+            // The replacement record is charged **before** the clear: a refusal
+            // here must leave the table as it was, not empty.
+            let charge = mount_charge("ramfs", "initramfs");
+            if !MOUNTS.reserve(charge) {
+                return Err(VfsError::NoMemory);
+            }
             mounts.clear();
             let id = self.next_fs_id();
             let dev = self.next_anon_dev();
@@ -1400,9 +1604,11 @@ impl MountTable {
                 read_only: false,
                 fs: demoted_fs.clone(),
                 bind: false,
+                charge,
             });
             *self.root.borrow(cs).borrow_mut() = Some(new_root_inode);
-        });
+            Ok(())
+        })?;
         self.refresh_mount_points();
         Ok(())
     }
@@ -3496,4 +3702,40 @@ pub fn read_only_of_inode(inode: &Arc<dyn Inode>) -> bool {
 /// `mount_setattr(2)` with `AT_RECURSIVE`: the mount and everything under it.
 pub fn remount_below(at: &Arc<dyn Inode>, read_only: bool) -> VfsResult<()> {
     caller_table().remount_below(at, read_only)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// The machine's mount store is an ordinary budget: a reservation that does
+    /// not fit moves nothing, a release returns exactly what was taken, and the
+    /// ceiling may be lowered or restored but never raised above the built-in
+    /// bound.
+    #[test]
+    fn a_mount_budget_takes_and_returns_exactly() {
+        let budget = MountBudget::new(1_000);
+        assert!(budget.reserve(600));
+        assert!(!budget.reserve(500), "a refusal must not fit");
+        assert_eq!(budget.used(), 600, "a refusal moved the counter");
+        assert!(budget.reserve(400));
+        assert_eq!(budget.used(), 1_000);
+        budget.release(600);
+        assert_eq!(budget.used(), 400);
+        assert!(budget.reserve(600));
+        assert!(!budget.set_ceiling(MACHINE_MOUNT_BYTES + 1));
+        assert!(budget.set_ceiling(1_000));
+        assert_eq!(budget.ceiling(), 1_000);
+    }
+
+    /// A record's charge covers the inline `Vec` slot (and its doubling slack)
+    /// plus the two names it owns - the number that makes a filled table's
+    /// memory visible to the budget.
+    #[test]
+    fn a_mount_record_is_charged_its_size_and_names() {
+        let short = mount_charge("tmpfs", "none");
+        let long = mount_charge("tmpfs", "/a/long/source/path");
+        assert_eq!(short, 2 * core::mem::size_of::<Mount>() + 5 + 4);
+        assert!(long > short);
+    }
 }

@@ -7057,6 +7057,39 @@ impl ProcFs {
                 |text: &str| sysctl_count(text).map(crate::vfs::mount::set_mount_max),
             ),
         );
+        // `/proc/sys/fs/mount-max-bytes`: the **machine's** mount-record store.
+        // `mount-max` bounds one namespace and every namespace has a table, so
+        // this is the number the per-namespace one multiplies into; a record is
+        // charged its size and its names, and a copy charges every record it
+        // carries. The file may lower the ceiling to make the bound testable
+        // and tighten it for an operator; a write above the built-in bound is
+        // refused, because raising it re-opens the allocation path the bound
+        // exists to close. A named divergence: Linux has no machine-wide mount
+        // ceiling and relies on its OOM killer.
+        fs_knobs.add(
+            "mount-max-bytes",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::mount::mount_budget_ceiling()),
+                |text: &str| {
+                    let value = sysctl_count(text)?;
+                    if crate::vfs::mount::set_mount_budget_ceiling(value) {
+                        Ok(())
+                    } else {
+                        Err(VfsError::Invalid)
+                    }
+                },
+            ),
+        );
+        // `mount-bytes`: how much of the machine's mount store is live - the
+        // read-only companion `file-nr` is to `file-max`, so a reader (and the
+        // pin) can see a mount's charge added and an unmount's returned without
+        // knowing the record's size.
+        fs_knobs.add(
+            "mount-bytes",
+            NodeKind::File,
+            file(|| alloc::format!("{}\n", crate::vfs::mount::mount_budget_used())),
+        );
         // `/proc/sys/fs/file-max`: the machine-wide live-description ceiling,
         // Linux's own knob. `file-nr` is its read-only companion: Linux's
         // three fields are allocated, the number of unused-but-allocated
@@ -7163,11 +7196,11 @@ impl ProcFs {
         // is never returned) and defaults to 1024; `max_net_namespaces` is the
         // registry's own ceiling and defaults to 64 rather than Linux's 0
         // ("unlimited"), because both stores are ones this kernel must bound.
-        // `max_ipc_namespaces` is the count of **live** IPC namespace objects,
-        // defaulting to 64: Linux's own ucount is live too (measured, closing
-        // the last descriptor returns a place), but its default is
-        // memory-derived and far past what this kernel's per-namespace tables
-        // can hold.
+        // `max_ipc_namespaces` and `max_mnt_namespaces` are the counts of
+        // **live** namespace objects, defaulting to 64 each: Linux's own
+        // ucounts are live too (measured through both doors and by closing a
+        // descriptor), but its defaults are memory-derived and far past what
+        // this kernel's per-namespace tables and mount records can hold.
         let user = sys_dir();
         user.add(
             "max_user_namespaces",
@@ -7192,6 +7225,24 @@ impl ProcFs {
                 || alloc::format!("{}\n", crate::vfs::ns::ipc_namespace_max()),
                 |text: &str| sysctl_count(text).map(crate::vfs::ns::set_ipc_namespace_max),
             ),
+        );
+        user.add(
+            "max_mnt_namespaces",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::ns::mnt_namespace_max()),
+                |text: &str| sysctl_count(text).map(crate::vfs::ns::set_mnt_namespace_max),
+            ),
+        );
+        // The live count, as `file-nr` is to `file-max` - and a named
+        // divergence, because Linux's `/proc/sys/user` lists only ceilings. A
+        // monitor (and the ceiling's pin) needs to see that the number the
+        // ceiling governs is a live set: a closed descriptor returns a place,
+        // and a task's exit returns every place it held.
+        user.add(
+            "nr_mnt_namespaces",
+            NodeKind::File,
+            file(|| alloc::format!("{}\n", crate::vfs::ns::mnt_namespace_count())),
         );
         sys.add("user", NodeKind::Dir, user);
         // `/proc/sys/vm`: the one knob in this tree whose number the kernel

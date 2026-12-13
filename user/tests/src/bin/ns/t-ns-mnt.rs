@@ -154,6 +154,22 @@ fn main() {
     println!("t-ns-mnt");
     let mut r = Report::new();
 
+    // The live count file, read before this program does anything. It read zero
+    // on a lane that ran only this program (the machine's own table is not a
+    // namespace object), but a lane's earlier programs can leave an orphan that
+    // still holds one, so the ceiling section below is written as a **movement**
+    // from this reading and not as an absolute. The file's existence is the
+    // claim here.
+    if !mpos_user_tests::host_run() {
+        let boot_live = std::fs::read_to_string("/proc/sys/user/nr_mnt_namespaces")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok());
+        r.check(
+            &format!("the live mount-namespace count is readable ({boot_live:?})"),
+            boot_live.is_some(),
+        );
+    }
+
     // The payload mounts, so it needs the privilege; on a host whose user
     // cannot mount, skip rather than report red (measured: unprivileged Docker
     // refuses even unshare by default).
@@ -251,6 +267,14 @@ fn main() {
     if !report.contains("made") || !report.contains("recorded") {
         println!("  child said: {report}");
     }
+    // Reap it: a zombie's task keeps its namespace references in this kernel
+    // (Linux drops them in `exit_task_namespaces` at exit), so an un-waited
+    // child would hold a live mount namespace - and the ceiling section below
+    // would start with places this program never asked to keep.
+    {
+        let mut status = 0i32;
+        unsafe { libc::waitpid(child, &mut status, 0) };
+    }
 
     // The parent's own view, the counterfactual half: with one shared table
     // every one of these flips.
@@ -313,6 +337,12 @@ fn main() {
                 mounts_name(MNT),
             );
             let _ = unmount(MNT, UnmountFlags::empty());
+            // Reap the unsharing child too: a zombie keeps its namespace
+            // reference in this kernel (see the two earlier reaps).
+            if child2 > 0 {
+                let mut status = 0i32;
+                unsafe { libc::waitpid(child2, &mut status, 0) };
+            }
         }
     }
 
@@ -385,6 +415,12 @@ fn main() {
             String::from_utf8_lossy(&buf3[..n3]).contains("cloned-mounted"),
         );
         r.check("and the parent's table stayed clean", !mounts_name(MNT));
+        // The same reap as the fork child above: a zombie holds its mount
+        // namespace's reference here, and the live ceiling counts it.
+        if cloned > 0 {
+            let mut status = 0i32;
+            unsafe { libc::waitpid(cloned as i32, &mut status, 0) };
+        }
     }
 
     // The last rung serves the child side too: `clone(CLONE_NEWCGROUP)` starts
@@ -436,6 +472,93 @@ fn main() {
         // rest of this program's children are.
         let mut status = 0i32;
         unsafe { libc::waitpid(cloned_cgroup as i32, &mut status, 0) };
+    }
+
+    // ---- The live mount-namespace set is bounded ----
+    //
+    // Linux's `/proc/sys/user/max_mnt_namespaces` is a per-uid ucount of
+    // **live** namespaces: measured on a current host
+    // (`docs/notes/probes/probe_mntns_limit.c`), a task held 125 239 through
+    // `/proc/self/ns/mnt` descriptors, then both doors answered `ENOSPC`, and
+    // closing one descriptor returned a place. This kernel's ceiling is 64,
+    // machine-wide; the table this process is standing in is one of them, and
+    // the copies carry the machine's mount store (the budget `t-mount-max`
+    // reads), so a descriptor per namespace is the store this bounds.
+    use std::os::fd::IntoRawFd;
+    let read_number = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    };
+    let ceiling = read_number("/proc/sys/user/max_mnt_namespaces").unwrap_or(0);
+    // The live count before the run: the boot may already hold namespaces this
+    // program did not make, so the claims below are about the *movement* as well
+    // as the absolute ceiling.
+    let live_before = read_number("/proc/sys/user/nr_mnt_namespaces");
+    // The namespace this test is standing in is pinned first: without a
+    // descriptor the first unshare would drop it (and so return its place), and
+    // the chain below would not be one live namespace per descriptor.
+    let mut held: Vec<std::os::fd::RawFd> = Vec::new();
+    if let Ok(file) = std::fs::File::open("/proc/self/ns/mnt") {
+        held.push(file.into_raw_fd());
+    }
+    loop {
+        if unsafe { libc::syscall(libc::SYS_unshare, CLONE_NEWNS as libc::c_long) } != 0 {
+            break;
+        }
+        match std::fs::File::open("/proc/self/ns/mnt") {
+            Ok(file) => held.push(file.into_raw_fd()),
+            Err(_) => break,
+        }
+    }
+    let refused = std::io::Error::last_os_error().raw_os_error();
+    let live_at_ceiling = read_number("/proc/sys/user/nr_mnt_namespaces");
+    // Every successful unshare adds exactly one live namespace (the previous
+    // one stays pinned by its descriptor), so the live count must have moved by
+    // exactly the number of descriptors taken after the base - and stopped at
+    // the ceiling.
+    let movement = match (live_before, live_at_ceiling) {
+        (Some(before), Some(after)) if !held.is_empty() => before + held.len() - 1 == after,
+        _ => false,
+    };
+    r.check(
+        &format!(
+            "the live ceiling stops at max_mnt_namespaces ({ceiling}, {} held, live {live_at_ceiling:?}, errno {refused:?})",
+            held.len()
+        ),
+        ceiling == 64
+            && live_before.is_some_and(|live| live >= 1)
+            && live_at_ceiling == Some(ceiling)
+            && movement
+            && refused == Some(libc::ENOSPC),
+    );
+    let cloned_mnt = unsafe { clone_raw(CLONE_NEWNS | libc::SIGCHLD as usize) };
+    if cloned_mnt == 0 {
+        // A dead branch in the fixed kernel; a regression that serves it must
+        // not let the child run the rest of this program as a second copy.
+        unsafe { libc::syscall(libc::SYS_exit, 0isize as libc::c_long) };
+        std::process::exit(0); // unreachable
+    }
+    r.check(
+        &format!("and clone(CLONE_NEWNS) is refused the same way ({cloned_mnt})"),
+        cloned_mnt < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC),
+    );
+    // The descriptor closed must be one the task is **not** standing in: the
+    // current namespace is alive through the task's own reference, so closing
+    // its descriptor would free nothing.
+    if !held.is_empty() {
+        let fd = held.remove(0);
+        unsafe { libc::close(fd) };
+    }
+    let again = unsafe { libc::syscall(libc::SYS_unshare, CLONE_NEWNS as libc::c_long) };
+    r.check(
+        "and closing one namespace returns its place",
+        again == 0 && read_number("/proc/sys/user/nr_mnt_namespaces") == Some(ceiling),
+    );
+    for fd in held {
+        unsafe { libc::close(fd) };
     }
 
     r.finish()
