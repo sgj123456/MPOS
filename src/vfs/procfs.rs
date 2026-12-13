@@ -7157,12 +7157,21 @@ impl ProcFs {
         });
         sys.add("fs", NodeKind::Dir, fs_knobs);
         // `/proc/sys/user`: Linux's per-user namespace ceilings. This kernel
-        // has one user and keeps the network stacks machine-wide (their
-        // registry never frees one), so `max_net_namespaces` is the machine's
-        // ceiling here rather than a uid's - a named divergence, with Linux's
-        // path, default 64 rather than Linux's 0 ("unlimited"), because the
-        // stacks are a store this kernel must bound.
+        // has one user, so both files are the machine's ceilings rather than a
+        // uid's - a named divergence. `max_user_namespaces` counts creations
+        // (the object's last drop is a leaf crate's, so a successful creation
+        // is never returned) and defaults to 1024; `max_net_namespaces` is the
+        // registry's own ceiling and defaults to 64 rather than Linux's 0
+        // ("unlimited"), because both stores are ones this kernel must bound.
         let user = sys_dir();
+        user.add(
+            "max_user_namespaces",
+            NodeKind::File,
+            ctl(
+                || alloc::format!("{}\n", crate::vfs::ns::user_namespace_max()),
+                |text: &str| sysctl_count(text).map(crate::vfs::ns::set_user_namespace_max),
+            ),
+        );
         user.add(
             "max_net_namespaces",
             NodeKind::File,

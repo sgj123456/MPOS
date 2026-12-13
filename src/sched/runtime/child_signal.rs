@@ -1357,11 +1357,7 @@ pub fn unshare_user() {
         // joining a *sibling* from inside one is `EPERM`).
         let parent = Arc::clone(&t.task(me).user_ns);
         let owner_uid = t.task(me).identity.euid;
-        let fresh = crate::userns::UserNs::fresh(
-            crate::vfs::ns::mint_owned(Arc::clone(&parent)),
-            parent,
-            owner_uid,
-        );
+        let fresh = crate::vfs::ns::fresh_user_ns(parent, owner_uid);
         t.task_mut(me).user_ns = fresh;
         mm.with_credentials(|c| c.on_enter_user_ns());
     });

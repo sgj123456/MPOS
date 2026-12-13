@@ -1247,6 +1247,16 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         if parent.pid_ns_children.is_sealed() {
             return crate::err::ENOMEM;
         }
+        // The user-namespace ceiling, asked before a slot exists: Linux's
+        // ucount path answered `ENOSPC` to the third live namespace of a fresh
+        // uid through `clone` as well as through `unshare` (measured,
+        // `docs/notes/probes/probe_userns_limit.c`). The place is returned
+        // below if the child cannot be built after all.
+        if request.flags & crate::abi::CLONE_NEWUSER != 0
+            && !crate::vfs::ns::reserve_user_namespace()
+        {
+            return crate::err::ENOSPC;
+        }
         0
     });
     if refused != 0 {
@@ -1292,11 +1302,7 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // The parent's namespace is the one being *left*, so it is the
             // child's owner - the same rung a `setns` into the child asks about.
             let parent = Arc::clone(&t.task(parent_id).user_ns);
-            crate::userns::UserNs::fresh(
-                crate::vfs::ns::mint_owned(Arc::clone(&parent)),
-                parent,
-                t.task(parent_id).identity.euid,
-            )
+            crate::vfs::ns::fresh_user_ns(parent, t.task(parent_id).identity.euid)
         } else {
             Arc::clone(&t.task(parent_id).user_ns)
         };
@@ -1758,6 +1764,12 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
     });
 
     let Some(child_id) = child else {
+        // The child could not be built after its namespace place was taken;
+        // give the place back rather than charging a refused clone to the
+        // machine's ceiling.
+        if request.flags & crate::abi::CLONE_NEWUSER != 0 {
+            crate::vfs::ns::release_user_namespace();
+        }
         return crate::err::EAGAIN;
     };
     child_id.0 as isize

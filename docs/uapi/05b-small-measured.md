@@ -1899,3 +1899,13 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   `ENOSPC`, and after `close` a fresh instance's add is served (`watch-charge-reclaimed=true`).
   Pins: host `vfs::inotify::tests::the_add_path_retires_a_closed_instances_watch`, plus
   `t-inotify-limits`'s `dead 32, reclaimed true` claim on both machines (`docs/notes/` §8.0.38).
+
+- **A user namespace is charged against a ceiling and takes no owner-table row.** Both doors that
+  make one - `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)` - are bounded by
+  `/proc/sys/user/max_user_namespaces` (default **1024** here, machine-wide and counting
+  creations; Linux's file is per-real-uid and counts live namespaces), and the refusal is
+  **`ENOSPC`**, the answer measured on Linux with the ceiling at 2 through both doors. The object
+  is numbered by `mint()` rather than `mint_owned`: its owner is its parent field, which
+  `Namespace::owner` answers for the `User` arm, so an owner-table row would never be read while
+  its strong `Arc` outlived every namespace a chain replaced. Pins: two host `vfs::ns` tests and
+  `t-userns-max`'s seven claims on both machines (`docs/notes/` §8.0.39).

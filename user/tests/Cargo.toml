@@ -1649,6 +1649,10 @@ name = "t-userfaultfd"
 path = "src/bin/mm/t-userfaultfd.rs"
 
 [[bin]]
+name = "t-userns-max"
+path = "src/bin/ns/t-userns-max.rs"
+
+[[bin]]
 name = "t-virtgpu"
 path = "src/bin/drm/t-virtgpu.rs"
 

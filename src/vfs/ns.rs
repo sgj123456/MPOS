@@ -57,8 +57,11 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// not serve yet, and the refusal is `ENOMEM`.
 pub const NET_NAMESPACE_MAX: usize = 64;
 
-/// A ceiling a value may only grow to, with no release: the network namespace
-/// registry never frees a stack, so this counts creations and nothing more.
+/// A ceiling a value may only grow to, with no release of a *spent* place: the
+/// network registry never frees a stack and the user-namespace count does not
+/// know when a namespace dies (its object lives in a leaf crate), so both count
+/// creations. [`NamespaceBudget::release`] exists for the one other shape - a
+/// place reserved for a word that a later refusal emptied before it was spent.
 /// A value rather than two loose statics so a host test can drive a budget it
 /// owns beside the machine's one.
 pub struct NamespaceBudget {
@@ -96,6 +99,27 @@ impl NamespaceBudget {
         self.created.load(Ordering::Relaxed)
     }
 
+    /// Give back a place a creation reserved and did not spend.
+    ///
+    /// Only a caller that took a place and then met a *later* refusal may call
+    /// this - the two namespace budgets here count creations and do not return
+    /// a successful one. A saturating loop rather than `fetch_sub` so a release
+    /// that raced a `set_max` cannot wrap the count.
+    pub fn release(&self) {
+        let mut current = self.created.load(Ordering::Relaxed);
+        while current > 0 {
+            match self.created.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(now) => current = now,
+            }
+        }
+    }
+
     pub fn max(&self) -> usize {
         self.max.load(Ordering::Relaxed)
     }
@@ -124,6 +148,71 @@ pub fn net_namespace_max() -> usize {
 
 pub fn set_net_namespace_max(max: usize) {
     NET_NAMESPACES.set_max(max);
+}
+
+/// How many user namespaces one machine may make.
+///
+/// A user namespace is a refcounted object, so its memory *would* return when
+/// the last task and descriptor left it - but every `unshare(CLONE_NEWUSER)`
+/// makes the next namespace from the one the caller stands in, and the new
+/// object holds its parent (`UserNs::parent`). One task looping the call
+/// therefore grows a chain as long as it runs: `MAX_TASKS` caps tasks, not
+/// namespaces. Linux bounds the same loop with its per-uid ucount ceiling,
+/// `/proc/sys/user/max_user_namespaces` (measured: with the ceiling at 2 a
+/// fresh uid is served two user namespaces through either door and the third
+/// is `ENOSPC`, exactly - `docs/notes/probes/probe_userns_limit.c`), so this
+/// machine carries Linux's path and errno.
+///
+/// Two named divergences: the count is machine-wide rather than per-uid (this
+/// kernel has one user, as for NET above), and it counts creations rather than
+/// live namespaces (the object's lifetime is the leaf crate's, so the kernel
+/// cannot see its last drop; a successful creation is never returned). The
+/// default of 1024 is a bound rather than a working-set estimate - roughly a
+/// quarter-megabyte of objects even if every place is spent - and root may
+/// raise it through the file.
+pub const USER_NAMESPACE_MAX: usize = 1024;
+
+static USER_NAMESPACES: NamespaceBudget = NamespaceBudget::new(USER_NAMESPACE_MAX);
+
+/// Take one user namespace's place, or answer the machine's refusal.
+pub fn reserve_user_namespace() -> bool {
+    USER_NAMESPACES.try_create()
+}
+
+/// Return a place reserved for a word whose later refusal left it unspent.
+pub fn release_user_namespace() {
+    USER_NAMESPACES.release();
+}
+
+/// The machine's user-namespace count, for a diagnostic.
+pub fn user_namespace_count() -> usize {
+    USER_NAMESPACES.created()
+}
+
+/// `/proc/sys/user/max_user_namespaces`: the ceiling this machine enforces.
+pub fn user_namespace_max() -> usize {
+    USER_NAMESPACES.max()
+}
+
+pub fn set_user_namespace_max(max: usize) {
+    USER_NAMESPACES.set_max(max);
+}
+
+/// Make a user namespace: a fresh number, the parent the caller stands in, and
+/// the uid that made it.
+///
+/// The number comes from [`mint`], **not** [`mint_owned`], and that is a
+/// lifetime rule rather than a saving. A user namespace's owner is its parent,
+/// which [`crate::userns::UserNs`] already holds; `Namespace::owner` answers the
+/// `User` arm as the object itself. An owner-table row would therefore never be
+/// read, while its strong `Arc<UserNs>` outlived every namespace the chain had
+/// replaced - a program that unshared once and exited left its whole chain in
+/// the table because each child's row held the parent alive.
+pub fn fresh_user_ns(
+    parent: Arc<crate::userns::UserNs>,
+    owner_uid: u32,
+) -> Arc<crate::userns::UserNs> {
+    crate::userns::UserNs::fresh(mint(), parent, owner_uid)
 }
 
 /// The kinds `/proc/<pid>/ns` names here.
@@ -846,6 +935,52 @@ mod tests {
         budget.set_max(3);
         assert!(budget.try_create(), "the ceiling is a value, not a latch");
         assert!(!budget.try_create());
+    }
+
+    /// A place taken for a word a later refusal emptied is given back: the
+    /// combined `unshare(CLONE_NEWUSER|CLONE_NEWNET)` reserves the user place
+    /// first and releases it when the network registry refuses, so the refusal
+    /// cannot spend the machine's user-namespace allowance.
+    #[test]
+    fn a_released_place_is_not_charged_to_the_budget() {
+        let budget = NamespaceBudget::new(1);
+        assert!(budget.try_create());
+        assert!(!budget.try_create(), "one place, taken");
+        budget.release();
+        assert_eq!(budget.created(), 0);
+        assert!(budget.try_create(), "the released place is available again");
+        // A release with nothing to give back is harmless rather than wrapping
+        // the counter.
+        budget.release();
+        budget.release();
+        assert_eq!(budget.created(), 0);
+    }
+
+    /// A user namespace takes a number but **no owner-table row**: its owner is
+    /// its parent, which the object holds, and `Namespace::owner` answers the
+    /// `User` arm as the object itself. A row would never be read, and its
+    /// strong `Arc<UserNs>` would outlive every namespace a chain replaced.
+    #[test]
+    fn a_user_namespace_is_not_registered_with_an_owner() {
+        // The IPC test below mints owner rows; the two must not interleave for
+        // this delta to mean anything (`docs/notes/` §12.4a).
+        let _lock = crate::sched::test_lock::take();
+        let machine = machine_user_ns();
+        let rows = || crate::sync::irq::with(|cs| OWNERS.borrow(cs).borrow().len());
+        let before = rows();
+        let child = fresh_user_ns(Arc::clone(&machine), 1000);
+        let grandchild = fresh_user_ns(Arc::clone(&child), 1000);
+        assert!(
+            Arc::ptr_eq(&child.parent().expect("its parent"), &machine),
+            "the object still names the namespace it was made from"
+        );
+        assert!(
+            Arc::ptr_eq(&grandchild.parent().expect("its parent"), &child),
+            "and a chain of them names the previous one"
+        );
+        drop(grandchild);
+        drop(child);
+        assert_eq!(rows(), before, "a user namespace took an owner-table row");
     }
 
     /// The text is the format a reader parses, and it is pinned against a real

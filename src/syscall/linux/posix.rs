@@ -1841,15 +1841,30 @@ pub fn handle_unshare(args: [usize; ARG_COUNT]) -> isize {
             {
                 return crate::err::EINVAL;
             }
+            // Both namespace budgets are taken before any kind has moved, so a
+            // refusal leaves every namespace untouched. USER is first because
+            // its ceiling is the one an unprivileged caller can reach, and its
+            // refusal is `ENOSPC` - the errno Linux answered at the same
+            // ceiling through both doors (measured, probe_userns_limit.c). NET
+            // keeps `ENOMEM`, the answer §8.0.32 measured for its own budget.
+            let wants_user = bits & crate::syscall::linux::nr::CLONE_NEWUSER != 0;
+            if wants_user && !crate::vfs::ns::reserve_user_namespace() {
+                return crate::err::ENOSPC;
+            }
             // The network stack's registry is the one namespace whose stack is
             // never freed, so its place is taken before any kind has moved: a
             // refusal answers `ENOMEM` with the caller's namespaces untouched.
+            // A word that also asked for USER gives that place back - a refusal
+            // of its network half must not spend a user-namespace place.
             if bits & crate::syscall::linux::nr::CLONE_NEWNET != 0
                 && !crate::net::reserve_namespace()
             {
+                if wants_user {
+                    crate::vfs::ns::release_user_namespace();
+                }
                 return crate::err::ENOMEM;
             }
-            if bits & crate::syscall::linux::nr::CLONE_NEWUSER != 0 {
+            if wants_user {
                 // **The caller moves into a fresh, empty user namespace** - the
                 // shape NET above has, and the one kind whose creation asks for no
                 // capability at all (making one *is* the grant). It moves `bits`

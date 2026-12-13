@@ -650,3 +650,68 @@ reclaimed false)` after 300 x 10 ms attempts, `=== SUMMARY pass=0 fail=1`
 (`build/t-inotify-counter.log`, serial in `build/t-inotify-counter-serial.log`). Full gate
 `build/gate-inotify.log` exit 0: host `1739/0`, x86_64 `pass=379` kunit `158/0`, aarch64
 `pass=378` kunit `152/0`.
+
+### 8.0.39 User namespaces had no ceiling and took an owner-table row — **FIXED** (2026-12-13)
+
+Two faults met in one call. `vfs::ns::OWNERS` maps a namespace's number to the `Arc<UserNs>` that
+owns it, and `mint_owned(owner)` wrote a row on every namespace creation with no removal path.
+A user namespace was registered through that door (`UserNs::fresh(mint_owned(parent), parent,
+uid)` at both creation sites) even though its owner **is** its `parent` field and
+`Namespace::owner` answers the `User` arm as the object itself. The row was therefore never read,
+while its strong `Arc<UserNs>` outlived every namespace the chain had replaced: a task that
+unshared once and exited left its whole chain in the table because each child's row held the
+parent alive. The second fault is the live loop: `UserNs::fresh` stores its parent, so every
+`unshare(CLONE_NEWUSER)` makes the next link from the namespace the caller stands in, and one
+task looping the call grows the chain for as long as it runs - `MAX_TASKS` caps tasks, not
+namespaces. The kernel already said this shape was fatal under §8.0's panicking allocator for
+`CLONE_NEWIPC` (`IpcNs::Drop` frees the four tables); user namespaces had neither a Drop hook nor
+a ceiling.
+
+Measured on the host first (`docs/notes/probes/probe_userns_limit.c`). Linux's default here is
+125239 (`max_threads / 2` for a 250478-thread ceiling), and the count is per **real uid** and
+counts live namespaces. With `max_user_namespaces` lowered to 2 and the probe run as a fresh real
+uid (54321): `unshare(CLONE_NEWUSER)` served two live namespaces and the third answered
+**`ENOSPC`** (28); `clone(CLONE_NEWUSER)` served two live children and the third answered
+`ENOSPC`. The chain experiment (each `unshare` made from the previous namespace) could not reach
+the ceiling on this host: `kernel.apparmor_restrict_unprivileged_userns=1` answers `EPERM` to the
+second nested call for an unprivileged uid, which is a host restriction rather than the ucount
+rule - the two live-shape experiments are the measurement.
+
+The fix has two halves. `vfs::ns::fresh_user_ns` numbers a user namespace with `mint()` and not
+`mint_owned`: the owner is the `parent` the object carries, so no row is written and nothing
+outlives the chain's last holder. `USER_NAMESPACE_MAX = 1024` then bounds the live chain behind
+Linux's path, `/proc/sys/user/max_user_namespaces`, with Linux's measured `ENOSPC`. Two
+divergences are named: the count is machine-wide rather than per-uid (this kernel has one user,
+as for NET in §8.0.32), and it counts creations rather than live namespaces (the object's last
+drop is `mpos-userns`', a leaf the kernel cannot hook, so a successful creation is never
+returned). `unshare` takes the user place **before any kind moves** and gives it back when a
+`CLONE_NEWNET` refusal empties the word, so a refused word spends neither budget; `clone` takes
+it in the phase-1 refusal closure, before a slot exists, and returns it on the one later exit
+(`EAGAIN`) that can lose the child.
+
+Pins. Host `vfs::ns::tests::a_user_namespace_is_not_registered_with_an_owner` creates a parent
+and a grandchild through `fresh_user_ns` and counts the owner rows across them; the counterfactual
+that goes back to `mint_owned` reads `left: 2, right: 0`
+(`build/t-userns-owner-counter.log`). `a_released_place_is_not_charged_to_the_budget` drives a
+copy: one place taken, a release makes it available again, and extra releases saturate at zero.
+The guest `t-userns-max` lowers the ceiling to one, has a **child** unshare until refused (after
+the first success the caller stands in an empty user namespace and can no longer write the knob),
+requires `ENOSPC` and at most one namespace, requires `clone(CLONE_NEWUSER)` to answer `ENOSPC`
+at the same ceiling, restores the number, and requires the next unshare to be accepted. On both
+machines: `got 28, made 1`, `clone ... got 28`, restored accepted. The counterfactual that removes
+both budget checks reddens exactly the three ceiling claims - `got 0, made 8` and clone `got 0` -
+while the restore claim stays green (`build/t-userns-max-counter2.log`, serial in
+`build/t-userns-max-counter2-serial.log`).
+
+What this does **not** close: `OWNERS` still keeps one row for every mount, IPC, UTS, PID and
+time namespace created, and those rows are retained after the object dies - the user chain was the
+fast path (a chain of objects, not one row per call), while a long loop of `unshare(CLONE_NEWNS)`
+still grows the table by an entry per call. Those objects live in five crates and a row holds
+their owner strongly, so the next round is the per-kind lifetime: a `Drop` hook for the two kinds
+the kernel owns (`IpcNs`, `MountTable`), or Linux's per-kind `/proc/sys/user/max_*_namespaces`
+ceilings for the rest.
+
+Gate: the combined run `build/gate-userns-iowake.log` was green on aarch64 (`pass=379` kunit
+`152/0`) and lost only x86_64's `t-nanosleep` one-core CPU<=wall claim (`32 ms CPU against 18 ms
+wall`), the documented TCG double-billing flake (§17); the x86_64 arm alone on the same tree is
+green (`pass=380` kunit `158/0`, `build/gate-userns-iowake-x86-rerun.log`), host `1743/0` in both.
