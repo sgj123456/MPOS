@@ -375,10 +375,10 @@ impl Space {
 
 /// Every namespace's slot space, the machine's own made on first use.
 ///
-/// A namespace that dies leaves its space behind, and that is named rather than
-/// hidden: nothing here is told when a namespace loses its last task, so the
-/// table holds the objects until the machine ends - bounded by `MSGMNI` per
-/// space and by how many namespaces were ever made (`docs/notes/` §6.16).
+/// A dead namespace's space is dropped with it by [`forget`] (the `IpcNs`
+/// `Drop` calls it), so the store is bounded by the live IPC namespaces
+/// (`IPC_NAMESPACE_MAX`) and by `MSGMNI` per space (`docs/notes/` §6.16,
+/// §8.0.53).
 struct Table {
     spaces: Vec<Space>,
 }

@@ -2089,3 +2089,30 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   counterfactuals redden exactly each half (`ids went 1 then 2`; `1895825410 then 1895825410`).
   Named residual: the table's capacity keeps the boot's high-water mark
   (`docs/notes/` §8.0.52).
+
+- **A removed semaphore set takes its `SEM_UNDO` records with it, and the
+  machine's undo store has a ceiling.** `IPC_RMID` removes a set at once and
+  returns its `SEMMNS` allowance, but every undo record naming it kept an `Arc`
+  to the object - and its `values` array - until the process exited, so a
+  `semget`/`semop(SEM_UNDO)`/`IPC_RMID` loop grew the heap without bound, and
+  the per-namespace allowance times 64 live IPC namespaces times `MAX_TASKS`
+  processes admitted ~1 B records with no machine budget. Measured on a current
+  host (`probe_sem_undo_rmid.c`, Linux 7.3.6): `SEM_INFO`'s `semusz` counts the
+  undo structures and returns to its baseline at `IPC_RMID` (`1 -> 2 -> 1`, and
+  three create/record/remove rounds still `1`), where Linux's `freeary` frees
+  the `semadj`. This kernel now registers each recording list weakly on its set
+  and purges the set's records at `remove`/`forget` (a `REMOVALS` epoch sweeps a
+  record that lands after the purge), and charges every record against a 16 MiB
+  machine-wide `MACHINE_UNDO_BYTES` (48 B per record, its `Vec` slack included)
+  - `UndoCharge` reserves the call's array before any counter is written, a
+  refusal answers `ENOMEM` (Linux's `get_sem_undo_list` answer) with nothing
+  applied, and the charge follows the records through `take`, `apply_undo`,
+  `unshare(CLONE_SYSVSEM)`'s move and `Drop`. Pins: four host tests and
+  `t-sysv-sem`'s `a live set's undo records are counted` / `removing the set
+  returns its records` / `three create/record/remove rounds leave the count
+  where they found it`; the counterfactuals redden exactly the two removal
+  claims (`build/counter/sem-purge-serial.log`) and the two budget claims
+  (`build/counter/sem-budget-host.log`). Named divergences: Linux has no
+  machine-wide undo ceiling (the OOM killer is its answer), and `record`'s fold
+  search is linear in the list, capped by the budget at 349 525 records
+  (`docs/notes/` §8.0.53).

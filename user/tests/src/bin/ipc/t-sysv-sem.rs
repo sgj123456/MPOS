@@ -494,6 +494,53 @@ fn main() {
     semop_raw(u, &one(0, -1, 0));
     semop_raw(u, &one(0, -1, 0));
 
+    // --- what a removed set takes with it ---------------------------------
+    // Linux frees a set's undo structures when the set is removed (`freeary`),
+    // which `SEM_INFO`'s `semusz` shows as the count returning to where it
+    // started - measured on Linux 7.3.6 (`probe_sem_undo_rmid.c`): baseline
+    // `1`, a live set `2`, after `IPC_RMID` back to `1`, and three
+    // create/record/remove rounds still `1`. This kernel's records name the
+    // *object*, so without the same door a create/record/remove loop keeps one
+    // record per slot - and the removed set alive through it - per round for
+    // the rest of the process's life.
+    let undo_usage = || {
+        let mut info = [0i32; 10];
+        let rc = semctl_raw(0, 0, SEM_INFO, info.as_mut_ptr() as usize);
+        (rc >= 0).then_some(info[7])
+    };
+    let baseline = undo_usage();
+    let mut many = [SemBuf {
+        num: 0,
+        op: 1,
+        flags: SEM_UNDO,
+    }; 64];
+    for (num, op) in many.iter_mut().enumerate() {
+        op.num = num as u16;
+    }
+    let live = semget(IPC_PRIVATE, 64, 0o600);
+    r.check(
+        "a live set's undo records are counted",
+        semop_raw(live, &many) == 0 && undo_usage() == baseline.map(|b| b + 64),
+    );
+    r.check(
+        "removing the set returns its records",
+        semctl_raw(live, 0, IPC_RMID, 0) == 0 && undo_usage() == baseline,
+    );
+    r.check(
+        "three create/record/remove rounds leave the count where they found it",
+        {
+            let mut ok = true;
+            for _ in 0..3 {
+                let id = semget(IPC_PRIVATE, 64, 0o600);
+                if id < 0 || semop_raw(id, &many) != 0 || semctl_raw(id, 0, IPC_RMID, 0) != 0 {
+                    ok = false;
+                    break;
+                }
+            }
+            ok && undo_usage() == baseline
+        },
+    );
+
     // --- the table-wide reports -------------------------------------------
     let mut info = [0i32; 10];
     let max = semctl_raw(0, 0, IPC_INFO, info.as_mut_ptr() as usize);

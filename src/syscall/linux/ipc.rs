@@ -1077,6 +1077,9 @@ fn err_of_sem(e: SemError) -> isize {
         SemError::BadSem => err::EFBIG,
         SemError::Range => err::ERANGE,
         SemError::WouldBlock => err::EAGAIN,
+        // The machine's undo budget, not the namespace's allowance: Linux
+        // answers the same when `get_sem_undo_list` cannot allocate `semadj`.
+        SemError::NoMemory => err::ENOMEM,
     }
 }
 

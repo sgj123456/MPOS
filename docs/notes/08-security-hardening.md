@@ -1509,3 +1509,92 @@ kunit 492/0` (`build/gate-unix-slots-x86.log`), aarch64 `PASS 381 programs, 6 la
 474/0` (`build/gate-unix-slots-a64.log`). The new case ran in every lane boot on both arms (the
 count moved from 486/468 to 492/474 - one case times six lanes), and `t-unix-rustix`'s inode
 claim passed in both.
+
+### 8.0.53 A removed set kept its `SEM_UNDO` records, and nothing bounded the list — **FIXED** (2026-12-14)
+
+`src/sched/sysv_sem.rs`'s undo list is a process's adjustments: one `Undo { set: Arc<Set>, sem,
+adjustment }` per (set, slot) a `SEM_UNDO` operation touched, held by the task and shared by the
+tasks a `CLONE_SYSVSEM` clone makes. `record()` pushed into a `Vec`; only `apply_undo` at the
+group's last exit and the `Drop` took anything out. So `IPC_RMID` - which **removes** a set at
+once and returns its `SEMMNS` allowance, and is where Linux's `freeary` frees the undo
+structures - left every record naming the set in place, holding the `Arc` to the removed set (its
+`values` array and its `Perm`) until the process died. A loop of `semget(IPC_PRIVATE, 1024)`,
+`semop(+1, SEM_UNDO)` on every slot, `IPC_RMID` grew the heap by ~24 B/slot plus the set's 4 KiB
+per round with no ceiling. The other direction was a multiplier, not a loop: the per-namespace
+`SEMMNS` (65 536) times the 64 live IPC namespaces times `MAX_TASKS` processes admits ~1 B
+records - tens of GB - where Linux has the OOM killer and this kernel has a panicking allocator
+(§8.0.0).
+
+Measured first. `docs/notes/probes/probe_sem_undo_rmid.c` on Linux 7.3.6-arch1-2:
+
+```
+start           rc=0 semusz=1 semaem=1 semmni=32000 ...
+after undo      rc=1 semusz=2 semaem=5 ...
+after rmid      rc=0 semusz=1 semaem=1 ...
+after 3 rounds  rc=0 semusz=1 semaem=1 ...
+```
+
+`SEM_INFO`'s `semusz` is Linux's undo-structure count, and the baseline is **not zero** (another
+process held a structure), so the pin reads the *movement*: one live set's record is counted,
+`IPC_RMID` returns the count, and three create/record/remove rounds leave it where they found it.
+Linux frees the `semadj` array in `freeary`; this kernel's records named the object, so the
+object's death was the door they were missing.
+
+The fix has two doors.
+
+* **The object's death takes its records.** `Set` keeps `undo_lists: RefLock<Vec<Weak<UndoList>>>`
+  - `sma->list_id` inverted, because a record names the set object: every list that pushes a
+  record registers a weak name on the set, and `Set::purge_undo` (called from `remove` and from a
+  namespace's `forget`) drops those lists' records naming the set and returns their charge. A
+  record that lands **after** the purge - a `semop` already holding the `Arc`, which no removal
+  can stop from the table's side - is swept by the next record on that list: a machine-wide
+  `REMOVALS` epoch and a per-list `swept` stamp make the sweep one pass on the first record after
+  any removal, and its charge goes back with it.
+* **The machine has a ceiling.** `MACHINE_UNDO_BYTES` is 16 MiB of
+  `UNDO_RECORD_COST = 2 * size_of::<Undo>()` (48 B: the record plus the slack a doubling `Vec`
+  keeps), kept by the §8.0.46 budget value with a compare-and-swap `reserve`/`release`.
+  `UndoCharge` reserves the call's whole adjustment array **before** the first counter is
+  written, `record()` reports which deltas actually became new records, and the unused part goes
+  back - so a refusal is `Attempt::Refused(NoMemory)` → `ENOMEM` (Linux's answer when
+  `get_sem_undo_list` cannot allocate its `semadj`) with **nothing** applied, rather than a raise
+  whose adjustment nobody can undo. The charge travels with the records: `take` hands it to the
+  caller, `apply_undo` releases it once the adjustments are applied, `unshare(CLONE_SYSVSEM)`
+  **moves** them (`adopt`) instead of re-recording them, and `Drop for UndoList` releases what
+  is left. Named divergence: Linux carries no machine-wide undo ceiling; its answer is the OOM
+  killer, which this kernel cannot have.
+
+Pins. Host `a_removed_set_takes_its_undo_records_and_their_charge` (the budget read before and
+after `remove`), `a_record_left_on_a_removed_set_is_swept_by_the_next_one` (the epoch backstop,
+reached without a `remove` call), `the_undo_budget_refuses_past_its_ceiling_and_a_release_makes_room`
+(the value's arithmetic), and `a_full_undo_budget_refuses_the_semop_before_it_applies` (a full
+store leaves the counter at 0 and records nothing, and the same call is served once the room
+returns). Guest `t-sysv-sem`'s new section: `a live set's undo records are counted` (the 64-slot
+set moves `SEM_INFO`'s `semusz` by 64), `removing the set returns its records`, and `three
+create/record/remove rounds leave the count where they found it` - the shape the probe measured
+on Linux.
+
+Counterfactuals. With `purge_undo` removed from `remove` and the epoch sweep left in place
+(`build/counter/sem-purge-serial.log`), exactly the two removal claims redden (`FAIL: removing
+the set returns its records`, `FAIL: three create/record/remove rounds leave the count where
+they found it`) while the live-set movement stays green - the count is real, the lifetime was the
+bug. With the ceiling check removed from `Budget::reserve`
+(`build/counter/sem-budget-host.log`), exactly the two budget claims redden and the rest of the
+module's tests stay green.
+
+Named residual: `record`'s fold search is linear in the list, and the budget caps a list at
+349 525 records, so the worst-case `semop` is 500 × list comparisons. Bounded, not cheap; a keyed
+lookup (Linux's shape is one `sem_undo` per process and set carrying a `semadj` array) is the
+follow-up this names rather than hides.
+
+Gate: both arms separately on the same tree, host `1764/0` (the four new tests included); x86_64
+`PASS 382 programs, 6 lanes, kunit 492/0` (`build/gate-sem-x86b.log`), aarch64 `PASS 381
+programs, 6 lanes, kunit 474/0` (`build/gate-sem-a64c.log`). `t-sysv-sem` passed in both final
+sweeps with its three new claims (`build/test-serial.log`, `build/test-lane-aarch64-1/serial.log`).
+Two earlier readings, all unrelated to this round's code and recorded rather than hidden: a single
+two-arm run reddened lane 1 on **both** arms - x86_64 stopped printing inside `t-sfd-timer-record`
+(a timer program, its last claim then silence past the 90 s quiet limit) and aarch64 died at
+`hand_to_init` with the `EXCEPTION: synchronous` observation §13.32 already records as
+untrustworthy under a loaded host - and the first aarch64-only run reddened
+`sched.alternating` (`[0, 0, 1, 0, 1, 0, 0, 1, 1, 1]`), the scheduler's recorded TCG timing flake
+(§12.4a). The isolated re-runs were green; this round touches no timer, signal, scheduler or
+boot-handoff code.

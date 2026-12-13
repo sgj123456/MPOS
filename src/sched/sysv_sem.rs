@@ -44,12 +44,15 @@
 //! that leaves its namespace does not have its adjustment land on a stranger
 //! (§6.16).
 //!
-//! **What is not here**: the IPC namespace. As with the segment table, this is
-//! one table for the machine until `CLONE_NEWIPC` exists.
+//! **The IPC namespace is the table's frame**: the number a set is known by
+//! restarts at 0 in a fresh namespace (`probe_ipcns.c`, §6.16), so each
+//! namespace has its own slot space (`Space`), a dead namespace's space is
+//! dropped by [`forget`], and anything that must cross a space - a waiter, an
+//! undo record - keys the set **object** rather than its number.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::spin::RefLock;
 
@@ -118,6 +121,9 @@ pub enum SemError {
     Range,
     /// The operation cannot proceed now: the caller blocks, or reads `EAGAIN`.
     WouldBlock,
+    /// The machine's `SEM_UNDO` budget cannot serve the records this call
+    /// would add. Linux's answer when its `semadj` allocation fails.
+    NoMemory,
 }
 
 /// A set's identity and permissions: everything `IPC_STAT` reports and
@@ -157,6 +163,13 @@ pub struct Set {
     /// number that named it is `EINVAL` from then on - but a waiter already
     /// asleep holds this `Arc` and reads this flag to answer `EIDRM`.
     removed: AtomicBool,
+    /// Every undo list holding a record that names this set, so removal can
+    /// take those records with it - Linux's `sma->list_id` inverted: the record
+    /// names the object, so the object keeps a weak name of each list that has
+    /// one. Weak because a list dies with its tasks, which this table does not
+    /// watch; [`Set::purge_undo`] skips a dead one and the next
+    /// [`UndoList::record`] sweeps it.
+    undo_lists: RefLock<Vec<Weak<UndoList>>>,
 }
 
 impl Set {
@@ -274,6 +287,28 @@ impl Set {
             (negative, zero)
         })
     }
+
+    /// Take every list's records naming this set, and their budget with them.
+    ///
+    /// This is `IPC_RMID`'s half that Linux's `freeary` performs: it walks
+    /// `sma->list_id` and frees each undo structure's `semadj` array, which
+    /// `SEM_INFO`'s `semusz` shows as the count returning to where it started
+    /// (`docs/notes/probes/probe_sem_undo_rmid.c`: baseline `1`, a live set
+    /// `2`, after `IPC_RMID` back to `1`, three create/record/remove rounds
+    /// still `1`). Without it a record outlives the object it adjusts, and a
+    /// create/record/remove loop keeps one record - and the removed set -
+    /// per round for the rest of the process's life.
+    fn purge_undo(self: &Arc<Self>) {
+        let lists = crate::sync::irq::with(|cs| {
+            let mut attached = self.undo_lists.borrow(cs).borrow_mut();
+            let live: Vec<Arc<UndoList>> = attached.iter().filter_map(Weak::upgrade).collect();
+            attached.clear();
+            live
+        });
+        for list in lists {
+            list.forget_set(self);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,10 +366,9 @@ impl Space {
 
 /// Every namespace's slot space, the machine's own made on first use.
 ///
-/// A namespace that dies leaves its space behind: nothing here is told when a
-/// namespace loses its last task, so the sets stay until the machine ends -
-/// bounded by `SEMMNI` per space and by how many namespaces were ever made
-/// (`docs/notes/` §6.16).
+/// A dead namespace's space is dropped with it by [`forget`], so the store is
+/// bounded by the live IPC namespaces (`IPC_NAMESPACE_MAX`) and by `SEMMNI` per
+/// space (`docs/notes/` §6.16, §8.0.53).
 struct Table {
     spaces: Vec<Space>,
 }
@@ -498,6 +532,7 @@ fn create_set(ns: Option<u64>, new: New) -> Result<Arc<Set>, SemError> {
                 lpid: 0,
             }),
             removed: AtomicBool::new(false),
+            undo_lists: RefLock::new(Vec::new()),
         });
         space.sets[slot as usize] = Some(Arc::clone(&set));
         Ok(set)
@@ -527,6 +562,10 @@ pub fn remove(ns: Option<u64>, id: i64, wake: impl FnMut(TaskId)) -> Option<Arc<
         Some(taken)
     })?;
     set.removed.store(true, Ordering::Relaxed);
+    // A `semop` that already holds the `Arc` can add its last adjustment after
+    // this point; the epoch is what makes the next record on any list sweep it.
+    REMOVALS.fetch_add(1, Ordering::Relaxed);
+    set.purge_undo();
     wake_waiters(set.handle(), wake);
     Some(set)
 }
@@ -544,8 +583,10 @@ pub fn forget(ns: Option<u64>) {
         Some(table.spaces.remove(at))
     });
     if let Some(space) = gone {
+        REMOVALS.fetch_add(1, Ordering::Relaxed);
         for set in space.sets.iter().flatten() {
             set.removed.store(true, Ordering::Relaxed);
+            set.purge_undo();
         }
     }
 }
@@ -746,18 +787,35 @@ pub fn semop_attempt(
             register(handle, sem, kind, park.expect("checked above"));
             return Attempt::Blocked;
         }
+        // The records are charged **before** anything is written: a `semop`
+        // that cannot afford its undo record must change no counter, or the
+        // adjustment it wanted to record would be lost with the raise applied
+        // (the budget is a refusal, not a partial apply).
+        let mut charge = match undo {
+            Some(_) => match UndoCharge::reserve(adjust.len()) {
+                Some(charge) => Some(charge),
+                None => return Attempt::Refused(SemError::NoMemory),
+            },
+            None => None,
+        };
         for (sem, value) in &changes {
             inner.values[*sem] = *value;
         }
         inner.otime = now;
         inner.lpid = pid;
         if let Some(undo) = undo {
+            let mut spent = 0usize;
             for (sem, delta) in adjust {
                 // The record names the **object**, not its number: a task that
                 // leaves its IPC namespace must not have the adjustment land on
                 // whatever set holds the same number in the namespace it
                 // entered (§6.16).
-                undo.record(set, sem, delta);
+                if undo.record(set, sem, delta) {
+                    spent += 1;
+                }
+            }
+            if let Some(charge) = charge.as_mut() {
+                charge.spend(spent);
             }
         }
         Attempt::Done
@@ -785,6 +843,134 @@ pub fn park(task: TaskId, deadline: Option<u64>) -> super::WaitEnd {
 // The undo list
 // ---------------------------------------------------------------------------
 
+/// What one undo record costs the machine's budget: the record itself and the
+/// slack a doubling `Vec` leaves behind (its capacity can be twice its length),
+/// which is a multiplier a record count alone would hide.
+const UNDO_RECORD_COST: usize = 2 * core::mem::size_of::<Undo>();
+
+/// The machine-wide ceiling on `SEM_UNDO` records, in [`UNDO_RECORD_COST`]
+/// bytes.
+///
+/// **A named divergence, forced by §8.0's allocator rule.** A record is held per
+/// *process and slot*: the per-namespace semaphore allowance (`SEMMNS`) and the
+/// task table (`MAX_TASKS`) multiply into a store past this machine's heap,
+/// where Linux has the OOM killer and this kernel has a panicking allocator.
+/// 16 MiB is a ceiling a lane can always serve; a `semop` whose records do not
+/// fit answers `ENOMEM`, which is Linux's own answer when `get_sem_undo_list`
+/// cannot allocate its `semadj`. Linux itself carries no machine-wide undo
+/// ceiling.
+pub const MACHINE_UNDO_BYTES: usize = 16 << 20;
+
+/// How the ceiling is kept: the same `reserve`/`release` pair drives the static
+/// and a host test's own instance, the shape the message budget uses (§8.0.46).
+struct Budget {
+    ceiling: usize,
+    used: AtomicUsize,
+}
+
+impl Budget {
+    const fn new(ceiling: usize) -> Budget {
+        Budget {
+            ceiling,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Take `cost` from the budget, or answer `false` when it does not fit.
+    /// Compare-and-swap rather than `fetch_add` so a refusal never moves the
+    /// counter, and two cores cannot both take the last room.
+    fn reserve(&self, cost: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(cost) else {
+                return false;
+            };
+            if next > self.ceiling {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(seen) => used = seen,
+            }
+        }
+    }
+
+    /// Give `cost` back: a record that left the machine through `take` (applied
+    /// or moved), a removal's purge, or a list's death.
+    fn release(&self, cost: usize) {
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(cost))
+            });
+    }
+
+    /// The host pins' window onto the counter; the guest reads `SEM_INFO`.
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+static UNDO: Budget = Budget::new(MACHINE_UNDO_BYTES);
+
+/// What the machine's undo store holds right now, in budget bytes: the host
+/// pins' window (the guest's is `SEM_INFO`'s `semusz`, which `undo_stats`
+/// feeds).
+#[cfg(test)]
+pub fn undo_bytes() -> usize {
+    UNDO.used()
+}
+
+/// How many set removals have happened since boot: the number an [`UndoList`]
+/// compares against to know its sweep is stale.
+///
+/// A removal cannot take the table's records with it alone: a `semop` that
+/// already holds the `Arc` can push its last adjustment after the purge. The
+/// epoch is that race's backstop - the next record the list takes sweeps what
+/// the removal left behind.
+static REMOVALS: AtomicU64 = AtomicU64::new(0);
+
+/// The room a `semop` is about to need, taken before any counter is written so
+/// a refusal applies nothing.
+///
+/// `SEM_UNDO`'s record is added *after* the values change (the record is what
+/// the exit pass will undo), so the charge cannot be taken at the push: a
+/// refusal there would leave the values raised and no record to lower them.
+/// One reservation covers the call's whole adjustment array, and the part
+/// folding left unused goes back when the charge drops.
+struct UndoCharge {
+    bytes: usize,
+}
+
+impl UndoCharge {
+    /// Reserve room for `records` new records, or answer `None` when the
+    /// machine's budget cannot serve them.
+    fn reserve(records: usize) -> Option<UndoCharge> {
+        let bytes = records * UNDO_RECORD_COST;
+        if UNDO.reserve(bytes) {
+            Some(UndoCharge { bytes })
+        } else {
+            None
+        }
+    }
+
+    /// `records` of the reservation became new records and stay charged; the
+    /// rest is returned when the charge drops.
+    fn spend(&mut self, records: usize) {
+        self.bytes = self.bytes.saturating_sub(records * UNDO_RECORD_COST);
+    }
+}
+
+impl Drop for UndoCharge {
+    fn drop(&mut self) {
+        UNDO.release(self.bytes);
+    }
+}
+
 /// One process's `SEM_UNDO` adjustments: what to add back to a counter when the
 /// process exits.
 ///
@@ -796,6 +982,10 @@ pub fn park(task: TaskId, deadline: Option<u64>) -> super::WaitEnd {
 /// `exit_sem` and its `refcount_dec_and_test`.
 pub struct UndoList {
     records: RefLock<Vec<Undo>>,
+    /// The removal epoch [`Self::records`] was last swept against, read and
+    /// written under that borrow (an atomic only for the `Sync` a `Cell`
+    /// would not give).
+    swept: AtomicU64,
 }
 
 /// One adjustment: the set **object**, the slot in it, and what to add back at
@@ -816,6 +1006,7 @@ impl Default for UndoList {
     fn default() -> UndoList {
         UndoList {
             records: RefLock::new(Vec::new()),
+            swept: AtomicU64::new(0),
         }
     }
 }
@@ -828,9 +1019,25 @@ impl UndoList {
     /// Add `delta` to this set-and-slot's adjustment, folding into a record that
     /// is already there: Linux's `sem_undo` keeps one `semadj` per set and slot,
     /// which is also what makes a `+1` then a `-1` cancel out to nothing.
-    fn record(&self, set: &Arc<Set>, sem: usize, delta: i32) {
+    ///
+    /// Answers `true` when a new record was **pushed** - the caller holds the
+    /// [`UndoCharge`] for it - and `false` when it folded or when this push
+    /// swept records of sets removed since the last one.
+    fn record(self: &Arc<Self>, set: &Arc<Set>, sem: usize, delta: i32) -> bool {
         crate::sync::irq::with(|cs| {
             let mut records = self.records.borrow(cs).borrow_mut();
+            let epoch = REMOVALS.load(Ordering::Relaxed);
+            if self.swept.load(Ordering::Relaxed) != epoch {
+                // What a removal could not take (a record that landed after its
+                // purge) leaves here, and its charge with it.
+                let before = records.len();
+                records.retain(|record| !record.set.removed());
+                let pruned = before - records.len();
+                self.swept.store(epoch, Ordering::Relaxed);
+                if pruned != 0 {
+                    UNDO.release(pruned * UNDO_RECORD_COST);
+                }
+            }
             if let Some(record) = records
                 .iter_mut()
                 .find(|record| Arc::ptr_eq(&record.set, set) && record.sem == sem)
@@ -839,13 +1046,43 @@ impl UndoList {
                     .adjustment
                     .saturating_add(delta)
                     .clamp(-SEMAEM, SEMAEM);
-                return;
+                return false;
             }
+            Self::attach(set, self);
             records.push(Undo {
                 set: Arc::clone(set),
                 sem,
                 adjustment: delta.clamp(-SEMAEM, SEMAEM),
             });
+            true
+        })
+    }
+
+    /// Register this list on `set`, so a later `IPC_RMID` can take this list's
+    /// records with it.
+    fn attach(set: &Arc<Set>, list: &Arc<Self>) {
+        crate::sync::irq::with(|cs| {
+            let mut lists = set.undo_lists.borrow(cs).borrow_mut();
+            let me = Arc::downgrade(list);
+            if !lists.iter().any(|other| Weak::ptr_eq(other, &me)) {
+                lists.retain(|other| other.strong_count() != 0);
+                lists.push(me);
+            }
+        });
+    }
+
+    /// Drop every record naming `set`, returning their budget: what
+    /// [`Set::purge_undo`] calls when `IPC_RMID` or a namespace's death ends
+    /// the object (`Linux`'s `freeary` frees the `semadj` array there).
+    fn forget_set(&self, set: &Arc<Set>) {
+        crate::sync::irq::with(|cs| {
+            let mut records = self.records.borrow(cs).borrow_mut();
+            let before = records.len();
+            records.retain(|record| !Arc::ptr_eq(&record.set, set));
+            let pruned = before - records.len();
+            if pruned != 0 {
+                UNDO.release(pruned * UNDO_RECORD_COST);
+            }
         });
     }
 
@@ -859,10 +1096,31 @@ impl UndoList {
         self.len() == 0
     }
 
-    /// Take every record out, leaving the list empty: the caller is applying
-    /// them and must not do it twice.
+    /// Take every record out, leaving the list empty. The caller takes over the
+    /// charge for what it received: [`apply_undo`] gives it back when the
+    /// adjustments are applied, and [`unshare_undo`] moves it to the fresh list.
     fn take(&self) -> Vec<Undo> {
         crate::sync::irq::with(|cs| core::mem::take(&mut *self.records.borrow(cs).borrow_mut()))
+    }
+
+    /// Take `moved` records another list already holds the charge for - the
+    /// `unshare(CLONE_SYSVSEM)` move, which is not a new record. `self` is the
+    /// fresh, empty list the records are moving to; the charge travels with
+    /// them and leaves when this list applies or drops them.
+    #[cfg(target_os = "none")]
+    fn adopt(&self, moved: Vec<Undo>) {
+        crate::sync::irq::with(|cs| {
+            *self.records.borrow(cs).borrow_mut() = moved;
+        });
+    }
+}
+
+impl Drop for UndoList {
+    fn drop(&mut self) {
+        // Whatever is still here leaves the machine with the list: the one end
+        // every task's records pass, whatever took them out before.
+        let held = crate::sync::irq::with(|cs| self.records.borrow(cs).borrow().len());
+        UNDO.release(held * UNDO_RECORD_COST);
     }
 }
 
@@ -874,6 +1132,9 @@ impl UndoList {
 /// skipped: its records are about an object that no longer exists.
 pub fn apply_undo(list: &UndoList, mut wake: impl FnMut(TaskId)) {
     let records = list.take();
+    // The adjustments leave the store here: they have been applied to the
+    // counters and nothing can read them again, so their charge goes back.
+    UNDO.release(records.len() * UNDO_RECORD_COST);
     let mut touched: Vec<u64> = Vec::new();
     for record in records {
         // A set that was removed in the meantime is skipped: the record is about
@@ -916,9 +1177,10 @@ pub fn unshare_undo() {
         };
         let moved = shared.take();
         let fresh = UndoList::new();
-        for record in moved {
-            fresh.record(&record.set, record.sem, record.adjustment);
-        }
+        // A move, not a copy: the records already exist and the shared list's
+        // charge goes with them. Re-recording each one would charge the same
+        // adjustment twice.
+        fresh.adopt(moved);
         let mut fresh = Some(Arc::new(fresh));
         if fresh.as_ref().is_some_and(|list| list.is_empty()) {
             fresh = None;
@@ -1021,7 +1283,7 @@ mod tests {
     #[test]
     fn an_undo_record_folds_and_saturates() {
         let set = fresh();
-        let list = UndoList::new();
+        let list = alloc::sync::Arc::new(UndoList::new());
         list.record(&set, 0, -3);
         list.record(&set, 0, 2);
         list.record(&set, 1, 5);
@@ -1035,17 +1297,132 @@ mod tests {
         assert_eq!(second.adjustment, 5);
     }
 
+    /// A removal takes the records naming the set, and their charge, with it -
+    /// the door Linux's `freeary` has (measured: `SEM_INFO`'s `semusz` returns
+    /// to baseline, `docs/notes/probes/probe_sem_undo_rmid.c`) and the reason a
+    /// create/record/remove loop is bounded: without it every round left one
+    /// record per slot and kept the removed set alive through it.
+    #[test]
+    fn a_removed_set_takes_its_undo_records_and_their_charge() {
+        let _lock = crate::sched::test_lock::take();
+        let set = fresh_with(2);
+        let id = set.id() as i64;
+        let list = alloc::sync::Arc::new(UndoList::new());
+        let before = undo_bytes();
+        let mut charge = UndoCharge::reserve(2).expect("the budget has room for two records");
+        assert!(list.record(&set, 0, 1));
+        assert!(list.record(&set, 1, 1));
+        charge.spend(2);
+        drop(charge);
+        assert_eq!(list.len(), 2);
+        assert_eq!(undo_bytes(), before + 2 * UNDO_RECORD_COST);
+        assert!(remove(MACHINE, id, |_| {}).is_some());
+        assert!(list.is_empty());
+        assert_eq!(undo_bytes(), before);
+    }
+
+    /// The sweep that makes removal's race safe: a record that lands on a list
+    /// *after* the set's purge is dropped by the next record the list takes.
+    ///
+    /// `remove` cannot close that window from the table's side - a `semop`
+    /// already holding the `Arc` may not have recorded yet - so the epoch check
+    /// in `record` is the other half, and this is its pin.
+    #[test]
+    fn a_record_left_on_a_removed_set_is_swept_by_the_next_one() {
+        let _lock = crate::sched::test_lock::take();
+        let gone = fresh_with(2);
+        let alive = fresh_with(2);
+        let list = alloc::sync::Arc::new(UndoList::new());
+        let before = undo_bytes();
+        let mut charge = UndoCharge::reserve(2).expect("the budget has room");
+        assert!(list.record(&gone, 0, 1));
+        assert!(list.record(&alive, 0, 1));
+        charge.spend(2);
+        drop(charge);
+        // The shape of the race: the set is gone, the record was not there when
+        // its purge ran.
+        gone.removed.store(true, Ordering::Relaxed);
+        REMOVALS.fetch_add(1, Ordering::Relaxed);
+        let mut charge = UndoCharge::reserve(1).expect("the budget has room");
+        assert!(list.record(&alive, 1, 1));
+        charge.spend(1);
+        drop(charge);
+        assert_eq!(list.len(), 2);
+        let records = list.take();
+        assert!(
+            records
+                .iter()
+                .all(|record| Arc::ptr_eq(&record.set, &alive)),
+            "the removed set's record outlived the sweep"
+        );
+        // `take` handed the charge to this test; give it back as `apply_undo`
+        // would.
+        UNDO.release(records.len() * UNDO_RECORD_COST);
+        assert_eq!(undo_bytes(), before);
+    }
+
+    /// The budget's arithmetic, on a value so the reading does not depend on
+    /// what the machine has already spent: two records fit, the third does not,
+    /// and a release makes room again.
+    #[test]
+    fn the_undo_budget_refuses_past_its_ceiling_and_a_release_makes_room() {
+        let budget = Budget::new(2 * UNDO_RECORD_COST);
+        assert!(budget.reserve(UNDO_RECORD_COST));
+        assert!(budget.reserve(UNDO_RECORD_COST));
+        assert!(!budget.reserve(UNDO_RECORD_COST));
+        assert_eq!(budget.used(), 2 * UNDO_RECORD_COST);
+        budget.release(UNDO_RECORD_COST);
+        assert!(budget.reserve(UNDO_RECORD_COST));
+        assert_eq!(budget.used(), 2 * UNDO_RECORD_COST);
+    }
+
+    /// A `semop` that cannot afford its undo record changes nothing: the value
+    /// is not raised and the refusal is `NoMemory`. The budget is a refusal,
+    /// not a partial apply - a raise without its record would be an adjustment
+    /// nobody can undo.
+    #[test]
+    fn a_full_undo_budget_refuses_the_semop_before_it_applies() {
+        let _lock = crate::sched::test_lock::take();
+        let set = fresh();
+        let list = alloc::sync::Arc::new(UndoList::new());
+        // Fill the machine's store with a reservation this test owns.
+        let room = MACHINE_UNDO_BYTES.saturating_sub(undo_bytes());
+        if room >= UNDO_RECORD_COST {
+            assert!(UNDO.reserve(room), "the room the budget reported must fit");
+            assert!(matches!(
+                semop_attempt(&set, &[buf(0, 1, SEM_UNDO)], Some(&list), 1, 1, None),
+                Attempt::Refused(SemError::NoMemory)
+            ));
+            assert_eq!(set.value(0), Some(0));
+            assert_eq!(list.len(), 0);
+            UNDO.release(room);
+        }
+        // With the store back, the same call is served and the record lands.
+        assert!(matches!(
+            semop_attempt(&set, &[buf(0, 1, SEM_UNDO)], Some(&list), 2, 1, None),
+            Attempt::Done
+        ));
+        assert_eq!(set.value(0), Some(1));
+        assert_eq!(list.len(), 1);
+        apply_undo(&list, |_| {});
+        assert_eq!(set.value(0), Some(0));
+    }
+
     /// A set made for a test: `IPC_PRIVATE` so no other test can collide with
     /// it, one semaphore, mode 0600.
     /// The machine's own namespace, the key every host test's table reads use.
     const MACHINE: Option<u64> = None;
 
     fn fresh() -> alloc::sync::Arc<Set> {
+        fresh_with(1)
+    }
+
+    fn fresh_with(nsems: usize) -> alloc::sync::Arc<Set> {
         get_or_create(
             MACHINE,
             New {
                 key: IPC_PRIVATE,
-                nsems: 1,
+                nsems,
                 mode: 0o600,
                 uid: 0,
                 gid: 0,
@@ -1170,6 +1547,7 @@ mod tests {
     /// value back.
     #[test]
     fn an_undo_record_is_applied_to_the_set() {
+        let _lock = crate::sched::test_lock::take();
         let set = fresh();
         let list = alloc::sync::Arc::new(UndoList::new());
         assert!(matches!(
