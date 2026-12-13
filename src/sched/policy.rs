@@ -763,12 +763,31 @@ impl Scheduler {
         }
     }
 
+    /// Whether `id` is in an uninterruptible sleep right now.
+    pub fn sleeper_uninterruptible(&self, id: TaskId) -> bool {
+        self.sleeping
+            .iter()
+            .any(|Reverse(sleeper)| sleeper.id == id && sleeper.uninterruptible)
+    }
+
     /// Move the clock to `now` and re-queue everything whose deadline has passed,
     /// each on the preferred core recorded for it.
     /// Returns how many tasks woke, so the runtime can tell whether the tick
     /// changed the set of runnable tasks at all. `now` is in the same unit as a
     /// sleeper's deadline - nanoseconds since boot.
     pub fn advance(&mut self, now: u64) -> usize {
+        self.advance_with(now, |_, _| {})
+    }
+
+    /// [`advance`](Self::advance), reporting each woken task and whether its
+    /// sleep was uninterruptible.
+    ///
+    /// The runtime charges the tick that ends such a park to `iowait`: the
+    /// sleeper is already out of the heap when the tick looks, but the interval
+    /// the core spent idle was the waiter's. The seam is a callback for the
+    /// same reason [`uninterruptible_matching`](Self::uninterruptible_matching)'s
+    /// is: the policy does not know a task's `home_core`.
+    pub fn advance_with(&mut self, now: u64, mut woke: impl FnMut(TaskId, bool)) -> usize {
         debug_assert!(
             now >= self.now,
             "the clock went backwards from {} to {now}",
@@ -784,6 +803,7 @@ impl Scheduler {
         {
             let Reverse(sleeper) = self.sleeping.pop().expect("peeked");
             self.push_ready(sleeper.id, sleeper.priority);
+            woke(sleeper.id, sleeper.uninterruptible);
             woken += 1;
         }
         woken
@@ -828,6 +848,28 @@ mod tests {
         sched.advance(100);
         assert_eq!(sched.sleeping_count(), 0);
         assert_eq!(sched.uninterruptible_count(), 0);
+    }
+
+    /// The clock's wake says which sleepers were uninterruptible, so the
+    /// runtime can charge the tick that ended their park to `iowait` even
+    /// though the heap no longer holds them.
+    #[test]
+    fn advance_reports_the_uninterruptible_wakes_it_ends() {
+        let mut sched = Scheduler::new();
+        sched.sleep(task(1), Priority::NORMAL, 10);
+        sched.sleep_uninterruptible(task(2), Priority::NORMAL, 10);
+        sched.sleep_uninterruptible(task(3), Priority::LOW, 20);
+        let mut woke = Vec::new();
+        assert_eq!(
+            sched.advance_with(10, |id, uninterruptible| {
+                woke.push((id.0, uninterruptible));
+            }),
+            2
+        );
+        woke.sort();
+        assert_eq!(woke, vec![(1, false), (2, true)]);
+        assert!(!sched.sleeper_uninterruptible(task(1)));
+        assert!(sched.sleeper_uninterruptible(task(3)));
     }
 
     /// The three states a stall's dump asks about - ready, asleep (with the

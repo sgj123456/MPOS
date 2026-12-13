@@ -723,6 +723,32 @@ _Anchors:_
 
 **The `iowait` column, served (2026-12-12).** The next zero was a dimension the kernel *does* have: an idle tick on a core that owns an **uninterruptible** waiter is Linux's iowait (`account_idle_time` charges `CPUTIME_IOWAIT` when `nr_iowait` is set), and the block drivers already park there - `virtio-blk`'s `block_until_uninterruptible_until`. `cpustat::charge` takes the flag from the tick: `!running`, and `Scheduler::uninterruptible_matching` finds a sleeper whose `home_core` is this core; the predicate reads the task table the tick already holds, so the policy stays free of task fields. The aggregate `Counters`, `core_ticks` and `/proc/stat`'s field 5 of `cpu` and `cpuN` carry it. Pin: `t-blk-sleep` stops its spinner (so the core can idle), then walks `min(16 MiB, device)` twice in the block layer's per-call transfer cap (measured: 1 MiB per `pread`) against the same device, comparing `/proc/stat` before and after. Measured: x86_64 `iowait 14 -> 17` over 476.7 ms (the aggregate `idle` moved `651 -> 735` for the other cores, which is why the iowait delta is the reading); aarch64 `iowait 0 -> 16` over 286.5 ms with `idle 840 -> 841`. Before the split the column was a literal zero. **The claim reads the waiter's core, not the aggregate (2026-12-12).** A six-lane aarch64 sweep reddened it once with the aggregate `idle` moving `5095 -> 5220` and `iowait` `56 -> 56`: the aggregate line cannot say whether a tick landed in the park at all, because a lane's other cores charge their own idle ticks to it. `t-blk-sleep` now reads the waiter's `cpu<N>` line (`/proc/self/stat`'s field 39 names the core) before and after the transfer, and asserts the core's iowait movement only when that core's **idle-or-iowait** columns moved at all - a tick whose scheduler current was `SCHED_ID` while the test was parked, which is exactly the tick the column is about. When a loaded host leaves the lane's vCPU unscheduled for the whole transfer, no such tick is delivered (the guest wall clock advances, the tick counter does not), and the test prints `BLKSLEEP iowait not measured` rather than a zero that reads like a defect. After the change the claim read `cpu0: 3 -> 19` ticks over 20 park ticks on x86_64 and `cpu0: 4 -> 14` over 108 on aarch64, and both arms' six-lane sweeps are green. The five columns left (irq/softirq/steal/guest/guest_nice) stay zeros for the reasons above.
 
+**The tick that *ends* a park is iowait too (2026-12-13).** The block driver parks with a poll
+deadline of one tick (`WAIT_NS`), so a transfer slower than 4 ms - every 1 MiB read on an emulated
+aarch64 disk - ends its park on the deadline rather than on the completion interrupt. The tick
+that expires it runs the scheduler's `advance`, which moves the task to the ready queue; when
+`charge_cpu` then looks, `uninterruptible_matching` finds no sleeper and charges plain `idle`.
+On this host that was not a rare race: sampling every eighth idle tick during a 32 MiB read showed
+the probe `deadline=None current=None ready=true` at every sample, and the long-read claim read
+`iowait 4 -> 4` over 88 idle ticks three times in a row (once `5 -> 5` over 119). Linux samples
+`nr_iowait` at the tick too, but its block wait does not wake every tick, so the same code does
+not lose the reading there; the poll deadline is this kernel's.
+
+`cpustat::IOWAIT_WOKE` records the interval instead of the instant: a per-core flag set where an
+uninterruptible sleeper is made ready - `runtime::wake` (a device interrupt) and the scheduler
+turn's `Scheduler::advance_with` (a deadline) - and taken by the next tick on that core, which
+charges `iowait` even though the sleeper is already queued. A real task entering the core clears
+the flag (`Table::enter`); the scheduler's own slot leaves it for the tick. The seam is a callback
+because the policy does not know a task's `home_core`, the same reason
+`uninterruptible_matching` is one. Host pins:
+`sched::policy::tests::advance_reports_the_uninterruptible_wakes_it_ends` and
+`sched::cpustat::tests::an_uninterruptible_wake_is_charged_to_one_tick`. The guest pin is
+`t-blk-sleep`'s existing long-read claim, now green 5 of 5 targeted aarch64 runs with the column
+moving `585 -> 679`, `621 -> 722`, `630 -> 728`, `614 -> 698` and `659 -> 784`; the counterfactual
+that drops the flag from the predicate reddens it (`iowait 5 -> 5` over 76 idle ticks,
+`build/t-blk-sleep-iowake-counter-1.log`), though the old flake can also pass - which is why the
+fix is pinned by the five-run movement, not by one red.
+
 **The `intr` line's total, served (2026-12-12).** The line was absent because this kernel kept no per-vector count, and a zero would have been the lie §6.100 refused. The machine does know the number Linux's `intr` total is the sum of: every hardware-**IRQ** entry counts once - the PIT tick, the local-APIC timer, the posted-work IPI, the serial line, the virtio block/net messages and the PS/2 pair on x86_64; the one GIC INTID dispatch on aarch64 - while exceptions and spurious deliveries are not interrupts in that sense and are not counted. `hal::interrupts_taken` reads the total through the `Cpu` capability, and `/proc/stat` prints `intr <total>` before `ctxt`. The **per-source tail** stays a named gap: this machine keeps one total, not a vector table. Pin `t-procstat`'s `the_interrupt_line_counts`: a 100 ms window moves the total on both arms (the periodic tick alone is an interrupt every 4 ms) - measured `2715 -> 2760` on x86_64 and `6979 -> 7145` on aarch64.
 
 ## §6.101 `/proc/<pid>/stat`'s nice pair were two literals (LANDED 2026-11-07)

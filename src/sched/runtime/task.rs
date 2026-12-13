@@ -2731,6 +2731,12 @@ impl Table {
         #[cfg(mpos_fpu_trap)]
         self.hand_over_fpu(from, id);
         self.set_cur(id);
+        // A real task running here means the idle interval that ended in its
+        // wake is over; a scheduler slot (`hand_over` with nothing to run)
+        // leaves the flag for the tick that will charge it.
+        if !super::is_scheduler(id) {
+            crate::sched::cpustat::take_uninterruptible_wake(Self::core_slot());
+        }
         // The queue a later wake returns this task to is the core it last ran
         // on; the per-core partition reads this hint.
         self.sched.note_core(id, Self::core_slot());
@@ -3511,7 +3517,18 @@ impl Table {
             // The clock's finest reading, because a deadline is now a nanosecond
             // one (§10.7). A tick-only reading would make every sub-tick wait wake
             // at the tick above its deadline and waste the one-shot that fired here.
-            self.sched.advance(hal::since_boot_nanos());
+            // A wake out of an **uninterruptible** sleep marks its owner's core:
+            // the tick that ends such a park finds the sleeper already ready, and
+            // the interval the core spent idle was still the waiter's, so that
+            // tick is `iowait` (`cpustat::note_uninterruptible_wake`).
+            let tasks = &self.tasks;
+            self.sched
+                .advance_with(hal::since_boot_nanos(), |id, uninterruptible| {
+                    if uninterruptible && let Some(task) = tasks.get(id.0).and_then(Option::as_ref)
+                    {
+                        crate::sched::cpustat::note_uninterruptible_wake(task.home_core as usize);
+                    }
+                });
             self.arm_next_wake();
         }
         // The picker hands back a queued id, and a queue can hold one that is
@@ -5374,7 +5391,22 @@ pub(crate) fn set_affinity(id: TaskId, mask: u64) {
 }
 
 pub fn wake(id: TaskId) -> bool {
-    let hit = with_table(|t| t.sched.wake(id));
+    // An uninterruptible sleeper woken by a device marks its owner's core, so
+    // the idle tick that follows charges `iowait` even though the task is
+    // already out of the heap.
+    let (hit, woke_core) = with_table(|t| {
+        let uninterruptible = t.sched.sleeper_uninterruptible(id);
+        let hit = t.sched.wake(id);
+        let core = if hit && uninterruptible {
+            Some(t.task(id).home_core as usize)
+        } else {
+            None
+        };
+        (hit, core)
+    });
+    if let Some(core) = woke_core {
+        crate::sched::cpustat::note_uninterruptible_wake(core);
+    }
     WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
     if hit {
         WAKE_HITS.fetch_add(1, Ordering::Relaxed);

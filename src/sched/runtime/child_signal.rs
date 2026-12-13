@@ -1453,16 +1453,25 @@ pub fn charge_cpu(in_user: bool) {
         // `home_core` is the core whose idle time that park is charged to. The
         // predicate reads the task table (which the tick already holds) rather
         // than teaching the policy about task fields.
+        //
+        // The sleeper may already be **ready**: the block wait's poll deadline
+        // is one tick, so on a slow device every tick ends the park and the
+        // tick finds the task queued rather than asleep. `take_uninterruptible_wake`
+        // is that interval's record, set where the wake happened (`wake` and
+        // the scheduler turn's `advance_with`) and cleared when a real task
+        // enters this core.
+        let core = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
+        let woke = crate::sched::cpustat::take_uninterruptible_wake(core);
         let iowait = !running && {
             let sched = &t.sched;
             let tasks = &t.tasks;
-            let core = crate::hal::core_index() as usize % crate::percpu::MAX_CPUS;
             sched.uninterruptible_matching(|id| {
                 tasks
                     .get(id.0)
                     .and_then(Option::as_ref)
                     .is_some_and(|task| task.home_core as usize % crate::percpu::MAX_CPUS == core)
             }) > 0
+                || woke
         };
         crate::sched::cpustat::charge(in_user, running, niced, iowait);
         // The load average's sample, on Linux's own schedule: one tick in every

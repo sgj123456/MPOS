@@ -473,7 +473,13 @@ exit 0: host `1717/0`, x86_64 `pass=370` kunit `468/0`, aarch64 `pass=369` kunit
   `nice` is Linux's split of user time by the running task's own nice (a user-mode tick of a task with
   nice > 0), pinned by `t-procstat`'s niced-child claim, and `iowait` is the idle tick on a core that
   owns an uninterruptible waiter (Linux's `account_idle_time` rule), pinned by `t-blk-sleep`'s long-read
-  claim. The file prints them in Linux's ten-column shape with `cpu0`, `ctxt`, `btime`, `processes`,
+  claim - and so is the tick that **ends** such a park: the block wait's poll deadline is one tick,
+  so a slow device's park expires on every tick and the sleeper is already ready when the tick
+  looks, which charged the whole read to plain `idle` (`iowait 4 -> 4` over 88 idle ticks on
+  aarch64). `cpustat::IOWAIT_WOKE` now records the interval at the wake (`runtime::wake`,
+  `Scheduler::advance_with`) and the next tick on that core charges it; the pin reads five
+  consecutive movements (`585 -> 679` ... `659 -> 784`) and the counterfactual `5 -> 5` reddens it
+  (`docs/notes/` §6.100's 2026-12-13 paragraph). The file prints them in Linux's ten-column shape with `cpu0`, `ctxt`, `btime`, `processes`,
   `procs_running` and `procs_blocked`. The question the pin settled on its first boot was what "idle"
   *is*: the scheduler's own loop is the current task whenever nothing runs, so every reader now asks
   `current != SCHED_ID` - which also stopped the load average flooring an idle machine at about 0.9 and

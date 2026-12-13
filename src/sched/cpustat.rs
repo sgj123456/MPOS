@@ -48,7 +48,7 @@
 //! which `sched::latency` records at the gate itself; a handler's stretch needs
 //! no instrument, being architecturally bounded by its own body's length.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The widest machine this table has room for. A per-core split that silently
 /// dropped a core's ticks would be worse than the zeros it replaces.
@@ -72,6 +72,29 @@ static IDLE_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_
 /// Idle ticks on a core that owned an uninterruptible waiter - Linux's
 /// `iowait`, split out of `IDLE_TICKS` by the waiter's `home_core`.
 static IOWAIT_TICKS: [AtomicU64; CORES_MAX] = [const { AtomicU64::new(0) }; CORES_MAX];
+/// Cores whose last idle interval ended with an **uninterruptible** waiter
+/// being made ready - by the clock expiring its park deadline, or by a waker.
+///
+/// The tick that finds such a core idle charges `iowait` even though the
+/// sleeper is already out of the heap: the interval it spent parked is the
+/// reading. Without this, a park whose poll deadline is one tick (the block
+/// driver's, so a lost wire is recovered once per period) ends on every tick,
+/// and the tick that expires it sees the task ready - so a slow emulated disk
+/// charged every park tick to plain `idle` and `/proc/stat`'s `iowait` barely
+/// moved. The flag is taken once, by the next tick on that core.
+static IOWAIT_WOKE: [AtomicBool; CORES_MAX] = [const { AtomicBool::new(false) }; CORES_MAX];
+
+/// Record that `core`'s idle interval was spent on an uninterruptible waiter
+/// that has just been made ready.
+pub fn note_uninterruptible_wake(core: usize) {
+    IOWAIT_WOKE[core % CORES_MAX].store(true, Ordering::Relaxed);
+}
+
+/// Take (and clear) `core`'s flag; the tick is the one reader.
+pub fn take_uninterruptible_wake(core: usize) -> bool {
+    IOWAIT_WOKE[core % CORES_MAX].swap(false, Ordering::Relaxed)
+}
+
 /// Tasks created since boot - Linux's `processes`, which counts threads too.
 static TASKS_MADE: AtomicU64 = AtomicU64::new(0);
 /// Context switches since boot.
@@ -255,6 +278,17 @@ mod tests {
         assert_eq!(core_ticks(2), (1, 0, 0, 1, 1));
         assert_eq!(counters().idle, 1);
         assert_eq!(counters().iowait, 1);
+    }
+
+    /// The uninterruptible-wake flag is taken once: the tick that charges it
+    /// clears it, so a later idle tick cannot claim the same park.
+    #[test]
+    fn an_uninterruptible_wake_is_charged_to_one_tick() {
+        assert!(!take_uninterruptible_wake(15));
+        note_uninterruptible_wake(15);
+        assert!(take_uninterruptible_wake(15));
+        assert!(!take_uninterruptible_wake(15));
+        assert!(!take_uninterruptible_wake(14));
     }
 
     /// Creation and switching are counted where they happen, and nothing else
