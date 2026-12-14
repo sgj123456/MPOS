@@ -1911,3 +1911,72 @@ Counterfactuals, each on its own kernel and the same pin:
 
 Gate: both arms on the same tree, host `1764/0`; x86_64 `PASS 386 programs, 6 lanes, kunit
 492/0`; aarch64 `PASS 385 programs, 6 lanes, kunit 474/0` (`build/gate-fork-answer.log`).
+
+### 8.0.59 `de_thread` retires a sibling without stopping it — **FIXED** (2026-12-14)
+
+The second defect §8.0.57 named, and the first reading of it was a guess at three places ("the exec
+path, `de_thread` ending the sibling, or a thread killed inside a syscall"). The reproducer decides
+it, and the deciding detail is the core count: the one-test harness boots **one** core, where the
+placer can never be running while the execing thread is, and every variant passed. On a 4-core boot
+(`build/probes/one-test-boot-smp.sh`, a copy of the harness with `-smp 4`) a minimal program - spawn
+a thread that maps/unmaps in a loop, sleep 20 ms, `execve` itself - stopped after
+`execrace: execing`, with the new image never printing a line.
+
+Instrumenting `exec_replace`, `linux_dispatch`, the syscall gate and the loader put the stop at a
+**different place each run**: inside `load_user`, inside `write_arg_block`, after
+`publish syscall result`, at the gate's `sysret`. That is not one missing wait; it is freed memory
+being read later. The mechanism, read from the code the prints confirmed:
+
+* `exec_replace` took the task-table lock, called `end_group_siblings` - which marks every sibling
+  `exited`, removes it from the group and `retire`s it from the scheduler - and then, **in the same
+  lock hold**, dropped the old `AddressSpace` (freeing its page tables) and returned the frames the
+  old image owned.
+* Retiring removes a task from the queues; it does not stop a task that is **running on another
+  core**. That sibling kept executing inside its `mmap`/`munmap` on the page tables the exec had
+  just freed, and returned to user mode through them. The comment the teardown carried - "every
+  sibling is retired now, so none of them can run on those tables again" - is true only on one core.
+* `release_exited` (the scheduler's reaper) had the same gap from the other side: it releases
+  **every** `exited && !released` task, so it could free a running sibling's `Mm` frames and
+  address space before the sibling had left its core.
+
+**The fix is two phases plus one filter.**
+
+1. `exec_replace` marks the siblings under the table lock and **returns** it, then parks
+   (`sleep_ns(1 ms)`) until no marked sibling is in `currents` or `switching_from` - the test
+   `reap`'s own loop already uses for stacks. The mark is a loop that re-scans after each wait: a
+   sibling still running can make one more `CLONE_THREAD` child in the window, and only a scan
+   after it has stopped proves the group quiet. Then the teardown/install runs under the table lock
+   as before (`Table::any_running`, `end_group_siblings` now answers the ids it ended).
+2. `release_exited` skips a due task that is still on a core (`id == me` excepted: the exit path
+   releases the leaving task itself, which is in the kernel's exit sequence and runs no user code
+   again). A task on a core has not finished running, and its memory is not the reaper's to free.
+
+**Pin: `t-exec-de-thread`** (both machines). The race is SMP-only, and the default sweep's lanes
+are one core (`xtask/src/selftest.rs` sets `config.cpus` to `MPOS_CPUS` or 1), where the pin passes
+trivially; the reading is the same gate with `MPOS_CPUS=4`, whose lanes are the four-core machine
+this race is about. Twelve rounds: each image spawns a
+`MAP_SHARED|MAP_ANONYMOUS` placer (the shared arm builds a file between the address choice and the
+table insert, the longer placement), sleeps 5 ms, and `execve`s itself with the next round's number
+on the argv; the final image asserts `/proc/self/maps` is a partition and a private mapping is
+served. Four-core one-test boot: `ok: the exec'd image's maps is a partition (11 lines)`,
+`ok: a mapping the exec'd image makes is served`, `exit=0`.
+
+Counterfactuals on the same 4-core boot:
+
+* **without the wait** (mark, retire, tear down in one lock hold): the pin hung 2 of 2 runs at
+  `=== RUN t-exec-de-thread` until the harness's timeout, and the scratch probe hung 4 of 4 at
+  `execrace: execing`;
+* **with the wait but without the `release_exited` skip**: 2 of 2 green, so the wait is the
+  load-bearing half this pin measures - the skip is the other door's side of the same rule, and the
+  wait alone shrinks its window below this pin's reach.
+
+Named residuals: a sibling that is *running* can still enter syscalls (another `execve` included)
+until its next tick, so two execs from one group are not ordered against each other - the wait only
+bounds the teardown to after the sibling is off-core; and the execing task parks in 1 ms sleeps, so
+a sibling stuck in an uninterruptible kernel path delays the exec (Linux's `de_thread` waits too).
+
+Gate: both arms on the same tree, host `1764/0`; x86_64 `PASS 387 programs, 6 lanes, kunit
+492/0` (`build/gate-de-thread-r2.log`), aarch64 `PASS 386 programs, 6 lanes, kunit 474/0`. The
+first x86_64 attempt reddened `t-iret` and nothing else (`=== FAIL t-iret exit=1`, the recorded
+multi-arm TCG CPU-time-signal flake, §8.0.39), and the re-run was green. The sweep's lanes are one
+core, so the pin passes there trivially; its SMP reading is the four-core one-test boot above.

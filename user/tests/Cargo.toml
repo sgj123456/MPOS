@@ -370,6 +370,10 @@ name = "t-exec-concurrent"
 path = "src/bin/sched/t-exec-concurrent.rs"
 
 [[bin]]
+name = "t-exec-de-thread"
+path = "src/bin/sched/t-exec-de-thread.rs"
+
+[[bin]]
 name = "t-exec-rdx"
 path = "src/bin/sched/t-exec-rdx.rs"
 

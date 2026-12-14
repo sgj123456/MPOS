@@ -3945,11 +3945,24 @@ impl Table {
         // one's memory lives in. Both are collected before any of them is
         // touched: releasing a task borrows the slot it sits in, and asking
         // *then* which space its group runs on would borrow the table twice.
+        let me = self.cur();
         let due: alloc::vec::Vec<(usize, Option<TaskId>)> = self
             .tasks
             .iter()
             .enumerate()
             .filter(|(_, task)| task.as_ref().is_some_and(|t| t.exited && !t.released))
+            .filter(|(slot, _)| {
+                let id = crate::sched::policy::TaskId(*slot);
+                // A task still on a core has not finished running: `exec`'s
+                // `end_group_siblings` marks a sibling exited while it may be
+                // inside a syscall on another core, and releasing its address
+                // space here would free the tables and frames that core is
+                // about to `sysret` through (`docs/notes/` §8.0.59). The exit
+                // path still releases the leaving task itself (`id == me`): it
+                // is in the kernel's exit sequence and runs no user code
+                // again.
+                id == me || (!self.currents.contains(&id) && !self.switching_from.contains(&id))
+            })
             .map(|(slot, _)| {
                 let id = crate::sched::policy::TaskId(slot);
                 (slot, Some(self.space_owner(id)))
@@ -4817,6 +4830,20 @@ pub enum WaitEvent {
 
 pub fn yield_now() {
     schedule(Table::requeue_current);
+}
+
+/// Whether any of `ids` is still on a core.
+///
+/// The question an `exec`'s `de_thread` wait asks before it frees the old
+/// address space: a task that has been marked `exited` and retired is not
+/// necessarily *stopped* - a sibling running on another core keeps executing
+/// until its next tick - so the page tables it is running on must wait for it
+/// (`docs/notes/` §8.0.59).
+pub fn any_running(ids: &[TaskId]) -> bool {
+    with_table(|t| {
+        ids.iter()
+            .any(|id| t.currents.contains(id) || t.switching_from.contains(id))
+    })
 }
 
 /// Sleep for at least `ticks` clock ticks, or until a fatal signal ends the

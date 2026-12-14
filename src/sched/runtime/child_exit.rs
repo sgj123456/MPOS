@@ -1916,30 +1916,49 @@ pub fn exec_replace(
     )?;
     write_arg_block(space.root(), user_rsp, argv, env, execfn, &mut loaded);
 
+    // Linux's `de_thread`: an `exec` from any thread ends the group's other
+    // threads before the image changes. Measured on Linux 7.2.11
+    // (the  probe, kernel 7.2.14): a worker's `execv` leaves
+    // `Threads: 1`, a sibling parked in a futex never runs again, and every
+    // number the process had is unchanged - `Tgid` is still the number the
+    // group leader was born with, not the execing thread's tid.
+    //
+    // Leaving them running is what made the teardown below fatal: the old
+    // image's pages went back to the allocator while a sibling was still
+    // executing on them. Measured on the machine
+    // (the s.log probe): the sibling died with
+    // `t-s[17]: segfault at 40715c ip 000000000040715c sp ... error 14` -
+    // error 14 is an instruction fetch, at an address inside the *old*
+    // image's `.text`, a page that had already been handed to a new owner.
+    // udevd (multi-threaded), `openrc-run.sh` and `ebegin` all fork+exec
+    // heavily and died of exactly that shape: a pointer that should have
+    // been written read back zero - `udevd[10]: segfault at 30 ip ... error
+    // 4 in /sbin/udevd`, `at 10 ... error 4 in /lib/ld-musl-x86_64.so.1`.
+    //
+    // On SMP, marking a sibling `exited` and retiring it is not the same as
+    // stopping it: a sibling that is *running* on another core keeps
+    // executing until its next tick (the picker will not run it again), and
+    // the old page tables must not be freed under it. So the end and the
+    // teardown are two phases: mark, then park outside the table lock until
+    // every marked sibling is off its core. The loop re-scans because a
+    // running sibling may make one more thread before the tick that stops it
+    // (`docs/notes/` §8.0.59).
+    loop {
+        let ended = with_table(|t| {
+            let id = t.cur();
+            let tgid = t.task(id).tgid;
+            end_group_siblings(t, id, tgid)
+        });
+        if ended.is_empty() {
+            break;
+        }
+        while crate::sched::any_running(&ended) {
+            crate::sched::sleep_ns(1_000_000);
+        }
+    }
+
     with_table(|t| {
         let id = t.cur();
-        // Linux's `de_thread`: an `exec` from any thread ends the group's other
-        // threads before the image changes. Measured on Linux 7.2.11
-        // (the  probe, kernel 7.2.14): a worker's `execv` leaves
-        // `Threads: 1`, a sibling parked in a futex never runs again, and every
-        // number the process had is unchanged - `Tgid` is still the number the
-        // group leader was born with, not the execing thread's tid.
-        //
-        // Leaving them running is what made the teardown below fatal: the old
-        // image's pages went back to the allocator while a sibling was still
-        // executing on them. Measured on the machine
-        // (the s.log probe): the sibling died with
-        // `t-s[17]: segfault at 40715c ip 000000000040715c sp ... error 14` -
-        // error 14 is an instruction fetch, at an address inside the *old*
-        // image's `.text`, a page that had already been handed to a new owner.
-        // udevd (multi-threaded), `openrc-run.sh` and `ebegin` all fork+exec
-        // heavily and died of exactly that shape: a pointer that should have
-        // been written read back zero - `udevd[10]: segfault at 30 ip ... error
-        // 4 in /sbin/udevd`, `at 10 ... error 4 in /lib/ld-musl-x86_64.so.1`.
-        {
-            let tgid = t.task(id).tgid;
-            end_group_siblings(t, id, tgid);
-        }
         let task = t.task_mut(id);
         // The image is about to be replaced, and Linux frees an AIO context
         // with the `mm` it was made in (`exit_aio` from `__mmput`): measured
@@ -2704,7 +2723,11 @@ pub fn out_of_memory() -> ! {
 /// A sibling ended here never runs the exit path, so its hold on the group's
 /// undo list goes now, and its children are handed to init below - the caller's
 /// own `exit` runs no task of the group but itself.
-pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: TaskId) {
+pub(crate) fn end_group_siblings(
+    t: &mut super::task::Table,
+    me: TaskId,
+    tgid: TaskId,
+) -> Vec<TaskId> {
     let mut ended: Vec<TaskId> = Vec::new();
     for slot in 0..t.tasks.len() {
         let id = TaskId(slot);
@@ -2754,6 +2777,7 @@ pub(crate) fn end_group_siblings(t: &mut super::task::Table, me: TaskId, tgid: T
     if adopted {
         t.sched.wake(INIT_PID);
     }
+    ended
 }
 
 /// Name where the running task's exit is announced: the address a leaving

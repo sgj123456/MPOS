@@ -2213,3 +2213,19 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   conversion restored reddens the loop `1 bad`; the wait answering `&[]`
   instead of the record's numbers reddens `7 of 11` and `36 bad`
   (`docs/notes/` §8.0.58).
+
+- **An `exec`'s `de_thread` must wait for a sibling to leave its core.** `exec_replace` marked the
+  group's other threads `exited` and retired them, then dropped the old `AddressSpace` and frames
+  **in the same table-lock hold**: on one core the placer could never run concurrently and every
+  variant passed, but on a 4-core boot a sibling kept executing its `mmap` on the page tables the
+  exec had just freed - the new image never ran, and instrumenting the path put the stop at a
+  different site each run (`load_user`, `write_arg_block`, the syscall gate's return). The fix is
+  two phases: mark under the table lock, park outside it until no marked sibling is in
+  `currents`/`switching_from` (re-scanning for a thread made in the window), then tear down; and
+  `release_exited` skips a task still on a core. Pin: the new `t-exec-de-thread` - 12 rounds, each
+  image spawning a `MAP_SHARED` placer and execing itself with the next round on the argv, the
+  final image's `/proc/self/maps` a partition and a private mapping served (`11 lines`, `exit=0`).
+  Counterfactuals on the 4-core one-test boot: without the wait the pin hung 2/2 and the scratch
+  probe 4/4; with the wait but without the releaser's skip, 2/2 green (the wait is the
+  load-bearing half the pin measures). Named residual: a running sibling can still enter syscalls,
+  another `execve` included, until its next tick (`docs/notes/` §8.0.59).
