@@ -849,3 +849,69 @@ first attempt failed the clippy ratchet on the host build's `fault_in` (the loop
 machine-only early return, so it was unreachable there) - fixed by giving the host its own empty
 arm - and its host stage reddened in a run whose local re-run passed `1013/0`; the re-run was
 green on both arms.
+
+## §3.126 A clear-tid word is a user pointer, and its page may be a lazy file page
+
+§3.125's named residual, found at the scheduler's exit door. `set_tid_address(2)`, `clone(2)`'s
+`CLONE_CHILD_CLEARTID` and `clone3`'s `child_tid` name a word the kernel zeroes when the thread
+exits. The doors checked it with `buffer_ok`, which asks whether the **mapping permits** the
+write - not whether the page is resident. `Table::write_clear_tid` then runs inside
+`release_exited`, which is inside a `with_table` closure, and for an absent page it called
+`populate_in`, whose frame-backed arm asks the mapping's object for the page
+(`MappedObject::page_at`). `src/mm/vma.rs`'s contract says that call may **park** - a file's
+object reads the filesystem - so the exit writer could park under the live table borrow (the
+§6.181 assertion, a machine panic), and on a cache hit it took the ext4 cache lock under the
+task-table lock (§3.125's inversion).
+
+Reachable only where the address space outlives the exiting task: a process whose exit is its
+group's last drops the space (`Mm::leave` true) before the clear-tid loop and the write is
+skipped. A thread whose leader is alive - or any thread of a group with a survivor - keeps the
+space, and the write runs. The same shape is in `write_pi_word` (an exiting PI-futex owner's
+word) and in the `populate_in` calls the two writers make with the table already borrowed.
+
+**The fix is the "claim outside, adopt inside" shape the fault path already uses, applied at the
+doors.** `prefault_clear_tid(address, from_user)` runs `buffer_ok` then `uaccess::fault_in`, and
+`set_tid_address`, `clone` (`CLONE_CHILD_CLEARTID`) and `clone3` call it where the caller is in a
+syscall and a fault may sleep and may read the device. An address the caller cannot write is
+accepted all the same - Linux accepts it and the failed write lands at the exit - so no fault is
+attempted there. The exit writer itself populates only a `VmaKind::Anon` page; a frame-backed
+page still absent is left to `write_user_u32`, whose translation check refuses. `write_pi_word`
+takes the same guard: a PI word is resident by the time its holder locked it, and an absent
+frame-backed one is refused rather than read under the borrow.
+
+**Pin: `t-clear-tid-lazy` (both machines).** Each section forks a group: the leader names the
+word and leaves through `SYS_exit`, the thread door, while a worker keeps the space alive and -
+after a settle, the leader leaves immediately - reads the word, reports it through a pipe and
+ends the group with a code the parent's `wait` checks. The surface is the one the boot has: when
+`/` is ext4 on a block device the program mounts the root device again, lays the two files,
+unmounts (dropping that mount's block cache) and remounts per section, so the first data read is
+a device read; when `/` is memory (the initramfs) the files live at `/`. Section 1 names a lazy
+file page with `set_tid_address`; section 2 names a `PROT_NONE` reserve and replaces it with the
+file mapping afterwards, so nothing can prefault it.
+
+Counterfactuals, same tree with the fix removed:
+
+* **x86_64** (ramfs root, one-core one-test boot): section 2 reads the word as `0x0` - the exit
+  writer read the file under the borrow and cleared it; with the fix the worker reads
+  `0xabababab`.
+* **aarch64** (ext4 on `/dev/vda2`, virtio-blk - a device whose read parks): the first section
+  ends the machine, verbatim from the serial:
+
+  ```
+  KERNEL PANIC: panicked at src/sched/runtime/task.rs:6130:5:
+  a task switch was asked for inside a `with_table` closure: that closure must not park, sleep or yield (see `with_table`'s doc, and `docs/notes/` 6.181 for the fault that did)
+  ```
+
+  The dump's last syscalls are `set_tid_address` (96) then `exit` (93): the park is the leader's
+  exit writer reading the file page under the table. The single-program sweep reports
+  `no verdict printed for it` instead of a claim.
+* With the fix: the x86_64 one-test boot passes all four claims; `cargo xtask test
+  t-clear-tid-lazy --arch aarch64` is `PASS 1 program, 1 lane, kunit 79/0`.
+
+Named divergences: a word named while its destination is not writable, with a frame-backed
+mapping appearing at that address later, keeps the file's bytes instead of being cleared
+(section 2 measures it); and a PI word in an absent frame-backed page is refused the same way,
+which the holder's own lock makes unreachable in practice.
+
+Gate: both arms on the same tree, host `1765/0`; x86_64 `PASS 389 programs, 6 lanes, kunit
+492/0`; aarch64 `PASS 388 programs, 6 lanes, kunit 474/0` (`build/gate-cleartid.log`, `EXIT=0`).

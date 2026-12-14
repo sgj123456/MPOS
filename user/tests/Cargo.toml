@@ -194,6 +194,10 @@ name = "t-chroot"
 path = "src/bin/ns/t-chroot.rs"
 
 [[bin]]
+name = "t-clear-tid-lazy"
+path = "src/bin/fs/t-clear-tid-lazy.rs"
+
+[[bin]]
 name = "t-clock-getres"
 path = "src/bin/time/t-clock-getres.rs"
 

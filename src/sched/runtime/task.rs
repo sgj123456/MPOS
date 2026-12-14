@@ -4180,6 +4180,28 @@ impl Table {
         }
     }
 
+    /// Whether the missing page behind `address` is one an exit writer may
+    /// bring in while the task table is borrowed.
+    ///
+    /// `populate_in`'s anonymous arm spends a frame and a zero fill and asks no
+    /// object for anything, so it cannot park. Its frame-backed arm asks the
+    /// object for the page (`MappedObject::page_at`), and a file's object reads
+    /// the filesystem: a cache miss parks the task on the device - banned
+    /// inside a `with_table` closure, `docs/notes/` §6.181 - while a hit takes
+    /// the ext4 cache lock under the task-table lock, the inversion in
+    /// `docs/notes/` §3.126. A frame-backed word is therefore brought in by the
+    /// door that *names* it (`prefault_clear_tid`, called from
+    /// `set_tid_address`, `clone` and `clone3`), where the caller is in a
+    /// syscall and a fault may sleep; a page still absent here is left to the
+    /// translation-checked store below, which refuses instead of faulting in
+    /// ring 0.
+    fn page_is_anonymous(mm: &Mm, address: usize) -> bool {
+        match mm.vma_at(pframe::align_down(address, PAGE_SIZE)) {
+            Some(vma) => matches!(vma.kind, crate::mm::vma::VmaKind::Anon),
+            None => false,
+        }
+    }
+
     /// Zero the word an exiting thread named in `CLONE_CHILD_CLEARTID`.
     ///
     /// The word lives in the leader's address space and this runs on the
@@ -4202,10 +4224,15 @@ impl Table {
         }
         // The word can sit in a page the group has never touched - a thread's
         // TLS is mapped on demand by its libc. The store below is made in ring
-        // 0, where a fault is a panic rather than a copy, so the page is
-        // brought in here, where the table is already borrowed and asking for
-        // it again would be a second `&mut Table`.
-        if hal::phys_for_virt_of(root, address).is_none() {
+        // 0, where a fault is a panic rather than a copy, so an anonymous page
+        // is brought in here, where the table is already borrowed and asking
+        // for it again would be a second `&mut Table`. A frame-backed page is
+        // **not**: its object would read the filesystem under this borrow,
+        // which may park (`docs/notes/` §6.181) and takes the ext4 cache lock
+        // under the table's (§3.126). The door that named the word brought that
+        // page in (`prefault_clear_tid`); a page still absent here is refused
+        // by the store below on the missing translation.
+        if hal::phys_for_virt_of(root, address).is_none() && Self::page_is_anonymous(&mm, address) {
             populate_in(self, root, address, true, false);
         }
         crate::hal::write_user_u32(root, address, 0);
@@ -4215,9 +4242,12 @@ impl Table {
     ///
     /// The same three steps as [`write_clear_tid`](Self::write_clear_tid) and
     /// for the same reasons: a copy-on-write page is copied first (this store
-    /// is ring 0, where a fault is a panic), a page nobody has touched is
-    /// brought in through the table this call already holds, and only then is
-    /// the word written.
+    /// is ring 0, where a fault is a panic), an anonymous page nobody has
+    /// touched is brought in through the table this call already holds, and
+    /// only then is the word written. A frame-backed page is not brought in
+    /// here for the reason that method's comment gives - the word was resident
+    /// when its holder locked it, and a page still absent is refused rather
+    /// than read from the filesystem under this borrow.
     pub(crate) fn write_pi_word(&mut self, owner: TaskId, address: usize, word: u32) {
         let Some(task) = self.tasks[owner.0].as_ref() else {
             return;
@@ -4229,7 +4259,7 @@ impl Table {
         if let Some(space) = self.tasks[owner.0].as_mut().and_then(|t| t.space.as_mut()) {
             split_cow(space, &mm, address);
         }
-        if hal::phys_for_virt_of(root, address).is_none() {
+        if hal::phys_for_virt_of(root, address).is_none() && Self::page_is_anonymous(&mm, address) {
             populate_in(self, root, address, true, false);
         }
         crate::hal::write_user_u32(root, address, word);

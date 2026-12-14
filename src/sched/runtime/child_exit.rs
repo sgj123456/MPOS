@@ -2800,6 +2800,26 @@ pub fn set_clear_tid(address: usize) {
     with_table(|t| t.task_mut(t.cur()).clear_tid = Some(address));
 }
 
+/// Bring the page a `clear_child_tid` destination names into the caller's page
+/// tables, before the task that names it can be scheduled.
+///
+/// The word is written by `Table::write_clear_tid` at the task's exit, and
+/// that writer runs **inside** a `with_table` closure: it
+/// cannot fault (a switch there is banned, `docs/notes/` §6.181) and it cannot
+/// ask a frame-backed page's object for its bytes (a filesystem read parks, and
+/// the ext4 cache lock under the task-table lock is the inversion in
+/// `docs/notes/` §3.126). So the page is brought in here, where the caller is
+/// in a syscall and a fault may park - `set_tid_address`, `clone`'s
+/// `CLONE_CHILD_CLEARTID` and `clone3`'s field all name the same word, and all
+/// three call this. A pointer the caller could not write is left alone, as
+/// Linux leaves it: the write at the exit is then refused by the missing
+/// translation instead of faulting in ring 0.
+pub fn prefault_clear_tid(address: usize, from_user: bool) {
+    if address != 0 && crate::uaccess::buffer_ok(address, 4, true, from_user) {
+        crate::uaccess::fault_in(address, 4, true, from_user);
+    }
+}
+
 /// The process id of the running task: the id of its thread group's leader.
 ///
 /// `getpid` answers this from every thread - a process has one pid however

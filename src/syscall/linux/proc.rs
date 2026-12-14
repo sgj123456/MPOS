@@ -686,6 +686,13 @@ pub(super) fn handle_rseq(args: [usize; ARG_COUNT]) -> isize {
 
 pub(super) fn handle_set_tid_address(args: [usize; ARG_COUNT]) -> isize {
     if args[0] != 0 {
+        // The exit writer that zeroes this word runs with the task table
+        // borrowed, so the page must be resident before that - and here is the
+        // last point where a fault may sleep and may read the file behind a
+        // mapping (`docs/notes/` §3.126). A pointer the caller cannot write is
+        // accepted all the same, as Linux accepts it; the exit write is then
+        // refused instead of faulting in ring 0.
+        crate::sched::prefault_clear_tid(args[0], true);
         crate::sched::set_clear_tid(args[0]);
     }
     // The thread's **number**, which is what `gettid` answers and what
@@ -3203,6 +3210,15 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
         Ok(split) => split,
         Err(e) => return e,
     };
+    // `CLONE_CHILD_CLEARTID` names the word the child zeroes at its exit, and
+    // that writer runs with the task table borrowed. The check above asked
+    // whether the caller's mapping *permits* the write; this brings the page
+    // in, before the child's address space is copied, so the exit write never
+    // has to ask a frame-backed object for bytes under the borrow
+    // (`docs/notes/` §3.126).
+    if flags & crate::abi::CLONE_CHILD_CLEARTID != 0 {
+        crate::sched::prefault_clear_tid(child_tid, true);
+    }
     // A fork child is announced by its parent's `wait`, not by a signal, so the
     // byte is not *delivered* on a death here - that half stays named in
     // `docs/uapi/` §5.2. It is not discarded either: it is the child's *kind*,
@@ -3377,6 +3393,16 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
         Ok(plan) => plan,
         Err(e) => return e,
     };
+    // `clone3`'s tid fields are not checked the way `clone(2)`'s are: the
+    // struct is read and a destination the caller cannot write is left to fail
+    // its own `put_user`, as Linux leaves it. A destination the caller *can*
+    // write is still the word the child zeroes at its exit, and that writer
+    // runs with the task table borrowed - so bring the page in here, where a
+    // fault may sleep and may read the file behind a mapping (`docs/notes/`
+    // §3.126).
+    if plan.flags & nr::CLONE_CHILD_CLEARTID != 0 {
+        crate::sched::prefault_clear_tid(plan.child_tid, from_user);
+    }
     // `CLONE_PIDFD` writes the descriptor through the struct, so its
     // destination is asked about before anything is created: a caller that
     // cannot receive it is refused rather than left with a child it has no name

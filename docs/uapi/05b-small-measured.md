@@ -1848,6 +1848,14 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   payload links is a pin of the libc. Two claims redden on the pre-fix kernel
   (`disk-prefix.img`, `FAILED exit=1`) and all four pass on the fixed one.
 
+- **A clear-tid word may name a lazily mapped file page** (2026-12-14, §3.126): the naming doors
+  (`set_tid_address`, `clone`'s `CLONE_CHILD_CLEARTID`, `clone3`) bring the page in before the
+  thread can exit, because the exit writer runs inside the scheduler's task-table borrow and must
+  not read a file there. One divergence follows and is pinned (`t-clear-tid-lazy` section 2): a
+  word named while its destination is not writable (a `PROT_NONE` reserve) and covered by a
+  frame-backed mapping only afterwards is **not** cleared - the store is refused on the missing
+  translation - so the word keeps the file's bytes; Linux would fault the page in and zero it.
+
 - **A DRM lease's lessee id dies with the lease's descriptor.** `MODE_LIST_LESSES` reports only
   live leases: the master's book holds a **weak** handle to each lease, and an entry whose
   descriptor has closed - revocation or not - is pruned on the next insert or read. This makes a
