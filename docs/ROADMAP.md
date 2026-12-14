@@ -399,10 +399,15 @@ exit 0: host `1717/0`, x86_64 `pass=370` kunit `468/0`, aarch64 `pass=369` kunit
   of what the kernel will do. `RLIMIT_RTPRIO`'s zero says the same about realtime priority. Both
   now read `0/0`; `t-prlimit64` pins the two rows (`RLIMIT_NICE reads 0/0, the row Linux answers`,
   `RLIMIT_RTPRIO reads 0/0, the row Linux answers`) and both claims are red on the kernel without
-  the two lines (§6.94, item 207). The row's **reading** half — `can_nice` inside `setpriority` —
-  is not implemented and is named as the open half: on this machine the row can only be lifted by
-  root, which holds the capability anyway, so the check would be a line no fixture could tell apart
-  from its absence until `rlimit_admit` learns `CAP_SYS_RESOURCE`
+  the two lines (§6.94, item 207). The row's **reading** half landed 2026-12-14: `nice_may_raise` now consults the target task's
+  `RLIMIT_NICE` through the host-tested `abi::nice_raise_allowed` (Linux `can_nice`: a raise is
+  admitted by `CAP_SYS_NICE` or when `20 - requested_nice <= rlim_cur`; lowering priority is always
+  free), read by the new slot-direct `sched::nice_ceiling_of`. The default `0/0` still refuses an
+  unprivileged raise (`t-nice-authority`'s existing EACCES claim, unchanged); the exemption is pinned
+  by that test's raised-limit section - root `setrlimit(RLIMIT_NICE,25)`, fork, setuid `nobody`:
+  nice 19 -> -5 served, -5 -> -10 `EACCES`, lowering back served - plus the host verdict test
+  `nice_raise_reads_the_rlimit_ceiling`; gate `build/gate-rlimit-nice.log` x86_64 `PASS 389`,
+  host 1767/0, kunit 492/0, exit 0 (§6.94)
 - [x] `getrusage` serves all three `who` values, and the third is the thread's own CPU — `RUSAGE_SELF`
   (0), `RUSAGE_THREAD` (1) and `RUSAGE_CHILDREN` (-1) are three constants Linux serves; this kernel
   answered `EINVAL` for the middle one, which is the answer for a malformed argument given to a valid

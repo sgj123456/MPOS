@@ -282,6 +282,18 @@ pub const RLIMIT_RSS: usize = 5;
 /// answers `8388608/8388608`), and the kernel prints the pinned total as
 /// `/proc/<pid>/status`'s `VmLck` (`docs/notes/` §6.119).
 pub const RLIMIT_MEMLOCK: usize = 8;
+/// `RLIMIT_NICE` (13 in `asm-generic/resource.h`): the ceiling on the nice
+/// values an unprivileged process may raise itself to. Linux's `can_nice`
+/// admits a priority raise when the requested nice's rlimit-style value
+/// (`20 - nice`) is at or below this row's soft limit, or the caller holds
+/// `CAP_SYS_NICE`; the startup default `0` admits no raise without the
+/// capability (`nice_raise_allowed`, `docs/notes/` §6.94).
+pub const RLIMIT_NICE: usize = 13;
+/// `RLIMIT_RTPRIO` (14 in `asm-generic/resource.h`): the ceiling on realtime
+/// priority for an unprivileged process; `0` says no realtime band above the
+/// ordinary scheduler policy without `CAP_SYS_NICE`. Read back as `0/0`
+/// beside [`RLIMIT_NICE`].
+pub const RLIMIT_RTPRIO: usize = 14;
 /// `RLIM_INFINITY`: what an unlimited limit reads as.
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
@@ -384,13 +396,13 @@ pub fn default_rlimits() -> [Rlimit; RLIM_NLIMITS] {
     // `setrlimit(RLIMIT_NICE, {40,40})` with `EPERM`, while this kernel
     // answered `infinity` and accepted the pair - `docs/notes/` §6.94).
     //
-    // The *reading* half of `RLIMIT_NICE` - consulting the row inside
-    // `setpriority`, which is what `can_nice` is for - is not here yet: this
-    // kernel's `nice_may_raise` asks for `CAP_SYS_NICE` and nothing else. That
-    // is a named gap rather than a stub, because every pair it would admit on
-    // this machine (the row can only be lifted by root, which holds the
-    // capability anyway) is already admitted, so adding the check would be a
-    // line no test could tell apart from its absence.
+    // The reading half is `nice_raise_allowed` (this leaf), which the
+    // `setpriority` door's `nice_may_raise` calls: a raise (a smaller nice) is
+    // admitted by `CAP_SYS_NICE` or when `20 - requested_nice <= rlim_cur`. The
+    // default `0` admits no raise for an unprivileged caller - Linux's own
+    // answer - and root, which alone can lift the hard row (`rlimit_admit`),
+    // holds the capability anyway, so the value only moves for a limit root
+    // sets and an unprivileged child inherits.
     t[13] = Rlimit { cur: 0, max: 0 }; // RLIMIT_NICE
     t[14] = Rlimit { cur: 0, max: 0 }; // RLIMIT_RTPRIO
     t
@@ -432,6 +444,56 @@ pub fn rlimit_admit(old: Rlimit, new: Rlimit, is_root: bool) -> Result<Rlimit, i
         return Err(mpos_err::EPERM);
     }
     Ok(new)
+}
+
+/// The `setpriority` direction verdict for one target — Linux's `can_nice`
+/// plus the raise/lower gate `set_one_prio` wraps it in.
+///
+/// A caller may always **lower** a task's priority (a larger or equal nice);
+/// only a **raise** (a smaller nice than the target's current one) needs
+/// authority, and Linux admits it two ways: `CAP_SYS_NICE`, or an
+/// `RLIMIT_NICE` soft ceiling that covers the requested value. The rlimit
+/// style maps nice `[-20, 19]` to `[40, 1]` as `20 - nice`
+/// (`nice_to_rlimit`), and `can_nice` asks `nice_rlim <= rlim_cur`. The
+/// startup default `RLIMIT_NICE = 0` admits no raise without the capability,
+/// which is Linux's answer for an ordinary process; [`RLIM_INFINITY`] admits
+/// every value.
+///
+/// `current_nice`/`requested_nice` are the target's stored nice and the
+/// requested new one (the caller clamps the request to `[-20, 19]` first);
+/// `rlimit_nice_cur` is the target task group's `RLIMIT_NICE` soft limit
+/// (`task_rlimit(p, RLIMIT_NICE)` on Linux; rlimits are inherited across
+/// `fork`, so a self or same-uid child read equals the caller's).
+///
+/// ```
+/// use mpos_abi::{nice_raise_allowed, RLIM_INFINITY};
+///
+/// // CAP_SYS_NICE raises anything; lowering priority needs no authority.
+/// assert!(nice_raise_allowed(true, 0, -20, 0));
+/// assert!(nice_raise_allowed(false, 0, 19, 0));
+/// assert!(nice_raise_allowed(false, 5, 5, 0));
+/// // Default RLIMIT_NICE=0: an unprivileged raise is the EACCES direction.
+/// assert!(!nice_raise_allowed(false, 19, 0, 0));
+/// assert!(!nice_raise_allowed(false, 0, -5, 0));
+/// // A raised ceiling admits within it: nice -5 -> rlim 25 <= 25 ...
+/// assert!(nice_raise_allowed(false, 19, -5, 25));
+/// assert!(nice_raise_allowed(false, 0, -5, 25));
+/// // ... and refuses past it: nice -10 -> rlim 30 > 25.
+/// assert!(!nice_raise_allowed(false, -5, -10, 25));
+/// // Infinity admits the whole nice range.
+/// assert!(nice_raise_allowed(false, 0, -20, RLIM_INFINITY));
+/// ```
+pub fn nice_raise_allowed(
+    has_cap_sys_nice: bool,
+    current_nice: i32,
+    requested_nice: i32,
+    rlimit_nice_cur: u64,
+) -> bool {
+    if has_cap_sys_nice || requested_nice >= current_nice {
+        return true;
+    }
+    let nice_rlim = (20 - requested_nice) as u64;
+    nice_rlim <= rlimit_nice_cur
 }
 
 /// What a `clone`'s flag word asks *of the new task's namespaces*, decided

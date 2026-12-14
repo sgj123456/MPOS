@@ -129,6 +129,78 @@ fn authority_probe() -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The `RLIMIT_NICE` reading half (`can_nice`), end to end.
+///
+/// A dedicated child raises the hard limit **while still root** (an
+/// unprivileged process cannot lift `RLIMIT_NICE`, and root holds
+/// `CAP_SYS_NICE` anyway, so the exemption is only observable for a limit root
+/// sets and a dropped child inherits), then drops to `nobody` and checks the
+/// ceiling: a raise inside it is served, one past it is `EACCES`. The limit
+/// lives in this child only - the parent and [`authority_probe`] keep the
+/// startup `0/0`, so the default `EACCES` claim is the no-exemption case. On an
+/// unprivileged host the root `setrlimit` fails and the drop does not happen;
+/// the parent reads `rlim=0`/`uid=<its own>` and claims nothing there.
+fn rlimit_exemption_probe() -> String {
+    const RLIMIT_NICE: libc::c_long = 13;
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        unsafe { libc::close(fds[0]) };
+        // Root half: raise RLIMIT_NICE to 25/25. On an unprivileged host the
+        // hard row is 0 and this is EPERM; the parent reads `rlim=0`.
+        let pair = [25u64, 25u64];
+        let sr = unsafe {
+            libc::syscall(
+                libc::SYS_setrlimit,
+                RLIMIT_NICE,
+                pair.as_ptr() as libc::c_long,
+            )
+        } as isize;
+        let rlim = i32::from(sr == 0);
+        // Drop to nobody, exactly as `authority_probe` does.
+        unsafe {
+            libc::setgroups(0, core::ptr::null());
+            libc::setgid(NOBODY);
+            libc::setuid(NOBODY);
+        }
+        let uid = unsafe { libc::getuid() };
+        // Lower to the floor first: a later raise is a raise whatever nice the
+        // lane inherited, and lowering priority is always served.
+        let (lower, _) = set(0, 19);
+        // nice 19 -> -5: rlimit-style 20-(-5) = 25 <= ceiling 25, admitted.
+        let (inret, inerrno) = set(0, -5);
+        // nice -5 -> -10: rlimit-style 30 > 25, the EACCES direction.
+        let (pastret, pasterrno) = set(0, -10);
+        // Lowering back to a positive nice needs no authority.
+        let (back, _) = set(0, 5);
+        let line = format!(
+            "rlim={rlim} uid={uid} lower={lower} inret={inret} inerrno={inerrno} \
+             pastret={pastret} pasterrno={pasterrno} back={back}"
+        );
+        unsafe {
+            libc::write(fds[1], line.as_ptr() as *const libc::c_void, line.len());
+            libc::close(fds[1]);
+            libc::_exit(0);
+        }
+    }
+    unsafe { libc::close(fds[1]) };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 200];
+    loop {
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    unsafe { libc::close(fds[0]) };
+    let mut status = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// One `key=value` field out of [`authority_probe`]'s line.
 fn field(line: &str, key: &str) -> Option<i32> {
     line.split_whitespace()
@@ -195,6 +267,31 @@ fn main() {
         ),
         served,
     );
+
+    // ---- RLIMIT_NICE: the reading half of can_nice -----------------------
+    // A root-set raised limit an unprivileged child inherits admits a raise
+    // inside the ceiling and refuses one past it. `authority_probe` above
+    // stays at the startup 0/0, so its EACCES claim is the no-exemption case.
+    // On an unprivileged host the root setrlimit fails and the drop does not
+    // happen, so the root-only fixture has nothing to claim there.
+    let rl = rlimit_exemption_probe();
+    let rl_uid = field(&rl, "uid").unwrap_or(-1);
+    let rl_dropped = rl_uid != mine;
+    let rl_root_set = field(&rl, "rlim") == Some(1);
+    if rl_root_set && rl_dropped {
+        r.check(
+            "an unprivileged task may raise its nice within RLIMIT_NICE (19 -> -5, ceiling 25)",
+            field(&rl, "inret") == Some(0),
+        );
+        r.check(
+            "and a raise past the RLIMIT_NICE ceiling is EACCES (-5 -> -10)",
+            field(&rl, "pastret") == Some(-1) && field(&rl, "pasterrno") == Some(EACCES),
+        );
+        r.check(
+            "lowering priority back to a positive nice is still served",
+            field(&rl, "back") == Some(0),
+        );
+    }
 
     r.finish();
 }

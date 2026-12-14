@@ -944,13 +944,16 @@ fn nice_may_retarget(target: crate::sched::TaskId) -> bool {
 /// **`EPERM` and `EACCES`**, not one code. A target the caller does not own is
 /// `EPERM` whatever the value (`setpriority(PRIO_PROCESS, 1, 19)` = `EPERM`);
 /// a target the caller *does* own but may not promote is `EACCES`, and Linux
-/// reaches it through `capable(CAP_SYS_NICE)` or the caller's `RLIMIT_NICE`, not
-/// through ownership (`setpriority(PRIO_PROCESS, 0, 0)` as uid 1000 with
-/// `RLIMIT_NICE` 0/0 answers `EACCES`, and so does `-21`). This kernel does not
-/// carry `RLIMIT_NICE` yet — `default_rlimits()` fills five of the sixteen
-/// entries and that is not one of them — so the capability is the whole of the
-/// rule here, and a caller without it may still **lower** a task's priority
-/// (a larger nice), which Linux never refuses.
+/// reaches it through `capable(CAP_SYS_NICE)` or the target's `RLIMIT_NICE`
+/// ceiling (`can_nice`). The pure rule is `crate::abi::nice_raise_allowed`:
+/// lowering a task's priority (a larger or equal nice) needs nothing, while a
+/// raise (a smaller nice) is admitted by the capability or when the requested
+/// nice's rlimit-style value `20 - nice` is at or below `RLIMIT_NICE`'s soft
+/// limit. The startup default `0/0` admits no raise for an unprivileged caller
+/// (`setpriority(PRIO_PROCESS, 0, 0)` after a lowering to nice 19 answers
+/// `EACCES`), and root - which alone can lift the hard row - holds the
+/// capability anyway, so the ceiling only moves for a raised limit an
+/// unprivileged child inherits.
 ///
 /// That is why the test is `prio < current` rather than `prio != current`: an
 /// equal value is not a raise, and Linux answers `0` for it on a task the
@@ -958,13 +961,16 @@ fn nice_may_retarget(target: crate::sched::TaskId) -> bool {
 fn nice_may_raise(target: crate::sched::TaskId, prio: i32) -> bool {
     #[cfg(target_os = "none")]
     {
-        if crate::sched::current_credentials().capable(crate::cred::CAP_SYS_NICE) {
-            return true;
-        }
-        let Some(current) = crate::sched::nice_of(target.0) else {
+        let has_cap = crate::sched::current_credentials().capable(crate::cred::CAP_SYS_NICE);
+        // A gone task is left to `set_nice`, which answers `ESRCH`; authority
+        // is not what refuses it.
+        let Some(current_nice) = crate::sched::nice_of(target.0) else {
             return true;
         };
-        prio >= current
+        let Some(rlimit_nice) = crate::sched::nice_ceiling_of(target) else {
+            return true;
+        };
+        crate::abi::nice_raise_allowed(has_cap, current_nice, prio, rlimit_nice)
     }
     #[cfg(not(target_os = "none"))]
     {

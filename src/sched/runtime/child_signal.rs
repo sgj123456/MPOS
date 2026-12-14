@@ -842,6 +842,21 @@ pub fn nice_of(pid: usize) -> Option<i32> {
     })
 }
 
+/// The target task's `RLIMIT_NICE` soft ceiling (`rlim_cur`), for
+/// `setpriority`'s `can_nice` direction check (`crate::abi::nice_raise_allowed`).
+/// `None` when no live task sits at `slot`; [`nice_of`] answers the same
+/// liveness and the later `set_nice` reports `ESRCH` for a task that is gone.
+#[cfg(target_os = "none")]
+pub fn nice_ceiling_of(slot: TaskId) -> Option<u64> {
+    with_table(|t| {
+        t.tasks
+            .get(slot.0)
+            .and_then(Option::as_ref)
+            .filter(|tk| !tk.exited)
+            .map(|tk| tk.rlimits[crate::abi::RLIMIT_NICE].cur)
+    })
+}
+
 /// One task's block-I/O priority word - `ioprio_get`'s `IOPRIO_WHO_PROCESS`
 /// answer, and `None` for a task that is gone.
 #[cfg(target_os = "none")]

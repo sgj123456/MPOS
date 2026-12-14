@@ -6628,6 +6628,33 @@ mod tests {
         assert_eq!((d[0].cur, d[0].max), (u64::MAX, u64::MAX));
     }
 
+    /// `RLIMIT_NICE`'s reading half: `can_nice` admits an unprivileged raise
+    /// only within the ceiling, and lowering priority is always free. The
+    /// vectors are the measured Linux ones (`docs/notes/` §6.94); the end-to-end
+    /// guest pin is `t-nice-authority`'s raised-limit section.
+    #[test]
+    fn nice_raise_reads_the_rlimit_ceiling() {
+        // CAP_SYS_NICE raises anything; lowering priority needs no authority.
+        assert!(crate::abi::nice_raise_allowed(true, 0, -20, 0));
+        assert!(crate::abi::nice_raise_allowed(false, 0, 19, 0));
+        assert!(crate::abi::nice_raise_allowed(false, 5, 5, 0));
+        // Default RLIMIT_NICE=0: an unprivileged raise is the EACCES direction.
+        assert!(!crate::abi::nice_raise_allowed(false, 19, 0, 0));
+        assert!(!crate::abi::nice_raise_allowed(false, 0, -5, 0));
+        // A raised ceiling admits within it (nice -5 -> rlim 25 <= 25) ...
+        assert!(crate::abi::nice_raise_allowed(false, 19, -5, 25));
+        assert!(crate::abi::nice_raise_allowed(false, 0, -5, 25));
+        // ... and refuses past it (nice -10 -> rlim 30 > 25).
+        assert!(!crate::abi::nice_raise_allowed(false, -5, -10, 25));
+        // RLIM_INFINITY admits the whole nice range.
+        assert!(crate::abi::nice_raise_allowed(
+            false,
+            0,
+            -20,
+            crate::abi::RLIM_INFINITY
+        ));
+    }
+
     /// `sched_setaffinity(2)`/`sched_getaffinity(2)`: one CPU, so the mask
     /// is bit 0 and the only acceptable pin keeps it; the get half answers
     /// the byte count Linux returns.
