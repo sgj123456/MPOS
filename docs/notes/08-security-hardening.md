@@ -1980,3 +1980,48 @@ Gate: both arms on the same tree, host `1764/0`; x86_64 `PASS 387 programs, 6 la
 first x86_64 attempt reddened `t-iret` and nothing else (`=== FAIL t-iret exit=1`, the recorded
 multi-arm TCG CPU-time-signal flake, §8.0.39), and the re-run was green. The sweep's lanes are one
 core, so the pin passes there trivially; its SMP reading is the four-core one-test boot above.
+
+### 8.0.60 A lease's object list is a caller's pointer read without a guard — **FIXED** (2026-12-14)
+
+`DRM_IOCTL_MODE_CREATE_LEASE` reads a `u64` pointer and a `u32` count from the ioctl argument
+and then built `core::slice::from_raw_parts` over the caller's pointer and iterated it. Every
+other array this card reads is validated by `user_array` first (`src/drivers/drm/ioctl.rs`:
+`count == 0 || ptr == 0` refuses, else `buffer_ok(ptr, count * elem, write, from_user)` — a
+pointer the caller cannot read answers `EFAULT`) — but `create_lease` only checked the count
+for `0`, the flags, and its 16-object bound. The doc comment above the door even claimed the
+`user_array` guard: a pointer the caller cannot read was therefore a **ring-0 page fault on a
+user address**, and this machine takes the whole boot down on one (`panic = "abort"`, the
+QEMU reset). The machine-killer shape was the raw deref itself: the fix is the guard the
+comment promised.
+
+Measured against Linux's `drm_mode_create_lease_ioctl` (drivers/gpu/drm/drm_lease.c): the
+object list is copied with `memdup_array_user(_obj_ids, object_count, sizeof(__u32))`, whose
+`copy_from_user` is definitionally `EFAULT` on a pointer the caller cannot read; `EINVAL` for
+the per-object checks follows it, and the whole list is read before any object is judged.
+This kernel's order matches: flags `EINVAL` first, then the array itself (`EFAULT`), then
+object by object (`EINVAL`). The 16-object `E2BIG` is a named divergence — Linux has no
+ceiling here, but this card holds four KMS objects, so no caller that passes ids the card can
+serve ever reaches it; it remains only as the garbage-count tripwire it was written for.
+
+**Pin: `t-drm-lease`'s `an unreadable object list is EFAULT` claim, both machines.** The
+claim builds a valid request struct whose `object_ids` is `0x1000` — an address nothing maps —
+and asserts the ioctl answers `EFAULT` and the machine stays up. The struct being valid is
+what makes the refusal land in the array: the same request with a mapped list is served, so
+only the pointer can be the reason.
+
+Counterfactuals (the machine-killer, captured before the guard):
+
+* `build/counter-rtn25-serial.log` — the ioctl read through `0x1000` directly:
+  `ok:    an empty lease is refused` then `KERNEL PANIC: #PF at 0x1000 (PageFaultErrorCode(0x0))`
+  with the faulting registers naming the request (`r12 0x4` = one `u32` element, `r14 0x1000` =
+  the object-list pointer) and the machine stopped before any verdict printed;
+* `build/counter-rtn25.log` — the run wrapper's `0 verdict(s) in the log` and lane exit
+  `Some(35)` (the reset code) against `test x86_64: FAIL`.
+
+Gate: both arms on the same tree, host `1765/0`, x86_64 `PASS 389 programs, 6 lanes, kunit
+492/0`, aarch64 `PASS 388 programs, 6 lanes, kunit 474/0` (`build/gate-lease-objarray-r2.log`),
+with the claim at `ok:` in both machines' lane serials. The first both-arm invocation lost
+x86_64's `t-iret` alone (`=== FAIL t-iret exit=1`, `count exhaustion after 400000000 of
+400000000 iteration(s)`) — the recorded multi-arm TCG CPU-time-signal flake (§8.0.30, §8.0.44,
+§8.0.59) — and the immediate re-run was green, exactly as that record predicts; this round
+changes no timer, signal or scheduling code.

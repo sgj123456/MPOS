@@ -128,6 +128,10 @@ const KD_TEXT: u64 = 0;
 /// Filled into every array slot the kernel is not supposed to touch, so an
 /// overrun is a read of this value rather than a zero that looks like success.
 const POISON: u32 = 0xdead_beef;
+/// An address that is not mapped at all - the request-word spelling of "a
+/// pointer the caller cannot read", asking the ioctl for the `EFAULT` a real
+/// `copy_from_user` gives. `t-drm-args` uses the same value.
+const UNMAPPED: u64 = 0x1000;
 
 // --- the records, spelled as `drm_mode.h` lays them out ----------------------
 
@@ -565,6 +569,31 @@ fn main() {
         )
     };
     check_refused(&mut r, "an empty lease is refused", got, Errno::INVAL);
+
+    // An object list the caller cannot read: the struct is fine, so only the
+    // array can be refused. Linux copies the list with `memdup_array_user`,
+    // which answers EFAULT on a pointer outside the caller's memory - and
+    // before the guard the kernel read through the pointer directly, a ring-0
+    // page fault that takes the whole machine. The machine staying up with
+    // `EFAULT` *is* the claim here.
+    let mut unreadable = CreateLease {
+        object_ids: UNMAPPED,
+        object_count: 1,
+        ..CreateLease::default()
+    };
+    let got = unsafe {
+        ioctl(
+            card_fd,
+            ioc_d(NR_MODE_CREATE_LEASE, 24),
+            (&raw mut unreadable) as *mut c_void,
+        )
+    };
+    check_refused(
+        &mut r,
+        "an unreadable object list is EFAULT",
+        got,
+        Errno::FAULT,
+    );
 
     // A second lease, over the connector alone. It is here for two reasons: it
     // makes the lessee list two long, which is what lets the clamp below be

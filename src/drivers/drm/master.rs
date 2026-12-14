@@ -398,9 +398,10 @@ static NEXT_LESSEE: AtomicU32 = AtomicU32::new(1);
 /// `struct drm_mode_create_lease { __u64 object_ids; __u32 object_count;
 /// __u32 flags; __u32 lessee_id; __u32 fd; }` - five fields, 24 bytes, and no
 /// trailing `pad` (this machine's `<drm_mode.h>` has none, as `cc` will say).
-/// The objects are read
-/// the way every other id list on this card is read (`user_array` first, then
-/// element by element), and the fd is installed the way `PRIME_HANDLE_TO_FD`
+/// The object list is validated the way every other array this card reads is
+/// (`user_array` first - a pointer the caller cannot read answers `EFAULT`,
+/// Linux's `memdup_array_user` - then element by element), and the fd is
+/// installed the way `PRIME_HANDLE_TO_FD`
 /// installs its dma-buf: a new `File`, the lowest free slot, `O_CLOEXEC` if the
 /// caller asked. The two returned words are in the header's order rather than
 /// "whichever order this driver found convenient": a caller built against
@@ -426,11 +427,22 @@ pub(crate) fn create_lease(card: &DrmCard, minor: u32, caller: u64, arg: usize) 
     if flags & !(LEASE_IMMUTABLE | LEASE_SEAL_ALL | DRM_CLOEXEC) != 0 {
         return -22; // EINVAL
     }
-    // Linux bounds a lease at 16 objects; this card has four KMS objects in
-    // total, so the bound is met by construction and asked only to catch a
-    // caller whose count was garbage.
+    // This card has four KMS objects in total, so it could never serve a lease
+    // of more, and the bound is asked only to catch a caller whose count was
+    // garbage. (Linux has no ceiling here at all - `drm_mode_create_lease_ioctl`
+    // copies whatever `object_count` says - so the E2BIG is a named divergence,
+    // unreachable by a caller that passes ids the card can actually hold.)
     if count > 16 {
         return -7; // E2BIG
+    }
+    // The object list is a caller's pointer (Linux's `memdup_array_user`,
+    // measured to answer EFAULT on a pointer the caller cannot read - the same
+    // answer `copy_from_user` gives everywhere else on this card). It must be
+    // validated before the kernel reads through it: an unreadable pointer here
+    // would be a ring-0 page fault on a user address, and the machine takes the
+    // whole boot down on one.
+    if !user_array(objects_ptr, count, 4, false) {
+        return -14; // EFAULT
     }
     let ids = unsafe { core::slice::from_raw_parts(objects_ptr as *const u32, count) };
     for id in ids {

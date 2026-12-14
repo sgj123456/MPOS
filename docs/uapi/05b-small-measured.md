@@ -2237,3 +2237,15 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   probe 4/4; with the wait but without the releaser's skip, 2/2 green (the wait is the
   load-bearing half the pin measures). Named residual: a running sibling can still enter syscalls,
   another `execve` included, until its next tick (`docs/notes/` §8.0.59).
+
+- **A DRM lease's object list is read as a caller's array, not dereferenced.** `MODE_CREATE_LEASE`
+  copies the object list with `memdup_array_user` on Linux, so a pointer the caller cannot read
+  answers `EFAULT` before any object is judged. This kernel read through the caller's pointer with
+  `from_raw_parts` after only the count/flags checks — a ring-0 page fault on a user address that
+  took the whole machine down on one (`KERNEL PANIC: #PF at 0x1000`, `build/counter-rtn25-serial.log`) —
+  and its own doc comment claimed the `user_array` guard the body never had. The guard now lands
+  before the read (`user_array(objects_ptr, count, 4, false)`), answering `EFAULT` as Linux does,
+  with the per-object `EINVAL` checks after it; the 16-object `E2BIG` is this machine's named
+  divergence (Linux has no ceiling, but this card holds four KMS objects, so no served request
+  reaches it). Pin: `t-drm-lease`'s `an unreadable object list is EFAULT` on both machines, the
+  claim being that the machine stays up and answers `EFAULT` (`docs/notes/` §8.0.60).
