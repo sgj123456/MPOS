@@ -1023,6 +1023,16 @@ impl Cache {
         woken
     }
 
+    /// Test-only: make `block`'s way a victim without a fill, the state a
+    /// miss on another core leaves in the ensure-to-copy-out gap.
+    #[cfg(test)]
+    pub(crate) fn evict_for_test(&mut self, block: u64) {
+        if let Some(at) = self.ready(block) {
+            self.slots[at].block = NO_BLOCK;
+            self.slots[at].loading = false;
+        }
+    }
+
     /// Which way of this set loses its block: one that has never held one, or
     /// else the one whose block was asked for longest ago - and never a way
     /// whose claim is in flight, because a transfer's bytes must land where

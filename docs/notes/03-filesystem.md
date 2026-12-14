@@ -718,3 +718,75 @@ Reported from the guest: python never reached its REPL, and `strace` showed `get
 
 **Measured 2026-12-04, in the guest.** `weston` 16 with the libinput backend went `initializing drm backend` → `using /dev/dri/card0` → `GL renderer: virgl` → `udev: failed to bind the udev monitor` → `failed to create input devices` → …
 
+
+## §3.124 A read's block can leave the cache between its ensure and its copy-out — the four-core panic
+
+**Reported from the installed image on 2026-12-14.** `cargo xtask run --mode terminal` on four
+cores, `rustup` unpacking its toolchain into `/root/.cargo`, and the machine stopped with:
+
+```
+KERNEL PANIC: panicked at src/vfs/ext4/mod.rs:1236:18:
+ensure_block left the block resident
+  noticed on core 1
+  last 8 syscalls, oldest first (number, arg0, arg1):
+    nr 228 0x1 0x7efb732cfb40      (clock_gettime)
+    ...
+    nr  16 0x1 0x5413              (ioctl)
+```
+
+`cached_block` called `ensure_block(block)` and then borrowed the cache to copy the block out,
+with an `expect` between the two; its comment justified that with "nothing between the two
+yields, so on one core the block is where the ensure left it" - a **one-core** fact. The cache's
+`victim` skips a way whose claim is in flight (`loading`) or dirty, and a **clean, ready** way is
+exactly what it exists to take; on four cores a miss for a different block of the same set takes
+this block's way as its victim between the ensure's borrow and the copy-out's. The block is then
+gone and the door panicked. The write door has always re-derived from the top for the same state
+(`Retry` in `write_block`: "the slot was claimed between ensure and here").
+
+**The fix is the read door catching up.** The block is looked up under the same borrow that copies
+it out, and a missing block is a `Retry`: `ensure_block` again, then look again. `f` is held in an
+`Option<FnOnce>` so a retry copies nothing and the closure runs exactly once, on a slot still
+holding the block. Within the borrow nothing can evict the block (a fill/victim is another
+borrow), so the loop converges as soon as the ensure and the look are not interrupted; the device
+is read again only when they were.
+
+**Pin: host, deterministic.** `a_read_whose_block_is_evicted_before_the_copy_answers_it` arms a
+thread-local with the root directory's own block (block 13 of `format()`'s 64-inode image) and
+takes that clean ready way out in the exact gap (`Cache::evict_for_test`). The read must answer the
+same bytes. Counterfactual - the arm kept, the retry removed - the test panics with the live
+message, verbatim:
+
+```
+panicked at src/vfs/ext4/mod.rs:1242:18:
+ensure_block left the block resident
+```
+
+The arm is exact (one block, one thread) rather than probabilistic, so this is a gate claim and
+not a measurement. A four-core guest stress of the same door was written and **not committed**: the
+sweep's lanes are one core, where neither this gap nor the residual below can happen, and its
+4-core reading was the residual, not this panic.
+
+**Named residual, and it is a machine-killer of its own.** That stress (eight threads creating,
+writing, reading, renaming and removing files on a mounted ext4 fixture) deadlocked - before any
+panic - on the ext4 **cache lock** and the scheduler **table lock**, taken in opposite orders:
+
+* a task copying a read's bytes into the **caller's** page faults while it holds the cache lock,
+  and the fault path (`claim_object_page`) takes `with_table` - cache → table;
+* a `with_table` closure enters ext4 (`ensure_block`/`new_inode`/`bump_free_units`) - table →
+  cache.
+
+The gdbstub named it on a hung four-core boot: `TABLE_OWNER = 4` (the owner word is a core token,
+`core_index + 1`, so `core_index 3`) while that same core spun on the cache's `RefLock` in
+`ensure_blocks`; the core that owned the cache lock (owner `3`) spun in `table_lock_take` under
+`claim_object_page::{closure#0}` - the fault taken under the cache. Pre-touching the test's read
+buffers (`read_exact` into a filled `Vec` instead of `std::fs::read`) removed the fault and made the
+stress green 3/3, which identifies that uaccess fault as the trigger on one side. The next round
+owns the fix: a user buffer must be resident before a lock is taken (a fault-in at the syscall
+boundary for the read/write family), and an fs call must not run under the table lock. This round's
+host pin is independent of that: it arms the eviction directly, with no user memory involved.
+
+Gate: both arms on the same tree, host `1765/0` (the new test included); x86_64 `PASS 387
+programs, 6 lanes, kunit 492/0`; aarch64 `PASS 386 programs, 6 lanes, kunit 474/0`
+(`build/gate-ext4-slot-r2.log`). The first x86_64 attempt reddened `t-iret` alone - the recorded
+multi-arm TCG CPU-time-signal flake, `count exhaustion after 400000000 of 400000000 iteration(s)`
+(§8.0.39) - and the re-run was green.

@@ -1225,21 +1225,61 @@ impl Core {
     ///
     /// [`Self::ensure_block`] is the whole of the work - the wait, the
     /// claim, the device call - and this is the copy-out under the borrow
-    /// that follows it. Nothing between the two yields, so on one core the
-    /// block is where the ensure left it.
+    /// that follows it. On one core the block is where the ensure left it
+    /// (nothing between the two yields); on several it is not, because every
+    /// way of the set may be clean and ready and a miss on another core takes
+    /// one as `victim` in the gap - hence the retry below
+    /// (`docs/notes/` §3.124).
     fn cached_block<R>(&self, block: u64, f: impl FnOnce(&[u8]) -> R) -> R {
-        self.ensure_block(block);
-        crate::sync::irq::with(|cs| {
-            let mut cache = self.cache.borrow(cs).borrow_mut();
-            let at = cache
-                .ready(block)
-                .expect("ensure_block left the block resident");
-            // The hit is dated, or "least recently used" would be "first
-            // loaded" and the hot block would lose to a scan - the read
-            // count the cache's own tests pin starts with this line.
-            cache.touch(at);
-            f(cache.page(at))
-        })
+        // `f` is `FnOnce` and runs exactly once, on a slot still holding
+        // `block`: a retry did not copy anything out.
+        enum Step<R> {
+            Done(R),
+            /// The block was evicted between `ensure_block` and this borrow.
+            Retry,
+        }
+        let mut f = Some(f);
+        loop {
+            self.ensure_block(block);
+            // Test-only: take the clean ready way out between the ensure and
+            // the borrow, the state a miss on another core leaves when it
+            // chooses this block's way as `victim`. The retry below must read
+            // the block again instead of panicking (`docs/notes/` §3.124).
+            #[cfg(test)]
+            if take_evict_before_copy(block) {
+                crate::sync::irq::with(|cs| {
+                    self.cache.borrow(cs).borrow_mut().evict_for_test(block);
+                });
+            }
+            let step = crate::sync::irq::with(|cs| {
+                let mut cache = self.cache.borrow(cs).borrow_mut();
+                // `ensure_block` returning does not make the block its caller's:
+                // every way of the set may be clean and ready, and a miss on
+                // **another core** for a different block of the same set takes
+                // one as `victim` between the ensure's borrow and this one. One
+                // core cannot see it (nothing between the two yields, which is
+                // what the old `expect` was written from); four did - the live
+                // panic `ensure_block left the block resident` while `rustup`
+                // unpacked on the installed image (`docs/notes/` §3.124). The
+                // write door has always re-derived here (`Retry` in
+                // `write_block`); this is the read door catching up. The read
+                // itself is inside this borrow, so nothing can evict the block
+                // between the check and the copy-out.
+                let Some(at) = cache.ready(block) else {
+                    return Step::Retry;
+                };
+                // The hit is dated, or "least recently used" would be "first
+                // loaded" and the hot block would lose to a scan - the read
+                // count the cache's own tests pin starts with this line.
+                cache.touch(at);
+                let f = f.take().expect("the copy-out runs once");
+                Step::Done(f(cache.page(at)))
+            });
+            match step {
+                Step::Done(answer) => return answer,
+                Step::Retry => continue,
+            }
+        }
     }
 
     /// Make `block` resident, whatever it takes. The wait conditions read
@@ -6114,6 +6154,32 @@ mod tests {
     /// The byte pattern the QEMU gate writes to the real disk, mirrored here.
     fn pattern(i: usize) -> u8 {
         (i * 31 + 7) as u8
+    }
+
+    /// A read whose block another core evicts between the ensure and the
+    /// copy-out must read it again, not panic. The live reading this is the
+    /// pin for: `ensure_block left the block resident` (`src/vfs/ext4/mod.rs`,
+    /// the old `expect` in `cached_block`) while `rustup` unpacked on the
+    /// installed image on four cores (`docs/notes/` §3.124).
+    ///
+    /// The arm is exact and deterministic: the test names the block, so no
+    /// other test's read can consume it, and the eviction happens in the one
+    /// gap the race uses.
+    #[test]
+    fn a_read_whose_block_is_evicted_before_the_copy_answers_it() {
+        let fs = mounted(Arc::new(format()));
+        // `format_sized`'s layout for `format()`: 64 inodes at 128 bytes are
+        // eight inode-table blocks (5..13), so the root directory's own data
+        // block is 13 - metadata this image has and a read of it is one
+        // `cached_block`.
+        let root_dir_block = 13;
+        let mut want = [0u8; 1024];
+        fs.core.read_bytes(root_dir_block, 0, &mut want);
+
+        evict_before_next_copy_of(root_dir_block);
+        let mut got = [0u8; 1024];
+        fs.core.read_bytes(root_dir_block, 0, &mut got);
+        assert_eq!(got, want, "the re-read is the block, not the slot");
     }
 
     #[test]
@@ -14341,4 +14407,34 @@ mod tests {
         assert_eq!(again.read_at(at, &mut kept), Ok(4096));
         assert_eq!(kept, vec![0x5a; 4096], "the written bytes stayed");
     }
+}
+
+/// Test-only: the block whose next read must lose its way between
+/// `ensure_block` and the copy-out's borrow - another core's miss taking that
+/// clean, ready way as its `victim` in the gap (`docs/notes/` §3.124). A
+/// thread-local rather than a module global, because the host suite runs its
+/// tests in parallel and a read in another test must not consume the arm.
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+std::thread_local! {
+    static EVICT_BEFORE_COPY: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn evict_before_next_copy_of(block: u64) {
+    EVICT_BEFORE_COPY.with(|next| next.set(Some(block)));
+}
+
+#[cfg(test)]
+fn take_evict_before_copy(block: u64) -> bool {
+    EVICT_BEFORE_COPY.with(|next| {
+        if next.get() == Some(block) {
+            next.set(None);
+            true
+        } else {
+            false
+        }
+    })
 }
