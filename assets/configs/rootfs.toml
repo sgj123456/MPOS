@@ -72,12 +72,14 @@ rootfs.image_size = "8G"
 # and nothing else, so it only has to grow if those do. Read for both machines
 # for the same reason `image_size` is.
 rootfs.esp_size = "128M"
-# `mke2fs -O` features, comma-separated. The driver cannot honour two of the
-# defaults: a journal (nothing here replays one, and a crash would leave the
-# filesystem asking for a recovery this kernel cannot do) and metadata checksums
-# (every write would leave a stale one behind). An empty list means "whatever
-# mkfs decides".
-rootfs.mkfs_options = "^has_journal,^metadata_csum"
+# `mke2fs -O` features, comma-separated. The journal is **on**: the driver
+# writes one transaction per syscall-sized operation and replays the committed
+# log at mount, so a hard poweroff leaves the filesystem at one end of the
+# operation instead of with a name whose inode was freed (the `EUCLEAN` shape
+# measured in `docs/notes/03-filesystem.md` §3.127). Metadata checksums stay
+# off: every write would have to recompute them, and the journal is what the
+# crash rule needs. An empty list means "whatever mkfs decides".
+rootfs.mkfs_options = "has_journal,^metadata_csum"
 
 # Base packages that are always installed (do not modify unless needed).
 # `alpine-base` and `openrc` arrive through the shared core list

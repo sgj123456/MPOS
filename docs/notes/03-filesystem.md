@@ -915,3 +915,102 @@ which the holder's own lock makes unreachable in practice.
 
 Gate: both arms on the same tree, host `1765/0`; x86_64 `PASS 389 programs, 6 lanes, kunit
 492/0`; aarch64 `PASS 388 programs, 6 lanes, kunit 474/0` (`build/gate-cleartid.log`, `EXIT=0`).
+
+## §3.127 A hard poweroff no longer tears an `rmdir`: the journal is on and its commit point is ordered (item 450)
+
+**The damage was measured before anything was changed.** The extracted root partition of an
+installed image (`/tmp/opencode/mposprobe/root.ext4`, read with debugfs) carries three dirents
+under `.rustup/tmp/m8nlkrdzer3dopje_dir/rust-docs/share/doc/rust/html/` — `alloc`,
+`book/second-edition` and `clippy` — naming inodes **1898, 9149 and 9162**. Every one of those
+is a directory with `Links: 0`: a live name pointing at an inode the allocator has already
+handed back. That is §3.33/§3.34's shape (items 346/347) arriving again, by a different route.
+The guest sees it as `can't stat …: Data consistency error` while `rm -rf .rustup/` walks the
+tree, and OpenRC cannot create `/var/log/wtmp`: error 117, `EUCLEAN`, which is
+`VfsError::Unclean` (`src/uaccess.rs:64`, `crates/err/src/lib.rs:31`) answering a directory read
+whose inode is already free. `ERROR: bootmisc failed to start` is the same event one layer up.
+Nothing in the guest can reconstruct a zero-link inode; a retry loop only re-reads the damage.
+
+**Why the image arrived there is a build decision, not a stray write.** §3.85–§3.88 made a
+syscall's metadata edits one journal transaction, but both `begin_operation` and `end_operation`
+returned immediately when `sb.has_journal` was false — and every installed root and sweep
+medium was built with `-O ^has_journal,^metadata_csum` (`assets/configs/rootfs.toml`,
+`lay_ext4` in `xtask/src/disk.rs`, `xtask/src/config.rs`'s default). On those volumes the
+promise was never in force: one `rmdir` dropped its name, two records, two bitmaps, a group
+descriptor and the superblock as separate write-back batches in cache-scan order, and the
+harness exits QEMU without unmounting. A hard poweroff inside that window is the measured shape.
+
+**The medium can honour a barrier; the writer was not asking for one.** An 8 GiB
+`-O ^metadata_csum` image puts an extent-mapped 64 MiB journal in inode 8 (blocks 1081344–
+1097727 at 4 KiB blocks, 16384 log blocks), and `Journal features: (none)` means narrow tags.
+QEMU's disks use the writeback cache and virtio-blk implements `flush`, so an ordered commit
+point is available. Four changes use it:
+
+1. **The journal is on by default.** `rootfs.toml`, `xtask/src/config.rs`, `lay_ext4` and the
+   sweep medium now request `has_journal,^metadata_csum`. Mount reads the log's head first:
+   replay runs whenever `has_journal && s_start != 0`, and a clean volume (`s_start == 0`)
+   reads one block instead of all 16384. A stale `INCOMPAT_RECOVER` on a clean log is cleared
+   with the superblock checksum recomputed; the mount becomes writable only after a successful
+   replay when `metadata_csum_ok`. A log this driver cannot replay still mounts read-only.
+2. **The commit point is ordered behind a device flush.** `journal_transaction` writes the
+   descriptor, data and commit block straight to the device (`dev.write_at`, never through the
+   cache) and flushes; only then does it write `s_sequence`/`s_start` in the journal superblock
+   — the commit point — and flush again; then home blocks and flush; then `s_start = 0` with
+   the measured `+1` sequence and a final flush. A crash before phase 2 leaves a log no mount
+   replays and untouched homes; a crash after it replays the same transaction again. The head
+   is read straight from the device for the same reason the log blocks bypass the cache.
+3. **One transaction at a time.** A park-based `JournalGate` (owner token, re-entrant depth,
+   waiters) is taken for the whole operation, not just its commit: another core's write-back
+   pass cannot send half an edit set, and a second transaction cannot overwrite the log's one
+   descriptor. `begin_operation`/`end_operation` take and leave it; nested operations only
+   deepen the hold. `update_block` takes it on journaled volumes for non-operation edits too,
+   closing the race where an edit slipped in while the gate was being acquired.
+4. **The operation's edits are bounded and ordered.** They live in a per-core map outside the
+   cache's dirty set, keyed by gate ownership; the owner sees them through its read overlay and
+   every affected cache way is forgotten after commit, waiting on in-flight fills. A map over
+   `OPERATION_MAP_MAX` (4 MiB, four times the dirty window) commits its current bytes as a
+   transaction and starts again while the operation and its gate stay open; because every
+   writer records blocks in a crash-safe order, the part that went early is always a **prefix**
+   of the operation, never its dangerous tail. `commit_edits` uses `journal_claims`, which
+   splits by the log's free range and a descriptor's exact `(block_size - 28) / 8` tag bound
+   into several committed transactions, direct-writing only the part the log refuses at all.
+
+**A release-only defect in the overlay, found by the guest.** The owner's read overlay copied the map's bytes into its local buffer inside a `debug_assert!`; a release build strips that call, so every block an operation edited was handed to the writer as **zeros**. Host tests run with assertions on and stayed green, while the aarch64 root - built in `--release` - failed to create even `/mnt/share` with `NoSpace`: the zeroed group descriptor reported no free blocks. The copy is now an ordinary call whose answer decides whether the overlay is used, with a fall-through to committed bytes if the map was drained between the membership test and the read. The guest's root-file pins (`t-xattr`, `t-mknod`) are the discriminator no debug host suite can give.
+
+A descriptor's first tag carries the 16-byte uuid, so a full descriptor is `(len - 28) / 8`
+entries; the old `(len - 20) / 8` let the last tag run eight bytes past its block. A block whose
+own first word is the journal magic is logged with that word **zeroed** and the tag's `ESCAPE`
+flag set, restored by replay; storing the magic would let a torn-tail scanner mistake payload
+for a header. A journal declaring `s_wide_tags`/`64BIT` is refused by the writer, which
+direct-writes and flushes instead: only narrow tags are laid down, and a log even this driver's
+own reader would misparse is worse than no atomicity.
+
+**Pins.** `an_operation_holds_its_blocks_out_of_the_write_back_set` and
+`a_nested_operation_commits_once` measure the gate's ownership and re-entrancy;
+`an_operation_split_by_its_memory_bound_keeps_both_halves` shrinks the cap so a create crosses
+it and checks both prefixes after remount; `a_wide_tag_journal_is_written_directly_not_misparsed`
+checks the refusal leaves the log's head alone and the bytes on the medium;
+`a_stale_recovery_flag_is_cleared_when_the_log_is_clean` checks `INCOMPAT_RECOVER` is cleared;
+`an_escaped_log_block_hides_the_magic_and_replay_puts_it_back` reads the escaped copy from the
+**data** block (`s_first + 1`, not the descriptor at `s_first`) and replay's restoration; the
+`a_crash_in_an_rmdir_leaves_the_name_and_the_inode_together` sweep derives its write count from
+a clean run and freezes every write point, asserting the name exists iff the inode is still
+allocated. Its counterfactual is the damage above: with the operation and journal off, the name
+survives a freed inode. Host `vfs::ext4`: **213 passed, 0 failed**.
+
+Gate: both arms on the same tree, host `1775/0`; x86_64 `PASS 389 programs, 6 lanes, kunit
+492/0`; aarch64 `PASS 388 programs, 6 lanes, kunit 474/0` (`build/gate-journal-green.log`,
+`EXIT=0`). This machine needed `MPOS_TEST_QUIET=180`: `t-mmap-count` took 84 s in a one-lane
+run against a 76 s baseline, so the default 90 s no-output limit fired on the six-lane aarch64
+sweep before that program printed; with the wider window every program passed. `cargo xtask
+clippy` within the ratchet on all six arms, both fmt workspaces clean.
+
+**Named divergences.** A volume without a journal deliberately keeps the old write-back
+behaviour: `begin_operation` returns early and no transaction promise is made, so an existing
+pre-fix image is still damaged until it is rebuilt with a journal or repaired by the host's
+`e2fsck`. A `64BIT` journal is read and replayed but written directly (wide tags are not laid
+down); checksummed journals remain refused at parse. The writer uses one head position per
+transaction and has no wraparound path — a log whose free range is shorter than an operation
+splits into committed prefixes, but a wrap is not exercised here (item 441 measured the
+reader's wrap separately). `INCOMPAT_RECOVER` is cleared on a clean mount rather than left for
+the next checker; a volume whose superblock checksum cannot be recomputed is left alone and
+mounted read-only.

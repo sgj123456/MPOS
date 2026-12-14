@@ -1170,7 +1170,11 @@ pub fn descriptor_block(
     entries: &[(u64, bool)],
     block: &mut [u8],
 ) -> bool {
-    if entries.is_empty() || entries.len() > (block.len().saturating_sub(20)) / 8 {
+    // The first tag carries the 16-byte uuid after it, so `n` tags occupy
+    // `12 + 8n + 16` bytes; the bound is therefore `(len - 28) / 8`, not
+    // `(len - 20) / 8` (which would let the last tag run eight bytes past a
+    // full block - measured by the writer's own round-trip test, §3.127).
+    if entries.is_empty() || entries.len() > (block.len().saturating_sub(28)) / 8 {
         return false;
     }
     block.fill(0);
@@ -1247,5 +1251,17 @@ mod writer_tests {
         commit_block(7, &mut commit_bytes);
         assert_eq!(commit(&commit_bytes[..]), Some(7));
         assert!(!descriptor_block(7, &UUID, &[], &mut block));
+
+        // A descriptor names at most `(len - 28) / 8` blocks: the first tag
+        // carries the 16-byte uuid, so one more would run past the block. The
+        // bound is the one `Core::journal_capacity` asks, and one tag over it
+        // is refused rather than written off the end.
+        let max = (1024 - 28) / 8;
+        let full: Vec<(u64, bool)> = (0..max as u64).map(|n| (n + 1, false)).collect();
+        assert!(descriptor_block(9, &UUID, &full, &mut block));
+        let read = descriptor(&block[..], &UUID).expect("a full descriptor");
+        assert_eq!(read.tags.len(), max);
+        let over: Vec<(u64, bool)> = (0..=max as u64).map(|n| (n + 1, false)).collect();
+        assert!(!descriptor_block(9, &UUID, &over, &mut block));
     }
 }

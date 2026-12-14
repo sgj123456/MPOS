@@ -141,17 +141,18 @@ pub fn build_rootfs(build_dir: &Path, profile: &str, arch: Arch) -> Result<()> {
 
     if full_install {
         // The ESP gets FAT32, and the root filesystem is whatever the config
-        // says - ext4 today, mounted by the kernel's ext2/ext4 driver. Two
-        // features are refused, because the driver cannot honour either:
-        // `has_journal`, since a crash then leaves RECOVER set and nothing
-        // here replays a journal - the image would come up read-only until a
-        // Linux fsck ran - and `metadata_csum`, since every write would leave
-        // behind a checksum this kernel cannot recompute. `64bit` stays on:
-        // the driver reads the high halves now, and a 2 GiB image exercises
-        // them for free. `-F` because the image still carries the filesystem
-        // the last run put there, and `mke2fs` otherwise stops to ask about
-        // overwriting it; `-E nodiscard` because these blocks are a sparse
-        // file and discarding them is wasted work.
+        // says - ext4 today, mounted by the kernel's ext2/ext4 driver. The
+        // config turns the journal **on**: the driver commits an operation as
+        // one transaction and replays the committed log at mount, so a hard
+        // poweroff cannot leave the torn `rmdir` that reads `EUCLEAN`
+        // (`docs/notes/03-filesystem.md` §3.127). `metadata_csum` stays off,
+        // since every write would have to recompute a checksum the driver's
+        // paths do not maintain. `64bit` stays on: the driver reads the high
+        // halves now, and a 2 GiB image exercises them for free. `-F` because
+        // the image still carries the filesystem the last run put there, and
+        // `mke2fs` otherwise stops to ask about overwriting it; `-E nodiscard`
+        // because these blocks are a sparse file and discarding them is wasted
+        // work.
         utils::run_status(
             Command::new("mkfs.fat")
                 .args(["-F32", "-n", "EFI"])

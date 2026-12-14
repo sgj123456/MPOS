@@ -4,13 +4,16 @@
 //! it is a tree, decided image by image and inode by inode.
 //!
 //! Everything runs through one design choice: the block cache is
-//! *write-through*. Every modification lands on the disk before the call
-//! returns, so the cache is the only state an [`Ext4Fs`] owns - dropping it
-//! loses nothing, and a second mount over the same device sees every write.
-//! That costs one extra write per allocation (counter blocks get rewritten
-//! immediately) and buys crash-plain semantics with no dirty tracking, no
-//! flush path and no journal - the right trade for a kernel whose storage
-//! lives in a QEMU image.
+//! *write-back*, bounded at [`DIRTY_WATERMARK`]. Every modification is an edit
+//! to a cached block; a pass hands the dirty blocks to the device, and an
+//! `fsync`-shaped caller asks the device to make them durable. On a volume
+//! with a journal (which is what the build lays down, `assets/configs/
+//! rootfs.toml`) a syscall-sized operation is one committed transaction
+//! ([`Core::begin_operation`]/[`Core::end_operation`]), so a crash between two
+//! metadata writes replays to one end of the operation instead of leaving the
+//! name and the inode apart (`docs/notes/03-filesystem.md` §3.84-§3.88,
+//! §3.127). A volume without one keeps the older trade: the edits reach the
+//! device in write-back order, and the crash window is the one §3.53 measured.
 //!
 //! Allocation is first-fit: scan the group descriptors for a group with free
 //! blocks or inodes, scan that group's bitmap for a zero bit, set it, and
@@ -83,6 +86,28 @@ fn vfs_kind(data: &InodeData) -> NodeKind {
 /// is paid once per block instead of once per edit. The measurement behind the
 /// number is `docs/notes/` §3.37.
 pub(crate) const DIRTY_WATERMARK: usize = 256;
+
+/// How many bytes one operation's edit map may hold before the operation is
+/// split into several committed transactions.
+///
+/// The map is the one store in this file a single syscall can grow without a
+/// natural ceiling: freeing a large file edits one bitmap block per allocation
+/// group and every extent-tree leaf it can reach, so a big enough `unlink`
+/// would hold tens of megabytes of block images in the heap - and the global
+/// allocator panics on OOM (`AGENTS.md` §3). A committed **prefix** of the
+/// operation is the crash-safe half (every writer records its blocks in an
+/// order where a prefix names only what exists), so passing this ceiling
+/// commits what is there and starts the map again rather than failing the
+/// call. 4 MiB is four times the cache's own dirty window at 4 KiB blocks and
+/// bounded by the same order of magnitude (`DIRTY_WATERMARK`).
+const OPERATION_MAP_MAX: usize = 4 * 1024 * 1024;
+
+/// One operation's collected edits, in the order the writers recorded them.
+///
+/// A block number and the bytes the operation left in it. The order is the
+/// crash-safe one: a committed prefix names only what exists, which is what
+/// lets an operation that outgrows the map or the log commit in pieces.
+type OperationEdits = Vec<(u64, Vec<u8>)>;
 
 /// How many hidden attribute inodes one mount remembers for sharing.
 ///
@@ -195,6 +220,12 @@ pub(crate) const SET_WAIT: u8 = 9;
 /// is a park site of its own so one `wchan` answers "re-entry" instead of
 /// leaving it to be inferred from a boot (`docs/notes/` §7 R.9).
 pub(crate) const REENTRY_WAIT: u8 = 10;
+
+/// A task waiting its turn to commit a journal transaction: the log is a ring
+/// with one head, so two transactions at once would overwrite each other's
+/// descriptors. It is a park site of its own for the same reason the others
+/// are: `/proc/<pid>/wchan` says which wait a quiet machine is in.
+pub(crate) const JOURNAL_WAIT: u8 = 11;
 
 /// Whether each task slot is inside a claim's device transfer right now, read
 /// by the scratch wait to tell re-entry from ordinary contention. Machine-only:
@@ -386,6 +417,145 @@ mod claim_park {
     }
 }
 
+/// One journal transaction at a time, with a park instead of a spin.
+///
+/// The log is a ring with a single head: a transaction writes its descriptor,
+/// data, commit and the journal superblock at fixed positions from `s_first`,
+/// so two tasks committing at once would interleave those blocks and commit
+/// each other's data under the wrong sequence. The driver had no such lock
+/// while no image carried a journal (`begin_operation` refused on every real
+/// volume); enabling the journal on the installed roots is what makes the
+/// omission reachable on four cores, and `docs/notes/03-filesystem.md` §3.127
+/// measures the pair of transactions the old shape could merge.
+///
+/// It is a **sleeping** lock, not a `Reentrant`: a transaction parks on the
+/// device, so a spin here would burn a core for a transfer's whole latency.
+/// Worse, a task preempted on a core holding it would leave every other
+/// core spinning for ever. The owner is the running task's slot (`0` is
+/// nobody, so the token is offset by one); a waiter registers itself before
+/// every sleep and re-asks after each wake, the same shape every claim wait in
+/// this file takes.
+struct JournalGate {
+    owner: core::sync::atomic::AtomicUsize,
+    /// How many times the owner has entered without leaving. Only the owner
+    /// writes it, which is what makes a plain atomic enough: an operation
+    /// that asks its own drain to run (a fill's blocking flush) must not park
+    /// against itself, and the transaction's own re-entry is the same fact.
+    depth: core::sync::atomic::AtomicUsize,
+    waiters: RefLock<Vec<crate::sched::policy::TaskId>>,
+}
+
+impl JournalGate {
+    const fn new() -> Self {
+        Self {
+            owner: core::sync::atomic::AtomicUsize::new(0),
+            depth: core::sync::atomic::AtomicUsize::new(0),
+            waiters: RefLock::new(Vec::new()),
+        }
+    }
+
+    /// Whether the running task is the one that holds the log.
+    ///
+    /// A nested flush asked from there must go straight to the device: its
+    /// blocks are the transaction's own, and putting them through a second
+    /// transaction would log the log.
+    fn owned_by_current(&self) -> bool {
+        self.owner.load(Ordering::SeqCst) == claim_park::me().0 + 1
+    }
+
+    /// How deep the current owner is. Meaningful only while
+    /// [`JournalGate::owned_by_current`] holds; the host build and the
+    /// machine both read it from the task that owns the gate.
+    fn depth(&self) -> usize {
+        self.depth.load(Ordering::SeqCst)
+    }
+
+    /// Take the gate and hold it until [`JournalGate::leave`].
+    ///
+    /// Re-entrant for its owner, so an operation that spans several calls
+    /// (the syscall's `begin`..`end`) and a flush asked from inside it share
+    /// one hold rather than deadlocking on each other.
+    fn enter(&self) {
+        let token = claim_park::me().0 + 1;
+        loop {
+            match self.owner.load(Ordering::Acquire) {
+                0 => {
+                    if self
+                        .owner
+                        .compare_exchange(0, token, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        self.depth.store(1, Ordering::Release);
+                        return;
+                    }
+                }
+                held if held == token => {
+                    self.depth.fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
+                _ => {}
+            }
+            claim_park::wait(
+                JOURNAL_WAIT,
+                || self.owner.load(Ordering::Acquire) == 0,
+                || {
+                    let me = claim_park::me();
+                    crate::sync::irq::with(|cs| {
+                        let mut waiters = self.waiters.borrow(cs).borrow_mut();
+                        if !waiters.contains(&me) {
+                            waiters.push(me);
+                        }
+                    });
+                },
+            );
+        }
+    }
+
+    /// Leave one hold. The outermost one releases the gate and wakes every
+    /// task parked on it.
+    fn leave(&self) {
+        if !self.owned_by_current() {
+            return;
+        }
+        if self.depth.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        self.owner.store(0, Ordering::Release);
+        let woken = crate::sync::irq::with(|cs| {
+            core::mem::take(&mut *self.waiters.borrow(cs).borrow_mut())
+        });
+        claim_park::wake(woken);
+    }
+
+    fn acquire(&self) -> JournalGuard<'_> {
+        self.enter();
+        JournalGuard { gate: self }
+    }
+}
+
+struct JournalGuard<'a> {
+    gate: &'a JournalGate,
+}
+
+impl Drop for JournalGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.leave();
+    }
+}
+
+/// One block a transaction must write, with the bytes to write there.
+///
+/// `slot` names the cache way the bytes were claimed out of when they came
+/// from a write-back pass, so the claim can be ended once the device has
+/// them. An operation's own edits live in its map, not in a cache claim
+/// ([`Core::update_block_in_operation`]), so their blocks carry `None` and
+/// there is nothing to end after the transaction applies them.
+struct Claim {
+    slot: Option<usize>,
+    block: u64,
+    bytes: alloc::vec::Vec<u8>,
+}
+
 /// The filesystem state shared by every inode of one mount.
 struct Core {
     dev: Arc<dyn BlockDev>,
@@ -459,14 +629,18 @@ struct Core {
     /// one nobody applied - only a fresh mount retries it (§3.61).
     recovery_failed: core::sync::atomic::AtomicBool,
     orphan_failed: core::sync::atomic::AtomicBool,
-    /// Whether this task is inside the journal's own write path.
+    /// Whether the running task is inside the journal's own write path.
     ///
-    /// A transaction's blocks are written through [`Core::update_block`], which
-    /// marks them dirty and can itself ask for a write-back flush - and that
-    /// flush must not open a second transaction over the first one's blocks.
-    /// Replay sets it too: applying a committed log with the journal on would
-    /// log the log (§3.62).
+    /// The journal's blocks are written straight to the device
+    /// ([`Core::journal_transaction`]), so they never become cache-dirty and
+    /// no write-back pass can move them; but the *home* blocks replay applies
+    /// go through [`Core::update_block`], and a nested flush from there must
+    /// not open a second transaction over the first one's blocks. Replay sets
+    /// it too, for the same reason: applying a committed log with the journal
+    /// on would log the log (§3.62).
     journaling: core::sync::atomic::AtomicBool,
+    /// The one transaction the log can commit at a time ([`JournalGate`]).
+    journal_gate: JournalGate,
     /// The journal inode's parsed shape and its first block, read once at mount.
     ///
     /// The writer asks for it from inside a write-back batch, where the batch's
@@ -475,8 +649,13 @@ struct Core {
     /// driver never writes the journal inode, so its shape is the mount's
     /// constant (§3.62).
     journal_meta: RefLock<Option<(InodeData, u64)>>,
-    /// The blocks one syscall operation edited, in the order the edits happened,
-    /// while that operation is open (`begin_operation`); `None` otherwise.
+    /// Whether an operation is open on this mount, for the write path's fast
+    /// check: false costs one atomic load, and true means the map below may
+    /// hold the block being asked about.
+    operation: core::sync::atomic::AtomicBool,
+    /// The blocks one syscall operation edited, with the bytes it left there,
+    /// in first-edit order, while that operation is open (`begin_operation`);
+    /// `None` otherwise.
     ///
     /// The store's send-off is a write-back batch (§3.54), and a batch is one
     /// journal transaction only if nothing flushes between the edits. A multi-
@@ -484,7 +663,16 @@ struct Core {
     /// then hand exactly them to one transaction (`end_operation`), or a pass
     /// that runs between the edits splits them across transactions - the torn
     /// rename whose states §3.80 measured. This is that hold.
-    edits: RefLock<Option<Vec<u64>>>,
+    ///
+    /// The bytes live here rather than in the cache's dirty set because the
+    /// set is scanned by *any* flush, while these bytes may not reach the
+    /// medium before the transaction that names them (§3.127). The map is
+    /// authoritative for the operation's own reads, which is what makes a
+    /// second edit build on the first even if the cache way was evicted and
+    /// refilled with the medium's older bytes in between; the commit forgets
+    /// every way still holding those older bytes once the home blocks are
+    /// durable.
+    edits: RefLock<Option<OperationEdits>>,
 }
 
 impl Core {
@@ -779,7 +967,9 @@ impl Core {
             recovery_failed: core::sync::atomic::AtomicBool::new(false),
             orphan_failed: core::sync::atomic::AtomicBool::new(false),
             journaling: core::sync::atomic::AtomicBool::new(false),
+            journal_gate: JournalGate::new(),
             journal_meta: RefLock::new(None),
+            operation: core::sync::atomic::AtomicBool::new(false),
             edits: RefLock::new(None),
             dev,
             sb,
@@ -822,11 +1012,9 @@ impl Core {
                     });
                 }
             }
-            core.journaling
-                .store(true, core::sync::atomic::Ordering::Relaxed);
+            // `replay_journal` takes the transaction gate and marks the task
+            // as inside the log's write path itself.
             let replayed = core.replay_journal();
-            core.journaling
-                .store(false, core::sync::atomic::Ordering::Relaxed);
             match replayed {
                 Ok(()) => {
                     let writable = core.sb.metadata_csum_ok;
@@ -1094,58 +1282,91 @@ impl Core {
     /// losing them. The next `s_sequence` is the measured `+2` (what e2fsck
     /// writes; the derivation is not measured and is named, §3.60).
     fn replay_journal(&self) -> Result<(), &'static str> {
-        let (bytes, data) = self.read_journal()?;
-        let block_size = self.block_size();
-        let blocks: alloc::vec::Vec<&[u8]> = bytes.chunks_exact(block_size).collect();
-        let superblock = mpos_ext4::journal::Super::parse(blocks[0])
-            .ok_or("the journal's superblock does not parse")?;
-        if superblock.start == 0 {
-            return Ok(());
-        }
-        let plan = mpos_ext4::journal::plan(&blocks, &superblock, &self.sb.uuid, self.sb.has_64bit)
-            .ok_or("the journal is not a log this driver can replay")?;
-        let mut scratch = alloc::vec![0u8; block_size];
-        let applied = mpos_ext4::journal::apply(&plan, &mut scratch, |block, data| {
-            if data.len() > block_size || !self.block_is_live(block) {
-                return false;
+        // The mount is the first transaction the log sees, and it runs under
+        // the same one-at-a-time rule the writer does: without the gate a
+        // later transaction could overwrite the descriptor this replay is
+        // walking. It also marks the replaying task as inside the log's own
+        // write path, because its home-block writes go through the cache.
+        let _gate = self.journal_gate.acquire();
+        self.journaling.store(true, Ordering::SeqCst);
+        let replayed = self.replay_journal_locked();
+        self.journaling.store(false, Ordering::SeqCst);
+        replayed
+    }
+
+    fn replay_journal_locked(&self) -> Result<(), &'static str> {
+        // Read only the head first. `read_journal` allocates and reads the
+        // whole log (up to 64 MiB), and a clean volume - every boot whose
+        // last one ended in a checkpoint - has nothing for it. This is the
+        // difference between a mount that reads one block and one that reads
+        // sixteen thousand for nothing.
+        let (data, superblock) = self.journal_shape()?;
+        if superblock.start != 0 {
+            let (bytes, _) = self.read_journal()?;
+            let block_size = self.block_size();
+            let blocks: alloc::vec::Vec<&[u8]> = bytes.chunks_exact(block_size).collect();
+            let plan =
+                mpos_ext4::journal::plan(&blocks, &superblock, &self.sb.uuid, self.sb.has_64bit)
+                    .ok_or("the journal is not a log this driver can replay")?;
+            let mut scratch = alloc::vec![0u8; block_size];
+            let applied = mpos_ext4::journal::apply(&plan, &mut scratch, |block, data| {
+                if data.len() > block_size || !self.block_is_live(block) {
+                    return false;
+                }
+                self.update_block(block, |page| {
+                    page[..data.len()].copy_from_slice(data);
+                    true
+                })
+            });
+            if !applied {
+                return Err("a journal write could not be applied");
             }
-            self.update_block(block, |page| {
-                page[..data.len()].copy_from_slice(data);
+            // The home blocks reach the medium before the log is declared
+            // clean: the same phase order the writer takes (§3.127). Without
+            // the device flush here, a crash could keep the checkpoint and
+            // lose the very writes it checkpointed.
+            self.flush_all();
+            let _ = self.dev.flush();
+            let start_block = self
+                .extent_lookup(&data, 0)
+                .ok_or("the journal has no first block")?;
+            let next = superblock.sequence.wrapping_add(2);
+            self.update_block(start_block, |page| {
+                page[24..28].copy_from_slice(&next.to_be_bytes());
+                page[28..32].copy_from_slice(&0u32.to_be_bytes());
                 true
-            })
-        });
-        if !applied {
-            return Err("a journal write could not be applied");
+            });
+            self.flush_all();
+            let _ = self.dev.flush();
         }
-        self.flush_all();
-        let start_block = self
-            .extent_lookup(&data, 0)
-            .ok_or("the journal has no first block")?;
-        let next = superblock.sequence.wrapping_add(2);
-        self.update_block(start_block, |page| {
-            page[24..28].copy_from_slice(&next.to_be_bytes());
-            page[28..32].copy_from_slice(&0u32.to_be_bytes());
-            true
-        });
-        // The filesystem's own superblock says whether a transaction may be
-        // unapplied. It is cleared in the same batch as the checkpoint, and
-        // its checksum is recomputed by the same path a write takes.
-        self.update_block(self.sb.sb_block, |page| {
-            let at = self.sb.sb_off;
-            if at + 96 + 4 > page.len() {
-                return false;
-            }
-            let incompat = le32(page, at + 96);
-            if incompat & INCOMPAT_RECOVER != 0 {
+        // A `needs_recovery` bit with no transaction left to apply is the
+        // state a completed recovery leaves behind: clear it, or a later
+        // e2fsck looks for a log this mount has already checkpointed. It is
+        // written after any replay, in the same batch as the checkpoint. A
+        // volume whose checksum this driver cannot recompute is left alone -
+        // it mounts read-only, and writing its superblock would be the guess
+        // that mode exists to refuse.
+        if self.sb.metadata_csum_ok {
+            let cleared = self.update_block(self.sb.sb_block, |page| {
+                let at = self.sb.sb_off;
+                if at + 96 + 4 > page.len() {
+                    return false;
+                }
+                let incompat = le32(page, at + 96);
+                if incompat & INCOMPAT_RECOVER == 0 {
+                    return false;
+                }
                 set32(page, at + 96, incompat & !INCOMPAT_RECOVER);
                 if self.sb.has_metadata_csum {
                     let csum = csum::sb_csum(&page[at..at + 1020]);
                     set32(page, at + 1020, csum);
                 }
+                true
+            });
+            if cleared {
+                self.flush_all();
             }
-            true
-        });
-        self.flush_all();
+        }
         let _ = self.dev.flush();
         Ok(())
     }
@@ -1231,6 +1452,25 @@ impl Core {
     /// one as `victim` in the gap - hence the retry below
     /// (`docs/notes/` §3.124).
     fn cached_block<R>(&self, block: u64, f: impl FnOnce(&[u8]) -> R) -> R {
+        // The operation owner reads its own uncommitted bytes first: they live
+        // in its map, and the cache way may have been evicted and refilled with
+        // the old bytes while the operation was open (§3.127). Every other
+        // reader sees the committed state, which is what the gate is for.
+        if self.editing_here() && self.has_operation_block(block) {
+            let mut bytes = alloc::vec![0u8; self.block_size()];
+            // The copy is the point, not the answer: `has_operation_block`
+            // already answered true, so a false here would mean the map was
+            // drained between the two questions - impossible while this task
+            // owns the gate. The zero buffer is never a valid base for `f`:
+            // asking the question inside a `debug_assert!` let a release
+            // build strip the copy and zero every block an operation edited
+            // (measured on the aarch64 root, §3.127).
+            if self.read_operation_block(block, &mut bytes) {
+                return f(&bytes);
+            }
+            // Fall through to the committed bytes rather than answer with a
+            // block of zeros if that invariant is ever broken.
+        }
         // `f` is `FnOnce` and runs exactly once, on a slot still holding
         // `block`: a retry did not copy anything out.
         enum Step<R> {
@@ -1609,104 +1849,269 @@ impl Core {
         })
     }
 
-    /// Note that `block` was edited while an operation is open. Cheap and a
-    /// no-op for every ordinary write (the option is `None`).
-    fn note_edit(&self, block: u64) {
+    /// Make sure the cache no longer serves `block`: the next read loads it
+    /// from the medium.
+    ///
+    /// A journal transaction calls this once its home blocks are durable. The
+    /// window it closes is narrow and real: the operation's edits live in its
+    /// map, not in the cache, so another core may miss this block mid-operation
+    /// and fill its way with the **old** bytes; left there, the clean stale way
+    /// would answer every later read for the rest of the boot (§3.127). A way
+    /// whose fill is still in flight is waited for, because the transfer lands
+    /// after this call otherwise.
+    fn forget_block(&self, block: u64) {
+        loop {
+            let mut woken = Vec::new();
+            let held = crate::sync::irq::with(|cs| {
+                let mut cache = self.cache.borrow(cs).borrow_mut();
+                if let Some(at) = cache.loading(block) {
+                    return Some(at);
+                }
+                woken = cache.forget(block);
+                None
+            });
+            claim_park::wake(woken);
+            let Some(at) = held else { return };
+            claim_park::wait(
+                SLOT_WAIT,
+                || !self.with_cache(|cache| cache.loading(block).is_some()),
+                || self.with_cache_mut(|cache| cache.wait_on(at, claim_park::me())),
+            );
+        }
+    }
+
+    /// Whether an operation is open on this mount, for the write path's fast
+    /// check. The answer is only used to decide whether to look at the map, so
+    /// the relaxed load is enough: a false that is one instruction stale costs
+    /// nothing, and a true that is stale costs one locked lookup.
+    fn operation_open(&self) -> bool {
+        self.operation.load(Ordering::Relaxed)
+    }
+
+    /// Whether the operation that is open belongs to the running task.
+    ///
+    /// Only its own edits are in the map, and only it may see them as current:
+    /// another task's edit must be built from the last committed bytes, never
+    /// from a prefix this operation has not made durable yet (§3.127).
+    fn editing_here(&self) -> bool {
+        self.operation_open() && self.journal_gate.owned_by_current()
+    }
+
+    /// Whether the open operation has edited `block`.
+    fn has_operation_block(&self, block: u64) -> bool {
+        crate::sync::irq::with(|cs| {
+            self.edits
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .is_some_and(|edits| edits.iter().any(|(at, _)| *at == block))
+        })
+    }
+
+    /// Copy the bytes the open operation left in `block` into `dst`.
+    ///
+    /// `dst` is the caller's buffer, sized and allocated before this call:
+    /// cloning the map's entry here would allocate while the map's lock is
+    /// held, which is the shape the lock rules forbid (`AGENTS.md` §3).
+    /// Answers whether the operation had the block; `false` leaves `dst`
+    /// untouched.
+    fn read_operation_block(&self, block: u64, dst: &mut [u8]) -> bool {
+        crate::sync::irq::with(|cs| {
+            let edits = self.edits.borrow(cs).borrow();
+            let Some(edits) = edits.as_ref() else {
+                return false;
+            };
+            let Some((_, bytes)) = edits.iter().find(|(at, _)| *at == block) else {
+                return false;
+            };
+            dst[..bytes.len()].copy_from_slice(bytes);
+            true
+        })
+    }
+
+    /// Record `block`'s bytes as part of the open operation's transaction,
+    /// keeping the position of its first edit.
+    ///
+    /// The order is what makes a set that has to go out early a *prefix* of
+    /// the operation rather than an arbitrary subset: every writer of these
+    /// blocks writes them in a crash-safe order (a name is removed before the
+    /// inode it named is freed, an inode is written before a name points at
+    /// it), so a prefix is recoverable and the dangerous half - the later
+    /// write without the earlier one - cannot be the map's own list.
+    fn record_edit(&self, block: u64, bytes: alloc::vec::Vec<u8>) {
         crate::sync::irq::with(|cs| {
             let mut edits = self.edits.borrow(cs).borrow_mut();
-            if let Some(blocks) = &mut *edits {
-                blocks.push(block);
+            let Some(list) = edits.as_mut() else {
+                return;
+            };
+            match list.iter_mut().find(|(at, _)| *at == block) {
+                Some(entry) => entry.1 = bytes,
+                None => list.push((block, bytes)),
             }
         });
     }
 
-    /// Whether a syscall operation is holding its edits back.
-    fn operation_open(&self) -> bool {
-        crate::sync::irq::with(|cs| self.edits.borrow(cs).borrow().is_some())
+    /// The bytes an open operation has collected so far - the bound the map
+    /// is held to ([`OPERATION_MAP_MAX`]).
+    fn operation_memory(&self) -> usize {
+        crate::sync::irq::with(|cs| {
+            self.edits
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .map_or(0, |edits| edits.iter().map(|(_, bytes)| bytes.len()).sum())
+        })
     }
 
-    /// Open an operation: from here until `end_operation`, blocks edited by
-    /// this task's operation are recorded instead of being flushed by a
-    /// write-back watermark pass.
+    /// Commit what the open operation has edited so far and start a fresh
+    /// map, keeping the operation open.
+    ///
+    /// The committed set is a **prefix** of the operation, which is the
+    /// crash-safe half: every writer records its blocks in an order where a
+    /// prefix still names only what exists (the name before the inode it
+    /// named, an inode before the name that reaches it). This is the shape
+    /// Linux's handle restart takes when an operation outgrows one
+    /// transaction, and it is what keeps [`OPERATION_MAP_MAX`] from turning a
+    /// large `unlink` into an allocation the machine cannot pay.
+    fn commit_open_operation(&self) {
+        let edits =
+            crate::sync::irq::with(|cs| match self.edits.borrow(cs).borrow_mut().as_mut() {
+                Some(edits) => core::mem::take(edits),
+                None => Vec::new(),
+            });
+        if !edits.is_empty() {
+            self.commit_edits(edits);
+        }
+    }
+
+    /// [`Core::update_block`] while this task holds an open operation: the
+    /// edit lands in the operation's map, which the commit writes as one
+    /// transaction, rather than in the cache's dirty set, which any write-back
+    /// pass may send (§3.127).
+    ///
+    /// The base is the map's own bytes for a block edited earlier in this
+    /// operation (so a second edit builds on the first even if the cache way
+    /// was evicted in between), else the cache's copy, which is the newest
+    /// committed bytes - possibly itself dirty from an edit that committed
+    /// before this operation opened.
+    fn update_block_in_operation(&self, block: u64, f: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        let mut bytes = alloc::vec![0u8; self.block_size()];
+        if !self.read_operation_block(block, &mut bytes) {
+            self.cached_block(block, |page| bytes.copy_from_slice(page));
+        }
+        if !f(&mut bytes) {
+            return false;
+        }
+        self.record_edit(block, bytes);
+        if self.operation_memory() > OPERATION_MAP_MAX {
+            self.commit_open_operation();
+        }
+        true
+    }
+
+    /// Open an operation: from here until `end_operation`, this task's edits
+    /// are collected in one map and made durable as one journal transaction.
+    ///
+    /// The gate is taken for the whole span, not only for the commit, for two
+    /// reasons four cores make concrete. The edits must not be flushed by
+    /// another task's write-back pass halfway through - exactly the torn set
+    /// §3.127 measures - and the log has one head, so a second transaction
+    /// committing in the middle would overwrite this one's descriptor. A
+    /// nested operation only deepens the hold; the outer `end_operation` is
+    /// the one that commits.
     pub(crate) fn begin_operation(&self) {
         // An operation is a *transaction* only where there is a journal. On a
         // volume without one there is nothing to make the edits one durable
         // set, so the old behaviour - the edits stay in the cache until a
-        // write-back pass - is kept rather than paying a barrier for a promise
+        // write-back pass - is kept rather than paying a gate for a promise
         // that cannot be made (§3.84).
-        if !self.sb.has_journal || self.journaling.load(core::sync::atomic::Ordering::SeqCst) {
+        if !self.sb.has_journal {
+            return;
+        }
+        self.journal_gate.enter();
+        if self.journal_gate.depth() > 1 {
             return;
         }
         crate::sync::irq::with(|cs| {
             *self.edits.borrow(cs).borrow_mut() = Some(Vec::new());
         });
+        self.operation.store(true, Ordering::SeqCst);
     }
 
-    /// Close an operation and make its edit set **one** journal transaction.
+    /// Close an operation and make its edit set durable.
     ///
-    /// Answers whether the set went through the log in one transaction; a
-    /// `false` means the volume has no journal, the set did not fit the log's
-    /// free range, or a pass had already sent one of the blocks - in those
-    /// cases the edits are made durable the ordinary way (`barrier`) rather
-    /// than a subset being promised atomicity it does not have.
+    /// Answers whether the whole set went through the log in sequence; a
+    /// `false` means the volume has no journal or part of the set did not fit
+    /// the log's free range, in which case those edits are made durable
+    /// directly - the fallback keeps the bytes, it only gives up the
+    /// all-or-nothing promise.
     pub(crate) fn end_operation(self: &Arc<Self>) -> bool {
-        let edits = crate::sync::irq::with(|cs| self.edits.borrow(cs).borrow_mut().take());
-        let Some(edits) = edits else {
+        if !self.sb.has_journal || !self.journal_gate.owned_by_current() {
             return false;
-        };
-        let mut blocks: Vec<u64> = Vec::new();
-        for block in edits {
-            if !blocks.contains(&block) {
-                blocks.push(block);
-            }
         }
-        if blocks.is_empty() {
+        if self.journal_gate.depth() > 1 {
+            self.journal_gate.leave();
             return true;
         }
-        let claims = crate::sync::irq::with(|cs| {
-            self.cache
-                .borrow(cs)
-                .borrow_mut()
-                .claim_dirty_blocks(&blocks, claim_park::owner())
-        });
-        let give_back = |claims: &[(usize, u64, alloc::vec::Vec<u8>)]| {
-            let woken = crate::sync::irq::with(|cs| {
-                let mut cache = self.cache.borrow(cs).borrow_mut();
-                let mut woken = Vec::new();
-                for (at, _, _) in claims {
-                    woken.extend(cache.give_back(*at));
-                }
-                woken
-            });
-            claim_park::wake(woken);
+        let edits = crate::sync::irq::with(|cs| self.edits.borrow(cs).borrow_mut().take());
+        self.operation.store(false, Ordering::SeqCst);
+        let wrote = match edits {
+            Some(edits) if !edits.is_empty() => self.commit_edits(edits),
+            _ => true,
         };
-        if claims.len() != blocks.len() {
-            give_back(&claims);
-            self.barrier();
-            return false;
-        }
-        let shape = match self.journal_shape() {
-            Ok(shape) => shape,
-            Err(_) => {
-                give_back(&claims);
-                self.barrier();
-                return false;
-            }
-        };
-        let (data, superblock) = shape;
-        if claims.len() > Self::journal_capacity(&superblock) {
-            give_back(&claims);
-            self.barrier();
-            return false;
-        }
-        // The transaction's own block writes must not open a second
-        // transaction, and must not be recorded as this operation's edits.
-        self.journaling
-            .store(true, core::sync::atomic::Ordering::SeqCst);
-        let wrote = self.journal_transaction(&data, &superblock, &claims);
-        self.journaling
-            .store(false, core::sync::atomic::Ordering::SeqCst);
+        self.journal_gate.leave();
         wrote
+    }
+
+    /// One operation's collected writes, durable.
+    ///
+    /// The map is the transaction's block list: every block it names carries
+    /// the bytes the operation left there, so the commit is a journal
+    /// transaction without a write-back pass deciding which half goes first.
+    /// The log's free range bounds **one** transaction, not the operation: a
+    /// set wider than it goes as a sequence of committed transactions, each a
+    /// prefix of the operation - safe for the same reason the map's order is
+    /// (a name before the inode it named, an inode before the name that
+    /// reaches it) and the reason [`Core::commit_open_operation`] splits an
+    /// operation that outgrows memory (§3.127). The part the log cannot take
+    /// at all is written to its home locations directly and the answer is
+    /// `false` - the bytes are not lost, only the atomicity.
+    fn commit_edits(&self, edits: OperationEdits) -> bool {
+        let claims: Vec<Claim> = edits
+            .into_iter()
+            .map(|(block, bytes)| Claim {
+                slot: None,
+                block,
+                bytes,
+            })
+            .collect();
+        let journaled = self.journal_claims(&claims);
+        let wrote = journaled == claims.len();
+        if !wrote {
+            // The part the log could not name (no journal shape, a set it
+            // cannot hold, or a journal whose tag width this writer does not
+            // lay down): those blocks go to their home locations directly, in
+            // the map's own order.
+            self.write_claims(&claims[journaled..]);
+            self.dev.flush();
+        }
+        // The home blocks are durable, so every way still holding an older
+        // copy is now wrong: forget them, and the next read loads what this
+        // transaction wrote (§3.127).
+        for claim in &claims {
+            self.forget_block(claim.block);
+        }
+        wrote
+    }
+
+    /// Whether the running task is the one writing the log's own blocks.
+    ///
+    /// The `journaling` word is machine-wide because every task can see it,
+    /// but the answer to "may *I* take the direct path?" also names the
+    /// task: another task's transaction is a reason to wait for the gate,
+    /// never a reason to write this task's metadata unjournaled.
+    fn in_journal_write_path(&self) -> bool {
+        self.journaling.load(Ordering::SeqCst) && self.journal_gate.owned_by_current()
     }
 
     fn update_block(&self, block: u64, f: impl FnOnce(&mut [u8]) -> bool) -> bool {
@@ -1722,6 +2127,28 @@ impl Core {
             // right answer for a group whose descriptor pointed off the disk.
             return false;
         }
+        // An operation collects its edits outside the cache's dirty set and
+        // makes them durable in one transaction (§3.127).
+        if self.editing_here() {
+            return self.update_block_in_operation(block, f);
+        }
+        // A journaled volume serialises its metadata edits on the log's gate,
+        // whether or not an operation is open: an edit that slipped in while
+        // `begin_operation` was deciding would be built from bytes the
+        // operation is about to replace, and the last writer of the block
+        // would win across a transaction boundary (§3.127). The gate is
+        // re-entrant for its owner, so the operation's own edits never take
+        // it here (`editing_here` answered above).
+        if self.sb.has_journal {
+            let _gate = self.journal_gate.acquire();
+            return self.update_block_cached(block, f);
+        }
+        self.update_block_cached(block, f)
+    }
+
+    /// [`Core::update_block`]'s ordinary path: the edit lands in the cache's
+    /// dirty set and a write-back pass sends it.
+    fn update_block_cached(&self, block: u64, f: impl FnOnce(&mut [u8]) -> bool) -> bool {
         enum Step {
             Go {
                 changed: bool,
@@ -1792,17 +2219,13 @@ impl Core {
                 }
                 Step::Go { changed, woken } => {
                     claim_park::wake(woken);
-                    if changed {
-                        self.note_edit(block);
-                    }
                     // A dirty window, not a dirty cache: past the watermark
                     // the oldest half goes back now, outside every borrow and
                     // in one batch - which is also what keeps a set from
-                    // filling with dirty ways that no fill can evict. An open
-                    // operation holds its own edits back: a pass here would
-                    // send some of them before the operation has said which
-                    // blocks are its transaction, and the rest would follow in
-                    // another (§3.80's torn states).
+                    // filling with dirty ways that no fill can evict. An
+                    // operation's edits are in its own map, not in this dirty
+                    // set (they take the path above), so a pass here never
+                    // sends half of one (§3.127).
                     if changed
                         && !self.operation_open()
                         && self.with_cache(|cache| cache.dirty_len()) >= DIRTY_WATERMARK
@@ -1821,7 +2244,13 @@ impl Core {
     /// takes; each slot is claimed while its bytes travel (`Cache::take_dirty`),
     /// so a concurrent fill or eviction cannot reuse it and a reader of the
     /// block waits for the write instead of seeing the disk's older copy.
-    /// The journal inode's shape and its superblock, served by the cache.
+    /// The journal inode's shape and its superblock, read from the device.
+    ///
+    /// The head is read **straight from the device**, not through the cache:
+    /// [`Core::journal_transaction`] writes the log's blocks direct (so no
+    /// write-back pass can reorder them), and a cached copy would therefore
+    /// answer with the head the mount happened to load rather than the one the
+    /// last transaction committed.
     fn journal_shape(&self) -> Result<(InodeData, mpos_ext4::journal::Super), &'static str> {
         const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
         let cached = crate::sync::irq::with(|cs| *self.journal_meta.borrow(cs).borrow());
@@ -1840,30 +2269,28 @@ impl Core {
         }
         let block_size = self.block_size();
         let mut page = alloc::vec![0u8; block_size];
-        self.read_bytes(physical, 0, &mut page);
+        self.dev.read_at(physical * block_size as u64, &mut page);
         let superblock = mpos_ext4::journal::Super::parse(&page)
             .ok_or("the journal's superblock does not parse")?;
         Ok((data, superblock))
     }
 
-    /// Write one committed transaction naming `claims`, apply them, then
-    /// checkpoint it.
-    ///
-    /// The order is the crash rule (§3.53, §3.62): the descriptor, its data
-    /// blocks and the commit block go into the log; the log's own superblock
-    /// then names the transaction (`s_start`, `s_sequence`), and that is the
-    /// commit point - before it, a crash leaves the log clean and the home
-    /// blocks untouched, after it a replay finishes the transaction; the home
-    /// blocks are written only then, and the log is declared clean only once
-    /// they have reached the medium.
     /// The number of home blocks one transaction can name: the log's free
-    /// range less the descriptor and the commit block. A batch larger than this
-    /// is written as several committed transactions rather than falling back to
-    /// direct writes (§3.63).
-    fn journal_capacity(superblock: &mpos_ext4::journal::Super) -> usize {
+    /// range less the descriptor and the commit block, and no more than one
+    /// descriptor block can tag. A batch larger than this is written as
+    /// several committed transactions rather than falling back to direct
+    /// writes (§3.63).
+    ///
+    /// The tag bound is not `(block_size - 12) / 8`: a descriptor carries one
+    /// 8-byte tag per block **plus** the 16-byte uuid after the first, so the
+    /// exact headroom is `(block_size - 28) / 8`. Asking the other question
+    /// lets a full descriptor write past its own block.
+    fn journal_capacity(superblock: &mpos_ext4::journal::Super, block_size: usize) -> usize {
         let first = superblock.first as usize;
         let maxlen = superblock.maxlen as usize;
-        maxlen.saturating_sub(first).saturating_sub(2)
+        let ring = maxlen.saturating_sub(first).saturating_sub(2);
+        let tags = block_size.saturating_sub(28) / 8;
+        ring.min(tags)
     }
 
     /// Write `claims` as one or more committed transactions, each fitting the
@@ -1873,18 +2300,18 @@ impl Core {
     /// leaves a log whose committed prefix is complete and whose tail is either
     /// absent or replayable - never a half-named transaction. A zero answer
     /// means the journal was not usable and the caller writes directly.
-    fn journal_claims(&self, claims: &[(usize, u64, alloc::vec::Vec<u8>)]) -> usize {
-        // Set before the journal's own shape is read: reading it can need a
-        // fill, and a fill can flush - which must take the direct path, not
-        // open a second transaction from inside this one (§3.62).
-        self.journaling
-            .store(true, core::sync::atomic::Ordering::Relaxed);
+    ///
+    /// The caller holds [`Core::journal_gate`]. `journaling` is set for the
+    /// duration so that any flush this path might provoke (it provokes none
+    /// today - the log's blocks are written direct) takes the direct path.
+    fn journal_claims(&self, claims: &[Claim]) -> usize {
+        self.journaling.store(true, Ordering::SeqCst);
         let mut done = 0;
         while done < claims.len() {
             let Ok((data, superblock)) = self.journal_shape() else {
                 break;
             };
-            let capacity = Self::journal_capacity(&superblock);
+            let capacity = Self::journal_capacity(&superblock, self.block_size());
             if capacity == 0 {
                 break;
             }
@@ -1894,24 +2321,54 @@ impl Core {
             }
             done += take;
         }
-        self.journaling
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        self.journaling.store(false, Ordering::SeqCst);
         done
     }
 
     /// Write one committed transaction naming `claims`, apply them, then
-    /// checkpoint it. `journaling` is already set: the log's own blocks are
-    /// written direct, and a fill during this transaction cannot open a second
-    /// one (§3.62).
+    /// checkpoint it.
+    ///
+    /// The order is the crash rule (§3.53, §3.62, §3.127), and every phase ends
+    /// with the device told to make its own cache durable - the old shape
+    /// dirtied every block and let one write-back pass put them on the device
+    /// in cache-scan order, which can make the commit point precede its data:
+    ///
+    /// 1. the descriptor, its data blocks and the commit block reach the
+    ///    device, then a flush. The journal superblock still says `s_start = 0`
+    ///    here, so a crash leaves a log no mount replays and home blocks
+    ///    untouched;
+    /// 2. the journal superblock names the transaction (`s_start = s_first`,
+    ///    `s_sequence`). This is the commit point, and it is written **after**
+    ///    the flush above, so it can never name a transaction whose data is
+    ///    not durable;
+    /// 3. the home blocks are written the ordinary way, then a flush - a crash
+    ///    here replays the same committed transaction again;
+    /// 4. only once they are durable is the log declared clean (`s_start = 0`,
+    ///    the measured `+1` sequence), then a flush.
+    ///
+    /// The log's own blocks bypass the cache. That is what keeps a concurrent
+    /// write-back pass from claiming the commit point between phases: the
+    /// cache never holds a journal block, so `take_dirty` cannot hand one to
+    /// somebody else's flush. `journal_shape` reads the head from the device
+    /// for the same reason.
     fn journal_transaction(
         &self,
         data: &InodeData,
         superblock: &mpos_ext4::journal::Super,
-        claims: &[(usize, u64, alloc::vec::Vec<u8>)],
+        claims: &[Claim],
     ) -> bool {
         let block_size = self.block_size();
         let count = claims.len();
         let first = superblock.first as usize;
+        // A journal that declares 64-bit tags needs the wide (12-byte) tag
+        // shape, and this writer lays down the narrow one (measured against
+        // e2fsprogs, §3.116). Writing narrow tags into a wide journal would
+        // leave a log even this driver's own replay (`Super::wide_tags`)
+        // misreads, so the transaction is refused and the caller writes the
+        // blocks directly instead - the bytes are kept, the atomicity is not.
+        if superblock.wide_tags() {
+            return false;
+        }
         let physical = |logical: usize| -> Option<u64> {
             let block = self.extent_lookup(data, logical as u64)?;
             if self.block_is_live(block) {
@@ -1923,103 +2380,88 @@ impl Core {
         let magic = mpos_ext4::journal::MAGIC.to_be_bytes();
         let entries: alloc::vec::Vec<(u64, bool)> = claims
             .iter()
-            .map(|(_, block, bytes)| (*block, bytes.len() >= 4 && bytes[..4] == magic))
+            .map(|claim| {
+                (
+                    claim.block,
+                    claim.bytes.len() >= 4 && claim.bytes[..4] == magic,
+                )
+            })
             .collect();
         let sequence = superblock.sequence;
         let mut descriptor = alloc::vec![0u8; block_size];
         let mut commit = alloc::vec![0u8; block_size];
         mpos_ext4::journal::commit_block(sequence, &mut commit);
-        let mut wrote = mpos_ext4::journal::descriptor_block(
-            sequence,
-            &self.sb.uuid,
-            &entries,
-            &mut descriptor,
-        );
-        if wrote {
-            for (index, (_, _, bytes)) in claims.iter().enumerate() {
-                let Some(at) = physical(first + 1 + index) else {
-                    wrote = false;
-                    break;
-                };
-                wrote = self.update_block(at, |page| {
-                    page[..bytes.len()].copy_from_slice(bytes);
-                    true
-                });
-                if !wrote {
-                    break;
-                }
+        if !mpos_ext4::journal::descriptor_block(sequence, &self.sb.uuid, &entries, &mut descriptor)
+        {
+            return false;
+        }
+        // Resolve every address before the first write: a journal whose extent
+        // tree stops short must be refused with nothing written, not discovered
+        // halfway through the log.
+        if claims.iter().any(|claim| claim.bytes.len() != block_size) {
+            return false;
+        }
+        let Some(descriptor_at) = physical(first) else {
+            return false;
+        };
+        let Some(commit_at) = physical(first + 1 + count) else {
+            return false;
+        };
+        let Some(head_at) = physical(0) else {
+            return false;
+        };
+        let mut data_at = Vec::with_capacity(count);
+        for index in 0..count {
+            let Some(at) = physical(first + 1 + index) else {
+                return false;
+            };
+            data_at.push(at);
+        }
+        let offset = |block: u64| block * block_size as u64;
+        // Phase 1: the log's bytes, durable.
+        self.dev.write_at(offset(descriptor_at), &descriptor);
+        // An escaped block is stored with its first word **zeroed**, not with
+        // the magic it is escaping: the escape exists so a log scanner walking
+        // a torn tail cannot read a payload as a descriptor, and storing the
+        // magic would defeat exactly that. Replay puts the word back
+        // (`journal::apply`, measured against e2fsprogs §3.58); the home copy
+        // written in phase 3 keeps the original bytes.
+        for (index, claim) in claims.iter().enumerate() {
+            if entries[index].1 {
+                let mut escaped = claim.bytes.clone();
+                escaped[..4].fill(0);
+                self.dev.write_at(offset(data_at[index]), &escaped);
+            } else {
+                self.dev.write_at(offset(data_at[index]), &claim.bytes);
             }
         }
-        if wrote {
-            match physical(first) {
-                Some(at) => {
-                    wrote = self.update_block(at, |page| {
-                        page[..descriptor.len()].copy_from_slice(&descriptor);
-                        true
-                    });
-                }
-                None => wrote = false,
-            }
-        }
-        if wrote {
-            match physical(first + 1 + count) {
-                Some(at) => {
-                    wrote = self.update_block(at, |page| {
-                        page[..commit.len()].copy_from_slice(&commit);
-                        true
-                    });
-                }
-                None => wrote = false,
-            }
-        }
-        // The log now names the transaction - this is the commit point.
-        if wrote {
-            match physical(0) {
-                Some(at) => {
-                    wrote = self.update_block(at, |page| {
-                        page[24..28].copy_from_slice(&sequence.to_be_bytes());
-                        page[28..32].copy_from_slice(&(first as u32).to_be_bytes());
-                        true
-                    });
-                }
-                None => wrote = false,
-            }
-        }
-        if wrote {
-            // The log's blocks reach the device before anything is applied.
-            while self.flush_dirty(DIRTY_WATERMARK) > 0 {}
-            self.dev.flush();
-        }
-        if wrote {
-            self.write_claims(claims);
-            self.dev.flush();
-        }
-        if wrote {
-            // The home blocks are on the medium: the log can be declared clean.
-            match physical(0) {
-                Some(at) => {
-                    let next = sequence.wrapping_add(1);
-                    wrote = self.update_block(at, |page| {
-                        page[24..28].copy_from_slice(&next.to_be_bytes());
-                        page[28..32].copy_from_slice(&0u32.to_be_bytes());
-                        true
-                    });
-                }
-                None => wrote = false,
-            }
-        }
-        if wrote {
-            while self.flush_dirty(DIRTY_WATERMARK) > 0 {}
-            self.dev.flush();
-        }
-        wrote
+        self.dev.write_at(offset(commit_at), &commit);
+        self.dev.flush();
+        // Phase 2: the commit point.
+        let mut head = alloc::vec![0u8; block_size];
+        self.dev.read_at(offset(head_at), &mut head);
+        head[24..28].copy_from_slice(&sequence.to_be_bytes());
+        head[28..32].copy_from_slice(&(first as u32).to_be_bytes());
+        self.dev.write_at(offset(head_at), &head);
+        self.dev.flush();
+        // Phase 3: the home blocks, durable before the log is cleared.
+        self.write_claims(claims);
+        self.dev.flush();
+        // Phase 4: the log holds nothing a replay needs.
+        let mut tail = alloc::vec![0u8; block_size];
+        self.dev.read_at(offset(head_at), &mut tail);
+        tail[24..28].copy_from_slice(&sequence.wrapping_add(1).to_be_bytes());
+        tail[28..32].copy_from_slice(&0u32.to_be_bytes());
+        self.dev.write_at(offset(head_at), &tail);
+        self.dev.flush();
+        true
     }
 
     /// A claimed batch to the medium: through the journal when this mount has
     /// one and is not itself inside the journal's own write path, otherwise
     /// straight to the device (§3.62).
-    fn write_back(&self, claims: &[(usize, u64, alloc::vec::Vec<u8>)]) -> usize {
-        if self.sb.has_journal && !self.journaling.load(core::sync::atomic::Ordering::Relaxed) {
+    fn write_back(&self, claims: &[Claim]) -> usize {
+        if self.sb.has_journal && !self.in_journal_write_path() {
             let journaled = self.journal_claims(claims);
             if journaled == claims.len() {
                 return journaled;
@@ -2033,12 +2475,15 @@ impl Core {
     }
 
     /// Write claims straight to the device and release their cache claims.
-    fn write_claims(&self, claims: &[(usize, u64, alloc::vec::Vec<u8>)]) -> usize {
+    fn write_claims(&self, claims: &[Claim]) -> usize {
         let block_size = self.block_size();
         let mut places = Vec::with_capacity(claims.len());
-        for (at, block, bytes) in claims {
-            self.dev.write_at(block * block_size as u64, bytes);
-            places.push(*at);
+        for claim in claims {
+            self.dev
+                .write_at(claim.block * block_size as u64, &claim.bytes);
+            if let Some(at) = claim.slot {
+                places.push(at);
+            }
         }
         let woken = crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
@@ -2053,6 +2498,11 @@ impl Core {
     }
 
     fn flush_dirty(&self, limit: usize) -> usize {
+        // One journal transaction at a time, and the log is taken **before**
+        // the dirty claims: a claim held while parked on the gate would keep a
+        // slot out of the owner's reach for the whole wait.
+        let _gate = (self.sb.has_journal && !self.in_journal_write_path())
+            .then(|| self.journal_gate.acquire());
         let mut released = Vec::new();
         let claims = crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
@@ -2066,6 +2516,14 @@ impl Core {
         if claims.is_empty() {
             return 0;
         }
+        let claims: Vec<Claim> = claims
+            .into_iter()
+            .map(|(slot, block, bytes)| Claim {
+                slot: Some(slot),
+                block,
+                bytes,
+            })
+            .collect();
         self.write_back(&claims)
     }
 
@@ -2079,6 +2537,9 @@ impl Core {
     /// Zero means the blocking dirty block is already out with another flush
     /// claim: the caller parks on that claim instead of flushing around it.
     fn flush_blocking(&self, first: u64, width: usize) -> usize {
+        // Same order as `flush_dirty`: the log first, then the claims.
+        let _gate = (self.sb.has_journal && !self.in_journal_write_path())
+            .then(|| self.journal_gate.acquire());
         let mut released = Vec::new();
         let claims = crate::sync::irq::with(|cs| {
             let mut cache = self.cache.borrow(cs).borrow_mut();
@@ -2092,6 +2553,14 @@ impl Core {
         if claims.is_empty() {
             return 0;
         }
+        let claims: Vec<Claim> = claims
+            .into_iter()
+            .map(|(slot, block, bytes)| Claim {
+                slot: Some(slot),
+                block,
+                bytes,
+            })
+            .collect();
         self.write_back(&claims)
     }
 
@@ -5367,6 +5836,71 @@ mod tests {
         }
 
         fn flush(&self) -> bool {
+            self.inner.flush()
+        }
+    }
+
+    /// One device event, in the order the filesystem issued it. The bytes of a
+    /// write are kept only as far as a test needs them - the first 32 are
+    /// enough to read the journal superblock's `s_sequence`/`s_start`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        Write { offset: u64, head: Vec<u8> },
+        Flush,
+    }
+
+    /// A device that records every write and every flush, in order.
+    ///
+    /// `flush` is what a transaction's phase boundaries are made of, and the
+    /// journal's ordering claim is a statement about the *sequence* of events:
+    /// the commit point is a write to the journal superblock that must follow a
+    /// flush of the log's data. A `MemDev` cannot answer that question - it has
+    /// no cache, so every write is "durable" the moment it is issued - and the
+    /// crash-prefix pins cannot either, because they replay a single issue
+    /// order rather than a device that could reorder within an unflushed
+    /// window.
+    struct RecordingDev {
+        inner: Arc<MemDev>,
+        events: RefLock<Vec<Event>>,
+    }
+
+    impl RecordingDev {
+        fn new(inner: Arc<MemDev>) -> Self {
+            RecordingDev {
+                inner,
+                events: RefLock::new(Vec::new()),
+            }
+        }
+
+        fn take(&self) -> Vec<Event> {
+            crate::sync::irq::with(|cs| core::mem::take(&mut *self.events.borrow(cs).borrow_mut()))
+        }
+    }
+
+    impl BlockDev for RecordingDev {
+        fn capacity_sectors(&self) -> u64 {
+            self.inner.capacity_sectors()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) {
+            self.inner.write_at(offset, buf);
+            let head = buf[..buf.len().min(32)].to_vec();
+            crate::sync::irq::with(|cs| {
+                self.events
+                    .borrow(cs)
+                    .borrow_mut()
+                    .push(Event::Write { offset, head });
+            });
+        }
+
+        fn flush(&self) -> bool {
+            crate::sync::irq::with(|cs| {
+                self.events.borrow(cs).borrow_mut().push(Event::Flush);
+            });
             self.inner.flush()
         }
     }
@@ -10167,30 +10701,413 @@ mod tests {
         assert_eq!(link_count(&fs, 2), root_before);
     }
 
+    /// §3.127: the commit point is durable only after the log's data is.
+    ///
+    /// The crash-prefix pins replay one issue order; they cannot see a device
+    /// that is free to reorder writes inside an unflushed window, which is
+    /// exactly the freedom a write-back cache (QEMU's disk, a real disk) has.
+    /// What makes the transaction safe under that freedom is the sequence of
+    /// *flushes*: the journal superblock naming the transaction (`s_start`
+    /// non-zero) is issued only after a flush of the descriptor, its data and
+    /// the commit block, and the home blocks only after a flush of the
+    /// superblock. The old writer dirtied every block and let one cache-scan
+    /// pass write them, so no such flush existed.
+    #[test]
+    fn a_journal_transaction_flushes_its_data_before_it_names_the_log() {
+        let inner = roomy_journaled_volume();
+        let dev = Arc::new(RecordingDev::new(inner));
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.root()
+            .create("rd", NodeKind::Dir, None)
+            .expect("create rd");
+        fs.flush_all();
+        // The window under test is the rmdir's own transaction.
+        dev.take();
+        fs.root().rmdir("rd").expect("rmdir rd");
+        fs.flush_all();
+        let events = dev.take();
+
+        // The fixture's journal is blocks 100..=119: 100 is the journal
+        // superblock, 101 the descriptor, 102.. the data, then the commit.
+        let log_first = 100u64 * 1024;
+        let log_last = 120u64 * 1024;
+        let in_log = |offset: u64| (log_first..log_last).contains(&offset);
+        let is_head =
+            |event: &Event| matches!(event, Event::Write { offset, .. } if *offset == log_first);
+        // `s_start` at 28..32 is the commit point: non-zero means the log
+        // names the transaction.
+        let start_of = |event: &Event| match event {
+            Event::Write { head, .. } if head.len() >= 32 => {
+                u32::from_be_bytes([head[28], head[29], head[30], head[31]])
+            }
+            _ => 0,
+        };
+        let commit = events
+            .iter()
+            .position(|event| is_head(event) && start_of(event) != 0)
+            .expect("the transaction names itself in the journal superblock");
+        let flush_before = events[..commit]
+            .iter()
+            .rposition(|event| *event == Event::Flush)
+            .expect("a flush before the commit point");
+        let last_log_write = events[..commit]
+            .iter()
+            .rposition(|event| match event {
+                Event::Write { offset, .. } => in_log(*offset) && *offset != log_first,
+                Event::Flush => false,
+            })
+            .expect("the descriptor, data and commit block reached the log");
+        assert!(
+            last_log_write < flush_before,
+            "the commit point (event {commit}) was issued before the log's data was flushed (last log write {last_log_write}, last flush {flush_before})"
+        );
+        // The home blocks are written only after the commit point is durable.
+        let first_home = events[commit + 1..]
+            .iter()
+            .position(|event| match event {
+                Event::Write { offset, .. } => !in_log(*offset),
+                Event::Flush => false,
+            })
+            .map(|at| commit + 1 + at)
+            .expect("the transaction applies its home blocks");
+        assert!(
+            events[commit + 1..first_home]
+                .iter()
+                .any(|event| *event == Event::Flush),
+            "home block {first_home} was written before the commit point was flushed"
+        );
+        // And the log is declared clean afterwards, once the home blocks are
+        // durable.
+        let checkpoint = events[first_home..]
+            .iter()
+            .position(|event| is_head(event) && start_of(event) == 0)
+            .map(|at| first_home + at)
+            .expect("the log is checkpointed");
+        let last_home = events[..checkpoint]
+            .iter()
+            .rposition(|event| match event {
+                Event::Write { offset, .. } => !in_log(*offset),
+                Event::Flush => false,
+            })
+            .expect("home blocks");
+        assert!(
+            events[last_home..checkpoint]
+                .iter()
+                .any(|event| *event == Event::Flush),
+            "the log was declared clean before its home blocks were flushed"
+        );
+    }
+
+    /// §3.127: an operation's edits are its own map, not the cache's dirty set.
+    ///
+    /// A write-back pass running beside a multi-block operation is exactly the
+    /// torn commit the journal exists to prevent: it can send the inode-free
+    /// block without the directory block that removed the name. The map takes
+    /// the edits out of the flusher's reach, so no pass can commit a subset,
+    /// and the remount at the end proves one transaction carried them.
+    #[test]
+    fn an_operation_holds_its_blocks_out_of_the_write_back_set() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.flush_all();
+        let block = 90u64;
+        let at = block as usize * 1024;
+        let before = fs.core.cached_block(block, |page| page[..8].to_vec());
+        let on_disk = |dev: &MemDev| {
+            crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[at..at + 8].to_vec())
+        };
+        assert_eq!(on_disk(&dev), before);
+        fs.core.begin_operation();
+        fs.core.write_bytes(block, 0, b"op-bytes");
+        // Nothing of the operation is in the dirty set, so even the widest
+        // pass (`flush_all`) has nothing of it to send.
+        assert_eq!(fs.core.with_cache(|cache| cache.dirty_len()), 0);
+        fs.core.flush_all();
+        assert_eq!(
+            on_disk(&dev),
+            before,
+            "a write-back pass sent an operation's block before its transaction"
+        );
+        // The owner reads its own bytes even if the way was evicted and would
+        // refill with the medium's older copy.
+        assert!(fs.core.has_operation_block(block));
+        fs.core.with_cache_mut(|cache| cache.evict_for_test(block));
+        assert_eq!(
+            fs.core.cached_block(block, |page| page[..8].to_vec()),
+            b"op-bytes",
+            "the operation's own read fell back to the medium"
+        );
+        // A second edit builds on the first, not on the medium.
+        fs.core.write_bytes(block, 8, b"second");
+        assert!(fs.core.end_operation());
+        drop(fs);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        assert_eq!(
+            fs.core.cached_block(block, |page| page[..14].to_vec()),
+            b"op-bytessecond",
+            "both edits are one committed block after a remount"
+        );
+    }
+
+    /// §3.127: a nested operation only deepens the hold; the outermost close is
+    /// the one that commits, and the inner one must not ship half the set.
+    #[test]
+    fn a_nested_operation_commits_once() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.flush_all();
+        let block = 90u64;
+        let at = block as usize * 1024;
+        let before = journal_super(&dev);
+        fs.core.begin_operation();
+        fs.core.begin_operation();
+        fs.core.write_bytes(block, 0, b"nested!!");
+        assert!(
+            fs.core.end_operation(),
+            "closing the inner operation leaves the outer one open"
+        );
+        assert_eq!(
+            crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[at..at + 8].to_vec()),
+            [0u8; 8],
+            "the inner close committed the operation's edits"
+        );
+        assert!(fs.core.end_operation());
+        let after = journal_super(&dev);
+        assert_eq!(
+            after.0,
+            before.0 + 1,
+            "the nested pair is one transaction (before {before:?}, after {after:?})"
+        );
+        assert_eq!(after.1, 0);
+        assert_eq!(
+            fs.core.cached_block(block, |page| page[..8].to_vec()),
+            b"nested!!"
+        );
+    }
+
+    /// §3.127: a set wider than the log goes as several committed transactions.
+    ///
+    /// The log's free range bounds one transaction, not one operation. A large
+    /// `unlink` frees a bitmap block per group and every extent leaf it can
+    /// reach, so a set that had to be one transaction would need a log as wide
+    /// as the file. Each prefix is still the crash-safe half (the name before
+    /// the inode, the inode before its blocks), so the set goes as a sequence
+    /// of committed transactions and every block lands.
+    #[test]
+    fn a_set_wider_than_the_log_goes_as_committed_prefixes() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.flush_all();
+        let before = journal_super(&dev);
+        // The fixture's log holds 17 home blocks per transaction (20 blocks,
+        // `s_first` 1, less the descriptor and the commit). Thirty blocks
+        // therefore cannot be one transaction, and the fixture's free range
+        // (14..=99) is wide enough to name them.
+        let claims: OperationEdits = (0..30u64)
+            .map(|i| {
+                let mut page = alloc::vec![0u8; 1024];
+                page[..4].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+                (14 + i, page)
+            })
+            .collect();
+        assert!(
+            fs.core.commit_edits(claims),
+            "every block went through the log"
+        );
+        let after = journal_super(&dev);
+        assert_eq!(
+            after.0,
+            before.0 + 2,
+            "thirty blocks are two committed transactions (before {before:?}, after {after:?})"
+        );
+        assert_eq!(after.1, 0, "the log is checkpointed");
+        drop(fs);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        for i in 0..30u64 {
+            let mut got = [0u8; 4];
+            fs.core.read_bytes(14 + i, 0, &mut got);
+            assert_eq!(
+                got,
+                (i as u32 + 1).to_be_bytes(),
+                "block {} did not survive the split",
+                14 + i
+            );
+        }
+    }
+
+    /// §3.127: an operation that outgrows its memory bound commits a prefix and
+    /// keeps going, and both halves are on the medium afterwards.
+    #[test]
+    fn an_operation_split_by_its_memory_bound_keeps_both_halves() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.flush_all();
+        let before = journal_super(&dev);
+        fs.core.begin_operation();
+        fs.core.write_bytes(90, 0, b"first");
+        fs.core.commit_open_operation();
+        assert_eq!(
+            crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[90 * 1024..][..5].to_vec()),
+            b"first",
+            "the prefix is on the medium before the operation ends"
+        );
+        fs.core.write_bytes(91, 0, b"second");
+        assert!(fs.core.end_operation());
+        let after = journal_super(&dev);
+        assert_eq!(
+            after.0,
+            before.0 + 2,
+            "the prefix and the remainder are two transactions (before {before:?}, after {after:?})"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        assert_eq!(
+            fs.core.cached_block(90, |page| page[..5].to_vec()),
+            b"first"
+        );
+        assert_eq!(
+            fs.core.cached_block(91, |page| page[..6].to_vec()),
+            b"second"
+        );
+    }
+
+    /// §3.127: a journal whose tags are 64-bit wide is not written with the
+    /// narrow shape this writer lays down - the blocks go directly instead of
+    /// into a descriptor its own replay would misread.
+    #[test]
+    fn a_wide_tag_journal_is_written_directly_not_misparsed() {
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 20];
+        log[0] = journal_header(mpos_ext4::journal::SUPERBLOCK_V2, 1);
+        log[0][16..20].copy_from_slice(&20u32.to_be_bytes());
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes());
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes());
+        log[0][40..44].copy_from_slice(&mpos_ext4::journal::INCOMPAT_64BIT.to_be_bytes());
+        install_journal(&dev, &log);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.flush_all();
+        let before = journal_super(&dev);
+        let claims = vec![(90u64, {
+            let mut page = alloc::vec![0u8; 1024];
+            page[..5].copy_from_slice(b"wide!");
+            page
+        })];
+        assert!(
+            !fs.core.commit_edits(claims),
+            "a wide-tag journal is refused, not written narrow"
+        );
+        assert_eq!(
+            journal_super(&dev),
+            before,
+            "a refused transaction left the log's head alone"
+        );
+        assert_eq!(
+            crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[90 * 1024..][..5].to_vec()),
+            b"wide!",
+            "the refused transaction was written directly"
+        );
+    }
+
+    /// §3.127: a block whose own first word is the journal magic is stored in
+    /// the log with that word **zeroed**, so a scanner walking a torn tail
+    /// cannot read the payload as a descriptor - and replay restores it.
+    ///
+    /// This is the measured e2fsprogs encoding (§3.58): the tag's `ESCAPE`
+    /// flag means "the first word was removed because it was the magic", not
+    /// "the first word is still the magic". Writing the magic into the log
+    /// defeats the flag's only purpose; a crash between the descriptor and the
+    /// commit would leave a data block a recovery scan could take for the next
+    /// transaction.
+    #[test]
+    fn an_escaped_log_block_hides_the_magic_and_replay_puts_it_back() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        fs.flush_all();
+        let magic = mpos_ext4::journal::MAGIC.to_be_bytes();
+        let mut page = alloc::vec![0x5au8; 1024];
+        page[..4].copy_from_slice(&magic);
+        page[4..8].copy_from_slice(b"tail");
+        assert!(fs.core.commit_edits(vec![(90u64, page.clone())]));
+        // `s_first` = 1 names the descriptor (whose own magic is expected), so
+        // the transaction's first *data* block is log block 2, physical 102 in
+        // this fixture where the journal file starts at block 100.
+        let logged =
+            crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[102 * 1024..][..8].to_vec());
+        assert_eq!(
+            &logged[..4],
+            &[0, 0, 0, 0],
+            "the escaped copy must not carry the magic a scanner looks for"
+        );
+        assert_eq!(&logged[4..8], b"tail");
+        drop(fs);
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let home = fs.core.cached_block(90, |page| page[..8].to_vec());
+        assert_eq!(&home[..4], &magic, "replay put the magic word back");
+        assert_eq!(&home[4..8], b"tail");
+    }
+
+    /// §3.127: a clean journal with `INCOMPAT_RECOVER` still set is a state
+    /// whose recovery is already complete; the mount clears the flag, so the
+    /// next checker does not look for a log this mount checkpointed.
+    #[test]
+    fn a_stale_recovery_flag_is_cleared_when_the_log_is_clean() {
+        let dev = roomy_journaled_volume();
+        crate::sync::irq::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let at = 1024 + 96;
+            let incompat = le32(&disk, at);
+            put32(&mut disk, at, incompat | INCOMPAT_RECOVER);
+        });
+        assert_eq!(journal_super(&dev).1, 0, "the log has nothing to replay");
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        assert!(fs.core.sb.metadata_csum_ok);
+        drop(fs);
+        let incompat = crate::sync::irq::with(|cs| le32(&dev.bytes.borrow(cs).borrow(), 1024 + 96));
+        assert_eq!(
+            incompat & INCOMPAT_RECOVER,
+            0,
+            "the mount cleared the stale recovery bit"
+        );
+    }
+
     /// §3.85: every device-write point of an rmdir, frozen and remounted: the
     /// name is present iff inode 13 is an allocated record - the two shapes the
     /// checker above names.
     #[test]
     fn a_crash_in_an_rmdir_leaves_the_name_and_the_inode_together() {
-        let clean = roomy_journaled_volume();
-        let fs = mounted(clean.clone() as Arc<dyn BlockDev>);
-        fs.root()
-            .create("rd", NodeKind::Dir, None)
-            .expect("create rd");
-        fs.flush_all();
-        drop(fs);
-        let crash_after = 24;
-        for n in 0..=crash_after {
-            let dev = Arc::new(CrashingDev {
-                inner: roomy_journaled_volume(),
-                writes: AtomicUsize::new(0),
-                crash_after: n,
-            });
-            let fs = mounted(dev.clone());
+        // The setup is not the subject under test: every replay starts from
+        // the same medium, with `rd` already durable and no write of the
+        // create inside the crash window. Counting it would let a crash before
+        // the create finished answer "the name is gone" for the wrong reason.
+        let baseline = || {
+            let dev = roomy_journaled_volume();
+            let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
             fs.root()
                 .create("rd", NodeKind::Dir, None)
                 .expect("create rd");
             fs.flush_all();
+            drop(fs);
+            dev
+        };
+        // A clean run names the window's width: how many writes one rmdir
+        // issues.
+        let clean = Arc::new(CrashingDev {
+            inner: baseline(),
+            writes: AtomicUsize::new(0),
+            crash_after: usize::MAX,
+        });
+        let fs = mounted(clean.clone());
+        fs.root().rmdir("rd").expect("rmdir rd");
+        fs.flush_all();
+        let crash_after = clean.writes.load(Ordering::SeqCst);
+        drop(fs);
+        for n in 0..=crash_after {
+            let dev = Arc::new(CrashingDev {
+                inner: baseline(),
+                writes: AtomicUsize::new(0),
+                crash_after: n,
+            });
+            let fs = mounted(dev.clone());
             fs.root().rmdir("rd").expect("rmdir rd");
             fs.flush_all();
             drop(fs);

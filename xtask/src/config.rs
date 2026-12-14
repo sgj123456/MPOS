@@ -838,13 +838,14 @@ impl RootfsConfig {
             esp_size: values
                 .remove("rootfs.esp_size")
                 .unwrap_or_else(|| "128M".to_string()),
-            // What the driver can honour, spelled as `mke2fs -O` features:
-            // no journal (nothing here replays one, and a crash would leave
-            // RECOVER set and the image read-only until a Linux fsck ran) and
-            // no metadata checksums (every write would leave a stale one).
+            // What the driver can honour, spelled as `mke2fs -O` features: the
+            // journal is on (the driver commits one transaction per operation
+            // and replays at mount, `docs/notes/03-filesystem.md` §3.127), and
+            // metadata checksums stay off (every write would have to recompute
+            // them; the journal is the crash rule).
             mkfs_options: values
                 .remove("rootfs.mkfs_options")
-                .unwrap_or_else(|| "^has_journal,^metadata_csum".to_string()),
+                .unwrap_or_else(|| "has_journal,^metadata_csum".to_string()),
             hostname,
             timezone: values
                 .remove("system.timezone")

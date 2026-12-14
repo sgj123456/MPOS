@@ -912,47 +912,6 @@ impl Cache {
         out
     }
 
-    /// Claim exactly these dirty blocks for one caller, in the caller's order.
-    ///
-    /// [`Cache::take_dirty`] answers "the first `limit` dirty slots" in cache
-    /// order, which is right for a write-back pass and wrong for an operation
-    /// whose edits must make up **one** journal transaction: the transaction's
-    /// block list is the descriptor's order, and a flush's order can put a
-    /// later edit in an earlier transaction. A block that is not dirty (already
-    /// sent) is simply not in the answer; the caller decides whether a short
-    /// answer means "not this time".
-    pub(crate) fn claim_dirty_blocks(
-        &mut self,
-        blocks: &[u64],
-        me: ClaimOwner,
-    ) -> Vec<(usize, u64, Vec<u8>)> {
-        let mut out = Vec::with_capacity(blocks.len());
-        for &block in blocks {
-            let found = self.set_of(block).find(|&at| {
-                let slot = &self.slots[at];
-                slot.block == block && slot.dirty && !slot.loading
-            });
-            let Some(at) = found else { continue };
-            let bytes = {
-                let slot = &mut self.slots[at];
-                slot.loading = true;
-                slot.bytes.clone()
-            };
-            self.write_claims.push((at, me));
-            out.push((at, block, bytes));
-        }
-        out
-    }
-
-    /// Hand a write claim back without the device having seen the bytes: the
-    /// slot keeps its dirty flag, so a later pass still sends it, and whoever
-    /// was parked on the claim is released. This is for a caller that collected
-    /// a claim set and then found the set cannot be used (a shape that does not
-    /// fit one transaction, a block that another pass already took).
-    pub(crate) fn give_back(&mut self, at: usize) -> Vec<TaskId> {
-        self.end_write(at)
-    }
-
     /// Claim the dirty slots that stand between a caller and a span: the ones
     /// whose blocks share a cache set with `first..first+width`. That is
     /// exactly what `begin_fill`/`begin_run` refused the span for, so flushing
@@ -1021,6 +980,39 @@ impl Cache {
         }
         woken.append(&mut slot.waiters);
         woken
+    }
+
+    /// Take `block`'s way out of the cache: a later read loads it from the
+    /// medium.
+    ///
+    /// The one caller is a journal transaction settling its own block set
+    /// (`Core::commit_edits`): between the operation's first edit and its
+    /// commit, another core can miss this block and fill the slot with the
+    /// **old** bytes, and a clean slot left holding them would serve stale
+    /// data for the rest of the boot. Forgetting after the home write makes the
+    /// next read the transaction's own bytes (§3.127).
+    ///
+    /// Refused while a claim is in flight - the transfer's bytes are aimed at
+    /// this way and must land there; the caller waits for the claim's end and
+    /// then asks again ([`Cache::loading`]). A dirty way is dropped: its bytes
+    /// are the operation's own base, carried in its map, and the transaction
+    /// that settles them is the one calling here.
+    ///
+    /// Answers the tasks to wake. A ready way has no *parked* waiter - every
+    /// wait is for a `loading` claim - but the arm-before-sleep race can leave
+    /// one registered after the claim that woke it drained the list, and a
+    /// stale registration is only harmless if the slot's lists are drained on
+    /// every reuse (the same rule the claim ends follow).
+    pub(crate) fn forget(&mut self, block: u64) -> Vec<TaskId> {
+        let Some(at) = self.ready(block) else {
+            return Vec::new();
+        };
+        if self.slots[at].dirty {
+            self.slots[at].dirty = false;
+            self.dirty -= 1;
+        }
+        self.slots[at].block = NO_BLOCK;
+        core::mem::take(&mut self.slots[at].waiters)
     }
 
     /// Test-only: make `block`'s way a victim without a fill, the state a

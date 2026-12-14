@@ -393,6 +393,15 @@ fn ext4_staging(build_dir: &Path, arch: Arch) -> PathBuf {
 /// on every build.
 const ROOT_SLACK_BYTES: u64 = 32 * 1024 * 1024;
 
+/// The journal `mkfs.ext4` lays on an aarch64 sweep root, measured with
+/// `dumpe2fs -h` on the 263 MiB image: `Total journal size: 16M`, 4096 4 KiB
+/// blocks. [`ROOT_SLACK_BYTES`] is room the tests need *after* formatting, so a
+/// sweep root is sized for both: leaving the journal out spent half the slack
+/// on the log and the suite failed `ENOSPC` in `t-xattr`, `t-ext4-mount` and
+/// others (item 450, §3.127). The fixed 84 MiB fixture gets a 4 MiB journal and
+/// already fits, so only the derived sweep root carries this addition.
+const SWEEP_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The bytes a staged tree occupies, as the filesystem will hold them.
 ///
 /// Every file's own length, plus one block per *directory*: a directory is a
@@ -709,7 +718,7 @@ pub fn sweep_medium(build_dir: &Path, into: &Path, arch: Arch, boot: &Boot<'_>) 
     // all of which that fingerprint already names, so a measured size in it
     // would make every run stale against a value it cannot recompute before
     // deciding. The size is derived, so it cannot drift from its inputs.
-    let root_bytes = disk_bytes.max(tree_bytes(&staging)? + ROOT_SLACK_BYTES);
+    let root_bytes = disk_bytes.max(tree_bytes(&staging)? + ROOT_SLACK_BYTES + SWEEP_JOURNAL_BYTES);
     lay_ext4(&ext4_image(into, arch), &staging, root_bytes)?;
 
     // The ESP half: `mkfs.fat` makes the empty volume and `fat::populate` fills
@@ -877,10 +886,13 @@ fn medium_is_stale(
 /// Lay `tree` onto a bare ext4 image.
 ///
 /// The features the in-tree driver cannot honour are switched off at creation,
-/// not left to be discovered at mount: `has_journal` (nothing here replays a
-/// journal, so a crash would leave the filesystem asking for a recovery this
-/// kernel cannot do) and `metadata_csum` (every write would leave a checksum it
-/// cannot recompute) - the same two the machines' installed roots turn off.
+/// not left to be discovered at mount: `metadata_csum` (every write would leave
+/// a checksum it cannot recompute). `has_journal` is switched **on**, the same
+/// way the machines' installed roots are: the driver commits an operation as
+/// one transaction and replays at mount, so a lane that dies without unmounting
+/// (which is every lane, the harness exits QEMU) comes back at one end of the
+/// operation rather than with a torn directory (`docs/notes/03-filesystem.md`
+/// §3.127).
 ///
 /// No `fakeroot` here, and that is a fact about who the tree's files are: a
 /// sweep's payload is the build's own, written by this process as this user, and
@@ -897,7 +909,7 @@ fn lay_ext4(image: &Path, tree: &Path, disk_bytes: u64) -> Result<()> {
     let mut cmd = Command::new("mkfs.ext4");
     cmd.args(["-F", "-q", "-d"])
         .arg(tree)
-        .args(["-O", "^has_journal,^metadata_csum"])
+        .args(["-O", "has_journal,^metadata_csum"])
         .args(["-b", "4096"])
         .arg(image);
     crate::utils::run_quiet(&mut cmd, "mkfs.ext4 the filesystem image")
