@@ -615,6 +615,79 @@ fn main() {
         Errno::AGAIN,
     );
 
+    // The `msghdr` write-back is caller memory: `read_msghdr` only ever judged
+    // that struct *readable*, and the `msg_flags`/`msg_controllen` words this
+    // door stores went into a page the caller may have made read-only. Linux
+    // answers `EFAULT` with the message consumed
+    // (`docs/notes/probes/probe_netlink_output_slots.c` row N2); an unchecked
+    // store was a ring-0 fault that stopped the whole machine.
+    //
+    // A connected pair, because a datagram socket with no peer answers
+    // `ENOTCONN` to a plain send - the shape the measured row used.
+    let (slot_a, slot_b) = rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::DGRAM,
+        rustix::net::SocketFlags::empty(),
+        None,
+    )
+    .expect("the slot pair");
+    check_len(
+        &mut r,
+        "a message is queued for the msghdr claim",
+        rustix::net::send(&slot_a, b"twelve bytes", SendFlags::empty()),
+        12,
+    );
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    let mut got = [0u8; 64];
+    let mut iov = [libc::iovec {
+        iov_base: got.as_mut_ptr() as *mut libc::c_void,
+        iov_len: got.len(),
+    }];
+    let mut refused = None;
+    if page != libc::MAP_FAILED {
+        unsafe {
+            let msg = page as *mut libc::msghdr;
+            std::ptr::write_bytes(msg, 0, 1);
+            (*msg).msg_iov = iov.as_mut_ptr();
+            (*msg).msg_iovlen = 1 as _;
+            libc::mprotect(page, 4096, libc::PROT_READ);
+            // The raw door, not musl's `recvmsg` wrapper: the wrapper is
+            // entitled to touch the caller's `msghdr` itself, and this claim
+            // is about what the *kernel* stores into a page it may not write.
+            // `t-netlink` makes the same claim through `SYS_recvmsg`.
+            let rc = libc::syscall(
+                libc::SYS_recvmsg,
+                slot_b.as_raw_fd(),
+                msg as *mut libc::msghdr,
+                0,
+            );
+            if rc < 0 {
+                refused = std::io::Error::last_os_error().raw_os_error();
+            }
+        }
+    }
+    r.check(
+        "recvmsg whose msghdr sits in a read-only page is EFAULT",
+        refused == Some(libc::EFAULT),
+    );
+    // The refusal is one answer about one message, not a socket that stopped:
+    // the message was consumed, and the queue is empty afterwards.
+    check_errno(
+        &mut r,
+        "and the message it refused to report is consumed",
+        recv_from(slot_b.as_fd(), &mut buf, RecvFlags::DONTWAIT),
+        Errno::AGAIN,
+    );
+
     // Cleanup: the names go, the descriptors go.
     for path in [RECV, SENDER, FULL, STREAM, SEQPACKET, SEQPACKET_TYPE, QUIET] {
         let _ = rustix::fs::unlink(path);
@@ -625,6 +698,8 @@ fn main() {
     drop(full_rs);
     drop(full_cs);
     drop(quiet);
+    drop(slot_a);
+    drop(slot_b);
 
     r.finish()
 }

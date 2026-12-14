@@ -2249,3 +2249,24 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   divergence (Linux has no ceiling, but this card holds four KMS objects, so no served request
   reaches it). Pin: `t-drm-lease`'s `an unreadable object list is EFAULT` on both machines, the
   claim being that the machine stays up and answers `EFAULT` (`docs/notes/` §8.0.60).
+
+- **A receive's output slots are judged, and the ones Linux does not fault on are not faulted
+  on.** `recvfrom`'s `src_addr`/`src_addrlen` and `recvmsg`'s `msg_name`, the `msghdr`
+  write-back (`msg_flags`, `msg_namelen`, `msg_controllen`) and the control buffer are caller
+  memory; this kernel stored into six doors' worth of them with no `buffer_ok`, so an unmapped
+  slot was a ring-0 page fault that ended the machine (`KERNEL PANIC: #PF … CAUSED_BY_WRITE`,
+  `build/counter-r26-*.log`). Linux's answers, measured on a current host
+  (`docs/notes/probes/probe_netlink_output_slots.c`, `probe_netlink_control_room.c`): an
+  unwritable `src_addr`/`src_addrlen`/`msg_name` and an `msghdr` in a read-only page are each
+  `EFAULT` **with the message consumed**, so the slots are judged after the take; the **length
+  word is written first**, so an unwritable `src_addrlen` leaves the name buffer untouched; a
+  null `src_addr` touches **neither** slot while `src_addr` with a null length is `EFAULT`; zero
+  bytes offered copies no name and answers, over an unmapped pointer included; and the name is
+  copied over the **room offered**, not the whole struct. The control buffer is the one that
+  does not fault: an unmapped or read-only pointer is **delivered** with `msg_controllen` 0 and
+  no flag, and a short room is delivered with `MSG_CTRUNC` — below 16 bytes nothing is written,
+  16 to 27 a record truncated to the room with `cmsg_len` the count written, from 28 the whole
+  record — where this kernel answered `EMSGSIZE` and dropped the event, an answer Linux never
+  gives on this door. Pins: `t-netlink` (eleven claims), `t-uevent-doors` (six) and
+  `t-unix-dgram` (two); the read-only-`msghdr` rows ride the raw `SYS_recvmsg` because musl's
+  wrapper writes the caller's `msghdr` itself (`docs/notes/` §8.0.61).

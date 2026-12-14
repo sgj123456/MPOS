@@ -2025,3 +2025,110 @@ x86_64's `t-iret` alone (`=== FAIL t-iret exit=1`, `count exhaustion after 40000
 400000000 iteration(s)`) — the recorded multi-arm TCG CPU-time-signal flake (§8.0.30, §8.0.44,
 §8.0.59) — and the immediate re-run was green, exactly as that record predicts; this round
 changes no timer, signal or scheduling code.
+
+### 8.0.61 A receive wrote its answer into caller memory it never checked — **FIXED** (2026-12-14)
+
+Six receive doors stored into the caller's memory after taking a message, and none of them
+asked whether that memory could be written. A `sockaddr_nl` is twelve bytes; the slots a
+receive fills are `recvfrom`'s `src_addr`/`src_addrlen`, `recvmsg`'s `msg_name`, the
+`msghdr` write-back (`msg_flags`, `msg_namelen`, `msg_controllen`) and the control buffer —
+and `src/net/socket.rs` wrote them with `write_unaligned`, `write_bytes` and
+`copy_nonoverlapping` on numbers that arrived from user space:
+
+* the route-netlink `recvfrom` guarded the payload with `buffer_ok(buf, len, …)` and then
+  wrote `AF_NETLINK` at `args[4]+0`, two zero words at `+4`/`+8` and `12` into `args[5]` —
+  neither slot ever checked;
+* the route-netlink `recvmsg` wrote `msg_flags` at `msghdr+48` and the address into `name`,
+  where `read_msghdr` had only judged the struct **readable** (`buffer_ok(…, false, …)`);
+* `recvmsg_netlink` wrote twelve zero bytes over `name`, then a 28-byte `SCM_CREDENTIALS`
+  into `control` — the only test was `control_len >= CMSG_LEN`, never `buffer_ok` — and
+  `msg_flags` at the end;
+* the device-event `recvfrom` built its slot pair only when **both** pointers were non-null,
+  so `src_addr` set with a null `src_addrlen` reached a twelve-byte store with no check at
+  all, and the `validate_source_slot` it did call is a `sockaddr_in` width (16) for a
+  `sockaddr_nl` (12);
+* the vsock `recvmsg` took the first iovec with `first_iovec` (which validates the iovec
+  **array** and nothing else), built `slice::from_raw_parts_mut` over the segment and only
+  then asked about the `msghdr`;
+* the unix-datagram `recvmsg` wrote `msg_flags` and `msg_controllen` back through a guard
+  that covered neither.
+
+Each of those is a ring-0 page fault on a user address, and this machine ends on one
+(`panic = "abort"`). The shape is §8.0.60's one door over: a caller's pointer used without
+the check the code beside it already makes.
+
+**Measured against Linux before the fix** (`docs/notes/probes/probe_netlink_output_slots.c`,
+a current host, one queued `RTM_GETLINK` dump per row so "was the front consumed?" is
+answered by *which* interface the next peek names; `docs/notes/probes/probe_netlink_control_room.c`
+for the control room, row by row from 0 to 34 bytes; `docs/notes/probes/probe_vsock_iov.c`
+for the vsock ordering):
+
+* an unwritable `src_addr`, an unwritable `src_addrlen`, an unwritable `msg_name` and an
+  `msghdr` in a read-only page are each **`EFAULT` with the message consumed** (the front
+  moves from `lo` to `eth0`) — so the slots are judged *after* the take, never before it;
+* the **length word is written first**: with an unmapped `src_addr` the `*src_addrlen` still
+  reads 12, and with an unmapped `src_addrlen` the name buffer is untouched. That ordering
+  is why the guard is two steps, not one;
+* `src_addr` set with a null `src_addrlen` is `EFAULT`; a null `src_addr` touches **neither**
+  slot (the sentinel survives); zero bytes offered copies no name and answers, over an
+  unmapped pointer included; four bytes offered over four mapped bytes copies
+  `10 00 00 00` and answers — the copy is bounded by the **room**, not by the struct;
+* the control buffer is the one that does **not** fault: an unmapped or read-only control
+  pointer is **delivered** with `msg_controllen` 0 and no flag (the record is lost, not the
+  event), and a room shorter than the record is delivered with `MSG_CTRUNC` — below 16
+  bytes nothing is written and the length reads 0, from 16 to 27 a record truncated to the
+  room with `cmsg_len` the count written, from 28 the whole record. This kernel answered
+  **`EMSGSIZE` and dropped the event** for a short room, which is no answer Linux gives on
+  this door at all;
+* an unconnected vsock `recvmsg` over an unmapped segment is `ENOTCONN`, so the connection
+  is asked before the room is.
+
+**Pins.** `t-netlink` carries eleven claims (the two route doors: unmapped `src_addr`,
+unmapped `src_addrlen`, the null-length half-pair, the null address, zero bytes offered,
+unmapped `msg_name`, a read-only `msghdr`, and that the refused answer is consumed and the
+socket still works). `t-uevent-doors` carries the device-event door's (unmapped `msg_name`,
+read-only `msghdr`, an unmapped control buffer losing the record and not the event, and
+three control rooms — 8, 20 and 64 bytes). `t-unix-dgram` carries the unix door's
+read-only `msghdr` and the consumed message behind it. The read-only-`msghdr` rows ride the
+raw `SYS_recvmsg`, not musl's wrapper: the wrapper writes the caller's `msghdr` itself, and
+the claim is about what the *kernel* stores (measured — through the wrapper the row died in
+user space with `segfault at 7e3dddfad000` before the kernel was reached).
+
+Two harness lessons, both measured here. A poll loop that stops only on `n >= 0` **discards
+the refusal it is waiting for** and reports the last `EAGAIN` — the read-only-`msghdr` row
+read `errno=Some(11)` while the kernel had answered `EFAULT` on its first try; `poll_raw`
+now stops on any errno but `EAGAIN`. And an unconnected datagram socket answers `ENOTCONN`
+to a plain `send`, so the unix row uses a `socketpair`.
+
+Counterfactuals (the machine-killer, one door at a time, the guard stashed):
+
+* `build/counter-r26-netlink-x86.log` — the route door alone:
+  `KERNEL PANIC: #PF at 0x1000 (PageFaultErrorCode(CAUSED_BY_WRITE))` at the `UNMAPPED`
+  address, lane `Some(35)`, `0 verdict(s) in the log`;
+* `build/counter-r26-x86.log` — the device-event door alone:
+  `KERNEL PANIC: #PF at 0x7eca679b5030 (PageFaultErrorCode(PROTECTION_VIOLATION | CAUSED_BY_WRITE))`,
+  the same lane verdict;
+* `build/counter-r26-unixdgram-x86.log` — the unix door alone:
+  `KERNEL PANIC: #PF at 0x7e0345682030 (PageFaultErrorCode(PROTECTION_VIOLATION | CAUSED_BY_WRITE))`,
+  the same lane verdict.
+
+With the guards, the same three programs print every claim `ok:` and the lanes end 0.
+
+Named residual: the vsock `recvmsg` door has no pin. A test boot never has the vsock bus
+(`xtask/src/selftest.rs` sets `config.vsock = false` — two lanes claiming one CID abort
+QEMU), so no `t-*` program can reach it; its guard is the same `buffer_ok` pair as the
+others, and the ordering question its comment cites is measured (`probe_vsock_iov.c`) but
+only on the unconnected shape, because this host's bus refused every loopback connect
+(`ENODEV` on cid 1 and 2, `ECONNRESET` on cid 3).
+
+Gate: both arms on the same tree, host `1765/0`, x86_64 `PASS 389 programs, 6 lanes, kunit 492/0`,
+aarch64 `PASS 388 programs, 6 lanes, kunit 474/0` (`build/gate-r26-r2.log`, `GATE_EXIT=0`), with
+the new claims at `ok:` in both machines' lane serials. The first both-arm invocation
+(`build/gate-r26.log`) lost x86_64's `t-iret` alone on its recorded claim — `count exhaustion
+after 400000000 of 400000000 iteration(s)`, the multi-arm TCG CPU-time-signal flake (§8.0.30,
+§8.0.39, §8.0.44, §8.0.59) — and `t-nanosleep`'s `a one-core process-CPU sleep is not billed
+more CPU than wall (32 ms CPU against 23 ms wall)`, a timing reading under six TCG guests
+sharing a host (AGENTS.md's recorded shape for it). Both passed alone on the immediate re-run
+(`PASS 2 programs, 2 lanes, kunit 164/0`) and the full re-run was green on both arms; this
+round changes no timer, signal or scheduling code, and its own three pins were green in the
+first invocation too.

@@ -172,7 +172,7 @@ fn main() {
             }];
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = iov.as_mut_ptr();
-            msg.msg_iovlen = 1;
+            msg.msg_iovlen = 1 as _;
             unsafe { libc::recvmsg(fd, &mut msg, MSG_DONTWAIT) }
         }) == Some(libc::EAGAIN),
     );
@@ -361,7 +361,7 @@ fn main() {
             }];
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = iov.as_mut_ptr();
-            msg.msg_iovlen = 1;
+            msg.msg_iovlen = 1 as _;
             unsafe { libc::recvmsg(timeouts, &mut msg, 0) }
         },
         BOUND_MS,
@@ -490,7 +490,208 @@ fn main() {
             && tv9 == [1, 0],
     );
 
+    // ---- the output slots a receive reports through ----
+    //
+    // The kernel used to store the source address, the credential record and
+    // the `msghdr` write-back with no check at all, so an unmapped pointer was
+    // a ring-0 page fault that stopped the whole machine. Linux's answers,
+    // measured on a current host
+    // (`docs/notes/probes/probe_netlink_output_slots.c`, rows U1-U3, and
+    // `docs/notes/probes/probe_netlink_control_room.c` for the room law):
+    //
+    //   * an unmapped `msg_name` and an `msghdr` in a read-only page are
+    //     `EFAULT`, with the event consumed;
+    //   * an unmapped `msg_control` with room offered is **delivered** with
+    //     `msg_controllen` 0 and no flag - the record is lost, not the event,
+    //     and never the machine;
+    //   * a room shorter than the record is delivered with `MSG_CTRUNC`: below
+    //     16 bytes nothing is written and the length reads 0, from 16 to 27 a
+    //     record truncated to the room with `cmsg_len` the bytes written, and
+    //     from 28 the whole record. This kernel answered `EMSGSIZE` and
+    //     dropped the event, which is no answer Linux gives on this door.
+    //
+    // Every claim needs a fresh announcement, because each refusal consumes
+    // the event it could not report.
+    let unmapped = 0x1000usize as *mut libc::c_void;
+    let slots = nl_socket();
+    if slots < 0 || nl_bind(slots, &nl_addr(0, UEVENT_GROUP_KERNEL)) != 0 {
+        r.check(
+            "a third listener opens and binds for the slot claims",
+            false,
+        );
+        r.finish();
+    }
+    r.check("a third listener opens and binds for the slot claims", true);
+    let one = 1;
+    unsafe {
+        libc::setsockopt(
+            slots,
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &one as *const i32 as *const libc::c_void,
+            4,
+        );
+    }
+
+    // U2: an unmapped `msg_name`.
+    let announcer = announce_in_child(&trigger);
+    let mut got = [0u8; 512];
+    let (n, _, errno) = poll_recvmsg(slots, &mut got, |msg| {
+        msg.msg_name = unmapped;
+        msg.msg_namelen = 12;
+    });
+    r.check(
+        "recvmsg into an unmapped msg_name is EFAULT, not a fault in ring 0",
+        n == -1 && errno == Some(libc::EFAULT),
+    );
+    unsafe { libc::waitpid(announcer, std::ptr::null_mut(), 0) };
+
+    // U3: an `msghdr` in a read-only page - the write-back is the store.
+    let announcer = announce_in_child(&trigger);
+    let mut got = [0u8; 512];
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    let (n, errno) = if page != libc::MAP_FAILED {
+        let mut iov = [libc::iovec {
+            iov_base: got.as_mut_ptr() as *mut libc::c_void,
+            iov_len: got.len(),
+        }];
+        unsafe {
+            let msg = page as *mut libc::msghdr;
+            std::ptr::write_bytes(msg, 0, 1);
+            (*msg).msg_iov = iov.as_mut_ptr();
+            (*msg).msg_iovlen = 1 as _;
+            libc::mprotect(page, 4096, libc::PROT_READ);
+        }
+        // The raw door, not musl's `recvmsg` wrapper: the wrapper is entitled
+        // to touch the caller's `msghdr` itself, and this claim is about what
+        // the *kernel* stores into a page it may not write - the same door
+        // `t-netlink`'s read-only-msghdr row uses.
+        poll_raw(|| unsafe {
+            libc::syscall(
+                libc::SYS_recvmsg,
+                slots,
+                page as *mut libc::msghdr,
+                MSG_DONTWAIT,
+            ) as isize
+        })
+    } else {
+        (0, None)
+    };
+    r.check(
+        &format!("recvmsg whose msghdr sits in a read-only page is EFAULT (n={n} errno={errno:?})"),
+        n == -1 && errno == Some(libc::EFAULT),
+    );
+    unsafe { libc::waitpid(announcer, std::ptr::null_mut(), 0) };
+
+    // U1: an unmapped control buffer, room offered. Delivered, with nothing
+    // written and no flag - the shape that used to fault in ring 0.
+    let announcer = announce_in_child(&trigger);
+    let mut got = [0u8; 512];
+    let (n, reported, _) = poll_recvmsg(slots, &mut got, |msg| {
+        msg.msg_control = unmapped;
+        msg.msg_controllen = 64 as _;
+    });
+    r.check(
+        "an unmapped control buffer loses the record, not the event or the machine",
+        n > 0 && reported == (0, 0),
+    );
+    unsafe { libc::waitpid(announcer, std::ptr::null_mut(), 0) };
+
+    // The control room law, one row per shape Linux was measured on.
+    for (room, want_len, want_cut) in [(8usize, 0usize, true), (20, 20, true), (64, 32, false)] {
+        let announcer = announce_in_child(&trigger);
+        let mut got = [0u8; 512];
+        // The room is a sentinel-filled buffer of this claim's own, so the
+        // bytes the kernel wrote can be told from the bytes it left alone;
+        // the pointer is taken before the closure so the shape closure stays
+        // a plain `Fn`.
+        let mut ctl = [0xAAu8; 64];
+        let room_ptr = ctl.as_mut_ptr() as *mut libc::c_void;
+        let (n, reported, _) = poll_recvmsg(slots, &mut got, |msg| {
+            msg.msg_control = room_ptr;
+            msg.msg_controllen = room as _;
+        });
+        let cut = reported.1 & libc::MSG_CTRUNC != 0;
+        r.check(
+            &format!(
+                "a control room of {room} bytes answers {want_len} with{} MSG_CTRUNC",
+                if want_cut { "" } else { "out" }
+            ),
+            n > 0 && reported.0 == want_len && cut == want_cut,
+        );
+        unsafe { libc::waitpid(announcer, std::ptr::null_mut(), 0) };
+    }
+
+    // And the listener still works: a refusal is one answer, not a machine
+    // that stopped.
+    let announcer = announce_in_child(&trigger);
+    let mut got = [0u8; 512];
+    let (n, _) = poll_raw(|| unsafe {
+        libc::recv(slots, got.as_mut_ptr() as *mut _, got.len(), MSG_DONTWAIT)
+    });
+    r.check(
+        "and a plain receive on that listener still answers the next event",
+        n > 0 && String::from_utf8_lossy(&got[..n.max(0) as usize]).starts_with("add@"),
+    );
+    unsafe { libc::waitpid(announcer, std::ptr::null_mut(), 0) };
+
     r.finish();
+}
+
+/// Poll one non-blocking receive until it answers something that is not
+/// `EAGAIN`, or the budget runs out: an announcement lands in this process's
+/// queue a few milliseconds after the child writes the `uevent` attribute, so
+/// a single call would race it. The errno is read inside the loop, before a
+/// later call can overwrite it.
+///
+/// `EAGAIN` is the only answer that means "not yet" - **every other errno is
+/// the answer**, and a loop that stopped only on `n >= 0` discarded the
+/// refusals the claims below are about and reported the last `EAGAIN` instead
+/// (measured: the read-only-`msghdr` row read `errno=Some(11)` while the
+/// kernel had answered `EFAULT` on its first try).
+fn poll_raw(mut call: impl FnMut() -> isize) -> (isize, Option<i32>) {
+    let mut left = BUDGET_MS;
+    loop {
+        let n = call();
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if n >= 0 || errno != Some(libc::EAGAIN) || left == 0 {
+            return (n, if n < 0 { errno } else { None });
+        }
+        left -= 2;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The same wait over a `recvmsg` whose `msghdr` this program builds: `shape`
+/// sets the fields the claim is about, and the answer carries back
+/// `msg_controllen`, `msg_flags` and the errno.
+fn poll_recvmsg(
+    fd: libc::c_int,
+    buf: &mut [u8],
+    shape: impl Fn(&mut libc::msghdr),
+) -> (isize, (usize, i32), Option<i32>) {
+    let mut iov = [libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    }];
+    let mut ctl = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = 1 as _;
+    msg.msg_control = ctl.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = ctl.len() as _;
+    shape(&mut msg);
+    let (n, errno) = poll_raw(|| unsafe { libc::recvmsg(fd, &mut msg, MSG_DONTWAIT) });
+    (n, (msg.msg_controllen as usize, msg.msg_flags), errno)
 }
 
 /// Set `SO_RCVTIMEO` from a microseconds count.

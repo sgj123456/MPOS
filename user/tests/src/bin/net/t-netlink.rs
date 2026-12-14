@@ -43,7 +43,7 @@
 //! sweeps.
 
 use mpos_user_tests::{Report, host_run};
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::io::{Errno, IoSliceMut};
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::{
@@ -347,6 +347,82 @@ fn door(fd: &OwnedFd, buf: &mut [u8], flags: RecvFlags) -> (isize, ReturnFlags, 
         Ok(msg) => (msg.bytes as isize, msg.flags, None),
         Err(e) => (-1, ReturnFlags::empty(), Some(e)),
     }
+}
+
+/// A page no process maps: what the kernel must *refuse* rather than store
+/// into. The same constant `t-drm-lease` names its unwritable slot with.
+const UNMAPPED: usize = 0x1000;
+
+/// `recvfrom` through the raw door, with the source slots spelled as the
+/// caller offers them. `rustix` types the address, so a deliberately
+/// unmapped pointer has to ride `libc::syscall` - which is also what makes
+/// the claim about *this kernel's* store, not a wrapper's.
+fn raw_recvfrom(fd: &OwnedFd, buf: &mut [u8], src: usize, srclen: usize) -> (isize, i32) {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_recvfrom,
+            fd.as_raw_fd() as libc::c_long,
+            buf.as_mut_ptr() as libc::c_long,
+            buf.len() as libc::c_long,
+            0 as libc::c_long,
+            src as libc::c_long,
+            srclen as libc::c_long,
+        )
+    };
+    let errno = if rc < 0 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        0
+    };
+    (rc as isize, errno)
+}
+
+/// A `struct msghdr` this program fills in and then makes **read-only**, so
+/// the kernel's own write-back of `msg_flags`/`msg_namelen` is the store the
+/// claim is about. Returned as the page it lives in.
+fn read_only_msghdr(iov: *mut libc::iovec, iovlen: usize) -> Option<*mut libc::msghdr> {
+    unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if page == libc::MAP_FAILED {
+            return None;
+        }
+        let msg = page as *mut libc::msghdr;
+        std::ptr::write_bytes(msg, 0, 1);
+        (*msg).msg_iov = iov;
+        // `msg_iovlen` is `i32` in musl's binding and `usize` in glibc's, so the
+        // count crosses in the field's own type rather than one spelled here -
+        // the same divergence `t-uevent` measured for `msg_controllen`.
+        (*msg).msg_iovlen = iovlen as _;
+        if libc::mprotect(page, 4096, libc::PROT_READ) != 0 {
+            return None;
+        }
+        Some(msg)
+    }
+}
+
+/// `recvmsg` through the raw door onto a caller-built `msghdr`.
+fn raw_recvmsg(fd: &OwnedFd, msg: *mut libc::msghdr) -> (isize, i32) {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_recvmsg,
+            fd.as_raw_fd() as libc::c_long,
+            msg as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    let errno = if rc < 0 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        0
+    };
+    (rc as isize, errno)
 }
 
 /// The `ifi_index` a link answer names, at `nlmsghdr` (16) + `ifinfomsg`'s
@@ -679,6 +755,182 @@ fn main() {
             "MSG_DONTWAIT on a drained queue is EAGAIN, peek or not",
             false,
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // The output slots a receive reports through are caller memory, and the
+    // kernel used to store into several of them with no check at all: an
+    // unmapped `src_addr` was a ring-0 page fault and the whole machine
+    // stopped. Every answer below is Linux's, measured on a current host
+    // (`docs/notes/probes/probe_netlink_output_slots.c`, rows A1-A6/B1-B6):
+    //
+    //   * an unwritable `src_addr`, an unwritable `src_addrlen`, an
+    //     unwritable `msg_name` and an `msghdr` in a read-only page are each
+    //     `EFAULT` **with the answer consumed** - the front moves on;
+    //   * the length word is written **first**: with an unmapped `src_addr`
+    //     the `*src_addrlen` still reads 12, and with an unmapped
+    //     `src_addrlen` the name buffer is untouched;
+    //   * `src_addr` set with a null `src_addrlen` is `EFAULT`; a null
+    //     `src_addr` touches neither slot; zero bytes offered copies no name
+    //     and answers, over an unmapped pointer included;
+    //   * four bytes offered over four mapped bytes copies `10 00 00 00` and
+    //     answers - the copy is bounded by the room, not by the struct.
+    // ---------------------------------------------------------------------
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut front = [0u8; 64];
+        let (_, _, _) = door(&fd, &mut front, RecvFlags::PEEK | RecvFlags::TRUNC);
+        let mut len = 12u32;
+        let (rc, errno) = raw_recvfrom(&fd, &mut buf, UNMAPPED, &mut len as *mut u32 as usize);
+        r.check(
+            "recvfrom into an unmapped src_addr is EFAULT, not a fault in ring 0",
+            rc == -1 && errno == libc::EFAULT,
+        );
+        r.check(
+            "and the length word was still written first, as 12",
+            len == 12,
+        );
+        let mut other = [0u8; 64];
+        let (_, _, _) = door(&fd, &mut other, RecvFlags::PEEK | RecvFlags::TRUNC);
+        r.check(
+            "and the answer it refused to report is consumed",
+            answer_index(&other) != answer_index(&front),
+        );
+    } else {
+        r.check(
+            "recvfrom into an unmapped src_addr is EFAULT, not a fault in ring 0",
+            false,
+        );
+        r.check("and the length word was still written first, as 12", false);
+        r.check("and the answer it refused to report is consumed", false);
+    }
+
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut src = [0x5Au8; 12];
+        let (rc, errno) = raw_recvfrom(&fd, &mut buf, src.as_mut_ptr() as usize, UNMAPPED);
+        r.check(
+            "recvfrom into an unmapped src_addrlen is EFAULT",
+            rc == -1 && errno == libc::EFAULT,
+        );
+        r.check(
+            "and the name buffer is untouched when the length slot is the one that faults",
+            src == [0x5Au8; 12],
+        );
+    } else {
+        r.check("recvfrom into an unmapped src_addrlen is EFAULT", false);
+        r.check(
+            "and the name buffer is untouched when the length slot is the one that faults",
+            false,
+        );
+    }
+
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut src = [0u8; 12];
+        let (rc, errno) = raw_recvfrom(&fd, &mut buf, src.as_mut_ptr() as usize, 0);
+        r.check(
+            "recvfrom with a src_addr and a null src_addrlen is EFAULT",
+            rc == -1 && errno == libc::EFAULT,
+        );
+    } else {
+        r.check(
+            "recvfrom with a src_addr and a null src_addrlen is EFAULT",
+            false,
+        );
+    }
+
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut len = 0x5A5A_5A5Au32;
+        let (rc, _) = raw_recvfrom(&fd, &mut buf, 0, &mut len as *mut u32 as usize);
+        r.check(
+            "a null src_addr is served and its length word left alone",
+            rc > 0 && len == 0x5A5A_5A5A,
+        );
+    } else {
+        r.check(
+            "a null src_addr is served and its length word left alone",
+            false,
+        );
+    }
+
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut len = 0u32;
+        let (rc, _) = raw_recvfrom(&fd, &mut buf, UNMAPPED, &mut len as *mut u32 as usize);
+        r.check(
+            "zero bytes offered for the source copies nothing and still answers",
+            rc > 0 && len == 12,
+        );
+    } else {
+        r.check(
+            "zero bytes offered for the source copies nothing and still answers",
+            false,
+        );
+    }
+
+    // `msg_name` and the `msghdr` write-back, through the `recvmsg` door.
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut iov = [libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        }];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 1 as _;
+        msg.msg_name = UNMAPPED as *mut libc::c_void;
+        msg.msg_namelen = 12;
+        let (rc, errno) = raw_recvmsg(&fd, &mut msg);
+        r.check(
+            "recvmsg into an unmapped msg_name is EFAULT, not a fault in ring 0",
+            rc == -1 && errno == libc::EFAULT,
+        );
+    } else {
+        r.check(
+            "recvmsg into an unmapped msg_name is EFAULT, not a fault in ring 0",
+            false,
+        );
+    }
+
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let mut iov = [libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        }];
+        match read_only_msghdr(iov.as_mut_ptr(), 1) {
+            Some(msg) => {
+                let (rc, errno) = raw_recvmsg(&fd, msg);
+                r.check(
+                    "recvmsg whose msghdr sits in a read-only page is EFAULT",
+                    rc == -1 && errno == libc::EFAULT,
+                );
+            }
+            None => r.check(
+                "recvmsg whose msghdr sits in a read-only page is EFAULT",
+                false,
+            ),
+        }
+    } else {
+        r.check(
+            "recvmsg whose msghdr sits in a read-only page is EFAULT",
+            false,
+        );
+    }
+
+    // And the socket still works afterwards: a refusal is one answer, not a
+    // machine that stopped.
+    if let Some(fd) = socket_with_dump() {
+        let mut buf = [0u8; 512];
+        let (n, _, err) = door(&fd, &mut buf, RecvFlags::empty());
+        r.check(
+            "and a plain receive on a fresh socket still answers",
+            err.is_none() && n > 0,
+        );
+    } else {
+        r.check("and a plain receive on a fresh socket still answers", false);
     }
 
     r.finish()

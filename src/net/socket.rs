@@ -406,6 +406,9 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 75;
 
 /// The length of a `sockaddr_in` on x86_64: family, port, address, padding.
 const SOCKADDR_IN_LEN: usize = 16;
+/// `struct sockaddr_nl` - family, pad, `nl_pid`, `nl_groups`. The slot a
+/// netlink receive fills, and the width every guard on it must name.
+const SOCKADDR_NL_LEN: usize = 12;
 
 /// What an unnamed socket reports as its name: all zeros.
 const UNSPECIFIED_ENDPOINT: IpEndpoint = IpEndpoint {
@@ -1130,6 +1133,12 @@ fn wait_for_event(_handle: usize) -> isize {
 ///     ids rendered through the **reader's** user namespace (the peer's or the
 ///     kernel's stored ids, mapped at the read; `observed_event_cred`).
 ///
+// The arguments are the ABI's own: each one is a field of the struct this
+// call copies in or out, and a bundling type would be a private dialect where
+// the uapi has a flat list (AGENTS.md §3, "No private dialects"). `from_user`
+// is the door's own third half - the machine half of "whose pointer is this" -
+// and folding it into a wrapper would hide which pointers are the caller's.
+#[allow(clippy::too_many_arguments)]
 /// The `recv(2)`/`recvfrom(2)` door onto a device-event socket: the same queue
 /// [`recvmsg_netlink`] serves, with the source reported in the `sockaddr_nl`
 /// the caller left room for. A blocking call waits for an event rather than
@@ -1142,6 +1151,7 @@ fn recvfrom_netlink(
     namelen: usize,
     handle: usize,
     flags: usize,
+    from_user: bool,
 ) -> isize {
     if !dontwait(fd, flags) {
         let waited = wait_for_event(handle);
@@ -1162,11 +1172,12 @@ fn recvfrom_netlink(
     unsafe {
         core::ptr::copy_nonoverlapping(event.as_ptr(), buf as *mut u8, n);
     }
-    if name != 0 && namelen != 0 {
-        unsafe {
-            core::ptr::write_bytes(name as *mut u8, 0, 12);
-        }
-        write_sockaddr_nl(name, namelen, message.from_pid, message.group);
+    // The slots are reported after the take, in Linux's own order
+    // (`report_netlink_name`): `EFAULT` with the event consumed, the length
+    // word first, and never a store into a slot the caller cannot write -
+    // which would be a ring-0 fault that stops the machine.
+    if let Err(e) = report_netlink_name(name, namelen, from_user, message.from_pid, message.group) {
+        return e;
     }
     (if flags & MSG_TRUNC as usize != 0 {
         event.len()
@@ -1192,11 +1203,11 @@ fn recvmsg_netlink(
     buf: usize,
     len: usize,
     name: usize,
-    namelen: u32,
     handle: usize,
     dontwait: bool,
     peek: bool,
     truncate: bool,
+    from_user: bool,
 ) -> isize {
     // A blocking read on an empty queue *waits*: that is what a device listener
     // is - udevd's workers and `udevadm monitor` park here between events and
@@ -1241,17 +1252,25 @@ fn recvmsg_netlink(
         core::ptr::copy_nonoverlapping(event.as_ptr(), buf as *mut u8, n);
     }
 
-    if name != 0 && namelen != 0 {
-        // The address the *delivery* says, not the sender's own bind: a kernel
-        // event comes from `nl_pid 0` on group 1, a worker's handoff is a
-        // unicast that reports the manager's port id and no group, and a
-        // broadcast reports the group it went to. Linux fills `msg_name` the
-        // same way, and libudev decides whether to trust a message by comparing
-        // this port id against the one it was told to expect.
-        unsafe {
-            core::ptr::write_bytes(name as *mut u8, 0, 12);
-        }
-        write_sockaddr_nl(name, msghdr + 8, message.from_pid, message.group);
+    // The `msghdr` write-back below is caller memory too, and `read_msghdr`
+    // only ever judged that struct **readable** - so an `msghdr` in a
+    // read-only page is `EFAULT` here with the event already taken, which is
+    // Linux's own answer for the shape (`probe_netlink_output_slots.c` B2/U3)
+    // and the only thing that is not a ring-0 fault.
+    if !crate::uaccess::buffer_ok(msghdr, MSGHDR_SIZE, true, from_user) {
+        return err::EFAULT;
+    }
+    // The address the *delivery* says, not the sender's own bind: a kernel
+    // event comes from `nl_pid 0` on group 1, a worker's handoff is a
+    // unicast that reports the manager's port id and no group, and a
+    // broadcast reports the group it went to. Linux fills `msg_name` the
+    // same way, and libudev decides whether to trust a message by comparing
+    // this port id against the one it was told to expect. `msghdr + 8` is
+    // `msg_namelen`, the in-out word the length is written back into.
+    if let Err(e) =
+        report_netlink_name(name, msghdr + 8, from_user, message.from_pid, message.group)
+    {
+        return e;
     }
 
     // Control data, if the caller left room for it: who sent this, in the
@@ -1261,37 +1280,76 @@ fn recvmsg_netlink(
     // did not come from.
     const SOL_SOCKET: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
-    const CMSG_LEN: usize = 16 + 12; // header + struct ucred
-    let control = unsafe { ((msghdr + 32) as *const usize).read_unaligned() };
-    let control_len = unsafe { ((msghdr + 40) as *const usize).read_unaligned() };
-    if control != 0 && control_len >= CMSG_LEN {
+    const CMSG_HDR: usize = 16;
+    const CMSG_LEN: usize = CMSG_HDR + 12; // header + struct ucred
+    /// `CMSG_SPACE(struct ucred)` - the padded width Linux reports in
+    /// `msg_controllen` once the whole record fits.
+    const CMSG_SPACE: usize = 32;
+    let control = unsafe { ((msghdr + MSGHDR_CONTROL) as *const usize).read_unaligned() };
+    let offered = unsafe { ((msghdr + MSGHDR_CONTROLLEN) as *const usize).read_unaligned() };
+    // The record this door owes is `CMSG_LEN` bytes, and Linux's answer for a
+    // room that cannot hold all of it is measured row by row from 0 to 34
+    // (`docs/notes/probes/probe_netlink_control_room.c`):
+    //
+    //   * below the 16-byte header: **nothing is written**, `msg_controllen`
+    //     reads 0, `MSG_CTRUNC` is set, and the event is delivered;
+    //   * from 16 to 27: a record truncated to the room - `cmsg_len` is the
+    //     count actually written, `msg_controllen` the same, `MSG_CTRUNC` set;
+    //   * from 28: the whole record, `cmsg_len` 28, `msg_controllen`
+    //     `min(offered, 32)`, no flag.
+    //
+    // What this kernel answered before is none of those: a room shorter than
+    // the record was `EMSGSIZE` and the event was **lost**, which is no
+    // answer Linux gives on this door at all. And the copy itself was
+    // unguarded - a caller whose control pointer is unmapped or read-only is
+    // delivered with `msg_controllen` 0 and no flag (measured, U1), never a
+    // ring-0 fault that takes the machine with it.
+    let room = offered.min(CMSG_LEN);
+    let writable = control != 0 && crate::uaccess::buffer_ok(control, room, true, from_user);
+    let (used, ctrunc) = if control == 0 {
+        // No buffer at all with room offered: Linux sets `MSG_CTRUNC` and
+        // writes nothing (measured, `msg_control NULL, room 64` -> `rc=133
+        // flags=0x8 controllen=0`).
+        (0usize, true)
+    } else if !writable {
+        // A buffer the kernel cannot write: the event is delivered,
+        // `msg_controllen` reads 0 and **no** flag is set (measured, U1 and
+        // the unix row beside it). Nothing is copied, which is the whole
+        // point - the shape that used to fault in ring 0.
+        (0usize, false)
+    } else if room >= CMSG_HDR {
+        let cred = observed_event_cred(message.cred);
+        let mut record = [0u8; CMSG_LEN];
+        record[0..8].copy_from_slice(&(room as u64).to_ne_bytes()); // cmsg_len
+        record[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes()); // cmsg_level
+        record[12..16].copy_from_slice(&SCM_CREDENTIALS.to_ne_bytes()); // cmsg_type
+        record[16..20].copy_from_slice(&(cred.pid as i32).to_ne_bytes());
+        record[20..24].copy_from_slice(&cred.uid.to_ne_bytes());
+        record[24..28].copy_from_slice(&cred.gid.to_ne_bytes());
         unsafe {
-            let at = control as *mut u8;
-            core::ptr::write_bytes(at, 0, CMSG_LEN);
-            (at as *mut u64).write_unaligned(CMSG_LEN as u64); // cmsg_len
-            (at.add(8) as *mut i32).write_unaligned(SOL_SOCKET); // cmsg_level
-            (at.add(12) as *mut i32).write_unaligned(SCM_CREDENTIALS); // cmsg_type
-            // struct ucred { pid, uid, gid }, with the ids rendered through
-            // *this* reader's user namespace, the same rule the unix family's
-            // `observed_cred` follows.
-            let cred = observed_event_cred(message.cred);
-            (at.add(16) as *mut i32).write_unaligned(cred.pid as i32);
-            (at.add(20) as *mut u32).write_unaligned(cred.uid);
-            (at.add(24) as *mut u32).write_unaligned(cred.gid);
-            ((msghdr + 40) as *mut usize).write_unaligned(CMSG_LEN);
+            core::ptr::copy_nonoverlapping(record.as_ptr(), control as *mut u8, room);
         }
-    } else if control_len != 0 {
-        // No room for credentials. Linux answers a listener whose control
-        // buffer is too small with EMSGSIZE rather than sending it a message
-        // it must discard.
-        return err::EMSGSIZE;
+        (offered.min(CMSG_SPACE), room < CMSG_LEN)
+    } else {
+        // Room for less than a header: nothing is written, the cut is
+        // reported, and the event still arrives.
+        (0usize, true)
+    };
+    unsafe {
+        // The length says what the kernel actually used, so a caller that
+        // trusted its own stale `msg_controllen` never walks a control
+        // buffer the kernel did not fill.
+        ((msghdr + MSGHDR_CONTROLLEN) as *mut usize).write_unaligned(used);
     }
 
     unsafe {
         // `MSG_TRUNC` is the report a short count cannot make: a block that
         // did not fit. A peek reports it too - the copy was still short even
         // though the event stays queued.
-        let flags = if n < event.len() { MSG_TRUNC } else { 0 };
+        let mut flags = if n < event.len() { MSG_TRUNC } else { 0 };
+        if ctrunc {
+            flags |= MSG_CTRUNC;
+        }
         ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(flags);
     }
     (if truncate { event.len() } else { n }) as isize
@@ -1407,6 +1465,69 @@ fn write_sockaddr_in(ptr: usize, len_ptr: usize, endpoint: IpEndpoint) -> Result
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, SOCKADDR_IN_LEN);
         (len_ptr as *mut u32).write_volatile(SOCKADDR_IN_LEN as u32);
+    }
+    Ok(())
+}
+
+/// Report a netlink receive's source address into the caller's slots, in the
+/// order Linux makes its two stores - and refuse the shapes it refuses.
+///
+/// Every reading below is `docs/notes/probes/probe_netlink_output_slots.c` on
+/// a current host, over a queued `RTM_GETLINK` dump:
+///
+///   * A receive whose name slot cannot be written is `EFAULT` **and consumes
+///     the message** (A1/A2/B1/B2: the front moves from `lo` to `eth0`). That
+///     is why this runs *after* the take: refusing up front would keep an
+///     answer a caller could never have read, and storing first would fault
+///     in ring 0 and take the machine with it.
+///   * The **length word is written first** (A1b: with an unmapped `src_addr`
+///     the `*src_addrlen` still reads 12; A2b: with an unmapped `src_addrlen`
+///     the name buffer is untouched). So a pair whose length slot is
+///     unwritable never reaches the name copy at all.
+///   * A caller that left no slot is not asking a question: a null `src_addr`
+///     touches **neither** slot (A4/B7: the sentinel survives), while
+///     `src_addr` set with a null `src_addrlen` is `EFAULT` (A3) - the broken
+///     half-pair is the refusal, not the absent one.
+///   * The name is copied over **the room the caller offered**, never the
+///     whole struct: four bytes over four mapped bytes copies `10 00 00 00`
+///     and answers (A5/B5), and zero offered copies nothing and answers even
+///     over an unmapped pointer (A6/B3).
+fn report_netlink_name(
+    name: usize,
+    len_ptr: usize,
+    from_user: bool,
+    pid: u32,
+    groups: u32,
+) -> Result<(), isize> {
+    if name == 0 {
+        return Ok(());
+    }
+    if len_ptr == 0 {
+        return Err(err::EFAULT);
+    }
+    // The in-out length word is read and then written, so both directions
+    // must hold - and it is judged before the name, which is what leaves an
+    // unwritable length slot's name buffer untouched (A2b).
+    if !crate::uaccess::buffer_ok(len_ptr, 4, false, from_user)
+        || !crate::uaccess::buffer_ok(len_ptr, 4, true, from_user)
+    {
+        return Err(err::EFAULT);
+    }
+    let offered = unsafe { (len_ptr as *const u32).read_unaligned() } as usize;
+    unsafe { (len_ptr as *mut u32).write_unaligned(SOCKADDR_NL_LEN as u32) };
+    if offered == 0 {
+        return Ok(());
+    }
+    let take = offered.min(SOCKADDR_NL_LEN);
+    if !crate::uaccess::buffer_ok(name, take, true, from_user) {
+        return Err(err::EFAULT);
+    }
+    let mut bytes = [0u8; SOCKADDR_NL_LEN];
+    bytes[0..2].copy_from_slice(&crate::uevent::AF_NETLINK.to_ne_bytes());
+    bytes[4..8].copy_from_slice(&pid.to_ne_bytes());
+    bytes[8..12].copy_from_slice(&groups.to_ne_bytes());
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), name as *mut u8, take);
     }
     Ok(())
 }
@@ -2986,16 +3107,14 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
         let n = msg.len().min(len);
         unsafe {
             core::ptr::copy_nonoverlapping(msg.as_ptr(), buf as *mut u8, n);
-            if args[4] != 0 {
-                // sockaddr_nl: the answer came from the kernel, pid 0.
-                let at = |offset: usize| (args[4] + offset) as *mut u8;
-                (at(0) as *mut u16).write_unaligned(crate::uevent::AF_NETLINK);
-                (at(4) as *mut u32).write_unaligned(0); // nl_pid
-                (at(8) as *mut u32).write_unaligned(0); // nl_groups
-                if args[5] != 0 {
-                    (args[5] as *mut u32).write_unaligned(12);
-                }
-            }
+        }
+        // The source slots are reported after the take, in Linux's own order
+        // (`report_netlink_name`): `EFAULT` with the answer consumed, the
+        // length word first, and never a store into a slot the caller cannot
+        // write - which would be a ring-0 fault that takes the machine with
+        // it. The answer came from the kernel: pid 0, no group.
+        if let Err(e) = report_netlink_name(args[4], args[5], from_user, 0, 0) {
+            return e;
         }
         return if truncate { msg.len() } else { n } as isize;
     }
@@ -3011,15 +3130,13 @@ pub(crate) fn handle_recvfrom(args: [usize; 6], from_user: bool) -> isize {
         if !crate::uaccess::buffer_ok(buf, len, true, from_user) {
             return err::EFAULT;
         }
-        let src = if args[4] != 0 && args[5] != 0 {
-            Some((args[4], args[5]))
-        } else {
-            None
-        };
-        if let Err(e) = validate_source_slot(src) {
-            return e;
-        }
-        return recvfrom_netlink(fd, buf, len, args[4], args[5], handle, args[3]);
+        // The slots are judged inside, **after** the event is taken: that is
+        // Linux's order for this family, and refusing before the take would
+        // keep an event a caller could never have read. The old shape here
+        // asked `validate_source_slot` (a `sockaddr_in` width) and only when
+        // *both* pointers were non-null, so `src_addr` set with a null
+        // `src_addrlen` reached a twelve-byte store with no check at all.
+        return recvfrom_netlink(fd, buf, len, args[4], args[5], handle, args[3], from_user);
     }
     // A packet socket's receive: one frame per call - the payload only for a
     // `SOCK_DGRAM` socket (the header is the kernel's to add back on a send),
@@ -3239,7 +3356,7 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
     let fd = args[0] as i32;
     let msghdr = args[1];
     if let Some(handle) = rtnl_handle_of_fd(fd) {
-        let (name, namelen, iov, iovlen) = match read_msghdr(msghdr, from_user) {
+        let (name, _namelen, iov, iovlen) = match read_msghdr(msghdr, from_user) {
             Ok(fields) => fields,
             Err(e) => return e,
         };
@@ -3269,6 +3386,18 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
             Ok(n) => n,
             Err(e) => return e,
         };
+        // Same order as the `recvfrom` door beside it: the answer is taken,
+        // then the slots it is reported through are judged. `msg_name` and
+        // the `msghdr` write-back are both caller memory, and a store into
+        // one the caller cannot write is a ring-0 fault that stops the
+        // machine; Linux's answer is `EFAULT` with the message consumed
+        // (`probe_netlink_output_slots.c` B1/B2).
+        if !crate::uaccess::buffer_ok(msghdr, MSGHDR_SIZE, true, from_user) {
+            return err::EFAULT;
+        }
+        if let Err(e) = report_netlink_name(name, msghdr + 8, from_user, 0, 0) {
+            return e;
+        }
         unsafe {
             // `msg_flags` says what a short count cannot: the message did not
             // fit, so the rest of it is gone. Written either way, so a caller
@@ -3276,13 +3405,6 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
             // the copy was still short even though the message stays.
             let flags = if n < msg.len() { MSG_TRUNC } else { 0 };
             ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(flags);
-            if name != 0 && namelen != 0 {
-                let at = |offset: usize| (name + offset) as *mut u8;
-                (at(0) as *mut u16).write_unaligned(crate::uevent::AF_NETLINK);
-                (at(4) as *mut u32).write_unaligned(0); // nl_pid
-                (at(8) as *mut u32).write_unaligned(0); // nl_groups
-                ((msghdr + 8) as *mut u32).write_unaligned(12);
-            }
         }
         return if truncate { msg.len() } else { n } as isize;
     }
@@ -3454,6 +3576,15 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
         // was cut off look identical from the count alone.
         let want = if sock.passcred() { Some(cred) } else { None };
         let (used, ctrunc) = unsafe { emit_unix_control(msghdr, got.fds, want, false, from_user) };
+        // The two words below are written back into the caller's own `msghdr`,
+        // and `read_msghdr` only ever judged that struct **readable**. A
+        // caller whose `msghdr` sits in a read-only page gets `EFAULT` here,
+        // with the message already taken - Linux's own answer for this shape
+        // (`probe_netlink_output_slots.c` B2); what it must never get is the
+        // ring-0 fault an unchecked store is.
+        if !crate::uaccess::buffer_ok(msghdr, MSGHDR_SIZE, true, from_user) {
+            return err::EFAULT;
+        }
         let mut flags = 0;
         if ctrunc {
             flags |= MSG_CTRUNC;
@@ -3608,15 +3739,33 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
         if args[2] & MSG_PEEK != 0 {
             return err::EOPNOTSUPP;
         }
+        // Both output rooms are judged **before** the read: the segment the
+        // bytes go into (which `first_iovec` never looked at - it only reads
+        // the iovec *array*) and the `msghdr` write-back. A stream's own fault
+        // leaves its bytes queued on Linux (`probe_netlink_output_slots.c` D1:
+        // `EFAULT`, and the next plain receive still read all twelve), so
+        // refusing up front is the order that loses nothing - and it is the
+        // only one that is not a ring-0 fault here.
+        //
+        // One ordering question is measured and answered the other way round:
+        // an **unconnected** vsock `recvmsg` over an unmapped segment is
+        // `ENOTCONN` on Linux (`docs/notes/probes/probe_vsock_iov.c`), so the
+        // connection is asked before the room is. `recv_blocking` is what
+        // asks, and it only reaches the room once the peer exists - so the
+        // guards stay in front of the read and behind nothing else, which
+        // answers a connected socket's fault before a byte moves and leaves an
+        // unconnected one to its own `ENOTCONN`.
+        if !crate::uaccess::buffer_ok(buf, len, true, from_user)
+            || !crate::uaccess::buffer_ok(msghdr, MSGHDR_SIZE, true, from_user)
+        {
+            return err::EFAULT;
+        }
         let out = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
         let nonblock = dontwait(fd, args[2]);
         let got = match crate::net::vsock::recv_blocking(sock, out, nonblock) {
             Ok(n) => n,
             Err(e) => return e,
         };
-        if !crate::uaccess::buffer_ok(msghdr, MSGHDR_SIZE, true, from_user) {
-            return err::EFAULT;
-        }
         unsafe {
             ((msghdr + MSGHDR_FLAGS) as *mut i32).write_volatile(0);
             if name != 0
@@ -3659,11 +3808,11 @@ pub(crate) fn handle_recvmsg(args: [usize; 6], from_user: bool) -> isize {
                 out.as_mut_ptr() as usize,
                 out.len(),
                 name,
-                namelen,
                 handle,
                 dontwait(fd, args[2]),
                 args[2] & MSG_PEEK != 0,
                 args[2] & MSG_TRUNC as usize != 0,
+                from_user,
             );
             if n < 0 { Err(n) } else { Ok((n as usize, n)) }
         });
