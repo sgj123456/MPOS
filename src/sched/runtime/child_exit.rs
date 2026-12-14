@@ -1203,6 +1203,12 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
         // not touched either, and costs nothing to duplicate. That is what makes
         // a `fork` of a process with a large untouched `mmap` cheap: only the
         // *present* pages below are walked at all.
+        // Whole, under the VMA table's lock: the clone cannot see a placement
+        // half-way through (`VmaTable::insert` holds the same borrow), and a
+        // concurrent placement lands either before it - and is copied - or
+        // after it - and is the child's legal "after the fork" state. That is
+        // why this path needs no `Mm::placement` of its own; Linux gets the
+        // same ordering from `mmap_lock` (§8.0.57).
         let parent_vmas = parent.mm.vma_snapshot();
         // And so does what the parent was *loaded* with: a child's address
         // space is its parent's, so `/proc/<pid>/maps` says the same thing on
@@ -1832,6 +1838,12 @@ pub fn exec_replace(
     // page tables and the old frames untouched, so the error is `ENOEXEC` to a
     // process that is still itself rather than a process whose address space
     // has already been torn down.
+    // The loader maps into **this** private space and its own `vmas`/`frames`
+    // vectors - never into the calling group's `Mm` - and the new `Mm` is
+    // installed below, inside `with_table`, only after `end_group_siblings`
+    // (Linux's `de_thread` before `exec_mmap`). So no other thread can name the
+    // new address space while it is being built, and the install cannot race a
+    // sibling's `mmap`: this path needs no `Mm::placement` either (§8.0.57).
     let mut space = AddressSpace::new();
     let mut loaded = load_user(
         &mut space,

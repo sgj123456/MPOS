@@ -1773,7 +1773,66 @@ the lock serializes a whole process's placements, where Linux also allows concur
 Gate: both arms separately on the same tree, host `1764/0`; x86_64 `PASS 385 programs, 6 lanes,
 kunit 492/0` (`build/gate-place-x86f.log`), aarch64 `PASS 384 programs, 6 lanes, kunit 474/0`
 (`build/gate-place-a64.log`), `t-mmap-fixed-race` passing in both (`500 slots taken by the plain
-call, 0 overwritten` on the aarch64 lane's own one core). One cross-round caveat, measured rather
+call, 0 overwritten` on the aarch64 lane's own one core).
+
+### 8.0.57 The exec loader and `fork`'s table copy need no placement lock — **ARGUED** (2026-12-14)
+
+§8.0.56 named these two open. Both close by argument **at the site**, and the argument has a
+Linux reading; no lock was added, because the locks that already exist give the same ordering.
+
+* **`fork`** (`spawn_copy`): the parent's VMA table is copied by `Mm::vma_snapshot`, which
+  clones it **under the same borrow** `VmaTable::insert` takes (`src/sched/runtime/child_mm.rs`).
+  A concurrent placement therefore lands either **before** the clone - and is copied - or
+  **after** it, which is the child's legal "after the fork" state. The cursor read beside it is
+  under the task table; either interleaving is consistent: an advanced cursor with no
+  description only skips a run, and a description under an older cursor is seen by `free_range`
+  in the child's table and skipped. Linux gets the same ordering from `mmap_lock` (write in
+  `dup_mmap`); the table's own lock is this kernel's `mmap_lock` for that copy.
+* **`exec`** (`exec_replace`/`load_user`): the loader maps into a **private `AddressSpace`** and
+  its own `vmas`/`frames` vectors - never into the calling group's `Mm` - and the new `Mm` is
+  installed inside `with_table` only **after** `end_group_siblings` (Linux's `de_thread` before
+  `exec_mmap`). No other thread can name the new space before the install, and after it the
+  group's other threads are gone, so there is nothing left to race. A placement lock here would
+  also have to be held while the loader **parks** on a block-device read of the image - the
+  park-inside-lock the scheduler forbids.
+
+Measured on Linux first (`docs/notes/probes/probe_fork_mmap_race.c`, 7.3.6): a thread places user
+mappings at full speed while the main forks 64 children, each child checks its own
+`/proc/self/maps` is a partition and places a mapping of its own - `fork: 64 children, 64
+consistent` - and then the same sibling places while the main `exec`s itself: `exec: new image
+consistent, mapping served`.
+
+**Attempted pin, and the two defects it found instead.** A `t-fork-mmap-race` was written to race
+the same shapes in the sweep; it is **not committed**, because its fork phase exposed a separate
+defect and its exec phase a second, both now named for their own rounds:
+
+1. `fork`'s answer can be lost to its own child. With a placing sibling, the test's seventh
+   `fork` answered **6** and `waitpid(6)` answered `ECHILD`, while the kernel's own answer log
+   showed the child's **caller-level** number was 8 (the child's `getpid` read 14 at its own
+   level - the two levels differ by design, `t-ns-pid`). `number_answer`'s live lookup
+   (`pid_number_of`) had lost the child's registration by the time the door answered - the child
+   had run and exited first - and its `map_or(child, …)` then leaked the **slot**. The child's
+   number is on the death record by then (`Retired::numbers`: "the slot is free by the time a
+   wait reads the record, so `pid_number_of` has nothing left to ask"), so the fix is to read the
+   record there and to let a `wait` selector resolve a number whose live task is gone. A
+   prototype of both was measured working for the direct `waitpid` case and is **reverted
+   unverified**: it changes `fork`'s and every wait door's answers, and this round has no gate
+   for it. The readings are in `build/counter/fork-mmap-race-diagnostic.log`.
+2. An `exec` beside a sibling placing mappings **hung** past the harness's 300 s in the same
+   test: the sibling is ended by `de_thread` inside the exec, and the new image never ran its
+   claim. Whether the hang is the exec path, the test's exec, or the ending of a thread that is
+   inside a syscall is not yet measured; the next round owns the reading.
+
+The residual §8.0.56 named is therefore closed as **not a placement-lock defect**, with the
+ordering argued from the locks each path already takes and specified against Linux's own.
+
+Gate: both arms separately on the same tree, host `1764/0`; x86_64 `PASS 385 programs, 6 lanes,
+kunit 492/0` (`build/gate-fork-x86.log`), aarch64 `PASS 384 programs, 6 lanes, kunit 474/0`
+(`build/gate-fork-a64c.log`). The first aarch64 run reddened `t-nanosleep`'s "a one-core
+process-CPU sleep is not billed more CPU than wall (40 ms CPU against 31 ms wall)" - the recorded
+timer-accounting reading under a six-lane TCG host (§17's AP-clock notes), on a round that
+changes no code but comments; the re-run was green. (One intermediate re-run was killed by the
+session harness mid-sweep and carries no verdict.) One cross-round caveat, measured rather
 than papered over: the x86 arm's `t-rusage-switch`/`t-status-masks` involuntary-switch noise guard
 (35) reddened on four consecutive sweeps of this round (+41, +42, +56, +36) while both passed
 **alone** (`2 programs, 2 lanes`, `build/gate-switch-alone.log`) and a sweep of the **unmodified

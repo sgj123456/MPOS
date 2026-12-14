@@ -2177,3 +2177,20 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   of 53. Named residual: the exec loader's own mapping calls and `fork`'s table
   copy do not take it yet, and the lock serializes a whole process's
   placements where Linux also has a read mode (`docs/notes/` §8.0.56).
+
+- **The two address-space copies need no placement lock.** `fork` copies the
+  parent's VMA table with `Mm::vma_snapshot`, cloned under the same borrow every
+  placement's `VmaTable::insert` takes: a concurrent placement is ordered
+  before (and copied) or after (the child's legal state), and the cursor read
+  beside it is under the task table either way. The `exec` loader maps into a
+  private `AddressSpace` and installs the new `Mm` only after
+  `end_group_siblings` (Linux's `de_thread` before `exec_mmap`), so no sibling
+  can name the new space while it is built - and a lock there would be held
+  across the loader's block-device parks. Measured on a current host
+  (`probe_fork_mmap_race.c`, Linux 7.3.6): `fork: 64 children, 64 consistent`,
+  `exec: new image consistent, mapping served`. The guest pin attempted for the
+  sweep instead found two separate defects, named for their own rounds: a
+  `fork` answer lost when the child exits before the door answers (the slot
+  leaks and `waitpid` is `ECHILD`; the death record carries the number), and an
+  `exec` beside a placing sibling hanging past 300 s
+  (`build/counter/fork-mmap-race-diagnostic.log`; `docs/notes/` §8.0.57).

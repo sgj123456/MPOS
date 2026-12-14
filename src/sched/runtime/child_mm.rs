@@ -2641,6 +2641,11 @@ impl Mm {
 
     /// A copy of the table, for a child about to be given its own.
     pub(crate) fn vma_snapshot(&self) -> VmaTable {
+        // Under the table's own lock, which every placement's
+        // `VmaTable::insert` also takes: a `fork` copying the group's address
+        // space gets a consistent prefix, and a concurrent placement is
+        // ordered to one side of it - which is the legal `fork`-against-`mmap`
+        // order, so `fork` does not need [`Self::placement`] (§8.0.57).
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().clone())
     }
 
