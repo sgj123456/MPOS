@@ -1005,7 +1005,67 @@ fn number_answer(child: isize) -> isize {
     if child <= 0 {
         return child;
     }
-    crate::sched::pid_number_of(TaskId(child as usize)).map_or(child, |n| n as isize)
+    let slot = TaskId(child as usize);
+    // The live registration is the answer while the slot holds the child, and
+    // it does for as long as the child is a zombie: the exit pass gives back
+    // the memory and descriptors, while the slot and its numbers stay until a
+    // `wait` takes the record (the reaper skips a slot whose record is still
+    // on file). The record is the fallback for a slot the table has let go
+    // while its death is still owed, and it is read rather than answered as
+    // the slot because a slot is not a number: inside a pid namespace it names
+    // whatever task took it, and the parent's `wait` for the answer resolved a
+    // stranger (`docs/notes/` §8.0.58).
+    if let Some(number) = crate::sched::pid_number_of(slot) {
+        return number as isize;
+    }
+    let level = crate::sched::current_pid_ns_id();
+    read_retired(|records| {
+        records
+            .iter()
+            .rev()
+            .find(|record| record.id == slot)
+            .and_then(|record| {
+                record
+                    .numbers
+                    .iter()
+                    .find(|(ns, _)| *ns == level)
+                    .map(|(_, number)| *number as isize)
+            })
+    })
+    .unwrap_or(child)
+}
+
+/// The slot a **death record** gives a number, at the caller's namespace level.
+///
+/// The live lookup is a wait's first answer - a zombie keeps its slot and its
+/// numbers until the wait takes its record. This is the other order: a record
+/// whose slot the table no longer holds is still a death its parent is owed,
+/// and `pid_task` would answer `None` for the number the record carries, so
+/// `waitpid` refused a child it had just forked with `ECHILD`
+/// (`docs/notes/` §8.0.58).
+#[cfg(target_os = "none")]
+pub fn retired_slot_for_number(pid: i64) -> Option<TaskId> {
+    if pid <= 0 {
+        return None;
+    }
+    let level = crate::sched::current_pid_ns_id();
+    read_retired(|records| {
+        records
+            .iter()
+            .rev()
+            .find(|record| {
+                record
+                    .numbers
+                    .iter()
+                    .any(|(ns, number)| *ns == level && i64::from(*number) == pid)
+            })
+            .map(|record| record.id)
+    })
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn retired_slot_for_number(_pid: i64) -> Option<TaskId> {
+    None
 }
 
 /// Hand a new task the keyrings it inherits: the session keyring and nothing

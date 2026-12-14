@@ -482,6 +482,10 @@ name = "t-fork"
 path = "src/bin/mm/t-fork.rs"
 
 [[bin]]
+name = "t-fork-answer"
+path = "src/bin/sched/t-fork-answer.rs"
+
+[[bin]]
 name = "t-fork-limit"
 path = "src/bin/mm/t-fork-limit.rs"
 

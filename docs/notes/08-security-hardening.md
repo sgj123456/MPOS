@@ -1841,3 +1841,73 @@ Round-17 tree** - this round's diff stashed - reddened the same sibling claim at
 half is the voluntary one (a park that is not a park leaves it at +0), so the ceiling was widened
 to 64 with today's readings - the same widening its comment records for 10 -> 25 -> 35 - and the
 next sweeps of both arms were green.
+
+### 8.0.58 A `fork` answer converted twice names another task — **FIXED** (2026-12-14)
+
+The first defect §8.0.57 named. That entry's own reading of the mechanism was wrong, and the
+correction is the point: `number_answer`'s live lookup had **not** lost the child - it answered
+`14`, the child's number in the caller's namespace - and the parent still received `6`.
+
+The probe (a `fork`/`waitpid` loop whose child exits at once, run through the one-test harness
+inside the boot's pid namespace `4026531841`) read:
+
+```
+round 6: fork=6 waitpid=-1 errno=No child process (os error 10)
+round 7: fork=7 waitpid=-1 errno=No child process (os error 10)
+bad=2
+```
+
+and an answer log around the failing round -
+
+```
+DBG number_answer slot=16 level=0xf0000001 live=Some(14) chain=[(4026531841, 14)] retired=None
+DBG wait_pid_task pid=6 live=Some(14) rec=None
+```
+
+- says the scheduler's door answered **14** and the syscall door returned **6**, with
+`waitpid(6)` resolving a live slot 14 (a shell child's, number 6) and not the probe's child
+(slot 16). One conversion too many: `crate::sched::fork`/`vfork`/`clone` end in `number_answer`,
+which turns the spawn's slot into the child's number in the caller's namespace, and
+`handle_fork`, `handle_clone_impl` and `handle_clone3` then called `pid_answer(TaskId(child))` on
+that **number** - `pid_number_of(number)`, the number read as a slot. Rounds 0-5 survived because
+their intermediate numbers (8..13) named no live registration, so the second conversion was a
+no-op; round 6's number 14 named slot 14, whose live tenant was number 6, and the answer became
+6. That is also why no existing pin saw it: `t-pid-numbers`' fresh-namespace children have
+numbers below the slots they occupy, and a lane whose numbers have outrun `MAX_TASKS` (256) never
+lands on a live slot at all - the collision needs a live task *in the caller's namespace* at the
+slot the number names.
+
+The fix is the three doors returning the scheduler's answer unchanged. The `clone3` handler's own
+pidfd path already treated `child` as a number (`pid_task(child)`), so the two spellings inside
+one handler disagreed, which is the tell that a conversion belonged to one layer only. The other
+half of the round's shape is the record: `number_answer` now falls back to `Retired::numbers` (the
+number at the caller's level) when the live lookup has nothing to ask, a wait selector
+(`wait_pid_task`) resolves a number whose slot the table has let go from the record, and
+`child_visible_to` asks the record's `exit_signal`/tracer for a free slot.
+
+**The lifetime, measured before writing it down.** `release_exited` gives back the memory and the
+descriptors at the death but **keeps the slot and its numbers**; `reap` frees them and skips any
+slot whose record is still on file. A zombie's number therefore still resolves live, and the
+record is load-bearing at the **answer**: `take_retired_current` takes the record and reaps before
+`finish_wait`, so `pid_number_of` has nothing left to ask and `pid_answer(id,
+&retired.numbers)` reads the record's level. The two fallbacks are the doors' contract for the
+other order - a slot gone while its death is still owed - which today's reaper does not produce;
+§8.0.57's sentence "the slot is free by the time a wait reads the record" describes the record's
+**answer** path, not the selector's.
+
+Pin: `t-fork-answer`, both machines. Claim 1 runs the loop as pid **1 of a fresh pid namespace**
+for 300 rounds: the numbers start at 2 and the caller's own slot (≤ `MAX_TASKS`) is in that
+range, so the round whose number equals it is reached on every run. Claim 2 forks a child that
+exits at once, sleeps 100 ms, and waits - the record's numbers are what the wait reports
+(`a child that ended before the wait is still collectable (11 of 11)` in the one-test boot).
+
+Counterfactuals, each on its own kernel and the same pin:
+
+* restore `pid_answer(TaskId(child))` in `handle_fork`: `300 rounds, 1 bad` - the collision round
+  - while claim 2 stays green;
+* make the named wait pass `&[]` instead of `&retired.numbers`: claim 2 `7 of 11` (the slot
+  answered for the number) and claim 1 `300 rounds, 36 bad` (the rounds whose child was already a
+  zombie when the wait's first record look ran).
+
+Gate: both arms on the same tree, host `1764/0`; x86_64 `PASS 386 programs, 6 lanes, kunit
+492/0`; aarch64 `PASS 385 programs, 6 lanes, kunit 474/0` (`build/gate-fork-answer.log`).

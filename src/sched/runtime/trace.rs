@@ -1,8 +1,8 @@
 use super::WaitEvent;
 use super::child_signal::queue_signal;
 use super::task::schedule;
-use super::task::with_table;
 use super::task::{ChildKind, Stop, SyscallStop, Table, Task, WaitFor, current};
+use super::task::{read_retired, with_table};
 use crate::abi::{
     PTRACE_EVENT_CLONE, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_NONE,
     PTRACE_EVENT_SECCOMP, PTRACE_EVENT_STOP, PTRACE_EVENT_VFORK, PTRACE_O_TRACECLONE,
@@ -554,9 +554,23 @@ pub(crate) fn kind_visible(task: &Task, me: TaskId, kind: ChildKind) -> bool {
 /// that did not name `__WCLONE` (measured: `docs/notes/probes/probe_wclone.c` B2/B3).
 pub fn child_visible_to(id: TaskId, kind: ChildKind) -> bool {
     with_table(|t| {
-        t.tasks[id.0]
-            .as_ref()
-            .is_some_and(|task| kind_visible(task, t.cur(), kind))
+        if let Some(task) = t.tasks[id.0].as_ref() {
+            return kind_visible(task, t.cur(), kind);
+        }
+        // The slot is free: a child that has ended keeps only its death
+        // record, and the record carries the byte it was born to report - the
+        // whole of the kind question - plus the tracer that may hear it. The
+        // table has nobody left to ask, so the record is the answer
+        // (`docs/notes/` §8.0.58).
+        read_retired(|retired| {
+            retired
+                .iter()
+                .rev()
+                .find(|record| record.id == id)
+                .is_some_and(|record| {
+                    record.tracer == Some(t.cur()) || kind.sees(record.exit_signal)
+                })
+        })
     })
 }
 

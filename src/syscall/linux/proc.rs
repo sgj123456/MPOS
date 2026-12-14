@@ -644,6 +644,18 @@ pub(crate) fn pid_task(pid: isize) -> Option<TaskId> {
     crate::sched::resolve_pid(pid as i64)
 }
 
+/// A `wait` selector: the live task a number names, or the death record whose
+/// number it is - the record is the witness when the table no longer holds the
+/// slot (`sched::retired_slot_for_number`).
+pub(crate) fn wait_pid_task(pid: isize) -> Option<TaskId> {
+    // The live lookup first: a zombie's slot stays in the table until its
+    // record is taken, so it answers for the shape a wait usually sees. The
+    // record is the fallback for a slot the table has already let go while its
+    // death is still owed - the number must never be answered with the slot
+    // (`docs/notes/` §8.0.58).
+    pid_task(pid).or_else(|| crate::sched::retired_slot_for_number(pid as i64))
+}
+
 // `prctl(option, ...)` - the miscellaneous process-control call.
 //
 // `PR_SET_NAME` and `PR_GET_NAME` (15/16) are the ones userland actually
@@ -798,7 +810,7 @@ pub(super) fn handle_wait(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     // nothing there is nobody to wait for, which is `ECHILD` and not a wrong
     // task. The old `MAX_TASKS` bound went with the translation - it was the
     // init namespace's spelling of "no such task" (see `pid_task`).
-    let Some(id) = pid_task(pid) else {
+    let Some(id) = wait_pid_task(pid) else {
         return err::ECHILD;
     };
     // The kind is the option word's, not the selector's: naming the child does
@@ -3118,15 +3130,13 @@ pub(super) fn handle_fork(nr: u64, _args: [usize; ARG_COUNT], regs_ptr: *mut ())
         return child;
     }
     tell_tracer_of_child(regs_ptr);
-    // The answer is the child's number **in the caller's namespace** - what a
-    // `wait` will report and what `kill` accepts - and not the scheduler's
-    // slot. Measured on a current host before this was fixed
-    // (`docs/notes/probes/probe_pid_numbers.c`, inside a fresh pid namespace): `fork`
-    // answers `2` for a child whose own `getpid` is `2`, and a `wait4(-1)`
-    // reports `2` as well. A parent *outside* the namespace cannot see the
-    // difference (its number and the slot coincide), which is why nothing had
-    // caught this.
-    pid_answer(TaskId(child as usize), &[])
+    // The scheduler's door already answered the child's number **in the
+    // caller's namespace** - what a `wait` will report and what `kill`
+    // accepts (`crate::sched::fork`'s tail). Converting again here read the
+    // number as a slot: inside a pid namespace a live task at that slot turned
+    // the answer into *its* number, and the parent's `wait` for the child it
+    // had just made resolved a stranger (`docs/notes/` §8.0.58).
+    child
 }
 
 /// Tell the tracer, if there is one, that this task has just made a child.
@@ -3284,8 +3294,10 @@ fn handle_clone_impl(args: [usize; ARG_COUNT], regs_ptr: *mut ()) -> isize {
     // a `clone(CLONE_NEWPID|CLONE_PARENT_SETTID)` child is `1` to itself, the
     // parent's word says the parent's number for it, and a `wait4(-1)` reports
     // that same number - so all three agree, which is what lets one door's
-    // answer be used in another's call.
-    let number = pid_answer(TaskId(child as usize), &[]);
+    // answer be used in another's call. The scheduler's door already answered
+    // it once; a second conversion reads the number as a slot
+    // (`docs/notes/` §8.0.58).
+    let number = child;
     if flags & nr::CLONE_PARENT_SETTID != 0 {
         unsafe { (parent_tid as *mut i32).write_unaligned(number as i32) };
     }
@@ -3459,8 +3471,10 @@ pub(super) fn handle_clone3(args: [usize; ARG_COUNT], regs_ptr: *mut (), from_us
         return child;
     }
     // The answer and the `CLONE_PARENT_SETTID` word: both the child's number in
-    // the **caller's** namespace (`clone`'s tail carries the measurement).
-    let number = pid_answer(TaskId(child as usize), &[]);
+    // the **caller's** namespace (`clone`'s tail carries the measurement). The
+    // scheduler's door answered it once; converting again would read the
+    // number as a slot (`docs/notes/` §8.0.58).
+    let number = child;
 
     // `CLONE_PARENT_SETTID`: the child's number goes into the caller's memory,
     // before the child has run. A destination the caller cannot write is skipped
@@ -7426,7 +7440,7 @@ fn waitid_collect(idtype: usize, id: isize, options: usize) -> WaitIdAnswer {
     let mut nonblock = false;
     let sel = match idtype {
         P_ALL => WaitFor::Any,
-        P_PID => match pid_task(id) {
+        P_PID => match wait_pid_task(id) {
             Some(id) => WaitFor::Pid(id),
             None => return WaitIdAnswer::refused(err::ECHILD),
         },

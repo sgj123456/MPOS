@@ -2190,7 +2190,26 @@ those three with `ENOMEM` 12, and with the errno lie restored, `ENOSPC` 28 - the
   (`probe_fork_mmap_race.c`, Linux 7.3.6): `fork: 64 children, 64 consistent`,
   `exec: new image consistent, mapping served`. The guest pin attempted for the
   sweep instead found two separate defects, named for their own rounds: a
-  `fork` answer lost when the child exits before the door answers (the slot
-  leaks and `waitpid` is `ECHILD`; the death record carries the number), and an
-  `exec` beside a placing sibling hanging past 300 s
-  (`build/counter/fork-mmap-race-diagnostic.log`; `docs/notes/` §8.0.57).
+  `fork` answer converted twice - the scheduler door answered the child's
+  number and the syscall door read that number as a slot, so `waitpid` for the
+  answer resolved a stranger and was `ECHILD` - and an `exec` beside a placing
+  sibling hanging past 300 s (`build/counter/fork-mmap-race-diagnostic.log`;
+  `docs/notes/` §8.0.57, §8.0.58).
+
+- **`fork`'s answer is converted once.** `crate::sched::fork`/`vfork`/`clone`
+  answer the child's number in the caller's namespace (`number_answer`), and
+  `handle_fork`/`handle_clone_impl`/`handle_clone3` converted it again with
+  `pid_answer(TaskId(child))` - the number read as a slot. Inside a pid
+  namespace a live task at that slot turned the answer into *its* number:
+  measured in the one-test boot as `round 6: fork=6 waitpid=-1 errno=10`,
+  where the child's number was 14 and `waitpid(6)` named a shell child's slot.
+  The three doors now return the scheduler's answer unchanged. The record
+  halves: `number_answer` falls back to `Retired::numbers` when the live
+  lookup has nothing to ask, and a wait selector resolves a number whose slot
+  the table has let go from the record. Pin: the new `t-fork-answer` (300
+  rounds as pid 1 of a fresh namespace - the caller's own slot is in the
+  number range, so the collision round is reached every run - plus a child
+  that ended before the wait, `11 of 11`). Counterfactuals: the double
+  conversion restored reddens the loop `1 bad`; the wait answering `&[]`
+  instead of the record's numbers reddens `7 of 11` and `36 bad`
+  (`docs/notes/` §8.0.58).
