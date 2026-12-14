@@ -110,6 +110,52 @@ pub(crate) fn err_of(e: crate::vfs::VfsError) -> isize {
     }
 }
 
+/// Bring every page of a caller's buffer into the page tables before a
+/// filesystem copies into or out of it.
+///
+/// [`buffer_ok`] answers whether the **mapping** permits the access; it does
+/// not make a lazy page resident (its page-table walk falls back to the VMA
+/// table for a page that has not been touched). A copy that faults under the
+/// ext4 cache lock takes the scheduler's task-table lock in the fault path,
+/// and a table holder that enters ext4 takes the cache lock - the inversion
+/// measured on a four-core boot (`docs/notes/` §3.124). Touching one byte per
+/// page here, outside every lock, resolves the page (and, for `write`, its
+/// copy-on-write break) where a fault is safe. The value written back is the
+/// one read, so the probe changes no byte; that read-modify-write is the same
+/// shape Linux's `fault_in_pages_writeable` uses, and a caller that writes its
+/// own buffer concurrently with the call is racing itself, not the kernel.
+#[cfg(target_os = "none")]
+pub(crate) fn fault_in(buf: usize, len: usize, write: bool, from_user: bool) {
+    if !from_user || len == 0 {
+        return;
+    }
+    // User pages are the ABI's 4 KiB on both machines (`mpos_vm::PAGE_SIZE`);
+    // the walk only needs to touch once per page, and a larger stride would
+    // touch fewer pages, never more.
+    let end = buf.saturating_add(len);
+    let mut at = buf & !(mpos_vm::PAGE_SIZE - 1);
+    while at < end {
+        // SAFETY: the range passed `buffer_ok`, which checked the mapping's
+        // permission through the page tables and the VMA table; this only
+        // resolves the residency that check did not force. Reading a byte of
+        // the caller's own buffer, then putting the same byte back for a
+        // kernel write, is a touch and not a modification.
+        let p = at as *mut u8;
+        let value = unsafe { core::ptr::read_volatile(p) };
+        if write {
+            unsafe { core::ptr::write_volatile(p, value) };
+        }
+        at += mpos_vm::PAGE_SIZE;
+    }
+}
+
+/// The host build has no page tables and no caller's memory: its tests hand
+/// real buffers and pass `from_user = false` where the distinction matters,
+/// so a probe here would dereference an address the test made up.
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code)] // the syscall handlers that call it are machine-only
+pub(crate) fn fault_in(_buf: usize, _len: usize, _write: bool, _from_user: bool) {}
+
 /// Validate a user buffer: length within bounds and pages accessible.
 ///
 /// This is the kernel's first trust boundary - every `read`/`write`/`ioctl`

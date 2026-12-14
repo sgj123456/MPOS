@@ -398,6 +398,10 @@ name = "t-exit-group"
 path = "src/bin/sched/t-exit-group.rs"
 
 [[bin]]
+name = "t-ext4-cache-race"
+path = "src/bin/fs/t-ext4-cache-race.rs"
+
+[[bin]]
 name = "t-ext4-mount"
 path = "src/bin/drivers/t-ext4-mount.rs"
 

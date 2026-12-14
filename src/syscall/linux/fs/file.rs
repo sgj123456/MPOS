@@ -5600,6 +5600,7 @@ pub fn handle_read(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     } else if !buffer_ok(buf, len, true, from_user) {
         err::EFAULT
     } else {
+        crate::uaccess::fault_in(buf, len, true, from_user);
         let bytes = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
         match crate::vfs::read(fd as i32, bytes) {
             Ok(n) => {
@@ -5679,6 +5680,7 @@ pub fn handle_write(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     } else if !buffer_ok(buf, len, false, from_user) {
         err::EFAULT
     } else {
+        crate::uaccess::fault_in(buf, len, false, from_user);
         let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
         match crate::vfs::write(fd as i32, bytes) {
             Ok(n) => n as isize,
@@ -6359,6 +6361,7 @@ fn writev_inner(args: [usize; ARG_COUNT], from_user: bool) -> isize {
         if !buffer_ok(ptr, len, false, from_user) {
             return err::EFAULT;
         }
+        crate::uaccess::fault_in(ptr, len, false, from_user);
         if is_socket {
             let sent = socket_write([fd as usize, ptr, len, 0, 0, 0], from_user);
             if sent < 0 {
@@ -6452,6 +6455,7 @@ fn readv_inner(args: [usize; ARG_COUNT], from_user: bool) -> isize {
         if !buffer_ok(ptr, len, true, from_user) {
             return err::EFAULT;
         }
+        crate::uaccess::fault_in(ptr, len, true, from_user);
         if is_socket {
             let got = socket_read([fd as usize, ptr, len, 0, 0, 0], from_user);
             if got < 0 {
@@ -6562,6 +6566,7 @@ pub fn handle_pread64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if !buffer_ok(buf, len, true, from_user) {
         return err::EFAULT;
     }
+    crate::uaccess::fault_in(buf, len, true, from_user);
     let answer = at_position(fd, offset, || {
         let bytes = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
         match crate::vfs::read(fd, bytes) {
@@ -6597,6 +6602,7 @@ pub fn handle_pwrite64(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     if !buffer_ok(buf, len, false, from_user) {
         return err::EFAULT;
     }
+    crate::uaccess::fault_in(buf, len, false, from_user);
     let answer = at_position(fd, offset, || {
         let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
         match crate::vfs::write(fd, bytes) {

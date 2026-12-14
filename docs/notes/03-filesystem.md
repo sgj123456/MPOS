@@ -790,3 +790,62 @@ programs, 6 lanes, kunit 492/0`; aarch64 `PASS 386 programs, 6 lanes, kunit 474/
 (`build/gate-ext4-slot-r2.log`). The first x86_64 attempt reddened `t-iret` alone - the recorded
 multi-arm TCG CPU-time-signal flake, `count exhaustion after 400000000 of 400000000 iteration(s)`
 (§8.0.39) - and the re-run was green.
+
+## §3.125 A permitted mapping is not a resident page — the ext4 cache lock against the task-table lock
+
+§3.124's named residual, and the reason its four-core stress died before any panic. The cache lock and
+the scheduler's task-table lock were taken in opposite orders:
+
+* **cache → table**: `read(2)` hands the caller's buffer to the filesystem as a raw slice, and ext4's
+  copy-out stores the block into it **under the cache lock**. `buffer_ok` had checked the range, but
+  it asks whether the **mapping permits** the access - its page-table walk falls back to the VMA
+  table for a page that has not been touched - so the store faults, and the fault path
+  (`claim_object_page`) takes `with_table`.
+* **table → cache**: a `with_table` closure that enters ext4
+  (`ensure_block`/`new_inode`/`bump_free_units`) takes the cache lock.
+
+The gdbstub named the cycle on a hung four-core boot: `TABLE_OWNER = 4` (the owner word is a core
+token, `core_index + 1`) while that core spun on the cache's `RefLock` in `ensure_blocks`; the core
+that owned the cache lock spun in `table_lock_take` under `claim_object_page::{closure#0}`. The
+stress was eight threads creating, writing, reading, renaming and removing files on a mounted ext4
+fixture; the serial stopped after `mounted`, with no panic.
+
+**The fix is at the syscall boundary**: `uaccess::fault_in(buf, len, write, from_user)` touches one
+byte per page - reading it, and for a kernel write putting the same byte back, so a private page's
+copy-on-write break happens too - before the filesystem runs and outside every lock. `read`/`write`,
+`pread64`/`pwrite64` and `readv`/`writev` call it after their `buffer_ok` (the vectored doors per
+iovec, and before the socket split). The bytes probed are unchanged, and the read-modify-write is
+the shape Linux's `fault_in_pages_writeable` uses; a caller writing its own buffer concurrently is
+racing itself, not the kernel.
+
+Measured on the 4-core one-test boot:
+
+* the scratch probe (unfaulted heap buffers from `std::fs::read` + metadata work) hung **2 of 3**
+  runs before the fix and completed **3 of 3** after it;
+* the committed pin `t-ext4-cache-race` (a fresh 64 KiB `mmap` per round, so every copy-out has
+  absent page-table entries - a heap `Vec` reuses pages the allocator has already touched, which is
+  why the first draft could go a run without faulting) hung **1 of 3** before the fix and completed
+  **4 of 4** four-core runs plus a one-core run with the SATA disk after it (`384 of 384` round trips).
+
+The hang is probabilistic rather than deterministic because the cycle needs the **table → cache**
+half concurrently; the fix removes the cache → table half for the read/write family, so the cycle
+cannot close there.
+
+**Named residuals.** The table → cache side still exists (a `with_table` closure that touches user
+memory, whose fault path enters ext4); no single side is a deadlock, and finding that closure is the
+next reading. Other doors copy caller memory under another subsystem's lock and are not audited here
+(socket send/receive into user buffers, `getdents`, ext4's ioctls). And `fault_in` on a page the
+fault path would refuse (a file mapping beyond EOF, a read-only page in a read buffer) faults in ring
+0 exactly as the copy would have; a uaccess fixup answering `EFAULT` instead is not this kernel's
+shape, so that divergence is unchanged rather than worsened.
+
+Pin: `t-ext4-cache-race` (both machines). The sweep's lanes are one core by default, where the two
+sides cannot overlap and the pin is a regression claim; the race's reading is the four-core one-test
+boot and `MPOS_CPUS=4`.
+
+Gate: both arms on the same tree, host `1765/0`; x86_64 `PASS 388 programs, 6 lanes, kunit
+492/0`; aarch64 `PASS 387 programs, 6 lanes, kunit 474/0` (`build/gate-ext4-abba-r2.log`). The
+first attempt failed the clippy ratchet on the host build's `fault_in` (the loop sat after the
+machine-only early return, so it was unreachable there) - fixed by giving the host its own empty
+arm - and its host stage reddened in a run whose local re-run passed `1013/0`; the re-run was
+green on both arms.
