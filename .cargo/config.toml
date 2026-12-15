@@ -201,3 +201,10 @@ rustflags = [
 
 [alias]
 xtask = "run --quiet --package mpos-xtask --target x86_64-unknown-linux-gnu --"
+
+# Syscall doors receive user addresses as integers (the ABI is `usize`), so
+# casting them back to pointers is inherent to the host-side ABI tests too.
+# Miri's permissive provenance is already its default; this flag only turns
+# off the repeated warning about those ABI casts, not the checks around them.
+[env]
+MIRIFLAGS = "-Zmiri-permissive-provenance"

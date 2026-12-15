@@ -440,7 +440,12 @@ pub struct Cred {
 const GROUP_KERNEL: u32 = 1;
 
 /// How many events one socket may have waiting.
+#[cfg(not(miri))]
 const QUEUE_MAX: usize = 256;
+/// A smaller bounded queue under Miri: the two tests that fill it derive
+/// their counts from this constant, and the overflow rule is the same.
+#[cfg(miri)]
+const QUEUE_MAX: usize = 16;
 
 /// Where assigned port ids start.
 ///

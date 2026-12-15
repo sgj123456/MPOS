@@ -1605,7 +1605,7 @@ pub fn dup2(old: RawFd, new: RawFd) -> VfsResult<RawFd> {
 mod tests {
     use alloc::sync::Arc;
 
-    use super::{FdTable, File, FileBudget, Inode, close, open, read, write};
+    use super::{FdTable, File, FileBudget, close, open, read, write};
     use crate::vfs::ramfs::RamFs;
     use crate::vfs::{FileSystem, NodeKind, VfsError};
 
@@ -2199,6 +2199,7 @@ mod tests {
     /// takes exactly the span, and the high-water mark - which `select(2)` and
     /// `close_range(2)` both read - counts the whole table, not one block.
     #[test]
+    #[cfg_attr(miri, ignore = "installs 2500 descriptors to cross the chunk boundary")]
     fn a_descriptor_table_crosses_its_blocks_without_losing_a_number() {
         let fs = RamFs::new();
         let inode = fs.root();
@@ -2244,6 +2245,7 @@ mod tests {
     /// exactly once, in blocks no larger than the table's own - which is where
     /// a refactor of it can silently drop or duplicate one.
     #[test]
+    #[cfg_attr(miri, ignore = "installs 2500 descriptors to cross the chunk boundary")]
     fn take_all_hands_descriptors_over_in_blocks() {
         let fs = RamFs::new();
         let inode = fs.root();

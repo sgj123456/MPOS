@@ -115,8 +115,6 @@ pub const ARMS: &[Arm] = &[
             ("clippy::needless_return", 1),
             ("dead_code", 335),
             ("unused_imports", 1),
-            ("unused_must_use", 1),
-            ("unused_variables", 3),
         ],
     },
     Arm {

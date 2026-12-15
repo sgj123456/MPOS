@@ -72,6 +72,12 @@
 //! build does not compile *yet*, not one it compiles differently.
 
 #![no_std]
+// The host test build compiles the shared modules without the machine-only
+// syscall/FS doors that call many of their tables, so items the target uses
+// are unreachable here rather than dead. Keep that known host shape out of
+// the test output (Miri runs this build too); a genuinely unused item on the
+// machine build still warns.
+#![cfg_attr(all(test, not(target_os = "none")), allow(dead_code))]
 // The one nightly library feature this crate needs: the door a `no_std` program
 // gets to answer an allocation that could not be served (`docs/notes/` §8.0.5).
 // Without it Rust's default `handle_alloc_error` ends the machine with

@@ -1306,6 +1306,10 @@ mod tests {
     #[test]
     fn a_full_queue_reports_overflow_once() {
         let lock = lock_tests();
+        // Miri cannot afford the default 16384-event fill; the ceiling itself
+        // is the promise and is read back through the same accessor.
+        #[cfg(miri)]
+        set_max_queued_events(16);
         let fd = instance(&lock, 4, false);
         for i in 0..max_queued_events() as u32 {
             fd.push(self_event(i as i32, IN_MODIFY));
@@ -1327,6 +1331,8 @@ mod tests {
             q.iter().find(|e| e.mask == IN_Q_OVERFLOW).unwrap().wd,
             NO_WD
         );
+        #[cfg(miri)]
+        set_max_queued_events(DEFAULT_MAX_QUEUED_EVENTS);
     }
 
     /// The instance cap: descriptors cannot be conjured past it, and

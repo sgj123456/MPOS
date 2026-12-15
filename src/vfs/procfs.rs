@@ -8774,11 +8774,6 @@ mod tests {
         assert_eq!(mounts.readlink().as_deref(), Ok("self/mounts"));
     }
 
-    /// The word a procfs node reports about itself is its own shape's, not the
-    /// kind's default, and the three nodes whose word is narrower than their
-    /// shape say so - each measured on a current host
-    /// (`docs/notes/probes/probe_proc_node_modes.c`).
-    #[test]
     /// A `procfs` file is generated per read, so it has no pages to map -
     /// Linux answers `mmap` of one with `ENODEV` (measured: `/proc/self/stat`,
     /// `/proc/self/maps` and `/sys/kernel/notes` are all `-1 ENODEV`).

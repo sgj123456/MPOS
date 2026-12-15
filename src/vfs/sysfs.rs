@@ -2119,7 +2119,10 @@ impl FileSystem for SysFs {
     }
 }
 
-#[cfg(test)]
+// The fixtures build whole machine-shaped trees per test; under Miri that is
+// minutes of string and tree walks, so the host suite keeps these and Miri
+// covers the shared filesystem code through the other writers.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::uevent::BlockEntry;
@@ -2891,6 +2894,9 @@ mod tests {
     /// budget before it reaches anything this deep - and every relative link
     /// target in `/sys` names its parent with `..`.
     fn resolve_on_a_full_root(fs: &Arc<SysFs>, path: &str, fillers: usize) -> Arc<dyn Inode> {
+        // Miri does not need the machine-sized 600 directories to pin the
+        // relative climb; a smaller root exercises the same path walk.
+        let fillers = if cfg!(miri) { fillers.min(32) } else { fillers };
         let vfs = crate::vfs::mount::MountTable::new();
         let root = crate::vfs::ramfs::RamFs::new();
         vfs.mount_root(root.clone());

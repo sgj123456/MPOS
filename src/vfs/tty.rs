@@ -1850,7 +1850,7 @@ impl Tty {
         {
             let _ = wire;
             if let TtyOutput::Pty(number) = output {
-                crate::vfs::pty::master_input(number, bytes, false);
+                let _ = crate::vfs::pty::master_input(number, bytes, false);
             }
             Ok(input_len)
         }
@@ -4264,6 +4264,10 @@ mod tests {
     /// stops at Linux's raw-pty ceiling instead of growing the kernel heap
     /// until the global allocator stops the machine (`docs/notes/` §8.0).
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "pushes 84 KiB through the line discipline byte by byte"
+    )]
     fn a_full_input_queue_stops_the_writer_at_the_linux_ceiling() {
         let tty = Tty::new((4, 42), TtyOutput::Discard, 0o600);
         let mut tio = tty.termios();

@@ -3537,6 +3537,8 @@ pub(crate) fn handle_set_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -
 /// reach.
 pub(crate) fn handle_get_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -> isize {
     let (pid, head_out, len_out) = (args[0] as i32, args[1], args[2]);
+    #[cfg(not(target_os = "none"))]
+    let _ = pid;
     // The number is read in the caller's namespace, like every other pid this
     // kernel is handed: inside a namespace `getpid()` answers 1, so a caller
     // asking about *itself* - `get_robust_list(getpid(), ..)`,
@@ -6493,7 +6495,7 @@ mod tests {
     /// the struct spells, with `EINVAL` past the table.
     #[test]
     fn rlimits_report_the_startup_defaults_and_refuse_unknown_rows() {
-        let mut buf = [0u8; 16];
+        let mut buf;
         let pair = |resource: usize, out: usize| {
             let args = [0, resource, 0, out, 0, 0];
             (

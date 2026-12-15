@@ -1009,8 +1009,6 @@ mod tests {
         assert_eq!(sched.pick(), Some(id));
     }
 
-    #[test]
-
     /// A wake may only name a core the picker will accept, for both arms.
     ///
     /// Measured as the shape that strands a task: with the `home_core` stopgap
@@ -1044,6 +1042,7 @@ mod tests {
         assert_eq!(mask, 0b1111, "every idle core may run it");
     }
 
+    #[test]
     fn wake_order_follows_deadlines() {
         let (early, middle, late) = (task(0), task(1), task(2));
         let mut sched = Scheduler::new();

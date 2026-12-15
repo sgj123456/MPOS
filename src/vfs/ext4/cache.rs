@@ -52,7 +52,14 @@ pub(crate) const CACHE_WAYS: usize = 4;
 /// the figure the `ls` measurement chose, for the same reason: a scan of a
 /// directory large enough to cycle every set is the load that made the number
 /// matter.
+#[cfg(not(miri))]
 pub(crate) const CACHE_SETS: usize = 512;
+
+/// Under Miri the interpreter charges for every slot visited, so the same
+/// set/way semantics run with fewer sets; the tests derive their aliasing
+/// blocks from this constant, so they keep testing the same rules.
+#[cfg(miri)]
+pub(crate) const CACHE_SETS: usize = 32;
 
 /// Total slots - what the old flat `CACHE_SLOTS` named, and exactly the places
 /// a block may live.
@@ -1084,7 +1091,17 @@ mod tests {
 
     use super::*;
 
+    #[cfg(not(miri))]
     const BLOCK: usize = 4096;
+    #[cfg(miri)]
+    const BLOCK: usize = 16;
+
+    /// How many blocks the long-scan tests walk: full length on the host,
+    /// enough to cycle every way of every set under Miri.
+    #[cfg(not(miri))]
+    const SCAN: u64 = 2048;
+    #[cfg(miri)]
+    const SCAN: u64 = 128;
 
     /// A claim's owner for a test: slot `slot`, generation `generation`. The
     /// generation is what makes a claim the *tenant's* rather than the slot's.
@@ -1111,6 +1128,7 @@ mod tests {
 
     impl Counting {
         fn new(blocks: u64) -> Counting {
+            let blocks = if cfg!(miri) { blocks.min(2048) } else { blocks };
             Counting {
                 reads: (0..blocks).map(|_| AtomicU64::new(0)).collect(),
                 total: AtomicU64::new(0),
@@ -1228,7 +1246,8 @@ mod tests {
             2 * CACHE_SETS as u64,
             3 * CACHE_SETS as u64,
         ];
-        for _ in 0..1024 {
+        let rounds = if cfg!(miri) { 64 } else { 1024 };
+        for _ in 0..rounds {
             for block in working_set {
                 demand(&mut cache, &dev, block);
             }
@@ -1236,8 +1255,9 @@ mod tests {
         assert_eq!(
             dev.total(),
             working_set.len() as u64,
-            "a four-block working set read from the device {} times over 4096 accesses",
+            "a four-block working set read from the device {} times over {} accesses",
             dev.total(),
+            rounds * working_set.len() as u64,
         );
     }
 
@@ -1247,10 +1267,10 @@ mod tests {
     #[test]
     fn a_sequential_scan_reads_each_block_once() {
         let (mut cache, dev) = cache_and_device(8192);
-        for block in 0..2048u64 {
+        for block in 0..SCAN {
             demand(&mut cache, &dev, block);
         }
-        assert_eq!(dev.total(), 2048, "a 2048-block scan");
+        assert_eq!(dev.total(), SCAN, "a {SCAN}-block scan");
     }
 
     /// The other half of the same problem, and the regression that matters
@@ -1264,16 +1284,16 @@ mod tests {
         const HOT: u64 = 7;
         let (mut cache, dev) = cache_and_device(8192);
         demand(&mut cache, &dev, HOT);
-        for block in 100..2148u64 {
+        for block in 100..100 + SCAN {
             demand(&mut cache, &dev, block);
             demand(&mut cache, &dev, HOT);
         }
         assert!(
             dev.reads_of(HOT) <= 5,
-            "the hot block was read {} times across one 2048-block scan",
+            "the hot block was read {} times across one {SCAN}-block scan",
             dev.reads_of(HOT),
         );
-        assert_eq!(dev.total(), 2048 + dev.reads_of(HOT));
+        assert_eq!(dev.total(), SCAN + dev.reads_of(HOT));
     }
 
     /// A sequential scan through **runs**: one device call per run of
@@ -1289,15 +1309,15 @@ mod tests {
         let (mut cache, dev) = cache_and_device(8192);
         let width = cache.run_width(&dev, usize::MAX, BLOCK);
         assert!(width > 1, "a run of one is not a run: width {width}");
-        for block in (0..2048u64).step_by(width) {
+        for block in (0..SCAN).step_by(width) {
             demand_run(&mut cache, &dev, block, width);
         }
         assert_eq!(
             dev.total(),
-            (2048 / width) as u64,
-            "a 2048-block scan through runs of {width}",
+            SCAN.div_ceil(width as u64),
+            "a {SCAN}-block scan through runs of {width}",
         );
-        for block in 0..2048u64 {
+        for block in 0..SCAN {
             assert_eq!(
                 dev.reads_of(block),
                 1,

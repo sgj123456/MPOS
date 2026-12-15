@@ -3035,7 +3035,8 @@ mod tests {
         // tree* gives up - which is what a real root filesystem looks like, and
         // why the search is not something a `..` can lean on. The count is the
         // budget's own: `parent_of` stops after `VISITS_MAX` directories.
-        for i in 0..600 {
+        let filler = if cfg!(miri) { 32 } else { 600 };
+        for i in 0..filler {
             root.create(&alloc::format!("d{i:04}"), NodeKind::Dir, None)
                 .unwrap();
         }

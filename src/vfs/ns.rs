@@ -150,7 +150,12 @@ static NET_NAMESPACES: NamespaceBudget = NamespaceBudget::new(NET_NAMESPACE_MAX)
 /// this machine's heap. A loop of `unshare` that *replaces* its namespace
 /// instead of holding it stays inside the ceiling, which is the sequence Linux
 /// serves; only a live set is counted.
+#[cfg(not(miri))]
 pub const IPC_NAMESPACE_MAX: usize = 64;
+/// A small live ceiling under Miri; the ceiling test derives its counts from
+/// this constant and exercises the same live-budget contract.
+#[cfg(miri)]
+pub const IPC_NAMESPACE_MAX: usize = 8;
 
 /// A live-count ceiling: a place is taken when the object is made and comes
 /// back when its last reference drops. The network registry's budget cannot be
@@ -1641,7 +1646,7 @@ mod tests {
     /// build can make without a mount table or a task table behind it.
     #[test]
     fn an_opened_namespace_descriptor_has_the_shape_a_host_measured() {
-        use crate::vfs::{Inode, NodeKind, VfsError};
+        use crate::vfs::{NodeKind, VfsError};
         let id = 4026531833;
         let file = NsFile::opened(Namespace::Net(id));
 

@@ -152,7 +152,7 @@ use mpos_ext4::{csum, dirent};
 mod allocation;
 
 pub(crate) use self::cache::Cache;
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use mpos_ext4::dirent::dir_walk;
 pub(crate) use mpos_ext4::dirent::{
     DIRENT_HEADER, dir_find, dir_init, dir_take, dir_try_insert, dir_walk_at, dirent_len,
@@ -187,13 +187,13 @@ pub(crate) fn now() -> u32 {
 }
 // The tests name these directly; no kernel path uses the bindings,
 // so they are re-exported for the test build only.
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use self::dx::dx_root_limit;
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use mpos_ext4::extent::EXTENT_MAGIC;
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use mpos_ext4::inode::INODE_SIZE_HIGH;
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use mpos_ext4::superblock::{
     COMPAT_HAS_JOURNAL, COMPAT_ORPHAN_FILE, INCOMPAT_64BIT, INCOMPAT_EXTENTS, INCOMPAT_FILETYPE,
     ROCOMPAT_METADATA_CSUM, STATE_VALID_FS,
@@ -569,7 +569,7 @@ struct Core {
     // task on an application processor reaches this mount from a second core,
     // which a critical section does not exclude (`docs/notes/` §13.16).
     #[allow(clippy::type_complexity)]
-    inodes: RefLock<BTreeMap<(u32, u32), Arc<dyn Inode>>>,
+    inodes: RefLock<BTreeMap<(u32, u32), alloc::sync::Weak<dyn Inode>>>,
     /// The incarnation of every inode number this mount has handed out a
     /// handle for. A handle is `(ino, generation)`, and a lookup asks whether
     /// the number still holds the generation the handle was made with - which
@@ -685,8 +685,17 @@ impl Core {
         crate::sync::irq::with(|cs| {
             let generation = self.generation_of_locked(cs, ino);
             let mut inodes = self.inodes.borrow(cs).borrow_mut();
-            if let Some(cached) = inodes.get(&(ino, generation)) {
-                return cached.clone();
+            // The cache holds **weak** handles: every handle holds `Arc<Core>`
+            // to keep the mount's tables alive, so a strong cache would be a
+            // reference cycle and a dropped mount would leak itself. Dead
+            // entries are swept here, which is what keeps the map bounded by
+            // live handles.
+            inodes.retain(|_, cached| cached.strong_count() > 0);
+            if let Some(cached) = inodes
+                .get(&(ino, generation))
+                .and_then(|weak| weak.upgrade())
+            {
+                return cached;
             }
             // A superseded incarnation can never be handed out again: every
             // read through it is already refused by `data()`'s generation
@@ -730,7 +739,10 @@ impl Core {
                 generation,
                 read_end: core::sync::atomic::AtomicU64::new(0),
             });
-            inodes.insert((ino, generation), inode.clone());
+            inodes.insert(
+                (ino, generation),
+                Arc::downgrade(&inode) as alloc::sync::Weak<dyn Inode>,
+            );
             inode
         })
     }
@@ -761,7 +773,14 @@ impl Core {
     /// about any one read.
     #[cfg(test)]
     fn cached_handles(&self) -> usize {
-        crate::sync::irq::with(|cs| self.inodes.borrow(cs).borrow().len())
+        crate::sync::irq::with(|cs| {
+            self.inodes
+                .borrow(cs)
+                .borrow()
+                .values()
+                .filter(|cached| cached.strong_count() > 0)
+                .count()
+        })
     }
 
     /// How many inode numbers the mount is remembering the incarnation of.
@@ -5575,7 +5594,10 @@ impl Inode for Ext4Ino {
     }
 }
 
-#[cfg(all(test, not(target_os = "none")))]
+// The image-level tests build 128 KiB in-memory disks and mount them many
+// times; under Miri that is minutes per sweep, so the host suite keeps them
+// and Miri runs the cache module's focused tests beside the rest of the tree.
+#[cfg(all(test, not(target_os = "none"), not(miri)))]
 mod tests {
     use super::*;
     use alloc::string::{String, ToString};
@@ -5827,6 +5849,17 @@ mod tests {
     }
 
     use core::sync::atomic::AtomicUsize;
+
+    /// The crash points a sweep checks: every write on the host, and the
+    /// midpoint under Miri - where each point costs a full mount and replay
+    /// and the sweep still pins the same transaction shape.
+    fn crash_points(count: usize) -> alloc::vec::Vec<usize> {
+        if cfg!(miri) {
+            alloc::vec![count / 2]
+        } else {
+            (0..=count).collect()
+        }
+    }
 
     /// A device that applies the first `crash_after` writes and then silently
     /// drops every later one: a power loss at write `crash_after`. The bytes
@@ -7291,7 +7324,6 @@ mod tests {
     /// is still in the cache - a read then fails. §3.54 records that reading;
     /// this test is the pin and item 379 is the barrier the store now says.
     #[test]
-    #[test]
     fn a_crash_never_leaves_a_record_naming_storage_that_did_not_land() {
         use crate::vfs::xattr::XattrOps;
         use core::sync::atomic::Ordering;
@@ -7351,7 +7383,7 @@ mod tests {
             };
             let (count, new) = clean_writes(new_is_hidden, &new);
             assert!(count >= 2, "a two-block store writes more than one block");
-            for crash_after in 0..=count {
+            for crash_after in crash_points(count) {
                 let dev = baseline(new_is_hidden);
                 let crash = Arc::new(CrashingDev {
                     inner: dev.clone(),
@@ -7423,6 +7455,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_user_attribute_survives_a_set_get_list_remove_and_remount() {
         use crate::vfs::xattr::XattrOps;
         let dev = Arc::new(format_ext4());
@@ -8825,7 +8858,7 @@ mod tests {
         // Every crash point: the committed chunks replay, the rest never
         // landed, and the value reads old or new - the hidden inode's size and
         // hash are what keep a half-landed one from ever being served.
-        for crash_after in 0..=count {
+        for crash_after in crash_points(count) {
             let image = baseline();
             let crashing = Arc::new(CrashingDev {
                 inner: image.clone(),
@@ -8906,7 +8939,7 @@ mod tests {
 
         // Every crash point: the medium holds the old or the new value, never
         // a state a reader cannot interpret.
-        for crash_after in 0..=count {
+        for crash_after in crash_points(count) {
             let image = baseline();
             let crashing = Arc::new(CrashingDev {
                 inner: image.clone(),
@@ -9008,7 +9041,7 @@ mod tests {
         drop(fs);
         assert_eq!(frozen_names(image), (false, true), "a clean rename");
 
-        for crash_after in 0..=count {
+        for crash_after in crash_points(count) {
             let image = baseline();
             let crashing = Arc::new(CrashingDev {
                 inner: image.clone(),
@@ -9120,7 +9153,7 @@ mod tests {
         let count = crashing.writes.load(Ordering::SeqCst);
         drop(fs);
 
-        for crash_after in 0..=count {
+        for crash_after in crash_points(count) {
             let image = baseline();
             let crashing = Arc::new(CrashingDev {
                 inner: image.clone(),
@@ -9205,7 +9238,7 @@ mod tests {
         let count = crashing.writes.load(Ordering::SeqCst);
         drop(fs);
 
-        for crash_after in 0..=count {
+        for crash_after in crash_points(count) {
             let image = baseline();
             let crashing = Arc::new(CrashingDev {
                 inner: image.clone(),
@@ -9318,7 +9351,7 @@ mod tests {
         fs.flush_all();
         drop(fs);
         let crash_after = 20;
-        for n in 0..=crash_after {
+        for n in crash_points(crash_after) {
             let dev = Arc::new(CrashingDev {
                 inner: roomy_journaled_volume(),
                 writes: AtomicUsize::new(0),
@@ -9555,7 +9588,7 @@ mod tests {
             b"huge file body, forty bytes of padding\n"
         );
         drop(h);
-        let mut f = fs.root().lookup("h").expect("the file");
+        let f = fs.root().lookup("h").expect("the file");
         assert_eq!(f.write_at(39, &[0x00u8; 4096]), Ok(4096));
         drop(f);
         fs.flush_all();
@@ -9606,7 +9639,7 @@ mod tests {
         );
         assert_eq!(got, want, "and every byte before it");
         drop(big);
-        let mut f = fs.root().lookup("big3").expect("the file");
+        let f = fs.root().lookup("big3").expect("the file");
         assert_eq!(f.write_at(67_584_000, &vec![0x3c; 4096]), Ok(4096));
         assert_eq!(f.write_at(70_000_000, &vec![0x4d; 4096]), Ok(4096));
         drop(f);
@@ -9656,7 +9689,7 @@ mod tests {
         drop(big);
         // A write at 300000 lies in the double-indirect region; appending past
         // the end exercises the allocator's double-indirect path too.
-        let mut f = fs.root().lookup("big").expect("the file");
+        let f = fs.root().lookup("big").expect("the file");
         assert_eq!(f.write_at(300_000, &vec![0x77; 4096]), Ok(4096));
         assert_eq!(f.write_at(1_200_000, &vec![0x66; 4096]), Ok(4096));
         drop(f);
@@ -9727,7 +9760,6 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(&path).expect("the indexed image");
-        let blocks = bytes.len() / 1024;
         let mem = Arc::new(MemDev {
             bytes: RefLock::new(bytes),
         });
@@ -10674,7 +10706,7 @@ mod tests {
         fs.root().symlink("ln", "target/one").expect("symlink ln");
         fs.flush_all();
         drop(fs);
-        for n in 0..=16 {
+        for n in crash_points(16) {
             let dev = Arc::new(CrashingDev {
                 inner: roomy_journaled_volume(),
                 writes: AtomicUsize::new(0),
@@ -10748,7 +10780,7 @@ mod tests {
 
     #[test]
     fn a_crash_in_a_create_tmpfile_leaves_it_whole_or_absent() {
-        for n in 0..=12 {
+        for n in crash_points(12) {
             let dev = Arc::new(CrashingDev {
                 inner: roomy_journaled_volume(),
                 writes: AtomicUsize::new(0),
@@ -11220,7 +11252,7 @@ mod tests {
         fs.flush_all();
         let crash_after = clean.writes.load(Ordering::SeqCst);
         drop(fs);
-        for n in 0..=crash_after {
+        for n in crash_points(crash_after) {
             let dev = Arc::new(CrashingDev {
                 inner: baseline(),
                 writes: AtomicUsize::new(0),
@@ -11543,7 +11575,7 @@ mod tests {
             let seed = csum::csum_seed(None, &uuid);
             for ino in 1..=12u32 {
                 let at = ext4_inode_at(ino);
-                let mut rec = disk[at..at + EXT4_INODE_SIZE].to_vec();
+                let rec = disk[at..at + EXT4_INODE_SIZE].to_vec();
                 let gen_ = le32(&rec, 100);
                 let (lo, hi) = csum::inode_csum(seed, ino, gen_, &mut rec.clone());
                 put16(&mut disk, at + 124, lo);
@@ -11555,7 +11587,7 @@ mod tests {
             // last entry must stop before the twelve bytes the trailer keeps.
             // A page without one is what a `metadata_csum` reader now refuses.
             let ino2 = ext4_inode_at(2);
-            let mut rec2 = disk[ino2..ino2 + EXT4_INODE_SIZE].to_vec();
+            let rec2 = disk[ino2..ino2 + EXT4_INODE_SIZE].to_vec();
             let gen2 = le32(&rec2, 100);
             let base = EXT4_ROOT_BLOCK as usize * 1024;
             let limit = 1024 - 12;
@@ -13740,7 +13772,7 @@ mod tests {
         let before = free_counts(&dev);
         let fs = mounted(dev.clone());
 
-        let (ino_a, block_a, ea) = {
+        let (_ino_a, block_a, ea) = {
             let root = fs.root();
             let a = root.create("a", NodeKind::File, None).expect("create a");
             let ino_a = a.number() as u32;
@@ -14629,7 +14661,6 @@ mod tests {
     /// in the (block-backed) root keeps working through the ordinary path.
     #[test]
     fn an_inline_body_is_written_in_place_and_converted_when_it_grows() {
-        use crate::vfs::xattr::XattrOps;
         let Ok(path) = std::env::var("MPOS_EXT4_INLINE_RW_IMG") else {
             return;
         };
@@ -14649,7 +14680,7 @@ mod tests {
         // 30 bytes sit in i_block alone: a short overwrite stays inline.
         let v30 = fs.root().lookup("v30").expect("v30");
         let before = read_all(&*v30, 30);
-        let mut patch = [b'x'; 10];
+        let patch = [b'x'; 10];
         assert_eq!(v30.write_at(0, &patch).expect("the inline write"), 10);
         let mut want = before.clone();
         want[..10].copy_from_slice(&patch);
@@ -15090,7 +15121,7 @@ mod tests {
         // must *not* carry the fold that borrows them. The second number is
         // what a fold assuming the whole word is borrowed writes, which is
         // what the counterfactual in HEAD did.
-        let mut rec = fs.core.inode_record(ino).expect("the inode's record");
+        let rec = fs.core.inode_record(ino).expect("the inode's record");
         assert_eq!(&rec[126..128], &[0xa5, 0xa5], "the reserved word survived");
         assert!(fs.core.sb.has_metadata_csum, "this image carries summaries");
         let stored = (le16(&rec, 124), le16(&rec, 130));

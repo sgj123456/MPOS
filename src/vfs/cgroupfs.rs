@@ -129,7 +129,10 @@ mod tasks {
         #[cfg(target_os = "none")]
         return crate::sched::pidfd_generation(crate::sched::TaskId(tid));
         #[cfg(not(target_os = "none"))]
-        return None;
+        {
+            let _ = tid;
+            None
+        }
     }
 
     /// The threads of one process - the set a `cgroup.procs` write moves.
@@ -140,7 +143,10 @@ mod tasks {
             .map(|task| (task.tid, task.pid))
             .collect();
         #[cfg(not(target_os = "none"))]
-        return alloc::vec::Vec::new();
+        {
+            let _ = pid;
+            alloc::vec::Vec::new()
+        }
     }
 }
 
@@ -1020,7 +1026,6 @@ mod tests {
     /// Write the root's `max.descendants` through its own file door - the
     /// way a caller sets it, and the path the enforcement reads back.
     fn write_root_limit(limit: u64) {
-        let root = resolve("").expect("the root resolves");
         let file = CgFile {
             ino: next_ino(),
             path: String::from("/"),
@@ -1170,6 +1175,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "fills the 256-group ceiling one allocation at a time")]
     fn the_tree_holds_the_named_ceiling_even_at_max() {
         let (fs, name, _guard) = locked!("t7");
         let _ = name;

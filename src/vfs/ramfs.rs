@@ -297,7 +297,10 @@ const INODE_HEAP_BYTES: u64 = 512;
 /// filesystem that was still inside its own budget. Chunked growth asks for
 /// 64 KiB at a time however big the file becomes, which is why Linux keeps a
 /// file in pages rather than in a buffer.
+#[cfg(not(miri))]
 pub(crate) const CHUNK: usize = 65_536;
+#[cfg(miri)]
+pub(crate) const CHUNK: usize = 1024;
 
 struct Chunked {
     chunks: Vec<Box<[u8]>>,
@@ -1984,7 +1987,7 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{CHUNK, Chunked, RamFs, Usage};
-    use crate::vfs::{Caller, FileSystem, Inode, NodeKind, R_OK, VfsError, X_OK, may_as};
+    use crate::vfs::{Caller, FileSystem, NodeKind, R_OK, VfsError, X_OK, may_as};
 
     /// The flags are kept, and a caller reads back what it set.
     ///
@@ -2168,9 +2171,6 @@ mod tests {
         );
     }
 
-    /// The whole point of the mount's room: a write that would take the bytes
-    /// the machine does not have is refused, not attempted.
-    #[test]
     /// The room a mount names is the room for everything it keeps, attributes
     /// included - the difference between a bounded mount and one whose caller
     /// can grow the kernel heap past any budget. Linux's tmpfs does not count
@@ -2227,17 +2227,23 @@ mod tests {
         );
     }
 
+    /// The whole point of the mount's room: a write that would take the bytes
+    /// the machine does not have is refused, not attempted.
+    #[test]
     fn a_full_mount_answers_enospc_instead_of_growing() {
-        let fs = RamFs::with_usage(Usage::with_limit(4096));
+        // The name is room too (§3.21), so the mount is sized for both halves:
+        // 4096 bytes of file and the three bytes of its name.
+        let name = "big";
+        let fs = RamFs::with_usage(Usage::with_limit(4096 + name.len() as u64));
         let root = fs.root();
-        let file = root.create("big", NodeKind::File, None).unwrap();
+        let file = root.create(name, NodeKind::File, None).unwrap();
         assert_eq!(file.write_at(0, &vec![0u8; 2048]).unwrap(), 2048);
         assert_eq!(file.write_at(2048, &vec![0u8; 2048]).unwrap(), 2048);
         assert_eq!(file.write_at(4096, &[0u8]).err(), Some(VfsError::NoSpace));
         // The refusal changed nothing: the bytes already there are still there,
         // and the accounting says so.
         assert_eq!(file.metadata().size, 4096);
-        assert_eq!(fs_used(&fs), 4096);
+        assert_eq!(fs_used(&fs), 4096 + name.len() as u64);
     }
 
     /// A file that gives room back has to give it back on both paths - a

@@ -1678,7 +1678,7 @@ mod tests {
         // walk places every fresh mapping *below* the base, so a 2 MiB arena is
         // at `MMAP_BASE - 2 MiB` and the very first placement is made on top of
         // it.
-        let arena = MMAP_BASE - 0x20_0000;
+        let arena = MMAP_BASE - if cfg!(miri) { 0x1_0000 } else { 0x20_0000 };
         let mut table = VmaTable::new();
         // The fixture: a private PROT_NONE span nobody has touched. Every
         // address in it is claimed by a description with no frames behind it.
@@ -1851,7 +1851,8 @@ mod tests {
             ((seed >> 33) as usize) % bound
         };
 
-        for step in 0..4000 {
+        let steps = if cfg!(miri) { 32 } else { 4000 };
+        for step in 0..steps {
             let page = next(16) + 1;
             let start = MMAP_BASE + page * PAGE;
             let pages = next(6) + 1;
@@ -1900,9 +1901,6 @@ mod tests {
         assert!(table.gaps(MMAP_BASE, MMAP_BASE + 4 * PAGE).is_empty());
     }
 
-    /// The three books `status` counts into, against the mapping shapes Linux
-    /// was measured on (the b.c probe, `c.c`, `f.c`).
-    #[test]
     /// The pin is a bit on the description, and the count is recounted from
     /// the bits - so locking a range twice charges it once, and a `munlock` of
     /// a sub-range takes off exactly that sub-range's pages.
@@ -1955,6 +1953,9 @@ mod tests {
         );
     }
 
+    /// The three books `status` counts into, against the mapping shapes Linux
+    /// was measured on (the b.c probe, `c.c`, `f.c`).
+    #[test]
     fn a_mappings_book_is_the_one_linuxs_three_predicates_pick() {
         let rw = MapFlags::READ | MapFlags::WRITE;
         let rx = MapFlags::READ | MapFlags::EXEC;
