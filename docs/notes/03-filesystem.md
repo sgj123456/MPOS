@@ -980,15 +980,15 @@ A descriptor's first tag carries the 16-byte uuid, so a full descriptor is `(len
 entries; the old `(len - 20) / 8` let the last tag run eight bytes past its block. A block whose
 own first word is the journal magic is logged with that word **zeroed** and the tag's `ESCAPE`
 flag set, restored by replay; storing the magic would let a torn-tail scanner mistake payload
-for a header. A journal declaring `s_wide_tags`/`64BIT` is refused by the writer, which
-direct-writes and flushes instead: only narrow tags are laid down, and a log even this driver's
-own reader would misparse is worse than no atomicity.
+for a header. A journal declaring `s_wide_tags`/`64BIT` was refused by the writer at this
+point, which direct-wrote and flushed instead; §3.128 measures and closes that refusal.
 
 **Pins.** `an_operation_holds_its_blocks_out_of_the_write_back_set` and
 `a_nested_operation_commits_once` measure the gate's ownership and re-entrancy;
 `an_operation_split_by_its_memory_bound_keeps_both_halves` shrinks the cap so a create crosses
 it and checks both prefixes after remount; `a_wide_tag_journal_is_written_directly_not_misparsed`
-checks the refusal leaves the log's head alone and the bytes on the medium;
+(renamed `a_wide_tag_journal_takes_a_transaction_instead_of_writing_directly` in §3.128)
+checked the refusal left the log's head alone and the bytes on the medium;
 `a_stale_recovery_flag_is_cleared_when_the_log_is_clean` checks `INCOMPAT_RECOVER` is cleared;
 `an_escaped_log_block_hides_the_magic_and_replay_puts_it_back` reads the escaped copy from the
 **data** block (`s_first + 1`, not the descriptor at `s_first`) and replay's restoration; the
@@ -1007,10 +1007,102 @@ clippy` within the ratchet on all six arms, both fmt workspaces clean.
 **Named divergences.** A volume without a journal deliberately keeps the old write-back
 behaviour: `begin_operation` returns early and no transaction promise is made, so an existing
 pre-fix image is still damaged until it is rebuilt with a journal or repaired by the host's
-`e2fsck`. A `64BIT` journal is read and replayed but written directly (wide tags are not laid
-down); checksummed journals remain refused at parse. The writer uses one head position per
+`e2fsck`. A `64BIT` journal is now written in its own wide-tag shape (§3.128); checksummed
+journals remain refused at parse. The writer uses one head position per
 transaction and has no wraparound path — a log whose free range is shorter than an operation
 splits into committed prefixes, but a wrap is not exercised here (item 441 measured the
 reader's wrap separately). `INCOMPAT_RECOVER` is cleared on a clean mount rather than left for
 the next checker; a volume whose superblock checksum cannot be recomputed is left alone and
 mounted read-only.
+
+## §3.128 A `64BIT` journal is written in its own wide-tag shape (item 451)
+
+**The installed image's journal declares wide tags.** The 8 GiB root partition's journal
+superblock reads `Journal features: journal_incompat_revoke journal_64bit`, i.e.
+`s_feature_incompat = 0x3` (`INCOMPAT_REVOKE | INCOMPAT_64BIT`), which `dumpe2fs -h` prints as
+the two names. The reader had accepted wide tags since §3.116, but `journal_transaction`
+refused any journal whose superblock answered `wide_tags()` and returned `false` - so on the
+installed image (and the aarch64 sweep root built the same way) **every** metadata operation
+fell back to `write_claims` direct writes and flushes. The bytes survived, the all-or-nothing
+promise the journal exists for did not: the first crash test after item 450's journal landed
+reproduced the original torn-`rmdir` shape under the very journal that was meant to stop it.
+
+**One width, chosen from the superblock.** A narrow tag is eight bytes (`t_blocknr` be32,
+`t_checksum` be16, `t_flags` be16); a `64BIT` tag is twelve, with `t_blocknr_high` be32 after
+its flags. `descriptor_block_tags(sequence, uuid, entries, wide, block)` lays out the shape the
+journal's own bit names, `descriptor_block` delegates with `wide = false`, and both the tag
+bound and `journal_capacity` follow the width: `(block_size - 28) / tag` (`/ 8` narrow,
+`/ 12` wide), not `/ 8` for both. A narrow descriptor refuses a block number above 32 bits
+instead of truncating it; a wide one carries the high word the reader (`descriptor_tags(...,
+true)`) reads back. `journal_capacity` asks `superblock.wide_tags()`, mount passes that bit
+to the writer, and the old refusal in `journal_transaction` is gone.
+
+**Pins and counterfactuals.** Crate `a_wide_descriptor_the_writer_lays_out_reads_back` round
+trips two wide tags including block numbers `0x1_0000_0102` and `0x2_0000_0003`, fills the
+descriptor to `(1024 - 28) / 12` entries, refuses one past the bound, and checks the narrow
+shape refuses a number it cannot carry. Host `a_wide_tag_journal_takes_a_transaction_instead_of_writing_directly`
+mounts `roomy_journaled_volume_wide` (a 20-block log with `INCOMPAT_64BIT`): one committed
+claim advances the journal sequence by one (`(before.0 + 1, 0)`), leaves `s_start = 0`, and
+the descriptor at log block 1 read back with `descriptor_tags(..., true)` names the claimed
+block 90. `a_crash_in_an_rmdir_on_a_wide_tag_journal_is_one_transaction` runs the rmdir crash
+sweep over the same log. Counterfactual, with the refusal restored (`build/counter/wide-journal-counter.log`):
+`a wide-tag journal takes the transaction` reddens and the sweep reports `name=false
+inode=true` after one write - an `rmdir` torn into two direct writes.
+
+## §3.129 A hard poweroff leaves no stale bitmap bit beside a freed inode or a written file (item 451)
+
+**First defect: a freed extent inode was zeroed under `EXTENTS_FL`.** With the journal
+actually committing, the probe's hard poweroff in `mkdir`/`rmdir` churn was consistent, but
+`e2fsck -fn` on a copy whose `rm -rf .rustup/` had freed thirteen of the sixteen inode records
+in table block 1613 (inodes 9156-9168) answered `Inode 9153/9154/9155 seems to contain
+garbage. Clear?`, and `e2fsck -fy` then deleted the three **live** files sharing that block
+(`/root/.profile`, `/root/.cargo/env`, a `cargo-miri` symlink; `build/counter` and
+`/tmp/opencode/fix.log`). e2fsck's `check_inode_block_sanity` (`lib-inode.c
+extent_head_looks_insane`) counts every record whose `i_flags` carries `EXTENTS_FL` over an
+unparsable header, and once more than half of a block's records are insane it marks the block
+`EXT2_ET_INODE_IS_GARBAGE` without looking at link counts. `Core::free_inode` zeroed
+`i_block[0..15]` and kept `INODE_EXTENTS_FL`, so freed inodes poisoned the block. Linux's
+`ext4_free_inode` re-initialises the root header; a scratch `mke2fs` image freed the same way
+carries `0a f3 00 00 04 00 00 00 ...` (`EXTENT_MAGIC`, zero entries, `eh_max = 4`, depth 0).
+The fix writes that empty-but-parsable header after the zeroing when `INODE_EXTENTS_FL` is
+set; mode, owner, flags and times still stay as the checker names the record.
+
+**Second defect: an operation folded dirty cache from a prior write.** The crash probe then
+exposed a poweroff after completed `create` + `write_at` pairs leaving e2fsck's block bitmap
+differences (`+(blocks)` and a free-block count that disagreed): an inode named a data block
+whose bitmap bit was still `0`. `write_at` is not an operation: its block bitmap, group
+descriptor, superblock and inode records sit in the cache's dirty set. The **next** create
+opens an operation whose map builds on `cached_block`; where the two share an inode-table
+block or the superblock, the create's transaction committed those dirty bytes too, while the
+companion block-bitmap block stayed only in memory. The power loss then lost the bitmap edit
+and kept the inode pointing at its block (other writes lost completely stayed size 0 - a
+consistent old state). `begin_operation` now calls `flush_all()` under the journal gate
+before opening its map, so every earlier non-operation dirty edit is committed in its own
+transaction and the operation's base is committed bytes. The host fixture reproduces both
+halves exactly (12 create/write pairs; before the fix inodes map blocks 14, 17, 18 ... whose
+bits are clear and inodes 16, 20, 24 lose their size).
+
+**Pins.** `a_freed_inode_keeps_a_parsable_extent_tree` creates twelve files and unlinks eleven
+in a 4-record inode-table fixture (three freed records beside a live one), checks the live
+file reads and rejects any block with more than half its records unparsable; its counterfactual
+(`build/counter/freed-header-counter.log`) reads `inode-table block 8 holds 4 unparsable
+freed trees of 4`. `a_power_loss_keeps_a_written_files_blocks_marked_in_the_bitmap` walks every
+live extent's blocks after dropping the mount (the power loss) and requires each bitmap bit
+set plus at least one write persisted; its counterfactual
+(`build/counter/powerloss-counter.log`) reads `inode 13 names block 14 whose bitmap bit is
+clear after the power loss`. The installed-image probe (`/tmp/opencode/rm_check3.py`,
+`build/rm3-run.log`) boots, creates 200 files, removes the tree, starts `mkdir`/`rmdir` churn
+and quits QEMU mid-loop: `e2fsck -fn` after the crash is exit 0; the next boot replays and
+removes the crashed tree with exit 0, writes and cats a new file; `e2fsck -fn` after that is
+exit 0 (`RESULT: PASS`).
+
+Gate: both arms on the same tree, host `1779/0`; x86_64 `PASS 389 programs, 6 lanes, kunit
+498/0`; aarch64 `PASS 388 programs, 6 lanes, kunit 474/0` (`build/gate-ext4-129.log`,
+`EXIT=0`); `cargo xtask clippy` within the ratchet on all six arms, both fmt workspaces clean,
+`cargo xtask depgraph` unmoved.
+
+**Named divergences.** A volume without a journal keeps the old cached write-back behaviour;
+a file write is not itself an operation and its dirty cache is committed when the next
+operation opens, a forced flush runs, or the dirty watermark trips, so a power loss before
+that loses the whole write (the old committed state) rather than tearing it. Checksummed
+journals remain refused at parse.

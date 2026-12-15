@@ -743,6 +743,23 @@ impl Core {
         data.links = 0;
         data.blocks = 0;
         data.block = [0; 15];
+        // An extent-mapped record keeps a *parsable, empty* tree rather than
+        // zeroed words (`EXTENT_MAGIC`, no entries, the 60-byte root's
+        // capacity). This is not cosmetic: e2fsck scans every inode-table
+        // block and declares the block garbage once more than half of its
+        // records carry `EXTENTS_FL` over an unparsable header - and the
+        // clear it offers then takes the *live* inodes that share the block
+        // with the freed ones. Measured on the installed image: a `rm -rf`
+        // that freed thirteen records in one table block left it insane, and
+        // `e2fsck -fy` deleted three surviving files sitting beside them
+        // (`/root/.profile`, `/root/.cargo/env`, a `cargo-miri` symlink) -
+        // whitespace a checker should read as "freed", not "corrupt". Linux's
+        // `ext4_free_inode` re-initialises the header for the same reason
+        // (`docs/notes/` §3.129).
+        if data.flags & INODE_EXTENTS_FL != 0 {
+            data.block[0] = u32::from(mpos_ext4::extent::EXTENT_MAGIC);
+            data.block[1] = 4;
+        }
         data.dtime = now();
         self.write_inode(ino, &data);
 

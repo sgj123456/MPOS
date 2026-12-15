@@ -28,7 +28,8 @@
 //! work on top of these parsers; naming them here keeps the format honest
 //! about how much of the journal it understands. `s_maxlen`/`s_first` bound the
 //! log, and a journal that declares a feature this module has not measured
-//! (`64BIT` tags, journal checksums) is refused rather than guessed at.
+//! (journal checksums, fast commit) is refused rather than guessed at; `64BIT`
+//! tags are measured and read, and written wide by the driver (§3.128).
 
 use alloc::vec::Vec;
 
@@ -1163,18 +1164,40 @@ mod tests {
 ///
 /// `escaped` is the caller's answer from the block's own first word: a data
 /// word equal to [`MAGIC`] must be stored escaped or the replay would read the
-/// payload as a header.
+/// payload as a header. This is the narrow-tag shape; a journal whose
+/// superblock declares `64BIT` needs [`descriptor_block_tags`] with `wide` set.
 pub fn descriptor_block(
     sequence: u32,
     uuid: &[u8; 16],
     entries: &[(u64, bool)],
     block: &mut [u8],
 ) -> bool {
-    // The first tag carries the 16-byte uuid after it, so `n` tags occupy
-    // `12 + 8n + 16` bytes; the bound is therefore `(len - 28) / 8`, not
-    // `(len - 20) / 8` (which would let the last tag run eight bytes past a
-    // full block - measured by the writer's own round-trip test, §3.127).
-    if entries.is_empty() || entries.len() > (block.len().saturating_sub(28)) / 8 {
+    descriptor_block_tags(sequence, uuid, entries, false, block)
+}
+
+/// Lay out one descriptor block in the tag width the journal's own superblock
+/// declares.
+///
+/// A narrow tag is 8 bytes and a `64BIT` tag is 12, with the extra
+/// `t_blocknr_high` word after the flags (`[`descriptor_tags`]`, §3.116). The
+/// width is not a preference: it is the journal's `INCOMPAT_64BIT` bit, and a
+/// descriptor laid out the other way is one this driver's own replay reads as
+/// garbage - which is why the writer takes the bit rather than picking a shape.
+///
+/// The bound follows the width: the `n` tags occupy `12 + n*tag + 16` bytes
+/// (the first carries the uuid), so a descriptor can name
+/// `(len - 28) / tag` blocks. The narrow `(len - 28) / 8` let the writer fill a
+/// block exactly; the wide bound is `(len - 28) / 12`, measured by the
+/// round-trip tests below (§3.116, §3.128).
+pub fn descriptor_block_tags(
+    sequence: u32,
+    uuid: &[u8; 16],
+    entries: &[(u64, bool)],
+    wide: bool,
+    block: &mut [u8],
+) -> bool {
+    let tag_len = if wide { 12 } else { 8 };
+    if entries.is_empty() || entries.len() > (block.len().saturating_sub(28)) / tag_len {
         return false;
     }
     block.fill(0);
@@ -1183,9 +1206,6 @@ pub fn descriptor_block(
     block[8..12].copy_from_slice(&sequence.to_be_bytes());
     let mut at = 12;
     for (index, (number, escaped)) in entries.iter().enumerate() {
-        let Some(number) = u32::try_from(*number).ok() else {
-            return false;
-        };
         let mut flags = 0u16;
         if *escaped {
             flags |= TAG_ESCAPE;
@@ -1196,10 +1216,25 @@ pub fn descriptor_block(
         if index + 1 == entries.len() {
             flags |= TAG_LAST;
         }
-        block[at..at + 4].copy_from_slice(&number.to_be_bytes());
+        // A narrow tag names a 32-bit block; the wide shape splits the number
+        // exactly the way `descriptor_tags` reads it back (`low`, checksum,
+        // flags, `high`).
+        let low = u32::try_from(*number & 0xffff_ffff).expect("a masked word fits");
+        let high = if wide {
+            u32::try_from(*number >> 32).expect("a block number is 64 bits")
+        } else {
+            if u32::try_from(*number).is_err() {
+                return false;
+            }
+            0
+        };
+        block[at..at + 4].copy_from_slice(&low.to_be_bytes());
         block[at + 4..at + 6].copy_from_slice(&0u16.to_be_bytes());
         block[at + 6..at + 8].copy_from_slice(&flags.to_be_bytes());
-        at += 8;
+        if wide {
+            block[at + 8..at + 12].copy_from_slice(&high.to_be_bytes());
+        }
+        at += tag_len;
         if index == 0 {
             block[at..at + 16].copy_from_slice(uuid);
             at += 16;
@@ -1263,5 +1298,53 @@ mod writer_tests {
         assert_eq!(read.tags.len(), max);
         let over: Vec<(u64, bool)> = (0..=max as u64).map(|n| (n + 1, false)).collect();
         assert!(!descriptor_block(9, &UUID, &over, &mut block));
+    }
+
+    #[test]
+    fn a_wide_descriptor_the_writer_lays_out_reads_back() {
+        // The `64BIT` width: 12-byte tags with the high word after the flags,
+        // the same sequence the reader (`descriptor_tags`) walks, and the
+        // capacity its own bound asks - `(len - 28) / 12`, not `/ 8`. A block
+        // number above the 32-bit line survives the round trip, which is the
+        // one thing the narrow shape cannot carry.
+        let mut block = [0u8; 1024];
+        let first = 0x1_0000_0102u64;
+        let second = 0x2_0000_0003u64;
+        assert!(descriptor_block_tags(
+            11,
+            &UUID,
+            &[(first, false), (second, true)],
+            true,
+            &mut block
+        ));
+        let read = descriptor_tags(&block[..], &UUID, true).expect("its own wide descriptor");
+        assert_eq!(read.sequence, 11);
+        assert_eq!(read.tags.len(), 2);
+        assert_eq!(read.tags[0].block, first);
+        assert!(!read.tags[0].escaped());
+        assert_eq!(read.tags[1].block, second);
+        assert!(read.tags[1].escaped());
+        assert!(read.tags[1].last());
+
+        let max = (1024 - 28) / 12;
+        let full: Vec<(u64, bool)> = (0..max as u64).map(|n| (n + 1, false)).collect();
+        assert!(descriptor_block_tags(12, &UUID, &full, true, &mut block));
+        let read = descriptor_tags(&block[..], &UUID, true).expect("a full wide descriptor");
+        assert_eq!(read.tags.len(), max);
+        let over: Vec<(u64, bool)> = (0..=max as u64).map(|n| (n + 1, false)).collect();
+        assert!(
+            !descriptor_block_tags(12, &UUID, &over, true, &mut block),
+            "one tag past the wide bound would run past the block"
+        );
+
+        // The narrow shape cannot name a block above 32 bits, and says so
+        // rather than truncating it (§3.128's writer).
+        assert!(!descriptor_block_tags(
+            13,
+            &UUID,
+            &[(0x1_0000_0102, false)],
+            false,
+            &mut block
+        ));
     }
 }

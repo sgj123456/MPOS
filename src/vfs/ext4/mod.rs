@@ -1021,15 +1021,17 @@ impl Core {
                     core.read_only
                         .store(!writable, core::sync::atomic::Ordering::Relaxed);
                 }
-                Err(_reason) => {
+                Err(reason) => {
                     core.recovery_failed
                         .store(true, core::sync::atomic::Ordering::Relaxed);
                     core.read_only
                         .store(true, core::sync::atomic::Ordering::Relaxed);
                     #[cfg(target_os = "none")]
                     crate::console::print_args(format_args!(
-                        "ext4: journal replay failed; mounted read-only\n"
+                        "ext4: journal replay failed ({reason}); mounted read-only\n"
                     ));
+                    #[cfg(not(target_os = "none"))]
+                    let _ = reason;
                 }
             }
         }
@@ -2032,6 +2034,15 @@ impl Core {
         if self.journal_gate.depth() > 1 {
             return;
         }
+        // Everything the cache still holds dirty from earlier non-operation
+        // edits (a write's data, bitmap and inode updates) is made durable in
+        // its own committed transaction before this operation starts. The
+        // operation's map reads its base through the cache; left dirty there,
+        // whichever of those blocks the operation also touches gets folded
+        // into the operation's transaction while its companions (the block
+        // bitmap, typically) stay in memory - and a power loss then leaves an
+        // inode naming a block no bitmap marks used (§3.129).
+        self.flush_all();
         crate::sync::irq::with(|cs| {
             *self.edits.borrow(cs).borrow_mut() = Some(Vec::new());
         });
@@ -2281,15 +2292,19 @@ impl Core {
     /// several committed transactions rather than falling back to direct
     /// writes (§3.63).
     ///
-    /// The tag bound is not `(block_size - 12) / 8`: a descriptor carries one
-    /// 8-byte tag per block **plus** the 16-byte uuid after the first, so the
-    /// exact headroom is `(block_size - 28) / 8`. Asking the other question
-    /// lets a full descriptor write past its own block.
+    /// The tag bound follows the journal's own width, which is not a
+    /// preference: a descriptor carries one tag per block **plus** the 16-byte
+    /// uuid after the first, so a narrow journal's exact headroom is
+    /// `(block_size - 28) / 8` and a `64BIT` journal's is
+    /// `(block_size - 28) / 12`. Asking the wide question of a narrow journal
+    /// (or the other way round) either writes past the descriptor's block or
+    /// leaves tags `descriptor_tags` will not read (§3.128).
     fn journal_capacity(superblock: &mpos_ext4::journal::Super, block_size: usize) -> usize {
         let first = superblock.first as usize;
         let maxlen = superblock.maxlen as usize;
         let ring = maxlen.saturating_sub(first).saturating_sub(2);
-        let tags = block_size.saturating_sub(28) / 8;
+        let tag = if superblock.wide_tags() { 12 } else { 8 };
+        let tags = block_size.saturating_sub(28) / tag;
         ring.min(tags)
     }
 
@@ -2360,15 +2375,15 @@ impl Core {
         let block_size = self.block_size();
         let count = claims.len();
         let first = superblock.first as usize;
-        // A journal that declares 64-bit tags needs the wide (12-byte) tag
-        // shape, and this writer lays down the narrow one (measured against
-        // e2fsprogs, §3.116). Writing narrow tags into a wide journal would
-        // leave a log even this driver's own replay (`Super::wide_tags`)
-        // misreads, so the transaction is refused and the caller writes the
-        // blocks directly instead - the bytes are kept, the atomicity is not.
-        if superblock.wide_tags() {
-            return false;
-        }
+        // The descriptor's tag width is the journal's own `64BIT` bit, read
+        // from its superblock: a wide journal's tags carry a high word, and
+        // laying narrow ones into it would leave a log even this driver's own
+        // replay (`Super::wide_tags`) misreads. The shape was refused here
+        // until §3.128; the refusal meant every transaction on a `64BIT`
+        // journal - which is what `mke2fs` lays on a 64-bit filesystem, the
+        // installed image included - fell back to direct writes and lost the
+        // all-or-nothing promise the journal exists for.
+        let wide = superblock.wide_tags();
         let physical = |logical: usize| -> Option<u64> {
             let block = self.extent_lookup(data, logical as u64)?;
             if self.block_is_live(block) {
@@ -2391,8 +2406,13 @@ impl Core {
         let mut descriptor = alloc::vec![0u8; block_size];
         let mut commit = alloc::vec![0u8; block_size];
         mpos_ext4::journal::commit_block(sequence, &mut commit);
-        if !mpos_ext4::journal::descriptor_block(sequence, &self.sb.uuid, &entries, &mut descriptor)
-        {
+        if !mpos_ext4::journal::descriptor_block_tags(
+            sequence,
+            &self.sb.uuid,
+            &entries,
+            wide,
+            &mut descriptor,
+        ) {
             return false;
         }
         // Resolve every address before the first write: a journal whose extent
@@ -8585,6 +8605,85 @@ mod tests {
         })
     }
 
+    /// §3.129: a write's metadata and the inode that names its block reach
+    /// the medium together. A file's `write_at` edits the block bitmap and
+    /// the inode record in the ordinary cached path; the *next* create is an
+    /// operation whose map reads its base through that cache. Without a
+    /// committed earlier dirty set, the create's transaction folds the inode
+    /// record into its own set while the bitmap bit stays in memory, and a
+    /// power loss leaves the inode naming a block the bitmap calls free.
+    #[test]
+    fn a_power_loss_keeps_a_written_files_blocks_marked_in_the_bitmap() {
+        let dev = journaled_volume();
+        let fs = mounted(dev.clone());
+        {
+            let root = fs.root();
+            for i in 0..12u32 {
+                let f = root
+                    .create(&alloc::format!("f{i}"), NodeKind::File, None)
+                    .expect("create");
+                f.write_at(0, b"hi").expect("write");
+            }
+        }
+        // The power loss: the dirty cache is gone, only what the journal
+        // committed and the device holds is left.
+        drop(fs);
+        let bytes = crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow().clone());
+        let bitmap = &bytes[3 * 1024..4 * 1024];
+        let mut blocks_checked = 0usize;
+        let mut files_persisted = 0usize;
+        for ino in 1..=32u32 {
+            // The fixture's journal inode names blocks 100..=107 without
+            // setting their bits in its hand-built block bitmap; every other
+            // live extent-mapped inode is checked.
+            if ino == 8 {
+                continue;
+            }
+            let at = ext4_inode_at(ino);
+            let data = InodeData::parse(&bytes[at..at + INODE_PARSED]);
+            if data.mode == 0 {
+                continue;
+            }
+            let hdr = at + 40;
+            let magic = u16::from_le_bytes([bytes[hdr], bytes[hdr + 1]]);
+            let entries = u16::from_le_bytes([bytes[hdr + 2], bytes[hdr + 3]]);
+            if magic != EXTENT_MAGIC {
+                continue;
+            }
+            for e in 0..entries as usize {
+                let base = hdr + 12 + e * 12;
+                let len = u16::from_le_bytes([bytes[base + 4], bytes[base + 5]]) as u64;
+                let high = u16::from_le_bytes([bytes[base + 6], bytes[base + 7]]) as u64;
+                let low = u32::from_le_bytes([
+                    bytes[base + 8],
+                    bytes[base + 9],
+                    bytes[base + 10],
+                    bytes[base + 11],
+                ]) as u64;
+                let first = low | (high << 32);
+                for block in first..first + len {
+                    let bit = bitmap[((block - 1) / 8) as usize] & (1 << ((block - 1) % 8)) != 0;
+                    assert!(
+                        bit,
+                        "inode {ino} names block {block} whose bitmap bit is clear after the power loss"
+                    );
+                    blocks_checked += 1;
+                }
+            }
+            if (13..=23).contains(&ino) && data.size == 2 {
+                files_persisted += 1;
+            }
+        }
+        assert!(
+            blocks_checked >= 10,
+            "the create/write pattern mapped the files' blocks: {blocks_checked} checked"
+        );
+        assert!(
+            files_persisted >= 1,
+            "at least one write survived the flush into the next operation: {files_persisted} files"
+        );
+    }
+
     #[test]
     fn a_write_on_a_journaled_volume_goes_through_its_log() {
         use crate::vfs::xattr::XattrOps;
@@ -8941,6 +9040,21 @@ mod tests {
         log[0][16..20].copy_from_slice(&20u32.to_be_bytes());
         log[0][20..24].copy_from_slice(&1u32.to_be_bytes());
         log[0][24..28].copy_from_slice(&1u32.to_be_bytes());
+        install_journal(&dev, &log);
+        dev
+    }
+
+    /// The same log with the journal's own `64BIT` feature, which is the shape
+    /// `mke2fs` lays on a 64-bit filesystem - the installed image's shape
+    /// (§3.128). A transaction on it carries 12-byte tags.
+    fn roomy_journaled_volume_wide() -> Arc<MemDev> {
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 20];
+        log[0] = journal_header(mpos_ext4::journal::SUPERBLOCK_V2, 1);
+        log[0][16..20].copy_from_slice(&20u32.to_be_bytes());
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes());
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes());
+        log[0][40..44].copy_from_slice(&mpos_ext4::journal::INCOMPAT_64BIT.to_be_bytes());
         install_journal(&dev, &log);
         dev
     }
@@ -10971,40 +11085,46 @@ mod tests {
         );
     }
 
-    /// §3.127: a journal whose tags are 64-bit wide is not written with the
-    /// narrow shape this writer lays down - the blocks go directly instead of
-    /// into a descriptor its own replay would misread.
+    /// §3.128: a journal whose tags are 64-bit wide takes a transaction in
+    /// that width - the shape the installed image's `mke2fs` journal declares -
+    /// instead of falling back to direct writes. The descriptor in the log is
+    /// read back with `wide_tags`, so the writer and the replay agree on the
+    /// shape the superblock names.
     #[test]
-    fn a_wide_tag_journal_is_written_directly_not_misparsed() {
-        let dev = Arc::new(format_ext4());
-        let mut log = [[0u8; 1024]; 20];
-        log[0] = journal_header(mpos_ext4::journal::SUPERBLOCK_V2, 1);
-        log[0][16..20].copy_from_slice(&20u32.to_be_bytes());
-        log[0][20..24].copy_from_slice(&1u32.to_be_bytes());
-        log[0][24..28].copy_from_slice(&1u32.to_be_bytes());
-        log[0][40..44].copy_from_slice(&mpos_ext4::journal::INCOMPAT_64BIT.to_be_bytes());
-        install_journal(&dev, &log);
+    fn a_wide_tag_journal_takes_a_transaction_instead_of_writing_directly() {
+        let dev = roomy_journaled_volume_wide();
         let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
         fs.flush_all();
         let before = journal_super(&dev);
-        let claims = vec![(90u64, {
-            let mut page = alloc::vec![0u8; 1024];
-            page[..5].copy_from_slice(b"wide!");
-            page
-        })];
+        let mut page = alloc::vec![0u8; 1024];
+        page[..5].copy_from_slice(b"wide!");
+        let claims = vec![(90u64, page)];
         assert!(
-            !fs.core.commit_edits(claims),
-            "a wide-tag journal is refused, not written narrow"
+            fs.core.commit_edits(claims),
+            "a wide-tag journal takes the transaction"
         );
+        let after = journal_super(&dev);
         assert_eq!(
-            journal_super(&dev),
-            before,
-            "a refused transaction left the log's head alone"
+            after,
+            (before.0 + 1, 0),
+            "one committed transaction, checkpointed (before {before:?}, after {after:?})"
         );
+        // The descriptor at log block 1 (physical 101: the journal file starts
+        // at block 100) is the width the superblock names, and it names the
+        // block the transaction claimed.
+        let uuid = fs.core.sb.uuid;
+        let descriptor = crate::sync::irq::with(|cs| {
+            dev.bytes.borrow(cs).borrow()[101 * 1024..][..1024].to_vec()
+        });
+        let read = mpos_ext4::journal::descriptor_tags(&descriptor, &uuid, true)
+            .expect("a wide descriptor");
+        assert_eq!(read.sequence, before.0);
+        assert_eq!(read.tags.len(), 1);
+        assert_eq!(read.tags[0].block, 90);
         assert_eq!(
             crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[90 * 1024..][..5].to_vec()),
             b"wide!",
-            "the refused transaction was written directly"
+            "the transaction reached its home block"
         );
     }
 
@@ -11070,17 +11190,16 @@ mod tests {
         );
     }
 
-    /// §3.85: every device-write point of an rmdir, frozen and remounted: the
-    /// name is present iff inode 13 is an allocated record - the two shapes the
-    /// checker above names.
-    #[test]
-    fn a_crash_in_an_rmdir_leaves_the_name_and_the_inode_together() {
+    /// §3.85: every device-write point of an rmdir on `volume`, frozen and
+    /// remounted: the name is present iff inode 13 is an allocated record - the
+    /// two shapes the checker above names.
+    fn rmdir_crash_sweep(volume: fn() -> Arc<MemDev>) {
         // The setup is not the subject under test: every replay starts from
         // the same medium, with `rd` already durable and no write of the
         // create inside the crash window. Counting it would let a crash before
         // the create finished answer "the name is gone" for the wrong reason.
         let baseline = || {
-            let dev = roomy_journaled_volume();
+            let dev = volume();
             let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
             fs.root()
                 .create("rd", NodeKind::Dir, None)
@@ -11133,6 +11252,21 @@ mod tests {
                 assert_eq!(names, [".", ".."], "the survived name is still a directory");
             }
         }
+    }
+
+    #[test]
+    fn a_crash_in_an_rmdir_leaves_the_name_and_the_inode_together() {
+        rmdir_crash_sweep(roomy_journaled_volume);
+    }
+
+    /// §3.128: the same sweep on a `64BIT` journal, which is the shape the
+    /// installed image's journal has. Before the writer laid wide tags, every
+    /// edit on this journal fell back to direct writes and this sweep found
+    /// the split the guest reports as `Data consistency error`: a name left
+    /// pointing at a freed inode.
+    #[test]
+    fn a_crash_in_an_rmdir_on_a_wide_tag_journal_is_one_transaction() {
+        rmdir_crash_sweep(roomy_journaled_volume_wide);
     }
 
     /// §3.73: a file written many times can leave its tree with a second
@@ -12215,6 +12349,70 @@ mod tests {
         assert!(again.core.writable().is_ok());
         let record = again.core.inode_record(10).expect("inode 10 is readable");
         assert_eq!(InodeData::parse(&record).links, 0);
+    }
+
+    /// §3.129: e2fsck reads an inode-table block as a unit. Its
+    /// `check_inode_block_sanity` counts the records that carry `EXTENTS_FL`
+    /// over a tree that does not parse and, past half the block, declares the
+    /// whole block garbage - so the clear it offers takes the *live* records
+    /// that share it with the freed ones. A freed record therefore keeps an
+    /// empty-but-parsable header (`EXTENT_MAGIC`, no entries, the 60-byte
+    /// root's capacity of four), which is also what Linux's `ext4_free_inode`
+    /// leaves behind.
+    #[test]
+    fn a_freed_inode_keeps_a_parsable_extent_tree() {
+        let dev = Arc::new(format_ext4());
+        let fs = mounted(dev.clone());
+        // Four 256-byte records share an inode-table block, so twelve names and
+        // eleven deletions guarantee a block holding three freed records beside
+        // a live one - the ratio the checker calls garbage.
+        for i in 0..12u32 {
+            let name = alloc::format!("f{i}");
+            let made = fs
+                .root()
+                .create(&name, NodeKind::File, None)
+                .expect("create");
+            made.write_at(0, b"x").expect("write the byte");
+        }
+        for i in 0..11u32 {
+            let name = alloc::format!("f{i}");
+            fs.root().unlink(&name).expect("unlink");
+        }
+        let survivor = fs.root().lookup("f11").expect("f11 survives");
+        let mut byte = [0u8; 1];
+        assert_eq!(survivor.read_at(0, &mut byte).expect("read"), 1);
+        assert_eq!(byte, [b'x'], "the live file beside the frees is intact");
+
+        // The checker's own test, over every record: insane is `EXTENTS_FL`
+        // standing over a header that does not parse, and more than half the
+        // records of a block insane is a block e2fsck refuses to trust.
+        let block_size = fs.core.block_size();
+        let per_block = block_size / usize::from(fs.core.sb.inode_size);
+        let mut insane = vec![0usize; fs.core.sb.blocks_count as usize];
+        let mut freed = vec![0usize; fs.core.sb.blocks_count as usize];
+        for ino in 1..=fs.core.sb.inodes_count {
+            let record = fs.core.inode_record(ino).expect("a table record");
+            let data = InodeData::parse(&record);
+            let block = ext4_inode_at(ino) / block_size;
+            if data.links == 0 && data.dtime != 0 {
+                freed[block] += 1;
+            }
+            let header = u16::from_le_bytes([record[40], record[41]]);
+            if data.flags & INODE_EXTENTS_FL != 0 && header != EXTENT_MAGIC {
+                insane[block] += 1;
+            }
+        }
+        assert!(
+            freed.iter().any(|count| *count >= 3),
+            "the deletion pattern that trips the checker was exercised: freed {freed:?}"
+        );
+        for (block, bad) in insane.iter().enumerate() {
+            assert!(
+                *bad * 2 <= per_block,
+                "inode-table block {block} holds {bad} unparsable freed trees of {per_block}: \
+                 e2fsck would clear the live inodes beside them"
+            );
+        }
     }
 
     /// The classic orphan list is a chain through `i_dtime`: `s_last_orphan`
