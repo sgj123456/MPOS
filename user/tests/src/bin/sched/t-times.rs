@@ -496,6 +496,82 @@ fn main() {
         times(Some(&mut tb));
         r.check("and into times() tms_cutime", tb.tms_cutime > 0);
 
+        // --- a child that exits on another core folds the same way ---
+        //
+        // The fold happens on the reap, and `reap` runs on every core's turn.
+        // A child pinned to a different core from its parent must still reach
+        // the parent's child totals: the online-placement reading in
+        // `docs/notes/17-smp-deferral.md` saw the fold branch skipped when the
+        // child left on another core (`abandoned`/`group_runs` at the reap),
+        // and a one-core lane cannot exercise the crossing. Print the skip on
+        // a one-core lane rather than claim a movement it cannot make.
+        let mut affinity = [0u8; 8];
+        let got = unsafe {
+            libc::syscall(
+                libc::SYS_sched_getaffinity,
+                0i32,
+                affinity.len(),
+                affinity.as_mut_ptr() as usize,
+            )
+        };
+        let online = if got == 8 {
+            u64::from_le_bytes(affinity)
+        } else {
+            0
+        };
+        let other = (1..64).rev().find(|&bit| online & (1u64 << bit) != 0);
+        match other {
+            None => println!(
+                "note: one core online (mask {online:#x}); the cross-core child fold needs two"
+            ),
+            Some(core) => {
+                let before = micros(rc0.ru_utime);
+                let pid2 = unsafe { libc::fork() };
+                if pid2 == 0 {
+                    let want = (1u64 << core).to_le_bytes();
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_sched_setaffinity,
+                            0i32,
+                            want.len(),
+                            want.as_ptr() as usize,
+                        );
+                    }
+                    // Pin first, then burn: a tick between the two moves the
+                    // child off the parent's core before its CPU is charged.
+                    let _ = burn_until_grew(0i64, || {
+                        let mut b: libc::tms = unsafe { core::mem::zeroed() };
+                        times(Some(&mut b));
+                        b.tms_utime
+                    });
+                    unsafe { libc::_exit(0) };
+                }
+                r.check("fork of the cross-core child succeeded", pid2 > 0);
+                if pid2 > 0 {
+                    let mut status = 0i32;
+                    let w = unsafe { libc::waitpid(pid2, &mut status, 0) };
+                    r.check("the parent waited the cross-core child", w == pid2);
+                    let mut after = before;
+                    for _ in 0..60 {
+                        burn_chunk();
+                        let mut b: Rusage = unsafe { core::mem::zeroed() };
+                        if getrusage(libc::RUSAGE_CHILDREN, &mut b).is_ok() {
+                            after = micros(b.ru_utime);
+                            if after > before {
+                                break;
+                            }
+                        }
+                    }
+                    r.check(
+                        &format!(
+                            "a child pinned to core {core} folds its CPU into the parent's child totals (before {before} us, after {after} us)"
+                        ),
+                        after > before,
+                    );
+                }
+            }
+        }
+
         // --- /proc/<pid>/stat carries the same numbers through procfs ---
         //
         // Measured on Linux 7.2.14 (the s8.c probe): field 14

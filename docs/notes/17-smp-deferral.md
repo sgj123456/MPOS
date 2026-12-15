@@ -2162,3 +2162,15 @@ record did not reach the named thread, tid 131); each passed alone on the same f
 (`build/repro-sfd-timer.log`, `build/repro-timer-cpuclock.log`), and the default gate is green.
 Those two are recorded as a separate four-core timer finding rather than folded into this fix.
 
+**The cross-core child fold §17 left open is green (2026-12-15).** The online-set runs of
+2026-12-12 left one lead: a CPU-burning child pinned to another core gave `t-times`' three doors
+0 (`getrusage(RUSAGE_CHILDREN)`, `times()`'s `tms_cutime`, `/proc/self/stat`), and the reap fold
+appeared never to run; the next probe (recording reap calls per core) was never run and the
+shipped queue/reap work has since landed. `t-times` now pins the crossing directly: a second
+child pins itself to the highest online core with `sched_setaffinity`, burns until its own
+`tms_utime` grows, exits and is waited, and `getrusage(RUSAGE_CHILDREN)`'s `ru_utime` must grow
+across it (`before 4000 us, after 28000 us` on the four-core x86_64 lane); a one-core lane
+prints the skip rather than claiming a crossing it cannot make. Measured
+`MPOS_CPUS=4 MPOS_TEST_LANES=1 cargo xtask test --arch x86_64 t-times`: `PASS 1 program, 1 lane,
+kunit 84/0`; default gate `build/gate-sched-retire.log` green both arms (`389`/`388` programs).
+
