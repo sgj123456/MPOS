@@ -85,6 +85,10 @@ pub const DRAIN_SUITE: Suite = Suite {
             name: "a_transfer_is_counted_when_it_is_submitted_and_when_it_is_retired",
             run: a_transfer_is_counted_when_it_is_submitted_and_when_it_is_retired,
         },
+        Case {
+            name: "a_flush_beside_a_read_keeps_the_ring_clean",
+            run: a_flush_beside_a_read_keeps_the_ring_clean,
+        },
     ],
 };
 
@@ -182,6 +186,91 @@ fn a_ring_entry_nobody_retires_is_drained_by_the_next_reader(
         "the read after an abandoned entry returned different bytes than the control read"
     );
     println!("drain: the next reader completed past the abandoned head");
+    Ok(())
+}
+
+/// A `flush` beside a parked read must not touch the used ring the read is
+/// waiting on.
+///
+/// `BlockDev::flush` used to call the crate's synchronous `flush` without
+/// taking the mailbox claim. The crate's `flush` adds a two-descriptor chain
+/// (`[req][resp]`) and pops the used head; beside a parked read it could pop
+/// that read's token (`WrongToken`) and leave its own chain in the ring, which
+/// the next submitter's `drain_abandoned` tried to recycle as a three-
+/// descriptor read/write chain and panicked in `queue.rs:459` (`left: 2 right:
+/// 3`). This case runs a reader loop and a flush loop together: every flush
+/// must answer true, every read must return the control block, and both must
+/// finish inside the bound.
+fn a_flush_beside_a_read_keeps_the_ring_clean(_info: &BootInfo) -> Result<(), String> {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let Some(dev) = super::virtio::selftest_device() else {
+        return Err(String::from(
+            "no virtio-blk instance was recorded for the suite",
+        ));
+    };
+    const BLOCK1: u64 = 512;
+    let mut control = vec![0u8; 512];
+    dev.read_at(BLOCK1, &mut control);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let bad = Arc::new(AtomicUsize::new(0));
+    let worker = Arc::clone(&dev);
+    let control_for_reader = control.clone();
+    let (stop_reader, done_reader, reads_reader, bad_reader) = (
+        Arc::clone(&stop),
+        Arc::clone(&done),
+        Arc::clone(&reads),
+        Arc::clone(&bad),
+    );
+    let _ = crate::sched::spawn(
+        move || {
+            while !stop_reader.load(Ordering::Acquire) {
+                let mut buf = vec![0u8; 512];
+                worker.read_at(BLOCK1, &mut buf);
+                if buf != control_for_reader {
+                    bad_reader.fetch_add(1, Ordering::AcqRel);
+                }
+                reads_reader.fetch_add(1, Ordering::AcqRel);
+            }
+            done_reader.store(true, Ordering::Release);
+        },
+        crate::sched::Priority::NORMAL,
+    );
+    let deadline = crate::hal::since_boot_nanos() + 5_000_000_000;
+    crate::sched::block_until_nanos(|| reads.load(Ordering::Acquire) > 0, deadline);
+    case_check!(
+        reads.load(Ordering::Acquire) > 0,
+        "the reader never made its first read"
+    );
+
+    let mut flush_failures = 0usize;
+    for _ in 0..64 {
+        if !dev.flush() {
+            flush_failures += 1;
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let deadline = crate::hal::since_boot_nanos() + 5_000_000_000;
+    crate::sched::block_until_nanos(|| done.load(Ordering::Acquire), deadline);
+    case_check!(
+        done.load(Ordering::Acquire),
+        "the reader did not finish after the flush loop stopped"
+    );
+    let n = reads.load(Ordering::Acquire);
+    let wrong = bad.load(Ordering::Acquire);
+    case_check!(
+        flush_failures == 0,
+        "{flush_failures} of 64 flushes failed beside a parked read"
+    );
+    case_check!(
+        wrong == 0,
+        "the reader saw {wrong} wrong block(s) across {n} reads"
+    );
+    println!("drain: 64 flushes beside {n} parked reads left the ring clean");
     Ok(())
 }
 

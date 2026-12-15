@@ -111,6 +111,26 @@ enum Xfer<'a> {
 }
 
 impl MmioBlk {
+    /// Claim this window's one in-flight slot, parking on the claim until the
+    /// living holder retires it. The registration runs before **every** sleep,
+    /// not once, and the wait carries the clock as well as the registration -
+    /// the two shapes `docs/notes/` §7 R.9 measured on the aarch64 sweep.
+    /// Used by transfers and by `flush`, whose synchronous request shares the
+    /// same queue and must not run beside a parked transfer.
+    fn claim(&self) -> crate::sched::TaskId {
+        let me = crate::sched::current();
+        while !self.mailbox.begin_request(me) {
+            let claim_deadline = crate::hal::since_boot_nanos() + WAIT_NS;
+            crate::sched::block_until_uninterruptible_armed_until(
+                4,
+                || !self.mailbox.busy(),
+                || self.mailbox.register(me),
+                claim_deadline,
+            );
+        }
+        me
+    }
+
     /// One transfer: claim the device, submit non-blocking, and **park the
     /// task** until the completion interrupt answers - the same shape the PCI
     /// driver's transfer runs, one transport over. The park is
@@ -129,44 +149,7 @@ impl MmioBlk {
             self.transfer_sync(block, xfer);
             return;
         }
-        let me = crate::sched::current();
-
-        // One transfer in flight per window, for the reason the mailbox's
-        // header carries: the loser of the claim parks on the claim itself,
-        // and `finish_request` wakes the queue when the transfer retires.
-        while !self.mailbox.begin_request(me) {
-            // The registration runs before **every** sleep, not once. A waiter
-            // woken while another claimant took the device between its wake and
-            // its re-check would otherwise sleep *unregistered*, and the next
-            // `finish_request` would wake nobody - a lost wake that parks the
-            // task for the machine's life. Measured on the aarch64 boot: `eend`
-            // opening a file stopped one line after `Starting busybox syslog`
-            // with the mailbox `busy` and its `waiter` naming a slot that no
-            // longer held a transfer, and every later read queued behind it
-            // (`docs/notes/` §7 R.9). The PCI sibling escapes the same race only
-            // because its claim wait carries a deadline and so re-registers when
-            // it expires; this one had none. `armed` is the shape that fix
-            // already has a name for - the ext4 cache's own claim wait
-            // (`vfs::ext4::claim_park`).
-            // The claim wait carries the clock as well as the registration:
-            // the armed shape covers "woken, lost the claim again, must be on
-            // the next drain's list", and the deadline covers "the drain's
-            // wake was delivered but this task stayed asleep" - the one
-            // failure the armed shape alone cannot end (a `u64::MAX` park is a
-            // task that nothing will ever look at the clock for). Both ends
-            // were measured on the aarch64 sweep: a lane sat idle for a
-            // minute's worth of beats with a task asleep on this claim while
-            // the clock kept moving (docs/notes/ §7 R.9's "woken but never
-            // picked" family), and the bounded shape re-checks and
-            // re-registers every four milliseconds instead.
-            let claim_deadline = crate::hal::since_boot_nanos() + WAIT_NS;
-            crate::sched::block_until_uninterruptible_armed_until(
-                4,
-                || !self.mailbox.busy(),
-                || self.mailbox.register(me),
-                claim_deadline,
-            );
-        }
+        let me = self.claim();
 
         let mut req = BlkReq::default();
         let mut resp = BlkResp::default();
@@ -364,10 +347,25 @@ impl BlockDev for MmioBlk {
     }
 
     fn flush(&self) -> bool {
-        crate::sync::irq::with(|cs| {
-            let mut device = self.device.borrow(cs).borrow_mut();
-            device.flush().is_ok()
-        })
+        // The Flush chain is two descriptors, not three: it takes the same
+        // mailbox claim as a transfer so the crate's synchronous
+        // `add_notify_wait_pop` cannot pop a parked transfer's used entry
+        // (`WrongToken`) and leave its own chain for `drain_abandoned` to
+        // recycle as a read/write chain (`queue.rs:459`, left 2 right 3).
+        let flush_sync = || {
+            crate::sync::irq::with(|cs| {
+                let mut device = self.device.borrow(cs).borrow_mut();
+                super::drain_abandoned(&mut device);
+                device.flush().is_ok()
+            })
+        };
+        if self.line == 0 || !crate::sched::started() {
+            return flush_sync();
+        }
+        let _me = self.claim();
+        let ok = flush_sync();
+        self.mailbox.finish_request();
+        ok
     }
 }
 
@@ -488,27 +486,7 @@ impl super::SelftestBlk for MmioBlk {
     /// and stop before retiring it, releasing the claim the way a death
     /// mid-transfer leaves it - the abandoned shape the drain recovers from.
     fn selftest_submit_and_abandon(&self, block: usize, buf: &mut [u8]) -> Option<u16> {
-        let me = crate::sched::current();
-        while !self.mailbox.begin_request(me) {
-            // The registration runs before **every** sleep, not once. A waiter
-            // woken while another claimant took the device between its wake and
-            // its re-check would otherwise sleep *unregistered*, and the next
-            // `finish_request` would wake nobody - a lost wake that parks the
-            // task for the machine's life. Measured on the aarch64 boot: `eend`
-            // opening a file stopped one line after `Starting busybox syslog`
-            // with the mailbox `busy` and its `waiter` naming a slot that no
-            // longer held a transfer, and every later read queued behind it
-            // (`docs/notes/` §7 R.9). The PCI sibling escapes the same race only
-            // because its claim wait carries a deadline and so re-registers when
-            // it expires; this one had none. `armed` is the shape that fix
-            // already has a name for - the ext4 cache's own claim wait
-            // (`vfs::ext4::claim_park`).
-            crate::sched::block_until_uninterruptible_armed(
-                4,
-                || !self.mailbox.busy(),
-                || self.mailbox.register(me),
-            );
-        }
+        let me = self.claim();
         let mut req = BlkReq::default();
         let mut resp = BlkResp::default();
         let token = crate::sync::irq::with(|cs| {

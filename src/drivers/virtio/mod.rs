@@ -473,11 +473,13 @@ pub(super) fn note_blk_retire(token: u16) {
 /// an abandoned entry the originals are gone, so dummies stand in. That is
 /// safe here and only here: [`hal::HalImpl::unshare`] moves nothing (no DMA
 /// bounce, no cache flush), so the call is descriptor bookkeeping and touches
-/// no buffer - and the shape handed back is the only one this module submits:
-/// three descriptors, `[req][data][resp]` whichever direction the data runs.
-/// (`flush` would be two, and nothing in-tree submits one; `device_id` is
-/// three.) A head that refuses to pop under that shape is not a leak this
-/// rule describes, and is left where the next boot's evidence can name it.
+/// no buffer - and the shape handed back is the only one a parked transfer
+/// can leave behind: three descriptors, `[req][data][resp]` whichever
+/// direction the data runs. (`flush` is two, `[req][resp]`, but it runs
+/// synchronously under the same claim and never parks, so no scheduling point
+/// exists at which it could be abandoned; `device_id` is three.) A head that
+/// refuses to pop under that shape is not a leak this rule describes, and is
+/// left where the next boot's evidence can name it.
 pub(super) fn drain_abandoned<H: virtio_drivers::Hal, T: Transport>(
     device: &mut virtio_drivers::device::blk::VirtIOBlk<H, T>,
 ) -> usize {

@@ -2327,3 +2327,46 @@ owning core. Existing wire pins `smp.no_two_cores_write_the_wire_at_once` and
 above; the measured ordering is `build/run-after-mailbox.log`, where the boot
 log reaches `mpos login:` with no interleaved report (and no block panic). The
 counterfactual is the reported pre-fix report quoted above.
+
+**The block flush bypassed the mailbox claim and left a two-descriptor chain
+(2026-12-15).** A four-core installed-image boot panicked inside
+`virtio-drivers-0.13.0/src/queue.rs:459`:
+
+```
+KERNEL PANIC: panicked at .../virtio-drivers-0.13.0/src/queue.rs:459:17:
+assertion `left == right` failed
+  left: 2
+ right: 3
+  noticed on core 3
+```
+
+`BlockDev::flush` called the crate's synchronous `VirtIOBlk::flush()` directly,
+without the mailbox claim. That request is a two-descriptor chain
+(`[req][resp]`, unlike a read/write's `[req][data][resp]` three) submitted by
+`add_notify_wait_pop`, which pops the used head expecting its own token. Beside
+a parked read/write it could see the parked transfer's completion first, get
+`WrongToken` and leave its own two-descriptor chain in the ring; the next
+submitter's `drain_abandoned` then recycled that head as a read/write chain and
+`recycle_descriptors` hit `assert_eq!(indirect_list.len(), inputs.len() +
+outputs.len())` with the flush's 2 against the read/write's 3. Both drivers'
+`flush` now take the same mailbox claim as a transfer (through the new shared
+`claim()` helper), drain any abandoned read/write entry before the synchronous
+flush, and call `finish_request` after; the boot context and a transport with
+no completion line keep the synchronous path under the device lock, where
+nothing can be parked. `drain_abandoned`'s comment now states why a flush
+chain never reaches it: a flush holds the claim and never schedules while its
+request is in flight.
+
+Pin: `blk-drain.a_flush_beside_a_read_keeps_the_ring_clean` spawns a reader
+that loops over block 1 while the case issues 64 flushes; every flush must
+answer true, every read must match the control block, and both tasks must
+finish. Measured: x86_64 one-lane boot `PASS 1 programs, 1 lanes, kunit 88/0`
+(`build/test-flush-x86.log`, `drain: 64 flushes beside 17850 parked reads left
+the ring clean`), aarch64 one-lane boot `PASS 1 programs, 1 lanes, kunit 84/0`
+(`build/test-flush-a64.log`, `drain: 64 flushes beside 1811 parked reads left
+the ring clean`). Full gate `build/gate-flush-final.log`: host `1778/0`, x86_64
+`PASS 389 programs, 6 lanes, kunit 528/0`, aarch64 `PASS 388 programs, 6 lanes,
+kunit 504/0`. The installed image booted to `mpos login:` with no panic
+(`build/run-flush-final.log`). The counterfactual is the reported pre-fix boot:
+its `left: 2 right: 3` assertion is `drain_abandoned` handing the two-descriptor
+flush chain to `complete_read_blocks`.

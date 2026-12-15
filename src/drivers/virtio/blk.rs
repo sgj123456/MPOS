@@ -147,6 +147,21 @@ impl VirtioBlk {
         self.transfer((offset / SECTOR) as usize, Xfer::Write(buf));
     }
 
+    /// Claim the device's one in-flight slot, parking on the claim until the
+    /// living holder retires it. Used by transfers and by the synchronous
+    /// `flush`, which submits its own descriptor chain to the same queue and
+    /// therefore must not run beside a parked transfer.
+    fn claim(&self) -> crate::sched::TaskId {
+        let me = crate::sched::current();
+        while !blk_irq::begin_request(me) {
+            if blk_irq::wait_for_device(me) {
+                let deadline = crate::hal::since_boot_nanos() + WAIT_NS;
+                crate::sched::block_until_uninterruptible_until(11, || !blk_irq::busy(), deadline);
+            }
+        }
+        me
+    }
+
     /// One transfer: claim the device, submit non-blocking, and **park the
     /// task** until the completion interrupt answers.
     ///
@@ -171,18 +186,7 @@ impl VirtioBlk {
             self.transfer_sync(block, xfer);
             return;
         }
-        let me = crate::sched::current();
-
-        // One transfer in flight per device: the mailbox is one flag and one
-        // waiter, and a submission under a parked one would clear the flag the
-        // first is sleeping on. The loser of the claim parks on the claim
-        // itself; `finish_request` wakes the queue when the transfer retires.
-        while !blk_irq::begin_request(me) {
-            if blk_irq::wait_for_device(me) {
-                let deadline = crate::hal::since_boot_nanos() + WAIT_NS;
-                crate::sched::block_until_uninterruptible_until(11, || !blk_irq::busy(), deadline);
-            }
-        }
+        let me = self.claim();
 
         let mut req = BlkReq::default();
         let mut resp = BlkResp::default();
@@ -433,7 +437,26 @@ impl BlockDev for VirtioBlk {
         // The Flush request carries no data; an error answer (or a device
         // that never advertised VIRTIO_BLK_F_FLUSH) says the transport
         // promises no ordering beyond what it already gave the writes.
-        self.device.with_mut(|device| device.flush().is_ok())
+        //
+        // It must still take the mailbox claim: the crate's synchronous
+        // `flush` adds a two-descriptor chain to the same queue and pops the
+        // used head, so beside a parked read/write it could see another
+        // request's entry, return `WrongToken`, and leave its own chain in
+        // the ring for the next submitter's drain to mistake for a three-
+        // descriptor transfer (`queue.rs:459`, left 2 right 3).
+        let flush_sync = || {
+            self.device.with_mut(|device| {
+                super::drain_abandoned(device);
+                device.flush().is_ok()
+            })
+        };
+        if !parks() {
+            return flush_sync();
+        }
+        let _me = self.claim();
+        let ok = flush_sync();
+        blk_irq::finish_request();
+        ok
     }
 }
 
@@ -515,13 +538,7 @@ impl super::SelftestBlk for VirtioBlk {
     /// drain exists to recover from, and the suite's way to build one without
     /// waiting for a real task to die in the transfer arm.
     fn selftest_submit_and_abandon(&self, block: usize, buf: &mut [u8]) -> Option<u16> {
-        let me = crate::sched::current();
-        while !blk_irq::begin_request(me) {
-            if blk_irq::wait_for_device(me) {
-                let deadline = crate::hal::since_boot_nanos() + WAIT_NS;
-                crate::sched::block_until_uninterruptible_until(11, || !blk_irq::busy(), deadline);
-            }
-        }
+        let me = self.claim();
         let mut req = BlkReq::default();
         let mut resp = BlkResp::default();
         let token = self.device.with_mut(|device| {
