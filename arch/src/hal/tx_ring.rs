@@ -202,6 +202,44 @@ pub fn pump<T: Transmitter>() -> usize {
     drawn
 }
 
+/// Hand every queued byte to the transmitter in order and disarm the
+/// transmit interrupt, for the panic path.
+///
+/// Unlike [`pump`], this does not wake the ring's waiters: the machine is
+/// dying and the scheduler's table is not safe to enter from a panic. It
+/// drains the queue to empty so the bytes already accepted (including a line
+/// submitted just before the panic) reach the UART ahead of the panic's own
+/// raw writes, which is what keeps those two from interleaving byte by byte.
+/// A wire that stops taking bytes is bounded by the same poll count the
+/// aarch64 polled byte writer uses, so a stuck host cannot hang the report.
+pub fn drain<T: Transmitter>() -> usize {
+    const STALL_POLLS: u32 = 500_000;
+    RING.with_mut(|ring| {
+        let mut moved = 0usize;
+        while let Some(byte) = ring.bytes.pop_front() {
+            let mut polls = 0u32;
+            while !T::tx_ready() {
+                polls += 1;
+                if polls >= STALL_POLLS {
+                    // Drop the rest rather than hold the machine: the panic
+                    // report must still be printed.
+                    T::tx_interrupt(false);
+                    return moved;
+                }
+                core::hint::spin_loop();
+            }
+            T::tx_put(byte);
+            moved += 1;
+        }
+        T::tx_interrupt(false);
+        ring.moved += moved;
+        if moved > 0 {
+            ring.visits += 1;
+        }
+        moved
+    })
+}
+
 /// Put the running task on the room-in-the-queue wait list, before it parks.
 pub fn wait_now() {
     let me = crate::hal::kernel::current();

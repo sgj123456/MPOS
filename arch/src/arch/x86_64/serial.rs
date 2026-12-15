@@ -294,6 +294,12 @@ pub fn init() {
 
 /// Write to the kernel console, COM1.
 pub fn write_bytes(bytes: &[u8]) {
+    // One raw writer at a time. This polled sink is what the panic path and
+    // early boot use; without the lock two cores' raw reports could still
+    // interleave their bytes, the same shape aarch64's `write_bytes` already
+    // guards with its own leaf SpinLock.
+    static WIRE_WRITER: mpos_spin::SpinLock<()> = mpos_spin::SpinLock::new(());
+    let _wire = WIRE_WRITER.lock();
     console().write(bytes);
 }
 
@@ -344,6 +350,12 @@ pub fn tx_submit(bytes: &[u8]) -> usize {
 /// also the visit that must move the queue.
 pub fn pump_tx() -> usize {
     tx_ring::pump::<Uart>()
+}
+
+/// Drain every queued byte to the UART in order and disarm the transmit
+/// interrupt, for the panic path (see [`tx_ring::drain`]).
+pub fn drain_tx() -> usize {
+    tx_ring::drain::<Uart>()
 }
 
 /// Add the running task to the ring's wait list, before it parks on room.

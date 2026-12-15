@@ -35,6 +35,19 @@ static BACKEND: AtomicU8 = AtomicU8::new(BACKEND_SERIAL);
 /// [`print_args`] and `docs/notes/` §4ae.
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
+/// The core that owns the panic report. Set once by [`note_panicking`]; a
+/// second core that panics stops rather than interleaving its own report with
+/// the first one's bytes, and never-panicking cores' later prints are dropped
+/// by [`print_args`] instead of bypassing the flushed wire.
+static PANIC_CORE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// How many callers are currently inside [`submit_ring`]. The panic path sets
+/// `PANICKING` and waits for this to return to zero before draining the ring,
+/// so every byte already accepted is in the ring before the drain and no new
+/// submit can enter after it. A submit that registered just as the panic set
+/// the flag re-checks it, gives its count back and submits nothing.
+static RING_SUBMITS: AtomicUsize = AtomicUsize::new(0);
+
 /// The consoles this boot writes its log to, from `console=` on the command
 /// line (see [`crate::boot::console_list`]).
 ///
@@ -239,6 +252,13 @@ fn wire_bytes(bytes: &[u8]) {
 }
 
 pub fn write_bytes(bytes: &[u8]) {
+    // Once the panic path owns the wire, a normal path must not record,
+    // paint, or submit: the report is streaming the machine's last words raw,
+    // and a line queued behind it would arrive after the machine stopped or
+    // splice into it.
+    if PANICKING.load(Ordering::Acquire) {
+        return;
+    }
     // One core's line at a time on the wire. Everything below this line is the
     // console's shared state - the recorded ring, the grids a second core may be
     // painting, and the transmit ring itself - so the claim is taken once, for
@@ -472,6 +492,9 @@ fn paint_grids_if_live(_bytes: &[u8]) {}
 /// window as well. On a boot whose only console is the wire, the wire is the
 /// only sink.
 pub fn vc_output(vc: u32, bytes: &[u8]) {
+    if PANICKING.load(Ordering::Acquire) {
+        return;
+    }
     let wire = claim_wire();
     // The same rule as `write_bytes`: a running machine's `None` drops the wire
     // copy rather than splicing it into the owner's line.
@@ -667,6 +690,39 @@ fn serial_mirror_now(bytes: &[u8]) {
     serial_bytes(bytes);
 }
 
+/// Submit bytes to the transmit ring unless the panic path has closed it.
+///
+/// The count brackets only the submit itself, not a writer's whole line or its
+/// park: what the panic drain needs is that no byte can enter the queue after
+/// it has observed zero in-flight submits, and holding the count across a
+/// park would make a writer the panic path is meant to overtake a deadlock.
+/// A registered submitter that sees `PANICKING` after registering withdraws
+/// without calling the ring, giving the count back.
+#[cfg(mpos_serial_ring)]
+fn submit_ring(bytes: &[u8]) -> usize {
+    loop {
+        if PANICKING.load(Ordering::Acquire) {
+            return 0;
+        }
+        let users = RING_SUBMITS.load(Ordering::Acquire);
+        if users == usize::MAX {
+            return 0;
+        }
+        if RING_SUBMITS
+            .compare_exchange_weak(users, users + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if PANICKING.load(Ordering::Acquire) {
+                RING_SUBMITS.fetch_sub(1, Ordering::Release);
+                return 0;
+            }
+            let taken = crate::hal::serial_tx_submit(bytes);
+            RING_SUBMITS.fetch_sub(1, Ordering::Release);
+            return taken;
+        }
+    }
+}
+
 /// The best-effort mirror write through the x86_64 transmit ring: ask for the
 /// room first, then copy a prefix that fits it (never the middle of an escape
 /// sequence - `term::wire::cut` decides where a partial write may end). Returns
@@ -682,7 +738,7 @@ fn mirror_into_ring(bytes: &[u8]) -> bool {
             crate::term::wire::cut(bytes, room)
         };
         if take > 0 {
-            let _ = crate::hal::serial_tx_submit(&bytes[..take]);
+            let _ = submit_ring(&bytes[..take]);
         }
         return true;
     }
@@ -754,11 +810,14 @@ fn submit_without_parking(bytes: &[u8]) {
     let start = crate::hal::since_boot_nanos();
     let mut at = 0;
     while at < bytes.len() {
-        let taken = crate::hal::serial_tx_submit(&bytes[at..]);
+        if PANICKING.load(Ordering::Acquire) {
+            break;
+        }
+        let taken = submit_ring(&bytes[at..]);
         #[cfg(feature = "selftest")]
         note_wire_bytes(&bytes[at..at + taken]);
         at += taken;
-        if at == bytes.len() {
+        if at == bytes.len() || PANICKING.load(Ordering::Acquire) {
             break;
         }
         let _ = crate::hal::serial_tx_pump();
@@ -790,11 +849,14 @@ fn submit_without_parking(bytes: &[u8]) {
 fn submit_and_park(bytes: &[u8]) {
     let mut at = 0;
     while at < bytes.len() {
-        let taken = crate::hal::serial_tx_submit(&bytes[at..]);
+        if PANICKING.load(Ordering::Acquire) {
+            break;
+        }
+        let taken = submit_ring(&bytes[at..]);
         #[cfg(feature = "selftest")]
         note_wire_bytes(&bytes[at..at + taken]);
         at += taken;
-        if at == bytes.len() {
+        if at == bytes.len() || PANICKING.load(Ordering::Acquire) {
             break;
         }
         // Re-armed before *every* park, not once above. `pump_tx` hands the
@@ -829,7 +891,7 @@ fn submit_and_park(_bytes: &[u8]) {}
 fn may_park() -> bool {
     crate::sched::started()
         && !crate::sched::irqctx::in_interrupt()
-        && !PANICKING.load(Ordering::Relaxed)
+        && !PANICKING.load(Ordering::Acquire)
 }
 
 #[cfg(not(mpos_serial_ring))]
@@ -860,7 +922,19 @@ pub fn print_args(args: fmt::Arguments<'_>) {
     // instead of saying why: measured, 762709 times in one boot, with
     // `exit_qemu` never reached. Streaming allocates nothing, so the panic path
     // still speaks.
-    if PANICKING.load(Ordering::Relaxed) || !crate::hal::console_interrupt_driven() {
+    if PANICKING.load(Ordering::Acquire) {
+        // Only the core that owns the panic report may write once the wire has
+        // been handed over: every other core's lines are dropped rather than
+        // streamed raw beside it (a second panic stops in `note_panicking`).
+        if PANIC_CORE.load(Ordering::Acquire) != crate::hal::core_index() as usize {
+            return;
+        }
+        crate::sync::irq::with(|_| {
+            let _ = Console.write_fmt(args);
+        });
+        return;
+    }
+    if !crate::hal::console_interrupt_driven() {
         crate::sync::irq::with(|_| {
             let _ = Console.write_fmt(args);
         });
@@ -880,5 +954,27 @@ pub fn print_args(args: fmt::Arguments<'_>) {
 /// rest of the machine's life. Set it *first*: a panic that announces itself and
 /// then cannot print its context is a machine that stopped silently.
 pub fn note_panicking() {
-    PANICKING.store(true, Ordering::Relaxed);
+    let core = crate::hal::core_index() as usize;
+    if PANIC_CORE
+        .compare_exchange(usize::MAX, core, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Another core already owns the report. Do not print beside it; the
+        // owner finishes the report and exits the machine.
+        crate::hal::halt();
+    }
+    PANICKING.store(true, Ordering::Release);
+    // Close the queue and let any submit already in flight finish, then hand
+    // the bytes already accepted to the UART in order before the panic's raw
+    // writes can reach it. Without this the queued line printed immediately
+    // before the panic drains through the transmit interrupt while the raw
+    // report polls the same data register, interleaving the two lines byte by
+    // byte (`docs/notes/` §17, 2026-12-15).
+    #[cfg(mpos_serial_ring)]
+    {
+        while RING_SUBMITS.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+        let _ = crate::hal::serial_tx_drain();
+    }
 }

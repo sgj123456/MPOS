@@ -1103,6 +1103,11 @@ impl crate::hal::SerialRing for crate::hal::Current {
     fn tx_pump() -> usize {
         crate::hal::tx_ring::pump::<pl011::Pl011>()
     }
+
+    #[inline]
+    fn tx_drain() -> usize {
+        crate::hal::tx_ring::drain::<pl011::Pl011>()
+    }
 }
 
 impl crate::hal::ConsoleInput for crate::hal::Current {

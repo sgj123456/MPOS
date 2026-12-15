@@ -955,6 +955,11 @@ pub trait SerialRing {
     /// cannot jump ahead of bytes already accepted, and the wire keeps whole
     /// lines.
     fn tx_pump() -> usize;
+
+    /// Drain the whole ring to the transmitter, in order, without waking a
+    /// waiter, and disarm the transmit interrupt. The panic path's handover
+    /// from queued console lines to its own raw report.
+    fn tx_drain() -> usize;
 }
 
 /// A machine's polled console *input* - the typed-byte source the tty reads
@@ -2426,6 +2431,14 @@ pub fn serial_tx_submit(bytes: &[u8]) -> usize {
 #[inline]
 pub fn serial_tx_pump() -> usize {
     <Current as SerialRing>::tx_pump()
+}
+
+/// Drain every byte the transmit ring holds to the transmitter in order and
+/// disarm its interrupt, for the panic path.
+#[cfg(mpos_serial_ring)]
+#[inline]
+pub fn serial_tx_drain() -> usize {
+    <Current as SerialRing>::tx_drain()
 }
 
 /// Join this task to the ring's wait list before parking on it.

@@ -2282,3 +2282,48 @@ faults in `ld-musl` are the separate §16 observation, unchanged by this round).
 The counterfactual is the reported pre-fix boot: its `me=3 token=0` panic is the
 ring head pinned by a second claimant.
 
+**A panic's raw report interleaved with the line queued just before it
+(2026-12-15).** The same boot's report was unreadable because two writers
+reached the UART at once:
+
+```
+KERNEL PANIC: panmipckoeds a:t  sbrcl/dkri vecrso/vmirptilo/ebltk.irso:n2 93n:e1v7:e
+vrir tiro-eblak ccohmpeledti ont lhoset  bertwieneng t:he  fmlaeg =an3d 7t het roinkge
+n  =no0ti
+ced on core 2
+```
+
+deinterleaved, those bytes are `KERNEL PANIC: panicked at
+src/drivers/virtio/blk.rs:293:17:` / `virtio-blk completion lost between the
+flag and the ring` / `  noticed on core 2` from the panic path and `mpos: blk
+completion never reached the ring: me=3 token=0` from the line printed
+immediately before `panic!`. `blk.rs` printed that line through
+`console::print_line` -> `console::write_bytes` -> `submit_and_park`, which
+returns as soon as the bytes fit the 16 KiB transmit ring; the panic handler
+then set `PANICKING` and streamed its report through the machine's polled raw
+writer (`arch::print_args` / `Console::write_fmt`) while the queued line was
+still being drained by the transmit interrupt into the same UART data register.
+The ring drain and the polled byte writes alternated, splicing both lines.
+The aarch64 raw path had the same shape (the PL011's polled writer is shared by
+`arch::print_args` and the interrupt ring), and the x86_64 raw `serial::write_bytes`
+had no cross-core lock at all.
+
+The fix gives the panic path ownership of the wire before it writes. On
+x86_64 `serial::write_bytes` now takes a leaf `SpinLock` for a whole raw call
+(the aarch64 `Console::write_bytes` already did). `console::note_panicking`
+claims a `PANIC_CORE` slot once - a second core that panics stops in
+`hal::halt` rather than writing beside the first - sets `PANICKING`, waits for
+the new `RING_SUBMITS` counter to reach zero (a submit that registers just as
+the flag rises re-checks it, gives the count back and submits nothing), and
+calls the new `hal::serial_tx_drain()` (`tx_ring::drain`). The drain moves every
+byte the ring already holds to the transmitter in FIFO order, disarms the
+transmit interrupt, and does not wake waiters (the panic path must not enter
+the scheduler's table); after it returns, the raw report's polled writes append
+after those bytes in the UART's own FIFO. `console::write_bytes` and
+`vc_output` drop lines once `PANICKING` is set, every ring submit goes through
+the guarded `submit_ring`, and `print_args`' panic branch streams only on the
+owning core. Existing wire pins `smp.no_two_cores_write_the_wire_at_once` and
+`smp.a_masked_writer_parks_instead_of_splicing_the_line` stay green in the gate
+above; the measured ordering is `build/run-after-mailbox.log`, where the boot
+log reaches `mpos login:` with no interleaved report (and no block panic). The
+counterfactual is the reported pre-fix report quoted above.
