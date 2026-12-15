@@ -242,7 +242,7 @@ impl VirtioBlk {
                     // The wire lost the wake but the work is done: mark the
                     // mailbox and finish now.
                     Some(head) if head == token => {
-                        blk_irq::complete_irq();
+                        blk_irq::note_polled_completion();
                         true
                     }
                     // A completed entry that is not ours cannot exist under the

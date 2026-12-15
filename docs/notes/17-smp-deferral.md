@@ -2214,3 +2214,71 @@ skip). Counterfactual removing `deliver_at_trap` reddens `t-signal-trap-door` ex
 kunit 510/0` (`build/exp-4c-x86-ap-trap-fix.log`), aarch64 `PASS 388 programs, 6 lanes,
 kunit 486/0` (`build/exp-4c-a64-ap-trap-fix.log`).
 
+
+**The block completion mailbox let two cores hold the device (2026-12-15).** An
+installed-image boot (`cargo xtask run --mode terminal`, four cores) died at
+`src/drivers/virtio/blk.rs:293`:
+
+```
+mpos: blk completion never reached the ring: me=3 token=0
+KERNEL PANIC: panicked at src/drivers/virtio/blk.rs:293:17:
+virtio-blk completion lost between the flag and the ring
+```
+
+The two lines reached the wire interleaved byte by byte; the ordering half is
+the next entry, and this one is why the flag was set with no matching used
+ring entry. Both block transports kept their one-transfer claim in separate
+atomics (`BUSY`, `WAITER`, `HOLDER`, `HOLDER_GEN`), checked and reset inside
+`crate::sync::irq::with` - a mask of the *calling core only*, not a cross-core
+lock. Two consequences follow. `finish_request` cleared `BUSY` first and the
+waiter/owner words after, so a claimant that won the just-freed `BUSY` could
+have its waiter, owner and completion flag overwritten by the old holder's
+remaining stores. Worse, `begin_request`'s dead-holder branch (reset `BUSY`,
+then `BUSY.swap(true)`) could be entered by two waiters woken together: both
+read the old tenant as gone, both ran the reset stores, and a reset landing
+after the winner's `swap` set `BUSY` false again, letting the second racer
+claim too. Both then submitted into the same used ring; the first transfer's
+token pinned the FIFO head while the second waited for its own token, and the
+one-second bound ended in the panic above. `holder_exited` also read `HOLDER`
+and `HOLDER_GEN` as two independent loads, so a concurrent claim could pair a
+new holder with the previous generation. The MMIO mailbox carried the same
+shape (`holder_slot`/`holder_gen`, per-core mask, reset-then-swap), and the PCI
+wait list registered a waiter again on every poll deadline instead of being
+idempotent.
+
+The fix is one shared `BlkMailbox` in `src/drivers/virtio/mod.rs`, used by the
+PCI mailbox (`blk_irq.rs`) and each MMIO window. The holder, the wait queue,
+the completion flag and the waiter publication move together under one
+cross-core `Locked` section (`begin_request`, `finish_request`,
+`wait_for_device`, `register`, `busy`); `finish_request` clears every field
+under the lock and wakes the queue only after releasing it. The holder's
+tenant identity is packed into one `AtomicU64` (slot in the low 8 bits,
+generation in the upper 56, with all-ones for the boot context's unrecorded
+generation) so `holder_gone` and the interrupt path read one coherent word
+lock-free and never take the claim lock from an interrupt. The interrupt path
+still touches only atomics. `wait_for_device` and `register` are idempotent,
+and the polling completion (`note_polled_completion`) clears the waiter instead
+of calling the wake path while the caller holds the device lock.
+
+Pins: `mmio-mailbox.a_dead_holders_claim_is_taken_by_exactly_one_racer` seeds
+a mailbox whose holder has exited, releases two application-processor tasks
+through one atomic gate, and requires exactly one winner (`mmio-mailbox: a dead
+holder's claim was taken by exactly 1 of 2 racing cores`); a one- or two-core
+machine prints the skip. `mmio-mailbox.a_waiting_claimant_is_registered_once`
+pins the PCI wait path's idempotence, and the existing
+`the_claim_wait_registers_once_however_often_it_is_armed` stays green.
+`build/test-after-mailbox-x86d.log` is the four-core one-lane sweep (`PASS 389
+programs, 1 lanes, kunit 87/0`); the full default gate
+`build/gate-after-mailbox.log` is host `1778/0`, x86_64 `PASS 389 programs, 6
+lanes, kunit 522/0`, aarch64 `PASS 388 programs, 6 lanes, kunit 498/0`, and the
+re-run after the documentation edit (`build/gate-final-mailbox-console3.log`) is
+the same figures. One intermediate gate (`build/gate-final-mailbox-console.log`)
+lost aarch64 lane 1's `t-exec-de-thread` to a user-space `trap sig=4` with
+`sp=0xfe73345c98d0`; six one-lane reruns (`build/repro-exec-de-thread-*.log`)
+and the full rerun were green, so it is recorded as an observation, not
+attributed to this round. The installed image booted to `mpos login:` with no
+block completion panic (`build/run-after-mailbox.log`; two `openrc-run.sh`
+faults in `ld-musl` are the separate §16 observation, unchanged by this round).
+The counterfactual is the reported pre-fix boot: its `me=3 token=0` panic is the
+ring head pinned by a second claimant.
+

@@ -71,6 +71,244 @@ pub mod rng;
 pub mod sound;
 pub mod vsock;
 
+/// The claim/mailbox both block transports share: one transfer in flight per
+/// device, and the completion flag its parked submitter waits on.
+///
+/// The state that looks like a pair of atomics is **not** one. `HOLDER` and
+/// `HOLDER_GEN` used to be two independent words read separately by
+/// `holder_exited`, and the claim itself was a check-then-swap inside a
+/// per-core interrupt mask: two cores woken by one `finish_request` could both
+/// see the old holder as gone, both reset the mailbox and both take the claim.
+/// Both then submitted into the one used ring; the second transfer waited for
+/// a token that could never reach a head the first one had already pinned, and
+/// the bounded ring wait panicked `virtio-blk completion lost between the flag
+/// and the ring` (`docs/notes/` §17, 2026-12-15).
+///
+/// The owner is now one packed 64-bit word (slot in its low 8 bits, generation
+/// in the rest) so every lock-free liveness read names a tenant atomically, and
+/// every claim transition - begin, finish, waiter publication, queue - runs
+/// under one cross-core `Locked` section. The interrupt handler still touches
+/// only atomics (`completed`, `waiter`, and the packed owner's load), never
+/// that lock: an interrupt may not spin on state a preempted task holds
+/// (`AGENTS.md` §3, rule 4).
+pub(super) struct BlkMailbox {
+    /// The device answered. Set by the interrupt handler, cleared under the
+    /// claim lock by whoever submits the next request.
+    completed: core::sync::atomic::AtomicBool,
+    /// The parked submitter, or `usize::MAX` when none.
+    waiter: core::sync::atomic::AtomicUsize,
+    /// The packed claim owner, 0 when free, published under `state` so the
+    /// interrupt handler can ask "is this waiter still the living holder?"
+    /// without taking the lock.
+    owner: core::sync::atomic::AtomicU64,
+    /// The claim holder and the tasks waiting for it to go free.
+    state: crate::sync::spin::Locked<MailboxState>,
+}
+
+struct MailboxState {
+    holder: Option<ClaimHolder>,
+    /// Tasks waiting for the device to go free, in arrival order. Idempotent:
+    /// a task re-arming its wait every poll period stays one entry, so the
+    /// list's bound is the task table's own.
+    queue: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct ClaimHolder {
+    slot: usize,
+    generation: Option<u64>,
+}
+
+/// The slot occupies the low bits of a packed owner word; `MAX_TASKS` is 256
+/// (`src/sched/runtime/task.rs`), so eight bits name every slot.
+const OWNER_SLOT_BITS: u32 = 8;
+const OWNER_SLOT_MASK: u64 = (1 << OWNER_SLOT_BITS) - 1;
+/// All-ones in the generation field means "no generation recorded": the boot
+/// context answers `current_generation() == None`, and a real generation is
+/// allocated sequentially from 1, so this value is unreachable in a boot.
+const OWNER_GEN_UNKNOWN: u64 = (1u64 << (64 - OWNER_SLOT_BITS)) - 1;
+
+fn packed_alive(word: u64) -> bool {
+    if word == 0 {
+        return false;
+    }
+    let slot = (word & OWNER_SLOT_MASK) as usize;
+    let generation = word >> OWNER_SLOT_BITS;
+    if generation == OWNER_GEN_UNKNOWN {
+        crate::sched::task_alive(crate::sched::TaskId(slot))
+    } else {
+        matches!(
+            crate::sched::slot_tenant(crate::sched::TaskId(slot)),
+            Some((now, true)) if now == generation
+        )
+    }
+}
+
+impl ClaimHolder {
+    fn alive(self) -> bool {
+        match self.generation {
+            Some(now) if now < OWNER_GEN_UNKNOWN => matches!(
+                crate::sched::slot_tenant(crate::sched::TaskId(self.slot)),
+                Some((generation, true)) if generation == now
+            ),
+            _ => crate::sched::task_alive(crate::sched::TaskId(self.slot)),
+        }
+    }
+
+    fn pack(self) -> u64 {
+        let generation = match self.generation {
+            Some(now) if now < OWNER_GEN_UNKNOWN => now,
+            _ => OWNER_GEN_UNKNOWN,
+        };
+        (generation << OWNER_SLOT_BITS) | (self.slot as u64 & OWNER_SLOT_MASK)
+    }
+}
+
+impl BlkMailbox {
+    pub(super) const fn new() -> Self {
+        Self {
+            completed: core::sync::atomic::AtomicBool::new(false),
+            waiter: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            owner: core::sync::atomic::AtomicU64::new(0),
+            state: crate::sync::spin::Locked::new(MailboxState {
+                holder: None,
+                queue: Vec::new(),
+            }),
+        }
+    }
+
+    /// Claim the device for one transfer and clear the mailbox for it, or
+    /// report it taken by a living holder.
+    ///
+    /// The whole check-and-take is one cross-core critical section: two cores
+    /// waking together cannot both pass a dead-holder test, and neither can
+    /// clear the other's waiter or owner after it has claimed.
+    pub(super) fn begin_request(&self, me: crate::sched::TaskId) -> bool {
+        let generation = crate::sched::current_generation();
+        self.state.with_mut(|state| {
+            if state.holder.is_some_and(ClaimHolder::alive) {
+                return false;
+            }
+            let holder = ClaimHolder {
+                slot: me.0,
+                generation,
+            };
+            state.holder = Some(holder);
+            self.owner
+                .store(holder.pack(), core::sync::atomic::Ordering::Release);
+            self.completed
+                .store(false, core::sync::atomic::Ordering::Release);
+            self.waiter
+                .store(me.0, core::sync::atomic::Ordering::Release);
+            true
+        })
+    }
+
+    /// Register `me` as waiting for the device to go free, answering whether
+    /// it must wait at all. `false` means the device is free or its holder is
+    /// gone, so the caller should retry `begin_request` immediately rather
+    /// than park on a wake that may never come.
+    pub(super) fn wait_for_device(&self, me: crate::sched::TaskId) -> bool {
+        self.state.with_mut(|state| match state.holder {
+            Some(holder) if holder.alive() => {
+                if !state.queue.contains(&me.0) {
+                    state.queue.push(me.0);
+                }
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Register `me` on the wait list idempotently (the MMIO claim wait arms
+    /// this before every sleep; the list stays one entry per waiter).
+    pub(super) fn register(&self, me: crate::sched::TaskId) {
+        self.state.with_mut(|state| {
+            if !state.queue.contains(&me.0) {
+                state.queue.push(me.0);
+            }
+        })
+    }
+
+    /// Whether a transfer is in flight **with a living holder**.
+    pub(super) fn busy(&self) -> bool {
+        self.state
+            .with(|state| state.holder.is_some_and(ClaimHolder::alive))
+    }
+
+    /// The task holding the device, or 0 when free.
+    pub(super) fn holder_slot(&self) -> usize {
+        self.state
+            .with(|state| state.holder.map_or(0, |holder| holder.slot))
+    }
+
+    /// Whether the recorded holder has stopped being the tenant that claimed
+    /// the device; read lock-free for the interrupt path. `false` when free.
+    pub(super) fn holder_gone(&self) -> bool {
+        let word = self.owner.load(core::sync::atomic::Ordering::Acquire);
+        word != 0 && !packed_alive(word)
+    }
+
+    /// The retirer's half: the request is retired, the device is free, and
+    /// the queued tasks are woken outside the lock. A claimant arriving after
+    /// this release cannot have its waiter, owner or completed flag clobbered
+    /// by the old holder's stores: every one of them happens under the same
+    /// lock before the release.
+    pub(super) fn finish_request(&self) {
+        let queued = self.state.with_mut(|state| {
+            state.holder = None;
+            self.owner.store(0, core::sync::atomic::Ordering::Release);
+            self.completed
+                .store(false, core::sync::atomic::Ordering::Release);
+            self.waiter
+                .store(usize::MAX, core::sync::atomic::Ordering::Release);
+            core::mem::take(&mut state.queue)
+        });
+        for id in queued {
+            let _ = crate::sched::wake(crate::sched::TaskId(id));
+        }
+    }
+
+    /// Read the completion flag.
+    pub(super) fn completed(&self) -> bool {
+        self.completed.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Mark the request complete from a polling task (the wire lost its wake
+    /// but the used ring already answers the token). The task is awake and
+    /// holds the device, so the waiter is cleared rather than woken: a wake
+    /// here would take the scheduler's table lock while the caller holds the
+    /// device lock, the wrong side of the lock order.
+    pub(super) fn note_completed(&self) {
+        self.completed
+            .store(true, core::sync::atomic::Ordering::Release);
+        self.waiter
+            .store(usize::MAX, core::sync::atomic::Ordering::Release);
+    }
+
+    /// The interrupt handler's half: set the flag, take the waiter, and answer
+    /// the task to wake when its holder is still the living tenant that
+    /// claimed the transfer. Interrupt context only touches atomics.
+    pub(super) fn complete_irq(&self) -> Option<crate::sched::TaskId> {
+        self.completed
+            .store(true, core::sync::atomic::Ordering::Release);
+        let waiter = self
+            .waiter
+            .swap(usize::MAX, core::sync::atomic::Ordering::AcqRel);
+        if waiter != usize::MAX && !self.holder_gone() {
+            Some(crate::sched::TaskId(waiter))
+        } else {
+            None
+        }
+    }
+
+    /// The wait list's current contents, for the selftest's idempotence pin.
+    #[cfg(all(target_os = "none", feature = "selftest"))]
+    pub(super) fn queued_waiters(&self) -> Vec<usize> {
+        self.state.with(|state| state.queue.clone())
+    }
+}
+
 /// Bytes from this machine's virtio-rng device, or `None` when it has none.
 ///
 /// One global now holds the source whichever transport installed it, so this

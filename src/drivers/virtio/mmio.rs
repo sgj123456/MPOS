@@ -33,7 +33,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use virtio_drivers::device::blk::{BlkReq, BlkResp, VirtIOBlk};
 use virtio_drivers::device::console::VirtIOConsole;
@@ -197,7 +196,7 @@ impl MmioBlk {
             // cannot collide with a parked one. It retires by polling, the way
             // this driver always did, and only then is the claim released.
             self.transfer_sync(block, xfer);
-            self.mailbox.finish_request(me);
+            self.mailbox.finish_request();
             return;
         };
         super::note_blk_submit(token, me);
@@ -206,7 +205,7 @@ impl MmioBlk {
         // The wait: parked, uninterruptible, ended by this device's completion
         // interrupt - with one poll per period for a wire that lost the wake.
         let mut deadline = crate::hal::since_boot_nanos() + WAIT_NS;
-        while !self.mailbox.completed.load(Ordering::Acquire) {
+        while !self.mailbox.completed() {
             // A timed park, not the plain primitive: the deadline in the
             // condition cannot end a sleep the plain shape takes with
             // `u64::MAX`, so a completion wake that never lands (the
@@ -217,13 +216,10 @@ impl MmioBlk {
             // knows what to do when the clock ends the wait: poll the ring.
             crate::sched::block_until_uninterruptible_until(
                 4,
-                || {
-                    self.mailbox.completed.load(Ordering::Acquire)
-                        || crate::hal::since_boot_nanos() >= deadline
-                },
+                || self.mailbox.completed() || crate::hal::since_boot_nanos() >= deadline,
                 deadline,
             );
-            if self.mailbox.completed.load(Ordering::Acquire) {
+            if self.mailbox.completed() {
                 break;
             }
             let done = crate::sync::irq::with(|cs| {
@@ -231,7 +227,7 @@ impl MmioBlk {
                 if device.peek_used() == Some(token) {
                     // The wire lost the wake but the work is done: mark the
                     // mailbox and finish now.
-                    self.mailbox.completed.store(true, Ordering::Release);
+                    self.mailbox.note_completed();
                     true
                 } else {
                     false
@@ -289,7 +285,7 @@ impl MmioBlk {
         });
         super::note_blk_retire(token);
         super::note_count_retire();
-        self.mailbox.finish_request(me);
+        self.mailbox.finish_request();
     }
 
     /// The synchronous transfer, exactly as this driver shipped. Kept for the
@@ -375,157 +371,16 @@ impl BlockDev for MmioBlk {
     }
 }
 
-/// The completion mailbox of one MMIO block device: the flag its transfer
-/// waits on and the task waiting. One per device, because this machine carries
-/// **two** virtio-blk windows (the sweep's root and the pattern image the
-/// block check reads) and a single mailbox would wake the wrong waiter when
-/// both had transfers parked - the single-slot shape was the first cut here,
-/// and its second `blockdev` overwrote the first's registration, leaving the
-/// first device's line armed and unserviced: a storm of INTID 79s the boot
-/// check caught as "0 interrupts in 100 ms" while the timer sat pending
-/// behind the unserviced line's own priority.
-///
-/// The mailbox also arbitrates the device itself: one transfer in flight per
-/// window (`busy`), the claim the submitter takes and the retirer releases,
-/// and the queue of tasks waiting for the claim — because a submission under
-/// a parked one would clear the flag the first is sleeping on and retire
-/// against the wrong token. Nothing above asks for two in flight (§10.5
-/// dropped multi-request pipelining on that measurement); the queue exists so
-/// the second task *parks* rather than spins, and its bound is the task
-/// table's own, since a task registers once per wait.
-struct Mailbox {
-    /// The device answered. Set by the interrupt handler, cleared by whoever
-    /// submits the next request on *this* device.
-    completed: AtomicBool,
-    /// The parked submitter on this device, or `usize::MAX` when none.
-    ///
-    /// The sentinel is **not** 0, because slot 0 is a real task - the boot
-    /// context the scheduler adopts (`BOOT_SLOT`), which is exactly the task
-    /// the self-test's transfers run on. A `waiter != 0` wake gate skipped
-    /// task 0's completion wake, and a completion that landed after the
-    /// submitter's park parked the boot task for the machine's life - one
-    /// aarch64 lane in twelve, the race the deadline-carrying wait above now
-    /// bounds (`docs/notes/` §7 R.9).
-    waiter: AtomicUsize,
-    /// Whether a transfer is in flight on this device: claimed at submit,
-    /// released when the request is retired.
-    busy: AtomicBool,
-    /// The **tenant** that claimed the transfer: the slot and the generation
-    /// it had when it claimed. A bare slot is a number the task table hands to
-    /// the next tenant the moment its owner is reaped, so a task killed
-    /// inside a transfer (a `SIGKILL` landing between submit and the
-    /// completion's retire) left this mailbox `busy` for the machine's life -
-    /// every later transfer on the device parked on a claim whose owner no
-    /// longer existed and that nothing could ever release (`AGENTS.md` §5's
-    /// "a record keyed on an id that can be recycled must find its ownership
-    /// in the record"). `holder_gen == u64::MAX` means "no generation was
-    /// recorded" - the boot context, which takes the synchronous path and
-    /// never claims here; such a claim is read as live rather than guessed
-    /// dead.
-    holder_slot: AtomicUsize,
-    holder_gen: AtomicU64,
-    /// Tasks waiting for the device to go free, in arrival order. Touched
-    /// only by task context under the critical section - the handler never
-    /// reads it.
-    queue: crate::sync::spin::RefLock<Vec<usize>>,
-}
-
-impl Mailbox {
-    const fn new() -> Self {
-        Mailbox {
-            completed: AtomicBool::new(false),
-            waiter: AtomicUsize::new(usize::MAX),
-            busy: AtomicBool::new(false),
-            holder_slot: AtomicUsize::new(usize::MAX),
-            holder_gen: AtomicU64::new(u64::MAX),
-            queue: crate::sync::spin::RefLock::new(Vec::new()),
-        }
-    }
-
-    /// Claim the device for one transfer and clear this mailbox for it, or
-    /// report it taken. `me` is recorded as the waiter before the caller's
-    /// first look at `completed` - the lost-wakeup rule's own order. The
-    /// whole claim is one critical section, so a release interleaved between
-    /// the swap and the waiter store cannot admit a second submitter.
-    fn begin_request(&self, me: crate::sched::TaskId) -> bool {
-        crate::sync::irq::with(|_| {
-            // Taken means taken **by a living tenant**. A holder whose slot
-            // now names a different generation (or nobody) died without
-            // retiring; its transfer cannot come back, so the claim is the
-            // record of a dead tenant and this door takes the device over -
-            // the same give-back `ext4::cache` performs for its claims. The
-            // abandoned request itself is drained from the ring by the
-            // submit path (`drain_abandoned`), which runs right after this.
-            if self.busy.load(Ordering::Acquire) && !self.holder_gone() {
-                return false;
-            }
-            self.busy.store(true, Ordering::Release);
-            self.completed.store(false, Ordering::Release);
-            self.waiter.store(me.0, Ordering::Release);
-            self.holder_slot.store(me.0, Ordering::Release);
-            self.holder_gen.store(
-                crate::sched::current_generation().unwrap_or(u64::MAX),
-                Ordering::Release,
-            );
-            true
-        })
-    }
-
-    /// Whether the recorded holder has stopped being the tenant that claimed
-    /// the device. `false` when no holder is recorded, and `false` when the
-    /// holder recorded no generation (the boot context, which never claims).
-    fn holder_gone(&self) -> bool {
-        let slot = self.holder_slot.load(Ordering::Acquire);
-        if slot == usize::MAX {
-            return false;
-        }
-        let generation = self.holder_gen.load(Ordering::Acquire);
-        if generation == u64::MAX {
-            return false;
-        }
-        match crate::sched::slot_tenant(crate::sched::TaskId(slot)) {
-            Some((now, alive)) => !(alive && now == generation),
-            None => true,
-        }
-    }
-
-    /// Whether a living tenant holds this device.
-    fn busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire) && !self.holder_gone()
-    }
-
-    /// Register `me` as waiting for the device to go free.
-    ///
-    /// Idempotent on purpose: the claim wait calls this **before every sleep**
-    /// (see [`MmioBlk::claim`]'s two callers), so the list's bound stays the
-    /// task table's own - one entry per waiting task, however often it is
-    /// armed.
-    fn register(&self, me: crate::sched::TaskId) {
-        crate::sync::irq::with(|cs| {
-            let mut queue = self.queue.borrow(cs).borrow_mut();
-            if !queue.contains(&me.0) {
-                queue.push(me.0);
-            }
-        })
-    }
-
-    /// The retirer's half: the request is retired, this device is free. The
-    /// queued tasks are woken outside the critical section, the way every
-    /// wake is handed.
-    fn finish_request(&self, me: crate::sched::TaskId) {
-        let _ = me;
-        let queued = crate::sync::irq::with(|cs| {
-            self.busy.store(false, Ordering::Release);
-            self.waiter.store(usize::MAX, Ordering::Release);
-            self.holder_slot.store(usize::MAX, Ordering::Release);
-            self.holder_gen.store(u64::MAX, Ordering::Release);
-            core::mem::take(&mut *self.queue.borrow(cs).borrow_mut())
-        });
-        for id in queued {
-            let _ = crate::sched::wake(crate::sched::TaskId(id));
-        }
-    }
-}
+/// The completion mailbox of one MMIO block device: the shared
+/// [`super::BlkMailbox`], one per window. One per device, because this
+/// machine carries **two** virtio-blk windows (the sweep's root and the
+/// pattern image the block check reads) and a single mailbox would wake the
+/// wrong waiter when both had transfers parked - the single-slot shape was the
+/// first cut here, and its second `blockdev` overwrote the first's
+/// registration, leaving the first device's line armed and unserviced: a storm
+/// of INTID 79s the boot check caught as "0 interrupts in 100 ms" while the
+/// timer sat pending behind the unserviced line's own priority.
+type Mailbox = super::BlkMailbox;
 
 // A `type` alias here would hide the `Mutex<RefCell<..>>` this tree's shared
 // state is *always* spelled with (AGENTS.md §3, "Never `spin::Mutex`"), which
@@ -569,16 +424,15 @@ pub fn complete_irq() {
             if status.intersects(
                 InterruptStatus::QUEUE_INTERRUPT | InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT,
             ) {
-                mailbox.completed.store(true, Ordering::Release);
-                let waiter = mailbox.waiter.load(Ordering::Acquire);
                 // A task killed inside a transfer never reaches
-                // `finish_request`, so the mailbox still names its slot after
-                // the slot has gone back to the allocator. Wake only a tenant
-                // whose recorded generation still holds the claim; the next
-                // submitter's `begin_request` takes the dead claim over, and
-                // its own waiter is then the one a later completion wakes.
-                if waiter != usize::MAX && !mailbox.holder_gone() {
-                    let _ = crate::sched::wake(crate::sched::TaskId(waiter));
+                // `finish_request`, so the mailbox can still name its slot
+                // after the slot has gone back to the allocator. Wake only a
+                // tenant whose packed owner identity still holds the claim;
+                // the next submitter's `begin_request` takes the dead claim
+                // over, and its own waiter is then the one a later completion
+                // wakes.
+                if let Some(waiter) = mailbox.complete_irq() {
+                    let _ = crate::sched::wake(waiter);
                 }
             }
             let _ = line;
@@ -665,7 +519,7 @@ impl super::SelftestBlk for MmioBlk {
             unsafe { device.read_blocks_nb(block, &mut req, buf, &mut resp) }.ok()
         });
         let Some(token) = token else {
-            self.mailbox.finish_request(me);
+            self.mailbox.finish_request();
             return None;
         };
         super::note_blk_submit(token, me);
@@ -679,12 +533,12 @@ impl super::SelftestBlk for MmioBlk {
             });
             if done {
                 // The abandoned half: the claim goes back, the entry stays.
-                self.mailbox.finish_request(me);
+                self.mailbox.finish_request();
                 return Some(token);
             }
             core::hint::spin_loop();
         }
-        self.mailbox.finish_request(me);
+        self.mailbox.finish_request();
         None
     }
 }
@@ -1206,10 +1060,20 @@ pub mod kunit {
     pub const SUITE: Suite = Suite {
         name: "mmio-mailbox",
         phase: Phase::Scheduler,
-        cases: &[Case {
-            name: "the_claim_wait_registers_once_however_often_it_is_armed",
-            run: registers_once,
-        }],
+        cases: &[
+            Case {
+                name: "the_claim_wait_registers_once_however_often_it_is_armed",
+                run: registers_once,
+            },
+            Case {
+                name: "a_waiting_claimant_is_registered_once",
+                run: waiting_claimant_registered_once,
+            },
+            Case {
+                name: "a_dead_holders_claim_is_taken_by_exactly_one_racer",
+                run: dead_holder_taken_by_one_racer,
+            },
+        ],
     };
 
     /// Arm twice, retire once: one queue entry, and the retire empties it.
@@ -1226,16 +1090,141 @@ pub mod kunit {
         let me = crate::sched::current();
         mailbox.register(me);
         mailbox.register(me);
-        let queued = crate::sync::irq::with(|cs| mailbox.queue.borrow(cs).borrow().clone());
+        let queued = mailbox.queued_waiters();
         crate::case_check!(
             queued == alloc::vec![me.0],
             "two arms queued the waiter {queued:?} times instead of once"
         );
-        mailbox.finish_request(me);
-        let after = crate::sync::irq::with(|cs| mailbox.queue.borrow(cs).borrow().clone());
+        mailbox.finish_request();
+        let after = mailbox.queued_waiters();
         crate::case_check!(
             after.is_empty(),
             "a retire left {after:?} on the claim queue"
+        );
+        Ok(())
+    }
+
+    /// The claim wait registers a task once however often the waiter arms
+    /// before sleeping: `wait_for_device` is the PCI driver's arm and must
+    /// keep the queue's bound the task table's own, not grow one entry per
+    /// poll deadline while an owner holds the device.
+    fn waiting_claimant_registered_once(_boot: &crate::boot::BootInfo) -> Result<(), String> {
+        let mailbox = Mailbox::new();
+        let me = crate::sched::current();
+        crate::case_check!(
+            mailbox.begin_request(me),
+            "a fresh mailbox refused its first claimant"
+        );
+        crate::case_check!(
+            mailbox.wait_for_device(me),
+            "a living holder's claim answered the waiter as free"
+        );
+        crate::case_check!(
+            mailbox.wait_for_device(me),
+            "the second arm of the same waiter answered free"
+        );
+        let queued = mailbox.queued_waiters();
+        crate::case_check!(
+            queued == alloc::vec![me.0],
+            "two arms queued the waiter {queued:?} times instead of once"
+        );
+        mailbox.finish_request();
+        let after = mailbox.queued_waiters();
+        crate::case_check!(
+            after.is_empty(),
+            "a retire left {after:?} on the claim queue"
+        );
+        Ok(())
+    }
+
+    /// A holder that exited without retiring leaves a claim any core may take
+    /// over - but **one** core only. The old claim was a pair of atomics under
+    /// a per-core mask: two racers could both read the old tenant as gone and
+    /// both reset and claim, submitting two requests into one used ring while
+    /// the first transfer's token pinned the head for ever.
+    fn dead_holder_taken_by_one_racer(_boot: &crate::boot::BootInfo) -> Result<(), String> {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let boot = crate::smp::boot_id();
+        let mut all = [0u32; 8];
+        let listed = crate::smp::ids(&mut all);
+        let mut cores = all[..listed].iter().copied().filter(|id| *id != boot);
+        let (Some(first), Some(second)) = (cores.next(), cores.next()) else {
+            crate::println!(
+                "mmio-mailbox: fewer than two application processors; skip dead-holder race"
+            );
+            return Ok(());
+        };
+
+        let mailbox = Arc::new(Mailbox::new());
+        let seeded = Arc::new(AtomicBool::new(false));
+        let mb = Arc::clone(&mailbox);
+        let seed_done = Arc::clone(&seeded);
+        let seed = crate::sched::spawn_on_core(first, move || {
+            let me = crate::sched::current();
+            let _ = mb.begin_request(me);
+            seed_done.store(true, Ordering::Release);
+        });
+        let deadline = crate::hal::since_boot_nanos() + 2_000_000_000;
+        crate::sched::block_until_nanos(
+            || seeded.load(Ordering::Acquire) && !crate::sched::task_alive(seed),
+            deadline,
+        );
+        crate::case_check!(
+            seeded.load(Ordering::Acquire) && !crate::sched::task_alive(seed),
+            "the seeding holder did not exit with the claim recorded"
+        );
+
+        let ready = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicBool::new(false));
+        let called = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let wins = Arc::new(AtomicUsize::new(0));
+        for core in [first, second] {
+            let mailbox = Arc::clone(&mailbox);
+            let ready = Arc::clone(&ready);
+            let go = Arc::clone(&go);
+            let called = Arc::clone(&called);
+            let finished = Arc::clone(&finished);
+            let wins = Arc::clone(&wins);
+            let _ = crate::sched::spawn_on_core(core, move || {
+                ready.fetch_add(1, Ordering::AcqRel);
+                while !go.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                let won = mailbox.begin_request(crate::sched::current());
+                if won {
+                    wins.fetch_add(1, Ordering::AcqRel);
+                }
+                called.fetch_add(1, Ordering::AcqRel);
+                while called.load(Ordering::Acquire) < 2 {
+                    core::hint::spin_loop();
+                }
+                finished.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        let deadline = crate::hal::since_boot_nanos() + 3_000_000_000;
+        crate::sched::block_until_nanos(|| ready.load(Ordering::Acquire) == 2, deadline);
+        crate::case_check!(
+            ready.load(Ordering::Acquire) == 2,
+            "the two racers did not both reach the gate"
+        );
+        go.store(true, Ordering::Release);
+        let deadline = crate::hal::since_boot_nanos() + 3_000_000_000;
+        crate::sched::block_until_nanos(|| finished.load(Ordering::Acquire) == 2, deadline);
+        let done = finished.load(Ordering::Acquire);
+        crate::case_check!(
+            done == 2,
+            "the two racers did not both finish (finished {done})"
+        );
+        let won = wins.load(Ordering::Acquire);
+        crate::case_check!(
+            won == 1,
+            "a dead holder's claim was taken by {won} racers, not 1"
+        );
+        crate::println!(
+            "mmio-mailbox: a dead holder's claim was taken by exactly 1 of 2 racing cores"
         );
         Ok(())
     }
