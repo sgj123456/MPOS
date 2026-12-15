@@ -110,6 +110,8 @@ pub(crate) use runtime::pin_park_requeues_when_stop_cleared;
 pub(crate) use runtime::pin_reap_retires_the_slots_scheduler_entries;
 #[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::pin_timer_flags_are_published_under_the_table;
 #[cfg(target_os = "none")]
 pub(crate) use runtime::set_online_mask;
 #[cfg(target_os = "none")]

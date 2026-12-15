@@ -2174,3 +2174,23 @@ prints the skip rather than claiming a crossing it cannot make. Measured
 `MPOS_CPUS=4 MPOS_TEST_LANES=1 cargo xtask test --arch x86_64 t-times`: `PASS 1 program, 1 lane,
 kunit 84/0`; default gate `build/gate-sched-retire.log` green both arms (`389`/`388` programs).
 
+**The timer armed flags were published before the table lock (2026-12-15).** The two
+four-core aarch64 sweeps recorded in the item above each lost one timer claim to a timer that
+never fired: `t-sfd-timer-record`'s signalfd read got no record in 3000 ms, and
+`t-timer-cpuclock`'s `SIGEV_THREAD_ID` expiry put 0 records on the named thread; both passed
+alone on the same four-core machine. `timer_arm` stored `POSIX_TIMERS_ARMED = true` before
+`with_table`, and `itimer_swap` did the same for `ITIMER_ARMED`; `check_posix_timers` and
+`check_itimers` (core 0's next turn) scan under the table lock and store the flag back to
+`any_armed`. A scan that took the lock in the window between the early store and the timer's
+own insertion saw no armed timer and stored `false`; the arm then inserted the timer without
+publishing `true` again, so that family's scan was skipped for the rest of the boot.
+Both doors now store the flag inside the `with_table` closure after the deadline is recorded
+(a disarm stores nothing), so either the scan sees the armed timer or the arm's store is the
+last write. Pin `sched.timer_flags_are_published_under_the_table`: a selftest gate holds
+`timer_arm` before its lock on another core while the boot core runs `check_posix_timers`
+(and the same for `itimer_swap`/`check_itimers`); the flag must be true once the arm returns.
+Counterfactual restoring the pre-lock store fails exactly `a scan cleared POSIX_TIMERS_ARMED
+after the timer was armed` (`build/counter-timer-flag.log`, kunit 84 passed / 1 failed). Two
+further full four-core aarch64 sweeps are green (`build/exp-4c-a64-timer-fix.log`,
+`build/exp-4c-a64-timer-fix2.log`: `PASS 388 programs, 6 lanes, kunit 486/0`).
+

@@ -5600,17 +5600,20 @@ pub fn check_itimer() {
 /// Install `new` as the running task's timer `which`, reporting what was
 /// there - the value-plus-interval pair `setitimer`'s old_value wants.
 pub fn itimer_swap(which: usize, new: Option<ItimerState>) -> Option<ItimerSnapshot> {
-    // Before the table lock: this is the one place a timer appears, so it is
-    // where the scan's fast path has to be told to look again. Disarming does
-    // not clear it - another task may still have one armed, and the scan is
-    // what finds out.
-    if which == ITIMER_REAL && new.is_some() {
-        ITIMER_ARMED.store(true, Ordering::Relaxed);
-    }
+    #[cfg(all(target_os = "none", feature = "selftest"))]
+    selftest_arm_gate(1, which == ITIMER_REAL && new.is_some());
     with_table(|t| {
         let task = t.task_mut(t.cur());
         let old = task.itimers[which];
         task.itimers[which] = new;
+        // Under the table lock, after the timer is recorded: the scan on the
+        // boot processor also holds this lock and writes the flag back to the
+        // state it saw, so a publish before the lock can be overwritten by a
+        // scan that did not see the timer yet (`timer_arm` above carries the
+        // four-core measurement).
+        if which == ITIMER_REAL && new.is_some() {
+            ITIMER_ARMED.store(true, Ordering::Relaxed);
+        }
         old.map(|state| ItimerSnapshot {
             interval_ticks: state.interval_ticks,
             remaining_ticks: state.deadline.saturating_sub(hal::ticks()),
@@ -5792,9 +5795,8 @@ pub fn timer_arm(
     absolute: bool,
     wall_instant: Option<u64>,
 ) -> TimerArm {
-    if value_ticks != 0 {
-        POSIX_TIMERS_ARMED.store(true, Ordering::Relaxed);
-    }
+    #[cfg(all(target_os = "none", feature = "selftest"))]
+    selftest_arm_gate(0, value_ticks != 0);
     with_table(|t| {
         let Some(slot) = timer_slot(t, id) else {
             return TimerArm::NoSuchTimer;
@@ -5872,6 +5874,16 @@ pub fn timer_arm(
         // `it_overrun_last = 0` in `do_timer_settime`, which is the same place
         // this assignment sits - the table's own arm/disarm door.
         timer.last_overrun = 0;
+        // Publish the armed flag **under the table's lock**, after the timer
+        // has its deadline: the scan on the boot processor runs under the same
+        // lock and resets the flag to what it saw. Publishing it before the
+        // lock let a scan that ran in that window find no armed timer, store
+        // `false`, and leave every later POSIX timer on this machine invisible
+        // to `check_posix_timers` for the rest of the boot (`t-sfd-timer-record`
+        // and `t-timer-cpuclock` on a four-core aarch64 sweep).
+        if value_ticks != 0 {
+            POSIX_TIMERS_ARMED.store(true, Ordering::Relaxed);
+        }
         TimerArm::Armed(old.0, old.1)
     })
 }
@@ -6331,6 +6343,156 @@ pub(crate) fn pin_reap_retires_the_slots_scheduler_entries() -> Result<(), &'sta
     }
     if crate::sched::wake(id) {
         return Err("wake found a sleep entry for a slot the reaper already freed");
+    }
+    Ok(())
+}
+
+/// The selftest gate that separates a timer's flag publication from the timer
+/// record it announces. `which` 0 is POSIX `timer_arm`, 1 is `itimer_swap`.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+static SELFTEST_ARM_GATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+#[cfg(all(target_os = "none", feature = "selftest"))]
+static SELFTEST_ARM_WHICH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+#[cfg(all(target_os = "none", feature = "selftest"))]
+static SELFTEST_ARM_DONE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(all(target_os = "none", feature = "selftest"))]
+static SELFTEST_ARM_RELEASE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(target_os = "none", feature = "selftest"))]
+fn selftest_arm_gate(which: u8, waiting: bool) {
+    use core::sync::atomic::Ordering;
+    if waiting
+        && SELFTEST_ARM_WHICH.load(Ordering::Acquire) == which
+        && SELFTEST_ARM_GATE.load(Ordering::Acquire) == 1
+    {
+        SELFTEST_ARM_GATE.store(2, Ordering::Release);
+        while SELFTEST_ARM_GATE.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Selftest door: the timer-armed flags are published under the table lock,
+/// after the record they announce, so a concurrent scan cannot clear them.
+///
+/// The race is the window between an early `ARMED = true` and the timer's
+/// insertion: a scan on the boot processor runs under the table lock, sees no
+/// armed timer, and writes `false` back after the armer already published
+/// `true`; the timer then never fires (`t-sfd-timer-record`'s "no record in
+/// 3000 ms" and `t-timer-cpuclock`'s "0 records on tid 131" under a four-core
+/// aarch64 sweep). This pin opens that window deterministically with the
+/// selftest gate and requires the flag to be true once the arm returns.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn pin_timer_flags_are_published_under_the_table() -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+    let online = crate::sched::online_mask();
+    let here = Table::core_slot();
+    let Some(other) =
+        (0..crate::percpu::MAX_CPUS).find(|&core| core != here && online & (1u64 << core) != 0)
+    else {
+        crate::println!("sched: one core online, timer flag ordering is not measured");
+        return Ok(());
+    };
+    // Nothing else in a clean self-test boot should hold an armed timer; if
+    // one does, its presence would make the scan leave the flag true for a
+    // reason that is not the arm under test.
+    let clean = with_table(|t| {
+        t.tasks.iter().flatten().all(|task| {
+            task.timers
+                .iter()
+                .flatten()
+                .all(|timer| timer.deadline.is_none())
+                && task.itimers.iter().all(Option::is_none)
+        })
+    });
+    if !clean {
+        return Err("another task held an armed timer before the flag pin".into());
+    }
+
+    // POSIX timer: timer_arm(0).
+    SELFTEST_ARM_WHICH.store(0, Ordering::Release);
+    SELFTEST_ARM_GATE.store(1, Ordering::Release);
+    SELFTEST_ARM_DONE.store(false, Ordering::Release);
+    SELFTEST_ARM_RELEASE.store(false, Ordering::Release);
+    POSIX_TIMERS_ARMED.store(false, Ordering::Relaxed);
+    let _task = crate::sched::spawn_on_core(other as u32, || {
+        let Ok(timer) = timer_alloc(0, 0, TimerNotify::None, TimerClock::Monotonic, 1) else {
+            SELFTEST_ARM_DONE.store(true, Ordering::Release);
+            return;
+        };
+        let _ = timer_arm(timer as usize, 0, 1_000_000, false, None);
+        SELFTEST_ARM_DONE.store(true, Ordering::Release);
+        while !SELFTEST_ARM_RELEASE.load(Ordering::Acquire) {
+            crate::sched::sleep_ticks(1);
+        }
+        let _ = timer_remove(timer as usize);
+    });
+    let deadline = hal::since_boot_nanos().saturating_add(2_000_000_000);
+    while SELFTEST_ARM_GATE.load(Ordering::Acquire) != 2 {
+        if hal::since_boot_nanos() >= deadline {
+            SELFTEST_ARM_GATE.store(0, Ordering::Release);
+            return Err("the spawned POSIX timer arm never reached the gate".into());
+        }
+        crate::sched::sleep_ticks(1);
+    }
+    with_table(|t| t.check_posix_timers());
+    SELFTEST_ARM_GATE.store(0, Ordering::Release);
+    while !SELFTEST_ARM_DONE.load(Ordering::Acquire) {
+        if hal::since_boot_nanos() >= deadline {
+            SELFTEST_ARM_RELEASE.store(true, Ordering::Release);
+            return Err("the spawned POSIX timer arm never returned".into());
+        }
+        crate::sched::sleep_ticks(1);
+    }
+    let posix_ok = POSIX_TIMERS_ARMED.load(Ordering::Relaxed);
+    SELFTEST_ARM_RELEASE.store(true, Ordering::Release);
+    if !posix_ok {
+        return Err("a scan cleared POSIX_TIMERS_ARMED after the timer was armed".into());
+    }
+
+    // ITIMER_REAL: itimer_swap(1).
+    SELFTEST_ARM_WHICH.store(1, Ordering::Release);
+    SELFTEST_ARM_GATE.store(1, Ordering::Release);
+    SELFTEST_ARM_DONE.store(false, Ordering::Release);
+    SELFTEST_ARM_RELEASE.store(false, Ordering::Release);
+    ITIMER_ARMED.store(false, Ordering::Relaxed);
+    let _task = crate::sched::spawn_on_core(other as u32, || {
+        let _ = itimer_swap(
+            ITIMER_REAL,
+            Some(ItimerState {
+                interval_ticks: 0,
+                deadline: hal::ticks().saturating_add(1_000_000),
+            }),
+        );
+        SELFTEST_ARM_DONE.store(true, Ordering::Release);
+        while !SELFTEST_ARM_RELEASE.load(Ordering::Acquire) {
+            crate::sched::sleep_ticks(1);
+        }
+        let _ = itimer_swap(ITIMER_REAL, None);
+    });
+    let deadline = hal::since_boot_nanos().saturating_add(2_000_000_000);
+    while SELFTEST_ARM_GATE.load(Ordering::Acquire) != 2 {
+        if hal::since_boot_nanos() >= deadline {
+            SELFTEST_ARM_GATE.store(0, Ordering::Release);
+            return Err("the spawned itimer arm never reached the gate".into());
+        }
+        crate::sched::sleep_ticks(1);
+    }
+    with_table(|t| t.check_itimers());
+    SELFTEST_ARM_GATE.store(0, Ordering::Release);
+    while !SELFTEST_ARM_DONE.load(Ordering::Acquire) {
+        if hal::since_boot_nanos() >= deadline {
+            SELFTEST_ARM_RELEASE.store(true, Ordering::Release);
+            return Err("the spawned itimer arm never returned".into());
+        }
+        crate::sched::sleep_ticks(1);
+    }
+    let itimer_ok = ITIMER_ARMED.load(Ordering::Relaxed);
+    SELFTEST_ARM_RELEASE.store(true, Ordering::Release);
+    if !itimer_ok {
+        return Err("a scan cleared ITIMER_ARMED after the itimer was armed".into());
     }
     Ok(())
 }

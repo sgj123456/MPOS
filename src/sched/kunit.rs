@@ -109,6 +109,10 @@ pub const SUITE: Suite = Suite {
             name: "a_reaped_slot_leaves_no_sleep_entry",
             run: a_reaped_slot_leaves_no_sleep_entry,
         },
+        Case {
+            name: "timer_flags_are_published_under_the_table",
+            run: timer_flags_are_published_under_the_table,
+        },
     ],
 };
 
@@ -1030,6 +1034,15 @@ fn slot_details() -> alloc::vec::Vec<(usize, bool, bool, u64)> {
 /// is the suite entry that runs it.
 fn a_reaped_slot_leaves_no_sleep_entry(_info: &crate::boot::BootInfo) -> Result<(), String> {
     crate::sched::pin_reap_retires_the_slots_scheduler_entries().map_err(String::from)
+}
+
+/// The timer-armed flags are published under the table lock, after the record.
+///
+/// The four-core aarch64 timer failures this pins are
+/// [`crate::sched::pin_timer_flags_are_published_under_the_table`]'s; this is
+/// the suite entry that runs it.
+fn timer_flags_are_published_under_the_table(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    crate::sched::pin_timer_flags_are_published_under_the_table().map_err(String::from)
 }
 
 /// A stop cleared between `park`'s check and its sleep must not lose the task.
