@@ -571,7 +571,13 @@ pub fn complete_irq() {
             ) {
                 mailbox.completed.store(true, Ordering::Release);
                 let waiter = mailbox.waiter.load(Ordering::Acquire);
-                if waiter != usize::MAX {
+                // A task killed inside a transfer never reaches
+                // `finish_request`, so the mailbox still names its slot after
+                // the slot has gone back to the allocator. Wake only a tenant
+                // whose recorded generation still holds the claim; the next
+                // submitter's `begin_request` takes the dead claim over, and
+                // its own waiter is then the one a later completion wakes.
+                if waiter != usize::MAX && !mailbox.holder_gone() {
                     let _ = crate::sched::wake(crate::sched::TaskId(waiter));
                 }
             }

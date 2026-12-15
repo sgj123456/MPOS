@@ -2128,3 +2128,37 @@ counterfactual restoring the unconditional charge reddens exactly that claim - `
 against 14 ms wall` - while the original claim stays green
 (`build/t-nanosleep-counter-lane.log`). A guest `t-nanosleep` on one core is green at
 `19.27 ms wall / 20 ms CPU`.
+
+**A reaped slot left its uninterruptible sleep entry in the scheduler queue (2026-12-15).** A
+full four-core aarch64 sweep (`MPOS_CPUS=4 MPOS_TEST_LANES=6`) stopped lane 4 immediately after
+`t-signal-park`'s bounded child was killed, with
+
+```
+KERNEL PANIC: panicked at src/sched/runtime/task.rs:2490:32:
+there is no task 9
+```
+
+and the stack through `vectors::irq -> drivers::virtio::mmio::complete_irq ->
+sched::runtime::task::wake -> Table::task`. `complete_irq` had read a mailbox `waiter` slot whose
+task had begun a block transfer; `wake` found an uninterruptible sleeper in `sched.sleeping` for
+`TaskId(9)` while `tasks[9]` was `None`. The queue entry outlived the slot because a task marked
+`exited` by `end_group_siblings` while it was still running on another core could run its own
+park or requeue closure after that retire and put itself back into the ready or sleep heap; the
+reaper then freed the slot without removing the id from either queue. The fix has four sides:
+`Table::hand_over` retires an exited outgoing task after its prepare closure (the one door every
+park and requeue goes through), `Table::reap` retires the id before clearing the slot,
+`wake` reads `home_core` through `tasks.get` so a stale sleeper is a miss rather than a panic, and
+`complete_irq` wakes its mailbox waiter only while `!holder_gone()` so a dead tenant's recorded
+generation is not woken. Pin `sched.a_reaped_slot_leaves_no_sleep_entry`: the selftest door
+spawns, marks exited, leaves the ready queue, sleeps uninterruptibly, reaps, and asserts the slot
+is gone, the sleep entry is gone, and `crate::sched::wake(id)` is false. Counterfactual removing
+the reap retire reddens exactly that case (`reap freed a slot that still had a sleep entry
+queued`, `build/counter-reap-retire.log`). Default gate `build/gate-sched-retire.log` exit 0:
+host `1778/0`, x86_64 `PASS 389 programs, 6 lanes, kunit 504/0`, aarch64 `PASS 388 programs, 6
+lanes, kunit 480/0`. Two post-fix four-core aarch64 sweeps (`build/exp-4c-a64-fix.log`,
+`build/exp-4c-a64-fix2.log`) ended with one failing claim each instead of 81 failures and no
+panic: `t-sfd-timer-record` (the signalfd expiry unread in 3000 ms) and `t-timer-cpuclock` (the
+record did not reach the named thread, tid 131); each passed alone on the same four-core machine
+(`build/repro-sfd-timer.log`, `build/repro-timer-cpuclock.log`), and the default gate is green.
+Those two are recorded as a separate four-core timer finding rather than folded into this fix.
+

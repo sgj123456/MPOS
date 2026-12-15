@@ -107,6 +107,8 @@ pub fn runtime_spawn_report(body: impl FnOnce() + Send + 'static) -> TaskId {
 pub(crate) use runtime::pin_park_requeues_when_stop_cleared;
 /// The selftest doors the boot's `smp` suite asks.
 #[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) use runtime::pin_reap_retires_the_slots_scheduler_entries;
+#[cfg(all(target_os = "none", feature = "selftest"))]
 pub(crate) use runtime::pin_reap_waits_for_switching_from;
 #[cfg(target_os = "none")]
 pub(crate) use runtime::set_online_mask;

@@ -3101,13 +3101,33 @@ impl Table {
             !self.on_scheduler(),
             "the scheduler runs its own loop and never yields"
         );
-        self.charge_switch();
         // What this core is abandoning, if it is dying: its stack must not be
         // freed until the switch below has written its last registers
         // (`reap`'s guard, and `switching_from`'s own note). Recorded *after*
         // `enter`, which clears the slot for the switch that already
         // completed.
         let leaving = self.cur();
+        // A group exit or exec on another core can mark this task exited while
+        // it is still running here (`end_group_siblings`). The prepare closure
+        // above may then have requeued it (a tick's `requeue_current`) or put
+        // it to sleep (a park) after that retire - entries that would outlive
+        // the slot the reaper frees, and later wake or pick a slot nobody
+        // holds. An exited task never runs again, so take it out of every
+        // queue here, at the one door every switch goes through. Measured on
+        // a four-core aarch64 lane: a sibling parked in the block mailbox
+        // after the group marked it exited left its slot in the sleep heap,
+        // the reaper freed the slot, and the completion interrupt called
+        // `wake` on a task that no longer existed (`there is no task 9`,
+        // complete_irq -> wake -> Table::task).
+        if self
+            .tasks
+            .get(leaving.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|task| task.exited)
+        {
+            self.sched.retire(leaving);
+        }
+        self.charge_switch();
         // Record the task this core is abandoning for **every** switch, not
         // only a dying one: the table lock is released before the registers
         // are saved, so `currents` stops naming the outgoing task a few
@@ -4448,6 +4468,15 @@ impl Table {
             // level of its namespace chain: a number that outlived its task
             // would name whatever task next took the slot.
             super::release_pid(task, slot);
+            // The slot is about to go back to the allocator. The task exit
+            // path takes itself out of the queues, but a task marked exited by
+            // a group exit on another core can still have been requeued or
+            // slept by its own next park before this pass reached it; a
+            // scheduler entry naming a freed slot would make the next wake or
+            // advance dereference a task nobody holds. Retire the id here, at
+            // the one place a slot becomes free, so the recyclable number
+            // cannot outlive its tenant in any queue.
+            self.sched.retire(TaskId(slot));
             *entry = None;
             // The slot holds nobody now, and a claim's `slot_tenant` must read
             // that without the lock this loop is inside.
@@ -5519,7 +5548,15 @@ pub fn wake(id: TaskId) -> bool {
         let uninterruptible = t.sched.sleeper_uninterruptible(id);
         let hit = t.sched.wake(id);
         let core = if hit && uninterruptible {
-            Some(t.task(id).home_core as usize)
+            // A wake on a task that no longer holds a slot is a no-op by this
+            // function's contract. The queue entry should have been retired
+            // when the slot went back to the allocator; reading the slot
+            // through `task()` would turn a stale entry into a machine panic
+            // from an interrupt (`complete_irq`'s stale mailbox waiter).
+            t.tasks
+                .get(id.0)
+                .and_then(Option::as_ref)
+                .map(|task| task.home_core as usize)
         } else {
             None
         };
@@ -6248,6 +6285,52 @@ pub(crate) fn pin_reap_waits_for_switching_from() -> Result<(), &'static str> {
     });
     if !gone {
         return Err("reap never collected the abandoned task once the window closed");
+    }
+    Ok(())
+}
+
+/// Selftest door: a slot the reaper frees leaves no scheduler queue naming
+/// it, and a later wake on the old id is a miss.
+///
+/// The four-core aarch64 crash this pins was `complete_irq -> wake ->
+/// "there is no task 9"`: a sibling marked exited by its group's exit while it
+/// was still running went on to park in the block mailbox (its own park
+/// closure slept it after `end_group_siblings` had retired it), the reaper
+/// freed the slot, and the completion interrupt woke a sleep entry whose slot
+/// was already gone. The state is built directly here rather than raced -
+/// spawn, mark exited, sleep, reap - and the reaper's own retire is what the
+/// final miss measures.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn pin_reap_retires_the_slots_scheduler_entries() -> Result<(), &'static str> {
+    let id = crate::sched::spawn_on_core(Table::core_slot() as u32, || {
+        crate::sched::block_until(|| false)
+    });
+    let retired = with_table(|t| {
+        let priority = match t.tasks.get_mut(id.0).and_then(Option::as_mut) {
+            Some(task) => {
+                task.exited = true;
+                task.priority
+            }
+            None => return false,
+        };
+        // The spawned task is ready; take that entry out first, then build
+        // the stale state the window produced: exited, retired, and then put
+        // back into the uninterruptible sleep heap by its own park.
+        t.sched.leave_ready(id);
+        t.sched.retire(id);
+        note_tenant_exited(id.0);
+        t.sched.sleep_uninterruptible(id, priority, u64::MAX);
+        if !t.sched.sleeper_uninterruptible(id) {
+            return false;
+        }
+        t.reap();
+        t.tasks[id.0].is_none() && !t.sched.is_sleeping(id)
+    });
+    if !retired {
+        return Err("reap freed a slot that still had a sleep entry queued");
+    }
+    if crate::sched::wake(id) {
+        return Err("wake found a sleep entry for a slot the reaper already freed");
     }
     Ok(())
 }

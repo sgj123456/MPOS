@@ -105,6 +105,10 @@ pub const SUITE: Suite = Suite {
             name: "a_cleared_stop_does_not_lose_the_task",
             run: a_cleared_stop_does_not_lose_the_task,
         },
+        Case {
+            name: "a_reaped_slot_leaves_no_sleep_entry",
+            run: a_reaped_slot_leaves_no_sleep_entry,
+        },
     ],
 };
 
@@ -1017,6 +1021,15 @@ fn slot_details() -> alloc::vec::Vec<(usize, bool, bool, u64)> {
             })
             .collect()
     })
+}
+
+/// A reaped slot leaves no scheduler queue naming it.
+///
+/// The four-core aarch64 `complete_irq -> wake -> there is no task 9` crash
+/// is [`crate::sched::pin_reap_retires_the_slots_scheduler_entries`]'s; this
+/// is the suite entry that runs it.
+fn a_reaped_slot_leaves_no_sleep_entry(_info: &crate::boot::BootInfo) -> Result<(), String> {
+    crate::sched::pin_reap_retires_the_slots_scheduler_entries().map_err(String::from)
 }
 
 /// A stop cleared between `park`'s check and its sleep must not lose the task.
