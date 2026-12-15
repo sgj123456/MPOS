@@ -17,6 +17,10 @@ const PIC1_DATA: u16 = 0x21;
 const PIC2_CMD: u16 = 0xa0;
 const PIC2_DATA: u16 = 0xa1;
 
+/// The edge/level control registers: bit N of `ELCR1` is IRQ N's trigger mode,
+/// bit N of `ELCR2` is IRQ N+8's. Both come out of reset as edge on every line.
+const ELCR1: u16 = 0x4d0;
+
 const ICW1_INIT: u8 = 0x11;
 const ICW4_8086: u8 = 0x01;
 
@@ -66,6 +70,57 @@ pub fn set_masked(irq: u8, masked: bool) {
         };
         p.write(next);
     }
+}
+
+/// Make one line **level**-triggered (or put it back to edge).
+///
+/// An edge-triggered 8259 latches a line's pending bit on its rising edge and
+/// will not latch it again while the line stays high. That is exactly what a
+/// receiver wants *not* to hear: a 16550 asserts its interrupt while a byte
+/// sits in the FIFO, so a drain that stops with the FIFO still non-empty
+/// (a pasted burst arrives faster than one visit empties it) leaves the line
+/// high, no edge ever comes again, and the rest of the burst waits forever.
+/// Measured before this existed: 2000 bytes pasted, ~64 echoed by the one
+/// drain, then the console was deaf to keys and to `Ctrl-A s` alike.
+///
+/// Linux gives the same answer when the 8250 asks for its interrupt
+/// (`make_8259A_irq`): the line is level, so the pending bit follows the FIFO
+/// and the EOI re-delivers the interrupt while any byte remains. The PIT and
+/// the keyboard keep the edge lines they want, and every other line keeps the
+/// reset mode.
+pub fn set_level_triggered(irq: u8, level: bool) {
+    let (port, bit) = if irq < 8 {
+        (ELCR1, irq)
+    } else {
+        (ELCR1 + 1, irq - 8)
+    };
+    unsafe {
+        let mut p: Port<u8> = Port::new(port);
+        let value = p.read();
+        let next = if level {
+            value | (1 << bit)
+        } else {
+            value & !(1 << bit)
+        };
+        p.write(next);
+    }
+}
+
+/// Whether `irq` is programmed level-triggered rather than edge.
+///
+/// The boot's console check reads COM1's line with this: an edge programme is
+/// a receiver that goes deaf as soon as a burst outruns one drain
+/// ([`set_level_triggered`]).
+pub fn line_is_level_triggered(irq: u8) -> bool {
+    let (port, bit) = if irq < 8 {
+        (ELCR1, irq)
+    } else {
+        (ELCR1 + 1, irq - 8)
+    };
+    let mut p: Port<u8> = Port::new(port);
+    // SAFETY: the register is the PIC's, and reading it has no side effect.
+    let value = unsafe { p.read() };
+    value & (1 << bit) != 0
 }
 
 /// Non-specific EOI. Fine for a uniprocessor kernel without priority nesting.

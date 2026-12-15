@@ -482,6 +482,33 @@ pub(crate) fn check_arch_pages(info: &BootInfo) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// The x86_64 machine's own console line.
+// ---------------------------------------------------------------------------
+
+/// The console's receive line must be **level**-triggered.
+///
+/// A 16550 asserts its interrupt for as long as a byte waits in the FIFO, and
+/// an edge-programmed 8259 latches the line only on its rising edge. A drain
+/// that ends with the FIFO still non-empty - a pasted burst arrives faster than
+/// one 64-byte visit empties it - therefore leaves an edge line high with no
+/// further edge ever coming: measured at the reproducer, 2000 bytes pasted,
+/// ~64 echoed, then the console deaf to keys and to `Ctrl-A s` alike
+/// (`docs/notes/` §13.36). `serial::enable_rx` programmes the line level when
+/// it asks for the interrupt; this read-back is what proves the ask reached the
+/// PIC, because a call nothing reads is how the wiring shape goes missing
+/// (`docs/notes/` §13.29).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn check_console_line_is_level(_info: &BootInfo) -> Result<(), String> {
+    case_check!(
+        arch::line_is_level_triggered(4),
+        "COM1's line is still edge-triggered: a burst that outruns one drain would \
+         leave the console deaf"
+    );
+    println!("console line: COM1 is level-triggered");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // The aarch64 machine's own: the PL011 as this machine drives it.
 // ---------------------------------------------------------------------------
 

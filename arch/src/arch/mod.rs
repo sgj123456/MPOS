@@ -216,6 +216,12 @@ pub use x86_64::enable_console_interrupts;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::idt::breakpoints_caught;
 
+/// Whether a legacy IRQ line is programmed level-triggered, for the console
+/// check that COM1's line is: an edge line a pasted burst outran is a console
+/// that never hears again (`x86_64::pic::set_level_triggered`).
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::pic::line_is_level_triggered;
+
 /// The Linux register-file field order, as this machine writes it out, for the
 /// M1 check that it agrees with `syscall/linux/abi.rs` (see
 /// `arch/x86_64/context.rs` for why the two tables are duplicated).

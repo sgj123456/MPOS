@@ -132,6 +132,11 @@ impl Uart {
     /// that should be typing.
     fn enable_rx(&self) {
         self.ier_set(IER_DATA_READY, true);
+        // The receiver asserts its line for as long as a byte is waiting, so
+        // the controller must see a level and not an edge: a drain that ends
+        // with the FIFO still full is otherwise an interrupt that never comes
+        // again (`pic::set_level_triggered`).
+        super::pic::set_level_triggered(4, true);
         crate::hal::unmask(crate::hal::Line::Serial);
     }
 

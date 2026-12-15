@@ -99,6 +99,15 @@ pub(crate) const SUITES: &[Suite] = &[
             run: super::suites::check_console_rx,
         }],
     },
+    #[cfg(target_arch = "x86_64")]
+    Suite {
+        name: "arch",
+        phase: Phase::ConsoleTx,
+        cases: &[Case {
+            name: "console_line_is_level",
+            run: super::suites::check_console_line_is_level,
+        }],
+    },
     #[cfg(target_arch = "aarch64")]
     Suite {
         name: "arch",
