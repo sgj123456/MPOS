@@ -152,8 +152,51 @@ fn burn(armed: bool) -> (i64, bool) {
     (managed, got)
 }
 
+/// Pin this thread to an application processor when the machine has one.
+///
+/// A CPU-time signal armed on the timer needs the AP's own timer trap to hand
+/// it over while the loop makes no system call; a kernel whose AP timer only
+/// preempts leaves the loop running until it reaches its limit (measured on a
+/// four-core x86_64 sweep). A one-core lane has no application processor and
+/// says so instead of claiming the door.
+fn pin_to_an_application_processor() {
+    let mut mask = [0u8; 8];
+    let got = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0i32,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    let online = if got == 8 {
+        u64::from_le_bytes(mask)
+    } else {
+        0
+    };
+    let Some(core) = (1..64).find(|&bit| online & (1u64 << bit) != 0) else {
+        println!(
+            "note: one core online (mask {online:#x}); the AP timer trap door is not measured here"
+        );
+        return;
+    };
+    let want = (1u64 << core).to_le_bytes();
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            want.len(),
+            want.as_ptr() as usize,
+        )
+    };
+    if set == 0 {
+        println!("note:  pinned to core {core} (the application-processor trap door)");
+    }
+}
+
 fn main() {
     let mut r = Report::new();
+    pin_to_an_application_processor();
 
     // The handler must be installed *before* the timer is armed, or the default
     // action for `SIGUSR1` ends the process and the reading is about a corpse.

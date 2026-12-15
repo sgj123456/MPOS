@@ -213,11 +213,20 @@ pub fn init() {
         // the 8259.
         table[pic::IRQ0_VECTOR + 1].set_handler_fn(ps2_pic);
 
-        // The local APIC timer's one-shot: the scheduler arms it at the
-        // earliest wait that would otherwise round up to the next PIT tick
-        // (`lapic::arm_one_shot`). Like the net vector it is registered once and
-        // silent until something arms it.
-        table[super::lapic::TIMER_VECTOR].set_handler_fn(apic_timer);
+        // The local APIC timer's one-shot or periodic tick: the scheduler arms
+        // it at the earliest wait that would otherwise round up to the next PIT
+        // tick (`lapic::arm_one_shot`), and an application processor's own
+        // periodic clock is this vector too. Like the PIT tick it uses a
+        // hand-written stub so a handled signal can be handed over at the trap
+        // on an AP as well as on the boot core; `apic_timer`'s `x86-interrupt`
+        // frame did not carry the GPRs `deliver_at_trap` rewrites, so a user
+        // loop spinning on an AP waited for its next syscall to see a signal
+        // (`t-iret` count exhaustion and `t-signal-trap-door`'s interrupted
+        // rip outside the loop on four-core sweeps).
+        unsafe {
+            table[super::lapic::TIMER_VECTOR]
+                .set_handler_addr(x86_64::VirtAddr::new(apic_timer_stub as *const () as u64));
+        }
         // The APIC's spurious vector: a delivery the local APIC could not make
         // is reported here so that enabling delivery cannot turn a race into an
         // unhandled vector. It does nothing, which is the whole contract - there
@@ -511,6 +520,76 @@ unsafe extern "C" {
     fn timer_stub();
 }
 
+core::arch::global_asm!(
+    ".section .text.apic_timer_stub, \"ax\"",
+    ".globl apic_timer_stub",
+    ".p2align 4",
+    "apic_timer_stub:",
+    // Same fifteen-register block as `timer_stub`, so `deliver_at_trap` can
+    // rewrite the interrupted program and `iretq` enters the handler there.
+    "    push rdi",
+    "    push rsi",
+    "    push rdx",
+    "    push rcx",
+    "    push rax",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push rbx",
+    "    push rbp",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov  rbp, rsp",
+    // CS is the fifth word of the CPU frame: fifteen pushes (120 bytes), then
+    // rip at +120, cs at +128. `and ecx, 3` gives ring 0 or 3; pass a null
+    // frame for a kernel trap, and a real Rust bool (1 or 0).
+    "    mov  rcx, [rbp + 128]",
+    "    and  ecx, 3",
+    "    xor  edi, edi",
+    "    xor  esi, esi",
+    "    cmp  ecx, 3",
+    "    jne  2f",
+    "    mov  rdi, rbp",
+    "    mov  esi, 1",
+    "2:",
+    "    and  rsp, -16",
+    "    call {rust_apic_timer}",
+    "    mov  rsp, rbp",
+    // The debug-register reload is the same door every user-return entry
+    // takes; it must not move the frame the handler may have rewritten.
+    "    and  rsp, -16",
+    "    call {enter_user}",
+    "    mov  rsp, rbp",
+    "    pop  r15",
+    "    pop  r14",
+    "    pop  r13",
+    "    pop  r12",
+    "    pop  rbp",
+    "    pop  rbx",
+    "    pop  r11",
+    "    pop  r10",
+    "    pop  r9",
+    "    pop  r8",
+    "    pop  rax",
+    "    pop  rcx",
+    "    pop  rdx",
+    "    pop  rsi",
+    "    pop  rdi",
+    "    iretq",
+    // Restore the generic .text section so later assembly units do not inherit
+    // this stub's section.
+    ".section .text, \"ax\"",
+    rust_apic_timer = sym rust_apic_timer,
+    enter_user = sym rust_enter_user,
+);
+
+unsafe extern "C" {
+    fn apic_timer_stub();
+}
+
 /// The tick's saved frame no longer says where the tick interrupted.
 ///
 /// The stub keeps that RIP in a callee-saved register and compares it after
@@ -568,33 +647,42 @@ extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
     let _irq = crate::hal::irqctx::IrqContext::enter();
 }
 
-extern "x86-interrupt" fn apic_timer(frame: InterruptStackFrame) {
+/// The local-APIC timer handler, entered through [`apic_timer_stub`] with the
+/// interrupted program's full register block.
+///
+/// The boot core's PIT tick and an application processor's periodic local-APIC
+/// timer are the two clocks; this handler owns the second. It does not call
+/// `timer::tick` (the boot core's PIT is the timekeeper and its counter is the
+/// machine's tick source) but an AP has no PIT, so its periodic timer is the
+/// only clock and charges the interrupted task like the PIT does. On the PIT's
+/// own core the same vector is the sub-tick one-shot, which must not charge:
+/// the PIT already bills that core's periodic tick.
+///
+/// `frame` is the `TrapRegs` block `apic_timer_stub` built, or null for a trap
+/// from ring 0. [Signal delivery at the trap] is the reason the entry is a
+/// hand-written stub rather than an `x86-interrupt` handler: an AP's timer is a
+/// trap a program that never calls does receive, so a pending handled signal
+/// must be handed over here, before the preempt and through the same
+/// `deliver_at_trap` door the PIT tick uses.
+extern "C" fn rust_apic_timer(frame: *mut TrapRegs, in_user: bool) {
     let _irq = crate::hal::irqctx::IrqContext::enter();
     note_interrupt();
-    // Charge the tick to the task this core interrupted, exactly as the PIT
-    // handler does on the boot core. Without it a user task that never leaves
-    // ring 3 on an application processor accrues no `utime` - the online
-    // placement rule put spinners there and `t-times` read `tms_utime` and
-    // `RUSAGE_SELF` frozen (`docs/notes/` §17). Charged before the EOI and the
-    // preempt, so the tick lands on the task that actually held the core.
-    let in_user = frame.code_segment == super::gdt::user_selectors().0;
-    // On the PIT's own core this vector is the sub-tick one-shot, not the
-    // periodic clock: `lapic::arm_one_shot` programs it to wake a sleeper
-    // between two PIT ticks. Charging a whole tick for that wake billed the
-    // interrupted task twice for one period - the PIT is the timekeeper here -
-    // and `t-nanosleep` measured the group's CPU clock advancing 24 ms across
-    // an 8.7 ms wall on a one-CPU lane. An application processor has no PIT,
-    // so its local-APIC periodic timer is the only clock and does charge.
     if super::core_index() != super::timer::pit_core() {
         crate::hal::kernel::charge_cpu(in_user);
     }
-    // The APIC, not the PIC, raised this one: the 8259's EOI port knows nothing
-    // about it, and a vector left in service would block this one and every
-    // lower-priority delivery. EOI before preempting for the same reason the PIT
-    // handler does it - a preempted handler does not return until it is resumed.
+    // EOI before preempting: once the scheduler switches away this handler does
+    // not return until the task is resumed, and an unacknowledged vector would
+    // block lower-priority deliveries until then.
     super::lapic::eoi();
-    if in_user {
-        crate::hal::kernel::preempt_at(frame.instruction_pointer.as_u64() as usize);
+    #[cfg(mpos_signal_frame)]
+    {
+        if in_user && !frame.is_null() {
+            crate::hal::kernel::deliver_at_trap(frame as *mut ());
+        }
+    }
+    if in_user && !frame.is_null() {
+        let user_ip = unsafe { (*frame).rip };
+        crate::hal::kernel::preempt_at(user_ip);
     } else {
         crate::hal::kernel::preempt();
     }

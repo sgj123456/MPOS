@@ -2194,3 +2194,23 @@ after the timer was armed` (`build/counter-timer-flag.log`, kunit 84 passed / 1 
 further full four-core aarch64 sweeps are green (`build/exp-4c-a64-timer-fix.log`,
 `build/exp-4c-a64-timer-fix2.log`: `PASS 388 programs, 6 lanes, kunit 486/0`).
 
+**The x86_64 AP timer did not hand a handled signal over at the trap (2026-12-15).** Four-core
+x86_64 sweeps lost `t-iret` with `count exhaustion after 400000000 of 400000000 iteration(s)`
+and `t-signal-trap-door` with `the interrupted rip is inside the loop it was running`/`0x0`,
+while the same tree was green on one-core lanes and aarch64. `apic_timer` was an
+`x86-interrupt` handler; that ABI's frame carries only the CPU's five words, not the fifteen
+GPRs `deliver_at_trap` rewrites, so unlike the PIT `timer_stub` and aarch64's `irq` it never
+handed a pending handled signal over at the trap. A user loop spinning on an AP therefore
+waited for its next syscall to see the signal - the `t-iret` signal was queued but the
+400M-iteration loop finished first, and `t-signal-trap-door`'s signal arrived after the loop
+in libc, leaving `REC_RIP` at 0. The vector now points at `apic_timer_stub`, a full
+`TrapRegs` stub like `timer_stub`; `rust_apic_timer` restores the AP handler's charge/EOI/
+preempt work and calls `deliver_at_trap` before `preempt_at` when `in_user`, and the stub
+calls `rust_enter_user` before `iretq`. `t-signal-trap-door` and `t-iret` now pin their
+subject to an application processor whenever the lane has one (a one-core lane prints the
+skip). Counterfactual removing `deliver_at_trap` reddens `t-signal-trap-door` exactly
+(`the interrupted rip is inside the loop it was running (0x0 in 0x43f740..0x43f940)`,
+`build/counter-ap-trap.log`). Full four-core sweeps: x86_64 `PASS 389 programs, 6 lanes,
+kunit 510/0` (`build/exp-4c-x86-ap-trap-fix.log`), aarch64 `PASS 388 programs, 6 lanes,
+kunit 486/0` (`build/exp-4c-a64-ap-trap-fix.log`).
+

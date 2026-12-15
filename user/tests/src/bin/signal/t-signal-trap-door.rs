@@ -170,8 +170,51 @@ fn spin(ticks: &AtomicUsize) -> (usize, usize) {
     (low, spins)
 }
 
+/// Pin this thread to an application processor when the machine has one.
+///
+/// The trap-door claim is about a signal handed over by the timer trap the
+/// core owns. On the boot core the PIT tick delivers it; an application
+/// processor's local-APIC/GIC timer is the other door, and a kernel whose AP
+/// timer only preempts leaves a user loop spinning there until its next
+/// syscall (measured on a four-core x86_64 sweep: the recorded `rip` was in
+/// libc after the loop, not in `step`). Pinning makes the suite exercise that
+/// door whenever the lane has a second core; a one-core lane says so.
+fn pin_to_an_application_processor() {
+    let mut mask = [0u8; 8];
+    let got = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0i32,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    let online = if got == 8 {
+        u64::from_le_bytes(mask)
+    } else {
+        0
+    };
+    let Some(core) = (1..64).find(|&bit| online & (1u64 << bit) != 0) else {
+        println!("note: one core online (mask {online:#x}); the AP trap door is not measured here");
+        return;
+    };
+    let want = (1u64 << core).to_le_bytes();
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0i32,
+            want.len(),
+            want.as_ptr() as usize,
+        )
+    };
+    if set == 0 {
+        println!("note:  pinned to core {core} (the application-processor trap door)");
+    }
+}
+
 fn main() {
     let mut report = Report::new();
+    pin_to_an_application_processor();
     STEP_HINT.store(step as *const () as usize, Ordering::SeqCst);
     report.check("the signal handler is installed", install());
 
