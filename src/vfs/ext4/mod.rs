@@ -283,6 +283,20 @@ fn note_fill_end() {
     #[cfg(target_os = "none")]
     crate::sched::note_fill_end();
 }
+/// How many multi-block demand runs the read path *planned* - host tests only.
+///
+/// A plan is `contiguous_run`'s walk of up to sixteen extents, and it is an
+/// answer about a **fetch**. Counting it rather than a clock is what lets a
+/// host test say "a resident block is copied, not planned" without a timer
+/// (`§10.18`).
+#[cfg(not(target_os = "none"))]
+pub(crate) static RUN_PLANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn note_run_plan() {
+    #[cfg(not(target_os = "none"))]
+    RUN_PLANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// [`note_fill_begin`] for the run scratch.
 fn note_run_begin() {
     #[cfg(target_os = "none")]
@@ -1759,6 +1773,17 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Whether `block` is already resident in this mount's block cache.
+    ///
+    /// The read path asks this *before* it plans a run, because the plan is
+    /// sixteen extent lookups (`contiguous_run`) whose answer only matters for
+    /// a block that has to be fetched. A resident block needed none of them:
+    /// a page-at-a-time reader paid ten microseconds of planning per page for
+    /// a copy that costs three (`docs/notes/` §10.18).
+    fn block_resident(&self, block: u64) -> bool {
+        self.with_cache(|cache| cache.ready(block).is_some())
     }
 
     /// The cache, for a read-only question asked outside the claim loops.
@@ -5317,9 +5342,17 @@ impl Inode for Ext4Ino {
                     // does not continue the previous one keeps asking for
                     // exactly its own blocks, so a random reader's device
                     // traffic is unchanged.
+                    // A resident block is a copy, not a fetch: the run
+                    // plan below is `contiguous_run`'s walk of up to sixteen
+                    // extents, and nothing it finds would change the answer for
+                    // a block the cache already holds (§10.18).
+                    let resident = self.fs.block_resident(block);
                     let sequential = offset == self.read_end.load(Ordering::Relaxed);
-                    let prefetch = sequential && in_block == 0 && n == block_size as usize;
-                    let want = if prefetch {
+                    let prefetch =
+                        !resident && sequential && in_block == 0 && n == block_size as usize;
+                    let want = if resident {
+                        1
+                    } else if prefetch {
                         width
                     } else {
                         ((end - pos) as usize)
@@ -5327,6 +5360,9 @@ impl Inode for Ext4Ino {
                             .max(1)
                             .min(width)
                     };
+                    if want > 1 {
+                        note_run_plan();
+                    }
                     let run = self.fs.contiguous_run(&data, logical, want);
                     let take = (run * block_size as usize - in_block).min((end - pos) as usize);
                     self.fs
@@ -6315,6 +6351,53 @@ mod tests {
         assert!(
             !crate::vfs::subtree_contains(&sub, &root),
             "the root is not inside sub"
+        );
+    }
+
+    /// A block the cache already holds is copied, not planned.
+    ///
+    /// Before a fetch the read path plans a demand run: `contiguous_run` walks
+    /// up to sixteen extents to find how far the device can move in one call.
+    /// That walk is an answer about a *fetch*, and a resident block never
+    /// needed it - measured on the machine, it was ten of the thirteen
+    /// microseconds a cached page read cost, because a page-at-a-time reader
+    /// (a private mapping's fault, a loader) asks for one block at a time
+    /// (`docs/notes/` §10.18). Counting plans rather than a clock is what
+    /// makes the claim testable on the host.
+    /// A block the cache already holds is copied, not planned.
+    ///
+    /// Before a fetch the read path plans a demand run: `contiguous_run` walks
+    /// up to sixteen extents to find how far the device can move in one call.
+    /// That walk is an answer about a *fetch*, and a resident block never
+    /// needed it - measured on the machine it was ten of the thirteen
+    /// microseconds a cached page read cost, because a page-at-a-time reader
+    /// (a private mapping's fault, a loader) asks for one block at a time
+    /// (`docs/notes/` §10.18). Counting plans rather than a clock is what
+    /// makes the claim testable on the host.
+    ///
+    /// The file is written through this mount, so its first block is resident
+    /// by the time it is read - which is exactly the state the rule is about,
+    /// and the state every `write` then `read` leaves behind. Before the rule
+    /// both reads below planned a sixteen-block run apiece.
+    #[test]
+    fn a_resident_block_is_copied_not_planned() {
+        let fs = Arc::new(mounted(Arc::new(format())));
+        let root = fs.root();
+        let file = root.create("paged", NodeKind::File, None).expect("create");
+        let body = vec![0x5au8; 2048];
+        file.write_at(0, &body).expect("write");
+
+        let before = RUN_PLANS.load(Ordering::Relaxed);
+        let mut buf = vec![0u8; 1024];
+        for _ in 0..3 {
+            let n = file.read_at(0, &mut buf).expect("read");
+            assert_eq!(n, 1024, "a whole block");
+            assert_eq!(&buf[..], &body[..1024], "the bytes are the file's");
+        }
+        assert_eq!(
+            RUN_PLANS.load(Ordering::Relaxed),
+            before,
+            "a block the cache holds is copied, not planned again"
         );
     }
 

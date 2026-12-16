@@ -267,3 +267,71 @@ decision and the pin that states it, and it is its own round.
 build; both fmt workspaces clean. The first sweep of this round read 88 s against the
 previous 61 s and the rerun 60 s - the host was carrying this round's own guests, not a
 regression.
+
+### 10.18 A cached page was planned as a fetch — **DONE** (2026-12-17)
+
+**Why it mattered**: `cargo clean; cargo r` on a hello-world crate took 3.0-3.2 s in the
+guest against 0.09 s on the host, and `strace -wc` put 96 % of that time in `futex` and
+`poll` - which is `cargo` *waiting for `rustc`*, not doing anything. `rustc` alone:
+1.38 s for the same file (host 0.05 s), and **0.28-0.31 s for `rustc --version`**, so the
+cost was not the compile at all: it was what the program costs to start - its 310 MiB
+`librustc_driver.so` faulted in page by page.
+
+**What a page costs**, measured with `docs/notes/probes/probe_read_shape.rs` (four-core KVM
+guest; the right column is the same binary on the host, and tmpfs is the same kernel with a
+page source that has no device behind it):
+
+| shape | guest, ext4 | guest, tmpfs | host |
+|---|---|---|---|
+| private mapping, 1 MiB, cold | 13.4 us/page | 2.1 us/page | 0.2 us/page |
+| private mapping, 8 MiB | 18.6-20.0 us/page | - | - |
+| private mapping, 64 MiB | 20.3 us/page | - | 0.2 us/page |
+| 4 KiB `read()`, warm | **13.1 us** | 2.7 us | - |
+
+The device was not the cost. `/proc/diskstats` moves **nothing** across a warm 4 KiB pass
+(+0 sectors over 256 reads, and +2584 on the cold one), and a 64 KiB read of the same warm
+file is 3.6 us/page - so the 4 KiB shape was paying something per *call*, not per byte.
+
+**The cause.** `read_at` plans a demand run before it fetches: `contiguous_run` walks up to
+sixteen extents (`bmap_lookup` per block) to find how far the device could move in one call,
+and that walk ran **before** anything asked whether the block was already in the cache. For
+a page-at-a-time reader - a private mapping's fault, a loader, `dd bs=4096` - the plan was
+made on every page for a block the cache already held: sixteen extent lookups, about 8-10 us
+of the 13. For a 64 KiB reader the same plan is amortised over sixteen pages, which is why
+that shape looked fine.
+
+**The fix.** `Mount::block_resident` asks the block cache, and a resident block is read as
+one block (`want = 1`) with no plan; the demand run still fires for a block that has to come
+in, so readahead is unchanged. One cache borrow replaces sixteen extent lookups.
+
+**After**, same probes and machine:
+
+| shape | before | after |
+|---|---|---|
+| 4 KiB `read()`, warm (p50) | 13.1 us | **5.1 us** |
+| private mapping, 1 MiB, cold | 13.4 us/page | **9.9 us/page** |
+| private mapping, 1 MiB, cache-warm | 13.4 us/page | **4.0 us/page** |
+| `rustc --version` | 0.28-0.31 s | **0.26 s** |
+| `rustc --emit=metadata` | 0.60-0.64 s | **0.56 s** |
+| `rustc -C debuginfo=2` | 1.32-1.40 s | **1.26 s** |
+| `cargo build`, hello world | 3.0-3.2 s | **2.3 s** |
+
+**Named, not fixed.** (1) What is left of a cached read is 5.1 us against tmpfs's 2.7: the
+inode record read-and-checksum plus the extent lookup plus the copy, which is the state of
+the driver's per-call metadata work rather than this rule. (2) The cold path still takes one
+4 KiB device request per page except where the demand run covers sixteen - the run is
+per-fetch, so a mapping that faults a page at a time gets one run in sixteen. (3) Writing the
+LAPIC timer's mode (two memory-mapped writes per one-shot arm) was implemented and measured
+**neutral** - KVM answers LAPIC MMIO in the kernel, unlike the HPET that §10.16 caught - and
+was reverted rather than landed unmeasured. (4) The gap to the host is still ~20x, and most of
+what is left is the guest's memory rate (~2 GB/s against the host's 6.5) plus that per-call
+metadata work.
+
+**Pin.** A host test, `vfs::ext4::tests::a_resident_block_is_copied_not_planned`, counts
+demand-run **plans** (a new `RUN_PLANS` counter beside `note_run_begin`) rather than a clock:
+the file is written through the mount, so its first block is resident, and three whole-block
+reads must add no plan; with the rule removed the same test fails. Gate
+`build/gate-readplan2.log`: `cargo xtask test --arch x86_64` `PASS 389 programs, 6 lanes,
+kunit 528/0` in 60 s, `cargo xtask clippy` within the ratchet, both kernel targets build,
+both fmt workspaces clean (this round's first sweep read 94 s - the host was carrying this
+round's own guest).
