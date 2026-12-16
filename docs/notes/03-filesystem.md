@@ -1175,3 +1175,79 @@ Gate `build/gate-ext4-130.log` exit 0: host `1779/0`, x86_64 `PASS 389 programs,
 kunit 528/0`, aarch64 `PASS 388 programs, 6 lanes, kunit 504/0`. Host `vfs::ext4` 217/0 (the
 pin above); full host suite 1025/0; `cargo xtask clippy` within the ratchet; `cargo xtask
 depgraph` 8/8; both fmt workspaces clean.
+
+## §3.131 A 4 KiB-block volume journals block 0, and the parser refused it (item 464)
+
+**The symptom.** A guest that was hard-killed mid-write came back with its root mounted read-only:
+`touch` answered `Read-only file system` (EROFS) for everything, and the next boot's line was
+
+```
+ext4: journal replay failed (the journal is not a log this driver can replay); mounted read-only
+```
+
+It was not silent - the line is there - but it was *unexplained*: the same volume that had just
+written it refused its own log, and `mount` still said `rw`.
+
+**What it was not.** The mount's own mode words, printed at mount time on the crashed image:
+
+| word | value |
+|---|---|
+| `must_read_only` (superblock) | false |
+| `needs_recovery` | false |
+| `has_meta_bg` | false |
+| `metadata_csum_ok` | **true** (the volume carries no `metadata_csum`; stored csum `0x0`) |
+| `recovery_failed` (this mount) | **true** |
+
+So the read-only mode came from `replay_journal`, not from `metadata_csum_ok` and not from the
+format's `must_read_only` - the branch §12.10's neighbour had been suspected of.
+
+**What it was.** The journal's superblock named a transaction (`s_start = 1`, `s_sequence =
+182991`) whose descriptor block was whole - magic, type, sequence all correct - but whose tag
+array `descriptor_tags` refused. The refusal was one rule:
+
+```rust
+let blocknr = low | (high << 32);
+if blocknr == 0 { return None; }        // "a tag that names block 0"
+```
+
+and the first tag of every transaction on this volume names **block 0**, because
+`dumpe2fs -h` says `Block size: 4096`, `First block: 0`: the superblock's home *is* block 0
+(`s_first_data_block` 0), and every transaction that touches the free counters journals it. A
+boot's own write loop therefore wrote descriptors its own replay refused. `debugfs -R
+"logdump -a"` reads the same descriptor as six tags and a commit block; `e2fsck` replays past
+it. The rule was a torn-array heuristic ("a zeroed tag array is a torn descriptor, and a torn
+descriptor looks like block 0") that cannot tell the two apart - and on a 4 KiB-block volume the
+legal case is the common one.
+
+**The fix.** The rule is gone; the checks that can tell the difference stay. A zeroed tag array
+carries no uuid, and the uuid test refuses it at the first tag and at a zeroed tail behind a
+whole one - which is exactly the shape the user's `a_torn_descriptor_after_a_committed_
+transaction_keeps_the_prefix` builds.
+
+**After**, the same crash and the same probe:
+
+- the boot's console has no `journal replay failed` line;
+- the root mounts `rw`, `touch` answers `WRITE-OK`, and 7051 of the churn loop's files are back
+  (the uncommitted tail is lost, which is what a commit point means);
+- `e2fsck -fn` on the image names **only** the pre-existing `/usr/bin` inode 27 damage described
+  below - no new error from the crash.
+
+**Named, not fixed.** The image carries a *pre-existing* directory defect at `/usr/bin`
+(inode 27, block 3 at offset 56: a dirent with `rec_len` 0 whose tail bytes are a fragment of a
+`pkg…` name, and a stray `7` in the previous entry's padding). Its mtime is the image assembly
+time, it is in a directory this round never wrote, and it survives the incremental image updates
+the same way §3.130's inode 9523 did - so it is inherited damage from before this build, not a
+new one. It is also why `e2fsck -fn` aborts before checking the directories this round *did*
+write; a from-scratch image (`cargo xtask clean` without `--keep-target`, then a full install)
+is the discriminator, and the Alpine mirror no longer serving `libxml2` is what blocks it
+(§3.130's named divergence).
+
+**Pins.** `crates/ext4` `a_descriptor_may_name_block_zero` (a descriptor whose first tag is block
+0, with the uuid behind it, reads back both tags) and `a_zeroed_tag_array_is_refused` (the torn
+shapes the old rule was for, still refused - at the first tag and at a zeroed tail);
+`vfs::ext4::tests::a_log_that_names_block_zero_is_replayed` mounts a fixture whose committed
+transaction names block 0 and asserts the mount is **read-write** and the block landed.
+Gate `build/gate-block0.log`: host `1793/0` (the two new `mpos-ext4` cases included),
+`cargo xtask test --arch x86_64` `PASS 389 programs, 6 lanes, kunit 528/0` in 116 s (previous
+60 s; this sweep rebuilt the image and ran on a cold page cache), `cargo xtask clippy` within
+the ratchet, both kernel targets build, both fmt workspaces clean.

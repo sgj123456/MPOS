@@ -263,7 +263,17 @@ pub fn descriptor(block: &[u8], uuid: &[u8; 16]) -> Option<Descriptor> {
 /// filesystem's uuid: a tag that carries a different one names a journal from a
 /// different volume, so the descriptor is refused rather than replayed. The
 /// walk stops after a [`TAG_LAST`] tag (the measured shape has the last tag
-/// carry it) and refuses a tag that runs past the block or names block 0.
+/// carry it) and refuses a tag that runs past the block.
+///
+/// **Block 0 is a legal tag.** It was refused, on the reading that a zeroed tag
+/// array is a torn descriptor and block 0 is what a torn one looks like - but on
+/// a 4 KiB-block volume the superblock's home *is* block 0 (`s_first_data_block`
+/// 0), so the writer journals it in every transaction that touches the free
+/// counters, and the mount refused every log it had just written itself: a
+/// crashed guest came back read-only with `the journal is not a log this driver
+/// can replay` while `debugfs -R logdump` read the same descriptor's six tags
+/// (`docs/notes/` §3.131). A torn array is still caught, and by the check that
+/// knows: its tags carry no uuid, and the uuid test below refuses them.
 pub fn descriptor_tags(block: &[u8], uuid: &[u8; 16], wide_tags: bool) -> Option<Descriptor> {
     if block.len() < 12 || be32(block, 0) != MAGIC || be32(block, 4) != DESCRIPTOR {
         return None;
@@ -284,9 +294,6 @@ pub fn descriptor_tags(block: &[u8], uuid: &[u8; 16], wide_tags: bool) -> Option
             0
         };
         let blocknr = low | (high << 32);
-        if blocknr == 0 {
-            return None;
-        }
         tags.push(Tag {
             block: blocknr,
             flags,
@@ -776,11 +783,47 @@ mod tests {
         );
     }
 
+    /// A descriptor may name **block 0**, because on a 4 KiB-block volume the
+    /// superblock's home is block 0 (`s_first_data_block` 0) and the writer
+    /// journals it in every transaction that touches the free counters.
+    /// Refusing the tag refused every such log: a crashed guest came back
+    /// read-only with "the journal is not a log this driver can replay" while
+    /// `debugfs -R logdump` read the same descriptor's six tags
+    /// (`docs/notes/` §3.131).
     #[test]
-    fn a_zero_block_tag_is_refused() {
+    fn a_descriptor_may_name_block_zero() {
         let mut block = header(DESCRIPTOR, 1);
-        block[12..20].copy_from_slice(&tag(0, TAG_LAST));
-        assert_eq!(descriptor(&block[..], &UUID), None);
+        block[12..20].copy_from_slice(&tag(0, 0));
+        block[20..36].copy_from_slice(&UUID);
+        // Every tag after the first carries SAME_UUID, the shape every
+        // measured descriptor has (e2fsprogs prints the flag as `0xa`).
+        block[36..44].copy_from_slice(&tag(4417, TAG_LAST | TAG_SAME_UUID));
+        let read = descriptor(&block[..], &UUID).expect("block 0 is a legal tag");
+        assert_eq!(read.tags.len(), 2, "both tags are read");
+        assert_eq!(read.tags[0].block, 0);
+        assert_eq!(read.tags[1].block, 4417);
+    }
+
+    /// The torn shape the old rule was really about: a descriptor whose tag
+    /// array never reached the medium reads as zeros - block 0, no flags, and
+    /// sixteen zero bytes where the volume's uuid belongs. The uuid test is
+    /// what refuses it, and it refuses it at the first tag as well as at a
+    /// zeroed tail behind a whole one.
+    #[test]
+    fn a_zeroed_tag_array_is_refused() {
+        let mut block = header(DESCRIPTOR, 1);
+        assert_eq!(
+            descriptor(&block[..], &UUID),
+            None,
+            "a zeroed array carries no uuid"
+        );
+        block[12..20].copy_from_slice(&tag(4417, 0));
+        block[20..36].copy_from_slice(&UUID);
+        assert_eq!(
+            descriptor(&block[..], &UUID),
+            None,
+            "a zeroed tail names block 0 where a uuid belongs"
+        );
     }
 
     #[test]

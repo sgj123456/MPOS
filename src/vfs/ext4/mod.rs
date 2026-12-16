@@ -14116,6 +14116,46 @@ mod tests {
         assert!(!fs.read_only(), "a replayed volume remounts read-write");
     }
 
+    /// A log whose descriptor names **block 0** is a log, not a torn one.
+    ///
+    /// On a 4 KiB-block volume the superblock's home is block 0, so every
+    /// transaction that touches the free counters journals it; the parser
+    /// refused such a tag as a torn tag array, and a crashed guest therefore
+    /// mounted read-only on the log it had written itself (`§3.131`).
+    #[test]
+    fn a_log_that_names_block_zero_is_replayed() {
+        let dev = Arc::new(format_ext4());
+        let mut log = [[0u8; 1024]; 4];
+        log[0][0..4].copy_from_slice(&mpos_ext4::journal::MAGIC.to_be_bytes());
+        log[0][4..8].copy_from_slice(&mpos_ext4::journal::SUPERBLOCK_V2.to_be_bytes());
+        log[0][16..20].copy_from_slice(&4u32.to_be_bytes()); // s_maxlen
+        log[0][20..24].copy_from_slice(&1u32.to_be_bytes()); // s_first
+        log[0][24..28].copy_from_slice(&1u32.to_be_bytes()); // s_sequence
+        log[0][28..32].copy_from_slice(&1u32.to_be_bytes()); // s_start
+        log[1] = journal_header(mpos_ext4::journal::DESCRIPTOR, 1);
+        let mut tag = [0u8; 8];
+        tag[6..8].copy_from_slice(&mpos_ext4::journal::TAG_LAST.to_be_bytes());
+        log[1][12..20].copy_from_slice(&tag); // block 0, the superblock's home
+        log[2][..12].copy_from_slice(b"zero-block!!");
+        log[3] = journal_header(mpos_ext4::journal::COMMIT, 1);
+        let uuid = install_journal(&dev, &log);
+        crate::sync::irq::with(|cs| {
+            let mut disk = dev.bytes.borrow(cs).borrow_mut();
+            let descriptor = 101 * 1024 + 20;
+            disk[descriptor..descriptor + 16].copy_from_slice(&uuid);
+        });
+        ext4_feature(&dev, 1024 + 96, INCOMPAT_RECOVER);
+        let fs = mounted(dev.clone());
+        assert!(
+            !fs.read_only(),
+            "a descriptor naming block 0 is a log this driver replays"
+        );
+        crate::sync::irq::with(|cs| {
+            let disk = dev.bytes.borrow(cs).borrow();
+            assert_eq!(&disk[..12], b"zero-block!!", "the committed block landed");
+        });
+    }
+
     #[test]
     fn a_transaction_that_wraps_past_the_logs_end_is_replayed() {
         // §3.88 measured with e2fsprogs: the log is a ring from `first` to
