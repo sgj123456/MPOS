@@ -3727,10 +3727,17 @@ impl Table {
         let now = hal::since_boot_nanos();
         let per_tick = hal::ns_per_tick();
         // The instant the periodic clock next advances; a deadline at or after it
-        // is the PIT's to serve.
-        let next_tick = now
-            .checked_div(per_tick)
-            .and_then(|t| (t + 1).checked_mul(per_tick));
+        // is the PIT's to serve. The port answers the *real* boundary where it
+        // can - the tick's phase is not the clock's zero, and dividing the clock
+        // put a boundary most of a period away from the tick, so waits in that
+        // gap waited for one that was never armed (`docs/notes/` §10.17). The
+        // division stays as the fallback for a port that cannot name it.
+        let next_tick = hal::next_tick_ns()
+            .filter(|boundary| *boundary > now)
+            .or_else(|| {
+                now.checked_div(per_tick)
+                    .and_then(|t| (t + 1).checked_mul(per_tick))
+            });
         let arm = match (self.sched.next_deadline(), next_tick) {
             (Some(deadline), Some(boundary)) if deadline < boundary => Some(deadline),
             // A `None` here cancels an arm whose wait was woken by an event and

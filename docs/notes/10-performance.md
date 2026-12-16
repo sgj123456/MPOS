@@ -205,3 +205,65 @@ pinned by `t-sleep-subtick`), and the second machine, whose clock is the generic
 targets build; both fmt workspaces clean. The sweep's first run hit a lane's 90 s quiet bound
 in `blk-drain.a_flush_beside_a_read_keeps_the_ring_clean` and the rerun was green - the
 lane-level observation §17 records, not a reading of this change.
+
+### 10.17 A sub-tick wait was handed to the tick by a boundary the clock only guessed — **DONE** (2026-12-16)
+
+**Why it mattered**: a 1 ms `nanosleep` came back in 1.0-3.2 ms, and the suite could not see
+it - `t-sleep-subtick` asks that a 1 ms wait *can* end before a tick (each half's **minimum**),
+which it could. The cost was the median: every such wait was late by up to a whole period, on
+a machine whose one-shot was perfectly able to serve it.
+
+**Two candidates, and the reading that told them apart.**
+`docs/notes/probes/probe_sleep_overshoot.rs` sweeps the request and bins the overshoot in
+200 us buckets; 100 calls per duration, four-core KVM, before the fix:
+
+| request | min | avg | max | where the samples landed |
+|---|---|---|---|---|
+| 1.0 ms | 1028 us | 1632 us | 3954 us | 77 % at +0, 15 % at +2.6 ms |
+| 2.0 ms | 2038 us | 3762 us | 4613 us | 12 % at +0, 86 % at +1.6..2.0 ms |
+| 3.0 ms | 3045 us | 3935 us | 4897 us | 8 % at +0, 88 % at +0.6..1.0 ms |
+| 8.0 ms | 8046 us | 8234 us | 10537 us | 94 % at +0, 6 % at +2.4 ms |
+
+The **min** column answers the first candidate: every request came back 21-50 us late, which
+is the one-shot's ns-to-counts conversion plus the wake path - and *better* than the host
+Linux's own 50-60 us of timer slack measured with the same shape (750 us -> 805 us, 1.5 ms ->
+1.556 ms). The conversion is not the problem. The **buckets** answer the second: the late
+cluster sits one period after the deadline, which is the tick.
+
+**The cause.** `Table::arm_next_wake` asks whether the earliest deadline is before "the next
+tick" and arms the one-shot only if it is, and it computed that boundary as
+`now / ns_per_tick + 1` - the next multiple of the period *in the clock's own timeline*. The
+tick's phase is not the clock's zero: `OFFSET_NS` pins the HPET clock to the tick counter at
+the hand-over, which happened mid-period, so the modelled boundary sits a fixed offset from
+the real one for the whole boot. A wait whose deadline falls inside that gap was handed to
+the PIT, which had never been armed for it, and came back up to a period late - on this
+machine that is most requests, not a rare phase (86 of 100 at 2 ms).
+
+**The fix.** The clock already publishes the counter's reading at each tick (§10.16's anchor,
+`hpet::sample_at_tick`), so the port answers the boundary itself: `hal::Clock::next_tick_ns()`
+is the anchor plus one period (`arch::x86_64::timer::next_tick_ns`), and `(ticks + 1) *
+period` on a machine without the HPET, whose clock *is* the tick counter and whose arithmetic
+is therefore exact. A port that cannot name the boundary answers `None` and `arm_next_wake`
+keeps the division as its fallback - which is why the second machine, whose sub-tick wake is
+the EL1 virtual timer and whose boundary was already exact, is untouched.
+
+**After**, same probe and machine:
+
+| request | min | avg | max | where the samples landed |
+|---|---|---|---|---|
+| 1.0 ms | 1037 us | 1068 us | 2031 us | 98 % at +0 |
+| 2.0 ms | 2021 us | 2066 us | 3109 us | 99 % at +0 |
+| 3.0 ms | 3036 us | 3073 us | 4140 us | 99 % at +0 |
+| 8.0 ms | 8050 us | 8109 us | 8191 us | 100 % at +0 |
+
+**Named, not fixed**: `nanosleep` still truncates the request to whole milliseconds
+(`abi::nanosleep_ms`, with its own host test pinning `1 s + 1 999 999 ns -> 1000 ms`), so a
+1.5 ms sleep is 1.0 ms and a 750 us one is none at all - measured on the host, Linux sleeps
+1.556 ms and 805 us for the same two. That is the duration, not the wake, it changes an ABI
+decision and the pin that states it, and it is its own round.
+
+**Pin.** `cargo xtask test --arch x86_64`: `PASS 389 programs, 6 lanes, kunit 528/0` in 60 s
+(`build/gate-subtick2.log`); `cargo xtask clippy` within the ratchet; both kernel targets
+build; both fmt workspaces clean. The first sweep of this round read 88 s against the
+previous 61 s and the rerun 60 s - the host was carrying this round's own guests, not a
+regression.

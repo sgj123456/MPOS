@@ -92,6 +92,26 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// The instant the next periodic tick is due, on `since_boot_nanos`'s timeline.
+///
+/// The tick's phase is not the clock's zero - the PIT was programmed at some
+/// offset from it - so `now / period` names a boundary that can be most of a
+/// period away from the real one. A wait whose deadline falls in that gap is
+/// handed to the PIT by mistake, and waits up to a whole extra period: measured,
+/// a 2 ms `nanosleep` came back in 3.6-4.0 ms for 86 of 100 calls
+/// (`docs/notes/` §10.17). The anchor the clock already publishes at each tick
+/// is the boundary's own instant.
+pub fn next_tick_ns() -> Option<u64> {
+    let period = 1_000_000_000 / TICK_HZ as u64;
+    if let Some(anchor) = super::hpet::tick_anchor_ns() {
+        return Some(anchor.saturating_add(period));
+    }
+    // No HPET: this clock's own timeline is the tick counter plus a fraction
+    // below one period, so the next boundary is exact arithmetic.
+    let ticks = TICKS.load(Ordering::Relaxed);
+    (ticks != 0).then(|| ticks.saturating_add(1).saturating_mul(period))
+}
+
 /// The core the PIT reaches. `u32::MAX` before [`init`].
 pub fn pit_core() -> u32 {
     PIT_CORE.load(Ordering::Relaxed)

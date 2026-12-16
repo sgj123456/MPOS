@@ -188,6 +188,17 @@ pub fn sample_at_tick(tsc: u64) {
     SEQ.store(seq.wrapping_add(2), Ordering::Release);
 }
 
+/// The counter's own reading at the moment the last tick was served, on the
+/// same timeline [`now_nanos`] answers - which is what makes "the next tick"
+/// computable without dividing the clock by its period (`super::timer::next_tick_ns`).
+pub fn tick_anchor_ns() -> Option<u64> {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let ns = ANCHOR_NS.load(Ordering::Acquire);
+    (ns != 0).then_some(ns)
+}
+
 /// Nanoseconds since the boot: the tick's anchor plus the TSC's delta since it,
 /// or `None` when this machine has no usable HPET and the TSC path in
 /// [`super::timer`] should answer instead.

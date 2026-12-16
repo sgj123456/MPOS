@@ -440,6 +440,11 @@ impl crate::hal::Clock for crate::hal::Current {
     fn arm_wake_ns(deadline_ns: Option<u64>) {
         lapic::arm_one_shot(deadline_ns)
     }
+
+    #[inline]
+    fn next_tick_ns() -> Option<u64> {
+        timer::next_tick_ns()
+    }
 }
 
 impl crate::hal::WallClock for crate::hal::Current {

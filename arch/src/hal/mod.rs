@@ -140,6 +140,19 @@ pub trait Clock {
     /// and never the machine. The default does nothing, which is what a machine
     /// with no sub-tick source wants.
     fn arm_wake_ns(_deadline_ns: Option<u64>) {}
+
+    /// The instant the periodic tick is next due, on the same timeline
+    /// [`since_boot_nanos`](Self::since_boot_nanos) answers.
+    ///
+    /// A caller deciding "will the tick serve this wait, or must the one-shot"
+    /// needs the *real* boundary, and that is not `now / period`: the tick's
+    /// phase is whatever the PIT was programmed at, not the clock's zero. The
+    /// default is `None` - a machine that cannot name it says so, and the
+    /// caller falls back to the division, which is only right where the two
+    /// coincide (`docs/notes/` §10.17).
+    fn next_tick_ns() -> Option<u64> {
+        None
+    }
 }
 
 /// The wall clock: the civil time the boot anchored, stored in the RTC.
@@ -1600,6 +1613,12 @@ pub const SUB_TICK_WAKE: bool = <Current as Clock>::SUB_TICK_WAKE;
 #[inline]
 pub fn arm_wake_ns(deadline_ns: Option<u64>) {
     <Current as Clock>::arm_wake_ns(deadline_ns)
+}
+
+/// The instant the periodic tick is next due; see [`Clock::next_tick_ns`].
+#[inline]
+pub fn next_tick_ns() -> Option<u64> {
+    <Current as Clock>::next_tick_ns()
 }
 
 /// Nanoseconds in one step of the clock's finest source; see
