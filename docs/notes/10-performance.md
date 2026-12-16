@@ -148,3 +148,60 @@ _Anchors:_
 - 6 — the parent directory's inode-table block
 - Six blocks at the ~0.5-1 ms per 4 KiB write §10.7b measured is 1.3 ms, which is
 
+### 10.16 A system call paid two traps for the time and one for its own core id — **DONE** (2026-12-16)
+
+**Why it mattered**: the guest's `cargo --version` took **1.60 s** where the same binary
+answers in milliseconds natively, and `strace -c` put 753 calls against 1.01 s - a fixed
+cost per call, not a slow handler. Measured under KVM on the four-core machine
+(`-accel kvm -cpu host`), with `rdtsc` in userspace around the call: `getpid`
+**361 283 cycles (95 µs)** against **968** for the same probe natively, `mmap`+`munmap`
+1 084 996, `clock_gettime` 414 365. The distribution is flat (minimum 271 320 across 20 000
+calls), so this was not a tail: every call paid it.
+
+**The two instructions.** Sampling the kernel's PC through QEMU's gdb stub (100 samples,
+release + debuginfo, resolved with `addr2line`) put **81 %** of them in `hpet::read64` and
+**16 %** in `__cpuid_count`. Both are traps out of a guest:
+
+- `since_boot_nanos` read the HPET's memory-mapped counter directly - two loads, two VM
+  exits, **11.5 µs each** (the kernel's own boot microbenchmark over 1 000 reads) - and the
+  gate asks the clock about **five times** per call: the IF=0-span instrument's two, the
+  itimer's check, the deferred-flush settlement, and each wait's deadline. (The count read
+  nine with four temporary timestamps in the gate.)
+- `core_index()` *is* `apic_id()`, which was `cpuid(1)`. `CPUID` is always emulated, and
+  the scheduler's table lock asks for a core token on **every borrow** - `check_itimer`,
+  `enter_syscall`, `leave_syscall`, `has_tracer`, `percpu::here`, `slot()` - so one system
+  call paid it several times.
+
+**The clock: the counter once a tick.** The PIT handler samples the counter once per period
+(250 Hz) and publishes it with the TSC of the same instant under a seqlock
+(`hpet::sample_at_tick`); a reading in between is that anchor plus the TSC's delta scaled by
+the ratio the last two anchors measured, clamped below one tick so a stale anchor cannot
+report past the tick that will replace it. The HPET stays the referee - it is re-read every
+period, so no rate assumption outlives one - which is why the TSC alone was refused: its
+drift does not announce itself, and that sentence is the reason this module exists. A fixed
+cache window was refused the same way: a clock that steps is worse than one that costs. Only
+the boot's pre-anchor reads still touch the register file.
+
+**The core: the task register.** Every core loads its own TSS, so `STR` names a descriptor
+whose index *is* the core's slot - one instruction, no memory, no trap (`gdt::core_slot`) -
+with `cpuid` as the fallback before any TSS is loaded, and the APIC id cached per slot. **The
+trap this hid**: a TSS takes *two* GDT entries (`append` reserves the descriptor and its
+continuation), so the selectors are 40, 56, 72, 88 - indices 5, 7, 9, 11. The first version
+computed `index - first`, which put core 1 on core 2's TSS: the four-core boot died mid-line
+at the handoff (`mpos: ha`). The distance is halved and range-checked now, and the boot's own
+`4 distinct TSS base(s) across 4 core(s)` passes.
+
+**After**, same probe and machine: `getpid` **3 101 cycles**, `mmap`+`munmap` **14 826**,
+`clock_gettime` **3 065** (native 1 118), and the guest's `cargo --version` **0.12 s**. The
+clock's rate was cross-checked against `rdtsc` over a 10 ms window (263 600 ns per 10^6
+cycles, 10.02 ms measured), 200 000 readings step backwards zero times with a 2 ns minimum
+step, and a 100 ms `nanosleep` is 100.5 ms. Two named limits: the sub-tick wake's own latency
+(a 1 ms sleep measures 1.0-3.2 ms, unchanged by this round - the LAPIC one-shot's jitter,
+pinned by `t-sleep-subtick`), and the second machine, whose clock is the generic timer's
+`mrs` and was not touched.
+
+**Pin.** `cargo xtask test --arch x86_64`: `PASS 389 programs, 6 lanes, kunit 528/0` in 61 s
+(`build/gate-cargo-latency2.log`); `cargo xtask clippy` within the ratchet; both kernel
+targets build; both fmt workspaces clean. The sweep's first run hit a lane's 90 s quiet bound
+in `blk-drain.a_flush_beside_a_read_keeps_the_ring_clean` and the rerun was green - the
+lane-level observation §17 records, not a reading of this change.

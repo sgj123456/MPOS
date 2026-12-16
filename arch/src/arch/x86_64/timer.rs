@@ -80,6 +80,12 @@ pub fn tick() {
         CYCLES_PER_TICK.store(now.wrapping_sub(last), Ordering::Relaxed);
     }
     TICKS.fetch_add(1, Ordering::Relaxed);
+    // The clock's one register read for this period. Everything that asks the
+    // time between ticks interpolates from this anchor instead of reading the
+    // counter itself - a counter read is two memory-mapped loads and a trap out
+    // of a virtualised guest, which is what made a system call cost 85 us
+    // (`hpet`'s header carries the measurement).
+    super::hpet::sample_at_tick(now);
 }
 
 pub fn ticks() -> u64 {

@@ -62,13 +62,33 @@ pub fn core_index() -> u32 {
 pub fn apic_id() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        (core::arch::x86_64::__cpuid(1).ebx >> 24) & 0xff
+        // Cached per slot, because this is on the scheduler's path and `CPUID`
+        // is a trap out of a virtualised guest: the table lock asks for this on
+        // every borrow, and the measurement behind the cache is `hpet`'s header
+        // (a `cpuid` per borrow made a system call cost 85 us under KVM). The
+        // first read on a core - before its TSS is loaded, or the very first
+        // time - still asks the hardware, and everything after it is a load.
+        if let Some(slot) = self::gdt::core_slot() {
+            let cached = APIC_IDS[slot].load(core::sync::atomic::Ordering::Relaxed);
+            if cached != u32::MAX {
+                return cached;
+            }
+        }
+        let id = (core::arch::x86_64::__cpuid(1).ebx >> 24) & 0xff;
+        if let Some(slot) = self::gdt::core_slot() {
+            APIC_IDS[slot].store(id, core::sync::atomic::Ordering::Relaxed);
+        }
+        id
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         0
     }
 }
+
+/// The processor id each slot last answered, `u32::MAX` until it has.
+static APIC_IDS: [core::sync::atomic::AtomicU32; self::gdt::MAX_CORES] =
+    [const { core::sync::atomic::AtomicU32::new(u32::MAX) }; self::gdt::MAX_CORES];
 
 /// The index is the CPU's own id, so there is nothing to plant.
 pub fn set_core_index(_index: u32) {}

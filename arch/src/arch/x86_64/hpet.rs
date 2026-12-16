@@ -14,6 +14,17 @@
 //! what this machine reads for `since_boot_nanos`; where it does not, the TSC
 //! path in [`super::timer`] answers exactly as before.
 //!
+//! **The counter is read once per tick, not once per call.** A register read of
+//! the counter is two memory-mapped loads, and on a virtualised machine each
+//! one is a trap out of the guest: measured 11.5 us per read under KVM, where
+//! the syscall path reads the clock several times, which made a trivial system
+//! call cost 85 us (a `getpid` is 0.25 us on the same hardware natively). The
+//! tick handler therefore samples the counter once per period and publishes it
+//! with the TSC of the same instant; a reading in between is that anchor plus
+//! the TSC's own delta scaled by the ratio the two anchors measured. The HPET
+//! stays the referee - it is re-read every tick, so no rate assumption outlives
+//! one period - and no call pays a trap for the time of day.
+//!
 //! What this module deliberately does not do: route anything through the HPET's
 //! comparators. The PIT stays the scheduling clock, so a machine with an HPET
 //! loses nothing when its timer blocks are unused, and a machine without one
@@ -45,6 +56,20 @@ static START: AtomicU64 = AtomicU64::new(0);
 static OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 /// Nanoseconds per counter tick, which is the resolution this clock advertises.
 static TICK_NS: AtomicU64 = AtomicU64::new(1);
+
+/// The anchor the readings between ticks are taken from: the counter's own
+/// nanoseconds and the TSC of that same instant, both published by
+/// [`sample_at_tick`] once per scheduler tick.
+static ANCHOR_NS: AtomicU64 = AtomicU64::new(0);
+static ANCHOR_TSC: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds per million TSC cycles, measured between two consecutive
+/// anchors. Zero until two of them have been seen.
+static NS_PER_MCYC: AtomicU64 = AtomicU64::new(0);
+/// A seqlock over the three words above: odd while a sample is being published,
+/// even when they are one reading. The writer is the tick's core alone; the
+/// readers are every call that asks the time, including one the tick itself
+/// interrupts.
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn read32(base: usize, off: usize) -> u32 {
     // SAFETY: `base` is a page-aligned window this module mapped for device
@@ -123,9 +148,10 @@ pub fn discover(info: &BootInfo) {
     ));
 }
 
-/// Nanoseconds since the boot, read from the HPET, or `None` when this machine
-/// has no usable HPET and the TSC path should answer instead.
-pub fn now_nanos() -> Option<u64> {
+/// The counter read straight from the register file - two memory-mapped loads,
+/// so two traps on a virtualised machine. Called once per tick by
+/// [`sample_at_tick`], and only before the first sample has been published.
+fn read_counter_nanos() -> Option<u64> {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
         return None;
@@ -134,6 +160,67 @@ pub fn now_nanos() -> Option<u64> {
     let elapsed = counter.wrapping_sub(START.load(Ordering::Relaxed));
     let period = PERIOD_FS.load(Ordering::Relaxed);
     Some(OFFSET_NS.load(Ordering::Relaxed) + elapsed.saturating_mul(period) / 1_000_000)
+}
+
+/// Publish this tick's anchor: the counter's reading and the TSC of the same
+/// instant, plus the ratio the two make with the previous anchor.
+///
+/// Called from the scheduler's tick, once per period, on the core the PIT
+/// reaches. The ratio is re-measured every time, so the interpolation between
+/// ticks never rests on a frequency assumption that outlives one period - which
+/// is the whole reason the HPET was preferred over the TSC alone.
+pub fn sample_at_tick(tsc: u64) {
+    let Some(ns) = read_counter_nanos() else {
+        return;
+    };
+    let prev_ns = ANCHOR_NS.load(Ordering::Relaxed);
+    let prev_tsc = ANCHOR_TSC.load(Ordering::Relaxed);
+    let scale = if prev_tsc != 0 && tsc > prev_tsc && ns > prev_ns {
+        ((ns - prev_ns).saturating_mul(1_000_000) / (tsc - prev_tsc)).max(1)
+    } else {
+        NS_PER_MCYC.load(Ordering::Relaxed)
+    };
+    let seq = SEQ.load(Ordering::Relaxed);
+    SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    ANCHOR_NS.store(ns, Ordering::Relaxed);
+    ANCHOR_TSC.store(tsc, Ordering::Relaxed);
+    NS_PER_MCYC.store(scale, Ordering::Relaxed);
+    SEQ.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+/// Nanoseconds since the boot: the tick's anchor plus the TSC's delta since it,
+/// or `None` when this machine has no usable HPET and the TSC path in
+/// [`super::timer`] should answer instead.
+///
+/// Until the first tick publishes an anchor, and on a machine whose TSC ratio is
+/// not yet known, the counter is read directly - a handful of calls during the
+/// boot, never the steady state.
+pub fn now_nanos() -> Option<u64> {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let (ns, tsc, scale) = loop {
+        let seq = SEQ.load(Ordering::Acquire);
+        if seq & 1 != 0 {
+            continue;
+        }
+        let ns = ANCHOR_NS.load(Ordering::Relaxed);
+        let tsc = ANCHOR_TSC.load(Ordering::Relaxed);
+        let scale = NS_PER_MCYC.load(Ordering::Relaxed);
+        if SEQ.load(Ordering::Acquire) == seq {
+            break (ns, tsc, scale);
+        }
+    };
+    if ns == 0 || scale == 0 {
+        return read_counter_nanos();
+    }
+    // The fraction is clamped below one tick: an anchor that has not been
+    // refreshed yet must not report a reading past the tick that will replace
+    // it, or the clock would step forward and back across the boundary.
+    let tick_ns = 1_000_000_000 / super::timer::TICK_HZ as u64;
+    let delta = super::timer::rdtsc().saturating_sub(tsc);
+    let frac = (delta.saturating_mul(scale) / 1_000_000).min(tick_ns - 1);
+    Some(ns + frac)
 }
 
 /// The resolution the counter supports, or `None` when it is not the clock.

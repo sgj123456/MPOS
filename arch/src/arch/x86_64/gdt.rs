@@ -49,10 +49,52 @@ static GDT: Once<Gdt> = Once::new();
 /// `percpu::MAX_CPUS` is the same number (`docs/notes/` §15.52).
 pub const MAX_CORES: usize = 8;
 
-/// This core's slot in every per-core array below: its hardware index masked.
+/// This core's slot in every per-core array below: the task register's own
+/// answer where there is one (see [`core_slot`]), its hardware index masked
+/// otherwise.
 fn slot() -> usize {
-    (super::core_index() as usize) & (MAX_CORES - 1)
+    core_slot().unwrap_or_else(|| (super::core_index() as usize) & (MAX_CORES - 1))
 }
+
+/// This core's slot, read from the task register instead of the processor's id.
+///
+/// `STR` names the TSS descriptor this core loads, and [`init`] gives every
+/// core one of its own, appended in slot order - so the descriptor's index *is*
+/// the slot, one instruction and no memory. That matters because the
+/// alternative is `CPUID`, which is a trap out of a virtualised guest: the
+/// scheduler's table lock asks for this on every borrow, so a `cpuid` here put
+/// several traps in every system call (`hpet`'s header carries the
+/// measurement).
+///
+/// `None` before any TSS is loaded - the boot core before [`init`], an
+/// application processor before [`install_tss_here`] - where the caller falls
+/// back to the processor's id.
+pub fn core_slot() -> Option<usize> {
+    let first = TSS_FIRST_SELECTOR.load(core::sync::atomic::Ordering::Relaxed);
+    if first == 0 {
+        return None;
+    }
+    let tr: u16;
+    // SAFETY: `STR` is an unprivileged read of the task register; it writes one
+    // general register and touches no memory.
+    unsafe { core::arch::asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags)) };
+    if tr == 0 {
+        return None;
+    }
+    let index = (tr >> 3) as usize;
+    let first = (first >> 3) as usize;
+    // Two entries per TSS: `append` reserves the descriptor *and* its
+    // continuation, so `tss[1]` is two slots past `tss[0]` - 40 and 56 on this
+    // machine, indices 5 and 7. Dividing the distance by two is what turns a
+    // descriptor index back into a core slot; treating it as one slot apart put
+    // core 1 on core 2's TSS, and the four-core boot died mid-line at the
+    // handoff with two cores sharing one kernel-stack word.
+    let distance = index.checked_sub(first)?;
+    (distance % 2 == 0 && distance / 2 < MAX_CORES).then_some(distance / 2)
+}
+
+/// The selector [`init`] gave `tss[0]`, so [`core_slot`] can subtract it.
+static TSS_FIRST_SELECTOR: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
 /// The TSS, mutable through the cell because [`set_kernel_stack`] rewrites
 /// `RSP0` on every dispatch. Not a `static mut`: a cell makes the mutation
@@ -200,6 +242,10 @@ pub fn init() {
         }
     });
 
+    TSS_FIRST_SELECTOR.store(
+        gdt.selectors.tss[0].0,
+        core::sync::atomic::Ordering::Relaxed,
+    );
     unsafe {
         gdt.table.load();
         load_tss(gdt.selectors.tss[slot()]);
