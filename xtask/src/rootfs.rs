@@ -131,7 +131,7 @@ pub fn build_rootfs(build_dir: &Path, profile: &str, arch: Arch) -> Result<()> {
     let _guard = ImageGuard::new(
         disk_dev.clone(),
         mount_dir.clone(),
-        build_dir.join(NBD_LEASE),
+        build_dir.join(utils::NBD_LEASE),
     );
 
     if full_install {
@@ -1256,8 +1256,13 @@ fn attach_image(image: &Path, build_dir: &Path) -> Result<String> {
     // The device is written down before anything is done with it: a `SIGINT`
     // between here and `ImageGuard::drop` ends the process without unwinding,
     // and the next run has to be able to name what it has to clear.
-    fs::write(build_dir.join(NBD_LEASE), &disk_dev)
-        .with_context(|| format!("Failed to record {NBD_LEASE} in {}", build_dir.display()))?;
+    fs::write(build_dir.join(utils::NBD_LEASE), &disk_dev).with_context(|| {
+        format!(
+            "Failed to record {} in {}",
+            utils::NBD_LEASE,
+            build_dir.display()
+        )
+    })?;
 
     std::thread::sleep(Duration::from_secs(1));
     Ok(disk_dev)
@@ -1392,11 +1397,6 @@ fn mount_bind(src: &Path, dst: &Path) -> Result<()> {
     )?;
     Ok(())
 }
-
-/// The file recording which nbd device this build attached. A run that is
-/// killed cannot clean up after itself, so it leaves the name behind for the
-/// next one.
-const NBD_LEASE: &str = ".nbd-device";
 
 /// The header line every v2 stamp begins with, and the version gate.
 const STAMP_V2_HEADER: &str = "mpos rootfs stamp v2";
@@ -1767,18 +1767,10 @@ fn clear_stale_state(build_dir: &Path) {
     let mount_dir = build_dir.join("mnt");
     let still_mounted = utils::umount_recursively(&mount_dir);
 
-    let lease = build_dir.join(NBD_LEASE);
-    if let Ok(device) = fs::read_to_string(&lease) {
-        let device = device.trim();
-        if !device.is_empty() {
-            println!("rootfs: clearing {device}, left attached by an interrupted build");
-            let _ = Command::new("partx").args(["-d", device]).status();
-            let _ = Command::new("qemu-nbd")
-                .arg("--disconnect")
-                .arg(device)
-                .status();
-        }
-        let _ = fs::remove_file(&lease);
+    if let Some(device) = utils::release_stale_nbd(build_dir)
+        && !device.is_empty()
+    {
+        println!("rootfs: clearing {device}, left attached by an interrupted build");
     }
     // Same hazard as `ImageGuard::drop`: never `remove_dir_all` through a bind
     // mount that outlived the umount - it deletes the mounted-through tree.

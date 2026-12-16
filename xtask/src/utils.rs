@@ -513,30 +513,160 @@ fn kib(path: &Path) -> Result<f64> {
     Ok(fs::metadata(path)?.len() as f64 / 1024.0)
 }
 
-pub fn clean(build_dir: &Path) -> Result<()> {
-    let target = target_dir()?;
-    for dir in [build_dir.to_path_buf(), target] {
-        if dir.exists() {
-            println!("Cleaning {}", dir.display());
-            fs::remove_dir_all(&dir)
-                .with_context(|| format!("Failed to remove {}", dir.display()))?;
+/// What [`clean`] removes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CleanOptions {
+    /// Also remove `build/apk-cache/`, the Alpine package download cache.
+    /// Off by default: it is a cache, and deleting it makes the next rootfs
+    /// build download every package all over again.
+    pub purge_cache: bool,
+    /// Keep `target/` - the compiled `xtask` and the Rust build cache -
+    /// removing only the contents of `build/`.
+    pub keep_target: bool,
+}
+
+pub fn clean(build_dir: &Path, options: CleanOptions) -> Result<()> {
+    // An interrupted image build leaves the image mounted under `build/mnt`
+    // (and attached to an nbd device). `remove_dir_all` on a tree with a live
+    // mount either recurses into the mounted filesystem - whose files are
+    // root-owned, so the unprivileged caller dies with `Permission denied` -
+    // or deletes through a bind mount. Release both first; unmounting and
+    // detaching need root, which `clean_needs_root` asks for before this runs.
+    let still_mounted = umount_recursively(build_dir);
+    if still_mounted > 0 {
+        anyhow::bail!(
+            "Cannot clean {}: {still_mounted} filesystem(s) are still mounted under it",
+            build_dir.display()
+        );
+    }
+    if let Some(device) = release_stale_nbd(build_dir)
+        && !device.is_empty()
+    {
+        println!("Cleaning: detached {device}, left attached by an interrupted build");
+    }
+    if build_dir.exists() {
+        if options.purge_cache || !build_dir.join("apk-cache").exists() {
+            println!("Cleaning {}", build_dir.display());
+            fs::remove_dir_all(build_dir)
+                .with_context(|| format!("Failed to remove {}", build_dir.display()))?;
+        } else {
+            println!(
+                "Cleaning {} (keeping apk-cache; pass --purge-cache to remove it)",
+                build_dir.display()
+            );
+            clean_keeping_apk_cache(build_dir)?;
+        }
+    }
+    if !options.keep_target {
+        let target = target_dir()?;
+        if target.exists() {
+            println!("Cleaning {}", target.display());
+            fs::remove_dir_all(&target)
+                .with_context(|| format!("Failed to remove {}", target.display()))?;
         }
     }
     println!("Clean completed");
     Ok(())
 }
 
-/// True when `clean` needs root because an earlier build left a root-owned
-/// directory behind. Builds hand their output back to the user now, so this is
+/// Removes every entry in `dir` except `apk-cache/`. The directory itself
+/// stays so the cache survives the clean.
+fn clean_keeping_apk_cache(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_name() == "apk-cache" {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        let removed = if is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("Failed to remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The file recording which nbd device a build attached. A run that is killed
+/// cannot clean up after itself, so it leaves the name behind for the next one.
+pub const NBD_LEASE: &str = ".nbd-device";
+
+/// Detaches the nbd device a killed image build left attached, named by the
+/// lease file in `build_dir`, and removes the lease. Returns the device name
+/// when one was recorded, so the caller can report what it cleared. Needs
+/// root: both `partx -d` and `qemu-nbd --disconnect` do.
+pub fn release_stale_nbd(build_dir: &Path) -> Option<String> {
+    let lease = build_dir.join(NBD_LEASE);
+    let text = fs::read_to_string(&lease).ok()?;
+    let device = text.trim().to_string();
+    if !device.is_empty() && Path::new(&device).exists() {
+        let _ = Command::new("partx").args(["-d", &device]).status();
+        let _ = Command::new("qemu-nbd")
+            .arg("--disconnect")
+            .arg(&device)
+            .status();
+    }
+    let _ = fs::remove_file(&lease);
+    Some(device)
+}
+
+/// True when `clean` needs root: an earlier build left a root-owned directory
+/// behind, or an interrupted image build left its image mounted or attached.
+/// Builds hand their output back to the user now, so the ownership half is
 /// only about trees that predate that.
-pub fn clean_needs_root(build_dir: &Path) -> bool {
+pub fn clean_needs_root(build_dir: &Path, keep_target: bool) -> bool {
     if is_root() {
         return false;
     }
-    let target = target_dir().unwrap_or_default();
-    [build_dir.to_path_buf(), target]
-        .iter()
-        .any(|dir| dir.exists() && !owned_by_current_user(dir))
+    // A live mount under the build directory, or an nbd lease naming a device,
+    // can only be released as root - and `remove_dir_all` through a mount is
+    // exactly the failure this guard exists to avoid.
+    let prefix = build_dir.to_string_lossy();
+    let prefix = prefix.trim_end_matches('/');
+    if !mount_points_under(prefix).is_empty() {
+        return true;
+    }
+    if build_dir.join(NBD_LEASE).exists() {
+        return true;
+    }
+    if !owned_by_current_user(build_dir) {
+        return true;
+    }
+    if !keep_target {
+        let target = target_dir().unwrap_or_default();
+        if target.exists() && !owned_by_current_user(&target) {
+            return true;
+        }
+    }
+    build_dir.exists() && has_foreign_dir(build_dir, current_uid())
+}
+
+/// True when any directory at or under `tree` belongs to a user other than
+/// `uid`. A root-owned directory cannot be emptied by an unprivileged
+/// `remove_dir_all` even when every parent in the tree is the caller's - the
+/// directory's own mode is what refuses the unlink inside it.
+fn has_foreign_dir(tree: &Path, uid: u32) -> bool {
+    let Ok(entries) = fs::read_dir(tree) else {
+        // An unreadable tree is one the caller cannot remove anyway.
+        return true;
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if meta.uid() != uid {
+            return true;
+        }
+        dirs.push(path);
+    }
+    dirs.iter().any(|dir| has_foreign_dir(dir, uid))
 }
 
 fn owned_by_current_user(path: &Path) -> bool {
@@ -576,6 +706,17 @@ pub fn repair_ownership(build_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
+    // An interrupted image build leaves its image mounted under `build/mnt`,
+    // with the host's `/dev` and `/sys` bind-mounted into the staging tree.
+    // `chown -R` must not walk into those: it meets read-only `/sys` entries
+    // (failing the whole repair) and could change ownership of the host's own
+    // `/dev` nodes through the bind mount. Release the mounts (and the stale
+    // nbd attachment) with the same privilege the chown needs, and refuse to
+    // chown if any mount cannot be cleared.
+    for path in &strays {
+        clear_stale_image_as_root(path)?;
+    }
+
     println!("Handing root-owned build directories back to the user");
     let mut cmd = Command::new("sudo");
     cmd.arg("-E")
@@ -588,25 +729,94 @@ pub fn repair_ownership(build_dir: &Path) -> Result<()> {
     run_status(&mut cmd, "chown of root-owned build directories")
 }
 
+/// Releases what an interrupted image build left behind under `root`, all
+/// through `sudo` because `repair_ownership` runs before the command's own
+/// escalation: unmounts every filesystem at or under `root` (deepest first,
+/// polite pass then lazy detach - the same order as [`umount_recursively`]),
+/// detaches the nbd device named by the lease and removes the lease. Fails
+/// when anything is still mounted afterwards, because the next step
+/// (`chown -R`) would otherwise recurse through a live mount.
+fn clear_stale_image_as_root(root: &Path) -> Result<()> {
+    let prefix = root.to_string_lossy();
+    let prefix = prefix.trim_end_matches('/');
+    if !mount_points_under(prefix).is_empty() {
+        println!(
+            "Clearing filesystems left mounted under {} by an interrupted build",
+            root.display()
+        );
+        for point in mount_points_under(prefix) {
+            let _ = Command::new("sudo").arg("umount").arg(&point).status();
+        }
+        for point in mount_points_under(prefix) {
+            let _ = Command::new("sudo")
+                .arg("umount")
+                .args(["-l", &point])
+                .status();
+        }
+        let left = mount_points_under(prefix).len();
+        if left > 0 {
+            anyhow::bail!(
+                "Cannot repair ownership of {}: {left} filesystem(s) are still mounted under it",
+                root.display()
+            );
+        }
+    }
+    let lease = root.join(NBD_LEASE);
+    if let Ok(text) = fs::read_to_string(&lease) {
+        let device = text.trim().to_string();
+        if !device.is_empty() && Path::new(&device).exists() {
+            println!("Detaching {device}, left attached by an interrupted build");
+            let _ = Command::new("sudo")
+                .args(["partx", "-d"])
+                .arg(&device)
+                .status();
+            let _ = Command::new("sudo")
+                .args(["qemu-nbd", "--disconnect"])
+                .arg(&device)
+                .status();
+        }
+        let _ = Command::new("sudo").args(["rm", "-f"]).arg(&lease).status();
+    }
+    Ok(())
+}
+
 /// Gives every entry under `tree` (and `tree` itself) to `owner`, without
 /// following symlinks: a staged root filesystem holds links like
 /// `/bin/sh -> /bin/busybox`, and a chown that followed them would look for
-/// that path on the host.
+/// that path on the host. Mount points inside the tree are skipped whole: an
+/// interrupted build's image is still mounted there, and a staging tree binds
+/// the host's `/dev` and `/sys` in.
 pub fn chown_tree(tree: &Path, owner: Owner) -> Result<()> {
     if !tree.exists() {
         return Ok(());
     }
-    chown_children(tree, owner)?;
+    let prefix = tree.to_string_lossy();
+    let mounts: std::collections::HashSet<PathBuf> =
+        mount_points_under(prefix.trim_end_matches('/'))
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+    if mounts.contains(tree) {
+        return Ok(());
+    }
+    chown_children(tree, owner, &mounts)?;
     chown_one(tree, owner)
 }
 
-fn chown_children(dir: &Path, owner: Owner) -> Result<()> {
+fn chown_children(
+    dir: &Path,
+    owner: Owner,
+    mounts: &std::collections::HashSet<PathBuf>,
+) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
+        if mounts.contains(&path) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&path)?;
         chown_one(&path, owner)?;
         if meta.is_dir() {
-            chown_children(&path, owner)?;
+            chown_children(&path, owner, mounts)?;
         }
     }
     Ok(())
@@ -1190,6 +1400,120 @@ mod tests {
             Some(value) => unsafe { env::set_var("CARGO_TARGET_DIR", value) },
             None => unsafe { env::remove_var("CARGO_TARGET_DIR") },
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `clean` on a tree whose nested directory belongs to another user is the
+    /// state an interrupted image build leaves (`build/mnt`, created and
+    /// mounted by the root half): `remove_dir_all` fails with `Permission
+    /// denied` on its root-owned contents, so `clean` has to take root first.
+    #[test]
+    fn a_foreign_owned_subdirectory_makes_clean_need_root() {
+        let dir = scratch("clean-foreign");
+        let tree = dir.join("build");
+        fs::create_dir_all(tree.join("nested/deeper")).unwrap();
+        let uid = current_uid();
+        assert!(
+            !has_foreign_dir(&tree, uid),
+            "the test's own tree has no foreign directory"
+        );
+        assert!(
+            has_foreign_dir(&tree, uid.wrapping_add(1)),
+            "a directory owned by another user must be seen"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_nbd_lease_is_reported_and_removed() {
+        let dir = scratch("nbd-lease");
+        let lease = dir.join(NBD_LEASE);
+        assert_eq!(release_stale_nbd(&dir), None, "no lease, nothing to clear");
+
+        // An empty lease names no device but is still a leftover to remove.
+        fs::write(&lease, "\n").unwrap();
+        assert_eq!(release_stale_nbd(&dir), Some(String::new()));
+        assert!(!lease.exists(), "the empty lease is removed");
+
+        // A named device is returned so the caller can report it. A path that
+        // does not exist means there is nothing to detach, so no command runs.
+        fs::write(&lease, "/dev/nbd-that-does-not-exist\n").unwrap();
+        assert_eq!(
+            release_stale_nbd(&dir),
+            Some("/dev/nbd-that-does-not-exist".to_string())
+        );
+        assert!(!lease.exists(), "the lease is removed after clearing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recursive chown must not walk into a mount point: an interrupted
+    /// build's staging tree still has the image mounted under `build/mnt` with
+    /// the host's `/dev` and `/sys` bound inside it, and descending there both
+    /// fails on read-only entries and changes the host's device-node owners.
+    #[test]
+    fn chown_children_skips_mount_points_without_touching_them() {
+        if is_root() {
+            return;
+        }
+        let dir = scratch("chown-mounts");
+        let tree = dir.join("build");
+        let mounted = tree.join("mnt/sys");
+        fs::create_dir_all(&mounted).unwrap();
+        fs::write(mounted.join("inner"), "x").unwrap();
+
+        // A foreign uid makes every lchown fail for a non-root caller, so a
+        // walk that enters the mount point errors instead of touching it.
+        let owner = Owner {
+            uid: current_uid().wrapping_add(1),
+            gid: current_gid(),
+        };
+        let mut mounts = std::collections::HashSet::new();
+        mounts.insert(tree.join("mnt"));
+        chown_children(&tree, owner, &mounts).expect("the mount point is skipped whole");
+        let none = std::collections::HashSet::new();
+        assert!(
+            chown_children(&tree, owner, &none).is_err(),
+            "without the skip the walk enters the mount point"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `clean` keeps the Alpine download cache by default (it is a cache, not
+    /// an output: deleting it makes the next rootfs build fetch every package
+    /// again), drops the rest of `build/`, and honours `--purge-cache` and
+    /// `--keep-target`. `keep_target` is set here so the test never touches the
+    /// workspace's real `target/`.
+    #[test]
+    fn clean_keeps_the_apk_cache_unless_purged() {
+        let dir = scratch("clean-apk-cache");
+        let build = dir.join("build");
+        let apk = build.join("apk-cache/x86_64/pkg.apk");
+        fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        fs::write(&apk, "pkg").unwrap();
+        fs::create_dir_all(build.join("mnt/root")).unwrap();
+        fs::write(build.join("image.img"), "img").unwrap();
+
+        clean(
+            &build,
+            CleanOptions {
+                purge_cache: false,
+                keep_target: true,
+            },
+        )
+        .unwrap();
+        assert!(apk.exists(), "the package cache survives a plain clean");
+        assert!(!build.join("mnt").exists(), "the staging tree is removed");
+        assert!(!build.join("image.img").exists(), "the image is removed");
+
+        clean(
+            &build,
+            CleanOptions {
+                purge_cache: true,
+                keep_target: true,
+            },
+        )
+        .unwrap();
+        assert!(!build.exists(), "purge removes the cache and the directory");
         let _ = fs::remove_dir_all(&dir);
     }
 }

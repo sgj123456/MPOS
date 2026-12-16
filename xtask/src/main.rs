@@ -162,8 +162,19 @@ enum Commands {
     /// machine image, hand-built probe trees, and logs or scratch directories
     /// older than a week - and leave the canonical images alone
     Prune,
-    /// Remove the build and target directories
-    Clean,
+    /// Remove the build and target directories (keeping the Alpine package
+    /// download cache unless `--purge-cache` is given)
+    Clean {
+        /// Also remove `build/apk-cache/`, the Alpine package download cache.
+        /// Kept by default so a clean does not force every package to be
+        /// downloaded again on the next rootfs build.
+        #[arg(long)]
+        purge_cache: bool,
+        /// Keep `target/` (the compiled `xtask` and the Rust build cache);
+        /// remove only the contents of `build/`.
+        #[arg(long)]
+        keep_target: bool,
+    },
 }
 
 impl Commands {
@@ -180,7 +191,7 @@ impl Commands {
             Commands::Depgraph => "depgraph",
             Commands::Clippy => "clippy",
             Commands::Prune => "prune",
-            Commands::Clean => "clean",
+            Commands::Clean { .. } => "clean",
         }
     }
 }
@@ -223,8 +234,13 @@ fn main() -> Result<()> {
 
     // A build from before this command knew about ownership can leave a
     // root-owned `build/` or `target/` behind, and cargo cannot write into a
-    // root-owned tree. Repair it before anything tries to.
-    utils::repair_ownership(&build_dir)?;
+    // root-owned tree. Repair it before anything tries to - except for `clean`,
+    // which deletes the tree and takes root itself: a `chown -R` over a build
+    // directory whose image is still mounted would walk into the mounted
+    // filesystem and chown the guest's files.
+    if !matches!(cli.command, Commands::Clean { .. }) {
+        utils::repair_ownership(&build_dir)?;
+    }
 
     // Whether the kernel is already built for this command. It is true in the
     // sudo half of a build, which is the one process that must never run
@@ -307,7 +323,7 @@ fn main() -> Result<()> {
         | Commands::Depgraph
         | Commands::Clippy => false,
         Commands::Prune => false,
-        Commands::Clean => utils::clean_needs_root(&build_dir),
+        Commands::Clean { keep_target, .. } => utils::clean_needs_root(&build_dir, *keep_target),
         // Root only where the pipeline needs to *exec* the tree it just laid:
         // the first machine's applet farm is `chroot <staging> /bin/busybox
         // --install -s`, and a chroot is root. The second machine cannot run its
@@ -529,7 +545,16 @@ fn dispatch(
         Commands::Depgraph => depgraph::run(&utils::project_root()?),
         Commands::Clippy => clippy::run(&utils::project_root()?),
         Commands::Prune => prune::run(build_dir),
-        Commands::Clean => utils::clean(build_dir),
+        Commands::Clean {
+            purge_cache,
+            keep_target,
+        } => utils::clean(
+            build_dir,
+            utils::CleanOptions {
+                purge_cache,
+                keep_target,
+            },
+        ),
     }
 }
 
@@ -569,6 +594,13 @@ fn sudo_command(
     if carry_force_full && env::var_os("MPOS_XTASK_FORCE_FULL").is_some() {
         sudo.arg("MPOS_XTASK_FORCE_FULL=1");
     }
+    let clean_flags = match &command {
+        Commands::Clean {
+            purge_cache,
+            keep_target,
+        } => (*purge_cache, *keep_target),
+        _ => (false, false),
+    };
     sudo.arg(exe)
         .arg("--build-dir")
         .arg(build_dir)
@@ -581,6 +613,12 @@ fn sudo_command(
         .arg("--arch")
         .arg(arch.name())
         .arg(command.name());
+    if clean_flags.0 {
+        sudo.arg("--purge-cache");
+    }
+    if clean_flags.1 {
+        sudo.arg("--keep-target");
+    }
     if let Some(mode) = mode {
         sudo.arg("--mode").arg(mode.name());
     }
