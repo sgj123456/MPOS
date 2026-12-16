@@ -37,7 +37,7 @@
 
 [default]
 # Alpine mirror URL
-rootfs.mirror = "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+rootfs.mirror = "https://mirrors.aliyun.com/alpine/"
 # Alpine branch
 rootfs.branch = "edge"
 # The machine itself is deliberately not a key here. The package architecture

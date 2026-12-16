@@ -22,7 +22,7 @@
 
 [default]
 # Alpine mirror URL
-initramfs.mirror = "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+initramfs.mirror = "https://mirrors.aliyun.com/alpine/"
 # Alpine branch
 initramfs.branch = "edge"
 # The repository components to fetch, in the order apk should look in them.
