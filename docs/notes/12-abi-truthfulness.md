@@ -107,3 +107,80 @@ The first version of `mpos-contracts` had its own shape - `pre!(cond, "why")` as
 _Anchors:_
 - (AGENTS.md §3 rule 2). `Range` is that shape: it returns `Option` so the caller
 
+
+## §12.10 What a descriptor that is not a file says it is — the pipe and the socket (item 462)
+
+**The report.** `cargo r` in the guest answered a warning instead of a build:
+
+```
+warning: failed to connect to jobserver from environment variable
+`CARGO_MAKEFLAGS="-j --jobserver-fds=3,5 --jobserver-auth=3,5"`: file descriptor
+3 from the jobserver environment variable value is not a pipe
+```
+
+The build then succeeded, which is why it read as noise. It is not: cargo's
+jobserver client fstats the descriptors `CARGO_MAKEFLAGS` names and requires
+`S_ISFIFO` of them, so the machine was telling its own build tool that the two
+ends of a pipe were regular files.
+
+**Measured.** A throwaway initramfs whose `/init` runs the probe
+(`docs/notes/probes/probe_desc_mode.c` for the host half; the guest half is the
+same shapes through raw `syscall`, `fstat` into a 144-byte record):
+
+| descriptor | this kernel, before | the host |
+|---|---|---|
+| anonymous pipe | `0o100644` - **`S_IFREG`** | `0o010600` - `S_IFIFO|0600` |
+| `socketpair` end | `0o100644` - **`S_IFREG`** | `0o140777` - `S_IFSOCK|0777` |
+| `/dev/null` | `0o020666` | `0o020666` |
+| ordinary file | `0o100644` | `0o100644` |
+
+So the type tag was right for every node with a *name* and wrong for both
+anonymous families - which is exactly the line the code draws.
+
+**The cause.** `vfs::pipe::pair_ends` minted both ends of an anonymous pipe with
+`kind: NodeKind::File`, and its own comment claimed Linux answers `File` there
+and `S_IFIFO` only for a FIFO opened through a name; `DuplexEnd::metadata` did
+the same for a `socketpair` half, with a comment saying the vocabulary had "no
+better word". Measured, Linux's `pipefs` inode *is* `S_IFIFO|0600` and any socket
+descriptor is `S_IFSOCK|0777` (a *name* a socket is bound to carries the umask's
+answer, `0o140755` - the one row that matches this kernel's `Socket` default).
+With `kind: File` the stat door's `mode_of` formatted `S_IFREG|0644` for both.
+
+**The fix.** The anonymous pair is `NodeKind::Fifo` with a per-end `mode` of
+`0o600`, and a FIFO's own ends carry `0` so their name's word is what stands
+(`Channel` has no mode of its own yet - the divergence below). `DuplexEnd`
+reports `NodeKind::Socket` and `mode()` `0o777`. Nothing new polices anything:
+`reported_mode` already passes a node's nonzero `mode()` through without
+claiming `keeps_modes`, so a pipe still answers "not policed" to `may_as` and its
+reads and writes are its handler's business, not a permission check's.
+
+**After.** The same guest probe: pipe `0o010600`, `socketpair` `0o140777`,
+`/dev/null` and the ordinary file unchanged.
+
+**Why it mattered beyond the warning.** Every `S_ISFIFO`/`S_ISSOCK` reader was
+misled: cargo's jobserver could never connect (so a build script that spawns
+`rustc` shares no tokens), `test -p`, `find -type p` and the `tar`/`zstd` stdin
+checks all read a pipe as an ordinary file, and `ps`/`lsof` typed descriptors
+wrong.
+
+**Pins.** Host `vfs::pipe` tests `a_pipe_is_a_fifo_with_the_missing_permissions`
+(kind, mode, and that a pipe is still *not* policed) and
+`a_socketpair_end_is_a_socket`; the guest's `t-fstat` grew six claims - a pipe
+is `S_IFIFO` and `0600`, a socketpair end is `S_IFSOCK` and `0777`, each with its
+own "the call succeeded" - and the probe above is the instrument both numbers
+came from. The claims are the vfs's, so both machines run `t-fstat`; this round's
+gate was x86_64.
+
+**Named divergence.** A *named* FIFO's **descriptor** still reports the kind
+default `0o010644` rather than the mode its name carries: `Channel` has no mode
+to hand its ends (`mode: 0`, so `reported_mode` defers to the kind), and `stat`
+of the name - the node's own word - is unaffected. That one is the code's shape
+rather than a measurement of this round: the guest's root refuses `mknodat` for
+*every* type (`S_IFIFO`, `S_IFCHR`, `S_IFSOCK` and `S_IFREG` all answer `EINVAL`
+there, in an initramfs boot), which is its own question and not this entry's.
+
+Gate `build/gate-desc-mode2.log`: `cargo xtask test --arch x86_64` `PASS 389
+programs, 6 lanes, kunit 528/0` in 56 s; `cargo xtask clippy` within the ratchet;
+both kernel targets build; both fmt workspaces clean. (This round's first sweep
+read 90 s against the previous 60 s and the rerun 56 s - the host carrying this
+round's own guests, the same reading §10.17 records.)

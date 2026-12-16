@@ -328,10 +328,17 @@ pub struct PipeEnd {
     /// socketpair's; the measurement and why the two answer differently are
     /// on [`pair_ends`].
     partial_break_signals: bool,
-    /// The node kind `stat` reports for a description of this end. `File` for an
-    /// anonymous pipe; `Fifo` for one opened through a FIFO's name, whose
-    /// description Linux reports as `S_IFIFO` like the name itself.
+    /// The node kind `stat` reports for a description of this end: `Fifo` for
+    /// both an anonymous pipe and one opened through a FIFO's name, because
+    /// Linux's `pipefs` inode *is* `S_IFIFO` (measured: an anonymous pipe's
+    /// `st_mode` is `0o010600`, `docs/notes/probes/probe_desc_mode.c`). Naming
+    /// only the FIFO here read as `S_IFREG`, and a jobserver client that asks
+    /// `S_ISFIFO` of its descriptor refused a pipe that was one.
     kind: NodeKind,
+    /// The permission bits `stat` reports for this end, or `0` to let the kind
+    /// decide. An anonymous pipe is `0600` on Linux and a named FIFO carries
+    /// its name's own word; the two cannot share one default.
+    mode: u32,
     /// The inode a FIFO's end reports, so `fstat` of an opened FIFO names the
     /// node the name does. Zero for an anonymous pipe, which has none.
     ino: Ino,
@@ -387,7 +394,8 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
             closed_write: AtomicBool::new(false),
             nonblocking: AtomicBool::new(false),
             partial_break_signals,
-            kind: NodeKind::File,
+            kind: NodeKind::Fifo,
+            mode: 0o600,
             ino,
         })
     };
@@ -408,6 +416,11 @@ fn pair_ends(partial_break_signals: bool) -> (Arc<PipeEnd>, Arc<PipeEnd>) {
 pub struct Channel {
     state: Arc<crate::sync::spin::RefLock<PipeState>>,
     kind: NodeKind,
+    /// The permission bits a *description* of this channel reports, or `0` to
+    /// let the kind's default stand. A FIFO's word belongs to its name, which
+    /// the name's own `stat` answers; the descriptor keeps the default until
+    /// the node's mode is carried here too (a named divergence).
+    mode: u32,
     ino: Ino,
 }
 
@@ -416,6 +429,7 @@ impl Channel {
     /// is the one that finds no peer and may park.
     pub fn new(kind: NodeKind, ino: Ino) -> Channel {
         Channel {
+            mode: 0,
             state: Arc::new(RefLock::new(PipeState {
                 data: Ring::new(),
                 capacity: CAPACITY,
@@ -501,6 +515,7 @@ impl Channel {
             // signal for its partial write exactly as an anonymous pipe's.
             partial_break_signals: true,
             kind: self.kind,
+            mode: self.mode,
             ino: self.ino,
         }))
     }
@@ -1236,6 +1251,13 @@ impl Inode for PipeEnd {
         }
     }
 
+    /// The permission bits `stat` reports for this end. An anonymous pipe is
+    /// `0600` on Linux; a FIFO's ends defer to the mode its name carries
+    /// (`0`), which the name's own `stat` answers.
+    fn mode(&self) -> u32 {
+        self.mode
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -1665,13 +1687,24 @@ impl Inode for DuplexEnd {
 
     fn metadata(&self) -> Metadata {
         // A stream socket has no size, and nothing but the ends holds it. The
-        // kind is `File` because the filesystem's vocabulary has no better
-        // word for "anonymous byte channel" - the same answer pipes give.
+        // kind is `Socket`, which is what Linux reports for *any* socket
+        // descriptor - measured: a `socketpair` end's `st_mode` is `0o140777`
+        // (`docs/notes/probes/probe_desc_mode.c`). `File` here was the same
+        // mistake the anonymous pipe made, and for the same reason: the
+        // filesystem's vocabulary has a word for it.
         Metadata {
             ino: 0,
-            kind: NodeKind::File,
+            kind: NodeKind::Socket,
             size: 0,
         }
+    }
+
+    /// Linux's socket mode for a descriptor: `S_IFSOCK|0777`, the word
+    /// `unix_bind` puts on a socket's inode. A *name* a socket is bound to
+    /// carries the umask's answer (`0777 & ~umask`, measured `0o140755`), which
+    /// is `mode_of`'s `Socket` default and stays with the name.
+    fn mode(&self) -> u32 {
+        0o777
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
@@ -1726,6 +1759,41 @@ mod tests {
             "a pipe did not name itself"
         );
         assert_eq!(write.fd_name(), read.fd_name());
+    }
+
+    /// What `stat` reports a pipe's type and mode as - the pair a jobserver
+    /// client reads as `S_ISFIFO(fstat(fd).st_mode)`.
+    ///
+    /// Measured on the host (`docs/notes/probes/probe_desc_mode.c`): an
+    /// anonymous pipe is `S_IFIFO|0600`, and a FIFO's *description* defers to
+    /// the word its name carries, so its end reports none of its own. The
+    /// counterfactual is the guest's own reading before this: `st_mode`
+    /// `0o100644` - a regular file - for a pipe that was one.
+    #[test]
+    fn a_pipe_is_a_fifo_with_the_missing_permissions() {
+        let (read, write) = pair();
+        for end in [&read, &write] {
+            assert_eq!(end.metadata().kind, NodeKind::Fifo, "a pipe is S_IFIFO");
+            assert_eq!(end.mode(), 0o600, "a pipe is 0600");
+            // Reported without being *kept*: a pipe has no chmod, and saying it
+            // keeps modes would put every read and write through `may_as`.
+            assert!(!end.keeps_modes(), "a pipe must not police its own modes");
+        }
+        // A named FIFO's end has the name's word, not the pipe's.
+        let ch = Channel::new(NodeKind::Fifo, 9);
+        let end = ch.open(Role::Read, true).unwrap();
+        assert_eq!(end.metadata().kind, NodeKind::Fifo);
+        assert_eq!(end.mode(), 0, "a FIFO's end defers to its name");
+    }
+
+    /// A socketpair's end is a socket - `S_IFSOCK|0777`, which is what Linux
+    /// reports for any socket descriptor (`unix_bind` puts that word on the
+    /// inode; a bound *name* carries the umask's answer, `0o140755`).
+    #[test]
+    fn a_socketpair_end_is_a_socket() {
+        let (a, _b) = DuplexEnd::pair(UCred::default());
+        assert_eq!(a.metadata().kind, NodeKind::Socket, "a socket is S_IFSOCK");
+        assert_eq!(a.mode(), 0o777, "a socket descriptor is 0777");
     }
 
     #[test]

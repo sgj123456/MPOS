@@ -5,7 +5,12 @@
 //! and consistency: `st_size` must equal what reading the file actually yields,
 //! `st_mode` must say regular file, directories report `nlink` 2, two stats of
 //! one fd agree, a descriptor that is not open answers EBADF, and a buffer the
-//! kernel cannot write answers EFAULT.
+//! kernel cannot write answers EFAULT. It also pins **what a descriptor that is
+//! not a file says it is**: an anonymous pipe is `S_IFIFO|0600` and a
+//! `socketpair` end is `S_IFSOCK|0777`, measured on the host
+//! (`docs/notes/probes/probe_desc_mode.c`); this kernel answered
+//! `S_IFREG|0644` for both, and a jobserver client that asks `S_ISFIFO` of its
+//! own descriptor refused a pipe that was one (`docs/notes/` §12.10).
 //!
 //! # The fixture is this test's own file now
 //!
@@ -47,6 +52,8 @@ use mpos_user_tests::Report;
 use rustix::fd::{AsRawFd, BorrowedFd};
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use rustix::io::{Errno, read};
+use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use rustix::pipe::pipe;
 
 /// The file this test owns, in place of the no-std version's `/etc/motd`.
 const FILE: &str = "/tmp/t-fstat_file";
@@ -182,6 +189,71 @@ fn main() {
         "fstat on a bad fd answers EBADF",
         matches!(fstat(missing), Err(Errno::BADF)),
     );
+
+    // A descriptor that is not a file says so. Linux's `pipefs` inode is
+    // `S_IFIFO|0600` and any socket descriptor is `S_IFSOCK|0777` - measured on
+    // the host, and the shape a jobserver client's `S_ISFIFO(fstat(fd))` reads.
+    match pipe() {
+        Ok((rd, wr)) => {
+            match fstat(&rd) {
+                Ok(st) => {
+                    r.check("fstat on a pipe succeeds", true);
+                    r.check(
+                        "a pipe is S_IFIFO",
+                        FileType::from_raw_mode(st.st_mode).is_fifo(),
+                    );
+                    r.check("a pipe's mode is 0600", st.st_mode & 0o7777 == 0o600);
+                }
+                Err(_) => {
+                    r.check("fstat on a pipe succeeds", false);
+                    r.check("a pipe is S_IFIFO", false);
+                    r.check("a pipe's mode is 0600", false);
+                }
+            }
+            drop(wr);
+        }
+        Err(e) => {
+            r.check(&format!("a pipe is made (got {e})"), false);
+            r.check("fstat on a pipe succeeds", false);
+            r.check("a pipe is S_IFIFO", false);
+            r.check("a pipe's mode is 0600", false);
+        }
+    }
+
+    match socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::empty(),
+        None,
+    ) {
+        Ok((a, b)) => {
+            match fstat(&a) {
+                Ok(st) => {
+                    r.check("fstat on a socketpair end succeeds", true);
+                    r.check(
+                        "a socket descriptor is S_IFSOCK",
+                        FileType::from_raw_mode(st.st_mode).is_socket(),
+                    );
+                    r.check(
+                        "a socket descriptor's mode is 0777",
+                        st.st_mode & 0o7777 == 0o777,
+                    );
+                }
+                Err(_) => {
+                    r.check("fstat on a socketpair end succeeds", false);
+                    r.check("a socket descriptor is S_IFSOCK", false);
+                    r.check("a socket descriptor's mode is 0777", false);
+                }
+            }
+            drop(b);
+        }
+        Err(e) => {
+            r.check(&format!("a socketpair is made (got {e})"), false);
+            r.check("fstat on a socketpair end succeeds", false);
+            r.check("a socket descriptor is S_IFSOCK", false);
+            r.check("a socket descriptor's mode is 0777", false);
+        }
+    }
 
     // A directory: S_IFDIR in st_mode, nlink 2 for an *empty* one.
     let _ = std::fs::remove_dir_all(DIR);
