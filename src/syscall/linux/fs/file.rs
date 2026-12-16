@@ -197,7 +197,11 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
         if let Err(e) = crate::vfs::may_create_in(&dir) {
             return err_of(e);
         }
-        let file = match dir.create_tmpfile() {
+        let file = match if mode & 0o7777 != 0 {
+            dir.create_tmpfile_with_mode(masked_mode(mode))
+        } else {
+            dir.create_tmpfile()
+        } {
             Ok(file) => file,
             Err(e) => return err_of(e),
         };
@@ -207,9 +211,6 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
         // extraction is that caller: apk unpacks a file through `O_TMPFILE`
         // and links it in, so a mode dropped here is a setuid helper that
         // arrives as 0644 and refuses to run.
-        if mode & 0o7777 != 0 {
-            file.set_mode(masked_mode(mode));
-        }
         let fd = match crate::vfs::open_inode(file) {
             Ok(fd) => fd,
             Err(e) => return err_of(e),
@@ -361,7 +362,12 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
                     .map(|dir| (dir, alloc::string::String::from(name))),
                 Err(_) => None,
             };
-            if let Err(e) = crate::vfs::create_file_opt(path, Some(base.clone())) {
+            if let Err(e) = if mode & 0o7777 != 0 {
+                crate::vfs::create_file_opt_with_mode(path, Some(base.clone()), masked_mode(mode))
+                    .map(|_| ())
+            } else {
+                crate::vfs::create_file_opt(path, Some(base.clone())).map(|_| ())
+            } {
                 return err_of(e);
             }
             created = true;
@@ -370,17 +376,6 @@ fn open_linux(path: &str, flags: usize, mode: u32, base: Arc<dyn Inode>) -> isiz
                 // carries no `IN_ISDIR` - and the bit has to come from the
                 // child rather than from the directory the name landed in.
                 crate::vfs::inotify::emit_child(&dir, crate::vfs::inotify::IN_CREATE, &name, false);
-            }
-            // A file born through `open(O_CREAT, mode)` carries that mode, and
-            // this is how a package is unpacked: `apk` writes every extracted
-            // file's mode here - setuid helpers and executable scripts
-            // included - and a kernel that drops the argument hands back a
-            // tree of 0644 files. Only a *creation* sets it: on a name that
-            // already exists the argument is ignored, as the man page says.
-            if mode & 0o7777 != 0
-                && let Ok(created) = crate::vfs::resolve_opt(path, Some(base.clone()))
-            {
-                created.set_mode(masked_mode(mode));
             }
             crate::vfs::open_opt(path, Some(base), flags)
         }
@@ -2068,9 +2063,8 @@ pub fn mkdirat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     if let Err(e) = crate::vfs::may_create_in(&parent) {
         return err_of(e);
     }
-    match parent.create(name, NodeKind::Dir, None) {
+    match parent.create_with_mode(name, NodeKind::Dir, None, masked_mode(args[2] as u32)) {
         Ok(created) => {
-            created.set_mode(masked_mode(args[2] as u32));
             let is_dir = created.metadata().kind == crate::vfs::NodeKind::Dir;
             crate::vfs::inotify::emit_child(&parent, crate::vfs::inotify::IN_CREATE, name, is_dir);
             let _ = created;
@@ -8982,9 +8976,8 @@ pub fn handle_mknodat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
         }
         _ => None,
     };
-    match parent.create(name, kind, rdev) {
+    match parent.create_with_mode(name, kind, rdev, masked_mode(args[2] as u32)) {
         Ok(created) => {
-            created.set_mode(masked_mode(args[2] as u32));
             let is_dir = created.metadata().kind == crate::vfs::NodeKind::Dir;
             crate::vfs::inotify::emit_child(&parent, crate::vfs::inotify::IN_CREATE, name, is_dir);
             let _ = created;

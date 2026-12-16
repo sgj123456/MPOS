@@ -463,7 +463,7 @@ impl Core {
                     // must not leave the old bytes at its tail either.
                     let first = first as u64;
                     let phys = start + (l - first);
-                    self.update_block(phys, |page| {
+                    self.update_block_fresh(phys, |page| {
                         page.fill(0);
                         true
                     });
@@ -521,7 +521,7 @@ impl Core {
                                 // leaf node), and the only shape that cannot be
                                 // represented here without a tree split.
                                 for n in 0..len {
-                                    self.update_block(start + n, |page| {
+                                    self.update_block_fresh(start + n, |page| {
                                         page.fill(0);
                                         true
                                     });
@@ -563,7 +563,7 @@ impl Core {
                     // The leaf is full: no room to split the run, so the rest
                     // of it becomes written zeros rather than stale bytes.
                     for n in 0..len {
-                        self.update_block(start + n, |page| {
+                        self.update_block_fresh(start + n, |page| {
                             page.fill(0);
                             true
                         });

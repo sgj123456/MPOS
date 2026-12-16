@@ -557,6 +557,37 @@ impl Drop for JournalGuard<'_> {
     }
 }
 
+/// The journal superblock block (logical journal block 0) and its parsed
+/// fields, held by the mount between transactions.
+///
+/// Every transaction reads the head, names itself in it and clears it again.
+/// Going to the device for those three reads made each transaction pay a
+/// device round trip per phase for bytes this mount itself was the last to
+/// write; the gate is held across a transaction, so the cached copy cannot
+/// drift from another writer.
+struct JournalHead {
+    block: alloc::vec::Vec<u8>,
+    /// The journal superblock as it is on the device.
+    superblock: mpos_ext4::journal::Super,
+    /// The next free logical block of the log ring, and the sequence number
+    /// the next appended transaction carries.
+    next_pos: usize,
+    next_sequence: u32,
+    /// The newest bytes of every block named by a committed transaction that
+    /// has not been checkpointed home yet. A later transaction over the same
+    /// block replaces its entry: checkpoint writes the final bytes once, and a
+    /// read that misses the cache is served from here instead of the device's
+    /// older home copy.
+    pending_home: BTreeMap<u64, alloc::vec::Vec<u8>>,
+    pending_bytes: usize,
+}
+
+/// How many bytes of deferred home blocks may accumulate in memory before a
+/// checkpoint flushes them. Bounded so a long run of metadata transactions
+/// cannot grow the journal's pending map without limit; the checkpoint also
+/// coalesces repeated edits of one block into one home write.
+const PENDING_HOME_MAX: usize = 1024 * 1024;
+
 /// One block a transaction must write, with the bytes to write there.
 ///
 /// `slot` names the cache way the bytes were claimed out of when they came
@@ -663,6 +694,9 @@ struct Core {
     /// driver never writes the journal inode, so its shape is the mount's
     /// constant (§3.62).
     journal_meta: RefLock<Option<(InodeData, u64)>>,
+    /// The journal's superblock block and parsed fields, once read from the
+    /// device and after every transaction this mount commits.
+    journal_head: RefLock<Option<JournalHead>>,
     /// Whether an operation is open on this mount, for the write path's fast
     /// check: false costs one atomic load, and true means the map below may
     /// hold the block being asked about.
@@ -1002,6 +1036,7 @@ impl Core {
             journaling: core::sync::atomic::AtomicBool::new(false),
             journal_gate: JournalGate::new(),
             journal_meta: RefLock::new(None),
+            journal_head: RefLock::new(None),
             operation: core::sync::atomic::AtomicBool::new(false),
             edits: RefLock::new(None),
             dev,
@@ -1325,6 +1360,11 @@ impl Core {
         let _gate = self.journal_gate.acquire();
         self.journaling.store(true, Ordering::SeqCst);
         let replayed = self.replay_journal_locked();
+        // Replay writes the head through the block cache, so the parsed copy
+        // taken while reading the log is stale from here on.
+        crate::sync::irq::with(|cs| {
+            *self.journal_head.borrow(cs).borrow_mut() = None;
+        });
         self.journaling.store(false, Ordering::SeqCst);
         replayed
     }
@@ -1365,7 +1405,11 @@ impl Core {
             let start_block = self
                 .extent_lookup(&data, 0)
                 .ok_or("the journal has no first block")?;
-            let next = superblock.sequence.wrapping_add(2);
+            // Replay names the next transaction after every committed one it
+            // walked (`plan.next_sequence`), plus the measured `+1` offset the
+            // e2fsprogs replay leaves (a single transaction's `1` reads back
+            // `3`).
+            let next = plan.next_sequence.wrapping_add(1);
             self.update_block(start_block, |page| {
                 page[24..28].copy_from_slice(&next.to_be_bytes());
                 page[28..32].copy_from_slice(&0u32.to_be_bytes());
@@ -1560,6 +1604,17 @@ impl Core {
     /// Make `block` resident, whatever it takes. The wait conditions read
     /// the cache through their own borrow, which is the ordinary case.
     fn ensure_block(&self, block: u64) {
+        self.ensure_block_mode(block, false);
+    }
+
+    /// Make `block` resident with a zero-filled slot and no device read: the
+    /// state a block the allocator just handed out has, whose previous
+    /// contents are not part of any file that maps it now.
+    fn ensure_block_zeroed(&self, block: u64) {
+        self.ensure_block_mode(block, true);
+    }
+
+    fn ensure_block_mode(&self, block: u64, zero: bool) {
         enum Step {
             Ready,
             /// Someone else's claim: park on it, naming the way it holds.
@@ -1648,6 +1703,35 @@ impl Core {
                     let me = claim_park::me();
                     note_fill_owner(Some(me.0));
                     mirror_scratch(true, false);
+                    if zero {
+                        let woken = crate::sync::irq::with(|cs| {
+                            let mut cache = self.cache.borrow(cs).borrow_mut();
+                            cache.end_fill_zero(claim)
+                        });
+                        note_fill_end();
+                        note_fill_owner(None);
+                        mirror_scratch(false, false);
+                        claim_park::wake(woken);
+                        return;
+                    }
+                    // A block with a committed journal transaction not yet
+                    // checkpointed home has newer bytes than the device holds:
+                    // fill from that pending copy instead of reading the older
+                    // home block back.
+                    if let Some(bytes) = self.pending_block(block)
+                        && bytes.len() == claim.scratch_mut().len()
+                    {
+                        claim.scratch_mut().copy_from_slice(&bytes);
+                        let woken = crate::sync::irq::with(|cs| {
+                            let mut cache = self.cache.borrow(cs).borrow_mut();
+                            cache.end_fill(claim)
+                        });
+                        note_fill_end();
+                        note_fill_owner(None);
+                        mirror_scratch(false, false);
+                        claim_park::wake(woken);
+                        return;
+                    }
                     set_in_transfer(me, true);
                     self.dev.read_at(claim.offset(), claim.scratch_mut());
                     set_in_transfer(me, false);
@@ -1675,6 +1759,15 @@ impl Core {
         let width = self.with_cache(|cache| cache.run_width(&*self.dev, want, self.block_size()));
         if width <= 1 {
             self.ensure_block(block);
+            return;
+        }
+        // A pending journal block's newest bytes live in memory, not on the
+        // device: a run that spans one falls back to per-block fills, which
+        // consult the pending map.
+        if (0..width).any(|index| self.has_pending(block + index as u64)) {
+            for index in 0..width {
+                self.ensure_block(block + index as u64);
+            }
             return;
         }
         enum Step {
@@ -1895,29 +1988,37 @@ impl Core {
         })
     }
 
-    /// Make sure the cache no longer serves `block`: the next read loads it
-    /// from the medium.
+    /// Make the cache's resident copies hold the committed bytes a journal
+    /// transaction just wrote, as one update under the cache's lock.
     ///
-    /// A journal transaction calls this once its home blocks are durable. The
-    /// window it closes is narrow and real: the operation's edits live in its
-    /// map, not in the cache, so another core may miss this block mid-operation
-    /// and fill its way with the **old** bytes; left there, the clean stale way
-    /// would answer every later read for the rest of the boot (§3.127). A way
-    /// whose fill is still in flight is waited for, because the transfer lands
-    /// after this call otherwise.
-    fn forget_block(&self, block: u64) {
+    /// A way whose fill is still in flight is waited for first: its transfer
+    /// lands after this call otherwise, and would restore the old bytes over
+    /// the committed ones. A block this mount does not hold resident is left
+    /// alone - the next read loads the committed bytes from the medium.
+    ///
+    /// The whole claim set lands in one borrow so a reader on another core
+    /// sees either the state before the transaction or the whole of it, never
+    /// a directory whose entry is gone while its inode still has links, or an
+    /// inode whose new link count lacks the name that justifies it.
+    fn install_blocks(&self, claims: &[Claim]) {
         loop {
             let mut woken = Vec::new();
             let held = crate::sync::irq::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
-                if let Some(at) = cache.loading(block) {
-                    return Some(at);
+                if let Some((block, at)) = claims
+                    .iter()
+                    .find_map(|claim| cache.loading(claim.block).map(|at| (claim.block, at)))
+                {
+                    return Some((block, at));
                 }
-                woken = cache.forget(block);
+                for claim in claims {
+                    cache.install_resident(claim.block, &claim.bytes);
+                }
+                woken = cache.take_released();
                 None
             });
             claim_park::wake(woken);
-            let Some(at) = held else { return };
+            let Some((block, at)) = held else { return };
             claim_park::wait(
                 SLOT_WAIT,
                 || !self.with_cache(|cache| cache.loading(block).is_some()),
@@ -2055,6 +2156,26 @@ impl Core {
         true
     }
 
+    /// [`Core::update_block_in_operation`] for a block the allocator just
+    /// handed out: the base is zeros (or this operation's own earlier edit),
+    /// never the device's previous owner of that block.
+    fn update_block_in_operation_fresh(
+        &self,
+        block: u64,
+        f: impl FnOnce(&mut [u8]) -> bool,
+    ) -> bool {
+        let mut bytes = alloc::vec![0u8; self.block_size()];
+        let _ = self.read_operation_block(block, &mut bytes);
+        if !f(&mut bytes) {
+            return false;
+        }
+        self.record_edit(block, bytes);
+        if self.operation_memory() > OPERATION_MAP_MAX {
+            self.commit_open_operation();
+        }
+        true
+    }
+
     /// Open an operation: from here until `end_operation`, this task's edits
     /// are collected in one map and made durable as one journal transaction.
     ///
@@ -2151,11 +2272,11 @@ impl Core {
             self.dev.flush();
         }
         // The home blocks are durable, so every way still holding an older
-        // copy is now wrong: forget them, and the next read loads what this
-        // transaction wrote (§3.127).
-        for claim in &claims {
-            self.forget_block(claim.block);
-        }
+        // copy is now wrong: replace the resident bytes with the committed
+        // ones, leaving metadata blocks (inode tables, bitmaps, directories)
+        // hot for the next syscall instead of dropping them and reading the
+        // same bytes back from the device (`docs/notes/` §3.127).
+        self.install_blocks(&claims);
         wrote
     }
 
@@ -2201,9 +2322,39 @@ impl Core {
         self.update_block_cached(block, f)
     }
 
+    /// [`Core::update_block`] for a block that was just allocated: its base is
+    /// zeros, not whatever the block held before, so no device read is needed
+    /// and none happens.
+    fn update_block_fresh(&self, block: u64, f: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        debug_assert!(
+            self.block_is_live(block),
+            "ext2 write to block {block}, past the end of the filesystem",
+        );
+        if !self.block_is_live(block) {
+            return false;
+        }
+        if self.editing_here() {
+            return self.update_block_in_operation_fresh(block, f);
+        }
+        if self.sb.has_journal {
+            let _gate = self.journal_gate.acquire();
+            return self.update_block_cached_mode(block, f, true);
+        }
+        self.update_block_cached_mode(block, f, true)
+    }
+
     /// [`Core::update_block`]'s ordinary path: the edit lands in the cache's
     /// dirty set and a write-back pass sends it.
     fn update_block_cached(&self, block: u64, f: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        self.update_block_cached_mode(block, f, false)
+    }
+
+    fn update_block_cached_mode(
+        &self,
+        block: u64,
+        f: impl FnOnce(&mut [u8]) -> bool,
+        fresh: bool,
+    ) -> bool {
         enum Step {
             Go {
                 changed: bool,
@@ -2230,7 +2381,11 @@ impl Core {
             // the write-back window is bounded, so a machine that dies loses
             // at most that many blocks rather than everything since the last
             // sync.
-            self.ensure_block(block);
+            if fresh {
+                self.ensure_block_zeroed(block);
+            } else {
+                self.ensure_block(block);
+            }
             let mut released = Vec::new();
             let step = crate::sync::irq::with(|cs| {
                 let mut cache = self.cache.borrow(cs).borrow_mut();
@@ -2254,10 +2409,13 @@ impl Core {
                 // cache again, and the declined arm still has to wake waiters.
                 let changed = {
                     let page = cache.page_mut(at);
+                    if fresh {
+                        page.fill(0);
+                    }
                     f(page)
                 };
                 let woken = cache.end_write(at);
-                if changed {
+                if changed || fresh {
                     cache.mark_dirty(at);
                 }
                 Step::Go { changed, woken }
@@ -2322,11 +2480,35 @@ impl Core {
         if !self.block_is_live(physical) {
             return Err("the journal names a block outside the filesystem");
         }
+        // The cached head is this mount's own latest committed state: every
+        // writer holds the journal gate, and replay drops the cache once it
+        // has rewritten the head through the block cache.
+        let cached_head = crate::sync::irq::with(|cs| {
+            self.journal_head
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .map(|head| head.superblock)
+        });
+        if let Some(superblock) = cached_head {
+            return Ok((data, superblock));
+        }
         let block_size = self.block_size();
         let mut page = alloc::vec![0u8; block_size];
         self.dev.read_at(physical * block_size as u64, &mut page);
         let superblock = mpos_ext4::journal::Super::parse(&page)
             .ok_or("the journal's superblock does not parse")?;
+        crate::sync::irq::with(|cs| {
+            let first = superblock.first as usize;
+            *self.journal_head.borrow(cs).borrow_mut() = Some(JournalHead {
+                block: page,
+                superblock,
+                next_pos: first,
+                next_sequence: superblock.sequence,
+                pending_home: BTreeMap::new(),
+                pending_bytes: 0,
+            });
+        });
         Ok((data, superblock))
     }
 
@@ -2384,49 +2566,27 @@ impl Core {
         done
     }
 
-    /// Write one committed transaction naming `claims`, apply them, then
-    /// checkpoint it.
+    /// Append one committed transaction to the journal ring.
     ///
-    /// The order is the crash rule (§3.53, §3.62, §3.127), and every phase ends
-    /// with the device told to make its own cache durable - the old shape
-    /// dirtied every block and let one write-back pass put them on the device
-    /// in cache-scan order, which can make the commit point precede its data:
-    ///
-    /// 1. the descriptor, its data blocks and the commit block reach the
-    ///    device, then a flush. The journal superblock still says `s_start = 0`
-    ///    here, so a crash leaves a log no mount replays and home blocks
-    ///    untouched;
-    /// 2. the journal superblock names the transaction (`s_start = s_first`,
-    ///    `s_sequence`). This is the commit point, and it is written **after**
-    ///    the flush above, so it can never name a transaction whose data is
-    ///    not durable;
-    /// 3. the home blocks are written the ordinary way, then a flush - a crash
-    ///    here replays the same committed transaction again;
-    /// 4. only once they are durable is the log declared clean (`s_start = 0`,
-    ///    the measured `+1` sequence), then a flush.
-    ///
-    /// The log's own blocks bypass the cache. That is what keeps a concurrent
-    /// write-back pass from claiming the commit point between phases: the
-    /// cache never holds a journal block, so `take_dirty` cannot hand one to
-    /// somebody else's flush. `journal_shape` reads the head from the device
-    /// for the same reason.
+    /// The transaction is durable as soon as its log bytes and commit block
+    /// have reached the device (the flush below): a crash after the commit is
+    /// replayed at mount. Its home blocks are **not** written here - they are
+    /// deferred into the pending map and coalesced by the next checkpoint,
+    /// which is what lets a create's six or seven-block transaction cost one
+    /// log write and one flush instead of four flushes and a home write per
+    /// syscall. The first transaction after a clean checkpoint also names
+    /// itself in the journal superblock before returning; later appends need no
+    /// superblock update because the log already names the oldest pending
+    /// transaction and replay walks consecutive commits from there.
     fn journal_transaction(
         &self,
         data: &InodeData,
         superblock: &mpos_ext4::journal::Super,
         claims: &[Claim],
     ) -> bool {
+        let _gate = self.journal_gate.acquire();
         let block_size = self.block_size();
         let count = claims.len();
-        let first = superblock.first as usize;
-        // The descriptor's tag width is the journal's own `64BIT` bit, read
-        // from its superblock: a wide journal's tags carry a high word, and
-        // laying narrow ones into it would leave a log even this driver's own
-        // replay (`Super::wide_tags`) misreads. The shape was refused here
-        // until §3.128; the refusal meant every transaction on a `64BIT`
-        // journal - which is what `mke2fs` lays on a 64-bit filesystem, the
-        // installed image included - fell back to direct writes and lost the
-        // all-or-nothing promise the journal exists for.
         let wide = superblock.wide_tags();
         let physical = |logical: usize| -> Option<u64> {
             let block = self.extent_lookup(data, logical as u64)?;
@@ -2437,16 +2597,63 @@ impl Core {
             }
         };
         let magic = mpos_ext4::journal::MAGIC.to_be_bytes();
-        let entries: alloc::vec::Vec<(u64, bool)> = claims
+        if claims.iter().any(|claim| claim.bytes.len() != block_size) {
+            return false;
+        }
+        let new_bytes = claims.len().saturating_mul(block_size);
+        // Make room in the ring or in the pending map before writing: a
+        // checkpoint is the one thing that can move `next_pos` back to the
+        // ring's first block.
+        let needs_checkpoint = crate::sync::irq::with(|cs| {
+            let state = self.journal_head.borrow(cs).borrow();
+            let head = state.as_ref()?;
+            let txn_len = count + 2;
+            let maxlen = superblock.maxlen as usize;
+            Some(
+                !head.pending_home.is_empty()
+                    && (head.next_pos + txn_len > maxlen
+                        || head.pending_bytes.saturating_add(new_bytes) > PENDING_HOME_MAX),
+            )
+        });
+        let Some(needs_checkpoint) = needs_checkpoint else {
+            return false;
+        };
+        if needs_checkpoint {
+            self.checkpoint_pending();
+        }
+        // Order the claims by filesystem block so the log's data blocks and
+        // the home blocks both land as contiguous writes wherever the blocks
+        // are adjacent.
+        let mut order: alloc::vec::Vec<usize> = (0..count).collect();
+        order.sort_unstable_by_key(|&index| claims[index].block);
+        let entries: alloc::vec::Vec<(u64, bool)> = order
             .iter()
-            .map(|claim| {
+            .map(|&index| {
+                let claim = &claims[index];
                 (
                     claim.block,
                     claim.bytes.len() >= 4 && claim.bytes[..4] == magic,
                 )
             })
             .collect();
-        let sequence = superblock.sequence;
+        let state = crate::sync::irq::with(|cs| {
+            let state = self.journal_head.borrow(cs).borrow();
+            state.as_ref().map(|head| {
+                (
+                    head.next_pos,
+                    head.next_sequence,
+                    head.pending_home.is_empty(),
+                    head.block.clone(),
+                )
+            })
+        });
+        let Some((pos, sequence, was_empty, mut head)) = state else {
+            return false;
+        };
+        if head.len() != block_size {
+            return false;
+        }
+        let txn_len = count + 2;
         let mut descriptor = alloc::vec![0u8; block_size];
         let mut commit = alloc::vec![0u8; block_size];
         mpos_ext4::journal::commit_block(sequence, &mut commit);
@@ -2462,13 +2669,10 @@ impl Core {
         // Resolve every address before the first write: a journal whose extent
         // tree stops short must be refused with nothing written, not discovered
         // halfway through the log.
-        if claims.iter().any(|claim| claim.bytes.len() != block_size) {
-            return false;
-        }
-        let Some(descriptor_at) = physical(first) else {
+        let Some(descriptor_at) = physical(pos) else {
             return false;
         };
-        let Some(commit_at) = physical(first + 1 + count) else {
+        let Some(commit_at) = physical(pos + 1 + count) else {
             return false;
         };
         let Some(head_at) = physical(0) else {
@@ -2476,49 +2680,204 @@ impl Core {
         };
         let mut data_at = Vec::with_capacity(count);
         for index in 0..count {
-            let Some(at) = physical(first + 1 + index) else {
+            let Some(at) = physical(pos + 1 + index) else {
                 return false;
             };
             data_at.push(at);
         }
         let offset = |block: u64| block * block_size as u64;
-        // Phase 1: the log's bytes, durable.
-        self.dev.write_at(offset(descriptor_at), &descriptor);
-        // An escaped block is stored with its first word **zeroed**, not with
-        // the magic it is escaping: the escape exists so a log scanner walking
-        // a torn tail cannot read a payload as a descriptor, and storing the
-        // magic would defeat exactly that. Replay puts the word back
-        // (`journal::apply`, measured against e2fsprogs §3.58); the home copy
-        // written in phase 3 keeps the original bytes.
-        for (index, claim) in claims.iter().enumerate() {
-            if entries[index].1 {
-                let mut escaped = claim.bytes.clone();
-                escaped[..4].fill(0);
-                self.dev.write_at(offset(data_at[index]), &escaped);
-            } else {
-                self.dev.write_at(offset(data_at[index]), &claim.bytes);
+        // Phase 1: the log's bytes, durable. The descriptor, its data and the
+        // commit block are one contiguous span of the ring in the ordinary
+        // case (`mke2fs` lays the journal out as one extent) and go out as one
+        // device write instead of one per 4 KiB block.
+        let log_contiguous = data_at
+            .iter()
+            .enumerate()
+            .all(|(index, &at)| at == descriptor_at + 1 + index as u64)
+            && commit_at == descriptor_at + 1 + count as u64;
+        if log_contiguous {
+            let mut span = alloc::vec![0u8; (count + 2) * block_size];
+            span[..block_size].copy_from_slice(&descriptor);
+            for (index, &claim_index) in order.iter().enumerate() {
+                let claim = &claims[claim_index];
+                let at = (1 + index) * block_size;
+                let dst = &mut span[at..at + block_size];
+                // An escaped block is stored with its first word **zeroed**,
+                // not with the magic it is escaping: the escape exists so a
+                // log scanner walking a torn tail cannot read a payload as a
+                // descriptor, and storing the magic would defeat exactly that.
+                // Replay puts the word back (`journal::apply`, measured against
+                // e2fsprogs §3.58); the home copy written at checkpoint keeps
+                // the original bytes.
+                if entries[index].1 {
+                    dst[..4].fill(0);
+                    dst[4..].copy_from_slice(&claim.bytes[4..]);
+                } else {
+                    dst.copy_from_slice(&claim.bytes);
+                }
             }
+            span[(1 + count) * block_size..].copy_from_slice(&commit);
+            self.dev.write_at(offset(descriptor_at), &span);
+        } else {
+            self.dev.write_at(offset(descriptor_at), &descriptor);
+            for (index, &claim_index) in order.iter().enumerate() {
+                let claim = &claims[claim_index];
+                if entries[index].1 {
+                    let mut escaped = claim.bytes.clone();
+                    escaped[..4].fill(0);
+                    self.dev.write_at(offset(data_at[index]), &escaped);
+                } else {
+                    self.dev.write_at(offset(data_at[index]), &claim.bytes);
+                }
+            }
+            self.dev.write_at(offset(commit_at), &commit);
         }
-        self.dev.write_at(offset(commit_at), &commit);
         self.dev.flush();
-        // Phase 2: the commit point.
-        let mut head = alloc::vec![0u8; block_size];
-        self.dev.read_at(offset(head_at), &mut head);
-        head[24..28].copy_from_slice(&sequence.to_be_bytes());
-        head[28..32].copy_from_slice(&(first as u32).to_be_bytes());
-        self.dev.write_at(offset(head_at), &head);
-        self.dev.flush();
-        // Phase 3: the home blocks, durable before the log is cleared.
-        self.write_claims(claims);
-        self.dev.flush();
-        // Phase 4: the log holds nothing a replay needs.
-        let mut tail = alloc::vec![0u8; block_size];
-        self.dev.read_at(offset(head_at), &mut tail);
-        tail[24..28].copy_from_slice(&sequence.wrapping_add(1).to_be_bytes());
-        tail[28..32].copy_from_slice(&0u32.to_be_bytes());
-        self.dev.write_at(offset(head_at), &tail);
-        self.dev.flush();
+        // Phase 2: name the transaction in the journal superblock, but only
+        // when the log was empty before it. Once s_start names the oldest
+        // pending transaction, appending a committed one after it needs no
+        // superblock write: replay walks from that start through the
+        // consecutive sequence numbers. The head is written and flushed before
+        // this transaction returns, so the operation is durable.
+        if was_empty {
+            head[24..28].copy_from_slice(&sequence.to_be_bytes());
+            head[28..32].copy_from_slice(&(pos as u32).to_be_bytes());
+            self.dev.write_at(offset(head_at), &head);
+            self.dev.flush();
+        }
+        // The log holds the bytes and the commit is durable: cache slots the
+        // write-back claimed can be released, and reads must see the new
+        // bytes through the pending map until the next checkpoint.
+        self.release_claim_slots(claims);
+        let next_sequence = sequence.wrapping_add(1);
+        let next_pos = pos + txn_len;
+        crate::sync::irq::with(|cs| {
+            let mut state = self.journal_head.borrow(cs).borrow_mut();
+            if let Some(state) = state.as_mut() {
+                for claim in claims {
+                    if let Some(old) = state.pending_home.insert(claim.block, claim.bytes.clone()) {
+                        state.pending_bytes = state.pending_bytes.saturating_sub(old.len());
+                    }
+                    state.pending_bytes = state.pending_bytes.saturating_add(claim.bytes.len());
+                }
+                state.block = head;
+                state.next_pos = next_pos;
+                state.next_sequence = next_sequence;
+                if was_empty {
+                    state.superblock.start = pos as u32;
+                    state.superblock.sequence = sequence;
+                }
+            }
+        });
         true
+    }
+
+    /// Write the pending home blocks to the device, coalescing adjacent
+    /// blocks, then clear the journal superblock and the pending map. The log
+    /// stays the authority until the last home write has been flushed, so a
+    /// crash anywhere before that replays the same committed transactions.
+    pub(crate) fn checkpoint_pending(&self) {
+        let _gate = self.journal_gate.acquire();
+        let head_at = crate::sync::irq::with(|cs| {
+            (*self.journal_meta.borrow(cs).borrow()).map(|(_, first)| first)
+        });
+        let Some(head_at) = head_at else {
+            return;
+        };
+        let block_size = self.block_size();
+        let snapshot = crate::sync::irq::with(|cs| {
+            let state = self.journal_head.borrow(cs).borrow();
+            let head = state.as_ref()?;
+            if head.pending_home.is_empty() {
+                return None;
+            }
+            let entries: Vec<(u64, Vec<u8>)> = head
+                .pending_home
+                .iter()
+                .map(|(block, bytes)| (*block, bytes.clone()))
+                .collect();
+            Some((head.block.clone(), entries, head.next_sequence))
+        });
+        let Some((mut head_block, entries, next_sequence)) = snapshot else {
+            return;
+        };
+        let offset = |block: u64| block * block_size as u64;
+        let mut index = 0usize;
+        while index < entries.len() {
+            let run_start = entries[index].0;
+            let mut end = index + 1;
+            while end < entries.len() && entries[end].0 == entries[end - 1].0.wrapping_add(1) {
+                end += 1;
+            }
+            if end == index + 1 {
+                self.dev.write_at(offset(run_start), &entries[index].1);
+            } else {
+                let mut span = Vec::with_capacity((end - index) * block_size);
+                for (_, bytes) in &entries[index..end] {
+                    span.extend_from_slice(bytes);
+                }
+                self.dev.write_at(offset(run_start), &span);
+            }
+            index = end;
+        }
+        self.dev.flush();
+        head_block[24..28].copy_from_slice(&next_sequence.to_be_bytes());
+        head_block[28..32].copy_from_slice(&0u32.to_be_bytes());
+        self.dev.write_at(offset(head_at), &head_block);
+        self.dev.flush();
+        crate::sync::irq::with(|cs| {
+            let mut state = self.journal_head.borrow(cs).borrow_mut();
+            if let Some(head) = state.as_mut() {
+                let first = head.superblock.first as usize;
+                head.block = head_block;
+                head.superblock.sequence = next_sequence;
+                head.superblock.start = 0;
+                head.next_pos = first;
+                head.next_sequence = next_sequence;
+                head.pending_home.clear();
+                head.pending_bytes = 0;
+            }
+        });
+    }
+
+    /// The pending bytes of `block`, if a committed transaction has not yet
+    /// checkpointed it home.
+    fn pending_block(&self, block: u64) -> Option<Vec<u8>> {
+        crate::sync::irq::with(|cs| {
+            self.journal_head
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .and_then(|head| head.pending_home.get(&block).cloned())
+        })
+    }
+
+    fn has_pending(&self, block: u64) -> bool {
+        crate::sync::irq::with(|cs| {
+            self.journal_head
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .is_some_and(|head| head.pending_home.contains_key(&block))
+        })
+    }
+
+    /// End the cache claims a transaction's home write held, once the log
+    /// naming its bytes is durable.
+    fn release_claim_slots(&self, claims: &[Claim]) {
+        let places: Vec<usize> = claims.iter().filter_map(|claim| claim.slot).collect();
+        if places.is_empty() {
+            return;
+        }
+        let woken = crate::sync::irq::with(|cs| {
+            let mut cache = self.cache.borrow(cs).borrow_mut();
+            let mut woken = Vec::new();
+            for at in places {
+                woken.extend(cache.end_flush(at));
+            }
+            woken
+        });
+        claim_park::wake(woken);
     }
 
     /// A claimed batch to the medium: through the journal when this mount has
@@ -2663,7 +3022,11 @@ impl Core {
     /// calls above, which are in program order - so the barrier still holds
     /// and the answer is deliberately ignored.
     fn barrier(&self) {
+        // One gate around the whole commit point: a concurrent operation
+        // must not add edits between the dirty flush and the checkpoint.
+        let _gate = self.journal_gate.acquire();
         self.flush_all();
+        self.checkpoint_pending();
         let _ = self.dev.flush();
     }
 
@@ -2672,6 +3035,38 @@ impl Core {
             page[off..off + src.len()].copy_from_slice(src);
             true
         });
+    }
+
+    /// [`Core::write_bytes`] for a block the allocator just produced: zero
+    /// base, no device read.
+    fn write_bytes_fresh(&self, block: u64, off: usize, src: &[u8]) {
+        self.update_block_fresh(block, |page| {
+            page[off..off + src.len()].copy_from_slice(src);
+            true
+        });
+    }
+
+    /// [`Core::update_dir_block`] for a directory block the allocator just
+    /// produced.
+    fn update_dir_block_fresh(
+        &self,
+        block: u64,
+        dir_ino: u32,
+        dir_gen: u32,
+        f: impl FnOnce(&mut [u8]) -> bool,
+    ) -> bool {
+        if !self.sb.has_metadata_csum {
+            return self.update_block_fresh(block, f);
+        }
+        self.update_block_fresh(block, |page| {
+            let trimmed = trim_dir_tail(page, page.len() - dirent::DIR_LEAF_TAIL);
+            let wrote = f(page);
+            if !wrote && !trimmed {
+                return false;
+            }
+            self.stamp_leaf_tail(page, dir_ino, dir_gen);
+            true
+        })
     }
 
     fn read_inode(&self, ino: u32) -> InodeData {
@@ -3942,6 +4337,7 @@ impl Ext4Fs {
     #[cfg(all(test, not(target_os = "none")))]
     pub(crate) fn flush_all(&self) {
         self.core.flush_all();
+        self.core.checkpoint_pending();
     }
 }
 
@@ -4186,6 +4582,10 @@ impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
             return Err(Error::TooBig);
         }
         crate::vfs::xattr::check_flags(flags)?;
+        // Hold the log's gate across the read-modify-write without moving
+        // these edits into an operation: `store_xattrs` orders its storage
+        // with explicit barriers, which need the cache write-back path.
+        let _gate = self.fs.journal_gate.acquire();
         let mut attrs = self.attrs().ok_or(Error::NoSpace)?;
         let at = attrs.entries.iter().position(|a| a.name == name);
         if at.is_some() && flags & XATTR_CREATE != 0 {
@@ -4220,6 +4620,7 @@ impl crate::vfs::xattr::XattrOps for Ext4Xattrs {
 
     fn remove(&self, name: &str) -> Result<(), crate::vfs::xattr::Error> {
         use crate::vfs::xattr::Error;
+        let _gate = self.fs.journal_gate.acquire();
         let mut attrs = self.attrs().ok_or(Error::NoData)?;
         let Some(at) = attrs.entries.iter().position(|a| a.name == name) else {
             return Err(Error::NoData);
@@ -4286,6 +4687,92 @@ impl Ext4Ino {
             true
         });
         Ok(found)
+    }
+
+    /// The create behind [`Inode::create`] and [`Inode::create_with_mode`]:
+    /// the inode record, its mode and the name land in one operation, so a
+    /// create that was asked for a mode costs one journal transaction instead
+    /// of a create followed by a second one carrying the mode.
+    fn make_child(
+        &self,
+        name: &str,
+        kind: NodeKind,
+        rdev: Option<(u32, u32)>,
+        mode: Option<u32>,
+    ) -> VfsResult<Arc<dyn Inode>> {
+        self.fs.writable()?;
+        if matches!(kind, NodeKind::Symlink | NodeKind::Socket) {
+            // A link is made of a target rather than a kind, and a socket's
+            // S_IFSOCK is not an inode type this filesystem writes.
+            return Err(VfsError::Unsupported);
+        }
+        if matches!(kind, NodeKind::CharDev | NodeKind::BlockDev) && rdev.is_none() {
+            // A device node without a number would make `st_rdev` name a
+            // device nobody asked for; the door that made it must supply one.
+            return Err(VfsError::Invalid);
+        }
+        let ftype = match kind {
+            NodeKind::Dir => FT_DIR,
+            NodeKind::CharDev | NodeKind::BlockDev => FT_CHRDEV,
+            _ => FT_REG,
+        };
+        // One operation (§3.84): the inode's record and bitmaps, its data
+        // blocks, the parent's count and the directory entry that names it are
+        // one journal transaction, so a crash leaves the name and an inode the
+        // name can reach - never a directory entry naming an inode that was
+        // never written. An error inside the operation frees the fresh inode
+        // before the transaction is closed, so a failure leaves no name either.
+        // The gate is taken before the parent is read: a snapshot taken before
+        // another core's create or remove would overwrite that operation's
+        // count, size and mapping when written back.
+        self.fs.begin_operation();
+        let created = (|| -> VfsResult<Arc<dyn Inode>> {
+            let mut dir = self.data()?;
+            self.require_dir()?;
+            if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
+                return Err(VfsError::Exists);
+            }
+            let mut child = None;
+            let outcome = (|| -> VfsResult<u32> {
+                let c = self.fs.new_inode(kind, self.ino, rdev, mode)?;
+                child = Some(c);
+                if kind == NodeKind::Dir {
+                    // The child's ".." is a link to us, on top of its own ".".
+                    dir.links += 1;
+                }
+                self.fs.dir_add(&mut dir, self.ino, name, c, ftype)?;
+                self.fs.write_inode(self.ino, &dir);
+                Ok(c)
+            })();
+            if let (Err(_), Some(c)) = (&outcome, child) {
+                self.fs.free_inode(c);
+            }
+            outcome.map(|c| self.wrap(c))
+        })();
+        self.fs.end_operation();
+        created
+    }
+
+    /// The `O_TMPFILE` create behind both trait spellings, with the mode in
+    /// the same operation as the inode.
+    fn make_tmpfile(&self, mode: Option<u32>) -> VfsResult<Arc<dyn Inode>> {
+        self.fs.writable()?;
+        // One operation (§3.86): the record, its bitmap bit and the group and
+        // superblock counts are one transaction, so a crash leaves a whole
+        // unnamed inode or no allocation - never a bitmap bit for a record
+        // nobody wrote (the `独立的 inode` shape a checker cannot repair) or a
+        // record the allocator does not know is taken.
+        self.fs.begin_operation();
+        let created = (|| -> VfsResult<Arc<dyn Inode>> {
+            self.require_dir()?;
+            let child = self.fs.new_inode(NodeKind::File, self.ino, None, mode)?;
+            let mut data = self.fs.read_inode(child);
+            data.links = 0;
+            self.fs.write_inode(child, &data);
+            Ok(self.wrap(child))
+        })();
+        self.fs.end_operation();
+        created
     }
 }
 
@@ -4381,13 +4868,16 @@ impl Inode for Ext4Ino {
     /// dropped: a filesystem that cannot hold the whole number should still
     /// answer with something the caller recognises.
     fn set_owner(&self, uid: u32, gid: u32) {
-        let Ok(mut data) = self.data() else { return };
-        data.uid = uid as u16;
-        data.gid = gid as u16;
         // One operation (§3.130): the record is one journal transaction, so a
-        // hard poweroff cannot leave a half-written inode behind a name.
+        // hard poweroff cannot leave a half-written inode behind a name. The
+        // gate is taken before the record is read, or two writers of one
+        // directory inode overwrite each other's count with a stale snapshot.
         self.fs.begin_operation();
-        self.fs.write_inode(self.ino, &data);
+        if let Ok(mut data) = self.data() {
+            data.uid = uid as u16;
+            data.gid = gid as u16;
+            self.fs.write_inode(self.ino, &data);
+        }
         self.fs.end_operation();
     }
 
@@ -4402,11 +4892,12 @@ impl Inode for Ext4Ino {
     /// on. The bits above the twelve are the node's *kind*, which the inode
     /// already carries and this must not disturb.
     fn set_mode(&self, mode: u32) {
-        let Ok(mut data) = self.data() else { return };
-        data.mode = (data.mode & !0o7777) | (mode as u16 & 0o7777);
         // One operation (§3.130), the same promise `set_owner` makes.
         self.fs.begin_operation();
-        self.fs.write_inode(self.ino, &data);
+        if let Ok(mut data) = self.data() {
+            data.mode = (data.mode & !0o7777) | (mode as u16 & 0o7777);
+            self.fs.write_inode(self.ino, &data);
+        }
         self.fs.end_operation();
     }
 
@@ -4434,18 +4925,21 @@ impl Inode for Ext4Ino {
     fn set_flags(&self, flags: u32) -> VfsResult<()> {
         // A read-only mount refuses the write, as it refuses every other one.
         self.fs.writable()?;
-        let mut data = self.data()?;
-        data.flags = crate::vfs::apply_flag_change(
-            data.flags,
-            flags,
-            INODE_EXTENTS_FL | INODE_INDEX_FL | INODE_HUGE_FILE_FL,
-        )?;
         // One operation (§3.130), the same promise the other record setters
         // make.
         self.fs.begin_operation();
-        self.fs.write_inode(self.ino, &data);
+        let outcome = (|| -> VfsResult<()> {
+            let mut data = self.data()?;
+            data.flags = crate::vfs::apply_flag_change(
+                data.flags,
+                flags,
+                INODE_EXTENTS_FL | INODE_INDEX_FL | INODE_HUGE_FILE_FL,
+            )?;
+            self.fs.write_inode(self.ino, &data);
+            Ok(())
+        })();
         self.fs.end_operation();
-        Ok(())
+        outcome
     }
 
     /// Set the access and modification clocks, `utimensat`'s whole job. The
@@ -4453,16 +4947,19 @@ impl Inode for Ext4Ino {
     /// time here rather than taken from the caller - exactly what Linux does,
     /// and what makes `ls -lc` show the touch and not the file's age.
     fn set_times(&self, atime: u64, mtime: u64) -> VfsResult<()> {
-        let mut data = self.data()?;
-        data.atime = atime as u32;
-        data.mtime = mtime as u32;
-        data.ctime = now();
         // One operation (§3.130), the same promise the other record setters
         // make.
         self.fs.begin_operation();
-        self.fs.write_inode(self.ino, &data);
+        let outcome = (|| -> VfsResult<()> {
+            let mut data = self.data()?;
+            data.atime = atime as u32;
+            data.mtime = mtime as u32;
+            data.ctime = now();
+            self.fs.write_inode(self.ino, &data);
+            Ok(())
+        })();
         self.fs.end_operation();
-        Ok(())
+        outcome
     }
 
     /// Linux's `relatime_need_update`: move `i_atime` only when the recorded one
@@ -4477,23 +4974,32 @@ impl Inode for Ext4Ino {
     /// as a mount's `noatime`: this one is a promise about *this file*, made by
     /// whoever set it, and it holds wherever the filesystem is mounted.
     fn touch_atime(&self, now: u64) -> VfsResult<()> {
-        let mut data = self.data()?;
         const DAY: u32 = 86_400;
         let stamp = now as u32;
-        if data.flags & crate::vfs::FS_NOATIME_FL == 0
-            && (data.atime <= data.mtime
-                || data.atime <= data.ctime
-                || stamp.saturating_sub(data.atime) >= DAY)
-        {
-            data.atime = stamp;
-            // One operation (§3.130): the atime a read moves is a metadata
-            // edit like any other, and a hard poweroff must not leave it
-            // half-applied.
-            self.fs.begin_operation();
-            self.fs.write_inode(self.ino, &data);
-            self.fs.end_operation();
+        let due = |data: &InodeData| {
+            data.flags & crate::vfs::FS_NOATIME_FL == 0
+                && (data.atime <= data.mtime
+                    || data.atime <= data.ctime
+                    || stamp.saturating_sub(data.atime) >= DAY)
+        };
+        if !due(&self.data()?) {
+            return Ok(());
         }
-        Ok(())
+        // One operation (§3.130): the atime a read moves is a metadata
+        // edit like any other, and a hard poweroff must not leave it
+        // half-applied. Re-read inside the gate so the write is not based on
+        // a snapshot another core has changed.
+        self.fs.begin_operation();
+        let outcome = (|| -> VfsResult<()> {
+            let mut data = self.data()?;
+            if due(&data) {
+                data.atime = stamp;
+                self.fs.write_inode(self.ino, &data);
+            }
+            Ok(())
+        })();
+        self.fs.end_operation();
+        outcome
     }
 
     /// The file's last write, off the on-disk inode. This is the number apk
@@ -4582,23 +5088,11 @@ impl Inode for Ext4Ino {
     /// the count is set back to zero, and [`Inode::link`] is what gives it
     /// the one it ends up living by.
     fn create_tmpfile(&self) -> VfsResult<Arc<dyn Inode>> {
-        self.fs.writable()?;
-        self.require_dir()?;
-        // One operation (§3.86): the record, its bitmap bit and the group and
-        // superblock counts are one transaction, so a crash leaves a whole
-        // unnamed inode or no allocation - never a bitmap bit for a record
-        // nobody wrote (the `独立的 inode` shape a checker cannot repair) or a
-        // record the allocator does not know is taken.
-        self.fs.begin_operation();
-        let created = (|| -> VfsResult<Arc<dyn Inode>> {
-            let child = self.fs.new_inode(NodeKind::File, self.ino, None)?;
-            let mut data = self.fs.read_inode(child);
-            data.links = 0;
-            self.fs.write_inode(child, &data);
-            Ok(self.wrap(child))
-        })();
-        self.fs.end_operation();
-        created
+        self.make_tmpfile(None)
+    }
+
+    fn create_tmpfile_with_mode(&self, mode: u32) -> VfsResult<Arc<dyn Inode>> {
+        self.make_tmpfile(Some(mode))
     }
 
     /// Create a name in this directory.
@@ -4615,56 +5109,17 @@ impl Inode for Ext4Ino {
         kind: NodeKind,
         rdev: Option<(u32, u32)>,
     ) -> VfsResult<Arc<dyn Inode>> {
-        self.fs.writable()?;
-        if matches!(kind, NodeKind::Symlink | NodeKind::Socket) {
-            // A link is made of a target rather than a kind, and a socket's
-            // S_IFSOCK is not an inode type this filesystem writes.
-            return Err(VfsError::Unsupported);
-        }
-        if matches!(kind, NodeKind::CharDev | NodeKind::BlockDev) && rdev.is_none() {
-            // A device node without a number would make `st_rdev` name a
-            // device nobody asked for; the door that made it must supply one.
-            return Err(VfsError::Invalid);
-        }
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
-            return Err(VfsError::Exists);
-        }
-        let ftype = match kind {
-            NodeKind::Dir => FT_DIR,
-            NodeKind::CharDev | NodeKind::BlockDev => FT_CHRDEV,
-            _ => FT_REG,
-        };
-        // One operation (§3.84): the inode's record and bitmaps, its data
-        // blocks, the parent's count and the directory entry that names it are
-        // one journal transaction, so a crash leaves the name and an inode the
-        // name can reach - never a directory entry naming an inode that was
-        // never written. An error inside the operation frees the fresh inode
-        // before the transaction is closed, so a failure leaves no name either.
-        self.fs.begin_operation();
-        let mut child = None;
-        let created = (|| -> VfsResult<()> {
-            let c = self.fs.new_inode(kind, self.ino, rdev)?;
-            child = Some(c);
-            if kind == NodeKind::Dir {
-                // The child's ".." is a link to us, on top of its own ".".
-                dir.links += 1;
-            }
-            self.fs.dir_add(&mut dir, self.ino, name, c, ftype)?;
-            self.fs.write_inode(self.ino, &dir);
-            Ok(())
-        })();
-        if let Err(error) = created {
-            if let Some(c) = child {
-                self.fs.free_inode(c);
-            }
-            self.fs.end_operation();
-            return Err(error);
-        }
-        self.fs.end_operation();
-        let c = child.ok_or(VfsError::Corrupt)?;
-        Ok(self.wrap(c))
+        self.make_child(name, kind, rdev, None)
+    }
+
+    fn create_with_mode(
+        &self,
+        name: &str,
+        kind: NodeKind,
+        rdev: Option<(u32, u32)>,
+        mode: u32,
+    ) -> VfsResult<Arc<dyn Inode>> {
+        self.make_child(name, kind, rdev, Some(mode))
     }
 
     /// Remove `name` from this directory, freeing what it named if that was
@@ -4675,66 +5130,55 @@ impl Inode for Ext4Ino {
     /// the other half of an `rmdir` this filesystem does not have.
     fn unlink(&self, name: &str) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
-        // Numbers whose last mapping went since the last call are freed here as
-        // well as in the allocator: this is task context too, and a program
-        // that unmaps and unlinks without ever creating anything would
-        // otherwise leave a number allocated for no reason.
-        self.fs.drain_ready();
-        let mut dir = self.data()?;
-        // Looked up before anything is touched, so a refusal leaves the
-        // directory exactly as it was.
-        let child = self
-            .fs
-            .dir_lookup(self.ino, &dir, name)?
-            .ok_or(VfsError::NoEntry)?;
-        let mut data = self.fs.read_inode(child);
-        if vfs_kind(&data) == NodeKind::Dir {
-            return Err(VfsError::IsDir);
-        }
-        // A directory entry naming an inode whose link count is already zero is
-        // a damaged filesystem: ext2 never writes that state, and something that
-        // did not finish - an install killed partway, a tool that wrote the
-        // directory before the inode table - left it. Checked here, before
-        // anything is touched, for the same reason the refusal above is: this
-        // must not take a good directory entry away on its way to saying no.
-        //
-        // `data.links -= 1` on a zero is not a wrong answer, it is no answer:
-        // in a debug build it stops the machine, and in a release build it
-        // wraps to 65535 and leaks every block the inode maps - so a caller that
-        // could have been told `EUCLEAN` instead finds out much later, and
-        // through something else's corruption.
-        if data.links == 0 {
-            return Err(VfsError::Unclean);
-        }
         // One operation (§3.83): the name's removal and the count it promised
         // are one journal transaction, so no crash can take the name while
-        // leaving the count one too high.
+        // leaving the count one too high. The gate is taken before the parent
+        // and child records are read: another core's operation on the same
+        // directory must be part of the snapshot this operation writes back.
         self.fs.begin_operation();
         let edited = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            // Numbers whose last mapping went since the last call are freed here
+            // as well as in the allocator: this is task context too, and a
+            // program that unmaps and unlinks without ever creating anything
+            // would otherwise leave a number allocated for no reason.
+            self.fs.drain_ready();
+            let mut dir = self.data()?;
+            // Looked up before anything is touched, so a refusal leaves the
+            // directory exactly as it was.
+            let child = self
+                .fs
+                .dir_lookup(self.ino, &dir, name)?
+                .ok_or(VfsError::NoEntry)?;
+            let mut data = self.fs.read_inode(child);
+            if vfs_kind(&data) == NodeKind::Dir {
+                return Err(VfsError::IsDir);
+            }
+            // A directory entry naming an inode whose link count is already zero
+            // is a damaged filesystem: ext2 never writes that state, and
+            // something that did not finish left it. Checked before anything is
+            // touched for the same reason the refusal above is.
+            //
+            // `data.links -= 1` on a zero is not a wrong answer, it is no
+            // answer: in a debug build it stops the machine, and in a release
+            // build it wraps to 65535 and leaks every block the inode maps.
+            if data.links == 0 {
+                return Err(VfsError::Unclean);
+            }
             self.fs.dir_remove(&mut dir, self.ino, name)?;
             self.fs.write_inode(self.ino, &dir);
 
             data.links -= 1;
             if data.links == 0 {
                 // The slot says "no names left" before the blocks go, and that
-                // write is what makes a descriptor that outlives the name able to
-                // say so: `name_is_gone()` reads this header, and a header still
-                // carrying `links = 1` is why `/proc/self/fd/<n>` used to print a
-                // bare path after the file was unlinked (§6.71). The file's block
-                // pointers are left in place, so an open description keeps reading
-                // its bytes until the number is recycled - which is the next
-                // section's subject (`alloc_inode` bumps the generation, and a
-                // handle from before then answers `ESTALE`).
+                // write is what makes a descriptor that outlives the name able
+                // to say so. The file's block pointers are left in place, so
+                // an open description keeps reading its bytes until the number
+                // is recycled.
                 self.fs.write_inode(child, &data);
                 // A number a live mapping still reads through may not be handed
-                // to the next `create`: the mapping is filled a page at a time, so
-                // it will ask this file for pages long after this returns, and a
-                // recycled number answers `ESTALE` from the incarnation check -
-                // `SIGSEGV` on a page Linux serves (see `Core::pinned`). The
-                // blocks stay where they are for the same reason, and the number
-                // leaves the bitmap when the last mapping goes and the allocator
-                // drains the list.
+                // to the next `create`; the number leaves the bitmap when the
+                // last mapping goes and the allocator drains the list.
                 if self.fs.is_pinned(child) {
                     self.fs.mark_orphaned(child);
                 } else {
@@ -4779,31 +5223,25 @@ impl Inode for Ext4Ino {
     /// accepts on a filesystem with no journal transaction here.
     fn exchange_children(&self, a: &str, b: &str) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        let first = self
-            .fs
-            .dir_lookup(self.ino, &dir, a)?
-            .ok_or(VfsError::NoEntry)?;
-        let second = self
-            .fs
-            .dir_lookup(self.ino, &dir, b)?
-            .ok_or(VfsError::NoEntry)?;
-        if first == second {
-            return Ok(());
-        }
-        let first_kind = self.fs.read_inode(first).kind();
-        let second_kind = self.fs.read_inode(second).kind();
         // One operation (§3.130): the two names' entries and the parent's
-        // inode record are one journal transaction. Without it every edit
-        // here rode the cache's dirty set and a write-back pass wrote them
-        // direct, and a hard poweroff in that window left the directory
-        // block a mix of two versions - the entries' bytes shifted past the
-        // holes the four-byte rewrites leave - which the next `stat` of the
-        // directory answers `EUCLEAN` (`Data consistency error`), measured on
-        // the installed image's `rm -rf .rustup/` (`docs/notes/` §3.130).
+        // inode record are one journal transaction.
         self.fs.begin_operation();
         let swapped = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            let first = self
+                .fs
+                .dir_lookup(self.ino, &dir, a)?
+                .ok_or(VfsError::NoEntry)?;
+            let second = self
+                .fs
+                .dir_lookup(self.ino, &dir, b)?
+                .ok_or(VfsError::NoEntry)?;
+            if first == second {
+                return Ok(());
+            }
+            let first_kind = self.fs.read_inode(first).kind();
+            let second_kind = self.fs.read_inode(second).kind();
             // Step 1: clear `a`, so its name can be rewritten to `b`'s inode.
             self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
             // Step 2: `b` now names what `a` did.
@@ -4811,21 +5249,10 @@ impl Inode for Ext4Ino {
             // Step 3: `a` now names what `b` did.
             self.fs.rewrite_entry(&mut dir, self.ino, a, second)?;
             self.fs.write_inode(self.ino, &dir);
+            let _ = (first_kind, second_kind);
             Ok(())
         })();
         self.fs.end_operation();
-        // Step 4: the two directories' `..` follow. `first` sits under `b` now
-        // and `second` under `a`, so each names this directory - which is the
-        // same inode number for both, so in a same-directory exchange there is
-        // nothing to rewrite at all. That is why this is only a *directory*
-        // concern and only when the exchange moves them between directories -
-        // and in this method both names are in one directory, so the parent is
-        // unchanged and neither needs it.
-        //
-        // (Recorded rather than written: an exchange between two *different*
-        // directories is `EXDEV` on Linux for the same reason a rename is, so
-        // this primitive only ever sees one.)
-        let _ = (first_kind, second_kind);
         swapped
     }
 
@@ -4839,7 +5266,6 @@ impl Inode for Ext4Ino {
     /// cannot make incoherent.
     fn exchange_with(&self, a: &str, other: &Arc<dyn Inode>, b: &str) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
         let dst = other
             .as_any()
             .downcast_ref::<Ext4Ino>()
@@ -4847,22 +5273,22 @@ impl Inode for Ext4Ino {
         if !alloc::sync::Arc::ptr_eq(&self.fs, &dst.fs) {
             return Err(VfsError::CrossDevice);
         }
-        let mut dir = self.data()?;
-        let mut other_dir = dst.data()?;
-        let mine = self
-            .fs
-            .dir_lookup(self.ino, &dir, a)?
-            .ok_or(VfsError::NoEntry)?;
-        let theirs = self
-            .fs
-            .dir_lookup(dst.ino, &other_dir, b)?
-            .ok_or(VfsError::NoEntry)?;
         // One operation (§3.130), the same promise [`Self::exchange_children`]
         // makes: the four entry rewrites and the two inode records are one
-        // journal transaction, so a crash leaves both names as they were or
-        // both swapped - never a half-exchanged pair of directories.
+        // journal transaction.
         self.fs.begin_operation();
         let swapped = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            let mut other_dir = dst.data()?;
+            let mine = self
+                .fs
+                .dir_lookup(self.ino, &dir, a)?
+                .ok_or(VfsError::NoEntry)?;
+            let theirs = self
+                .fs
+                .dir_lookup(dst.ino, &other_dir, b)?
+                .ok_or(VfsError::NoEntry)?;
             self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
             self.fs.rewrite_entry(&mut other_dir, dst.ino, b, 0)?;
             self.fs.rewrite_entry(&mut dir, self.ino, a, theirs)?;
@@ -4898,33 +5324,29 @@ impl Inode for Ext4Ino {
     /// count did not change, only the directory holding the name).
     fn rename_dir_into(&self, name: &str, to: &Arc<dyn Inode>, to_name: &str) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        let child = self
-            .fs
-            .dir_lookup(self.ino, &dir, name)?
-            .ok_or(VfsError::NoEntry)?;
-        let data = self.fs.read_inode(child);
-        if vfs_kind(&data) != NodeKind::Dir {
-            return Err(VfsError::NotDir);
-        }
-        let dst = to
-            .as_any()
-            .downcast_ref::<Ext4Ino>()
-            .ok_or(VfsError::Unsupported)?;
-        let mut dst_dir = dst.data()?;
-        if self.fs.dir_lookup(dst.ino, &dst_dir, to_name)?.is_some() {
-            return Err(VfsError::Exists);
-        }
         // One operation: the whole rename becomes one journal transaction
         // (§3.82), so a crash leaves the old name or the new one, never both
-        // and never neither - the two torn states §3.80 measured. A rename
-        // that cannot fit the log's free range (a directory that has to grow,
-        // on a very small log) still completes, but its set goes out the
-        // ordinary way and the caller's durability is the batch's, not the
-        // operation's; `end_operation` answers which happened.
+        // and never neither - the two torn states §3.80 measured.
         self.fs.begin_operation();
         let edited = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            let child = self
+                .fs
+                .dir_lookup(self.ino, &dir, name)?
+                .ok_or(VfsError::NoEntry)?;
+            let data = self.fs.read_inode(child);
+            if vfs_kind(&data) != NodeKind::Dir {
+                return Err(VfsError::NotDir);
+            }
+            let dst = to
+                .as_any()
+                .downcast_ref::<Ext4Ino>()
+                .ok_or(VfsError::Unsupported)?;
+            let mut dst_dir = dst.data()?;
+            if self.fs.dir_lookup(dst.ino, &dst_dir, to_name)?.is_some() {
+                return Err(VfsError::Exists);
+            }
             // The new name first, so a failure here changes nothing.
             self.fs
                 .dir_add(&mut dst_dir, dst.ino, to_name, child, FT_DIR)?;
@@ -4965,28 +5387,31 @@ impl Inode for Ext4Ino {
         replaced: Option<&Arc<dyn Inode>>,
     ) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        let child = self
-            .fs
-            .dir_lookup(self.ino, &dir, name)?
-            .ok_or(VfsError::NoEntry)?;
-        let child_data = self.fs.read_inode(child);
-        if vfs_kind(&child_data) == NodeKind::Dir {
-            return Err(VfsError::IsDir);
-        }
-        let dst = to
-            .as_any()
-            .downcast_ref::<Ext4Ino>()
-            .ok_or(VfsError::Unsupported)?;
-        let mut dst_dir = dst.data()?;
-        let kind = vfs_kind(&child_data);
-        let file_type = match kind {
-            NodeKind::Symlink => FT_SYMLINK,
-            _ => FT_REG,
-        };
+        // One operation, taken before the directories are read: both parents'
+        // records and the child names are one transaction, and the snapshots
+        // must belong to this operation.
         self.fs.begin_operation();
         let edited = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            let child = self
+                .fs
+                .dir_lookup(self.ino, &dir, name)?
+                .ok_or(VfsError::NoEntry)?;
+            let child_data = self.fs.read_inode(child);
+            if vfs_kind(&child_data) == NodeKind::Dir {
+                return Err(VfsError::IsDir);
+            }
+            let dst = to
+                .as_any()
+                .downcast_ref::<Ext4Ino>()
+                .ok_or(VfsError::Unsupported)?;
+            let mut dst_dir = dst.data()?;
+            let kind = vfs_kind(&child_data);
+            let file_type = match kind {
+                NodeKind::Symlink => FT_SYMLINK,
+                _ => FT_REG,
+            };
             if let Some(target) = replaced {
                 // The target is a non-directory (the caller's kind rules), so
                 // its name goes first - an `Exists` from the add would tell the
@@ -5035,45 +5460,37 @@ impl Inode for Ext4Ino {
 
     fn rmdir(&self, name: &str) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        let child = self
-            .fs
-            .dir_lookup(self.ino, &dir, name)?
-            .ok_or(VfsError::NoEntry)?;
-        let data = self.fs.read_inode(child);
-        if vfs_kind(&data) != NodeKind::Dir {
-            return Err(VfsError::NotDir);
-        }
-        // `.` and `..` are entries of every directory and are not contents.
-        // Anything else is something to lose, so the call stops here.
-        let holds_something = self
-            .fs
-            .dir_entries(child, &data)?
-            .iter()
-            .any(|(entry, _)| entry != "." && entry != "..");
-        if holds_something {
-            return Err(VfsError::NotEmpty);
-        }
-
         // One operation (§3.85): the parent's directory block and count, the
         // child's record and the child's own directory block and bitmaps are
-        // one journal transaction. Measured torn: without it, a crash between
-        // the parent's two edits leaves a checker-visible shape either way -
-        // the name gone and the child unreachable (`未被连接的目录 inode 12`),
-        // or the name alive naming a freed inode (`含有已删除或未使用的 inode`).
+        // one journal transaction. The gate is taken before the parent and
+        // child are read, so another core's changes to either are in the base.
         self.fs.begin_operation();
         let removed = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            let child = self
+                .fs
+                .dir_lookup(self.ino, &dir, name)?
+                .ok_or(VfsError::NoEntry)?;
+            let data = self.fs.read_inode(child);
+            if vfs_kind(&data) != NodeKind::Dir {
+                return Err(VfsError::NotDir);
+            }
+            // `.` and `..` are entries of every directory and are not contents.
+            // Anything else is something to lose, so the call stops here.
+            let holds_something = self
+                .fs
+                .dir_entries(child, &data)?
+                .iter()
+                .any(|(entry, _)| entry != "." && entry != "..");
+            if holds_something {
+                return Err(VfsError::NotEmpty);
+            }
             self.fs.dir_remove(&mut dir, self.ino, name)?;
             dir.links -= 1;
             self.fs.write_inode(self.ino, &dir);
             // The child's own two links - its name here and its `.` - went
-            // with it, so nothing is left to decrement. The number is held
-            // back for the same reason `unlink` holds a file's: a directory
-            // may be open (a descriptor from `open(O_DIRECTORY)`, or a
-            // working directory), and the next `create` handing the number
-            // out would make that reader answer `ESTALE` for a directory it
-            // still names (`docs/notes/` §3.48).
+            // with it, so nothing is left to decrement.
             if self.fs.is_pinned(child) {
                 self.fs.mark_orphaned(child);
             } else {
@@ -5098,21 +5515,20 @@ impl Inode for Ext4Ino {
     /// a package.
     fn symlink(&self, name: &str, target: &str) -> VfsResult<Arc<dyn Inode>> {
         self.fs.writable()?;
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
-            return Err(VfsError::Exists);
-        }
         // One operation (§3.87): the link inode's record and, for a long
         // target, its data block, plus the parent's directory block and the
         // entry that names it are one transaction - a symlink that exists is a
         // symlink whose target reads back, and a crash leaves it whole or
-        // absent. The closure frees the fresh inode on an error so a failed
-        // link leaves no name and no allocation either.
+        // absent. The gate is taken before the parent is read.
         self.fs.begin_operation();
         let mut child = None;
         let created = (|| -> VfsResult<Arc<dyn Inode>> {
-            let c = self.fs.new_inode(NodeKind::Symlink, self.ino, None)?;
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
+                return Err(VfsError::Exists);
+            }
+            let c = self.fs.new_inode(NodeKind::Symlink, self.ino, None, None)?;
             child = Some(c);
             let mut data = self.fs.read_inode(c);
             let bytes = target.as_bytes();
@@ -5133,7 +5549,7 @@ impl Inode for Ext4Ino {
                 if allocated {
                     data.blocks += self.fs.block_units(data.flags);
                 }
-                self.fs.write_bytes(block, 0, bytes);
+                self.fs.write_bytes_fresh(block, 0, bytes);
             }
             data.size = bytes.len() as u64;
             self.fs.write_inode(c, &data);
@@ -5159,29 +5575,31 @@ impl Inode for Ext4Ino {
     /// name for a directory, or the tree would grow cycles it cannot walk.
     fn link(&self, name: &str, target: &Arc<dyn Inode>) -> VfsResult<()> {
         self.fs.writable()?;
-        self.require_dir()?;
-        let mut dir = self.data()?;
-        if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
-            return Err(VfsError::Exists);
-        }
         let child = target.metadata().ino as u32;
-        let mut data = self.fs.read_inode(child);
-        if vfs_kind(&data) == NodeKind::Dir {
-            return Err(VfsError::Invalid);
-        }
-        // The record's `d_type` is the *format's* classification, so it is read
-        // from the crate's enum rather than through the VFS bridge - a socket
-        // or a block device on this volume is `Other` and lands on `FT_REG`
-        // with the plain files, which is what every reader here expects.
-        let ftype = match data.kind() {
-            InodeKind::File | InodeKind::Other => FT_REG,
-            InodeKind::Dir => FT_DIR,
-            InodeKind::Symlink => FT_SYMLINK,
-        };
         // One operation (§3.83): the name and the count it promises are one
         // journal transaction, so a crash leaves "name and count" or neither.
+        // Taken before the parent and child are read for the same reason every
+        // directory operation takes it first.
         self.fs.begin_operation();
         let edited = (|| -> VfsResult<()> {
+            self.require_dir()?;
+            let mut dir = self.data()?;
+            if self.fs.dir_lookup(self.ino, &dir, name)?.is_some() {
+                return Err(VfsError::Exists);
+            }
+            let mut data = self.fs.read_inode(child);
+            if vfs_kind(&data) == NodeKind::Dir {
+                return Err(VfsError::Invalid);
+            }
+            // The record's `d_type` is the *format's* classification, so it is read
+            // from the crate's enum rather than through the VFS bridge - a socket
+            // or a block device on this volume is `Other` and lands on `FT_REG`
+            // with the plain files, which is what every reader here expects.
+            let ftype = match data.kind() {
+                InodeKind::File | InodeKind::Other => FT_REG,
+                InodeKind::Dir => FT_DIR,
+                InodeKind::Symlink => FT_SYMLINK,
+            };
             self.fs.dir_add(&mut dir, self.ino, name, child, ftype)?;
             self.fs.write_inode(self.ino, &dir);
             data.links += 1;
@@ -5192,15 +5610,7 @@ impl Inode for Ext4Ino {
         edited?;
         // A number that lost its last name while somebody held it is waiting
         // for its holder to go, so that its blocks can be freed. This call has
-        // just given it a name back, so it must stop waiting: otherwise the
-        // last holder's release would free an inode that is now reachable by
-        // name, and the next `create` would hand its number to a second file
-        // while the directory entry still pointed at the first.
-        //
-        // Linux's orphan list is cleared by exactly this event - `ext4_link`
-        // calls `ext4_orphan_del` - and the case is reachable through
-        // `linkat(AT_EMPTY_PATH)`, which is how a package tool links in a file
-        // it wrote through `O_TMPFILE` (`t-link`'s subject).
+        // just given it a name back, so it must stop waiting.
         self.fs.unnote_orphaned(child);
         Ok(())
     }
@@ -5388,125 +5798,144 @@ impl Inode for Ext4Ino {
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> VfsResult<usize> {
         self.fs.writable()?;
-        let mut data = self.data()?;
-        let kind = data.kind();
-        let vfs = vfs_kind(&data);
-        if kind != InodeKind::File {
-            // The same refusal as a read, for the same reason: a link's block
-            // pointers are its target, and writing "data" there would rewrite
-            // where the link points.
-            return Err(if vfs == NodeKind::Dir {
-                VfsError::IsDir
-            } else {
-                VfsError::Invalid
-            });
-        }
-        // The format's size is two words (§3.99): an offset past 4 GiB is a
-        // size the record can hold, and the only hard ceiling is the extent
-        // tree's logical block index, 32 bits of *blocks*. A block map's own
-        // ceiling is lower, and `bmap_ensure` answers it.
-        // An inline body is not a block pointer table: its first 60 bytes are
-        // the file's data and the rest of the body, when the file is longer, is
-        // the `system.data` attribute's value. Writing through the block path
-        // would read those bytes as an extent header, so the inline case is
-        // handled first. The body stays inline for as long as it fits the
-        // record's measured capacity - the 60 bytes `i_block` holds plus the
-        // `system.data` tail the inode's extra area has room for beside its
-        // other attributes (`docs/notes/` §3.114) - and is converted to a
-        // mapped file only when it grows past that.
-        if data.flags & FS_INLINE_DATA_FL != 0 {
-            let capacity = self.fs.inline_capacity(self.ino);
-            let size_now = (data.size as usize).min(capacity);
-            let end_usize = offset as usize + buf.len();
-            let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
-            let target = end_usize.max(size_now);
-            if target <= capacity {
+        // Hold the log's gate across the whole write so another core's
+        // metadata operation cannot interleave between the inode read, the
+        // allocation and the record write. The edit stays on the cache's
+        // write-back path (not the operation map): a write syscall writes
+        // whole data blocks, and pushing every chunk through a journal
+        // transaction would flush per write() call.
+        let _gate = self.fs.journal_gate.acquire();
+        (|| -> VfsResult<usize> {
+            let mut data = self.data()?;
+            let kind = data.kind();
+            let vfs = vfs_kind(&data);
+            if kind != InodeKind::File {
+                // The same refusal as a read, for the same reason: a link's block
+                // pointers are its target, and writing "data" there would rewrite
+                // where the link points.
+                return Err(if vfs == NodeKind::Dir {
+                    VfsError::IsDir
+                } else {
+                    VfsError::Invalid
+                });
+            }
+            // The format's size is two words (§3.99): an offset past 4 GiB is a
+            // size the record can hold, and the only hard ceiling is the extent
+            // tree's logical block index, 32 bits of *blocks*. A block map's own
+            // ceiling is lower, and `bmap_ensure` answers it.
+            // An inline body is not a block pointer table: its first 60 bytes are
+            // the file's data and the rest of the body, when the file is longer, is
+            // the `system.data` attribute's value. Writing through the block path
+            // would read those bytes as an extent header, so the inline case is
+            // handled first. The body stays inline for as long as it fits the
+            // record's measured capacity - the 60 bytes `i_block` holds plus the
+            // `system.data` tail the inode's extra area has room for beside its
+            // other attributes (`docs/notes/` §3.114) - and is converted to a
+            // mapped file only when it grows past that.
+            if data.flags & FS_INLINE_DATA_FL != 0 {
+                let capacity = self.fs.inline_capacity(self.ino);
+                let size_now = (data.size as usize).min(capacity);
+                let end_usize = offset as usize + buf.len();
+                let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
+                let target = end_usize.max(size_now);
+                if target <= capacity {
+                    let mut bytes = mpos_ext4::inode::inline_data(&record, size_now)
+                        .ok_or(VfsError::Corrupt)?;
+                    bytes.resize(target, 0);
+                    bytes[offset as usize..end_usize].copy_from_slice(buf);
+                    for (i, word) in data.block.iter_mut().enumerate() {
+                        let mut w = [0u8; 4];
+                        for (j, byte) in w.iter_mut().enumerate() {
+                            *byte = bytes.get(i * 4 + j).copied().unwrap_or(0);
+                        }
+                        *word = u32::from_le_bytes(w);
+                    }
+                    data.size = target as u64;
+                    data.mtime = now();
+                    data.ctime = data.mtime;
+                    self.fs.write_inode(self.ino, &data);
+                    let head = bytes.len().min(mpos_ext4::inode::INLINE_BODY_LEN);
+                    if bytes.len() > mpos_ext4::inode::INLINE_BODY_LEN {
+                        self.fs.set_inline_tail(self.ino, &bytes[head..])?;
+                    }
+                    return Ok(buf.len());
+                }
                 let mut bytes =
                     mpos_ext4::inode::inline_data(&record, size_now).ok_or(VfsError::Corrupt)?;
                 bytes.resize(target, 0);
                 bytes[offset as usize..end_usize].copy_from_slice(buf);
-                for (i, word) in data.block.iter_mut().enumerate() {
-                    let mut w = [0u8; 4];
-                    for (j, byte) in w.iter_mut().enumerate() {
-                        *byte = bytes.get(i * 4 + j).copied().unwrap_or(0);
+                data.flags &= !FS_INLINE_DATA_FL;
+                data.flags |= INODE_EXTENTS_FL;
+                self.fs.reset_mapping(&mut data);
+                data.blocks = 0;
+                let block_size = self.fs.block_size();
+                let mut written = 0;
+                while written < bytes.len() {
+                    let logical = (written / block_size) as u64;
+                    let in_block = written % block_size;
+                    let n = (block_size - in_block).min(bytes.len() - written);
+                    let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, logical)?;
+                    let src = &bytes[written..written + n];
+                    let write = |page: &mut [u8]| {
+                        page[in_block..in_block + n].copy_from_slice(src);
+                        true
+                    };
+                    if allocated {
+                        self.fs.update_block_fresh(block, write);
+                    } else {
+                        self.fs.update_block(block, write);
                     }
-                    *word = u32::from_le_bytes(w);
+                    if allocated {
+                        data.blocks += self.fs.block_units(data.flags);
+                    }
+                    written += n;
                 }
                 data.size = target as u64;
                 data.mtime = now();
                 data.ctime = data.mtime;
                 self.fs.write_inode(self.ino, &data);
-                let head = bytes.len().min(mpos_ext4::inode::INLINE_BODY_LEN);
-                if bytes.len() > mpos_ext4::inode::INLINE_BODY_LEN {
-                    self.fs.set_inline_tail(self.ino, &bytes[head..])?;
-                }
+                self.fs.clear_inline_tail(self.ino)?;
                 return Ok(buf.len());
             }
-            let mut bytes =
-                mpos_ext4::inode::inline_data(&record, size_now).ok_or(VfsError::Corrupt)?;
-            bytes.resize(target, 0);
-            bytes[offset as usize..end_usize].copy_from_slice(buf);
-            data.flags &= !FS_INLINE_DATA_FL;
-            data.flags |= INODE_EXTENTS_FL;
-            self.fs.reset_mapping(&mut data);
-            data.blocks = 0;
-            let block_size = self.fs.block_size();
-            let mut written = 0;
-            while written < bytes.len() {
-                let logical = (written / block_size) as u64;
-                let in_block = written % block_size;
-                let n = (block_size - in_block).min(bytes.len() - written);
+            let block_size = self.fs.block_size() as u64;
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or(VfsError::FileTooBig)?;
+            if end > (u32::MAX as u64 + 1) * block_size {
+                return Err(VfsError::FileTooBig);
+            }
+            let mut done = 0;
+            let mut pos = offset;
+            let block_size = block_size as usize;
+            while done < buf.len() {
+                let logical = pos / block_size as u64;
+                let in_block = (pos % block_size as u64) as usize;
+                let n = (block_size - in_block).min(buf.len() - done);
                 let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, logical)?;
-                let src = &bytes[written..written + n];
-                self.fs.update_block(block, |page| {
+                let src = &buf[done..done + n];
+                let write = |page: &mut [u8]| {
                     page[in_block..in_block + n].copy_from_slice(src);
                     true
-                });
+                };
+                if allocated {
+                    self.fs.update_block_fresh(block, write);
+                } else {
+                    self.fs.update_block(block, write);
+                }
                 if allocated {
                     data.blocks += self.fs.block_units(data.flags);
                 }
-                written += n;
+                done += n;
+                pos += n as u64;
             }
-            data.size = target as u64;
+            data.size = data.size.max(offset + buf.len() as u64);
+            // A write is what mtime is for, and ctime rides with it: the inode's
+            // metadata - its size - changed too.
             data.mtime = now();
             data.ctime = data.mtime;
             self.fs.write_inode(self.ino, &data);
-            self.fs.clear_inline_tail(self.ino)?;
-            return Ok(buf.len());
-        }
-        let block_size = self.fs.block_size() as u64;
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(VfsError::FileTooBig)?;
-        if end > (u32::MAX as u64 + 1) * block_size {
-            return Err(VfsError::FileTooBig);
-        }
-        let mut done = 0;
-        let mut pos = offset;
-        let block_size = block_size as usize;
-        while done < buf.len() {
-            let logical = pos / block_size as u64;
-            let in_block = (pos % block_size as u64) as usize;
-            let n = (block_size - in_block).min(buf.len() - done);
-            let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, logical)?;
-            let src = &buf[done..done + n];
-            self.fs.update_block(block, |page| {
-                page[in_block..in_block + n].copy_from_slice(src);
-                true
-            });
-            if allocated {
-                data.blocks += self.fs.block_units(data.flags);
-            }
-            done += n;
-            pos += n as u64;
-        }
-        data.size = data.size.max(offset + buf.len() as u64);
-        // A write is what mtime is for, and ctime rides with it: the inode's
-        // metadata - its size - changed too.
-        data.mtime = now();
-        data.ctime = data.mtime;
-        self.fs.write_inode(self.ino, &data);
-        Ok(done)
+            Ok(done)
+        })()
     }
 
     /// `fsync(2)`: every dirty block, not just this inode's, and then the
@@ -5541,23 +5970,20 @@ impl Inode for Ext4Ino {
     /// costs nothing extra.
     fn truncate(&self, len: u64) -> VfsResult<()> {
         self.fs.writable()?;
-        let mut data = self.data()?;
-        match data.kind() {
-            InodeKind::File => {}
-            InodeKind::Dir => return Err(VfsError::IsDir),
-            // A link's block pointers are its target: there is nothing here
-            // to resize, and truncating it would rewrite where it points.
-            _ => return Err(VfsError::Invalid),
-        }
         // One operation (§3.130): the inode record, the allocator's bitmap
         // and group descriptor, and the data blocks a grow or a repack
-        // touches are one journal transaction. Without it every edit here
-        // rode the cache's dirty set and a write-back pass wrote them
-        // direct, and a hard poweroff in that window could leave a torn
-        // record, a bitmap bit beside a block the inode still names, or a
-        // half-repacked inline body.
+        // touches are one journal transaction. Taken before the inode is
+        // read so the snapshot belongs to this operation.
         self.fs.begin_operation();
         let resized = (|| -> VfsResult<()> {
+            let mut data = self.data()?;
+            match data.kind() {
+                InodeKind::File => {}
+                InodeKind::Dir => return Err(VfsError::IsDir),
+                // A link's block pointers are its target: there is nothing here
+                // to resize, and truncating it would rewrite where it points.
+                _ => return Err(VfsError::Invalid),
+            }
             if data.flags & FS_INLINE_DATA_FL != 0 {
                 // A truncate on an inline body is the same two cases as a write:
                 // a body still within the record's measured capacity is repacked
@@ -5604,10 +6030,15 @@ impl Inode for Ext4Ino {
                     let n = (block_size - in_block).min(bytes.len() - written);
                     let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, logical)?;
                     let src = &bytes[written..written + n];
-                    self.fs.update_block(block, |page| {
+                    let write = |page: &mut [u8]| {
                         page[in_block..in_block + n].copy_from_slice(src);
                         true
-                    });
+                    };
+                    if allocated {
+                        self.fs.update_block_fresh(block, write);
+                    } else {
+                        self.fs.update_block(block, write);
+                    }
                     if allocated {
                         data.blocks += self.fs.block_units(data.flags);
                     }
@@ -9116,6 +9547,7 @@ mod tests {
         fs.flush_all();
         let before = journal_super(&dev);
         d1.rename_dir_into("s", &d2, "s").expect("rename");
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(
             after.1, 0,
@@ -9249,6 +9681,7 @@ mod tests {
         fs.flush_all();
         let before = journal_super(&dev);
         fs.root().link("b", &a).expect("link b");
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0, "the operation is checkpointed");
         assert_eq!(
@@ -9330,6 +9763,7 @@ mod tests {
         fs.flush_all();
         let before = journal_super(&dev);
         fs.root().unlink("a").expect("unlink a");
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0);
         assert_eq!(
@@ -9413,6 +9847,7 @@ mod tests {
         let ino = f.metadata().ino as u32;
         let before = journal_super(&dev);
         fs.root().unlink("c").expect("unlink c");
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0);
         assert_eq!(
@@ -9447,7 +9882,7 @@ mod tests {
             .root()
             .create("nf", NodeKind::File, None)
             .expect("create nf");
-        file.write_at(0, b"NEW-BODY").expect("write");
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0);
         assert_eq!(
@@ -9455,6 +9890,7 @@ mod tests {
             before.0 + 1,
             "one transaction for the inode, its bitmaps and the name (before {before:?}, after {after:?})"
         );
+        file.write_at(0, b"NEW-BODY").expect("write");
         fs.flush_all();
         drop(fs);
         let fs = mounted(dev.clone());
@@ -10813,6 +11249,7 @@ mod tests {
         let before = journal_super(&dev);
         let link = fs.root().symlink("ln", "target/one").expect("symlink ln");
         assert_eq!(link.metadata().ino, 13);
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0);
         assert_eq!(
@@ -10883,6 +11320,7 @@ mod tests {
         let before = journal_super(&dev);
         let tmp = fs.root().create_tmpfile().expect("tmpfile");
         assert_eq!(tmp.metadata().ino, 13);
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0);
         assert_eq!(
@@ -10970,6 +11408,7 @@ mod tests {
         drop(dir);
         let before = journal_super(&dev);
         fs.root().rmdir("rd").expect("rmdir rd");
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(after.1, 0);
         assert_eq!(
@@ -11156,6 +11595,7 @@ mod tests {
             "the inner close committed the operation's edits"
         );
         assert!(fs.core.end_operation());
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(
             after.0,
@@ -11198,6 +11638,7 @@ mod tests {
             fs.core.commit_edits(claims),
             "every block went through the log"
         );
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(
             after.0,
@@ -11230,13 +11671,14 @@ mod tests {
         fs.core.begin_operation();
         fs.core.write_bytes(90, 0, b"first");
         fs.core.commit_open_operation();
-        assert_eq!(
-            crate::sync::irq::with(|cs| dev.bytes.borrow(cs).borrow()[90 * 1024..][..5].to_vec()),
-            b"first",
-            "the prefix is on the medium before the operation ends"
+        let prefix = journal_super(&dev);
+        assert_ne!(
+            prefix.1, 0,
+            "the prefix is a committed transaction in the log before the operation ends"
         );
         fs.core.write_bytes(91, 0, b"second");
         assert!(fs.core.end_operation());
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(
             after.0,
@@ -11273,6 +11715,7 @@ mod tests {
             fs.core.commit_edits(claims),
             "a wide-tag journal takes the transaction"
         );
+        fs.core.checkpoint_pending();
         let after = journal_super(&dev);
         assert_eq!(
             after,
@@ -15769,6 +16212,139 @@ mod tests {
         let mut kept = vec![0u8; 4096];
         assert_eq!(again.read_at(at, &mut kept), Ok(4096));
         assert_eq!(kept, vec![0x5a; 4096], "the written bytes stayed");
+    }
+
+    /// A committed transaction is durable in the log before its home blocks
+    /// are checkpointed: dropping the mount with the head still naming it,
+    /// the next mount replays it and sees the file.
+    #[test]
+    fn a_pending_transaction_replays_without_a_checkpoint() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        fs.root()
+            .create("pending", NodeKind::File, None)
+            .expect("create");
+        let (_, start) = journal_super(&dev);
+        assert_ne!(
+            start, 0,
+            "the transaction is named in the log, not yet home"
+        );
+        drop(fs);
+        let fs = mounted(dev.clone());
+        assert!(
+            fs.root().lookup("pending").is_ok(),
+            "the remount replayed the pending transaction"
+        );
+        assert_eq!(journal_super(&dev).1, 0, "replay checkpointed the log");
+    }
+
+    /// More pending transactions than the ring can hold check the log point
+    /// itself: the ring checkpoint writes the pending homes once, clears the
+    /// head, and the next transaction starts at the ring's first block.
+    #[test]
+    fn a_full_journal_ring_checkpoints_and_keeps_every_transaction() {
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        let root = fs.root();
+        for i in 0..8u32 {
+            root.create(&alloc::format!("r{i}"), NodeKind::File, None)
+                .expect("create");
+        }
+        for i in 0..8u32 {
+            assert!(
+                root.lookup(&alloc::format!("r{i}")).is_ok(),
+                "r{i} survived the ring wrap"
+            );
+        }
+        fs.core.checkpoint_pending();
+        assert_eq!(journal_super(&dev).1, 0);
+        drop(fs);
+        let fs = mounted(dev.clone());
+        for i in 0..8u32 {
+            assert!(
+                fs.root().lookup(&alloc::format!("r{i}")).is_ok(),
+                "r{i} survived a remount"
+            );
+        }
+    }
+
+    /// A device that counts its read calls, so a test can assert a path did
+    /// not go back to the medium for bytes the kernel already had.
+    struct ReadCounting {
+        inner: Arc<MemDev>,
+        reads: AtomicUsize,
+    }
+
+    impl ReadCounting {
+        fn new(inner: Arc<MemDev>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                reads: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl BlockDev for ReadCounting {
+        fn capacity_sectors(&self) -> u64 {
+            self.inner.capacity_sectors()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) {
+            self.inner.write_at(offset, buf)
+        }
+
+        fn flush(&self) -> bool {
+            self.inner.flush()
+        }
+    }
+
+    /// The mount holds the journal superblock's block between transactions and
+    /// a committed metadata block stays resident with the committed bytes, so
+    /// a metadata edit after a create reads nothing from the device.
+    #[test]
+    fn a_metadata_edit_reads_no_block_the_kernel_already_had() {
+        let dev = ReadCounting::new(journaled_volume());
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let file = fs
+            .root()
+            .create("hot", NodeKind::File, None)
+            .expect("create");
+        let before = dev.reads.load(Ordering::Relaxed);
+        file.set_mode(0o600);
+        let after_edit = dev.reads.load(Ordering::Relaxed);
+        assert_eq!(
+            after_edit,
+            before,
+            "a metadata edit re-read {} block(s) the mount already held",
+            after_edit - before
+        );
+    }
+
+    /// A block the allocator just handed out starts as zeros: writing it must
+    /// not read the previous owner's bytes back first. The pin writes 256
+    /// fresh blocks; the device reads a handful of metadata blocks at most,
+    /// where reading each data block first would show at least 256.
+    #[test]
+    fn writing_a_fresh_block_never_reads_it_first() {
+        let dev = ReadCounting::new(Arc::new(format_sized(4096)));
+        let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+        let file = fs
+            .root()
+            .create("fresh", NodeKind::File, None)
+            .expect("create");
+        let before = dev.reads.load(Ordering::Relaxed);
+        let body = vec![0x5au8; 256 * 1024];
+        assert_eq!(file.write_at(0, &body), Ok(body.len()));
+        let reads = dev.reads.load(Ordering::Relaxed) - before;
+        assert!(
+            reads < 16,
+            "writing 256 fresh blocks read {reads} block(s) back from the device"
+        );
     }
 }
 

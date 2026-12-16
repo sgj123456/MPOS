@@ -6205,6 +6205,7 @@ pub fn set_signal_fpu(bytes: &[u8; hal::FPU_BYTES]) {
 }
 
 /// The one path off a task's stack.
+#[track_caller]
 pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
     // A switch under a live `&mut Table` aliases it. That is not a rule anyone
     // can reliably remember across a call graph - `with_table`'s closures call

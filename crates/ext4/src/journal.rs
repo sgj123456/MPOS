@@ -488,7 +488,14 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
         match blocktype {
             SUPERBLOCK_V2 => break,
             DESCRIPTOR => {
-                let read = descriptor_tags(blocks[at], uuid, sb.wide_tags())?;
+                // A malformed descriptor at the tail is an append whose
+                // blocks never landed whole: it commits nothing, so the walk
+                // stops and the committed prefix (if any) still replays. When
+                // it is the first block the walk yields no transaction and the
+                // caller's refusal below still refuses the whole log.
+                let Some(read) = descriptor_tags(blocks[at], uuid, sb.wide_tags()) else {
+                    break 'walk;
+                };
                 if read.sequence != expected {
                     // A block left in the log by an earlier cycle. The log ends
                     // here: a descriptor whose sequence is not the one the log
@@ -520,7 +527,9 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                     };
                     match (blocktype, sequence) {
                         (REVOKE, sequence) if sequence == expected => {
-                            let (_, records) = revoke(blocks[at], wide)?;
+                            let Some((_, records)) = revoke(blocks[at], wide) else {
+                                break 'walk;
+                            };
                             tables.extend(records);
                             at = advance(at);
                         }
@@ -561,7 +570,10 @@ pub fn plan<'a>(blocks: &[&'a [u8]], sb: &Super, uuid: &[u8; 16], wide: bool) ->
                 transactions += 1;
                 expected = expected.wrapping_add(1);
             }
-            _ => return None,
+            // A block whose header names a type this log never lays down is a
+            // torn tail after the committed prefix, not a reason to refuse the
+            // prefix; at the head it leaves no transaction and is refused.
+            _ => break 'walk,
         }
     }
     writes.retain(|write| !revoked.contains(&write.block));
@@ -994,6 +1006,29 @@ mod tests {
             block[16 + i * 4..20 + i * 4].copy_from_slice(&blocknr.to_be_bytes());
         }
         block
+    }
+
+    #[test]
+    fn a_torn_descriptor_after_a_committed_transaction_keeps_the_prefix() {
+        // Crash while appending the second transaction: its descriptor block
+        // reached the medium with its header but its tags never did. The first
+        // transaction's commit is complete, so the walk stops at the torn
+        // descriptor and replays what committed instead of refusing the log.
+        let sb_block = journal_super(1, 1, 8);
+        let mut first = header(DESCRIPTOR, 1);
+        first[12..20].copy_from_slice(&tag(4417, TAG_LAST));
+        first[20..36].copy_from_slice(&UUID);
+        let mut data = [0u8; 1024];
+        data[..4].copy_from_slice(b"ONE!");
+        let mut torn = header(DESCRIPTOR, 2);
+        torn[12..16].fill(0);
+        let blocks: [&[u8]; 5] = [&sb_block, &first, &data, &header(COMMIT, 1), &torn];
+        let sb = Super::parse(&sb_block).expect("journal superblock");
+        let plan = plan(&blocks, &sb, &UUID, false).expect("the committed prefix replays");
+        assert_eq!(plan.transactions, 1);
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].block, 4417);
+        assert_eq!(plan.next_sequence, 2);
     }
 
     #[test]

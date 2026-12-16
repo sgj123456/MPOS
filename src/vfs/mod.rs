@@ -603,6 +603,22 @@ pub trait Inode: Send + Sync + core::any::Any {
         Err(VfsError::Unsupported)
     }
 
+    /// [`Self::create`] with the mode the create will carry. The default is
+    /// the two calls a caller would make anyway; a filesystem that keeps
+    /// metadata in one transaction overrides it so the new inode's record is
+    /// stamped once instead of twice.
+    fn create_with_mode(
+        &self,
+        name: &str,
+        kind: NodeKind,
+        rdev: Option<(u32, u32)>,
+        mode: u32,
+    ) -> VfsResult<Arc<dyn Inode>> {
+        let inode = self.create(name, kind, rdev)?;
+        inode.set_mode(mode);
+        Ok(inode)
+    }
+
     /// Create a file with no name, in this directory, and hand back the node
     /// it is: `O_TMPFILE`.
     ///
@@ -619,6 +635,13 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// because nothing reclaims it when the last descriptor closes.
     fn create_tmpfile(&self) -> VfsResult<Arc<dyn Inode>> {
         Err(VfsError::Unsupported)
+    }
+
+    /// [`Self::create_tmpfile`] with the mode in the same transaction.
+    fn create_tmpfile_with_mode(&self, mode: u32) -> VfsResult<Arc<dyn Inode>> {
+        let inode = self.create_tmpfile()?;
+        inode.set_mode(mode);
+        Ok(inode)
     }
 
     /// Drop the child called `name` from this directory. The node it named
@@ -2285,6 +2308,16 @@ impl crate::mm::elf::Source for InodeSource {
 pub fn create_file_opt(path: &str, start: Option<Arc<dyn Inode>>) -> VfsResult<Arc<dyn Inode>> {
     let (parent, name) = split_parent(path)?;
     resolve_opt(parent, start)?.create(name, NodeKind::File, None)
+}
+
+/// [`create_file_opt`] carrying the mode in the create itself.
+pub fn create_file_opt_with_mode(
+    path: &str,
+    start: Option<Arc<dyn Inode>>,
+    mode: u32,
+) -> VfsResult<Arc<dyn Inode>> {
+    let (parent, name) = split_parent(path)?;
+    resolve_opt(parent, start)?.create_with_mode(name, NodeKind::File, None, mode)
 }
 
 /// The bit set `open(2)` and `access(2)` share: read, write, execute - the

@@ -240,7 +240,7 @@ impl Core {
             if let Some(block) = found {
                 self.bump_free_units(g, -1, 0, -(ratio as i32), 0);
                 for offset in 0..ratio {
-                    self.update_block(block + offset, |page| {
+                    self.update_block_fresh(block + offset, |page| {
                         page.fill(0);
                         true
                     });
@@ -454,7 +454,7 @@ impl Core {
         // tail past the last block of a short final group is padding e2fsck
         // wants set (`Inode 位图末尾的填充值未设置` was the twin warning for
         // the inode bitmap in §3.102).
-        self.update_block(group.block_bitmap, |page| {
+        self.update_block_fresh(group.block_bitmap, |page| {
             page.fill(0);
             if big {
                 for (i, on) in units.iter().enumerate() {
@@ -519,7 +519,7 @@ impl Core {
             let per = self.sb.inodes_per_group as u64;
             let blocks = (per * inode_size).div_ceil(bs as u64);
             for b in 0..blocks {
-                self.update_block(group.inode_table + b, |page| {
+                self.update_block_fresh(group.inode_table + b, |page| {
                     page.fill(0);
                     true
                 });

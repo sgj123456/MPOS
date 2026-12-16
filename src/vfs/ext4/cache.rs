@@ -648,6 +648,16 @@ impl Cache {
         woken
     }
 
+    /// [`Cache::end_fill`] for a freshly allocated block whose contents are
+    /// zero: the slot lands without any device read. An allocator's block is
+    /// logically empty, so the previous owner's bytes are not a base to load;
+    /// reading them only to overwrite the whole block is a device round trip
+    /// per 4 KiB written.
+    pub(crate) fn end_fill_zero(&mut self, mut claim: FillClaim) -> Vec<TaskId> {
+        claim.scratch.fill(0);
+        self.end_fill(claim)
+    }
+
     /// Claim `at` - a slot this block is **ready** in - for an edit and the
     /// write-through that follows it. `false` when the slot is already claimed
     /// (a fill, a run, or another writer): the caller re-derives and waits,
@@ -989,37 +999,26 @@ impl Cache {
         woken
     }
 
-    /// Take `block`'s way out of the cache: a later read loads it from the
-    /// medium.
-    ///
-    /// The one caller is a journal transaction settling its own block set
-    /// (`Core::commit_edits`): between the operation's first edit and its
-    /// commit, another core can miss this block and fill the slot with the
-    /// **old** bytes, and a clean slot left holding them would serve stale
-    /// data for the rest of the boot. Forgetting after the home write makes the
-    /// next read the transaction's own bytes (§3.127).
-    ///
-    /// Refused while a claim is in flight - the transfer's bytes are aimed at
-    /// this way and must land there; the caller waits for the claim's end and
-    /// then asks again ([`Cache::loading`]). A dirty way is dropped: its bytes
-    /// are the operation's own base, carried in its map, and the transaction
-    /// that settles them is the one calling here.
-    ///
-    /// Answers the tasks to wake. A ready way has no *parked* waiter - every
-    /// wait is for a `loading` claim - but the arm-before-sleep race can leave
-    /// one registered after the claim that woke it drained the list, and a
-    /// stale registration is only harmless if the slot's lists are drained on
-    /// every reuse (the same rule the claim ends follow).
-    pub(crate) fn forget(&mut self, block: u64) -> Vec<TaskId> {
+    /// Put committed bytes into the resident way of `block`, if this cache
+    /// holds one: the home-write half of a journal transaction's settlement,
+    /// which replaces forgetting the block and making the next syscall read
+    /// the same bytes back from the device. A way still loading is the
+    /// caller's to wait for; this only answers the ready one.
+    pub(crate) fn install_resident(&mut self, block: u64, bytes: &[u8]) {
         let Some(at) = self.ready(block) else {
-            return Vec::new();
+            return;
         };
-        if self.slots[at].dirty {
-            self.slots[at].dirty = false;
+        if self.slots[at].bytes.len() != bytes.len() {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let slot = &mut self.slots[at];
+        slot.bytes.copy_from_slice(bytes);
+        slot.stamp = self.clock;
+        if slot.dirty {
+            slot.dirty = false;
             self.dirty -= 1;
         }
-        self.slots[at].block = NO_BLOCK;
-        core::mem::take(&mut self.slots[at].waiters)
     }
 
     /// Test-only: make `block`'s way a victim without a fill, the state a

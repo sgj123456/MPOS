@@ -258,7 +258,7 @@ impl Core {
         if bad {
             return Err(VfsError::Corrupt);
         }
-        self.update_dir_block(block, dir_ino, dir.generation, |live| {
+        self.update_dir_block_fresh(block, dir_ino, dir.generation, |live| {
             live.copy_from_slice(&page);
             true
         });
@@ -468,7 +468,7 @@ impl Core {
         // Nothing fit, so the directory grows by one block past the ones it has.
         let blocks = dir.size / block_size as u64;
         let (block, _allocated) = self.bmap_ensure(dir, dir_ino, blocks)?;
-        self.update_dir_block(block, dir_ino, dir.generation, |page| {
+        self.update_dir_block_fresh(block, dir_ino, dir.generation, |page| {
             write_dirent(page, 0, child, limit, name, ftype);
             true
         });
@@ -606,6 +606,7 @@ impl Core {
         kind: NodeKind,
         parent: u32,
         rdev: Option<(u32, u32)>,
+        mode: Option<u32>,
     ) -> VfsResult<u32> {
         let ino = self.alloc_inode()?;
         let block_size = self.block_size();
@@ -621,25 +622,34 @@ impl Core {
         // creator's identity is a fact about *now*: a name does not remember
         // who first wrote it, and nothing later can reconstruct it.
         let (uid, gid) = crate::sched::current_fs_owner();
+        let type_bits = match kind {
+            NodeKind::Dir => S_IFDIR,
+            NodeKind::Symlink => S_IFLNK,
+            NodeKind::BlockDev => S_IFBLK,
+            NodeKind::CharDev => S_IFCHR,
+            _ => S_IFREG,
+        };
+        let default_perms = match kind {
+            NodeKind::Dir => 0o755,
+            // A link's permissions are not consulted by anything - Linux
+            // ignores them - but every real ext2 link carries 0777, and a
+            // filesystem tool that reads this back should see what it
+            // expects.
+            NodeKind::Symlink => 0o777,
+            // A device node's type lives in `i_mode`; the number itself is
+            // stored in the block-pointer area by `InodeData::store` from
+            // the `rdev` field below. `S_IFBLK` is a real on-disk type -
+            // classifying it as a file would describe a block device as
+            // ordinary bytes.
+            NodeKind::BlockDev => 0o600,
+            NodeKind::CharDev => 0o666,
+            _ => 0o644,
+        };
+        let perms = mode.map_or(default_perms, |asked| asked & 0o7777);
         let mut data = InodeData {
             uid: uid as u16,
             gid: gid as u16,
-            mode: match kind {
-                NodeKind::Dir => S_IFDIR | 0o755,
-                // A link's permissions are not consulted by anything - Linux
-                // ignores them - but every real ext2 link carries 0777, and a
-                // filesystem tool that reads this back should see what it
-                // expects.
-                NodeKind::Symlink => S_IFLNK | 0o777,
-                // A device node's type lives in `i_mode`; the number itself is
-                // stored in the block-pointer area by `InodeData::store` from
-                // the `rdev` field below. `S_IFBLK` is a real on-disk type -
-                // classifying it as a file would describe a block device as
-                // ordinary bytes.
-                NodeKind::BlockDev => S_IFBLK | 0o600,
-                NodeKind::CharDev => S_IFCHR | 0o666,
-                _ => S_IFREG | 0o644,
-            },
+            mode: (type_bits as u32 | perms) as u16,
             rdev,
             flags: if extent { INODE_EXTENTS_FL } else { 0 },
             generation: 0,
@@ -674,7 +684,7 @@ impl Core {
                 data.blocks += self.block_units(data.flags);
             }
             data.links = 2;
-            self.update_dir_block(block, ino, 0, |page| {
+            self.update_dir_block_fresh(block, ino, 0, |page| {
                 dir_init(page, self.leaf_limit(page.len()), ino, parent)
             });
         }

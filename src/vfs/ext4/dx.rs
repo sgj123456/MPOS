@@ -704,8 +704,8 @@ impl Core {
         set32(root_page, at + 12, new_logical[1] as u32);
         self.stamp_dx_tail(root_page, at, dir_ino, dir.generation);
 
-        self.write_bytes(new_disk[0], 0, &pages[0]);
-        self.write_bytes(new_disk[1], 0, &pages[1]);
+        self.write_bytes_fresh(new_disk[0], 0, &pages[0]);
+        self.write_bytes_fresh(new_disk[1], 0, &pages[1]);
         self.write_bytes(root_disk, 0, root_page);
         Ok(())
     }
@@ -845,7 +845,7 @@ impl Core {
         self.stamp_leaf_tail(&mut new_page, dir_ino, dir.generation);
         self.stamp_dx_tail(&mut parent_page, parent.entries_at, dir_ino, dir.generation);
         self.write_bytes(leaf_disk, 0, &leaf_page);
-        self.write_bytes(new_disk, 0, &new_page);
+        self.write_bytes_fresh(new_disk, 0, &new_page);
         self.write_bytes(parent_disk, 0, &parent_page);
         Ok(())
     }
@@ -938,7 +938,7 @@ impl Core {
             dir.generation,
         );
         self.write_bytes(node_disk, 0, &node_page);
-        self.write_bytes(new_disk, 0, &new_page);
+        self.write_bytes_fresh(new_disk, 0, &new_page);
         self.write_bytes(parent_disk, 0, parent_page);
         Ok(())
     }
