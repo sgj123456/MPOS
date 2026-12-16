@@ -4359,7 +4359,11 @@ impl Inode for Ext4Ino {
         let Ok(mut data) = self.data() else { return };
         data.uid = uid as u16;
         data.gid = gid as u16;
+        // One operation (§3.130): the record is one journal transaction, so a
+        // hard poweroff cannot leave a half-written inode behind a name.
+        self.fs.begin_operation();
         self.fs.write_inode(self.ino, &data);
+        self.fs.end_operation();
     }
 
     /// Store the permission bits - the low twelve - on the inode.
@@ -4375,7 +4379,10 @@ impl Inode for Ext4Ino {
     fn set_mode(&self, mode: u32) {
         let Ok(mut data) = self.data() else { return };
         data.mode = (data.mode & !0o7777) | (mode as u16 & 0o7777);
+        // One operation (§3.130), the same promise `set_owner` makes.
+        self.fs.begin_operation();
         self.fs.write_inode(self.ino, &data);
+        self.fs.end_operation();
     }
 
     /// The inode's attribute flags: `i_flags` off the on-disk record, which is
@@ -4408,7 +4415,11 @@ impl Inode for Ext4Ino {
             flags,
             INODE_EXTENTS_FL | INODE_INDEX_FL | INODE_HUGE_FILE_FL,
         )?;
+        // One operation (§3.130), the same promise the other record setters
+        // make.
+        self.fs.begin_operation();
         self.fs.write_inode(self.ino, &data);
+        self.fs.end_operation();
         Ok(())
     }
 
@@ -4421,7 +4432,11 @@ impl Inode for Ext4Ino {
         data.atime = atime as u32;
         data.mtime = mtime as u32;
         data.ctime = now();
+        // One operation (§3.130), the same promise the other record setters
+        // make.
+        self.fs.begin_operation();
         self.fs.write_inode(self.ino, &data);
+        self.fs.end_operation();
         Ok(())
     }
 
@@ -4446,7 +4461,12 @@ impl Inode for Ext4Ino {
                 || stamp.saturating_sub(data.atime) >= DAY)
         {
             data.atime = stamp;
+            // One operation (§3.130): the atime a read moves is a metadata
+            // edit like any other, and a hard poweroff must not leave it
+            // half-applied.
+            self.fs.begin_operation();
             self.fs.write_inode(self.ino, &data);
+            self.fs.end_operation();
         }
         Ok(())
     }
@@ -4716,8 +4736,9 @@ impl Inode for Ext4Ino {
     /// Swap two names in this directory.
     ///
     /// On disk there is no swap instruction, so this is a three-step edit of
-    /// the two entries' `inode` fields - and the order is chosen so an
-    /// interruption leaves a describable tree:
+    /// the two entries' `inode` fields - and the whole edit is one journal
+    /// operation (§3.130), so an interruption leaves the tree exactly as it
+    /// was or exactly swapped, never half-exchanged:
     ///
     /// 1. `a` is pointed at a **spare** number no file uses (its own `0`, the
     ///    zero inode a dirent walk skips), freeing the name to be rewritten;
@@ -4748,13 +4769,26 @@ impl Inode for Ext4Ino {
         }
         let first_kind = self.fs.read_inode(first).kind();
         let second_kind = self.fs.read_inode(second).kind();
-        // Step 1: clear `a`, so its name can be rewritten to `b`'s inode.
-        self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
-        // Step 2: `b` now names what `a` did.
-        self.fs.rewrite_entry(&mut dir, self.ino, b, first)?;
-        // Step 3: `a` now names what `b` did.
-        self.fs.rewrite_entry(&mut dir, self.ino, a, second)?;
-        self.fs.write_inode(self.ino, &dir);
+        // One operation (§3.130): the two names' entries and the parent's
+        // inode record are one journal transaction. Without it every edit
+        // here rode the cache's dirty set and a write-back pass wrote them
+        // direct, and a hard poweroff in that window left the directory
+        // block a mix of two versions - the entries' bytes shifted past the
+        // holes the four-byte rewrites leave - which the next `stat` of the
+        // directory answers `EUCLEAN` (`Data consistency error`), measured on
+        // the installed image's `rm -rf .rustup/` (`docs/notes/` §3.130).
+        self.fs.begin_operation();
+        let swapped = (|| -> VfsResult<()> {
+            // Step 1: clear `a`, so its name can be rewritten to `b`'s inode.
+            self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
+            // Step 2: `b` now names what `a` did.
+            self.fs.rewrite_entry(&mut dir, self.ino, b, first)?;
+            // Step 3: `a` now names what `b` did.
+            self.fs.rewrite_entry(&mut dir, self.ino, a, second)?;
+            self.fs.write_inode(self.ino, &dir);
+            Ok(())
+        })();
+        self.fs.end_operation();
         // Step 4: the two directories' `..` follow. `first` sits under `b` now
         // and `second` under `a`, so each names this directory - which is the
         // same inode number for both, so in a same-directory exchange there is
@@ -4767,7 +4801,7 @@ impl Inode for Ext4Ino {
         // directories is `EXDEV` on Linux for the same reason a rename is, so
         // this primitive only ever sees one.)
         let _ = (first_kind, second_kind);
-        Ok(())
+        swapped
     }
 
     /// Swap a name here with a name in `other`.
@@ -4798,13 +4832,22 @@ impl Inode for Ext4Ino {
             .fs
             .dir_lookup(dst.ino, &other_dir, b)?
             .ok_or(VfsError::NoEntry)?;
-        self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
-        self.fs.rewrite_entry(&mut other_dir, dst.ino, b, 0)?;
-        self.fs.rewrite_entry(&mut dir, self.ino, a, theirs)?;
-        self.fs.rewrite_entry(&mut other_dir, dst.ino, b, mine)?;
-        self.fs.write_inode(self.ino, &dir);
-        self.fs.write_inode(dst.ino, &other_dir);
-        Ok(())
+        // One operation (§3.130), the same promise [`Self::exchange_children`]
+        // makes: the four entry rewrites and the two inode records are one
+        // journal transaction, so a crash leaves both names as they were or
+        // both swapped - never a half-exchanged pair of directories.
+        self.fs.begin_operation();
+        let swapped = (|| -> VfsResult<()> {
+            self.fs.rewrite_entry(&mut dir, self.ino, a, 0)?;
+            self.fs.rewrite_entry(&mut other_dir, dst.ino, b, 0)?;
+            self.fs.rewrite_entry(&mut dir, self.ino, a, theirs)?;
+            self.fs.rewrite_entry(&mut other_dir, dst.ino, b, mine)?;
+            self.fs.write_inode(self.ino, &dir);
+            self.fs.write_inode(dst.ino, &other_dir);
+            Ok(())
+        })();
+        self.fs.end_operation();
+        swapped
     }
 
     /// Move the directory called `name` into `to`, under `to_name`.
@@ -5470,127 +5513,139 @@ impl Inode for Ext4Ino {
             // to resize, and truncating it would rewrite where it points.
             _ => return Err(VfsError::Invalid),
         }
-        if data.flags & FS_INLINE_DATA_FL != 0 {
-            // A truncate on an inline body is the same two cases as a write:
-            // a body still within the record's measured capacity is repacked
-            // there (and a tail the new length no longer needs is dropped), a
-            // longer one is moved to blocks first. Growing through
-            // `data.size = len` alone would leave the inline flag on a body the
-            // record cannot hold.
-            let capacity = self.fs.inline_capacity(self.ino);
-            let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
-            let old_size = (data.size as usize).min(capacity);
-            let new_len = usize::try_from(len).unwrap_or(usize::MAX);
-            let mut bytes =
-                mpos_ext4::inode::inline_data(&record, old_size).ok_or(VfsError::Corrupt)?;
-            bytes.resize(new_len, 0);
-            if new_len <= capacity {
-                for (i, word) in data.block.iter_mut().enumerate() {
-                    let mut w = [0u8; 4];
-                    for (j, byte) in w.iter_mut().enumerate() {
-                        *byte = bytes.get(i * 4 + j).copied().unwrap_or(0);
+        // One operation (§3.130): the inode record, the allocator's bitmap
+        // and group descriptor, and the data blocks a grow or a repack
+        // touches are one journal transaction. Without it every edit here
+        // rode the cache's dirty set and a write-back pass wrote them
+        // direct, and a hard poweroff in that window could leave a torn
+        // record, a bitmap bit beside a block the inode still names, or a
+        // half-repacked inline body.
+        self.fs.begin_operation();
+        let resized = (|| -> VfsResult<()> {
+            if data.flags & FS_INLINE_DATA_FL != 0 {
+                // A truncate on an inline body is the same two cases as a write:
+                // a body still within the record's measured capacity is repacked
+                // there (and a tail the new length no longer needs is dropped), a
+                // longer one is moved to blocks first. Growing through
+                // `data.size = len` alone would leave the inline flag on a body the
+                // record cannot hold.
+                let capacity = self.fs.inline_capacity(self.ino);
+                let record = self.fs.inode_record(self.ino).ok_or(VfsError::Corrupt)?;
+                let old_size = (data.size as usize).min(capacity);
+                let new_len = usize::try_from(len).unwrap_or(usize::MAX);
+                let mut bytes =
+                    mpos_ext4::inode::inline_data(&record, old_size).ok_or(VfsError::Corrupt)?;
+                bytes.resize(new_len, 0);
+                if new_len <= capacity {
+                    for (i, word) in data.block.iter_mut().enumerate() {
+                        let mut w = [0u8; 4];
+                        for (j, byte) in w.iter_mut().enumerate() {
+                            *byte = bytes.get(i * 4 + j).copied().unwrap_or(0);
+                        }
+                        *word = u32::from_le_bytes(w);
                     }
-                    *word = u32::from_le_bytes(w);
+                    data.size = len;
+                    data.mtime = now();
+                    data.ctime = data.mtime;
+                    self.fs.write_inode(self.ino, &data);
+                    let head = bytes.len().min(mpos_ext4::inode::INLINE_BODY_LEN);
+                    if new_len > mpos_ext4::inode::INLINE_BODY_LEN
+                        || old_size > mpos_ext4::inode::INLINE_BODY_LEN
+                    {
+                        self.fs.set_inline_tail(self.ino, &bytes[head..])?;
+                    }
+                    return Ok(());
+                }
+                data.flags &= !FS_INLINE_DATA_FL;
+                data.flags |= INODE_EXTENTS_FL;
+                self.fs.reset_mapping(&mut data);
+                data.blocks = 0;
+                let block_size = self.fs.block_size();
+                let mut written = 0;
+                while written < bytes.len() {
+                    let logical = (written / block_size) as u64;
+                    let in_block = written % block_size;
+                    let n = (block_size - in_block).min(bytes.len() - written);
+                    let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, logical)?;
+                    let src = &bytes[written..written + n];
+                    self.fs.update_block(block, |page| {
+                        page[in_block..in_block + n].copy_from_slice(src);
+                        true
+                    });
+                    if allocated {
+                        data.blocks += self.fs.block_units(data.flags);
+                    }
+                    written += n;
                 }
                 data.size = len;
                 data.mtime = now();
                 data.ctime = data.mtime;
                 self.fs.write_inode(self.ino, &data);
-                let head = bytes.len().min(mpos_ext4::inode::INLINE_BODY_LEN);
-                if new_len > mpos_ext4::inode::INLINE_BODY_LEN
-                    || old_size > mpos_ext4::inode::INLINE_BODY_LEN
-                {
-                    self.fs.set_inline_tail(self.ino, &bytes[head..])?;
-                }
+                self.fs.clear_inline_tail(self.ino)?;
                 return Ok(());
             }
-            data.flags &= !FS_INLINE_DATA_FL;
-            data.flags |= INODE_EXTENTS_FL;
+            let size = data.size;
+            if len == size {
+                return Ok(());
+            }
+            if len > size {
+                data.size = len;
+                self.fs.write_inode(self.ino, &data);
+                return Ok(());
+            }
+            // Shrinking. The kept bytes never move - only the blocks past the new
+            // end are given back - so a truncate is bounded by the tail, not the
+            // file. Try the direct tail-free first; it covers the extent-mapped
+            // files a real image (and `apk`) uses.
+            let block_size = self.fs.block_size() as u64;
+            let keep_blocks = len.div_ceil(block_size);
+            if let Some(freed) = self.fs.free_blocks_after(&mut data, keep_blocks) {
+                // Zero the bytes past the new end inside the last kept block, so a
+                // later grow does not resurrect the truncated tail.
+                let tail = (len % block_size) as usize;
+                if tail > 0
+                    && let Some(block) = self.fs.bmap_lookup(&data, keep_blocks - 1)
+                {
+                    self.fs.update_block(block, |page| {
+                        for b in &mut page[tail..] {
+                            *b = 0;
+                        }
+                        true
+                    });
+                }
+                data.blocks = data
+                    .blocks
+                    .saturating_sub((freed as u32).saturating_mul(self.fs.block_units(data.flags)));
+                data.size = len;
+                data.mtime = now();
+                data.ctime = data.mtime;
+                self.fs.write_inode(self.ino, &data);
+                return Ok(());
+            }
+            // A mapping the tail-free does not cover (a deep extent tree, or a
+            // block map): the buffering path. It reads the kept prefix into memory -
+            // slow and heavy for a large file, but correct, and rare.
+            let keep = if len == 0 {
+                Vec::new()
+            } else {
+                let mut prefix = vec![0u8; len as usize];
+                self.read_at(0, &mut prefix)?;
+                prefix
+            };
+            self.fs.free_blocks_of(&data);
             self.fs.reset_mapping(&mut data);
             data.blocks = 0;
-            let block_size = self.fs.block_size();
-            let mut written = 0;
-            while written < bytes.len() {
-                let logical = (written / block_size) as u64;
-                let in_block = written % block_size;
-                let n = (block_size - in_block).min(bytes.len() - written);
-                let (block, allocated) = self.fs.bmap_ensure(&mut data, self.ino, logical)?;
-                let src = &bytes[written..written + n];
-                self.fs.update_block(block, |page| {
-                    page[in_block..in_block + n].copy_from_slice(src);
-                    true
-                });
-                if allocated {
-                    data.blocks += self.fs.block_units(data.flags);
-                }
-                written += n;
-            }
-            data.size = len;
+            data.size = 0;
             data.mtime = now();
             data.ctime = data.mtime;
             self.fs.write_inode(self.ino, &data);
-            self.fs.clear_inline_tail(self.ino)?;
-            return Ok(());
-        }
-        let size = data.size;
-        if len == size {
-            return Ok(());
-        }
-        if len > size {
-            data.size = len;
-            self.fs.write_inode(self.ino, &data);
-            return Ok(());
-        }
-        // Shrinking. The kept bytes never move - only the blocks past the new
-        // end are given back - so a truncate is bounded by the tail, not the
-        // file. Try the direct tail-free first; it covers the extent-mapped
-        // files a real image (and `apk`) uses.
-        let block_size = self.fs.block_size() as u64;
-        let keep_blocks = len.div_ceil(block_size);
-        if let Some(freed) = self.fs.free_blocks_after(&mut data, keep_blocks) {
-            // Zero the bytes past the new end inside the last kept block, so a
-            // later grow does not resurrect the truncated tail.
-            let tail = (len % block_size) as usize;
-            if tail > 0
-                && let Some(block) = self.fs.bmap_lookup(&data, keep_blocks - 1)
-            {
-                self.fs.update_block(block, |page| {
-                    for b in &mut page[tail..] {
-                        *b = 0;
-                    }
-                    true
-                });
+            if !keep.is_empty() {
+                self.write_at(0, &keep)?;
             }
-            data.blocks = data
-                .blocks
-                .saturating_sub((freed as u32).saturating_mul(self.fs.block_units(data.flags)));
-            data.size = len;
-            data.mtime = now();
-            data.ctime = data.mtime;
-            self.fs.write_inode(self.ino, &data);
-            return Ok(());
-        }
-        // A mapping the tail-free does not cover (a deep extent tree, or a
-        // block map): the buffering path. It reads the kept prefix into memory -
-        // slow and heavy for a large file, but correct, and rare.
-        let keep = if len == 0 {
-            Vec::new()
-        } else {
-            let mut prefix = vec![0u8; len as usize];
-            self.read_at(0, &mut prefix)?;
-            prefix
-        };
-        self.fs.free_blocks_of(&data);
-        self.fs.reset_mapping(&mut data);
-        data.blocks = 0;
-        data.size = 0;
-        data.mtime = now();
-        data.ctime = data.mtime;
-        self.fs.write_inode(self.ino, &data);
-        if !keep.is_empty() {
-            self.write_at(0, &keep)?;
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.fs.end_operation();
+        resized
     }
 }
 
@@ -11299,6 +11354,85 @@ mod tests {
     #[test]
     fn a_crash_in_an_rmdir_on_a_wide_tag_journal_is_one_transaction() {
         rmdir_crash_sweep(roomy_journaled_volume_wide);
+    }
+
+    /// §3.130: an exchange's two names and their directory's block are one
+    /// transaction. Before the exchange doors took the operation, their
+    /// four-byte entry rewrites rode the cache's dirty set and a write-back
+    /// pass wrote them direct, and a hard poweroff in that window left the
+    /// directory block a mix of two versions - the entries' bytes shifted
+    /// past the holes the rewrites leave - which the next `stat` of the
+    /// directory answered `EUCLEAN` (`Data consistency error`), measured on
+    /// the installed image's `rm -rf .rustup/`. The sweep freezes every write
+    /// point of one exchange and requires the pair of names to be either
+    /// wholly swapped or wholly as it was - never a half-exchanged pair, and
+    /// never a name the exchange's first step cleared left behind.
+    fn exchange_crash_sweep(volume: fn() -> Arc<MemDev>) {
+        // The setup is not the subject under test: both names exist, carry
+        // distinct content, and are durable before the crash window opens.
+        let baseline = || {
+            let dev = volume();
+            let fs = mounted(dev.clone() as Arc<dyn BlockDev>);
+            let a = fs
+                .root()
+                .create("a", NodeKind::File, None)
+                .expect("create a");
+            let b = fs
+                .root()
+                .create("b", NodeKind::File, None)
+                .expect("create b");
+            a.write_at(0, b"AAA").expect("write a");
+            b.write_at(0, b"BBB").expect("write b");
+            fs.flush_all();
+            drop(fs);
+            dev
+        };
+        // A clean run names the window's width: how many writes one exchange
+        // issues.
+        let clean = Arc::new(CrashingDev {
+            inner: baseline(),
+            writes: AtomicUsize::new(0),
+            crash_after: usize::MAX,
+        });
+        let fs = mounted(clean.clone());
+        fs.root()
+            .exchange_children("a", "b")
+            .expect("exchange a and b");
+        fs.flush_all();
+        let crash_after = clean.writes.load(Ordering::SeqCst);
+        drop(fs);
+        for n in crash_points(crash_after) {
+            let dev = Arc::new(CrashingDev {
+                inner: baseline(),
+                writes: AtomicUsize::new(0),
+                crash_after: n,
+            });
+            let fs = mounted(dev.clone());
+            fs.root()
+                .exchange_children("a", "b")
+                .expect("exchange a and b");
+            fs.flush_all();
+            drop(fs);
+            let fs = mounted(dev.inner.clone() as Arc<dyn BlockDev>);
+            // Both names survive: the exchange's first step clears one entry,
+            // and a crash must not leave that cleared name behind.
+            let a = fs.root().lookup("a").expect("a survives the crash");
+            let b = fs.root().lookup("b").expect("b survives the crash");
+            let mut buf_a = [0u8; 3];
+            a.read_at(0, &mut buf_a).expect("read a");
+            let mut buf_b = [0u8; 3];
+            b.read_at(0, &mut buf_b).expect("read b");
+            if (&buf_a, &buf_b) != (b"AAA", b"BBB") && (&buf_a, &buf_b) != (b"BBB", b"AAA") {
+                panic!(
+                    "crash after {n} writes left a={buf_a:?} b={buf_b:?}: an exchange is one transaction"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_crash_in_an_exchange_leaves_the_two_names_together() {
+        exchange_crash_sweep(roomy_journaled_volume);
     }
 
     /// §3.73: a file written many times can leave its tree with a second

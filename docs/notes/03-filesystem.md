@@ -1106,3 +1106,72 @@ a file write is not itself an operation and its dirty cache is committed when th
 operation opens, a forced flush runs, or the dirty watermark trips, so a power loss before
 that loses the whole write (the old committed state) rather than tearing it. Checksummed
 journals remain refused at parse.
+
+## §3.130 Every metadata edit is one operation: the exchange doors, the record setters and `truncate` (item 459)
+
+**The user's `rm -rf .rustup/` answered `Data consistency error` again, on an image item 450
+and item 451 had already fixed.** The repro is the one §3.127 measures - boot the installed
+image, churn, hard poweroff (the harness kills QEMU without the guest unmounting), boot again,
+`rm -rf` the tree - and the guest's second walk answered **21 lines of `can't stat …: Data
+consistency error`**. `e2fsck -fn` on the extracted root named the
+damage: `目录 inode 9523，块 #1，偏移量 248：目录已损坏` - a **corrupted directory block**, not
+§3.33's links-0 dirent. The block's walk shows the shape: the valid entry stream with eleven
+12-byte regions carrying the *previous* version's bytes - each a four-byte inode field's worth
+of shift past the holes the edits leave - i.e. a block that is a **mix of two versions**.
+
+**The doors that could produce it were found by audit, not by the symptom.** §3.85–§3.88 made
+a syscall's metadata edits one journal transaction, and every door that edits metadata takes
+the operation - `create`, `unlink`, `rmdir`, `rename_*`, `symlink`, `link`, `create_tmpfile`.
+Three groups did not:
+
+1. **The exchange doors.** `exchange_children` (one directory) and `exchange_with` (two) do
+   their four-byte `inode`-field rewrites and their inode-record writes with no
+   `begin_operation`/`end_operation` around them.
+2. **The inode-record setters.** `set_owner`, `set_mode`, `set_flags`, `set_times` and
+   `touch_atime` each write the record straight through `update_block` - and a copy that
+   preserves modes and times (rsync -a, the shape `.rustup` arrives in) calls them on every
+   file.
+3. **`truncate`.** The inode record, the allocator's bitmap and group descriptor and the data
+   blocks a grow or a repack touches were all edited outside an operation.
+
+**What that costs is the write-back path's whole atomicity.** An edit made outside an
+operation lands in the cache's **dirty set**, and a write-back pass writes it - a whole block
+per claim, but the pass's set is taken in cache-scan order, its base is whatever the cache way
+held when the edit was made, and the device sees each block as one write with no commit point
+behind it. A hard poweroff inside that window leaves whatever half of the set reached the
+medium: here, a directory block carrying the new stream with the old stream's bytes in the
+holes the four-byte rewrites left - and the next `stat` of that directory answers `EUCLEAN`
+through the same door §3.33 measured (`lookup` refusing a name whose inode is damaged).
+
+**The fix is the operation, on all three groups** - `begin_operation`/`end_operation` around
+the exchange doors' edits, around each setter's record write, and around `truncate`'s whole
+body - so every one of those edits is collected in the operation map and made durable as one
+journal transaction, the same promise §3.127 gives the other doors. The map's prefix split
+(§3.127) keeps `truncate`'s large edits inside the bound, and the setters' edits ride the
+operation exactly as `utimens`'s do.
+
+**Pin.** `a_crash_in_an_exchange_leaves_the_two_names_together` sweeps every write point of
+one exchange on a journaled volume: both names must survive the crash (the exchange's first
+step clears one entry, and a crash must not leave that cleared name behind) and the pair must
+be wholly as it was or wholly swapped - never half-exchanged. The host fixture's write-back
+pass journals the same edits, so the pin is a coherence regression rather than a discriminator
+of the operation on the fixture; the discriminator is the installed image below.
+
+**Verification, and its limit.** The failing run is the user's own image: the second boot's
+`rm -rf` answered 21 EUCLEAN lines and `e2fsck -fn` named inode 9523's block 1 (measured
+2026-12-15; the scratch logs were pruned by the gate). On the same image, a second churn-then-poweroff run with the fixed kernel
+- create + chmod + utime, 200 iterations, SIGKILL mid-churn - added **no new error**: the
+post-poweroff `e2fsck -fn` still named only the pre-existing inode 9523, and the second boot's
+`rm -rf` of the churn tree answered **zero EUCLEAN**. A fully clean
+end-to-end boot could not be completed in this session and is recorded as a named divergence:
+a fresh rootfs install now fails because the Alpine repository no longer serves
+`libxml2`/`so:libxml2.so.2` (`apk add failed after 4 attempts`), so
+the repaired base-Alpine image is the cleanest baseline available (host `e2fsck -fy`, then
+`e2fsck -fn` exit 0, `824 files`) and that image's serial getty is disabled (the failed install
+never ran this build's console-config step). The host suite and the gate below are the
+mechanism's pins; the installed-image end-to-end run remains the open measurement.
+
+Gate `build/gate-ext4-130.log` exit 0: host `1779/0`, x86_64 `PASS 389 programs, 6 lanes,
+kunit 528/0`, aarch64 `PASS 388 programs, 6 lanes, kunit 504/0`. Host `vfs::ext4` 217/0 (the
+pin above); full host suite 1025/0; `cargo xtask clippy` within the ratchet; `cargo xtask
+depgraph` 8/8; both fmt workspaces clean.
