@@ -33,6 +33,13 @@ pointer still names its place. Long measurement narratives were pruned, not move
 A bare `§N` (no `.M`) means the whole phase — file N's top section. A `(§N)` pointer on a
 `ROADMAP.md` line works the same way.
 
+**Bugs are not this library's index.** `docs/BUGS.md` is the one place a *defect* is looked
+up: one row per known bug or missing capability, with its evidence pointer, its fix order and
+a machine-checked `file:line` anchor. This library answers *why* the code is the way it is; a
+question of the form "what is broken" is answered there, not by reading these files in
+sequence. `archive/roadmap-history.md` holds the roadmap's item log, moved out when
+`ROADMAP.md` became a functional report.
+
 ## Exceptions worth knowing before you grep
 
 - **§13.1–§13.36**: the numbered *entries* are checklist items in

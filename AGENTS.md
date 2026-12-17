@@ -2,8 +2,8 @@
 
 Repository reference for MPOS. Related docs:
 `README.md` = what MPOS *is*; `docs/ARCHITECTURE.md` = how it is put together, the module graph and
-where the layering is violated; `docs/ROADMAP.md` = the plan (phase-by-phase roadmap, status board,
-remaining work, what to do next); `docs/notes/` = the evidence behind it (one file per phase plus an
+where the layering is violated; `docs/BUGS.md` = **what is broken or missing**, one row per defect;
+`docs/ROADMAP.md` = what the kernel *is* and what is next; `docs/notes/` = the evidence behind both (one file per phase plus an
 index split from the old single `NOTES.md`; a `§N.M` pointer routes through `docs/notes/index.md`);
 `docs/uapi/` = the userspace-visible surface as one row per promise.
 
@@ -262,8 +262,16 @@ this table is the index to it, and a rule the code can enforce is a gate in
 
 ## 5. Documentation map
 
-- `docs/ROADMAP.md` — the plan: the phase-by-phase roadmap, the status board at the top,
-  "Suggested next moves", what is open and in which order.
+- `docs/BUGS.md` — **the one place a bug is looked up.** Every known defect or missing
+  capability gets a row there (`BUG-NNN`, what is broken, the evidence, the fix order,
+  a `file:line` anchor) before its fix, and a fixed row moves to that file's `Fixed`
+  section rather than being deleted. "What bugs are left?" is answered by reading it;
+  never by grepping for `named gap`. Its rows are machine-checked
+  (`xtask/src/gates.rs`'s `bug_registry`): unique IDs and anchors that still name the
+  defect. The order in it is the continuous-repair plan.
+- `docs/ROADMAP.md` — **a functional report**: what the kernel is, phase by phase, the
+  status board, and what is next. It carries conclusions and `§N.M` pointers; the item
+  log that used to sit inline is `docs/notes/archive/roadmap-history.md`.
 - `docs/notes/` — the evidence: the ledger of gate runs, performance changes and lessons
   *with their measurements*, and the reasoning behind divergences the roadmap names.
 - `docs/uapi/` — the userspace surface as an inventory (syscalls, ioctl families, layouts, flag

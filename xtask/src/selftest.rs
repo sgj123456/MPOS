@@ -248,6 +248,7 @@ pub fn run(
     check_caller_obligations()?;
     check_forbidden_shapes()?;
     check_source_sizes()?;
+    check_bug_registry()?;
     check_fuzz_targets_declared()?;
 
     // Stage 1 starts here and is *joined* at the first arm's report. The two
@@ -692,6 +693,34 @@ fn check_caller_obligations() -> Result<()> {
 /// no single responsibility has reached, and *reports* the files between the
 /// warn and the ceiling that are one responsibility by design. The reasoning
 /// is [`crate::gates::source_sizes`]'s.
+/// `docs/BUGS.md` is the one place a bug is looked up, so its rows have to stay
+/// true: IDs unique, open rows anchored, and the anchor still naming the defect.
+///
+/// The alternative this replaces is the grep: 76 open-defect markers over 43
+/// files, none of them saying which were already fixed.
+fn check_bug_registry() -> Result<()> {
+    println!("Target gates: the bug registry is one list, and its anchors are real");
+    let (unanchored, stale, rows) = crate::gates::bug_registry(&utils::project_root()?)?;
+    if unanchored.is_empty() && stale.is_empty() {
+        println!("  {} bug row(s), every open one anchored", rows.len());
+        return Ok(());
+    }
+    for row in &unanchored {
+        eprintln!("  docs/BUGS.md:{}: {}", row.line, row.why);
+        let _ = &row.id;
+    }
+    for row in &stale {
+        eprintln!("  {} at {}:{} - {}", row.id, row.file, row.line, row.why);
+    }
+    bail!(
+        "a bug row is not true: {} unanchored, {} stale. Fix the row or move it to \
+         the Fixed section with the commit that closed it - a list read as the \
+         answer to `what is broken` may not carry a pointer that lies",
+        unanchored.len(),
+        stale.len()
+    );
+}
+
 fn check_source_sizes() -> Result<()> {
     println!("Target gates: a source file holds one responsibility, not several");
     let (over, warn) = crate::gates::source_sizes(&utils::project_root()?)?;
