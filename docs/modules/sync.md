@@ -28,7 +28,7 @@ Nothing. `sync` is a purely kernel-internal concern, and a lock bug in it surfac
 
 ## Pins
 
-The leaf's own contract is pinned by four host tests in `src/sync/spin.rs`, and they pin the *shape* rather than the machine's contention:
+The leaf's own contract is pinned by four host tests in `src/sync/spin.rs` and the lock-class test in `crates/spin/src/lib.rs`, and they pin the *shape* rather than the machine's contention:
 
 ## Evidence and open work
 

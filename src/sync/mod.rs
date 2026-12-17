@@ -58,17 +58,37 @@
 //! 4. **An interrupt handler takes no cross-core lock.** It touches this core's
 //!    structures, or queues work for a task.
 //! 5. **Lock order is the class order below**, so two locks never form an ABBA.
+//!    The order is checked at acquisition for the locks that carry a class:
+//!    `Locked::new_in_class` / `RefLock::new_in_class` and the task table's own
+//!    `enter_class` call refuse a lower class while a higher one is held
+//!    (`mpos_spin::enter_class`, whose panic names both classes). A class-0
+//!    lock is an unranked leaf and is not checked.
 //! 6. **A guard belongs to the core that took it** (`Guard`/`ReentrantGuard` are
 //!    `!Send`): dropping it elsewhere would free someone else's lock.
 //!
-//! Lock classes (ascending): 10 scheduler, 20 task table, 30 inode/cache,
-//! 40 device queue, 50 frame allocator, 60 console.
+//! Lock classes (ascending): 10 scheduler, 20 task table, 25 address space
+//! (VMA table), 30 inode/cache, 40 device queue, 50 frame allocator, 60 console.
+//! A class constant lives here so the ordering is read from one place; the
+//! leaf lock crate carries only the number.
+
 //!
 //! # What this module is not
 //!
 //! There is no `RwLock<T>`; every reader here also writes often enough that the
 //! shared/exclusive split would buy nothing. `docs/modules/sync.md` has the site
 //! counts.
+
+/// Ordering classes, ascending. See the module docs' rule 5.
+pub const CLASS_SCHEDULER: u8 = 10;
+/// The machine-wide task table (`sched::runtime::task`'s `TABLE_OWNER`).
+pub const CLASS_TASK_TABLE: u8 = 20;
+/// A process's VMA table (`Mm::vmas`), always taken under the task table and
+/// never holding it.
+pub const CLASS_ADDRESS_SPACE: u8 = 25;
+pub const CLASS_INODE_CACHE: u8 = 30;
+pub const CLASS_DEVICE_QUEUE: u8 = 40;
+pub const CLASS_FRAME_ALLOCATOR: u8 = 50;
+pub const CLASS_CONSOLE: u8 = 60;
 
 pub mod spin;
 

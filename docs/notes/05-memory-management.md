@@ -93,3 +93,37 @@ twin of `FilePages`; the latter is machine-only).
 Gate `build/gate-vma-lock.log`: host unit tests 1796/0, `cargo xtask test --arch x86_64`
 `PASS 390 programs, 6 lanes, kunit 528/0` in 79 s, `cargo xtask clippy`
 within the ratchet, both kernel targets build, both fmt workspaces clean.
+
+### 5.9 Lock classes are enforced at acquisition — **DONE** (2026-12-17)
+
+§5.8 was not a missing cache: the two locks were each right on their own, and the bug was one
+edge taken in the wrong order. The class list in `src/sync/mod.rs` said the order was a review
+rule; now a lock that carries a class checks it when it is taken.
+
+* `mpos_spin::enter_class(class)` records the highest class held on this core (in
+  `crates/spin/src/lib.rs`, at `CLASS_MAX[core]`), returning a `ClassGuard` that restores the
+  previous high-water mark on drop. Taking a class lower than one already held panics with
+  `lock order violation: class {class} acquired while class {prev} is held`, before the lock
+  spins instead of after all cores have joined the deadlock. Class 0 is an unranked leaf; it
+  is neither checked nor recorded.
+* `Locked::new_in_class(class, value)` and `RefLock::new_in_class(class, value)` enter the class
+  before the lock is acquired and keep the guard in the lock guard (also on the re-entrant
+  path). `new` keeps class 0.
+* The classes live in one place, `src/sync/mod.rs`: scheduler 10, **task table 20**, **address
+  space (VMA table) 25**, inode/cache 30, device queue 40, frame allocator 50, console 60. The
+  task table takes its class at `table_lock_take` (its `TABLE_OWNER` is a hand-written lock, not
+  a `Reentrant`), and `Mm::vmas` is constructed with `RefLock::new_in_class`: table -> vmas is
+  allowed, vmas -> table now refuses before spinning. `src/sync/spin.rs` re-exports
+  `enter_class`/`ClassGuard` with the rest of the leaf.
+* The check runs in the machine build and in `mpos-spin`'s own tests. Host library test
+  binaries run several test threads through one `core_token`, so the host build of the leaf
+  leaves `CLASS_CHECK` off rather than report another test's guard as this core's; the pin is
+  `mpos-spin`'s `a_ranked_lock_refuses_a_lower_class_while_a_higher_one_is_held`, which nests
+  20 -> 25 successfully and catches the panic for 25 -> 20, then confirms both guards restore
+  the core's high-water mark. Only ranked locks are checked: an unranked lock nested with a
+  ranked one still relies on review, so each cross-subsystem lock added later takes a class.
+
+Gate `build/gate-lock-class.log`: host unit tests 1797/0 (the new leaf test included), `cargo
+xtask test --arch x86_64` `PASS 390 programs, 6 lanes, kunit 528/0` in 104 s, `cargo xtask
+clippy` within the ratchet, both kernel targets build, both fmt workspaces clean.
+

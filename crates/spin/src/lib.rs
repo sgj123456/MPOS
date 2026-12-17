@@ -45,7 +45,7 @@
 
 use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// A mutual-exclusion lock that spins instead of sleeping.
 ///
@@ -160,8 +160,14 @@ unsafe impl<T: Send> Sync for Locked<T> {}
 impl<T> Locked<T> {
     /// A cell holding `value`, unlocked.
     pub const fn new(value: T) -> Self {
+        Self::new_in_class(0, value)
+    }
+
+    /// A cell whose lock belongs to the given ordering class (see
+    /// [`enter_class`]). Class 0 is unranked: its acquisitions are not checked.
+    pub const fn new_in_class(class: u8, value: T) -> Self {
         Self {
-            lock: Reentrant::new(),
+            lock: Reentrant::new_in_class(class),
             cell: RefCell::new(value),
         }
     }
@@ -325,6 +331,72 @@ pub fn note_switch_held() -> usize {
     held
 }
 
+/// The highest lock class this core has entered, 0 when none is held.
+///
+/// The check is compiled in on the machine and in this crate's own tests; the
+/// host build of the kernel tests keeps it off because all host test threads
+/// share one `core_token` and would read each other's nesting. The rule is
+/// still checked where it matters - a booted machine.
+const CLASS_CHECK: bool = cfg!(any(target_os = "none", test));
+static CLASS_MAX: [AtomicU8; CORES_MAX] = [const { AtomicU8::new(0) }; CORES_MAX];
+
+/// Ordering class for a lock whose acquisition is checked against the classes
+/// this core already holds.
+///
+/// Classes are compared only against locks that were constructed with one
+/// (`Locked::new_in_class`, `RefLock::new_in_class`, and the explicit
+/// `enter_class` the task table uses). A lock taken under a lower class than
+/// the highest currently held is an ordering inversion: on a machine with two
+/// cores it is the ABBA deadlock, so it is refused at the acquire site with a
+/// panic naming both classes, before the spin. Class 0 is unranked.
+pub struct ClassGuard {
+    prev: u8,
+    /// A class is a fact about this core's context, like a lock guard: it must
+    /// be restored on the context that entered it.
+    _pin: core::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ClassGuard {
+    fn drop(&mut self) {
+        if CLASS_CHECK {
+            CLASS_MAX[held_slot()].store(self.prev, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Enter `class` on this core, refusing an inversion against the highest class
+/// already held. The returned guard restores the previous high-water mark.
+///
+/// Class 0 is unranked and changes nothing. The check does not replace the
+/// class list's discipline - an unranked leaf lock is still unchecked - but the
+/// cross-subsystem locks that have formed orderings in practice are ranked, so
+/// the reverse acquisition panics at its source instead of hanging every core
+/// on the two spin words.
+pub fn enter_class(class: u8) -> ClassGuard {
+    if !CLASS_CHECK {
+        return ClassGuard {
+            prev: 0,
+            _pin: core::marker::PhantomData,
+        };
+    }
+    let slot = held_slot();
+    let prev = CLASS_MAX[slot].load(Ordering::Relaxed);
+    if class == 0 {
+        return ClassGuard {
+            prev,
+            _pin: core::marker::PhantomData,
+        };
+    }
+    if class < prev {
+        panic!("lock order violation: class {class} acquired while class {prev} is held");
+    }
+    CLASS_MAX[slot].store(class, Ordering::Relaxed);
+    ClassGuard {
+        prev,
+        _pin: core::marker::PhantomData,
+    }
+}
+
 /// A spin lock that the **same** context may take again.
 ///
 /// `critical_section::Mutex` excludes only the one core it masks, which is all
@@ -339,19 +411,32 @@ pub fn note_switch_held() -> usize {
 pub struct Reentrant {
     owner: AtomicUsize,
     depth: AtomicUsize,
+    /// Ordering class, or 0 for unranked. See [`enter_class`].
+    class: u8,
 }
 
 impl Reentrant {
     /// A lock nobody holds.
     pub const fn new() -> Self {
+        Self::new_in_class(0)
+    }
+
+    /// A lock nobody holds, in the given ordering class.
+    pub const fn new_in_class(class: u8) -> Self {
         Self {
             owner: AtomicUsize::new(0),
             depth: AtomicUsize::new(0),
+            class,
         }
     }
 
     /// Take the lock, spinning on another context and re-entering on our own.
     pub fn lock(&self) -> ReentrantGuard<'_> {
+        let mut class = if self.class != 0 {
+            Some(enter_class(self.class))
+        } else {
+            None
+        };
         let me = core_token();
         loop {
             match self
@@ -365,6 +450,7 @@ impl Reentrant {
                     return ReentrantGuard {
                         lock: self,
                         _pin: core::marker::PhantomData,
+                        _class: class.take(),
                     };
                 }
                 // We already hold it: nest.
@@ -374,6 +460,7 @@ impl Reentrant {
                     return ReentrantGuard {
                         lock: self,
                         _pin: core::marker::PhantomData,
+                        _class: class.take(),
                     };
                 }
                 // Somebody else holds it: wait for the word to free, then retry.
@@ -410,6 +497,8 @@ pub struct ReentrantGuard<'a> {
     lock: &'a Reentrant,
     /// See [`Guard::_pin`]: a lock is released only by the context that took it.
     _pin: core::marker::PhantomData<*const ()>,
+    /// The ordering class entered for this acquisition, restored on release.
+    _class: Option<ClassGuard>,
 }
 
 impl Drop for ReentrantGuard<'_> {
@@ -483,8 +572,14 @@ unsafe impl<T: Send> Sync for RefLock<T> {}
 impl<T> RefLock<T> {
     /// A lock holding `value`, unlocked.
     pub const fn new(value: T) -> Self {
+        Self::new_in_class(0, value)
+    }
+
+    /// A lock holding `value`, unlocked, in the given ordering class (see
+    /// [`enter_class`]); class 0 is unranked.
+    pub const fn new_in_class(class: u8, value: T) -> Self {
         Self {
-            lock: Reentrant::new(),
+            lock: Reentrant::new_in_class(class),
             cell: RefCell::new(value),
         }
     }
@@ -569,5 +664,33 @@ impl<T> DerefMut for RefWrite<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         // `&mut self.value` deref-coerces `&mut RefMut<T>` to `&mut T`.
         &mut self.value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    /// An ascending nesting is legal; acquiring the lower class while the
+    /// higher one is held panics with both numbers, and unwinding restores the
+    /// class tracking for the next acquisition.
+    #[test]
+    fn a_ranked_lock_refuses_a_lower_class_while_a_higher_one_is_held() {
+        let low = Locked::new_in_class(20, 1u32);
+        let high = Locked::new_in_class(25, 2u32);
+        low.with(|a| high.with(|b| assert_eq!(*a + *b, 3)));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            high.with(|_| low.with(|_| {}));
+        }));
+        assert!(
+            caught.is_err(),
+            "taking class 20 under class 25 must be refused"
+        );
+        // The guards unwound, so neither lock is held and no class is left
+        // behind for the next acquisition.
+        assert_eq!(held_on_this_core(), 0);
+        low.with(|_| {});
     }
 }

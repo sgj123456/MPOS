@@ -6243,10 +6243,10 @@ pub(crate) fn schedule(prepare: impl FnOnce(&mut Table)) {
         // yields. The switch itself stays inside the critical section: the two
         // stacks are swapped here, and an interrupt landing between the release
         // and the swap would run on a half-changed machine.
-        let outer = table_lock_take();
+        let (outer, class) = table_lock_take();
         let (from, to) = table_mut(cs, |table| table.hand_over(prepare));
         let woken = table_mut(cs, |table| table.ready_wake_mask());
-        table_lock_release(outer);
+        table_lock_release(outer, class);
         wake_cores(woken);
         // One switch, counted after the table borrow is dead and before the
         // stacks change: `/proc/stat`'s `ctxt` is this number, and Linux counts
@@ -6583,7 +6583,7 @@ pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 #[track_caller]
 fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     crate::sync::irq::with(|cs| {
-        let outer = table_lock_take();
+        let (outer, class) = table_lock_take();
         let out = table_mut(cs, f);
         // Waking is the **outermost** borrow's business: a nested one belongs
         // to a caller that will do it, and doing it here too would send the
@@ -6593,7 +6593,7 @@ fn table_hold<R>(f: impl FnOnce(&mut Table) -> R) -> R {
         } else {
             0
         };
-        table_lock_release(outer);
+        table_lock_release(outer, class);
         // After the release, never before: the core being woken needs this
         // lock to pick the very task it is being woken for.
         wake_cores(woken);
@@ -6642,10 +6642,11 @@ fn wake_cores(mask: u64) {
 ///
 /// Returns whether this call took it (the outermost on this core) or only
 /// deepened a borrow this core already holds.
-fn table_lock_take() -> bool {
+fn table_lock_take() -> (bool, mpos_spin::ClassGuard) {
+    let class = mpos_spin::enter_class(crate::sync::CLASS_TASK_TABLE);
     let me = core_token();
     if TABLE_OWNER.load(Ordering::Acquire) == me {
-        return false;
+        return (false, class);
     }
     while TABLE_OWNER
         .compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed)
@@ -6653,14 +6654,17 @@ fn table_lock_take() -> bool {
     {
         core::hint::spin_loop();
     }
-    true
+    (true, class)
 }
 
-/// Release what [`table_lock_take`] took, and only the outermost.
-fn table_lock_release(outer: bool) {
+/// Release what [`table_lock_take`] took, and only the outermost; the class
+/// guard drops with the lock, so a caller that takes a lower class while this
+/// one is held is refused before it spins.
+fn table_lock_release(outer: bool, class: mpos_spin::ClassGuard) {
     if outer {
         TABLE_OWNER.store(0, Ordering::Release);
     }
+    drop(class);
 }
 
 /// [`with_table`], named for the boot suite.
@@ -7031,7 +7035,7 @@ pub(crate) fn scheduler_loop() {
         // released before the stacks change, and the switch stays inside the
         // critical section so no interrupt runs mid-swap.
         let switched = crate::sync::irq::with(|cs| {
-            let outer = table_lock_take();
+            let (outer, class) = table_lock_take();
             // Reaching this loop means the switch that brought this core here
             // has finished: any task it was abandoning has its registers saved.
             table_mut(cs, |table| {
@@ -7042,7 +7046,7 @@ pub(crate) fn scheduler_loop() {
             // checks make sleepers ready under this borrow, and a sleeper whose
             // mask names another core is as stranded as any other.
             let woken = table_mut(cs, |table| table.ready_wake_mask());
-            table_lock_release(outer);
+            table_lock_release(outer, class);
             wake_cores(woken);
             match next {
                 Some((from, to)) => {

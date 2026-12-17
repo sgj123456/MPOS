@@ -2574,7 +2574,7 @@ impl Mm {
             hwm_frames: core::sync::atomic::AtomicUsize::new(held_frames),
             peak_pages: core::sync::atomic::AtomicUsize::new(eager_pages),
             cmaxrss: core::sync::atomic::AtomicU64::new(0),
-            vmas: RefLock::new(table),
+            vmas: RefLock::new_in_class(crate::sync::CLASS_ADDRESS_SPACE, table),
             placement: SpinLock::new(()),
             eager: RefLock::new(eager),
             leader,
