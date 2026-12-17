@@ -64,6 +64,13 @@ unfinished work, not a checkpoint. Subject is `type(scope): imperative summary` 
 `console`, `net`, `fs`, `aarch64`, `uevent`, …), the summary imperative with no trailing period;
 the body says what was measured and why the alternative was refused.
 
+**A bug fix is also a design fix.** Pinning the reported case is necessary but not sufficient:
+ask how this class of bug is prevented by construction. Prefer code design (a type, one
+constructor, an invariant checked at acquisition/entry) first, then a lint or a gate that fails
+the build/tests when the shape returns — do not rely on documentation or reviewer memory as the
+defence. Documentation records the rule and the measurement; tests/lint/gates enforce it. Name
+the cases that remain review-only and why.
+
 **Two build traps.** (1) **`--target` is mandatory for host work**: `.cargo/config.toml` pins
 `[build] target = "x86_64-unknown-none"`, so a bare `cargo test` builds for bare metal and cannot
 run. (2) **The aarch64 target links in `--release`
