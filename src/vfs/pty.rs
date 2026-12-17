@@ -31,7 +31,7 @@ use core::sync::atomic::Ordering;
 use crate::sync::spin::RefLock;
 
 use super::devfs::NodePerms;
-use super::tty::{Tty, TtyOutput};
+use super::tty::{Tty, TtyOutput, WaitList};
 use super::{Arrivals, Inode, Metadata, NodeKind, Ready, VfsError, VfsResult};
 use crate::sched::policy::TaskId;
 use crate::term::vc::VC_COUNT;
@@ -67,6 +67,14 @@ pub struct Pty {
     /// two apart by exactly this.
     slave_dev_id: (u32, u32),
     state: RefLock<State>,
+    /// Tasks blocked reading the master. A producer cannot name them, but the
+    /// pair can, and a wake aimed anywhere else would miss. A wake is a
+    /// snapshot, so a reader that re-parks stays named.
+    waiters: WaitList,
+    /// Tasks blocked in [`Pty::push_master_backpressure`], waiting for room in
+    /// `to_master` the way the readers wait for bytes in it. `take_master`
+    /// creates the room and wakes them.
+    write_waiters: WaitList,
     /// The slave's terminal: its line discipline, its termios, its editing.
     /// The master has no line discipline of its own here - it is the wire.
     slave: Arc<Tty>,
@@ -90,13 +98,6 @@ struct State {
     to_master: VecDeque<u8>,
     /// Set until `unlockpt` (`TIOCSPTLCK` with zero) clears it.
     locked: bool,
-    /// Tasks blocked reading the master. A producer cannot name them, but the
-    /// pair can, and a wake aimed anywhere else would miss.
-    waiters: Vec<TaskId>,
-    /// Tasks blocked in [`Pty::push_master_backpressure`], waiting for room in
-    /// `to_master` the way the readers wait for bytes in it. `take_master`
-    /// creates the room and wakes them.
-    write_waiters: Vec<TaskId>,
     /// `O_NONBLOCK` on the description holding the *master*.
     ///
     /// The pair's two ends are one terminal and two descriptions, and Linux
@@ -125,10 +126,10 @@ impl Pty {
             state: RefLock::new(State {
                 to_master: VecDeque::new(),
                 locked: true,
-                waiters: Vec::new(),
-                write_waiters: Vec::new(),
                 master_nonblocking: false,
             }),
+            waiters: WaitList::new(),
+            write_waiters: WaitList::new(),
         })
     }
 
@@ -275,36 +276,18 @@ impl Pty {
     /// Add the running task to the writers' wait list, before it parks on room.
     #[cfg(target_os = "none")]
     fn subscribe_writer(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            let mut state = self.state.borrow(cs).borrow_mut();
-            if !state.write_waiters.contains(&id) {
-                state.write_waiters.push(id);
-            }
-        });
+        self.write_waiters.subscribe(id);
     }
 
     /// Take the running task back off the list - the wait ended however it ended.
     #[cfg(target_os = "none")]
     fn unsubscribe_writer(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow_mut()
-                .write_waiters
-                .retain(|&w| w != id);
-        });
+        self.write_waiters.unsubscribe(id);
     }
 
     /// Tell the writers that the master took some bytes and room appeared.
     fn wake_writer_waiters(&self) {
-        let waiters =
-            crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().write_waiters.clone());
-        for id in waiters {
-            #[cfg(target_os = "none")]
-            crate::sched::wake(id);
-            #[cfg(not(target_os = "none"))]
-            let _ = id;
-        }
+        self.write_waiters.wake_all();
     }
 
     /// Wake everyone waiting on the master. Membership is the subscribers'
@@ -314,13 +297,7 @@ impl Pty {
     /// would drop every reader after its first wake, and an output pipe that
     /// works exactly once is not a pipe.
     fn wake_master_waiters(&self) {
-        let waiters = crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().waiters.clone());
-        for id in waiters {
-            #[cfg(target_os = "none")]
-            crate::sched::wake(id);
-            #[cfg(not(target_os = "none"))]
-            let _ = id;
-        }
+        self.waiters.wake_all();
     }
 
     /// Whether the master has bytes waiting - the mux's parking condition,
@@ -368,22 +345,11 @@ impl Pty {
 
     /// Join the list `master_input` wakes when the slave has printed something.
     pub fn subscribe_master(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            let mut state = self.state.borrow(cs).borrow_mut();
-            if !state.waiters.contains(&id) {
-                state.waiters.push(id);
-            }
-        });
+        self.waiters.subscribe(id);
     }
 
     pub fn unsubscribe_master(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            self.state
-                .borrow(cs)
-                .borrow_mut()
-                .waiters
-                .retain(|&w| w != id);
-        });
+        self.waiters.unsubscribe(id);
     }
 
     /// Whether the creator still holds the pair locked (`TIOCSPTLCK` set):

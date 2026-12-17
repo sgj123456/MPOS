@@ -1541,6 +1541,49 @@ fn main() {
         None => r.check("a fresh pty pair is minted for the input-bound case", false),
     }
 
+    // A blocking master write larger than the input queue completes as the
+    // slave drains it: the writer must be woken again after every partial pass,
+    // not only after the first. The one-shot wake left the second wait with no
+    // subscriber, so a 64 KiB write hung the terminal for ever.
+    match fresh_pair() {
+        Some((m, s)) => {
+            set_canon(s.as_fd(), false);
+            let slave_raw = s.as_raw_fd();
+            let reader = std::thread::spawn(move || {
+                let _keep_open = s;
+                let mut buf = [0u8; 256];
+                let mut total = 0usize;
+                while total < 64 * 1024 {
+                    let n = unsafe { libc::read(slave_raw, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                    total += n as usize;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                total
+            });
+            let payload = vec![b'z'; 64 * 1024];
+            let n = unsafe { libc::write(m.as_raw_fd(), payload.as_ptr().cast(), payload.len()) };
+            let err = if n < 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            } else {
+                0
+            };
+            let read_back = reader.join().unwrap_or(0);
+            r.check(
+                &format!(
+                    "a blocking 64 KiB master write completes as the slave drains (wrote {n}, errno {err}, read {read_back})"
+                ),
+                n == 64 * 1024 && read_back == 64 * 1024,
+            );
+        }
+        None => r.check(
+            "a fresh pty pair is minted for the blocking writer case",
+            false,
+        ),
+    }
+
     // A closed pair is *gone*, not merely forgotten by its opener. Linux's
     // `/proc/sys/kernel/pty/nr` counts live pairs and falls again on the last
     // close; a registry of strong handles would keep every terminal - and its

@@ -1515,11 +1515,72 @@ impl Default for TtyArrivals {
     }
 }
 
+/// A set of tasks a producer wakes, with the one rule that makes a wake safe:
+/// **the waker clones the list, it never takes it**.
+///
+/// A waiter belongs on the list until it leaves by its own [unsubscribe],
+/// which happens when its wait returns (a read's cleanup, a poll's exit, a
+/// writer that has handed over its bytes or given up). Taking the list in the
+/// waker looks tempting - the woken task will re-arm, if it re-arms - but a
+/// writer that still has bytes after one wake, a poller re-checking a readiness
+/// another reader consumed, or a one-shot epoll wait that re-parks inside its
+/// own loop all subscribe once and expect the next wake; consuming the list
+/// leaves them asleep for good. So this type has no take operation at all.
+pub(crate) struct WaitList {
+    ids: RefLock<Vec<TaskId>>,
+}
+
+impl WaitList {
+    pub const fn new() -> Self {
+        Self {
+            ids: RefLock::new(Vec::new()),
+        }
+    }
+
+    /// Add `id`; joining twice is one place, like a waiter re-arming itself.
+    pub fn subscribe(&self, id: TaskId) {
+        crate::sync::irq::with(|cs| {
+            let mut ids = self.ids.borrow(cs).borrow_mut();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        });
+    }
+
+    /// The waiter's own departure, whether it was woken or abandoned the wait.
+    pub fn unsubscribe(&self, id: TaskId) {
+        crate::sync::irq::with(|cs| {
+            self.ids.borrow(cs).borrow_mut().retain(|&w| w != id);
+        });
+    }
+
+    /// A copy of the current waiters, for a producer that decides under its
+    /// own lock whether to wake them, then wakes outside that lock.
+    pub fn snapshot(&self) -> Vec<TaskId> {
+        crate::sync::irq::with(|cs| self.ids.borrow(cs).borrow().clone())
+    }
+
+    /// Wake every current waiter without removing any of them.
+    #[cfg(target_os = "none")]
+    pub fn wake_all(&self) {
+        for id in self.snapshot() {
+            crate::sched::wake(id);
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[allow(dead_code)]
+    pub fn wake_all(&self) {
+        let _ = self.snapshot();
+    }
+}
+
 pub struct Tty {
     ld: RefLock<LineDiscipline>,
-    /// Tasks blocked in [`Tty::read`]. A producer cannot name them, but the
-    /// tty can: a completed line is worthless if the only reader stays asleep.
-    waiters: RefLock<Vec<TaskId>>,
+    /// Tasks blocked in [`Tty::read`], `poll` or `epoll`. A producer cannot
+    /// name them, but the tty can: a completed line is worthless if the only
+    /// reader stays asleep. Woken by snapshot, never consumed.
+    waiters: WaitList,
     /// Tasks parked in a pty master's write because this terminal's input
     /// queue is full; a read that takes bytes is what wakes them.
     #[cfg_attr(
@@ -1529,7 +1590,7 @@ pub struct Tty {
             reason = "the host has no scheduler, so no pty writer ever parks"
         )
     )]
-    input_waiters: RefLock<Vec<TaskId>>,
+    input_waiters: WaitList,
     /// Who an interrupt belongs to: the last task to have asked this tty for
     /// input, standing in for the foreground process group. There is no
     /// process group yet, and a keyboard cannot say whose job a Ctrl-C is
@@ -1585,8 +1646,8 @@ impl Tty {
     pub fn new(dev_id: (u32, u32), output: TtyOutput, mode: u32) -> Tty {
         Tty {
             ld: RefLock::new(LineDiscipline::new()),
-            waiters: RefLock::new(Vec::new()),
-            input_waiters: RefLock::new(Vec::new()),
+            waiters: WaitList::new(),
+            input_waiters: WaitList::new(),
             foreground: RefLock::new(None),
             output: RefLock::new(output),
             dev_id,
@@ -1891,20 +1952,12 @@ impl Tty {
             if !echo.is_empty() {
                 let _ = ld.note_output(&echo, &attached);
             }
-            // Two different wakes, and only one of them may take the list.
-            // A completed read has bytes to hand over, so every waiter is
-            // woken and removed - a reader re-arms on each pass of
-            // `read_blocking`, which is what makes the removal safe. A clock
-            // restart has nothing to give anyone: it only tells a waiting read
-            // that the deadline it computed is now stale. Taking the list for
-            // *that* would silently unsubscribe the waiters that do not re-arm
-            // themselves - `poll`, `select` and above all `epoll`, which
-            // subscribes once per wait - and an epoll subscriber dropped from
-            // the list never hears about the next line.
-            let waiters = if ld.has_ready() {
-                core::mem::take(&mut *self.waiters.borrow(cs).borrow_mut())
-            } else if ld.byte_restarts_clock() {
-                self.waiters.borrow(cs).borrow().clone()
+            // Two different wakes, both snapshots: a waiter leaves only by
+            // its own unsubscribe, so a reader that needs another pass, a
+            // poller whose line another task took, and an epoll wait that
+            // re-parks inside its loop are all still named next time.
+            let waiters = if ld.has_ready() || ld.byte_restarts_clock() {
+                self.waiters.snapshot()
             } else {
                 Vec::new()
             };
@@ -2492,13 +2545,10 @@ impl Tty {
                 let _ = ld.note_output(&echo, &attached);
             }
             // The wake decision is [`Self::receive_byte`]'s, asked once for the
-            // whole write: a completed read wakes every waiter and takes the
-            // list; a clock restart only tells the waiters their deadline is
-            // stale, so they stay subscribed.
-            let waiters = if ld.has_ready() {
-                core::mem::take(&mut *self.waiters.borrow(cs).borrow_mut())
-            } else if ld.byte_restarts_clock() {
-                self.waiters.borrow(cs).borrow().clone()
+            // whole write; the snapshot leaves every waiter subscribed for the
+            // next pass.
+            let waiters = if ld.has_ready() || ld.byte_restarts_clock() {
+                self.waiters.snapshot()
             } else {
                 Vec::new()
             };
@@ -2536,32 +2586,17 @@ impl Tty {
     /// Join the list a reader's take wakes when input room appears.
     #[cfg(target_os = "none")]
     pub fn subscribe_input_writer(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            let mut w = self.input_waiters.borrow(cs).borrow_mut();
-            if !w.contains(&id) {
-                w.push(id);
-            }
-        });
+        self.input_waiters.subscribe(id);
     }
 
     #[cfg(target_os = "none")]
     pub fn unsubscribe_input_writer(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            self.input_waiters
-                .borrow(cs)
-                .borrow_mut()
-                .retain(|&w| w != id);
-        });
+        self.input_waiters.unsubscribe(id);
     }
 
     #[cfg(target_os = "none")]
     fn wake_input_writers(&self) {
-        let waiters = crate::sync::irq::with(|cs| {
-            core::mem::take(&mut *self.input_waiters.borrow(cs).borrow_mut())
-        });
-        for id in waiters {
-            crate::sched::wake(id);
-        }
+        self.input_waiters.wake_all();
     }
 
     /// Whether an input byte has landed since `base` was read. The wake predicate
@@ -2602,9 +2637,7 @@ impl Tty {
         // interrupt, quit and suspend paths below read `foreground` for what
         // the session said, never for who happens to be blocked in here.
         let got = self.read_blocking(buf);
-        crate::sync::irq::with(|cs| {
-            self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
-        });
+        self.waiters.unsubscribe(id);
         got
     }
 
@@ -2657,17 +2690,11 @@ impl Tty {
         let ns_per_ds = 100_000_000;
         let nonblocking = self.is_nonblocking();
         loop {
-            // Re-arm the waiter on every pass, not once. `receive_byte` wakes
-            // by taking the WHOLE waiter list, so a reader that loses a line to
-            // another reader has already been removed from it; if it parked
-            // again without re-registering, the next line would not name it and
-            // it would hang. pipe and eventfd re-arm across their own retries
-            // for the same reason; the `retain` keeps the list to one entry.
-            crate::sync::irq::with(|cs| {
-                let mut w = self.waiters.borrow(cs).borrow_mut();
-                w.retain(|&x| x != id);
-                w.push(id);
-            });
+            // The waiter is registered for the whole read and removed by
+            // `Tty::read` on the way out; waking is a snapshot, so a pass that
+            // lost its bytes to another reader stays registered for the next
+            // line without a re-arm step of its own.
+            self.waiters.subscribe(id);
             // The wait is re-decided on every pass, because every pass may have
             // changed the two things it depends on: the settings (a program
             // switches to raw mode between reads) and the bytes that arrived.
@@ -3154,18 +3181,11 @@ impl Inode for Tty {
     /// `poll` on the console would sleep through the very keystrokes it is
     /// waiting for - the wake goes to this list, not to the sleep queue.
     fn poll_subscribe(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            let mut waiters = self.waiters.borrow(cs).borrow_mut();
-            if !waiters.contains(&id) {
-                waiters.push(id);
-            }
-        });
+        self.waiters.subscribe(id);
     }
 
     fn poll_unsubscribe(&self, id: TaskId) {
-        crate::sync::irq::with(|cs| {
-            self.waiters.borrow(cs).borrow_mut().retain(|&w| w != id);
-        });
+        self.waiters.unsubscribe(id);
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
@@ -3182,7 +3202,7 @@ impl Inode for Tty {
             let mut ld = self.ld.borrow(cs).borrow_mut();
             let forwarded = ld.note_output(buf, &attached);
             let waiters = if ld.has_ready() {
-                core::mem::take(&mut *self.waiters.borrow(cs).borrow_mut())
+                self.waiters.snapshot()
             } else {
                 Vec::new()
             };
@@ -3219,7 +3239,8 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        Action, Attached, CR, INPUT_MAX, LineDiscipline, ReadWait, Tty, TtyOutput, input_prefix,
+        Action, Attached, CR, INPUT_MAX, LineDiscipline, ReadWait, Tty, TtyOutput, WaitList,
+        input_prefix,
     };
     use crate::vfs::termios::{ECHO, ECHOCTL, ICANON, ICRNL, ISIG, VEOF, VERASE, VMIN, VTIME};
 
@@ -4292,5 +4313,25 @@ mod tests {
         let big = vec![b'z'; super::CANONICAL_INPUT_MAX + 4096];
         assert_eq!(canon.write_input(&big), super::CANONICAL_INPUT_MAX);
         assert_eq!(canon.input_len(), super::CANONICAL_INPUT_MAX);
+    }
+
+    /// A wake is a snapshot: the waiter stays on the list until its own
+    /// unsubscribe, so a waiter that needs another pass after one wake is still
+    /// woken next time.
+    #[test]
+    fn a_wait_lists_wake_does_not_consume_its_subscribers() {
+        let waiters = WaitList::new();
+        let id = crate::sched::policy::TaskId(7);
+        waiters.subscribe(id);
+        waiters.subscribe(id);
+        assert_eq!(waiters.snapshot(), alloc::vec![id]);
+        waiters.wake_all();
+        assert_eq!(
+            waiters.snapshot(),
+            alloc::vec![id],
+            "the waker consumed its own wait list"
+        );
+        waiters.unsubscribe(id);
+        assert!(waiters.snapshot().is_empty());
     }
 }

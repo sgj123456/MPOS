@@ -2132,3 +2132,31 @@ sharing a host (AGENTS.md's recorded shape for it). Both passed alone on the imm
 (`PASS 2 programs, 2 lanes, kunit 164/0`) and the full re-run was green on both arms; this
 round changes no timer, signal or scheduling code, and its own three pins were green in the
 first invocation too.
+
+### 8.0.62 A pty writer consumed its wake list, and a large master write froze the tty — **FIXED** (2026-12-17)
+
+A single tty could stop for ever while the rest of the machine - and another tty - kept working.
+`probe_pty_bigwrite.c` pins the kernel shape: a raw pty slave drains 256 bytes every 2 ms while a
+blocking master writes 100 000 bytes in one call (the length is larger than `INPUT_MAX`). Before
+this round the probe died by `alarm`: `mpos: probe_pty_bigwri[923] died of signal 14` (`Alarm
+clock`, rc 142), and after it `master write: n=100000 errno=0`, `child status=0 total_ok=1`, rc 0.
+
+`Tty::wake_input_writers` **took** `input_waiters` with `core::mem::take` on the first wake.
+`write_slave_backpressure` subscribes once, then loops: the first read frees room, the writer
+writes its part into a queue that fills again, and the second wait parks with its id no longer on
+the list - every later read wakes an empty list, so the writer never returns. The same take was
+used for `Tty.waiters` on completed lines: safe only for a blocking reader that re-arms on its
+next pass, not for a `poll`/`epoll` subscriber that re-parks inside its own loop or for a second
+reader that lost the line to a sibling. A waker must not own the removal of a waiter.
+
+**Design fix:** `WaitList` (`src/vfs/tty.rs`, used by `Tty` and `Pty`) has only `subscribe`,
+`unsubscribe`, `snapshot` and `wake_all`; there is no operation that consumes the list. `snapshot`
+copies under the lock when the producer decides to wake (still under the same critical section as
+the condition it read), and `wake_all` wakes that copy after the lock; waiters leave only through
+their own `unsubscribe` when their wait returns. `Tty::receive_byte`, `write_input` and `write_at`
+snapshot readers; `read`, `poll`/`epoll` and pty writers unsubscribe themselves. Host pin:
+`vfs::tty::tests::a_wait_lists_wake_does_not_consume_its_subscribers`; guest pin: `t-pty`'s
+`a blocking 64 KiB master write completes as the slave drains (wrote 65536, errno 0, read 65536)`.
+`t-pty` passes in the guest; the 100 000-byte probe is the counterfactual measurement above.
+Gate `build/gate-tty-wake.log`: host 1798/0, x86_64 `PASS 390 programs, 6 lanes, kunit 528/0`
+in 100 s, clippy within the ratchet, both kernel targets build, both fmt workspaces clean.
