@@ -6000,6 +6000,14 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
     // no credentials - and the ordinary bookkeeping options, accepted by name so
     // a caller's setup never fails on this family.
     if let Some(handle) = uevent_handle_of_fd(fd) {
+        // `SO_DETACH_FILTER` takes **no** value - a NULL `optval` is the
+        // caller's normal spelling, and `optlen` 0 - so it is answered before
+        // the general "a set needs a value" refusal below. Linux accepts it
+        // whether or not a program is attached.
+        if level == SOL_SOCKET && optname == SO_DETACH_FILTER {
+            crate::uevent::set_filter_attached(handle, false);
+            return 0;
+        }
         if optval == 0 {
             return err::EINVAL;
         }
@@ -6029,6 +6037,13 @@ pub(crate) fn handle_setsockopt(args: [usize; 6], from_user: bool) -> isize {
                 && (optlen < 2 || !crate::uaccess::buffer_ok(optval, 2, false, from_user))
             {
                 return err::EFAULT;
+            }
+            // Record what the caller did so `getsockopt` answers it and the
+            // delivery path can report that the program is attached and not
+            // applied. The old bare `return 0` was a silent no-op: a caller
+            // that attached a filter was handed every event with no signal.
+            if let Some(handle) = uevent_handle_of_fd(fd) {
+                crate::uevent::set_filter_attached(handle, optname == SO_ATTACH_FILTER);
             }
             return 0;
         }
@@ -6448,6 +6463,23 @@ pub(crate) fn handle_getsockopt(args: [usize; 6], from_user: bool) -> isize {
             }
             unsafe {
                 (optval as *mut i32).write_unaligned(crate::uevent::passcred(handle) as i32);
+                (optlen_ptr as *mut u32).write_unaligned(4);
+            }
+            return 0;
+        }
+        // `SO_ATTACH_FILTER` reads back whether a program is attached - a
+        // `sock_fprog` has no useful empty spelling to hand back, so the answer
+        // is the one fact this kernel has: attached (1) or not (0). Linux
+        // answers `EINVAL` for a `get` of this name; a caller asking here is
+        // one checking whether its own attach stuck, which is exactly the
+        // question the silent no-op made unanswerable.
+        if level == SOL_SOCKET && optname == SO_ATTACH_FILTER {
+            if cap < 4 || !crate::uaccess::buffer_ok(optval, 4, true, from_user) {
+                return err::EINVAL;
+            }
+            unsafe {
+                (optval as *mut i32)
+                    .write_unaligned(i32::from(crate::uevent::filter_attached(handle)));
                 (optlen_ptr as *mut u32).write_unaligned(4);
             }
             return 0;

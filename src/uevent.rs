@@ -384,6 +384,21 @@ struct Subscriber {
     /// gate and the reason a listener that never asked still recognises the
     /// kernel by `uid 0`.
     passcred: bool,
+    /// Whether a BPF program was attached with `SO_ATTACH_FILTER`.
+    ///
+    /// This module has no BPF, so the program is accepted and **never run**:
+    /// a subscriber that attached one receives every device event rather than
+    /// the filtered subset, which its own userspace filter narrows. The flag
+    /// exists so that fact is *observable* - `getsockopt(SO_ATTACH_FILTER)`
+    /// reads it back and the delivery path says so once on the wire - because
+    /// a silent no-op is the one shape this tree refuses to ship
+    /// (`docs/notes/` §3.123): a caller relying on a filter would otherwise
+    /// be handed unfiltered data with no signal at all.
+    filter_attached: bool,
+    /// Whether the one-time "attached, not applied" notice has been given for
+    /// this socket. Kept so the notice is said **once** per subscriber rather
+    /// than once per event, which a hot uevent stream would turn into noise.
+    filter_reported: bool,
     /// The options a socket keeps that steer nothing here (`SO_RCVLOWAT`,
     /// `SO_OOBINLINE`, `SO_DONTROUTE`, `SO_TIMESTAMP`, `SO_INCOMING_CPU`,
     /// `SO_BUSY_POLL`) plus the receive buffer's size. They are stored because
@@ -500,6 +515,8 @@ pub fn open() -> usize {
             pid: 0,
             groups: 0,
             passcred: false,
+            filter_attached: false,
+            filter_reported: false,
             opts: SubOpts::new(),
             // Sized here, in task context, so that the publisher never has to
             // grow it: [`publish`] runs inside a critical section, and
@@ -602,6 +619,40 @@ pub fn passcred(id: usize) -> bool {
             .iter()
             .find(|s| s.id == id)
             .map(|s| s.passcred)
+            .unwrap_or(false)
+    })
+}
+
+/// `setsockopt(SO_ATTACH_FILTER)` / `SO_DETACH_FILTER` on a device-event
+/// socket: record that a program was attached (`on`) or removed.
+///
+/// The program itself is never run - there is no BPF in this kernel - so this
+/// is the whole of what the option does here. Recording it is what makes
+/// `getsockopt` answer the caller's own set (Linux's contract) and what lets
+/// the delivery path say, once, that a filter is attached and not applied.
+pub fn set_filter_attached(id: usize, on: bool) {
+    crate::sync::irq::with(|cs| {
+        if let Some(sub) = SUBSCRIBERS
+            .borrow(cs)
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.id == id)
+        {
+            sub.filter_attached = on;
+        }
+    });
+}
+
+/// Whether a device-event socket has an `SO_ATTACH_FILTER` program attached.
+/// Read back by `getsockopt` and by the delivery path's one-time notice.
+pub fn filter_attached(id: usize) -> bool {
+    crate::sync::irq::with(|cs| {
+        SUBSCRIBERS
+            .borrow(cs)
+            .borrow()
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.filter_attached)
             .unwrap_or(false)
     })
 }
@@ -1092,6 +1143,13 @@ pub fn publish(event: &Event) {
     let (bytes, seq) = event.encode_seq();
     let encoded = Arc::new(bytes);
     let mut queued = false;
+    // Set when this event is being delivered to a socket that attached an
+    // `SO_ATTACH_FILTER` program: that program is never run, so the delivery
+    // is a superset of what the caller asked for. Said once per socket, on the
+    // wire, from outside the critical section below - the same honesty rule
+    // the option's own comment carries, made visible instead of left to a
+    // reader of the source.
+    let mut filtered_subscriber: Option<usize> = None;
     crate::sync::irq::with(|cs| {
         for sub in SUBSCRIBERS.borrow(cs).borrow_mut().iter_mut() {
             if sub.bound && sub.groups & GROUP_KERNEL != 0 {
@@ -1111,10 +1169,29 @@ pub fn publish(event: &Event) {
                     group: GROUP_KERNEL,
                     cred: Cred::default(),
                 });
+                if sub.filter_attached && !sub.filter_reported {
+                    sub.filter_reported = true;
+                    filtered_subscriber = Some(sub.id);
+                }
                 queued = true;
             }
         }
     });
+    // Said outside the critical section, because the console write may park:
+    // a socket that attached a filter is receiving a superset of what it asked
+    // for, and this kernel never runs the program. Once per socket - see
+    // `Subscriber::filter_reported`. The host build has no console (module
+    // gated), and there the notice is moot: no event stream boots.
+    #[cfg(target_os = "none")]
+    if let Some(id) = filtered_subscriber {
+        crate::console::write_bytes(
+            alloc::format!(
+                "mpos: uevent socket {id} attached an SO_ATTACH_FILTER program; \
+                 this kernel does not run BPF, so every event is delivered\n"
+            )
+            .as_bytes(),
+        );
+    }
     // An event nobody is woken for is an event that never arrives. The listeners
     // on this bus are `udevd`'s workers and `udevadm monitor`, parked in
     // `poll(2)`; their wake list belongs to the network stack, which on a quiet

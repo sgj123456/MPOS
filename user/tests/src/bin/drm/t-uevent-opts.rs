@@ -228,6 +228,64 @@ fn main() {
         unsafe { libc::setsockopt(fd, SOL_SOCKET, SO_LINGER, two.as_ptr() as *const _, 4) } == -1,
     );
 
+    // === an attached BPF filter is recorded, not silently swallowed =======
+    //
+    // This kernel has no BPF, so `SO_ATTACH_FILTER`'s program is accepted and
+    // never run. That fact used to be invisible: `setsockopt` answered `0` and
+    // a `get` had nothing to read, so a listener relying on the filter was
+    // handed a superset of its events with no signal. The claims below are
+    // what makes it observable - a set, a read-back that agrees, and a detach
+    // that clears it - and they are what a caller checking its own attach
+    // would ask.
+    const SO_ATTACH_FILTER: libc::c_int = 26;
+    const SO_DETACH_FILTER: libc::c_int = 27;
+    // Two instructions is the shortest meaningful `sock_fprog`: the length
+    // word followed by one `sock_filter`. The bytes are opaque to this kernel,
+    // which is the point - it stores whether one is attached, not what it says.
+    let prog: [u8; 10] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_ATTACH_FILTER,
+            prog.as_ptr() as *const _,
+            prog.len() as u32,
+        )
+    };
+    r.check("SO_ATTACH_FILTER is accepted", rc == 0);
+    let mut attached = -1i32;
+    let mut len = 4u32;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_ATTACH_FILTER,
+            &mut attached as *mut i32 as *mut _,
+            &mut len as *mut u32 as *mut _,
+        )
+    };
+    r.check(
+        &format!("and reads back as attached (rc {rc}, value {attached})"),
+        rc == 0 && attached == 1,
+    );
+    let rc = unsafe { libc::setsockopt(fd, SOL_SOCKET, SO_DETACH_FILTER, core::ptr::null(), 0) };
+    r.check("SO_DETACH_FILTER is accepted", rc == 0);
+    let mut after = -1i32;
+    let mut len = 4u32;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_ATTACH_FILTER,
+            &mut after as *mut i32 as *mut _,
+            &mut len as *mut u32 as *mut _,
+        )
+    };
+    r.check(
+        &format!("and reads back as detached (rc {rc}, value {after})"),
+        rc == 0 && after == 0,
+    );
+
     unsafe { libc::close(fd) };
     r.finish();
 }
