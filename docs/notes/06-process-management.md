@@ -1196,9 +1196,30 @@ _Anchors:_
 
 Raw `libc::syscall` with a self-spelled, size-asserted `struct itimerval` (musl has no binding for these), the bad pointer `1`, and `Report`'s `ok:`/`FAIL:` per claim. Two plain doors, six `which` truncation claims, five new-pointer/which …
 
-### Named gaps this does not close
+### `ITIMER_VIRTUAL`/`ITIMER_PROF` expire now (2026-12-17)
 
-`ITIMER_VIRTUAL`/`ITIMER_PROF` are installed and read back but never expire — the expiry scan covers `ITIMER_REAL` only. Doing them properly needs a CPU-time deadline in `check_itimers` and a delivery path that does not wait for a syscall …
+The gap this section left open is closed. Measured on Linux 7.2.14 first
+(`p.c`/`q.c`): a 100 ms `ITIMER_VIRTUAL` fires **only while the process
+spins** - armed, slept 300 ms, nothing; armed, spun 400 ms, one `SIGVTALRM`
+(26) with `si_code` 128 (`SI_KERNEL`) and no `_timer` words - and
+`ITIMER_PROF` (27) behaves the same against user *plus* system time. A 50 ms
+periodic timer crossed 300 ms of CPU time five times, not six, because the
+reload counts from where it was due.
+
+What the kernel needed was not a new clock (§2.13 closed the "delivery waits
+for a syscall" blocker on both machines on 2026-11-12/13) but a **deadline
+measured in the right counter**. `ItimerState` carries an `ItimerClock`
+(`Wall` / `TaskCpu` / `ProcessCpu`), `ItimerClock::now(task)` is the single
+door every reader goes through, and `check_itimers` walks the three slots and
+compares each deadline against exactly the counter its clock names. The
+`match` on the enum leaves no arm to forget, which is the design the old
+"named gap" sentence could only describe.
+
+The pin is `t-itimer-order`'s new CPU section: a 20 ms timer must stay quiet
+across 120 ms of sleep, fire at least once across 200 ms of spin, and report
+`si_code` 128 - and the counterfactual (`for which in [ITIMER_REAL]`, the
+pre-fix scan) reddens exactly `a spinning process crosses a ITIMER_PROF
+deadline (fired 0)` on both machines.
 
 ### The rule
 

@@ -108,7 +108,7 @@ pub(crate) const STACK_SIZE: usize = crate::mm::PAGE_SIZE << STACK_ORDER;
 /// map is not something to punch holes in for one task's benefit.
 pub(crate) const STACK_CANARY: u64 = 0x6d70_6f73_5f73_746b;
 
-/// Whether any task may have an `ITIMER_REAL` armed.
+/// Whether any task may have an interval timer armed.
 ///
 /// The hot-path half of [`Table::check_itimers`]: the scan of all 64 slots runs
 /// on every scheduler turn and every clock tick, and all but a handful of
@@ -117,12 +117,11 @@ pub(crate) const STACK_CANARY: u64 = 0x6d70_6f73_5f73_746b;
 /// none - so it can be wrong only in the direction of "run the scan", never in
 /// the direction of "skip a timer that is due".
 ///
-/// Only `ITIMER_REAL` is tracked, because `check_itimers` scans that one slot
-/// The wall-clock deadline the scheduler has to honour. The virtual and
-/// profiling timers are installed and read back but never expire (§6.125's
-/// named gap); CPU time *is* charged now (§6.95/§6.99/§6.123), the scan simply
-/// does not consult it. The flag is about whether the REAL scan has work, not
-/// about which of the three clocks the kernel can measure.
+/// It covers **all three** timers: the scan walks the three slots and compares
+/// each deadline against the counter its `ItimerClock` names - the machine's
+/// wall ticks for `ITIMER_REAL`, the arming task's own CPU ticks for
+/// `ITIMER_VIRTUAL` and `ITIMER_PROF`. The flag says "the scan has work", not
+/// which clock that work is on.
 pub(crate) static ITIMER_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

@@ -53,8 +53,11 @@
 //! Every claim that is red on the unfixed kernel is marked in the log by the
 //! number it actually got: the counterfactual is a `git stash` of the source
 //! files, a rebuild of the kernel *and* the UEFI loader that embeds it, and a
-//! boot of this same binary. `ITIMER_VIRTUAL`/`ITIMER_PROF` never expiring is
-//! §6.125's named gap, not something this pin asserts.
+//! boot of this same binary. `ITIMER_VIRTUAL`/`ITIMER_PROF` now fire against
+//! the task's own CPU ticks - measured on Linux first (a 100 ms CPU timer fires
+//! under a spin, never under a sleep) - and the last section asserts that.
+
+use std::sync::atomic::Ordering;
 
 use mpos_user_tests::Report;
 
@@ -71,6 +74,26 @@ const EINVAL: i32 = 22;
 
 /// The three clocks, from the uapi rather than a libc macro.
 const ITIMER_REAL: usize = 0;
+const ITIMER_VIRTUAL: usize = 1;
+const ITIMER_PROF: usize = 2;
+/// The two signals the CPU timers raise (Linux's numbers).
+const SIGVTALRM: libc::c_int = 26;
+const SIGPROF: libc::c_int = 27;
+/// What a CPU-timer handler recorded: how many fired and the last `si_code`.
+static CPU_FIRED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CPU_CODE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn cpu_timer(signo: libc::c_int, info: *mut libc::siginfo_t, _: *mut core::ffi::c_void) {
+    let _ = signo;
+    let code = if info.is_null() {
+        -1
+    } else {
+        // `si_code` is the second `int` of every `siginfo_t` layout.
+        unsafe { (*info).si_code }
+    };
+    CPU_CODE.store(code, Ordering::Relaxed);
+    CPU_FIRED.fetch_add(1, Ordering::Relaxed);
+}
 const BIG_REAL: usize = 0x1_0000_0000; // 2^32 truncates back to REAL
 const BIG_VIRTUAL: usize = 0x1_0000_0001; // 2^32 + 1 truncates to VIRTUAL
 const BIG_BAD: usize = 0x1_0000_0003; // 2^32 + 3 truncates to 3: EINVAL
@@ -192,8 +215,25 @@ fn install_alarm_handler() {
     }
 }
 
+/// Install the `SA_SIGINFO` handlers the CPU-timer claims read `si_code` from.
+fn install_cpu_timer_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        // The handler address is the same word as `sa_handler`; telling
+        // clippy otherwise is what the explicit cast is for.
+        #[allow(clippy::unnecessary_cast)]
+        {
+            sa.sa_sigaction = cpu_timer as *const () as usize;
+        }
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigaction(SIGVTALRM, &sa, core::ptr::null_mut());
+        libc::sigaction(SIGPROF, &sa, core::ptr::null_mut());
+    }
+}
+
 fn main() {
     install_alarm_handler();
+    install_cpu_timer_handlers();
     let mut r = Report::new();
     let hour = Itimerval::one_shot(3600);
     let hour_at = &raw const hour as *const Itimerval as usize;
@@ -389,6 +429,69 @@ fn main() {
         OK,
     );
     r.check("and the timer is disarmed afterwards", !disarmed.armed());
+
+    // === ITIMER_VIRTUAL/PROF expire against the task's own CPU time =======
+    // Measured on Linux 7.2.14 (the p.c/q.c probes): a CPU timer fires only
+    // while the process *spins* - a 100 ms `ITIMER_VIRTUAL` fired under a
+    // 400 ms spin and never under a 300 ms sleep - with `SIGVTALRM` (26) /
+    // `SIGPROF` (27) and `si_code` 128 (`SI_KERNEL`). A kernel whose scan
+    // covers only the REAL slot answers with neither signal, and the spin
+    // claim below is the counterfactual that reddens there.
+    for (which, label) in [
+        (ITIMER_VIRTUAL, "ITIMER_VIRTUAL"),
+        (ITIMER_PROF, "ITIMER_PROF"),
+    ] {
+        CPU_FIRED.store(0, Ordering::Relaxed);
+        CPU_CODE.store(0, Ordering::Relaxed);
+        // 20 ms of CPU time, one-shot: a short spin crosses it, a sleep does not.
+        let cpu = Itimerval {
+            it_interval: Timeval::zero(),
+            it_value: Timeval {
+                tv_sec: 0,
+                tv_usec: 20_000,
+            },
+        };
+        want(
+            &mut r,
+            &format!("{label} arms"),
+            setitimer(which, &raw const cpu as usize, 0),
+            OK,
+        );
+        // The sleeping claim first: 120 ms asleep must not touch a CPU timer.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let fired_while_asleep = CPU_FIRED.load(Ordering::Relaxed);
+        r.check(
+            &format!(
+                "a sleeping process does not cross a {label} deadline (fired {fired_while_asleep})"
+            ),
+            fired_while_asleep == 0,
+        );
+        // Then spin: 200 ms of CPU is ten times the 20 ms armed above.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(200) {
+            std::hint::black_box(start.elapsed());
+        }
+        let fired = CPU_FIRED.load(Ordering::Relaxed);
+        r.check(
+            &format!("a spinning process crosses a {label} deadline (fired {fired})"),
+            fired >= 1,
+        );
+        if fired >= 1 {
+            let code = CPU_CODE.load(Ordering::Relaxed);
+            r.check(
+                &format!("and its si_code is SI_KERNEL 128 (got {code})"),
+                code == 128,
+            );
+        }
+        // Disarm for the next iteration.
+        let zero = Itimerval::zero();
+        want(
+            &mut r,
+            &format!("{label} disarms"),
+            setitimer(which, &raw const zero as usize, 0),
+            OK,
+        );
+    }
 
     r.finish();
 }

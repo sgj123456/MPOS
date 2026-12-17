@@ -1094,8 +1094,56 @@ pub struct ItimerState {
     /// reloads from where it was due, so a late check skips rather than
     /// queues the periods it missed.
     pub interval_ticks: u64,
-    /// The absolute tick the timer fires at.
+    /// The absolute tick the timer fires at, **in the clock the timer's
+    /// `which` names**: the machine's wall-clock tick for `ITIMER_REAL`, the
+    /// arming task's own CPU ticks for `ITIMER_VIRTUAL`/`ITIMER_PROF`.
+    ///
+    /// The two are different counters and a timer is only meaningful against
+    /// the one it was armed on, so the choice is a field of the state rather
+    /// than a rule a scan has to remember: [`Table::check_itimers`] compares
+    /// this number against exactly the counter its `which` names, and the
+    /// `match` on [`ItimerClock`] leaves no third arm to forget.
     pub deadline: u64,
+    /// Which clock `deadline` is a tick of.
+    pub clock: ItimerClock,
+}
+
+/// The counter an interval timer's deadline is measured in.
+///
+/// `ITIMER_REAL` is the machine's wall clock ([`crate::hal::ticks`]);
+/// `ITIMER_VIRTUAL` counts the task's own user time and `ITIMER_PROF` its
+/// user plus system time, both in the same tick unit the CPU accounting
+/// charges (`Task::cpu_user`/`cpu_system`). Measured on Linux 7.2.14: a 100 ms
+/// CPU timer fires only while the process is *spinning* - a process that
+/// sleeps 300 ms with the same timer armed gets nothing, and the expiry's
+/// `si_code` is `SI_KERNEL` (128) with both `_timer` words zero, exactly as
+/// `ITIMER_REAL`'s is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItimerClock {
+    /// The machine's wall clock.
+    Wall,
+    /// The arming task's user ticks.
+    TaskCpu,
+    /// The arming task's user + system ticks.
+    ProcessCpu,
+}
+
+impl ItimerClock {
+    /// The counter this clock's deadlines are ticks of, as a snapshot.
+    ///
+    /// Every read of "what time is it on this timer's clock" goes through
+    /// here, so the scan, `getitimer` and `setitimer` cannot disagree about
+    /// which counter a deadline is.
+    fn now(self, task: &Task) -> u64 {
+        match self {
+            Self::Wall => crate::hal::ticks(),
+            Self::TaskCpu => task.cpu_user.load(Ordering::Relaxed),
+            Self::ProcessCpu => task
+                .cpu_user
+                .load(Ordering::Relaxed)
+                .saturating_add(task.cpu_system.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// What `getitimer` reports about one timer: its reload value and the time
@@ -2001,12 +2049,13 @@ pub(crate) struct Task {
     /// `clone(CLONE_SETTLS)` are what move it.
     pub(crate) tls: usize,
     /// The three interval timers `setitimer` arms, indexed by the ABI's
-    /// `which`. `ITIMER_REAL` really expires - it counts the wall-clock
-    /// ticks the board has; `check_itimers` scans that one slot only, so the
-    /// virtual and profiling timers are recorded and read back faithfully
-    /// but never expire. That is a gap in the expiry scan (§6.125), not a
-    /// missing accounting: per-task and per-group CPU time has been charged
-    /// since §6.95/§6.99/§6.123.
+    /// `which`. All three expire: `ITIMER_REAL` against the machine's wall
+    /// ticks, `ITIMER_VIRTUAL` and `ITIMER_PROF` against the task's own CPU
+    /// ticks, each named by the state's [`ItimerClock`] and read through it by
+    /// [`Table::check_itimers`]. Measured on Linux 7.2.14: a 100 ms CPU timer
+    /// fires under a spin and never under a sleep, with `si_code` 128
+    /// (`SI_KERNEL`) and no `_timer` words - the same record `ITIMER_REAL`
+    /// carries.
     pub(crate) itimers: [Option<ItimerState>; 3],
     /// The POSIX interval timers `timer_create` made, indexed by the id the
     /// call answered with. The table is the **thread group's**: Linux keeps
@@ -3202,7 +3251,6 @@ impl Table {
         if !ITIMER_ARMED.load(Ordering::Relaxed) {
             return;
         }
-        let now = hal::ticks();
         // Recomputed rather than trusted as "set": the one thing that can
         // disarm a timer without going through `itimer_swap` is a task exiting
         // while one is armed, and a flag that stayed set forever would cost the
@@ -3217,37 +3265,49 @@ impl Table {
             if task.exited {
                 continue;
             }
-            let Some(state) = task.itimers[ITIMER_REAL].as_ref() else {
-                continue;
-            };
-            any_armed = true;
-            if now < state.deadline {
-                continue;
-            }
-            let interval = state.interval_ticks;
-            // An `ITIMER_REAL` expiry is `SI_KERNEL`, not `SI_TIMER`: it has
-            // no `timer_create` handle and no overrun counter, so the two
-            // `_timer` words a handler reads are zero, and Linux's own record
-            // for this class says so - measured on 7.2.14, an `ITIMER_REAL`
-            // expiry arrived at a handler with `si_code` 128 and both words 0,
-            // while a `timer_create` expiry of the same signal arrived with
-            // `si_code` -2 and its handle (the it2.c probe
-            // against `h2.c`).
-            queue_signal(
-                task,
-                signal::SIGALRM,
-                signal::SigInfo::kernel(signal::SIGALRM),
-            );
-            self.sched.wake(TaskId(i));
-            match task.itimers[ITIMER_REAL].as_mut() {
-                Some(st) if interval > 0 => {
-                    let mut next = st.deadline + interval;
-                    while next <= now {
-                        next += interval;
-                    }
-                    st.deadline = next;
+            // The three timers share one slot walk and one wake path. What
+            // differs is the **clock each deadline is a tick of**, and that is
+            // read through `ItimerClock::now` rather than compared against one
+            // blanket `now`: `ITIMER_VIRTUAL` and `ITIMER_PROF` count the
+            // task's own CPU ticks, so a process that sleeps accrues nothing
+            // and one that spins crosses the deadline without a wall tick to
+            // spare - measured on Linux 7.2.14 (a 100 ms CPU timer fired under
+            // a 400 ms spin and never under a 300 ms sleep).
+            for which in [ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF] {
+                let Some(state) = task.itimers[which].as_ref() else {
+                    continue;
+                };
+                any_armed = true;
+                let now = state.clock.now(task);
+                if now < state.deadline {
+                    continue;
                 }
-                _ => task.itimers[ITIMER_REAL] = None,
+                let interval = state.interval_ticks;
+                let (signo, clock) = match which {
+                    ITIMER_REAL => (signal::SIGALRM, state.clock),
+                    ITIMER_VIRTUAL => (signal::SIGVTALRM, state.clock),
+                    _ => (signal::SIGPROF, state.clock),
+                };
+                // An interval-timer expiry is `SI_KERNEL`, not `SI_TIMER`: it
+                // has no `timer_create` handle and no overrun counter, so the
+                // two `_timer` words a handler reads are zero. Measured on
+                // 7.2.14 for all three: `ITIMER_REAL`/`ITIMER_VIRTUAL`/
+                // `ITIMER_PROF` each arrived with `si_code` 128, while a
+                // `timer_create` expiry of the same signal arrived with
+                // `si_code` -2 and its handle (the it2.c probe against h2.c).
+                queue_signal(task, signo, signal::SigInfo::kernel(signo));
+                self.sched.wake(TaskId(i));
+                let now_after = clock.now(task);
+                match task.itimers[which].as_mut() {
+                    Some(st) if interval > 0 => {
+                        let mut next = st.deadline + interval;
+                        while next <= now_after {
+                            next += interval;
+                        }
+                        st.deadline = next;
+                    }
+                    _ => task.itimers[which] = None,
+                }
             }
         }
         ITIMER_ARMED.store(any_armed, Ordering::Relaxed);
@@ -5614,11 +5674,29 @@ pub fn check_itimer() {
     with_table(|t| t.check_itimers());
 }
 
+/// The counter a timer `which` names is now at, for arming a fresh deadline.
+///
+/// `setitimer` names a time *relative to now* on a timer's own clock, and the
+/// two CPU clocks are not the wall tick - so the base has to come from the
+/// same counter `check_itimers` will compare against. One door, so an arming
+/// site cannot pick the wrong base and produce a timer that never fires.
+pub fn itimer_now(which: usize) -> u64 {
+    with_table(|t| {
+        let task = t.task(t.cur());
+        let clock = match which {
+            ITIMER_REAL => ItimerClock::Wall,
+            ITIMER_VIRTUAL => ItimerClock::TaskCpu,
+            _ => ItimerClock::ProcessCpu,
+        };
+        clock.now(task)
+    })
+}
+
 /// Install `new` as the running task's timer `which`, reporting what was
 /// there - the value-plus-interval pair `setitimer`'s old_value wants.
 pub fn itimer_swap(which: usize, new: Option<ItimerState>) -> Option<ItimerSnapshot> {
     #[cfg(all(target_os = "none", feature = "selftest"))]
-    selftest_arm_gate(1, which == ITIMER_REAL && new.is_some());
+    selftest_arm_gate(1, which != usize::MAX && new.is_some());
     with_table(|t| {
         let task = t.task_mut(t.cur());
         let old = task.itimers[which];
@@ -5628,12 +5706,12 @@ pub fn itimer_swap(which: usize, new: Option<ItimerState>) -> Option<ItimerSnaps
         // state it saw, so a publish before the lock can be overwritten by a
         // scan that did not see the timer yet (`timer_arm` above carries the
         // four-core measurement).
-        if which == ITIMER_REAL && new.is_some() {
+        if new.is_some() {
             ITIMER_ARMED.store(true, Ordering::Relaxed);
         }
         old.map(|state| ItimerSnapshot {
             interval_ticks: state.interval_ticks,
-            remaining_ticks: state.deadline.saturating_sub(hal::ticks()),
+            remaining_ticks: state.deadline.saturating_sub(state.clock.now(task)),
         })
     })
 }
@@ -5641,10 +5719,11 @@ pub fn itimer_swap(which: usize, new: Option<ItimerState>) -> Option<ItimerSnaps
 /// Read the running task's timer `which` without disturbing it.
 pub fn itimer_snapshot(which: usize) -> Option<ItimerSnapshot> {
     with_table(|t| {
-        let state = t.task(t.cur()).itimers[which].as_ref()?;
+        let task = t.task(t.cur());
+        let state = task.itimers[which].as_ref()?;
         Some(ItimerSnapshot {
             interval_ticks: state.interval_ticks,
-            remaining_ticks: state.deadline.saturating_sub(hal::ticks()),
+            remaining_ticks: state.deadline.saturating_sub(state.clock.now(task)),
         })
     })
 }
@@ -6481,6 +6560,7 @@ pub(crate) fn pin_timer_flags_are_published_under_the_table() -> Result<(), &'st
             ITIMER_REAL,
             Some(ItimerState {
                 interval_ticks: 0,
+                clock: ItimerClock::Wall,
                 deadline: hal::ticks().saturating_add(1_000_000),
             }),
         );

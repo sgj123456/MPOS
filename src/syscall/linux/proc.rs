@@ -5617,15 +5617,13 @@ unsafe fn write_itimerval(at: usize, snapshot: Option<crate::sched::ItimerSnapsh
 
 /// `setitimer(which, new_value, old_value)`.
 ///
-/// Only `ITIMER_REAL` ever fires: it counts the wall-clock ticks the board
-/// actually has. Since §6.95/§6.99/§6.123 the kernel does charge per-task and
-/// per-group CPU time (`Task::cpu_user/cpu_system`, `Mm::cpu_all()`), but
-/// `check_itimers` still scans only the REAL slot, so `ITIMER_VIRTUAL` and
-/// `ITIMER_PROF` are installed and read back faithfully and never expire. That
-/// is a named gap of the expiry scan, not a missing clock (§6.125); closing it
-/// also needs a CPU-time timer whose signal can reach a thread between system
-/// calls, which §2.13 still refuses. The old reason here - "no per-task CPU
-/// accounting" - stopped being true three phases ago.
+/// All three timers expire, each against the clock its `which` names:
+/// `ITIMER_REAL` counts the board's wall ticks, `ITIMER_VIRTUAL` the task's own
+/// user ticks and `ITIMER_PROF` its user plus system ticks - the counters
+/// `Task::cpu_user`/`cpu_system` have charged since §6.95/§6.99/§6.123. The
+/// deadline's counter is carried in the state (`ItimerClock`) rather than
+/// assumed by the scan, which is what makes a 100 ms CPU timer fire under a
+/// spin and stay quiet under a sleep, as it does on Linux 7.2.14.
 ///
 /// The judgement order is Linux's, measured in the final.c probe
 /// and `width.c`: an unreadable `new_value` is `EFAULT` *before* a bad `which`
@@ -5677,13 +5675,24 @@ pub(super) fn handle_setitimer(args: [usize; ARG_COUNT]) -> isize {
         Ok(w) => w,
         Err(e) => return e,
     };
+    // The deadline is `value_ticks` of the clock this `which` names, and the
+    // two CPU clocks count the arming task's own ticks - measured on Linux
+    // 7.2.14: a 100 ms `ITIMER_VIRTUAL` fired while the process spun and never
+    // while it slept, so an absolute wall tick would be the wrong counter.
+    let clock = match which {
+        crate::sched::ITIMER_REAL => crate::sched::ItimerClock::Wall,
+        crate::sched::ITIMER_VIRTUAL => crate::sched::ItimerClock::TaskCpu,
+        _ => crate::sched::ItimerClock::ProcessCpu,
+    };
+    let base = crate::sched::itimer_now(which);
     let new = if value_ticks == 0 {
         // A zero it_value disarms, exactly as the man page words it.
         None
     } else {
         Some(crate::sched::ItimerState {
             interval_ticks,
-            deadline: crate::hal::ticks() + value_ticks.max(1),
+            deadline: base + value_ticks.max(1),
+            clock,
         })
     };
     // Arm first, copy `old_value` second: the EFAULT on a bad old pointer is
@@ -5727,6 +5736,10 @@ pub(super) fn handle_alarm(args: [usize; ARG_COUNT]) -> isize {
     } else {
         Some(crate::sched::ItimerState {
             interval_ticks: 0,
+            // `alarm` is `setitimer(ITIMER_REAL)`, so its clock is the wall
+            // tick - named rather than assumed, because the field is what the
+            // scan compares against.
+            clock: crate::sched::ItimerClock::Wall,
             deadline: crate::hal::ticks() + (seconds * hz).max(1),
         })
     };

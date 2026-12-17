@@ -74,6 +74,13 @@ pub const SIGPIPE: u8 = 13;
 pub const SIGALRM: u8 = 14;
 /// Termination, the polite kind.
 pub const SIGTERM: u8 = 15;
+/// `setitimer(ITIMER_VIRTUAL)`: the arming task's own user-time budget ran out.
+/// Linux's number (26), measured: a 100 ms `ITIMER_VIRTUAL` fires `SIGVTALRM`
+/// with `si_code` 128 (`SI_KERNEL`).
+pub const SIGVTALRM: u8 = 26;
+/// `setitimer(ITIMER_PROF)`: the task's user plus system time ran out (27),
+/// with the same `SI_KERNEL` record as `SIGVTALRM`.
+pub const SIGPROF: u8 = 27;
 /// A syscall was made that a `SECCOMP_MODE_FILTER` program refused with
 /// `SECCOMP_RET_TRAP`. It terminates by default like any other unnamed signal,
 /// and the `siginfo_t` a handler is given names the call in `si_syscall` - a
