@@ -1951,8 +1951,7 @@ pub trait Inode: Send + Sync + core::any::Any {
 /// buffer are devfs nodes that carry one too.
 pub struct MappedInode {
     inode: Arc<dyn Inode>,
-    /// The **filesystem** device the mapping's file lives on, or `None` for an
-    /// object with no file behind it (a memfd, a dma-buf, the framebuffer).
+    /// The **filesystem** device the mapping's file lives on.
     ///
     /// It is carried here rather than looked up at report time because the
     /// lookup needs the **path the descriptor was opened through** (or the
@@ -1960,8 +1959,11 @@ pub struct MappedInode {
     /// from - `close` does not unmap. A mapping made from a file whose `File` had
     /// already been dropped had no way back to that number, which is why
     /// `identity` used to answer `rdev()` and every ordinary file printed
-    /// `00:00` (`docs/notes/07-chromium-analysis.md`, finding C).
-    dev: Option<u64>,
+    /// `00:00` (`docs/notes/07-chromium-analysis.md`, finding C). Looking it up
+    /// at compare time was also a deadlock: `identity` runs under the VMA lock
+    /// (`Vma::abuts` inside `vma_insert`), and the mount lookup takes the task
+    /// table - the reverse of the table -> VMA order faults and procfs use.
+    dev: u64,
 }
 
 impl MappedInode {
@@ -1971,11 +1973,13 @@ impl MappedInode {
     ///
     /// `dev` is the filesystem device the caller already knows - the `File`'s
     /// own answer, which is what `fstat` reports and therefore what `maps` must
-    /// agree with. `None` for an object with no file behind it.
+    /// agree with. `None` resolves the mount table's answer once, here, rather
+    /// than from `identity` under the VMA lock.
     // A factory, for the same reason as `FilePages::new`: the object is handed
     // back erased, because which page source answers is this module's business.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(inode: Arc<dyn Inode>, dev: Option<u64>) -> Arc<dyn crate::mm::vma::MappedObject> {
+        let dev = dev.unwrap_or_else(|| crate::vfs::mount::dev_of_inode(&inode));
         Arc::new(MappedInode { inode, dev })
     }
 }
@@ -2007,14 +2011,11 @@ impl crate::mm::vma::MappedObject for MappedInode {
         if let Some(rdev) = self.inode.rdev() {
             return (rdev, self.inode.metadata().ino);
         }
-        // The device the mapping's `File` already reported, split by `uevent` -
-        // which packed the number in the first place (`mount::Mount::dev`'s own
-        // doc names it) and which sits **below** this module. A mapping whose
-        // file was never told a device falls back to the mount table, the same
-        // door `fstat` uses.
-        let packed = self
-            .dev
-            .unwrap_or_else(|| crate::vfs::mount::dev_of_inode(&self.inode));
+        // The device the mapping's `File` already reported (or the mount table's
+        // answer resolved in `new`), split by `uevent` - which packed the number
+        // in the first place (`mount::Mount::dev`'s own doc names it) and which
+        // sits **below** this module.
+        let packed = self.dev;
         (
             (
                 crate::uevent::major_of(packed),
@@ -2236,12 +2237,20 @@ pub fn read_file_opt(path: &str, start: Option<Arc<dyn Inode>>) -> VfsResult<Vec
 pub struct InodeSource {
     inode: Arc<dyn Inode>,
     len: usize,
+    /// The filesystem device, resolved once at construction for the same reason
+    /// `FilePages` carries its own: a mapping's `identity` is asked while the
+    /// VMA lock is held, and taking the task table from there deadlocks.
+    dev: Option<u64>,
 }
 
 impl InodeSource {
     pub fn new(inode: Arc<dyn Inode>) -> Self {
         let len = inode.metadata().size as usize;
-        Self { inode, len }
+        let dev = inode
+            .rdev()
+            .is_none()
+            .then(|| crate::vfs::mount::dev_of_inode(&inode));
+        Self { inode, len, dev }
     }
 }
 
@@ -2259,7 +2268,9 @@ impl crate::mm::elf::Source for InodeSource {
                 // A device node's own numbers are already a pair.
                 return Some((rdev, self.inode.metadata().ino));
             }
-            None => crate::vfs::mount::dev_of_inode(&self.inode),
+            None => self
+                .dev
+                .unwrap_or_else(|| crate::vfs::mount::dev_of_inode(&self.inode)),
         };
         Some((
             (
@@ -2300,7 +2311,7 @@ impl crate::mm::elf::Source for InodeSource {
     /// progress, not which port compiled the kernel.
     #[cfg(target_os = "none")]
     fn page_object(&self) -> Option<alloc::sync::Arc<dyn crate::mm::vma::MappedObject>> {
-        Some(FilePages::new(self.inode.clone()))
+        Some(FilePages::new(self.inode.clone(), self.dev))
     }
 }
 
@@ -3219,6 +3230,26 @@ pub fn next_anon_ino() -> Ino {
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
+
+    /// A mapping's `identity` answers the device captured when the mapping was
+    /// made, not the mount table: the trait method is called from `Vma::abuts`
+    /// under the VMA lock, and a mount lookup there takes the task table in
+    /// the opposite order to procfs and faults - the ABBA that hung the machine
+    /// while alacritty mapped its GL buffers (the same cache is `FilePages`'s).
+    #[test]
+    fn a_mapped_inodes_identity_uses_the_device_captured_at_creation() {
+        let inode = crate::vfs::ramfs::RamFs::new()
+            .root()
+            .create("map", NodeKind::File, None)
+            .unwrap();
+        let ino = inode.metadata().ino;
+        let dev = crate::uevent::makedev(254, 9);
+        let object = MappedInode::new(inode, Some(dev));
+        assert_eq!(
+            crate::mm::vma::MappedObject::identity(&*object),
+            ((254, 9), ino)
+        );
+    }
 
     /// The one rule every filesystem with flags shares, and the three answers
     /// it can give.

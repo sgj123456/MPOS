@@ -5210,11 +5210,22 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
             let name = file
                 .label()
                 .map(|path| alloc::sync::Arc::from(path.as_str()));
+            // The descriptor's own device, resolved before the VMA exists: a
+            // mapping's identity is compared under the VMA lock, and asking the
+            // mount table from there takes the task table in the opposite order
+            // (table -> vmas in faults and procfs) and deadlocks.
+            let dev = match file.dev() {
+                Some(dev) => dev,
+                None => match file.label() {
+                    Some(path) => crate::vfs::mount::dev_of_path(&path),
+                    None => crate::vfs::mount::dev_of_inode(&file.inode()),
+                },
+            };
             crate::sched::map_frames(
                 base,
                 len,
                 mf,
-                crate::sched::FilePages::new(file.inode()),
+                crate::sched::FilePages::new(file.inode(), Some(dev)),
                 offset,
                 false,
                 name,

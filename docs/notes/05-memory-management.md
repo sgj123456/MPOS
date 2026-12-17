@@ -46,3 +46,50 @@ _Anchors:_
 _Anchors:_
 - (`docs/notes/07-device-drivers.md` §7 R.9's last open tail). Both machines now
 
+### 5.8 A VMA merge asked the mount table under the VMA lock — **DONE** (2026-12-17)
+
+Running `alacritty` inside `weston-terminal` on the weston DRM desktop froze the machine; the
+serial wire stopped answering and all four vCPUs sat in kernel spin loops. Reproduced with
+`weston --backend=drm -- weston-terminal --shell=...` running an alacritty output workload
+and a `/proc` reader, and read live through QEMU's gdbstub (HMP `gdbserver`):
+
+| CPU | RIP | waiting on |
+|---|---|---|
+| 0 | `table_hold::<..., procfs::current_fs_context>` | `TABLE_OWNER` (memory value 3) |
+| 1, 3 | `table_hold::<(), child_signal::charge_cpu>` | `TABLE_OWNER` |
+| 2 | `<Mm>::mapped_pages` | the `Mm::vmas` lock (`Reentrant` owner 1, depth 1) |
+
+The locks formed a cycle. CPU 0 held its `Mm::vmas` lock inside `VmaTable::insert` ->
+`merge_at` -> `Vma::abuts` -> `VmaKind::same_object` -> `FilePages::same_as` ->
+`FilePages::identity`, which called `vfs::mount::dev_of_inode` -> `caller_table` ->
+`process_fs_context` -> `sched::current_fs_context` -> the task table lock. CPU 2 held the
+task table lock in `procfs::snapshot_of` (a `/proc/<pid>/stat`/`status` read inside
+`with_table`) and called `task.mm.mapped_pages()`, which takes the `vmas` lock. The table ->
+vmas direction is the ordinary one (page faults take the table in `claim_object_page` and
+ask `mm.vma_at`; procfs snapshots count `mapped_pages`), so the single reverse edge in
+`identity` closed the ABBA: cores 1 and 3 then entered the table lock in their timer tick
+(`charge_cpu`) with interrupts masked and joined the wait.
+
+**The fix** moves the mount-table answer out of `identity` to the moment a mapping object is
+created:
+
+* `vfs::filepages::FilePages` stores `dev: u64`, supplied by its caller or resolved once in
+  `new`; `identity` now reads that cached word and the inode's number.
+* `vfs::MappedInode` resolves `None` once in `new` instead of in `identity` (the `memfd` and
+  `/dev/zero` paths passed `None`).
+* `vfs::InodeSource` caches the device at construction (`page_object` hands it to
+  `FilePages`; `identity` uses it), so an exec image's mapping needs no lookup under any lock.
+* the private-file `mmap` path in `proc.rs` passes the descriptor's own device (`File::dev`,
+  label path, or mount fallback) into `FilePages::new`, the same rule the frame-backed branch
+  already used for `MappedInode`.
+
+**After**: the reproducer (alacritty printing 4000 lines and then a `ps`, a continuous
+3000-line loop for >45 s, 60 lines typed into an interactive alacritty over QMP, and 20
+sequential `alacritty -e /bin/true` launches) all complete with the shell responsive. A host
+test, `vfs::tests::a_mapped_inodes_identity_uses_the_device_captured_at_creation`, pins that
+`identity` answers the cached device with the inode number (`MappedInode` is the host-built
+twin of `FilePages`; the latter is machine-only).
+
+Gate `build/gate-vma-lock.log`: host unit tests 1796/0, `cargo xtask test --arch x86_64`
+`PASS 390 programs, 6 lanes, kunit 528/0` in 79 s, `cargo xtask clippy`
+within the ratchet, both kernel targets build, both fmt workspaces clean.

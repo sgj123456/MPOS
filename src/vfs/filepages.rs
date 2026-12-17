@@ -28,6 +28,18 @@ use alloc::sync::Arc;
 /// mapping that faulted it.
 pub struct FilePages {
     inode: alloc::sync::Arc<dyn crate::vfs::Inode>,
+    /// The filesystem device `st_dev` the mapping reports, resolved when the
+    /// mapping is made.
+    ///
+    /// Caching it here is not an optimisation: `identity` is called from
+    /// `Vma::abuts` while `Mm::vmas` is borrowed for a VMA insert, and the
+    /// mount-table lookup it used to do takes the task table lock -
+    /// `vma_insert` (vmas lock) -> `same_as` -> `dev_of_inode` ->
+    /// `current_fs_context` (table lock) inverted the table -> vmas order the
+    /// fault and procfs paths use, deadlocking the machine on two cores with
+    /// the four-way lock wait. Resolving at construction keeps `identity` to
+    /// two loads.
+    dev: u64,
 }
 
 impl FilePages {
@@ -45,9 +57,11 @@ impl FilePages {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
         inode: alloc::sync::Arc<dyn crate::vfs::Inode>,
+        dev: Option<u64>,
     ) -> Arc<dyn crate::mm::vma::MappedObject> {
+        let dev = dev.unwrap_or_else(|| crate::vfs::mount::dev_of_inode(&inode));
         inode.hold_number();
-        Arc::new(FilePages { inode })
+        Arc::new(FilePages { inode, dev })
     }
 }
 
@@ -139,7 +153,7 @@ impl crate::mm::vma::MappedObject for FilePages {
         if let Some(rdev) = self.inode.rdev() {
             return (rdev, self.inode.metadata().ino);
         }
-        let packed = crate::vfs::mount::dev_of_inode(&self.inode);
+        let packed = self.dev;
         (
             (
                 crate::uevent::major_of(packed),
