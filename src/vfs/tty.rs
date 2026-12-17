@@ -34,8 +34,9 @@
 //!
 //! The standard descriptors fd 0, 1 and 2 are three open descriptions of this
 //! one inode, created at start-up (`vfs::file::init_standard`). A `/dev/tty`
-//! node waits until fds are per-process (M12), when a shell can open one;
-//! until then nothing user side names this device.
+//! node resolves to the caller's controlling terminal through
+//! [`ControllingTty::open_replacement`], because descriptor tables are
+//! per-task.
 
 use alloc::borrow::Cow;
 use alloc::collections::VecDeque;

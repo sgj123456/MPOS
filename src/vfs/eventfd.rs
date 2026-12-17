@@ -172,8 +172,8 @@ impl Inode for EventFd {
         ))
     }
 
-    /// A read takes the counter and leaves zero behind - the semaphore shape,
-    /// which is the only mode this kernel offers (no `EFD_SEMAPHORE`).
+    /// A read takes the whole counter and leaves zero behind, or - in the
+    /// `EFD_SEMAPHORE` creation mode - one and decrements it.
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         if buf.len() < 8 {
             return Err(VfsError::Invalid);
@@ -468,8 +468,12 @@ mod tests {
             "{text}"
         );
 
-        // The semaphore word is always 0: `eventfd2` refuses EFD_SEMAPHORE.
+        // The semaphore word is 0 for a counter and 1 for a semaphore: it is
+        // the creation mode, not the current count (`docs/notes/` §6.147).
         assert!(text.contains("eventfd-semaphore: 0\n"), "{text}");
+        let sem = EventFd::with_semaphore(8, 0, false, true);
+        let text = sem.fdinfo_lines().unwrap();
+        assert!(text.contains("eventfd-semaphore: 1\n"), "{text}");
     }
 
     #[test]

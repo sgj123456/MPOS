@@ -2297,11 +2297,11 @@ pub struct Mm {
     /// gives these semantics for free.
     pub(crate) membarrier: core::sync::atomic::AtomicUsize,
     /// The robust-futex list head this process registered with
-    /// `set_robust_list`, kept so `get_robust_list` can answer it. Like the
-    /// membarrier registrations it lives on the group, not the task: a libc
-    /// registers one list per thread, threads are not implemented, so the group
-    /// has the one. Walking the list to release held futexes at thread exit is a
-    /// separate, named gap - storing the head is what makes `get` honest.
+    /// `set_robust_list`, kept so `get_robust_list` can answer it. Threads
+    /// exist now (`clone(CLONE_THREAD)` is served), but a libc registers one
+    /// list per thread, so the head belongs on the *task*; it sits on the
+    /// group because `set_robust_head` stores it there - a named gap, with the
+    /// exit-time walk that would release held futexes a second one.
     pub(crate) robust_head: core::sync::atomic::AtomicUsize,
     /// The `comm` a process set with `PR_SET_NAME`, as a 16-byte NUL-terminated
     /// name; all-zero means none was set, and `comm_of` then falls back to the
@@ -2324,8 +2324,8 @@ pub struct Mm {
     /// because `times()` and `getrusage(RUSAGE_SELF)` are process-wide in Linux
     /// and the `Arc`-shared `Mm` is what a process is here: every thread's ticks
     /// land in the same two counters. Aggregating *reaped children* into
-    /// `cutime`/`cstime` (and `RUSAGE_CHILDREN`) is a separate named gap -
-    /// `NOTES.md` §12.2 B6.
+    /// `cutime`/`cstime` (and `RUSAGE_CHILDREN`) happens beside this: the
+    /// fields below are filled by [`Mm::absorb_child`] at the reap.
     pub(crate) cpu_utime: core::sync::atomic::AtomicU64,
     pub(crate) cpu_stime: core::sync::atomic::AtomicU64,
     /// The CPU of this process's *reaped* children, accumulated by

@@ -292,11 +292,10 @@ impl VmaKind {
 /// blank bytes rather than as the bytes the file holds.
 ///
 /// So these ranges are kept *beside* the table, where only the reader of
-/// `/proc/<pid>/maps` looks. What that reader loses is the difference between
-/// a mapping whose pages are the file's and one that is a copy of it, and a
-/// file-backed mapping's `offset` and `inode` - none of which this kernel's
-/// file mappings keep anywhere. That is a named gap in `NOTES.md` §7.4, not a
-/// hidden one.
+/// `/proc/<pid>/maps` looks. A file-backed mapping keeps its `offset` and
+/// identity in [`RangeFile`] (filled by the loader and by the `mmap` doors);
+/// what this reader still cannot say is whether a private mapping's pages are
+/// the file's or a copy of it. That is the named gap in `docs/notes/` §7.4.
 #[derive(Clone)]
 pub struct MappedRange {
     pub start: usize,

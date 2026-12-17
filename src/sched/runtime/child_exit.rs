@@ -2047,10 +2047,12 @@ pub fn exec_replace(
         let new_root = space.root();
         task.space = Some(space);
         task.user_entry = Some((loaded.entry, user_rsp));
-        // The group's memory becomes the new image's. A process that execs
-        // with threads running is a case Linux handles by ending them; this
-        // kernel does not yet, and the threads that were there keep the old
-        // group until they exit.
+        // The group's memory becomes the new image's. An `exec` from any
+        // thread ends the group's other threads first - Linux's `de_thread`,
+        // done above by `end_group_siblings` and then parked until every
+        // marked sibling is off its core, which is what keeps the old
+        // image's pages from being handed to a new owner under a task still
+        // executing on them (`docs/notes/` §8.0.59).
         //
         // The credentials cross the boundary with the process, and the exec
         // itself re-derives them: an `euid` of 0 regains the bounding set's

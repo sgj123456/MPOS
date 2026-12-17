@@ -417,8 +417,9 @@ pub const PSELECT6: u64 = 270;
 /// unopened descriptor and a pipe are refused with `EINVAL`/`EBADF`/`ESPIPE`,
 /// exactly as Linux answers them (measured). See `handle_fadvise64`.
 pub const FADVISE64: u64 = 221;
-/// `get_robust_list(2)`: the read half of the robust-futex list. Threads
-/// are not implemented, so there is no list to hand back.
+/// `get_robust_list(2)`: the read half of the robust-futex list. The head
+/// `set_robust_list` filed is handed back; the exit-time walk that would
+/// release held futexes is a separate, named gap.
 pub const GET_ROBUST_LIST: u64 = 274;
 /// `membarrier(2)`: a memory barrier across the machine. Single core, so
 /// the barrier is what a compiler fence already gives.

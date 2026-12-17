@@ -121,11 +121,15 @@ a mechanical check for a `#[cfg(test)]` module behind a `target_os = "none"` par
 
 ### Concurrency and runtime constraints
 
-- **Uniprocessor**: disabling interrupts *is* mutual exclusion.
-- Shared state is `critical_section::Mutex<RefCell<T>>`. **Never `spin::Mutex`** — busy-waiting on a
-  lock held by a task this core preempted is a deadlock (`spin::Once` only for one-time `gdt`/`idt`).
+- **Per-core atomicity** (no interrupt on *this* core runs the middle of a sequence) is
+  `crate::sync::irq::with` and nothing else — it masks this core and needs no cross-core word.
+  A site that reaches user space must never assume "disabling interrupts is mutual exclusion".
+- **Cross-core state is `spin::Locked` (or `spin::RefLock` in a field).** The lock carries an
+  owner word and a mask, so a same-core retake nests and a second core spins; it may not outlive
+  a switch (`src/sync/mod.rs` is the rule source). **Never `spin::Mutex`** — busy-waiting on a
+  lock held by a task this core preempted is a deadlock (`spin::Once` only for one-time `gdt`/`idt`). `critical_section::Mutex<RefCell<T>>` is the old form and is gone from the tree (0 real uses): it binds only the compiler to mask and hands a second core the same `RefMut`.
 - **Never sleep holding a lock.** The pattern is *lock, poll, try, unlock, park* — see
-  `src/net/mod.rs` and `docs/ARCHITECTURE.md` §7.
+  `src/net/mod.rs` and `docs/ARCHITECTURE.md` §7. Lock **classes** are enforced at acquisition (`mpos_spin::enter_class`), not by review.
 - **Interrupt context** does none of: sleep, allocate, walk an unbounded structure, or take a lock a
   preempted task may hold.
 - The idle halt belongs to the scheduler's loop; a task that `hlt`s while staying runnable costs a

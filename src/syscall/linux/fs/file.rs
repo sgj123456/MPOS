@@ -9832,11 +9832,9 @@ pub fn handle_splice(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// * `readahead(999, -1, 4096) = EBADF`, so the descriptor is asked before the
 ///   range.
 ///
-/// An `O_PATH` descriptor is `EBADF` on Linux as well, and since item 297 this
-/// kernel **has** one - so the rule is reachable and owed here rather than
-/// standing in for a state that cannot exist. It is a named gap: only
-/// `read`/`write` enforce `O_PATH` (`File::pre_read`/`pre_write`), and these
-/// three `f*` doors do not (#6.177).
+/// An `O_PATH` descriptor is `EBADF` on Linux as well; every `f*` door that
+/// takes one asks [`crate::vfs::File::is_path_only`] before it acts
+/// (`readahead`, `sync_file_range` and `fadvise64` below included).
 pub fn handle_readahead(args: [usize; ARG_COUNT]) -> isize {
     let file = match crate::sched::current_fds().clone_at(args[0] as i32) {
         Ok(f) => f,

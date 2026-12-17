@@ -342,19 +342,6 @@ extern "C" fn rust_timer(frame: *mut TrapRegs, in_user: bool) {
     #[cfg(mpos_signal_frame)]
     {
         if in_user && !frame.is_null() {
-            // WHICH DOOR (temporary): a delivery here names the user instruction
-            // the tick interrupted, so a `sig=2` line can be told from the fault
-            // path's own, which prints its `rip` itself.
-            static TDOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            if TDOOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                // SAFETY: the stub built this block on the task's own kernel
-                // stack and has not returned, so it is live for this call.
-                crate::hal::kernel::kprintln!(
-                    "mpos: timer door rip={:#x} sp={:#x}",
-                    unsafe { (*frame).rip },
-                    unsafe { (*frame).rsp }
-                );
-            }
             crate::hal::kernel::deliver_at_trap(frame as *mut ());
         }
     }
@@ -1244,15 +1231,6 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         // that ends a task stuck re-faulting at one instruction.
         #[cfg(mpos_signal_frame)]
         {
-            // WHICH DOOR (temporary): the fault path's own, with the fault's own
-            // rip and sp - the pair the delivery line cannot print, because the
-            // generic layer is handed an opaque frame from a *trap*, not a gate.
-            static DOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            if DOOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                crate::hal::kernel::kprintln!(
-                    "mpos: fault door sig={sig} rip={rip:#x} sp={rsp:#x} addr={addr:#x}"
-                );
-            }
             if crate::hal::kernel::deliver_at_trap(frame as *mut ()) {
                 return;
             }
