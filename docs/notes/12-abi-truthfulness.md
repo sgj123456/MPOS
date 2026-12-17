@@ -243,3 +243,38 @@ wiring to the master's typed bytes, `chmod 000` still opening, slave `EIO`, pipe
 Gate `build/gate-ptpeer.log`: host unit tests 1795/0, `cargo xtask test --arch x86_64`
 `PASS 390 programs, 6 lanes, kunit 528/0` in 116 s, `cargo xtask clippy`
 within the ratchet, both kernel targets build, both fmt workspaces clean.
+
+## §12.12 A wait's temporary signal mask was ignored, so foot never closed after `exit` (item 471)
+
+Running `weston`, then `weston-terminal`, then `foot` inside that terminal on mpos and typing
+`exit` + Enter left foot blocked in `epoll_pwait` while the host closed it as expected. The
+guest's child `sh` was a zombie (`PPid` foot), and foot's `/proc/<pid>/status` showed SIGCHLD
+in both `SigPnd` and `SigBlk`: foot blocks its handled signals and passes a temporary mask to
+`epoll_pwait`, the classic race-free `epoll_pwait` shape. The kernel ignored the mask with the
+comment "signals delivered on the way out of a syscall rather than by interrupting one" - so
+the child's SIGCHLD stayed blocked, its handler never ran, and the wait never saw a deliverable
+signal.
+
+**Measured on the host Linux (7.3.6)** with `docs/notes/probes/probe_pwait_mask.c` and
+`probe_pselect6_mask.c`: while the caller's mask blocks SIGUSR1 and the wait's temporary mask
+is empty, the handler runs *before* the call returns (`handler ran sig=10 usr1_blocked=1`),
+`epoll_pwait`/`pselect6` return `-1`/`EINTR`, and the caller's mask is still blocking SIGUSR1
+afterwards (`usr1_blocked_after=1`). The handler's frame therefore carries the **saved original
+mask**, not the temporary one, and `rt_sigreturn` restores it.
+
+**The fix** adds a per-task saved mask (`saved_blocked`, `temporary_blocked`) and three scheduler
+doors - `set_temporary_blocked`, `delivery_blocked` and `restore_temporary_blocked` - used by
+all the ABI calls whose `sigmask` argument swaps the blocked set for a wait: `epoll_pwait`,
+`epoll_pwait2`, `ppoll`, `pselect6`, and `rt_sigsuspend`. The wait runs under the substitute
+mask; a signal that becomes deliverable ends it with `EINTR`; the syscall gate restores the
+saved mask after `deliver_signal`, while `build_frame_at` saves the original mask in the
+handler frame and `set_current_blocked` clears the temporary flag. `wait_sigmask` validates the
+8-byte `sigset_t` and `sigsetsize` (only when a non-null mask is named), and `pselect6` reads
+the `{sigmask, sigsetsize}` pair its sixth argument names.
+
+**After**: the exact `weston` + `weston-terminal` + `foot` repro closes foot after `exit`; the
+`t-epoll` claims "epoll_pwait's temporary mask unblocks a handled signal and yields EINTR" and
+"the caller's own mask is restored after the handler returns" print `ok:` on the host Linux and
+in the guest (`setup true, call -1, errno 4, ran false->true`). Gate `build/gate-pwait-mask.log`:
+host 1798/0, x86_64 `PASS 390 programs, 6 lanes, kunit 528/0` in 84 s, `cargo xtask clippy`
+within the ratchet, both kernel targets build, both fmt workspaces clean.

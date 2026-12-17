@@ -323,7 +323,14 @@ pub unsafe fn linux_dispatch(
     // has no frame to rewrite, so the call's own value is simply returned.
     // A first `/init` that only runs and exits needs no handler either way.
     #[cfg(mpos_signal_frame)]
-    if linux::deliver_signal(regs_ptr, nr, ret) {
+    let delivered = linux::deliver_signal(regs_ptr, nr, ret);
+    // A wait that temporarily replaced the blocked mask (epoll_pwait/ppoll)
+    // restores the process's own mask here. A handler delivered above has
+    // already installed its own mask and cleared the temporary flag, so this
+    // is a no-op for that path and the restore for every non-delivered exit.
+    crate::sched::restore_temporary_blocked();
+    #[cfg(mpos_signal_frame)]
+    if delivered {
         // The interrupted call's value belongs to the handler now: it is in the
         // frame's `sigcontext`, waiting for `rt_sigreturn` to put it back.
         // What the *handler* runs with in the result slot is the machine's

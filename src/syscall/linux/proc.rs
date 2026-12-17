@@ -100,7 +100,10 @@ fn build_frame_at(
     at_trap: bool,
 ) -> bool {
     let alt = crate::sched::signal_alt_stack(crate::sched::current());
-    let blocked = crate::sched::current_blocked();
+    // A wait's temporary sigmask is not the mask the handler runs under: the
+    // saved original mask is what the frame keeps for `rt_sigreturn` and what
+    // the handler starts from (plus the signal itself, applied below).
+    let blocked = crate::sched::delivery_blocked();
     let delivery = crate::hal::SignalDelivery {
         handler: action.handler,
         // A disposition with no restorer cannot be run at all on this machine -

@@ -2505,11 +2505,15 @@ pub fn handle_rt_sigsuspend(args: [usize; ARG_COUNT], from_user: bool) -> isize 
     // The two the kernel keeps for itself cannot be waited *in* either.
     let reserved = crate::sched::signal::bit(crate::sched::signal::SIGKILL)
         | crate::sched::signal::bit(crate::sched::signal::SIGSTOP);
-    let old = crate::sched::current_blocked();
-    crate::sched::set_current_blocked(wanted & !reserved);
+    crate::sched::set_temporary_blocked(wanted & !reserved);
 
     let answer = crate::sched::block_until_nanos(|| false, u64::MAX);
-    crate::sched::set_current_blocked(old);
+    // On the interrupt path leave the temporary mask for the syscall gate:
+    // its signal delivery needs the signal unblocked to build the handler
+    // frame, and restores the saved mask for the handler's entry and return.
+    if !matches!(answer, WaitEnd::Interrupted) {
+        crate::sched::restore_temporary_blocked();
+    }
     match answer {
         WaitEnd::Interrupted => err::EINTR,
         _ => err::EINTR,

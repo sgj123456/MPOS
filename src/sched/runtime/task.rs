@@ -1629,6 +1629,12 @@ pub(crate) struct Task {
     /// signal stays pending until it is unblocked, which is what makes a
     /// critical section able to say "not now" and be obeyed.
     pub(crate) blocked: signal::Pending,
+    /// The mask a wait's temporary `sigmask` replaced, saved while the wait is
+    /// in progress; `temporary_blocked` says `blocked` is that substitute and
+    /// `saved_blocked` is what the syscall must restore before returning to
+    /// user mode (or what a handler frame keeps as its mask).
+    pub(crate) saved_blocked: signal::Pending,
+    pub(crate) temporary_blocked: bool,
     /// What `rt_sigaction` recorded for this process, per signal - Linux's
     /// `sighand_struct`, shared by every thread of the group under
     /// `CLONE_SIGHAND` and copied by a `fork`. See [`signal::SignalHand`] for
@@ -2329,6 +2335,8 @@ impl Task {
             siginfo: [signal::SigInfo::ZERO; signal::SIGINFO_SLOTS],
             rtq: signal::RtQueue::new(),
             blocked: 0,
+            saved_blocked: 0,
+            temporary_blocked: false,
             dispositions: signal::SignalHand::new(signal::Actions::default()),
             alt_stack: None,
             fds: crate::vfs::file::kernel_fds(),
@@ -3863,6 +3871,8 @@ impl Table {
             siginfo: [signal::SigInfo::ZERO; signal::SIGINFO_SLOTS],
             rtq: signal::RtQueue::new(),
             blocked: 0,
+            saved_blocked: 0,
+            temporary_blocked: false,
             dispositions: signal::SignalHand::new(signal::Actions::default()),
             alt_stack: None,
             fds: crate::vfs::file::kernel_fds(),

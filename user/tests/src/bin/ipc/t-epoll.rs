@@ -53,6 +53,14 @@ use rustix::fd::{AsRawFd, BorrowedFd};
 use rustix::io::{read, write};
 use rustix::pipe::pipe;
 
+/// `epoll_pwait`'s temporary mask must let this handler run while the caller's
+/// own mask blocks SIGUSR1.
+static USR1_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn mark_usr1(_: libc::c_int) {
+    USR1_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The *machine's* record, which the ctl hands over and the wait writes back.
 ///
 /// Linux packs `struct epoll_event` on x86_64 only - twelve bytes with `data` at
@@ -536,5 +544,75 @@ fn main() {
         unsafe { libc::close(tfd) };
     }
 
+    // `epoll_pwait`'s sigmask replaces the blocked set while the wait sleeps.
+    // Foot parks its main loop here with every handled signal blocked and an
+    // empty wait mask; the child-exit handler only runs if the kernel honours
+    // that mask, and without it a blocked SIGCHLD left the terminal open for
+    // ever after its shell exited. The handler runs before the EINTR return,
+    // and the caller's own mask is back afterwards (measured on Linux 7.3.6).
+    let ep = create1(CreateFlags::empty().bits()) as i32;
+    let mut events = [Ev { events: 0, data: 0 }; 4];
+    let mut block: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut empty: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut cur: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    let setup = unsafe {
+        libc::sigemptyset(&mut block);
+        libc::sigemptyset(&mut empty);
+        libc::sigaddset(&mut block, libc::SIGUSR1);
+        sa.sa_sigaction = mark_usr1 as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigprocmask(libc::SIG_BLOCK, &block, core::ptr::null_mut()) == 0
+            && libc::sigaction(libc::SIGUSR1, &sa, core::ptr::null_mut()) == 0
+    };
+    let ran_before = USR1_RAN.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        unsafe {
+            libc::kill(libc::getppid(), libc::SIGUSR1);
+            libc::_exit(0);
+        }
+    }
+    let call = if setup && ep >= 0 && pid > 0 {
+        unsafe {
+            libc::syscall(
+                libc::SYS_epoll_pwait,
+                ep as libc::c_long,
+                events.as_mut_ptr() as libc::c_long,
+                events.len() as libc::c_long,
+                2000 as libc::c_long,
+                &empty as *const libc::sigset_t as libc::c_long,
+                8 as libc::c_long,
+            )
+        }
+    } else {
+        0
+    };
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if pid > 0 {
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+    }
+    let ran = USR1_RAN.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let after_blocked = unsafe {
+        libc::sigprocmask(libc::SIG_SETMASK, core::ptr::null(), &mut cur);
+        libc::sigismember(&cur, libc::SIGUSR1)
+    };
+    r.check(
+        &format!(
+            "epoll_pwait's temporary mask unblocks a handled signal and yields EINTR (setup {setup}, call {call}, errno {errno}, ran {ran_before}->{ran})"
+        ),
+        setup && call == -1 && errno == libc::EINTR && ran && !ran_before,
+    );
+    r.check(
+        "and the caller's own mask is restored after the handler returns",
+        after_blocked == 1,
+    );
+    unsafe {
+        libc::sigprocmask(libc::SIG_UNBLOCK, &block, core::ptr::null_mut());
+        libc::close(ep);
+    }
     r.finish()
 }

@@ -2967,8 +2967,61 @@ pub fn current_pending() -> crate::sched::signal::Pending {
 pub fn set_current_blocked(mask: crate::sched::signal::Pending) {
     with_table(|t| {
         let id = t.cur();
-        t.task_mut(id).blocked = mask;
+        let task = t.task_mut(id);
+        task.blocked = mask;
+        // A permanent set replaces any temporary mask a pselect/ppoll-style
+        // wait had installed; the wait's restore must not undo this later.
+        task.temporary_blocked = false;
     });
+}
+
+/// Install the temporary signal mask of a wait (`epoll_pwait`, `ppoll`,
+/// `rt_sigsuspend`, ...): the task's own mask is saved and the wait runs with
+/// `mask` instead, as Linux's `set_user_sigmask` does. SIGKILL and SIGSTOP
+/// cannot be blocked and stay out of the substitute.
+pub fn set_temporary_blocked(mask: crate::sched::signal::Pending) {
+    with_table(|t| {
+        let id = t.cur();
+        let task = t.task_mut(id);
+        if !task.temporary_blocked {
+            task.saved_blocked = task.blocked;
+        }
+        let reserved = crate::sched::signal::bit(crate::sched::signal::SIGKILL)
+            | crate::sched::signal::bit(crate::sched::signal::SIGSTOP);
+        task.blocked = mask & !reserved;
+        task.temporary_blocked = true;
+    });
+}
+
+/// Undo [`set_temporary_blocked`] on the way out of a syscall. A handler that
+/// was delivered in the meantime has already replaced the mask through
+/// [`set_current_blocked`], which clears the flag this checks.
+pub fn restore_temporary_blocked() {
+    with_table(|t| {
+        let id = t.cur();
+        let task = t.task_mut(id);
+        if task.temporary_blocked {
+            task.blocked = task.saved_blocked;
+            task.temporary_blocked = false;
+        }
+    });
+}
+
+/// The mask a signal delivery saves in its handler frame and starts the
+/// handler with. While a temporary mask is installed that is the saved original
+/// mask, not the temporary one: Linux runs the handler with the process's own
+/// mask and restores it on `rt_sigreturn`, and our probe of `epoll_pwait`
+/// measured exactly that (`usr1_blocked=1` inside the handler and after the
+/// call, with the temporary mask unblocking SIGUSR1).
+pub fn delivery_blocked() -> crate::sched::signal::Pending {
+    with_table(|t| {
+        let task = t.task(t.cur());
+        if task.temporary_blocked {
+            task.saved_blocked
+        } else {
+            task.blocked
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------

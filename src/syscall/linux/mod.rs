@@ -739,7 +739,7 @@ pub unsafe fn dispatch(
         nr::RT_SIGSUSPEND => posix::handle_rt_sigsuspend(args, from_user),
         nr::PAUSE => posix::handle_pause(),
         nr::FADVISE64 => fs::handle_fadvise64(args),
-        nr::PSELECT6 => fs::pselect6(args),
+        nr::PSELECT6 => fs::pselect6(args, from_user),
         nr::TIME => proc::handle_time(args),
         nr::TIMES => proc::handle_times(args),
         nr::GETRUSAGE => proc::handle_getrusage(args),

@@ -1609,6 +1609,8 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
             // parent held would take a signal the parent meant to handle
             // itself.
             blocked: t.task(parent_id).blocked,
+            saved_blocked: 0,
+            temporary_blocked: false,
             // The dispositions are inherited too, which is Linux's `copy_sig`
             // (measured on a current host, `docs/notes/probes/probe_sig_inherit.c`):
             // a handler installed before a `fork` runs in the child, and a
@@ -2418,6 +2420,8 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
             // held, which is what makes `timer_create`'s `SIGEV_THREAD`
             // helper able to wait for `SIGRTMIN` at all.
             blocked,
+            saved_blocked: 0,
+            temporary_blocked: false,
             // A thread shares the handler table: Linux's `CLONE_THREAD`
             // requires `CLONE_SIGHAND`, and the measurement above is what makes
             // that one object rather than equal copies.

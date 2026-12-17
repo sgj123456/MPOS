@@ -4709,17 +4709,66 @@ pub fn poll(args: [usize; ARG_COUNT]) -> isize {
     poll_wait(args, deadline)
 }
 
+/// The temporary signal mask a `pwait`-family call names, or `None` when the
+/// pointer is null. `sigmask` is a wire `sigset_t` (eight bytes on both
+/// machines); `sigsetsize` is checked only when a mask is named, which is
+/// Linux's `set_user_sigmask` shape and lets a caller with no mask pass zero.
+fn wait_sigmask(
+    sigmask: usize,
+    sigsetsize: usize,
+    from_user: bool,
+) -> Result<Option<crate::sched::signal::Pending>, isize> {
+    if sigmask == 0 {
+        return Ok(None);
+    }
+    if sigsetsize != 8 {
+        return Err(err::EINVAL);
+    }
+    if !buffer_ok(sigmask, 8, false, from_user) {
+        return Err(err::EFAULT);
+    }
+    let wire = unsafe { (sigmask as *const u64).read_unaligned() };
+    Ok(Some(crate::sched::signal::from_wire(wire)))
+}
+
+/// Run a wait under a temporary signal mask, for the `ppoll`/`epoll_pwait`/
+/// `rt_sigsuspend` family. The caller passes whether its wait ended on a
+/// deliverable signal (`EINTR`): that path leaves the mask installed for the
+/// syscall gate, whose signal delivery restores the saved mask through the
+/// handler frame (and whose trailing `restore_temporary_blocked` cleans up if
+/// no handler ran); every ordinary return restores it here.
+fn with_wait_mask(
+    mask: Option<crate::sched::signal::Pending>,
+    wait: impl FnOnce() -> isize,
+) -> isize {
+    if let Some(mask) = mask {
+        crate::sched::set_temporary_blocked(mask);
+        let ret = wait();
+        if ret != err::EINTR {
+            crate::sched::restore_temporary_blocked();
+        }
+        ret
+    } else {
+        wait()
+    }
+}
+
 /// `ppoll(fds, nfds, timeout, sigmask, sigsetsize)`.
 ///
-/// The signal mask is ignored: this kernel delivers signals on the way out of
-/// a syscall rather than by interrupting one, so there is nothing for a
-/// temporary mask to hold back.
+/// The signal mask is a temporary replacement for the caller's blocked set
+/// for the duration of the wait, as Linux's `set_user_sigmask` does; a signal
+/// it unblocks ends the wait with `EINTR` and runs its handler before the
+/// syscall returns, with the original mask restored afterwards.
 pub fn ppoll(args: [usize; ARG_COUNT], from_user: bool) -> isize {
+    let mask = match wait_sigmask(args[3], args[4], from_user) {
+        Ok(mask) => mask,
+        Err(e) => return e,
+    };
     let deadline = match ppoll_deadline(args[2], from_user) {
         Ok(deadline) => deadline,
         Err(e) => return e,
     };
-    poll_wait(args, deadline)
+    with_wait_mask(mask, || poll_wait(args, deadline))
 }
 
 /// The instant a `ppoll` timeout names. `Ok(None)` is "wait forever", which is
@@ -5203,14 +5252,35 @@ fn watch_ready(watch: &SelectWatch) -> (bool, bool) {
 /// out-of-band data, and nothing here generates any.
 /// `pselect6(2)` — `select` with a nanosecond timeout and a signal mask.
 ///
-/// The sixth argument is a signal mask Linux swaps in atomically for the
-/// duration of the wait. Nothing here runs a handler during a wait, and a
-/// single-threaded caller cannot have one delivered either, so the mask is
-/// read for validity and not acted on: the wait is the same wait.
-pub fn pselect6(args: [usize; ARG_COUNT]) -> isize {
-    // A mask pointer that is not null names a `sigset_t`; the size word
-    // musl passes alongside is not in this call's arguments.
-    select_inner(args, true)
+/// The sixth argument points at `{ sigmask, sigsetsize }` (the kernel ABI;
+/// musl and glibc both hide the pair behind their wrapper). The mask replaces
+/// the caller's blocked set for the duration of the wait, so an unblocked
+/// handled signal ends it with `EINTR` and runs its handler before returning,
+/// exactly as `epoll_pwait` and `ppoll` do.
+pub fn pselect6(args: [usize; ARG_COUNT], from_user: bool) -> isize {
+    let mask = match pselect6_mask(args[5], from_user) {
+        Ok(mask) => mask,
+        Err(e) => return e,
+    };
+    with_wait_mask(mask, || select_inner(args, true))
+}
+
+/// The `{ sigmask, sigsetsize }` pair `pselect6`'s sixth argument names.
+fn pselect6_mask(
+    pair: usize,
+    from_user: bool,
+) -> Result<Option<crate::sched::signal::Pending>, isize> {
+    if pair == 0 {
+        return Ok(None);
+    }
+    if !buffer_ok(pair, 16, false, from_user) {
+        return Err(err::EFAULT);
+    }
+    let (sigmask, sigsetsize) = unsafe {
+        let at = |offset: usize| ((pair + offset) as *const u64).read_unaligned();
+        (at(0) as usize, at(8) as usize)
+    };
+    wait_sigmask(sigmask, sigsetsize, from_user)
 }
 
 /// `select(2)` — the microsecond-timeout original.
@@ -7658,16 +7728,17 @@ pub fn handle_epoll_wait(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     epoll_wait(args, deadline, from_user)
 }
 
-/// `epoll_pwait(epfd, events, maxevents, timeout, sigmask)` — the wait
-/// with a signal mask swapped in for the duration. This kernel delivers
-/// signals on the way out of a syscall rather than by interrupting one,
-/// so the mask is read for validity and not acted on - the same treatment
-/// `ppoll` gives it, and for the same reason.
+/// `epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize)` —
+/// the wait with a signal mask swapped in for the duration. Foot and every
+/// other epoll-based event loop rely on the swap to unblock its installed
+/// signal handlers while it sleeps; without it a blocked `SIGCHLD` stayed
+/// pending for ever and the terminal never saw its child exit.
 pub fn handle_epoll_pwait(args: [usize; ARG_COUNT], from_user: bool) -> isize {
-    if args[4] != 0 && !buffer_ok(args[4], 8, false, from_user) {
-        return err::EFAULT;
-    }
-    handle_epoll_wait(args, from_user)
+    let mask = match wait_sigmask(args[4], args[5], from_user) {
+        Ok(mask) => mask,
+        Err(e) => return e,
+    };
+    with_wait_mask(mask, || handle_epoll_wait(args, from_user))
 }
 
 /// `epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize)` -
@@ -7675,19 +7746,15 @@ pub fn handle_epoll_pwait(args: [usize; ARG_COUNT], from_user: bool) -> isize {
 /// `struct timespec *`, NULL naming the endless wait; the mask size is the
 /// ABI's eight bytes, and anything else is EINVAL before a thing is read.
 pub fn handle_epoll_pwait2(args: [usize; ARG_COUNT], from_user: bool) -> isize {
-    if args[4] != 0 {
-        if args[5] != 8 {
-            return err::EINVAL;
-        }
-        if !buffer_ok(args[4], 8, false, from_user) {
-            return err::EFAULT;
-        }
-    }
+    let mask = match wait_sigmask(args[4], args[5], from_user) {
+        Ok(mask) => mask,
+        Err(e) => return e,
+    };
     let deadline = match ppoll_deadline(args[3], from_user) {
         Ok(deadline) => deadline,
         Err(e) => return e,
     };
-    epoll_wait(args, deadline, from_user)
+    with_wait_mask(mask, || epoll_wait(args, deadline, from_user))
 }
 
 // ---------------------------------------------------------------------------
