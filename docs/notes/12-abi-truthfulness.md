@@ -184,3 +184,62 @@ programs, 6 lanes, kunit 528/0` in 56 s; `cargo xtask clippy` within the ratchet
 both kernel targets build; both fmt workspaces clean. (This round's first sweep
 read 90 s against the previous 60 s and the rerun 56 s - the host carrying this
 round's own guests, the same reading §10.17 records.)
+
+## §12.11 A pty's peer through its master: TIOCGPTPEER (item 467)
+
+The terminal emulator **alacritty** started inside weston-terminal exited before drawing
+anything with `Error: Os { code: 25, kind: Uncategorized, message: "Not a tty" }`. A
+headless-weston reproducer (`weston --backend=drm -- weston-terminal --shell=...`, the
+shell writing its transcript to a file) showed the process had a real pty slave -
+`tty` answered `/dev/pts/7`, `stty -a` worked - and strace put the failure on one call:
+
+```
+ioctl(25, TIOCGPTPEER, 0x80102) = -1 ENOTTY (Not a tty)
+```
+
+`0x80102` is `O_RDWR | O_NOCTTY | O_CLOEXEC`. Rustix's pty setup (and alacritty's) opens
+the slave through its master with `TIOCGPTPEER` instead of `TIOCGPTN` + `open("/dev/pts/N")`;
+the kernel had no arm for `0x5441` (`_IO('T', 0x41)`), so it fell to the generic
+`ENOTTY`. Alacritty read that as its terminal not being a tty.
+
+**Measured on Linux 7.2.14** with `docs/notes/probes/probe_ptpeer.c` (host output, same
+shape run in the guest after the fix):
+
+| request | Linux | mpos before |
+|---|---|---|
+| locked master, `O_RDWR` | `-1 EIO` | `-1 ENOTTY` |
+| locked master, `O_PATH` | fd, `F_GETFL=0x200000` | `-1 ENOTTY` |
+| unlocked, `O_RDWR\\|O_NOCTTY\\|O_CLOEXEC` | fd, `F_GETFL=0x80002`, `FD_CLOEXEC=1` | `-1 ENOTTY` |
+| unlocked, `O_RDONLY` / `O_WRONLY` | fd, `F_GETFL=0` / `1` | `-1 ENOTTY` |
+| slave name chmod 000 | fd (permissions not consulted) | - |
+| `readlink /proc/self/fd/N` | `/dev/pts/N` | - |
+| on the slave fd | `EIO` | `ENOTTY` |
+| on a pipe / a regular file | `ENOTTY` | `ENOTTY` |
+| on a closed fd | `EBADF` | `EBADF` |
+
+The host answers say the call is a sibling of `open("/dev/pts/N", flags)` rather than a
+permission-checked path walk: the flags become the new description's access mode, status
+and `FD_CLOEXEC`; `O_NOCTTY` and `O_CLOEXEC` are spent at the open as `F_GETFL` (host
+reports `O_CLOEXEC` back in `F_GETFL` on this kernel, mpos's `SPENT_AT_OPEN` strips it -
+the one pre-existing F_GETFL divergence this path inherits); the label is `/dev/pts/N`; a
+locked pair refuses until `unlockpt` except for `O_PATH`; and a pty slave that is asked
+for its own peer is `EIO`, while anything not a pty is `ENOTTY`.
+
+**The fix** is the `0x5441` arm in `src/syscall/linux/fs/ioctl.rs`. It takes the master's
+pair, checks the lock unless `O_PATH` is set, builds the same `PtySlave` node devpts
+serves, installs a `File` for it, and records the access mode, the status/born flag word,
+`FD_CLOEXEC`, the non-blocking bit (`sync_nonblocking`) and the `/dev/pts/N` label/device
+by the same rules a path open uses. `vfs::pty::Pty::locked` is visible to the syscall
+layer so the lock check is the pair's own answer, not a second copy.
+
+**After**: `alacritty -e /bin/true` under weston-terminal on the weston DRM backend logs
+`RC=0` and no error (previously `Error: Os { code: 25, ... }`, rc=1). The new pin
+`user/tests/src/bin/drivers/t-ptpeer.rs` (built for both the host and the guest, run by
+the guest with `MPOS_ON_HOST` unset) carries all 14 claims of the table: locked/`O_PATH`,
+unlocked flags and `FD_CLOEXEC`, `TCGETS`, `/proc/self/fd` naming the peer, the peer's
+wiring to the master's typed bytes, `chmod 000` still opening, slave `EIO`, pipe
+`ENOTTY`, closed `EBADF`. It passes on the host's Linux and in the guest.
+
+Gate `build/gate-ptpeer.log`: host unit tests 1795/0, `cargo xtask test --arch x86_64`
+`PASS 390 programs, 6 lanes, kunit 528/0` in 116 s, `cargo xtask clippy`
+within the ratchet, both kernel targets build, both fmt workspaces clean.

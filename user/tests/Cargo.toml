@@ -1097,6 +1097,10 @@ name = "t-ptrace-stops"
 path = "src/bin/sched/t-ptrace-stops.rs"
 
 [[bin]]
+name = "t-ptpeer"
+path = "src/bin/drivers/t-ptpeer.rs"
+
+[[bin]]
 name = "t-pty"
 path = "src/bin/drivers/t-pty.rs"
 

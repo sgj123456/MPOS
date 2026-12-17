@@ -386,7 +386,11 @@ impl Pty {
         });
     }
 
-    fn locked(&self) -> bool {
+    /// Whether the creator still holds the pair locked (`TIOCSPTLCK` set):
+    /// opening the slave - by name or through `TIOCGPTPEER` - is `EIO` while
+    /// it is. The `grantpt`/`unlockpt` sequence exists so a terminal emulator
+    /// can set the slave's owner before any other program can open it.
+    pub(crate) fn locked(&self) -> bool {
         crate::sync::irq::with(|cs| self.state.borrow(cs).borrow().locked)
     }
 

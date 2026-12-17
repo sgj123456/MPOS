@@ -420,6 +420,75 @@ pub fn handle_ioctl(args: [usize; ARG_COUNT], from_user: bool) -> isize {
             pty.set_locked(lock != 0);
             0
         }
+        0x5441 => {
+            // TIOCGPTPEER: open the slave end of the master's pair and return
+            // its descriptor. Rustix (and therefore alacritty) uses this
+            // instead of `open("/dev/pts/N")` after `posix_openpt`: without
+            // it the ioctl answered ENOTTY and alacritty exited with
+            // `Error: Os { code: 25, kind: Uncategorized, message: "Not a tty" }`.
+            // Measured on Linux 7.2.14: the master is asked, the flags are
+            // passed into the new description (`O_RDWR|O_NOCTTY|O_CLOEXEC`
+            // gives F_GETFL `O_RDWR` and FD_CLOEXEC), a locked pair is `EIO`
+            // unless `O_PATH` asks only for a name (which succeeds), a pty
+            // slave descriptor is `EIO`, any other descriptor `ENOTTY`, and
+            // the slave's file permissions are not consulted through the
+            // pair. The new descriptor's label is `/dev/pts/N`, which is
+            // what `readlink /proc/self/fd/N` reports.
+            let file = match crate::sched::current_fds().clone_at(fd) {
+                Ok(f) => f,
+                Err(e) => return err_of(e),
+            };
+            let inode = file.inode();
+            let Some(pty) = inode.as_pty() else {
+                // A pair's slave answers EIO on Linux; anything that is not a
+                // pty at all (a pipe, a regular file) answers ENOTTY.
+                return if inode.as_tty().is_some() {
+                    err::EIO
+                } else {
+                    err::ENOTTY
+                };
+            };
+            let flags = buf;
+            let path_only = flags & crate::vfs::file::O_PATH as usize != 0;
+            if pty.locked() && !path_only {
+                return err::EIO;
+            }
+            let Some(pair) = crate::vfs::pty::lookup(pty.number()) else {
+                return err::EIO;
+            };
+            let peer: alloc::sync::Arc<dyn crate::vfs::Inode> =
+                crate::vfs::pty::PtySlave::new(pair);
+            let new_file = alloc::sync::Arc::new(crate::vfs::File::new(peer));
+            let newfd = match crate::sched::current_fds().install(new_file) {
+                Ok(fd) => fd,
+                Err(e) => return err_of(e),
+            };
+            let recorded = if path_only {
+                (flags as u32)
+                    & (crate::vfs::file::O_PATH | abi::O_DIRECTORY as u32 | abi::O_NOFOLLOW as u32)
+            } else {
+                flags as u32
+            };
+            if let Ok(peer_file) = crate::sched::current_fds().clone_at(newfd) {
+                peer_file.set_access(if path_only {
+                    0
+                } else {
+                    (flags & abi::O_ACCMODE) as u32
+                });
+                peer_file.mark_opened_for(!path_only && flags & abi::O_ACCMODE != 0);
+                peer_file.set_status(recorded);
+                peer_file.set_born(recorded);
+                crate::syscall::linux::fs::sync_nonblocking(&peer_file, peer_file.status());
+                let path = alloc::format!("/dev/pts/{}", pty.number());
+                peer_file.set_dev(crate::vfs::mount::dev_of_path(&path));
+                peer_file.set_label(path);
+            }
+            if flags & abi::O_CLOEXEC != 0 {
+                let _ =
+                    crate::sched::current_fds().fd_flags_set(newfd, crate::vfs::file::FD_CLOEXEC);
+            }
+            newfd as isize
+        }
         0x5401 => {
             // TCGETS
             let file = match crate::sched::current_fds().clone_at(fd) {
