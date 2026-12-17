@@ -79,6 +79,12 @@ impl Memfd {
         self.seals.load(Ordering::Relaxed)
     }
 
+    /// The object's length, as `fstat` reports it - the one number a page
+    /// boundary is judged against by [`Self::mmap_page_at`].
+    fn len(&self) -> usize {
+        self.size.load(Ordering::Relaxed)
+    }
+
     /// `F_ADD_SEALS`: fold more bits in. Refused once `F_SEAL_SEAL` is set,
     /// or if an unrecognised bit is asked for, as Linux's `!F_SEAL_USER`
     /// check answers `EINVAL`.
@@ -252,6 +258,33 @@ impl Inode for Memfd {
             crate::mm::clone_frame_ref(frame);
             frame
         })
+    }
+
+    /// A page wholly past this `memfd`'s length is `SIGBUS`/`BUS_ADRERR`, as
+    /// it is for a regular file, and **the fault does not grow the object**.
+    ///
+    /// Measured on Linux 7.3.6 (`p.c`/`q.c`), shared and private, read and
+    /// write: the page at or past the length raises the bus fault, `fstat`
+    /// still reads the length it had, and the first page inside the object
+    /// keeps working. Before this override the node fell through to the
+    /// trait's `mmap_frame` default and `ensure_page` grew the frame vector on
+    /// *any* fault - so a shared mapping was writable past its length, which
+    /// the pin caught as `a write past a memfd's length is SIGBUS (child
+    /// status 0x0)`.
+    ///
+    /// A partial last page stays `Frame`: its bytes inside the object are
+    /// real, and the tail reads zeros, which is Linux's own answer there.
+    fn mmap_page_at(&self, index: u64) -> crate::mm::vma::PageFetch {
+        let start = (index as usize).saturating_mul(crate::mm::pframe::PAGE_SIZE);
+        if start >= self.len() {
+            return crate::mm::vma::PageFetch::BeyondEnd;
+        }
+        match self.mmap_frame(index) {
+            Some(frame) => crate::mm::vma::PageFetch::Frame(frame),
+            // A page inside the object that the frame allocator could not serve
+            // is "something went wrong", not "the object ended".
+            None => crate::mm::vma::PageFetch::Absent,
+        }
     }
 
     /// A memfd is the archetypal frame-backed node: every mapping of it must

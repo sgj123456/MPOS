@@ -167,6 +167,30 @@ fn page_byte(i: usize) -> u8 {
     (i as u8).wrapping_mul(7).wrapping_add(3)
 }
 
+/// Fork and store to the byte at `at` **through the parent's own mapping**
+/// `map`, a page wholly past the object's length.
+///
+/// The status word is the claim: a kernel that lets the store through answers
+/// a plain exit (`0`), and one that refuses raises the process's `SIGBUS` -
+/// whose handler is not installed in this child, so the death is what the
+/// parent reads. A shared mapping is one object across the fork, which is
+/// exactly the shape being measured.
+fn reap_a_child_write(map: *mut libc::c_void, at: usize) -> (i32, i32) {
+    // SAFETY: `fork` in a single-threaded test program.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {pid}");
+    if pid == 0 {
+        // A store the kernel must refuse: Linux raises `SIGBUS` here.
+        unsafe { core::ptr::write_volatile((map as usize + at) as *mut u8, 0x5a) };
+        unsafe { libc::_exit(0) };
+    }
+    let mut status = 0i32;
+    // SAFETY: `wait4` on the pid just forked, with a status word this call owns.
+    let reaped = unsafe { libc::wait4(pid, &mut status, 0, core::ptr::null_mut()) };
+    assert_eq!(reaped, pid, "wait4 reaped {reaped}, wanted {pid}");
+    (pid, status)
+}
+
 fn main() {
     println!("t-mmap-file-lazy");
     let mut r = Report::new();
@@ -385,6 +409,67 @@ fn main() {
         libc::WIFEXITED(zero_status) && libc::WEXITSTATUS(zero_status) == 10,
     );
     r.check("and that child ran to its own exit", zero_pid > 0);
+
+    // --- a `memfd` is the same kind of object, and answers the same ---
+    //
+    // Measured on Linux 7.3.6 (the p.c/q.c probes): a page wholly past a
+    // `memfd`'s length raises `SIGBUS`/`BUS_ADRERR` exactly as a regular file's
+    // does - a shared and a private mapping, a read and a write - and **the
+    // fault does not grow the object** (`fstat` still reads the length it had).
+    // This kernel's `Memfd::ensure_page` grows the frame vector on any fault,
+    // so a shared mapping of one was writable past its length where Linux
+    // refuses: the divergence `PageFetch`'s own comment names.
+    let memfd = unsafe { libc::syscall(libc::SYS_memfd_create, c"mapped".as_ptr(), 0) } as i32;
+    r.check("a memfd for the boundary claim was created", memfd >= 0);
+    if memfd >= 0 {
+        // One page long, so the page at `PAGE` is wholly past it.
+        r.check(
+            "and sized to one page",
+            unsafe { libc::ftruncate(memfd, PAGE as i64) } == 0,
+        );
+        let len_before = unsafe {
+            let mut st: libc::stat = core::mem::zeroed();
+            libc::fstat(memfd, &mut st);
+            st.st_size
+        };
+        let m = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                2 * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                memfd,
+                0,
+            )
+        };
+        r.check(
+            "a shared mapping longer than the memfd succeeds",
+            m != libc::MAP_FAILED,
+        );
+        if m != libc::MAP_FAILED {
+            // The write half in a child: a kernel that grows answers a plain
+            // store, and one that refuses raises `SIGBUS`/`BUS_ADRERR`.
+            let (bus_pid, bus_status) = reap_a_child_write(m, PAGE);
+            r.check(
+                &format!("a write past a memfd's length is SIGBUS (child status {bus_status:#x})"),
+                libc::WIFSIGNALED(bus_status) && libc::WTERMSIG(bus_status) == SIGBUS,
+            );
+            r.check("and that child ran as far as its own death", bus_pid > 0);
+            // The object must not have grown: a `SIGBUS` that quietly extends
+            // the file is the same bug in a slower shape.
+            let len_after = unsafe {
+                let mut st: libc::stat = core::mem::zeroed();
+                libc::fstat(memfd, &mut st);
+                st.st_size
+            };
+            r.check(
+                &format!("and the fault did not grow the object ({len_before} -> {len_after})"),
+                len_after == len_before,
+            );
+            unsafe { libc::munmap(m, 2 * PAGE) };
+        }
+        unsafe { libc::close(memfd) };
+    }
 
     // --- a private mapping is private across a fork ---
     //

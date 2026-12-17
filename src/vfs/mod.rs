@@ -1201,6 +1201,29 @@ pub trait Inode: Send + Sync + core::any::Any {
         None
     }
 
+    /// [`Self::mmap_frame`] with the "there is no such page" answer split out,
+    /// which is the difference between the process's `SIGSEGV` and Linux's
+    /// `SIGBUS`/`BUS_ADRERR`.
+    ///
+    /// A frame-backed node can know its own length, and one that does must
+    /// answer [`crate::mm::vma::PageFetch::BeyondEnd`] for a page lying wholly
+    /// past it: a program that walks a mapping's tail then dies, where the
+    /// default would let the fault path's `None` reach it as zeros or a
+    /// `SIGSEGV`. Measured on Linux 7.3.6 (`p.c`/`q.c`): a shared *and* a
+    /// private mapping of a `memfd` raise `SIGBUS`/`BUS_ADRERR` on a read and
+    /// on a write past its length, and the fault does not grow the object.
+    ///
+    /// The default forwards to [`Self::mmap_frame`], so a node that does not
+    /// answer keeps today's behaviour - the refusal is opt-in per kind, the
+    /// way `MappedObject::page_at` already splits it for the file-backed
+    /// kinds.
+    fn mmap_page_at(&self, index: u64) -> crate::mm::vma::PageFetch {
+        match self.mmap_frame(index) {
+            Some(frame) => crate::mm::vma::PageFetch::Frame(frame),
+            None => crate::mm::vma::PageFetch::Absent,
+        }
+    }
+
     /// Whether [`Self::mmap_frame`] is this node's real answer rather than the
     /// default "no".
     ///
@@ -1987,6 +2010,14 @@ impl MappedInode {
 impl crate::mm::vma::MappedObject for MappedInode {
     fn frame_at(&self, index: u64) -> Option<usize> {
         self.inode.mmap_frame(index)
+    }
+
+    /// The frame-backed side of the same split the file-backed kinds get
+    /// through [`FilePages`]: a node that knows its length answers
+    /// `BeyondEnd` for the page past it, and the fault path turns that into
+    /// Linux's `SIGBUS`/`BUS_ADRERR` instead of a `SIGSEGV` or a silent zero.
+    fn page_at(&self, index: u64) -> crate::mm::vma::PageFetch {
+        self.inode.mmap_page_at(index)
     }
 
     /// The pair `/proc/<pid>/maps` and `stat`'s `st_dev` both report: the

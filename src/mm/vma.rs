@@ -66,12 +66,11 @@ use crate::mm::vm::{MapFlags, PAGE_SIZE};
 /// Linux's for those kinds is different - a segment's past-end page reads zeros
 /// and a write to it is `SIGSEGV` (the scope.c probe).
 ///
-/// A `memfd` is measured as `SIGBUS` too, and is deliberately **not** moved yet:
-/// this kernel's `Memfd::ensure_page` grows the buffer on any fault, so a shared
-/// mapping of one is writable past its length where Linux refuses. Wiring the
-/// row in without also deciding the growth question would replace "grows when
-/// Linux would not" with "cannot grow at all", which is a different bug in the
-/// other direction. Named in `docs/notes/` §6.201 rather than half-changed.
+/// A `memfd` is measured as `SIGBUS` too, and answers it now: `Memfd` overrides
+/// [`crate::vfs::Inode::mmap_page_at`], so a page wholly past its length is
+/// `BeyondEnd` and the fault does not grow the object (`docs/notes/` §6.201's
+/// follow-up). The growth question it used to raise is answered the same way
+/// Linux answers it: a fault is not a resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageFetch {
     /// The frame holding the page; the fault path can map it.

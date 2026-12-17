@@ -2621,9 +2621,17 @@ _Anchors:_
 
 `user/tests/src/bin/mm/t-mmap-file-lazy.rs`, replacing the block whose comment used to say the `SIGBUS` shape "is its own item":
 
-### What is left named rather than built
+### The `memfd` half, landed 2026-12-17
 
-- **A `memfd`'s page past its length** is measured as `SIGBUS` too, and is not moved yet: `Memfd::ensure_page` (`src/vfs/memfd.rs:138`) grows the frame vector on *any* fault, so a shared mapping of one is writable past its length where …
+- **A `memfd`'s page past its length** is `SIGBUS` too now, and the fault does
+  not grow the object. Measured on Linux 7.3.6 (`p.c`/`q.c`): shared and
+  private, read and write all raise `SIGBUS`/`BUS_ADRERR` (2), `fstat` still
+  reads the length it had, and the first page inside the object keeps working.
+  The wiring is `Inode::mmap_page_at` - the frame-backed twin of
+  `FilePages::page_at` - which `Memfd` overrides so `MappedInode` can answer
+  `BeyondEnd` without any caller learning a new type. The pin is
+  `t-mmap-file-lazy`'s memfd section, and the counterfactual is its own pre-fix
+  reading: `a write past a memfd's length is SIGBUS (child status 0x0)`.
 
 ## §6.202 the handle cache keeps one incarnation per number, not one per lifetime (item 323, LANDED 2026-11-19)
 
