@@ -1677,3 +1677,250 @@ mod fault_claim_tests {
         assert_eq!(found[1].entry, "unexpected");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The rules `AGENTS.md` §3 and §4 state, as shapes the tree cannot spell again
+// ---------------------------------------------------------------------------
+//
+// Each of the three below is a defect this repository has already paid for
+// once, whose fix landed and whose *shape* is what must not come back. They are
+// counted textually for the same reason `masked_mutex_uses` is: the property is
+// about how a line is written, not about a type the compiler can check. The
+// count is the ratchet - an allow-list names the sites that are answered for,
+// and a site that is not on it fails the gate.
+
+/// One line that spells a forbidden shape.
+#[derive(Debug)]
+pub struct ForbiddenShape {
+    /// The file, relative to the workspace root where that is possible.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// The line itself, trimmed, so a red log says which sentence to read.
+    pub text: String,
+}
+
+/// `critical_section::Mutex` as a **real** shared-state form.
+///
+/// The tree's rule (`AGENTS.md` §3, `src/sync/mod.rs`) is that cross-core
+/// state is `Locked`/`RefLock`, which carry an owner word and a mask so a
+/// same-core retake nests and a second core spins. `critical_section::Mutex`
+/// binds only the *compiler* to mask, so it hands a second core the same
+/// `RefMut` - the `RefCell already borrowed` a core that never took the borrow
+/// died of (`docs/notes/` §12.4a). The form has **zero** real uses today;
+/// mentions in comments and docs are how it is explained, so a comment line is
+/// skipped exactly as `masked_mutex_uses` skips one.
+pub fn critical_section_mutex(root: &Path) -> Result<Vec<ForbiddenShape>> {
+    let mut out = Vec::new();
+    for dir in ["src", "arch/src", "boot/src", "crates"] {
+        walk_forbidden(&root.join(dir), root, &mut out, &|line: &str| {
+            // A comment or doc line explains the form; only real code is the
+            // defect. `masked_mutex_uses` skips comments the same way.
+            !line.trim().starts_with("//") && line.contains("critical_section::Mutex")
+        })?;
+    }
+    out.sort_by(|a, b| (a.file.as_str(), a.line).cmp(&(b.file.as_str(), b.line)));
+    Ok(out)
+}
+
+/// A wait's deadline built from the **tick counter** rather than a nanosecond
+/// instant.
+///
+/// `hal::ticks()` counts ticks; every park's deadline is a `since_boot_nanos`
+/// instant. Mixing the two is the aarch64 sweep freeze of 2026-10-24: the park
+/// answers `Deadline` at once, the caller re-parks under the critical section,
+/// the asserted timer PPI is never delivered, the tick counter freezes and the
+/// expiry check never fires (`docs/notes/` §6.24). `block_until_deadline`'s
+/// tick multiply was deleted for it; this keeps a new caller from writing the
+/// bug again by spelling `deadline: hal::ticks() + ...` in a `ItimerState` or a
+/// sleep. The two allowed sites are **interval timers**, whose deadline is a
+/// tick of *their own* clock by contract (`ItimerClock::Wall`) and is compared
+/// against that same counter - which is the one shape where a tick is the right
+/// unit.
+/// The lines that may build a deadline from `hal::ticks()`, each for its own
+/// reason.
+///
+/// An **interval timer** is the one kind whose deadline is a tick *of its own
+/// clock* by contract: `ItimerState.clock` is `ItimerClock::Wall`, and
+/// `check_itimers` compares the deadline against that same counter, so a
+/// nanosecond instant would be the wrong unit rather than a bug. These are the
+/// two wall-clock arming sites (one in the selftest suite's fixture, one in
+/// `setitimer`'s `alarm`). A new entry needs the same sentence: which clock the
+/// deadline is a tick of, and where that clock is compared.
+pub const TICK_DEADLINE_ALLOWED: &[(&str, usize)] = &[
+    ("src/sched/runtime/task.rs", 6640),
+    ("src/syscall/linux/proc.rs", 5743),
+];
+
+pub fn tick_relative_deadlines(root: &Path) -> Result<Vec<ForbiddenShape>> {
+    // `hal::ticks()` followed by `+`/`saturating_add`/`-` inside a deadline
+    // construction is the shape. A bare `hal::ticks()` reading (a comparison,
+    // a snapshot) is a legitimate use and is not reported.
+    let looks_like = |line: &str| {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        let has_ticks = line.contains("hal::ticks()");
+        if !has_ticks {
+            return false;
+        }
+        // The deadline-shaped uses: assignment into a `deadline`/`remaining`
+        // field, or an arithmetic span. A `deadline.saturating_sub(hal::ticks())`
+        // is the *read* side and is fine; the construct side adds ticks.
+        let adds = line.contains("ticks() +")
+            || line.contains("ticks()).saturating_add")
+            || line.contains("ticks().saturating_add")
+            || line.contains("ticks() + 1");
+        adds && (line.contains("deadline") || line.contains("deadline_ticks"))
+    };
+    let mut out = Vec::new();
+    walk_forbidden(&root.join("src"), root, &mut out, &looks_like)?;
+    out.retain(|row| {
+        !TICK_DEADLINE_ALLOWED
+            .iter()
+            .any(|(file, line)| row.file == *file && row.line == *line)
+    });
+    out.sort_by(|a, b| (a.file.as_str(), a.line).cmp(&(b.file.as_str(), b.line)));
+    Ok(out)
+}
+
+/// A `pid` argument bound to a name that is then thrown away.
+///
+/// A handler that binds `let (_pid, …)` says, in the underscore, that the
+/// number was parsed only to be discarded - while the call still acts on a
+/// task. That is how `sched_getaffinity`/`sched_setaffinity` answered a
+/// collected child, a stranger's number and `-1` all with `0` where Linux
+/// answers `ESRCH`: a request *about* somebody was answered about the caller
+/// (`docs/notes/` §6.92, item 205). The rule is that a door taking a pid
+/// **resolves** it (`resolve_pid`/`pid_task`) and never indexes a table with
+/// it.
+///
+/// A pid namespace makes this a correctness rule even on a machine that never
+/// unshares: inside one, the group is `1` and its child `2`, while their slots
+/// are global numbers far above both (`docs/notes/` §6.91).
+pub fn unindexed_pid_binds(root: &Path) -> Result<Vec<ForbiddenShape>> {
+    let looks_like = |line: &str| {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        // `let (_pid, …) = …` and `let (_tgid, …) = …` are the shape; using
+        // the bound number is the fix, and the underscore is the tell.
+        (trimmed.starts_with("let (_pid,")
+            || trimmed.starts_with("let (_pid ")
+            || trimmed.starts_with("let (_tgid,")
+            || trimmed.starts_with("let (_tgid "))
+            // A door that indexes the table with a bare number is the other
+            // half of the same defect.
+            || (line.contains("tasks[pid") && !line.contains("pid_task"))
+            || (line.contains("tasks[tgid") && !line.contains("pid_task"))
+    };
+    let mut out = Vec::new();
+    walk_forbidden(&root.join("src/syscall"), root, &mut out, &looks_like)?;
+    out.sort_by(|a, b| (a.file.as_str(), a.line).cmp(&(b.file.as_str(), b.line)));
+    Ok(out)
+}
+
+/// The shared walk the three gates above use: every `.rs` file under `dir`,
+/// line by line, reporting the lines `looks_like` accepts.
+fn walk_forbidden<F: Fn(&str) -> bool>(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<ForbiddenShape>,
+    looks_like: &F,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A checkout without one of the trees is still a checkout worth
+        // checking; the caller's own roots are the constant.
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "target" || name == "build" || name == "build-test" || name == ".git" {
+            continue;
+        }
+        if path.is_dir() {
+            walk_forbidden(&path, root, out, looks_like)?;
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        for (index, line) in text.lines().enumerate() {
+            if looks_like(line) {
+                out.push(ForbiddenShape {
+                    file: relative(&path, root),
+                    line: index + 1,
+                    text: line.trim().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod forbidden_shape_tests {
+    use super::*;
+
+    fn tree(files: &[(&str, &str)]) -> std::path::PathBuf {
+        // A unique name per call: the three cases run in parallel, and a
+        // shared directory let one case's `remove_dir_all` erase another's
+        // tree mid-walk - the failure that made this helper grow a counter.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mpos-xtask-shape-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (path, body) in files {
+            let full = dir.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_real_masked_mutex_is_reported_and_a_comment_is_not() {
+        let dir = tree(&[(
+            "src/lib.rs",
+            "// never critical_section::Mutex<RefCell<T>>\nstatic X: critical_section::Mutex<u8> = todo!();\n",
+        )]);
+        let found = critical_section_mutex(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].file, "src/lib.rs");
+        assert_eq!(found[0].line, 2);
+    }
+
+    #[test]
+    fn a_tick_relative_deadline_is_reported_and_a_read_is_not() {
+        let dir = tree(&[(
+            "src/lib.rs",
+            "let a = ItimerState { deadline: hal::ticks() + 5, .. };\nlet left = deadline.saturating_sub(hal::ticks());\n",
+        )]);
+        let found = tick_relative_deadlines(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].line, 1);
+    }
+
+    #[test]
+    fn a_underscored_pid_bind_is_reported() {
+        let dir = tree(&[(
+            "src/syscall/x.rs",
+            "let (_pid, task) = (3usize, 4);\nlet ok = resolve_pid(pid);\n",
+        )]);
+        let found = unindexed_pid_binds(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].line, 1);
+    }
+}

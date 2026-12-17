@@ -246,6 +246,7 @@ pub fn run(
     check_citations()?;
     check_doc_budget()?;
     check_caller_obligations()?;
+    check_forbidden_shapes()?;
     check_fuzz_targets_declared()?;
 
     // Stage 1 starts here and is *joined* at the first arm's report. The two
@@ -672,6 +673,53 @@ fn check_caller_obligations() -> Result<()> {
          refusal or a pin (the round of 2026-12-05 turned four this way), or \
          raise CALLER_OBLIGATION_CEILING in xtask/src/gates.rs in the same \
          commit with the measurement that says why a type cannot express it"
+    );
+}
+
+/// The three shapes `AGENTS.md` §3/§4 named that the tree must not spell
+/// again, each with its own measurement behind it.
+///
+/// One report for all three because they share a shape - a line a reviewer has
+/// to remember not to write - and one failing verdict because the answer is the
+/// same for each: a `critical_section::Mutex` is the lock that hands a second
+/// core the same `RefMut`, a tick-built deadline is the aarch64 freeze, and an
+/// underscored pid is a door answering about the caller instead of its subject.
+/// The gates and their reasoning are
+/// [`crate::gates::critical_section_mutex`], [`crate::gates::tick_relative_deadlines`]
+/// and [`crate::gates::unindexed_pid_binds`].
+fn check_forbidden_shapes() -> Result<()> {
+    println!("Target gates: the shapes three measured defects had cannot be spelled");
+    let root = utils::project_root()?;
+    let mut bad: Vec<&str> = Vec::new();
+    for (what, found) in [
+        (
+            "critical_section::Mutex",
+            crate::gates::critical_section_mutex(&root)?,
+        ),
+        (
+            "tick-relative deadline",
+            crate::gates::tick_relative_deadlines(&root)?,
+        ),
+        ("unindexed pid", crate::gates::unindexed_pid_binds(&root)?),
+    ] {
+        if found.is_empty() {
+            continue;
+        }
+        eprintln!("  {} forbidden {} shape(s):", found.len(), what);
+        for row in found.iter().take(40) {
+            eprintln!("    {}:{}  {}", row.file, row.line, row.text);
+        }
+        bad.push(what);
+    }
+    if bad.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "a line spells a shape a measured defect had ({}): a cross-core lock is \
+         Locked/RefLock, a wait's deadline is a since_boot_nanos instant, and a \
+         pid is resolved rather than discarded - see AGENTS.md §3/§4 and the \
+         gate's own doc for the measurement each guards",
+        bad.join(", ")
     );
 }
 
