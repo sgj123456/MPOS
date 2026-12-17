@@ -8,14 +8,25 @@
 //! was small enough that an ordinary `ls` re-read the inode table repeatedly, so
 //! it grew to 512 (2 MiB) and the hot metadata stayed resident.
 //!
-//! Size cannot fix what is left, because the problem is not capacity but
-//! *collision*: any two blocks a whole slot-count apart want the same slot, and
-//! a working set of four such blocks - four groups' inode tables, say - makes
-//! every access evict what the next one wants. Measured, with the counting
-//! device in this file's tests: 4096 device reads for 4096 accesses, which is a
-//! cache that is not there. Ways are the cure, and four of them cost nothing but
-//! slots, so the set count is kept at the 512 that the `ls` measurement
-//! justified and each set got four slots instead of one.
+//! Size cannot fix what is left, because collision is a separate problem: any
+//! two blocks a whole slot-count apart want the same slot, and a working set of
+//! four such blocks - four groups' inode tables, say - makes every access evict
+//! what the next one wants. Measured, with the counting device in this file's
+//! tests: 4096 device reads for 4096 accesses, which is a cache that is not
+//! there. Ways are the cure for that, and four of them cost nothing but slots,
+//! so each set got four slots instead of one.
+//!
+//! Capacity is the *other* half, and the 512 sets chosen for directory scans
+//! (8 MiB) were too small once a real compiler became the workload: a Rust
+//! build keeps `librustc_driver` (39 MiB) and the `cargo` binary (45 MiB) hot
+//! at the same time, and a cold ext4 fault costs a device transfer when its
+//! block is not retained. Measured in the four-core KVM guest: a clean
+//! `cargo r` of hello-world read 361-382 MB from the device and took 2.84 s
+//! with 8 MiB; with 256 MiB (16384 sets x 4 ways) it read 92 MB and took
+//! 1.66 s, then 12 MB and 1.28 s on the same boot, and a second
+//! `rustc --version` fell from 0.21 s and 36 MiB to 0.05 s and no device reads.
+//! Slots still take their buffer lazily, so the larger table costs only its
+//! empty metadata until blocks are actually cached.
 //!
 //! Slots are no longer allocated up front: a slot takes its 4 KiB buffer the
 //! first time it holds a block. That is what makes [`CACHE_SLOTS`] affordable -
@@ -48,12 +59,13 @@ use crate::sched::TaskId;
 /// smallest that is worth the bookkeeping.
 pub(crate) const CACHE_WAYS: usize = 4;
 
-/// Sets, and so the number of distinct slots a block can be indexed to. Kept at
-/// the figure the `ls` measurement chose, for the same reason: a scan of a
-/// directory large enough to cycle every set is the load that made the number
-/// matter.
+/// Sets, and so the number of distinct slots a block can be indexed to: 16384
+/// sets times four ways is 65536 slots, 256 MiB of blocks at most. The number
+/// came from the Rust toolchain's working set (39 MiB driver + 45 MiB cargo)
+/// rather than from the directory scan that chose 512; see the module comment
+/// for the before/after read counts and times.
 #[cfg(not(miri))]
-pub(crate) const CACHE_SETS: usize = 512;
+pub(crate) const CACHE_SETS: usize = 16384;
 
 /// Under Miri the interpreter charges for every slot visited, so the same
 /// set/way semantics run with fewer sets; the tests derive their aliasing
@@ -1238,7 +1250,7 @@ mod tests {
     /// what the next one wanted - and the four ways make it four reads.
     #[test]
     fn a_working_set_that_aliases_is_served_from_the_cache() {
-        let (mut cache, dev) = cache_and_device(8192);
+        let (mut cache, dev) = cache_and_device(4 * CACHE_SETS as u64);
         let working_set: [u64; 4] = [
             0,
             CACHE_SETS as u64,
@@ -1257,6 +1269,29 @@ mod tests {
             "a four-block working set read from the device {} times over {} accesses",
             dev.total(),
             rounds * working_set.len() as u64,
+        );
+    }
+
+    /// The working set a compiler startup keeps hot, and the reason the cache
+    /// is not 8 MiB any more: a Rust build holds `librustc_driver` (about
+    /// 39 MiB) and `cargo` (about 45 MiB) across processes. A 40 MiB working
+    /// set is 10240 blocks - more than the old 2048-slot cache could hold - and
+    /// a second pass over it must reach the device for none of them.
+    #[test]
+    fn a_compiler_sized_working_set_is_not_reread() {
+        let blocks: u64 = if cfg!(miri) { 64 } else { 10240 };
+        let (mut cache, dev) = cache_and_device(blocks);
+        for block in 0..blocks {
+            demand(&mut cache, &dev, block);
+        }
+        assert_eq!(dev.total(), blocks, "the first pass is one read a block");
+        for block in 0..blocks {
+            demand(&mut cache, &dev, block);
+        }
+        assert_eq!(
+            dev.total(),
+            blocks,
+            "a second pass over a 40 MiB working set re-read from the device",
         );
     }
 
@@ -1381,7 +1416,7 @@ mod tests {
     /// longest ago, and the four that stay are still hits.
     #[test]
     fn the_way_that_loses_is_the_least_recently_used_one() {
-        let (mut cache, dev) = cache_and_device(8192);
+        let (mut cache, dev) = cache_and_device(5 * CACHE_SETS as u64);
         let set: Vec<u64> = (0..5).map(|i| i * CACHE_SETS as u64).collect();
 
         // Fill all four ways with the first four.

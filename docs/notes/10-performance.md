@@ -335,3 +335,60 @@ reads must add no plan; with the rule removed the same test fails. Gate
 kunit 528/0` in 60 s, `cargo xtask clippy` within the ratchet, both kernel targets build,
 both fmt workspaces clean (this round's first sweep read 94 s - the host was carrying this
 round's own guest).
+
+
+### 10.19 A compiler startup re-read the whole driver every time — **DONE** (2026-12-17)
+
+**Why it mattered**: `strace -wc cargo r` on a hello-world crate put 55 % in `futex` (24
+calls, 1.54 s) and 40 % in `poll` (20 calls, 1.11 s) against 2.8 s total. Neither syscall was
+slow: a time-stamped trace of cargo's own thread showed the `poll`s were the two output pipes
+of four `rustc` probe children (each 0.20 s, `wait4` immediately after) and the `futex` waits
+were cargo's completion condition while the compiler ran (0.425 + 0.499 + 0.499 + 0.149 =
+1.57 s; the two 0.499 s ones returned `ETIMEDOUT` at a deadline exactly 500 ms out, not a
+lost wake). A two-thread probe (`build/x86_64-9p-share/diag2.c` shape) measured the
+primitives themselves: futex wake-to-waiter p50 15 us (p99 19), pipe-`poll` wake p50 17 us
+(p99 59), `getpid` 0.72 us, an unmatched `FUTEX_WAKE` 0.67 us - 15-60 us wake into a blocked
+waiter, not milliseconds. The time `strace -wc` puts in those two rows is time cargo spends
+*blocked waiting*, so the cost is in what it waits for.
+
+**What was actually slow**: `rustc --version` took 0.21 s on every invocation, and
+`/proc/diskstats` showed each one read **73 080 sectors (37.4 MB)** from `vda2` - the hot part
+of the 296 MiB `librustc_driver.so` the dynamic loader maps and relocates. A clean `cargo r`
+on the same boot read **362-382 MB** from the device across cargo and its five rustc children
+and took 2.84 s. The ext4 block cache was 512 sets x 4 ways x 4 KiB = 8 MiB, sized for the
+directory scan that motivated the original 512, so a 39 MiB driver and a 45 MiB cargo binary
+evicted each other on every pass: the cache was smaller than one process's working set.
+
+**The fix**: `CACHE_SETS` 512 -> **16384**, with the same four ways and lazy slot buffers:
+65536 slots, 256 MiB at most, allocated block by block as they are read (the table's empty
+metadata is about 5 MiB). The capacity now covers the measured toolchain working set
+(39 MiB driver + 45 MiB cargo) instead of only a directory listing. The two alias tests now
+size their counting device from `CACHE_SETS` rather than a fixed 8192 blocks.
+
+**After**, same four-core KVM guest and same commands:
+
+| shape | 8 MiB cache | 256 MiB cache |
+|---|---|---|
+| `rustc --version`, cold | 0.21 s, 37.4 MB read | 0.21 s, 37.4 MB read |
+| `rustc --version`, cached | 0.21 s, 37.6 MB read | **0.05 s, 0 sectors** (128 MiB run) |
+| `cargo clean; cargo r` (first, cold cargo) | 2.84 s, 362 MB read | **1.66 s, 92 MB read** |
+| `cargo clean; cargo r` (same boot, next) | 2.85 s, 382 MB read | **1.28 s, 12 MB read** |
+
+(`cargo r`'s user time stayed 1.0-1.1 s; the whole saving is device reads removed from the
+startup path. The 128 MiB point - `CACHE_SETS` 8192 - already held the 39 MiB driver: second
+`rustc --version` 0.05 s and no device reads, `cargo r` 1.57 s; 256 MiB is what also keeps
+cargo's 45 MiB across the probes.)
+
+**Pin**: a host test, `vfs::ext4::cache::tests::a_compiler_sized_working_set_is_not_reread`,
+demands a 10240-block (40 MiB) working set twice through the counting device and requires the
+second pass to add no reads; with `CACHE_SETS` put back to 512 it fails (the old cache
+re-reads ~three quarters of the set in the assertion). The two aliasing tests were widened to
+`4 * CACHE_SETS` / `5 * CACHE_SETS` blocks so they remain meaningful at the new index range.
+
+**Named**: this is still a fixed-capacity block cache serving as the page cache, not a
+reclaimable page cache - a working set larger than 256 MiB, or a long desktop session that
+fills it, evicts by LRU as before; and the first, cold pass over a toolchain still reads from
+the device once. Gate `build/gate-cache256.log`: host unit
+tests 1795/0, `cargo xtask test --arch x86_64` `PASS 389 programs, 6 lanes, kunit 528/0` in
+98 s (the host was carrying this round's own guests), `cargo xtask clippy` within the
+ratchet, both kernel targets build, both fmt workspaces clean.
