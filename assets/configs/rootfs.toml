@@ -124,6 +124,14 @@ rootfs.extra_packages = [
     "apk-tools",
     "fastfetch",
     "strace",
+    # Compiling inside the guest: cargo drives the C compiler to link, so it
+    # needs `cc` (gcc) and the C library's start files and headers
+    # (musl-dev); curl is what fetches crates and other downloads. They are
+    # installed rather than left to an ad-hoc `apk add` so a fresh image can
+    # build without network setup first.
+    "gcc",
+    "musl-dev",
+    "curl",
     "doas",
     "weston",
     "weston-backend-drm",
