@@ -247,6 +247,7 @@ pub fn run(
     check_doc_budget()?;
     check_caller_obligations()?;
     check_forbidden_shapes()?;
+    check_source_sizes()?;
     check_fuzz_targets_declared()?;
 
     // Stage 1 starts here and is *joined* at the first arm's report. The two
@@ -681,6 +682,41 @@ fn check_caller_obligations() -> Result<()> {
          refusal or a pin (the round of 2026-12-05 turned four this way), or \
          raise CALLER_OBLIGATION_CEILING in xtask/src/gates.rs in the same \
          commit with the measurement that says why a type cannot express it"
+    );
+}
+
+/// A source file's size, measured in **code** rather than lines.
+///
+/// The policy is `docs/notes/11-architectural-debt.md` §11.1.11's: split by
+/// responsibility, not by line count - so this check fails only past a ceiling
+/// no single responsibility has reached, and *reports* the files between the
+/// warn and the ceiling that are one responsibility by design. The reasoning
+/// is [`crate::gates::source_sizes`]'s.
+fn check_source_sizes() -> Result<()> {
+    println!("Target gates: a source file holds one responsibility, not several");
+    let (over, warn) = crate::gates::source_sizes(&utils::project_root()?)?;
+    for row in &warn {
+        println!(
+            "  {}: {} code lines (warn {}): one responsibility by design, or the \
+             next file to split by it",
+            row.file, row.code, row.ceiling
+        );
+    }
+    if over.is_empty() {
+        return Ok(());
+    }
+    for row in &over {
+        eprintln!(
+            "  {}: {} code lines (ceiling {}): split it by responsibility",
+            row.file, row.code, row.ceiling
+        );
+    }
+    bail!(
+        "a source file holds more than one subsystem's concerns; split it by \
+         responsibility - the shape `sched/runtime/`, `syscall/linux/fs/`, \
+         `drivers/drm/` and `vfs/ext4/` were given - and see \
+         docs/notes/11-architectural-debt.md §11.1.11 for why the count is code \
+         and not lines"
     );
 }
 

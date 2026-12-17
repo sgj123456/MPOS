@@ -1746,6 +1746,157 @@ mod fault_claim_tests {
     }
 }
 
+/// One source file and how much code it holds **outside** its tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSize {
+    /// The file, relative to the workspace root.
+    pub file: String,
+    /// Lines that are not the file's own top-level `mod tests` block.
+    pub code: usize,
+    /// The ceiling it is over.
+    pub ceiling: usize,
+}
+
+/// A source file's ceiling, and why the dimension is **code, not lines**.
+///
+/// `docs/notes/11-architectural-debt.md` §11.1.11 settled the policy: a long
+/// file is a symptom, and the disease is a file holding several subsystems'
+/// concerns. A line count cannot see that disease - `src/vfs/ext4/mod.rs` is
+/// 16,420 lines and **10,298 of them are its own image-level test block**,
+/// which is one responsibility and belongs in one place. So the gate counts
+/// what a reader of the *code* has to hold, and the test block is excluded.
+///
+/// The two ceilings are a ratchet, not a verdict:
+///
+/// - [`SOURCE_FILE_CODE_CEILING`] fails. A file over it holds more than one
+///   subsystem and must be split by responsibility - the shape
+///   `sched/runtime/`, `syscall/linux/fs/`, `drivers/drm/` and `vfs/ext4/`
+///   were already given.
+/// - [`SOURCE_FILE_CODE_WARN`] is printed and does not fail, because
+///   `syscall/linux/fs/file.rs`'s 10,159 lines are one responsibility (the
+///   `f*` syscall family) whose split is already drawn - file half vs ioctl
+///   half - and a further split would be by line count, which §11.1.11
+///   refused.
+pub const SOURCE_FILE_CODE_CEILING: usize = 12_000;
+/// Over this, the gate says so and names the file, without failing.
+pub const SOURCE_FILE_CODE_WARN: usize = 8_000;
+
+/// Every `.rs` file under `src/` whose non-test code is past
+/// [`SOURCE_FILE_CODE_CEILING`], plus the ones past
+/// [`SOURCE_FILE_CODE_WARN`] as a separate list.
+///
+/// The test block is found the way the compiler resolves it: a top-level
+/// `mod tests {` at column zero whose attribute line above mentions `test`.
+/// Everything from it to the file's end is excluded - the shape every test
+/// module in this tree has.
+pub fn source_sizes(root: &Path) -> Result<(Vec<SourceSize>, Vec<SourceSize>)> {
+    let mut over = Vec::new();
+    let mut warn = Vec::new();
+    walk_sizes(&root.join("src"), root, &mut over, &mut warn)?;
+    over.sort_by(|a, b| (&a.file, a.ceiling).cmp(&(&b.file, b.ceiling)));
+    warn.sort_by(|a, b| (&a.file, a.ceiling).cmp(&(&b.file, b.ceiling)));
+    Ok((over, warn))
+}
+
+fn walk_sizes(
+    dir: &Path,
+    root: &Path,
+    over: &mut Vec<SourceSize>,
+    warn: &mut Vec<SourceSize>,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk_sizes(&path, root, over, warn)?;
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let mut code = lines.len();
+        for (i, line) in lines.iter().enumerate() {
+            if !line.starts_with("mod tests {") {
+                continue;
+            }
+            let attributed = i
+                .checked_sub(1)
+                .and_then(|j| lines.get(j))
+                .is_some_and(|above| above.contains("test"));
+            if attributed {
+                code = i;
+                break;
+            }
+        }
+        let file = relative(&path, root);
+        if code > SOURCE_FILE_CODE_CEILING {
+            over.push(SourceSize {
+                file,
+                code,
+                ceiling: SOURCE_FILE_CODE_CEILING,
+            });
+        } else if code > SOURCE_FILE_CODE_WARN {
+            warn.push(SourceSize {
+                file,
+                code,
+                ceiling: SOURCE_FILE_CODE_WARN,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod source_size_tests {
+    use super::*;
+
+    fn tree(body: &str) -> std::path::PathBuf {
+        // Unique per call: the two cases run in parallel and one's cleanup
+        // would erase the other's tree mid-walk.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mpos-xtask-size-{}-{n}", std::process::id()));
+        fs::create_dir_all(dir.join("src/vfs")).unwrap();
+        fs::write(dir.join("src/vfs/x.rs"), body).unwrap();
+        dir
+    }
+
+    /// A big **test** block is not code: `ext4/mod.rs` is 16 KB lines and
+    /// 10 KB of those are its own test module, which is one responsibility.
+    #[test]
+    fn a_test_block_does_not_count_towards_the_ceiling() {
+        let dir = tree(&format!(
+            "pub fn f() {{}}\n#[cfg(test)]\nmod tests {{\n{}\\n}}\n",
+            "fn t() {}\n".repeat(SOURCE_FILE_CODE_CEILING + 100)
+        ));
+        let (over, warn) = source_sizes(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(over.is_empty(), "{over:#?} {warn:#?}");
+    }
+
+    /// Code past the ceiling is named; code between warn and ceiling is only
+    /// reported.
+    #[test]
+    fn the_two_ceilings_report_differently() {
+        let dir = tree(&format!(
+            "pub fn f() {{}}\n{}",
+            "fn g() {}\n".repeat(SOURCE_FILE_CODE_WARN + 100)
+        ));
+        let (over, warn) = source_sizes(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(over.is_empty(), "{over:#?}");
+        assert_eq!(warn.len(), 1, "{warn:#?}");
+        assert_eq!(warn[0].ceiling, SOURCE_FILE_CODE_WARN);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The rules `AGENTS.md` §3 and §4 state, as shapes the tree cannot spell again
 // ---------------------------------------------------------------------------
