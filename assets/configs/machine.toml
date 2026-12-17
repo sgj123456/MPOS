@@ -88,18 +88,20 @@ qemu.audio = true
 # (`/dev/dri/renderD128` absent) wants the 2D card below - one key, and every
 # boot before 2026-10-14 used it.
 #
-# `virtio-gpu-pci` is the 2D scanout, and it is what the **gate** boots - the one
-# boot that cannot carry the GL card, measured 2026-10-14 on this same host. The
-# guest half is green on the GL card (`=== SUMMARY pass=170 fail=0` and
-# `mpos-kunit 30 passed, 0 failed`), but QEMU does not survive the boot's *end*:
-# after the guest writes its debug exit it dies with SIGSEGV inside the **host's**
-# own `libgallium`, reached from QEMU's `egl_cleanup` during `qemu_cleanup`
-# (`coredumpctl`: `#15 egl_cleanup (ui-opengl.so)`). That is a host Mesa teardown
-# crash and not a refusal this kernel could answer, so the gate's exit-33 check
-# reads `-1` and would never call the run green - which is why
-# `xtask/src/selftest.rs` overrides the card back to this one for its own boot,
-# the same way it already drops the vsock bus. `cargo xtask run` keeps the GL
-# card; only the sweep does not;
+# `virtio-gpu-pci` is the 2D scanout, and it is what every boot that renders
+# nowhere attaches - the **gate**, and `run --mode terminal` too - whatever this
+# key names (`xtask/src/qemu.rs::card_for`). The guest half is green on the GL
+# card (`=== SUMMARY pass=170 fail=0` and `mpos-kunit 30 passed, 0 failed`), but
+# QEMU does not survive the boot's *end*: after the guest writes its debug exit
+# it dies with SIGSEGV inside the **host's** own `libgallium`, reached from
+# QEMU's `egl_cleanup` during `qemu_cleanup` (`coredumpctl`: `#15 egl_cleanup
+# (ui-opengl.so)`). That is a host Mesa teardown crash and not a refusal this
+# kernel could answer, so the gate's exit-33 check reads `-1` and would never
+# call the run green; a headless boot has no window to show the GL context in,
+# asks the host for a render node it never draws to, and exits through the same
+# crash. `xtask/src/selftest.rs` still overrides the card to this one for its
+# own boot (beside dropping the vsock bus), and `card_for` does the same for any
+# boot without a window; the windowed `mirror`/`gui` runs keep the GL card;
 #   * and one line the GL boot prints that nobody needs to chase: the *suite's*
 #     own 3D create asks for a cube-map target with `array_size` 1, which is not
 #     a legal cube map, and virglrenderer prints
@@ -126,9 +128,10 @@ qemu.gpu = "virtio-gpu-gl-pci"
 #
 # Absent, deliberately: the 2D card above takes any backend. A GL card must be
 # named beside a backend that has OpenGL - `sdl,gl=on` on this host, measured,
-# where `none` is refused outright - and a boot that renders nowhere derives its
-# backend from the card instead of reading this key (`xtask/src/qemu.rs`), so the
-# key stays about the window and nothing else.
+# where `none` is refused outright - and a boot that renders nowhere takes the
+# 2D card and `-display none` instead of reading this key
+# (`xtask/src/qemu.rs::card_for`), so the key stays about the window and nothing
+# else.
 
 # How `cargo xtask run` boots the machine, overridable per invocation with
 # `--mode <mode>`. One word picks both the QEMU wiring and the consoles the guest
@@ -140,7 +143,8 @@ qemu.gpu = "virtio-gpu-gl-pci"
 #   terminal - serial only, no window. The guest is given `console=ttyS0`, so the
 #              wire is its only console and the whole boot rides it losslessly;
 #              the display device is still probed, and `/dev/fb0` still answers,
-#              but nothing is drawn on it;
+#              but nothing is drawn on it - the boot attaches the 2D card so no
+#              host OpenGL context is created for it;
 #   gui      - the whole machine in the window: a window with every device behind
 #              it (GPU, keyboard, absolute tablet, DRM) and `console=tty0`, so the
 #              boot log, the virtual consoles, the login prompt and the shells all

@@ -138,13 +138,12 @@ fn wiring(console: &Console, config: &QemuConfig, card: &str, build_dir: &Path) 
     match console {
         Console::Run(mode) => {
             // A mode with a window takes the configured backend; one without
-            // renders nowhere, and then the *card* decides what QEMU needs - a GL
-            // card refuses `none` outright, so a `terminal` boot of one has to
-            // name the headless GL backend instead.
+            // renders nowhere and gets `-display none` (the card it attaches is
+            // already the 2D one - see [`card_for`]).
             let display = if mode.has_window() {
                 gl_for_card(&configured, card)
             } else {
-                windowless_display(card)
+                windowless_display()
             };
             let window_shows_the_console = *mode == RunMode::Gui && display != "none";
             let serial = if window_shows_the_console {
@@ -163,22 +162,42 @@ fn wiring(console: &Console, config: &QemuConfig, card: &str, build_dir: &Path) 
             Wiring { display, serial }
         }
         Console::File(log) => Wiring {
-            display: windowless_display(card),
+            display: windowless_display(),
             serial: SerialSink::File(PathBuf::from(log)),
         },
     }
 }
 
-/// The display argument for a boot that renders nowhere - a `terminal`/`mirror`
-/// run whose console is the wire, or a `test`/sweep boot, which has no window at
-/// all. `none` was the whole of that answer, and a card that needs a GL context
-/// refuses it, so the headless GL backend is derived from the card rather than
-/// written down at each of the two places that need it.
-fn windowless_display(gpu: &str) -> String {
-    if needs_gl_context(gpu) {
-        "egl-headless,gl=on".to_string()
+/// The display argument for a boot that renders nowhere - a `terminal` run
+/// whose console is the wire, or a `test`/sweep boot, which has no window at
+/// all. It used to hand a GL card `egl-headless,gl=on` because `-display none`
+/// refuses one; [`card_for`] now gives such a boot the 2D card, so no boot
+/// without a window asks the host for OpenGL at all.
+fn windowless_display() -> String {
+    "none".to_string()
+}
+
+/// The card a boot attaches: one that draws no window gets the 2D
+/// `virtio-gpu-pci`, whatever `machine.toml` names.
+///
+/// A `-gl` card needs an OpenGL display backend even when there is no window
+/// (`-display none` is refused outright), so a headless boot of a GL machine
+/// asked the host for a render node it never drew to - and on exit QEMU's
+/// `egl_cleanup` died in the host's own `libgallium` with SIGSEGV, replacing the
+/// guest's status (33 from `isa-debug-exit`) with a dead job (`machine.toml`
+/// and `docs/notes/07-device-drivers.md` §7.4i; recorded 2026-10-14, and what
+/// the terminal run's exit reports). `terminal` and a file-log boot render nowhere, so
+/// they attach the 2D card and name `-display none`; a windowed `mirror`/`gui`
+/// boot keeps the configured card and its GL context.
+fn card_for(console: &Console, configured: &str) -> String {
+    let draws_nowhere = match console {
+        Console::File(_) => true,
+        Console::Run(mode) => !mode.has_window(),
+    };
+    if draws_nowhere && needs_gl_context(configured) {
+        "virtio-gpu-pci".to_string()
     } else {
-        "none".to_string()
+        configured.to_string()
     }
 }
 
@@ -369,16 +388,20 @@ pub fn machine_args(
     // console port. None is required by the guest - a missing one boots
     // without it - but the ones a boot verifies are the ones attached.
     //
-    // The GPU is the machine's choice rather than this function's: the 2D
+    // The GPU is the machine's choice for a windowed boot: the 2D
     // `virtio-gpu-pci` is the default and needs nothing of the host, while the
     // GL card named in `machine.toml` is what puts a 3D context within reach
-    // (`NOTES.md` §7.4). Which one it is changes only this word, so the rest of
-    // the machine - and the kernel's own device probe - is the same either way.
+    // (`NOTES.md` §7.4). A boot that draws nowhere takes the 2D card anyway
+    // ([`card_for`]): its GL context cannot be shown, asks the host for a render
+    // node, and its teardown crashes QEMU on the way out. Which one it is
+    // changes only this word, so the rest of the machine - and the kernel's own
+    // device probe - is the same either way.
+    let card = card_for(console, &config.gpu);
     args.extend([
         "-device".into(),
         "virtio-rng-pci".into(),
         "-device".into(),
-        config.gpu.clone(),
+        card.clone(),
         "-device".into(),
         "virtio-keyboard-pci".into(),
         // A USB host controller with a boot keyboard on it: the machine's other
@@ -485,18 +508,14 @@ pub fn machine_args(
     }
 
     // The display and the wire, from the one decision both machines share
-    // (`wiring`). A boot that renders nowhere still gets a display argument: a
-    // `virtio-gpu-gl-pci` device refuses `-display none` outright - QEMU answers
-    // "OpenGL is not supported by display backend 'none'" and never starts - so
-    // hardcoding `none` here would make a GL machine untestable, and the GL half
-    // of `DRM_VIRTGPU_*` is exactly the half the default machine cannot reach.
-    // The console stays on the wire either way.
+    // (`wiring`). The display backend answers for the card this boot actually
+    // attached (`card`), which is the 2D card for a boot that renders nowhere
+    // and the configured one for a window. The console stays on the wire either
+    // way.
     let wiring = wiring(
         console,
         config,
-        // This machine attaches the card `machine.toml` names, so that *is* the
-        // card the display backend has to answer for.
-        &config.gpu,
+        &card,
         share_dir
             .parent()
             .expect("the share lives under the build directory"),
@@ -2265,12 +2284,11 @@ mod tests {
         assert_eq!(after(&file, "-display").as_deref(), Some("none"));
 
         // And a boot that renders nowhere ignores the interactive window key
-        // entirely: it has no window to place, and the one thing it must get
-        // right is that a `virtio-gpu-gl-pci` refuses `-display none` - so the
-        // headless GL backend comes off the *card*, not off a key that describes
-        // something else. Without this the GL machine would be untestable, or
-        // every gate run would open a window because a key for the interactive
-        // window travelled into a boot that has none.
+        // entirely and attaches the 2D card even when `machine.toml` names the
+        // GL one. That is the rule `card_for` carries for the terminal run's
+        // exit: `-display egl-headless,gl=on` is what put host Mesa's
+        // `egl_cleanup` on the exit path, where a GL boot died of SIGSEGV
+        // instead of returning the guest's status.
         let mut gl = config("1024", 1, &[]);
         gl.gpu = "virtio-gpu-gl-pci".to_string();
         gl.display = Some("gtk".to_string());
@@ -2282,14 +2300,12 @@ mod tests {
             &Console::File("/build/test-serial.log".to_string()),
             Path::new("/build/9p-share"),
         );
-        assert_eq!(
-            after(&gl_file, "-display").as_deref(),
-            Some("egl-headless,gl=on")
-        );
+        assert_eq!(gpu_of(&gl_file), "virtio-gpu-pci");
+        assert_eq!(after(&gl_file, "-display").as_deref(), Some("none"));
         // The same rule reaches a *run* that draws nowhere: a `terminal` boot of
-        // a GL card cannot name `none` either, so it takes the headless GL
-        // backend - and the wire still reaches the launcher's terminal, because
-        // that mode's console is the wire and nothing is drawn.
+        // a GL card takes the 2D card and `-display none`, and the wire still
+        // reaches the launcher's terminal, because that mode's console is the
+        // wire and nothing is drawn.
         let gl_terminal = machine_args(
             &gl,
             Path::new("/ovmf"),
@@ -2298,14 +2314,18 @@ mod tests {
             &Console::Run(RunMode::Terminal),
             Path::new("/build/9p-share"),
         );
-        assert_eq!(
-            after(&gl_terminal, "-display").as_deref(),
-            Some("egl-headless,gl=on")
-        );
+        assert_eq!(gpu_of(&gl_terminal), "virtio-gpu-pci");
+        assert_eq!(after(&gl_terminal, "-display").as_deref(), Some("none"));
         assert_eq!(
             after(&gl_terminal, "-serial").as_deref(),
             Some("chardev:stdio0")
         );
+        for args in [&gl_file, &gl_terminal] {
+            assert!(
+                !args.iter().any(|arg| arg.contains("egl-headless")),
+                "a headless boot asked the host for a GL context: {args:?}"
+            );
+        }
         // The console is still the wire, whatever the display is: the test
         // image's own command line names `ttyS0`, and the transcript is still a
         // file rather than a window.
@@ -2413,16 +2433,63 @@ mod tests {
             "the GPU choice moved something besides the card and its GL context"
         );
 
-        // A card is not a mode: every mode boots the machine's own GPU, so
-        // whether a window is wanted and which card the guest is given stay
-        // separate questions.
-        for mode in [RunMode::Terminal, RunMode::Mirror, RunMode::Gui] {
+        // A card is not a mode for a boot that draws a window: `mirror` and
+        // `gui` keep the machine's GL card. `terminal` renders nowhere, so it
+        // takes the 2D card instead (see `card_for`): a headless boot has no
+        // OpenGL surface to show and QEMU's GL teardown crashes on exit.
+        for mode in [RunMode::Mirror, RunMode::Gui] {
             assert_eq!(
                 gpu_of(&run_args(&gl, mode)),
                 "virtio-gpu-gl-pci",
                 "{} booted a different GPU",
                 mode.name()
             );
+        }
+        let terminal = run_args(&gl, RunMode::Terminal);
+        assert_eq!(gpu_of(&terminal), "virtio-gpu-pci");
+        assert_eq!(after(&terminal, "-display").as_deref(), Some("none"));
+        assert!(
+            !terminal.iter().any(|arg| arg.contains("egl-headless")),
+            "a terminal boot asked for a headless GL context: {terminal:?}"
+        );
+    }
+
+    /// A boot that renders nowhere attaches the 2D card even when the machine
+    /// names the GL one.
+    ///
+    /// This is the terminal run's exit: `poweroff -f` reaches `isa-debug-exit`
+    /// and QEMU should leave with status 33, but a headless GL boot asks for
+    /// `egl-headless,gl=on` and its host Mesa teardown (`egl_cleanup` in
+    /// `libgallium`) crashes with SIGSEGV first. A boot with no window has
+    /// nothing to show the context on and no reason to create one; the
+    /// windowed modes keep the configured card.
+    #[test]
+    fn a_boot_that_renders_nowhere_never_attaches_the_gl_card() {
+        let mut gl = config("1024", 1, &[]);
+        gl.gpu = "virtio-gpu-gl-pci".to_string();
+        for console in [
+            Console::Run(RunMode::Terminal),
+            Console::File("/build/test-serial.log".to_string()),
+        ] {
+            let args = machine_args(
+                &gl,
+                Path::new("/ovmf"),
+                Path::new("/build/OVMF_VARS.4m.fd"),
+                Boot::Image(PathBuf::from("/build/mpos.img")),
+                &console,
+                Path::new("/build/9p-share"),
+            );
+            assert_eq!(gpu_of(&args), "virtio-gpu-pci");
+            assert_eq!(after(&args, "-display").as_deref(), Some("none"));
+            assert!(
+                !args.iter().any(|arg| arg.contains("egl-headless")),
+                "a headless boot asked for a GL display: {args:?}"
+            );
+        }
+        for mode in [RunMode::Mirror, RunMode::Gui] {
+            let args = run_args(&gl, mode);
+            assert_eq!(gpu_of(&args), "virtio-gpu-gl-pci");
+            assert_eq!(after(&args, "-display").as_deref(), Some("sdl,gl=on"));
         }
     }
 
