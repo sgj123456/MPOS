@@ -1290,6 +1290,9 @@ pub fn try_spawn_init(bytes: &[u8], argv: &[String], env: &[String]) -> Result<T
                 mm
             },
             clear_tid: None,
+            // A fresh image has registered no robust list; the libc's startup
+            // calls `set_robust_list` once it is running.
+            robust_head: core::sync::atomic::AtomicUsize::new(0),
             released: false,
             tgid: TaskId(slot),
             user_entry: Some((loaded.entry, user_rsp)),
@@ -1532,6 +1535,9 @@ pub fn try_spawn_user(
                 mm
             },
             clear_tid: None,
+            // A fresh image has registered no robust list; the libc's startup
+            // calls `set_robust_list` once it is running.
+            robust_head: core::sync::atomic::AtomicUsize::new(0),
             released: false,
             tgid: TaskId(slot),
             user_entry: Some((loaded.entry, user_rsp)),

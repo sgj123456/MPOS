@@ -2296,13 +2296,6 @@ pub struct Mm {
     /// keeps it on the `mm` too. A thread's `Mm` *is* the group's, so the `Arc`
     /// gives these semantics for free.
     pub(crate) membarrier: core::sync::atomic::AtomicUsize,
-    /// The robust-futex list head this process registered with
-    /// `set_robust_list`, kept so `get_robust_list` can answer it. Threads
-    /// exist now (`clone(CLONE_THREAD)` is served), but a libc registers one
-    /// list per thread, so the head belongs on the *task*; it sits on the
-    /// group because `set_robust_head` stores it there - a named gap, with the
-    /// exit-time walk that would release held futexes a second one.
-    pub(crate) robust_head: core::sync::atomic::AtomicUsize,
     /// The `comm` a process set with `PR_SET_NAME`, as a 16-byte NUL-terminated
     /// name; all-zero means none was set, and `comm_of` then falls back to the
     /// image's basename. Lives on the group like the other per-process facts
@@ -2579,7 +2572,6 @@ impl Mm {
             eager: RefLock::new(eager),
             leader,
             membarrier: core::sync::atomic::AtomicUsize::new(0),
-            robust_head: core::sync::atomic::AtomicUsize::new(0),
             comm_name: [const { core::sync::atomic::AtomicU8::new(0) }; 16],
             credentials: RefLock::new(crate::cred::Credentials::initial()),
             cpu_utime: core::sync::atomic::AtomicU64::new(0),
@@ -3213,19 +3205,6 @@ impl Mm {
     pub(crate) fn register_membarrier(&self, barrier: usize) {
         self.membarrier
             .fetch_or(barrier, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The robust-futex list head this process registered, `0` for none.
-    pub(crate) fn robust_head(&self) -> usize {
-        self.robust_head.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Record the robust-futex list head from `set_robust_list`. The last
-    /// registration wins, as on Linux: a thread re-registering replaces its
-    /// list rather than stacking another.
-    pub(crate) fn set_robust_head(&self, head: usize) {
-        self.robust_head
-            .store(head, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The 16-byte name set by `PR_SET_NAME`, all-zero when none was. `comm_of`

@@ -5740,7 +5740,7 @@ pub(super) fn handle_alarm(args: [usize; ARG_COUNT]) -> isize {
             // tick - named rather than assumed, because the field is what the
             // scan compares against.
             clock: crate::sched::ItimerClock::Wall,
-            deadline: crate::hal::ticks() + (seconds * hz).max(1),
+            deadline: crate::hal::ticks() + (seconds * hz).max(1), // itimer-wall-clock-deadline: ITIMER_REAL's own counter, compared by check_itimers
         })
     };
     match crate::sched::itimer_swap(crate::sched::ITIMER_REAL, new) {

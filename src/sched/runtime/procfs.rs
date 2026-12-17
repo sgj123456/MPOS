@@ -1411,13 +1411,22 @@ pub fn descriptor_numbers(pid: usize) -> alloc::vec::Vec<usize> {
 /// Map a physical frame at `virt` in the current task's address space with
 /// the given `flags`.  Returns the virtual address on success, or a negative
 pub fn robust_head() -> usize {
-    with_table(|t| t.task(t.cur()).mm.robust_head())
+    with_table(|t| {
+        t.task(t.cur())
+            .robust_head
+            .load(core::sync::atomic::Ordering::Relaxed)
+    })
 }
 
-/// Record the robust-futex list head from `set_robust_list` for the running
-/// task's process.
+/// Record the robust-futex list head from `set_robust_list` on the running
+/// **task**. The list is the thread's, not the group's: a libc registers one
+/// per thread and the exit walk follows the dying one's own.
 pub fn set_robust_head(head: usize) {
-    with_table(|t| t.task(t.cur()).mm.set_robust_head(head));
+    with_table(|t| {
+        t.task(t.cur())
+            .robust_head
+            .store(head, core::sync::atomic::Ordering::Relaxed)
+    });
 }
 
 /// The base of the running task's thread-local storage - `FS.base`, which is

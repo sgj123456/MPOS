@@ -3515,10 +3515,9 @@ pub(crate) fn handle_sched_setaffinity(args: [usize; crate::syscall::ARG_COUNT])
 ///
 /// The head is filed away so `get_robust_list` can read it back, and Linux pins
 /// the size to `sizeof(struct robust_list_head)` = 24, rejecting anything else.
-/// What is *not* yet done is walking the list to release held futexes when the
-/// thread leaves - that is the feature `set` arms on Linux, and it is a named gap
-/// (`NOTES.md` §12.2 B3); storing the head is what makes the registration +
-/// `get` pair truthful rather than a `set` that claims a list it cannot return.
+/// The exit walk `set` arms on Linux runs in `release_exited`
+/// (`sched::futex::walk_robust_list`, `docs/notes/` §6.215) - the six rows it
+/// decides, from "mark with `OWNER_DIED`" through "wake and store nothing".
 pub(crate) fn handle_set_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -> isize {
     let (head, len) = (args[0], args[1]);
     if len != 24 {
@@ -3531,10 +3530,20 @@ pub(crate) fn handle_set_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -
 /// `get_robust_list(pid, head, len)` — the read half of the robust-futex list.
 ///
 /// Answers the head `set_robust_list` registered (and the size Linux pins, 24).
-/// `pid` of 0 or the caller's own tgid names the running process; threads are
-/// not implemented, so any other pid has no list here and `ESRCH` is the honest
-/// answer, the same way `prlimit64` treats a request for a process it will not
-/// reach.
+/// `pid` of 0 or the caller's own tgid names the running process; another pid
+/// whose list this door does not reach answers `ESRCH`, the same way
+/// `prlimit64` treats one it will not reach. A **thread**'s head is per-task
+/// (`Task.robust_head`'s comment), so a sibling asking for it is that thread's
+/// business rather than the leader's.
+///
+/// Named divergence, and it is one sentence: this door resolves only "myself".
+/// A `get_robust_list(sibling_tid)` is `ESRCH` where Linux hands the sibling
+/// head back, and a worker naming its **leader** is answered with the
+/// *caller's* own head rather than the leader's. Nothing in this image calls it
+/// that way: the registration the exit walk depends on is `set_robust_list`'s,
+/// and that one is per task already. Closing it needs the same "which task does
+/// this number name" resolution every pid-taking door uses, applied to the
+/// head read as well as the liveness check.
 pub(crate) fn handle_get_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -> isize {
     let (pid, head_out, len_out) = (args[0] as i32, args[1], args[2]);
     #[cfg(not(target_os = "none"))]

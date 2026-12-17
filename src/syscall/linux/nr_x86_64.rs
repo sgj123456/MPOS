@@ -418,8 +418,8 @@ pub const PSELECT6: u64 = 270;
 /// exactly as Linux answers them (measured). See `handle_fadvise64`.
 pub const FADVISE64: u64 = 221;
 /// `get_robust_list(2)`: the read half of the robust-futex list. The head
-/// `set_robust_list` filed is handed back; the exit-time walk that would
-/// release held futexes is a separate, named gap.
+/// `set_robust_list` filed is handed back, and the exit-time walk that releases
+/// held futexes is `release_exited`'s (`docs/notes/` §6.215).
 pub const GET_ROBUST_LIST: u64 = 274;
 /// `membarrier(2)`: a memory barrier across the machine. Single core, so
 /// the barrier is what a compiler fence already gives.

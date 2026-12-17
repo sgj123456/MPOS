@@ -778,8 +778,8 @@ pub fn unlock_pi(address: usize) -> isize {
     }
 }
 
-/// Walk a dying thread's robust-futex list and answer the lock words it still
-/// holds, so the exit path can mark each `FUTEX_OWNER_DIED`.
+/// Walk a dying thread's robust-futex list and answer every lock word it named,
+/// with the value each held when it was read.
 ///
 /// `read` is the user-copy the caller supplies, so this module never names the
 /// task-table module: a robust list lives in the program's memory, and the
@@ -804,13 +804,33 @@ pub fn unlock_pi(address: usize) -> isize {
 /// Each entry is a node whose `futex_offset` bytes further on is an `int` lock
 /// word. `list.next` chains them in a **circle** back to the head's sentinel,
 /// so the walk is "start at `list.next`, stop when the next node is the
-/// sentinel". Measured on Linux 7.2.14 (`r.c`): a thread exiting while holding
-/// such a lock leaves its word `FUTEX_OWNER_DIED` with the owner bits cleared,
-/// and adds no `FUTEX_WAITERS` bit when nobody waits.
+/// sentinel".
 ///
-/// `list_op_pending` is an entry a libc is mid-insert on; Linux marks it too,
-/// because a thread can die between the pointer store and the link, and a
-/// waiter then has no other way to learn the lock is dead.
+/// **The word is returned as read, and the caller decides.** Six measured
+/// cases (`death_matrix.c`, Linux 7.3.6) show that what a dying thread's exit
+/// owes is not one rule - it depends on the word's owner and its `WAITERS`
+/// bit, and the pending entry is not "an entry additionally marked":
+///
+/// | the word when the thread dies | Linux's answer |
+/// |---|---|
+/// | owner = this thread, no waiters | store `OWNER_DIED`, owner cleared |
+/// | owner = this thread, `WAITERS` set | store `OWNER_DIED\|WAITERS`, owner cleared, wake one |
+/// | owner = **another** thread | **nothing** - not this thread's lock |
+/// | owner = 0, `WAITERS` set, **pending** | **wake one, store nothing** (an unlock in flight) |
+/// | owner = 0, `WAITERS` set, **listed** | **nothing** |
+/// | owner = 0, no waiters | **nothing** |
+///
+/// The middle pair is why the owner must be compared rather than merely
+/// "non-zero": a marked word for a live owner would tell its next taker the
+/// current holder is dead. And the pending row is why `list_op_pending` is
+/// not just "an entry additionally marked" - a pending entry whose owner is
+/// already cleared is a **wake with no store**, and none of the listed rows
+/// wake a waiter at all. [`robust_death`] states each row once; the exit path
+/// owns the write and the wake.
+///
+/// An empty circle is **not** an early return: `list_op_pending` can name an
+/// entry while the circle is still empty - a libc's mid-insert - and that row
+/// still owes its waiter a wake.
 ///
 /// # The bounds, and why they are not optional
 ///
@@ -819,10 +839,9 @@ pub fn unlock_pi(address: usize) -> isize {
 /// itself, and the three words can be unmapped. So each read goes through the
 /// caller's `read` (a miss is "stop", never a kernel fault), and the walk is
 /// bounded by a node count since a cyclic list is the one shape a bound is
-/// needed for. A word that is zero names no owner and is skipped: a robust
-/// entry whose lock is already free is not a lock the dying thread held.
-#[cfg(target_os = "none")]
-pub fn walk_robust_list<R>(head: usize, mut read: R) -> Vec<usize>
+/// needed for.
+#[cfg(any(test, target_os = "none"))]
+pub fn walk_robust_list<R>(head: usize, mut read: R) -> Vec<RobustWord>
 where
     R: FnMut(usize, &mut [u8]) -> bool,
 {
@@ -857,50 +876,86 @@ where
     let first = read_ptr(&words, 0);
     let futex_offset = read_ptr(&words, NEXT_BYTES) as isize;
     let pending = read_ptr(&words, 2 * NEXT_BYTES);
-    // The sentinel is `head` itself: a list whose `next` is the sentinel is
+    // The sentinel is `head` itself: a circle whose `next` is the sentinel is
     // empty. Linux writes the sentinel as `&head->list`, which is `head`.
-    if first == head {
-        return out;
-    }
-    let mut node = first;
-    let mut visited = 0usize;
-    while node != head && node != 0 && visited < MAX_ENTRIES {
-        visited += 1;
-        let mut next_bytes = [0u8; NEXT_BYTES];
-        if !read(node, &mut next_bytes) {
-            break;
-        }
-        let next = read_ptr(&next_bytes, 0);
-        // The lock word this entry names, relative to the entry.
-        let word_at = (node as isize).wrapping_add(futex_offset) as usize;
-        let mut word = [0u8; 4];
-        if word_at != 0 && read(word_at, &mut word) {
-            let value = u32::from_ne_bytes(word);
-            // A free lock (no owner) is not a lock this thread held; marking
-            // it would invent a death the program's own bookkeeping never
-            // heard of (`r.c`'s measured shape: the owner bits are what say
-            // "held").
-            if value & FUTEX_TID_MASK != 0 {
-                out.push(word_at);
+    if first != head {
+        let mut node = first;
+        let mut visited = 0usize;
+        while node != head && node != 0 && visited < MAX_ENTRIES {
+            visited += 1;
+            let mut next_bytes = [0u8; NEXT_BYTES];
+            if !read(node, &mut next_bytes) {
+                break;
             }
+            let next = read_ptr(&next_bytes, 0);
+            // The lock word this entry names, relative to the entry.
+            let word_at = (node as isize).wrapping_add(futex_offset) as usize;
+            let mut word = [0u8; 4];
+            if word_at != 0 && read(word_at, &mut word) {
+                out.push(RobustWord {
+                    address: word_at,
+                    value: u32::from_ne_bytes(word),
+                    pending: false,
+                });
+            }
+            node = next;
         }
-        node = next;
     }
-    // The in-flight entry Linux also marks, if there is one and it is not
-    // already in the list we just walked.
+    // The in-flight entry Linux looks at too, if there is one and it is not
+    // already in the circle we just walked.
     if pending != 0 && pending != head {
         let word_at = (pending as isize).wrapping_add(futex_offset) as usize;
-        if word_at != 0 {
+        if word_at != 0 && !out.iter().any(|w| w.address == word_at) {
             let mut word = [0u8; 4];
             if read(word_at, &mut word) {
-                let value = u32::from_ne_bytes(word);
-                if value & FUTEX_TID_MASK != 0 && !out.contains(&word_at) {
-                    out.push(word_at);
-                }
+                out.push(RobustWord {
+                    address: word_at,
+                    value: u32::from_ne_bytes(word),
+                    pending: true,
+                });
             }
         }
     }
     out
+}
+
+/// One lock word a robust list named: where it is, the value it held when the
+/// walk read it, and whether it came from `list_op_pending` rather than the
+/// circle.
+#[cfg(any(test, target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RobustWord {
+    pub address: usize,
+    pub value: u32,
+    pub pending: bool,
+}
+
+/// What a dying thread's exit owes one word its robust list named - the six
+/// measured rows of [`walk_robust_list`]'s table, decided once.
+///
+/// Answers `(the word to store, whether one waiter must be woken)`. `tid` is
+/// the dying **thread's** number as its own namespace knows it, which is what
+/// a libc writes into the owner bits - not its group leader's.
+#[cfg(any(test, target_os = "none"))]
+pub fn robust_death(word: &RobustWord, tid: u32) -> (Option<u32>, bool) {
+    let owner = word.value & FUTEX_TID_MASK;
+    let waiters = word.value & FUTEX_WAITERS != 0;
+    if owner == 0 {
+        // Nobody owns the word. In flight (pending), an unlock already cleared
+        // the owner and the waiter it left queued is owed the wake; listed with
+        // waiters, Linux neither stores nor wakes (measured).
+        return (None, word.pending && waiters);
+    }
+    if owner != tid {
+        // Somebody else's lock: marking it would tell that (live) holder's next
+        // taker a death that did not happen, and a wake would be spurious.
+        return (None, false);
+    }
+    // This thread's lock. The owner goes, `OWNER_DIED` arrives, and the
+    // `WAITERS` bit a sleeper set is **kept** - clearing it would strand the
+    // very waiter this is about to wake (measured: `0xc0000000`).
+    let store = (word.value & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+    (Some(store), waiters)
 }
 
 /// Release every PI word a dying task still holds: hand each to its first
@@ -1217,5 +1272,170 @@ mod tests {
 
         unregister(b, task(3));
         unregister(b, task(4));
+    }
+
+    /// The six measured rows of a dying thread's robust list, decided in one
+    /// place (`death_matrix.c`, Linux 7.3.6).
+    ///
+    /// The first version of the exit walk marked every non-zero word and woke
+    /// nobody, which passed only the first row: it would have cleared the
+    /// `WAITERS` bit of the very waiter it never woke, told a live owner's next
+    /// taker a death that did not happen, and left an unlock-in-flight's waiter
+    /// parked. Each row is a claim here, so the shape cannot come back without
+    /// this reddening.
+    #[test]
+    fn a_robust_death_decides_by_the_words_owner_and_its_waiters() {
+        let dying = 0x1234u32;
+
+        // owner = this thread, no waiters: OWNER_DIED alone, no wake.
+        let held = RobustWord {
+            address: 0x1000,
+            value: dying,
+            pending: false,
+        };
+        assert_eq!(robust_death(&held, dying), (Some(FUTEX_OWNER_DIED), false));
+
+        // owner = this thread, WAITERS set: keep the bit, wake the sleeper.
+        let held_waited = RobustWord {
+            address: 0x1004,
+            value: dying | FUTEX_WAITERS,
+            pending: false,
+        };
+        assert_eq!(
+            robust_death(&held_waited, dying),
+            (Some(FUTEX_OWNER_DIED | FUTEX_WAITERS), true),
+            "the word after the death is 0xc0000000, not 0x40000000"
+        );
+
+        // owner = another thread: nothing at all.
+        let foreign = RobustWord {
+            address: 0x1008,
+            value: dying + 1,
+            pending: false,
+        };
+        assert_eq!(robust_death(&foreign, dying), (None, false));
+
+        // owner = 0, WAITERS set, pending: wake, store nothing.
+        let in_flight = RobustWord {
+            address: 0x100c,
+            value: FUTEX_WAITERS,
+            pending: true,
+        };
+        assert_eq!(robust_death(&in_flight, dying), (None, true));
+
+        // owner = 0, WAITERS set, listed: neither.
+        let listed_free = RobustWord {
+            address: 0x1010,
+            value: FUTEX_WAITERS,
+            pending: false,
+        };
+        assert_eq!(robust_death(&listed_free, dying), (None, false));
+
+        // owner = 0, no waiters: neither.
+        let free = RobustWord {
+            address: 0x1014,
+            value: 0,
+            pending: false,
+        };
+        assert_eq!(robust_death(&free, dying), (None, false));
+
+        // The pending row with the dying owner is the *marked* row, not a
+        // wake-only one: pending only changes what an ownerless word means.
+        let pending_held = RobustWord {
+            address: 0x1018,
+            value: dying | FUTEX_WAITERS,
+            pending: true,
+        };
+        assert_eq!(
+            robust_death(&pending_held, dying),
+            (Some(FUTEX_OWNER_DIED | FUTEX_WAITERS), true)
+        );
+    }
+
+    /// `walk_robust_list` on a synthetic layout: one entry in the circle, and
+    /// the pending slot either empty or naming the same entry.
+    ///
+    /// The reads are served from a little model of the program's memory rather
+    /// than a real address space, which is what `read` being a closure buys -
+    /// and it lets the pending-only shape (an empty circle) be stated, since a
+    /// libc walking `list_op_pending` before linking is exactly that.
+    #[test]
+    fn a_robust_walk_answers_the_circle_and_the_pending_entry() {
+        /// The head at 0x2000, its entry at 0x2100, the lock word 16 bytes on.
+        const HEAD: usize = 0x2000;
+        const ENTRY: usize = 0x2100;
+        const OFFSET: isize = 16;
+        let mut word = 0x7777u32;
+
+        // One model of the two blocks the walk reads.
+        let read = |at: usize, bytes: &mut [u8]| -> bool {
+            let put = |bytes: &mut [u8], v: usize| {
+                let n = core::mem::size_of::<usize>();
+                for (i, b) in bytes[..n].iter_mut().enumerate() {
+                    *b = ((v >> (8 * i)) & 0xff) as u8;
+                }
+            };
+            match at {
+                HEAD => {
+                    put(&mut bytes[0..], ENTRY); // list.next -> the entry
+                    put(&mut bytes[8..], OFFSET as usize); // futex_offset
+                    put(&mut bytes[16..], 0); // list_op_pending: none
+                    true
+                }
+                ENTRY => {
+                    put(&mut bytes[0..], HEAD); // the entry's next: sentinel
+                    true
+                }
+                _ if at == (ENTRY as isize + OFFSET) as usize => {
+                    bytes[..4].copy_from_slice(&word.to_ne_bytes());
+                    true
+                }
+                _ => false,
+            }
+        };
+        let walked = walk_robust_list(HEAD, read);
+        assert_eq!(
+            walked,
+            alloc::vec![RobustWord {
+                address: (ENTRY as isize + OFFSET) as usize,
+                value: 0x7777,
+                pending: false,
+            }]
+        );
+
+        // The pending shape: an empty circle, the entry only in
+        // `list_op_pending`. The first version returned early on an empty
+        // circle and never saw it.
+        word = FUTEX_WAITERS;
+        let pending_only = |at: usize, bytes: &mut [u8]| -> bool {
+            let put = |bytes: &mut [u8], v: usize| {
+                let n = core::mem::size_of::<usize>();
+                for (i, b) in bytes[..n].iter_mut().enumerate() {
+                    *b = ((v >> (8 * i)) & 0xff) as u8;
+                }
+            };
+            match at {
+                HEAD => {
+                    put(&mut bytes[0..], HEAD); // empty circle
+                    put(&mut bytes[8..], OFFSET as usize);
+                    put(&mut bytes[16..], ENTRY); // pending
+                    true
+                }
+                _ if at == (ENTRY as isize + OFFSET) as usize => {
+                    bytes[..4].copy_from_slice(&word.to_ne_bytes());
+                    true
+                }
+                _ => false,
+            }
+        };
+        let walked = walk_robust_list(HEAD, pending_only);
+        assert_eq!(
+            walked,
+            alloc::vec![RobustWord {
+                address: (ENTRY as isize + OFFSET) as usize,
+                value: FUTEX_WAITERS,
+                pending: true,
+            }]
+        );
     }
 }

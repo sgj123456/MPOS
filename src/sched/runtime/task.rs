@@ -946,6 +946,17 @@ pub(crate) const RETIRED_CAP: usize = MAX_TASKS;
 enum Deferred {
     Files(crate::vfs::file::FileBatch),
     Namespaces(NamespaceBatch),
+    /// Addresses whose robust-death wake was owed while the table was borrowed.
+    ///
+    /// `futex::wake` reaches the task table (`sched::wake` → `with_table`), and
+    /// `release_exited` runs holding it: a second borrow inside that frame is
+    /// two `&mut Table`s made from one `UnsafeCell` (`table_mut`'s door derefs
+    /// on every call), which is undefined behaviour rather than a nested take
+    /// the owner word can arbitrate - `t-exec-de-thread` went red alone on
+    /// aarch64 with a bare `trap sig=4` before its first claim when the wake
+    /// ran there. The `clear_tid` wake below predates this queue and is the
+    /// same latent shape; a robust lock's waiter is what made it fire.
+    RobustWake(alloc::vec::Vec<usize>),
 }
 
 /// The `nsproxy`-kind objects a task held - Linux's `exit_task_namespaces`,
@@ -994,6 +1005,19 @@ fn queue_release(files: crate::vfs::file::FileBatch) {
     });
 }
 
+/// Park the addresses whose robust-death wake is owed, for the reason
+/// [`Deferred::RobustWake`] states: the wake needs the task table this exit
+/// already holds.
+fn queue_robust_wake(addresses: alloc::vec::Vec<usize>) {
+    crate::sync::irq::with(|cs| {
+        let _cross = RELEASE_CROSS.lock();
+        RELEASE
+            .borrow(cs)
+            .borrow_mut()
+            .push(Deferred::RobustWake(addresses));
+    });
+}
+
 /// Park the namespace objects an exiting task held, for the reason
 /// [`queue_release`] gives: their drops are filesystem code and must not run
 /// under the task table's borrow.
@@ -1018,6 +1042,13 @@ pub(crate) fn drain_release() {
         match next {
             Some(Deferred::Files(files)) => drop(files),
             Some(Deferred::Namespaces(namespaces)) => drop(namespaces),
+            // Outside the borrow by construction, which is the whole reason
+            // this is a queue entry: `wake` takes the table.
+            Some(Deferred::RobustWake(addresses)) => {
+                for address in addresses {
+                    crate::sched::futex::wake_all(address);
+                }
+            }
             None => break,
         }
     }
@@ -1654,6 +1685,18 @@ pub(crate) struct Task {
     /// `pthread_join` (`docs/notes/` §4ac); Linux keeps it in `task_struct`
     /// for the same reason, and `PR_GET_TID_ADDRESS` is per thread there too.
     pub(crate) clear_tid: Option<usize>,
+    /// The robust-futex list head **this task** registered with
+    /// `set_robust_list`, and the list the exit walk follows.
+    ///
+    /// Per task for the reason [`Self::clear_tid`] above is: a libc registers
+    /// one list per thread, and musl's `__thread_list_lock` shape is the one
+    /// Linux's `exit_robust_list` is written for. On the `Mm` it was one head
+    /// per group, so two threads registering overwrote each other and the
+    /// first one out walked the second one's list - a lock the dying thread
+    /// never held marked `FUTEX_OWNER_DIED` while the live one's was skipped
+    /// (`docs/notes/` §6.215). A plain process's head is its own, and a
+    /// forked child starts with `None` (`exit` does not inherit a registration).
+    pub(crate) robust_head: core::sync::atomic::AtomicUsize,
     /// Set once this task's exit has been accounted for. The release pass runs
     /// on every reap, and a thread that left twice would take the group's count
     /// down twice - which would free memory a sibling is still using.
@@ -2372,6 +2415,9 @@ impl Task {
             fpu_live: false,
             mm: Mm::new(TaskId(0), 0, alloc::vec::Vec::new()),
             clear_tid: None,
+            // `set_robust_list` has not run: `fork` does not inherit a
+            // registration, and a thread registers its own.
+            robust_head: core::sync::atomic::AtomicUsize::new(0),
             released: false,
             tgid: TaskId(0),
             body: None,
@@ -3923,6 +3969,9 @@ impl Table {
             left_group: false,
             mm: Mm::new(TaskId(slot), 0, alloc::vec::Vec::new()),
             clear_tid: None,
+            // `set_robust_list` has not run: `fork` does not inherit a
+            // registration, and a thread registers its own.
+            robust_head: core::sync::atomic::AtomicUsize::new(0),
             released: false,
             tgid: TaskId(slot),
             user_entry: None,
@@ -4099,9 +4148,18 @@ impl Table {
         // bit with the owner cleared, and no `WAITERS` bit when nobody waited.
         //
         // The walk is the two-phase shape `release_pi` above uses: collect
-        // (owner, address) pairs while the table is borrowed, then write each
-        // word through `write_robust_word` once it is free again.
-        let mut robust_words: alloc::vec::Vec<(TaskId, usize)> = alloc::vec::Vec::new();
+        // (owner, address, word, wake) while the table is borrowed, then write
+        // each word through `write_robust_word` and wake the queued waiter once
+        // it is free again.
+        //
+        // The decision per word is `futex::robust_death`'s, not this loop's: a
+        // word whose owner bits name a *live* thread is not the dying thread's
+        // lock and must be left alone, and a pending entry whose owner is
+        // already cleared owes a wake and no store. Both were measured
+        // (`death_matrix.c`, Linux 7.3.6) after the first version marked every
+        // non-zero word and woke nobody.
+        let mut robust_words: alloc::vec::Vec<(TaskId, usize, u32)> = alloc::vec::Vec::new();
+        let mut robust_wakes: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
         for (slot, _) in &due {
             let id = crate::sched::policy::TaskId(*slot);
             // A thread has no address space of its own: the list it walked
@@ -4118,19 +4176,50 @@ impl Table {
             else {
                 continue;
             };
-            let head = self.task(id).mm.robust_head();
+            let head = self.task(id).robust_head.load(Ordering::Relaxed);
+            // The owner bits a libc writes into a robust word are the **thread's
+            // own** number, so the comparison inside `robust_death` needs it -
+            // the group leader's number would mark a worker's lock as another
+            // task's and skip it. Asked of the task's own namespace directly:
+            // `sched::pid_number_of` takes the table this loop already holds.
+            let tid = self
+                .tasks
+                .get(id.0)
+                .and_then(|t| t.as_ref())
+                .map(|task| task.pid_ns.number_of(id.0).unwrap_or(id.0 as u32))
+                .unwrap_or(id.0 as u32);
             // The reader is this module's user-copy door: the walk in
             // `futex` owns the layout, and this owns how another task's
             // memory is read.
             let walked = crate::sched::futex::walk_robust_list(head, |at, bytes| {
                 crate::sched::runtime::child_exit::read_user_of(root, at, bytes)
             });
-            for address in walked {
-                robust_words.push((id, address));
+            for word in walked {
+                let (store, wake) = crate::sched::futex::robust_death(&word, tid);
+                if let Some(store) = store {
+                    robust_words.push((id, word.address, store));
+                }
+                if wake && !robust_wakes.contains(&word.address) {
+                    robust_wakes.push(word.address);
+                }
             }
         }
-        for (owner, address) in robust_words {
-            self.write_robust_word(owner, address);
+        for (owner, address, word) in robust_words {
+            self.write_robust_word(owner, address, word);
+        }
+        // After the writes, so a woken waiter reads the marked word rather than
+        // the old one: a sleeper released before its word moved would find the
+        // owner it expected and park again, which is the lost wakeup the
+        // futex table exists to avoid.
+        //
+        // On the deferred queue rather than here: `release_exited` runs with the
+        // table borrowed, and `futex::wake` takes that table again - two
+        // `&mut Table`s from one `UnsafeCell`, which is the undefined behaviour
+        // `t-exec-de-thread` fired as a bare `trap sig=4` on aarch64.
+        // `drain_release` runs outside the borrow, which is where a wake is a
+        // schedule rather than a re-entry.
+        if !robust_wakes.is_empty() {
+            queue_robust_wake(robust_wakes);
         }
 
         // The words the leaving threads named, written after the loop rather
@@ -4405,16 +4494,15 @@ impl Table {
         crate::hal::write_user_u32(root, address, word);
     }
 
-    /// Mark one lock word a dying thread's robust list named as
-    /// `FUTEX_OWNER_DIED`, through the same ring-0 writer and the same COW
+    /// Store one robust-futex word in a task's memory: the value `futex`'s
+    /// `robust_death` decided, through the same ring-0 writer and the same COW
     /// break [`Self::write_pi_word`] above uses.
     ///
-    /// Linux's answer, measured (`r.c`): the owner bits are cleared and only
-    /// `FUTEX_OWNER_DIED` is set. `FUTEX_WAITERS` is deliberately not added -
-    /// a waiter that has not set it itself is woken by the futex table's own
-    /// bookkeeping, and a bit no task set would claim waiters the machine
-    /// cannot see.
-    pub(crate) fn write_robust_word(&mut self, owner: TaskId, address: usize) {
+    /// The value is the caller's because the rows differ: a marked word keeps
+    /// the `FUTEX_WAITERS` bit a sleeping waiter set (measured: the word after
+    /// a death reads `0xc0000000`, not `0x40000000`), and clearing it would
+    /// strand the waiter the same exit is about to wake.
+    pub(crate) fn write_robust_word(&mut self, owner: TaskId, address: usize, word: u32) {
         // The address space belongs to the group leader, not to the thread
         // that is leaving (`space_owner`'s rule), so the root and the COW
         // break are asked of the leader's slot.
@@ -4435,7 +4523,7 @@ impl Table {
         if hal::phys_for_virt_of(root, address).is_none() && Self::page_is_anonymous(&mm, address) {
             populate_in(self, root, address, true, false);
         }
-        crate::hal::write_user_u32(root, address, crate::sched::futex::FUTEX_OWNER_DIED);
+        crate::hal::write_user_u32(root, address, word);
     }
 
     /// Which task owns the address space a group runs on. A process owns its
@@ -6637,7 +6725,7 @@ pub(crate) fn pin_timer_flags_are_published_under_the_table() -> Result<(), &'st
             Some(ItimerState {
                 interval_ticks: 0,
                 clock: ItimerClock::Wall,
-                deadline: hal::ticks().saturating_add(1_000_000),
+                deadline: hal::ticks().saturating_add(1_000_000), // itimer-wall-clock-deadline: ITIMER_REAL's own counter, compared by check_itimers
             }),
         );
         SELFTEST_ARM_DONE.store(true, Ordering::Release);

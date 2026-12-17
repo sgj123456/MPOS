@@ -1597,6 +1597,9 @@ fn spawn_copy(state: &UserFrame, request: CloneRequest) -> isize {
                 mm
             },
             clear_tid: None,
+            // `set_robust_list` has not run: `fork` does not inherit a
+            // registration, and a thread registers its own.
+            robust_head: core::sync::atomic::AtomicUsize::new(0),
             released: false,
             tgid: TaskId(slot),
             signals: 0,
@@ -2517,6 +2520,9 @@ fn spawn_thread(state: &UserFrame, request: CloneRequest) -> isize {
                 mm
             },
             clear_tid: None,
+            // `set_robust_list` has not run: `fork` does not inherit a
+            // registration, and a thread registers its own.
+            robust_head: core::sync::atomic::AtomicUsize::new(0),
             released: false,
             tgid,
         });

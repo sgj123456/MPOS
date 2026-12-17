@@ -2863,3 +2863,84 @@ formatted after it.
 addresses), is mode `0400`, a parent reads a blocked child's stack through the ptrace rule (21
 frames), and an unreaped zombie's read is `ENOENT`. Full `cargo xtask test` green both arms:
 x86_64 370 programs `kunit 450/0`, aarch64 369 programs `kunit 426/0`.
+
+## §6.215 `exit_robust_list` is six answers, not one: an owner comparison, a kept `WAITERS`, and a wake (2026-12-18)
+
+### What the first walk got wrong
+
+`walk_robust_list` (2026-12-17) marked **every** word with owner bits set
+`FUTEX_OWNER_DIED` and woke nobody, taking §6.201's single no-waiter reading as
+the whole contract. All three of the differences below are visible to a libc.
+
+### Measured first (`death_matrix.c`, Linux 7.3.6, six cases)
+
+| the word when the thread dies | Linux's answer |
+|---|---|
+| owner = this thread, no waiters | `0x40000000` |
+| owner = this thread, `WAITERS` set | `0xc0000000` - the bit is **kept** - and one waiter is woken |
+| owner = another live thread | **unchanged**, no wake |
+| owner = 0, `WAITERS` set, **pending** | **unchanged**, one waiter woken (an unlock in flight) |
+| owner = 0, `WAITERS` set, **listed** | **unchanged**, no wake |
+| owner = 0, no waiters | **unchanged** |
+
+Two corollaries the probe settled rather than the man page:
+
+* **An empty circle is `list.next == &head->list`, not zero.** With a zero there,
+  Linux's walk dereferences NULL and never reaches `list_op_pending`, so the
+  pending row's waiter is not woken. The first version of the guest pin failed
+  on this - `D: the waiter parked on an ownerless word` - and it was the *pin*
+  that was wrong, which the probe's own ordering had hidden.
+* **`list_op_pending` is walked even when the circle is empty.** The first walk
+  returned early on `first == head`; that is the mid-insert shape a waiter is
+  most exposed to.
+
+### A fourth difference, found while writing the fix: the head is per-thread
+
+`set_robust_list` stored the head on the group's `Mm`, which threads share by
+`Arc` - so a second thread's registration **overwrote** the first's. The first
+thread out then walked the survivor's list: the survivor's live lock was marked
+`FUTEX_OWNER_DIED` (its next taker told a death that never happened) while the
+dying thread's own lock kept naming a dead tid. The field moved to `Task`
+(`robust_head`), beside `clear_tid` for the identical reason, and the exit walk
+reads the dying task's own. Counterfactual (the field put back on `Mm`): case
+A's word reads `0x13` - the dead tid, no `OWNER_DIED` - and the lane then hangs
+to its 120 s timeout, because the *first* thread to register is the one whose
+head is lost.
+
+### The fix
+
+`futex::robust_death(&RobustWord, tid)` states the table once, so the exit path
+cannot decide per site, and `walk_robust_list` returns `(address, value,
+pending)` instead of a bare address list - it no longer filters by "non-zero",
+because the filter is wrong. The exit path collects the stores and the wakes,
+writes each word, and wakes **after** the writes so a freed sleeper reads the
+marked word rather than the one it expected.
+
+The tid compared against the owner bits is the dying **thread's own** number
+(`pid_ns.number_of(id)`, asked directly: `sched::pid_number_of` takes the table
+lock `release_exited` already holds), not the group leader's - a worker's lock
+would otherwise be classified as another task's and skipped.
+
+### Pins
+
+* host, deterministic: `a_robust_death_decides_by_the_words_owner_and_its_waiters`
+  (the six rows) and `a_robust_walk_answers_the_circle_and_the_pending_entry`
+  (the layout, including the empty-circle-with-pending shape the first version
+  could not return).
+* guest, `t-robust-list`, **nine claims**: the registration pair, the six rows
+  (A-D) and the two-thread pair (E). Nine of nine green on the host Linux and on
+  **both machines**. Counterfactuals: the old single-rule death reddens the
+  `WAITERS` row with `left: (Some(1073741824), false)` = `0x40000000` against
+  `right: 0xC0000000`; the group-wide head reddens A (`0x13`) and hangs the lane.
+
+### A gate that was keyed to a line number
+
+The tick-deadline gate exempted two sites by `(file, line)`, so adding forty
+lines to `task.rs` turned it red on a line nobody had touched. The exemption is
+now a word at the site (`itimer-wall-clock-deadline`), which is what a gate's
+allowance should always be: the reason travels with the code.
+
+Gate: the x86_64 arm `PASS 391 programs, 6 lanes, kunit 528/0`, and the pin alone
+`PASS 1 programs, 1 lanes, kunit 88/0` there and `84/0` on aarch64; host
+`1806/0`; clippy within the ratchet; depgraph `8/8` pairs unmoved; both fmt
+workspaces clean.
