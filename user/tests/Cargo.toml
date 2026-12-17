@@ -1269,6 +1269,10 @@ name = "t-set-robust-list"
 path = "src/bin/sched/t-set-robust-list.rs"
 
 [[bin]]
+name = "t-robust-list"
+path = "src/bin/sched/t-robust-list.rs"
+
+[[bin]]
 name = "t-set-tid-address"
 path = "src/bin/sched/t-set-tid-address.rs"
 

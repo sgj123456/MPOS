@@ -4090,6 +4090,49 @@ impl Table {
             crate::sched::wake(task);
         }
 
+        // **Linux's `exit_robust_list`**: a thread that dies holding a robust
+        // mutex owes its waiters the same answer a PI holder does. The list
+        // lives in the dying task's memory, so it is walked here - before the
+        // loop below frees any of it - and each lock word it names is marked
+        // `FUTEX_OWNER_DIED`. Measured on Linux 7.2.14 (`r.c`): after a thread
+        // exits holding a robust lock, its word reads `0x40000000` - the died
+        // bit with the owner cleared, and no `WAITERS` bit when nobody waited.
+        //
+        // The walk is the two-phase shape `release_pi` above uses: collect
+        // (owner, address) pairs while the table is borrowed, then write each
+        // word through `write_robust_word` once it is free again.
+        let mut robust_words: alloc::vec::Vec<(TaskId, usize)> = alloc::vec::Vec::new();
+        for (slot, _) in &due {
+            let id = crate::sched::policy::TaskId(*slot);
+            // A thread has no address space of its own: the list it walked
+            // lives in its group leader's, so the owner is asked for the root
+            // rather than the dying task's own field (which a thread leaves
+            // `None` - the shape that made the first version of this walk
+            // silently skip every worker thread).
+            let owner = self.space_owner(id);
+            let Some(root) = self
+                .tasks
+                .get(owner.0)
+                .and_then(|t| t.as_ref())
+                .and_then(|task| task.space.as_ref().map(|space| space.root()))
+            else {
+                continue;
+            };
+            let head = self.task(id).mm.robust_head();
+            // The reader is this module's user-copy door: the walk in
+            // `futex` owns the layout, and this owns how another task's
+            // memory is read.
+            let walked = crate::sched::futex::walk_robust_list(head, |at, bytes| {
+                crate::sched::runtime::child_exit::read_user_of(root, at, bytes)
+            });
+            for address in walked {
+                robust_words.push((id, address));
+            }
+        }
+        for (owner, address) in robust_words {
+            self.write_robust_word(owner, address);
+        }
+
         // The words the leaving threads named, written after the loop rather
         // than inside it: the write reaches into the leader's task, and the
         // loop already holds a mutable borrow of the table.
@@ -4360,6 +4403,39 @@ impl Table {
             populate_in(self, root, address, true, false);
         }
         crate::hal::write_user_u32(root, address, word);
+    }
+
+    /// Mark one lock word a dying thread's robust list named as
+    /// `FUTEX_OWNER_DIED`, through the same ring-0 writer and the same COW
+    /// break [`Self::write_pi_word`] above uses.
+    ///
+    /// Linux's answer, measured (`r.c`): the owner bits are cleared and only
+    /// `FUTEX_OWNER_DIED` is set. `FUTEX_WAITERS` is deliberately not added -
+    /// a waiter that has not set it itself is woken by the futex table's own
+    /// bookkeeping, and a bit no task set would claim waiters the machine
+    /// cannot see.
+    pub(crate) fn write_robust_word(&mut self, owner: TaskId, address: usize) {
+        // The address space belongs to the group leader, not to the thread
+        // that is leaving (`space_owner`'s rule), so the root and the COW
+        // break are asked of the leader's slot.
+        let space_owner = self.space_owner(owner);
+        let Some(task) = self.tasks[space_owner.0].as_ref() else {
+            return;
+        };
+        let mm = task.mm.clone();
+        let Some(root) = task.space.as_ref().map(|space| space.root()) else {
+            return;
+        };
+        if let Some(space) = self.tasks[space_owner.0]
+            .as_mut()
+            .and_then(|t| t.space.as_mut())
+        {
+            split_cow(space, &mm, address);
+        }
+        if hal::phys_for_virt_of(root, address).is_none() && Self::page_is_anonymous(&mm, address) {
+            populate_in(self, root, address, true, false);
+        }
+        crate::hal::write_user_u32(root, address, crate::sched::futex::FUTEX_OWNER_DIED);
     }
 
     /// Which task owns the address space a group runs on. A process owns its

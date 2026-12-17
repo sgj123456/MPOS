@@ -778,6 +778,131 @@ pub fn unlock_pi(address: usize) -> isize {
     }
 }
 
+/// Walk a dying thread's robust-futex list and answer the lock words it still
+/// holds, so the exit path can mark each `FUTEX_OWNER_DIED`.
+///
+/// `read` is the user-copy the caller supplies, so this module never names the
+/// task-table module: a robust list lives in the program's memory, and the
+/// only party that knows how to read another task's memory is the scheduler
+/// that owns the table. What this module owns is the *layout*, which is the
+/// program's.
+///
+/// # What is walked
+///
+/// Linux's `struct robust_list_head` (the shape musl's and glibc's
+/// `pthread_mutex_t` both register, and the three words `set_robust_list`
+/// pins to 24 bytes) is:
+///
+/// ```text
+/// struct robust_list_head {
+///     struct robust_list  list;            // sentinel: the walk stops here
+///     long                futex_offset;    // link node -> the lock word
+///     struct robust_list *list_op_pending; // an op in flight, or NULL
+/// };
+/// ```
+///
+/// Each entry is a node whose `futex_offset` bytes further on is an `int` lock
+/// word. `list.next` chains them in a **circle** back to the head's sentinel,
+/// so the walk is "start at `list.next`, stop when the next node is the
+/// sentinel". Measured on Linux 7.2.14 (`r.c`): a thread exiting while holding
+/// such a lock leaves its word `FUTEX_OWNER_DIED` with the owner bits cleared,
+/// and adds no `FUTEX_WAITERS` bit when nobody waits.
+///
+/// `list_op_pending` is an entry a libc is mid-insert on; Linux marks it too,
+/// because a thread can die between the pointer store and the link, and a
+/// waiter then has no other way to learn the lock is dead.
+///
+/// # The bounds, and why they are not optional
+///
+/// The list is the **program's** memory, so every word read here is
+/// untrusted: a bad `futex_offset` names any address, a `next` can point at
+/// itself, and the three words can be unmapped. So each read goes through the
+/// caller's `read` (a miss is "stop", never a kernel fault), and the walk is
+/// bounded by a node count since a cyclic list is the one shape a bound is
+/// needed for. A word that is zero names no owner and is skipped: a robust
+/// entry whose lock is already free is not a lock the dying thread held.
+#[cfg(target_os = "none")]
+pub fn walk_robust_list<R>(head: usize, mut read: R) -> Vec<usize>
+where
+    R: FnMut(usize, &mut [u8]) -> bool,
+{
+    /// The three words of `struct robust_list_head`, each a pointer or a long.
+    const HEAD_BYTES: usize = 24;
+    /// How many entries one walk may visit. A robust list is as long as the
+    /// number of robust mutexes a process holds at once, so this is generous
+    /// by orders of magnitude; it exists to stop a cycle the `next`-equals-
+    /// sentinel test cannot, and to keep a hostile list from spinning an exit.
+    const MAX_ENTRIES: usize = 4096;
+    /// The size of one entry's first word (`struct robust_list.next`).
+    const NEXT_BYTES: usize = core::mem::size_of::<usize>();
+
+    let mut out = Vec::new();
+    if head == 0 {
+        return out;
+    }
+    let mut words = [0u8; HEAD_BYTES];
+    if !read(head, &mut words) {
+        return out;
+    }
+    let read_ptr = |bytes: &[u8], at: usize| -> usize {
+        // The ABI's pointers are native-endian `usize`s; a 64-bit target reads
+        // eight bytes at 0 and 8, an entry's `next` at 0. Read through the
+        // same byte slice so one helper serves both.
+        let mut v = 0usize;
+        for (i, byte) in bytes[at..at + NEXT_BYTES].iter().enumerate() {
+            v |= (*byte as usize) << (8 * i);
+        }
+        v
+    };
+    let first = read_ptr(&words, 0);
+    let futex_offset = read_ptr(&words, NEXT_BYTES) as isize;
+    let pending = read_ptr(&words, 2 * NEXT_BYTES);
+    // The sentinel is `head` itself: a list whose `next` is the sentinel is
+    // empty. Linux writes the sentinel as `&head->list`, which is `head`.
+    if first == head {
+        return out;
+    }
+    let mut node = first;
+    let mut visited = 0usize;
+    while node != head && node != 0 && visited < MAX_ENTRIES {
+        visited += 1;
+        let mut next_bytes = [0u8; NEXT_BYTES];
+        if !read(node, &mut next_bytes) {
+            break;
+        }
+        let next = read_ptr(&next_bytes, 0);
+        // The lock word this entry names, relative to the entry.
+        let word_at = (node as isize).wrapping_add(futex_offset) as usize;
+        let mut word = [0u8; 4];
+        if word_at != 0 && read(word_at, &mut word) {
+            let value = u32::from_ne_bytes(word);
+            // A free lock (no owner) is not a lock this thread held; marking
+            // it would invent a death the program's own bookkeeping never
+            // heard of (`r.c`'s measured shape: the owner bits are what say
+            // "held").
+            if value & FUTEX_TID_MASK != 0 {
+                out.push(word_at);
+            }
+        }
+        node = next;
+    }
+    // The in-flight entry Linux also marks, if there is one and it is not
+    // already in the list we just walked.
+    if pending != 0 && pending != head {
+        let word_at = (pending as isize).wrapping_add(futex_offset) as usize;
+        if word_at != 0 {
+            let mut word = [0u8; 4];
+            if read(word_at, &mut word) {
+                let value = u32::from_ne_bytes(word);
+                if value & FUTEX_TID_MASK != 0 && !out.contains(&word_at) {
+                    out.push(word_at);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Release every PI word a dying task still holds: hand each to its first
 /// waiter with `EOWNERDEAD`, or leave it marked `FUTEX_OWNER_DIED` when nobody
 /// is waiting. The words themselves are in the dying task's memory, so the
