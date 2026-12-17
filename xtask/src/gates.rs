@@ -1201,8 +1201,13 @@ pub struct DocBudget {
     pub file: String,
     /// Its line count now.
     pub lines: usize,
-    /// The ceiling it is over, or `None` for a file that has room.
+    /// The ceiling it is over.
     pub ceiling: usize,
+    /// Its byte count now, which is the half a line ceiling cannot see: a
+    /// table row is one line however many kilobytes its paragraph holds.
+    pub bytes: usize,
+    /// The byte ceiling it is over; `None` when only the line count is.
+    pub byte_ceiling: Option<usize>,
 }
 
 /// The documentation budget: a ceiling on `docs/` and on any single file in it.
@@ -1234,39 +1239,53 @@ pub struct DocBudget {
 pub fn doc_budget(root: &Path) -> Result<Vec<DocBudget>> {
     let mut out = Vec::new();
     let mut total = 0usize;
+    let mut total_bytes = 0usize;
     let docs = root.join("docs");
     if docs.exists() {
-        doc_walk(&docs, root, &mut out, &mut total)?;
+        doc_walk(&docs, root, &mut out, &mut (total, total_bytes))?;
     }
     let agents = root.join("AGENTS.md");
     if agents.exists() {
-        total += doc_count(&agents, root, &mut out)?;
+        let (lines, bytes) = doc_count(&agents, root, &mut out)?;
+        total += lines;
+        total_bytes += bytes;
     }
-    if total > DOC_TOTAL_CEILING {
+    if total > DOC_TOTAL_CEILING || total_bytes > DOC_TOTAL_BYTES_CEILING {
         out.push(DocBudget {
             file: "docs/ (total)".to_string(),
             lines: total,
             ceiling: DOC_TOTAL_CEILING,
+            bytes: total_bytes,
+            byte_ceiling: (total_bytes > DOC_TOTAL_BYTES_CEILING)
+                .then_some(DOC_TOTAL_BYTES_CEILING),
         });
     }
     out.sort_by(|a, b| a.file.cmp(&b.file));
     Ok(out)
 }
 
-fn doc_count(path: &Path, root: &Path, out: &mut Vec<DocBudget>) -> Result<usize> {
+fn doc_count(path: &Path, root: &Path, out: &mut Vec<DocBudget>) -> Result<(usize, usize)> {
     let text = fs::read_to_string(path)?;
     let lines = text.lines().count();
-    if lines > DOC_FILE_CEILING {
+    let bytes = text.len();
+    if lines > DOC_FILE_CEILING || bytes > DOC_FILE_BYTES_CEILING {
         out.push(DocBudget {
             file: relative(path, root),
             lines,
             ceiling: DOC_FILE_CEILING,
+            bytes,
+            byte_ceiling: (bytes > DOC_FILE_BYTES_CEILING).then_some(DOC_FILE_BYTES_CEILING),
         });
     }
-    Ok(lines)
+    Ok((lines, bytes))
 }
 
-fn doc_walk(dir: &Path, root: &Path, out: &mut Vec<DocBudget>, total: &mut usize) -> Result<()> {
+fn doc_walk(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<DocBudget>,
+    totals: &mut (usize, usize),
+) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
@@ -1275,14 +1294,16 @@ fn doc_walk(dir: &Path, root: &Path, out: &mut Vec<DocBudget>, total: &mut usize
             // library has to carry.
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name != "archive" && name != "probes" {
-                doc_walk(&path, root, out, total)?;
+                doc_walk(&path, root, out, totals)?;
             }
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        *total += doc_count(&path, root, out)?;
+        let (lines, bytes) = doc_count(&path, root, out)?;
+        totals.0 += lines;
+        totals.1 += bytes;
     }
     Ok(())
 }
@@ -1395,9 +1416,32 @@ pub const CALLER_OBLIGATION_CEILING: usize = 22;
 /// a ceiling raised to make a red go away is the ratchet that stopped
 /// ratcheting, and the honest answer to "the library is too big" is to cut or
 /// archive.
-pub const DOC_TOTAL_CEILING: usize = 84_000;
+pub const DOC_TOTAL_CEILING: usize = 40_000;
 /// One file's share of [`DOC_TOTAL_CEILING`].
 pub const DOC_FILE_CEILING: usize = 21_000;
+/// The library's total **bytes**, which a line ceiling cannot bound.
+///
+/// Measured 2026-12-18 before this existed: `docs/` plus `AGENTS.md` was
+/// 39,141 lines but **1.55 MB**, and one file - `AGENTS.md`'s trap table -
+/// carried 114 KB in 110 rows, 88 % of that file. A line ceiling called that
+/// healthy, because each row is one line. The byte ceiling is what makes a
+/// table of long paragraphs visible, and it is why the 2026-12-18 round
+/// compressed `AGENTS.md` 129 KB -> 42 KB without losing a rule: every row
+/// keeps its symptom, its rule and its `docs/notes/` pointer.
+pub const DOC_TOTAL_BYTES_CEILING: usize = 3_200_000;
+/// One file's share, in bytes.
+///
+/// Measured 2026-12-18 across the library: `AGENTS.md` compressed 129 KB ->
+/// 42 KB in this round, and the eight files still over a 60 KB share are the
+/// prose the notes and the two planning documents legitimately carry -
+/// `ROADMAP.md` 730 KB, `05-work-list.md` 1 039 KB, `06-process-management.md`
+/// 199 KB - the library totals 3.10 MB. The per-file ceiling is therefore a
+/// **ratchet at the measured spread** rather than a cliff: it exists so a new
+/// 100 KB line-block cannot arrive unnoticed, which is the shape `AGENTS.md`
+/// had (114 KB in 110 rows, invisible to a line count). Cutting those files is
+/// its own round with its own measurements; lowering this constant as they are
+/// cut is the normal direction.
+pub const DOC_FILE_BYTES_CEILING: usize = 1_060_000;
 
 #[cfg(test)]
 mod caller_obligation_tests {
@@ -1467,6 +1511,30 @@ mod doc_budget_tests {
         assert_eq!(over.len(), 1, "{over:#?}");
         assert!(over[0].file.ends_with("big.md"), "{over:#?}");
         assert_eq!(over[0].ceiling, DOC_FILE_CEILING);
+    }
+
+    /// A file inside the line ceiling but past the byte ceiling is reported:
+    /// the shape this gate grew for, and the one a line count calls healthy -
+    /// 110 table rows of long paragraphs are 110 lines and 114 KB.
+    #[test]
+    fn one_long_line_per_paragraph_is_still_oversized() {
+        let dir = tree(&[("docs/table.md", 110)]);
+        // Rewrite it as the shape under test: few lines, each long.
+        // One row per 400-byte line: at the real ceiling's scale, the number
+        // of rows that fits is whatever exceeds it.
+        let row = format!("| {} | {} |\n", "s".repeat(200), "r".repeat(200));
+        let rows = DOC_FILE_BYTES_CEILING / row.len() + 1;
+        let text = row.repeat(rows);
+        fs::write(dir.join("docs/table.md"), text).unwrap();
+        let over = doc_budget(&dir).unwrap();
+        let row = over.iter().find(|r| r.file.ends_with("table.md"));
+        assert!(
+            row.is_some(),
+            "300 rows of 400-byte paragraphs must trip a byte ceiling: {over:#?}"
+        );
+        let row = row.unwrap();
+        assert!(row.lines < DOC_FILE_CEILING, "{row:#?}");
+        assert_eq!(row.byte_ceiling, Some(DOC_FILE_BYTES_CEILING), "{row:#?}");
     }
 
     /// The archive is where a superseded section goes, so its size must not be

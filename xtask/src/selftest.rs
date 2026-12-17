@@ -633,12 +633,20 @@ fn check_doc_budget() -> Result<()> {
             "  {}: {} lines (ceiling {})",
             row.file, row.lines, row.ceiling
         );
+        if let Some(bytes_ceiling) = row.byte_ceiling {
+            eprintln!(
+                "      and {} bytes (ceiling {bytes_ceiling}): a few long lines are \
+                 still a wall of prose - compress the rows, keep the rules",
+                row.bytes
+            );
+        }
     }
     bail!(
         "documentation is over budget; the honest answers are to cut a section that \
-         repeats itself or records a measurement the code no longer has, to move a \
-         superseded one to docs/notes/archive/, or to split a file that has outgrown \
-         its phase (AGENTS.md \u{a7}7, `cargo xtask test`)"
+         repeats itself or records a measurement the code no longer has, to compress \
+         a row to its symptom + rule + note pointer, to move a superseded section to \
+         docs/notes/archive/, or to split a file that has outgrown its phase \
+         (AGENTS.md \u{a7}7, `cargo xtask test`)"
     );
 }
 
